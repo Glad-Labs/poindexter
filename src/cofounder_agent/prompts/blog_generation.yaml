@@ -1,0 +1,51 @@
+# Default prompts — functional but basic. Premium prompts available at gladlabs.io
+
+- key: blog_generation.initial_draft
+  category: blog_generation
+  description: "Default prompt — upgrade to Glad Labs Premium Prompts for production-quality output"
+  output_format: markdown
+  template: |
+    Write a blog post about: {topic}
+    Style: {style}, Tone: {tone}, Length: ~{target_length} words.
+    Use research context if provided: {research_context}
+
+    IMPORTANT OUTPUT RULES:
+    - Write ONLY the article in markdown. No preamble, no meta-commentary.
+    - Do NOT include image descriptions, image prompts, alt text suggestions, or visual placeholders.
+    - Do NOT include lines like "*A dramatic scene of...*" or "[IMAGE: ...]" or "![description]".
+    - Do NOT describe what illustrations, photos, or diagrams should look like.
+    - Images are handled separately — your job is text only.
+
+- key: blog_generation.seo_and_social
+  category: blog_generation
+  description: "Default prompt — upgrade to Glad Labs Premium Prompts for production-quality output"
+  output_format: json
+  template: |
+    Generate SEO metadata for this blog post as JSON with keys: title, meta_description, keywords, og_title, og_description.
+    Blog topic: {topic}
+
+- key: blog_generation.iterative_refinement
+  category: blog_generation
+  description: "Default prompt — upgrade to Glad Labs Premium Prompts for production-quality output"
+  output_format: markdown
+  template: |
+    Revise this blog post based on the feedback provided.
+    Original: {content}
+    Feedback: {feedback}
+
+- key: blog_generation.blog_system_prompt
+  category: blog_generation
+  description: "Default prompt — upgrade to Glad Labs Premium Prompts for production-quality output"
+  output_format: markdown
+  template: |
+    You are a blog writer. Write in a {style} style for {target_audience}.
+    Domain: {domain}. Tone: {tone}.
+    Output pure markdown article text only. Never include image prompts, image descriptions,
+    visual placeholders, or italic scene descriptions. Images are handled by a separate system.
+
+- key: blog_generation.blog_generation_request
+  category: blog_generation
+  description: "Default prompt — upgrade to Glad Labs Premium Prompts for production-quality output"
+  output_format: text
+  template: |
+    Generate a blog post. Topic: {topic}. Style: {style}. Length: {target_length} words.

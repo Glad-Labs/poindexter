@@ -1,0 +1,539 @@
+"""
+Startup Manager - Orchestrates application initialization and shutdown
+
+Handles all startup and shutdown operations for Poindexter (the AI cofounder pipeline):
+- Database initialization (PostgreSQL + asyncpg)
+- Cache setup (Redis)
+- Model consolidation service
+- Orchestrator initialization
+- Workflow history service
+- Intelligent orchestrator
+- Content critique loop
+- Background task executor
+- Route service registration
+- Graceful shutdown
+"""
+
+from services.logger_config import get_logger
+import os
+from typing import Any, Dict
+
+logger = get_logger(__name__)
+
+
+class StartupManager:
+    """Manages all startup and shutdown operations for the FastAPI application"""
+
+    def __init__(self):
+        """Initialize startup manager with empty service references"""
+        self.database_service = None
+        self.redis_cache = None
+        self.orchestrator = None
+        self.task_executor = None
+        self.custom_workflows_service = None
+        self.template_execution_service = None
+        self.startup_error = None
+
+    def _validate_secrets(self) -> None:
+        """Check that secrets have been set (auto-generated or explicit).
+
+        Config.__init__ auto-generates secrets when missing/placeholder and
+        writes them to os.environ, so by the time this runs all secrets should
+        have real values. This method just logs confirmation.
+        """
+        _DEFAULTS = {
+            "JWT_SECRET_KEY": "development-secret-key-change-in-production",
+            "JWT_SECRET": "development-secret-key-change-in-production",
+            "SECRET_KEY": "your-secret-key-here",
+            "REVALIDATE_SECRET": "dev-secret-key",
+        }
+        violations = []
+        for var, default_value in _DEFAULTS.items():
+            actual = os.getenv(var, "")
+            if not actual or actual == default_value:
+                violations.append(var)
+        if violations:
+            # This shouldn't happen if get_config() ran first, but log just in case
+            logger.warning(
+                f"[startup] Secrets still at default/empty (should have been auto-generated): "
+                f"{', '.join(violations)}"
+            )
+        else:
+            logger.info("[startup] All secrets validated OK")
+
+    async def initialize_all_services(self) -> Dict[str, Any]:
+        """
+        Initialize all services in sequence.
+
+        Returns dict with all initialized services:
+        {
+            'database': DatabaseService,
+            'task_executor': TaskExecutor,
+        }
+        """
+        try:
+            logger.info("🚀 Starting Poindexter application...")
+            logger.info(f"  Environment: {os.getenv('ENVIRONMENT', 'production')}")
+
+            # Step 0: Validate secrets before any heavy initialization
+            self._validate_secrets()
+
+            # Step 1: Initialize PostgreSQL database (MANDATORY)
+            await self._initialize_database()
+
+            # Step 2: Run migrations
+            await self._run_migrations()
+
+            # Step 3: Setup Redis cache
+            await self._setup_redis_cache()
+
+            # Step 4: Initialize model consolidation
+            await self._initialize_model_consolidation()
+
+            # Step 5: Initialize content critique loop
+            await self._initialize_content_critique()
+
+            # Step 6: Initialize background task executor
+            await self._initialize_task_executor()
+
+            # Step 7: Verify connections
+            await self._verify_connections()
+
+            # Step 10: Register services with routes
+            await self._register_route_services()
+
+            # Step 11: Initialize agent registry
+            await self._initialize_agent_registry()
+
+            # Step 12: Initialize custom workflows service
+            await self._initialize_custom_workflows_service()
+
+            # Step 13: Initialize template execution service
+            await self._initialize_template_execution_service()
+
+            # Step 14: Warmup SDXL models (async, non-blocking)
+            # Only if GPU is available - this prevents timeout issues when users first request SDXL
+            try:
+                await self._warmup_sdxl_models()
+            except Exception as e:
+                import traceback
+
+                logger.warning(
+                    f"[WARNING] SDXL warmup failed (non-critical): {type(e).__name__}: {e}",
+                    exc_info=True,
+                )
+                logger.debug(f"    Traceback: {traceback.format_exc()}")
+                # Continue anyway - SDXL will load lazily when first used
+
+            logger.info(" Application started successfully!")
+            self._log_startup_summary()
+
+            return {
+                "database": self.database_service,
+                "redis_cache": self.redis_cache,
+                "task_executor": self.task_executor,
+                "custom_workflows_service": self.custom_workflows_service,
+                "template_execution_service": self.template_execution_service,
+                "startup_error": self.startup_error,
+            }
+
+        except SystemExit:
+            raise  # Re-raise SystemExit to stop startup
+        except Exception as e:
+            self.startup_error = f"Critical startup failure: {str(e)}"
+            logger.error(f" {self.startup_error}", exc_info=True)
+            raise
+
+    async def _initialize_database(self) -> None:
+        """Initialize PostgreSQL database connection"""
+        logger.info("  Connecting to PostgreSQL (REQUIRED)...")
+
+        try:
+            from config import get_config
+            from services.database_service import DatabaseService
+
+            config = get_config()
+            self.database_service = DatabaseService(
+                local_database_url=config.local_database_url,
+            )
+            await self.database_service.initialize()
+            logger.info("   PostgreSQL connected (pool + 5 delegate modules ready)")
+
+            # Start connection pool health monitor if pool is available
+            if self.database_service.pool is not None:
+                try:
+                    from utils.connection_health import ConnectionPoolHealth
+
+                    pool_monitor = ConnectionPoolHealth(self.database_service.pool)
+                    import asyncio
+
+                    asyncio.create_task(pool_monitor.auto_health_check())
+                    logger.info("   ConnectionPoolHealth monitor started")
+                except Exception as monitor_err:
+                    logger.warning(
+                        f"  ConnectionPoolHealth monitor failed to start: {monitor_err}",
+                        exc_info=True,
+                    )
+        except Exception as e:
+            startup_error = f"FATAL: PostgreSQL connection failed: {str(e)}"
+            logger.error(f"  {startup_error}", exc_info=True)
+            logger.error("  [FATAL] PostgreSQL is REQUIRED - cannot continue", exc_info=True)
+            logger.error(
+                "   Set DATABASE_URL or DATABASE_USER environment variables", exc_info=True
+            )
+            logger.error(
+                "  Example DATABASE_URL: postgresql://user:password@localhost:5432/glad_labs_dev",
+                exc_info=True,
+            )
+            raise SystemExit(1) from e
+
+    async def _run_migrations(self) -> None:
+        """Run database migrations"""
+        logger.info("  [INFO] Running database migrations...")
+        try:
+            from services.migrations import run_migrations
+
+            migrations_ok = await run_migrations(self.database_service)
+            if migrations_ok:
+                logger.info("   [OK] Database migrations completed successfully")
+            else:
+                logger.warning("   [WARNING] Database migrations failed (proceeding anyway)")
+        except Exception as e:
+            logger.warning(
+                f"   [WARNING] Migration error: {str(e)} (proceeding anyway)", exc_info=True
+            )
+
+        # Inject database service into content task store
+        try:
+            from services.content_router_service import get_content_task_store
+
+            get_content_task_store(self.database_service)
+        except Exception as e:
+            logger.warning(f"   [WARNING] Content task store setup failed: {str(e)}", exc_info=True)
+
+        # Initialize JWT blocklist service (issue #721 — server-side token invalidation)
+        try:
+            from services.jwt_blocklist_service import jwt_blocklist
+
+            await jwt_blocklist.initialize(self.database_service.pool)
+            # Purge any expired rows carried over from previous runs
+            await jwt_blocklist.cleanup()
+            logger.info("   [OK] JWT blocklist service initialized")
+        except Exception as e:
+            logger.warning(f"   [WARNING] JWT blocklist init failed: {str(e)}", exc_info=True)
+
+    async def _setup_redis_cache(self) -> None:
+        """Initialize Redis cache for query optimization"""
+        logger.info("  [INFO] Initializing Redis cache for query optimization...")
+        try:
+            from services.redis_cache import RedisCache
+
+            self.redis_cache = await RedisCache.create()
+            if self.redis_cache._enabled:
+                logger.info(
+                    "   [OK] Redis cache initialized (query performance optimization enabled)"
+                )
+            else:
+                logger.info(
+                    "   [INFO] Redis cache not available (system will continue without caching)"
+                )
+        except Exception as e:
+            logger.warning(
+                f"   [WARNING] Redis cache error: {str(e)} (continuing without cache)",
+                exc_info=True,
+            )
+
+    async def _initialize_model_consolidation(self) -> None:
+        """Initialize unified model consolidation service"""
+        logger.info("  [INFO] Initializing unified model consolidation service...")
+        try:
+            from services.model_consolidation_service import initialize_model_consolidation_service
+
+            initialize_model_consolidation_service()
+            logger.info(
+                "   Model consolidation service initialized (Ollama->HF->Google->Anthropic->OpenAI)"
+            )
+        except Exception as e:
+            error_msg = f"Model consolidation initialization failed: {str(e)}"
+            logger.error(f"   {error_msg}", exc_info=True)
+            # Don't fail startup - models are optional
+
+    async def _initialize_content_critique(self) -> None:
+        """DEPRECATED: Content critique is now handled by UnifiedQualityService in TaskExecutor"""
+        logger.debug(
+            "⏭️  Skipping _initialize_content_critique (now handled by UnifiedQualityService)"
+        )
+
+    async def _initialize_task_executor(self) -> None:
+        """Initialize background task executor (WITHOUT starting it yet)
+
+        IMPORTANT: We create the TaskExecutor but do NOT call .start() here.
+        The executor will be started from main.py AFTER UnifiedOrchestrator is initialized.
+        This prevents the executor from processing tasks with legacy systems.
+        """
+        logger.info("  ⏳ Initializing background task executor (start deferred)...")
+        try:
+            from services.task_executor import TaskExecutor
+
+            logger.debug(f"  [DEBUG] TaskExecutor init: database_service={self.database_service}")
+            logger.debug(
+                f"  [DEBUG] TaskExecutor init: database_service.tasks={self.database_service.tasks}"
+            )
+            logger.debug(f"  [DEBUG] TaskExecutor init: orchestrator={self.orchestrator}")
+
+            logger.debug("  [DEBUG] Creating TaskExecutor instance...")
+            # Pass None for orchestrator - it will be injected from main.py lifespan
+            self.task_executor = TaskExecutor(
+                database_service=self.database_service,
+                orchestrator=None,  # Will be injected in main.py AFTER UnifiedOrchestrator is created
+                poll_interval=5,  # Poll every 5 seconds
+            )
+            logger.debug(f"  [DEBUG] TaskExecutor created: {self.task_executor}")
+            logger.debug(
+                f"  [DEBUG] TaskExecutor.database_service: {self.task_executor.database_service}"
+            )
+            logger.debug(
+                "  [DEBUG] TaskExecutor.orchestrator (initial): None (will be injected later)"
+            )
+
+            logger.info("   Background task executor initialized (not started yet)")
+            logger.info(
+                "     ⏸️  Will be fully configured and started after UnifiedOrchestrator is injected in main.py"
+            )
+        except Exception as e:
+            error_msg = f"Task executor initialization failed: {str(e)}"
+            logger.error(f"   {error_msg}", exc_info=True)
+            # Don't fail startup - task processing is optional
+            self.task_executor = None
+
+    async def _verify_connections(self) -> None:
+        """Verify all connections are healthy"""
+        if self.database_service:
+            try:
+                logger.info("  🔍 Verifying database connection...")
+                health = await self.database_service.health_check()
+                if health.get("status") == "healthy":
+                    logger.info("   Database health check passed")
+                else:
+                    logger.warning(f"   Database health check returned: {health}")
+            except Exception as e:
+                logger.warning(f"   Database health check failed: {e}", exc_info=True)
+
+    async def _register_route_services(self) -> None:
+        """Register database service with all route modules (deprecated - now using dependency injection)"""
+        # Service injection is now handled via Depends(get_database_dependency) in routes
+        # This method is kept for backward compatibility but no longer performs any operations
+        if self.database_service:
+            logger.debug(
+                "   Database service available via dependency injection (get_database_dependency)"
+            )
+
+    async def _initialize_agent_registry(self) -> None:
+        """Initialize agent registry with available agents"""
+        try:
+            from agents.registry import get_agent_registry
+
+            registry = get_agent_registry()
+            agent_count = len(registry)
+            logger.info(f"  Agent registry initialized with {agent_count} agents")
+        except Exception as e:
+            logger.warning(
+                f"[WARNING] Agent registry initialization failed (non-critical): {type(e).__name__}: {e}",
+                exc_info=True,
+            )
+            # Continue anyway - system can function without agent registry
+
+    async def _initialize_custom_workflows_service(self) -> None:
+        """Initialize custom workflows service for workflow builder"""
+        logger.info("  🔧 Initializing custom workflows service...")
+        try:
+            from services.custom_workflows_service import CustomWorkflowsService
+
+            if self.database_service:
+                self.custom_workflows_service = CustomWorkflowsService(self.database_service)
+                logger.info(
+                    "   Custom workflows service initialized - users can create custom workflows"
+                )
+            else:
+                logger.warning(
+                    "   Custom workflows service not available - database service required"
+                )
+                self.custom_workflows_service = None
+        except Exception as e:
+            logger.warning(
+                f"   Custom workflows service initialization failed (non-critical): {type(e).__name__}: {e}",
+                exc_info=True,
+            )
+            self.custom_workflows_service = None
+
+    async def _initialize_template_execution_service(self) -> None:
+        """Initialize template execution service for workflow templates."""
+        logger.info("  🔧 Initializing template execution service...")
+        try:
+            from services.template_execution_service import TemplateExecutionService
+
+            if self.custom_workflows_service:
+                self.template_execution_service = TemplateExecutionService(
+                    self.custom_workflows_service
+                )
+                logger.info("   Template execution service initialized")
+            else:
+                logger.warning(
+                    "   Template execution service not available - custom workflows service required"
+                )
+                self.template_execution_service = None
+        except Exception as e:
+            logger.warning(
+                f"   Template execution service initialization failed (non-critical): {type(e).__name__}: {e}",
+                exc_info=True,
+            )
+            self.template_execution_service = None
+
+    async def _warmup_sdxl_models(self) -> None:
+        """Warmup SDXL models to avoid timeout on first request.
+
+        Disabled by default — SDXL loads lazily on first image generation
+        request. Enable with ENABLE_SDXL_WARMUP=true if you want faster
+        first-image response at the cost of 20-30s slower startup.
+        """
+        import os
+
+        # Skip warmup unless explicitly enabled (lazy loading is the default)
+        from services.site_config import site_config
+        if site_config.get("enable_sdxl_warmup", "").lower() not in ("true", "1", "yes"):
+            logger.info(
+                "  SDXL warmup: Skipped (lazy loading on first request). Set ENABLE_SDXL_WARMUP=true to pre-load."
+            )
+            return
+
+        # Check if torch is even available (optional dependency for SDXL)
+        try:
+            import torch
+        except ModuleNotFoundError:
+            logger.info("  SDXL warmup: torch not installed - SDXL disabled")
+            logger.info("     To enable SDXL: pip install -r scripts/requirements-ml.txt")
+            return
+
+        # Skip warmup if GPU is not available (SDXL only works on GPU)
+        if not torch.cuda.is_available():
+            logger.debug(
+                "  SDXL warmup: GPU not available, skipping model warmup (lazy loading enabled)"
+            )
+            return
+
+        try:
+            logger.info("  🎨 Warming up SDXL models (this may take 20-30 seconds)...")
+            import tempfile
+
+            from services.image_service import ImageService
+
+            # Create image service
+            image_service = ImageService()
+
+            # Generate a minimal test image just to load the models
+            with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tmp:
+                output_path = tmp.name
+
+            try:
+                # Single-step generation just to load models
+                success = await image_service.generate_image(
+                    prompt="warmup",
+                    output_path=output_path,
+                    num_inference_steps=1,
+                    guidance_scale=7.5,
+                    high_quality=False,
+                )
+
+                if success:
+                    logger.info(
+                        "  [OK] SDXL models loaded successfully! First requests will be fast."
+                    )
+                else:
+                    logger.warning(
+                        "  [WARNING] SDXL warmup generation failed (will initialize lazily)"
+                    )
+
+            finally:
+                # Clean up temp file
+                try:
+                    if os.path.exists(output_path):
+                        os.remove(output_path)
+                except (OSError, IOError) as e:
+                    logger.debug(f"  [DEBUG] Temp file cleanup failed (non-critical): {str(e)}")
+
+        except Exception as e:
+            import traceback
+
+            logger.warning(
+                f"  [WARNING] SDXL warmup error (non-critical): {type(e).__name__}: {e}",
+                exc_info=True,
+            )
+            logger.warning(f"     Full traceback:\n{traceback.format_exc()}", exc_info=True)
+            logger.info("     SDXL will initialize on first request")
+
+    def _log_startup_summary(self) -> None:
+        """Log summary of startup state"""
+        logger.info(f"  - Database Service: {self.database_service is not None}")
+        logger.info(
+            f"  - Redis Cache: {self.redis_cache is not None and self.redis_cache._enabled}"
+        )
+        logger.info(f"  - Orchestrator: {self.orchestrator is not None}")
+        logger.info(
+            f"  - Task Executor: {self.task_executor is not None and self.task_executor.running}"
+        )
+        logger.info(f"  - Startup Error: {self.startup_error}")
+
+    async def shutdown(self) -> None:
+        """Gracefully shutdown all services"""
+        try:
+            logger.info("[STOP] Shutting down Poindexter application...")
+
+            # Stop background task executor
+            try:
+                if self.task_executor and self.task_executor.running:
+                    logger.info("  Stopping background task executor...")
+                    await self.task_executor.stop()
+                    logger.info("   Task executor stopped")
+                    stats = self.task_executor.get_stats()
+                    logger.info(
+                        f"     Tasks processed: {stats.get('task_count', 0)}, "
+                        f"Success: {stats.get('success_count', 0)}, Failed: {stats.get('error_count', 0)}"
+                    )
+            except Exception as e:
+                logger.error(f"   Error stopping task executor: {e}", exc_info=True)
+
+            # Close Redis connection
+            if self.redis_cache:
+                try:
+                    logger.info("  Closing Redis cache connection...")
+                    await self.redis_cache.close()
+                    logger.info("   Redis cache connection closed")
+                except Exception as e:
+                    logger.error(f"   Error closing Redis cache: {e}", exc_info=True)
+
+            # Close HuggingFace client session (prevents connection leak)
+            try:
+                logger.info("  Closing HuggingFace client sessions...")
+                try:
+                    from services.huggingface_client import _session_cleanup
+
+                    await _session_cleanup()
+                    logger.info("   HuggingFace sessions closed")
+                except (ImportError, AttributeError):
+                    logger.debug("   HuggingFace client sessions already cleaned or not in use")
+            except Exception as e:
+                logger.debug(f"   HuggingFace cleanup (non-critical): {e}")
+
+            # Close database connection
+            if self.database_service:
+                try:
+                    logger.info("  Closing database connection...")
+                    await self.database_service.close()
+                    logger.info("   Database connection closed")
+                except Exception as e:
+                    logger.error(f"   Error closing database: {e}", exc_info=True)
+
+            logger.info(" Application shut down successfully!")
+
+        except Exception as e:
+            logger.error(f" Error during shutdown: {e}", exc_info=True)

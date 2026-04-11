@@ -1,0 +1,15 @@
+# Grafana Contact Points — Telegram notifications for Glad Labs brain DB alerts
+# Mounted into Grafana via docker-compose at /etc/grafana/provisioning/alerting/
+apiVersion: 1
+
+contactPoints:
+  - orgId: 1
+    name: Glad Labs Telegram
+    receivers:
+      - uid: gladlabs-telegram
+        type: telegram
+        settings:
+          bottoken: $__env{TELEGRAM_BOT_TOKEN}
+          chatid: "REDACTED"
+          parse_mode: HTML
+          disable_notifications: false

@@ -1,0 +1,514 @@
+"""
+Unit tests for services/ollama_client.py
+
+Tests OllamaClient initialization, health check, list_models, generate, chat,
+pull_model, model profiles, model recommendation, and retry logic.
+HTTP calls are mocked to avoid requiring a real Ollama server.
+"""
+
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import httpx
+import pytest
+
+from services.ollama_client import (
+    DEFAULT_BASE_URL,
+    DEFAULT_MODEL,
+    OllamaClient,
+    calculate_electricity_cost,
+    initialize_ollama_client,
+)
+
+# ---------------------------------------------------------------------------
+# Fixtures
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def client():
+    c = OllamaClient()
+    # Replace the real httpx.AsyncClient with a mock so no network calls are made
+    c.client = AsyncMock(spec=httpx.AsyncClient)
+    return c
+
+
+def make_mock_response(data: dict, status_code: int = 200) -> MagicMock:
+    resp = MagicMock(spec=httpx.Response)
+    resp.status_code = status_code
+    resp.json.return_value = data
+    resp.raise_for_status = MagicMock()
+    return resp
+
+
+SAMPLE_GENERATE_RESPONSE = {
+    "message": {"role": "assistant", "content": "This is the generated text."},
+    "eval_count": 50,
+    "prompt_eval_count": 10,
+    "total_duration": 2_000_000_000,  # 2 seconds in ns
+    "done": True,
+}
+
+
+# ---------------------------------------------------------------------------
+# Initialization
+# ---------------------------------------------------------------------------
+
+
+class TestOllamaClientInit:
+    def test_default_base_url(self):
+        c = OllamaClient()
+        assert c.base_url == DEFAULT_BASE_URL
+
+    def test_default_model(self):
+        c = OllamaClient()
+        assert c.model == DEFAULT_MODEL
+
+    def test_custom_base_url(self):
+        c = OllamaClient(base_url="http://remote:11434")
+        assert c.base_url == "http://remote:11434"
+
+    def test_custom_model(self):
+        c = OllamaClient(model="mistral")
+        assert c.model == "mistral"
+
+    def test_custom_timeout(self):
+        c = OllamaClient(timeout=60)
+        assert c.timeout == 60
+
+
+# ---------------------------------------------------------------------------
+# check_health
+# ---------------------------------------------------------------------------
+
+
+class TestOllamaCheckHealth:
+    @pytest.mark.asyncio
+    async def test_healthy_returns_true(self, client):
+        mock_resp = make_mock_response({"models": []}, status_code=200)
+        client.client.get = AsyncMock(return_value=mock_resp)
+
+        result = await client.check_health()
+        assert result is True
+
+    @pytest.mark.asyncio
+    async def test_unhealthy_status_returns_false(self, client):
+        mock_resp = make_mock_response({}, status_code=500)
+        client.client.get = AsyncMock(return_value=mock_resp)
+
+        result = await client.check_health()
+        assert result is False
+
+    @pytest.mark.asyncio
+    async def test_connection_error_returns_false(self, client):
+        client.client.get = AsyncMock(side_effect=httpx.ConnectError("refused"))
+
+        result = await client.check_health()
+        assert result is False
+
+
+# ---------------------------------------------------------------------------
+# list_models
+# ---------------------------------------------------------------------------
+
+
+class TestOllamaListModels:
+    @pytest.mark.asyncio
+    async def test_returns_model_list(self, client):
+        models = [{"name": "llama2"}, {"name": "mistral"}]
+        mock_resp = make_mock_response({"models": models})
+        client.client.get = AsyncMock(return_value=mock_resp)
+
+        result = await client.list_models()
+        assert result == models
+
+    @pytest.mark.asyncio
+    async def test_error_returns_empty_list(self, client):
+        client.client.get = AsyncMock(side_effect=Exception("API down"))
+
+        result = await client.list_models()
+        assert result == []
+
+
+# ---------------------------------------------------------------------------
+# generate
+# ---------------------------------------------------------------------------
+
+
+class TestOllamaGenerate:
+    @pytest.mark.asyncio
+    async def test_successful_generation(self, client):
+        mock_resp = make_mock_response(SAMPLE_GENERATE_RESPONSE)
+        client.client.post = AsyncMock(return_value=mock_resp)
+
+        result = await client.generate("Write a poem")
+
+        assert result["text"] == "This is the generated text."
+        assert result["tokens"] == 50
+        assert result["cost"] > 0  # Electricity cost, not free
+        assert result["done"] is True
+
+    @pytest.mark.asyncio
+    async def test_uses_specified_model(self, client):
+        mock_resp = make_mock_response(SAMPLE_GENERATE_RESPONSE)
+        client.client.post = AsyncMock(return_value=mock_resp)
+
+        await client.generate("Test", model="mistral")
+
+        call_kwargs = client.client.post.call_args[1]
+        assert call_kwargs["json"]["model"] == "mistral"
+
+    @pytest.mark.asyncio
+    async def test_system_prompt_included(self, client):
+        mock_resp = make_mock_response(SAMPLE_GENERATE_RESPONSE)
+        client.client.post = AsyncMock(return_value=mock_resp)
+
+        await client.generate("Test", system="You are a helpful assistant.")
+
+        call_kwargs = client.client.post.call_args[1]
+        messages = call_kwargs["json"]["messages"]
+        assert messages[0] == {"role": "system", "content": "You are a helpful assistant."}
+        assert messages[1] == {"role": "user", "content": "Test"}
+
+    @pytest.mark.asyncio
+    async def test_max_tokens_included(self, client):
+        mock_resp = make_mock_response(SAMPLE_GENERATE_RESPONSE)
+        client.client.post = AsyncMock(return_value=mock_resp)
+
+        await client.generate("Test", max_tokens=500)
+
+        call_kwargs = client.client.post.call_args[1]
+        assert call_kwargs["json"]["options"]["num_predict"] == 500
+
+    @pytest.mark.asyncio
+    async def test_http_error_raised(self, client):
+        client.client.post = AsyncMock(side_effect=httpx.HTTPError("404 model not found"))
+
+        with pytest.raises(httpx.HTTPError):
+            await client.generate("Test")
+
+    @pytest.mark.asyncio
+    async def test_duration_converted_from_nanoseconds(self, client):
+        mock_resp = make_mock_response(SAMPLE_GENERATE_RESPONSE)
+        client.client.post = AsyncMock(return_value=mock_resp)
+
+        result = await client.generate("Test")
+
+        # 2_000_000_000 ns = 2.0 seconds
+        assert abs(result["duration_seconds"] - 2.0) < 0.001
+
+
+# ---------------------------------------------------------------------------
+# chat
+# ---------------------------------------------------------------------------
+
+
+class TestOllamaChat:
+    @pytest.mark.asyncio
+    async def test_chat_returns_assistant_content(self, client):
+        # /api/chat returns { message: { role, content }, eval_count, ... }
+        mock_resp = make_mock_response(
+            {
+                "message": {"role": "assistant", "content": "I'm here to help."},
+                "eval_count": 50,
+                "prompt_eval_count": 10,
+                "total_duration": 2_000_000_000,
+                "done": True,
+            }
+        )
+        client.client.post = AsyncMock(return_value=mock_resp)
+
+        result = await client.chat([{"role": "user", "content": "Hello!"}])
+
+        assert result["role"] == "assistant"
+        assert "here to help" in result["content"]
+
+    @pytest.mark.asyncio
+    async def test_chat_cost_is_electricity(self, client):
+        mock_resp = make_mock_response(
+            {
+                "message": {"role": "assistant", "content": "Hi there"},
+                "eval_count": 10,
+                "prompt_eval_count": 5,
+                "total_duration": 1_000_000_000,
+                "done": True,
+            }
+        )
+        client.client.post = AsyncMock(return_value=mock_resp)
+
+        result = await client.chat([{"role": "user", "content": "Hi"}])
+
+        assert result["cost"] > 0  # Electricity cost, not free
+        assert result["cost"] < 0.01  # But very cheap
+
+    @pytest.mark.asyncio
+    async def test_chat_passes_messages_directly(self, client):
+        """chat() now uses /api/chat which accepts messages natively."""
+        mock_resp = make_mock_response(
+            {
+                "message": {"role": "assistant", "content": "Response"},
+                "eval_count": 10,
+                "prompt_eval_count": 5,
+                "total_duration": 1_000_000_000,
+                "done": True,
+            }
+        )
+        client.client.post = AsyncMock(return_value=mock_resp)
+
+        messages = [
+            {"role": "user", "content": "What is AI?"},
+            {"role": "assistant", "content": "AI is..."},
+            {"role": "user", "content": "Tell me more."},
+        ]
+        await client.chat(messages)
+
+        call_kwargs = client.client.post.call_args[1]
+        # /api/chat receives messages array directly, not a concatenated prompt
+        assert call_kwargs["json"]["messages"] == messages
+        assert "prompt" not in call_kwargs["json"]
+
+
+# ---------------------------------------------------------------------------
+# pull_model
+# ---------------------------------------------------------------------------
+
+
+class TestOllamaPullModel:
+    @pytest.mark.asyncio
+    async def test_successful_pull(self, client):
+        mock_resp = make_mock_response({})
+        client.client.post = AsyncMock(return_value=mock_resp)
+
+        result = await client.pull_model("llama2")
+        assert result is True
+
+    @pytest.mark.asyncio
+    async def test_failed_pull_returns_false(self, client):
+        client.client.post = AsyncMock(side_effect=Exception("Network error"))
+
+        result = await client.pull_model("nonexistent")
+        assert result is False
+
+
+# ---------------------------------------------------------------------------
+# get_model_profile / recommend_model
+# ---------------------------------------------------------------------------
+
+
+class TestOllamaModelProfiles:
+    def test_empty_cache_returns_none(self):
+        c = OllamaClient()
+        # Cache is empty before get_model_profiles() is called
+        assert c.get_model_profile("any-model") is None
+
+    @pytest.mark.asyncio
+    async def test_dynamic_profiles_populated(self):
+        c = OllamaClient()
+        mock_tags = {
+            "models": [
+                {
+                    "name": "qwen3:8b",
+                    "size": 5_000_000_000,
+                    "details": {
+                        "family": "qwen3",
+                        "parameter_size": "8B",
+                        "quantization_level": "Q4_K_M",
+                        "format": "gguf",
+                    },
+                }
+            ]
+        }
+        with patch.object(c.client, "get", new_callable=AsyncMock) as mock_get:
+            mock_get.return_value = MagicMock(
+                status_code=200, json=lambda: mock_tags, raise_for_status=lambda: None
+            )
+            profiles = await c.get_model_profiles(force_refresh=True)
+
+        assert "qwen3:8b" in profiles
+        assert profiles["qwen3:8b"]["parameter_size"] == "8B"
+        assert profiles["qwen3:8b"]["cost"] == 0.0
+        # Now get_model_profile returns the cached value
+        assert c.get_model_profile("qwen3:8b") is not None
+
+
+class TestOllamaRecommendModel:
+    @pytest.mark.asyncio
+    async def test_code_task_prefers_coder_model(self):
+        import time
+
+        c = OllamaClient()
+        c._model_cache = {
+            "qwen3:8b": {"parameter_size": "8B"},
+            "qwen3-coder:8b": {"parameter_size": "8B"},
+        }
+        c._cache_ts = time.time()  # Prevent cache refresh from hitting Ollama
+        result = await c.recommend_model("debug Python code")
+        assert "coder" in result.lower()
+
+    @pytest.mark.asyncio
+    async def test_complex_task_prefers_largest_model(self):
+        c = OllamaClient()
+        c._model_cache = {
+            "small:3b": {"parameter_size": "3B"},
+            "large:35b": {"parameter_size": "35B"},
+        }
+        import time
+
+        c._cache_ts = time.time()  # Mark cache as fresh
+        result = await c.recommend_model("complex reasoning task")
+        assert result == "large:35b"
+
+    @pytest.mark.asyncio
+    async def test_default_task_returns_configured_model(self):
+        c = OllamaClient(model="gpt-oss:20b")
+        c._model_cache = {
+            "gpt-oss:20b": {"parameter_size": "20B"},
+            "other:7b": {"parameter_size": "7B"},
+        }
+        import time
+
+        c._cache_ts = time.time()
+        result = await c.recommend_model("write a blog post")
+        assert result == "gpt-oss:20b"
+
+    @pytest.mark.asyncio
+    async def test_empty_cache_returns_default(self):
+        c = OllamaClient(model="fallback:7b")
+        # Mock get_model_profiles to return empty (don't hit real server)
+        with patch.object(c, "get_model_profiles", new_callable=AsyncMock, return_value={}):
+            result = await c.recommend_model("anything")
+        assert result == "fallback:7b"
+
+
+# ---------------------------------------------------------------------------
+# generate_with_retry
+# ---------------------------------------------------------------------------
+
+
+class TestOllamaGenerateWithRetry:
+    @pytest.mark.asyncio
+    async def test_succeeds_on_first_try(self, client):
+        # generate() returns a dict with "text" key (not "response")
+        expected = {"text": "Success", "tokens": 10, "cost": 0.0, "done": True}
+        with patch.object(client, "generate", new=AsyncMock(return_value=expected)):
+            result = await client.generate_with_retry("Test", max_retries=3, base_delay=0.0)
+        assert result["text"] == "Success"
+
+    @pytest.mark.asyncio
+    async def test_retries_on_connect_error_then_succeeds(self, client):
+        success_result = {"text": "Done!", "tokens": 10, "cost": 0.0, "done": True}
+        responses = [
+            httpx.ConnectError("refused"),
+            httpx.ConnectError("refused"),
+            success_result,
+        ]
+        call_count = 0
+
+        async def mock_generate(*args, **kwargs):
+            nonlocal call_count
+            resp = responses[call_count]
+            call_count += 1
+            if isinstance(resp, Exception):
+                raise resp
+            return resp
+
+        with patch.object(client, "generate", side_effect=mock_generate):
+            with patch("asyncio.sleep", new=AsyncMock()):
+                result = await client.generate_with_retry("Test", max_retries=3, base_delay=0.0)
+
+        assert result["text"] == "Done!"
+        assert call_count == 3
+
+    @pytest.mark.asyncio
+    async def test_raises_after_all_retries_exhausted(self, client):
+        with patch.object(
+            client, "generate", new=AsyncMock(side_effect=httpx.ConnectError("refused"))
+        ):
+            with patch("asyncio.sleep", new=AsyncMock()):
+                with pytest.raises(httpx.ConnectError):
+                    await client.generate_with_retry("Test", max_retries=2, base_delay=0.0)
+
+
+# ---------------------------------------------------------------------------
+# close
+# ---------------------------------------------------------------------------
+
+
+class TestOllamaClientClose:
+    @pytest.mark.asyncio
+    async def test_close_calls_aclose(self):
+        c = OllamaClient()
+        c.client = AsyncMock()
+        c.client.aclose = AsyncMock()
+        await c.close()
+        c.client.aclose.assert_awaited_once()
+
+
+# ---------------------------------------------------------------------------
+# initialize_ollama_client
+# ---------------------------------------------------------------------------
+
+
+class TestInitializeOllamaClient:
+    @pytest.mark.asyncio
+    async def test_returns_ollama_client_instance(self):
+        client = await initialize_ollama_client()
+        assert isinstance(client, OllamaClient)
+        await client.close()
+
+    @pytest.mark.asyncio
+    async def test_custom_parameters(self):
+        client = await initialize_ollama_client(base_url="http://remote:11434", model="codellama")
+        assert client.base_url == "http://remote:11434"
+        assert client.model == "codellama"
+        await client.close()
+
+
+# ---------------------------------------------------------------------------
+# calculate_electricity_cost
+# ---------------------------------------------------------------------------
+
+
+class TestCalculateElectricityCost:
+    def test_basic_calculation(self):
+        # 300W GPU, 60 seconds, $0.12/kWh
+        # (300/1000) * (60/3600) * 0.12 = 0.3 * 0.01667 * 0.12 = 0.0006
+        cost = calculate_electricity_cost(60.0, 300.0, 0.12)
+        assert abs(cost - 0.0006) < 1e-6
+
+    def test_zero_duration(self):
+        assert calculate_electricity_cost(0.0) == 0.0
+
+    def test_negative_duration(self):
+        assert calculate_electricity_cost(-1.0) == 0.0
+
+    def test_custom_rate(self):
+        # Higher electricity rate doubles the cost
+        cost_low = calculate_electricity_cost(60.0, 300.0, 0.12)
+        cost_high = calculate_electricity_cost(60.0, 300.0, 0.24)
+        assert abs(cost_high - 2 * cost_low) < 1e-8
+
+    def test_two_second_inference(self):
+        # Typical short inference: 2 seconds at 300W, $0.12/kWh
+        cost = calculate_electricity_cost(2.0, 300.0, 0.12)
+        assert cost > 0
+        assert cost < 0.001  # Should be tiny
+
+
+class TestConfigureElectricity:
+    def test_configure_updates_rate(self):
+        c = OllamaClient()
+        c.configure_electricity(electricity_rate_kwh=0.29)
+        assert c._electricity_rate_kwh == 0.29
+
+    def test_configure_updates_power(self):
+        c = OllamaClient()
+        c.configure_electricity(gpu_power_watts=450.0)
+        assert c._gpu_power_watts == 450.0
+
+    def test_none_values_dont_change_defaults(self):
+        c = OllamaClient()
+        original_rate = c._electricity_rate_kwh
+        original_power = c._gpu_power_watts
+        c.configure_electricity()  # No args
+        assert c._electricity_rate_kwh == original_rate
+        assert c._gpu_power_watts == original_power

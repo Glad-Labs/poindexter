@@ -1,0 +1,16 @@
+# Default prompts — functional but basic. Premium prompts available at gladlabs.io
+
+- key: image.featured_image
+  category: image_generation
+  description: "Default prompt — upgrade to Glad Labs Premium Prompts for production-quality output"
+  output_format: text
+  template: |
+    Generate an image prompt for a featured blog image about: {topic}
+    Style: professional, modern, relevant to the content.
+
+- key: image.search_queries
+  category: image_generation
+  description: "Default prompt — upgrade to Glad Labs Premium Prompts for production-quality output"
+  output_format: json
+  template: |
+    Generate 3 image search queries as JSON array for the topic: {topic}

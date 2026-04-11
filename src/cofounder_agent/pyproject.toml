@@ -1,0 +1,256 @@
+[tool.poetry]
+name = "poindexter-backend"
+version = "0.1.0"
+description = "Poindexter backend — FastAPI + specialized AI agents. Built by Glad Labs LLC."
+authors = ["REDACTED <REDACTED>"]
+readme = "README.md"
+packages = [
+    { include = "cofounder_agent", from = "." }
+]
+
+[tool.poetry.dependencies]
+python = ">=3.10,<3.14"
+
+# Use headless opencv (doesn't require X11/GUI libraries in production)
+
+# Web Framework
+fastapi = ">=0.115.0"
+uvicorn = {version = "^0.43", extras = ["standard"]}
+pydantic = {extras = ["email"], version = "^2.12.5"}
+pydantic-settings = "^2.0"
+
+# Database
+sqlalchemy = "^2.0"
+# alembic removed — project uses raw SQL migrations in services/migrations/ (issue #840)
+asyncpg = "^0.31"
+psycopg2-binary = "^2.9"
+
+# AI/LLM Integration
+anthropic = ">=0.84.0"
+openai = "^1.0"
+requests = "^2.33"
+google-genai = ">=1.0"             # Official Google Generative AI SDK
+                                   # which still uses GenerativeModel(). Remove after migrating llm_client.py.
+
+# Async/Concurrency
+aiohttp = "^3.9"
+httpx = "^0.28"
+
+# Environment & Config
+python-dotenv = "^1.0"
+
+# Data Processing
+# pandas removed — never imported in production code (issue #840)
+numpy = "^1.24"
+
+# Logging & Monitoring
+python-json-logger = "^2.0"
+setuptools = "<81"  # Pin to avoid pkg_resources deprecation (see: setuptools#3932)
+sentry-sdk = {extras = ["fastapi"], version = "^1.40"}
+
+# Storage & Files
+python-multipart = "^0.0.22"
+# pillow removed — never imported in production code (issue #1341)
+aiofiles = "^25"
+
+# ML/AI - Image Generation (SDXL)
+torch = { version = ">=2.0.0", optional = true }
+transformers = { version = ">=4.40.0", optional = true }
+accelerate = { version = ">=0.24.0", optional = true }
+
+# Additional Required Packages
+structlog = "^25"
+pyjwt = ">=2.12.0,<3.0.0"  # CVE GHSA-752w-5fwx-jx9f fix — pin to safe 2.x series
+redis = "^5.0"
+diffusers = { version = "^0.36.0", optional = true }
+
+# Content Processing
+markdown = "^3.5"
+
+# Utilities
+python-slugify = "^8.0"
+slowapi = "^0.1.9"
+starlette = ">=0.49.1"
+cryptography = ">=46.0.5"  # CVE GHSA-r6ph-v2qm-q3c2 fix — minimum safe version
+sqladmin = "^0.24"
+email-validator = "^2.3.0"
+resend = "^2.27.0"
+peft = { version = "^0.18.1", optional = true }
+duckduckgo-search = "^8.1.1"
+beautifulsoup4 = "^4.12"
+edge-tts = "^7.2.8"
+boto3 = "^1.42.84"
+
+[tool.poetry.extras]
+ml = ["torch", "transformers", "accelerate", "diffusers", "peft"]
+
+[tool.poetry.group.dev.dependencies]
+# Testing
+pytest = "^7.0"
+pytest-asyncio = "^0.21"
+pytest-cov = "^4.0"
+pytest-timeout = "^2.0"
+pytest-xdist = "^3.0"
+pytest-benchmark = "^4.0"
+
+# Code Quality
+black = "^26.3"
+isort = "^5.0"
+pylint = "^2.0"
+ruff = "^0.15.0"
+flake8 = "^6.0"
+mypy = "^1.0"
+bandit = "^1.7"
+
+# Pre-commit
+pre-commit = "^3.0"
+
+# Development Tools
+ipython = "^8.0"
+
+[tool.poetry.scripts]
+api = "cofounder_agent.main:app"
+
+[build-system]
+requires = ["poetry-core"]
+build-backend = "poetry.core.masonry.api"
+
+# ===== TOOL CONFIGURATION =====
+
+[tool.black]
+line-length = 100
+target-version = ['py310', 'py311', 'py312']
+include = '\.pyi?$'
+exclude = '''
+/(
+    \.git
+  | \.hg
+  | \.mypy_cache
+  | \.tox
+  | \.venv
+  | _build
+  | buck-out
+  | build
+  | dist
+  | migrations
+)/
+'''
+
+[tool.isort]
+profile = "black"
+line_length = 100
+skip_gitignore = true
+known_first_party = ["cofounder_agent"]
+multi_line_output = 3
+include_trailing_comma = true
+force_grid_wrap = 0
+use_parentheses = true
+ensure_newline_before_comments = true
+
+[tool.pylint.format]
+max-line-length = 100
+
+[tool.pylint.design]
+max-attributes = 7
+max-locals = 15
+max-args = 8
+
+[tool.mypy]
+python_version = "3.10"
+warn_return_any = true
+warn_unused_configs = true
+warn_unused_ignores = true
+warn_no_return = true
+warn_unreachable = true
+strict = true
+disallow_untyped_defs = true
+disallow_incomplete_defs = true
+check_untyped_defs = true
+no_implicit_optional = true
+warn_redundant_casts = true
+strict_equality = true
+
+[[tool.mypy.overrides]]
+module = [
+    "tests.*",
+]
+ignore_errors = true
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.ruff.lint]
+select = [
+    "E",    # pycodestyle errors
+    "W",    # pycodestyle warnings
+    "F",    # Pyflakes
+    "I",    # isort
+    "C",    # flake8-comprehensions
+    "B",    # flake8-bugbear
+    "UP",   # pyupgrade
+    "ARG",  # flake8-unused-arguments
+]
+ignore = [
+    "E501",  # line too long (handled by black)
+    "B008",  # do not perform function calls in argument defaults
+    "C901",  # too complex
+]
+
+[tool.ruff.lint.per-file-ignores]
+"__init__.py" = ["F401"]
+"tests/*" = ["ARG"]
+
+[tool.pytest.ini_options]
+minversion = "7.0"
+testpaths = ["tests"]
+python_files = ["test_*.py"]
+python_classes = ["Test*"]
+python_functions = ["test_*"]
+asyncio_mode = "auto"
+pythonpath = ["../..", ".", "../"]
+addopts = [
+    "-v",
+    "--tb=short",
+    "--strict-markers",
+    "--disable-warnings",
+]
+markers = [
+    "unit: unit tests",
+    "integration: integration tests",
+    "api: api tests",
+    "e2e: end-to-end tests",
+    "performance: performance tests",
+    "slow: slow tests",
+    "voice: voice interface tests",
+    "websocket: websocket tests",
+    "benchmark: benchmark tests",
+]
+filterwarnings = [
+    "ignore::DeprecationWarning",
+    "ignore::PendingDeprecationWarning",
+]
+
+[tool.coverage.run]
+source = ["cofounder_agent"]
+omit = [
+    "*/tests/*",
+    "*/migrations/*",
+    "*/__main__.py",
+]
+
+[tool.coverage.report]
+exclude_lines = [
+    "pragma: no cover",
+    "def __repr__",
+    "raise AssertionError",
+    "raise NotImplementedError",
+    "if __name__ == .__main__.:",
+    "if TYPE_CHECKING:",
+    "class .*\\bProtocol\\):",
+    "@(abc\\.)?abstractmethod",
+]
+
+[tool.bandit]
+exclude_dirs = ["tests", "migrations"]
+assert_used = { skips = ["*/tests/*"] }

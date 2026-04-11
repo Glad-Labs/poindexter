@@ -1,0 +1,147 @@
+# ============================================================
+# IDE & OS
+# ============================================================
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+nul
+
+# ============================================================
+# Node.js
+# ============================================================
+node_modules/
+.next/
+build/
+dist/
+.pnp.*
+npm-debug.log*
+yarn-error.log*
+
+# ============================================================
+# Python
+# ============================================================
+__pycache__/
+*.pyc
+.venv/
+.eggs/
+*.egg-info/
+*.egg
+.mypy_cache/
+.pytest_cache/
+
+# ============================================================
+# Test artifacts & coverage
+# ============================================================
+test-results/
+playwright-report/
+oversight-report/
+htmlcov/
+coverage/
+*.coverage
+.coverage*
+
+# ============================================================
+# Log files (including rotated logs)
+# ============================================================
+logs/
+*.log
+*.log.[0-9]*
+
+# ============================================================
+# Screenshots (generated, not source)
+# ============================================================
+screenshots/
+
+# ============================================================
+# Environment variables & secrets
+# ============================================================
+.env
+.env.production
+.env.local
+.env.*.local
+# All real env files are ignored. For public/example configs, commit
+# *.template files instead (e.g., web/oversight-hub/.env.production.template).
+infrastructure/pgadmin/pgpass
+scripts/posts_audit.json
+.env.development
+.env.test
+.env.staging
+.env.old
+.env.local.mstr
+credentials.json
+service-account-key.json
+token.json
+
+# ============================================================
+# AI & dev tooling state
+# ============================================================
+.agents/
+.continue/
+.claude/
+.roo/
+.playwright-mcp/
+playwright/.auth/
+.vercel/
+
+# ============================================================
+# Temporary / scratch files
+# ============================================================
+.tmp/
+tmpclaude*
+docs/archive/
+
+# ============================================================
+# Documentation (proprietary — the product, not the code)
+# ============================================================
+docs/
+
+# ============================================================
+# Logs (never commit)
+# ============================================================
+*.log
+logs/
+
+# ============================================================
+# Archive / benchmark data
+# ============================================================
+*.tar.gz
+*.csv
+docs/archive-*.tar.gz
+
+# ============================================================
+# Ollama / local model files
+# ============================================================
+Modelfile*
+*.gguf
+.env.local.backup
+infrastructure/headscale/certs/key.pem
+scripts/secrets-to-scrub.txt
+mcp.json
+.env.vercel
+*.html
+
+# Branded frontend (private — not part of the open-source engine)
+web/public-site/
+
+# VPN config (private infrastructure)
+infrastructure/headscale/certs/
+
+
+# Premium Grafana dashboards (kept locally for Matt's Grafana, never committed)
+infrastructure/grafana/dashboards/cost-analytics.json
+infrastructure/grafana/dashboards/infrastructure-data.json
+
+# Matt-specific operator scripts (scheduled tasks, watchdogs) — kept locally only
+scripts/run-hidden.vbs
+scripts/start-claude-code.ps1
+scripts/claude-code-watchdog.ps1
+scripts/openclaw-watchdog.ps1
+scripts/auto-embed.py
+scripts/db-backup.ps1
+scripts/db-restore.ps1
+scripts/update-checker.py
+scripts/install-watchdogs.ps1
+scripts/reinstall-watchdogs.ps1
+scripts/register-auto-embed-task.bat
+scripts/register-content-qa-task.bat

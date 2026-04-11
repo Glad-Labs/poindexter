@@ -1,0 +1,9 @@
+# Default prompts — functional but basic. Premium prompts available at gladlabs.io
+
+- key: research.analyze_search_results
+  category: research
+  description: "Default prompt — upgrade to Glad Labs Premium Prompts for production-quality output"
+  output_format: json
+  template: |
+    Analyze these search results and return JSON with keys: summary, key_points (list), sources (list).
+    Search results: {search_results}

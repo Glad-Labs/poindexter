@@ -1,0 +1,17 @@
+# Default prompts — functional but basic. Premium prompts available at gladlabs.io
+
+- key: social.research_trends
+  category: social_media
+  description: "Default prompt — upgrade to Glad Labs Premium Prompts for production-quality output"
+  output_format: json
+  template: |
+    Research current social media trends for: {topic}
+    Return JSON with keys: trends (list), hashtags (list), angles (list).
+
+- key: social.create_post
+  category: social_media
+  description: "Default prompt — upgrade to Glad Labs Premium Prompts for production-quality output"
+  output_format: json
+  template: |
+    Create a social media post for {platform} about: {topic}
+    Return JSON with keys: text, hashtags (list), call_to_action.
