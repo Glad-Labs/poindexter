@@ -25,6 +25,7 @@ Cost: $0/month for all options (local GPU or CPU fallback)
 
 import asyncio
 import importlib
+
 from services.logger_config import get_logger
 
 # Module-level logger (unified across the codebase). Used once at import
@@ -95,16 +96,16 @@ class ImageModelConfig:
     default_steps: int
     default_guidance_scale: float
     pipeline_class: str  # dotted import path within diffusers
-    lora_repo: Optional[str] = None
-    lora_weight_name: Optional[str] = None
-    scheduler_override: Optional[str] = None  # e.g. "EulerDiscreteScheduler"
-    scheduler_kwargs: Optional[Dict[str, Any]] = None
+    lora_repo: str | None = None
+    lora_weight_name: str | None = None
+    scheduler_override: str | None = None  # e.g. "EulerDiscreteScheduler"
+    scheduler_kwargs: dict[str, Any] | None = None
     torch_dtype_str: str = "float16"  # "float16" or "bfloat16"
     vram_gb: float = 6.0
     notes: str = ""
 
 
-IMAGE_MODEL_REGISTRY: Dict[ImageModel, ImageModelConfig] = {
+IMAGE_MODEL_REGISTRY: dict[ImageModel, ImageModelConfig] = {
     ImageModel.SDXL_BASE: ImageModelConfig(
         model_id="stabilityai/stable-diffusion-xl-base-1.0",
         display_name="SDXL Base",
@@ -157,11 +158,11 @@ class FeaturedImageMetadata:
     def __init__(
         self,
         url: str,
-        thumbnail: Optional[str] = None,
+        thumbnail: str | None = None,
         photographer: str = "Unknown",
         photographer_url: str = "",
-        width: Optional[int] = None,
-        height: Optional[int] = None,
+        width: int | None = None,
+        height: int | None = None,
         alt_text: str = "",
         caption: str = "",
         source: str = "pexels",
@@ -179,7 +180,7 @@ class FeaturedImageMetadata:
         self.search_query = search_query
         self.retrieved_at = datetime.now()
 
-    def to_dict(self) -> Dict[str, Any]:
+    def to_dict(self) -> dict[str, Any]:
         """Convert to dictionary for database storage"""
         return {
             "url": self.url,
@@ -195,7 +196,7 @@ class FeaturedImageMetadata:
             "retrieved_at": self.retrieved_at.isoformat(),
         }
 
-    def to_markdown(self, caption_override: Optional[str] = None) -> str:
+    def to_markdown(self, caption_override: str | None = None) -> str:
         """Generate markdown with photographer attribution"""
         caption = caption_override or self.caption or self.alt_text or "Featured Image"
 
@@ -236,16 +237,16 @@ class ImageService:
 
         # Image generation state (lazy-loaded on first generate_image call)
         self._gen_pipe = None  # Active generation pipeline
-        self._active_model: Optional[ImageModel] = None  # Currently loaded model
+        self._active_model: ImageModel | None = None  # Currently loaded model
         self.sdxl_available = False  # Kept for backward compat (True when any model loaded)
         self.sdxl_initialized = False  # Track if we've attempted initialization
         self.use_device = "cpu"  # Updated during model initialization
         # NOTE: Models are lazily initialized only when generate_image() is called.
         # This avoids loading huge models if only Pexels search is needed.
 
-        self.search_cache: Dict[str, List[FeaturedImageMetadata]] = {}
+        self.search_cache: dict[str, list[FeaturedImageMetadata]] = {}
 
-    def _initialize_model(self, model: Optional[ImageModel] = None) -> None:
+    def _initialize_model(self, model: ImageModel | None = None) -> None:
         """
         Initialize or switch the active image generation model.
 
@@ -545,14 +546,84 @@ class ImageService:
     # FEATURED IMAGE SEARCH (Pexels - Free, Unlimited)
     # =========================================================================
 
+    async def _llm_semantic_pexels_query(self, topic: str) -> str | None:
+        """Ask the LLM for a Pexels-friendly semantic query.
+
+        The raw topic is often a literal keyword match in Pexels that
+        produces terrible featured images: "DuckDB vs Postgres" returns
+        a photo of an actual duck, "Kubernetes pod lifecycle" returns a
+        pea pod, etc. This converts the topic into a concept-level query
+        ("data analytics dashboard", "container orchestration workspace")
+        that retrieves professional stock photos instead of literal
+        keyword matches.
+
+        Returns None if Ollama is unavailable or the response is empty
+        — callers fall back to the raw topic.
+        """
+        try:
+            import asyncio
+            from services.ollama_client import OllamaClient
+        except Exception:
+            return None
+
+        client = OllamaClient(timeout=30)
+        try:
+            prompt = (
+                "Convert this blog topic into a 3-5 word Pexels stock photo "
+                "search query that represents the CONCEPT or ABSTRACT IDEA, "
+                "NOT the literal words. Avoid brand names, product names, and "
+                "technical jargon — Pexels doesn't have photos of software.\n\n"
+                "Focus on what the reader cares about: the work being done, "
+                "the problem being solved, the emotion involved, or the "
+                "industry context.\n\n"
+                "Examples:\n"
+                "- Topic: 'Postgres row-level security for multi-tenant SaaS'\n"
+                "  Query: secure database architecture\n"
+                "- Topic: 'When to choose DuckDB over Postgres for analytics'\n"
+                "  Query: data analytics dashboard\n"
+                "- Topic: 'Building a FastAPI background task queue'\n"
+                "  Query: server room infrastructure\n"
+                "- Topic: 'Why local LLMs beat cloud APIs for indie hackers'\n"
+                "  Query: modern developer workspace\n"
+                "- Topic: 'Kubernetes pod lifecycle debugging'\n"
+                "  Query: data center network cables\n\n"
+                f"Topic: {topic}\n\n"
+                "Respond with ONLY the search query (3-5 words, no quotes, no explanation):"
+            )
+            result = await asyncio.wait_for(
+                client.generate(
+                    prompt=prompt,
+                    model="gemma3:27b",
+                    temperature=0.4,
+                    max_tokens=30,
+                ),
+                timeout=20,
+            )
+            text = (result.get("text") or "").strip()
+            # Strip common LLM quote/markdown wrappers
+            text = text.strip('"').strip("'").strip("`").strip()
+            # Take first non-empty line (models sometimes add an empty trailer)
+            for line in text.split("\n"):
+                line = line.strip().strip('"').strip("'").strip()
+                if line and 3 <= len(line) <= 80:
+                    return line
+        except Exception as e:
+            logger.debug("LLM semantic query failed for '%s': %s", topic[:40], e)
+        finally:
+            try:
+                await client.close()
+            except Exception:
+                pass
+        return None
+
     async def search_featured_image(
         self,
         topic: str,
-        keywords: Optional[List[str]] = None,
+        keywords: list[str] | None = None,
         orientation: str = "landscape",
         size: str = "medium",
         page: int = 1,
-    ) -> Optional[FeaturedImageMetadata]:
+    ) -> FeaturedImageMetadata | None:
         """
         Search for featured image using Pexels API.
 
@@ -574,8 +645,39 @@ class ImageService:
             logger.warning("Pexels API key not configured (checked env + DB)")
             return None
 
-        # Build search queries prioritizing concept/topic over people
-        search_queries = [topic]
+        # Build search queries, prioritizing a concept-level query over
+        # the raw topic. An LLM preprocessing step converts topics like
+        # "DuckDB vs Postgres for analytics" into "data analytics
+        # dashboard" so Pexels returns relevant stock photos instead of
+        # matching on "duck" the animal.
+        #
+        # The semantic preprocessing is SKIPPED for short/fragmented
+        # strings because the inline-image pipeline calls
+        # search_featured_image() with alt-text snippets like
+        # "A close-up image of a" which aren't real topics. Running the
+        # LLM on those just burns 2s of inference per inline image
+        # (3-4 per post) for no semantic benefit. Heuristic: only
+        # preprocess if the string is long enough to be a real topic.
+        search_queries: list[str] = []
+        _topic_words = len((topic or "").split())
+        _looks_like_real_topic = (
+            topic
+            and len(topic) >= 25
+            and _topic_words >= 4
+            and not topic.lower().startswith(("a ", "an ", "the "))
+        )
+        if _looks_like_real_topic:
+            semantic_query = await self._llm_semantic_pexels_query(topic)
+            if semantic_query:
+                search_queries.append(semantic_query)
+                logger.info(
+                    "[FEATURED] Using semantic Pexels query: '%s' (from topic '%s')",
+                    semantic_query, topic[:60],
+                )
+        # Always include the raw topic as a fallback — if the semantic
+        # query returns zero results (or was skipped for fragmented
+        # alt-text), the raw topic might still hit something.
+        search_queries.append(topic)
 
         # Add concept-based fallbacks (no people)
         concept_keywords = [
@@ -640,8 +742,8 @@ class ImageService:
         self,
         topic: str,
         count: int = 5,
-        keywords: Optional[List[str]] = None,
-    ) -> List[FeaturedImageMetadata]:
+        keywords: list[str] | None = None,
+    ) -> list[FeaturedImageMetadata]:
         """
         Get multiple images for content gallery.
 
@@ -687,7 +789,7 @@ class ImageService:
         orientation: str = "landscape",
         size: str = "medium",
         page: int = 1,
-    ) -> List[FeaturedImageMetadata]:
+    ) -> list[FeaturedImageMetadata]:
         """
         Internal method to search Pexels API (async-only).
 
@@ -757,12 +859,12 @@ class ImageService:
         self,
         prompt: str,
         output_path: str,
-        negative_prompt: Optional[str] = None,
-        num_inference_steps: Optional[int] = None,
-        guidance_scale: Optional[float] = None,
+        negative_prompt: str | None = None,
+        num_inference_steps: int | None = None,
+        guidance_scale: float | None = None,
         high_quality: bool = True,
-        task_id: Optional[str] = None,
-        model: Optional[ImageModel] = None,
+        task_id: str | None = None,
+        model: ImageModel | None = None,
     ) -> bool:
         """
         Generate an image using the configured (or specified) model.
@@ -888,10 +990,10 @@ class ImageService:
         self,
         prompt: str,
         output_path: str,
-        negative_prompt: Optional[str] = None,
+        negative_prompt: str | None = None,
         num_inference_steps: int = 30,
         guidance_scale: float = 7.5,
-        task_id: Optional[str] = None,
+        task_id: str | None = None,
     ) -> None:
         """
         Synchronous image generation using the active model pipeline.
@@ -958,12 +1060,12 @@ class ImageService:
     # MODEL INTROSPECTION
     # =========================================================================
 
-    def get_active_model(self) -> Optional[ImageModel]:
+    def get_active_model(self) -> ImageModel | None:
         """Return the currently loaded model enum, or None if no model is loaded."""
         return self._active_model
 
     @staticmethod
-    def list_available_models() -> Dict[str, Dict[str, Any]]:
+    def list_available_models() -> dict[str, dict[str, Any]]:
         """Return metadata for all registered image models."""
         return {
             m.value: {
@@ -982,7 +1084,7 @@ class ImageService:
     def generate_image_markdown(
         self,
         image: FeaturedImageMetadata,
-        caption: Optional[str] = None,
+        caption: str | None = None,
     ) -> str:
         """Generate markdown for image with attribution"""
         return image.to_markdown(caption)
@@ -992,7 +1094,7 @@ class ImageService:
         image_url: str,
         max_width: int = 1200,
         max_height: int = 630,
-    ) -> Optional[Dict[str, Any]]:
+    ) -> dict[str, Any] | None:
         """
         Optimize image for web delivery.
 
@@ -1014,11 +1116,11 @@ class ImageService:
             "note": "Image optimization not yet implemented",
         }
 
-    def get_search_cache(self, query: str) -> Optional[List[FeaturedImageMetadata]]:
+    def get_search_cache(self, query: str) -> list[FeaturedImageMetadata] | None:
         """Get cached search results"""
         return self.search_cache.get(query)
 
-    def set_search_cache(self, query: str, results: List[FeaturedImageMetadata]) -> None:
+    def set_search_cache(self, query: str, results: list[FeaturedImageMetadata]) -> None:
         """Cache search results (24-hour TTL in production)"""
         self.search_cache[query] = results
 

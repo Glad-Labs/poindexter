@@ -1,21 +1,21 @@
 """Unit tests for social_poster.py — social media post generation and distribution."""
 
-import pytest
-import httpx
-from unittest.mock import AsyncMock, patch, MagicMock
 from datetime import datetime, timezone
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import httpx
+import pytest
 
 from services.social_poster import (
-    SocialPost,
-    _build_twitter_prompt,
-    _build_linkedin_prompt,
-    _generate_social_text,
-    generate_social_posts,
-    generate_and_distribute_social_posts,
-    TWITTER_CHAR_LIMIT,
     LINKEDIN_CHAR_LIMIT,
+    TWITTER_CHAR_LIMIT,
+    SocialPost,
+    _build_linkedin_prompt,
+    _build_twitter_prompt,
+    _generate_social_text,
+    generate_and_distribute_social_posts,
+    generate_social_posts,
 )
-
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -313,8 +313,9 @@ class TestNotify:
     """Test the _notify function with mocked httpx."""
 
     @pytest.mark.asyncio
+    @patch("services.social_poster._get_discord_ops_channel", return_value="test-discord-channel-id")
     @patch("services.social_poster.httpx.AsyncClient")
-    async def test_sends_telegram_and_discord(self, mock_client_cls):
+    async def test_sends_telegram_and_discord(self, mock_client_cls, mock_channel):
         from services.social_poster import _notify
 
         mock_client = AsyncMock()

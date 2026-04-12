@@ -3,7 +3,9 @@
 **Your PC is a content factory.** Poindexter is an open-source AI content pipeline that researches, writes, reviews, and publishes — autonomously. Built by [Glad Labs LLC](https://www.gladlabs.io).
 
 [![License: AGPL v3](https://img.shields.io/badge/License-AGPL_v3-blue.svg)](LICENSE)
-[![Tests](https://img.shields.io/badge/tests-4%2C252_passing-brightgreen)]()
+[![Tests](https://img.shields.io/badge/tests-4%2C757_passing-brightgreen)]()
+[![Status](https://img.shields.io/badge/status-alpha-orange.svg)]()
+[![Built by Glad Labs LLC](https://img.shields.io/badge/built_by-Glad_Labs_LLC-blueviolet.svg)](https://www.gladlabs.io)
 
 ## What It Does
 
@@ -66,6 +68,42 @@ ollama pull qwen3:30b      # 18GB — good balance of speed and quality
 ollama pull glm-4.7:9b     # 6GB — lighter alternative
 ```
 
+## Project Status
+
+Poindexter is in **alpha**. Honestly:
+
+**What works today:**
+
+- The full content pipeline end-to-end on the author's daily-driver setup (RTX 5090, 64GB RAM, Windows 11 + WSL2). Single-operator content business, a few published posts per day.
+- 4,700+ unit tests passing in CI on every push.
+- Bootstrap script that takes a fresh clone to a healthy local stack with auto-generated secrets.
+- Live in-place upgrades — database renames, container renames, and env var migrations have been applied to a running instance with zero data loss and no downtime for in-flight tasks.
+- Customer-facing Docker containers with healthchecks, restart policies, and log aggregation baked in.
+- Multi-model QA scoring with deterministic validators, an LLM critic chain, and a programmatic anti-hallucination layer.
+- Push-only static export to any S3-compatible storage. The frontend can be Next.js, Hugo, Astro, or a single static HTML file — Poindexter doesn't care.
+
+**What doesn't work yet (or has known rough edges):**
+
+- The `bootstrap.sh` script has structural rough edges from recent fresh-install passes — silent failure modes, missing prereq checks, schema drift between bootstrap and migrations. The P0 blockers from the dogfood pass are fixed; the remaining issues need a structural rewrite. See the "Known issues" section of [CHANGELOG.md](CHANGELOG.md) for the current list.
+- One test file (`tests/unit/services/test_web_research.py`) is `--ignored` in CI pending investigation — flagged in the CHANGELOG.
+- No managed/hosted Poindexter offering. Self-host only.
+- No multi-tenant deployment recipe. One operator, one machine.
+- Not all dashboards ship publicly — two of the Grafana dashboards (cost-analytics, infrastructure-data) are kept as premium artifacts and aren't in the public repo.
+- Native Windows cmd / PowerShell is not supported. Use Git Bash or WSL.
+- Database schema is not yet considered stable across releases. Read the CHANGELOG before upgrading.
+
+If any of those would block your use case, that's worth knowing before you start. If you want to fix one of them, [PRs welcome](CONTRIBUTING.md).
+
+## Screenshots
+
+<!-- TODO: add screenshots once the public site is fully linked.
+     Wishlist:
+       - Grafana "Pipeline Operations" dashboard with live throughput
+       - The OpenClaw approval Discord embed
+       - The Next.js public site rendering a generated post -->
+
+_Screenshots coming. In the meantime, see [gladlabs.io](https://www.gladlabs.io) for live output from the pipeline._
+
 ## Architecture
 
 ```
@@ -93,7 +131,7 @@ Any Frontend (reads static JSON from CDN)
 | **Multi-Site**            | One daemon manages N sites. Each site = config row + storage bucket.             |
 | **Self-Healing**          | Brain daemon monitors all services, restarts failures, alerts via Telegram       |
 | **Production Monitoring** | 7 Grafana dashboards included out of the box                                     |
-| **4,000+ Tests**          | Comprehensive unit test coverage across all services                             |
+| **4,700+ Tests**          | Comprehensive unit test coverage across all services                             |
 
 ## Stack
 
@@ -119,12 +157,32 @@ curl -X PUT http://localhost:8002/api/settings/auto_publish_threshold \
   -d '{"value": "80"}'
 ```
 
+## Documentation
+
+Full technical documentation lives under [`docs/`](docs/README.md).
+Start with the [architecture overview](docs/ARCHITECTURE.md), then
+dive into specific areas:
+
+- **[Architecture overview](docs/ARCHITECTURE.md)** — how the whole system fits together
+- **[Multi-agent pipeline](docs/architecture/multi-agent-pipeline.md)** — the content pipeline + cross-model QA
+- **[Database schema](docs/architecture/database-schema.md)** — every table + migration system
+- **[API reference](docs/api/README.md)** — REST endpoints exposed by the worker
+- **[Local development setup](docs/operations/local-development-setup.md)** — end-to-end setup walkthrough
+- **[Environment variables](docs/operations/environment-variables.md)** — bootstrap-layer config
+- **[Troubleshooting](docs/operations/troubleshooting.md)** — production issues we've hit
+- **[Feature status](docs/feature-status.md)** — honest inventory of what works
+
+The docs are written for operators and contributors who want to
+master the system. They take hours to read end-to-end. If you want
+a guided shortcut, the paid Quick Start Guide (below) skips the
+reading.
+
 ## Premium Add-Ons
 
 The engine is free and open-source. For production-quality output:
 
-- **Quick Start Guide ($29)** — Setup to first post in 30 minutes
-- **Premium Prompts ($9/mo)** — Production-grade prompt templates, updated monthly
+- **Quick Start Guide ($29)** — curated 30-minute setup path with Matt's exact tuning + seed data + one-shot install script
+- **Premium Subscription ($9/mo)** — monthly prompt improvements + long-form _AI Content Pipeline_ book + Discord access
 
 Available at [gladlabs.io](https://www.gladlabs.io)
 

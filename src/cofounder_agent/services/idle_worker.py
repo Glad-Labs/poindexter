@@ -1,5 +1,6 @@
 """Idle Worker — background maintenance tasks that run when the pipeline has no active content generation."""
 
+import json
 import time
 
 from services.logger_config import get_logger
@@ -53,6 +54,7 @@ class IdleWorker:
     async def _create_gitea_issue(self, title: str, body: str) -> bool:
         """Create a deduplicated Gitea issue for tracking discovered problems."""
         import base64
+
         import httpx
 
         gitea_url = site_config.get("gitea_url", "http://localhost:3001")
@@ -288,14 +290,15 @@ class IdleWorker:
     async def _audit_published_quality(self) -> dict:
         """Re-score a batch of published posts to catch quality drift."""
         try:
-            # Get posts that haven't been audited recently
+            # posts.id is UUID, audit_log.task_id is VARCHAR — cast on comparison.
             rows = await self.pool.fetch("""
                 SELECT p.id, p.title, p.slug, LEFT(p.content, 3000) as content_preview
                 FROM posts p
                 WHERE p.status = 'published'
-                AND p.id NOT IN (
+                AND p.id::text NOT IN (
                     SELECT DISTINCT task_id FROM audit_log
                     WHERE event_type = 'idle_quality_audit'
+                    AND task_id IS NOT NULL
                     AND timestamp > NOW() - INTERVAL '7 days'
                 )
                 ORDER BY p.published_at ASC
@@ -308,7 +311,6 @@ class IdleWorker:
             issues = []
             for row in rows:
                 content = row["content_preview"] or ""
-                # Quick checks: word count, heading presence, link count
                 word_count = len(content.split())
                 has_headings = "##" in content or "<h2" in content
                 if word_count < 500:
@@ -316,7 +318,20 @@ class IdleWorker:
                 if not has_headings:
                     issues.append(f"{row['title'][:40]}: no headings found")
 
-            # Create Gitea issues for problems found
+                # Record the audit so this post is skipped on the next cycle.
+                try:
+                    await self.pool.execute(
+                        "INSERT INTO audit_log (event_type, source, task_id, details, severity) "
+                        "VALUES ($1, $2, $3, $4::jsonb, $5)",
+                        "idle_quality_audit",
+                        "idle_worker",
+                        str(row["id"]),
+                        json.dumps({"title": row["title"], "word_count": word_count}),
+                        "info",
+                    )
+                except Exception as _e:
+                    logger.debug("[IDLE] audit_log insert failed: %s", _e)
+
             if issues:
                 body = "## Quality Audit Findings\n\n" + "\n".join(f"- {i}" for i in issues)
                 await self._create_gitea_issue(
@@ -606,9 +621,10 @@ class IdleWorker:
     async def _regenerate_stock_images(self) -> dict:
         """Find posts with Pexels stock photos and replace with SDXL-generated images."""
         try:
-            import asyncpg
             import os
             import tempfile
+
+            import asyncpg
 
             # Find posts with pexels URLs (stock photos)
             cloud_url = os.getenv("DATABASE_URL", "")
@@ -719,9 +735,11 @@ class IdleWorker:
     async def _backfill_podcasts(self) -> dict:
         """Generate podcast episodes for published posts that don't have them yet."""
         try:
-            import asyncpg
             import os
-            from services.podcast_service import PodcastService, PODCAST_DIR
+
+            import asyncpg
+
+            from services.podcast_service import PODCAST_DIR, PodcastService
 
             cloud_url = os.getenv("DATABASE_URL", "")
             if not cloud_url:
@@ -764,8 +782,10 @@ class IdleWorker:
     async def _backfill_videos(self) -> dict:
         """Generate videos for published posts that have podcasts but no video."""
         try:
-            import asyncpg
             import os
+
+            import asyncpg
+
             from services.podcast_service import PODCAST_DIR
             from services.video_service import VIDEO_DIR, generate_video_for_post
 
@@ -815,7 +835,9 @@ class IdleWorker:
     async def _fix_uncategorized_posts(self) -> dict:
         """Find published posts with no category and assign one based on content."""
         try:
-            import asyncpg, os
+            import os
+
+            import asyncpg
             cloud = await asyncpg.connect(os.getenv("DATABASE_URL", ""))
             posts = await cloud.fetch(
                 "SELECT id, title FROM posts WHERE status = 'published' AND category_id IS NULL LIMIT 5"
@@ -835,7 +857,7 @@ class IdleWorker:
             if fixed:
                 await self._create_gitea_issue(
                     f"content: assigned category to {fixed} uncategorized posts",
-                    f"Posts defaulted to Technology category. Review and reassign if needed.",
+                    "Posts defaulted to Technology category. Review and reassign if needed.",
                 )
             return {"fixed": fixed}
         except Exception as e:
@@ -844,7 +866,9 @@ class IdleWorker:
     async def _fix_missing_seo(self) -> dict:
         """Find posts missing SEO title/description and flag them."""
         try:
-            import asyncpg, os
+            import os
+
+            import asyncpg
             cloud = await asyncpg.connect(os.getenv("DATABASE_URL", ""))
             missing = await cloud.fetch("""
                 SELECT id, title FROM posts
@@ -868,7 +892,10 @@ class IdleWorker:
     async def _fix_broken_internal_links(self) -> dict:
         """Remove internal links that point to unpublished/deleted posts."""
         try:
-            import asyncpg, os, re
+            import os
+            import re
+
+            import asyncpg
             cloud = await asyncpg.connect(os.getenv("DATABASE_URL", ""))
 
             pub_rows = await cloud.fetch("SELECT slug FROM posts WHERE status = 'published'")
@@ -902,7 +929,11 @@ class IdleWorker:
     async def _fix_broken_external_links(self) -> dict:
         """Check and remove broken external URLs from published posts (5 posts per cycle)."""
         try:
-            import asyncpg, httpx, os, re
+            import os
+            import re
+
+            import asyncpg
+            import httpx
             cloud = await asyncpg.connect(os.getenv("DATABASE_URL", ""))
 
             rows = await cloud.fetch("""
@@ -960,7 +991,9 @@ class IdleWorker:
     async def _detect_duplicate_posts(self) -> dict:
         """Detect posts with very similar titles and flag for review."""
         try:
-            import asyncpg, os
+            import os
+
+            import asyncpg
             cloud = await asyncpg.connect(os.getenv("DATABASE_URL", ""))
             posts = await cloud.fetch("SELECT id, title FROM posts WHERE status = 'published' ORDER BY title")
             await cloud.close()
@@ -1101,8 +1134,9 @@ class IdleWorker:
     async def _sync_page_views(self) -> dict:
         """Pull new page_views from cloud DB into local brain DB for Grafana dashboards."""
         try:
-            import asyncpg
             import os
+
+            import asyncpg
 
             cloud_url = os.getenv("DATABASE_URL", "")
             if not cloud_url:
@@ -1168,8 +1202,9 @@ class IdleWorker:
     async def _sync_newsletter_subscribers(self) -> dict:
         """Pull new/updated newsletter_subscribers from cloud DB into local brain DB."""
         try:
-            import asyncpg
             import os
+
+            import asyncpg
 
             cloud_url = os.getenv("DATABASE_URL", "")
             if not cloud_url:
@@ -1407,10 +1442,11 @@ class IdleWorker:
     async def _verify_published_posts(self) -> dict:
         """Verify recently published posts return HTTP 200 on the live site."""
         try:
-            import asyncpg
-            import httpx
             import json
             import os
+
+            import asyncpg
+            import httpx
 
             cloud_url = os.getenv("DATABASE_URL", "")
             if not cloud_url:

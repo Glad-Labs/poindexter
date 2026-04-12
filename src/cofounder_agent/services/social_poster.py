@@ -19,12 +19,13 @@ Usage from task_executor or any post-publish hook:
     )
 """
 
-from services.logger_config import get_logger
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import List, Optional
 
 import httpx
+
+from services.logger_config import get_logger
 
 from .ollama_client import OllamaClient
 
@@ -35,15 +36,26 @@ logger = get_logger(__name__)
 # ---------------------------------------------------------------------------
 
 from services.site_config import site_config as _sc
+
 SITE_BASE_URL = _sc.get("site_url", "https://localhost:3000")
 
 # Notification targets (mirrors task_executor._notify_openclaw)
 from services.telegram_config import TELEGRAM_BOT_TOKEN as _TELEGRAM_BOT_TOKEN
 from services.telegram_config import TELEGRAM_CHAT_ID as _TELEGRAM_CHAT_ID
+
 _OPENCLAW_URL = _sc.get("openclaw_gateway_url", "http://localhost:18789")
 # Same key as task_executor._notify_openclaw uses; unifying here.
 _OPENCLAW_TOKEN = _sc.get("openclaw_webhook_token", "hooks-gladlabs")
-_DISCORD_OPS_CHANNEL = _sc.require("discord_ops_channel_id")
+
+
+def _get_discord_ops_channel() -> str:
+    """Lazy-load the discord channel ID at first call (not at import time).
+
+    The require() call needs site_config to be loaded, which doesn't happen
+    until the worker boots and connects to the DB. Calling it at module
+    import time breaks pytest collection in any environment without a DB.
+    """
+    return _sc.require("discord_ops_channel_id")
 
 # LLM defaults — social copy is a simple task, use the fast 8B model
 _SOCIAL_MODEL = _sc.get("social_poster_model", "ollama/llama3:latest")
@@ -74,7 +86,7 @@ class SocialPost:
 # ---------------------------------------------------------------------------
 
 
-def _build_twitter_prompt(title: str, slug: str, excerpt: str, keywords: List[str]) -> str:
+def _build_twitter_prompt(title: str, slug: str, excerpt: str, keywords: list[str]) -> str:
     post_url = f"{SITE_BASE_URL}/posts/{slug}"
     hashtags = " ".join(f"#{kw.replace(' ', '')}" for kw in keywords[:3])
     return (
@@ -93,7 +105,7 @@ def _build_twitter_prompt(title: str, slug: str, excerpt: str, keywords: List[st
     )
 
 
-def _build_linkedin_prompt(title: str, slug: str, excerpt: str, keywords: List[str]) -> str:
+def _build_linkedin_prompt(title: str, slug: str, excerpt: str, keywords: list[str]) -> str:
     post_url = f"{SITE_BASE_URL}/posts/{slug}"
     hashtags = " ".join(f"#{kw.replace(' ', '')}" for kw in keywords[:3])
     return (
@@ -117,9 +129,12 @@ async def _generate_social_text(
     prompt: str,
     char_limit: int,
     platform: str,
-    ollama: Optional[OllamaClient] = None,
+    ollama: OllamaClient | None = None,
 ) -> str:
     """Call the local Ollama LLM and return the generated text, trimmed to limit."""
+    # Track whether we own the client — only close clients we created here
+    # so we don't shut down a pool the caller is still using.
+    owns_client = ollama is None
     client = ollama or OllamaClient()
     model = _SOCIAL_MODEL.removeprefix("ollama/")  # OllamaClient expects bare model name
 
@@ -148,6 +163,12 @@ async def _generate_social_text(
     except Exception as e:
         logger.error("[social_poster] LLM generation failed for %s: %s", platform, e, exc_info=True)
         return ""
+    finally:
+        if owns_client:
+            try:
+                await client.close()
+            except Exception:
+                pass
 
 
 # ---------------------------------------------------------------------------
@@ -175,7 +196,7 @@ async def _notify(message: str) -> None:
                 json={
                     "message": f"Post this to the #ops channel in Discord: {message}",
                     "channel": "discord",
-                    "target": _DISCORD_OPS_CHANNEL,
+                    "target": _get_discord_ops_channel(),
                 },
                 timeout=10,
             )
@@ -192,9 +213,9 @@ async def generate_social_posts(
     title: str,
     slug: str,
     excerpt: str,
-    keywords: Optional[List[str]] = None,
-    ollama: Optional[OllamaClient] = None,
-) -> List[SocialPost]:
+    keywords: list[str] | None = None,
+    ollama: OllamaClient | None = None,
+) -> list[SocialPost]:
     """
     Generate social media posts for X/Twitter and LinkedIn.
 
@@ -210,7 +231,7 @@ async def generate_social_posts(
     """
     keywords = keywords or []
     post_url = f"{SITE_BASE_URL}/posts/{slug}"
-    posts: List[SocialPost] = []
+    posts: list[SocialPost] = []
 
     # --- Twitter ---
     twitter_prompt = _build_twitter_prompt(title, slug, excerpt, keywords)
@@ -241,9 +262,9 @@ async def generate_and_distribute_social_posts(
     title: str,
     slug: str,
     excerpt: str,
-    keywords: Optional[List[str]] = None,
-    ollama: Optional[OllamaClient] = None,
-) -> List[SocialPost]:
+    keywords: list[str] | None = None,
+    ollama: OllamaClient | None = None,
+) -> list[SocialPost]:
     """
     End-to-end: generate social posts and distribute them via notifications.
 

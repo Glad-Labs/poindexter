@@ -19,12 +19,12 @@ Usage:
         # Safe to publish
 """
 
-from services.logger_config import get_logger
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import List, Optional
 
-from services.content_validator import validate_content, ValidationResult
+from services.content_validator import ValidationResult, validate_content
+from services.logger_config import get_logger
 from services.model_router import get_model_router
 
 logger = get_logger(__name__)
@@ -45,9 +45,9 @@ class MultiModelResult:
     """Aggregated result from all reviewers."""
     approved: bool
     final_score: float
-    reviews: List[ReviewerResult] = field(default_factory=list)
-    validation: Optional[ValidationResult] = None
-    cost_log: Optional[dict] = None
+    reviews: list[ReviewerResult] = field(default_factory=list)
+    validation: ValidationResult | None = None
+    cost_log: dict | None = None
 
     @property
     def summary(self) -> str:
@@ -205,7 +205,8 @@ class MultiModelQA:
         title: str,
         content: str,
         topic: str = "",
-        research_sources: Optional[str] = None,
+        research_sources: str | None = None,
+        preview_url: str | None = None,
     ) -> MultiModelResult:
         """
         Run content through multiple reviewers and aggregate results.
@@ -219,10 +220,17 @@ class MultiModelQA:
                 corpus instead of relying solely on its own (possibly stale)
                 training data. Pass the same research_context string produced
                 by ResearchService.build_context() during generation.
+            preview_url: Optional URL where the post renders as it would
+                appear to readers (e.g. /preview/{hash}). When provided and
+                qa_preview_screenshot_enabled is true, a new reviewer
+                captures a screenshot of the rendered page and feeds it
+                to the vision model for a final "yup looks good" layout
+                sanity check. Without it, or with the flag off, the
+                reviewer is skipped.
 
         Returns MultiModelResult with approval decision and individual reviews.
         """
-        reviews: List[ReviewerResult] = []
+        reviews: list[ReviewerResult] = []
 
         # 1. Programmatic validation (always runs, fast, deterministic)
         validation = validate_content(title, content, topic)
@@ -272,11 +280,42 @@ class MultiModelQA:
             reviews.append(topic_review)
 
         # 2c. Internal-consistency gate — catches cross-section contradictions
-        # where one section recommends something another section forbids. Also
-        # a binary gate.
+        # where one section recommends something another section forbids.
+        # NOT a hard binary gate: Ollama critics hallucinate contradictions
+        # (confusing section headers for claims, etc.). We feed the gate's
+        # score into the weighted average so real contradictions still
+        # tank the final score, but a single flaky report won't veto a
+        # post that otherwise scored 85+. A hard veto only fires if the
+        # gate's own score is unambiguously low (< 50).
+        # When the consistency gate fires, the content_router_service
+        # rewrite loop intercepts and retries the draft with targeted
+        # fixes before finalizing the reject/approve decision.
         consistency_review = await self._check_internal_consistency(content)
         if consistency_review is not None:
             reviews.append(consistency_review)
+
+        # 2d. Image relevance gate — checks whether inline images
+        # actually match the content they're next to. Catches the
+        # "a close-up image of a busy server room" stock-photo-for-a-
+        # FastAPI-post pattern Matt flagged on 2026-04-11. Behind a
+        # flag because it requires a vision-capable Ollama model.
+        image_review = await self._check_image_relevance(title, topic, content)
+        if image_review is not None:
+            reviews.append(image_review)
+
+        # 2e. Rendered-preview gate — the final "yup looks good"
+        # sanity check. Screenshots the post's /preview/{hash} URL
+        # via Playwright-chromium and feeds the PNG to the vision
+        # model to catch layout breaks, missing CSS, overflowing
+        # tables, broken images, mangled HTML — the stuff that no
+        # text-only QA can see. Opt-in via qa_preview_screenshot_enabled.
+        # Skipped entirely if preview_url is None.
+        if preview_url:
+            preview_review = await self._check_rendered_preview(
+                title, topic, preview_url
+            )
+            if preview_review is not None:
+                reviews.append(preview_review)
 
         # 3. Aggregate scores — weights configurable via app_settings
         validator_weight = 0.4
@@ -297,6 +336,7 @@ class MultiModelQA:
                 "google": critic_weight,
                 "ollama": critic_weight,
                 "consistency_gate": gate_weight,
+                "vision_gate": gate_weight,
             }
             total_weight = sum(weights.get(r.provider, 0.5) for r in scored_reviews)
             final_score = sum(
@@ -305,9 +345,26 @@ class MultiModelQA:
         else:
             final_score = validator_review.score
 
-        # If critic was skipped, don't auto-approve — require the validator score
-        # to meet threshold on its own. This prevents silently passing weak content.
-        all_passed = all(r.approved for r in reviews)
+        # Hard-gate pass check — the consistency gate is treated as advisory
+        # unless its own score is unambiguously low (< 50). The topic-delivery
+        # gate stays binary because title/body mismatch is usually clear-cut.
+        consistency_veto_threshold = 50.0
+        if self.settings:
+            try:
+                consistency_veto_threshold = float(
+                    await self.settings.get("qa_consistency_veto_threshold") or 50
+                )
+            except Exception:
+                pass
+
+        def _reviewer_vetoes(r: ReviewerResult) -> bool:
+            if r.approved:
+                return False
+            if r.reviewer == "internal_consistency":
+                return r.score > 0 and r.score < consistency_veto_threshold
+            return True
+
+        all_passed = not any(_reviewer_vetoes(r) for r in reviews)
         if critic_skipped:
             # Validator-only: use its raw score, don't pretend cross-model passed
             final_score = validator_review.score
@@ -329,8 +386,8 @@ class MultiModelQA:
         title: str,
         content: str,
         topic: str,
-        model_override: Optional[str] = None,
-        research_sources: Optional[str] = None,
+        model_override: str | None = None,
+        research_sources: str | None = None,
     ):
         """Review content using local Ollama. Paid cloud APIs removed (Ollama-only policy)."""
         # Try Ollama (free, local)
@@ -368,9 +425,9 @@ class MultiModelQA:
         title: str,
         content: str,
         topic: str,
-        model_override: Optional[str] = None,
-        research_sources: Optional[str] = None,
-    ) -> Optional[ReviewerResult]:
+        model_override: str | None = None,
+        research_sources: str | None = None,
+    ) -> ReviewerResult | None:
         """Review content using local Ollama (zero cost).
 
         Uses gemma3:27b by default — strong at structured JSON output.
@@ -422,8 +479,13 @@ class MultiModelQA:
                 sources_block=sources_block,
             )
 
-            # Model and token limits configurable via app_settings
-            default_model = "glm-4.7-5090:latest"
+            # Model and token limits configurable via app_settings.
+            # Default is gemma3:27b — glm-4.7 was the prior default but
+            # Matt's 2026-04-11 direction: "ditch glm-4.7 for now and
+            # use a better writing model. It's more tuned for coding
+            # and it keeps giving us trouble" (empty responses on long
+            # prompts, thinking-model token budget issues).
+            default_model = "gemma3:27b"
             thinking_max = 1500
             standard_max = 300
             temperature = 0.3
@@ -513,7 +575,7 @@ class MultiModelQA:
         prompt: str,
         reviewer_name: str,
         pass_key: str,
-    ) -> Optional[ReviewerResult]:
+    ) -> ReviewerResult | None:
         """Shared plumbing for the topic-delivery and consistency gates.
 
         Runs a JSON-returning Ollama prompt, parses the result, and turns it
@@ -633,7 +695,7 @@ class MultiModelQA:
 
     async def _check_topic_delivery(
         self, topic: str, content: str
-    ) -> Optional[ReviewerResult]:
+    ) -> ReviewerResult | None:
         """Gate: does the content deliver what the topic promised?
 
         Catches bait-and-switch titles (e.g. "11 indie hackers" with no
@@ -650,7 +712,7 @@ class MultiModelQA:
 
     async def _check_internal_consistency(
         self, content: str
-    ) -> Optional[ReviewerResult]:
+    ) -> ReviewerResult | None:
         """Gate: does the article contradict itself across sections?
 
         Catches cases where section 1 says "no React" and section 3 says
@@ -662,6 +724,392 @@ class MultiModelQA:
         prompt = CONSISTENCY_PROMPT.format(content=content[:10000])
         return await self._run_gate_prompt(
             prompt, reviewer_name="internal_consistency", pass_key="consistent"
+        )
+
+    async def _check_image_relevance(
+        self, title: str, topic: str, content: str
+    ) -> ReviewerResult | None:
+        """Gate: do the inline images actually match what the article is about?
+
+        Extracts up to N inline image URLs from the content, downloads them,
+        and asks a vision-capable Ollama model (qwen3-vl:30b by default)
+        whether each image is relevant to the content and topic. Returns
+        None when disabled (default), when no images are present, or when
+        the vision model is unavailable.
+
+        Settings:
+            qa_vision_check_enabled    — default "false" (opt-in; vision
+                                         inference is ~10s per image)
+            qa_vision_model            — default "qwen3-vl:30b"
+            qa_vision_max_images       — default 3
+            qa_vision_pass_threshold   — default 60 (min per-image score
+                                         the gate considers "relevant")
+        """
+        import asyncio
+        import base64
+        import json
+        import re
+
+        # Feature flag
+        enabled = False
+        model = "qwen3-vl:30b"
+        max_images = 3
+        pass_threshold = 60
+        if self.settings:
+            try:
+                enabled = str(
+                    await self.settings.get("qa_vision_check_enabled") or "false"
+                ).lower() == "true"
+                model = (
+                    await self.settings.get("qa_vision_model") or "qwen3-vl:30b"
+                )
+                model = model.removeprefix("ollama/")
+                max_images = int(
+                    await self.settings.get("qa_vision_max_images") or 3
+                )
+                pass_threshold = int(
+                    await self.settings.get("qa_vision_pass_threshold") or 60
+                )
+            except Exception:
+                pass
+
+        if not enabled:
+            return None
+        if not content or not content.strip():
+            return None
+
+        # Find inline markdown / HTML images. Cap at max_images so a
+        # 10-image article doesn't blow up inference budget.
+        md_urls = re.findall(r'!\[[^\]]*\]\((https?://[^)\s]+)\)', content)
+        html_urls = re.findall(r'<img[^>]+src=[\'"](https?://[^\'"]+)[\'"]', content)
+        urls: list[str] = []
+        for u in md_urls + html_urls:
+            if u not in urls:
+                urls.append(u)
+            if len(urls) >= max_images:
+                break
+        if not urls:
+            return None
+
+        try:
+            import httpx
+        except Exception:
+            return None
+
+        # Download each image and base64-encode it for the Ollama chat API.
+        encoded_images: list[tuple[str, str]] = []
+        try:
+            async with httpx.AsyncClient(
+                timeout=httpx.Timeout(15.0, connect=5.0)
+            ) as client:
+                for url in urls:
+                    try:
+                        resp = await client.get(url)
+                        if resp.status_code != 200:
+                            continue
+                        img_bytes = resp.content
+                        if not img_bytes or len(img_bytes) > 8 * 1024 * 1024:
+                            continue  # skip empty or oversized (>8MB)
+                        encoded_images.append(
+                            (url, base64.b64encode(img_bytes).decode("ascii"))
+                        )
+                    except Exception as e:
+                        logger.debug(
+                            "[VISION_QA] image download failed for %s: %s",
+                            url[:60], e,
+                        )
+        except Exception as e:
+            logger.debug("[VISION_QA] httpx client error: %s", e)
+            return None
+
+        if not encoded_images:
+            return None
+
+        # Build a context snippet from the content (first ~1500 chars + title).
+        content_snippet = content[:1500]
+        prompt = (
+            "You are reviewing images attached to a blog post for relevance.\n\n"
+            f"TITLE: {title}\n"
+            f"TOPIC: {topic}\n\n"
+            f"ARTICLE SNIPPET:\n{content_snippet}\n\n"
+            "For EACH image attached, rate 0-100 how well the image represents "
+            "the article's subject and would help a reader understand the content. "
+            "A generic stock photo with no connection to the topic scores below 50. "
+            "An image that directly illustrates a concept from the article scores 80+.\n\n"
+            "Respond with ONLY valid JSON:\n"
+            '{"scores": [int,...], "reasons": ["short reason per image", ...], "overall": int}'
+        )
+
+        # Ollama /api/chat with images — single message, images array.
+        try:
+            async with httpx.AsyncClient(
+                timeout=httpx.Timeout(120.0, connect=5.0)
+            ) as client:
+                payload = {
+                    "model": model,
+                    "stream": False,
+                    "messages": [
+                        {
+                            "role": "user",
+                            "content": prompt,
+                            "images": [b64 for _u, b64 in encoded_images],
+                        }
+                    ],
+                    "options": {"temperature": 0.2, "num_predict": 400},
+                }
+                resp = await asyncio.wait_for(
+                    client.post(
+                        "http://host.docker.internal:11434/api/chat",
+                        json=payload,
+                    ),
+                    timeout=150,
+                )
+                if resp.status_code != 200:
+                    logger.warning(
+                        "[VISION_QA] ollama returned HTTP %d: %s",
+                        resp.status_code, resp.text[:200],
+                    )
+                    return None
+                data = resp.json()
+                text = data.get("message", {}).get("content", "")
+        except Exception as e:
+            logger.warning("[VISION_QA] ollama call failed (non-critical): %s", e)
+            return None
+
+        if not text:
+            return None
+
+        # Parse JSON response
+        json_text = text
+        if "```" in text:
+            m = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", text, re.DOTALL)
+            if m:
+                json_text = m.group(1)
+        try:
+            parsed = json.loads(json_text)
+        except json.JSONDecodeError:
+            m = re.search(r"\{[^{}]*\"scores\".*?\}", text, re.DOTALL)
+            if not m:
+                logger.warning("[VISION_QA] unparseable response: %s", text[:200])
+                return None
+            try:
+                parsed = json.loads(m.group(0))
+            except json.JSONDecodeError:
+                return None
+
+        scores_list = parsed.get("scores") or []
+        reasons_list = parsed.get("reasons") or []
+        overall = parsed.get("overall")
+        if not isinstance(scores_list, list) or not scores_list:
+            return None
+        try:
+            score_values = [float(s) for s in scores_list if isinstance(s, (int, float))]
+        except Exception:
+            return None
+        if not score_values:
+            return None
+        avg_score = sum(score_values) / len(score_values)
+        if overall is None or not isinstance(overall, (int, float)):
+            overall = avg_score
+
+        # Build feedback with per-image detail (urls get truncated)
+        parts: list[str] = []
+        for i, (url, _b64) in enumerate(encoded_images):
+            s = scores_list[i] if i < len(scores_list) else "?"
+            r = reasons_list[i] if i < len(reasons_list) else ""
+            parts.append(f"[{s}] {url[-40:]}: {str(r)[:80]}")
+        feedback = f"Vision QA avg={avg_score:.0f}, overall={overall}. " + "; ".join(parts[:3])
+
+        # Approval: the average per-image score must clear the threshold.
+        passed = avg_score >= pass_threshold
+
+        return ReviewerResult(
+            reviewer="image_relevance",
+            approved=passed,
+            score=float(overall),
+            feedback=feedback[:500],
+            provider="vision_gate",
+        )
+
+    async def _check_rendered_preview(
+        self, title: str, topic: str, preview_url: str
+    ) -> ReviewerResult | None:
+        """Gate: does the rendered preview page look like a real blog post?
+
+        Captures a screenshot of ``preview_url`` via headless chromium
+        and sends it to the vision model for a holistic layout/quality
+        check. Catches issues that no text-only QA can see: overflowing
+        tables, missing CSS, broken images, empty sections, mangled
+        blockquotes, and general "this looks amateur" vibes.
+
+        Opt-in via qa_preview_screenshot_enabled (default false). The
+        reviewer returns None — skipped, no veto — when the flag is off,
+        when Playwright isn't installed, when the screenshot fails, or
+        when the vision model is unreachable.
+
+        Settings:
+            qa_preview_screenshot_enabled  — default "false"
+            qa_preview_vision_model        — default "qwen3-vl:30b"
+            qa_preview_pass_threshold      — default 70 (min score)
+            qa_preview_viewport_width      — default 1280
+            qa_preview_viewport_height     — default 1024
+        """
+        import asyncio
+        import base64
+        import json
+        import re
+
+        enabled = False
+        model = "qwen3-vl:30b"
+        pass_threshold = 70
+        viewport_width = 1280
+        viewport_height = 1024
+        if self.settings:
+            try:
+                enabled = str(
+                    await self.settings.get("qa_preview_screenshot_enabled") or "false"
+                ).lower() == "true"
+                model = (
+                    await self.settings.get("qa_preview_vision_model") or model
+                )
+                model = model.removeprefix("ollama/")
+                pass_threshold = int(
+                    await self.settings.get("qa_preview_pass_threshold") or 70
+                )
+                viewport_width = int(
+                    await self.settings.get("qa_preview_viewport_width") or 1280
+                )
+                viewport_height = int(
+                    await self.settings.get("qa_preview_viewport_height") or 1024
+                )
+            except Exception:
+                pass
+
+        if not enabled or not preview_url:
+            return None
+
+        try:
+            from services.preview_screenshot import capture_preview_screenshot
+        except Exception as e:
+            logger.debug("[PREVIEW_QA] screenshot service import failed: %s", e)
+            return None
+
+        png_bytes = await capture_preview_screenshot(
+            preview_url,
+            viewport_width=viewport_width,
+            viewport_height=viewport_height,
+            full_page=True,
+        )
+        if not png_bytes:
+            return None
+
+        b64 = base64.b64encode(png_bytes).decode("ascii")
+
+        prompt = (
+            "You are the final visual reviewer for a blog post before it goes "
+            "live. The attached image is a full-page screenshot of the post "
+            "as it will appear to readers.\n\n"
+            f"TITLE: {title}\n"
+            f"TOPIC: {topic}\n\n"
+            "Rate 0-100 how professional and readable the rendered page looks. "
+            "Deductions for:\n"
+            "  - Broken or missing images (placeholder icons, alt text showing)\n"
+            "  - Layout problems (overflowing tables, code blocks spilling outside the container)\n"
+            "  - Empty or near-empty sections\n"
+            "  - Mangled HTML (raw tags visible, unclosed quotes, escaped entities)\n"
+            "  - Visually unbalanced pages (a wall of text with no breaks)\n"
+            "  - Anything that would make a reader bounce in 3 seconds\n\n"
+            "A clean, professional post scores 80+. A post with any ONE serious "
+            "visual defect scores below 60.\n\n"
+            "Respond with ONLY valid JSON:\n"
+            '{"score": int, "approved": true/false, "issues": ["specific visual problem 1", ...]}'
+        )
+
+        try:
+            import httpx
+        except Exception:
+            return None
+
+        try:
+            async with httpx.AsyncClient(
+                timeout=httpx.Timeout(180.0, connect=5.0)
+            ) as client:
+                payload = {
+                    "model": model,
+                    "stream": False,
+                    "messages": [
+                        {
+                            "role": "user",
+                            "content": prompt,
+                            "images": [b64],
+                        }
+                    ],
+                    "options": {"temperature": 0.2, "num_predict": 500},
+                }
+                resp = await asyncio.wait_for(
+                    client.post(
+                        "http://host.docker.internal:11434/api/chat",
+                        json=payload,
+                    ),
+                    timeout=200,
+                )
+                if resp.status_code != 200:
+                    logger.warning(
+                        "[PREVIEW_QA] ollama returned HTTP %d: %s",
+                        resp.status_code, resp.text[:200],
+                    )
+                    return None
+                data = resp.json()
+                text = data.get("message", {}).get("content", "")
+        except Exception as e:
+            logger.warning("[PREVIEW_QA] ollama call failed (non-critical): %s", e)
+            return None
+
+        if not text:
+            return None
+
+        # Parse JSON
+        json_text = text
+        if "```" in text:
+            m = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", text, re.DOTALL)
+            if m:
+                json_text = m.group(1)
+        try:
+            parsed = json.loads(json_text)
+        except json.JSONDecodeError:
+            m = re.search(r"\{[^{}]*\"score\".*?\}", text, re.DOTALL)
+            if not m:
+                logger.warning("[PREVIEW_QA] unparseable response: %s", text[:200])
+                return None
+            try:
+                parsed = json.loads(m.group(0))
+            except json.JSONDecodeError:
+                return None
+
+        try:
+            score = float(parsed.get("score", 0))
+        except Exception:
+            return None
+        issues = parsed.get("issues") or []
+        if not isinstance(issues, list):
+            issues = [str(issues)]
+        passed = score >= pass_threshold and (
+            bool(parsed.get("approved", True)) if "approved" in parsed else True
+        )
+
+        feedback_parts = [f"Preview screenshot QA: {int(score)}/100"]
+        if issues:
+            feedback_parts.append(
+                "Issues: " + "; ".join(str(i)[:60] for i in issues[:3])
+            )
+        feedback = " — ".join(feedback_parts)[:500]
+
+        return ReviewerResult(
+            reviewer="rendered_preview",
+            approved=passed,
+            score=score,
+            feedback=feedback,
+            provider="vision_gate",
         )
 
     # _review_with_gemini removed — Ollama-only policy

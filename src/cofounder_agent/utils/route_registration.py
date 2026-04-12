@@ -5,7 +5,7 @@ Handles registration of route modules with the FastAPI application.
 Provides dependency injection of database service to route modules.
 
 Deployment modes (controlled by DEPLOYMENT_MODE env var):
-- coordinator (default): Railway cloud — minimal read-only API for Vercel frontend
+- coordinator (default): cloud — minimal read-only API for Vercel frontend
 - worker: Local PC — heavy compute, all write operations, admin APIs
 
 Coordinator routes (public site only — least privilege):
@@ -38,7 +38,7 @@ logger = get_logger(__name__)
 # path /api/tasks/pending-approval is matched before the wildcard /{task_id}.
 # ---------------------------------------------------------------------------
 
-# Routes for coordinator mode (Railway cloud — minimal read-only for Vercel)
+# Routes for coordinator mode (cloud — minimal read-only for Vercel)
 # LEAST PRIVILEGE: only endpoints the public site actually calls
 _COORDINATOR_ROUTES = [
     ("routes.cms_routes", "router", "cms_router", "CMS (posts, categories, tags, search, beacon)"),
@@ -59,6 +59,7 @@ _WORKER_ROUTES = [
     ("routes.video_routes", "router", "video_router", "video episodes & generation"),
     ("routes.settings_routes", "router", "settings_router", "settings read/write"),
     ("routes.metrics_routes", "metrics_router", "metrics_router", "metrics & analytics"),
+    ("routes.pipeline_events_routes", "router", "pipeline_events_router", "pipeline events observability (/api/pipeline, /pipeline)"),
 ]
 
 # Backward-compatible alias: defaults to coordinator manifest
@@ -67,8 +68,8 @@ _ROUTE_MANIFEST = _COORDINATOR_ROUTES
 def register_all_routes(
     app: FastAPI,
     deployment_mode: str = "coordinator",
-    database_service: Optional[Any] = None,
-) -> Dict[str, bool]:
+    database_service: Any | None = None,
+) -> dict[str, bool]:
     """
     Register route routers with the FastAPI application based on deployment mode.
 
@@ -91,7 +92,7 @@ def register_all_routes(
         len(manifest),
     )
 
-    status: Dict[str, bool] = {}
+    status: dict[str, bool] = {}
 
     # Routes that are intentionally absent (module removed)
     # sample_upload_routes.py removed — functionality moved to writing_style_routes.py

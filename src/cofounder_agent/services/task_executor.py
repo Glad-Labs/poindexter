@@ -2,10 +2,16 @@
 
 import asyncio
 import json
-from services.logger_config import get_logger
+
+# Local OpenClaw notification — worker sends messages through the local gateway
+import os as _os
 import time
 from datetime import datetime, timezone
 from typing import Any, Dict, Optional
+
+import httpx as _httpx
+
+from services.logger_config import get_logger
 
 # Import AI content generator for fallback
 from .ai_content_generator import AIContentGenerator
@@ -13,10 +19,6 @@ from .error_handler import ServiceError
 from .quality_service import QualityAssessment, UnifiedQualityService
 from .usage_tracker import get_usage_tracker
 from .webhook_delivery_service import emit_webhook_event
-
-# Local OpenClaw notification — worker sends messages through the local gateway
-import os as _os
-import httpx as _httpx
 
 # Telegram notifications now routed through OpenClaw gateway (no direct bot token needed)
 
@@ -106,14 +108,14 @@ class TaskExecutor:
         self.published_count = 0
         self._processor_task = None
         self.usage_tracker = get_usage_tracker()  # Initialize usage tracking
-        self.critique_loop: Optional[Any] = (
+        self.critique_loop: Any | None = (
             None  # Optional critique loop (not wired in current version)
         )
-        self.last_poll_at: Optional[float] = None  # monotonic timestamp of last poll
+        self.last_poll_at: float | None = None  # monotonic timestamp of last poll
         self._poll_cycle: int = 0  # incremented each loop iteration
         # Monotonic timestamp of the last time a task was picked up for processing.
         # Used to detect executor stalls (issue #841).
-        self._last_task_started_at: Optional[float] = None
+        self._last_task_started_at: float | None = None
         # How long (seconds) the queue may have pending tasks without any being
         # picked up before we fire a CRITICAL alert.
         self._IDLE_ALERT_THRESHOLD_S: int = 300  # 5 minutes
@@ -329,7 +331,7 @@ class TaskExecutor:
             self.task_count, self.success_count, self.error_count,
         )
 
-    async def _process_single_task(self, task: Dict[str, Any]):
+    async def _process_single_task(self, task: dict[str, Any]):
         """Process a single task through the pipeline"""
         task_id = task.get("id") or task.get("task_id")
         if not task_id:
@@ -363,9 +365,25 @@ class TaskExecutor:
             # Pre-generation brand relevance check — reject off-topic before wasting GPU
             from services.topic_discovery import TopicDiscovery
             if topic and not TopicDiscovery._is_brand_relevant(topic):
+                _reason = (
+                    f"Off-brand: topic '{topic[:80]}' did not match any keyword in "
+                    f"TopicDiscovery._BRAND_KEYWORDS. Add the relevant niche keyword "
+                    f"to the whitelist (topic_discovery.py) or to the 'brand_keywords' "
+                    f"app_settings key if this topic should have passed."
+                )
                 logger.info("[TASK_SINGLE] Rejecting off-brand topic: %s", topic[:60])
+                # Populate BOTH error_message and result.reason so the
+                # approval UI, MCP list_tasks, and any downstream log
+                # scraper sees WHY the task was rejected — previously
+                # only result.reason was set and error_message was
+                # empty, which looked like a silent cancel.
                 await self.database_service.update_task(
-                    task_id=task_id, updates={"status": "rejected", "result": '{"reason": "Off-topic: not relevant to brand"}'}
+                    task_id=task_id,
+                    updates={
+                        "status": "rejected",
+                        "error_message": _reason,
+                        "result": '{"reason": "Off-topic: not relevant to brand"}',
+                    },
                 )
                 return
 
@@ -528,8 +546,71 @@ class TaskExecutor:
                     except Exception:
                         logger.debug("[PREVIEW] Failed to create preview token", exc_info=True)
 
+                    # Final visual QA: screenshot the rendered preview and
+                    # run it through the vision model. Only fires when
+                    # qa_preview_screenshot_enabled is true in app_settings
+                    # (default false — opt-in). Result is stored on task
+                    # metadata and surfaced in the approval notification
+                    # so Matt sees it before reviewing.
+                    preview_qa_note = ""
+                    if preview_url:
+                        try:
+                            from services.container import get_service
+                            from services.multi_model_qa import MultiModelQA
+
+                            _settings_svc = get_service("settings")
+                            # Resolve preview URL to one reachable from
+                            # inside the worker container. The external
+                            # preview_base_url may be a Tailscale hostname
+                            # that isn't resolvable here.
+                            _internal_preview_url = f"http://localhost:8002/preview/{preview_token}"
+
+                            _pqa = MultiModelQA(
+                                pool=self.database_service.pool,
+                                settings_service=_settings_svc,
+                            )
+                            _pqa_review = await _pqa._check_rendered_preview(
+                                title=topic,
+                                topic=topic,
+                                preview_url=_internal_preview_url,
+                            )
+                            if _pqa_review is not None:
+                                preview_qa_note = (
+                                    f"Visual QA: {int(_pqa_review.score)}/100 — "
+                                    + _pqa_review.feedback[:200]
+                                )
+                                try:
+                                    await pool.execute(
+                                        """UPDATE content_tasks
+                                           SET metadata = COALESCE(metadata, '{}'::jsonb)
+                                               || jsonb_build_object(
+                                                   'preview_qa_score', $1::numeric,
+                                                   'preview_qa_approved', $2::boolean,
+                                                   'preview_qa_feedback', $3::text
+                                               )
+                                           WHERE task_id = $4""",
+                                        float(_pqa_review.score),
+                                        bool(_pqa_review.approved),
+                                        _pqa_review.feedback[:500],
+                                        task_id,
+                                    )
+                                except Exception as _persist_err:
+                                    logger.debug(
+                                        "[PREVIEW_QA] persist failed: %s", _persist_err
+                                    )
+                                logger.info(
+                                    "[PREVIEW_QA] Task %s visual score=%s approved=%s",
+                                    task_id[:8], _pqa_review.score, _pqa_review.approved,
+                                )
+                        except Exception as _vqa_err:
+                            logger.debug(
+                                "[PREVIEW_QA] skipped (non-critical): %s", _vqa_err
+                            )
+
                     msg = f"Awaiting approval: \"{topic}\"\n"
                     msg += f"Score: {quality_score:.0f}/100\n"
+                    if preview_qa_note:
+                        msg += preview_qa_note + "\n"
                     if preview_url:
                         msg += f"Preview: {preview_url}\n"
                     msg += f"Approve: /approve-post {task_id[:8]}"
@@ -793,12 +874,12 @@ class TaskExecutor:
         except Exception:
             logger.warning("[AUTO_RETRY] Auto-retry sweep failed", exc_info=True)
 
-    def get_stats(self) -> Dict[str, Any]:
+    def get_stats(self) -> dict[str, Any]:
         """Get executor statistics"""
-        last_poll_age: Optional[float] = None
+        last_poll_age: float | None = None
         if self.last_poll_at is not None:
             last_poll_age = time.monotonic() - self.last_poll_at
-        last_task_age: Optional[float] = None
+        last_task_age: float | None = None
         if self._last_task_started_at is not None:
             last_task_age = time.monotonic() - self._last_task_started_at
         return {

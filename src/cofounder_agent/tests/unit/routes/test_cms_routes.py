@@ -386,3 +386,579 @@ class TestCmsStatus:
         body = resp.text
         # The raw exception message must NOT appear in the response
         assert "SECRET_DB_PASSWORD_EXPOSED" not in body
+
+
+# ---------------------------------------------------------------------------
+# convert_markdown_to_html — pure helper
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.unit
+class TestConvertMarkdownToHtml:
+    def test_empty_returns_empty(self):
+        from routes.cms_routes import convert_markdown_to_html
+        assert convert_markdown_to_html("") == ""
+
+    def test_none_returns_empty(self):
+        from routes.cms_routes import convert_markdown_to_html
+        assert convert_markdown_to_html(None) == ""  # type: ignore[arg-type]
+
+    def test_headings_convert_to_h_tags(self):
+        from routes.cms_routes import convert_markdown_to_html
+        html = convert_markdown_to_html("# Title\n\nParagraph.")
+        assert "<h1>" in html and "</h1>" in html
+        assert "Title" in html
+        assert "<p>" in html
+
+    def test_bold_and_italic(self):
+        from routes.cms_routes import convert_markdown_to_html
+        html = convert_markdown_to_html("**bold** and *italic*.")
+        assert "<strong>" in html or "<b>" in html
+        assert "<em>" in html or "<i>" in html
+
+    def test_code_fence(self):
+        from routes.cms_routes import convert_markdown_to_html
+        html = convert_markdown_to_html("```python\nprint('hi')\n```")
+        assert "<code" in html or "<pre" in html
+
+    def test_already_html_passed_through(self):
+        """Content starting with a tag is treated as already-HTML."""
+        from routes.cms_routes import convert_markdown_to_html
+        already_html = "<article><p>Hello</p></article>"
+        result = convert_markdown_to_html(already_html)
+        assert result == already_html
+
+    def test_comment_block_not_treated_as_html(self):
+        """Content starting with <![ is markdown (CDATA), not HTML."""
+        from routes.cms_routes import convert_markdown_to_html
+        # This should still get markdown processing because it starts with <!
+        content = "<![CDATA[stuff]]> after the cdata"
+        result = convert_markdown_to_html(content)
+        # Result should be processed (though CDATA may be kept as-is)
+        assert result is not None
+
+    def test_lists_convert(self):
+        from routes.cms_routes import convert_markdown_to_html
+        html = convert_markdown_to_html("- item one\n- item two\n- item three")
+        assert "<ul>" in html
+        assert "<li>" in html
+
+    def test_error_falls_back_to_original(self):
+        """If markdown library raises, return the raw content unchanged."""
+        from unittest.mock import patch
+        from routes.cms_routes import convert_markdown_to_html
+        with patch("markdown.markdown", side_effect=RuntimeError("parser broke")):
+            result = convert_markdown_to_html("# Title\n\nBody.")
+        assert result == "# Title\n\nBody."
+
+
+# ---------------------------------------------------------------------------
+# generate_excerpt_from_content
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.unit
+class TestGenerateExcerpt:
+    def test_empty_returns_empty(self):
+        from routes.cms_routes import generate_excerpt_from_content
+        assert generate_excerpt_from_content("") == ""
+
+    def test_skips_headers(self):
+        from routes.cms_routes import generate_excerpt_from_content
+        content = "# Main Heading\n\n## Subheading\n\nActual content goes here."
+        excerpt = generate_excerpt_from_content(content)
+        assert "Main Heading" not in excerpt
+        assert "Actual content" in excerpt
+
+    def test_respects_length_limit(self):
+        from routes.cms_routes import generate_excerpt_from_content
+        long_content = "word " * 200
+        excerpt = generate_excerpt_from_content(long_content, length=100)
+        assert len(excerpt) <= 110  # allow for ellipsis padding
+
+    def test_adds_ellipsis_when_truncated(self):
+        from routes.cms_routes import generate_excerpt_from_content
+        long = "This is a long paragraph that should definitely exceed the limit. " * 5
+        excerpt = generate_excerpt_from_content(long, length=80)
+        assert excerpt.endswith("...")
+
+    def test_no_ellipsis_when_short(self):
+        from routes.cms_routes import generate_excerpt_from_content
+        short = "Just a brief sentence."
+        excerpt = generate_excerpt_from_content(short, length=200)
+        assert not excerpt.endswith("...")
+
+    def test_removes_markdown_brackets(self):
+        from routes.cms_routes import generate_excerpt_from_content
+        content = "See [this link](https://example.com) for details."
+        excerpt = generate_excerpt_from_content(content)
+        assert "[" not in excerpt
+        assert "]" not in excerpt
+        # Parens also stripped
+        assert "(" not in excerpt
+
+    def test_removes_backticks(self):
+        from routes.cms_routes import generate_excerpt_from_content
+        content = "Use `pip install foo` to install."
+        excerpt = generate_excerpt_from_content(content)
+        assert "`" not in excerpt
+
+
+# ---------------------------------------------------------------------------
+# map_featured_image_to_coverimage
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.unit
+class TestMapFeaturedImageToCoverimage:
+    def test_adds_coverimage_when_featured_set(self):
+        from routes.cms_routes import map_featured_image_to_coverimage
+        post = {"title": "My Post", "featured_image_url": "https://img/hero.jpg"}
+        result = map_featured_image_to_coverimage(post)
+        assert result["coverImage"] is not None
+        assert result["coverImage"]["data"]["attributes"]["url"] == "https://img/hero.jpg"
+
+    def test_alt_text_includes_title(self):
+        from routes.cms_routes import map_featured_image_to_coverimage
+        post = {"title": "My Post", "featured_image_url": "https://img/x.jpg"}
+        result = map_featured_image_to_coverimage(post)
+        alt = result["coverImage"]["data"]["attributes"]["alternativeText"]
+        assert "My Post" in alt
+
+    def test_no_image_returns_null_coverimage(self):
+        from routes.cms_routes import map_featured_image_to_coverimage
+        post = {"title": "Post", "featured_image_url": None}
+        result = map_featured_image_to_coverimage(post)
+        assert result["coverImage"] is None
+
+    def test_empty_string_returns_null(self):
+        from routes.cms_routes import map_featured_image_to_coverimage
+        post = {"title": "Post", "featured_image_url": ""}
+        result = map_featured_image_to_coverimage(post)
+        assert result["coverImage"] is None
+
+    def test_missing_title_uses_fallback_alt(self):
+        from routes.cms_routes import map_featured_image_to_coverimage
+        post = {"featured_image_url": "https://img/x.jpg"}
+        result = map_featured_image_to_coverimage(post)
+        alt = result["coverImage"]["data"]["attributes"]["alternativeText"]
+        assert "post" in alt.lower()
+
+    def test_returns_same_dict_mutated(self):
+        from routes.cms_routes import map_featured_image_to_coverimage
+        post = {"title": "P", "featured_image_url": "https://img/x.jpg"}
+        result = map_featured_image_to_coverimage(post)
+        assert result is post  # same dict, mutated in place
+
+
+# ---------------------------------------------------------------------------
+# PATCH /api/posts/{post_id} — update_post
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.unit
+class TestUpdatePost:
+    def test_success_returns_200(self):
+        conn = MagicMock()
+        conn.execute = AsyncMock(return_value="UPDATE 1")
+        cm = MagicMock()
+        cm.__aenter__ = AsyncMock(return_value=conn)
+        cm.__aexit__ = AsyncMock(return_value=None)
+        pool = MagicMock()
+        pool.acquire = MagicMock(return_value=cm)
+
+        with patch("routes.cms_routes.get_db_pool", new=AsyncMock(return_value=pool)):
+            client = TestClient(_build_app())
+            resp = client.patch(
+                "/api/posts/post-001",
+                json={"title": "New Title", "content": "New body"},
+                headers={"Authorization": "Bearer test-token"},
+            )
+
+        assert resp.status_code == 200
+        assert resp.json()["success"] is True
+
+    def test_no_valid_fields_returns_400(self):
+        with patch("routes.cms_routes.get_db_pool", new=AsyncMock(return_value=MagicMock())):
+            client = TestClient(_build_app())
+            resp = client.patch(
+                "/api/posts/post-001",
+                json={"bogus_field": "value"},
+                headers={"Authorization": "Bearer test-token"},
+            )
+        assert resp.status_code == 400
+        assert "No valid fields" in resp.json()["detail"]
+
+    def test_post_not_found_returns_404(self):
+        conn = MagicMock()
+        conn.execute = AsyncMock(return_value="UPDATE 0")
+        cm = MagicMock()
+        cm.__aenter__ = AsyncMock(return_value=conn)
+        cm.__aexit__ = AsyncMock(return_value=None)
+        pool = MagicMock()
+        pool.acquire = MagicMock(return_value=cm)
+
+        with patch("routes.cms_routes.get_db_pool", new=AsyncMock(return_value=pool)):
+            client = TestClient(_build_app())
+            resp = client.patch(
+                "/api/posts/missing-id",
+                json={"title": "x"},
+                headers={"Authorization": "Bearer test-token"},
+            )
+        assert resp.status_code == 404
+
+    def test_invalid_published_at_returns_400(self):
+        with patch("routes.cms_routes.get_db_pool", new=AsyncMock(return_value=MagicMock())):
+            client = TestClient(_build_app())
+            resp = client.patch(
+                "/api/posts/post-001",
+                json={"title": "x", "published_at": "not-a-date"},
+                headers={"Authorization": "Bearer test-token"},
+            )
+        assert resp.status_code == 400
+        assert "ISO 8601" in resp.json()["detail"]
+
+    def test_scheduled_without_published_at_returns_400(self):
+        with patch("routes.cms_routes.get_db_pool", new=AsyncMock(return_value=MagicMock())):
+            client = TestClient(_build_app())
+            resp = client.patch(
+                "/api/posts/post-001",
+                json={"status": "scheduled"},
+                headers={"Authorization": "Bearer test-token"},
+            )
+        assert resp.status_code == 400
+        assert "published_at is required" in resp.json()["detail"]
+
+    def test_scheduled_with_past_date_returns_400(self):
+        with patch("routes.cms_routes.get_db_pool", new=AsyncMock(return_value=MagicMock())):
+            client = TestClient(_build_app())
+            resp = client.patch(
+                "/api/posts/post-001",
+                json={
+                    "status": "scheduled",
+                    "published_at": "2020-01-01T00:00:00Z",
+                },
+                headers={"Authorization": "Bearer test-token"},
+            )
+        assert resp.status_code == 400
+        assert "future" in resp.json()["detail"]
+
+    def test_scheduled_with_future_date_succeeds(self):
+        conn = MagicMock()
+        conn.execute = AsyncMock(return_value="UPDATE 1")
+        cm = MagicMock()
+        cm.__aenter__ = AsyncMock(return_value=conn)
+        cm.__aexit__ = AsyncMock(return_value=None)
+        pool = MagicMock()
+        pool.acquire = MagicMock(return_value=cm)
+
+        with patch("routes.cms_routes.get_db_pool", new=AsyncMock(return_value=pool)):
+            client = TestClient(_build_app())
+            resp = client.patch(
+                "/api/posts/post-001",
+                json={
+                    "status": "scheduled",
+                    "published_at": "2099-01-01T00:00:00Z",
+                },
+                headers={"Authorization": "Bearer test-token"},
+            )
+        assert resp.status_code == 200
+
+    def test_z_suffix_normalized_to_utc(self):
+        """ISO dates ending in Z should be accepted."""
+        conn = MagicMock()
+        conn.execute = AsyncMock(return_value="UPDATE 1")
+        cm = MagicMock()
+        cm.__aenter__ = AsyncMock(return_value=conn)
+        cm.__aexit__ = AsyncMock(return_value=None)
+        pool = MagicMock()
+        pool.acquire = MagicMock(return_value=cm)
+
+        with patch("routes.cms_routes.get_db_pool", new=AsyncMock(return_value=pool)):
+            client = TestClient(_build_app())
+            resp = client.patch(
+                "/api/posts/post-001",
+                json={"published_at": "2099-06-15T12:00:00Z", "title": "x"},
+                headers={"Authorization": "Bearer test-token"},
+            )
+        assert resp.status_code == 200
+
+    def test_filters_out_disallowed_fields(self):
+        """Fields not in the allowed set get dropped before SQL."""
+        conn = MagicMock()
+        conn.execute = AsyncMock(return_value="UPDATE 1")
+        cm = MagicMock()
+        cm.__aenter__ = AsyncMock(return_value=conn)
+        cm.__aexit__ = AsyncMock(return_value=None)
+        pool = MagicMock()
+        pool.acquire = MagicMock(return_value=cm)
+
+        with patch("routes.cms_routes.get_db_pool", new=AsyncMock(return_value=pool)):
+            client = TestClient(_build_app())
+            resp = client.patch(
+                "/api/posts/post-001",
+                json={
+                    "title": "x",
+                    "admin_override": "bypass",  # not in allowed list
+                    "deleted_at": "now",  # not in allowed list
+                },
+                headers={"Authorization": "Bearer test-token"},
+            )
+        assert resp.status_code == 200
+        # The UPDATE SQL should not mention admin_override or deleted_at
+        sql_arg = conn.execute.await_args.args[0]
+        assert "admin_override" not in sql_arg
+        assert "deleted_at" not in sql_arg
+
+
+# ---------------------------------------------------------------------------
+# DELETE /api/posts/{post_id} — delete_post
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.unit
+class TestDeletePost:
+    def test_success_returns_204(self):
+        conn = MagicMock()
+        conn.execute = AsyncMock(return_value="DELETE 1")
+        cm = MagicMock()
+        cm.__aenter__ = AsyncMock(return_value=conn)
+        cm.__aexit__ = AsyncMock(return_value=None)
+        pool = MagicMock()
+        pool.acquire = MagicMock(return_value=cm)
+
+        with patch("routes.cms_routes.get_db_pool", new=AsyncMock(return_value=pool)):
+            client = TestClient(_build_app())
+            resp = client.delete(
+                "/api/posts/post-001",
+                headers={"Authorization": "Bearer test-token"},
+            )
+
+        assert resp.status_code == 204
+
+    def test_not_found_returns_404(self):
+        conn = MagicMock()
+        conn.execute = AsyncMock(return_value="DELETE 0")
+        cm = MagicMock()
+        cm.__aenter__ = AsyncMock(return_value=conn)
+        cm.__aexit__ = AsyncMock(return_value=None)
+        pool = MagicMock()
+        pool.acquire = MagicMock(return_value=cm)
+
+        with patch("routes.cms_routes.get_db_pool", new=AsyncMock(return_value=pool)):
+            client = TestClient(_build_app())
+            resp = client.delete(
+                "/api/posts/missing-id",
+                headers={"Authorization": "Bearer test-token"},
+            )
+        assert resp.status_code == 404
+
+    def test_delete_uses_id_param(self):
+        """Verify the SQL uses the post_id from the URL."""
+        conn = MagicMock()
+        conn.execute = AsyncMock(return_value="DELETE 1")
+        cm = MagicMock()
+        cm.__aenter__ = AsyncMock(return_value=conn)
+        cm.__aexit__ = AsyncMock(return_value=None)
+        pool = MagicMock()
+        pool.acquire = MagicMock(return_value=cm)
+
+        with patch("routes.cms_routes.get_db_pool", new=AsyncMock(return_value=pool)):
+            client = TestClient(_build_app())
+            client.delete(
+                "/api/posts/abc-123",
+                headers={"Authorization": "Bearer test-token"},
+            )
+
+        args = conn.execute.await_args.args
+        assert "DELETE FROM posts" in args[0]
+        assert args[1] == "abc-123"
+
+
+# ---------------------------------------------------------------------------
+# GET /api/categories/{slug} — get_category_by_slug
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.unit
+class TestGetCategoryBySlug:
+    def test_success_returns_category(self):
+        conn = MagicMock()
+        conn.fetchrow = AsyncMock(return_value={
+            "id": "cat-1",
+            "name": "Tech",
+            "slug": "tech",
+            "description": "Tech stuff",
+            "created_at": NOW,
+            "updated_at": NOW,
+        })
+        cm = MagicMock()
+        cm.__aenter__ = AsyncMock(return_value=conn)
+        cm.__aexit__ = AsyncMock(return_value=None)
+        pool = MagicMock()
+        pool.acquire = MagicMock(return_value=cm)
+
+        with patch("routes.cms_routes.get_db_pool", new=AsyncMock(return_value=pool)):
+            client = TestClient(_build_app())
+            resp = client.get("/api/categories/tech")
+
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["data"]["slug"] == "tech"
+        assert body["data"]["name"] == "Tech"
+
+    def test_not_found_returns_404(self):
+        conn = MagicMock()
+        conn.fetchrow = AsyncMock(return_value=None)
+        cm = MagicMock()
+        cm.__aenter__ = AsyncMock(return_value=conn)
+        cm.__aexit__ = AsyncMock(return_value=None)
+        pool = MagicMock()
+        pool.acquire = MagicMock(return_value=cm)
+
+        with patch("routes.cms_routes.get_db_pool", new=AsyncMock(return_value=pool)):
+            client = TestClient(_build_app())
+            resp = client.get("/api/categories/missing")
+        assert resp.status_code == 404
+
+    def test_timestamps_isoformatted(self):
+        conn = MagicMock()
+        conn.fetchrow = AsyncMock(return_value={
+            "id": "c1", "name": "T", "slug": "t",
+            "description": None, "created_at": NOW, "updated_at": NOW,
+        })
+        cm = MagicMock()
+        cm.__aenter__ = AsyncMock(return_value=conn)
+        cm.__aexit__ = AsyncMock(return_value=None)
+        pool = MagicMock()
+        pool.acquire = MagicMock(return_value=cm)
+
+        with patch("routes.cms_routes.get_db_pool", new=AsyncMock(return_value=pool)):
+            client = TestClient(_build_app())
+            data = client.get("/api/categories/t").json()
+
+        # Timestamps should be ISO format strings
+        assert isinstance(data["data"]["created_at"], str)
+        assert "T" in data["data"]["created_at"]
+
+    def test_null_timestamps_become_none(self):
+        conn = MagicMock()
+        conn.fetchrow = AsyncMock(return_value={
+            "id": "c1", "name": "T", "slug": "t",
+            "description": None, "created_at": None, "updated_at": None,
+        })
+        cm = MagicMock()
+        cm.__aenter__ = AsyncMock(return_value=conn)
+        cm.__aexit__ = AsyncMock(return_value=None)
+        pool = MagicMock()
+        pool.acquire = MagicMock(return_value=cm)
+
+        with patch("routes.cms_routes.get_db_pool", new=AsyncMock(return_value=pool)):
+            client = TestClient(_build_app())
+            data = client.get("/api/categories/t").json()
+
+        assert data["data"]["created_at"] is None
+        assert data["data"]["updated_at"] is None
+
+
+# ---------------------------------------------------------------------------
+# POST /api/track/view — track_page_view
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.unit
+class TestTrackPageView:
+    def test_valid_path_returns_204(self):
+        conn = MagicMock()
+        conn.execute = AsyncMock()
+        cm = MagicMock()
+        cm.__aenter__ = AsyncMock(return_value=conn)
+        cm.__aexit__ = AsyncMock(return_value=None)
+        pool = MagicMock()
+        pool.acquire = MagicMock(return_value=cm)
+
+        with patch("routes.cms_routes.get_db_pool", new=AsyncMock(return_value=pool)):
+            client = TestClient(_build_app())
+            resp = client.post("/api/track/view", json={
+                "path": "/posts/my-slug",
+                "slug": "my-slug",
+                "referrer": "https://google.com",
+            })
+
+        assert resp.status_code == 204
+
+    def test_empty_path_still_returns_204_but_skips_db(self):
+        """Empty path is a no-op early return."""
+        pool_mock = AsyncMock()
+        with patch("routes.cms_routes.get_db_pool", new=pool_mock):
+            client = TestClient(_build_app())
+            resp = client.post("/api/track/view", json={"path": ""})
+
+        assert resp.status_code == 204
+        # get_db_pool should NOT have been called since we bailed early
+        pool_mock.assert_not_called()
+
+    def test_no_auth_required(self):
+        """track_page_view should be callable without Authorization header."""
+        conn = MagicMock()
+        conn.execute = AsyncMock()
+        cm = MagicMock()
+        cm.__aenter__ = AsyncMock(return_value=conn)
+        cm.__aexit__ = AsyncMock(return_value=None)
+        pool = MagicMock()
+        pool.acquire = MagicMock(return_value=cm)
+
+        with patch("routes.cms_routes.get_db_pool", new=AsyncMock(return_value=pool)):
+            client = TestClient(_build_app())
+            resp = client.post("/api/track/view", json={"path": "/posts/x"})
+        # 204 = success, no auth challenge
+        assert resp.status_code == 204
+
+    def test_db_failure_is_non_fatal(self):
+        """Page view tracking failures must not crash the endpoint."""
+        pool_mock = AsyncMock(side_effect=RuntimeError("DB down"))
+        with patch("routes.cms_routes.get_db_pool", new=pool_mock):
+            client = TestClient(_build_app())
+            resp = client.post("/api/track/view", json={"path": "/posts/x"})
+        assert resp.status_code == 204
+
+    def test_long_path_truncated(self):
+        """Paths longer than 500 chars get truncated, not rejected."""
+        conn = MagicMock()
+        conn.execute = AsyncMock()
+        cm = MagicMock()
+        cm.__aenter__ = AsyncMock(return_value=conn)
+        cm.__aexit__ = AsyncMock(return_value=None)
+        pool = MagicMock()
+        pool.acquire = MagicMock(return_value=cm)
+
+        with patch("routes.cms_routes.get_db_pool", new=AsyncMock(return_value=pool)):
+            client = TestClient(_build_app())
+            long_path = "/posts/" + "x" * 1000
+            resp = client.post("/api/track/view", json={"path": long_path, "slug": "x"})
+
+        assert resp.status_code == 204
+        # First INSERT gets the truncated path
+        first_call = conn.execute.await_args_list[0]
+        stored_path = first_call.args[1]
+        assert len(stored_path) <= 500
+
+    def test_slug_triggers_view_count_update(self):
+        """Non-empty slug triggers an UPDATE posts SET view_count."""
+        conn = MagicMock()
+        conn.execute = AsyncMock()
+        cm = MagicMock()
+        cm.__aenter__ = AsyncMock(return_value=conn)
+        cm.__aexit__ = AsyncMock(return_value=None)
+        pool = MagicMock()
+        pool.acquire = MagicMock(return_value=cm)
+
+        with patch("routes.cms_routes.get_db_pool", new=AsyncMock(return_value=pool)):
+            client = TestClient(_build_app())
+            client.post("/api/track/view", json={"path": "/posts/x", "slug": "x"})
+
+        # Two execute calls: INSERT page_views + UPDATE posts
+        assert conn.execute.await_count == 2
+        second_sql = conn.execute.await_args_list[1].args[0]
+        assert "UPDATE posts" in second_sql
+        assert "view_count" in second_sql

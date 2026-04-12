@@ -1,10 +1,9 @@
 """
-Glad Labs Daemon — single long-lived process that runs all background tasks.
+Poindexter Daemon — single long-lived process that runs all background tasks.
 
 Replaces separate Windows Scheduled Tasks with one process that handles:
 - Auto-publisher (every 5 minutes)
 - Content generator (every 8 hours)
-- DB sync between local and Railway prod (every 15 minutes)
 
 Run alongside the worker (which handles content generation via Ollama).
 The daemon handles the orchestration tasks that don't need GPU.
@@ -43,7 +42,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src", "cofound
 # which reconfigures the root logger. We must let that run BEFORE setting up our own handler.
 from services.content_validator import validate_content  # noqa: E402
 
-LOG_FILE = os.path.join(os.path.expanduser("~"), ".gladlabs", "daemon.log")
+LOG_FILE = os.path.join(os.path.expanduser("~"), ".poindexter", "daemon.log")
 os.makedirs(os.path.dirname(LOG_FILE), exist_ok=True)
 
 # Set up the "daemon" logger with its own file handler that won't be blown away
@@ -225,20 +224,25 @@ def generate_content(count=3):
     """Generate content tasks from topic templates."""
     import random
 
+    # NOTE: Every template must be answerable in THIRD PERSON. First-person
+    # templates ("Why I switched...", "Lessons from running X in production")
+    # push the LLM into fabricating personal experience, which the POV guard
+    # in the prompts and the validator then reject. Keep all formulations as
+    # third-person educational angles.
     TEMPLATES = [
         # Question-driven (curiosity)
         "Why {tech} Is the Secret Weapon for {domain}",
-        "What Happens When You Run {tech} on Your Own Hardware?",
-        "Is {tech} Worth It for Solo Developers in 2026?",
+        "What Happens When You Run {tech} on Your Own Hardware",
+        "Is {tech} Worth It for Solo Developers in 2026",
         "{tech} vs {alt}: The Real Trade-offs Nobody Mentions",
         # How-to / practical
         "How to Set Up {tech} for {domain} in Under an Hour",
         "The {domain} Guide to {tech}: What Actually Works",
-        "{num} Lessons From Running {tech} in Production",
-        "From Zero to {tech}: A Weekend Project That Pays Off",
-        # Opinion / insight
-        "Why I Switched From {alt} to {tech} (And Never Looked Back)",
-        "The Hidden Cost of NOT Using {tech} in Your {domain} Stack",
+        "The {num} {tech} Mistakes That Waste the Most Time",
+        "From Zero to {tech}: A Weekend Project Blueprint",
+        # Opinion / insight (third-person framings)
+        "Why Teams Are Moving From {alt} to {tech}",
+        "The Hidden Cost of NOT Using {tech} in a {domain} Stack",
         "Stop Overthinking {tech} — Here's What Matters",
         "What {domain} Gets Wrong About {tech}",
         # Comparison / decision
@@ -415,49 +419,11 @@ def run_opportunistic_task():
     logger.debug("GPU idle (%d%%) but no opportunistic work available", gpu_util)
 
 
-def run_db_sync():
-    """Bidirectional sync between local DB and Railway prod.
-
-    Push: local published posts → cloud (so Railway serves latest content)
-    Pull: cloud metrics/views/subscribers → local (so Grafana dashboards are current)
-    """
-    import asyncio as _asyncio
-
-    async def _sync():
-        from services.sync_service import SyncService
-        # Load .env so CLOUD_DATABASE_URL is available outside Docker
-        env_path = os.path.join(os.path.dirname(__file__), "..", ".env")
-        if os.path.exists(env_path):
-            with open(env_path, encoding="utf-8", errors="ignore") as f:
-                for line in f:
-                    line = line.strip()
-                    if line and not line.startswith("#") and "=" in line:
-                        k, v = line.split("=", 1)
-                        os.environ.setdefault(k.strip(), v.strip())
-        async with SyncService() as sync:
-            push = await sync.push_all_posts()
-            pull_metrics = await sync.pull_metrics()
-            pull_views = await sync.pull_page_views()
-            pull_subs = await sync.pull_newsletter_subscribers()
-            return {
-                "push": push,
-                "pull_metrics": pull_metrics,
-                "pull_views": pull_views,
-                "pull_subs": pull_subs,
-            }
-
-    try:
-        result = _asyncio.run(_sync())
-        pushed = result["push"].get("pushed", 0)
-        failed = result["push"].get("failed", 0)
-        views = result["pull_views"].get("inserted", 0)
-        subs = result["pull_subs"].get("inserted", 0)
-        logger.info("DB sync: pushed=%d (fail=%d), pulled views=%d subs=%d",
-                     pushed, failed, views, subs)
-        return result
-    except Exception as e:
-        logger.warning("DB sync error: %s", e)
-        return None
+# NOTE: run_db_sync() previously ran bidirectional sync between local Postgres
+# and a Railway-hosted cloud copy. Railway has been decommissioned — the daemon
+# no longer has a remote target to sync with. The SyncService class is kept in
+# services/ for when a new cloud target is wired up (Neon, Supabase, etc.), but
+# the daemon no longer runs sync on its schedule.
 
 
 def main():
@@ -519,15 +485,9 @@ def main():
                 logger.warning("Opportunistic task error: %s", e)
             last_opportunistic = now
 
-        # Bidirectional DB sync (local ↔ Railway prod)
+        # Periodic maintenance — run openclaw doctor to heal degraded channels
+        # (Telegram 409, WhatsApp disconnect). Cadence reuses the former sync interval.
         if now - last_sync >= _setting("sync_interval"):
-            try:
-                run_db_sync()
-            except Exception as e:
-                logger.error("DB sync error: %s", e)
-
-            # Run openclaw doctor to heal degraded channels (Telegram 409, WhatsApp disconnect)
-            # Runs alongside sync (every 15 min) since both are maintenance tasks
             try:
                 import subprocess as _sp
                 _kwargs = {"creationflags": 0x08000000} if sys.platform == "win32" else {}

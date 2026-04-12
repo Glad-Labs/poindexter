@@ -31,9 +31,11 @@ class WorkerService:
         self._running = False
         self._capabilities = {}
         self._current_task_id = None
+        # Strong ref to the heartbeat task so asyncio doesn't GC it.
+        self._heartbeat_task: asyncio.Task | None = None
 
     @property
-    def capabilities(self) -> Dict[str, Any]:
+    def capabilities(self) -> dict[str, Any]:
         """Discover local capabilities."""
         if not self._capabilities:
             caps = {
@@ -74,7 +76,9 @@ class WorkerService:
     async def start_heartbeat(self):
         """Start the heartbeat loop."""
         self._running = True
-        asyncio.create_task(self._heartbeat_loop())
+        self._heartbeat_task = asyncio.create_task(
+            self._heartbeat_loop(), name=f"heartbeat({self.worker_id})"
+        )
         logger.info("[WORKER] Heartbeat started (every %ds)", HEARTBEAT_INTERVAL)
 
     async def stop(self):
@@ -120,7 +124,7 @@ class WorkerService:
                 logger.debug("[WORKER] Heartbeat failed", exc_info=True)
             await asyncio.sleep(HEARTBEAT_INTERVAL)
 
-    async def _collect_health_metrics(self) -> Dict[str, Any]:
+    async def _collect_health_metrics(self) -> dict[str, Any]:
         """Collect current health metrics."""
         # Basic metrics — enhance with nvidia-smi for GPU util later
         return {
@@ -128,6 +132,6 @@ class WorkerService:
             "current_task": self._current_task_id,
         }
 
-    def set_current_task(self, task_id: Optional[str]):
+    def set_current_task(self, task_id: str | None):
         """Track which task is being processed."""
         self._current_task_id = task_id

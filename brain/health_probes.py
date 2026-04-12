@@ -23,9 +23,9 @@ logger = logging.getLogger("brain.probes")
 API_URL = os.getenv("API_URL", "http://localhost:8002")
 LOCAL_OLLAMA = os.getenv("OLLAMA_URL", "http://localhost:11434")
 GITEA_URL = os.getenv("GITEA_URL", "http://localhost:3001")
-GITEA_USER = os.getenv("GITEA_USER", "gladlabs")
+GITEA_USER = os.getenv("GITEA_USER", "poindexter")
 GITEA_PASS = os.getenv("GITEA_PASS", "")
-GITEA_REPO = os.getenv("GITEA_REPO", "gladlabs/glad-labs-codebase")
+GITEA_REPO = os.getenv("GITEA_REPO", "poindexter/poindexter")
 
 # Track which probe issues we've already created (avoid duplicates)
 _created_issues: set = set()
@@ -65,9 +65,6 @@ def _create_gitea_issue(probe_name: str, detail: str):
             logger.info("[PROBES] Created Gitea issue for probe '%s'", probe_name)
     except Exception as e:
         logger.debug("[PROBES] Could not create Gitea issue: %s", e)
-
-# Detect Railway environment (no local Ollama available)
-IS_RAILWAY = bool(os.getenv("RAILWAY_SERVICE_ID"))
 
 # Probe schedules (seconds between runs)
 PROBE_SCHEDULES = {
@@ -150,8 +147,6 @@ async def probe_db_ping(pool) -> dict:
 
 async def probe_ollama_models(_pool) -> dict:
     """Probe: List Ollama models — verify expected models are loaded."""
-    if IS_RAILWAY:
-        return {"ok": True, "detail": "skipped on Railway (no local Ollama)", "models": []}
     ok, result = _http_json(f"{LOCAL_OLLAMA}/api/tags", timeout=5)
     if not ok:
         return {"ok": False, "detail": f"Ollama unreachable: {result.get('error', 'unknown')}", "models": []}
@@ -194,8 +189,6 @@ async def probe_quality_score(pool) -> dict:
 
 async def probe_content_gen(_pool) -> dict:
     """Probe: Check Ollama can generate text — 1-sentence test."""
-    if IS_RAILWAY:
-        return {"ok": True, "detail": "skipped on Railway (no local Ollama)"}
     ok, result = _http_json(
         f"{LOCAL_OLLAMA}/api/generate",
         method="POST",
@@ -237,7 +230,7 @@ async def probe_affiliate_linker(pool) -> dict:
     """Probe: Check affiliate_links table has active links."""
     try:
         row = await pool.fetchrow(
-            "SELECT COUNT(*) as c FROM affiliate_links WHERE is_active = true"
+            "SELECT COUNT(*) as c FROM affiliate_links WHERE active = true"
         )
         count = row["c"] if row else 0
         return {
@@ -294,11 +287,9 @@ async def probe_image_search(_pool) -> dict:
 
 async def probe_grafana_datasources(_pool) -> dict:
     """Probe: Check all Grafana datasources can connect."""
-    if IS_RAILWAY:
-        return {"ok": True, "detail": "skipped on Railway (Grafana is local)"}
     grafana_url = os.getenv("GRAFANA_URL", "http://localhost:3000")
     grafana_user = os.getenv("GRAFANA_USER", "admin")
-    grafana_pass = os.getenv("GRAFANA_PASSWORD", "gladlabs")
+    grafana_pass = os.getenv("GRAFANA_PASSWORD", "admin")
 
     try:
         import base64
@@ -338,7 +329,7 @@ async def probe_grafana_datasources(_pool) -> dict:
 async def probe_public_site(_pool) -> dict:
     """Probe: Check the public site returns content (not just 200)."""
     try:
-        site_url = os.getenv("SITE_URL", "https://www.gladlabs.io")
+        site_url = os.getenv("SITE_URL", "http://localhost:3000")
         ok, data = _http_json(f"{site_url}/api/posts?limit=1", timeout=10)
         if not ok:
             return {"ok": False, "detail": f"API unreachable: {data.get('error', 'unknown')}"}
@@ -354,7 +345,7 @@ async def probe_public_site(_pool) -> dict:
 
 async def probe_scheduled_tasks(_pool) -> dict:
     """Probe: Check Windows scheduled tasks for failures (non-zero last result)."""
-    if IS_RAILWAY or platform.system() != "Windows":
+    if platform.system() != "Windows":
         return {"ok": True, "detail": "skipped (not Windows)"}
     try:
         # Query Poindexter scheduled tasks via schtasks
@@ -405,8 +396,6 @@ async def probe_scheduled_tasks(_pool) -> dict:
 
 async def probe_disk_space(_pool) -> dict:
     """Probe: Alert if any drive drops below 10% free space."""
-    if IS_RAILWAY:
-        return {"ok": True, "detail": "skipped on Railway (managed infra)"}
     try:
         warnings = []
         if platform.system() == "Windows":

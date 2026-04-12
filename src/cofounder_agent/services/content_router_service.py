@@ -1,9 +1,9 @@
 """Unified Content Router Service — centralized blog post generation pipeline."""
 
 import asyncio
+from typing import Any, Dict, List, Optional
 
 from services.logger_config import get_logger
-from typing import Any, Dict, List, Optional
 
 from .ai_content_generator import get_content_generator
 from .audit_log import audit_log_bg
@@ -136,6 +136,7 @@ def _scrub_fabricated_links(content: str) -> str:
     keeping the link text but removing the bogus href.
     """
     import re
+
     from services.site_config import site_config
 
     # Domains we trust (our own site + major reference sites)
@@ -234,7 +235,7 @@ def _scrub_fabricated_links(content: str) -> str:
 class ContentTaskStore:
     """Unified task storage adapter delegating to persistent DatabaseService backend."""
 
-    def __init__(self, database_service: Optional[DatabaseService] = None):
+    def __init__(self, database_service: DatabaseService | None = None):
         self.database_service = database_service
 
     @property
@@ -248,11 +249,11 @@ class ContentTaskStore:
         style: str,
         tone: str,
         target_length: int,
-        tags: Optional[List[str]] = None,
+        tags: list[str] | None = None,
         generate_featured_image: bool = True,
         request_type: str = "basic",
         task_type: str = "blog_post",
-        metadata: Optional[Dict[str, Any]] = None,
+        metadata: dict[str, Any] | None = None,
     ) -> str:
         """Create a new task in persistent storage. Returns task ID."""
         logger.info("[CONTENT_TASK_STORE] Creating task (async)")
@@ -303,13 +304,13 @@ class ContentTaskStore:
             logger.error("[CONTENT_TASK_STORE] ERROR: %s", e, exc_info=True)
             raise
 
-    async def get_task(self, task_id: str) -> Optional[Dict[str, Any]]:
+    async def get_task(self, task_id: str) -> dict[str, Any] | None:
         """Get task by ID from persistent storage (async, non-blocking)"""
         if not self.database_service:
             return None
         return await self.database_service.get_task(task_id)
 
-    async def update_task(self, task_id: str, updates: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    async def update_task(self, task_id: str, updates: dict[str, Any]) -> dict[str, Any] | None:
         """Update task data in persistent storage (async, non-blocking)"""
         if not self.database_service:
             return False
@@ -330,8 +331,8 @@ class ContentTaskStore:
         return await self.database_service.delete_task(task_id)
 
     async def list_tasks(
-        self, status: Optional[str] = None, limit: int = 50, offset: int = 0
-    ) -> List[Dict[str, Any]]:
+        self, status: str | None = None, limit: int = 50, offset: int = 0
+    ) -> list[dict[str, Any]]:
         """List tasks from persistent storage with optional filtering (async, non-blocking)"""
         if not self.database_service:
             return []
@@ -348,10 +349,10 @@ class ContentTaskStore:
 
 
 # Global unified task store (lazy-initialized)
-_content_task_store: Optional[ContentTaskStore] = None
+_content_task_store: ContentTaskStore | None = None
 
 
-def get_content_task_store(database_service: Optional[DatabaseService] = None) -> ContentTaskStore:
+def get_content_task_store(database_service: DatabaseService | None = None) -> ContentTaskStore:
     """
     Get the global unified content task store (lazy-initialized).
     Allows injecting database_service during startup.
@@ -429,7 +430,7 @@ async def _check_title_originality(title: str) -> dict:
 
 async def _generate_canonical_title(
     topic: str, primary_keyword: str, content_excerpt: str, existing_titles: str = ""
-) -> Optional[str]:
+) -> str | None:
     """Generate an SEO-optimized title via LLM, avoiding similarity to existing titles."""
     try:
         from .model_consolidation_service import get_model_consolidation_service
@@ -548,10 +549,10 @@ def _parse_model_preferences(models_by_phase):
 
 
 async def _build_writing_style_context(
-    database_service: Optional[DatabaseService],
+    database_service: DatabaseService | None,
     max_samples: int = 3,
     max_words_per_sample: int = 500,
-) -> Optional[str]:
+) -> str | None:
     """Fetch active writing style samples for voice matching. Returns None if unavailable."""
     if not database_service:
         return None
@@ -604,8 +605,8 @@ async def _build_writing_style_context(
 
 
 async def _build_rag_context(
-    database_service: Optional[DatabaseService], topic: str
-) -> Optional[str]:
+    database_service: DatabaseService | None, topic: str
+) -> str | None:
     """Search pgvector for similar published posts. Returns None if unavailable."""
     if not database_service or not getattr(database_service, "embeddings", None):
         return None
@@ -714,6 +715,39 @@ TITLE: {title}
 
 CONTRADICTIONS TO FIX:
 {contradictions}
+
+ORIGINAL DRAFT:
+{content}
+
+Return ONLY the revised article text. Do not include meta-commentary,
+notes about what you changed, or markdown code fences around the output."""
+
+
+_QA_AGGREGATE_REWRITE_PROMPT = """You are revising your own draft to fix
+EVERY issue a team of editors identified. Do NOT rewrite the entire
+article. Do NOT add new sections. Only fix the specific problems
+listed below, making the minimum changes needed to resolve each one.
+
+Keep the same structure, same headings, same code examples where they
+aren't affected by the issues, same length (within 10%).
+
+TITLE: {title}
+
+ISSUES TO FIX (from programmatic validator + LLM critics + consistency checker):
+{issues_to_fix}
+
+How to interpret:
+- "[critical]" means the issue will block publishing if not fixed. Top priority.
+- "[warning]" means it will drag the score down but won't veto. Fix these too.
+- "Contradictions:" lines mean sections disagree with each other — rewrite the
+  weaker or later one to align with the stronger or earlier one.
+- "Fabricated" or "Impossible" lines mean the draft made up a person, statistic,
+  quote, or company claim. Remove the fabrication entirely; do NOT replace it
+  with another made-up fact — either soften to a general statement or cut.
+- "Generic section title" means replace the heading with a creative, benefit-
+  focused alternative (never "Introduction", "Conclusion", "Summary", etc.).
+- "Filler intro" means rewrite the first paragraph with a concrete hook, not
+  "In this post..." or "In today's fast-paced world...".
 
 ORIGINAL DRAFT:
 {content}
@@ -1269,9 +1303,10 @@ async def _stage_replace_inline_images(database_service, task_id, topic, content
         try:
             import os as _os
             import tempfile as _tf
-            import httpx as _hx2
-            from services.gpu_scheduler import gpu as _gpu
 
+            import httpx as _hx2
+
+            from services.gpu_scheduler import gpu as _gpu
             from services.site_config import site_config as _sc2
             sdxl_url = _sc2.get("sdxl_server_url", "http://host.docker.internal:9836")
             ollama_url = _sc2.get("ollama_base_url", "http://host.docker.internal:11434")
@@ -1345,8 +1380,9 @@ async def _stage_replace_inline_images(database_service, task_id, topic, content
                     # Upload to R2 CDN
                     img_url = tmp_path
                     try:
-                        from services.r2_upload_service import upload_to_r2
                         import uuid as _uuid
+
+                        from services.r2_upload_service import upload_to_r2
                         r2_key = f"images/inline/{_uuid.uuid4().hex[:12]}.png"
                         r2_url = await upload_to_r2(tmp_path, r2_key, content_type="image/png")
                         if r2_url:
@@ -1451,6 +1487,7 @@ async def _stage_source_featured_image(topic, tags, generate_featured_image, ima
         try:
             import os
             import tempfile
+
             from services.site_config import site_config
 
             # Use LLM-generated image prompt if available, otherwise fall back to generic
@@ -1571,8 +1608,9 @@ async def _stage_source_featured_image(topic, tags, generate_featured_image, ima
                 # Upload to R2 CDN (replaced Cloudinary — zero egress fees)
                 image_url = output_path  # Fallback to local path
                 try:
-                    from services.r2_upload_service import upload_to_r2
                     import uuid as _r2_uuid
+
+                    from services.r2_upload_service import upload_to_r2
                     _r2_id = task_id or _r2_uuid.uuid4().hex[:12]
                     r2_key = f"images/featured/{_r2_id}.jpg"
                     r2_url = await upload_to_r2(output_path, r2_key, content_type="image/jpeg")
@@ -1711,9 +1749,11 @@ async def _stage_generate_media_scripts(
     """
     logger.info("STAGE 4B: Generating media scripts (podcast + video scenes)...")
 
-    import httpx
     import os
     import re
+
+    import httpx
+
     from services.site_config import site_config
 
     ollama_url = site_config.get("ollama_base_url", "http://host.docker.internal:11434")
@@ -1726,7 +1766,7 @@ async def _stage_generate_media_scripts(
     if model == "auto":
         model = "llama3:latest"
 
-    from services.podcast_service import _strip_markdown, _normalize_for_speech
+    from services.podcast_service import _normalize_for_speech, _strip_markdown
     clean_content = _strip_markdown(content_text)
 
     podcast_script = ""
@@ -1982,16 +2022,16 @@ async def process_content_generation_task(
     style: str,
     tone: str,
     target_length: int,
-    tags: Optional[List[str]] = None,
+    tags: list[str] | None = None,
     generate_featured_image: bool = True,
-    database_service: Optional[DatabaseService] = None,
-    task_id: Optional[str] = None,
+    database_service: DatabaseService | None = None,
+    task_id: str | None = None,
     # NEW: Model selection parameters (Week 1)
-    models_by_phase: Optional[Dict[str, str]] = None,
-    quality_preference: Optional[str] = None,
-    category: Optional[str] = None,
-    target_audience: Optional[str] = None,
-) -> Dict[str, Any]:
+    models_by_phase: dict[str, str] | None = None,
+    quality_preference: str | None = None,
+    category: str | None = None,
+    target_audience: str | None = None,
+) -> dict[str, Any]:
     """Run the full content generation pipeline (verify, generate, QA, images, SEO, finalize)."""
     from uuid import uuid4
 
@@ -2148,17 +2188,205 @@ async def process_content_generation_task(
             result["qa_final_score"] = quality_result.overall_score
             result["qa_reviews"] = []
         else:
+            from services.container import get_service
             from services.multi_model_qa import MultiModelQA
-            _qa = MultiModelQA(pool=database_service.pool)
-            _qa_result = await _run_stage_with_timeout(
-                _qa.review(
-                    title=_normalize_text(result.get("seo_title", topic)),
-                    content=_normalize_text(content_text),
-                    topic=topic,
-                    research_sources=result.get("research_context"),
-                ),
-                "cross_model_qa", task_id,
+            # Pass the DB-backed settings service so qa_validator_weight,
+            # qa_critic_weight, qa_gate_weight, qa_final_score_threshold,
+            # and qa_consistency_veto_threshold are actually read from
+            # app_settings. Without it, MultiModelQA silently uses its
+            # hardcoded defaults and the DB-as-config story is broken.
+            _settings_service = get_service("settings")
+            _qa = MultiModelQA(
+                pool=database_service.pool,
+                settings_service=_settings_service,
             )
+
+            # Consistency rewrite loop: if QA rejects for cross-section
+            # contradictions, send the draft back through the writer
+            # with EVERY issue the QA reviewers flagged (validator warnings,
+            # critic complaints, topic delivery issues, contradictions,
+            # image relevance, preview visuals) then re-run QA. Allow up
+            # to qa_max_rewrites attempts (default 2) before giving up.
+            # Rationale (2026-04-11): contradictions and fabrications make
+            # us look stupid in public. A full rewrite pass is cheap compared
+            # to publishing bad content or hard-rejecting good content that
+            # just needs a fix.
+            _max_rewrites = 2
+            try:
+                _mr = (
+                    await _settings_service.get("qa_max_rewrites")
+                    or await _settings_service.get("qa_consistency_max_rewrites")
+                )
+                if _mr is not None:
+                    _max_rewrites = int(_mr)
+            except Exception:
+                pass
+
+            def _aggregate_issues_to_fix(qa_result) -> str:
+                """Collect every flagged issue into a structured list the
+                writer can act on in a single rewrite pass.
+
+                Pulls from:
+                  - ValidationResult (programmatic validator)
+                  - Each ReviewerResult in qa_result.reviews where the
+                    reviewer reported non-approval OR a sub-threshold score
+
+                Returns a multi-line string with [severity] tags so the
+                writer prompt can prioritize.
+                """
+                lines: list[str] = []
+                # Programmatic validator — every ValidationIssue comes through
+                # with a severity (critical/warning) AND a description. Priority.
+                try:
+                    _vr = qa_result.validation
+                    if _vr is not None and _vr.issues:
+                        for _issue in _vr.issues:
+                            lines.append(
+                                f"[{_issue.severity}] {_issue.category}: {_issue.description}"
+                            )
+                except Exception:
+                    pass
+                # Reviewers — include any that didn't approve. For the
+                # consistency gate specifically, also include moderate-
+                # confidence reports because the gate's soft-veto might
+                # let those through but the issue is still real.
+                for _r in qa_result.reviews:
+                    if _r.reviewer == "programmatic_validator":
+                        continue  # already surfaced via validation above
+                    if _r.approved:
+                        # Skip approved reviewers unless the score is
+                        # borderline (< 75). Borderline is often the
+                        # model saying "fine but could be better."
+                        if _r.score >= 75:
+                            continue
+                    severity = "critical" if not _r.approved else "warning"
+                    lines.append(f"[{severity}] {_r.reviewer}: {_r.feedback}")
+                return "\n".join(lines[:30])  # cap so the prompt stays bounded
+
+            _qa_result = None
+            _rewrite_attempts = 0
+            while True:
+                _qa_result = await _run_stage_with_timeout(
+                    _qa.review(
+                        title=_normalize_text(result.get("seo_title", topic)),
+                        content=_normalize_text(content_text),
+                        topic=topic,
+                        research_sources=result.get("research_context"),
+                    ),
+                    "cross_model_qa", task_id,
+                )
+                if _qa_result is None:
+                    break
+
+                _issues_to_fix = _aggregate_issues_to_fix(_qa_result)
+
+                # Clean pass — approved AND no aggregated issues. Done.
+                if _qa_result.approved and not _issues_to_fix:
+                    break
+
+                # Topic-delivery failure means the content is about the
+                # wrong thing — can't be fixed with targeted edits, bail.
+                _topic_delivery_failed = any(
+                    (not r.approved) and r.reviewer == "topic_delivery"
+                    for r in _qa_result.reviews
+                )
+                if _topic_delivery_failed:
+                    break
+
+                if _rewrite_attempts >= _max_rewrites:
+                    break  # Out of attempts — fall through with whatever we have.
+
+                if not _issues_to_fix:
+                    break  # Nothing specific to rewrite against
+
+                _issue_count_current = _issues_to_fix.count("\n") + 1
+                logger.warning(
+                    "[QA_REWRITE] Task %s: %d issues flagged, attempting aggregate rewrite (%d/%d)",
+                    task_id[:8],
+                    _issue_count_current,
+                    _rewrite_attempts + 1,
+                    _max_rewrites,
+                )
+                audit_log_bg(
+                    "rewrite_decision",
+                    "content_router",
+                    {
+                        "event": "rewrite_started",
+                        "attempt": _rewrite_attempts + 1,
+                        "max_attempts": _max_rewrites,
+                        "issue_count": _issue_count_current,
+                        "issues_sample": _issues_to_fix[:500],
+                        "prior_score": float(_qa_result.final_score),
+                    },
+                    task_id=task_id,
+                    severity="info",
+                )
+
+                try:
+                    _revise_prompt = _QA_AGGREGATE_REWRITE_PROMPT.format(
+                        title=result.get("seo_title", topic),
+                        issues_to_fix=_issues_to_fix,
+                        content=content_text,
+                    )
+                    from services.ollama_client import OllamaClient
+                    _rev_client = OllamaClient(timeout=240)
+                    try:
+                        _writer_model = (
+                            await _settings_service.get("pipeline_writer_model")
+                            or "qwen3:30b"
+                        )
+                        _writer_model = _writer_model.removeprefix("ollama/")
+                        _rev_result = await _rev_client.generate(
+                            prompt=_revise_prompt,
+                            model=_writer_model,
+                            temperature=0.4,
+                            max_tokens=8000,
+                        )
+                        # Fallback to gemma3:27b if the primary writer
+                        # returns empty or too-short — known pattern with
+                        # thinking models on long prompts.
+                        _revised_text = (_rev_result.get("text") or "").strip()
+                        if len(_revised_text) < int(0.5 * len(content_text)):
+                            logger.info(
+                                "[QA_REWRITE] Task %s: primary writer returned %d chars, trying fallback",
+                                task_id[:8], len(_revised_text),
+                            )
+                            _fb_result = await _rev_client.generate(
+                                prompt=_revise_prompt,
+                                model="gemma3:27b",
+                                temperature=0.4,
+                                max_tokens=8000,
+                            )
+                            _revised_text = (_fb_result.get("text") or "").strip()
+                    finally:
+                        try:
+                            await _rev_client.close()
+                        except Exception:
+                            pass
+                    if len(_revised_text) >= int(0.5 * len(content_text)):
+                        content_text = _revised_text
+                        await database_service.update_task(task_id, {
+                            "content": content_text,
+                        })
+                        logger.info(
+                            "[QA_REWRITE] Task %s: rewrite succeeded (%d chars), re-running QA",
+                            task_id[:8], len(content_text),
+                        )
+                        _rewrite_attempts += 1
+                        continue
+                    else:
+                        logger.warning(
+                            "[QA_REWRITE] Task %s: rewrite + fallback both returned too-short output (%d chars)",
+                            task_id[:8], len(_revised_text),
+                        )
+                        break
+                except Exception as _rw_err:
+                    logger.warning(
+                        "[QA_REWRITE] Task %s: rewrite failed (non-fatal): %s",
+                        task_id[:8], _rw_err,
+                    )
+                    break
+
             if _qa_result is None:
                 logger.warning("Cross-model QA timed out for task %s — using early QA score", task_id[:8])
                 result["qa_final_score"] = quality_result.overall_score
@@ -2180,6 +2408,45 @@ async def process_content_generation_task(
                      "feedback": r.feedback, "provider": r.provider}
                     for r in _qa_result.reviews
                 ]
+                result["qa_rewrite_attempts"] = _rewrite_attempts
+
+                # Per-reviewer structured audit events. One row per
+                # gate decision, plus one aggregate row for the final
+                # MultiModelResult. This is what every visibility layer
+                # (Grafana panels, Discord ops channel, mobile event
+                # stream) reads from. Keep the fields stable so
+                # downstream consumers don't break on upgrades.
+                for _r in _qa_result.reviews:
+                    audit_log_bg(
+                        "qa_decision",
+                        "multi_model_qa",
+                        {
+                            "reviewer": _r.reviewer,
+                            "provider": _r.provider,
+                            "score": float(_r.score),
+                            "approved": bool(_r.approved),
+                            "feedback": _r.feedback[:500],
+                            "stage": "multi_model_qa",
+                            "rewrite_attempts_so_far": _rewrite_attempts,
+                        },
+                        task_id=task_id,
+                        severity="info" if _r.approved else "warning",
+                    )
+                audit_log_bg(
+                    "qa_aggregate",
+                    "multi_model_qa",
+                    {
+                        "final_score": float(_qa_result.final_score),
+                        "approved": bool(_qa_result.approved),
+                        "reviewer_count": len(_qa_result.reviews),
+                        "failed_reviewers": [
+                            r.reviewer for r in _qa_result.reviews if not r.approved
+                        ],
+                        "rewrite_attempts": _rewrite_attempts,
+                    },
+                    task_id=task_id,
+                    severity="info" if _qa_result.approved else "warning",
+                )
                 # Log QA review cost to database
                 if _qa_result.cost_log and database_service:
                     try:
@@ -2197,12 +2464,13 @@ async def process_content_generation_task(
 
                 if not _qa_result.approved:
                     logger.warning(
-                        "[MULTI_QA] Content rejected for task %s:\n%s",
-                        task_id[:8], _qa_result.summary,
+                        "[MULTI_QA] Content rejected for task %s after %d rewrite attempt(s):\n%s",
+                        task_id[:8], _rewrite_attempts, _qa_result.summary,
                     )
                     audit_log_bg("qa_failed", "content_router", {
                         "score": _qa_result.final_score, "stage": "multi_model_qa",
                         "summary": _qa_result.summary[:300],
+                        "rewrite_attempts": _rewrite_attempts,
                     }, task_id=task_id, severity="warning")
                     result["status"] = "rejected"
                     await database_service.update_task(task_id, {
@@ -2213,6 +2481,7 @@ async def process_content_generation_task(
                     return result
                 audit_log_bg("qa_passed", "content_router", {
                     "score": _qa_result.final_score, "stage": "multi_model_qa",
+                    "rewrite_attempts": _rewrite_attempts,
                 }, task_id=task_id)
                 logger.info("[MULTI_QA] Content approved for task %s: %s", task_id[:8], _qa_result.summary.split("\\n")[0])
 
@@ -2347,8 +2616,8 @@ async def process_content_generation_task(
 
 
 async def _select_category_for_topic(
-    topic: str, database_service: DatabaseService, requested_category: Optional[str] = None
-) -> Optional[str]:
+    topic: str, database_service: DatabaseService, requested_category: str | None = None
+) -> str | None:
     """Select category by requested slug, keyword matching, or default to 'technology'. Returns UUID."""
     # Priority 1: Use the requested category if valid
     if requested_category:
@@ -2394,7 +2663,7 @@ async def _select_category_for_topic(
         return None
 
 
-async def _get_or_create_default_author(database_service: DatabaseService) -> Optional[str]:
+async def _get_or_create_default_author(database_service: DatabaseService) -> str | None:
     """Get or create the default 'Poindexter AI' author. Returns UUID."""
     try:
         async with database_service.pool.acquire() as conn:

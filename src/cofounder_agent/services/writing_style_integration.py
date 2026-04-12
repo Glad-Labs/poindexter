@@ -13,7 +13,6 @@ and content generation (Phase 3.3).
 """
 
 import re
-from collections import Counter
 from typing import Any, Dict, Optional
 
 from services.database_service import DatabaseService
@@ -37,8 +36,8 @@ class WritingStyleIntegrationService:
         self.writing_style_service = WritingStyleService(database_service)
 
     async def get_sample_for_content_generation(
-        self, writing_style_id: Optional[str], user_id: Optional[str] = None
-    ) -> Optional[Dict[str, Any]]:
+        self, writing_style_id: str | None, user_id: str | None = None
+    ) -> dict[str, Any] | None:
         """
         Get writing sample for use in content generation with full analysis.
 
@@ -90,7 +89,7 @@ class WritingStyleIntegrationService:
             )
             return None
 
-    def _analyze_sample(self, sample_text: str) -> Dict[str, Any]:
+    def _analyze_sample(self, sample_text: str) -> dict[str, Any]:
         """
         Analyze writing sample characteristics.
 
@@ -210,9 +209,6 @@ class WritingStyleIntegrationService:
         unique_words = len(set(words))
         vocabulary_diversity = unique_words / word_count if word_count > 0 else 0
 
-        # Get most common word types for pattern matching
-        punctuation_marks = Counter([c for c in sample_text if c in ".,!?;:"])
-
         return {
             "detected_tone": detected_tone,
             "detected_style": detected_style,
@@ -234,7 +230,7 @@ class WritingStyleIntegrationService:
         }
 
     async def generate_creative_agent_prompt_injection(
-        self, writing_style_id: Optional[str], user_id: Optional[str], base_prompt: str
+        self, writing_style_id: str | None, user_id: str | None, base_prompt: str
     ) -> str:
         """
         Generate enhanced prompt for creative agent that includes writing sample guidance.
@@ -281,7 +277,7 @@ class WritingStyleIntegrationService:
             return base_prompt
 
     @staticmethod
-    def _build_analysis_guidance(analysis: Dict[str, Any]) -> str:
+    def _build_analysis_guidance(analysis: dict[str, Any]) -> str:
         """
         Build guidance text based on sample analysis.
 
@@ -320,8 +316,8 @@ class WritingStyleIntegrationService:
         return guidance.strip()
 
     async def verify_style_match(
-        self, generated_content: str, writing_style_id: str, user_id: Optional[str] = None
-    ) -> Dict[str, Any]:
+        self, generated_content: str, writing_style_id: str, user_id: str | None = None
+    ) -> dict[str, Any]:
         """
         Verify if generated content matches the requested writing style.
 
@@ -339,7 +335,6 @@ class WritingStyleIntegrationService:
             if not sample_data:
                 return {"matched": False, "reason": "Sample not found"}
 
-            sample_text = sample_data.get("sample_text", "")
             sample_analysis = sample_data.get("analysis", {})
             generated_analysis = self._analyze_sample(generated_content)
 
@@ -359,8 +354,8 @@ class WritingStyleIntegrationService:
 
     @staticmethod
     def _compare_analyses(
-        sample_analysis: Dict[str, Any], generated_analysis: Dict[str, Any]
-    ) -> Dict[str, Any]:
+        sample_analysis: dict[str, Any], generated_analysis: dict[str, Any]
+    ) -> dict[str, Any]:
         """
         Compare sample and generated content analyses.
 
