@@ -2,59 +2,62 @@
 
 ## Unreleased
 
-## [0.14.2](https://github.com/Glad-Labs/poindexter/compare/v0.14.1...v0.14.2) (2026-05-28)
+## [0.14.3](https://github.com/Glad-Labs/poindexter/compare/v0.14.2...v0.14.3) (2026-05-28)
 
 
 ### Bug Fixes
 
-* **cost:** auto-log cost_logs row on every dispatch_complete call ([#681](https://github.com/Glad-Labs/poindexter/issues/681))
-* **dev_diary:** stop leaking private-repo URLs into published posts ([#680](https://github.com/Glad-Labs/poindexter/issues/680))
+* **dev_diary:** carry over public-repo footer from PR [#631](https://github.com/Glad-Labs/poindexter/issues/631) to narrate_bundle ([#683](https://github.com/Glad-Labs/poindexter/issues/683))
+
+## [0.14.2](https://github.com/Glad-Labs/poindexter/compare/v0.14.1...v0.14.2) (2026-05-28)
+
+### Bug Fixes
+
+- **cost:** auto-log cost_logs row on every dispatch_complete call ([#681](https://github.com/Glad-Labs/poindexter/issues/681))
+- **dev_diary:** stop leaking private-repo URLs into published posts ([#680](https://github.com/Glad-Labs/poindexter/issues/680))
 
 ## [0.14.1](https://github.com/Glad-Labs/poindexter/compare/v0.14.0...v0.14.1) (2026-05-28)
 
-
 ### Bug Fixes
 
-* **brain:** detect stranded PENDING/Submitting Prefect flows (closes Glad-Labs/poindexter[#518](https://github.com/Glad-Labs/poindexter/issues/518)) ([#676](https://github.com/Glad-Labs/poindexter/issues/676))
+- **brain:** detect stranded PENDING/Submitting Prefect flows (closes Glad-Labs/poindexter[#518](https://github.com/Glad-Labs/poindexter/issues/518)) ([#676](https://github.com/Glad-Labs/poindexter/issues/676))
 
 ## [0.14.0](https://github.com/Glad-Labs/poindexter/compare/v0.13.1...v0.14.0) (2026-05-28)
 
-
 ### Features
 
-* **grafana:** add 8 missing Mission Control panels (media_approvals, shot list, quality eval, drift, cloud spend, GlitchTip, Langfuse, style mix) ([#661](https://github.com/Glad-Labs/poindexter/issues/661))
-* **media:** Layer 1 quality eval — deterministic signals + auto-reject ([#648](https://github.com/Glad-Labs/poindexter/issues/648))
-* **media:** per-medium operator approval gate before distribution ([#647](https://github.com/Glad-Labs/poindexter/issues/647))
-* **observability:** emit image_style_picked audit_log on every pick ([#662](https://github.com/Glad-Labs/poindexter/issues/662))
-* **prompts:** migrate 2 vision QA prompts to UnifiedPromptManager ([#669](https://github.com/Glad-Labs/poindexter/issues/669))
-* **publishing:** wire YouTube adapter to the video backfill pipeline ([#643](https://github.com/Glad-Labs/poindexter/issues/643))
-* **release:** mirror release-please Releases from glad-labs-stack to public Poindexter ([#671](https://github.com/Glad-Labs/poindexter/issues/671))
-* **site:** surface Glad Labs Podcast on Spotify in footer + About CTA ([#640](https://github.com/Glad-Labs/poindexter/issues/640))
-* **topic_sources:** per-source timeout in runner (closes [#254](https://github.com/Glad-Labs/poindexter/issues/254)) ([#637](https://github.com/Glad-Labs/poindexter/issues/637))
-* **video:** shot list schema + director stage (PR 1 of [#649](https://github.com/Glad-Labs/poindexter/issues/649)) ([#650](https://github.com/Glad-Labs/poindexter/issues/650))
-* **video:** shot-list renderer + Wan2.1 schema fix + narration sibling (PR 2 of [#649](https://github.com/Glad-Labs/poindexter/issues/649)) ([#664](https://github.com/Glad-Labs/poindexter/issues/664))
-
+- **grafana:** add 8 missing Mission Control panels (media_approvals, shot list, quality eval, drift, cloud spend, GlitchTip, Langfuse, style mix) ([#661](https://github.com/Glad-Labs/poindexter/issues/661))
+- **media:** Layer 1 quality eval — deterministic signals + auto-reject ([#648](https://github.com/Glad-Labs/poindexter/issues/648))
+- **media:** per-medium operator approval gate before distribution ([#647](https://github.com/Glad-Labs/poindexter/issues/647))
+- **observability:** emit image_style_picked audit_log on every pick ([#662](https://github.com/Glad-Labs/poindexter/issues/662))
+- **prompts:** migrate 2 vision QA prompts to UnifiedPromptManager ([#669](https://github.com/Glad-Labs/poindexter/issues/669))
+- **publishing:** wire YouTube adapter to the video backfill pipeline ([#643](https://github.com/Glad-Labs/poindexter/issues/643))
+- **release:** mirror release-please Releases from glad-labs-stack to public Poindexter ([#671](https://github.com/Glad-Labs/poindexter/issues/671))
+- **site:** surface Glad Labs Podcast on Spotify in footer + About CTA ([#640](https://github.com/Glad-Labs/poindexter/issues/640))
+- **topic_sources:** per-source timeout in runner (closes [#254](https://github.com/Glad-Labs/poindexter/issues/254)) ([#637](https://github.com/Glad-Labs/poindexter/issues/637))
+- **video:** shot list schema + director stage (PR 1 of [#649](https://github.com/Glad-Labs/poindexter/issues/649)) ([#650](https://github.com/Glad-Labs/poindexter/issues/650))
+- **video:** shot-list renderer + Wan2.1 schema fix + narration sibling (PR 2 of [#649](https://github.com/Glad-Labs/poindexter/issues/649)) ([#664](https://github.com/Glad-Labs/poindexter/issues/664))
 
 ### Bug Fixes
 
-* **analytics:** restore page-views beacon (silent since 2026-04-09) ([#658](https://github.com/Glad-Labs/poindexter/issues/658))
-* APScheduler misfire_grace + edge_tts type:ignore ([#660](https://github.com/Glad-Labs/poindexter/issues/660))
-* **backup:** mount ~/.poindexter/backups so DbBackupJob mkdir succeeds ([#654](https://github.com/Glad-Labs/poindexter/issues/654))
-* **brief:** correct cost partition + brain probe pattern ([#673](https://github.com/Glad-Labs/poindexter/issues/673))
-* **grafana:** mission control — readable titles + global time + dedup alerts + single-value pie → stat ([#657](https://github.com/Glad-Labs/poindexter/issues/657))
-* **grafana:** remove retired Pipecat button + fix LiveKit URL ([#663](https://github.com/Glad-Labs/poindexter/issues/663))
-* **grafana:** repair 3 dashboard bugs (broken datasource UID, panel overlaps, dead Ragas panels) ([#655](https://github.com/Glad-Labs/poindexter/issues/655))
-* **grafana:** title overflow at 960px + red/green -&gt; orange/blue for deuteranomaly ([#665](https://github.com/Glad-Labs/poindexter/issues/665))
-* **mirror:** strip mission-control.json from public Poindexter mirror ([#668](https://github.com/Glad-Labs/poindexter/issues/668))
-* **operator:** guard against phantom settings keys + install compose plugin in brain ([#639](https://github.com/Glad-Labs/poindexter/issues/639))
-* **podcast:** exclude dev_diary from RSS feed via media_to_generate ([#646](https://github.com/Glad-Labs/poindexter/issues/646))
-* **prefect:** use real 3.6.29-python3.12 tag (3.6.29 was phantom) ([#636](https://github.com/Glad-Labs/poindexter/issues/636))
-* **publish:** also push to R2 from promote-on-publish path ([#641](https://github.com/Glad-Labs/poindexter/issues/641))
-* **publish:** sync pipeline_tasks.status when scheduled_publisher promotes posts ([#653](https://github.com/Glad-Labs/poindexter/issues/653))
-* **qa:** revive five silent OSS QA rails + LlamaIndex hybrid+rerank ([#659](https://github.com/Glad-Labs/poindexter/issues/659))
-* **release-mirror:** split into two scoped tokens to surface install errors ([#672](https://github.com/Glad-Labs/poindexter/issues/672))
-* **schemas:** add niche_slug to TaskResponse — restores media generation ([#642](https://github.com/Glad-Labs/poindexter/issues/642))
-* **scripts:** silence ffmpeg/ffprobe/nvidia-smi popups on Windows ([#666](https://github.com/Glad-Labs/poindexter/issues/666))
+- **analytics:** restore page-views beacon (silent since 2026-04-09) ([#658](https://github.com/Glad-Labs/poindexter/issues/658))
+- APScheduler misfire_grace + edge_tts type:ignore ([#660](https://github.com/Glad-Labs/poindexter/issues/660))
+- **backup:** mount ~/.poindexter/backups so DbBackupJob mkdir succeeds ([#654](https://github.com/Glad-Labs/poindexter/issues/654))
+- **brief:** correct cost partition + brain probe pattern ([#673](https://github.com/Glad-Labs/poindexter/issues/673))
+- **grafana:** mission control — readable titles + global time + dedup alerts + single-value pie → stat ([#657](https://github.com/Glad-Labs/poindexter/issues/657))
+- **grafana:** remove retired Pipecat button + fix LiveKit URL ([#663](https://github.com/Glad-Labs/poindexter/issues/663))
+- **grafana:** repair 3 dashboard bugs (broken datasource UID, panel overlaps, dead Ragas panels) ([#655](https://github.com/Glad-Labs/poindexter/issues/655))
+- **grafana:** title overflow at 960px + red/green -&gt; orange/blue for deuteranomaly ([#665](https://github.com/Glad-Labs/poindexter/issues/665))
+- **mirror:** strip mission-control.json from public Poindexter mirror ([#668](https://github.com/Glad-Labs/poindexter/issues/668))
+- **operator:** guard against phantom settings keys + install compose plugin in brain ([#639](https://github.com/Glad-Labs/poindexter/issues/639))
+- **podcast:** exclude dev_diary from RSS feed via media_to_generate ([#646](https://github.com/Glad-Labs/poindexter/issues/646))
+- **prefect:** use real 3.6.29-python3.12 tag (3.6.29 was phantom) ([#636](https://github.com/Glad-Labs/poindexter/issues/636))
+- **publish:** also push to R2 from promote-on-publish path ([#641](https://github.com/Glad-Labs/poindexter/issues/641))
+- **publish:** sync pipeline_tasks.status when scheduled_publisher promotes posts ([#653](https://github.com/Glad-Labs/poindexter/issues/653))
+- **qa:** revive five silent OSS QA rails + LlamaIndex hybrid+rerank ([#659](https://github.com/Glad-Labs/poindexter/issues/659))
+- **release-mirror:** split into two scoped tokens to surface install errors ([#672](https://github.com/Glad-Labs/poindexter/issues/672))
+- **schemas:** add niche_slug to TaskResponse — restores media generation ([#642](https://github.com/Glad-Labs/poindexter/issues/642))
+- **scripts:** silence ffmpeg/ffprobe/nvidia-smi popups on Windows ([#666](https://github.com/Glad-Labs/poindexter/issues/666))
 
 ## [0.13.1](https://github.com/Glad-Labs/poindexter/compare/v0.13.0...v0.13.1) (2026-05-27)
 
