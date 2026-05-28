@@ -15,7 +15,7 @@ Import guide:
 """
 
 from enum import Enum
-from typing import Any, Dict, Optional
+from typing import Any
 
 from fastapi import HTTPException, status
 from pydantic import BaseModel, ConfigDict
@@ -257,8 +257,14 @@ class ServiceError(AppError):
     http_status_code = status.HTTP_500_INTERNAL_SERVER_ERROR
 
 
-class TimeoutError(AppError):
-    """Operation timeout errors (504)"""
+class AppTimeoutError(AppError):
+    """Operation timeout errors (504).
+
+    Named ``AppTimeoutError`` (not ``TimeoutError``) to avoid shadowing
+    the stdlib builtin — having both in scope silently routes
+    ``except TimeoutError`` / ``raise TimeoutError`` to whichever one
+    was imported last, which is the kind of bug you chase for hours.
+    """
 
     error_code = ErrorCode.TIMEOUT_ERROR
     http_status_code = status.HTTP_504_GATEWAY_TIMEOUT
@@ -291,9 +297,12 @@ def handle_error(
     if isinstance(error, AppError):
         return error
 
-    # Log the error if requested
+    # Log the error if requested. Pass the exception object explicitly
+    # rather than ``exc_info=True`` — handle_error is often called outside
+    # an ``except`` block (e.g., from a callback), so sys.exc_info() may
+    # be empty. ``exc_info=error`` always captures the right traceback.
     if log_exception:
-        logger.error("Unhandled exception: %s", error, exc_info=True)
+        logger.error("Unhandled exception: %s", error, exc_info=error)
 
     # Convert to ServiceError — do not expose raw exception message in HTTP response
     details = context or {}

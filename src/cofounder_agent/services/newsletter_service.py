@@ -17,30 +17,51 @@ All configuration is DB-first via app_settings keys:
 """
 
 import asyncio
-from typing import List, Optional
 
 from services.logger_config import get_logger
-from services.site_config import site_config
+from services.site_config import SiteConfig
+
+# Lifespan-bound SiteConfig; main.py wires this via set_site_config().
+# Defaults to a fresh env-fallback instance until the lifespan setter
+# fires. Tests can either patch this attribute directly or call
+# ``set_site_config()`` for explicit wiring.
+site_config: SiteConfig = SiteConfig()
+
+
+def set_site_config(sc: SiteConfig) -> None:
+    """Wire the lifespan-bound SiteConfig instance for this module."""
+    global site_config
+    site_config = sc
 
 logger = get_logger(__name__)
 
-SITE_URL = site_config.get("site_url", "")
+
+def _site_url() -> str:
+    """Return the canonical site URL. Reads site_config lazily because
+    this module may be imported before site_config has been populated
+    from the DB. Fails loud (RuntimeError) if the setting is missing —
+    silently sending newsletters with broken links would be worse."""
+    return site_config.require("site_url")
 
 
-def _cfg() -> dict:
-    """Load newsletter config from DB."""
-    from services.site_config import site_config
+async def _cfg() -> dict:
+    """Load newsletter config from DB.
 
+    ``smtp_password`` (and ``resend_api_key``) are ``is_secret=true`` rows
+    after migration 0121 — they're filtered out of the in-memory cache,
+    so they MUST be fetched via the async ``get_secret`` path. See
+    Glad-Labs/poindexter#221 for the schema flip.
+    """
     return {
         "enabled": site_config.get_bool("newsletter_enabled", False),
         "provider": site_config.get("newsletter_provider", "resend"),
         "from_email": site_config.get("newsletter_from_email", ""),
         "from_name": site_config.get("newsletter_from_name", ""),
-        "resend_api_key": site_config.get("resend_api_key", ""),
+        "resend_api_key": await site_config.get_secret("resend_api_key", ""),
         "smtp_host": site_config.get("smtp_host", ""),
         "smtp_port": site_config.get_int("smtp_port", 587),
         "smtp_user": site_config.get("smtp_user", ""),
-        "smtp_password": site_config.get("smtp_password", ""),
+        "smtp_password": await site_config.get_secret("smtp_password", ""),
         "smtp_use_tls": site_config.get_bool("smtp_use_tls", True),
         "batch_size": site_config.get_int("newsletter_batch_size", 50),
         "batch_delay": site_config.get_int("newsletter_batch_delay_seconds", 2),
@@ -48,20 +69,49 @@ def _cfg() -> dict:
 
 
 async def _get_active_subscribers(pool) -> list[dict]:
-    """Fetch all active, verified subscribers."""
+    """Fetch all active, verified subscribers.
+
+    Includes ``unsubscribe_token`` because every email needs a
+    per-subscriber unsubscribe URL post-#252 — the public endpoint
+    refuses email-keyed unsubscribes and requires the token. Migration
+    20260527_180559 guarantees the column is NOT NULL on every row.
+    """
     rows = await pool.fetch(
-        "SELECT id, email, first_name FROM newsletter_subscribers "
+        "SELECT id, email, first_name, unsubscribe_token FROM newsletter_subscribers "
         "WHERE unsubscribed_at IS NULL AND verified = TRUE "
         "ORDER BY id"
     )
     return [dict(r) for r in rows]
 
 
-def _build_html(title: str, excerpt: str, slug: str, first_name: str | None = None) -> str:
-    """Build a simple, clean newsletter email body."""
+def _unsubscribe_url(token: str) -> str:
+    """Per-subscriber unsubscribe URL.
+
+    Centralised so the email template and the ``List-Unsubscribe``
+    header stay in sync — both consume the token, and they have to
+    agree on shape or one-click clients (Gmail/Apple Mail) silently
+    fall back to the inline link.
+    """
+    return f"{_site_url()}/newsletter/unsubscribe?token={token}"
+
+
+def _build_html(
+    title: str,
+    excerpt: str,
+    slug: str,
+    first_name: str | None = None,
+    *,
+    unsubscribe_token: str,
+) -> str:
+    """Build a simple, clean newsletter email body.
+
+    ``unsubscribe_token`` is keyword-only + required: the token has no
+    sensible default and a typo'd positional call would silently ship
+    emails with a broken unsubscribe link.
+    """
     greeting = f"Hi {first_name}," if first_name else "Hi there,"
-    post_url = f"{SITE_URL}/posts/{slug}"
-    unsubscribe_url = f"{SITE_URL}/newsletter/unsubscribe"
+    post_url = f"{_site_url()}/posts/{slug}"
+    unsubscribe_url = _unsubscribe_url(unsubscribe_token)
 
     return f"""\
 <!DOCTYPE html>
@@ -102,7 +152,7 @@ async def _send_via_resend(cfg: dict, to_email: str, subject: str, html: str) ->
 
         resend.api_key = cfg["resend_api_key"]
         # Run in executor since resend SDK is sync
-        loop = asyncio.get_event_loop()
+        loop = asyncio.get_running_loop()
         result = await loop.run_in_executor(
             None,
             lambda: resend.Emails.send({
@@ -118,8 +168,24 @@ async def _send_via_resend(cfg: dict, to_email: str, subject: str, html: str) ->
         return False
 
 
-async def _send_via_smtp(cfg: dict, to_email: str, subject: str, html: str) -> bool:
-    """Send a single email via SMTP."""
+async def _send_via_smtp(
+    cfg: dict,
+    to_email: str,
+    subject: str,
+    html: str,
+    *,
+    unsubscribe_token: str,
+) -> bool:
+    """Send a single email via SMTP.
+
+    ``unsubscribe_token`` is required so the ``List-Unsubscribe`` header
+    carries a tokenized URL — RFC 8058 one-click clients (Gmail, Apple
+    Mail) POST to that URL when the user clicks "unsubscribe" in their
+    inbox UI. Without the token the one-click flow hits the public
+    endpoint with no credential and fails the #252 gate, which would
+    silently break inbox-native unsubscribe even after we fix the
+    inline link.
+    """
     try:
         from email.mime.multipart import MIMEMultipart
         from email.mime.text import MIMEText
@@ -130,7 +196,8 @@ async def _send_via_smtp(cfg: dict, to_email: str, subject: str, html: str) -> b
         msg["From"] = f"{cfg['from_name']} <{cfg['from_email']}>"
         msg["To"] = to_email
         msg["Subject"] = subject
-        msg["List-Unsubscribe"] = f"<{SITE_URL}/newsletter/unsubscribe>"
+        msg["List-Unsubscribe"] = f"<{_unsubscribe_url(unsubscribe_token)}>"
+        msg["List-Unsubscribe-Post"] = "List-Unsubscribe=One-Click"
         msg.attach(MIMEText(html, "html"))
 
         await aiosmtplib.send(
@@ -147,7 +214,7 @@ async def _send_via_smtp(cfg: dict, to_email: str, subject: str, html: str) -> b
         return False
 
 
-async def _log_send(pool, subscriber_id: int, subject: str, status: str, error: str = None) -> None:
+async def _log_send(pool, subscriber_id: int, subject: str, status: str, error: str | None = None) -> None:
     """Log send attempt to campaign_email_logs."""
     try:
         await pool.execute(
@@ -177,7 +244,7 @@ async def send_post_newsletter(
     Returns:
         dict with sent, failed, skipped counts
     """
-    cfg = _cfg()
+    cfg = await _cfg()
     result = {"sent": 0, "failed": 0, "skipped": 0, "total_subscribers": 0}
 
     if not cfg["enabled"]:
@@ -194,8 +261,6 @@ async def send_post_newsletter(
         logger.warning("[NEWSLETTER] SMTP selected but no host configured")
         result["skipped_reason"] = "no_smtp_host"
         return result
-
-    send_fn = _send_via_resend if provider == "resend" else _send_via_smtp
 
     subscribers = await _get_active_subscribers(pool)
     result["total_subscribers"] = len(subscribers)
@@ -217,8 +282,22 @@ async def send_post_newsletter(
         batch = subscribers[i : i + batch_size]
 
         for sub in batch:
-            html = _build_html(title, excerpt, slug, sub.get("first_name"))
-            success = await send_fn(cfg, sub["email"], subject, html)
+            token = sub["unsubscribe_token"]
+            html = _build_html(
+                title, excerpt, slug, sub.get("first_name"),
+                unsubscribe_token=token,
+            )
+            # Per-provider dispatch — SMTP also needs the token for the
+            # ``List-Unsubscribe`` header (RFC 8058 one-click). Resend
+            # only consumes the inline link inside ``html`` so the
+            # token's already baked in there.
+            if provider == "resend":
+                success = await _send_via_resend(cfg, sub["email"], subject, html)
+            else:
+                success = await _send_via_smtp(
+                    cfg, sub["email"], subject, html,
+                    unsubscribe_token=token,
+                )
 
             if success:
                 result["sent"] += 1

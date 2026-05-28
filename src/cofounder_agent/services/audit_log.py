@@ -13,12 +13,12 @@ Usage:
     await audit.log("task_created", "content_router", {"topic": "AI trends"}, task_id=tid)
 
     # Fire-and-forget helper (uses the global singleton):
-    audit_log_bg("generation_complete", "task_executor", {"model": "ollama/qwen3.5:35b"})
+    audit_log_bg("generation_complete", "content_generation_flow", {"model": "ollama/qwen3.5:35b"})
 """
 
 import asyncio
 from datetime import datetime
-from typing import Any, Dict, List, Optional
+from typing import Any, Optional
 
 from asyncpg import Pool
 
@@ -179,7 +179,7 @@ class AuditLogger:
             idx += 1
 
         where = (" WHERE " + " AND ".join(conditions)) if conditions else ""
-        sql = f"SELECT * FROM audit_log{where} ORDER BY timestamp DESC LIMIT ${idx}"
+        sql = f"SELECT * FROM audit_log{where} ORDER BY timestamp DESC LIMIT ${idx}"  # nosec B608  # conditions built from local literals; values use $N params
         params.append(limit)
 
         rows = await self.pool.fetch(sql, *params)

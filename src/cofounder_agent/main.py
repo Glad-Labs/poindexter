@@ -7,27 +7,31 @@ Implements PostgreSQL database with REST API command queue integration.
 import asyncio
 import os
 import sys
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from datetime import datetime, timezone
-from typing import Any, Dict, Optional
+from importlib.util import find_spec
+from typing import Any
 
 # Third-party imports
-from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Request
-from pydantic import BaseModel, validator
+from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Request, Response
+from pydantic import BaseModel, field_validator
 
 # Import configuration
 from config import get_config
-
-# Load configuration
-config = get_config()
-
 from middleware.api_token_auth import verify_api_token
 from services.container import service_container
 
 # Import services
 from services.logger_config import get_logger
 from services.quality_service import UnifiedQualityService
-from services.sentry_integration import setup_sentry
+
+try:
+    from services.sentry_integration import setup_sentry
+except ImportError:
+    def setup_sentry(*_args, **_kwargs):  # type: ignore[misc]
+        """Stub when Sentry is not installed."""
+        return
+
 from services.telemetry import setup_telemetry
 from utils.connection_health import ConnectionPoolHealth
 
@@ -38,12 +42,10 @@ from utils.route_registration import register_all_routes
 from utils.route_utils import initialize_services
 from utils.startup_manager import StartupManager
 
-try:
-    import sentry_sdk  # pylint: disable=unused-import
+# Load configuration
+config = get_config()
 
-    SENTRY_AVAILABLE = True
-except ImportError:
-    SENTRY_AVAILABLE = False
+SENTRY_AVAILABLE = find_spec("sentry_sdk") is not None
 
 # PostgreSQL database service is now the primary service
 DATABASE_SERVICE_AVAILABLE = True
@@ -64,7 +66,7 @@ async def lifespan(app: FastAPI):  # pylint: disable=redefined-outer-name
     Uses StartupManager to orchestrate all service initialization
     in the correct order with proper error handling.
     """
-    startup_manager = StartupManager()
+    startup_manager = StartupManager(site_config=_site_cfg)
     scheduled_publisher_task = None
     pool_health_task = None
 
@@ -85,12 +87,24 @@ async def lifespan(app: FastAPI):  # pylint: disable=redefined-outer-name
         app.state.redis_cache = services["redis_cache"]
         # app.state.orchestrator will be set to UnifiedOrchestrator below
         # (removed legacy Orchestrator)
-        app.state.task_executor = services["task_executor"]
-        app.state.custom_workflows_service = services.get("custom_workflows_service")
         app.state.legacy_data_service = services.get("legacy_data_service")
         app.state.startup_error = services["startup_error"]
         app.state.startup_complete = True
+        # Task dispatch is owned by the Prefect deployment registered via
+        # ``scripts/deploy_content_flow.py``; the legacy in-process
+        # ``TaskExecutor`` was deleted in Glad-Labs/poindexter#410 Stage 4.
+        # Operators monitor dispatch in the Prefect UI at :4200.
+        logger.info("[LIFESPAN] task dispatch: prefect (http://localhost:4200)")
         logger.debug("[LIFESPAN] ✅ All services injected into app.state")
+
+        # Register the DatabaseService with the integrations framework so
+        # legacy helper functions (revalidation_service.trigger_nextjs_revalidation,
+        # operator_notify._legacy_discord_webhook fallback) can
+        # opportunistically route through outbound_dispatcher.deliver()
+        # when the corresponding webhook_endpoints row is enabled.
+        from services.integrations.shared_context import set_database_service
+        set_database_service(services["database"])
+        logger.debug("[LIFESPAN] integrations.shared_context registered")
 
         # Capability system removed (dead code, no consumers)
 
@@ -113,7 +127,13 @@ async def lifespan(app: FastAPI):  # pylint: disable=redefined-outer-name
                 "jwt_secret_key": ("JWT_SECRET_KEY", "auth"),
                 "jwt_secret": ("JWT_SECRET", "auth"),
                 "revalidate_secret": ("REVALIDATE_SECRET", "integrations"),
-                "api_auth_token": ("API_TOKEN", "security"),
+                # Was "api_auth_token" pre-PR #116 — that key is the dead
+                # twin that migration 0106/0125 explicitly delete. Pointing
+                # the secrets-sync map here too means main.py stops
+                # resurrecting the dead row (which migration 0125 was
+                # consolidating away) on every worker boot. See PR for the
+                # plaintext-secret regression that resurrection caused.
+                "api_token": ("API_TOKEN", "security"),
             }
             secrets_loaded = 0
             secrets_saved = 0
@@ -141,44 +161,188 @@ async def lifespan(app: FastAPI):  # pylint: disable=redefined-outer-name
             logger.warning(f"[LIFESPAN] Settings service failed (non-critical): {e}", exc_info=True)
             app.state.settings_service = None
 
-        # Load site config from DB (identity, settings — replaces env vars)
+        # Load site config from DB (identity, settings — replaces env vars).
+        # Stash on app.state so routes + stages can Depends() it instead of
+        # reaching into the module-level singleton (Gitea #242).
         try:
-            from services.site_config import site_config
             db_pool = services["database"].pool
-            loaded = await site_config.load(db_pool)
+            loaded = await _site_cfg.load(db_pool)
+            app.state.site_config = _site_cfg
             logger.info("[LIFESPAN] Site config loaded: %d settings from DB", loaded)
         except Exception as e:
             logger.warning("[LIFESPAN] Site config load failed (using env fallbacks): %s", e)
+            # Attach the env-loaded instance so Depends() still works — it
+            # returns env/defaults for missed keys until the DB is reachable.
+            app.state.site_config = _site_cfg
 
-        # Load prompt templates from DB (overrides YAML files)
+        # GH#330: wire the lifespan-bound SiteConfig into every module
+        # that exposes a set_site_config() setter. Each module owns its
+        # own per-module ``site_config`` attribute (defaults to a fresh
+        # env-fallback SiteConfig at import); the setters point them all
+        # at the SAME loaded instance carried in ``app.state.site_config``.
+        # poindexter#477: the module list now lives in
+        # ``services.di_wiring.WIRED_MODULES`` so Prefect-spawned
+        # subprocesses (which never run this lifespan) can re-use the
+        # same list via ``build_and_wire_for_subprocess``.
+        try:
+            from services.di_wiring import wire_site_config_modules
+            _wired_count = wire_site_config_modules(_site_cfg)
+            logger.info(
+                "[LIFESPAN] SiteConfig wired into %d modules", _wired_count,
+            )
+        except Exception as e:
+            logger.warning(
+                "[LIFESPAN] di_wiring import / call failed: %s", e,
+            )
+
+        # Boot-time import audit (Glad-Labs/poindexter#504).
+        # Closes the silent-degradation gap that caused the 2026-05-14
+        # Langfuse v2→v3 incident: an optional-SDK ImportError was
+        # caught, ``AVAILABLE = False`` got set, and traces stopped
+        # flowing for weeks with no operator signal. The audit probes
+        # every always-required module + the conditional-required
+        # opentelemetry-when-tracing-on case; missing modules trigger
+        # ``notify_operator`` (Telegram + Discord) so a packaging
+        # regression pages loudly instead of silently degrading.
+        # Runs AFTER site_config so the audit can read feature flags.
+        try:
+            from utils.import_audit import audit_worker_imports
+            _audit_failures = audit_worker_imports(_site_cfg)
+            if _audit_failures:
+                logger.error(
+                    "[LIFESPAN] boot import audit: %d missing module(s) — "
+                    "operator notified", len(_audit_failures),
+                )
+            # When clean, audit_worker_imports already logs at INFO.
+        except Exception as e:
+            logger.warning(
+                "[LIFESPAN] import_audit unavailable (non-blocking): %s", e,
+            )
+
+        # Shared httpx.AsyncClient — process-wide connection-pool reuse.
+        # Pre-2026-05-16 the codebase had 102 per-call instantiations
+        # across 58 files; each ``async with httpx.AsyncClient(...)`` paid
+        # the TCP + TLS handshake for a single request. A single shared
+        # client keeps the underlying connection pool warm across the
+        # whole pipeline run (Ollama / SDXL / Pexels / Discord / Vercel).
+        # See ``services/http_client.py`` for the wiring contract.
+        try:
+            import httpx as _httpx
+            from services.http_client import wire_http_client_modules
+
+            _shared_http_timeout = _site_cfg.get_float(
+                "shared_http_client_timeout_seconds", 30.0,
+            )
+            _shared_http_limits = _httpx.Limits(
+                max_connections=_site_cfg.get_int(
+                    "shared_http_client_max_connections", 100,
+                ),
+                max_keepalive_connections=_site_cfg.get_int(
+                    "shared_http_client_max_keepalive", 20,
+                ),
+            )
+            app.state.http_client = _httpx.AsyncClient(
+                timeout=_shared_http_timeout,
+                limits=_shared_http_limits,
+            )
+            _http_wired = wire_http_client_modules(app.state.http_client)
+            logger.info(
+                "[LIFESPAN] Shared httpx.AsyncClient initialized "
+                "(timeout=%.1fs, max_connections=%d, max_keepalive=%d) — "
+                "wired into %d modules",
+                _shared_http_timeout,
+                _shared_http_limits.max_connections,
+                _shared_http_limits.max_keepalive_connections,
+                _http_wired,
+            )
+        except Exception as e:
+            logger.warning(
+                "[LIFESPAN] Shared httpx.AsyncClient init failed: %s — "
+                "per-call clients will continue to work but pool reuse "
+                "is disabled until this is fixed",
+                e,
+                exc_info=True,
+            )
+            app.state.http_client = None
+
+        # TaskExecutor wiring block removed in Glad-Labs/poindexter#410
+        # Stage 4 (2026-05-16). Task dispatch now lives in Prefect; the
+        # site_config DI seam threads through Prefect-spawned subprocesses
+        # via ``services.di_wiring.build_and_wire_for_subprocess`` instead.
+
+        # Re-initialize observability stack now that site_config is loaded from
+        # DB. Module-level setup() calls earlier saw empty values — this is the
+        # first point where sentry_dsn / enable_pyroscope / enable_tracing are
+        # actually populated. Each setup is guarded internally.
+        try:
+            setup_sentry(app, _site_cfg, service_name="cofounder-agent")
+        except Exception as e:
+            logger.warning("[LIFESPAN] sentry re-init failed: %s", e)
+        try:
+            setup_telemetry(app, _site_cfg)
+        except Exception as e:
+            logger.warning("[LIFESPAN] telemetry re-init failed: %s", e)
+        try:
+            from services.profiling import setup_pyroscope
+            # Glad-Labs/poindexter#406 — pass the loaded SiteConfig via the
+            # DI seam (the keyword arg) and a service-specific name so the
+            # Pyroscope flame graph in Grafana can slice on
+            # service="poindexter-worker". Without an explicit name the
+            # default "cofounder-agent" gets shared across worker / brain
+            # / voice agents, defeating per-service profiling.
+            setup_pyroscope(
+                service_name="poindexter-worker", site_config=_site_cfg,
+            )
+        except Exception as e:
+            logger.warning("[LIFESPAN] pyroscope re-init failed: %s", e)
+
+        # Load prompt templates from DB (overrides YAML files). Pass
+        # site_config so the Pro tier (internal tracker) can read
+        # ``premium_active`` live on every ``get_prompt`` call without
+        # restarting the worker after license activation.
         try:
             from services.prompt_manager import get_prompt_manager
             pm = get_prompt_manager()
             db_pool = services["database"].pool
-            loaded = await pm.load_from_db(db_pool)
+            loaded = await pm.load_from_db(db_pool, site_config=_site_cfg)
             logger.info("[LIFESPAN] Prompt templates loaded from DB: %d", loaded)
         except Exception as e:
             logger.warning("[LIFESPAN] Prompt DB load failed (using YAML fallback): %s", e)
 
+        # Wire LiteLLM → Langfuse success/failure callbacks
+        # (poindexter#373). Registers a process-wide callback so every
+        # LLM call routed through ``LiteLLMProvider`` emits a span.
+        # Reads the same three credential rows the prompt manager
+        # uses (langfuse_host / langfuse_public_key /
+        # langfuse_secret_key) plus the ``langfuse_tracing_enabled``
+        # kill switch (default true). Per ``feedback_no_silent_defaults``,
+        # missing creds with tracing enabled raises LangfuseConfigError —
+        # we log it as a warning here rather than failing lifespan
+        # startup so the worker can still boot for non-tracing flows
+        # (the operator gets a loud log line + can fix the row + restart).
+        try:
+            from services.llm_providers.litellm_provider import (
+                configure_langfuse_callback,
+            )
+            registered = await configure_langfuse_callback(_site_cfg)
+            logger.info(
+                "[LIFESPAN] Langfuse LLM tracing %s",
+                "active" if registered else "disabled",
+            )
+        except Exception as e:
+            logger.warning(
+                "[LIFESPAN] Langfuse callback registration failed: %s — "
+                "LLM calls will NOT emit spans until this is resolved",
+                e,
+            )
+
         # Initialize quality service
         logger.info("[LIFESPAN] Initializing quality service. ..")
-        quality_service = UnifiedQualityService()
+        # Phase H (GH#95): thread site_config through ctor so pattern-
+        # based + LLM scorers don't import the module singleton.
+        quality_service = UnifiedQualityService(site_config=_site_cfg)
         service_container.register("quality", quality_service)
         logger.info("[LIFESPAN] ✅ Quality service initialized")
-
-        # Initialize template execution service for blog_post workflow
-        logger.info("[LIFESPAN] Initializing template execution service...")
-        try:
-            from services.template_execution_service import TemplateExecutionService
-
-            custom_workflows_svc = services.get("custom_workflows_service")
-            template_execution_service = TemplateExecutionService(
-                custom_workflows_service=custom_workflows_svc,
-            )
-            logger.info("[LIFESPAN] ✅ Template execution service initialized")
-        except Exception as e:
-            template_execution_service = None
-            logger.warning(f"[LIFESPAN] ⚠️ Template execution service failed: {e}", exc_info=True)
 
         # Register services in the global DI container for dependency injection
         logger.info("[LIFESPAN] Registering services in global DI container. ..")
@@ -186,11 +350,8 @@ async def lifespan(app: FastAPI):  # pylint: disable=redefined-outer-name
             app,
             database_service=services["database"],
             orchestrator=services.get("orchestrator"),
-            task_executor=services["task_executor"],
             intelligent_orchestrator=services.get("intelligent_orchestrator"),
             workflow_history=services.get("workflow_history"),
-            custom_workflows_service=services.get("custom_workflows_service"),
-            template_execution_service=template_execution_service,
         )
         logger.info("[LIFESPAN] ✅ Services registered in global DI container")
 
@@ -199,11 +360,16 @@ async def lifespan(app: FastAPI):  # pylint: disable=redefined-outer-name
         logger.info(f"[LIFESPAN] Deployment mode: {deployment_mode}")
 
         if deployment_mode == "worker":
-            # Worker mode: register worker, start heartbeat, start task executor
+            # Worker mode: register worker + start heartbeat. Task dispatch
+            # is owned by the Prefect deployment (Glad-Labs/poindexter#410);
+            # the in-process polling daemon was deleted in Stage 4.
             try:
                 from services.worker_service import WorkerService
 
-                worker_service = WorkerService(services["database"].pool)
+                worker_service = WorkerService(
+                    services["database"].pool,
+                    site_config=app.state.site_config,
+                )
                 await worker_service.register()
                 await worker_service.start_heartbeat()
                 app.state.worker_service = worker_service
@@ -212,19 +378,16 @@ async def lifespan(app: FastAPI):  # pylint: disable=redefined-outer-name
                 logger.warning("[LIFESPAN] Worker: worker_service module not yet available, skipping")
             except Exception as e:
                 logger.error(f"[LIFESPAN] Worker: failed to start worker service: {e}", exc_info=True)
-
-            # Start task executor (claims tasks from queue)
-            task_executor = services.get("task_executor")
-            if task_executor:
-                await task_executor.start()
-                logger.info("[LIFESPAN] Worker: task executor started")
         else:
-            # Coordinator mode: start webhook delivery, scheduled publisher
-            # Do NOT start task executor (workers handle that)
+            # Coordinator mode: start webhook delivery, scheduled publisher.
+            # Task dispatch is owned by Prefect in both modes.
             try:
                 from services.webhook_delivery_service import WebhookDeliveryService
 
-                webhook_service = WebhookDeliveryService(services["database"].pool)
+                webhook_service = WebhookDeliveryService(
+                    services["database"].pool,
+                    app.state.site_config,
+                )
                 await webhook_service.start()
                 app.state.webhook_service = webhook_service
                 logger.info("[LIFESPAN] Coordinator: webhook delivery started")
@@ -233,16 +396,30 @@ async def lifespan(app: FastAPI):  # pylint: disable=redefined-outer-name
             except Exception as e:
                 logger.error(f"[LIFESPAN] Coordinator: failed to start webhook delivery: {e}", exc_info=True)
 
-            # Start the scheduled post publisher (publishes posts at their scheduled time)
-            from services.scheduled_publisher import run_scheduled_publisher
+        # Start the scheduled post publisher in BOTH deployment modes.
+        # Captured 2026-05-25: this used to live inside the coordinator-
+        # only `else` branch, but prod runs in worker mode, so the
+        # daemon never started — `poindexter schedule batch` and
+        # `poindexter publish-at` produced ``status='scheduled'`` rows
+        # that sat in the queue forever with nothing to flip them.
+        # The daemon is idempotent (UPDATE … WHERE status='scheduled'
+        # AND published_at <= NOW() RETURNING …) so running one copy
+        # per mode is safe even if both modes ever coexist on the same
+        # DB; Postgres row locks prevent dupes.
+        from services.scheduled_publisher import run_scheduled_publisher
 
-            db_pool = services["database"].pool
+        db_pool = services["database"].pool
 
-            async def _get_pool():
-                return db_pool
+        async def _get_pool():
+            return db_pool
 
-            scheduled_publisher_task = asyncio.create_task(run_scheduled_publisher(_get_pool))
-            logger.info("[LIFESPAN] Coordinator: scheduled post publisher started")
+        scheduled_publisher_task = asyncio.create_task(
+            run_scheduled_publisher(_get_pool, site_config=_site_cfg)
+        )
+        logger.info(
+            "[LIFESPAN] %s: scheduled post publisher started",
+            "Worker" if deployment_mode == "worker" else "Coordinator",
+        )
 
         # Start connection pool health monitor (#819)
         db_service = services.get("database")
@@ -252,19 +429,209 @@ async def lifespan(app: FastAPI):  # pylint: disable=redefined-outer-name
             app.state.pool_health = pool_health
             logger.info("[LIFESPAN] Connection pool health monitor started")
 
-        # Initialize global model router singleton and seed spend counter from
-        # cost_logs so budget enforcement survives restarts (issue #1385).
-        try:
-            from services.model_router import get_model_router, initialize_model_router
+        # ModelRouter init removed in #199 Phase 2 — the singleton was
+        # initialized here only so seed_spend_from_db could log a one-line
+        # snapshot of month-to-date cloud spend at startup. Nothing read
+        # the resulting in-memory counter (callers query cost_aggregation_
+        # service or cost_guard directly, both of which hit cost_logs
+        # fresh on every call). Audit confirmed zero production readers.
 
-            _router = get_model_router()
-            if _router is None:
-                _router = initialize_model_router()
-            if _router and getattr(db_service, "pool", None):
-                await _router.seed_spend_from_db(db_service.pool)
-                logger.info("[LIFESPAN] Model router spend seeded from cost_logs")
+        # Atom registry — Phase 2 of dynamic-pipeline-composition.
+        # Walks ``services.atoms`` collecting ATOM_META declarations,
+        # then writes them through to ``pipeline_atoms`` so the
+        # architect-LLM (and operator dashboards) can query the live
+        # block inventory by SQL. Best-effort — DB sync is non-fatal
+        # because the in-process registry is the source of truth.
+        if _deployment_mode == "worker" and db_service and getattr(db_service, "pool", None):
+            try:
+                from services import atom_registry
+                atom_registry.discover()
+                synced = await atom_registry.sync_to_db(db_service.pool)
+                logger.info(
+                    "[LIFESPAN] atom_registry: %d atom(s) discovered, %d synced to DB",
+                    len(atom_registry.list_atoms()), synced,
+                )
+            except Exception as e:
+                logger.warning(
+                    "[LIFESPAN] atom_registry boot failed (non-critical): %s", e,
+                    exc_info=True,
+                )
+
+        # Plugin scheduler — apscheduler + entry_point + core-sample Jobs.
+        # Runs housekeeping (sync_page_views, db_backup, render_prometheus_rules, ...)
+        # on schedules declared by the Job class; PluginConfig in app_settings
+        # overrides per install. Worker mode only — coordinator has no pool
+        # it owns (reads cloud DB read-only).
+        app.state.plugin_scheduler = None
+        if _deployment_mode == "worker" and db_service and getattr(db_service, "pool", None):
+            try:
+                from plugins.registry import get_core_samples, get_jobs
+                from plugins.scheduler import PluginScheduler
+
+                scheduler = PluginScheduler(db_service.pool, site_config=_site_cfg)
+                # entry_point-discovered jobs (third-party installs) + core
+                # samples loaded imperatively (see registry.get_core_samples).
+                jobs = list(get_jobs()) + list(get_core_samples().get("jobs", []))
+                # Deduplicate by name — a core sample that also ships as an
+                # entry_point shouldn't register twice.
+                seen: set[str] = set()
+                unique_jobs = []
+                for job in jobs:
+                    if job.name in seen:
+                        continue
+                    seen.add(job.name)
+                    unique_jobs.append(job)
+                accepted = await scheduler.register_all(unique_jobs)
+                scheduler.start()
+                app.state.plugin_scheduler = scheduler
+                logger.info(
+                    "[LIFESPAN] PluginScheduler started with %d jobs: %s",
+                    len(accepted), accepted,
+                )
+            except Exception as e:
+                logger.warning(
+                    "[LIFESPAN] PluginScheduler failed (non-critical): %s", e,
+                    exc_info=True,
+                )
+
+        # Module v1 Phase 4 lifecycle (Glad-Labs/poindexter#490) —
+        # `register_routes` is already wired at module-load time inside
+        # `register_all_routes` (see utils/route_registration.py). The
+        # other three lifecycle methods (`register_cli`,
+        # `register_dashboards`, `register_probes`) ship as safe no-ops
+        # today: the worker process owns none of the three host
+        # subsystems they target (CLI subparser lives in the
+        # `poindexter` command, Grafana is its own container, brain is
+        # a separate daemon). We call them anyway so:
+        #   1) Modules can be wired up incrementally without revisiting
+        #      this file every time a new subsystem becomes hosted.
+        #   2) The Protocol contract is exercised end-to-end at boot —
+        #      a misnamed method on a module surfaces here, not the
+        #      first time someone tries to wire it later.
+        # Per ``feedback_no_silent_defaults`` each call is logged and
+        # failures are caught + logged loudly rather than silently
+        # swallowed. The module stubs accept ``None`` (each method's
+        # body is just ``del arg``), so a `None` is the canonical
+        # "subsystem not present" sentinel.
+        try:
+            from plugins.probe_registry import BrainProbeRegistry
+            from plugins.registry import get_modules as _get_modules
+
+            _modules_for_lifecycle = _get_modules()
+            # Shared registry — every module's ``register_probes`` writes
+            # into the same instance so ``/api/modules/probes`` can return
+            # the complete worker-wide view. Stashed on ``app.state`` so
+            # request handlers + the brain daemon's HTTP poller can read
+            # it. The registry is conceptually immutable after lifespan
+            # completes (no production code mutates it post-startup).
+            brain_probe_registry = BrainProbeRegistry()
+            app.state.brain_probe_registry = brain_probe_registry
+            if _modules_for_lifecycle:
+                logger.info(
+                    "[LIFESPAN] Module v1: invoking lifecycle hooks "
+                    "for %d module(s)",
+                    len(_modules_for_lifecycle),
+                )
+                for _mod in _modules_for_lifecycle:
+                    _mod_name = "<unknown>"
+                    try:
+                        _mod_name = _mod.manifest().name
+                    except Exception:
+                        # Already validated by get_modules(), but be
+                        # defensive — we don't want a manifest read to
+                        # break the iteration.
+                        pass
+                    # CLI subparser — worker process has none; pass None
+                    # so the module's del-arg stub accepts it.
+                    try:
+                        _mod.register_cli(None)
+                    except Exception as _cli_err:
+                        logger.warning(
+                            "[LIFESPAN] Module v1: %s.register_cli "
+                            "failed: %s",
+                            _mod_name, _cli_err, exc_info=True,
+                        )
+                    # Grafana panels — handler is its own container.
+                    try:
+                        _mod.register_dashboards(None)
+                    except Exception as _dash_err:
+                        logger.warning(
+                            "[LIFESPAN] Module v1: %s.register_dashboards "
+                            "failed: %s",
+                            _mod_name, _dash_err, exc_info=True,
+                        )
+                    # Brain probes — hand the shared registry so the
+                    # module can contribute zero or more probes. A
+                    # module that doesn't contribute probes still gets
+                    # called; the no-op stub just ignores the argument.
+                    try:
+                        _mod.register_probes(brain_probe_registry)
+                    except Exception as _probe_err:
+                        logger.warning(
+                            "[LIFESPAN] Module v1: %s.register_probes "
+                            "failed: %s",
+                            _mod_name, _probe_err, exc_info=True,
+                        )
+                    logger.info(
+                        "[LIFESPAN] Module v1: %s lifecycle hooks "
+                        "complete (cli/dashboards/probes)",
+                        _mod_name,
+                    )
+                logger.info(
+                    "[LIFESPAN] Module v1: %d brain probe(s) registered: %s",
+                    len(brain_probe_registry),
+                    [p.fqid for p in brain_probe_registry.probes()] or "(none)",
+                )
         except Exception as e:
-            logger.warning(f"[LIFESPAN] Failed to seed model router spend: {e}", exc_info=True)
+            logger.warning(
+                "[LIFESPAN] Module v1 lifecycle iteration failed "
+                "(non-critical): %s",
+                e, exc_info=True,
+            )
+
+        # Cross-encoder warmup (#210 Phase C). Pre-load the rerank
+        # model at boot so the first query that hits hybrid+rerank
+        # doesn't pay the 3-5s lazy-load latency. Skipped silently
+        # when ``rag_rerank_enabled`` is off.
+        try:
+            _site_cfg_for_warm = getattr(app.state, "site_config", None)
+            _rerank_on = bool(
+                _site_cfg_for_warm and _site_cfg_for_warm.get_bool(
+                    "rag_rerank_enabled", False,
+                )
+            )
+            if _rerank_on:
+                # Run in background so worker startup isn't blocked on
+                # the 80MB model download (first-ever boot only) +
+                # ~3-5s load. After this completes the rerank cache is
+                # populated in the same process.
+                async def _warm_reranker():
+                    try:
+                        from services.rag_engine import (
+                            _build_rerank_retriever_class,
+                            _RERANKER_CACHE,
+                        )
+                        cls = _build_rerank_retriever_class()
+                        # Synthesize a stub inner retriever so we can
+                        # construct + warm the model without running a
+                        # real query path.
+                        class _NullInner:
+                            async def _aretrieve(self, _qb):
+                                return []
+                        inst = cls(inner=_NullInner(), top_k=1, site_config=_site_cfg_for_warm)
+                        inst._get_model()  # forces SentenceTransformer load
+                        logger.info(
+                            "[LIFESPAN] Cross-encoder reranker warmed: %s",
+                            list(_RERANKER_CACHE.keys()),
+                        )
+                    except Exception as warm_err:
+                        logger.warning(
+                            "[LIFESPAN] Cross-encoder warmup failed (non-critical): %s",
+                            warm_err,
+                        )
+                asyncio.create_task(_warm_reranker())
+        except Exception as e:
+            logger.warning("[LIFESPAN] reranker warmup dispatch failed: %s", e)
 
         logger.info("[OK] Lifespan: Yielding control to FastAPI application. ..")
         try:
@@ -275,11 +642,11 @@ async def lifespan(app: FastAPI):  # pylint: disable=redefined-outer-name
         yield  # Application runs here
 
     except Exception as e:
-        logger.error(f"Critical startup failure: {str(e)}", exc_info=True)
+        logger.error(f"Critical startup failure: {e!s}", exc_info=True)
         try:
-            logger.error(f"[ERROR] EXCEPTION IN LIFESPAN: {str(e)}", exc_info=True)
+            logger.error(f"[ERROR] EXCEPTION IN LIFESPAN: {e!s}", exc_info=True)
         except UnicodeEncodeError:
-            logger.error(f"[ERROR] EXCEPTION IN LIFESPAN: {str(e)}", exc_info=True)
+            logger.error(f"[ERROR] EXCEPTION IN LIFESPAN: {e!s}", exc_info=True)
         app.state.startup_error = str(e)
         app.state.startup_complete = True
         raise
@@ -291,16 +658,20 @@ async def lifespan(app: FastAPI):  # pylint: disable=redefined-outer-name
             logger.info("[STOP] Shutting down application")
         if scheduled_publisher_task is not None:
             scheduled_publisher_task.cancel()
-            try:
+            with suppress(asyncio.CancelledError):
                 await scheduled_publisher_task
-            except asyncio.CancelledError:
-                pass
         if pool_health_task is not None:
             pool_health_task.cancel()
-            try:
+            with suppress(asyncio.CancelledError):
                 await pool_health_task
-            except asyncio.CancelledError:
-                pass
+        # Stop PluginScheduler before shutting the pool down — the scheduler
+        # will try to run DB queries on the way out otherwise.
+        if getattr(app.state, "plugin_scheduler", None) is not None:
+            try:
+                await app.state.plugin_scheduler.shutdown(wait=False)
+                logger.info("[STOP] PluginScheduler stopped")
+            except Exception as e:
+                logger.error(f"[STOP] Error stopping PluginScheduler: {e}", exc_info=True)
         # Stop worker service if running in worker mode
         if hasattr(app.state, "worker_service"):
             try:
@@ -315,13 +686,63 @@ async def lifespan(app: FastAPI):  # pylint: disable=redefined-outer-name
                 logger.info("[STOP] Webhook delivery service stopped")
             except Exception as e:
                 logger.error(f"[STOP] Error stopping webhook delivery: {e}", exc_info=True)
+
+        # Close the GPUScheduler's shared httpx client so we don't leak
+        # the underlying connection pool at process shutdown.
+        try:
+            from services.gpu_scheduler import gpu as _gpu
+            await _gpu.aclose()
+        except Exception as e:
+            logger.error(f"[STOP] Error closing gpu_scheduler httpx client: {e}", exc_info=True)
+
+        # Same for the revalidation service's shared client (one TLS
+        # session reused across all publish-time /api/revalidate calls).
+        try:
+            from services import revalidation_service as _revalidation
+            await _revalidation.aclose()
+        except Exception as e:
+            logger.error(
+                f"[STOP] Error closing revalidation_service httpx client: {e}",
+                exc_info=True,
+            )
+
+        # Close URLValidator's shared httpx client. Same rationale as
+        # gpu_scheduler — the singleton pools connections across all
+        # batch validations and needs to release them at shutdown.
+        try:
+            from services.url_validator import get_url_validator
+            await get_url_validator().aclose()
+        except Exception as e:
+            logger.error(f"[STOP] Error closing url_validator httpx client: {e}", exc_info=True)
+
+        # Close the process-wide shared httpx client last — every
+        # migrated caller stops dereferencing it via the
+        # ``set_http_client(None)`` fan-out, then we close the pool.
+        try:
+            from services.http_client import wire_http_client_modules
+            wire_http_client_modules(None)
+            shared_client = getattr(app.state, "http_client", None)
+            if shared_client is not None:
+                await shared_client.aclose()
+                logger.info("[STOP] Shared httpx.AsyncClient closed")
+        except Exception as e:
+            logger.error(
+                f"[STOP] Error closing shared httpx client: {e}",
+                exc_info=True,
+            )
+
         await startup_manager.shutdown()
 
 
 _deployment_mode = os.getenv("DEPLOYMENT_MODE", "coordinator")
 _is_production = config.environment == "production"
 
-from services.site_config import site_config as _site_cfg
+# Phase H step 5 (GH#95): construct a fresh SiteConfig instance locally.
+# Pre-lifespan reads come from env/defaults; lifespan calls `.load(pool)`
+# on this same instance to pull DB values and then attaches it to
+# ``app.state.site_config`` for route handlers + DI.
+from services.site_config import SiteConfig  # noqa: E402
+_site_cfg = SiteConfig()
 
 _site_name = _site_cfg.get("site_name", "AI Content Pipeline")
 
@@ -349,7 +770,6 @@ for complete business operations including:
 
 ### Authentication
 API endpoints require `Authorization: Bearer <API_TOKEN>` header.
-Admin panel at `/admin`.
 """,
     version=config.app_version,
     lifespan=lifespan,
@@ -358,37 +778,62 @@ Admin panel at `/admin`.
         "email": _site_cfg.get("support_email", "support@example.com"),
         "url": _site_cfg.get("site_url", "https://localhost:3000"),
     },
-    license_info={"name": "AGPL-3.0", "url": "https://www.gnu.org/licenses/agpl-3.0.html"},
+    license_info={"name": "Apache-2.0", "url": "https://www.apache.org/licenses/LICENSE-2.0"},
     openapi_url=None if _is_production else "/api/openapi.json",
     docs_url=None if _is_production else "/api/docs",
     redoc_url=None if _is_production else "/api/redoc",
     swagger_ui_parameters={"defaultModelsExpandDepth": 1},
 )
 
-# Initialize SQLAdmin panel at /admin
+# Initialize OpenTelemetry tracing FIRST — once any later code path
+# finalises the middleware stack, FastAPIInstrumentor.instrument_app
+# fails with "Cannot add middleware after an application has started".
+# Hooking OTel up here keeps the stack mutable when the instrumenter
+# wraps it.
+setup_telemetry(app, _site_cfg)
+
+# Initialize Pyroscope continuous profiling (opt-in via
+# app_settings.enable_pyroscope). LGTM+P stack, GH #75.
+#
+# Module-level call only sees env defaults — the canonical wiring runs
+# in lifespan after _site_cfg.load(pool) (Glad-Labs/poindexter#406).
+# Kept here only so the agent can configure pre-lifespan if the
+# environment already has enable_pyroscope=true; otherwise the lifespan
+# pass overrides with the DB-loaded values.
 try:
-    from admin import setup_admin
-
-    setup_admin(app)
-    logger.info("[ADMIN] SQLAdmin panel mounted at /admin")
-except Exception as e:
-    logger.warning(f"[ADMIN] SQLAdmin not available: {e}")
-
-# Initialize OpenTelemetry tracing
-setup_telemetry(app)
+    from services.profiling import setup_pyroscope
+    setup_pyroscope(
+        service_name="poindexter-worker", site_config=_site_cfg,
+    )
+except Exception as _e:
+    logger.debug(f"[PYROSCOPE] setup skipped: {_e}")
 
 # ===== EXCEPTION HANDLERS =====
 # Register all exception handlers (centralized in utils.exception_handlers)
 register_exception_handlers(app)
 
 # ===== ERROR TRACKING: SENTRY INTEGRATION =====
-# Captures exceptions, performance metrics, and error tracking
-setup_sentry(app, service_name="cofounder-agent")
+# Captures exceptions, performance metrics, and error tracking.
+# main.py still reads the module singleton at module-import time (pending
+# its own Phase H migration); pass it through so sentry_integration no
+# longer imports it at module scope.
+try:
+    setup_sentry(app, _site_cfg, service_name="cofounder-agent")
+except Exception as _e:
+    logger.warning("[MODULE] sentry module-level init failed: %s", _e)
 
 # ===== MIDDLEWARE CONFIGURATION =====
-# Register all middleware (centralized in utils.middleware_config)
+# Register all middleware (centralized in utils.middleware_config). Uses
+# main.py's local _site_cfg — the same instance `app.state.site_config`
+# gets rebound to after `_site_cfg.load(pool)` in the lifespan.
 middleware_config = MiddlewareConfig()
-middleware_config.register_all_middleware(app)
+middleware_config.register_all_middleware(app, site_config=_site_cfg)
+
+# ===== INTEGRATIONS FRAMEWORK HANDLER LOAD =====
+# Must run before route registration so the catch-all webhooks_router has
+# every handler available when the first request lands.
+from services.integrations.handlers import load_all as _load_integration_handlers
+_load_integration_handlers()
 
 # ===== ROUTE REGISTRATION =====
 # Register API routes based on deployment mode (coordinator or worker)
@@ -419,7 +864,7 @@ async def api_health():
         # Build comprehensive health response
         health_data = {
             "status": "healthy",
-            "service": "cofounder-agent",
+            "service": "poindexter",
             "version": config.app_version,
             "timestamp": datetime.now(timezone.utc).isoformat(),
             "components": {},
@@ -480,57 +925,142 @@ async def api_health():
             if pool_health and pool_health.is_pool_critical():
                 health_data["components"]["connection_pool"]["critical"] = True
 
-        # Include task executor liveness and queue depth (#580)
-        task_executor = getattr(app.state, "task_executor", None)
-        if task_executor is not None:
-            try:
-                executor_stats = task_executor.get_stats()
-                # Fetch pending/in-progress counts from DB for queue-depth monitoring
-                pending_count = 0
-                in_progress_count = 0
-                if database_service:
-                    try:
-                        task_counts = await database_service.tasks.get_task_counts()
-                        pending_count = getattr(task_counts, "pending", 0)
-                        in_progress_count = getattr(task_counts, "in_progress", 0)
-                    except Exception:  # pylint: disable=broad-except
-                        pass  # Non-critical — executor stats still returned
-                health_data["components"]["task_executor"] = {
-                    "running": executor_stats.get("running", False),
-                    "pending_task_count": pending_count,
-                    "in_progress_count": in_progress_count,
-                    "total_processed": executor_stats.get("task_count", 0),
-                    "success_count": executor_stats.get("success_count", 0),
-                    "error_count": executor_stats.get("error_count", 0),
-                }
-                # Degrade overall status if executor is not running
-                # Skip in coordinator mode — executor is intentionally not started there
-                if (
-                    not executor_stats.get("running", False)
-                    and health_data["status"] == "healthy"
-                    and _deployment_mode != "coordinator"
-                ):
-                    health_data["status"] = "degraded"
-                    health_data["components"]["task_executor"][
-                        "degraded_reason"
-                    ] = "executor_not_running"
-            except Exception as e:  # pylint: disable=broad-except
-                logger.warning("Task executor health check failed: %s", str(e), exc_info=True)
-                health_data["components"]["task_executor"] = "unavailable"
-        else:
+        # Task queue depth + dispatcher hint. Glad-Labs/poindexter#410
+        # Stage 4 (2026-05-16) deleted the in-process polling daemon;
+        # task dispatch lives in the Prefect server at :4200, so we no
+        # longer report a ``running`` field for the worker. The
+        # ``task_executor`` key name is retained for backwards compat
+        # with the voice agent's status probe — ``running`` is replaced
+        # by ``dispatcher='prefect'`` so consumers can detect the
+        # cutover without breaking.
+        try:
+            pending_count = 0
+            in_progress_count = 0
+            if database_service:
+                try:
+                    task_counts = await database_service.tasks.get_task_counts()
+                    pending_count = getattr(task_counts, "pending", 0)
+                    in_progress_count = getattr(task_counts, "in_progress", 0)
+                except Exception as e:  # pylint: disable=broad-except
+                    logger.warning(
+                        "[health] task_counts DB read failed (queue-depth "
+                        "metrics will read as 0): %s", e,
+                    )
+            health_data["components"]["task_executor"] = {
+                "dispatcher": "prefect",
+                "running": True,  # Prefect deployment is the source of truth
+                "pending_task_count": pending_count,
+                "in_progress_count": in_progress_count,
+                "total_processed": 0,
+                "success_count": 0,
+                "error_count": 0,
+            }
+        except Exception as e:  # pylint: disable=broad-except
+            logger.warning("Task queue health check failed: %s", str(e), exc_info=True)
             health_data["components"]["task_executor"] = "unavailable"
 
-        # GPU scheduler status (gaming detection)
+        # Migration drift surface. Brain's ``migration_drift_probe`` reads
+        # this block to detect "worker shipped a new migration file but
+        # the runner hasn't applied it". Before this was wired (today),
+        # the block was missing from the response entirely — every probe
+        # cycle emitted ``probe.migration_drift_unknown`` audit events
+        # that the brain's triage LLM then mistook for evidence of an
+        # "outdated worker build" on every unrelated incident. Three
+        # confirmed misdiagnoses in 48h (2026-05-19 + two on 2026-05-20)
+        # all leaned on those fake-evidence rows. See
+        # ``feedback_verify_brain_triage_before_acting``.
+        try:
+            from services.migrations import get_migration_status
+
+            pool = getattr(database_service, "pool", None) if database_service else None
+            health_data["components"]["migrations"] = await get_migration_status(pool)
+        except Exception as e:  # pylint: disable=broad-except
+            logger.warning(
+                "Migrations health probe failed: %s", str(e), exc_info=True,
+            )
+            health_data["components"]["migrations"] = {
+                "error": f"{type(e).__name__}: {str(e)[:120]}",
+            }
+
+        # LLM resilience layer (GH#192, generalized from GH#153) —
+        # surface circuit state and in-flight call count for every
+        # registered LLM provider's resilience manager. Visible in the
+        # Grafana ops dashboard that scrapes this endpoint.
+        #
+        # The shape is now ``components.llm_resilience.<provider>``
+        # (e.g. ``components.llm_resilience.ollama``,
+        # ``...anthropic``, ``...openai_compat``, ``...gemini``).
+        # Each provider's manager registers itself on construction with
+        # ``ResilienceRegistry``; the health endpoint walks the registry
+        # so adding a provider doesn't need a code change here.
+        #
+        # Backwards compat: the old top-level ``components.ollama_resilience``
+        # key is preserved for one release so dashboards / alerts that
+        # parse the old shape keep working — it points at the same
+        # snapshot data that lives under ``components.llm_resilience.ollama``.
+        try:
+            from plugins.llm_resilience import ResilienceRegistry
+            from services.ollama_resilience import get_default_manager
+
+            site_cfg = getattr(app.state, "site_config", None)
+            # Ensure the Ollama default manager is registered even when
+            # nobody has constructed an OllamaClient yet (warm start
+            # path). Calling get_default_manager wires the registration.
+            try:
+                get_default_manager(site_config=site_cfg)
+            except Exception as e:  # pragma: no cover — defensive
+                logger.debug(
+                    "[health] could not warm Ollama default manager: %s", e,
+                )
+
+            per_provider = ResilienceRegistry.snapshot_all()
+            health_data["components"]["llm_resilience"] = per_provider
+
+            # Degrade overall status if any provider's breaker is open.
+            for provider_name, snapshot in per_provider.items():
+                if snapshot.get("state") == "open":
+                    if health_data["status"] == "healthy":
+                        health_data["status"] = "degraded"
+                    snapshot["degraded_reason"] = "circuit_breaker_open"
+                    snapshot.setdefault("provider", provider_name)
+
+            # Legacy alias — keep ``components.ollama_resilience`` for
+            # one release so existing alert rules / dashboards survive
+            # the rename. Drop in a follow-up once consumers migrate.
+            ollama_snapshot = per_provider.get("ollama")
+            if ollama_snapshot is not None:
+                health_data["components"]["ollama_resilience"] = ollama_snapshot
+        except Exception as e:  # pylint: disable=broad-except
+            logger.warning(
+                "LLM resilience health probe failed: %s", e, exc_info=True,
+            )
+            health_data["components"]["llm_resilience"] = {
+                "status": "error",
+                "reason": str(e)[:200],
+                "error_type": type(e).__name__,
+            }
+
+        # GPU scheduler status (gaming detection).
+        # Any failure here used to be swallowed silently — leaving the
+        # gpu key absent from the response. A monitor/alert that
+        # depended on `components.gpu` would then never fire on a real
+        # GPU outage. Record the failure as an explicit error state
+        # instead so the health endpoint stays the source of truth.
         try:
             from services.gpu_scheduler import gpu
             health_data["components"]["gpu"] = gpu.status
-        except Exception:
-            pass
+        except Exception as e:  # pylint: disable=broad-except
+            logger.warning("GPU scheduler status probe failed: %s", e, exc_info=True)
+            health_data["components"]["gpu"] = {
+                "status": "error",
+                "reason": str(e)[:200],
+                "error_type": type(e).__name__,
+            }
 
         return health_data
     except Exception as e:  # pylint: disable=broad-except
         logger.error("Health check failed: %s", str(e), exc_info=True)
-        return {"status": "unhealthy", "service": "cofounder-agent", "error": "health_check_failed"}
+        return {"status": "unhealthy", "service": "poindexter", "error": "health_check_failed"}
 
 
 @app.get("/health")
@@ -542,7 +1072,60 @@ async def health():
     Usage: External load balancers, uptime monitors, basic connectivity checks
     Performance: Instant response (doesn't check database)
     """
-    return {"status": "ok", "service": "cofounder-agent"}
+    return {"status": "ok", "service": "poindexter"}
+
+
+# ===== PROMETHEUS METRICS ENDPOINT =====
+# Phase D (GitHub #68): Prometheus exposition-format metrics at /metrics.
+# Additive — the existing /api/metrics JSON endpoint below is unchanged.
+# Once Alertmanager rules are in place and parallel-run confidence is high,
+# the brain daemon's probe loop can start deleting functions that now have
+# metric counterparts. See services/metrics_exporter.py.
+
+
+@app.get("/metrics")
+async def prometheus_metrics_canonical():
+    """Prometheus scrape endpoint (canonical path).
+
+    Returns exposition-format text via ``services.metrics_exporter``.
+    Gitea #269 folded the legacy ``/api/prometheus`` exposer into this
+    one — all 32 ``poindexter_*`` series are now served here via
+    ``prometheus_client``.
+    """
+    from fastapi import Response
+
+    from services.metrics_exporter import refresh_metrics, render_exposition
+
+    # app.state.database is the DatabaseService; its .pool is the asyncpg pool.
+    db_service = getattr(app.state, "database", None)
+    pool = getattr(db_service, "pool", None) if db_service else None
+    # Ollama URL: read from app_settings via app.state.site_config if wired,
+    # else fall back to the module-level _site_cfg (env/defaults only).
+    try:
+        sc = getattr(app.state, "site_config", None) or _site_cfg
+        ollama_url = sc.get("ollama_base_url", "http://host.docker.internal:11434")
+    except Exception as e:
+        # SiteConfig.get is sync and reads from in-memory cache, so this
+        # path is defensive — but if it ever fires, surface it as DEBUG so
+        # we know the cache is misbehaving rather than thinking the
+        # operator never set ollama_base_url.
+        logger.debug("[metrics] site_config.get(ollama_base_url) failed: %s", e)
+        ollama_url = "http://host.docker.internal:11434"
+
+    if pool is not None:
+        try:
+            # db_service passed so refresh_metrics can read the local pool
+            # and content_tasks counts (Gitea #269 — metrics migrated off
+            # /api/prometheus).
+            await refresh_metrics(pool, ollama_url, db_service=db_service)
+        except Exception as e:
+            # Never fail /metrics — Prometheus will alert on "endpoint down"
+            # which is not what we want for a refresh hiccup.
+            import logging as _logging
+            _logging.getLogger(__name__).warning("/metrics refresh failed: %s", e)
+
+    body, content_type = render_exposition()
+    return Response(content=body, media_type=content_type)
 
 
 # ===== METRICS ENDPOINT =====
@@ -599,76 +1182,12 @@ async def get_metrics_endpoint():
         }
 
 
-@app.get("/api/prometheus")
-async def prometheus_metrics():
-    """Prometheus-format metrics for scraping by Prometheus/Grafana."""
-    from fastapi.responses import PlainTextResponse
-    lines = []
-
-    # GPU scheduler metrics
-    try:
-        from services.gpu_scheduler import gpu
-        s = gpu.status
-        lines.append("# HELP poindexter_gpu_gaming_detected Whether gaming/external GPU workload is detected (1=yes)")
-        lines.append("# TYPE poindexter_gpu_gaming_detected gauge")
-        lines.append(f'poindexter_gpu_gaming_detected {1 if s["gaming_detected"] else 0}')
-        lines.append("# HELP poindexter_gpu_gaming_paused_seconds Current gaming pause duration in seconds")
-        lines.append("# TYPE poindexter_gpu_gaming_paused_seconds gauge")
-        lines.append(f'poindexter_gpu_gaming_paused_seconds {s["gaming_paused_s"]}')
-        lines.append("# HELP poindexter_gpu_gaming_paused_total_seconds Total time paused for gaming since worker start")
-        lines.append("# TYPE poindexter_gpu_gaming_paused_total_seconds counter")
-        lines.append(f'poindexter_gpu_gaming_paused_total_seconds {s["total_gaming_paused_s"]}')
-        lines.append("# HELP poindexter_gpu_busy Whether the GPU lock is held by the pipeline")
-        lines.append("# TYPE poindexter_gpu_busy gauge")
-        lines.append(f'poindexter_gpu_busy {1 if s["busy"] else 0}')
-    except Exception:
-        pass
-
-    # Connection pool metrics (#140)
-    try:
-        database_service = getattr(app.state, "database", None)
-        if database_service and getattr(database_service, "pool", None):
-            pool = database_service.pool
-            lines.append("# HELP poindexter_db_pool_size Current number of connections in pool")
-            lines.append("# TYPE poindexter_db_pool_size gauge")
-            lines.append(f'poindexter_db_pool_size{{pool="cloud"}} {pool.get_size()}')
-            lines.append("# HELP poindexter_db_pool_idle Number of idle connections in pool")
-            lines.append("# TYPE poindexter_db_pool_idle gauge")
-            lines.append(f'poindexter_db_pool_idle{{pool="cloud"}} {pool.get_idle_size()}')
-            lines.append("# HELP poindexter_db_pool_min_size Minimum pool size setting")
-            lines.append("# TYPE poindexter_db_pool_min_size gauge")
-            lines.append(f'poindexter_db_pool_min_size{{pool="cloud"}} {pool.get_min_size()}')
-            lines.append("# HELP poindexter_db_pool_max_size Maximum pool size setting")
-            lines.append("# TYPE poindexter_db_pool_max_size gauge")
-            lines.append(f'poindexter_db_pool_max_size{{pool="cloud"}} {pool.get_max_size()}')
-            # Local pool (if separate)
-            local_pool = getattr(database_service, "local_pool", None)
-            if local_pool and local_pool is not pool:
-                lines.append(f'poindexter_db_pool_size{{pool="local"}} {local_pool.get_size()}')
-                lines.append(f'poindexter_db_pool_idle{{pool="local"}} {local_pool.get_idle_size()}')
-                lines.append(f'poindexter_db_pool_min_size{{pool="local"}} {local_pool.get_min_size()}')
-                lines.append(f'poindexter_db_pool_max_size{{pool="local"}} {local_pool.get_max_size()}')
-    except Exception:
-        pass
-
-    # Task executor metrics
-    try:
-        database_service = getattr(app.state, "database", None)
-        if database_service:
-            task_counts = await database_service.tasks.get_task_counts()
-            lines.append("# HELP poindexter_tasks_pending Number of pending content tasks")
-            lines.append("# TYPE poindexter_tasks_pending gauge")
-            lines.append(f"poindexter_tasks_pending {getattr(task_counts, 'pending', 0)}")
-            lines.append("# HELP poindexter_tasks_in_progress Number of in-progress content tasks")
-            lines.append("# TYPE poindexter_tasks_in_progress gauge")
-            lines.append(f"poindexter_tasks_in_progress {getattr(task_counts, 'in_progress', 0)}")
-            lines.append("# HELP poindexter_tasks_awaiting_approval Number of tasks awaiting approval")
-            lines.append("# TYPE poindexter_tasks_awaiting_approval gauge")
-            lines.append(f"poindexter_tasks_awaiting_approval {getattr(task_counts, 'awaiting_approval', 0)}")
-    except Exception:
-        pass
-
-    return PlainTextResponse("\n".join(lines) + "\n", media_type="text/plain; version=0.0.4")
+# NOTE: The legacy /api/prometheus hand-built exposition endpoint was
+# removed in Gitea #269. All of its 15 metrics are now served from
+# /metrics via services/metrics_exporter.py with the same metric + label
+# names. Grafana queries pointing at the legacy endpoint continue to
+# work unchanged; the poindexter-worker-legacy scrape job should be
+# removed in lockstep with this commit.
 
 
 class CommandRequest(BaseModel):
@@ -683,8 +1202,9 @@ class CommandRequest(BaseModel):
     command: str
     context: dict[str, Any] | None = None
 
-    @validator("command")
-    def _command_must_not_be_empty(cls, v: str) -> str:  # pylint: disable=no-self-argument
+    @field_validator("command")
+    @classmethod
+    def _command_must_not_be_empty(cls, v: str) -> str:
         if not v or not v.strip():
             raise ValueError("command must be a non-empty string")
         return v
@@ -735,7 +1255,7 @@ async def process_command(
         )
     except Exception as e:  # pylint: disable=broad-except
         logger.error(
-            f"Error processing command: {str(e)} | command={command.command}", exc_info=True
+            f"Error processing command: {e!s} | command={command.command}", exc_info=True
         )
         raise HTTPException(status_code=500, detail="An internal error occurred") from e
 
@@ -746,10 +1266,22 @@ async def root():
     Root endpoint to confirm the server is running.
     """
     return {
-        "message": f"{_site_cfg.get('site_name', 'App')} AI Co-Founder is running",
+        "message": "Poindexter is running",
+        "service": "poindexter",
         "version": config.app_version,
         "database_enabled": hasattr(app.state, "database") and app.state.database is not None,
     }
+
+
+@app.head("/")
+async def root_head() -> Response:
+    """
+    HEAD / for uptime probes (uptime-kuma, docker host).
+
+    Returns 200 with no body so probes don't fall back to GET and the
+    405-then-200 noise stops polluting Loki + GlitchTip. See poindexter#396.
+    """
+    return Response(status_code=200)
 
 
 if __name__ == "__main__":
@@ -759,5 +1291,5 @@ if __name__ == "__main__":
     # uvicorn.run() here creates nested server conflicts.
     logger.error("ERROR: Do not run 'python main.py' directly.")
     logger.error("Instead, use:")
-    logger.error("  python -m uvicorn main:app --reload --host 0.0.0.0 --port 8000")
+    logger.error("  python -m uvicorn main:app --reload --host 0.0.0.0 --port 8002")
     sys.exit(1)

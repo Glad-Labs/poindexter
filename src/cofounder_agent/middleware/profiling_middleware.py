@@ -8,7 +8,7 @@ Stores metrics to database for historical analysis and bottleneck detection.
 import time
 from collections.abc import Callable
 from datetime import datetime, timezone
-from typing import Any, Dict, Optional
+from typing import Any
 
 from fastapi import Request, Response
 from starlette.middleware.base import BaseHTTPMiddleware
@@ -99,7 +99,7 @@ class ProfilingMiddleware(BaseHTTPMiddleware):
             profile.complete(500)
             profile.is_slow = True
             self._store_profile(profile)
-            logger.error(f"Request failed: {profile.endpoint} - {str(e)}", exc_info=True)
+            logger.error(f"Request failed: {profile.endpoint} - {e!s}", exc_info=True)
             raise
 
     def _store_profile(self, profile: ProfileData):
@@ -147,7 +147,7 @@ class ProfilingMiddleware(BaseHTTPMiddleware):
                         "count": len(profiles),
                         "max_duration_ms": round(max(durations), 2),
                         "min_duration_ms": round(min(durations), 2),
-                        "status_codes": list(set(p.status_code for p in profiles)),
+                        "status_codes": list({p.status_code for p in profiles}),
                     }
 
         return slow_stats

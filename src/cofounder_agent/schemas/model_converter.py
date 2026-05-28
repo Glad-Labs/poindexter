@@ -6,7 +6,8 @@ Provides type-safe conversion with automatic timestamp handling.
 """
 
 import json
-from typing import Any, Dict, List, Type, TypeVar
+from contextlib import suppress
+from typing import Any, TypeVar
 from uuid import UUID
 
 from schemas.database_response_models import (
@@ -69,10 +70,9 @@ class ModelConverter:
         for key in json_fields:
             if key in data and data[key] is not None:
                 if isinstance(data[key], str):
-                    try:
+                    with suppress(json.JSONDecodeError, TypeError):
                         data[key] = json.loads(data[key])
-                    except (json.JSONDecodeError, TypeError):
-                        pass  # Keep as string if not valid JSON
+                        # fall-through keeps the original string on failure
 
         # Handle list/array fields
         array_fields = ["tag_ids", "tags"]
@@ -180,6 +180,19 @@ class ModelConverter:
             if data.get("task_metadata") and isinstance(data["task_metadata"], dict):
                 if "constraint_compliance" in data["task_metadata"]:
                     data["constraint_compliance"] = data["task_metadata"]["constraint_compliance"]
+
+        # Promote `tags` from metadata / task_metadata JSONB to top-level so
+        # executor + pipeline stages see submitted tags (internal tracker). Request
+        # routes store tags in `metadata` JSONB; auto-populate here. Prefer
+        # metadata over task_metadata (that's where task_routes writes).
+        if not data.get("tags"):
+            for container in ("metadata", "task_metadata"):
+                blob = data.get(container)
+                if isinstance(blob, dict):
+                    t = blob.get("tags")
+                    if isinstance(t, list) and t:
+                        data["tags"] = list(t)
+                        break
 
         # Extract publish fields from result dict to top level (#954)
         # The publish endpoint stores post_id, post_slug, published_url inside the result JSON.
@@ -312,10 +325,29 @@ class ModelConverter:
 
     @staticmethod
     def to_setting_response(row: Any) -> SettingResponse:
-        """Convert row to SettingResponse model."""
+        """Convert row to SettingResponse model.
+
+        Handles both the legacy `settings` table schema (with `modified_at`,
+        `display_name`, `is_active`) and the current `app_settings` schema
+        (which only has `updated_at`). The admin_db layer switched to
+        `app_settings` on 2026-04-12 as part of Gitea #192 — this converter
+        provides defaults for the fields that only existed in the old
+        schema so the Pydantic model still validates.
+        """
         data = ModelConverter._normalize_row_data(row)
         if "id" in data:
             data["id"] = str(data["id"])
+
+        # Back-fill fields that exist in SettingResponse but not in the
+        # current `app_settings` schema. `modified_at` mirrors `updated_at`
+        # (they tracked the same concept in the old schema).
+        if "modified_at" not in data and "updated_at" in data:
+            data["modified_at"] = data["updated_at"]
+        if "display_name" not in data:
+            data["display_name"] = None
+        if "is_active" not in data:
+            data["is_active"] = True
+
         return SettingResponse(**data)
 
     @staticmethod

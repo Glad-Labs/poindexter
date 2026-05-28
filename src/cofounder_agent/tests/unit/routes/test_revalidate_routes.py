@@ -20,7 +20,27 @@ from fastapi.testclient import TestClient
 
 from middleware.api_token_auth import verify_api_token
 from routes.revalidate_routes import router, trigger_nextjs_revalidation
-from tests.unit.routes.conftest import TEST_USER
+from services.revalidation_service import RevalidationResult
+
+
+def _ok_result(url: str = "https://www.gladlabs.io/api/revalidate") -> RevalidationResult:
+    return RevalidationResult(
+        success=True, skipped=False, status_code=200, error="", error_kind="",
+        duration_ms=10, url=url,
+    )
+
+
+def _fail_result(
+    *,
+    status_code: int | None = 500,
+    error: str = "boom",
+    error_kind: str = "http",
+    url: str = "https://www.gladlabs.io/api/revalidate",
+) -> RevalidationResult:
+    return RevalidationResult(
+        success=False, skipped=False, status_code=status_code, error=error,
+        error_kind=error_kind, duration_ms=10, url=url,
+    )
 
 AUTH_HEADERS = {"Authorization": "Bearer test-token-for-revalidate"}
 
@@ -41,8 +61,8 @@ def _build_app() -> FastAPI:
 class TestRevalidateCache:
     def test_returns_200_on_success(self):
         with patch(
-            "routes.revalidate_routes.trigger_nextjs_revalidation",
-            new=AsyncMock(return_value=True),
+            "routes.revalidate_routes.trigger_nextjs_revalidation_detailed",
+            new=AsyncMock(return_value=_ok_result()),
         ):
             client = TestClient(_build_app())
             resp = client.post(
@@ -54,8 +74,8 @@ class TestRevalidateCache:
 
     def test_response_has_success_true_when_revalidation_succeeds(self):
         with patch(
-            "routes.revalidate_routes.trigger_nextjs_revalidation",
-            new=AsyncMock(return_value=True),
+            "routes.revalidate_routes.trigger_nextjs_revalidation_detailed",
+            new=AsyncMock(return_value=_ok_result()),
         ):
             client = TestClient(_build_app())
             data = client.post(
@@ -68,8 +88,8 @@ class TestRevalidateCache:
 
     def test_response_has_success_false_when_revalidation_fails(self):
         with patch(
-            "routes.revalidate_routes.trigger_nextjs_revalidation",
-            new=AsyncMock(return_value=False),
+            "routes.revalidate_routes.trigger_nextjs_revalidation_detailed",
+            new=AsyncMock(return_value=_fail_result()),
         ):
             client = TestClient(_build_app())
             data = client.post(
@@ -82,8 +102,8 @@ class TestRevalidateCache:
 
     def test_response_includes_paths(self):
         with patch(
-            "routes.revalidate_routes.trigger_nextjs_revalidation",
-            new=AsyncMock(return_value=True),
+            "routes.revalidate_routes.trigger_nextjs_revalidation_detailed",
+            new=AsyncMock(return_value=_ok_result()),
         ):
             client = TestClient(_build_app())
             data = client.post(
@@ -95,8 +115,8 @@ class TestRevalidateCache:
 
     def test_defaults_to_root_and_archive_when_paths_omitted(self):
         with patch(
-            "routes.revalidate_routes.trigger_nextjs_revalidation",
-            new=AsyncMock(return_value=True),
+            "routes.revalidate_routes.trigger_nextjs_revalidation_detailed",
+            new=AsyncMock(return_value=_ok_result()),
         ) as mock_trigger:
             client = TestClient(_build_app())
             client.post("/api/revalidate-cache", json={}, headers=AUTH_HEADERS)
@@ -117,10 +137,13 @@ class TestRevalidateCache:
         assert resp.status_code == 401
 
     def test_custom_paths_are_forwarded(self):
+        # Since ae8d57b2 the revalidation call also forwards tags (for
+        # tag-based ISR cache invalidation). Default tags are
+        # ['posts', 'post-index']. Verify both arguments are passed.
         custom_paths = ["/blog", "/about"]
         with patch(
-            "routes.revalidate_routes.trigger_nextjs_revalidation",
-            new=AsyncMock(return_value=True),
+            "routes.revalidate_routes.trigger_nextjs_revalidation_detailed",
+            new=AsyncMock(return_value=_ok_result()),
         ) as mock_trigger:
             client = TestClient(_build_app())
             client.post(
@@ -128,13 +151,17 @@ class TestRevalidateCache:
                 json={"paths": custom_paths},
                 headers=AUTH_HEADERS,
             )
-        mock_trigger.assert_called_once_with(custom_paths)
+        mock_trigger.assert_called_once()
+        call_args = mock_trigger.call_args.args
+        assert call_args[0] == custom_paths
+        # Second positional is default tags (or the caller-provided list)
+        assert call_args[1] == ["posts", "post-index"]
 
     def test_returns_200_with_empty_paths_list(self):
         """Empty paths list falls back to default paths inside the route handler."""
         with patch(
-            "routes.revalidate_routes.trigger_nextjs_revalidation",
-            new=AsyncMock(return_value=True),
+            "routes.revalidate_routes.trigger_nextjs_revalidation_detailed",
+            new=AsyncMock(return_value=_ok_result()),
         ):
             client = TestClient(_build_app())
             resp = client.post(
@@ -163,13 +190,21 @@ def _make_mock_httpx_client(status_code: int = 200, text: str = "ok"):
     return mock_client
 
 
-def _mock_site_config():
-    """Return a mock site_config that provides a revalidate_secret."""
+def _mock_site_config(secret: str = "test-secret"):
+    """Return a mock site_config that provides a revalidate_secret.
+
+    Glad-Labs/poindexter#327: ``revalidate_secret`` is now read via
+    the async ``get_secret`` method (not the sync ``get``). The
+    legacy plaintext fallback (``cfg.get('revalidate_secret', '')``)
+    is also exercised by some callers, so we still wire it up — but
+    real production reads always go through ``get_secret``.
+    """
     cfg = MagicMock()
     cfg.get = lambda key, default=None: {
-        "revalidate_secret": "test-secret",
+        "revalidate_secret": secret,
         "public_site_url": "http://localhost:3000",
     }.get(key, default)
+    cfg.get_secret = AsyncMock(return_value=secret)
     return cfg
 
 
@@ -177,27 +212,29 @@ def _mock_site_config():
 class TestTriggerNextjsRevalidation:
     @pytest.fixture(autouse=True)
     def _patch_site_config(self):
-        with patch("services.site_config.site_config", _mock_site_config()):
+        mock_cfg = _mock_site_config()
+        with patch("services.revalidation_service.site_config", mock_cfg), \
+             patch("services.revalidation_service.site_config", mock_cfg):
             yield
 
     def _run(self, coro):
-        return asyncio.get_event_loop().run_until_complete(coro)
+        return asyncio.run(coro)
 
     def test_returns_true_on_200(self):
         mock_client = _make_mock_httpx_client(status_code=200)
-        with patch("routes.revalidate_routes.httpx.AsyncClient", return_value=mock_client):
+        with patch("services.revalidation_service.httpx.AsyncClient", return_value=mock_client):
             result = self._run(trigger_nextjs_revalidation(["/", "/archive"]))
         assert result is True
 
     def test_returns_false_on_non_200(self):
         mock_client = _make_mock_httpx_client(status_code=500, text="Internal Server Error")
-        with patch("routes.revalidate_routes.httpx.AsyncClient", return_value=mock_client):
+        with patch("services.revalidation_service.httpx.AsyncClient", return_value=mock_client):
             result = self._run(trigger_nextjs_revalidation(["/blog"]))
         assert result is False
 
     def test_returns_false_on_404(self):
         mock_client = _make_mock_httpx_client(status_code=404, text="Not Found")
-        with patch("routes.revalidate_routes.httpx.AsyncClient", return_value=mock_client):
+        with patch("services.revalidation_service.httpx.AsyncClient", return_value=mock_client):
             result = self._run(trigger_nextjs_revalidation(["/about"]))
         assert result is False
 
@@ -206,7 +243,7 @@ class TestTriggerNextjsRevalidation:
         mock_client.__aenter__ = AsyncMock(return_value=mock_client)
         mock_client.__aexit__ = AsyncMock(return_value=None)
         mock_client.post = AsyncMock(side_effect=httpx.TimeoutException("timed out"))
-        with patch("routes.revalidate_routes.httpx.AsyncClient", return_value=mock_client):
+        with patch("services.revalidation_service.httpx.AsyncClient", return_value=mock_client):
             result = self._run(trigger_nextjs_revalidation(["/", "/archive"]))
         assert result is False
 
@@ -215,7 +252,7 @@ class TestTriggerNextjsRevalidation:
         mock_client.__aenter__ = AsyncMock(return_value=mock_client)
         mock_client.__aexit__ = AsyncMock(return_value=None)
         mock_client.post = AsyncMock(side_effect=httpx.HTTPError("Connection refused"))
-        with patch("routes.revalidate_routes.httpx.AsyncClient", return_value=mock_client):
+        with patch("services.revalidation_service.httpx.AsyncClient", return_value=mock_client):
             result = self._run(trigger_nextjs_revalidation(["/blog"]))
         assert result is False
 
@@ -224,14 +261,14 @@ class TestTriggerNextjsRevalidation:
         mock_client.__aenter__ = AsyncMock(return_value=mock_client)
         mock_client.__aexit__ = AsyncMock(return_value=None)
         mock_client.post = AsyncMock(side_effect=OSError("Network unreachable"))
-        with patch("routes.revalidate_routes.httpx.AsyncClient", return_value=mock_client):
+        with patch("services.revalidation_service.httpx.AsyncClient", return_value=mock_client):
             result = self._run(trigger_nextjs_revalidation(["/blog"]))
         assert result is False
 
     def test_default_paths_are_root_and_archive(self):
         """When paths=None the helper should call with ["/", "/archive"]."""
         mock_client = _make_mock_httpx_client(status_code=200)
-        with patch("routes.revalidate_routes.httpx.AsyncClient", return_value=mock_client):
+        with patch("services.revalidation_service.httpx.AsyncClient", return_value=mock_client):
             result = self._run(trigger_nextjs_revalidation(None))
         assert result is True
         call_kwargs = mock_client.post.call_args
@@ -247,8 +284,10 @@ class TestTriggerNextjsRevalidation:
             "revalidate_secret": "test-secret",
             "public_site_url": "http://my-site.example.com",
         }.get(key, default)
-        with patch("services.site_config.site_config", mock_cfg), \
-             patch("routes.revalidate_routes.httpx.AsyncClient", return_value=mock_client):
+        mock_cfg.get_secret = AsyncMock(return_value="test-secret")
+        with patch("services.revalidation_service.site_config", mock_cfg), \
+             patch("services.revalidation_service.site_config", mock_cfg), \
+             patch("services.revalidation_service.httpx.AsyncClient", return_value=mock_client):
             result = self._run(trigger_nextjs_revalidation(["/blog"]))
         assert result is True
         # Confirm the call URL contains the custom host
@@ -259,7 +298,7 @@ class TestTriggerNextjsRevalidation:
     def test_strips_api_suffix_from_base_url(self):
         """If NEXT_PUBLIC_API_BASE_URL ends in /api it is stripped before appending /api/revalidate."""
         mock_client = _make_mock_httpx_client(status_code=200)
-        with patch("routes.revalidate_routes.httpx.AsyncClient", return_value=mock_client):
+        with patch("services.revalidation_service.httpx.AsyncClient", return_value=mock_client):
             with patch.dict(
                 os.environ,
                 {

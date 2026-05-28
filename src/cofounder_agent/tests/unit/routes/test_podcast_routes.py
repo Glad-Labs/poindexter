@@ -8,7 +8,6 @@ from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
-import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -18,6 +17,8 @@ from routes.podcast_routes import (
     _rfc2822,
     router,
 )
+import services.podcast_service as _site_config_mod
+_test_site_config = _site_config_mod.site_config
 
 # ---------------------------------------------------------------------------
 # Test app
@@ -80,7 +81,7 @@ class TestRfc2822:
 
 class TestBuildRssXml:
     def test_empty_episodes(self):
-        xml = _build_rss_xml([])
+        xml = _build_rss_xml([], _test_site_config)
         assert '<?xml version="1.0"' in xml
         assert "<channel>" in xml
         assert "<title>Test Podcast</title>" in xml
@@ -96,7 +97,7 @@ class TestBuildRssXml:
             "file_size_bytes": 5000000,
             "duration_seconds": 300,
         }]
-        xml = _build_rss_xml(episodes)
+        xml = _build_rss_xml(episodes, _test_site_config)
         assert "<item>" in xml
         assert "<title>Test Episode</title>" in xml
         assert "test-site.example.com-podcast-123" in xml
@@ -113,7 +114,7 @@ class TestBuildRssXml:
             "file_size_bytes": 1000,
             "duration_seconds": 0,
         }]
-        xml = _build_rss_xml(episodes)
+        xml = _build_rss_xml(episodes, _test_site_config)
         assert "<item>" in xml
         # No pubDate if published_at is None
         assert "pubDate" not in xml
@@ -128,7 +129,7 @@ class TestBuildRssXml:
             "file_size_bytes": 1000,
             "duration_seconds": 0,
         }]
-        xml = _build_rss_xml(episodes)
+        xml = _build_rss_xml(episodes, _test_site_config)
         assert "pubDate" in xml
 
     def test_multiple_episodes(self):
@@ -144,7 +145,7 @@ class TestBuildRssXml:
             }
             for i in range(3)
         ]
-        xml = _build_rss_xml(episodes)
+        xml = _build_rss_xml(episodes, _test_site_config)
         assert xml.count("<item>") == 3
 
 
@@ -172,6 +173,71 @@ class TestPodcastFeed:
             assert resp.status_code == 200
             assert "application/rss+xml" in resp.headers["content-type"]
             assert "<item>" not in resp.text
+
+    def test_feed_sql_filters_on_media_to_generate(self):
+        """The RSS feed must only list posts that opted into podcasts.
+
+        Pinned per ``feedback_filter_on_seams_not_slugs``: the canonical
+        seam is ``posts.media_to_generate`` populated at publish time
+        from ``niches.default_media_to_generate``. dev_diary's policy
+        is ``{}``, so dev_diary posts must NOT appear in the feed even
+        when an orphan MP3 still sits on disk from before the per-niche
+        policy landed (2026-05-19).
+
+        Slug-pattern filtering (``slug NOT LIKE 'what-we-shipped%'``)
+        is the hack Matt rejected — this test catches a regression to
+        either no filter at all OR slug-based filter.
+        """
+        import inspect
+        from routes.podcast_routes import podcast_feed
+
+        source = inspect.getsource(podcast_feed)
+        assert "'podcast' = ANY(media_to_generate)" in source, (
+            "RSS feed query must filter on media_to_generate — see "
+            "feedback_filter_on_seams_not_slugs and the per-niche "
+            "policy column added in migration "
+            "20260519_134736_niches_default_media_to_generate.py."
+        )
+        # Defense against slug-based regressions.
+        assert "what-we-shipped" not in source, (
+            "Don't filter by slug pattern — use the media_to_generate "
+            "array on posts."
+        )
+        assert "NOT LIKE" not in source.upper().replace("NOT NULL", ""), (
+            "SQL LIKE/NOT LIKE on slug is the rejected hack — filter "
+            "on the canonical media_to_generate seam instead."
+        )
+
+    def test_feed_sql_filters_on_media_approval(self):
+        """RSS feed must filter on the per-medium operator approval.
+
+        Per ``feedback_human_approval``, audio reaching Apple Podcasts
+        / Spotify needs an operator decision behind it. The
+        ``media_approvals`` table (migration 20260527_233118) is the
+        canonical gate — a missing row OR ``status != 'approved'`` means
+        the episode stays off the feed.
+
+        Pinned to catch regressions where someone removes the gate to
+        "fix" a missing episode without realizing why the gate is
+        there. The right fix is approve the row, not strip the filter.
+        """
+        import inspect
+        from routes.podcast_routes import podcast_feed
+
+        source = inspect.getsource(podcast_feed)
+        assert "media_approvals" in source, (
+            "RSS feed query must reference media_approvals — see "
+            "feedback_human_approval and "
+            "services/media_approval_service.py."
+        )
+        assert "ma.status = 'approved'" in source, (
+            "RSS feed query must require status='approved' — pending "
+            "/ rejected media must NOT reach Apple/Spotify."
+        )
+        assert "ma.medium = 'podcast'" in source, (
+            "RSS feed query must scope the approval check to the "
+            "podcast medium (not video / video_short)."
+        )
 
 
 # ---------------------------------------------------------------------------

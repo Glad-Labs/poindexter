@@ -65,7 +65,7 @@ class TestGPUScheduler:
 
     @pytest.mark.asyncio
     async def test_lock_released_on_exception(self):
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError, match="test error"):
             async with self.gpu.lock("ollama"):
                 raise ValueError("test error")
         assert not self.gpu.is_busy
@@ -236,7 +236,7 @@ class TestWaitForGamingClear:
         scheduler = GPUScheduler()
         scheduler._get_gpu_utilization = AsyncMock(return_value=10.0)  # below threshold
 
-        with patch("services.site_config.site_config") as mock_sc:
+        with patch("services.gpu_scheduler.site_config") as mock_sc:
             mock_sc.get_int.side_effect = lambda k, d: d  # use defaults
             await scheduler._wait_for_gaming_clear()
         # Did not enter gaming-detected state
@@ -253,7 +253,7 @@ class TestWaitForGamingClear:
         scheduler = GPUScheduler()
         scheduler._get_gpu_utilization = AsyncMock(return_value=None)
 
-        with patch("services.site_config.site_config") as mock_sc:
+        with patch("services.gpu_scheduler.site_config") as mock_sc:
             mock_sc.get_int.side_effect = lambda k, d: d
             await scheduler._wait_for_gaming_clear()
         # No exception, no gaming flag set
@@ -270,7 +270,7 @@ class TestWaitForGamingClear:
         # First check: 90% (high), second check: 5% (idle)
         scheduler._get_gpu_utilization = AsyncMock(side_effect=[90.0, 5.0])
 
-        with patch("services.site_config.site_config") as mock_sc, \
+        with patch("services.gpu_scheduler.site_config") as mock_sc, \
              patch("asyncio.sleep", new=AsyncMock()):
             mock_sc.get_int.side_effect = lambda k, d: d
             await scheduler._wait_for_gaming_clear()
@@ -290,7 +290,7 @@ class TestWaitForGamingClear:
         scheduler._gaming_paused_since = time.monotonic() - 60.0
         scheduler._get_gpu_utilization = AsyncMock(return_value=5.0)
 
-        with patch("services.site_config.site_config") as mock_sc:
+        with patch("services.gpu_scheduler.site_config") as mock_sc:
             mock_sc.get_int.side_effect = lambda k, d: d
             await scheduler._wait_for_gaming_clear()
 
@@ -432,7 +432,7 @@ class TestPropertiesAndConfig:
 
         from services.gpu_scheduler import GPUScheduler
         scheduler = GPUScheduler()
-        with patch("services.site_config.site_config") as mock_sc:
+        with patch("services.gpu_scheduler.site_config") as mock_sc:
             mock_sc.get_int.side_effect = lambda k, d: d
             status = scheduler.status
         assert "config" in status
@@ -463,12 +463,80 @@ class TestPropertiesAndConfig:
     def test_cfg_int_uses_site_config_when_available(self):
         from unittest.mock import MagicMock, patch
 
-        from services.gpu_scheduler import _cfg_int
+        from services import gpu_scheduler
 
-        fake_sc_module = MagicMock()
-        fake_sc_module.site_config = MagicMock()
-        fake_sc_module.site_config.get_int = MagicMock(return_value=99)
+        fake_sc = MagicMock()
+        fake_sc.get_int = MagicMock(return_value=99)
 
-        with patch.dict("sys.modules", {"services.site_config": fake_sc_module}):
-            result = _cfg_int("threshold", 30)
+        with patch.object(gpu_scheduler, "site_config", fake_sc):
+            result = gpu_scheduler._cfg_int("threshold", 30)
         assert result == 99
+
+    # ---------------------------------------------------------------
+    # poindexter#485 fail-loud sweep — bare `except: return default`
+    # in `_cfg_int` / `_cfg_float` previously masked SiteConfig
+    # failures as "using defaults". These tests pin the new contract:
+    # still falls back to the default (scheduler must keep running),
+    # but emits a warning + a finding row so the operator sees it.
+    # ---------------------------------------------------------------
+
+    def test_cfg_int_emits_finding_when_site_config_raises(self):
+        from unittest.mock import MagicMock, patch
+
+        from services import gpu_scheduler
+
+        fake_sc = MagicMock()
+        fake_sc.get_int = MagicMock(side_effect=RuntimeError("db pool exhausted"))
+
+        with patch.object(gpu_scheduler, "site_config", fake_sc), \
+             patch("utils.findings.emit_finding") as mock_emit:
+            result = gpu_scheduler._cfg_int("threshold", 42)
+
+        # Still falls back to default — scheduler can't crash on config-read failure.
+        assert result == 42
+        # But operator now sees the outage via a finding row.
+        assert mock_emit.called, "emit_finding must fire on SiteConfig.get_int failure"
+        call_kwargs = mock_emit.call_args.kwargs
+        assert call_kwargs["source"] == "gpu_scheduler.cfg_fetch"
+        assert call_kwargs["kind"] == "site_config_read_failed"
+        assert call_kwargs["severity"] == "warning"
+        assert "threshold" in call_kwargs["title"]
+        assert call_kwargs["dedup_key"] == "gpu_scheduler_cfg_int_threshold"
+
+    def test_cfg_float_emits_finding_when_site_config_raises(self):
+        from unittest.mock import MagicMock, patch
+
+        from services import gpu_scheduler
+
+        fake_sc = MagicMock()
+        fake_sc.get_float = MagicMock(side_effect=RuntimeError("connection refused"))
+
+        with patch.object(gpu_scheduler, "site_config", fake_sc), \
+             patch("utils.findings.emit_finding") as mock_emit:
+            result = gpu_scheduler._cfg_float("electricity_rate_kwh_usd", 0.12)
+
+        assert result == 0.12
+        assert mock_emit.called, "emit_finding must fire on SiteConfig.get_float failure"
+        assert mock_emit.call_args.kwargs["dedup_key"] == "gpu_scheduler_cfg_float_electricity_rate_kwh_usd"
+
+    def test_cfg_int_swallows_emit_finding_failure(self):
+        """Observability path must never gate the scheduler.
+
+        If ``emit_finding`` itself raises (audit_log uninitialised,
+        DB pool exhausted, etc.), ``_cfg_int`` must still return the
+        default. The scheduler lock lifecycle is more important than
+        the warning getting logged.
+        """
+        from unittest.mock import MagicMock, patch
+
+        from services import gpu_scheduler
+
+        fake_sc = MagicMock()
+        fake_sc.get_int = MagicMock(side_effect=RuntimeError("simulated"))
+
+        with patch.object(gpu_scheduler, "site_config", fake_sc), \
+             patch("utils.findings.emit_finding",
+                   side_effect=RuntimeError("audit_log not ready")):
+            result = gpu_scheduler._cfg_int("threshold", 30)
+
+        assert result == 30  # scheduler keeps running even when observability breaks

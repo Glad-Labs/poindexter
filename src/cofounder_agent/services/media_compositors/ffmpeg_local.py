@@ -1,0 +1,858 @@
+"""FFmpegLocalCompositor — local ffmpeg subprocess MediaCompositor.
+
+The default compositor for the video pipeline. Stitches per-scene
+clips, narration, optional soundtrack, and optional sidecar captions
+into a single MP4 by chaining a small number of ffmpeg invocations:
+
+1. **Normalize each scene** — one ffmpeg pass per scene, scaling /
+   padding the clip to the requested width × height at the requested
+   fps, trimming or looping to ``duration_s``, and muxing the per-scene
+   narration into a uniform AAC track. Producing identically-encoded
+   intermediates is what lets step 2 stream-copy.
+2. **Concat** — single ffmpeg pass with the concat demuxer
+   (``-f concat -safe 0``) and ``-c copy``. No re-encode, so this step
+   is fast even on hour-long outputs.
+3. **Soundtrack mix** *(optional)* — when ``soundtrack_path`` is set,
+   ffmpeg ``amix`` blends it under the narration at
+   ``soundtrack_dbfs``.
+4. **Burn captions** *(optional)* — when ``caption_track_path`` is
+   set, ffmpeg's ``subtitles`` filter renders an .srt/.vtt as a
+   visual overlay.
+
+Each pass is its own subprocess so failures land in a known step and
+the caller gets a precise error string back instead of a 1000-line
+ffmpeg log dump.
+
+Config (``plugin.media_compositor.ffmpeg_local`` in app_settings):
+
+- ``enabled`` (bool, default True) — kill switch.
+- ``binary_path`` (str, default ``"ffmpeg"``) — path or PATH-name.
+- ``ffprobe_path`` (str, default ``"ffprobe"``) — same.
+- ``hwaccel`` (str, default ``""``) — when set (e.g. ``"cuda"``,
+  ``"qsv"``, ``"vaapi"``), passed to ``-hwaccel`` on every encode.
+- ``preset`` (str, default ``"medium"``) — ``-preset`` for libx264 /
+  libx265. Use ``"veryfast"`` for short-form, ``"slow"`` for long-form
+  if you have headroom.
+- ``crf`` (int, default 20) — ``-crf`` quality target. Lower is
+  better quality and bigger files.
+- ``audio_bitrate`` (str, default ``"192k"``) — AAC bitrate for the
+  normalized intermediates and final mux.
+- ``loglevel`` (str, default ``"error"``) — ``-loglevel``. Bump to
+  ``"warning"`` or ``"info"`` for debugging.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+import shutil
+import subprocess  # noqa: S404 — local ffmpeg, argv-list call, no shell
+import tempfile
+import time
+from typing import Any, Literal
+
+from plugins.media_compositor import (
+    CompositionRequest,
+    CompositionResult,
+    CompositionScene,
+)
+from services.cost_guard import CostGuard
+
+logger = logging.getLogger(__name__)
+
+
+_DEFAULT_BINARY = "ffmpeg"
+_DEFAULT_PROBE = "ffprobe"
+_DEFAULT_PRESET = "medium"
+_DEFAULT_CRF = 20
+_DEFAULT_AUDIO_BITRATE = "192k"
+_DEFAULT_LOGLEVEL = "error"
+_DEFAULT_KEN_BURNS_ENABLED = True
+_DEFAULT_KEN_BURNS_ZOOM = 1.10  # 10% zoom over scene duration — slow,
+# gentle motion. Matt called the original 20% too fast; settled here
+# after one A/B sample. Operators can override per-install via
+# plugin.media_compositor.ffmpeg_local.ken_burns_zoom.
+
+# Caption styling. ffmpeg's ``subtitles`` filter accepts ASS-style
+# overrides via ``force_style``. Defaults match what Matt wanted on
+# the V0 sample: vertically centered, large enough to read at thumb-
+# scrolling distance on mobile.
+_DEFAULT_CAPTION_POSITION = "middle"  # "top" | "middle" | "bottom"
+_DEFAULT_CAPTION_FONT_SIZE = 28
+# libass alignment numpad: 1=bottom-left, 2=bottom-center, 3=bottom-right,
+# 4=middle-left, 5=middle-center, 6=middle-right,
+# 7=top-left, 8=top-center, 9=top-right
+_CAPTION_ALIGNMENT: dict[str, int] = {
+    "top": 8,
+    "middle": 5,
+    "bottom": 2,
+}
+
+# Per-scene Ken Burns motion presets — rotated by scene_idx so adjacent
+# scenes aren't all zooming the same way. Each entry is a (start_x_expr,
+# start_y_expr) tuple in zoompan's coordinate space (the upscaled frame).
+# Center is iw/2, ih/2; corners are 0,0 / iw,0 / 0,ih / iw,ih.
+_KEN_BURNS_VARIANTS: tuple[tuple[str, str], ...] = (
+    ("iw/2-(iw/zoom/2)",    "ih/2-(ih/zoom/2)"),     # zoom-in to center
+    ("0",                   "0"),                     # zoom-in from top-left
+    ("iw-(iw/zoom)",        "0"),                     # zoom-in from top-right
+    ("iw/2-(iw/zoom/2)",    "ih-(ih/zoom)"),         # zoom-in from bottom-center
+)
+
+# Container → codec compatibility. Used by ``supports()`` so the
+# dispatch layer can refuse impossible combinations before we hand
+# them to ffmpeg. Conservative; expand when a real consumer needs
+# something more exotic.
+_CONTAINER_CODECS: dict[str, frozenset[str]] = {
+    "mp4": frozenset({"h264", "hevc", "av1"}),
+    "mov": frozenset({"h264", "hevc", "prores"}),
+    "mkv": frozenset({"h264", "hevc", "av1", "vp9"}),
+    "webm": frozenset({"vp9", "av1"}),
+}
+
+# Map our short codec names to the libx-* encoder name ffmpeg expects.
+_ENCODER_FOR_CODEC: dict[str, str] = {
+    "h264": "libx264",
+    "hevc": "libx265",
+    "av1": "libsvtav1",
+    "vp9": "libvpx-vp9",
+    "prores": "prores_ks",
+}
+
+
+def _resolve_binary(configured: str, default: str) -> str | None:
+    """Locate an absolute path for ``configured`` or ``default``.
+
+    Accepts an absolute path verbatim. Otherwise tries the configured
+    PATH-name first, then the canonical default — handles operators
+    who shipped with non-default ffmpeg builds.
+    """
+    if configured and os.path.isabs(configured):
+        return configured if os.path.exists(configured) else None
+    for candidate in (configured, default):
+        if not candidate:
+            continue
+        located = shutil.which(candidate)
+        if located:
+            return located
+    return None
+
+
+def _validate_inputs(request: CompositionRequest) -> str | None:
+    """Return an error string if any input is unusable, else ``None``.
+
+    Discipline #2: validate everything BEFORE the long encode. A
+    composition that fails at minute 9 because a TTS file was missing
+    is pure waste.
+    """
+    if not request.scenes:
+        return "request.scenes is empty — nothing to compose"
+    if not request.output_path:
+        return "request.output_path is required"
+    for idx, scene in enumerate(request.scenes):
+        if not scene.clip_path or not os.path.exists(scene.clip_path):
+            return f"scene[{idx}].clip_path missing or unreadable: {scene.clip_path!r}"
+        if scene.narration_path and not os.path.exists(scene.narration_path):
+            return (
+                f"scene[{idx}].narration_path missing: {scene.narration_path!r}"
+            )
+    if request.soundtrack_path and not os.path.exists(request.soundtrack_path):
+        return f"soundtrack_path missing: {request.soundtrack_path!r}"
+    if request.caption_track_path and not os.path.exists(
+        request.caption_track_path,
+    ):
+        return f"caption_track_path missing: {request.caption_track_path!r}"
+    if request.codec not in _ENCODER_FOR_CODEC:
+        return (
+            f"codec={request.codec!r} not supported by ffmpeg_local "
+            f"(supported: {sorted(_ENCODER_FOR_CODEC)})"
+        )
+    return None
+
+
+_STILL_IMAGE_EXTS = frozenset({".jpg", ".jpeg", ".png", ".webp", ".bmp", ".gif"})
+
+
+def _is_still_image(path: str) -> bool:
+    """Heuristic: does ``path`` point at a still image vs a video clip.
+
+    Used by the normalize step to decide whether ``-loop 1 -framerate``
+    is needed before ``-i``. Cheap extension check covers every
+    format the SDXL / Pexels / media_assets reuse paths produce.
+    """
+    return os.path.splitext(path)[1].lower() in _STILL_IMAGE_EXTS
+
+
+def _build_ken_burns_filter(
+    *,
+    width: int,
+    height: int,
+    fps: int,
+    duration_s: float,
+    zoom_factor: float,
+    variant_idx: int,
+) -> str:
+    """Build the Ken Burns ``zoompan``-based filtergraph for a still scene.
+
+    Up-samples 2× before zoompan to dodge the integer-pixel banding the
+    filter exhibits at native resolution, then crops back to a clean
+    2×W × 2×H plate. zoom progresses from 1.0 → ``zoom_factor`` linearly
+    over the scene duration; the start position rotates per scene to
+    keep adjacent zooms visually distinct.
+    """
+    duration_frames = max(1, int(round(duration_s * fps)))
+    delta = max(0.0, zoom_factor - 1.0)
+    # Linear zoom: zoom = 1 + (delta * frame_idx / total_frames)
+    zoom_expr = f"1+({delta:.4f}/{duration_frames})*on"
+    start_x, start_y = _KEN_BURNS_VARIANTS[
+        variant_idx % len(_KEN_BURNS_VARIANTS)
+    ]
+    return (
+        # 2× upsample for zoompan headroom; preserve aspect by
+        # increasing then crop to fit.
+        f"scale=w={width * 2}:h={height * 2}:force_original_aspect_ratio=increase,"
+        f"crop=w={width * 2}:h={height * 2},"
+        # zoompan operates on the 2× plate; output at target dimensions.
+        f"zoompan=z='{zoom_expr}':"
+        f"x='{start_x}':y='{start_y}':"
+        f"d={duration_frames}:s={width}x{height}:fps={fps}"
+    )
+
+
+def _build_normalize_cmd(
+    *,
+    binary: str,
+    scene: CompositionScene,
+    output_path: str,
+    width: int,
+    height: int,
+    fps: int,
+    encoder: str,
+    preset: str,
+    crf: int,
+    audio_bitrate: str,
+    loglevel: str,
+    hwaccel: str,
+    ken_burns_enabled: bool = False,
+    ken_burns_zoom: float = _DEFAULT_KEN_BURNS_ZOOM,
+    scene_idx: int = 0,
+) -> list[str]:
+    """Build the per-scene normalization argv.
+
+    Pads/scales to ``width × height`` (preserving aspect via
+    ``force_original_aspect_ratio=decrease`` + black bars), pins fps,
+    encodes video with ``encoder``, encodes audio as AAC, runs the
+    visual for ``scene.duration_s`` (driven by narration timing
+    upstream).
+
+    Loop handling — ffmpeg needs explicit ``-loop 1 -framerate``
+    BEFORE ``-i`` for still inputs; without it the input is a single
+    frame and ``-t`` does nothing. Short videos that are shorter than
+    the requested duration get ``-stream_loop -1`` to repeat. Real
+    videos longer than ``duration_s`` are simply trimmed by ``-t``.
+
+    Audio handling — narration drives the scene length. With no
+    narration we generate silent AAC. We do NOT pass ``-shortest``;
+    the explicit ``-t`` is the source of truth so a long-narration
+    short-still pair runs as long as the operator asked.
+    """
+    cmd: list[str] = [binary, "-loglevel", loglevel, "-y"]
+    if hwaccel:
+        cmd.extend(["-hwaccel", hwaccel])
+
+    # Pre-input loop flags — order matters, must precede the matching
+    # ``-i``. Stills use ``image2`` demuxer behaviour with -loop 1;
+    # videos use the input-side stream-looper.
+    if _is_still_image(scene.clip_path):
+        cmd.extend(["-loop", "1", "-framerate", str(fps)])
+    else:
+        cmd.extend(["-stream_loop", "-1"])
+    cmd.extend(["-i", scene.clip_path])
+
+    # Audio source: narration if provided, else generated silence.
+    if scene.narration_path:
+        cmd.extend(["-i", scene.narration_path])
+    else:
+        cmd.extend(["-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo"])
+
+    # Duration is now the authoritative scene length. Always set it —
+    # 0 collapses to a frame which is never what we want here.
+    duration_s = scene.duration_s if scene.duration_s and scene.duration_s > 0 else 5.0
+
+    # Video filtergraph. For still images with Ken Burns enabled, swap
+    # the static scale+pad for a zoompan that produces motion. Real
+    # video clips and stills with Ken Burns disabled keep the original
+    # static-fit graph.
+    if ken_burns_enabled and _is_still_image(scene.clip_path):
+        vf = _build_ken_burns_filter(
+            width=width,
+            height=height,
+            fps=fps,
+            duration_s=duration_s,
+            zoom_factor=ken_burns_zoom,
+            variant_idx=scene_idx,
+        )
+    else:
+        vf = (
+            f"scale=w={width}:h={height}:force_original_aspect_ratio=decrease,"
+            f"pad=w={width}:h={height}:x=(ow-iw)/2:y=(oh-ih)/2,"
+            f"fps={fps}"
+        )
+    cmd.extend(["-vf", vf])
+    cmd.extend(["-t", f"{duration_s:.3f}"])
+
+    # Map streams so the AAC track always wins even if the input clip
+    # has its own audio (we don't want lipsync surprises).
+    cmd.extend([
+        "-map", "0:v:0",
+        "-map", "1:a:0",
+        "-c:v", encoder,
+        "-pix_fmt", "yuv420p",
+        "-preset", preset,
+        "-crf", str(crf),
+        "-c:a", "aac",
+        "-b:a", audio_bitrate,
+        "-ar", "48000",
+        output_path,
+    ])
+    return cmd
+
+
+def _build_concat_cmd(
+    *,
+    binary: str,
+    list_path: str,
+    output_path: str,
+    loglevel: str,
+) -> list[str]:
+    """Stream-copy concat over a list file.
+
+    Only works when every input was encoded identically — which the
+    normalize step guarantees. ``-safe 0`` allows absolute paths in
+    the list file.
+    """
+    return [
+        binary, "-loglevel", loglevel, "-y",
+        "-f", "concat",
+        "-safe", "0",
+        "-i", list_path,
+        "-c", "copy",
+        output_path,
+    ]
+
+
+def _build_soundtrack_mix_cmd(
+    *,
+    binary: str,
+    video_in: str,
+    soundtrack_path: str,
+    soundtrack_dbfs: float,
+    encoder: str,
+    preset: str,
+    crf: int,
+    audio_bitrate: str,
+    loglevel: str,
+    hwaccel: str,
+) -> list[str]:
+    """Mix ``soundtrack_path`` under the existing audio at the requested
+    dBFS, re-muxing into a fresh MP4.
+
+    Re-encodes video too (libx264 over a stream-copy pass would be
+    cheaper, but mixing audio without a re-encode is fragile across
+    ffmpeg versions when the source has a non-standard atom order).
+    """
+    cmd: list[str] = [binary, "-loglevel", loglevel, "-y"]
+    if hwaccel:
+        cmd.extend(["-hwaccel", hwaccel])
+
+    # First input: composed video; second: soundtrack.
+    cmd.extend(["-i", video_in, "-i", soundtrack_path])
+
+    # ``volume`` in dB is exactly what the operator wants. Then amix
+    # blends. ``duration=first`` means the music follows the video,
+    # not the other way around.
+    af = (
+        f"[1:a]volume={soundtrack_dbfs}dB[bg];"
+        f"[0:a][bg]amix=inputs=2:duration=first:dropout_transition=2[a]"
+    )
+    cmd.extend([
+        "-filter_complex", af,
+        "-map", "0:v:0",
+        "-map", "[a]",
+        "-c:v", encoder,
+        "-pix_fmt", "yuv420p",
+        "-preset", preset,
+        "-crf", str(crf),
+        "-c:a", "aac",
+        "-b:a", audio_bitrate,
+    ])
+    return cmd
+
+
+def _build_burn_captions_cmd(
+    *,
+    binary: str,
+    video_in: str,
+    caption_path: str,
+    encoder: str,
+    preset: str,
+    crf: int,
+    loglevel: str,
+    hwaccel: str,
+    output_path: str,
+    caption_position: str = _DEFAULT_CAPTION_POSITION,
+    caption_font_size: int = _DEFAULT_CAPTION_FONT_SIZE,
+) -> list[str]:
+    """Burn an .srt/.vtt sidecar into the visual stream.
+
+    Uses ffmpeg's ``subtitles`` filter — re-encodes video, copies the
+    audio. Caption file path is escaped: backslashes and colons inside
+    the filter graph need doubling, which is why we substitute via
+    %s/%c rather than f-string interpolation of an unsanitized path.
+
+    Styling — ``force_style`` injects ASS overrides. ``Alignment``
+    controls vertical/horizontal placement (numpad layout); a thick
+    outline + drop shadow keeps captions readable over busy stock
+    photos and Ken Burns motion.
+    """
+    # ``subtitles`` filter requires forward slashes and backslash-escaped
+    # colons even on Windows — and the path itself goes inside a
+    # filtergraph string, so single quotes wrapping it disable the
+    # outer comma parser.
+    safe = caption_path.replace("\\", "/").replace(":", r"\:")
+    alignment = _CAPTION_ALIGNMENT.get(caption_position, _CAPTION_ALIGNMENT["middle"])
+    # ASS force_style is a comma-list of ``Key=Value`` pairs; backslash
+    # in front of commas inside the value is unnecessary because we
+    # only set scalar values.
+    force_style = (
+        f"Alignment={alignment},"
+        f"FontSize={caption_font_size},"
+        f"PrimaryColour=&H00FFFFFF,"   # white
+        f"OutlineColour=&H00000000,"   # black outline
+        f"BackColour=&H80000000,"      # 50% black box behind text
+        f"Outline=2,"
+        f"Shadow=1,"
+        f"BorderStyle=1,"              # 1=outline+shadow, 3=opaque box
+        f"MarginV=40"
+    )
+    cmd: list[str] = [binary, "-loglevel", loglevel, "-y"]
+    if hwaccel:
+        cmd.extend(["-hwaccel", hwaccel])
+    cmd.extend([
+        "-i", video_in,
+        "-vf", f"subtitles='{safe}':force_style='{force_style}'",
+        "-c:v", encoder,
+        "-pix_fmt", "yuv420p",
+        "-preset", preset,
+        "-crf", str(crf),
+        "-c:a", "copy",
+        output_path,
+    ])
+    return cmd
+
+
+def _run_blocking(cmd: list[str]) -> tuple[int, str, str]:
+    """Synchronous subprocess wrapper, separated for ``to_thread`` use.
+
+    Captures stdout + stderr without flooding the parent's logging
+    pipeline. Test code monkeypatches this function to avoid spawning
+    real ffmpeg processes.
+    """
+    proc = subprocess.run(  # noqa: S603 — argv list, no shell
+        cmd,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return proc.returncode, proc.stdout or "", proc.stderr or ""
+
+
+def _ffprobe_blocking(probe: str, media_path: str) -> tuple[int, str, str]:
+    """Run ``ffprobe`` and return its JSON payload as a string."""
+    proc = subprocess.run(  # noqa: S603 — argv list, no shell
+        [
+            probe,
+            "-v", "quiet",
+            "-print_format", "json",
+            "-show_format",
+            "-show_streams",
+            media_path,
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return proc.returncode, proc.stdout or "", proc.stderr or ""
+
+
+def _parse_probe(payload: str) -> dict[str, Any]:
+    """Translate ffprobe JSON into the Protocol's flat dict shape.
+
+    ffprobe gives us streams (video, audio, subtitle, …) and a top-
+    level ``format`` block. We pull the first video stream's
+    dimensions/fps/codec and the format's duration/size/container.
+    """
+    try:
+        data = json.loads(payload)
+    except (ValueError, TypeError):
+        return {}
+
+    out: dict[str, Any] = {}
+    fmt = data.get("format") or {}
+    if "duration" in fmt:
+        try:
+            out["duration_s"] = float(fmt["duration"])
+        except (TypeError, ValueError):
+            pass
+    if "size" in fmt:
+        try:
+            out["file_size_bytes"] = int(fmt["size"])
+        except (TypeError, ValueError):
+            pass
+    if "format_name" in fmt:
+        # ffprobe returns comma-joined names ("mov,mp4,m4a,..."); take
+        # the first one as a best-effort container label.
+        out["container"] = str(fmt["format_name"]).split(",")[0]
+
+    for stream in data.get("streams") or []:
+        if stream.get("codec_type") == "video":
+            if "width" in stream:
+                out["width"] = int(stream["width"])
+            if "height" in stream:
+                out["height"] = int(stream["height"])
+            codec_name = stream.get("codec_name")
+            if codec_name:
+                out["codec"] = str(codec_name)
+            # ffprobe r_frame_rate is a fraction like "30000/1001".
+            r_fr = stream.get("r_frame_rate") or ""
+            if "/" in r_fr:
+                num, den = r_fr.split("/", 1)
+                try:
+                    out["fps"] = float(num) / float(den) if float(den) else 0.0
+                except (TypeError, ValueError, ZeroDivisionError):
+                    pass
+            break
+    return out
+
+
+class FFmpegLocalCompositor:
+    """ffmpeg-driven local MediaCompositor.
+
+    Runs every encode on the host CPU/GPU. ``is_local=True`` on the
+    cost-guard record. Designed to be the V0 default — boring,
+    inspectable, no cloud dependency.
+    """
+
+    name = "ffmpeg_local"
+    supports_burned_captions = True
+    supported_codecs: tuple[str, ...] = ("h264", "hevc", "av1", "vp9", "prores")
+
+    def __init__(self, site_config: Any = None) -> None:
+        self._site_config = site_config
+
+    def _get(self, key: str, default: Any) -> Any:
+        if self._site_config is None:
+            return default
+        return self._site_config.get(
+            f"plugin.media_compositor.ffmpeg_local.{key}",
+            default,
+        )
+
+    def _build_cost_guard(self, kwargs: dict[str, Any]) -> CostGuard:
+        injected = kwargs.get("_cost_guard")
+        if isinstance(injected, CostGuard):
+            return injected
+        site_config = kwargs.get("_site_config", self._site_config)
+        pool = kwargs.get("_pool")
+        if pool is None and site_config is not None:
+            pool = getattr(site_config, "_pool", None)
+        return CostGuard(site_config=site_config, pool=pool)
+
+    def supports(
+        self,
+        *,
+        codec: str,
+        container: Literal["mp4", "webm", "mov", "mkv"],
+    ) -> bool:
+        allowed = _CONTAINER_CODECS.get(container)
+        if allowed is None:
+            return False
+        return codec in allowed and codec in self.supported_codecs
+
+    async def compose(
+        self,
+        request: CompositionRequest,
+        **kwargs: Any,
+    ) -> CompositionResult:
+        if not bool(self._get("enabled", True)):
+            return CompositionResult(
+                success=False,
+                error="FFmpegLocalCompositor disabled in app_settings",
+            )
+
+        # Cheap validation BEFORE we spawn anything.
+        validation_error = _validate_inputs(request)
+        if validation_error:
+            return CompositionResult(success=False, error=validation_error)
+
+        configured_binary = str(self._get("binary_path", _DEFAULT_BINARY) or _DEFAULT_BINARY)
+        binary = _resolve_binary(configured_binary, _DEFAULT_BINARY)
+        if binary is None:
+            return CompositionResult(
+                success=False,
+                error=(
+                    f"ffmpeg binary not found (configured={configured_binary!r}). "
+                    "Install ffmpeg and set "
+                    "plugin.media_compositor.ffmpeg_local.binary_path."
+                ),
+            )
+
+        configured_probe = str(self._get("ffprobe_path", _DEFAULT_PROBE) or _DEFAULT_PROBE)
+        probe = _resolve_binary(configured_probe, _DEFAULT_PROBE)
+        # Probe is optional — the compose result tolerates a missing
+        # ffprobe by leaving the verified-attrs fields at zero.
+
+        preset = str(self._get("preset", _DEFAULT_PRESET) or _DEFAULT_PRESET)
+        crf = int(self._get("crf", _DEFAULT_CRF) or _DEFAULT_CRF)
+        audio_bitrate = str(self._get("audio_bitrate", _DEFAULT_AUDIO_BITRATE) or _DEFAULT_AUDIO_BITRATE)
+        loglevel = str(self._get("loglevel", _DEFAULT_LOGLEVEL) or _DEFAULT_LOGLEVEL)
+        hwaccel = str(self._get("hwaccel", "") or "")
+        ken_burns_enabled = bool(
+            self._get("ken_burns_enabled", _DEFAULT_KEN_BURNS_ENABLED),
+        )
+        try:
+            ken_burns_zoom = float(
+                self._get("ken_burns_zoom", _DEFAULT_KEN_BURNS_ZOOM)
+                or _DEFAULT_KEN_BURNS_ZOOM,
+            )
+        except (TypeError, ValueError):
+            ken_burns_zoom = _DEFAULT_KEN_BURNS_ZOOM
+        caption_position = str(
+            self._get("caption_position", _DEFAULT_CAPTION_POSITION)
+            or _DEFAULT_CAPTION_POSITION,
+        ).lower()
+        if caption_position not in _CAPTION_ALIGNMENT:
+            caption_position = _DEFAULT_CAPTION_POSITION
+        try:
+            caption_font_size = int(
+                self._get("caption_font_size", _DEFAULT_CAPTION_FONT_SIZE)
+                or _DEFAULT_CAPTION_FONT_SIZE,
+            )
+        except (TypeError, ValueError):
+            caption_font_size = _DEFAULT_CAPTION_FONT_SIZE
+        encoder = _ENCODER_FOR_CODEC[request.codec]
+
+        cost_guard = self._build_cost_guard(kwargs)
+        started = time.perf_counter()
+        success = True
+        error: str | None = None
+        ffmpeg_log_tail = ""
+
+        # Output dir must exist before ffmpeg writes.
+        os.makedirs(os.path.dirname(os.path.abspath(request.output_path)) or ".", exist_ok=True)
+
+        with tempfile.TemporaryDirectory(prefix="poindexter_compose_") as tmpdir:
+            try:
+                # 1. Normalize each scene.
+                normalized_paths: list[str] = []
+                for idx, scene in enumerate(request.scenes):
+                    norm_path = os.path.join(tmpdir, f"scene_{idx:04d}.mp4")
+                    cmd = _build_normalize_cmd(
+                        binary=binary,
+                        scene=scene,
+                        output_path=norm_path,
+                        width=request.width,
+                        height=request.height,
+                        fps=request.fps,
+                        encoder=encoder,
+                        preset=preset,
+                        crf=crf,
+                        audio_bitrate=audio_bitrate,
+                        loglevel=loglevel,
+                        hwaccel=hwaccel,
+                        ken_burns_enabled=ken_burns_enabled,
+                        ken_burns_zoom=ken_burns_zoom,
+                        scene_idx=idx,
+                    )
+                    rc, _, err = await asyncio.to_thread(_run_blocking, cmd)
+                    if rc != 0:
+                        success = False
+                        ffmpeg_log_tail = err.strip()[-1000:]
+                        error = (
+                            f"normalize step failed on scene[{idx}] "
+                            f"(rc={rc}): {ffmpeg_log_tail or '(no stderr)'}"
+                        )
+                        break
+                    normalized_paths.append(norm_path)
+
+                # 2. Concat (only if normalize succeeded for all scenes).
+                concat_path = os.path.join(tmpdir, "concat.mp4")
+                if success:
+                    list_path = os.path.join(tmpdir, "concat_list.txt")
+                    with open(list_path, "w", encoding="utf-8") as f:
+                        for p in normalized_paths:
+                            # concat demuxer escapes single quotes in
+                            # paths — safe to assume tempdir paths
+                            # don't include them here.
+                            f.write(f"file '{p}'\n")
+                    cmd = _build_concat_cmd(
+                        binary=binary,
+                        list_path=list_path,
+                        output_path=concat_path,
+                        loglevel=loglevel,
+                    )
+                    rc, _, err = await asyncio.to_thread(_run_blocking, cmd)
+                    if rc != 0:
+                        success = False
+                        ffmpeg_log_tail = err.strip()[-1000:]
+                        error = f"concat step failed (rc={rc}): {ffmpeg_log_tail or '(no stderr)'}"
+
+                # 3. Soundtrack mix (optional).
+                stage_in = concat_path
+                if success and request.soundtrack_path:
+                    mixed_path = os.path.join(tmpdir, "mixed.mp4")
+                    cmd = _build_soundtrack_mix_cmd(
+                        binary=binary,
+                        video_in=stage_in,
+                        soundtrack_path=request.soundtrack_path,
+                        soundtrack_dbfs=request.soundtrack_dbfs,
+                        encoder=encoder,
+                        preset=preset,
+                        crf=crf,
+                        audio_bitrate=audio_bitrate,
+                        loglevel=loglevel,
+                        hwaccel=hwaccel,
+                    ) + [mixed_path]
+                    rc, _, err = await asyncio.to_thread(_run_blocking, cmd)
+                    if rc != 0:
+                        success = False
+                        ffmpeg_log_tail = err.strip()[-1000:]
+                        error = f"soundtrack mix failed (rc={rc}): {ffmpeg_log_tail or '(no stderr)'}"
+                    else:
+                        stage_in = mixed_path
+
+                # 4. Burn captions (optional). When no caption track is
+                # provided this is a no-op and we copy the previous
+                # stage's file to the requested output path.
+                if success:
+                    if request.caption_track_path:
+                        cmd = _build_burn_captions_cmd(
+                            binary=binary,
+                            video_in=stage_in,
+                            caption_path=request.caption_track_path,
+                            encoder=encoder,
+                            preset=preset,
+                            crf=crf,
+                            loglevel=loglevel,
+                            hwaccel=hwaccel,
+                            output_path=request.output_path,
+                            caption_position=caption_position,
+                            caption_font_size=caption_font_size,
+                        )
+                        rc, _, err = await asyncio.to_thread(_run_blocking, cmd)
+                        if rc != 0:
+                            success = False
+                            ffmpeg_log_tail = err.strip()[-1000:]
+                            error = (
+                                f"caption burn failed (rc={rc}): "
+                                f"{ffmpeg_log_tail or '(no stderr)'}"
+                            )
+                    else:
+                        shutil.copyfile(stage_in, request.output_path)
+
+            except Exception as exc:
+                success = False
+                error = f"{type(exc).__name__}: {exc}"
+                logger.exception("[ffmpeg_local] compose raised")
+
+            duration_ms = int((time.perf_counter() - started) * 1000)
+
+        # Verify the output by probing it (best-effort).
+        probed: dict[str, Any] = {}
+        if success and probe and os.path.exists(request.output_path):
+            try:
+                rc, payload, _ = await asyncio.to_thread(
+                    _ffprobe_blocking, probe, request.output_path,
+                )
+                if rc == 0:
+                    probed = _parse_probe(payload)
+            except Exception as exc:
+                logger.warning("[ffmpeg_local] ffprobe failed: %s", exc)
+
+        # Cost-guard: local provider, electricity-only.
+        try:
+            await cost_guard.record_usage(
+                provider=f"compositor.{self.name}",
+                model=request.codec,
+                prompt_tokens=0,
+                completion_tokens=0,
+                phase=str(kwargs.get("phase", "compose")),
+                task_id=kwargs.get("task_id"),
+                success=success,
+                duration_ms=duration_ms,
+                is_local=True,
+            )
+        except Exception as exc:
+            logger.warning("[ffmpeg_local] cost recording failed: %s", exc)
+
+        file_size = 0
+        if success and os.path.exists(request.output_path):
+            try:
+                file_size = os.path.getsize(request.output_path)
+            except OSError:
+                pass
+
+        return CompositionResult(
+            success=success,
+            output_path=request.output_path if success else None,
+            duration_s=float(probed.get("duration_s", 0.0)),
+            width=int(probed.get("width", 0)),
+            height=int(probed.get("height", 0)),
+            fps=int(probed.get("fps", 0) or 0),
+            codec=str(probed.get("codec", "") or ""),
+            file_size_bytes=file_size,
+            error=error,
+            cost_usd=0.0,
+            electricity_kwh=cost_guard.estimate_local_kwh(duration_ms=duration_ms),
+            metadata={
+                "binary": binary,
+                "encoder": encoder,
+                "preset": preset,
+                "crf": crf,
+                "hwaccel": hwaccel,
+                "duration_ms": duration_ms,
+                "scene_count": len(request.scenes),
+                "ffmpeg_log_tail": ffmpeg_log_tail,
+            },
+        )
+
+    async def probe(
+        self,
+        media_path: str,
+    ) -> dict[str, Any]:
+        if not media_path or not os.path.exists(media_path):
+            return {}
+
+        configured_probe = str(self._get("ffprobe_path", _DEFAULT_PROBE) or _DEFAULT_PROBE)
+        binary = _resolve_binary(configured_probe, _DEFAULT_PROBE)
+        if binary is None:
+            return {}
+
+        try:
+            rc, payload, _ = await asyncio.to_thread(
+                _ffprobe_blocking, binary, media_path,
+            )
+        except Exception as exc:
+            logger.warning("[ffmpeg_local] probe raised: %s", exc)
+            return {}
+        if rc != 0:
+            return {}
+
+        out = _parse_probe(payload)
+        try:
+            out["file_size_bytes"] = os.path.getsize(media_path)
+        except OSError:
+            pass
+        return out

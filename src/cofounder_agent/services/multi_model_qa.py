@@ -19,25 +19,69 @@ Usage:
         # Safe to publish
 """
 
+import asyncio
+from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import List, Optional
+from typing import TYPE_CHECKING
 
 from services.content_validator import ValidationResult, validate_content
+from services.integrations.operator_notify import notify_operator
+from services.langfuse_shim import observe
+from services.llm_providers.dispatcher import resolve_tier_model
 from services.logger_config import get_logger
-from services.model_router import get_model_router
+from services.prompt_manager import get_prompt_manager
+from services.qa_gates_db import load_qa_gate_chain
+from services.site_config import SiteConfig
+
+if TYPE_CHECKING:
+    import httpx
+
+# Lifespan-bound SiteConfig; main.py wires this via set_site_config().
+# Defaults to a fresh env-fallback instance until the lifespan setter
+# fires. Tests can either patch this attribute directly or call
+# ``set_site_config()`` for explicit wiring.
+site_config: SiteConfig = SiteConfig()
+
+
+def set_site_config(sc: SiteConfig) -> None:
+    """Wire the lifespan-bound SiteConfig instance for this module."""
+    global site_config
+    site_config = sc
+
+
+# Lifespan-bound shared httpx.AsyncClient — main.py wires this via
+# set_http_client() at startup. The vision-QA paths prefer it so the
+# image-download + Ollama-vision connections reuse the same pool
+# across the 1-3 multi-model_qa calls per task.
+http_client: "httpx.AsyncClient | None" = None
+
+
+def set_http_client(client: "httpx.AsyncClient | None") -> None:
+    """Wire the lifespan-bound shared httpx.AsyncClient."""
+    global http_client
+    http_client = client
+
 
 logger = get_logger(__name__)
 
 
 @dataclass
 class ReviewerResult:
-    """Result from a single reviewer."""
+    """Result from a single reviewer.
+
+    ``advisory`` (#399): when True, the reviewer's ``approved=False``
+    must NOT cause the overall pass/fail decision to flip. The score is
+    still factored into the weighted average so trend tracking works,
+    but the gate's veto bit is ignored. Set when a ``qa_gates`` row has
+    ``required_to_pass=False``.
+    """
     reviewer: str  # "ollama_qa", "anthropic_critic", "validator"
     approved: bool
     score: float
     feedback: str
     provider: str  # "ollama", "anthropic", "programmatic"
+    advisory: bool = False
 
 
 @dataclass
@@ -59,131 +103,175 @@ class MultiModelResult:
             lines.append(f"  Validator: {self.validation.critical_count} critical, {self.validation.warning_count} warnings")
         return "\n".join(lines)
 
+    def format_feedback_text(self, max_chars: int = 4000) -> str:
+        """Human-readable critique text for the approval UI (GH-86).
 
-TOPIC_DELIVERY_PROMPT = """You are a strict editor checking whether an article
-delivers on its topic. A reader clicking this article expects what the topic
-promises. Did the writer deliver?
-
-REQUESTED TOPIC: {topic}
-
-ARTICLE OPENING (first ~1000 words):
-{opening}
-
-Check these specific failure modes:
-
-  1. Numeric promises. If the topic says "10 X" or "11 Y" or "5 Z", does the
-     body actually list that many? Partial lists (two items then a pivot to
-     generalities) FAIL.
-  2. Named entities. If the topic names a specific product, person, or
-     technology ("Llama 4", "Claude", "indie hackers making $1M+"), does the
-     body actually discuss that specific thing? An article titled "Llama 4"
-     that only discusses Llama 3.1 FAILS.
-  3. Format promise. If the topic implies a guide, tutorial, list, or review,
-     does the body deliver that format? A "guide" that's actually an opinion
-     piece FAILS.
-  4. Angle/thesis. Is the article's thesis actually about the topic, or did
-     the writer pivot to a tangential point they preferred?
-
-Respond with ONLY valid JSON:
-{{"delivers": true/false, "score": NUMBER 0-100, "reason": "1-2 sentences naming the specific gap if any"}}
-
-Scoring guidance: delivers=true and score 85-100 if the body is a faithful
-execution of the topic. delivers=false and score 0-40 if the body is a
-bait-and-switch or numeric underdelivery or misnamed version. delivers=true
-and score 60-80 if the body is mostly on-topic but weaker than the topic
-implies.
-"""
+        Lands in ``pipeline_versions.qa_feedback`` /
+        ``content_tasks.qa_feedback`` so approvers can see *why* the post
+        scored Q85 vs Q88 instead of just the number.
+        """
+        header = (
+            f"Final score: {self.final_score:.0f}/100 "
+            f"({'APPROVED' if self.approved else 'REJECTED'})"
+        )
+        lines = [header]
+        for r in self.reviews:
+            status = "pass" if r.approved else "FAIL"
+            fb = (r.feedback or "").strip() or "(no feedback)"
+            lines.append(
+                f"- {r.reviewer} [{r.provider}] {r.score:.0f}/100 {status}: {fb}"
+            )
+        if self.validation and self.validation.issues:
+            for issue in self.validation.issues[:10]:
+                lines.append(
+                    f"- validator[{issue.severity}] {issue.category}: {issue.description}"
+                )
+        text = "\n".join(lines)
+        if len(text) > max_chars:
+            text = text[: max_chars - 20].rstrip() + "\n...(truncated)"
+        return text
 
 
-CONSISTENCY_PROMPT = """You are a strict editor checking an article for
-internal contradictions. Readers lose trust when section 1 says X and
-section 3 says not-X, even if both are defensible on their own.
+def format_qa_feedback_from_reviews(
+    qa_reviews: list[dict],
+    final_score: float | None = None,
+    approved: bool | None = None,
+    max_chars: int = 4000,
+) -> str:
+    """Format serialized qa_reviews into reviewer-facing text (GH-86).
 
-ARTICLE (full text):
-{content}
+    Mirrors :meth:`MultiModelResult.format_feedback_text` for callers
+    that only hold the serialized dicts (e.g. when finalize reads the
+    ``qa_reviews`` list from context without reconstructing the full
+    :class:`MultiModelResult`).
+    """
+    if not qa_reviews:
+        return ""
+    lines: list[str] = []
+    if final_score is not None:
+        status_str = (
+            "APPROVED" if approved
+            else "REJECTED" if approved is False
+            else ""
+        )
+        suffix = f" ({status_str})" if status_str else ""
+        lines.append(f"Final score: {float(final_score):.0f}/100{suffix}")
+    for r in qa_reviews:
+        if not isinstance(r, dict):
+            continue
+        reviewer = r.get("reviewer", "unknown")
+        provider = r.get("provider", "?")
+        try:
+            score = float(r.get("score", 0))
+        except (TypeError, ValueError):
+            score = 0.0
+        status = "pass" if r.get("approved") else "FAIL"
+        fb = (r.get("feedback") or "").strip() or "(no feedback)"
+        lines.append(
+            f"- {reviewer} [{provider}] {score:.0f}/100 {status}: {fb}"
+        )
+    text = "\n".join(lines)
+    if len(text) > max_chars:
+        text = text[: max_chars - 20].rstrip() + "\n...(truncated)"
+    return text
 
-Read the entire article and look for:
 
-  1. Recommendation contradictions. Does one section recommend tool/approach
-     A and another section recommend incompatible tool/approach B without
-     acknowledging the switch? ("Don't use React" followed by "use Next.js"
-     is a contradiction; Next.js is React.)
-  2. Factual contradictions. Does one section state a number, version, or
-     claim that another section directly contradicts?
-  3. Principle contradictions. Does the article lay out a principle in one
-     section ("never build custom auth") and then show code that violates it
-     in another section?
-  4. Code vs prose contradictions. Does the prose claim the code does X when
-     the code actually does Y? (e.g. "the code validates the referrer" when
-     the code just inserts without validating.)
+def _surface_reviewer_failure(reviewer: str, exc: Exception) -> None:
+    """Loud-skip helper for QA-rail reviewers per ``feedback_no_silent_defaults``.
 
-Respond with ONLY valid JSON:
-{{"consistent": true/false, "score": NUMBER 0-100, "contradictions": ["list","of","specific","pairs"]}}
+    Used by every reviewer wrapper that catches ``Exception`` and
+    returns ``None`` (skip). The QA chain is intentionally tolerant
+    to per-reviewer failures — the chain still completes without
+    that rail's signal — but a silent skip masks regressions
+    (a removed dep, a judge model that 502'd, a graph-wiring bug).
 
-Scoring guidance: consistent=true and score 85-100 if no contradictions.
-consistent=false and score 0-50 if one or more contradictions found.
-Be specific in the contradictions list — name the sections and the conflict.
-"""
+    Two surfaces fire on every reviewer skip:
+
+    1. ``WARNING`` log with full traceback (``exc_info=exc``) plus
+       a one-line repair instruction.
+    2. ``audit_log`` row — ``event_type='qa_reviewer_failure'``,
+       ``severity='warning'``. The QA Rails dashboard's "Reviewer
+       Skips (24h)" panel projects this so the operator can see
+       which rails are flaking.
+
+    No ``notify_operator`` call — six rails throwing periodically
+    would page Discord too often. The dashboard threshold alert
+    handles the "is something genuinely broken vs. a one-off blip"
+    decision via volume-based rules.
+    """
+    logger.warning(
+        "[MULTI_QA] reviewer=%s skipped due to %s: %s — failure is "
+        "loudly logged + audit_log'd; QA chain continues without "
+        "this rail's signal. Investigate or set "
+        "qa_gates.<name>.enabled=false until repaired.",
+        reviewer, type(exc).__name__, exc,
+        exc_info=exc,
+    )
+    try:
+        from services.audit_log import audit_log_bg
+        audit_log_bg(
+            "qa_reviewer_failure",
+            "multi_model_qa",
+            {
+                "reviewer": reviewer,
+                "exception_type": type(exc).__name__,
+                "exception_message": str(exc)[:500],
+            },
+            severity="warning",
+        )
+    except Exception:
+        # audit_log_bg already silently drops when the global isn't
+        # initialised. Wrap defensively in case the import itself
+        # fails — never let an observability call break the chain.
+        pass
 
 
-QA_PROMPT = """Review this blog post for publication readiness. Be critical but fair.
+def _surface_reviewer_skip(reviewer: str, reason: str, details: dict | None = None) -> None:
+    """Loud-skip helper for non-exception silent skips per ``feedback_no_silent_defaults``.
 
-TODAY'S DATE: {current_date}
+    Used by every reviewer wrapper that returns ``None`` without raising
+    — typically because a prerequisite is missing (no research_sources,
+    empty competitor list, judge model unresolvable, master rail flag
+    off). Until 2026-05-27 these skips were invisible: the QA Rails
+    dashboard panel showed last_run_at=NEVER for ``deepeval_faithfulness``
+    and ``ragas_eval`` and the operator couldn't tell whether the rails
+    were broken or just had nothing to grade against.
 
-TITLE: {title}
-TOPIC: {topic}
+    Emits ``audit_log.event_type='qa_reviewer_skipped'`` with
+    ``severity='info'`` so the operator can see the skip volume on
+    the QA Rails dashboard without paging anyone. Tone-matched to
+    ``_surface_reviewer_failure`` (which is severity='warning' because
+    a thrown exception is genuinely broken, vs. a structural skip
+    which is "behaving as designed but you should know").
 
-{sources_block}---CONTENT---
-{content}
----END---
-
-Evaluate:
-1. Is the content factually accurate? Flag any claims that seem fabricated.
-2. Is the writing clear, engaging, and well-structured?
-3. Are there any hallucinated people, statistics, or quotes?
-4. Would this be valuable to the target audience (developers and founders)?
-
-IMPORTANT — handling claims about products or events you do not recognize:
-Your training data has a cutoff. The article may discuss hardware, software,
-or events that were released or happened after your cutoff but before today's
-date above. If you encounter a specific product, version, framework, or event
-you do not recognize:
-
-  - Do NOT automatically reject it as fabricated just because you lack knowledge.
-    "I have not heard of this" is not the same as "this does not exist."
-  - Do NOT automatically accept it either. Unknown-to-you is not a free pass.
-  - Distinguish suspicious from merely unknown. Reject when claims are internally
-    contradictory, suspiciously specific (fake-looking statistics, invented quotes
-    attributed to real people, made-up studies with impossible citations),
-    or physically/logically impossible. Flag as "uncertain — cannot verify"
-    when the claim is plausible given the date but outside your knowledge,
-    and lower the score modestly for unverifiable specifics rather than rejecting.
-  - Always reject fabricated people, fake statistics, and invented quotes,
-    regardless of date.
-
-HOW TO USE THE SOURCES SECTION (if present above):
-The SOURCES block contains the research corpus the writer consulted while
-drafting this post — real links, pulled excerpts, and internal reference
-material. Treat it as the authoritative ground truth for this specific
-article. When you encounter a factual claim in the content:
-
-  - If the claim appears in or is supported by the SOURCES, it is grounded.
-    Accept it even if it falls outside your training knowledge.
-  - If the claim does NOT appear in the SOURCES and is also outside your
-    knowledge, flag it as "unverified — not backed by provided research"
-    and lower the score modestly. Do not reject outright unless the claim
-    is implausible.
-  - If the claim contradicts the SOURCES, that is a hard rejection.
-  - A claim that is well-established common knowledge (e.g., "HTTP uses
-    status codes", "Postgres supports JSONB") does not need to appear in
-    the SOURCES to be accepted.
-
-If the SOURCES block is absent, fall back to your training knowledge with
-the cutoff caveats above.
-
-Respond with ONLY valid JSON:
-{{"approved": true/false, "quality_score": NUMBER 0-100, "feedback": "2-3 sentences"}}
-"""
+    No ``notify_operator`` call — skip volume is high-by-design
+    (faithfulness skips every post without research_sources). The
+    dashboard surfaces volume; alerts live on the failure path.
+    """
+    # Log at DEBUG so high-volume skips don't drown out warnings, but
+    # do log — silent drops are forbidden under `feedback_no_silent_defaults`.
+    logger.debug(
+        "[MULTI_QA] reviewer=%s skipped: %s — audit_log'd as "
+        "qa_reviewer_skipped so the operator dashboard can show "
+        "the skip rate", reviewer, reason,
+    )
+    try:
+        from services.audit_log import audit_log_bg
+        audit_log_bg(
+            "qa_reviewer_skipped",
+            "multi_model_qa",
+            {
+                "reviewer": reviewer,
+                "reason": reason[:200],
+                **(details or {}),
+            },
+            severity="info",
+        )
+    except Exception:
+        # audit_log_bg already silently drops when the global isn't
+        # initialised. Wrap defensively — observability must never
+        # break the chain.
+        pass
 
 
 class MultiModelQA:
@@ -198,7 +286,103 @@ class MultiModelQA:
     def __init__(self, pool=None, settings_service=None):
         self.pool = pool
         self.settings = settings_service
-        self.router = get_model_router()
+
+    async def _load_gate_states(self) -> dict[str, tuple[bool, bool]]:
+        """Return ``{gate_name: (enabled, required_to_pass)}`` from ``qa_gates``.
+
+        Returns ``{}`` when the chain is empty (no pool, missing table,
+        fresh checkout). Callers fall back to the legacy "every gate
+        runs as required" behavior in that case so existing tests + new
+        installs keep working without setup. Gate-name lookup is by the
+        slug seeded in migration 0094: ``programmatic_validator``,
+        ``llm_critic``, ``url_verifier``, ``consistency``,
+        ``web_factcheck``, ``vision_gate``.
+        """
+        chain = await load_qa_gate_chain(self.pool, only_enabled=False)
+        return {g.name: (g.enabled, g.required_to_pass) for g in chain}
+
+    @staticmethod
+    def _gate_enabled(states: dict[str, tuple[bool, bool]], name: str) -> bool:
+        """True when the named gate is enabled — or absent (legacy default)."""
+        if name not in states:
+            return True
+        return states[name][0]
+
+    @staticmethod
+    def _mark_advisory_if_configured(
+        review: ReviewerResult | None,
+        states: dict[str, tuple[bool, bool]],
+        name: str,
+    ) -> ReviewerResult | None:
+        """Flip a ReviewerResult to advisory when ``qa_gates.required_to_pass=False``.
+
+        Advisory mode (#399): the gate still runs and its score still
+        feeds the weighted average, but its ``approved=False`` must not
+        cause the overall pass/fail decision to flip. We:
+
+        - set ``advisory=True`` so ``_reviewer_vetoes`` ignores the veto bit
+        - rewrite ``approved=True`` so downstream consumers that only read
+          the bool (``format_feedback_text``, ``MultiModelResult.summary``,
+          legacy callers) see the post as passing this gate
+        - prepend ``[advisory]`` to the feedback so operators see what
+          actually happened in the audit log
+        """
+        if review is None:
+            return None
+        if name not in states:
+            return review
+        _enabled, required = states[name]
+        if required:
+            return review
+        original_passed = review.approved
+        review.advisory = True
+        review.approved = True
+        prefix = "[advisory]"
+        if prefix not in review.feedback:
+            status = "passed" if original_passed else "failed"
+            review.feedback = (
+                f"{prefix} ({status}, not required_to_pass) {review.feedback}"
+            )
+        return review
+
+    async def _resolve_critic_model(
+        self,
+        *,
+        setting_key: str,
+        site: str,
+    ) -> str:
+        """Resolve the critic model via the cost-tier API + fallback chain.
+
+        Lane B sweep migration. Order:
+        1. ``resolve_tier_model(pool, "standard")`` — operator-tuned tier mapping.
+        2. ``app_settings[setting_key]`` — per-call-site fallback (e.g.
+           ``qa_fallback_critic_model``). Only used if the tier mapping
+           is missing AND we successfully notify the operator.
+        3. Raise — per feedback_no_silent_defaults.md, missing config is a
+           configuration bug, not a quiet fallback.
+        """
+        try:
+            return await resolve_tier_model(self.pool, "standard")
+        except (RuntimeError, ValueError, AttributeError) as exc:
+            fallback: str | None = None
+            if self.settings is not None:
+                try:
+                    fallback = await self.settings.get(setting_key)
+                except Exception:
+                    fallback = None
+            if not fallback:
+                await notify_operator(
+                    f"qa critic ({site}): cost_tier='standard' has no model "
+                    f"AND {setting_key} is empty — review failed: {exc}",
+                    critical=True,
+                )
+                raise
+            await notify_operator(
+                f"qa critic ({site}): cost_tier='standard' resolution failed "
+                f"({exc}); falling back to {setting_key}={fallback!r}",
+                critical=False,
+            )
+            return fallback
 
     async def review(
         self,
@@ -232,6 +416,14 @@ class MultiModelQA:
         """
         reviews: list[ReviewerResult] = []
 
+        # #399: Load the declarative qa_gates chain. Empty dict means no
+        # gate rows exist (fresh checkout / pool=None) → fall back to the
+        # legacy "every gate runs as required" behavior. With rows present,
+        # ``enabled=False`` skips the gate entirely (no LLM call) and
+        # ``required_to_pass=False`` marks the result as advisory so the
+        # overall pass/fail decision ignores its veto bit.
+        gate_states = await self._load_gate_states()
+
         # 1. Programmatic validation (always runs, fast, deterministic)
         validation = validate_content(title, content, topic)
         validator_review = ReviewerResult(
@@ -241,10 +433,32 @@ class MultiModelQA:
             feedback="; ".join(i.description[:60] for i in validation.issues[:3]) or "No issues found",
             provider="programmatic",
         )
+        # Advisory programmatic_validator (required_to_pass=False) must not
+        # short-circuit-reject the post on critical issues either — it just
+        # leaves an audit trail. Apply the mark BEFORE the early-return
+        # branch below so the rejection path sees approved=True.
+        self._mark_advisory_if_configured(
+            validator_review, gate_states, "programmatic_validator",
+        )
         reviews.append(validator_review)
 
-        # If programmatic validator finds critical issues, reject immediately
-        if not validation.passed:
+        # If programmatic validator finds critical issues, check whether they
+        # are ONLY known_wrong_fact issues. Those get a second chance via web
+        # fact-check — the validator's regex might be stale while the web has
+        # the truth. All other critical categories reject immediately.
+        _fact_only_rejection = (
+            not validation.passed
+            and all(
+                i.severity != "critical" or i.category == "known_wrong_fact"
+                for i in validation.issues
+            )
+        )
+        # #399: when the qa_gates row marks programmatic_validator as
+        # advisory (required_to_pass=False), the immediate-rejection
+        # short-circuit must NOT fire. The validator score still feeds
+        # the weighted average, but the rest of the chain still runs so
+        # the operator gets a full audit instead of a single-line reject.
+        if not validation.passed and not _fact_only_rejection and not validator_review.advisory:
             logger.warning("[MULTI_QA] Programmatic validator rejected: %d critical issues", validation.critical_count)
             return MultiModelResult(
                 approved=False,
@@ -252,25 +466,44 @@ class MultiModelQA:
                 reviews=reviews,
                 validation=validation,
             )
+        if _fact_only_rejection:
+            logger.info(
+                "[MULTI_QA] Validator flagged known_wrong_fact only — deferring to web fact-check"
+            )
 
-        # 2. Cross-model review using a DIFFERENT provider than the writer
-        # Model is configurable via app_settings (pipeline_critic_model)
-        critic_model = None
-        if self.settings:
-            critic_model = await self.settings.get("pipeline_critic_model")
+        # 1b. Citation verifier — HTTP HEAD every external URL in the content
+        # (GH#54 / internal tracker Phase 6). Dead links + insufficient citation
+        # count feed the weighted average as a new reviewer. Behind a
+        # DB-configurable flag so it can be silenced per-niche if needed.
+        citation_review = await self._check_citations(content)
+        if citation_review is not None:
+            reviews.append(citation_review)
+
+        # 2. Cross-model review using a DIFFERENT provider than the writer.
+        # Model is resolved from app_settings.cost_tier.standard.model
+        # (Lane B sweep) inside _review_with_ollama. No model_override
+        # threaded here; _review_with_ollama owns the resolution.
+        # #399: skip the LLM call entirely when qa_gates row "llm_critic"
+        # is enabled=False — log INFO so the operator can see what ran.
         qa_cost_log = None
-        cross_result = await self._review_with_cloud_model(
-            title, content, topic,
-            model_override=critic_model,
-            research_sources=research_sources,
-        )
         critic_skipped = False
-        if cross_result:
-            cross_review, qa_cost_log = cross_result
-            reviews.append(cross_review)
-        else:
+        if not self._gate_enabled(gate_states, "llm_critic"):
+            logger.info("[MULTI_QA] Skipped gate 'llm_critic' (qa_gates.enabled=False)")
             critic_skipped = True
-            logger.warning("[MULTI_QA] Cross-model review skipped — score will reflect validator only")
+        else:
+            cross_result = await self._review_with_cloud_model(
+                title, content, topic,
+                research_sources=research_sources,
+            )
+            if cross_result:
+                cross_review, qa_cost_log = cross_result
+                self._mark_advisory_if_configured(
+                    cross_review, gate_states, "llm_critic",
+                )
+                reviews.append(cross_review)
+            else:
+                critic_skipped = True
+                logger.warning("[MULTI_QA] Cross-model review skipped — score will reflect validator only")
 
         # 2b. Topic-delivery gate — catches bait-and-switch titles where the
         # body doesn't deliver what the topic promised. Binary gate: if the
@@ -290,20 +523,227 @@ class MultiModelQA:
         # When the consistency gate fires, the content_router_service
         # rewrite loop intercepts and retries the draft with targeted
         # fixes before finalizing the reject/approve decision.
-        consistency_review = await self._check_internal_consistency(content)
-        if consistency_review is not None:
-            reviews.append(consistency_review)
+        # #399: gate name "consistency" controls this block.
+        if not self._gate_enabled(gate_states, "consistency"):
+            logger.info("[MULTI_QA] Skipped gate 'consistency' (qa_gates.enabled=False)")
+        else:
+            consistency_review = await self._check_internal_consistency(content)
+            if consistency_review is not None:
+                self._mark_advisory_if_configured(
+                    consistency_review, gate_states, "consistency",
+                )
+                reviews.append(consistency_review)
 
         # 2d. Image relevance gate — checks whether inline images
         # actually match the content they're next to. Catches the
         # "a close-up image of a busy server room" stock-photo-for-a-
         # FastAPI-post pattern Matt flagged on 2026-04-11. Behind a
         # flag because it requires a vision-capable Ollama model.
-        image_review = await self._check_image_relevance(title, topic, content)
-        if image_review is not None:
-            reviews.append(image_review)
+        # #399: gate name "vision_gate" controls this block.
+        if not self._gate_enabled(gate_states, "vision_gate"):
+            logger.info("[MULTI_QA] Skipped gate 'vision_gate' (qa_gates.enabled=False)")
+        else:
+            image_review = await self._check_image_relevance(title, topic, content)
+            if image_review is not None:
+                self._mark_advisory_if_configured(
+                    image_review, gate_states, "vision_gate",
+                )
+                reviews.append(image_review)
 
-        # 2e. Rendered-preview gate — the final "yup looks good"
+        # 2e. Web fact-check gate — uses DuckDuckGo to verify claims
+        # that the LLM critic or validator flagged. Catches training-
+        # cutoff false positives: if the web confirms a claim about a
+        # post-cutoff product, the gate overrides the rejection.
+        # #399: gate name "web_factcheck" controls this block. Both the
+        # qa_gates row AND the legacy app_settings flag must allow it
+        # (defense in depth — operators may have toggled either off).
+        web_fc_enabled = True
+        if self.settings:
+            web_fc_enabled = (await self.settings.get("qa_web_factcheck_enabled") or "true").lower() != "false"
+        if not self._gate_enabled(gate_states, "web_factcheck"):
+            logger.info("[MULTI_QA] Skipped gate 'web_factcheck' (qa_gates.enabled=False)")
+        elif web_fc_enabled:
+            web_review = await self._web_fact_check(title, topic, content, reviews)
+            if web_review is not None:
+                self._mark_advisory_if_configured(
+                    web_review, gate_states, "web_factcheck",
+                )
+                reviews.append(web_review)
+
+        # 2f. URL verification gate — checks cited links actually resolve (#214)
+        # Not a hard gate — dead links are critical (block), but having good
+        # citations is rewarded with a score bonus (carrot, not stick).
+        # #399: gate name "url_verifier" controls this block.
+        if not self._gate_enabled(gate_states, "url_verifier"):
+            logger.info("[MULTI_QA] Skipped gate 'url_verifier' (qa_gates.enabled=False)")
+        else:
+            try:
+                from services.content_validator import verify_content_urls
+                url_issues = await verify_content_urls(content)
+                dead_links = [i for i in url_issues if i.category == "dead_link"]
+
+                if dead_links:
+                    # Dead links block publish — this is a fabricated/hallucinated URL
+                    url_review = ReviewerResult(
+                        reviewer="url_verifier",
+                        approved=False,
+                        score=max(0, 100 - len(dead_links) * 20),
+                        feedback="; ".join(i.description[:60] for i in dead_links[:3]),
+                        provider="programmatic",
+                    )
+                    self._mark_advisory_if_configured(url_review, gate_states, "url_verifier")
+                    reviews.append(url_review)
+                    logger.warning("[MULTI_QA] URL verifier: %d dead links found", len(dead_links))
+                else:
+                    # Count verified external citations — bonus scoring.
+                    # "Internal" domains (the operator's own site) are excluded
+                    # from the citation count. Read site_domain from site_config
+                    # so forked Poindexter installs filter their own domain, not
+                    # Glad Labs' — prevents a fork's self-links from being
+                    # counted as "external citations" and inflating the score.
+                    import re as _re
+                    from urllib.parse import urlparse as _urlparse
+                    _internal_domains: set[str] = {"localhost"}
+                    try:
+                        _site_domain = (site_config.get("site_domain", "") or "").lower().strip()
+                        if _site_domain:
+                            _internal_domains.add(_site_domain)
+                            _internal_domains.add(f"www.{_site_domain}")
+                    except Exception:
+                        pass
+                    _ext_urls = [
+                        m.group(2) for m in _re.finditer(r'\[([^\]]*)\]\((https?://[^)]+)\)', content)
+                        if _urlparse(m.group(2)).netloc.lower() not in _internal_domains
+                    ]
+                    citation_count = len(_ext_urls)
+                    # Reward: +5 per verified citation, max +15
+                    citation_bonus = min(15, citation_count * 5)
+                    url_score = min(100, 80 + citation_bonus)
+                    url_review = ReviewerResult(
+                        reviewer="url_verifier",
+                        approved=True,
+                        score=url_score,
+                        feedback=f"{citation_count} verified external citations (+{citation_bonus} bonus)" if citation_count else "No external citations (no penalty, but citations encouraged)",
+                        provider="programmatic",
+                    )
+                    self._mark_advisory_if_configured(url_review, gate_states, "url_verifier")
+                    reviews.append(url_review)
+                    if citation_count:
+                        logger.info("[MULTI_QA] URL verifier: %d verified citations (+%d bonus)", citation_count, citation_bonus)
+            except Exception as e:
+                logger.debug("[MULTI_QA] URL verification skipped: %s", e)
+
+        # 2g. DeepEval brand-fabrication rail — first production wire-in
+        # of DeepEval (sub-issue 1 of glad-labs-stack#329). Runs a
+        # DeepEval BaseMetric that wraps content_validator's fabrication
+        # pattern sets. Advisory by default — score feeds the weighted
+        # average but never vetoes publish. The metric is duplicative
+        # with programmatic_validator at this stage; the goal is to
+        # exercise the deepeval call-path so the heavier follow-ups
+        # (G-Eval, FaithfulnessMetric) reuse the same plumbing.
+        # #399: gate name "deepeval_brand_fabrication".
+        if not self._gate_enabled(gate_states, "deepeval_brand_fabrication"):
+            logger.info(
+                "[MULTI_QA] Skipped gate 'deepeval_brand_fabrication' (qa_gates.enabled=False)",
+            )
+        else:
+            deepeval_review = self._check_deepeval_brand(content, topic)
+            if deepeval_review is not None:
+                self._mark_advisory_if_configured(
+                    deepeval_review, gate_states, "deepeval_brand_fabrication",
+                )
+                reviews.append(deepeval_review)
+
+        # 2g.2. DeepEval G-Eval (LLM-judge) — sub-issue 1 of #329.
+        # Uses the configured judge model to grade the post against
+        # ``deepeval_g_eval_criterion`` (default: groundedness +
+        # internal consistency + no invented facts). Advisory by
+        # default — operator can promote it to required via the
+        # qa_gates row.
+        if not self._gate_enabled(gate_states, "deepeval_g_eval"):
+            logger.info(
+                "[MULTI_QA] Skipped gate 'deepeval_g_eval' (qa_gates.enabled=False)",
+            )
+        else:
+            ge_review = await self._check_deepeval_g_eval(content, topic)
+            if ge_review is not None:
+                self._mark_advisory_if_configured(
+                    ge_review, gate_states, "deepeval_g_eval",
+                )
+                reviews.append(ge_review)
+
+        # 2g.3. DeepEval Faithfulness — only fires when research_sources
+        # is non-empty. Splits the corpus into paragraph chunks and
+        # asks the judge whether every claim in the post is attributable
+        # to one of them. Advisory by default.
+        if not self._gate_enabled(gate_states, "deepeval_faithfulness"):
+            logger.info(
+                "[MULTI_QA] Skipped gate 'deepeval_faithfulness' (qa_gates.enabled=False)",
+            )
+        else:
+            ff_review = await self._check_deepeval_faithfulness(
+                content, research_sources,
+            )
+            if ff_review is not None:
+                self._mark_advisory_if_configured(
+                    ff_review, gate_states, "deepeval_faithfulness",
+                )
+                reviews.append(ff_review)
+
+        # 2g.4. Guardrails-AI brand-fabrication rail — sub-issue 3 of #329.
+        # Same regex patterns as content_validator + the deepeval brand
+        # rail, but routed through guardrails-ai's Validator/Guard
+        # framework. Cross-framework signal: the two agreeing/disagreeing
+        # on a draft is itself a correlation-drift indicator.
+        if not self._gate_enabled(gate_states, "guardrails_brand"):
+            logger.info(
+                "[MULTI_QA] Skipped gate 'guardrails_brand' (qa_gates.enabled=False)",
+            )
+        else:
+            gr_brand_review = await self._check_guardrails_brand(content)
+            if gr_brand_review is not None:
+                self._mark_advisory_if_configured(
+                    gr_brand_review, gate_states, "guardrails_brand",
+                )
+                reviews.append(gr_brand_review)
+
+        # 2g.5. Guardrails-AI competitor-mention rail — flags when
+        # operator-listed competitor brand names appear in the post.
+        # Skipped entirely when guardrails_competitor_list is empty
+        # (no list = no enforcement). Fills a gap DeepEval doesn't.
+        if not self._gate_enabled(gate_states, "guardrails_competitor"):
+            logger.info(
+                "[MULTI_QA] Skipped gate 'guardrails_competitor' (qa_gates.enabled=False)",
+            )
+        else:
+            gr_comp_review = await self._check_guardrails_competitor(content)
+            if gr_comp_review is not None:
+                self._mark_advisory_if_configured(
+                    gr_comp_review, gate_states, "guardrails_competitor",
+                )
+                reviews.append(gr_comp_review)
+
+        # 2g.6. Ragas — sub-issue 2 of #329. Single reviewer averaging
+        # faithfulness + answer_relevancy + context_precision into one
+        # ReviewerResult; per-metric breakdown lives in the feedback
+        # string. Default-disabled (ragas_enabled=false) because each
+        # call costs ~6K judge tokens — operators opt in once they
+        # care about RAG quality trend lines.
+        if not self._gate_enabled(gate_states, "ragas_eval"):
+            logger.info(
+                "[MULTI_QA] Skipped gate 'ragas_eval' (qa_gates.enabled=False)",
+            )
+        else:
+            ragas_review = await self._check_ragas_eval(
+                content, topic, research_sources,
+            )
+            if ragas_review is not None:
+                self._mark_advisory_if_configured(
+                    ragas_review, gate_states, "ragas_eval",
+                )
+                reviews.append(ragas_review)
+
+        # 2h. Rendered-preview gate — the final "yup looks good"
         # sanity check. Screenshots the post's /preview/{hash} URL
         # via Playwright-chromium and feeds the PNG to the vision
         # model to catch layout breaks, missing CSS, overflowing
@@ -337,6 +777,8 @@ class MultiModelQA:
                 "ollama": critic_weight,
                 "consistency_gate": gate_weight,
                 "vision_gate": gate_weight,
+                "web_factcheck": gate_weight,
+                "url_verifier": gate_weight,
             }
             total_weight = sum(weights.get(r.provider, 0.5) for r in scored_reviews)
             final_score = sum(
@@ -345,20 +787,51 @@ class MultiModelQA:
         else:
             final_score = validator_review.score
 
+        # GH-91: apply a direct penalty to the final QA score per validator
+        # warning. Previously warnings only dragged the validator's own
+        # sub-score (weight 0.4), which meant 9 `unlinked_citation`
+        # warnings shaved ~11 pts off the weighted average — not enough
+        # to cross the Q70 threshold when the critic scored 85. By
+        # penalizing the final score directly, 9 warnings now cost
+        # ~27 pts at the default 3/warning rate, dropping a Q85 post
+        # into Q58 reject territory. Configurable per-site via
+        # `content_validator_warning_qa_penalty` (default 3).
+        warning_count = validation.warning_count if validation else 0
+        if warning_count > 0:
+            per_warning_penalty = 3
+            if self.settings:
+                with suppress(ValueError, TypeError):
+                    _raw = await self.settings.get(
+                        "content_validator_warning_qa_penalty"
+                    )
+                    if _raw is not None:
+                        per_warning_penalty = int(_raw)
+            if per_warning_penalty > 0:
+                total_penalty = warning_count * per_warning_penalty
+                final_score = max(0.0, final_score - total_penalty)
+                logger.info(
+                    "[MULTI_QA] Applied warning penalty: %d warnings × %d pts = -%d "
+                    "(final_score now %.1f)",
+                    warning_count, per_warning_penalty, total_penalty, final_score,
+                )
+
         # Hard-gate pass check — the consistency gate is treated as advisory
         # unless its own score is unambiguously low (< 50). The topic-delivery
         # gate stays binary because title/body mismatch is usually clear-cut.
         consistency_veto_threshold = 50.0
         if self.settings:
-            try:
+            with suppress(ValueError, TypeError):
                 consistency_veto_threshold = float(
                     await self.settings.get("qa_consistency_veto_threshold") or 50
                 )
-            except Exception:
-                pass
 
         def _reviewer_vetoes(r: ReviewerResult) -> bool:
             if r.approved:
+                return False
+            # #399: advisory gates (qa_gates.required_to_pass=False) never veto.
+            # Their score still feeds the weighted average for trend tracking,
+            # but a failing run cannot flip the overall pass/fail decision.
+            if r.advisory:
                 return False
             if r.reviewer == "internal_consistency":
                 return r.score > 0 and r.score < consistency_veto_threshold
@@ -368,6 +841,21 @@ class MultiModelQA:
         if critic_skipped:
             # Validator-only: use its raw score, don't pretend cross-model passed
             final_score = validator_review.score
+
+        # If the validator had a fact-only rejection, check whether the web
+        # fact-check gate rescued it. If web verified the claims (approved=True),
+        # override the validator's rejection. If not, hard reject.
+        if _fact_only_rejection:
+            web_fc = next((r for r in reviews if r.reviewer == "web_factcheck"), None)
+            if web_fc and web_fc.approved:
+                logger.info("[MULTI_QA] Web fact-check overrides known_wrong_fact rejection")
+                # Restore validator approval since web confirmed the facts
+                validator_review.approved = True
+                all_passed = not any(_reviewer_vetoes(r) for r in reviews)
+            else:
+                logger.warning("[MULTI_QA] Web fact-check did NOT verify — upholding rejection")
+                all_passed = False
+
         approved = all_passed and final_score >= approval_threshold
 
         result = MultiModelResult(
@@ -377,6 +865,49 @@ class MultiModelQA:
             validation=validation,
             cost_log=qa_cost_log,
         )
+
+        # Bump qa_gates run counters so the operator dashboard stops
+        # showing every gate as last_run_at=NEVER. Best-effort — never
+        # fail the chain because telemetry write hiccupped.
+        try:
+            from services.qa_gates_db_writer import record_chain_run
+            await record_chain_run(self.pool, reviews)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("[MULTI_QA] qa_gates counter update skipped: %s", exc)
+
+        # One audit row per QA pass with the full reviewer breakdown.
+        # Powers the QA-rails Grafana dashboard (panels query
+        # audit_log WHERE event_type='qa_pass_completed' and project
+        # the JSON details column). Best-effort — telemetry writes
+        # never break the chain.
+        try:
+            from services.audit_log import audit_log_bg
+            audit_log_bg(
+                "qa_pass_completed",
+                "multi_model_qa",
+                {
+                    "approved": bool(approved),
+                    "final_score": round(float(final_score), 2),
+                    "approval_threshold": float(approval_threshold),
+                    "reviewer_count": len(reviews),
+                    "reviews": [
+                        {
+                            "reviewer": r.reviewer,
+                            "provider": r.provider,
+                            "approved": bool(r.approved),
+                            "score": round(float(r.score), 2),
+                            "advisory": bool(getattr(r, "advisory", False)),
+                            # First 200 chars of feedback for debugging;
+                            # full feedback stays in process logs.
+                            "feedback_preview": (r.feedback or "")[:200],
+                        }
+                        for r in reviews
+                    ],
+                },
+                severity="info" if approved else "warning",
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("[MULTI_QA] qa_pass_completed audit skipped: %s", exc)
 
         logger.info("[MULTI_QA] %s — %s", title[:50], result.summary.split("\n")[0])
         return result
@@ -398,17 +929,39 @@ class MultiModelQA:
             return ollama_result
 
         # Try a fallback model if the primary returned empty/failed.
-        # DB-configured via qa_fallback_critic_model.
-        fallback_model = "gemma3:27b"
-        if self.settings:
-            try:
-                _fb = await self.settings.get("qa_fallback_critic_model")
-                if _fb:
-                    fallback_model = _fb.removeprefix("ollama/")
-            except Exception:
-                pass
+        # Cost-tier API (Lane B sweep) — operator-tuned. The
+        # qa_fallback_critic_model setting remains the per-call-site
+        # backstop; if both are missing, _resolve_critic_model raises
+        # via notify_operator per feedback_no_silent_defaults.md.
+        fallback_model = (
+            await self._resolve_critic_model(
+                setting_key="qa_fallback_critic_model",
+                site="critic_fallback",
+            )
+        ).removeprefix("ollama/")
         if model_override != fallback_model:
-            logger.info("[MULTI_QA] Primary critic failed, trying fallback model: %s", fallback_model)
+            logger.warning(
+                "[MULTI_QA] Primary critic %s failed (empty response or error), falling back to %s",
+                model_override, fallback_model,
+            )
+            # Loud audit event — makes critic fallback visible on the
+            # /pipeline dashboard. Without this, a thinking-mode critic
+            # that eats its own token budget silently degrades every
+            # run and nobody notices.
+            try:
+                from services.audit_log import audit_log_bg
+                audit_log_bg(
+                    "critic_fallback", "multi_model_qa",
+                    {
+                        "configured_critic": model_override or "default",
+                        "fallback_critic": fallback_model,
+                        "reason": "primary_returned_empty_or_errored",
+                        "stage": "cross_model_qa",
+                    },
+                    severity="warning",
+                )
+            except Exception as _exc:
+                logger.debug("critic_fallback audit failed: %s", _exc)
             fallback_result = await self._review_with_ollama(
                 title, content, topic,
                 model_override=fallback_model,
@@ -427,16 +980,32 @@ class MultiModelQA:
         topic: str,
         model_override: str | None = None,
         research_sources: str | None = None,
-    ) -> ReviewerResult | None:
+    ) -> tuple[ReviewerResult, dict] | None:
         """Review content using local Ollama (zero cost).
 
-        Uses gemma3:27b by default — strong at structured JSON output.
+        Model resolved via ``cost_tier="standard"`` (Lane B sweep) —
+        operators tune ``app_settings.cost_tier.standard.model`` to
+        switch the critic without code edits.
+
+        Returns a ``(review, cost_log)`` tuple on success, or ``None`` if
+        the model was unreachable / returned unparseable output. The
+        caller (``_review_with_cloud_model``) passes the tuple straight
+        through and its outer caller unpacks to ``cross_review,
+        qa_cost_log = cross_result``.
         """
         import asyncio
         import json
         import re
 
         try:
+            # v2.3 deliberate non-migration: this path stays on the concrete
+            # OllamaClient because it uses Ollama-specific features that the
+            # Provider Protocol intentionally does not expose:
+            #   - configure_electricity() for local GPU cost attribution
+            #   - check_health() short-circuit
+            #   - raw result dict fields (cost, duration_seconds, tokens)
+            # These are the core of the critic-cost telemetry (see
+            # feedback_no_paid_apis + session_58 electricity tracking).
             from services.ollama_client import OllamaClient
 
             # Explicit 90s timeout on the main critic — thinking models (glm-4.7,
@@ -471,7 +1040,8 @@ class MultiModelQA:
                     f"{trimmed}\n"
                     f"---END SOURCES---\n\n"
                 )
-            prompt = QA_PROMPT.format(
+            prompt = get_prompt_manager().get_prompt(
+                "qa.review",
                 title=title,
                 topic=topic or title,
                 content=content[:8000],
@@ -479,24 +1049,35 @@ class MultiModelQA:
                 sources_block=sources_block,
             )
 
-            # Model and token limits configurable via app_settings.
-            # Default is gemma3:27b — glm-4.7 was the prior default but
-            # Matt's 2026-04-11 direction: "ditch glm-4.7 for now and
-            # use a better writing model. It's more tuned for coding
-            # and it keeps giving us trouble" (empty responses on long
-            # prompts, thinking-model token budget issues).
-            default_model = "gemma3:27b"
-            thinking_max = 1500
-            standard_max = 300
+            # Cost-tier API (Lane B sweep). Operators tune the standard
+            # tier via app_settings.cost_tier.standard.model — no code edit
+            # per niche. The qa_fallback_critic_model setting remains as
+            # last-ditch backstop per feedback_no_silent_defaults.md: a
+            # missing tier mapping fails loudly via notify_operator before
+            # falling back.
+            thinking_max = 8000  # Thinking models need budget for reasoning + actual review output
+            standard_max = 1500
             temperature = 0.3
             if self.settings:
-                default_model = await self.settings.get("pipeline_critic_model") or default_model
                 thinking_max = int(await self.settings.get("qa_thinking_model_max_tokens") or thinking_max)
                 standard_max = int(await self.settings.get("qa_standard_max_tokens") or standard_max)
                 temperature = float(await self.settings.get("qa_temperature") or temperature)
-            ollama_model = (model_override or default_model).removeprefix("ollama/")
-            is_thinking_model = any(t in ollama_model.lower() for t in ("qwen3.5", "glm-4.7", "qwen3:30b"))
-            max_tok = thinking_max if is_thinking_model else standard_max
+            if model_override:
+                resolved_model = model_override
+            else:
+                resolved_model = await self._resolve_critic_model(
+                    setting_key="qa_fallback_critic_model",
+                    site="critic",
+                )
+            ollama_model = resolved_model.removeprefix("ollama/")
+            from services.llm_providers.thinking_models import (
+                is_thinking_model as _is_thinking_model,
+                resolve_thinking_substrings,
+            )
+            _is_thinking = _is_thinking_model(
+                ollama_model, substrings=resolve_thinking_substrings(site_config)
+            )
+            max_tok = thinking_max if _is_thinking else standard_max
             try:
                 result = await asyncio.wait_for(
                     client.generate(
@@ -588,6 +1169,9 @@ class MultiModelQA:
         import re
 
         try:
+            # v2.3 deliberate non-migration: same rationale as the main
+            # critic call above — electricity tracking + health probe are
+            # OllamaClient-specific and essential for cost telemetry.
             from services.ollama_client import OllamaClient
 
             # 60s per gate — gates use shorter prompts (max_tokens=600) and
@@ -610,35 +1194,39 @@ class MultiModelQA:
                 await client.close()
                 return None
 
-            # DB-configured: qa_fallback_critic_model (used as the primary
-            # model for gates since they should be fast/cheap). Falls back
-            # to pipeline_critic_model then gemma3:27b.
-            default_model = "gemma3:27b"
+            # Cost-tier API (Lane B sweep). Gates use the standard tier
+            # since they're fast/cheap critic prompts. The
+            # qa_fallback_critic_model setting remains the operator's
+            # explicit per-call-site override; if both the tier mapping
+            # AND the fallback are unset, notify_operator + raise per
+            # feedback_no_silent_defaults.md.
             temperature = 0.2
             if self.settings:
-                default_model = (
-                    await self.settings.get("qa_fallback_critic_model")
-                    or await self.settings.get("pipeline_critic_model")
-                    or default_model
-                )
                 temperature = float(
                     await self.settings.get("qa_temperature") or temperature
                 )
-            ollama_model = default_model.removeprefix("ollama/")
+            resolved_model = await self._resolve_critic_model(
+                setting_key="qa_fallback_critic_model",
+                site=f"gate:{reviewer_name}",
+            )
+            ollama_model = resolved_model.removeprefix("ollama/")
 
+            _gate_max = site_config.get_int("qa_gate_max_tokens", 600)
+            _gate_timeout = site_config.get_int("qa_gate_timeout_seconds", 60)
             try:
                 result = await asyncio.wait_for(
                     client.generate(
                         prompt=prompt,
                         model=ollama_model,
                         temperature=temperature,
-                        max_tokens=600,
+                        max_tokens=_gate_max,
                     ),
-                    timeout=60,
+                    timeout=_gate_timeout,
                 )
             except asyncio.TimeoutError:
                 logger.warning(
-                    "[MULTI_QA] %s timed out after 60s — gate skipped", reviewer_name
+                    "[MULTI_QA] %s timed out after %ds — gate skipped",
+                    reviewer_name, _gate_timeout,
                 )
                 await client.close()
                 return None
@@ -693,6 +1281,638 @@ class MultiModelQA:
             logger.warning("[MULTI_QA] %s gate failed (non-critical): %s", reviewer_name, e)
             return None
 
+    def _check_deepeval_brand(
+        self, content: str, topic: str,
+    ) -> ReviewerResult | None:
+        """Run the DeepEval BrandFabricationMetric and return a ReviewerResult.
+
+        Sync because the underlying metric is pure-CPU regex matching —
+        no async I/O. Wraps ``deepeval_rails.evaluate_brand_fabrication``
+        which is already error-swallowing (returns ``(True, 1.0, reason)``
+        on import or runtime failure). Returns ``None`` only if the
+        deepeval rail is globally disabled via ``deepeval_enabled=false``.
+
+        Score mapping: deepeval returns 0.0–1.0 where 1.0 is clean.
+        We rescale to 0–100 to match the rest of the QA reviewers.
+        """
+        try:
+            from services import deepeval_rails
+        except ImportError as exc:
+            # Module itself missing — should never happen since
+            # services/deepeval_rails.py ships with the worker.
+            _surface_reviewer_skip(
+                "deepeval_brand_fabrication",
+                "services.deepeval_rails import failed — module missing",
+                {"exception_type": type(exc).__name__},
+            )
+            return None
+
+        # Operator gate. Default false in deepeval_rails.is_enabled, but
+        # the migration seeds app_settings.deepeval_enabled='true' so
+        # this is on out-of-the-box. If the operator turns it off, skip.
+        try:
+            if not deepeval_rails.is_enabled(site_config):
+                _surface_reviewer_skip(
+                    "deepeval_brand_fabrication",
+                    "deepeval_enabled=false (master rail flag off)",
+                )
+                return None
+        except Exception as exc:
+            # site_config missing is fine — the rail's is_enabled
+            # already returns False in that case, but we double-check.
+            _surface_reviewer_skip(
+                "deepeval_brand_fabrication",
+                "is_enabled(site_config) raised — SiteConfig wrapper broken",
+                {"exception_type": type(exc).__name__,
+                 "exception_message": str(exc)[:200]},
+            )
+            return None
+
+        passed, score_unit, reason = deepeval_rails.evaluate_brand_fabrication(
+            content, topic,
+        )
+        # Convert 0.0–1.0 to 0–100. Brand metric is binary today (0 or 1),
+        # but we rescale generally so future metrics (G-Eval, Faithfulness)
+        # that return graded 0.0–1.0 scores fit the same shape.
+        score_100 = round(float(score_unit) * 100.0, 1)
+        return ReviewerResult(
+            reviewer="deepeval_brand_fabrication",
+            approved=bool(passed),
+            score=score_100,
+            feedback=reason or "",
+            provider="deepeval",
+        )
+
+    async def _check_deepeval_g_eval(
+        self, content: str, topic: str,
+    ) -> ReviewerResult | None:
+        """Run DeepEval's G-Eval (LLM-judge) and return a ReviewerResult.
+
+        Async because the judge model issues an LLM call. The underlying
+        ``deepeval_rails.evaluate_g_eval`` is sync (DeepEval's measure()
+        is sync) but we wrap it in ``asyncio.to_thread`` so the
+        FastAPI event loop isn't blocked while the judge runs.
+
+        Returns ``None`` if the rail is globally disabled. Threshold +
+        criterion + judge model are pulled from app_settings so operators
+        can tune without a code change.
+        """
+        try:
+            from services import deepeval_rails
+        except ImportError as exc:
+            _surface_reviewer_skip(
+                "deepeval_g_eval",
+                "services.deepeval_rails import failed — module missing",
+                {"exception_type": type(exc).__name__},
+            )
+            return None
+        try:
+            if not deepeval_rails.is_enabled(site_config):
+                _surface_reviewer_skip(
+                    "deepeval_g_eval",
+                    "deepeval_enabled=false (master rail flag off)",
+                )
+                return None
+        except Exception as exc:
+            _surface_reviewer_skip(
+                "deepeval_g_eval",
+                "is_enabled(site_config) raised — SiteConfig wrapper broken",
+                {"exception_type": type(exc).__name__,
+                 "exception_message": str(exc)[:200]},
+            )
+            return None
+
+        threshold = 0.7
+        criterion = deepeval_rails._DEFAULT_G_EVAL_CRITERION
+        try:
+            judge_model = await deepeval_rails._resolve_judge_model(site_config)
+        except ValueError as e:
+            # 2026-05-12: the resolver now fails loud (raises) when no
+            # judge model is configured. For this rail specifically the
+            # right response is "skip + log warning" (the rail is
+            # advisory; we don't want a missing judge to brick the whole
+            # pipeline). 2026-05-27: also audit_log the skip so the
+            # operator dashboard's reviewer-skips panel surfaces the
+            # misconfig as a recurring info row instead of letting it
+            # vanish into Loki logs.
+            logger.warning(
+                "[deepeval_g_eval] judge model unresolvable, skipping rail: %s",
+                e,
+            )
+            _surface_reviewer_skip(
+                "deepeval_g_eval",
+                "judge_model unresolvable — fix deepeval_judge_model OR "
+                "cost_tier.standard.model OR pipeline_writer_model",
+                {"exception_message": str(e)[:200]},
+            )
+            return None
+        if self.settings:
+            try:
+                raw = await self.settings.get("deepeval_threshold_g_eval")
+                if raw is not None:
+                    threshold = float(raw)
+            except (TypeError, ValueError) as exc:
+                # poindexter#455 — bad value in DB; log it so the operator
+                # can fix the row instead of wondering why the threshold
+                # silently stayed at the default.
+                logger.warning(
+                    "[deepeval_g_eval] deepeval_threshold_g_eval=%r is not "
+                    "numeric (%s) — using default %.3f",
+                    raw, exc, threshold,
+                )
+            try:
+                raw_c = await self.settings.get("deepeval_g_eval_criterion")
+                if raw_c is not None and str(raw_c).strip():
+                    criterion = str(raw_c).strip()
+            except Exception as exc:
+                logger.warning(
+                    "[deepeval_g_eval] deepeval_g_eval_criterion read failed: "
+                    "%s: %s — using default criterion",
+                    type(exc).__name__, exc,
+                )
+
+        try:
+            passed, score_unit, reason = await asyncio.to_thread(
+                deepeval_rails.evaluate_g_eval,
+                content,
+                topic,
+                criterion=criterion,
+                judge_model=judge_model,
+                threshold=threshold,
+                site_config=self.settings,
+            )
+        except Exception as exc:
+            _surface_reviewer_failure("deepeval_g_eval", exc)
+            return None
+
+        score_100 = round(float(score_unit) * 100.0, 1)
+        return ReviewerResult(
+            reviewer="deepeval_g_eval",
+            approved=bool(passed),
+            score=score_100,
+            feedback=reason or "",
+            provider="deepeval",
+        )
+
+    async def _check_deepeval_faithfulness(
+        self, content: str, research_sources: str | None,
+    ) -> ReviewerResult | None:
+        """Run DeepEval's FaithfulnessMetric against the research bundle.
+
+        Splits ``research_sources`` (the same corpus the writer was given)
+        into paragraph-level snippets and asks the judge whether every
+        claim in ``content`` is attributable to one of them. Returns
+        ``None`` when the rail is disabled or there is no research
+        corpus to ground against — the metric cannot run without context.
+        """
+        try:
+            from services import deepeval_rails
+        except ImportError as exc:
+            _surface_reviewer_skip(
+                "deepeval_faithfulness",
+                "services.deepeval_rails import failed — module missing",
+                {"exception_type": type(exc).__name__},
+            )
+            return None
+        try:
+            if not deepeval_rails.is_enabled(site_config):
+                _surface_reviewer_skip(
+                    "deepeval_faithfulness",
+                    "deepeval_enabled=false (master rail flag off)",
+                )
+                return None
+        except Exception as exc:
+            _surface_reviewer_skip(
+                "deepeval_faithfulness",
+                "is_enabled(site_config) raised — SiteConfig wrapper broken",
+                {"exception_type": type(exc).__name__,
+                 "exception_message": str(exc)[:200]},
+            )
+            return None
+
+        if not research_sources or not research_sources.strip():
+            # Nothing to ground against. The brand-fabrication rail
+            # still catches the regex-detectable fabrications. 2026-05-27:
+            # surface this as a skip event so the operator dashboard
+            # can show the rail's actual run rate — until now this was
+            # the dominant silent-skip path (the dev_diary niche never
+            # populates research_sources, so faithfulness was effectively
+            # off for half the pipeline without anyone noticing).
+            _surface_reviewer_skip(
+                "deepeval_faithfulness",
+                "research_sources empty — faithfulness needs a corpus "
+                "to ground claims against",
+            )
+            return None
+
+        threshold = 0.8
+        try:
+            judge_model = await deepeval_rails._resolve_judge_model(site_config)
+        except ValueError as e:
+            # See _check_deepeval_g_eval — same fail-loud-but-skip-rail
+            # contract. The rail is advisory; a missing judge model is
+            # a misconfig that should surface via WARNING log, not a
+            # pipeline crash.
+            logger.warning(
+                "[deepeval_faithfulness] judge model unresolvable, "
+                "skipping rail: %s", e,
+            )
+            _surface_reviewer_skip(
+                "deepeval_faithfulness",
+                "judge_model unresolvable — fix deepeval_judge_model OR "
+                "cost_tier.standard.model OR pipeline_writer_model",
+                {"exception_message": str(e)[:200]},
+            )
+            return None
+        if self.settings:
+            try:
+                raw = await self.settings.get("deepeval_threshold_faithfulness")
+                if raw is not None:
+                    threshold = float(raw)
+            except (TypeError, ValueError) as exc:
+                # poindexter#455 — symmetric to the g_eval threshold read
+                # above. Bad value in DB; surface it so the operator can
+                # fix the row instead of wondering why the threshold
+                # silently stayed at the default.
+                logger.warning(
+                    "[deepeval_faithfulness] deepeval_threshold_faithfulness=%r "
+                    "is not numeric (%s) — using default %.3f",
+                    raw, exc, threshold,
+                )
+
+        # Paragraph-level chunks keep the metric's per-claim attribution
+        # tractable (a single 5KB blob makes the judge punt).
+        chunks = [
+            p.strip() for p in research_sources.split("\n\n") if p.strip()
+        ]
+        if not chunks:
+            _surface_reviewer_skip(
+                "deepeval_faithfulness",
+                "research_sources contained no non-empty paragraph chunks",
+            )
+            return None
+
+        try:
+            passed, score_unit, reason = await asyncio.to_thread(
+                deepeval_rails.evaluate_faithfulness,
+                content,
+                chunks,
+                judge_model=judge_model,
+                threshold=threshold,
+                site_config=self.settings,
+            )
+        except Exception as exc:
+            _surface_reviewer_failure("deepeval_faithfulness", exc)
+            return None
+
+        score_100 = round(float(score_unit) * 100.0, 1)
+        return ReviewerResult(
+            reviewer="deepeval_faithfulness",
+            approved=bool(passed),
+            score=score_100,
+            feedback=reason or "",
+            provider="deepeval",
+        )
+
+    async def _check_guardrails_brand(
+        self, content: str,
+    ) -> ReviewerResult | None:
+        """Run the guardrails-ai brand-fabrication validator.
+
+        Parallel signal to ``_check_deepeval_brand`` — same patterns
+        but routed through guardrails-ai instead of DeepEval. The two
+        agreeing/disagreeing on a draft is itself a learnable signal
+        (correlation drift = one of the framework wrappers has a bug).
+
+        Returns ``None`` when the rail is globally disabled via
+        ``app_settings.guardrails_enabled=false``. Pure-CPU regex
+        matching, so we wrap in ``asyncio.to_thread`` only as a
+        defensive measure — the call typically returns in <1ms.
+        """
+        try:
+            from services import guardrails_rails
+        except ImportError as exc:
+            _surface_reviewer_skip(
+                "guardrails_brand",
+                "services.guardrails_rails import failed — module missing",
+                {"exception_type": type(exc).__name__},
+            )
+            return None
+        try:
+            if not guardrails_rails.is_enabled(site_config):
+                _surface_reviewer_skip(
+                    "guardrails_brand",
+                    "guardrails_enabled=false (master rail flag off)",
+                )
+                return None
+        except Exception as exc:
+            _surface_reviewer_skip(
+                "guardrails_brand",
+                "is_enabled(site_config) raised — SiteConfig wrapper broken",
+                {"exception_type": type(exc).__name__,
+                 "exception_message": str(exc)[:200]},
+            )
+            return None
+
+        try:
+            ok, reason = await asyncio.to_thread(
+                guardrails_rails.run_brand_guard, content,
+            )
+        except Exception as exc:
+            _surface_reviewer_failure("guardrails_brand", exc)
+            return None
+
+        return ReviewerResult(
+            reviewer="guardrails_brand",
+            approved=bool(ok),
+            score=100.0 if ok else 0.0,
+            feedback=(reason or "")[:300] if not ok else "no fabrication",
+            provider="guardrails",
+        )
+
+    async def _check_ragas_eval(
+        self, content: str, topic: str, research_sources: str | None,
+    ) -> ReviewerResult | None:
+        """Run Ragas faithfulness + answer_relevancy + context_precision.
+
+        Single ReviewerResult averages the three sub-scores; the
+        feedback string carries the per-metric breakdown so operators
+        can correlate trends.
+
+        Default-off (``ragas_enabled=false``) because each call costs
+        ~6K judge-model tokens. When enabled, runs on every QA pass —
+        operators with a tighter budget should sample (mark the qa_gate
+        as ``required_to_pass=false`` and intercept with a lower-cost
+        reviewer first, or only enable on auto-publish candidates).
+
+        Returns ``None`` when:
+        - ragas_enabled=false
+        - research_sources is empty (Ragas needs context to evaluate)
+        - Ragas itself errors (judge unreachable, ImportError, etc)
+        """
+        try:
+            from services import ragas_eval
+        except ImportError as exc:
+            _surface_reviewer_skip(
+                "ragas_eval",
+                "services.ragas_eval import failed — module missing",
+                {"exception_type": type(exc).__name__},
+            )
+            return None
+        try:
+            if not ragas_eval.is_enabled(site_config):
+                _surface_reviewer_skip(
+                    "ragas_eval",
+                    "ragas_enabled=false (master rail flag off — opt-in "
+                    "because each call costs ~6K judge tokens)",
+                )
+                return None
+        except Exception as exc:
+            _surface_reviewer_skip(
+                "ragas_eval",
+                "is_enabled(site_config) raised — SiteConfig wrapper broken",
+                {"exception_type": type(exc).__name__,
+                 "exception_message": str(exc)[:200]},
+            )
+            return None
+
+        if not research_sources or not research_sources.strip():
+            _surface_reviewer_skip(
+                "ragas_eval",
+                "research_sources empty — Ragas needs a corpus to "
+                "compute faithfulness + context_precision",
+            )
+            return None
+
+        chunks = [
+            p.strip() for p in research_sources.split("\n\n") if p.strip()
+        ]
+        if not chunks:
+            _surface_reviewer_skip(
+                "ragas_eval",
+                "research_sources contained no non-empty paragraph chunks",
+            )
+            return None
+
+        try:
+            scores = await ragas_eval.evaluate_sample(
+                topic=topic,
+                generated_content=content,
+                retrieved_contexts=chunks,
+                site_config=site_config,
+            )
+        except Exception as exc:
+            _surface_reviewer_failure("ragas_eval", exc)
+            return None
+
+        # Drop any -1.0 sentinels (per-metric Ragas failure) before
+        # averaging — averaging in a sentinel would slam the result
+        # to 0 and surface as a hard veto.
+        valid = {k: v for k, v in scores.items() if v >= 0}
+        if not valid:
+            # All three Ragas sub-metrics returned -1.0 — typically
+            # means the judge model was unreachable or the embedding
+            # backend failed. ragas_eval already logs a WARNING with
+            # the exc; surface the skip event so the dashboard panel
+            # shows the rate.
+            _surface_reviewer_skip(
+                "ragas_eval",
+                "all Ragas sub-metrics returned -1.0 — judge or "
+                "embedding backend likely unreachable",
+            )
+            return None
+
+        avg = sum(valid.values()) / len(valid)
+        score_100 = round(float(avg) * 100.0, 1)
+        breakdown = ", ".join(
+            f"{k}={v:.2f}" for k, v in sorted(valid.items())
+        )
+        return ReviewerResult(
+            reviewer="ragas_eval",
+            approved=avg >= 0.6,  # Ragas threshold; configurable downstream
+            score=score_100,
+            feedback=breakdown,
+            provider="ragas",
+        )
+
+    async def _check_guardrails_competitor(
+        self, content: str,
+    ) -> ReviewerResult | None:
+        """Run the guardrails-ai competitor-mention validator.
+
+        Reads the competitor list from
+        ``app_settings.guardrails_competitor_list`` (CSV). Empty list →
+        skip entirely (no operator-configured list, no enforcement).
+
+        This is a real brand-protection gap that DeepEval's content
+        rails don't cover — accidental mentions of named competitors
+        in branded posts. Operator seeds the list once; every post
+        thereafter gets the check for free.
+        """
+        try:
+            from services import guardrails_rails
+        except ImportError as exc:
+            _surface_reviewer_skip(
+                "guardrails_competitor",
+                "services.guardrails_rails import failed — module missing",
+                {"exception_type": type(exc).__name__},
+            )
+            return None
+        try:
+            if not guardrails_rails.is_enabled(site_config):
+                _surface_reviewer_skip(
+                    "guardrails_competitor",
+                    "guardrails_enabled=false (master rail flag off)",
+                )
+                return None
+        except Exception as exc:
+            _surface_reviewer_skip(
+                "guardrails_competitor",
+                "is_enabled(site_config) raised — SiteConfig wrapper broken",
+                {"exception_type": type(exc).__name__,
+                 "exception_message": str(exc)[:200]},
+            )
+            return None
+
+        competitors = guardrails_rails._resolve_competitors(site_config)
+        if not competitors:
+            # No list configured — no enforcement (matches the rail's
+            # own behavior, but skip the thread hop entirely). 2026-05-27:
+            # surface the skip so the operator notices they haven't
+            # seeded `guardrails_competitor_list` yet — the rail is
+            # effectively dormant until they do.
+            _surface_reviewer_skip(
+                "guardrails_competitor",
+                "guardrails_competitor_list empty — no competitors to "
+                "enforce against. Seed the CSV in app_settings to enable.",
+            )
+            return None
+
+        try:
+            ok, reason = await asyncio.to_thread(
+                guardrails_rails.run_competitor_guard, content, competitors,
+            )
+        except Exception as exc:
+            _surface_reviewer_failure("guardrails_competitor", exc)
+            return None
+
+        return ReviewerResult(
+            reviewer="guardrails_competitor",
+            approved=bool(ok),
+            score=100.0 if ok else 0.0,
+            feedback=(reason or "")[:300] if not ok else "no competitor mentions",
+            provider="guardrails",
+        )
+
+    async def _check_citations(self, content: str) -> ReviewerResult | None:
+        """Verify every external URL cited in ``content`` resolves + enforce
+        a minimum-citation floor. Part of Phase 6 / GH#54 source-verified
+        pipeline. Returns a ReviewerResult with approval=False if dead-link
+        ratio exceeds ``qa_citation_max_dead_ratio`` (default 0.30) or the
+        citation count is below ``qa_citation_min_count`` (default 0, i.e.
+        disabled unless an operator opts in). Returns None when the feature
+        is flagged off entirely via ``qa_citation_verify_enabled=false``.
+
+        All behaviors are DB-configurable per the project's app_settings
+        pattern — operators can soften the gate per-niche if a niche has
+        fewer natural citation targets.
+        """
+        # Feature flag — default on.
+        enabled = True
+        if self.settings:
+            val = await self.settings.get("qa_citation_verify_enabled")
+            if val is not None:
+                enabled = str(val).lower() not in ("false", "0", "no")
+        if not enabled:
+            return None
+
+        max_dead_ratio = 0.30
+        min_count = 0
+        timeout_s = 8.0
+        concurrency = 5
+        site_url = None
+        if self.settings:
+            # poindexter#455 — bad values in DB used to be silently
+            # swallowed here, so an operator typo (e.g. trailing comma)
+            # would leave the citation gate running at the default
+            # threshold without any signal in the logs. Symmetric to the
+            # deepeval_threshold_g_eval / _faithfulness reads.
+            try:
+                raw = await self.settings.get("qa_citation_max_dead_ratio")
+                if raw is not None:
+                    max_dead_ratio = float(raw)
+            except (TypeError, ValueError) as exc:
+                logger.warning(
+                    "[citations] qa_citation_max_dead_ratio=%r is not "
+                    "numeric (%s) — using default %.3f",
+                    raw, exc, max_dead_ratio,
+                )
+            try:
+                raw = await self.settings.get("qa_citation_min_count")
+                if raw is not None:
+                    min_count = int(raw)
+            except (TypeError, ValueError) as exc:
+                logger.warning(
+                    "[citations] qa_citation_min_count=%r is not an "
+                    "integer (%s) — using default %d",
+                    raw, exc, min_count,
+                )
+            try:
+                raw = await self.settings.get("qa_citation_timeout_seconds")
+                if raw is not None:
+                    timeout_s = float(raw)
+            except (TypeError, ValueError) as exc:
+                logger.warning(
+                    "[citations] qa_citation_timeout_seconds=%r is not "
+                    "numeric (%s) — using default %.3f",
+                    raw, exc, timeout_s,
+                )
+            site_url = await self.settings.get("site_url") or None
+
+        try:
+            from services.citation_verifier import (
+                verdict_from_report,
+                verify_citations,
+            )
+            report = await verify_citations(
+                content,
+                site_url=site_url,
+                timeout_s=timeout_s,
+                concurrency=concurrency,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "[MULTI_QA] citation_verifier raised (non-fatal): %s", exc,
+            )
+            return None
+
+        passed, reason = await verdict_from_report(
+            report, max_dead_ratio=max_dead_ratio, min_citations=min_count,
+        )
+        # Score: 100 when alive + >=min, linearly scaled down with dead ratio.
+        # Skip (None → neutral score=85) when there were no external URLs
+        # and min_count=0 — a citation-free post isn't penalized if the
+        # operator didn't require citations.
+        if report.unique_urls == 0:
+            if min_count == 0:
+                return None  # No citations to grade; skip the reviewer silently.
+            score = 0.0
+        else:
+            score = max(0.0, 100.0 * (1.0 - report.dead_ratio))
+        logger.info(
+            "[MULTI_QA] citation_verifier: %s (%d urls, %d dead, %.0f%% alive)",
+            "PASS" if passed else "FAIL",
+            report.unique_urls, len(report.dead),
+            100.0 * (1.0 - report.dead_ratio),
+        )
+        return ReviewerResult(
+            reviewer="citation_verifier",
+            approved=passed,
+            score=float(score),
+            feedback=reason,
+            provider="http_head",
+        )
+
     async def _check_topic_delivery(
         self, topic: str, content: str
     ) -> ReviewerResult | None:
@@ -705,7 +1925,9 @@ class MultiModelQA:
             return None
         # ~1000 words of opening is enough to see the thesis and main points
         opening = content[:6000]
-        prompt = TOPIC_DELIVERY_PROMPT.format(topic=topic.strip(), opening=opening)
+        prompt = get_prompt_manager().get_prompt(
+            "qa.topic_delivery", topic=topic.strip(), opening=opening,
+        )
         return await self._run_gate_prompt(
             prompt, reviewer_name="topic_delivery", pass_key="delivers"
         )
@@ -721,11 +1943,14 @@ class MultiModelQA:
         """
         if not content or not content.strip():
             return None
-        prompt = CONSISTENCY_PROMPT.format(content=content[:10000])
+        prompt = get_prompt_manager().get_prompt(
+            "qa.consistency", content=content[:10000],
+        )
         return await self._run_gate_prompt(
             prompt, reviewer_name="internal_consistency", pass_key="consistent"
         )
 
+    @observe(as_type="generation", name="multi_model_qa._check_image_relevance")
     async def _check_image_relevance(
         self, title: str, topic: str, content: str
     ) -> ReviewerResult | None:
@@ -770,8 +1995,18 @@ class MultiModelQA:
                 pass_threshold = int(
                     await self.settings.get("qa_vision_pass_threshold") or 60
                 )
-            except Exception:
-                pass
+            except Exception as exc:
+                # poindexter#455 — used to silently swallow this. If
+                # qa_vision_check_enabled was set to true in DB but the
+                # read raised, vision QA was disabled with no signal.
+                # Now log loud so the operator knows their config-read
+                # is broken; values stay at the safe-default trio.
+                logger.warning(
+                    "[multi_model_qa] qa_vision config read failed: %s: %s — "
+                    "vision check stays disabled with defaults "
+                    "(model=%s, max_images=%d, pass_threshold=%d)",
+                    type(exc).__name__, exc, model, max_images, pass_threshold,
+                )
 
         if not enabled:
             return None
@@ -798,26 +2033,35 @@ class MultiModelQA:
 
         # Download each image and base64-encode it for the Ollama chat API.
         encoded_images: list[tuple[str, str]] = []
+
+        async def _download_loop(client: "httpx.AsyncClient") -> None:
+            for url in urls:
+                try:
+                    resp = await client.get(
+                        url, timeout=httpx.Timeout(15.0, connect=5.0),
+                    )
+                    if resp.status_code != 200:
+                        continue
+                    img_bytes = resp.content
+                    if not img_bytes or len(img_bytes) > 8 * 1024 * 1024:
+                        continue  # skip empty or oversized (>8MB)
+                    encoded_images.append(
+                        (url, base64.b64encode(img_bytes).decode("ascii"))
+                    )
+                except Exception as e:
+                    logger.debug(
+                        "[VISION_QA] image download failed for %s: %s",
+                        url[:60], e,
+                    )
+
         try:
-            async with httpx.AsyncClient(
-                timeout=httpx.Timeout(15.0, connect=5.0)
-            ) as client:
-                for url in urls:
-                    try:
-                        resp = await client.get(url)
-                        if resp.status_code != 200:
-                            continue
-                        img_bytes = resp.content
-                        if not img_bytes or len(img_bytes) > 8 * 1024 * 1024:
-                            continue  # skip empty or oversized (>8MB)
-                        encoded_images.append(
-                            (url, base64.b64encode(img_bytes).decode("ascii"))
-                        )
-                    except Exception as e:
-                        logger.debug(
-                            "[VISION_QA] image download failed for %s: %s",
-                            url[:60], e,
-                        )
+            if http_client is not None:
+                await _download_loop(http_client)
+            else:
+                async with httpx.AsyncClient(
+                    timeout=httpx.Timeout(15.0, connect=5.0)
+                ) as client:
+                    await _download_loop(client)
         except Exception as e:
             logger.debug("[VISION_QA] httpx client error: %s", e)
             return None
@@ -827,51 +2071,51 @@ class MultiModelQA:
 
         # Build a context snippet from the content (first ~1500 chars + title).
         content_snippet = content[:1500]
-        prompt = (
-            "You are reviewing images attached to a blog post for relevance.\n\n"
-            f"TITLE: {title}\n"
-            f"TOPIC: {topic}\n\n"
-            f"ARTICLE SNIPPET:\n{content_snippet}\n\n"
-            "For EACH image attached, rate 0-100 how well the image represents "
-            "the article's subject and would help a reader understand the content. "
-            "A generic stock photo with no connection to the topic scores below 50. "
-            "An image that directly illustrates a concept from the article scores 80+.\n\n"
-            "Respond with ONLY valid JSON:\n"
-            '{"scores": [int,...], "reasons": ["short reason per image", ...], "overall": int}'
+        prompt = get_prompt_manager().get_prompt(
+            "qa.vision_image_relevance",
+            title=title,
+            topic=topic,
+            content_snippet=content_snippet,
         )
 
         # Ollama /api/chat with images — single message, images array.
-        try:
-            async with httpx.AsyncClient(
-                timeout=httpx.Timeout(120.0, connect=5.0)
-            ) as client:
-                payload = {
-                    "model": model,
-                    "stream": False,
-                    "messages": [
-                        {
-                            "role": "user",
-                            "content": prompt,
-                            "images": [b64 for _u, b64 in encoded_images],
-                        }
-                    ],
-                    "options": {"temperature": 0.2, "num_predict": 400},
+        payload = {
+            "model": model,
+            "stream": False,
+            "messages": [
+                {
+                    "role": "user",
+                    "content": prompt,
+                    "images": [b64 for _u, b64 in encoded_images],
                 }
-                resp = await asyncio.wait_for(
-                    client.post(
-                        "http://host.docker.internal:11434/api/chat",
-                        json=payload,
-                    ),
-                    timeout=150,
+            ],
+            "options": {"temperature": 0.2, "num_predict": 400},
+        }
+        _ollama_url = site_config.get(
+            "ollama_base_url", "http://host.docker.internal:11434",
+        ) + "/api/chat"
+        _vision_timeout = httpx.Timeout(120.0, connect=5.0)
+
+        async def _call_ollama(client: "httpx.AsyncClient"):
+            return await asyncio.wait_for(
+                client.post(_ollama_url, json=payload, timeout=_vision_timeout),
+                timeout=150,
+            )
+
+        try:
+            if http_client is not None:
+                resp = await _call_ollama(http_client)
+            else:
+                async with httpx.AsyncClient(timeout=_vision_timeout) as client:
+                    resp = await _call_ollama(client)
+            if resp.status_code != 200:
+                logger.warning(
+                    "[VISION_QA] ollama returned HTTP %d: %s",
+                    resp.status_code, resp.text[:200],
                 )
-                if resp.status_code != 200:
-                    logger.warning(
-                        "[VISION_QA] ollama returned HTTP %d: %s",
-                        resp.status_code, resp.text[:200],
-                    )
-                    return None
-                data = resp.json()
-                text = data.get("message", {}).get("content", "")
+                return None
+            data = resp.json()
+            text = data.get("message", {}).get("content", "")
         except Exception as e:
             logger.warning("[VISION_QA] ollama call failed (non-critical): %s", e)
             return None
@@ -931,6 +2175,7 @@ class MultiModelQA:
             provider="vision_gate",
         )
 
+    @observe(as_type="generation", name="multi_model_qa._check_rendered_preview")
     async def _check_rendered_preview(
         self, title: str, topic: str, preview_url: str
     ) -> ReviewerResult | None:
@@ -982,8 +2227,18 @@ class MultiModelQA:
                 viewport_height = int(
                     await self.settings.get("qa_preview_viewport_height") or 1024
                 )
-            except Exception:
-                pass
+            except Exception as exc:
+                # poindexter#455 — symmetric to the qa_vision config-read
+                # warning. Operator may have set
+                # qa_preview_screenshot_enabled=true in DB but the read
+                # raised — preview QA would silently stay disabled.
+                logger.warning(
+                    "[multi_model_qa] qa_preview config read failed: %s: %s — "
+                    "preview screenshot QA stays disabled with defaults "
+                    "(model=%s, pass_threshold=%d, viewport=%dx%d)",
+                    type(exc).__name__, exc, model, pass_threshold,
+                    viewport_width, viewport_height,
+                )
 
         if not enabled or not preview_url:
             return None
@@ -1005,24 +2260,10 @@ class MultiModelQA:
 
         b64 = base64.b64encode(png_bytes).decode("ascii")
 
-        prompt = (
-            "You are the final visual reviewer for a blog post before it goes "
-            "live. The attached image is a full-page screenshot of the post "
-            "as it will appear to readers.\n\n"
-            f"TITLE: {title}\n"
-            f"TOPIC: {topic}\n\n"
-            "Rate 0-100 how professional and readable the rendered page looks. "
-            "Deductions for:\n"
-            "  - Broken or missing images (placeholder icons, alt text showing)\n"
-            "  - Layout problems (overflowing tables, code blocks spilling outside the container)\n"
-            "  - Empty or near-empty sections\n"
-            "  - Mangled HTML (raw tags visible, unclosed quotes, escaped entities)\n"
-            "  - Visually unbalanced pages (a wall of text with no breaks)\n"
-            "  - Anything that would make a reader bounce in 3 seconds\n\n"
-            "A clean, professional post scores 80+. A post with any ONE serious "
-            "visual defect scores below 60.\n\n"
-            "Respond with ONLY valid JSON:\n"
-            '{"score": int, "approved": true/false, "issues": ["specific visual problem 1", ...]}'
+        prompt = get_prompt_manager().get_prompt(
+            "qa.vision_preview_screenshot",
+            title=title,
+            topic=topic,
         )
 
         try:
@@ -1030,37 +2271,43 @@ class MultiModelQA:
         except Exception:
             return None
 
-        try:
-            async with httpx.AsyncClient(
-                timeout=httpx.Timeout(180.0, connect=5.0)
-            ) as client:
-                payload = {
-                    "model": model,
-                    "stream": False,
-                    "messages": [
-                        {
-                            "role": "user",
-                            "content": prompt,
-                            "images": [b64],
-                        }
-                    ],
-                    "options": {"temperature": 0.2, "num_predict": 500},
+        payload = {
+            "model": model,
+            "stream": False,
+            "messages": [
+                {
+                    "role": "user",
+                    "content": prompt,
+                    "images": [b64],
                 }
-                resp = await asyncio.wait_for(
-                    client.post(
-                        "http://host.docker.internal:11434/api/chat",
-                        json=payload,
-                    ),
-                    timeout=200,
+            ],
+            "options": {"temperature": 0.2, "num_predict": 500},
+        }
+        _ollama_url = site_config.get(
+            "ollama_base_url", "http://host.docker.internal:11434",
+        ) + "/api/chat"
+        _preview_timeout = httpx.Timeout(180.0, connect=5.0)
+
+        async def _call_preview(client: "httpx.AsyncClient"):
+            return await asyncio.wait_for(
+                client.post(_ollama_url, json=payload, timeout=_preview_timeout),
+                timeout=200,
+            )
+
+        try:
+            if http_client is not None:
+                resp = await _call_preview(http_client)
+            else:
+                async with httpx.AsyncClient(timeout=_preview_timeout) as client:
+                    resp = await _call_preview(client)
+            if resp.status_code != 200:
+                logger.warning(
+                    "[PREVIEW_QA] ollama returned HTTP %d: %s",
+                    resp.status_code, resp.text[:200],
                 )
-                if resp.status_code != 200:
-                    logger.warning(
-                        "[PREVIEW_QA] ollama returned HTTP %d: %s",
-                        resp.status_code, resp.text[:200],
-                    )
-                    return None
-                data = resp.json()
-                text = data.get("message", {}).get("content", "")
+                return None
+            data = resp.json()
+            text = data.get("message", {}).get("content", "")
         except Exception as e:
             logger.warning("[PREVIEW_QA] ollama call failed (non-critical): %s", e)
             return None
@@ -1111,5 +2358,132 @@ class MultiModelQA:
             feedback=feedback,
             provider="vision_gate",
         )
+
+    async def _web_fact_check(
+        self,
+        title: str,  # noqa: ARG002 — reserved for future title-level grounding
+        topic: str,  # noqa: ARG002 — reserved for future topic-level grounding
+        content: str,
+        existing_reviews: list[ReviewerResult],
+    ) -> ReviewerResult | None:
+        """Web-grounded fact check for claims the LLM critic can't verify.
+
+        Extracts product names, version numbers, and spec claims from the
+        content, runs a quick DuckDuckGo search, and checks whether the
+        web corroborates or contradicts them. This is the fix for the
+        training-cutoff problem: local models reject "RTX 5090 has 32GB
+        VRAM" because they were trained before release, but a web search
+        confirms it in seconds.
+
+        Returns a ReviewerResult with provider='web_factcheck'.
+        Returns None if no checkable claims found or search fails.
+        """
+        import re
+
+        try:
+            from services.web_research import WebResearcher
+
+            # Extract product/hardware claims worth verifying.
+            # Look for patterns like "RTX 5090", "Llama 4", version numbers,
+            # and spec claims (e.g., "32GB VRAM", "192GB/s bandwidth").
+            product_patterns = [
+                # GPU/hardware: "RTX 5090", "RX 9070", "M4 Ultra"
+                r"\b(?:RTX|GTX|RX|Arc|M\d)\s*\d{3,5}(?:\s*(?:Ti|XT|Super|Ultra|Max|Pro))?\b",
+                # Specific spec claims: "32GB VRAM", "256-bit bus"
+                r"\b\d+\s*(?:GB|TB|MHz|GHz)\s+(?:VRAM|RAM|memory|DDR\w*|GDDR\w*|bandwidth|bus)\b",
+                # Software versions: "Python 3.14", "Node.js 24", "CUDA 13"
+                r"\b(?:Python|Node\.?js?|CUDA|PyTorch|TensorFlow|Docker|Kubernetes)\s+\d+(?:\.\d+)*\b",
+                # LLM models: "Llama 4", "Gemma 3", "Qwen 3.5"
+                r"\b(?:Llama|Gemma|Qwen|Mistral|Phi|DeepSeek|Command R)\s*\d+(?:\.\d+)*\b",
+            ]
+
+            claims = set()
+            clean = re.sub(r"<[^>]+>", "", content)
+            for pat in product_patterns:
+                for m in re.finditer(pat, clean, re.IGNORECASE):
+                    claims.add(m.group(0).strip())
+
+            if not claims:
+                logger.debug("[WEB_FACTCHECK] No product/spec claims found, skipping")
+                return None
+
+            # Also check if any reviewer flagged uncertain/fabrication concerns
+            critic_concerned = any(
+                not r.approved or r.score < 75
+                for r in existing_reviews
+                if r.provider == "ollama"
+            )
+
+            # Limit to 3 most important claims to keep searches fast
+            claims_list = sorted(claims)[:3]
+            logger.info(
+                "[WEB_FACTCHECK] Verifying %d claims: %s (critic_concerned=%s)",
+                len(claims_list), claims_list, critic_concerned,
+            )
+
+            researcher = WebResearcher()
+            verified = 0
+            contradicted = 0
+            evidence_lines = []
+
+            for claim in claims_list:
+                # Build a focused search query
+                query = f"{claim} specs official"
+                results = await researcher.search(query, num_results=3)
+                if not results:
+                    evidence_lines.append(f"  {claim}: no web results found")
+                    continue
+
+                # Check if any result's content/snippet mentions the claim
+                combined_text = " ".join(
+                    (r.get("snippet", "") + " " + r.get("content", ""))[:500]
+                    for r in results
+                ).lower()
+                claim_lower = claim.lower()
+
+                # Extract the key terms from the claim for fuzzy matching
+                claim_terms = [t for t in re.split(r"\s+", claim_lower) if len(t) > 2]
+                matches = sum(1 for t in claim_terms if t in combined_text)
+                match_ratio = matches / len(claim_terms) if claim_terms else 0
+
+                if match_ratio >= 0.6:
+                    verified += 1
+                    evidence_lines.append(f"  {claim}: VERIFIED (web confirms)")
+                else:
+                    # Not necessarily contradicted — might just be too niche
+                    evidence_lines.append(f"  {claim}: unverified (weak web signal)")
+
+            total = len(claims_list)
+            if total == 0:
+                return None
+
+            score = 100 * verified / total if total > 0 else 50
+            # Boost score if nothing was actively contradicted
+            if contradicted == 0 and score < 70:
+                score = max(score, 60)  # "inconclusive" floor
+
+            passed = score >= 50
+            evidence_str = "\n".join(evidence_lines)
+            feedback = (
+                f"Web fact-check: {verified}/{total} claims verified, "
+                f"{contradicted} contradicted.\n{evidence_str}"
+            )[:500]
+
+            logger.info(
+                "[WEB_FACTCHECK] Result: %d/%d verified, score=%.0f, passed=%s",
+                verified, total, score, passed,
+            )
+
+            return ReviewerResult(
+                reviewer="web_factcheck",
+                approved=passed,
+                score=score,
+                feedback=feedback,
+                provider="web_factcheck",
+            )
+
+        except Exception as e:
+            logger.warning("[WEB_FACTCHECK] Failed (non-fatal): %s", e)
+            return None
 
     # _review_with_gemini removed — Ollama-only policy

@@ -11,13 +11,14 @@ Handles all task-related database operations including:
 import asyncio
 import json
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List, Optional
+from typing import Any
 from uuid import UUID, uuid4
 
 from asyncpg import Pool
 
 from schemas.database_response_models import TaskCountsResponse, TaskResponse
 from schemas.model_converter import ModelConverter
+from schemas.typed_records import PaginatedTasksResult, TaskRecord
 from services.logger_config import get_logger
 from utils.json_encoder import safe_json_load
 from utils.sql_safety import ParameterizedQueryBuilder, SQLOperator
@@ -56,6 +57,33 @@ def serialize_value_for_postgres(value: Any) -> Any:
     return str(value)
 
 
+async def _resolve_default_template_slug(pool: Pool) -> str:
+    """Read ``app_settings.default_template_slug``.
+
+    Lane C cutover seam (Glad-Labs/poindexter#355). Empty string +
+    missing row both return ``""`` so the caller's ``or None`` collapse
+    produces a NULL ``template_slug`` and the legacy chunked
+    StageRunner path runs unchanged. Operators flip to
+    ``'canonical_blog'`` to route every new task through TemplateRunner.
+
+    Best-effort — any DB error returns the empty string so a transient
+    setting-table hiccup never breaks task creation. The legacy path
+    is the safe fallback.
+    """
+    try:
+        async with pool.acquire() as conn:
+            row = await conn.fetchrow(
+                "SELECT value FROM app_settings "
+                "WHERE key = 'default_template_slug' AND is_active = true "
+                "LIMIT 1"
+            )
+    except Exception:
+        return ""
+    if row is None:
+        return ""
+    return str(row["value"] or "").strip()
+
+
 class TasksDatabase(DatabaseServiceMixin):
     """Task-related database operations."""
 
@@ -67,6 +95,13 @@ class TasksDatabase(DatabaseServiceMixin):
             pool: asyncpg connection pool
         """
         self.pool = pool
+        # Pipeline tables are the primary store (#211 Phase 4).
+        # content_tasks is a VIEW over pipeline_tasks + pipeline_versions.
+        # Reads go through the view (so consumers see one flat row
+        # shape); writes go DIRECTLY to the underlying base tables —
+        # the INSTEAD OF triggers that previously redirected view-INSERTs
+        # are not reliably present in production (#188), so app-side
+        # routing is the source of truth. See add_task() for details.
 
     @log_query_performance(operation="get_pending_tasks", category="task_retrieval")
     async def get_pending_tasks(self, limit: int = 10) -> list[dict]:
@@ -145,9 +180,30 @@ class TasksDatabase(DatabaseServiceMixin):
     @log_query_performance(operation="add_task", category="task_write")
     async def add_task(self, task_data: dict[str, Any]) -> str:
         """
-        Add a new task to the database using content_tasks table.
+        Add a new task to the database via direct INSERT into the
+        underlying ``pipeline_tasks`` + ``pipeline_versions`` tables.
 
         Consolidates both manual and automated task creation pipelines.
+
+        Background — #188
+        -----------------
+        ``content_tasks`` is a VIEW (since migration 0125) and the
+        INSTEAD OF INSERT trigger that previously redirected writes to
+        the base tables is not reliably present in production, so any
+        INSERT into the view raises ``ObjectNotInPrerequisiteStateError:
+        cannot insert into view "content_tasks"``. We now mirror what
+        the trigger *would* have done, in application code:
+
+        - Core scalar columns go straight into ``pipeline_tasks``.
+        - ``title`` + content/SEO + ``stage_data`` JSONB (which carries
+          ``metadata`` / ``result`` / ``task_metadata``) go into
+          ``pipeline_versions`` at version=1.
+        - View-only computed columns (``content_type``, ``approval_status``,
+          ``post_id`` …) are simply dropped — they are projected from
+          other tables on read and have no underlying storage here.
+
+        Reads of ``content_tasks`` (the view) continue to return these
+        fields as before.
 
         Args:
             task_data: Task data dict with task_name, topic, task_type, status, agent_id, etc.
@@ -162,90 +218,165 @@ class TasksDatabase(DatabaseServiceMixin):
         # Extract metadata for normalization
         metadata = task_data.get("task_metadata") or task_data.get("metadata", {})
         metadata = safe_json_load(metadata, fallback={})
+        if not isinstance(metadata, dict):
+            metadata = {}
 
         # Ensure task_name is preserved in metadata since there is no column for it
         if "task_name" in task_data and "task_name" not in metadata:
             metadata["task_name"] = task_data["task_name"]
 
         try:
-            # Use naive UTC datetime for PostgreSQL 'timestamp without time zone' columns
+            # Use timezone-aware UTC datetime — pipeline_tasks columns are
+            # ``timestamptz`` so asyncpg accepts the aware value directly.
             now = datetime.now(timezone.utc)
 
-            # Build insert columns dict
-            insert_data = {
-                "task_id": task_id,
-                "content_type": task_data.get("content_type")
-                or task_data.get("task_type", "blog_post"),
-                "task_type": task_data.get("task_type", "blog_post"),
-                "request_type": task_data.get("request_type", "content_generation"),
-                "status": task_data.get("status", "pending"),
-                "topic": task_data.get("topic", ""),
-                "title": task_data.get("title")
-                or task_data.get("task_name"),  # Support both title and task_name
-                "style": task_data.get("style", "technical"),
-                "tone": task_data.get("tone", "professional"),
-                "target_length": task_data.get("target_length", 1500),
-                "agent_id": task_data.get("agent_id", "content-agent"),
-                "primary_keyword": task_data.get("primary_keyword"),
-                "target_audience": task_data.get("target_audience"),
-                "category": task_data.get("category"),
-                "writing_style_id": task_data.get("writing_style_id"),
-                "content": metadata.get("content") or task_data.get("content"),
-                "excerpt": metadata.get("excerpt") or task_data.get("excerpt"),
-                "featured_image_url": metadata.get("featured_image_url")
-                or task_data.get("featured_image_url"),
-                "featured_image_data": (
-                    json.dumps(
-                        metadata.get("featured_image_data") or task_data.get("featured_image_data")
-                    )
-                    if (metadata.get("featured_image_data") or task_data.get("featured_image_data"))
-                    else None
-                ),
-                "featured_image_prompt": task_data.get("featured_image_prompt"),
-                "qa_feedback": metadata.get("qa_feedback"),
-                "quality_score": metadata.get("quality_score") or task_data.get("quality_score"),
-                "seo_title": metadata.get("seo_title"),
-                "seo_description": metadata.get("seo_description"),
-                "seo_keywords": metadata.get("seo_keywords"),
-                "stage": metadata.get("stage", "pending"),
-                "percentage": metadata.get("percentage", 0),
-                "message": metadata.get("message"),
-                "tags": json.dumps(task_data.get("tags", [])),
-                "task_metadata": json.dumps(metadata or {}),
-                "metadata": json.dumps(task_data.get("metadata") or {}),
-                "model_used": task_data.get("model_used"),
-                "models_used_by_phase": json.dumps(task_data.get("models_used_by_phase", {})),
-                "model_selection_log": json.dumps(task_data.get("model_selection_log", {})),
-                "error_message": task_data.get("error_message"),
-                "approval_status": task_data.get("approval_status", "pending"),
-                "publish_mode": task_data.get("publish_mode", "draft"),
-                "model_selections": json.dumps(task_data.get("model_selections", {})),
-                "quality_preference": task_data.get("quality_preference", "balanced"),
-                "site_id": task_data.get("site_id"),
-                "estimated_cost": float(task_data.get("estimated_cost", 0.0)),
-                "cost_breakdown": (
-                    json.dumps(task_data.get("cost_breakdown", {}))
-                    if task_data.get("cost_breakdown")
-                    else None
-                ),
-                "created_at": now,
-                "updated_at": now,
-            }
+            # #231: callers historically passed columns the view never
+            # exposed (request_type, agent_id, writing_style_id, …). Most
+            # are dead — drop them. The few with live readers are
+            # preserved by stashing them inside the task_metadata JSONB
+            # blob (which lives in pipeline_versions.stage_data and is
+            # projected back out by the view).
+            meta_extras: dict[str, Any] = dict(metadata or {})
+            for k in (
+                "tags", "model_selections", "quality_preference",
+                "featured_image_data", "featured_image_prompt",
+                "cost_breakdown", "model_selection_log",
+            ):
+                if task_data.get(k) is not None and k not in meta_extras:
+                    meta_extras[k] = task_data.get(k)
+            if task_data.get("estimated_cost") is not None:
+                meta_extras["estimated_cost"] = float(task_data.get("estimated_cost", 0.0))
 
-            builder = ParameterizedQueryBuilder()
-            sql, params = builder.insert(
-                table="content_tasks", columns=insert_data, return_columns=["task_id"]
+            # Build the stage_data JSONB blob. The view (see migration
+            # 0125 _CONTENT_TASKS_VIEW_DDL) projects:
+            #   metadata      = stage_data -> 'metadata'
+            #   result        = stage_data -> 'result'
+            #   task_metadata = stage_data -> 'task_metadata'
+            # Mirror that exact shape so callers can still read these
+            # columns back through content_tasks.
+            stage_data: dict[str, Any] = {}
+            if meta_extras:
+                stage_data["task_metadata"] = meta_extras
+            raw_metadata = task_data.get("metadata")
+            if raw_metadata is not None:
+                _md = safe_json_load(raw_metadata, fallback={}) or {}
+                if _md:
+                    stage_data["metadata"] = _md
+            elif metadata:
+                # If the caller passed `task_metadata` only (no separate
+                # `metadata`), still expose it under `metadata` so older
+                # readers that look at row["metadata"] keep working.
+                stage_data.setdefault("metadata", metadata)
+
+            # Title / content / SEO live on pipeline_versions.
+            title = task_data.get("title") or task_data.get("task_name")
+            content = metadata.get("content") or task_data.get("content")
+            excerpt = metadata.get("excerpt") or task_data.get("excerpt")
+            featured_image_url = (
+                metadata.get("featured_image_url") or task_data.get("featured_image_url")
             )
+            qa_feedback = metadata.get("qa_feedback")
+            if isinstance(qa_feedback, list):
+                qa_feedback = json.dumps(qa_feedback) if qa_feedback else None
+            quality_score = metadata.get("quality_score") or task_data.get("quality_score")
+            seo_title = metadata.get("seo_title")
+            seo_description = metadata.get("seo_description")
+            seo_keywords = metadata.get("seo_keywords")
+            models_used_by_phase = task_data.get("models_used_by_phase") or {}
+
+            task_type = task_data.get("task_type", "blog_post")
+
+            # Lane C cutover (Glad-Labs/poindexter#355) — resolve the
+            # template_slug for this task. Caller-supplied value wins;
+            # otherwise we read app_settings.default_template_slug. Empty
+            # string / None → NULL slug → legacy chunked StageRunner flow
+            # in content_router_service runs (preserves pre-#355
+            # behavior). Setting to 'canonical_blog' routes every new
+            # task through TemplateRunner + the LangGraph
+            # canonical_blog template.
+            template_slug = task_data.get("template_slug")
+            if not template_slug:
+                template_slug = await _resolve_default_template_slug(self.pool)
+            template_slug = template_slug or None  # '' / falsy → NULL
 
             async with self.pool.acquire() as conn:
-                result = await conn.fetchval(sql, *params)
-                logger.info(
-                    "Task added: %s | user_id=%s | task_type=%s",
-                    task_id,
-                    task_data.get("user_id", "unknown"),
-                    task_data.get("task_type", "unknown"),
-                )
-                return str(result)
+                async with conn.transaction():
+                    await conn.execute(
+                        """
+                        INSERT INTO pipeline_tasks (
+                            task_id, task_type, topic, status, stage,
+                            site_id, style, tone, target_length,
+                            category, primary_keyword, target_audience,
+                            percentage, message, model_used,
+                            error_message, template_slug,
+                            created_at, updated_at
+                        ) VALUES (
+                            $1, $2, $3, $4, $5,
+                            $6, $7, $8, $9,
+                            $10, $11, $12,
+                            $13, $14, $15,
+                            $16, $17,
+                            $18, $18
+                        )
+                        """,
+                        task_id,
+                        task_type,
+                        task_data.get("topic", ""),
+                        task_data.get("status", "pending"),
+                        metadata.get("stage", "pending"),
+                        task_data.get("site_id"),
+                        task_data.get("style", "technical"),
+                        task_data.get("tone", "professional"),
+                        task_data.get("target_length", 1500),
+                        task_data.get("category"),
+                        task_data.get("primary_keyword"),
+                        task_data.get("target_audience"),
+                        metadata.get("percentage", 0),
+                        metadata.get("message"),
+                        task_data.get("model_used"),
+                        task_data.get("error_message"),
+                        template_slug,
+                        now,
+                    )
+                    await conn.execute(
+                        """
+                        INSERT INTO pipeline_versions (
+                            task_id, version, title, content, excerpt,
+                            featured_image_url, seo_title, seo_description,
+                            seo_keywords, quality_score, qa_feedback,
+                            models_used_by_phase, stage_data, created_at
+                        ) VALUES (
+                            $1, 1, $2, $3, $4,
+                            $5, $6, $7,
+                            $8, $9, $10,
+                            $11::jsonb, $12::jsonb, $13
+                        )
+                        ON CONFLICT (task_id, version) DO UPDATE
+                           SET title = COALESCE(EXCLUDED.title, pipeline_versions.title),
+                               content = COALESCE(EXCLUDED.content, pipeline_versions.content),
+                               stage_data = pipeline_versions.stage_data || EXCLUDED.stage_data
+                        """,
+                        task_id,
+                        title,
+                        content,
+                        excerpt,
+                        featured_image_url,
+                        seo_title,
+                        seo_description,
+                        seo_keywords,
+                        quality_score,
+                        json.dumps(qa_feedback) if isinstance(qa_feedback, (dict, list)) else qa_feedback,
+                        json.dumps(models_used_by_phase),
+                        json.dumps(stage_data, default=str),
+                        now,
+                    )
+            logger.info(
+                "Task added: %s | user_id=%s | task_type=%s",
+                task_id,
+                task_data.get("user_id", "unknown"),
+                task_type,
+            )
+            return str(task_id)
         except Exception as e:
             logger.error("Failed to add task: %s", e, exc_info=True)
             raise
@@ -258,6 +389,10 @@ class TasksDatabase(DatabaseServiceMixin):
         Inserts core task columns only (not content/SEO/image fields).
         For tasks that need all columns, use add_task() individually.
 
+        Per #188: writes go directly to pipeline_tasks + pipeline_versions
+        (the underlying tables) — content_tasks is a view and INSERTs into
+        it raise ``ObjectNotInPrerequisiteStateError`` in production.
+
         Args:
             tasks: List of task data dicts with keys like task_name, topic, status, etc.
 
@@ -268,8 +403,14 @@ class TasksDatabase(DatabaseServiceMixin):
             return []
 
         now = datetime.now(timezone.utc)
-        rows = []
-        task_ids = []
+        pipeline_rows: list[tuple] = []
+        version_rows: list[tuple] = []
+        task_ids: list[str] = []
+
+        # Lane C cutover (#355): resolve the default once per bulk batch
+        # rather than per-row. The setting rarely changes, and bulk
+        # inserts of N tasks shouldn't fire N separate setting reads.
+        default_slug = await _resolve_default_template_slug(self.pool)
 
         for task_data in tasks:
             task_id = task_data.get("id", task_data.get("task_id", str(uuid4())))
@@ -279,54 +420,88 @@ class TasksDatabase(DatabaseServiceMixin):
 
             metadata = task_data.get("task_metadata") or task_data.get("metadata", {})
             metadata = safe_json_load(metadata, fallback={})
+            if not isinstance(metadata, dict):
+                metadata = {}
             if "task_name" in task_data and "task_name" not in metadata:
                 metadata["task_name"] = task_data["task_name"]
+            # #231: fields that don't exist as columns get stashed in
+            # task_metadata. See add_task() for the full story.
+            for k in (
+                "tags", "model_selections", "quality_preference",
+                "publish_mode", "estimated_cost", "cost_breakdown",
+                "request_type", "agent_id",
+            ):
+                if task_data.get(k) and k not in metadata:
+                    metadata[k] = task_data.get(k)
 
-            rows.append(
+            # Mirror the view's projection of task_metadata + metadata
+            # via stage_data. See add_task() for the full rationale.
+            stage_data: dict[str, Any] = {"task_metadata": metadata}
+            raw_metadata = task_data.get("metadata")
+            if raw_metadata is not None:
+                _md = safe_json_load(raw_metadata, fallback={}) or {}
+                if _md:
+                    stage_data["metadata"] = _md
+
+            # Per-task template_slug wins; otherwise use the batch-resolved
+            # default; otherwise NULL (legacy chunked StageRunner path).
+            row_slug = task_data.get("template_slug") or default_slug or None
+
+            pipeline_rows.append(
                 (
                     task_id,
-                    task_data.get("content_type") or task_data.get("task_type", "blog_post"),
                     task_data.get("task_type", "blog_post"),
-                    task_data.get("request_type", "content_generation"),
-                    task_data.get("status", "pending"),
                     task_data.get("topic", ""),
-                    task_data.get("title") or task_data.get("task_name"),
+                    task_data.get("status", "pending"),
+                    "pending",  # stage
+                    task_data.get("site_id"),
                     task_data.get("style", "technical"),
                     task_data.get("tone", "professional"),
                     task_data.get("target_length", 1500),
-                    task_data.get("agent_id", "content-agent"),
+                    task_data.get("category"),
                     task_data.get("primary_keyword"),
                     task_data.get("target_audience"),
-                    task_data.get("category"),
-                    task_data.get("approval_status", "pending"),
-                    task_data.get("publish_mode", "draft"),
-                    task_data.get("quality_preference", "balanced"),
-                    float(task_data.get("estimated_cost", 0.0)),
-                    json.dumps(task_data.get("tags", [])),
-                    json.dumps(metadata or {}),
-                    task_data.get("site_id"),
+                    row_slug,
                     now,
+                )
+            )
+            version_rows.append(
+                (
+                    task_id,
+                    task_data.get("title") or task_data.get("task_name"),
+                    json.dumps(stage_data, default=str),
                     now,
                 )
             )
 
-        sql = """
-            INSERT INTO content_tasks (
-                task_id, content_type, task_type, request_type, status, topic,
-                title, style, tone, target_length, agent_id, primary_keyword,
-                target_audience, category, approval_status, publish_mode,
-                quality_preference, estimated_cost, tags, task_metadata,
-                site_id, created_at, updated_at
+        pipeline_sql = """
+            INSERT INTO pipeline_tasks (
+                task_id, task_type, topic, status, stage,
+                site_id, style, tone, target_length,
+                category, primary_keyword, target_audience,
+                template_slug, created_at, updated_at
             ) VALUES (
-                $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12,
-                $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23
+                $1, $2, $3, $4, $5,
+                $6, $7, $8, $9,
+                $10, $11, $12,
+                $13, $14, $14
             )
+        """
+
+        version_sql = """
+            INSERT INTO pipeline_versions (
+                task_id, version, title, stage_data, created_at
+            ) VALUES (
+                $1, 1, $2, $3::jsonb, $4
+            )
+            ON CONFLICT (task_id, version) DO NOTHING
         """
 
         try:
             async with self.pool.acquire() as conn:
                 async with conn.transaction():
-                    await conn.executemany(sql, rows)
+                    await conn.executemany(pipeline_sql, pipeline_rows)
+                    await conn.executemany(version_sql, version_rows)
             logger.info("Bulk created %d tasks", len(task_ids))
             return task_ids
         except Exception as e:
@@ -334,7 +509,7 @@ class TasksDatabase(DatabaseServiceMixin):
             raise
 
     @log_query_performance(operation="get_task", category="task_retrieval")
-    async def get_task(self, task_id: str) -> dict | None:
+    async def get_task(self, task_id: str) -> TaskRecord | None:
         """
         Get a task from content_tasks by ID.
 
@@ -437,6 +612,9 @@ class TasksDatabase(DatabaseServiceMixin):
             builder = ParameterizedQueryBuilder()
 
             updates = {"status": status, "updated_at": now}
+
+            if status in ("awaiting_approval", "approved", "published"):
+                updates["error_message"] = None
 
             if result:
                 updates["result"] = result
@@ -549,6 +727,49 @@ class TasksDatabase(DatabaseServiceMixin):
             if "published_at" not in normalized_updates and "published_at" in task_metadata:
                 normalized_updates["published_at"] = task_metadata.get("published_at")
 
+        # Defensive filter — content_tasks is a view whose column set is
+        # strictly narrower than the runtime context dict. Historically
+        # callers have passed context-only keys (`model_selection_log`,
+        # `models_used_by_phase`, `attempted_providers`, etc.) directly
+        # as top-level updates; those reach the SQL builder and Postgres
+        # raises "column X of relation content_tasks does not exist",
+        # halting the pipeline at finalize_task. Fold any non-column keys
+        # into task_metadata (JSONB) instead so the data survives without
+        # crashing the write.
+        _VIEW_COLUMNS = {
+            "id", "task_id", "task_type", "content_type", "title", "topic",
+            "status", "stage", "style", "tone", "target_length", "category",
+            "primary_keyword", "target_audience", "content", "excerpt",
+            "featured_image_url", "featured_image_data", "quality_score",
+            "qa_feedback", "seo_title", "seo_description", "seo_keywords",
+            "percentage", "message", "model_used", "error_message",
+            "models_used_by_phase", "metadata", "result", "task_metadata",
+            "site_id", "created_at", "updated_at", "started_at",
+            "completed_at", "approval_status", "approved_by",
+            "human_feedback", "post_id", "post_slug", "published_at",
+            "actual_cost", "cost_breakdown",
+        }
+        rerouted_to_metadata: dict[str, Any] = {}
+        for stray_key in list(normalized_updates.keys()):
+            if stray_key not in _VIEW_COLUMNS:
+                rerouted_to_metadata[stray_key] = normalized_updates.pop(stray_key)
+        if rerouted_to_metadata:
+            existing_meta = safe_json_load(
+                normalized_updates.get("task_metadata"), fallback={}
+            )
+            # safe_json_load can return None for "null"/empty/non-dict input —
+            # fall back to an empty dict before merging rather than crashing
+            # with AttributeError on existing_meta.update().
+            if not isinstance(existing_meta, dict):
+                existing_meta = {}
+            existing_meta.update(rerouted_to_metadata)
+            normalized_updates["task_metadata"] = existing_meta
+            logger.info(
+                "[update_task] rerouted %d non-column keys into task_metadata: %s",
+                len(rerouted_to_metadata),
+                sorted(rerouted_to_metadata.keys()),
+            )
+
         # Serialize values for PostgreSQL
         serialized_updates = {}
         for key, value in normalized_updates.items():
@@ -590,6 +811,146 @@ class TasksDatabase(DatabaseServiceMixin):
             logger.error("Failed to update task %s: %s", task_id, e, exc_info=True)
             return None
 
+    @log_query_performance(operation="heartbeat_task", category="task_write")
+    async def heartbeat_task(self, task_id: str) -> bool:
+        """Stamp ``pipeline_tasks.updated_at = NOW()`` without changing status.
+
+        GH-90 AC #2: the stale-task sweeper cancels any ``in_progress`` row
+        whose ``updated_at`` is older than ``stale_task_timeout_minutes``.
+        During long writer/QA/image stages the worker would otherwise sit
+        on a single row for hours without touching ``updated_at``, so the
+        sweeper couldn't tell the difference between "actively processing"
+        and "worker died mid-stage". This method is called on a timer by
+        :class:`TaskExecutor` to keep the row fresh.
+
+        The heartbeat explicitly does NOT change status — any row already
+        in a terminal state (``failed``, ``cancelled``, ``rejected``,
+        ``awaiting_approval``, ``published``) is left untouched. Returns
+        True if a row was updated, False if the task does not exist or is
+        already in a terminal state (signal to the caller that downstream
+        work should abort).
+
+        Args:
+            task_id: Task ID to heartbeat.
+
+        Returns:
+            True if updated_at was refreshed, False if the task is already
+            terminal or was not found.
+        """
+        if not task_id:
+            return False
+        try:
+            async with self.pool.acquire() as conn:
+                row = await conn.fetchrow(
+                    """
+                    UPDATE pipeline_tasks
+                       SET updated_at = NOW()
+                     WHERE task_id = $1
+                       AND status IN ('pending', 'in_progress')
+                 RETURNING task_id
+                    """,
+                    str(task_id),
+                )
+                return row is not None
+        except Exception as e:
+            # Heartbeat failure must NOT kill the worker. Log at debug so
+            # a transient DB blip doesn't spam WARN, but surface the
+            # reason for test assertions + debugging.
+            logger.debug("heartbeat_task(%s) failed: %s", task_id, e)
+            return False
+
+    @log_query_performance(operation="update_task_status_guarded", category="task_write")
+    async def update_task_status_guarded(
+        self,
+        task_id: str,
+        new_status: str,
+        allowed_from: tuple[str, ...] = ("in_progress", "pending"),
+        **fields: Any,
+    ) -> str | None:
+        """Update status only if the current status is one of ``allowed_from``.
+
+        GH-90 AC #3: before a terminal write (e.g. ``awaiting_approval``),
+        the worker must confirm the row hasn't been flipped out from
+        under it by the stale-task sweeper. This method wraps the UPDATE
+        in a ``WHERE status = ANY(...)`` guard and returns the previous
+        status via ``RETURNING``. A ``None`` return value means the
+        guard blocked the write — the caller must abort downstream work
+        (don't publish a post, don't charge for GPU, etc.).
+
+        Additional columns can be set via ``fields`` — they're applied
+        atomically with the status change. Only simple scalar values are
+        supported (int, str, None); pass complex payloads through
+        ``update_task`` instead.
+
+        Args:
+            task_id: Task ID.
+            new_status: Status to set if the guard passes.
+            allowed_from: Tuple of acceptable current statuses.
+            **fields: Additional scalar columns to update atomically.
+
+        Returns:
+            The previous status string if the update succeeded, else None
+            (row was cancelled, rejected, failed, or doesn't exist).
+        """
+        if not task_id:
+            return None
+
+        # Whitelist the column names we allow. Anything outside this set is
+        # rejected rather than silently interpolated — avoids SQL-injection
+        # surface if a caller ever shoves user input into **fields.
+        _ALLOWED = {
+            "error_message", "message", "percentage", "stage",
+            "completed_at", "started_at", "model_used", "quality_score",
+        }
+        extra_sets: list[str] = []
+        extra_vals: list[Any] = []
+        for k, v in fields.items():
+            if k not in _ALLOWED:
+                logger.warning(
+                    "update_task_status_guarded: ignoring non-whitelisted field %r",
+                    k,
+                )
+                continue
+            extra_sets.append(f"{k} = ${len(extra_vals) + 4}")
+            extra_vals.append(v)
+
+        extra_clause = (", " + ", ".join(extra_sets)) if extra_sets else ""
+        try:
+            async with self.pool.acquire() as conn:
+                # Read prev_status first so we can return the value that
+                # existed BEFORE the update. If we read it from RETURNING
+                # we'd get the new value. Use a transaction to make the
+                # read + write atomic.
+                async with conn.transaction():
+                    prev = await conn.fetchval(
+                        "SELECT status FROM pipeline_tasks WHERE task_id = $1 FOR UPDATE",
+                        str(task_id),
+                    )
+                    if prev is None:
+                        return None
+                    if prev not in allowed_from:
+                        logger.warning(
+                            "[GH-90] Terminal-write blocked: task=%s current_status=%r "
+                            "not in allowed=%s — sweeper likely raced worker",
+                            task_id, prev, list(allowed_from),
+                        )
+                        return None
+                    params: list[Any] = [str(task_id), new_status, list(allowed_from), *extra_vals]
+                    # nosec B608 line below — extra_clause built from local literals (column-name fragments); values use $N params
+                    _sql = (
+                        """\nUPDATE pipeline_tasks\n   SET status = $2,\n       updated_at = NOW()\n""" + extra_clause + """\n WHERE task_id = $1\n   AND status = ANY($3::text[])\n RETURNING task_id\n"""  # nosec B608
+                    )
+                    updated = await conn.fetchval(_sql, *params)
+                    if updated is None:
+                        return None
+                    return prev
+        except Exception as e:
+            logger.error(
+                "update_task_status_guarded(%s → %s) failed: %s",
+                task_id, new_status, e, exc_info=True,
+            )
+            return None
+
     async def get_tasks_paginated(
         self,
         offset: int = 0,
@@ -598,7 +959,7 @@ class TasksDatabase(DatabaseServiceMixin):
         category: str | None = None,
         search: str | None = None,
         site_id: str | None = None,
-    ) -> tuple[list[dict[str, Any]], int]:
+    ) -> PaginatedTasksResult:
         """
         Get paginated tasks from content_tasks with optional filtering.
 
@@ -658,7 +1019,7 @@ class TasksDatabase(DatabaseServiceMixin):
             {where_sql}
             ORDER BY created_at DESC
             LIMIT ${limit_param} OFFSET ${offset_param}
-        """
+        """  # nosec B608  # where_sql built from local literals; limit/offset rendered as "${N}" placeholders; values use $N params
 
         try:
             async with self.pool.acquire() as conn:
@@ -872,7 +1233,7 @@ class TasksDatabase(DatabaseServiceMixin):
             {date_filter}
             GROUP BY status, model_used, task_type, day
             ORDER BY day ASC
-        """
+        """  # nosec B608  # date_filter is one of two hardcoded literals ("AND created_at >= $2" or ""); values use $N params
 
         try:
             async with self.pool.acquire() as conn:
@@ -1126,8 +1487,20 @@ class TasksDatabase(DatabaseServiceMixin):
         Find and reset stale in-progress tasks atomically.
 
         Tasks stuck in 'in_progress' beyond the threshold are either reset
-        to 'pending' (if retry count < max_retries) or marked 'failed'.
+        to 'pending' (if retry_count < max_retries) or marked 'failed'.
         All updates happen in a single transaction with batched queries.
+
+        Cycle-5 #253: the prior implementation read + wrote the
+        ``content_tasks`` *view* (a JOIN of pipeline_tasks x
+        pipeline_versions). PostgreSQL refuses UPDATE on views with
+        multiple base tables and the ``task_metadata`` column the
+        sweeper expected was a computed expression
+        (``pv.stage_data->'task_metadata'``) — the sweeper silently
+        failed on every fire, stale rows piled up in ``in_progress``
+        forever, retries never incremented, max-retries-exceeded never
+        triggered. This rewrite targets ``pipeline_tasks`` directly
+        and uses the real ``retry_count`` column added by migration
+        20260527_183209.
 
         Args:
             stale_threshold_minutes: Minutes after which an in_progress task is stale
@@ -1141,11 +1514,14 @@ class TasksDatabase(DatabaseServiceMixin):
         try:
             async with self.pool.acquire() as conn:
                 async with conn.transaction():
-                    # Fetch all stale tasks in one query — lightweight columns only
+                    # Fetch stale rows directly from pipeline_tasks. The
+                    # ``retry_count`` column is a real integer (NOT NULL
+                    # DEFAULT 0 since migration 20260527_183209) — no
+                    # JSON arithmetic, no view dependency.
                     stale_rows = await conn.fetch(
                         """
-                        SELECT task_id, task_metadata
-                        FROM content_tasks
+                        SELECT task_id, retry_count
+                        FROM pipeline_tasks
                         WHERE status = 'in_progress'
                           AND updated_at < $1
                         """,
@@ -1161,8 +1537,7 @@ class TasksDatabase(DatabaseServiceMixin):
 
                     for row in stale_rows:
                         task_id = row["task_id"]
-                        meta = json.loads(row["task_metadata"]) if row["task_metadata"] else {}
-                        retry_count = meta.get("retry_count", 0)
+                        retry_count = row["retry_count"] or 0
                         if retry_count < max_retries:
                             reset_ids.append(task_id)
                         else:
@@ -1170,29 +1545,29 @@ class TasksDatabase(DatabaseServiceMixin):
 
                     now = datetime.now(timezone.utc)
 
-                    # Batch reset: set back to pending with incremented retry count
+                    # Batch reset: set back to pending with incremented
+                    # retry_count. The atom-column form lets the
+                    # database handle the increment, no read-modify-write.
                     if reset_ids:
                         await conn.execute(
                             """
-                            UPDATE content_tasks
+                            UPDATE pipeline_tasks
                             SET status = 'pending',
-                                updated_at = $1,
-                                task_metadata = jsonb_set(
-                                    COALESCE(task_metadata::jsonb, '{}'::jsonb),
-                                    '{retry_count}',
-                                    (COALESCE((task_metadata::jsonb->>'retry_count')::int, 0) + 1)::text::jsonb
-                                )
+                                retry_count = retry_count + 1,
+                                updated_at = $1
                             WHERE task_id = ANY($2::text[])
                             """,
                             now,
                             reset_ids,
                         )
 
-                    # Batch fail: mark as failed
+                    # Batch fail: mark as failed; retry_count is left
+                    # at its final value so the audit trail shows how
+                    # many sweeps it survived before the kill.
                     if fail_ids:
                         await conn.execute(
                             """
-                            UPDATE content_tasks
+                            UPDATE pipeline_tasks
                             SET status = 'failed',
                                 updated_at = $1,
                                 error_message = 'Exceeded maximum retries after stale sweep'
@@ -1269,7 +1644,7 @@ class TasksDatabase(DatabaseServiceMixin):
 
     @log_query_performance(operation="claim_next_task", category="task_write")
     async def claim_next_task(
-        self, worker_id: str, task_categories: list = None
+        self, worker_id: str, task_categories: list | None = None
     ) -> dict[str, Any] | None:
         """Atomically claim the next pending task using FOR UPDATE SKIP LOCKED.
 
@@ -1313,7 +1688,7 @@ class TasksDatabase(DatabaseServiceMixin):
                         FOR UPDATE SKIP LOCKED
                     )
                     RETURNING *
-                    """,
+                    """,  # nosec B608  # category_filter built from generated "${N}" placeholders only; task_categories values use $N params
                     *params,
                 )
 
@@ -1325,7 +1700,7 @@ class TasksDatabase(DatabaseServiceMixin):
             return None
 
     async def release_task(
-        self, task_id: str, worker_id: str, error_message: str = None
+        self, task_id: str, worker_id: str, error_message: str | None = None
     ):
         """Release a claimed task back to pending (e.g., on worker failure)."""
         try:

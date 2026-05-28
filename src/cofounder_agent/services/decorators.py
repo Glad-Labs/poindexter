@@ -21,20 +21,58 @@ Usage:
 import functools
 import time
 from collections.abc import Callable
-from typing import Any, Optional
+from typing import Any
 
 from services.logger_config import get_logger
+from services.site_config import SiteConfig
 
 logger = get_logger(__name__)
 
-def _cfg(key: str, default: str) -> str:
-    """Read from site_config (falls back to env vars automatically)."""
-    from services.site_config import site_config
-    return site_config.get(key, default)
+# Lifespan-bound SiteConfig; main.py wires this via set_site_config().
+# Tests can call set_site_config() directly for isolation; falls back
+# to a fresh env-fallback instance when unset (e.g. during import or
+# in legacy test rigs).
+site_config: SiteConfig = SiteConfig()
 
-SLOW_QUERY_THRESHOLD_MS = int(_cfg("slow_query_threshold_ms", "100"))
-LOG_ALL_QUERIES = _cfg("log_all_queries", "false").lower() == "true"
-ENABLE_QUERY_MONITORING = _cfg("enable_query_monitoring", "true").lower() == "true"
+
+def set_site_config(sc: SiteConfig) -> None:
+    """Wire the lifespan-bound SiteConfig instance for this module."""
+    global site_config
+    site_config = sc
+
+
+def _sc() -> SiteConfig:
+    """Return the wired SiteConfig (kept for back-compat; new code reads the module attr directly).
+
+    decorators is a leaf utility used by every async DB call, so threading
+    SiteConfig through every callsite would be churn for no win. The
+    setter-bound instance keeps reads pointing at the live, DB-loaded
+    config without re-importing the deleted module-level singleton.
+    """
+    return site_config
+
+
+def _slow_query_threshold_ms() -> int:
+    """Read SLOW_QUERY_THRESHOLD_MS from site_config per-call.
+
+    Previously captured at module import time — but the decorators
+    module imports before site_config.load() runs in lifespan, so the
+    captured values were always the env-var/default fallback. Switching
+    settings in app_settings had no effect until a worker restart,
+    which contradicts the DB-first config promise.
+
+    Uses site_config.get_int which already validates and falls back
+    to the default on bad data — no try/except needed here.
+    """
+    return _sc().get_int("slow_query_threshold_ms", 100)
+
+
+def _log_all_queries() -> bool:
+    return _sc().get_bool("log_all_queries", False)
+
+
+def _enable_query_monitoring() -> bool:
+    return _sc().get_bool("enable_query_monitoring", True)
 
 
 def log_query_performance(
@@ -66,12 +104,13 @@ def log_query_performance(
         @functools.wraps(func)
         async def wrapper(*args, **kwargs) -> Any:
             # Skip if monitoring disabled
-            if not ENABLE_QUERY_MONITORING:
+            if not _enable_query_monitoring():
                 return await func(*args, **kwargs)
 
             # Start timing
             start_time = time.perf_counter()
             error_occurred = False
+            captured_exc: Exception | None = None
             result = None
             result_count = None
 
@@ -90,8 +129,9 @@ def log_query_performance(
 
                 return result
 
-            except Exception:
+            except Exception as e:
                 error_occurred = True
+                captured_exc = e
                 raise
 
             finally:
@@ -101,7 +141,7 @@ def log_query_performance(
 
                 # Determine if this is a slow query
                 threshold = (
-                    slow_threshold_ms if slow_threshold_ms is not None else SLOW_QUERY_THRESHOLD_MS
+                    slow_threshold_ms if slow_threshold_ms is not None else _slow_query_threshold_ms()
                 )
                 is_slow = duration_ms > threshold
 
@@ -129,19 +169,23 @@ def log_query_performance(
                     if safe_kwargs:
                         context["params"] = safe_kwargs
 
-                # Log based on performance
+                # Log based on performance. Explicit ``exc_info=captured_exc``
+                # rather than ``exc_info=True`` — we're in a finally block,
+                # and while sys.exc_info() *is* populated during unwinding,
+                # passing the captured exception is unambiguous and makes
+                # ruff's LOG014 check happy.
                 if error_occurred:
                     logger.error(
                         f"[{operation}] Query failed after {duration_ms:.2f}ms",
                         extra=context,
-                        exc_info=True,
+                        exc_info=captured_exc,
                     )
                 elif is_slow:
                     logger.warning(
                         f"[{operation}] ⚠️  SLOW QUERY: {duration_ms:.2f}ms (threshold: {threshold}ms)",
                         extra=context,
                     )
-                elif LOG_ALL_QUERIES:
+                elif _log_all_queries():
                     logger.info(
                         f"[{operation}] Query completed in {duration_ms:.2f}ms", extra=context
                     )

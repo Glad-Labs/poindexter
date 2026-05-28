@@ -136,6 +136,51 @@ class TestImagePlaceholders:
         assert all(i.severity == "critical" for i in image_issues)
 
 
+class TestUnresolvedPlaceholders:
+    """poindexter#489 — catch [posts/...] template tokens leaking to publish."""
+
+    def test_catches_curly_brace_template(self):
+        content = "Related reading: [posts/{slug}] on this topic."
+        result = validate_content("Title", content, "tech")
+        assert not result.passed
+        assert any(i.category == "unresolved_placeholder" for i in result.issues)
+
+    def test_catches_bare_uuid_reference(self):
+        content = "Related: [posts/a1b2c3d4-e5f6-7890-abcd-1234567890ef] explains more."
+        result = validate_content("Title", content, "tech")
+        assert not result.passed
+        assert any(i.category == "unresolved_placeholder" for i in result.issues)
+
+    def test_catches_bare_slug_reference(self):
+        content = "More on this in [posts/llm-workforce-thesis]."
+        result = validate_content("Title", content, "tech")
+        assert any(i.category == "unresolved_placeholder" for i in result.issues)
+
+    def test_catches_post_id_variant(self):
+        content = "Cross-reference: [POST_ID: 12345] for details."
+        result = validate_content("Title", content, "tech")
+        assert any(i.category == "unresolved_placeholder" for i in result.issues)
+
+    def test_does_not_fire_on_resolved_markdown_link(self):
+        # Real Markdown link: bracket immediately followed by paren.
+        content = "Read [posts/llm-workforce-thesis](/posts/llm-workforce-thesis) for more."
+        result = validate_content("Title", content, "tech")
+        assert not any(i.category == "unresolved_placeholder" for i in result.issues)
+
+    def test_does_not_fire_on_prose_brackets(self):
+        # A real sentence with brackets but no posts/ path.
+        content = "The system [logs everything] for audit purposes."
+        result = validate_content("Title", content, "tech")
+        assert not any(i.category == "unresolved_placeholder" for i in result.issues)
+
+    def test_unresolved_placeholder_is_critical(self):
+        content = "See [posts/llm-workforce-thesis] for context."
+        result = validate_content("Title", content, "tech")
+        ph_issues = [i for i in result.issues if i.category == "unresolved_placeholder"]
+        assert ph_issues, "expected at least one unresolved_placeholder issue"
+        assert all(i.severity == "critical" for i in ph_issues)
+
+
 class TestLeakedImagePrompts:
     """Detect leaked image generation prompts in content."""
 
@@ -168,11 +213,14 @@ class TestValidationResult:
         assert result.critical_count >= 1
 
     def test_warning_count_property(self):
-        result = validate_content(
-            "Clean",
-            "Studies show a 50% reduction in costs when migrating to the cloud.",
-            "topic",
+        # Use a late_acronym_expansion example since fabrication
+        # categories were promoted to critical on 2026-04-11.
+        content = (
+            "We rely on AWS for hosting. AWS provides everything. "
+            "AWS makes deployment easy. AWS (Amazon Web Services) keeps "
+            "adding services."
         )
+        result = validate_content("Clean", content, "topic")
         assert result.warning_count >= 1
 
     def test_score_penalty_critical_is_10(self):
@@ -182,9 +230,12 @@ class TestValidationResult:
 
     def test_score_penalty_warning_is_3(self):
         """A single warning issue contributes 3 to score_penalty."""
-        result = validate_content(
-            "Clean", "Studies show a 50% increase in performance.", "topic"
+        content = (
+            "We rely on AWS for hosting. AWS provides everything. "
+            "AWS makes deployment easy. AWS (Amazon Web Services) keeps "
+            "adding services."
         )
+        result = validate_content("Clean", content, "topic")
         if result.warning_count > 0 and result.critical_count == 0:
             # Penalty should be a multiple of 3
             assert result.score_penalty % 3 == 0
@@ -211,11 +262,15 @@ class TestHallucinatedLinks:
         result = validate_content("Title", content, "tech")
         assert any(i.category == "hallucinated_link" for i in result.issues)
 
-    def test_hallucinated_link_is_warning_not_critical(self):
+    def test_hallucinated_link_is_critical(self):
+        # Promoted to critical on 2026-04-11 per Matt's "a fabrication
+        # is a fail" direction — a link that looks valid but leads
+        # nowhere is functionally a lie to the reader.
         content = "Read our guide on optimization techniques."
         result = validate_content("Title", content, "tech")
         link_issues = [i for i in result.issues if i.category == "hallucinated_link"]
-        assert all(i.severity == "warning" for i in link_issues)
+        assert link_issues, "expected a hallucinated_link issue"
+        assert all(i.severity == "critical" for i in link_issues)
 
 
 # ---------------------------------------------------------------------------
@@ -498,3 +553,753 @@ class TestFillerIntros:
         content = "Strong hook about concrete problem. " + ("Body text. " * 60) + "In this post, deep content.\n"
         result = validate_content("Title", content, "topic")
         assert not any(i.category == "filler_intro" for i in result.issues)
+
+
+# ============================================================================
+# Banned-transition openers (poindexter#232)
+# ============================================================================
+
+
+class TestBannedTransitionOpeners:
+    """Stock-LLM transition words at sentence start are linguistic tells.
+
+    Rule fires once when the post crosses the threshold (default >2 — i.e.
+    three or more occurrences). Below the threshold is allowed because one
+    or two of these openers is normal English.
+    """
+
+    def test_over_threshold_emits_one_warning(self):
+        content = (
+            "Caching changes the math of expensive queries. "
+            "Furthermore, it reduces tail latency for cold reads. "
+            "Moreover, it shrinks the blast radius of a stuck upstream. "
+            "Additionally, the operator can tune the TTL per route. "
+            "In conclusion, the trade-off lands on the side of caching.\n"
+        )
+        result = validate_content("Caching post", content, "infra")
+        warnings = [i for i in result.issues if i.category == "banned_transition_opener"]
+        assert len(warnings) == 1
+        assert "4" in warnings[0].description or "4×" in warnings[0].description
+
+    def test_under_threshold_is_silent(self):
+        """Two or fewer banned openers stay below the threshold."""
+        content = (
+            "Caching is a real lever. "
+            "Furthermore, it reduces tail latency for cold reads. "
+            "Moreover, it shrinks the blast radius of a stuck upstream.\n"
+        )
+        result = validate_content("Caching post", content, "infra")
+        assert not any(i.category == "banned_transition_opener" for i in result.issues)
+
+    def test_midsentence_match_is_ignored(self):
+        """A banned word inside a sentence (not at sentence start) is fine."""
+        content = (
+            "There is, furthermore, no obvious win in moreover-style writing. "
+            "The team would, additionally, prefer concrete examples. "
+            "Notably-named patterns aside, prose carries the post.\n"
+        )
+        result = validate_content("Style post", content, "writing")
+        assert not any(i.category == "banned_transition_opener" for i in result.issues)
+
+    def test_clean_post_passes(self):
+        content = (
+            "Postgres connection pooling deserves a real budget. "
+            "Without it, a burst of cold-cache reads will queue behind every "
+            "long write. PgBouncer in transaction mode is the default we reach for.\n"
+        )
+        result = validate_content("Pooling", content, "infra")
+        assert not any(i.category == "banned_transition_opener" for i in result.issues)
+
+
+# ============================================================================
+# Buzzword-density (LLM-tell vocabulary) — anti-LLM-tells follow-up to #493
+# ============================================================================
+
+
+class TestBuzzwordDensity:
+    """Distinct LLM-tell buzzwords (delve / testament / tapestry / etc.) above
+    the threshold = 2 should emit ONE warning per post. From the 2026-05-19
+    feedback_writing_anti_llm_tells memory: ≥3 distinct buzzwords reads as
+    clearly machine-written and trips the rule.
+    """
+
+    def test_three_distinct_buzzwords_emits_warning(self):
+        content = (
+            "Let's delve into the architecture. The new system is a testament "
+            "to careful design. It weaves together a tapestry of components, "
+            "each well-tested.\n"
+        )
+        result = validate_content("Arch post", content, "infra")
+        warnings = [i for i in result.issues if i.category == "buzzword_density"]
+        assert len(warnings) == 1
+        # Description should call out the count and list the offenders.
+        assert "delve" in warnings[0].description
+        assert "testament" in warnings[0].description
+        assert "tapestry" in warnings[0].description
+
+    def test_two_distinct_buzzwords_stays_silent(self):
+        """Two distinct stays at the threshold (not >threshold), no fire."""
+        content = (
+            "We delve into the topic. The result is a testament to discipline. "
+            "Nothing else is going on here.\n"
+        )
+        result = validate_content("Two buzzwords", content, "infra")
+        assert not any(i.category == "buzzword_density" for i in result.issues)
+
+    def test_one_buzzword_repeated_many_times_stays_silent(self):
+        """One word four times = one writer in love with one word, NOT the
+        LLM-cadence pattern. The rule counts DISTINCT buzzwords, not total."""
+        content = (
+            "We delve into the topic. We delve more deeply. We delve further. "
+            "And we delve again, because the topic is rich.\n"
+        )
+        result = validate_content("Delvers anonymous", content, "infra")
+        assert not any(i.category == "buzzword_density" for i in result.issues)
+
+    def test_multiword_phrase_at_its_core_counts(self):
+        """``at its core`` and ``at the heart of`` are multi-word LLM tells."""
+        content = (
+            "At its core, the design is simple. At the heart of the system "
+            "is a queue. The multifaceted approach pays off.\n"
+        )
+        result = validate_content("Multi-word", content, "infra")
+        warnings = [i for i in result.issues if i.category == "buzzword_density"]
+        assert len(warnings) == 1
+        assert "at its core" in warnings[0].description
+        assert "at the heart of" in warnings[0].description
+        assert "multifaceted" in warnings[0].description
+
+    def test_case_insensitive_matching(self):
+        """Sentence-start "Delve..." should match as well as lowercase."""
+        content = (
+            "Delve into this. The system is a Testament to good design. "
+            "It's a multifaceted approach.\n"
+        )
+        result = validate_content("Caps post", content, "infra")
+        warnings = [i for i in result.issues if i.category == "buzzword_density"]
+        assert len(warnings) == 1
+
+    def test_word_boundaries_no_false_positive_on_substring(self):
+        """``delver`` (not a banned word) shouldn't match ``delve``."""
+        content = (
+            "A delver into ancient lore. A testament that holds promise. "
+            "Multifaceted means many-sided.\n"
+        )
+        result = validate_content("Word boundaries", content, "infra")
+        warnings = [i for i in result.issues if i.category == "buzzword_density"]
+        # "testament" + "multifaceted" = 2 distinct ≤ threshold 2 → no fire
+        assert not warnings
+
+    def test_clean_post_passes(self):
+        content = (
+            "Postgres connection pooling deserves a real budget. "
+            "Without it, a burst of cold-cache reads will queue behind every "
+            "long write. PgBouncer in transaction mode is the default.\n"
+        )
+        result = validate_content("Pooling", content, "infra")
+        assert not any(i.category == "buzzword_density" for i in result.issues)
+
+
+# ============================================================================
+# Known-Wrong Hardware Facts (added 2026-04-11, Gitea #192)
+# ============================================================================
+
+
+class TestKnownWrongHardwareFacts:
+    """Regression tests for the RTX 5090 24GB VRAM false claim.
+
+    The writer (gemma3:27b) has a training cutoff before the 5090 launch
+    and "remembers" it as having 24GB VRAM. The actual spec is 32GB.
+    This validator catches that specific false claim as a CRITICAL issue.
+
+    Patterns are now loaded from the fact_overrides DB table at runtime.
+    Tests mock _load_fact_overrides_sync to inject the patterns without a DB.
+    """
+
+    # The same patterns that are seeded in the fact_overrides table
+    _TEST_OVERRIDES = [
+        (
+            r"(?:RTX\s*)?5090[^.]{0,80}?(?:24\s*GB|24GB|24\s*gigabytes)(?!\s*(?:/|per|plus))",
+            "RTX 5090 has 32GB VRAM, not 24GB.",
+            "critical",
+        ),
+        (
+            r"(?:24\s*GB|24GB|24\s*gigabytes)(?:\s+of)?\s+(?:VRAM|video\s+memory|GDDR\w*)[^.]{0,80}?(?:RTX\s*)?5090",
+            "RTX 5090 has 32GB VRAM, not 24GB.",
+            "critical",
+        ),
+    ]
+
+    @pytest.fixture(autouse=True)
+    def _mock_fact_overrides(self, monkeypatch):
+        """Inject test patterns without hitting the DB."""
+        import services.content_validator as cv
+        monkeypatch.setattr(cv, "_load_fact_overrides_sync", lambda: self._TEST_OVERRIDES)
+
+    def test_rtx_5090_24gb_detected(self):
+        content = "The NVIDIA GeForce RTX 5090, with its massive VRAM (24GB), allows local inference."
+        result = validate_content("Title", content, "topic")
+        hw_issues = [i for i in result.issues if i.category == "known_wrong_fact"]
+        assert len(hw_issues) >= 1
+        assert result.passed is False  # critical = blocks approval
+
+    def test_rtx_5090_24gb_reversed_order(self):
+        """'24GB VRAM on the 5090' (number before product name) is also caught."""
+        content = "With 24GB of VRAM, the RTX 5090 is a beast for local AI."
+        result = validate_content("Title", content, "topic")
+        hw_issues = [i for i in result.issues if i.category == "known_wrong_fact"]
+        assert len(hw_issues) >= 1
+
+    def test_rtx_5090_32gb_is_fine(self):
+        """Correct spec (32GB) should NOT be flagged."""
+        content = "The RTX 5090 ships with 32GB GDDR7 VRAM for local LLM inference."
+        result = validate_content("Title", content, "topic")
+        hw_issues = [i for i in result.issues if i.category == "known_wrong_fact"]
+        assert hw_issues == []
+
+    def test_false_positive_cost_not_triggered(self):
+        """'5090 costs $24,000' should NOT match (24 is a dollar amount, not GB)."""
+        content = "The RTX 5090 system costs approximately $24,000 fully loaded."
+        result = validate_content("Title", content, "topic")
+        hw_issues = [i for i in result.issues if i.category == "known_wrong_fact"]
+        assert hw_issues == []
+
+    def test_false_positive_other_gpu_not_triggered(self):
+        """'RTX 4090 24GB' should NOT match (4090 actually has 24GB — it's correct)."""
+        content = "The RTX 4090 with its 24GB VRAM was the previous king of consumer AI."
+        result = validate_content("Title", content, "topic")
+        hw_issues = [i for i in result.issues if i.category == "known_wrong_fact"]
+        assert hw_issues == []
+
+
+# ============================================================================
+# Filler Phrase Patterns (added 2026-04-11)
+# ============================================================================
+
+
+class TestFillerPhrases:
+    """Test filler-phrase detector in the body text."""
+
+    def test_many_organizations_have_found(self):
+        content = "Many organizations have found that self-hosting is cost-effective. Details here."
+        result = validate_content("Title", content, "topic")
+        filler = [i for i in result.issues if i.category == "filler_phrase"]
+        assert len(filler) >= 1
+        assert result.passed is True  # warning, not critical
+
+    def test_future_of_ai_is_here(self):
+        content = "The future of AI is here and it's running on local hardware."
+        result = validate_content("Title", content, "topic")
+        filler = [i for i in result.issues if i.category == "filler_phrase"]
+        assert len(filler) >= 1
+
+    def test_unlock_the_potential(self):
+        content = "Unlock the full potential of your local GPU with these techniques."
+        result = validate_content("Title", content, "topic")
+        filler = [i for i in result.issues if i.category == "filler_phrase"]
+        assert len(filler) >= 1
+
+    def test_concrete_claim_not_flagged(self):
+        content = "Quantized 4-bit models run at 45 tokens/second on the RTX 5090."
+        result = validate_content("Title", content, "topic")
+        filler = [i for i in result.issues if i.category == "filler_phrase"]
+        assert filler == []
+
+
+# ============================================================================
+# GH-91: Warning → critical promotion + Prometheus counter
+# ============================================================================
+
+
+class TestWarningThresholdPromotion:
+    """When a single warning category exceeds the reject threshold, every
+    warning in that category should be promoted to critical. This is the
+    fix for the bug where a post with 9 `unlinked_citation` warnings
+    still passed QA at Q80."""
+
+    def _many_filler_phrases(self) -> str:
+        # Construct a body with multiple `filler_phrase` warnings.
+        # `filler_phrase` is a pure warning category with no separate
+        # severity promotion path, so it isolates the count-based
+        # promotion. Ends with a period so the truncation detector
+        # stays quiet.
+        lines = [
+            "Many organizations have found this approach useful.",
+            "The future of AI is here and it runs locally.",
+            "Unlock the full potential of your GPU with these techniques.",
+            "In today's fast-paced digital world, things change quickly.",
+            "Many companies have found success with self-hosting.",
+        ]
+        # Pad with neutral prose so the truncation detector stays happy
+        # and the post is long enough for other validators to not care.
+        return " ".join(lines) + " End of body text."
+
+    def test_many_warnings_promotes_to_critical(self):
+        content = self._many_filler_phrases()
+        result = validate_content("Title", content, "topic")
+        filler = [i for i in result.issues if i.category == "filler_phrase"]
+        assert len(filler) >= 4, (
+            f"expected many filler_phrase matches, got {len(filler)}"
+        )
+        # Count (>= 4) exceeds default threshold of 3, so every
+        # filler_phrase warning should be promoted to critical.
+        assert all(i.severity == "critical" for i in filler), (
+            f"expected all filler warnings promoted to critical, "
+            f"got severities {[i.severity for i in filler]}"
+        )
+        assert result.passed is False, (
+            "promoted warnings should block the post"
+        )
+
+    def test_two_warnings_stay_as_warnings(self):
+        # Two filler_phrase matches — BELOW the default threshold of 3,
+        # so they should remain warnings and the post should pass.
+        content = (
+            "Many organizations have found this helpful. "
+            "The future of local inference is here today. "
+            "Regular prose continues without any filler afterwards."
+        )
+        result = validate_content("Title", content, "topic")
+        filler = [i for i in result.issues if i.category == "filler_phrase"]
+        assert len(filler) == 2, (
+            f"expected exactly 2 filler matches, got {len(filler)}"
+        )
+        # No promotion — count 2 <= threshold 3
+        assert all(i.severity == "warning" for i in filler)
+        assert result.passed is True
+
+
+class TestNamedSourceNoUrlPromotion:
+    """Unlinked citations that name a source type (Medium / article /
+    blog post / documentation / paper / study) without a URL.
+
+    The per-instance promotion path was gated off in 2026-05-03 (default
+    ``content_validator_named_source_promote_enabled = false``) after
+    task 1738's dev_diary post tripped it 7+ times on legitimate
+    citations the writer hadn't yet wrapped in Markdown links and the
+    veto killed the post. The (a) per-category threshold path still
+    catches genuine spam — that's enough signal without a single
+    instance being a hard veto.
+
+    These tests assert the new default-off behavior. To re-enable the
+    aggressive per-instance promotion (e.g. if a future writer
+    regression starts emitting fabricated attributions and the
+    threshold path doesn't catch them), set
+    ``content_validator_named_source_promote_enabled=true`` in
+    app_settings; the legacy behavior is preserved behind the flag."""
+
+    def test_medium_article_without_url_stays_warning_by_default(self):
+        # Exact log example from GH-91 — "Medium article" with no URL.
+        # Pre-2026-05-03 this promoted to critical; after the gate-off
+        # default it stays at warning. A single warning is not enough to
+        # veto the post.
+        content = (
+            "This technique works well in practice, as highlighted in this Medium article."
+        )
+        result = validate_content("Title", content, "topic")
+        unlinked = [i for i in result.issues if i.category == "unlinked_citation"]
+        assert unlinked, "expected an unlinked_citation match"
+        assert all(i.severity == "warning" for i in unlinked), \
+            "named-source-without-URL promotion is gated off by default; should stay warning"
+        # One warning is not a hard veto — passed should be True.
+        assert result.passed is True
+
+    def test_article_on_redis_memory_usage_without_url_stays_warning_by_default(self):
+        content = "As noted in this article on Redis memory usage, caching matters."
+        result = validate_content("Title", content, "topic")
+        unlinked = [i for i in result.issues if i.category == "unlinked_citation"]
+        assert unlinked
+        assert all(i.severity == "warning" for i in unlinked)
+
+    def test_medium_article_with_url_stays_warning(self):
+        # The detector still flags the prose, but because a URL sits within
+        # 100 chars the named-source promoter does not fire. Severity stays
+        # at warning (post still passes since it's only one warning).
+        content = (
+            "This technique works, as highlighted in this Medium article "
+            "https://medium.com/@someone/example-post-12345 which explains the details."
+        )
+        result = validate_content("Title", content, "topic")
+        unlinked = [i for i in result.issues if i.category == "unlinked_citation"]
+        if unlinked:
+            assert all(i.severity == "warning" for i in unlinked)
+
+    def test_generic_unlinked_citation_stays_warning(self):
+        # An unlinked_citation that does NOT name a source type should
+        # remain a warning (unless the count threshold fires, which it
+        # doesn't here since we only have one match).
+        content = "The Shadow Price of Speed: What Tech Teams Get Wrong Every Time"
+        result = validate_content("Title", content, "topic")
+        unlinked = [i for i in result.issues if i.category == "unlinked_citation"]
+        if unlinked:
+            assert all(i.severity == "warning" for i in unlinked)
+
+
+class TestPrometheusCounterEmission:
+    """The Prometheus counter exposed as
+    ``content_validator_warnings_total{rule=...}`` should increment once
+    per warning, labeled by the validator rule category. We test by
+    reading the in-process counter's value directly.
+    """
+
+    def _read_counter(self, rule: str) -> float:
+        """Read the current value of the warnings counter for ``rule``."""
+        from services.content_validator import CONTENT_VALIDATOR_WARNINGS_TOTAL
+
+        # prometheus_client Counter stores per-label data on the internal
+        # metric. We read the value via the public `_metrics` dict. If
+        # the counter is the no-op shim (no prometheus_client installed),
+        # skip the test — there's nothing to observe.
+        labeled = CONTENT_VALIDATOR_WARNINGS_TOTAL.labels(rule=rule)
+        # Counter._value is an exposed synchronization primitive; .get()
+        # returns the current count.
+        val = getattr(labeled, "_value", None)
+        if val is None or not hasattr(val, "get"):
+            pytest.skip("prometheus_client not installed in this environment")
+        return float(val.get())
+
+    def test_counter_increments_per_warning(self):
+        rule = "filler_phrase"
+        before = self._read_counter(rule)
+        # Three filler phrases → three counter increments
+        content = (
+            "Many organizations have found that self-hosting is cost-effective.\n"
+            "The future of AI is here and it's running on local hardware.\n"
+            "Unlock the full potential of your local GPU with these techniques.\n"
+        )
+        validate_content("Title", content, "topic")
+        after = self._read_counter(rule)
+        assert after - before >= 3, (
+            f"expected counter to advance by at least 3, went from {before} to {after}"
+        )
+
+    def test_counter_label_matches_rule_category(self):
+        """Each rule increments its own labeled series, not a shared one."""
+        rule_filler = "filler_phrase"
+        rule_unlinked = "unlinked_citation"
+        before_filler = self._read_counter(rule_filler)
+        before_unlinked = self._read_counter(rule_unlinked)
+        # Only a filler phrase in this input; unlinked_citation must NOT
+        # advance. (The detector doesn't fire on clean prose.)
+        validate_content(
+            "Title",
+            "Many organizations have found this approach works.",
+            "topic",
+        )
+        after_filler = self._read_counter(rule_filler)
+        after_unlinked = self._read_counter(rule_unlinked)
+        assert after_filler > before_filler
+        assert after_unlinked == before_unlinked
+
+
+class TestHallucinatedReferenceDetection:
+    """GH-83 part b — catch hallucinated library/API references + topic
+    mismatches. Built on top of #91's validator-warning plumbing; the
+    ``hallucinated_reference`` category uses the same per-rule threshold
+    promotion and QA-score penalty as ``unlinked_citation``.
+
+    Real cases from the production log that motivated this rule:
+      * ``schedule_callback(event)`` described as a central asyncio
+        function — asyncio has no such thing (actual API: ``loop.call_soon``,
+        ``loop.call_later``, etc.).
+      * ``CadQuery`` recommended from an ai-ml asyncio post — CadQuery is
+        a 3D CAD library, topically orthogonal to asyncio.
+    """
+
+    def _hallucinated_issues(self, result):
+        return [i for i in result.issues if i.category == "hallucinated_reference"]
+
+    def test_real_asyncio_api_not_flagged(self):
+        """``asyncio.run`` / ``loop.call_soon()`` are real — no flags."""
+        content = (
+            "Use `asyncio.run()` to start the event loop. "
+            "Within the loop, `loop.call_soon(callback)` schedules work "
+            "and `loop.call_later(0.1, callback)` defers it. "
+            "`asyncio.create_task(coro)` wraps a coroutine in a Task."
+        )
+        result = validate_content(
+            "How asyncio Works",
+            content,
+            topic="asyncio",
+            tags=["ai-ml", "backend"],
+        )
+        hallucinated = self._hallucinated_issues(result)
+        assert not hallucinated, (
+            f"real asyncio APIs should not be flagged, got: {[h.matched_text for h in hallucinated]}"
+        )
+
+    def test_schedule_callback_flagged_as_hallucinated(self):
+        """Fabricated asyncio function should fire hallucinated_reference."""
+        content = (
+            "The `schedule_callback(event)` is a central function "
+            "responsible for adding tasks to the loop's processing queue."
+        )
+        result = validate_content(
+            "How asyncio Works",
+            content,
+            topic="asyncio",
+            tags=["ai-ml"],
+        )
+        hallucinated = self._hallucinated_issues(result)
+        assert any(
+            "schedule_callback" in h.matched_text for h in hallucinated
+        ), f"expected schedule_callback to be flagged, got: {[h.matched_text for h in hallucinated]}"
+
+    def test_cadquery_in_ai_ml_post_flagged_as_topic_mismatch(self):
+        """Real library but off-topic — flagged with topic-mismatch wording."""
+        content = (
+            "Consider exploring CadQuery to see how asyncio is used "
+            "in a more complex application."
+        )
+        result = validate_content(
+            "Asyncio Deep Dive",
+            content,
+            topic="asyncio",
+            tags=["ai-ml"],
+        )
+        hallucinated = self._hallucinated_issues(result)
+        cadquery_hits = [
+            h for h in hallucinated if "cadquery" in h.matched_text.lower()
+        ]
+        assert cadquery_hits, (
+            f"expected CadQuery topic mismatch, got: "
+            f"{[h.matched_text for h in hallucinated]}"
+        )
+        # Topic mismatch path uses specific wording ("off-topic" /
+        # "expected topics"); hallucinated-unknown path says "not found".
+        # CadQuery is in the top-500 supplement so this must be the
+        # mismatch branch.
+        assert any(
+            "off-topic" in h.description.lower()
+            or "expected topics" in h.description.lower()
+            for h in cadquery_hits
+        ), f"expected topic-mismatch description, got: {[h.description for h in cadquery_hits]}"
+
+    def test_bare_prose_capitalized_words_not_flagged(self):
+        """Capitalized proper nouns in prose should not trip the detector."""
+        content = (
+            "London is a city in England. Matt teaches Python, JavaScript, "
+            "and TypeScript to students. Tuesday is the best day for reviews. "
+            "Apple sells computers. Netflix streams movies. "
+            "The Ferrari team won the race in Monaco. "
+        )
+        result = validate_content(
+            "Prose Test",
+            content,
+            topic="general",
+            tags=["business"],
+        )
+        hallucinated = self._hallucinated_issues(result)
+        assert not hallucinated, (
+            f"bare prose should not be flagged as hallucinated, got: "
+            f"{[h.matched_text for h in hallucinated]}"
+        )
+
+    def test_instance_variables_not_flagged(self):
+        """Dotted names rooted at common vars (loop, app, db) must be ignored."""
+        content = (
+            "Set up `app.state.db = conn`. Later, `client.session.get(...)` "
+            "fetches data. The `response.headers` dict has keys. "
+            "Inside `loop.create_task(coro)` the task gets scheduled."
+        )
+        result = validate_content(
+            "Common variable patterns",
+            content,
+            topic="asyncio",
+            tags=["backend"],
+        )
+        # None of those dotted expressions should fire hallucinated_reference
+        # because the roots (app, client, response, loop) are whitelisted.
+        hallucinated = self._hallucinated_issues(result)
+        assert not hallucinated, (
+            f"instance-variable dotted access should not be flagged, got: "
+            f"{[h.matched_text for h in hallucinated]}"
+        )
+
+    def test_known_pypi_package_backtick_passes(self):
+        """A plain ``fastapi`` / ``django`` reference should be fine."""
+        content = (
+            "We use `fastapi` with `uvicorn` behind the scenes. "
+            "`django` works too. `pytest` runs the suite."
+        )
+        result = validate_content(
+            "Web Stack",
+            content,
+            topic="web-dev",
+            tags=["web-dev", "backend"],
+        )
+        hallucinated = self._hallucinated_issues(result)
+        assert not hallucinated, (
+            f"top-500 PyPI packages should pass, got: "
+            f"{[h.matched_text for h in hallucinated]}"
+        )
+
+    def test_ollama_model_names_not_flagged(self):
+        """Common Ollama model names are a real source list — must pass."""
+        content = (
+            "We run `llama3` locally alongside `gemma3` and `qwen2.5`. "
+            "For coding tasks, `qwen2.5-coder` outperforms `codellama`."
+        )
+        result = validate_content(
+            "Local Models",
+            content,
+            topic="ollama",
+            tags=["ai-ml"],
+        )
+        hallucinated = self._hallucinated_issues(result)
+        assert not hallucinated, (
+            f"Ollama model names should pass, got: "
+            f"{[h.matched_text for h in hallucinated]}"
+        )
+
+    def test_hallucinated_reference_promotes_after_threshold(self):
+        """Many hallucinated_reference warnings should promote to critical.
+
+        Uses the same threshold (``content_validator_warning_reject_threshold``
+        default 3) wired for ``unlinked_citation`` in #91.
+        """
+        content = (
+            "The post name-drops `fakelib_one(event)`, then suggests "
+            "`fakelib_two.method(arg)`, then adds `fakelib_three.do(x)`, "
+            "and also relies on `fakelib_four.process(buf)` for the "
+            "final step of the process."
+        )
+        result = validate_content(
+            "Fake References",
+            content,
+            topic="python",
+            tags=["backend"],
+        )
+        hallucinated = self._hallucinated_issues(result)
+        # 4+ matches should exceed the default threshold of 3 and promote.
+        assert len(hallucinated) >= 4, (
+            f"expected 4+ hallucinated matches, got {len(hallucinated)}: "
+            f"{[h.matched_text for h in hallucinated]}"
+        )
+        assert all(h.severity == "critical" for h in hallucinated), (
+            f"expected all hallucinated warnings to promote to critical, "
+            f"got severities {[h.severity for h in hallucinated]}"
+        )
+        assert result.passed is False
+
+    def test_tags_parameter_is_optional(self):
+        """Calling validate_content without tags must still work."""
+        content = "The `schedule_callback(event)` is not a real function."
+        # Positional form — no regression in legacy callers.
+        result = validate_content("Asyncio", content, "asyncio")
+        hallucinated = self._hallucinated_issues(result)
+        assert hallucinated, (
+            "schedule_callback should still be flagged without tags"
+        )
+
+    def test_topic_coherence_uses_title_fallback_when_no_tags(self):
+        """Without tags, the title/topic text should drive topic coherence."""
+        content = "Consider exploring CadQuery alongside your workflow."
+        # Title text hints ai-ml. No tags provided. CadQuery should still
+        # be flagged as off-topic because the title/topic tokens ("ai-ml",
+        # "asyncio") share no overlap with ["cad", "3d-modeling"].
+        result = validate_content(
+            "Ai-ml Asyncio Deep Dive",
+            content,
+            topic="asyncio",
+        )
+        hallucinated = self._hallucinated_issues(result)
+        assert any(
+            "cadquery" in h.matched_text.lower() for h in hallucinated
+        ), f"expected CadQuery flagged without tags, got: {[h.matched_text for h in hallucinated]}"
+
+    def test_stdlib_and_pypi_lists_actually_loaded(self):
+        """Guard against the data files going missing in deployment."""
+        from services.content_validator import (
+            _get_ollama_names,
+            _get_pypi_names,
+            _get_stdlib_names,
+        )
+        stdlib = _get_stdlib_names()
+        pypi = _get_pypi_names()
+        ollama = _get_ollama_names()
+        # Sanity anchors: asyncio is stdlib, fastapi is top-500, llama3 is ollama.
+        assert "asyncio" in stdlib
+        assert "os" in stdlib
+        assert "fastapi" in pypi
+        assert "requests" in pypi
+        assert "numpy" in pypi
+        assert "llama3" in ollama or "llama" in ollama
+        # Loose sanity — we expect 100+ stdlib and 400+ PyPI entries.
+        assert len(stdlib) > 100, f"stdlib list unexpectedly small: {len(stdlib)}"
+        assert len(pypi) > 400, f"pypi list unexpectedly small: {len(pypi)}"
+
+
+# ---------------------------------------------------------------------------
+# JSON envelope leak vs truncation — 2026-05-16 split (rule #10)
+# ---------------------------------------------------------------------------
+#
+# Pins the contract that closed the ``pipeline_versions.id=1851`` failure
+# mode. ``two_pass._revise_node`` was calling ``_ollama_chat_json`` (which
+# forces ``format=json`` on Ollama). When the writer responded with
+# ``{"content": "...the post body..."}`` and nothing un-wrapped it, the
+# validator's truncation rule fired because the last line was ``}``.
+# Same severity — still critical, post still rejected — but the operator
+# now sees ``json_envelope_leak`` in ``qa_feedback`` and can fix the
+# producer instead of chasing a token-budget red herring.
+
+
+class TestJsonEnvelopeLeakDetection:
+    """A lone ``}`` / ``]`` final line is a JSON-envelope leak, not a
+    truncation. The validator splits the diagnostic so operators chase
+    the right root cause."""
+
+    _LONG_BODY = (
+        "FastAPI is a modern Python web framework for building APIs. "
+        "It uses Pydantic for validation and supports async natively. "
+        "Type hints make endpoints self-documenting through OpenAPI. "
+    ) * 4  # ~600 chars — well past the 200-char minimum for rule #10
+
+    def test_lone_brace_terminator_flagged_as_envelope_leak(self):
+        """Final line is just ``}`` → ``json_envelope_leak`` (NOT truncation)."""
+        content = self._LONG_BODY + '"\n}'
+        result = validate_content("FastAPI Intro", content, "FastAPI")
+        cats = [i.category for i in result.issues]
+        assert "json_envelope_leak" in cats
+        assert "truncated_content" not in cats
+        # Severity preserved
+        leak = next(i for i in result.issues if i.category == "json_envelope_leak")
+        assert leak.severity == "critical"
+        # Description points at the producer, not at the LLM token budget
+        assert "envelope" in leak.description.lower()
+        assert "format=json" in leak.description.lower() or "writer" in leak.description.lower()
+
+    def test_lone_bracket_terminator_flagged_as_envelope_leak(self):
+        """``]`` final line — same shape but JSON array wrapper."""
+        content = self._LONG_BODY + '"\n]'
+        result = validate_content("FastAPI Intro", content, "FastAPI")
+        cats = [i.category for i in result.issues]
+        assert "json_envelope_leak" in cats
+
+    def test_quoted_brace_terminator_flagged_as_envelope_leak(self):
+        """``"}`` line — common when the writer dumped a quoted string
+        immediately followed by the envelope close."""
+        content = self._LONG_BODY + '\n"}'
+        result = validate_content("FastAPI Intro", content, "FastAPI")
+        cats = [i.category for i in result.issues]
+        assert "json_envelope_leak" in cats
+
+    def test_real_truncation_still_flagged_separately(self):
+        """Mid-sentence cutoff (no trailing brace) — keep firing
+        ``truncated_content``. The split must not weaken truncation
+        detection."""
+        # Ends mid-sentence with no terminator at all
+        content = self._LONG_BODY + " The team began to investigate when"
+        result = validate_content("FastAPI Intro", content, "FastAPI")
+        cats = [i.category for i in result.issues]
+        assert "truncated_content" in cats
+        assert "json_envelope_leak" not in cats
+
+    def test_clean_prose_passes_both_rules(self):
+        """A complete sentence-terminated body fires neither rule —
+        baseline."""
+        content = self._LONG_BODY + " Conclusion: the framework wins."
+        result = validate_content("FastAPI Intro", content, "FastAPI")
+        cats = [i.category for i in result.issues]
+        assert "truncated_content" not in cats
+        assert "json_envelope_leak" not in cats

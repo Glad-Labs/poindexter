@@ -19,7 +19,7 @@ Import guide:
 
 import logging  # still needed for Logger type references elsewhere in this module
 from datetime import datetime, timezone
-from typing import Any, Dict, Optional
+from typing import Any
 
 from fastapi import HTTPException
 
@@ -138,16 +138,19 @@ async def handle_route_error(
         error_type = "PermissionDeniedError"
         detail = "Permission denied"
 
-    # Log with appropriate level
+    # Log with appropriate level. ``exc_info=error`` captures the traceback
+    # unambiguously — this helper is called outside the except block that
+    # caught the exception, so ``exc_info=True`` would look at sys.exc_info()
+    # which may not still be set.
     if status_code >= 500:
         log_instance.error(
-            f"[{operation}] {error_type}: {str(error)}",
-            exc_info=True,
+            f"[{operation}] {error_type}: {error!s}",
+            exc_info=error,
             extra={"operation": operation, "error_type": error_type},
         )
     else:
         log_instance.warning(
-            f"[{operation}] {error_type}: {str(error)}",
+            f"[{operation}] {error_type}: {error!s}",
             extra={"operation": operation, "error_type": error_type},
         )
 
@@ -186,8 +189,8 @@ def handle_service_error(
     error_type = type(error).__name__
 
     log_instance.error(
-        f"[SERVICE:{operation}] {error_type}: {str(error)}",
-        exc_info=True,
+        f"[SERVICE:{operation}] {error_type}: {error!s}",
+        exc_info=error,
         extra={"operation": operation, "service": "backend", "error_type": error_type},
     )
 

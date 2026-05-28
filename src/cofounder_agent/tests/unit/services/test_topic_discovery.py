@@ -182,15 +182,14 @@ class TestDeduplicate:
 
     @pytest.mark.asyncio
     async def test_short_titles_not_fuzzy_matched(self):
-        """Titles with 3 or fewer words shouldn't trigger fuzzy overlap matching."""
-        pool = _make_pool(published_titles=["ai tools tips"])
+        """Single content word titles skip fuzzy matching."""
+        pool = _make_pool(published_titles=["advanced python tricks"])
         d = TopicDiscovery(pool)
         topics = [
-            DiscoveredTopic(title="AI Tools", category="technology",
+            DiscoveredTopic(title="Python", category="technology",
                            source="hn", source_url=""),
         ]
         result = await d._deduplicate(topics)
-        # Short title: word overlap check requires >3 words
         assert result[0].is_duplicate is False
 
     @pytest.mark.asyncio
@@ -208,11 +207,64 @@ class TestDeduplicate:
 # ===========================================================================
 
 
+def _make_qt_pool(execute_side_effect=None, *,
+                  app_setting_template_slug="canonical_blog"):
+    """Build a pool whose acquire() yields a conn with execute +
+    transaction support. #188 — queue_topics now writes to
+    pipeline_tasks + pipeline_versions inside a transaction.
+
+    Also wires ``conn.fetchrow`` for the ``template_slug_resolver``
+    app_settings tier lookup that ``queue_topics`` now performs
+    once per batch. Defaults to a value so the resolver succeeds
+    without explicit test setup; pass ``None`` to simulate a
+    missing setting (the resolver then raises and queue_topics
+    short-circuits to ``QueueTopicsResult(0, skipped=True,
+    reason="no_template_slug")``).
+    """
+    from contextlib import asynccontextmanager
+
+    conn = MagicMock()
+    if execute_side_effect:
+        conn.execute = AsyncMock(side_effect=execute_side_effect)
+    else:
+        conn.execute = AsyncMock()
+
+    async def _fetchrow(sql, *args, **kwargs):
+        if "FROM app_settings" in sql:
+            if app_setting_template_slug is None:
+                return None
+            return {"value": app_setting_template_slug}
+        return None
+
+    async def _fetchval(sql, *args, **kwargs):
+        # queue_at_capacity's pending_topic_count fetchval lands here
+        # when the cap gate fires; tests in this module run with the
+        # gate disabled so this is only defensive.
+        return 0
+
+    conn.fetchrow = AsyncMock(side_effect=_fetchrow)
+    conn.fetchval = AsyncMock(side_effect=_fetchval)
+
+    @asynccontextmanager
+    async def _tx_inner():
+        yield
+
+    conn.transaction = MagicMock(side_effect=lambda *a, **kw: _tx_inner())
+
+    pool = MagicMock()
+
+    @asynccontextmanager
+    async def _acquire():
+        yield conn
+
+    pool.acquire = _acquire
+    return pool, conn
+
+
 class TestQueueTopics:
     @pytest.mark.asyncio
     async def test_queues_to_database(self):
-        pool = AsyncMock()
-        pool.execute = AsyncMock()
+        pool, conn = _make_qt_pool()
         d = TopicDiscovery(pool)
         topics = [
             DiscoveredTopic(title="New Topic", category="technology",
@@ -220,12 +272,13 @@ class TestQueueTopics:
         ]
         queued = await d.queue_topics(topics)
         assert queued == 1
-        pool.execute.assert_awaited_once()
+        # #188: each topic now triggers TWO INSERTs (pipeline_tasks +
+        # pipeline_versions) inside a single transaction.
+        assert conn.execute.await_count == 2
 
     @pytest.mark.asyncio
     async def test_handles_db_error(self):
-        pool = AsyncMock()
-        pool.execute = AsyncMock(side_effect=Exception("unique violation"))
+        pool, conn = _make_qt_pool(execute_side_effect=Exception("unique violation"))
         d = TopicDiscovery(pool)
         topics = [DiscoveredTopic(title="Dup", category="tech", source="hn", source_url="")]
         queued = await d.queue_topics(topics)
@@ -233,8 +286,7 @@ class TestQueueTopics:
 
     @pytest.mark.asyncio
     async def test_queues_multiple_topics(self):
-        pool = AsyncMock()
-        pool.execute = AsyncMock()
+        pool, conn = _make_qt_pool()
         d = TopicDiscovery(pool)
         topics = [
             DiscoveredTopic(title=f"Topic {i}", category="technology",
@@ -243,18 +295,26 @@ class TestQueueTopics:
         ]
         queued = await d.queue_topics(topics)
         assert queued == 5
-        assert pool.execute.await_count == 5
+        # 5 topics * 2 INSERTs each = 10 execute calls
+        assert conn.execute.await_count == 10
 
     @pytest.mark.asyncio
     async def test_partial_failure_counts_successes(self):
-        pool = AsyncMock()
+        # First topic: 2 successful executes.
+        # Second topic: first execute (pipeline_tasks) fails -> raise.
+        # Third topic: 2 successful executes.
+        # Total expected execute calls: 2 + 1 (failing) + 2 = 5,
+        # successful queued count = 2.
         call_count = 0
+
         async def _side_effect(*args, **kwargs):
             nonlocal call_count
             call_count += 1
-            if call_count == 2:
+            # Topic 2 fails on its first execute (call #3 overall)
+            if call_count == 3:
                 raise Exception("DB error on second topic")
-        pool.execute = AsyncMock(side_effect=_side_effect)
+
+        pool, conn = _make_qt_pool(execute_side_effect=_side_effect)
         d = TopicDiscovery(pool)
         topics = [
             DiscoveredTopic(title=f"Topic {i}", category="tech", source="hn", source_url="")
@@ -262,6 +322,26 @@ class TestQueueTopics:
         ]
         queued = await d.queue_topics(topics)
         assert queued == 2  # 1st and 3rd succeed
+
+    @pytest.mark.asyncio
+    async def test_writes_to_pipeline_tables_not_view(self):
+        """#188 regression guard — queue_topics must INSERT into
+        pipeline_tasks + pipeline_versions, never content_tasks.
+        """
+        seen: list[str] = []
+
+        async def _capture(sql, *args, **kwargs):
+            seen.append(sql)
+
+        pool, conn = _make_qt_pool(execute_side_effect=_capture)
+        d = TopicDiscovery(pool)
+        topics = [DiscoveredTopic(title="X", category="tech", source="hn", source_url="")]
+        await d.queue_topics(topics)
+
+        joined = "\n".join(seen)
+        assert "pipeline_tasks" in joined
+        assert "pipeline_versions" in joined
+        assert "INSERT INTO content_tasks" not in joined
 
 
 # ===========================================================================
@@ -276,6 +356,8 @@ class TestScrapeHackerNews:
 
         def _mock_response(url):
             resp = MagicMock()
+            resp.status_code = 200
+            resp.raise_for_status = MagicMock()
             if "topstories" in url:
                 resp.json.return_value = [1, 2]
             elif "/item/1" in url:
@@ -284,7 +366,7 @@ class TestScrapeHackerNews:
                 resp.json.return_value = {"id": 2, "title": "Low Score Post", "url": "", "score": 10}
             return resp
 
-        with patch("services.topic_discovery.httpx.AsyncClient") as mock_client_cls:
+        with patch("services.topic_sources.hackernews.httpx.AsyncClient") as mock_client_cls:
             mock_client = AsyncMock()
             mock_client.get = AsyncMock(side_effect=lambda url, **_: _mock_response(url))
             mock_client.__aenter__ = AsyncMock(return_value=mock_client)
@@ -301,7 +383,9 @@ class TestScrapeHackerNews:
     async def test_handles_network_error(self):
         d = TopicDiscovery(AsyncMock())
 
-        with patch("services.topic_discovery.httpx.AsyncClient") as mock_client_cls:
+        # httpx is imported inside the source module after Phase F;
+        # patch the source's httpx reference, not the legacy dispatcher's.
+        with patch("services.topic_sources.hackernews.httpx.AsyncClient") as mock_client_cls:
             mock_client = AsyncMock()
             mock_client.get = AsyncMock(side_effect=httpx.ConnectError("offline"))
             mock_client.__aenter__ = AsyncMock(return_value=mock_client)
@@ -322,9 +406,11 @@ class TestScrapeDevTo:
     async def test_returns_topics_from_devto(self):
         d = TopicDiscovery(AsyncMock())
 
-        with patch("services.topic_discovery.httpx.AsyncClient") as mock_client_cls:
+        with patch("services.topic_sources.devto.httpx.AsyncClient") as mock_client_cls:
             mock_client = AsyncMock()
             resp = MagicMock()
+            resp.status_code = 200
+            resp.raise_for_status = MagicMock()
             resp.json.return_value = [
                 {"title": "Building Docker Containers for Production", "url": "https://dev.to/test", "positive_reactions_count": 100},
                 {"title": "Low engagement article", "url": "https://dev.to/low", "positive_reactions_count": 5},
@@ -342,7 +428,7 @@ class TestScrapeDevTo:
     async def test_handles_network_error(self):
         d = TopicDiscovery(AsyncMock())
 
-        with patch("services.topic_discovery.httpx.AsyncClient") as mock_client_cls:
+        with patch("services.topic_sources.devto.httpx.AsyncClient") as mock_client_cls:
             mock_client = AsyncMock()
             mock_client.get = AsyncMock(side_effect=httpx.ConnectError("offline"))
             mock_client.__aenter__ = AsyncMock(return_value=mock_client)
@@ -387,7 +473,8 @@ class TestCategorySearches:
         for cat, queries in CATEGORY_SEARCHES.items():
             assert len(queries) > 0, f"Category {cat} has no queries"
             for q in queries:
-                assert isinstance(q, str) and len(q) > 5
+                assert isinstance(q, str)
+                assert len(q) > 5
 
 
 # ===========================================================================
@@ -396,31 +483,156 @@ class TestCategorySearches:
 
 
 class TestIsNewsOrJunk:
+    # gh#218: _is_news_or_junk is an instance method now (was @staticmethod)
+    # so the regex list can be sourced from app_settings via SiteConfig.
+    # Each test instantiates a TopicDiscovery — the kwargless ctor falls back
+    # to the module singleton, which in tests is unloaded so we get the
+    # hardcoded _NEWS_RE fallback path.
+
+    def _d(self):
+        return TopicDiscovery(AsyncMock())
+
     def test_too_short_title_rejected(self):
-        assert TopicDiscovery._is_news_or_junk("Short title") is True
-        assert TopicDiscovery._is_news_or_junk("AI Tools") is True
+        d = self._d()
+        assert d._is_news_or_junk("Short title") is True
+        assert d._is_news_or_junk("AI Tools") is True
 
     def test_long_title_not_rejected_for_length(self):
-        assert TopicDiscovery._is_news_or_junk(
+        assert self._d()._is_news_or_junk(
             "Building Production-Ready Microservices with Go"
         ) is False
 
     def test_lawsuit_pattern_rejected(self):
         # Real pattern from _NEWS_PATTERNS — "lawsuit" matches
-        assert TopicDiscovery._is_news_or_junk(
+        assert self._d()._is_news_or_junk(
             "Tech Giant Faces Major Lawsuit Over Privacy"
         ) is True
 
     def test_personal_anecdote_pattern_rejected(self):
         # "my experience" is in the news/junk pattern list
-        assert TopicDiscovery._is_news_or_junk(
+        assert self._d()._is_news_or_junk(
             "My experience building a startup from scratch"
         ) is True
 
     def test_merch_pattern_rejected(self):
-        assert TopicDiscovery._is_news_or_junk(
+        assert self._d()._is_news_or_junk(
             "Limited Edition Tech Merch and Sticker Pack"
         ) is True
+
+
+# ===========================================================================
+# gh#218 — DB-backed filter overrides (_resolved_news_re,
+# _resolved_category_searches)
+# ===========================================================================
+
+
+class _FakeSiteConfig:
+    """Minimal SiteConfig stand-in for gh#218 override tests.
+
+    Only exposes the surface ``TopicDiscovery._resolved_*`` calls reach
+    for: ``get(key, default)`` and ``all()``. Avoids importing the real
+    ``SiteConfig`` class so tests stay decoupled from any Phase H churn
+    on github/main.
+    """
+
+    def __init__(self, values: dict[str, str] | None = None):
+        self._values = values or {}
+
+    def get(self, key: str, default: str = "") -> str:
+        return self._values.get(key, default)
+
+    def all(self) -> dict[str, str]:
+        return dict(self._values)
+
+
+class TestResolvedCategorySearches:
+    def test_empty_falls_back_to_hardcoded(self):
+        sc = _FakeSiteConfig({"topic_discovery_category_searches": "{}"})
+        d = TopicDiscovery(AsyncMock(), site_config=sc)
+        # Empty JSON object -> hardcoded CATEGORY_SEARCHES fallback
+        assert d._resolved_category_searches() is CATEGORY_SEARCHES
+
+    def test_json_override_used(self):
+        sc = _FakeSiteConfig({
+            "topic_discovery_category_searches":
+                '{"gardening": ["heirloom tomato varieties", "compost tea"]}',
+        })
+        d = TopicDiscovery(AsyncMock(), site_config=sc)
+        resolved = d._resolved_category_searches()
+        assert "gardening" in resolved
+        assert resolved["gardening"] == ["heirloom tomato varieties", "compost tea"]
+        # Override replaces, doesn't merge
+        assert "technology" not in resolved
+
+    def test_malformed_json_falls_back(self):
+        sc = _FakeSiteConfig({
+            "topic_discovery_category_searches": "{not valid json",
+        })
+        d = TopicDiscovery(AsyncMock(), site_config=sc)
+        # Bad JSON -> hardcoded fallback, no exception raised
+        assert d._resolved_category_searches() is CATEGORY_SEARCHES
+
+    def test_result_cached_on_instance(self):
+        sc = _FakeSiteConfig({"topic_discovery_category_searches": "{}"})
+        d = TopicDiscovery(AsyncMock(), site_config=sc)
+        first = d._resolved_category_searches()
+        second = d._resolved_category_searches()
+        assert first is second  # cached, not re-parsed
+
+
+class TestResolvedNewsRe:
+    def test_empty_falls_back_to_hardcoded(self):
+        sc = _FakeSiteConfig({"topic_discovery_news_patterns": "[]"})
+        d = TopicDiscovery(AsyncMock(), site_config=sc)
+        # Empty array -> hardcoded _NEWS_RE fallback
+        assert d._resolved_news_re() is TopicDiscovery._NEWS_RE
+
+    def test_json_override_used(self):
+        sc = _FakeSiteConfig({
+            "topic_discovery_news_patterns":
+                r'["\\b(?:foo|bar)\\b"]',
+        })
+        d = TopicDiscovery(AsyncMock(), site_config=sc)
+        compiled = d._resolved_news_re()
+        # Operator's pattern, not the Glad Labs lawsuit/election set
+        assert len(compiled) == 1
+        assert compiled[0].search("things about foo here")
+
+    def test_invalid_regex_skipped(self):
+        # One bad pattern shouldn't break the rest — and shouldn't raise.
+        sc = _FakeSiteConfig({
+            "topic_discovery_news_patterns":
+                r'["[unclosed", "\\b(?:keepme)\\b"]',
+        })
+        d = TopicDiscovery(AsyncMock(), site_config=sc)
+        compiled = d._resolved_news_re()
+        assert len(compiled) == 1
+        assert compiled[0].search("we should keepme out")
+
+    def test_malformed_json_falls_back(self):
+        sc = _FakeSiteConfig({
+            "topic_discovery_news_patterns": "[not valid json",
+        })
+        d = TopicDiscovery(AsyncMock(), site_config=sc)
+        assert d._resolved_news_re() is TopicDiscovery._NEWS_RE
+
+    def test_override_changes_is_news_or_junk_behaviour(self):
+        # With an empty override, lawsuit titles still get rejected
+        sc = _FakeSiteConfig({"topic_discovery_news_patterns": "[]"})
+        d = TopicDiscovery(AsyncMock(), site_config=sc)
+        assert d._is_news_or_junk(
+            "Tech Giant Faces Major Lawsuit Over Privacy"
+        ) is True
+
+        # With a custom override that doesn't include "lawsuit",
+        # the same title should pass (real-estate/legal niche)
+        sc2 = _FakeSiteConfig({
+            "topic_discovery_news_patterns": r'["\\b(?:onlything)\\b"]',
+        })
+        d2 = TopicDiscovery(AsyncMock(), site_config=sc2)
+        assert d2._is_news_or_junk(
+            "Tech Giant Faces Major Lawsuit Over Privacy"
+        ) is False
 
 
 # ===========================================================================
@@ -508,11 +720,15 @@ class TestSearchByCategory:
 # ===========================================================================
 
 
+_ALL_SOURCES = {"knowledge", "codebase", "hackernews", "devto", "web_search"}
+
+
 class TestDiscover:
     @pytest.mark.asyncio
     async def test_combines_sources_and_returns_top_n(self):
         pool = _make_pool()
         d = TopicDiscovery(pool)
+        d._get_enabled_sources = AsyncMock(return_value=_ALL_SOURCES)
 
         # Stub all the source methods
         d._discover_from_knowledge = AsyncMock(return_value=[
@@ -538,6 +754,7 @@ class TestDiscover:
     async def test_filters_brand_irrelevant(self):
         pool = _make_pool()
         d = TopicDiscovery(pool)
+        d._get_enabled_sources = AsyncMock(return_value=_ALL_SOURCES)
 
         d._discover_from_knowledge = AsyncMock(return_value=[
             DiscoveredTopic(title="Best Recipes for Dinner Tonight",
@@ -557,6 +774,7 @@ class TestDiscover:
     async def test_source_exception_does_not_crash(self):
         pool = _make_pool()
         d = TopicDiscovery(pool)
+        d._get_enabled_sources = AsyncMock(return_value=_ALL_SOURCES)
 
         d._discover_from_knowledge = AsyncMock(return_value=[])
         d._scrape_hackernews = AsyncMock(side_effect=RuntimeError("hn down"))
@@ -574,10 +792,23 @@ class TestDiscover:
     async def test_max_topics_cap(self):
         pool = _make_pool()
         d = TopicDiscovery(pool)
+        d._get_enabled_sources = AsyncMock(return_value=_ALL_SOURCES)
 
-        # Generate 10 brand-relevant topics
+        # Generate 10 brand-relevant topics with distinct titles
+        _titles = [
+            "Building Local LLM Inference Pipelines with Ollama",
+            "GPU Memory Management for Deep Learning Workloads",
+            "Self-Hosted AI Content Generation Architecture",
+            "Automated Quality Assurance for Machine Learning Outputs",
+            "Vector Database Performance Benchmarks Compared",
+            "Fine-Tuning Open Source Models on Consumer Hardware",
+            "Prompt Engineering Patterns for Technical Writing",
+            "Running Stable Diffusion Locally on RTX GPUs",
+            "Embedding Search for Knowledge Base Retrieval",
+            "Edge Inference Deployment Strategies for Solo Developers",
+        ]
         many = [
-            DiscoveredTopic(title=f"AI Self-Hosted Topic {i} About LLMs",
+            DiscoveredTopic(title=_titles[i],
                            category="technology", source="brain", source_url="",
                            relevance_score=float(i))
             for i in range(10)
@@ -597,6 +828,7 @@ class TestDiscover:
     async def test_category_filter_applied(self):
         pool = _make_pool()
         d = TopicDiscovery(pool)
+        d._get_enabled_sources = AsyncMock(return_value=_ALL_SOURCES)
 
         d._discover_from_knowledge = AsyncMock(return_value=[
             DiscoveredTopic(title="AI Self-Hosted Pipeline for Solo Devs",

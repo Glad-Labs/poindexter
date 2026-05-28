@@ -26,12 +26,26 @@ Usage:
 
 import json
 import os
+import re as _re_markdown
 import tempfile
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional
+from typing import Any
 
 from services.logger_config import get_logger
-from services.site_config import site_config
+from services.site_config import SiteConfig
+
+# Lifespan-bound SiteConfig; main.py wires this via set_site_config().
+# Defaults to a fresh env-fallback instance until the lifespan setter
+# fires. Tests can either patch this attribute directly or call
+# set_site_config() for explicit wiring.
+site_config: SiteConfig = SiteConfig()
+
+
+def set_site_config(sc: SiteConfig) -> None:
+    """Wire the lifespan-bound SiteConfig instance for this module."""
+    global site_config
+    site_config = sc
+
 
 logger = get_logger(__name__)
 
@@ -65,7 +79,7 @@ async def _upload_json(key: str, data: str, content_type: str = "application/jso
         url = await upload_to_r2(tmp.name, f"{_STATIC_PREFIX}/{key}", content_type)
         return url
     except Exception as e:
-        logger.error("[STATIC_EXPORT] Upload failed for %s: %s", key, e)
+        logger.exception("[STATIC_EXPORT] Upload failed for %s: %s", key, e)
         return None
     finally:
         if tmp and os.path.exists(tmp.name):
@@ -73,32 +87,49 @@ async def _upload_json(key: str, data: str, content_type: str = "application/jso
 
 
 async def _fetch_published_posts(pool, include_content: bool = False) -> list[dict]:
-    """Fetch all published posts, newest first."""
-    content_col = ", content" if include_content else ""
+    """Fetch all published posts, newest first. Includes tag slugs aggregated
+    from the post_tags junction so the static export can populate
+    posts.tags[] (drives frontend /tag/[slug] pages — internal tracker)."""
+    content_col = ", p.content" if include_content else ""
     async with pool.acquire() as conn:
         rows = await conn.fetch(f"""
-            SELECT id, title, slug, excerpt, featured_image_url, cover_image_url,
-                   author_id, category_id, status, seo_title, seo_description,
-                   seo_keywords, published_at, created_at, updated_at
+            SELECT p.id, p.title, p.slug, p.excerpt, p.featured_image_url, p.cover_image_url,
+                   p.author_id, p.category_id, p.status, p.seo_title, p.seo_description,
+                   p.seo_keywords, p.published_at, p.created_at, p.updated_at,
+                   p.distributed_at,
+                   COALESCE(
+                       ARRAY_AGG(t.slug ORDER BY t.slug) FILTER (WHERE t.slug IS NOT NULL),
+                       ARRAY[]::text[]
+                   ) AS tags
                    {content_col}
-            FROM posts
-            WHERE status = 'published'
-              AND (published_at IS NULL OR published_at <= NOW())
-            ORDER BY published_at DESC NULLS LAST
-        """)
+            FROM posts p
+            LEFT JOIN post_tags pt ON pt.post_id = p.id
+            LEFT JOIN tags t ON t.id = pt.tag_id
+            WHERE p.status = 'published'
+              AND (p.published_at IS NULL OR p.published_at <= NOW())
+            GROUP BY p.id
+            ORDER BY p.published_at DESC NULLS LAST
+        """)  # nosec B608  # content_col is one of two hardcoded literals (", p.content" or "")
     return [dict(r) for r in rows]
 
 
 async def _fetch_post_by_slug(pool, slug: str) -> dict | None:
-    """Fetch a single post by slug with full content."""
+    """Fetch a single post by slug with full content + tag slugs (internal tracker)."""
     async with pool.acquire() as conn:
         row = await conn.fetchrow("""
-            SELECT id, title, slug, content, excerpt, featured_image_url,
-                   cover_image_url, author_id, category_id, status,
-                   seo_title, seo_description, seo_keywords,
-                   published_at, created_at, updated_at
-            FROM posts
-            WHERE slug = $1 AND status = 'published'
+            SELECT p.id, p.title, p.slug, p.content, p.excerpt, p.featured_image_url,
+                   p.cover_image_url, p.author_id, p.category_id, p.status,
+                   p.seo_title, p.seo_description, p.seo_keywords,
+                   p.published_at, p.created_at, p.updated_at,
+                   COALESCE(
+                       ARRAY_AGG(t.slug ORDER BY t.slug) FILTER (WHERE t.slug IS NOT NULL),
+                       ARRAY[]::text[]
+                   ) AS tags
+            FROM posts p
+            LEFT JOIN post_tags pt ON pt.post_id = p.id
+            LEFT JOIN tags t ON t.id = pt.tag_id
+            WHERE p.slug = $1 AND p.status = 'published'
+            GROUP BY p.id
         """, slug)
     return dict(row) if row else None
 
@@ -134,19 +165,41 @@ def _post_summary(post: dict) -> dict:
         "seo_title": post.get("seo_title"),
         "seo_description": post.get("seo_description"),
         "seo_keywords": post.get("seo_keywords"),
+        "tags": list(post.get("tags") or []),
         "published_at": post["published_at"].isoformat() if post.get("published_at") else None,
         "created_at": post["created_at"].isoformat() if post.get("created_at") else None,
         "updated_at": post["updated_at"].isoformat() if post.get("updated_at") else None,
+        "distributed_at": post["distributed_at"].isoformat() if post.get("distributed_at") else None,
     }
 
 
+# Cheap heuristic: any of these markers means the content has markdown
+# that MUST be converted even when the first character is `<` (a leading
+# <img> tag followed by markdown body was shipping raw `##` / `**` to
+# the frontend — #198 follow-up).
+_MARKDOWN_MARKER_RE = _re_markdown.compile(
+    r"(?m)(?:"
+    r"^\#{1,6}\s"              # headers
+    r"|\*\*[^*\n]{1,200}\*\*"   # bold
+    r"|```"                     # code fence
+    r"|^\s*[-*+]\s+\w"          # bulleted list
+    r"|\[[^\]]+\]\([^)]+\)"    # markdown link
+    r")"
+)
+
+
 def _markdown_to_html(content: str) -> str:
-    """Convert markdown content to HTML for static export."""
+    """Convert markdown content to HTML for static export.
+
+    Converts mixed content (leading HTML + markdown body) correctly —
+    python-markdown passes HTML tags through unmodified. Only bypasses
+    conversion when the content is pure HTML with no markdown markers.
+    """
     if not content:
         return ""
     stripped = content.strip()
-    # If already HTML, return as-is
-    if stripped.startswith("<") and not stripped.startswith("<!["):
+    # Only skip when the content has NO markdown markers anywhere.
+    if stripped.startswith("<") and not _MARKDOWN_MARKER_RE.search(stripped):
         return content
     try:
         import markdown as md
@@ -168,9 +221,24 @@ def _post_full(post: dict) -> dict:
 
 
 def _build_json_feed(posts: list[dict], site_url: str, site_title: str) -> dict:
-    """Build a JSON Feed 1.1 compliant feed."""
+    """Build a JSON Feed 1.1 compliant feed.
+
+    Only includes posts with distributed_at set AND published after the
+    feed cutoff (2026-04-12). Originally introduced to stop the legacy
+    dlvr.it RSS bridge from re-distributing old/migrated posts; kept in
+    place after GH-36 so any remaining RSS consumers (and our own direct
+    Bluesky / Mastodon adapters) don't see historical content as "new".
+    """
+    from datetime import datetime, timezone
+    FEED_CUTOFF = datetime(2026, 4, 12, tzinfo=timezone.utc)
+    feed_posts = [
+        p for p in posts
+        if p.get("distributed_at")
+        and p.get("published_at")
+        and p["published_at"] >= FEED_CUTOFF
+    ]
     items = []
-    for post in posts[:50]:
+    for post in feed_posts[:50]:
         item = {
             "id": f"{site_url}/posts/{post['slug']}",
             "url": f"{site_url}/posts/{post['slug']}",

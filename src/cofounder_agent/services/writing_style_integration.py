@@ -13,7 +13,7 @@ and content generation (Phase 3.3).
 """
 
 import re
-from typing import Any, Dict, Optional
+from typing import Any
 
 from services.database_service import DatabaseService
 from services.logger_config import get_logger
@@ -350,7 +350,7 @@ class WritingStyleIntegrationService:
 
         except Exception as e:
             logger.error("[_verify_style_match] Error verifying style match: %s", e, exc_info=True)
-            return {"matched": False, "reason": f"Verification error: {str(e)}"}
+            return {"matched": False, "reason": f"Verification error: {e!s}"}
 
     @staticmethod
     def _compare_analyses(

@@ -6,13 +6,79 @@ Tests DatabaseService: initialization (requires DATABASE_URL), delegation patter
 and a representative cross-section of all 5 module domains.
 
 DB connections are never actually made — asyncpg.create_pool is always mocked.
+
+Issue #169: the bootstrap-resolution tests below previously skipped behind
+``pytest.mark.skipif(not _has_brain_module())`` because they imported
+``brain.bootstrap`` directly. That hid the production fail-loud path
+(``DATABASE_URL`` unset + bootstrap.toml typo → silent ``None`` pool +
+later deref). The tests now stub ``brain.bootstrap`` via ``sys.modules``
+so they exercise the production code path unconditionally.
 """
 
+import sys
+from importlib.util import find_spec
+from types import ModuleType
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
 from services.database_service import DatabaseService
+
+
+def _has_brain_module() -> bool:
+    return find_spec("brain.bootstrap") is not None
+
+
+def _ensure_brain_bootstrap_stub(monkeypatch) -> ModuleType:
+    """Guarantee ``brain.bootstrap`` is importable for the duration of a test.
+
+    On dev hosts the real module is on the path. In Docker test contexts
+    the brain mount is absent — install a stdlib-only stub so the
+    production code path that does ``from brain.bootstrap import ...``
+    inside ``DatabaseService.__init__`` exercises real behavior instead
+    of silently skipping. The stub is unregistered on test teardown by
+    the ``monkeypatch`` fixture.
+    """
+    if _has_brain_module():
+        # Real module is present; tests can monkeypatch its attributes
+        # directly. Return it so callers can patch BOOTSTRAP_FILE.
+        import brain.bootstrap as _real_boot
+        return _real_boot
+
+    # Build a stand-in package + submodule pair that mimics the public
+    # surface DatabaseService imports.
+    from pathlib import Path
+
+    brain_pkg = ModuleType("brain")
+    brain_pkg.__path__ = []  # mark as a package so importlib is happy
+
+    bootstrap_mod = ModuleType("brain.bootstrap")
+    bootstrap_mod.BOOTSTRAP_DIR = Path("/nonexistent")
+    bootstrap_mod.BOOTSTRAP_FILE = Path("/nonexistent/bootstrap.toml")
+
+    def _resolve_database_url(*, explicit: str | None = None) -> str | None:
+        if explicit:
+            return explicit
+        for var in ("DATABASE_URL", "LOCAL_DATABASE_URL", "POINDEXTER_MEMORY_DSN"):
+            import os as _os
+            v = (_os.getenv(var) or "").strip()
+            if v:
+                return v
+        return None
+
+    def _require_database_url(*, explicit: str | None = None, source: str = "unknown") -> str:
+        url = _resolve_database_url(explicit=explicit)
+        if url:
+            return url
+        # Match the real require_database_url contract: notify + sys.exit(2).
+        raise SystemExit(2)
+
+    bootstrap_mod.resolve_database_url = _resolve_database_url
+    bootstrap_mod.require_database_url = _require_database_url
+
+    monkeypatch.setitem(sys.modules, "brain", brain_pkg)
+    monkeypatch.setitem(sys.modules, "brain.bootstrap", bootstrap_mod)
+    return bootstrap_mod
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -51,14 +117,39 @@ class TestDatabaseServiceInit:
         assert svc.database_url == "postgresql://user:pass@host:5432/db"
 
     def test_reads_database_url_env_var(self, monkeypatch):
+        """#198: when bootstrap.toml has no URL, fall back to env var.
+
+        #169 follow-up: this test used to ``skipif`` when brain.bootstrap
+        was not importable (Docker context). Now uses
+        ``_ensure_brain_bootstrap_stub`` so it always exercises the
+        production resolution path.
+        """
+        _boot = _ensure_brain_bootstrap_stub(monkeypatch)
+        monkeypatch.setattr(_boot, "BOOTSTRAP_FILE", _boot.BOOTSTRAP_DIR / "nonexistent.toml")
         monkeypatch.setenv("DATABASE_URL", "postgresql://env:env@host/envdb")
         svc = DatabaseService()
         assert svc.database_url == "postgresql://env:env@host/envdb"
 
     def test_raises_when_no_url(self, monkeypatch):
-        monkeypatch.delenv("DATABASE_URL", raising=False)
-        with pytest.raises(ValueError, match="DATABASE_URL"):
-            DatabaseService()
+        """#198 + #169: with bootstrap.toml missing AND env vars unset,
+        the constructor must fail loud — never silently leave ``self.pool``
+        as None for a downstream caller to dereference.
+
+        Production calls ``brain.bootstrap.require_database_url`` which
+        notifies the operator (Telegram → Discord → alerts.log) then
+        ``sys.exit(2)``. The ``SystemExit`` surfaces here.
+        """
+        _boot = _ensure_brain_bootstrap_stub(monkeypatch)
+        monkeypatch.setattr(_boot, "BOOTSTRAP_FILE", _boot.BOOTSTRAP_DIR / "nonexistent.toml")
+        for var in ("DATABASE_URL", "LOCAL_DATABASE_URL", "POINDEXTER_MEMORY_DSN"):
+            monkeypatch.delenv(var, raising=False)
+        # ``require_database_url`` raises SystemExit(2) after notifying
+        # the operator. Patch the operator notifier so the test does not
+        # try to hit Telegram/Discord during the run.
+        with patch("brain.operator_notifier.notify_operator", create=True):
+            with pytest.raises(SystemExit) as excinfo:
+                DatabaseService()
+        assert excinfo.value.code == 2
 
     def test_pool_starts_as_none(self):
         svc = make_service()
@@ -100,6 +191,84 @@ class TestDatabaseServiceLifecycle:
         MockContent.assert_called_once_with(mock_pool)
         MockAdmin.assert_called_once_with(mock_pool)
         MockWS.assert_called_once_with(mock_pool)
+
+    @pytest.mark.asyncio
+    async def test_pool_sizes_read_from_app_settings(self):
+        """GH-92: database_pool_min_size / database_pool_max_size come from
+        app_settings via site_config — never hardcoded, never from raw env.
+        Set an app_settings value and prove asyncpg.create_pool receives it."""
+        svc = make_service()
+        mock_pool = AsyncMock()
+        # Capture every asyncpg.create_pool call. ``initialize()`` may
+        # provision a second (local) pool when ``LOCAL_DATABASE_URL`` is
+        # set in the developer environment, which uses different size
+        # settings — recording all calls and asserting against the first
+        # (the primary pool) keeps the test stable across environments.
+        all_calls: list[dict] = []
+
+        async def _capture_create_pool(*args, **kwargs):
+            all_calls.append(kwargs)
+            return mock_pool
+
+        # Build a SiteConfig-like stub that returns app_settings values.
+        fake_site_config = MagicMock()
+        fake_site_config.get = MagicMock(
+            side_effect=lambda key, default=None: {
+                "database_pool_min_size": "3",
+                "database_pool_max_size": "42",
+            }.get(key, default)
+        )
+
+        with patch("asyncpg.create_pool", new=_capture_create_pool), patch(
+            "services.database_service.site_config", fake_site_config
+        ), patch("services.database_service.UsersDatabase"), patch(
+            "services.database_service.TasksDatabase"
+        ), patch("services.database_service.ContentDatabase"), patch(
+            "services.database_service.AdminDatabase"
+        ), patch("services.database_service.WritingStyleDatabase"):
+            await svc.initialize()
+
+        assert all_calls, "asyncpg.create_pool was never called"
+        primary_kwargs = all_calls[0]
+        assert primary_kwargs["min_size"] == 3
+        assert primary_kwargs["max_size"] == 42
+        # Confirm both keys were consulted.
+        consulted = {call.args[0] for call in fake_site_config.get.call_args_list}
+        assert "database_pool_min_size" in consulted
+        assert "database_pool_max_size" in consulted
+
+    @pytest.mark.asyncio
+    async def test_pool_min_size_defaults_are_small(self):
+        """GH-92: in the absence of an app_settings override, default
+        ``min_size`` must stay ≤ 5 — oversized pools reserve connections
+        against ``max_connections`` even when the worker is idle, which
+        is the exact exhaustion pattern GH-92 fixed."""
+        svc = make_service()
+        mock_pool = AsyncMock()
+        created_kwargs: dict = {}
+
+        async def _capture_create_pool(*args, **kwargs):
+            created_kwargs.update(kwargs)
+            return mock_pool
+
+        # site_config.get with no app_settings value falls through to default.
+        fake_site_config = MagicMock()
+        fake_site_config.get = MagicMock(side_effect=lambda key, default=None: default)
+
+        with patch("asyncpg.create_pool", new=_capture_create_pool), patch(
+            "services.database_service.site_config", fake_site_config
+        ), patch("services.database_service.UsersDatabase"), patch(
+            "services.database_service.TasksDatabase"
+        ), patch("services.database_service.ContentDatabase"), patch(
+            "services.database_service.AdminDatabase"
+        ), patch("services.database_service.WritingStyleDatabase"):
+            await svc.initialize()
+
+        # Dev default is 2; prod default is 5. Either way ≤ 5.
+        assert created_kwargs["min_size"] <= 5, (
+            f"min_size={created_kwargs['min_size']} is too large — GH-92 "
+            "requires pre-warmed connections stay small"
+        )
 
     @pytest.mark.asyncio
     async def test_close_calls_pool_close(self):
@@ -211,7 +380,7 @@ class TestTaskDelegation:
         mocks["tasks"].get_tasks_paginated = AsyncMock(
             return_value={"tasks": [], "total": 0, "offset": 0, "limit": 20}
         )
-        result = await svc.get_tasks_paginated(offset=0, limit=20, status="pending")
+        await svc.get_tasks_paginated(offset=0, limit=20, status="pending")
         mocks["tasks"].get_tasks_paginated.assert_awaited_once_with(0, 20, "pending", None, None)
 
     @pytest.mark.asyncio
@@ -245,7 +414,7 @@ class TestContentDelegation:
         svc = make_service()
         mocks = _attach_mock_modules(svc)
         mocks["content"].get_post_by_slug = AsyncMock(return_value={"slug": "my-post"})
-        result = await svc.get_post_by_slug("my-post")
+        await svc.get_post_by_slug("my-post")
         mocks["content"].get_post_by_slug.assert_awaited_once_with("my-post")
 
     @pytest.mark.asyncio
@@ -253,7 +422,7 @@ class TestContentDelegation:
         svc = make_service()
         mocks = _attach_mock_modules(svc)
         mocks["content"].get_metrics = AsyncMock(return_value={"total_posts": 10})
-        result = await svc.get_metrics()
+        await svc.get_metrics()
         mocks["content"].get_metrics.assert_awaited_once()
 
 
@@ -287,7 +456,7 @@ class TestAdminDelegation:
         svc = make_service()
         mocks = _attach_mock_modules(svc)
         mocks["admin"].get_setting = AsyncMock(return_value={"key": "theme", "value": "dark"})
-        result = await svc.get_setting("theme")
+        await svc.get_setting("theme")
         mocks["admin"].get_setting.assert_awaited_once_with("theme")
 
     @pytest.mark.asyncio

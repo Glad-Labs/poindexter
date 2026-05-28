@@ -2,6 +2,372 @@
 
 ## Unreleased
 
+## [0.13.1](https://github.com/Glad-Labs/poindexter/compare/v0.13.0...v0.13.1) (2026-05-27)
+
+### Bug Fixes
+
+- **dev_diary:** strip private-repo URLs from compositor output ([#631](https://github.com/Glad-Labs/poindexter/issues/631))
+- **writer:** unwrap markdown-fenced JSON envelopes + recognize "body" key ([#632](https://github.com/Glad-Labs/poindexter/issues/632))
+
+## [0.13.0](https://github.com/Glad-Labs/poindexter/compare/v0.12.0...v0.13.0) (2026-05-27)
+
+### Features
+
+- **brain:** operator_url_probe writes audit_log row on success ([#245](https://github.com/Glad-Labs/poindexter/issues/245)) ([#620](https://github.com/Glad-Labs/poindexter/issues/620))
+- **brain:** per-cycle heartbeat audit_log row ([#605](https://github.com/Glad-Labs/poindexter/issues/605))
+- **brain:** probe for stuck Prefect content_generation flow runs ([#580](https://github.com/Glad-Labs/poindexter/issues/580))
+- **brain:** success-path audit_log rows in 3 remaining silent probes ([#250](https://github.com/Glad-Labs/poindexter/issues/250)) ([#621](https://github.com/Glad-Labs/poindexter/issues/621))
+- **brain:** wire gpu_temperature_high_threshold_c app_setting to probe ([#236](https://github.com/Glad-Labs/poindexter/issues/236)) ([#614](https://github.com/Glad-Labs/poindexter/issues/614))
+- **modules:** wire register_probes via BrainProbeRegistry (closes [#239](https://github.com/Glad-Labs/poindexter/issues/239)) ([#611](https://github.com/Glad-Labs/poindexter/issues/611))
+- **observability:** scheduled-publish queue panels + wire publish-at CLI ([#574](https://github.com/Glad-Labs/poindexter/issues/574))
+
+### Bug Fixes
+
+- **brain:** COPY new prefect_stuck_flow_probe.py into the brain image ([#581](https://github.com/Glad-Labs/poindexter/issues/581))
+- **brain:** silence openclaw_gateway_url probe pending upstream fix ([#594](https://github.com/Glad-Labs/poindexter/issues/594)) ([#600](https://github.com/Glad-Labs/poindexter/issues/600))
+- **ci:** leak guard catches multi-line VALUES tuples + 2 stragglers ([#243](https://github.com/Glad-Labs/poindexter/issues/243)) ([#619](https://github.com/Glad-Labs/poindexter/issues/619))
+- **cli:** LATERAL-join pipeline_versions so approve-batch --filter quality_score works ([#592](https://github.com/Glad-Labs/poindexter/issues/592))
+- **cost-guard:** AnthropicProvider warns when db_service missing ([#244](https://github.com/Glad-Labs/poindexter/issues/244)) ([#618](https://github.com/Glad-Labs/poindexter/issues/618))
+- **cost-guard:** refuse paid base_url in OpenAICompatProvider by default ([#615](https://github.com/Glad-Labs/poindexter/issues/615))
+- **db-backup:** re-checkout backup script with LF + lint shell scripts for CRLF ([#590](https://github.com/Glad-Labs/poindexter/issues/590))
+- **grafana-alert:** Ollama Unresponsive should query inference rows, not local_compute ([#578](https://github.com/Glad-Labs/poindexter/issues/578))
+- **images:** recognise bold-text pseudo-headings as section anchors ([#599](https://github.com/Glad-Labs/poindexter/issues/599))
+- **integrations:** restore set_site_config/get_site_config in shared_context ([#591](https://github.com/Glad-Labs/poindexter/issues/591))
+- **mcp:** console logging goes to stderr so MCP stdio JSON-RPC stays clean ([#627](https://github.com/Glad-Labs/poindexter/issues/627))
+- Prefect flow crash strands pipeline_tasks + sweep targets defunct view ([#253](https://github.com/Glad-Labs/poindexter/issues/253)) ([#626](https://github.com/Glad-Labs/poindexter/issues/626))
+- **prefect:** pin server + client to 3.6.29 (kills 2-day silent outage) ([#628](https://github.com/Glad-Labs/poindexter/issues/628))
+- **prompts:** demand real ## H2 markdown headings in writer output ([#602](https://github.com/Glad-Labs/poindexter/issues/602))
+- **prompts:** migrate 3 inline prompts to UnifiedPromptManager ([#237](https://github.com/Glad-Labs/poindexter/issues/237)) ([#612](https://github.com/Glad-Labs/poindexter/issues/612))
+- **prompts:** migrate 4 more inline prompts to UnifiedPromptManager (cycle-4) ([#617](https://github.com/Glad-Labs/poindexter/issues/617))
+- **public-mirror:** strip 43 dead gitea# refs + add LEAK_GUARD pattern ([#586](https://github.com/Glad-Labs/poindexter/issues/586))
+- **public-site:** defend lib/logger.js from Next.js 16 bundler trace ([#582](https://github.com/Glad-Labs/poindexter/issues/582))
+- **public-site:** migrate globals.css to Tailwind v4 [@import](https://github.com/import) + [@config](https://github.com/config) ([#585](https://github.com/Glad-Labs/poindexter/issues/585))
+- **public-site:** migrate PostCSS to Tailwind v4 (@tailwindcss/postcss) ([#584](https://github.com/Glad-Labs/poindexter/issues/584))
+- **publish:** auto_publish gate niche-leak + cost_guard key rename ([#598](https://github.com/Glad-Labs/poindexter/issues/598))
+- **publish:** wire approve→posts.status='approved' bridge for schedule batch ([#595](https://github.com/Glad-Labs/poindexter/issues/595))
+- **qa:** wire DeepEval g_eval + faithfulness to OllamaModel judge ([#601](https://github.com/Glad-Labs/poindexter/issues/601))
+- **schemas:** widen PostResponse.status Literal to full lifecycle ([#596](https://github.com/Glad-Labs/poindexter/issues/596))
+- **security:** close public-mirror operator-name leaks — 2026-05-27 audit
+- **security:** gate paid LiteLLM endpoints behind allow_paid_base_url (cycle-5 [#251](https://github.com/Glad-Labs/poindexter/issues/251)) ([#623](https://github.com/Glad-Labs/poindexter/issues/623))
+- **seeds:** repoint video_server_url at wan-server (:9840), not retired :9837 ([#593](https://github.com/Glad-Labs/poindexter/issues/593))
+- **seeds:** zero plugin*job_last_run*\* baseline epochs (fresh-install footgun) ([#587](https://github.com/Glad-Labs/poindexter/issues/587))
+- **smart_monitor:** downgrade smartctl-missing to info, drop operator page ([#588](https://github.com/Glad-Labs/poindexter/issues/588))
+- **stages:** pool reuse + seed sdxl_enabled / daily_spend_limit_usd ([#606](https://github.com/Glad-Labs/poindexter/issues/606))
+- **stages:** SDXL gate ignores stale local-diffusers flag ([#603](https://github.com/Glad-Labs/poindexter/issues/603))
+- **tempo:** enable local-blocks processor for TraceQL metric queries ([#630](https://github.com/Glad-Labs/poindexter/issues/630))
+- **triage:** swap brain triage off thinking-mode model + strip &lt;think&gt; ([#583](https://github.com/Glad-Labs/poindexter/issues/583))
+
+## [0.12.0](https://github.com/Glad-Labs/poindexter/compare/v0.11.0...v0.12.0) (2026-05-25)
+
+### Features
+
+- **config:** make crawler User-Agent + gate-alert site URL configurable (poindexter[#485](https://github.com/Glad-Labs/poindexter/issues/485) follow-up) ([#542](https://github.com/Glad-Labs/poindexter/issues/542))
+- **docs:** nightly auto-sync of source-truth stats in CLAUDE.md ([#555](https://github.com/Glad-Labs/poindexter/issues/555))
+- **observability:** surface GlitchTip backlog on System Health + lower alert threshold ([#548](https://github.com/Glad-Labs/poindexter/issues/548))
+- **voice-agent:** lift voice_agent_pr_repos into app_settings (poindexter[#485](https://github.com/Glad-Labs/poindexter/issues/485) follow-up) ([#541](https://github.com/Glad-Labs/poindexter/issues/541))
+
+### Bug Fixes
+
+- **brain:** silent_alerter probe ignores warning-severity probes (false-alarm fix) ([#553](https://github.com/Glad-Labs/poindexter/issues/553))
+- **brain:** skip openclaw auto-restart when running in Docker ([#562](https://github.com/Glad-Labs/poindexter/issues/562))
+- **deepeval:** align \_resolve_judge_model with ragas loud-failure shape (Glad-Labs/poindexter[#455](https://github.com/Glad-Labs/poindexter/issues/455)) ([#552](https://github.com/Glad-Labs/poindexter/issues/552))
+- **deps:** bump langchain-openai to 1.2 (closes CVE-2026-41488) + triage 5 stuck deps ([#554](https://github.com/Glad-Labs/poindexter/issues/554))
+- **public-mirror:** genericise operator-specific seeds + extend leak guard ([#559](https://github.com/Glad-Labs/poindexter/issues/559))
+- **qa:** make multi_model_qa threshold reads loud on bad DB values (closes Glad-Labs/poindexter[#455](https://github.com/Glad-Labs/poindexter/issues/455) Phase 1) ([#561](https://github.com/Glad-Labs/poindexter/issues/561))
+- **qa:** scrub re-introduced placeholders from QA-rewriter output ([#563](https://github.com/Glad-Labs/poindexter/issues/563))
+- **security:** close 4 real CodeQL findings (ReDoS / tag-strip / URL substring) ([#547](https://github.com/Glad-Labs/poindexter/issues/547))
+- **security:** strict &lt;script&gt;/&lt;iframe&gt; end-tag match (CodeQL py/bad-tag-filter [#152](https://github.com/Glad-Labs/poindexter/issues/152)) ([#549](https://github.com/Glad-Labs/poindexter/issues/549))
+- **sync:** allowlist skip-list files in the leak guard (poindexter sync was failing) ([#539](https://github.com/Glad-Labs/poindexter/issues/539))
+- **sync:** skip-list for files with literal Glad-Labs/poindexter references ([#538](https://github.com/Glad-Labs/poindexter/issues/538))
+- **sync:** strip .github/dependabot.yml from the public mirror ([#536](https://github.com/Glad-Labs/poindexter/issues/536))
+- **test:** skip finance-route test when private FinanceModule is stripped ([#540](https://github.com/Glad-Labs/poindexter/issues/540))
+- **topic-sources:** re-wire analyze_topic_gaps → brain_knowledge so KnowledgeSource has input ([#543](https://github.com/Glad-Labs/poindexter/issues/543))
+
+## [0.11.0](https://github.com/Glad-Labs/poindexter/compare/v0.10.1...v0.11.0) (2026-05-22)
+
+### Features
+
+- **schemas:** add typed-Record layer for top SQL helpers ([#201](https://github.com/Glad-Labs/poindexter/issues/201)) ([#527](https://github.com/Glad-Labs/poindexter/issues/527))
+
+### Bug Fixes
+
+- **dev_diary:** corrective pass — strip autolink-style &lt;url&gt; private refs ([#520](https://github.com/Glad-Labs/poindexter/issues/520))
+- **dev_diary:** final corrective — strip inline-markdown-link refs ([#521](https://github.com/Glad-Labs/poindexter/issues/521))
+- **dev_diary:** replace private glad-labs-stack URLs with public poindexter pointer ([#192](https://github.com/Glad-Labs/poindexter/issues/192)) ([#519](https://github.com/Glad-Labs/poindexter/issues/519))
+- **discord_ops:** resolve webhook URL via secret_key_ref so app_settings rotation propagates ([#515](https://github.com/Glad-Labs/poindexter/issues/515))
+- **grafana-alert:** Content Quality Drop should measure published-only avg ([#523](https://github.com/Glad-Labs/poindexter/issues/523))
+- **health:** expose migrations block in /api/health (closes brain misdiagnosis pattern) ([#526](https://github.com/Glad-Labs/poindexter/issues/526))
+- **media_assets:** persist task_id at insert + back-stamp post_id after publish ([#517](https://github.com/Glad-Labs/poindexter/issues/517))
+- **migration 20260520_140806:** relax outbound-URL constraint to allow secret_key_ref ([#516](https://github.com/Glad-Labs/poindexter/issues/516))
+- **notify_operator:** fall back to lifespan SiteConfig when caller passes None ([#514](https://github.com/Glad-Labs/poindexter/issues/514))
+- **observability:** gate sentry-sdk debug logging on explicit setting (~290k false-positive errors/24h) ([#512](https://github.com/Glad-Labs/poindexter/issues/512))
+- **prompts:** migrate firefighter ops triage prompt to UnifiedPromptManager (poindexter[#485](https://github.com/Glad-Labs/poindexter/issues/485)) ([#531](https://github.com/Glad-Labs/poindexter/issues/531))
+- **prompts:** migrate script_for_video.py LLM prompts to UnifiedPromptManager (poindexter[#485](https://github.com/Glad-Labs/poindexter/issues/485) Batch 5) ([#530](https://github.com/Glad-Labs/poindexter/issues/530))
+- **silent-defaults:** gpu_scheduler config-fetch helpers emit findings on SiteConfig failure (poindexter[#485](https://github.com/Glad-Labs/poindexter/issues/485)) ([#529](https://github.com/Glad-Labs/poindexter/issues/529))
+- **silent-defaults:** remove hardcoded glm-4.7-5090:latest model fallbacks (poindexter[#485](https://github.com/Glad-Labs/poindexter/issues/485)) ([#528](https://github.com/Glad-Labs/poindexter/issues/528))
+- **video_service:** derive container path prefix dynamically (closes [#198](https://github.com/Glad-Labs/poindexter/issues/198) — actual root cause) ([#518](https://github.com/Glad-Labs/poindexter/issues/518))
+- **video_service:** handle SDXL JSON response in slideshow path ([#522](https://github.com/Glad-Labs/poindexter/issues/522))
+
+## [0.10.1](https://github.com/Glad-Labs/poindexter/compare/v0.10.0...v0.10.1) (2026-05-20)
+
+### Bug Fixes
+
+- **content_db:** cast post_tags.tag_id to uuid[], not text[] (finding [#197](https://github.com/Glad-Labs/poindexter/issues/197)) ([#509](https://github.com/Glad-Labs/poindexter/issues/509))
+- **jobs:** media_reconciliation filters on media_to_generate, not slug prefix ([#195](https://github.com/Glad-Labs/poindexter/issues/195)) ([#508](https://github.com/Glad-Labs/poindexter/issues/508))
+- **publish:** gate sections 11b/c/d on media_to_generate (finding [#196](https://github.com/Glad-Labs/poindexter/issues/196)) ([#510](https://github.com/Glad-Labs/poindexter/issues/510))
+- **sync:** redact private-key CHANGELOG.md lines so release-please doesn't wedge mirror ([#506](https://github.com/Glad-Labs/poindexter/issues/506))
+
+## [0.10.0](https://github.com/Glad-Labs/poindexter/compare/v0.9.0...v0.10.0) (2026-05-20)
+
+### Features
+
+- **boot:** wire per-module migrations into startup ([#490](https://github.com/Glad-Labs/poindexter/issues/490) phase 2)
+- **brain:** re-add Anthropic to external-services watcher
+- **db:** module_schema_migrations table ([#490](https://github.com/Glad-Labs/poindexter/issues/490) phase 2)
+- **finance:** F2 — DB schema + hourly Mercury polling job
+- **langgraph:** default template_runner_use_postgres_checkpointer=true
+- **modules:** ContentModule skeleton — first concrete Module v1 ([#490](https://github.com/Glad-Labs/poindexter/issues/490) phase 3-lite)
+- **modules:** FinanceModule F1 — Mercury read-only bank integration
+- **observability:** default enable_tracing=true ([#409](https://github.com/Glad-Labs/poindexter/issues/409))
+- **observability:** route writer pipeline through dispatcher for Langfuse traces ([#407](https://github.com/Glad-Labs/poindexter/issues/407)) ([#433](https://github.com/Glad-Labs/poindexter/issues/433))
+- **plugins:** add Module Protocol + ModuleManifest dataclass ([#490](https://github.com/Glad-Labs/poindexter/issues/490) phase 1)
+- **plugins:** get_modules() registry accessor + manifest validation ([#490](https://github.com/Glad-Labs/poindexter/issues/490) phase 1)
+- **plugins:** per-module migration runner ([#490](https://github.com/Glad-Labs/poindexter/issues/490) phase 2)
+- **podcast/video:** make RSS feeds Spotify-submittable ([#475](https://github.com/Glad-Labs/poindexter/issues/475))
+- **qa-rails:** wire Ragas score → audit_log + Grafana panels
+- **routes:** Module v1 route auto-discovery in register_all_routes ([#490](https://github.com/Glad-Labs/poindexter/issues/490) phase 4-lite)
+
+### Bug Fixes
+
+- **alertmanager:** coerce ISO timestamps + escalate insert failures
+- **backfill:** exclude dev_diary from podcast + video backfill sweeps ([#481](https://github.com/Glad-Labs/poindexter/issues/481))
+- backup-visibility bind mount + Grafana folder UID setting
+- **brain:** bump alert dedup window 30→120m for Grafana 1h repeat_interval (closes [#499](https://github.com/Glad-Labs/poindexter/issues/499)) ([#503](https://github.com/Glad-Labs/poindexter/issues/503))
+- **brain:** decrypt discord_ops_webhook_url in alert_dispatcher
+- **brain:** decrypt grafana_api_token via secret_reader in alert_sync
+- **brain:** hydrate operator_notifier env vars from app_settings at startup ([#485](https://github.com/Glad-Labs/poindexter/issues/485))
+- **brain:** mcp_http_probe kill-switch fails closed on uncertain read (closes Glad-Labs/poindexter[#468](https://github.com/Glad-Labs/poindexter/issues/468)) ([#478](https://github.com/Glad-Labs/poindexter/issues/478))
+- **brain:** pre-check container existence before docker restart
+- **brain:** skip mcp_http + voice_join in operator_url_probe (finding [#188](https://github.com/Glad-Labs/poindexter/issues/188)) ([#498](https://github.com/Glad-Labs/poindexter/issues/498))
+- business_probes Grafana token + Mercury upsert new-vs-update counter
+- **cli:** decrypt is_secret=true rows in experiments + setup --check
+- **cli:** dev-diary trigger — load POINDEXTER_SECRET_KEY + drop dead singleton
+- **dependabot:** use 'development' (not 'dev') for dependency-type
+- four schema/dependency bugs surfaced by the post-audit health check
+- **grafana:** use OAuth JWT for webhook auth ([#2](https://github.com/Glad-Labs/poindexter/issues/2) re-attempt) ([#497](https://github.com/Glad-Labs/poindexter/issues/497))
+- **jobs:** decrypt discord_ops_webhook_url in morning_brief
+- **media:** per-niche media policy via niches.default_media_to_generate ([#482](https://github.com/Glad-Labs/poindexter/issues/482))
+- **notifier:** gate Telegram routing on severity to stop warning-level spam ([#496](https://github.com/Glad-Labs/poindexter/issues/496))
+- **observability:** correct OTLP endpoint + tighten boot audit ([#505](https://github.com/Glad-Labs/poindexter/issues/505))
+- **observability:** wire OTel + Langfuse in prefect-worker process ([#486](https://github.com/Glad-Labs/poindexter/issues/486))
+- **pipeline:** explicit writer-model unload before SDXL phase to avoid 24GB-card OOM ([#488](https://github.com/Glad-Labs/poindexter/issues/488))
+- **pipeline:** populate posts.featured_image_data dead seam ([#495](https://github.com/Glad-Labs/poindexter/issues/495))
+- **pipeline:** resolve template_slug via niches -&gt; app_settings on task create (finding [#3](https://github.com/Glad-Labs/poindexter/issues/3)) ([#489](https://github.com/Glad-Labs/poindexter/issues/489))
+- **plugins:** register 5 never-loaded plugins in core_samples ([#502](https://github.com/Glad-Labs/poindexter/issues/502))
+- **prompts:** migrate 5 inline LLM prompts to UnifiedPromptManager ([#483](https://github.com/Glad-Labs/poindexter/issues/483))
+- **public-mirror:** allowlist regen-script in leak guard
+- **public-mirror:** de-Matt test fixtures + extend leak guard
+- **public-mirror:** video_service host_home loud-fail + sync filter polish
+- **public-site:** canonical featured-image fallback across list + detail
+- **qa:** add buzzword_density validator rule for LLM-tell vocabulary ([#494](https://github.com/Glad-Labs/poindexter/issues/494))
+- **sync:** allowlist the CI lint script in the sync-time leak guard
+- **sync:** strip FinanceModule from public Glad-Labs/poindexter mirror
+- **telemetry:** finish [#505](https://github.com/Glad-Labs/poindexter/issues/505) + route automated writes to glad-labs-stack ([#462](https://github.com/Glad-Labs/poindexter/issues/462))
+- **tests:** unstale prompt_manager + metrics_exporter assertions
+- **voice-agent:** retry first turn with --resume on session collision (closes Glad-Labs/poindexter[#431](https://github.com/Glad-Labs/poindexter/issues/431)) ([#436](https://github.com/Glad-Labs/poindexter/issues/436))
+- **worker:** cast $3::text in heartbeat UPDATE to fix IndeterminateDatatypeError ([#490](https://github.com/Glad-Labs/poindexter/issues/490))
+- **worker:** log heartbeat failures at WARNING + diagnose silent loop death ([#487](https://github.com/Glad-Labs/poindexter/issues/487))
+- **writer:** strip stray empty []s + harden prompt against LLM tells ([#493](https://github.com/Glad-Labs/poindexter/issues/493))
+
+### Performance Improvements
+
+- **scene_visuals:** bounded concurrency for SDXL fan-out (closes Glad-Labs/poindexter[#164](https://github.com/Glad-Labs/poindexter/issues/164)) ([#456](https://github.com/Glad-Labs/poindexter/issues/456))
+
+## [0.9.0](https://github.com/Glad-Labs/poindexter/compare/v0.8.0...v0.9.0) (2026-05-13)
+
+### Features
+
+- **brain:** Discord bot reachability probe (poindexter[#435](https://github.com/Glad-Labs/poindexter/issues/435)) ([#409](https://github.com/Glad-Labs/poindexter/issues/409))
+- **brain:** MCP HTTP server (:8004) liveness probe (poindexter[#434](https://github.com/Glad-Labs/poindexter/issues/434)) ([#410](https://github.com/Glad-Labs/poindexter/issues/410))
+- **cli:** tasks reject-batch / approve-batch (bulk operations) ([#367](https://github.com/Glad-Labs/poindexter/issues/367))
+- **content_validator:** catch unresolved [posts/...] link placeholders ([#406](https://github.com/Glad-Labs/poindexter/issues/406))
+- **observability:** expand Langfuse [@observe](https://github.com/observe) to all major Ollama paths ([#401](https://github.com/Glad-Labs/poindexter/issues/401))
+- **observability:** instrument ollama_chat_text with Langfuse [@observe](https://github.com/observe) ([#385](https://github.com/Glad-Labs/poindexter/issues/385))
+- **observability:** wrap OllamaClient hot path with [@traced](https://github.com/traced)\_method spans ([#412](https://github.com/Glad-Labs/poindexter/issues/412))
+- **prefect:** Stage 3 — default use_prefect_orchestration to 'true' for fresh installs ([#410](https://github.com/Glad-Labs/poindexter/issues/410))
+- **prompts:** migrate writer_rag_modes inline f-strings to UnifiedPromptManager ([#400](https://github.com/Glad-Labs/poindexter/issues/400))
+- **tap.corsair_csv:** auto-derive operator TZ from CSV file mtime ([#413](https://github.com/Glad-Labs/poindexter/issues/413))
+- **taps:** tap.corsair_csv — ingest Corsair iCUE LINK sensor CSVs ([#46](https://github.com/Glad-Labs/poindexter/issues/46)) ([#384](https://github.com/Glad-Labs/poindexter/issues/384))
+- **topic_sources:** IGDB indie-games source ([#399](https://github.com/Glad-Labs/poindexter/issues/399))
+
+### Bug Fixes
+
+- add banned-transition opener content_validator rule (refs Glad-Labs/poindexter[#232](https://github.com/Glad-Labs/poindexter/issues/232)) ([#431](https://github.com/Glad-Labs/poindexter/issues/431))
+- **brain-daemon:** remove decorative /brain bind-mount ([#411](https://github.com/Glad-Labs/poindexter/issues/411))
+- **cli:** prefix-resolve task_id + redirect to tasks approve when no gate (closes poindexter[#480](https://github.com/Glad-Labs/poindexter/issues/480)) ([#372](https://github.com/Glad-Labs/poindexter/issues/372))
+- **di_wiring:** wire SiteConfig in Prefect subprocesses (closes poindexter[#477](https://github.com/Glad-Labs/poindexter/issues/477)) ([#365](https://github.com/Glad-Labs/poindexter/issues/365))
+- emit finding on devto_publish_immediately read failure ([#389](https://github.com/Glad-Labs/poindexter/issues/389))
+- emit finding when guardrails competitor-list read fails ([#390](https://github.com/Glad-Labs/poindexter/issues/390))
+- emit findings on publish-service silent failures + category-resolver bare except ([#388](https://github.com/Glad-Labs/poindexter/issues/388))
+- **experiment_hook:** three P3 cleanups (closes Glad-Labs/poindexter[#479](https://github.com/Glad-Labs/poindexter/issues/479)) ([#383](https://github.com/Glad-Labs/poindexter/issues/383))
+- **finalize_task:** generate preview_token in stage so Grafana title-links survive Prefect ([#368](https://github.com/Glad-Labs/poindexter/issues/368))
+- **prefect:** extract post-pipeline actions for both orchestrators (closes poindexter[#478](https://github.com/Glad-Labs/poindexter/issues/478)) ([#371](https://github.com/Glad-Labs/poindexter/issues/371))
+- **publish:** make R2 static export synchronous + reconciliation watchdog ([#374](https://github.com/Glad-Labs/poindexter/issues/374))
+- remove hardcoded glm-4.7-5090 writer fallback from llm_text ([#392](https://github.com/Glad-Labs/poindexter/issues/392))
+- remove hardcoded R2 bucket URLs from reconciliation jobs ([#393](https://github.com/Glad-Labs/poindexter/issues/393))
+- replace glm-4.7-5090 hardcodes in atoms + generate_content ([#396](https://github.com/Glad-Labs/poindexter/issues/396))
+- replace glm-4.7-5090 hardcodes in writer_rag_modes ([#397](https://github.com/Glad-Labs/poindexter/issues/397))
+- **revalidate-cache:** surface upstream failure cause in route response ([#408](https://github.com/Glad-Labs/poindexter/issues/408))
+- scrub glm-4.7-5090 from deepeval kwarg defaults ([#394](https://github.com/Glad-Labs/poindexter/issues/394))
+- scrub hardcoded R2 bucket URL from public-facing routes + seed ([#395](https://github.com/Glad-Labs/poindexter/issues/395))
+- **silent-alerter:** close blind spot + re-page persistent compose drift ([#386](https://github.com/Glad-Labs/poindexter/issues/386))
+- **silent-failures:** batch 1 — fail-loud on image_service imports + deepeval judge model ([#387](https://github.com/Glad-Labs/poindexter/issues/387))
+- surface SiteConfig read failures in writer-model resolution ([#391](https://github.com/Glad-Labs/poindexter/issues/391))
+
+### Performance Improvements
+
+- **gpu_scheduler:** share one httpx.AsyncClient across all hot-path calls ([#417](https://github.com/Glad-Labs/poindexter/issues/417))
+- **revalidation:** share one httpx.AsyncClient across publish bursts ([#419](https://github.com/Glad-Labs/poindexter/issues/419))
+- **url_validator:** share one httpx.AsyncClient across batch validations ([#424](https://github.com/Glad-Labs/poindexter/issues/424))
+
+## [0.8.0](https://github.com/Glad-Labs/poindexter/compare/v0.7.0...v0.8.0) (2026-05-11)
+
+### Features
+
+- **prompts:** ban first-person authorial fakery + tighten sourcing rules ([#354](https://github.com/Glad-Labs/poindexter/issues/354))
+
+### Bug Fixes
+
+- **alt_text:** drop SDXL-prompt-shaped strings from alt (closes [#469](https://github.com/Glad-Labs/poindexter/issues/469)) ([#356](https://github.com/Glad-Labs/poindexter/issues/356))
+- **brain:** pin host_port -&gt; external_url contract + warn on parse failure (closes Glad-Labs/poindexter[#472](https://github.com/Glad-Labs/poindexter/issues/472)) ([#360](https://github.com/Glad-Labs/poindexter/issues/360))
+- **internal_link_coherence:** only link to published posts (closes [#470](https://github.com/Glad-Labs/poindexter/issues/470)) ([#357](https://github.com/Glad-Labs/poindexter/issues/357))
+- **stages:** persist drafts to pipeline_versions (closes poindexter[#473](https://github.com/Glad-Labs/poindexter/issues/473)) ([#361](https://github.com/Glad-Labs/poindexter/issues/361))
+- **title_generation:** strip QA batch suffix + prefer writer H1 (closes [#471](https://github.com/Glad-Labs/poindexter/issues/471)) ([#355](https://github.com/Glad-Labs/poindexter/issues/355))
+
+## [0.7.0](https://github.com/Glad-Labs/poindexter/compare/v0.6.0...v0.7.0) (2026-05-11)
+
+### Features
+
+- **brain:** backup_watcher surfaces dr-backup sentinel files (closes Glad-Labs/poindexter[#444](https://github.com/Glad-Labs/poindexter/issues/444)) ([#346](https://github.com/Glad-Labs/poindexter/issues/346))
+
+### Bug Fixes
+
+- **stages:** SDXL → worker via HTTP download, drop fs coupling ([#459](https://github.com/Glad-Labs/poindexter/issues/459)) ([#349](https://github.com/Glad-Labs/poindexter/issues/349))
+- **tests:** bracket flows tests in prefect_test_harness — unblock CI ([#352](https://github.com/Glad-Labs/poindexter/issues/352))
+
+## [0.6.0](https://github.com/Glad-Labs/poindexter/compare/v0.5.0...v0.6.0) (2026-05-11)
+
+### Features
+
+- **approval:** rewrite content_tasks view to source approval_status from pipeline_gate_history
+- **approval:** route the API approval/rejection writers through pipeline_gate_history (closes part of [#366](https://github.com/Glad-Labs/poindexter/issues/366))
+- **cli:** add poindexter publishers command group (poindexter[#112](https://github.com/Glad-Labs/poindexter/issues/112))
+- **cli:** add poindexter publishers command group (poindexter[#112](https://github.com/Glad-Labs/poindexter/issues/112))
+- **llm_providers:** add resolve_tier_model + seed cost_tier mappings (Lane B prereq)
+- **observability:** QA Rails Grafana dashboard + audit emission per QA pass
+- **pipeline:** Lane C cutover seam — default_template_slug routes new tasks through canonical_blog
+- **prefect:** Phase 0 — content_generation_flow + cutover seam ([#410](https://github.com/Glad-Labs/poindexter/issues/410))
+- **prefect:** Phase 1+2 — prefect-worker compose service + deploy fixes ([#410](https://github.com/Glad-Labs/poindexter/issues/410))
+- **prompts:** move image.decision prompt to YAML (Lane A batch 3)
+- **prompts:** move narrative.system prompt to YAML (Lane A batch 5)
+- **prompts:** move qa.aggregate_rewrite prompt to YAML (Lane A batch 2)
+- **prompts:** move qa.aggregate_rewrite prompt to YAML (Lane A batch 2)
+- **prompts:** move topic_delivery / consistency / qa-review prompts to YAML
+- **prompts:** move topic_delivery / consistency / qa-review prompts to YAML
+- **prompts:** move topic.ranking prompt to YAML (Lane A)
+- **publishing:** add publishing_adapters table + bluesky/mastodon handlers (poindexter[#112](https://github.com/Glad-Labs/poindexter/issues/112))
+- **publishing:** add publishing_adapters table + bluesky/mastodon handlers (poindexter[#112](https://github.com/Glad-Labs/poindexter/issues/112))
+- **publishing:** add publishing_adapters_db read loader (poindexter[#112](https://github.com/Glad-Labs/poindexter/issues/112))
+- **publishing:** add publishing_adapters_db read loader (poindexter[#112](https://github.com/Glad-Labs/poindexter/issues/112))
+- **qa:** wire DeepEval G-Eval + Faithfulness reviewers (Lane D [#329](https://github.com/Glad-Labs/poindexter/issues/329) sub-issue 1)
+- **qa:** wire guardrails-ai brand + competitor reviewers (Lane D [#329](https://github.com/Glad-Labs/poindexter/issues/329) sub-issue 3)
+- **qa:** wire Ragas RAG-quality reviewer (Lane D [#329](https://github.com/Glad-Labs/poindexter/issues/329) sub-issue 2)
+- **rag:** wire LlamaIndex BaseRetriever as opt-in path (Lane D [#329](https://github.com/Glad-Labs/poindexter/issues/329) sub-issue 4)
+- **settings:** seed lane B misc fallback keys (social/video/retry)
+
+### Bug Fixes
+
+- 31 services-suite test failures (lost migration + DI seam test bugs)
+- **audit:** off-brand task rejection emits audit_log row ([#460](https://github.com/Glad-Labs/poindexter/issues/460))
+- **cli:** re-register 9 orphan operator CLI modules
+- **deps:** bump litellm to 1.83.7+ to patch proxy CVEs (cap python &lt;3.14)
+- **deps:** patch 10 Dependabot vulnerabilities + doc drift
+- **dev-diary:** drop PR titles from topic to stop writer hallucination
+- **docker:** bump worker image base from python:3.12-slim to 3.13-slim
+- **image:** make SDXL→Pexels fallback loud ([#343](https://github.com/Glad-Labs/poindexter/issues/343))
+- **integrations:** wire taps + retention into scheduler, repair gpu_metrics downsample, add qa_gates writer
+- **integrations:** wire taps + retention into scheduler, repair gpu_metrics downsample, add qa_gates writer
+- **memory:** make rag_engine fallback loud per feedback_no_silent_defaults
+- **migration:** drop nonexistent value_type column from deepeval seed
+- **migrations:** reconcile embeddings column drift on stripped DB ([#121](https://github.com/Glad-Labs/poindexter/issues/121))
+- **migrations:** rename run() -&gt; run_migration() for runner pickup
+- **plugins:** schedule 4 unscheduled jobs (PluginScheduler 28 → 32)
+- **plugins:** schedule detect*anomalies + close out backfill*\* deletion candidates
+- **prefect:** claim SQL column list + NO_CACHE + integration test ([#410](https://github.com/Glad-Labs/poindexter/issues/410))
+- **probe:** add host_port overrides for langfuse-web + pgadmin
+- **probe:** correct internal ports for langfuse-web (3000) + pgadmin (80)
+- **probe:** per-URL alive_codes override instead of skip-list ([#347](https://github.com/Glad-Labs/poindexter/issues/347))
+- **probe:** silence false-positive operator URL alerts (3 outbound-only URLs)
+- **qa:** make 5 QA reviewer fallbacks loud (no silent defaults sweep)
+- **rag_engine:** json-decode metadata column when asyncpg returns string
+- **reject:** canonicalize task_id from get_task before downstream writes
+- **site_config:** repair admin.py syntax + UnifiedQualityService instance wiring
+- **site_config:** repair script-introduced self-assigns + wire test fixture (GH[#330](https://github.com/Glad-Labs/poindexter/issues/330))
+- **sync:** persist-credentials=false so PAT actually wins over GITHUB_TOKEN
+- **throttle:** inject SiteConfig everywhere + 0-disable sentinel ([#457](https://github.com/Glad-Labs/poindexter/issues/457))
+- **throttle:** pipeline_throttle reads app_settings.max_approval_queue ([#345](https://github.com/Glad-Labs/poindexter/issues/345))
+- **typing:** clean up Pyright errors after Lane B sweep
+- voice bridge fails loud when audio extras absent (closes Glad-Labs/poindexter[#426](https://github.com/Glad-Labs/poindexter/issues/426))
+
+### 2026-04-29 — Relicense to Apache 2.0; doc-paywall removal
+
+**License: AGPL-3.0-or-later → Apache-2.0.** Poindexter is now permissively
+licensed. Apache 2.0 includes a patent grant and no copyleft requirement —
+matches the rest of the modern AI/ML stack (Prefect, Ragas, DeepEval,
+guardrails-ai, sentence-transformers, Anthropic SDK, OpenAI SDK,
+Kubernetes, TensorFlow, PyTorch). Sole copyright holder consented; relicense
+applies to all prior commits. Files updated: `LICENSE` (root), `LICENSE.md`
+variants under `src/`, all five `package.json` files, `pyproject.toml`
+(poindexter package), `main.py` FastAPI license_info, `plugins/pack.py`
+docstring, `test_package_metadata.py` assertion, README/CONTRIBUTING/
+SECURITY/SUPPORT, storefront pages, architecture docs, launch-draft copy.
+
+**Documentation moved free + public.** "Selling documentation seems cruel,
+selling convenience is not." The operator setup guide that was previously
+slated as a paid $29 product (killed Apr 23) is now confirmed as free public
+OSS in `Glad-Labs/poindexter`. Glad Labs Pro ($9/mo or $89/yr) sells
+**convenience layers** — premium prompts, premium seeding scripts, VIP
+Discord — not knowledge gates. SUPPORT.md updated to drop the
+"Commercial License" row (no longer relevant under Apache 2.0).
+
+### 2026-04-23 — Tuning session, pricing consolidation, comprehensive docs sweep
+
+**Pricing consolidated to single Pro tier.** Removed the split $29 Quick Start Guide + $9.99/mo Premium product in favor of **Poindexter Pro — $9/month or $89/year with a 7-day free trial**. Everything previously split across two products (prompt library, premium Grafana dashboards, anti-hallucination fact overrides, 200+ tuned app_settings, the Poindexter book, VIP Discord) is now in a single subscription. Commits: `0b2c3007`, `87cda44e`, `12a205d4`, `16d33f43`, `d659f22` (prompts repo), `65c7bbe` (prompts repo).
+
+**Validator fix trilogy + one.** 100% QA-rejection bug traced and fixed. Four commits eliminated four distinct validator false-positive classes:
+
+- `e1b8aaed` — `re.IGNORECASE` collapsed `[A-Z]` in UNLINKED_CITATION_PATTERNS to `[A-Za-z]`, matching any prose
+- `c7df911c` — markdown section headings matched the bare-paper-title pattern
+- `9e802e60` — plain TitleCase English words ("Use", "Large", "Retrieval") flagged as hallucinated libraries
+- `89768318` — markdown `[title](url)` links still matched because the lookbehind only blocked at the bracket
+
+**Rejection-message fix.** `_build_rejection_reason` now distinguishes a real reviewer veto from a score-gate rejection, and mirrors the special-case advisory semantics of `internal_consistency`. Commits `aa4648ca` + `70297913`.
+
+**Pipeline lifespan wiring.** Site_config, task_executor, Pyroscope, and PluginScheduler all correctly rebound on startup post-Phase-H DI migration. Commits `7b65e807`, `21a87c2f`.
+
+**New Grafana dashboard.** `qa-observability.json` at UID `poindexter-qa` — rejection rate, approval rate, avg score, stacked rejection reasons over time, hallucination warnings by rule (via the Prometheus counter), score distribution, top rejection reasons, and approval rate by writer model. Commit `9ef8cfa3`.
+
+**Comprehensive docs sweep.** Four commits overhauling the doc base so operators can fully self-serve:
+
+- `886f90fc` — new `docs/operations/cli-reference.md` (34 subcommands across 9 groups, extracted live from the CLI tree); API endpoint reference expanded from 7 rows to 28; "Coming soon" reference stubs removed.
+- `57f6d9d2` — new `docs/reference/services.md` cataloguing every service in `src/cofounder_agent/services/`; ARCHITECTURE.md first-pass corrections (fictional agent hierarchy removed, `unified_orchestrator.py` / `blog_*_agent.py` file names corrected, PostgreSQL 15+ → 16 with pgvector, Stage plugin protocol section added).
+- `bbe58348` — ARCHITECTURE.md second pass (high-level ASCII diagram updated to real layering, request-flow rewritten as the actual 10 steps, endpoint counts corrected).
+- `6538ac22` — new `docs/operations/extending-poindexter.md` (step-by-step for Stage/Reviewer/Adapter/Provider/Tap/Job/Probe); troubleshooting runbook expanded with the three bug classes from this session; `docs/architecture/multi-agent-pipeline.md` gutted to a pointer doc (the 500 lines of pre-Phase-E fiction are gone).
+
+**GitHub issues filed for future work.** GH-99 (AI Visibility Score), GH-100 (real-time Grafana observability for rejection + hallucination), GH-101 (Intelligence Feed — productize topic_discovery), GH-102 (Brand Library for multi-brand operators), GH-103 (Singer tap protocol support), GH-104 (multi-LLM provider support — Phase J), GH-105 (S3-compatible output target), GH-106 (stale embedding compression / retention policy).
+
+**Tuning session log.** 6 batches (A-F) of writer + config experimentation. Key finding: generation variance (σ ~12-15pt per topic) dominates small config changes; need N=3 per config for statistical signal. Design principle locked in: **gates are veto-only, not scored** (`qa_gate_weight=0` as permanent baseline).
+
 ### Renamed
 
 - **Project rebrand: Glad Labs Engine → Poindexter (built by Glad Labs LLC).** The public product is now known as Poindexter. Glad Labs LLC remains the legal entity and copyright holder. Migration impact for existing users:
@@ -22,7 +388,7 @@
 - **Security doc rewrite**: `SECURITY.md` reworked with complete secrets list, threat model section, and explicit DEVELOPMENT_MODE caveat.
 - **Contributing guide**: `CONTRIBUTING.md` with PR workflow, branch naming, and test expectations.
 - **Code of conduct**: `CODE_OF_CONDUCT.md`.
-- **Comprehensive unit test coverage push**: 960+ new unit tests across 30+ files. Total unit test count now 4,957 passing (up from 4,252 at the start of the push). Coverage density closed cold spots on: admin_db, custom_workflows_service, sync_service, error_handler, content_validator, logger_config, embeddings_db, sentry_integration, model_router, quality_scorers, template_execution_service, quality_models, sql_safety, content_router_service (two batches covering canonical title, quality eval, SEO metadata, finalize, capture_training_data, media_scripts), idle_worker (fix_broken_internal_links, fix_broken_external_links, crosspost_to_devto, backup), multi_model_qa (settings overrides, research sources, critic-skipped fallback), tasks_db (bulk_add_tasks, kpi aggregates, status change logging, validation failures), ai_content_generator (\_prepare_generation_context), quality_service (\_detect_artifacts, \_score_llm_patterns), cost_aggregation_service (history trends, budget projection), content_db (cache helpers), cms_routes (pure helpers + update/delete/track/category handlers).
+- **Comprehensive unit test coverage push**: 960+ new unit tests across 30+ files. Total unit test count now 5,097 passing (up from 4,252 at the start of the push). Coverage density closed cold spots on: admin_db, custom_workflows_service, sync_service, error_handler, content_validator, logger_config, embeddings_db, sentry_integration, model_router, quality_scorers, template_execution_service, quality_models, sql_safety, content_router_service (two batches covering canonical title, quality eval, SEO metadata, finalize, capture_training_data, media_scripts), idle_worker (fix_broken_internal_links, fix_broken_external_links, crosspost_to_devto, backup), multi_model_qa (settings overrides, research sources, critic-skipped fallback), tasks_db (bulk_add_tasks, kpi aggregates, status change logging, validation failures), ai_content_generator (\_prepare_generation_context), quality_service (\_detect_artifacts, \_score_llm_patterns), cost_aggregation_service (history trends, budget projection), content_db (cache helpers), cms_routes (pure helpers + update/delete/track/category handlers).
 
 ### Changed
 
@@ -48,280 +414,8 @@
 ### Known issues
 
 - `bootstrap.sh` still has structural rough edges from the dogfood install pass (silent failure cleanup, version checks, schema drift, theater steps). Likely needs a full rewrite to fix properly.
-- `tests/unit/services/test_web_research.py` is `--ignored` in CI pending investigation.
-- `sentry-sdk` is pinned to `^1.40` in `pyproject.toml` — v2.x has been out for a while. Not CVE-flagged but worth a bump for its own reasons.
 
 ---
-
-## [0.1.1](https://github.com/Glad-Labs/poindexter/compare/v0.1.0...v0.1.1) (2026-04-12)
-
-
-### Features
-
-* 15 self-healing tasks in idle worker — detect, fix, learn
-* 3 new enterprise-quality dashboards focused on human oversight workflow
-* Active GPU VRAM management — pipeline controls model loading
-* Add 8 feedback loop tables — close the learn-from-outcomes gap
-* add AdSense meta tag to layout head for account verification
-* add agent permissions to Grafana system settings dashboard
-* add CMS routes to worker for preview endpoint access
-* add Grafana + public site health probes to brain daemon
-* add local build-and-deploy script for Railway elimination
-* add Matt's writing style reference for RAG voice customization
-* add mobile-friendly HTML preview page at /preview/{token}
-* agent permission system -- DB-driven access control
-* alert auto-triage — system fixes problems before bothering humans
-* auto-create Gitea issues when health probes fail 3x
-* Auto-curation — reject low-quality posts before human review
-* auto-regenerate podcast RSS feed on R2 after publish
-* auto-schedule posts to prevent batch publishing
-* auto-sync shared context from live DB state
-* auto-tuning thresholds + anomaly detection in idle worker
-* auto-upload media to R2 on publish ([#132](https://github.com/Glad-Labs/poindexter/issues/132))
-* autonomous topic discovery — scrapes HN, Dev.to, DuckDuckGo
-* British female voice (alba) + disable ElevenLabs + shared context fix
-* category-specific SDXL styles + Cloudinary upload in pipeline
-* Cloudflare R2 media hosting — zero egress fees
-* comprehensive alerting — every blind spot gets an ear
-* consolidate ALL crons into idle worker — zero manual scripts
-* Consolidate Grafana to 5 focused dashboards (3 free + 2 premium)
-* dashboards matched to System Health density + AIDA64 reference
-* DB-configurable everything — remove hardcoded brand values and env vars
-* DB-configurable QA pipeline + media scripts + content quality hardening
-* DB-first configuration — eliminate env var dependency
-* Decision logging foundation — every AI decision tracked for learning
-* dockerize worker — auto-restarts, survives reboots
-* editorial illustration style for featured images
-* embedded audio/video players in post preview page
-* emergency-only cloud API mode with daily limits + Telegram alerts
-* enhance Phone Command Center — 18 panels, full visibility
-* expand brand keywords to cover hardware and gaming pillars
-* free web research — DuckDuckGo replaces Serper ($0 API cost)
-* full system parameterization + pipeline config + MCP servers
-* Golden database seed script — 185 settings for new installs ([#164](https://github.com/Glad-Labs/poindexter/issues/164))
-* GPU auto-detection + model recommendations
-* GPU scheduler, Ken Burns video, voice rotation, deploy fix
-* idle worker — system never stops working
-* idle worker auto-creates Gitea issues for all discoveries
-* Image Decision Agent — LLM reasons about image placement + source
-* Image SEO metadata — alt text, dimensions, lazy loading
-* improve podcast for natural speech + voice rotation pool
-* include preview link in approval notifications
-* IndexNow SEO ping, offline topics, stage timeouts, content quality
-* migrate brain daemon from Railway DB to local DB
-* migrate internal data to local DB — Railway for public content only
-* migrate os.getenv to site_config for API keys and model config ([#47](https://github.com/Glad-Labs/poindexter/issues/47))
-* migrate remaining os.getenv to site_config — batch 2 ([#47](https://github.com/Glad-Labs/poindexter/issues/47))
-* model shootout script + fix Ollama cost test
-* newsletter auto-send on post publish
-* newsletter subscribe via Vercel serverless + Resend API
-* **observability:** per-gate QA audit events + mobile pipeline dashboard
-* pipeline cost audit + URL validator + link health checker
-* podcast TTS pipeline + Dev.to cross-posting
-* Premium prompt import/export pipeline
-* **qa:** aggregate all QA issues into a single rewrite pass + ditch glm-4.7
-* **qa:** rewrite loop on consistency-gate contradictions
-* **qa:** screenshot-the-preview vision QA (final "yup looks good" check)
-* **qa:** topic-delivery and internal-consistency gates
-* **qa:** vision-model image-relevance gate (opt-in via app_settings)
-* **qa:** writer self-review pass + fix test failures from today's changes
-* rebuild ALL dashboards — 75 panels, dense tables, zero flaky charts
-* rebuild Brain Operations dashboard — 18 panels, all raw data
-* rebuild LLM Analytics dashboard — 11 panels, no broken chars
-* Remove hardcoded brand values — site_config.require() for required settings
-* replace Cloudinary with R2 for image uploads ([#134](https://github.com/Glad-Labs/poindexter/issues/134))
-* Restore product page with disabled purchase buttons
-* rewrite all static pages — About, Terms, Privacy, Data Requests
-* RSS feed for automated social posting (zero API cost)
-* SDXL Lightning working + Ollama electricity cost fix
-* SDXL server auto-unloads after 1min idle to free VRAM for Ollama
-* self-aware cost tracking + page_views sync
-* session 50 hardening — approval gate, media pipelines, brand voice
-* set version to 0.9.0 and enable Release Please
-* Setup verification script — 24-point system health check ([#165](https://github.com/Glad-Labs/poindexter/issues/165))
-* split image styles — cinematic featured, all styles for body
-* spoken English normalization for podcast TTS
-* stable podcast URLs, video RSS feed, episode proxy route
-* Standalone SDXL image server — one GPU, unlimited callers
-* static media hosting via Vercel CDN
-* static podcast + video RSS feeds with R2 CDN URLs
-* static RSS feed + sitemap generation from local DB
-* switch QA reviewer from gemma3:27b to glm-4.7-5090
-* sync newsletter subscribers from cloud to local (task [#18](https://github.com/Glad-Labs/poindexter/issues/18))
-* **tasks:** on-demand topic discovery endpoint
-* title diversity — avoid repetitive patterns in content pipeline
-* title originality check via DuckDuckGo before finalizing
-* track real electricity costs for local Ollama inference
-* Update product page — Sovereign Media Stack positioning
-* **validator:** backstop checks for banned generic headers + filler intros
-* weekly content QA checker + 22 posts retitled + 12 claims fixed
-* wire permission checks into MCP server set_setting tool
-* wire topic discovery into idle worker (every 8 hours)
-* worker pool flip — .pool = local DB for internal ops
-
-
-### Bug Fixes
-
-* 3 P0 site bugs + P1 pipeline crash
-* 5 more test failures + stop phantom Telegram notifications
-* 6 pipeline hardening fixes — broken, fragile, missing
-* add canonical tag to /posts index page
-* add cover_image_url to PATCH allowed fields, fix ISR revalidation URL
-* Add dev tool keywords to brand filter (redis, terraform, languages)
-* add exc_info=True to all error/warning logs in brain daemon + big_brain
-* add missing og-image.jpg for social sharing
-* add R2 CDN to Next.js image remotePatterns
-* add redirects for remaining WordPress 404s (woocommerce, feed, site-logo)
-* add User-Agent to Dev.to API calls (403 Forbidden Bots)
-* ads.txt — replace placeholder with real AdSense publisher ID
-* Anti-hallucination — detect fabricated personal experiences
-* **approval:** approve → immediate go-live, drop broken staging-draft flow
-* approve now auto-publishes by default (closes [#51](https://github.com/Glad-Labs/poindexter/issues/51))
-* **async:** close OllamaClient httpx pool in social_poster + content generator
-* **async:** keep strong refs to fire-and-forget tasks (14 RUF006 bugs)
-* audit-log + brain-ops time column aliases (Grafana parsing)
-* auto-embed falls back to local DB when no cloud DSN set
-* auto-embed loads Gitea creds from app_settings DB
-* Auto-publish threshold 0 now means disabled, not publish-everything
-* Bootstrap auto-generates secrets, validates Ollama, documents models ([#155](https://github.com/Glad-Labs/poindexter/issues/155))
-* **bootstrap:** land 4 P0 fixes from the dogfood install pass ([#185](https://github.com/Glad-Labs/poindexter/issues/185))
-* Brain daemon runs openclaw doctor --fix every 15 minutes
-* **brain:** affiliate_linker probe column + silence openclaw CLI noise
-* brand relevance uses word-boundary matching, remove generic 'solo'
-* category assignment — respect requested category, expand matching
-* clear SERPER_API_KEY env in no-key tests
-* command-center + pipeline-overview broken queries
-* Consolidate notifications — one message per task, no duplicates
-* **content-pipeline:** SDXL Lightning server, research-grounded QA, image CSS
-* correct manifest version format (remove leading space)
-* correct parameter name in API request (data not json_data)
-* correct quality_evaluations column names in phone dashboard
-* Daemon uses live topic discovery instead of exhausted templates
-* deduplicate idle worker Gitea issue creation
-* dev CI build — add NEXT_PUBLIC env vars for Next.js build step
-* Discord notifications use direct webhook instead of OpenClaw
-* Diversify topic templates — no more "Building Production-Ready X"
-* **docker:** put chromium + Playwright in the ACTUAL worker Dockerfile
-* Don't auto-retry rejected tasks — only retry failures
-* duplicate model names + nvidia exporter Docker connectivity
-* Featured image uses SDXL server instead of internal diffusers
-* filter HN product launches from topic discovery, limit podcast GPU context
-* frontend audit fixes — COOP header, JSON-LD, meta descriptions
-* fully mock LLM + TTS in TestPodcastService tests
-* GPU metrics time column alias
-* Grafana dashboard time ranges — default to 7 days
-* Grafana dashboards — explicit datasource targets + bar charts
-* Grafana datasource type + defaultDatabase in provisioning
-* Handle SDXL JSON response for inline images — was expecting raw bytes
-* health probe alerts — affiliate column name + Pexels key check
-* **idle_worker:** cast UUID in quality audit + ship cloudinary dep
-* Image Decision Agent fails loud — no heuristic fallback
-* Image Decision Agent handles qwen3 thinking models correctly
-* Image Decision Agent uses /api/chat for thinking models
-* **images:** stop Pexels from returning literal-match stock photos
-* Improve content quality for AdSense — prompts, thresholds, curation
-* increase bar chart sizes for readability — Table Sizes + Dead Tuples
-* increase draft generation timeout 5min → 8min
-* increase footer link tap targets for mobile accessibility (py-2)
-* kill Gemini fallback — zero cloud API costs now for real
-* make topic dedup window DB-configurable (qa_topic_dedup_hours)
-* MCP server defaults to local worker instead of dead Railway
-* **migrate:** correct service name + temp-admin pattern for user rename
-* mock _generate_with_voice in podcast empty content test
-* mock edge_tts in podcast test to prevent network hang
-* mock publish_service in all TestPublishTask tests (autouse fixture)
-* **model_consolidation:** HuggingFaceAdapter NameError crash + add tests
-* move ML deps (torch, diffusers, peft) to optional extras
-* notification routing — Discord=everything, Telegram=critical only
-* Ollama electricity cost tracking — was logging $0 for every call
-* Ollama is NOT free — track electricity costs per token
-* **ollama:** coalesce null message.content to empty string
-* P0 cost guard bypass — block cloud API when budget check fails
-* P2 cleanup — Prometheus for GPU metrics, About page, DB backup, scheduled tasks
-* page-views dashboard — category performance query
-* phone dashboard — GPU temp + Ollama activity panels
-* phone dashboard 7-Day Spend -&gt; table (was timeseries)
-* Pipeline orchestrates GPU mode switching between LLM and image stages
-* pipeline success rate (completed→published) + GPU temp numeric
-* preview token bug + 49 new tests for podcast/video/request_id
-* preview URLs use Tailscale IP for mobile access
-* prioritize HX1500i wall power over software estimate for electricity tracking
-* properly mock all async methods in idle worker test
-* **qa:** demote consistency gate from binary veto to soft-score veto
-* **qa:** pass settings_service to MultiModelQA — DB config was being ignored
-* **qa:** wire up primary-keyword check into SEO score (it was computed and thrown away)
-* R2 probe handles 403 gracefully (R2 blocks HEAD, 403 = reachable)
-* R2 URL loading — use lazy lookup, add missing import
-* Re-add gaming and PC hardware to brand filter
-* re-enable newsletter, privacy, approval routes — were in _DISABLED_ROUTES
-* Reject endpoint accepts UUID prefix (8+ chars)
-* release-please target-branch main (was staging)
-* remove all Grafana Cloud references — using local Grafana now
-* remove duplicate release-type from action (manifest mode handles it)
-* Remove false claims from product page and README
-* Remove hardcoded paths and secrets from docker-compose ([#155](https://github.com/Glad-Labs/poindexter/issues/155))
-* remove placeholder defaults from MCP server + newsletter
-* Remove Railway production references from infrastructure
-* remove t.color from tag query (column doesn't exist on cloud DB)
-* replace \$__timeFilter with explicit BETWEEN for time-series panels
-* reset package.json version to 0.1.0 (was 0.9.0)
-* reset release-please manifest to v0.1.0 (was 0.9.0 causing 1.0.0 bumps)
-* resolve 2 hanging unit tests (publish + idle worker)
-* resolve 3 failing unit tests (url_validator, image_service)
-* resolve 9 test failures from session 50 changes
-* resolve last 4 test failures + add pgAdmin to local stack
-* return resolved topic in task creation response
-* rewrite cookie policy — accurate, human-readable, April 2026
-* Route notifications through OpenClaw — no bot tokens in containers
-* Run openclaw doctor from host daemon, not Docker brain
-* SDXL server keeps turbo with better quality settings
-* SDXL server total_mem → total_memory (torch API change)
-* SEO audit — canonicals, RSS autodiscovery, iTunes tags
-* set versioning-strategy to always-bump-minor (prevents 1.0.0)
-* skip E2E tests when backend API unavailable ([#46](https://github.com/Glad-Labs/poindexter/issues/46))
-* skip semantic query on alt-text snippets + surface off-brand reject reason
-* skip Telegram for low-quality tasks (&lt; 50 score)
-* **social_poster:** lazy-load discord channel ID at first call, not import time
-* strip AI-generated resource sections + ban AI cliche openers
-* strip leftover [IMAGE-N] placeholders from content before publish
-* Strip qwen3 thinking tags from Image Decision Agent response
-* stronger topic dedup — bidirectional 50% word overlap, checks all existing
-* Switch SDXL from turbo to Lightning — quality over speed
-* Sync script strips all private/premium content
-* task preview renders markdown as HTML + adds id field
-* **task-executor:** auto-retry honors human rejection
-* **task-executor:** rejection workflow semantics
-* Tighten topic discovery brand filter — reject off-brand HN scrapes
-* **timeouts:** close remaining gaps found during hardcoded-config audit
-* **timeouts:** DDGS asyncio.wait_for, model_consolidation AsyncClient, SEO pings
-* **timeouts:** explicit per-call caps on every SDXL and GPU call site
-* **timeouts:** finish hygiene pass on medium-risk call sites + audit log promoted score
-* **timeouts:** OllamaClient default + explicit wait_for on qa gates
-* topic dedup checks 48h of all tasks, auto-topic resolves at creation
-* topic discovery queue failing — explicit type casts for INSERT params
-* traffic anomaly alert used wrong column (viewed_at → created_at)
-* Translate SDXL host paths to container paths for inline images
-* TTS pronunciation — GitFlow, GitHub, FastAPI, PostgreSQL, etc
-* update route count test — 11 coordinator routes now (was 8)
-* update route manifest test counts for podcast routes
-* Update topic discovery tests for tighter brand filter
-* update Twitter card handle to @_gladlabs
-* Vercel build error — invalid redirect pattern for gemini_generated_image
-* versioned podcast CDN paths for cache-busting
-* ViewTracker skips when no public API URL configured
-* Woodpecker Gitea URL — use Docker hostname (gitea:3000 not localhost:3001)
-* Woodpecker YAML — status field needs array format in v3
-
-
-### Code Refactoring
-
-* content_validator + privacy_routes to site_config (DB-first)
-* final os.getenv migration — task_executor, big_brain, admin, main
-* **logging:** unify logger creation on services.logger_config.get_logger
-* migrate services from os.getenv to site_config (DB-first)
-* move 6 hardcoded configs to app_settings (DB-configurable)
-* **schemas:** migrate class-based Config to ConfigDict (Pydantic V2)
-* social_poster + url_validator to site_config (DB-first)
 
 ## 1.0.0 (2026-03-30)
 
@@ -374,7 +468,7 @@
 - intent-based QA workflow selection — auto-assembles reviewer chains
 - internal linker — auto-adds related post links to all content
 - multi-model QA — adversarial review with different LLM providers
-- newsletter digest service + finance/Mercury integration
+- newsletter digest service
 - nvidia-smi Prometheus exporter + Grafana dashboard setup scripts
 - OpenClaw compose skill — plan/approve/execute via chat
 - page view tracking — own analytics in PostgreSQL for Grafana

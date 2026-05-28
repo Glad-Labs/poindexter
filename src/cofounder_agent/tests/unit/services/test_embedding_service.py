@@ -3,11 +3,17 @@ Unit tests for services/embedding_service.py
 
 Tests EmbeddingService orchestration: embed_post, embed_brain_knowledge,
 embed_all_posts (batch), deduplication via content hashing, and error handling.
-All external dependencies (OllamaClient, EmbeddingsDatabase) are mocked.
+All external dependencies (LLMProvider, EmbeddingsDatabase) are mocked.
+
+## v2.2b migration
+
+The ``ollama`` fixture now stands in for an ``LLMProvider`` — mocks
+``embed()`` and optionally ``embed_batch()``. EmbeddingService no
+longer holds an OllamaClient reference.
 """
 
 import hashlib
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -35,6 +41,8 @@ def _make_post(post_id=1, title="Test Title", excerpt="Test excerpt", content="T
 
 @pytest.fixture
 def ollama():
+    """Mock LLMProvider — named ``ollama`` for historical reasons; in
+    v2.2b it's actually a Provider Protocol mock, not an OllamaClient."""
     mock = AsyncMock()
     mock.embed = AsyncMock(return_value=SAMPLE_EMBEDDING)
     mock.embed_batch = AsyncMock(return_value=[SAMPLE_EMBEDDING, SAMPLE_EMBEDDING])
@@ -51,7 +59,7 @@ def embeddings_db():
 
 @pytest.fixture
 def service(ollama, embeddings_db):
-    return EmbeddingService(ollama_client=ollama, embeddings_db=embeddings_db)
+    return EmbeddingService(provider=ollama, embeddings_db=embeddings_db)
 
 
 # ---------------------------------------------------------------------------
@@ -82,11 +90,17 @@ class TestEmbedPost:
         ollama.embed.assert_awaited_once()
         embeddings_db.store_embedding.assert_awaited_once()
 
-        # Verify store_embedding was called with correct source_type
+        # Verify store_embedding was called with correct source_type.
+        # #198: unified on plural 'posts' so RAG can query the same
+        # namespace that auto-embed writes to.
         call_kwargs = embeddings_db.store_embedding.call_args
-        assert call_kwargs.kwargs["source_type"] == "post"
+        assert call_kwargs.kwargs["source_type"] == "posts"
         assert call_kwargs.kwargs["source_id"] == "1"
         assert call_kwargs.kwargs["metadata"] == {"title": "Test Title"}
+        # text_preview + writer added in the NOT NULL schema fix — verify
+        # they're populated rather than dropped.
+        assert call_kwargs.kwargs["text_preview"]  # non-empty
+        assert call_kwargs.kwargs["writer"] == "worker"
 
     @pytest.mark.asyncio
     async def test_skips_unchanged_post(self, service, ollama, embeddings_db):

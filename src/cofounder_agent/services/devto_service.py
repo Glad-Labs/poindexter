@@ -23,7 +23,8 @@ Usage:
 import json
 import re
 import uuid
-from typing import List, Optional
+from dataclasses import dataclass
+from typing import Any, Literal
 
 import httpx
 
@@ -31,62 +32,151 @@ from services.logger_config import get_logger
 
 logger = get_logger(__name__)
 
-from services.site_config import site_config
 
-DEVTO_API_BASE = "https://dev.to/api"
-SITE_URL = site_config.get("site_url", "")
+def _resolve_site_config(site_config: Any) -> Any:
+    """Return the caller-supplied site_config, falling back to a fresh
+    env-fallback SiteConfig when None.
+
+    Production paths (publish_service / crosspost_to_devto job) pass an
+    explicit instance threaded from the lifespan-bound SiteConfig in
+    main.py.
+    """
+    if site_config is not None:
+        return site_config
+    from services.site_config import SiteConfig
+    return SiteConfig()
+
+
+# Terminal markers we write into ``posts.metadata->>'devto_status'`` so
+# the crosspost cron can dedup. ``posted`` blocks the row from re-entry
+# because the URL was recorded; ``gave_up`` blocks it after a permanent
+# Dev.to rejection that wasn't a canonical-URL collision (e.g. 415
+# unsupported media). ``already_exists`` blocks it after Dev.to
+# specifically reports the canonical URL has already been taken — i.e.
+# the article IS on Dev.to (just not from this run / this account), so
+# we treat it as success-at-destination instead of a rejection (#404).
+DEVTO_STATUS_POSTED = "posted"
+DEVTO_STATUS_GAVE_UP = "gave_up"
+DEVTO_STATUS_ALREADY_EXISTS = "already_exists"
+
+# The exact dev.to error message for a canonical-URL collision. Match
+# is case-insensitive so future capitalization tweaks on Dev.to's side
+# don't break dedup. Substring match (not equality) so the trailing
+# "Email support@dev.to..." sentence doesn't have to match verbatim.
+_DEVTO_CANONICAL_TAKEN_FRAGMENT = "canonical url has already been taken"
+
+
+@dataclass
+class CrossPostResult:
+    """Outcome of a single Dev.to cross-post attempt.
+
+    See ``DevToCrossPostService.cross_post`` for the status enum.
+    Callers (notably ``cross_post_by_post_id`` and the
+    ``CrosspostToDevtoJob``) branch on ``status`` to decide whether
+    to record success metadata, mark the post as ``already_exists``
+    or ``gave_up`` so the cron stops retrying, or leave the row alone
+    for the next tick.
+    """
+
+    status: Literal["posted", "already_exists", "gave_up", "transient", "skipped"]
+    url: str | None = None
+    article_id: str | None = None
+    http_status: int | None = None
+    error: str | None = None
+
+
+def _devto_api_base(site_config: Any) -> str:
+    """Dev.to (or self-hosted Forem) API base. Tunable so customers
+    running a private Forem instance — or pointing at a future Dev.to
+    API version — can swap without a code change (#198).
+
+    site_config is the DI seam (glad-labs-stack#330) — None falls back
+    to the module-level singleton so legacy callers + tests that
+    construct ``DevToCrossPostService(pool)`` without an explicit
+    instance keep working under the main.py lifespan shim.
+    """
+    return _resolve_site_config(site_config).get(
+        "devto_api_base", "https://dev.to/api"
+    )
+
+
+def _site_url(site_config: Any) -> str:
+    """Return the canonical site URL. Fails loud (RuntimeError) if the
+    setting is missing — an empty canonical URL silently produces
+    broken relative paths."""
+    return _resolve_site_config(site_config).require("site_url")
 
 
 class DevToCrossPostService:
     """Cross-post blog content to Dev.to as drafts with canonical URLs."""
 
-    def __init__(self, pool):
+    def __init__(self, pool, *, site_config: Any = None):
         self.pool = pool
+        self._site_config = site_config
         self._api_key: str | None = None
         self._api_key_loaded = False
 
     async def _get_api_key(self) -> str | None:
-        """Fetch the Dev.to API key from app_settings (cached per instance)."""
+        """Fetch + decrypt the Dev.to API key from app_settings.
+
+        Cached per instance — one DB round-trip per DevtoService.
+        ``devto_api_key`` is flagged ``is_secret=true`` after the
+        2026-04-20 hardening sweep, so this goes through
+        ``plugins.secrets.get_secret`` to handle the ``enc:v1:``
+        ciphertext prefix.
+
+        Raises on pool/decryption failure (no try/except — caller
+        handles). Previous implementation swallowed every exception,
+        which hid misconfiguration (wrong DSN, missing key) behind a
+        generic "posting skipped" log entry.
+        """
         if self._api_key_loaded:
             return self._api_key
-        try:
-            row = await self.pool.fetchrow(
-                "SELECT value FROM app_settings WHERE key = 'devto_api_key'"
-            )
-            self._api_key = row["value"] if row and row["value"] else None
-            self._api_key_loaded = True
-        except Exception as e:
-            logger.debug("[DEVTO] Failed to load API key: %s", e)
-            self._api_key_loaded = True
+
+        from plugins.secrets import get_secret
+        async with self.pool.acquire() as conn:
+            self._api_key = await get_secret(conn, "devto_api_key")
+        self._api_key_loaded = True
         return self._api_key
 
     @staticmethod
-    def _clean_markdown(content: str) -> str:
+    def _clean_markdown(content: str, site_config: Any = None) -> str:
         """Prepare markdown for Dev.to.
 
         - Converts relative internal links to absolute URLs
         - Strips HTML-only elements (iframes, script tags, custom components)
         - Removes any HTML comments
+
+        ``site_config`` is the DI seam (glad-labs-stack#330) — None
+        falls back to the module singleton via ``_site_url``. Kept as
+        an optional positional so existing test callers that invoke
+        ``DevToCrossPostService._clean_markdown(md)`` directly still
+        work without an instance.
         """
+        site_url = _site_url(site_config)
+
         # Convert relative links like [text](/posts/slug) to absolute
         content = re.sub(
             r'\[([^\]]+)\]\((/[^)]+)\)',
-            lambda m: f'[{m.group(1)}]({SITE_URL}{m.group(2)})',
+            lambda m: f'[{m.group(1)}]({site_url}{m.group(2)})',
             content,
         )
 
         # Convert relative image paths to absolute
         content = re.sub(
             r'!\[([^\]]*)\]\((/[^)]+)\)',
-            lambda m: f'![{m.group(1)}]({SITE_URL}{m.group(2)})',
+            lambda m: f'![{m.group(1)}]({site_url}{m.group(2)})',
             content,
         )
 
-        # Strip <script> tags
-        content = re.sub(r'<script[^>]*>.*?</script>', '', content, flags=re.DOTALL | re.IGNORECASE)
+        # Strip <script> tags — match end tag with anything-but-``>`` between
+        # the tag name and the closing ``>``. HTML / CodeQL py/bad-tag-filter
+        # accept ``</script foo>``, ``</script\t\n bar>``, etc. as valid
+        # end tags; the previous ``</script\s*>`` form let those through.
+        content = re.sub(r'<script\b[^>]*>.*?</script\b[^>]*>', '', content, flags=re.DOTALL | re.IGNORECASE)
 
-        # Strip <iframe> tags
-        content = re.sub(r'<iframe[^>]*>.*?</iframe>', '', content, flags=re.DOTALL | re.IGNORECASE)
+        # Strip <iframe> tags (same tolerance as <script>).
+        content = re.sub(r'<iframe\b[^>]*>.*?</iframe\b[^>]*>', '', content, flags=re.DOTALL | re.IGNORECASE)
 
         # Strip HTML comments
         content = re.sub(r'<!--.*?-->', '', content, flags=re.DOTALL)
@@ -119,6 +209,9 @@ class DevToCrossPostService:
         for tag in tags:
             # Lowercase, strip spaces, keep only alphanumeric
             normalized = re.sub(r'[^a-z0-9]', '', tag.lower().strip())
+            # Dev.to enforces max 30 chars per tag
+            if len(normalized) > 30:
+                normalized = normalized[:30]
             if len(normalized) >= 2 and normalized not in cleaned:  # Min 2 chars
                 cleaned.append(normalized)
             if len(cleaned) >= 4:
@@ -131,7 +224,7 @@ class DevToCrossPostService:
         content_markdown: str,
         canonical_url: str,
         tags: list[str] | None = None,
-    ) -> str | None:
+    ) -> "CrossPostResult":
         """Cross-post an article to Dev.to as a draft.
 
         Args:
@@ -141,17 +234,40 @@ class DevToCrossPostService:
             tags: Up to 4 tags (will be normalized)
 
         Returns:
-            The Dev.to article URL if successful, None otherwise.
+            A ``CrossPostResult`` describing the outcome. Callers
+            distinguish four terminal cases:
+
+            - ``status='posted'`` — 2xx, ``url`` populated.
+            - ``status='already_exists'`` — Dev.to returned 422
+              "Canonical url has already been taken" — the post IS on
+              Dev.to, just not from this run. Treated as
+              success-at-destination so the cron stops looping (#404).
+            - ``status='gave_up'`` — Dev.to rejected the request with
+              a 4xx that retrying won't fix (e.g. 415, 401, or a
+              generic 422 with a different message). Callers should
+              mark the post as gave_up so the cron stops re-submitting.
+            - ``status='transient'`` — 5xx / network error. Safe (and
+              expected) to retry on the next tick.
+
+            On ``status='skipped'`` the API key isn't configured —
+            treat as a no-op, neither success nor failure.
         """
         api_key = await self._get_api_key()
         if not api_key:
             logger.debug("[DEVTO] No API key configured — skipping cross-post")
-            return None
+            return CrossPostResult(status="skipped")
 
-        cleaned_content = self._clean_markdown(content_markdown)
+        cleaned_content = self._clean_markdown(content_markdown, self._site_config)
         normalized_tags = self._normalize_tags(tags or [])
 
-        # Auto-publish on Dev.to if configured (default: True — one approval is enough)
+        # Auto-publish on Dev.to if configured (default: True — one approval is enough).
+        # 2026-05-12 fail-loud sweep: previously this used a bare
+        # `except: pass` which silently defaulted to auto_publish=True
+        # if the DB read failed. That inverts operator intent — a
+        # transient DB blip during the read could push held posts live.
+        # Now: log loud + emit_finding, and fail CLOSED (keep the
+        # current value of auto_publish, which a future-tightening can
+        # flip to False if we decide hold-by-default is safer).
         auto_publish = True
         try:
             row = await self.pool.fetchrow(
@@ -159,8 +275,31 @@ class DevToCrossPostService:
             )
             if row and row["value"].lower() in ("false", "0", "no"):
                 auto_publish = False
-        except Exception:
-            pass
+        except Exception as e:
+            logger.warning(
+                "[DEVTO] Failed to read devto_publish_immediately setting; "
+                "defaulting to auto_publish=%s: %s",
+                auto_publish, e, exc_info=True,
+            )
+            try:
+                from utils.findings import emit_finding
+                emit_finding(
+                    source="devto_service.cross_post",
+                    kind="devto_publish_setting_read_failed",
+                    severity="warning",
+                    title="devto_publish_immediately read failed — defaulting to auto-publish",
+                    body=(
+                        f"Could not read app_settings.devto_publish_immediately: "
+                        f"{type(e).__name__}: {e}. Falling back to auto_publish="
+                        f"{auto_publish}. If you intended to hold posts for "
+                        "review, the next cross-post may go live without you "
+                        "seeing it. Investigate DB connectivity / pool state."
+                    ),
+                    dedup_key=f"devto_publish_setting_read_failed_{type(e).__name__}",
+                )
+            except Exception:
+                # findings emission is observability — never gate the publish path.
+                logger.debug("emit_finding unavailable in devto_service", exc_info=True)
 
         payload = {
             "article": {
@@ -172,14 +311,16 @@ class DevToCrossPostService:
             }
         }
 
+        sc = _resolve_site_config(self._site_config)
+        company_name = sc.get("company_name", "ContentEngine")
         try:
             async with httpx.AsyncClient(timeout=30) as client:
                 resp = await client.post(
-                    f"{DEVTO_API_BASE}/articles",
+                    f"{_devto_api_base(self._site_config)}/articles",
                     headers={
                         "api-key": api_key,
                         "Content-Type": "application/json",
-                        "User-Agent": f"{site_config.get('company_name', 'ContentEngine')}/1.0",
+                        "User-Agent": f"{company_name}/1.0",
                     },
                     json=payload,
                 )
@@ -191,27 +332,114 @@ class DevToCrossPostService:
                     logger.info(
                         "[DEVTO] Cross-posted draft: %s (id=%s)", devto_url, devto_id
                     )
-                    return devto_url
-                else:
-                    logger.warning(
-                        "[DEVTO] API returned %d: %s",
-                        resp.status_code,
-                        resp.text[:500],
+                    return CrossPostResult(
+                        status="posted",
+                        url=devto_url or None,
+                        article_id=str(devto_id) if devto_id else None,
                     )
-                    return None
+
+                # 422 with the canonical-URL-already-taken message is
+                # NOT a real error — the post is already on Dev.to (just
+                # not from this run, e.g. a previous run posted but the
+                # response was lost, or someone else's account claimed
+                # the URL). Treat as success-at-destination so the cron
+                # stops looping AND we don't pollute the error counter
+                # / WARNING log with noise on every 4-hour tick (#404).
+                #
+                # Match against the parsed JSON ``error`` field rather
+                # than raw response text — case-insensitive substring
+                # check so future capitalization tweaks on Dev.to's
+                # side don't reopen the loop. Falls through to the
+                # generic gave_up branch on JSON-parse failure or any
+                # other 422 message (415, 401, generic 422, etc. still
+                # error loudly).
+                if resp.status_code == 422:
+                    devto_error_msg = ""
+                    try:
+                        devto_error_msg = resp.json().get("error", "") or ""
+                    except (ValueError, TypeError):
+                        devto_error_msg = ""
+                    if (
+                        _DEVTO_CANONICAL_TAKEN_FRAGMENT
+                        in devto_error_msg.lower()
+                    ):
+                        logger.info(
+                            "[DEVTO] Canonical URL already on Dev.to — "
+                            "marking already_exists (no retry, no error): %s",
+                            devto_error_msg[:200],
+                        )
+                        return CrossPostResult(
+                            status="already_exists",
+                            http_status=resp.status_code,
+                            error=devto_error_msg[:500],
+                        )
+
+                # 4xx (other than rate-limit and the canonical-URL 422
+                # handled above) is a permanent reject — 415 unsupported
+                # media, 401 bad key, generic 422 validation error, etc.
+                # Don't keep hammering Dev.to. 429 is rate-limit
+                # (transient); everything else 4xx we treat as terminal
+                # so the cron stops looping.
+                if 400 <= resp.status_code < 500 and resp.status_code != 429:
+                    error_text = resp.text[:500]
+                    logger.warning(
+                        "[DEVTO] API returned %d (giving up, will not retry): %s",
+                        resp.status_code,
+                        error_text,
+                    )
+                    return CrossPostResult(
+                        status="gave_up",
+                        http_status=resp.status_code,
+                        error=error_text,
+                    )
+
+                # 5xx + 429 — transient, will retry on the next tick.
+                error_text = resp.text[:500]
+                logger.warning(
+                    "[DEVTO] API returned %d (transient, will retry): %s",
+                    resp.status_code,
+                    error_text,
+                )
+                return CrossPostResult(
+                    status="transient",
+                    http_status=resp.status_code,
+                    error=error_text,
+                )
 
         except Exception as e:
             logger.warning("[DEVTO] Cross-post failed: %s", e)
-            return None
+            return CrossPostResult(status="transient", error=str(e))
 
     async def cross_post_by_post_id(self, post_id: str) -> str | None:
         """Cross-post a published post by its database ID.
 
-        Fetches the post from DB, cross-posts to Dev.to, and stores the
-        Dev.to URL in the post's metadata.
+        Fetches the post from DB, cross-posts to Dev.to, and updates
+        the post's metadata with one of:
+
+        - On 2xx success — ``devto_url``, ``devto_article_id``,
+          ``devto_status='posted'`` so the row is permanently
+          excluded from the cron's candidate set.
+        - On Dev.to 422 "Canonical url has already been taken" —
+          ``devto_status='already_exists'`` (success-at-destination,
+          not a rejection). The post IS on Dev.to; this run just
+          didn't put it there. Returns the canonical URL so callers
+          count it as success (#404).
+        - On a permanent Dev.to rejection (other 4xx — 415, 401,
+          generic 422 with a different message) —
+          ``devto_status='gave_up'`` plus ``devto_last_error`` /
+          ``devto_last_http_status`` for operator visibility. This
+          is what stops the every-tick retry loop seeded in #397.
+        - On a transient failure (5xx, 429, network) — no metadata
+          change, so the cron retries on its next tick.
 
         Returns:
-            The Dev.to article URL if successful, None otherwise.
+            A truthy URL on ``posted`` (the Dev.to article URL) or
+            ``already_exists`` (the local canonical URL — we don't
+            get a Dev.to URL back from the 422). ``None`` for every
+            other outcome (transient retry, gave_up, skipped, missing
+            post). Callers that need to distinguish the cases should
+            invoke ``cross_post()`` directly and inspect the
+            ``CrossPostResult.status``.
         """
         try:
             row = await self.pool.fetchrow(
@@ -228,35 +456,100 @@ class DevToCrossPostService:
             return None
 
         # Build canonical URL
-        canonical_url = f"{SITE_URL}/posts/{row['slug']}"
+        canonical_url = f"{_site_url(self._site_config)}/posts/{row['slug']}"
 
         # Parse tags from seo_keywords
         tags = []
         if row["seo_keywords"]:
             tags = [k.strip() for k in row["seo_keywords"].split(",") if k.strip()]
 
-        devto_url = await self.cross_post(
+        result = await self.cross_post(
             title=row["title"],
             content_markdown=row["content"],
             canonical_url=canonical_url,
             tags=tags,
         )
 
-        if devto_url:
-            # Store the Dev.to URL in post metadata
-            try:
-                await self.pool.execute(
-                    """
-                    UPDATE posts
-                    SET metadata = COALESCE(metadata, '{}'::jsonb) || $1::jsonb,
-                        updated_at = NOW()
-                    WHERE id = $2
-                    """,
-                    json.dumps({"devto_url": devto_url}),
-                    row["id"],
-                )
-                logger.info("[DEVTO] Stored devto_url in post metadata: %s", post_id)
-            except Exception as e:
-                logger.warning("[DEVTO] Failed to store devto_url (non-fatal): %s", e)
+        if result.status == "posted" and result.url:
+            metadata_patch: dict[str, str] = {
+                "devto_url": result.url,
+                "devto_status": DEVTO_STATUS_POSTED,
+            }
+            if result.article_id:
+                metadata_patch["devto_article_id"] = result.article_id
+            await self._merge_post_metadata(row["id"], metadata_patch)
+            logger.info("[DEVTO] Stored devto_url in post metadata: %s", post_id)
+            return result.url
 
-        return devto_url
+        if result.status == "already_exists":
+            # Dev.to confirms the canonical URL is already on the
+            # platform — the post IS crossposted, we just didn't do it
+            # this run. Persist the distinct sentinel (NOT 'posted',
+            # NOT 'gave_up') so the audit trail preserves the truth
+            # while still excluding this row from the cron's candidate
+            # set. We don't have a Dev.to article URL to record (the
+            # 422 response doesn't include one), so we skip
+            # ``devto_url`` and surface the canonical URL to the
+            # caller — the JOB uses the truthy return as its "count
+            # as success, not error" signal. (#404)
+            metadata_patch = {
+                "devto_status": DEVTO_STATUS_ALREADY_EXISTS,
+                "devto_last_http_status": str(result.http_status or ""),
+                "devto_last_error": (result.error or "")[:500],
+            }
+            await self._merge_post_metadata(row["id"], metadata_patch)
+            logger.info(
+                "[DEVTO] Post %s already on Dev.to (canonical URL taken) — "
+                "marked already_exists, will not retry.",
+                post_id,
+            )
+            return canonical_url
+
+        if result.status == "gave_up":
+            # Permanent reject — the most common case is 422
+            # "Canonical url has already been taken" when a previous
+            # run posted to Dev.to but we lost the response (network
+            # blip, worker crash, missing devto_url write). The post
+            # exists on Dev.to; retrying every tick wastes a request
+            # and litters the log with WARNING (#397).
+            metadata_patch = {
+                "devto_status": DEVTO_STATUS_GAVE_UP,
+                "devto_last_http_status": str(result.http_status or ""),
+                "devto_last_error": (result.error or "")[:500],
+            }
+            await self._merge_post_metadata(row["id"], metadata_patch)
+            logger.warning(
+                "[DEVTO] Marked post %s as gave_up (HTTP %s) — will not retry. "
+                "Reason: %s",
+                post_id,
+                result.http_status,
+                (result.error or "")[:200],
+            )
+
+        # status == "transient" — leave metadata untouched so the
+        # cron picks the post up again next tick.
+        return None
+
+    async def _merge_post_metadata(self, post_uuid, patch: dict[str, str]) -> None:
+        """Shallow-merge a dict into ``posts.metadata`` JSONB.
+
+        Best-effort: a UPDATE failure here is logged and swallowed so
+        a transient DB hiccup doesn't poison the in-memory state of a
+        successful cross-post. The cron's dedup will recover on the
+        next tick once the DB is reachable.
+        """
+        try:
+            await self.pool.execute(
+                """
+                UPDATE posts
+                SET metadata = COALESCE(metadata, '{}'::jsonb) || $1::jsonb,
+                    updated_at = NOW()
+                WHERE id = $2
+                """,
+                json.dumps(patch),
+                post_uuid,
+            )
+        except Exception as e:
+            logger.warning(
+                "[DEVTO] Failed to merge metadata %s (non-fatal): %s", patch, e
+            )

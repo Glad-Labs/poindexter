@@ -27,14 +27,7 @@ class TestServiceContainerInit:
     def test_all_named_attrs_start_as_none(self):
         c = self.container
         assert c.get_database() is None
-        assert c.get_orchestrator() is None
-        assert c.get_task_executor() is None
-        assert c.get_intelligent_orchestrator() is None
-        assert c.get_workflow_history() is None
-        assert c.get_workflow_engine() is None
         assert c.get_redis_cache() is None
-        assert c.get_custom_workflows_service() is None
-        assert c.get_template_execution_service() is None
 
     def test_additional_services_start_empty(self):
         all_svcs = self.container.get_all_services()
@@ -53,45 +46,10 @@ class TestServiceContainerSetGet:
         self.container.set_database(mock)
         assert self.container.get_database() is mock
 
-    def test_set_and_get_orchestrator(self):
-        mock = MagicMock(name="orch")
-        self.container.set_orchestrator(mock)
-        assert self.container.get_orchestrator() is mock
-
-    def test_set_and_get_task_executor(self):
-        mock = MagicMock(name="executor")
-        self.container.set_task_executor(mock)
-        assert self.container.get_task_executor() is mock
-
-    def test_set_and_get_intelligent_orchestrator(self):
-        mock = MagicMock(name="io")
-        self.container.set_intelligent_orchestrator(mock)
-        assert self.container.get_intelligent_orchestrator() is mock
-
-    def test_set_and_get_workflow_history(self):
-        mock = MagicMock(name="wh")
-        self.container.set_workflow_history(mock)
-        assert self.container.get_workflow_history() is mock
-
-    def test_set_and_get_workflow_engine(self):
-        mock = MagicMock(name="we")
-        self.container.set_workflow_engine(mock)
-        assert self.container.get_workflow_engine() is mock
-
     def test_set_and_get_redis_cache(self):
         mock = MagicMock(name="cache")
         self.container.set_redis_cache(mock)
         assert self.container.get_redis_cache() is mock
-
-    def test_set_and_get_custom_workflows_service(self):
-        mock = MagicMock(name="cws")
-        self.container.set_custom_workflows_service(mock)
-        assert self.container.get_custom_workflows_service() is mock
-
-    def test_set_and_get_template_execution_service(self):
-        mock = MagicMock(name="tes")
-        self.container.set_template_execution_service(mock)
-        assert self.container.get_template_execution_service() is mock
 
     def test_set_and_get_arbitrary_service(self):
         mock = MagicMock(name="custom")
@@ -103,17 +61,7 @@ class TestServiceContainerSetGet:
 
     def test_get_all_services_includes_all_keys(self):
         all_svcs = self.container.get_all_services()
-        expected_keys = {
-            "database",
-            "orchestrator",
-            "task_executor",
-            "intelligent_orchestrator",
-            "workflow_history",
-            "workflow_engine",
-            "redis_cache",
-            "custom_workflows_service",
-            "template_execution_service",
-        }
+        expected_keys = {"database", "redis_cache"}
         for key in expected_keys:
             assert key in all_svcs
 
@@ -190,121 +138,6 @@ class TestDependencyFunctions:
         finally:
             self._restore_services(orig)
 
-    def test_get_orchestrator_dependency_returns_orchestrator(self):
-        from utils.route_utils import get_orchestrator_dependency
-
-        c = self._fresh_container()
-        mock_o = MagicMock()
-        c.set_orchestrator(mock_o)
-        orig = self._patch_services(c)
-        try:
-            assert get_orchestrator_dependency() is mock_o
-        finally:
-            self._restore_services(orig)
-
-    def test_get_orchestrator_dependency_raises_when_none(self):
-        from utils.route_utils import get_orchestrator_dependency
-
-        c = self._fresh_container()
-        orig = self._patch_services(c)
-        try:
-            with pytest.raises(RuntimeError, match="Orchestrator not initialized"):
-                get_orchestrator_dependency()
-        finally:
-            self._restore_services(orig)
-
-    def test_get_task_executor_dependency_returns_executor(self):
-        from utils.route_utils import get_task_executor_dependency
-
-        c = self._fresh_container()
-        mock_e = MagicMock()
-        c.set_task_executor(mock_e)
-        orig = self._patch_services(c)
-        try:
-            assert get_task_executor_dependency() is mock_e
-        finally:
-            self._restore_services(orig)
-
-    def test_get_task_executor_dependency_raises_when_none(self):
-        from utils.route_utils import get_task_executor_dependency
-
-        c = self._fresh_container()
-        orig = self._patch_services(c)
-        try:
-            with pytest.raises(RuntimeError, match="Task executor not initialized"):
-                get_task_executor_dependency()
-        finally:
-            self._restore_services(orig)
-
-    def test_get_intelligent_orchestrator_dependency_returns_io(self):
-        from utils.route_utils import get_intelligent_orchestrator_dependency
-
-        c = self._fresh_container()
-        mock_io = MagicMock()
-        c.set_intelligent_orchestrator(mock_io)
-        orig = self._patch_services(c)
-        try:
-            assert get_intelligent_orchestrator_dependency() is mock_io
-        finally:
-            self._restore_services(orig)
-
-    def test_get_intelligent_orchestrator_dependency_raises_when_none(self):
-        from utils.route_utils import get_intelligent_orchestrator_dependency
-
-        c = self._fresh_container()
-        orig = self._patch_services(c)
-        try:
-            with pytest.raises(RuntimeError, match="Intelligent orchestrator not initialized"):
-                get_intelligent_orchestrator_dependency()
-        finally:
-            self._restore_services(orig)
-
-    def test_get_workflow_history_dependency_returns_wh(self):
-        from utils.route_utils import get_workflow_history_dependency
-
-        c = self._fresh_container()
-        mock_wh = MagicMock()
-        c.set_workflow_history(mock_wh)
-        orig = self._patch_services(c)
-        try:
-            assert get_workflow_history_dependency() is mock_wh
-        finally:
-            self._restore_services(orig)
-
-    def test_get_workflow_history_dependency_raises_when_none(self):
-        from utils.route_utils import get_workflow_history_dependency
-
-        c = self._fresh_container()
-        orig = self._patch_services(c)
-        try:
-            with pytest.raises(RuntimeError, match="Workflow history service not initialized"):
-                get_workflow_history_dependency()
-        finally:
-            self._restore_services(orig)
-
-    def test_get_workflow_engine_dependency_returns_engine(self):
-        from utils.route_utils import get_workflow_engine_dependency
-
-        c = self._fresh_container()
-        mock_eng = MagicMock()
-        c.set_workflow_engine(mock_eng)
-        orig = self._patch_services(c)
-        try:
-            assert get_workflow_engine_dependency() is mock_eng
-        finally:
-            self._restore_services(orig)
-
-    def test_get_workflow_engine_dependency_raises_when_none(self):
-        from utils.route_utils import get_workflow_engine_dependency
-
-        c = self._fresh_container()
-        orig = self._patch_services(c)
-        try:
-            with pytest.raises(RuntimeError, match="Workflow engine service not initialized"):
-                get_workflow_engine_dependency()
-        finally:
-            self._restore_services(orig)
-
     def test_get_redis_cache_dependency_returns_cache(self):
         from utils.route_utils import get_redis_cache_dependency
 
@@ -348,72 +181,6 @@ class TestDependencyFunctions:
         orig = self._patch_services(c)
         try:
             assert get_redis_cache_optional() is mock_c
-        finally:
-            self._restore_services(orig)
-
-    def test_get_custom_workflows_service_dependency_returns_svc(self):
-        from utils.route_utils import get_custom_workflows_service_dependency
-
-        c = self._fresh_container()
-        mock_svc = MagicMock()
-        c.set_custom_workflows_service(mock_svc)
-        orig = self._patch_services(c)
-        try:
-            assert get_custom_workflows_service_dependency() is mock_svc
-        finally:
-            self._restore_services(orig)
-
-    def test_get_custom_workflows_service_dependency_raises_when_none(self):
-        from utils.route_utils import get_custom_workflows_service_dependency
-
-        c = self._fresh_container()
-        orig = self._patch_services(c)
-        try:
-            with pytest.raises(RuntimeError, match="Custom workflows service not initialized"):
-                get_custom_workflows_service_dependency()
-        finally:
-            self._restore_services(orig)
-
-    def test_get_custom_workflows_service_optional_returns_none(self):
-        from utils.route_utils import get_custom_workflows_service_optional
-
-        c = self._fresh_container()
-        orig = self._patch_services(c)
-        try:
-            assert get_custom_workflows_service_optional() is None
-        finally:
-            self._restore_services(orig)
-
-    def test_get_template_execution_service_dependency_returns_svc(self):
-        from utils.route_utils import get_template_execution_service_dependency
-
-        c = self._fresh_container()
-        mock_svc = MagicMock()
-        c.set_template_execution_service(mock_svc)
-        orig = self._patch_services(c)
-        try:
-            assert get_template_execution_service_dependency() is mock_svc
-        finally:
-            self._restore_services(orig)
-
-    def test_get_template_execution_service_dependency_raises_when_none(self):
-        from utils.route_utils import get_template_execution_service_dependency
-
-        c = self._fresh_container()
-        orig = self._patch_services(c)
-        try:
-            with pytest.raises(RuntimeError, match="Template execution service not initialized"):
-                get_template_execution_service_dependency()
-        finally:
-            self._restore_services(orig)
-
-    def test_get_template_execution_service_optional_returns_none(self):
-        from utils.route_utils import get_template_execution_service_optional
-
-        c = self._fresh_container()
-        orig = self._patch_services(c)
-        try:
-            assert get_template_execution_service_optional() is None
         finally:
             self._restore_services(orig)
 
@@ -484,9 +251,8 @@ class TestInitializeServices:
         mod._services = c
         try:
             app = MagicMock()
-            initialize_services(app, database_service=None, orchestrator=None)
+            initialize_services(app, database_service=None)
             assert c.get_database() is None
-            assert c.get_orchestrator() is None
         finally:
             mod._services = orig
 
@@ -515,27 +281,12 @@ class TestInitializeServices:
         try:
             app = MagicMock()
             svcs = {
-                name: MagicMock(name=name)
-                for name in [
-                    "database_service",
-                    "orchestrator",
-                    "task_executor",
-                    "intelligent_orchestrator",
-                    "workflow_history",
-                    "redis_cache",
-                    "custom_workflows_service",
-                    "template_execution_service",
-                ]
+                "database_service": MagicMock(name="database_service"),
+                "redis_cache": MagicMock(name="redis_cache"),
             }
             initialize_services(app, **svcs)
             assert c.get_database() is svcs["database_service"]
-            assert c.get_orchestrator() is svcs["orchestrator"]
-            assert c.get_task_executor() is svcs["task_executor"]
-            assert c.get_intelligent_orchestrator() is svcs["intelligent_orchestrator"]
-            assert c.get_workflow_history() is svcs["workflow_history"]
             assert c.get_redis_cache() is svcs["redis_cache"]
-            assert c.get_custom_workflows_service() is svcs["custom_workflows_service"]
-            assert c.get_template_execution_service() is svcs["template_execution_service"]
         finally:
             mod._services = orig
 
@@ -558,7 +309,7 @@ class TestGetEnhancedStatusChangeService:
         from unittest.mock import patch
 
         import utils.route_utils as mod
-        from utils.route_utils import ServiceContainer, get_enhanced_status_change_service
+        from utils.route_utils import ServiceContainer
 
         c = ServiceContainer()
         mock_db = MagicMock()

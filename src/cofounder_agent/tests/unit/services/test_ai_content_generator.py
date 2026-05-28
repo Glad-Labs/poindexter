@@ -17,6 +17,7 @@ Covers:
 - AIContentGenerator._check_ollama_async: sets ollama_available / ollama_checked
 """
 
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -29,18 +30,9 @@ from services.ai_content_generator import AIContentGenerator, ContentValidationR
 
 
 def _make_generator() -> AIContentGenerator:
-    """Instantiate AIContentGenerator with mocked heavy dependencies."""
-    with (
-        patch(
-            "services.ai_content_generator.ProviderChecker.is_huggingface_available",
-            return_value=False,
-        ),
-        patch(
-            "services.ai_content_generator.ProviderChecker.is_gemini_available", return_value=False
-        ),
-    ):
-        gen = AIContentGenerator(quality_threshold=7.5)
-    return gen
+    """Instantiate AIContentGenerator. ProviderChecker is gone post-v2.8
+    so no provider-availability patches are needed anymore."""
+    return AIContentGenerator(quality_threshold=7.5)
 
 
 def _good_content(topic: str = "Python programming", word_count: int = 1000) -> str:
@@ -121,17 +113,7 @@ class TestAIContentGeneratorInit:
         assert gen.quality_threshold == 7.5
 
     def test_custom_quality_threshold(self):
-        with (
-            patch(
-                "services.ai_content_generator.ProviderChecker.is_huggingface_available",
-                return_value=False,
-            ),
-            patch(
-                "services.ai_content_generator.ProviderChecker.is_gemini_available",
-                return_value=False,
-            ),
-        ):
-            gen = AIContentGenerator(quality_threshold=6.0)
+        gen = AIContentGenerator(quality_threshold=6.0)
         assert gen.quality_threshold == 6.0
 
     def test_initial_state(self):
@@ -567,9 +549,19 @@ class TestContentValidationResultExpanded:
 class TestPopulateInternalLinksCache:
     @pytest.mark.asyncio
     async def test_no_database_url_returns_empty(self, monkeypatch):
+        """When DATABASE_URL is unset AND the brain.bootstrap fallback returns nothing,
+        the cache stays empty.
+
+        _populate_internal_links_cache falls back to
+        ``brain.bootstrap.resolve_database_url`` when the env var is missing —
+        without stubbing that, this test would pick up the DSN from the
+        operator's on-disk bootstrap.toml and silently succeed. Mock the
+        fallback to return empty to test the intended "no DB" path.
+        """
         gen = _make_generator()
         monkeypatch.delenv("DATABASE_URL", raising=False)
-        await gen._populate_internal_links_cache()
+        with patch("brain.bootstrap.resolve_database_url", return_value=""):
+            await gen._populate_internal_links_cache()
         assert gen._internal_links_cache == []
 
     @pytest.mark.asyncio
@@ -603,7 +595,6 @@ class TestHandleAllProvidersFailed:
             },
             "attempts": [
                 ("ollama", "connection refused"),
-                ("huggingface", "no token"),
             ],
             "start_time": 0.0,
             "use_ollama": False,
@@ -662,7 +653,6 @@ class TestGenerateBlogPost:
             "llama3",
             {"model_used": "llama3", "final_quality_score": 8.5},
         ))
-        gen._try_huggingface = AsyncMock()
         gen._handle_all_providers_failed = MagicMock()
 
         content, model, metrics = await gen.generate_blog_post(
@@ -674,37 +664,15 @@ class TestGenerateBlogPost:
         assert model == "llama3"
         assert metrics["final_quality_score"] == 8.5
         gen._try_ollama.assert_awaited_once()
-        gen._try_huggingface.assert_not_awaited()
         gen._handle_all_providers_failed.assert_not_called()
 
     @pytest.mark.asyncio
-    async def test_falls_through_to_huggingface_when_ollama_fails(self):
+    async def test_falls_through_to_fallback_when_ollama_fails(self):
+        """Post-v2.8: no HF path, so Ollama failure → fallback template."""
         gen = _make_generator()
         gen._populate_internal_links_cache = AsyncMock()
         gen._prepare_generation_context = AsyncMock(return_value={"some": "ctx"})
         gen._try_ollama = AsyncMock(return_value=None)
-        gen._try_huggingface = AsyncMock(return_value=(
-            "hf generated content", "hf-model", {"final_quality_score": 7.0},
-        ))
-        gen._handle_all_providers_failed = MagicMock()
-
-        content, model, _ = await gen.generate_blog_post(
-            topic="x", style="technical", tone="professional",
-            target_length=1000, tags=[],
-        )
-        assert content == "hf generated content"
-        assert model == "hf-model"
-        gen._try_ollama.assert_awaited_once()
-        gen._try_huggingface.assert_awaited_once()
-        gen._handle_all_providers_failed.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_falls_through_to_fallback_when_all_fail(self):
-        gen = _make_generator()
-        gen._populate_internal_links_cache = AsyncMock()
-        gen._prepare_generation_context = AsyncMock(return_value={"some": "ctx"})
-        gen._try_ollama = AsyncMock(return_value=None)
-        gen._try_huggingface = AsyncMock(return_value=None)
         gen._handle_all_providers_failed = MagicMock(return_value=(
             "fallback content", "Fallback (no AI)", {"final_quality_score": 0.0},
         ))
@@ -716,6 +684,7 @@ class TestGenerateBlogPost:
         assert content == "fallback content"
         assert "Fallback" in model
         assert metrics["final_quality_score"] == 0.0
+        gen._try_ollama.assert_awaited_once()
         gen._handle_all_providers_failed.assert_called_once()
 
 
@@ -796,6 +765,82 @@ class TestLoadGenerationPrompts:
         gen_call = fake_pm.get_prompt.call_args_list[1]
         assert "Existing Post" in gen_call.kwargs["internal_link_titles"]
 
+    # -- Glad-Labs/poindexter#369 regression --------------------------------
+    # Until this fix landed, _load_generation_prompts called
+    # pm.get_prompt("blog_generation.blog_system_prompt", ...) without
+    # target_audience or domain. That worked while the prompt_templates
+    # DB layer was injecting a different (premium) blog_system_prompt
+    # that didn't reference those placeholders — but Phase 2 of #47
+    # (commit 5b2cc543, 2026-05-04) dropped the DB layer, leaving the
+    # YAML default as the only source of truth. The YAML default DOES
+    # require target_audience + domain, so every legacy-stage-runner
+    # generation has been crashing with KeyError since the drop. These
+    # two tests exercise the real UnifiedPromptManager (no mock) so the
+    # format-string substitution actually runs end-to-end.
+
+    def test_system_prompt_renders_with_real_prompt_manager(self):
+        """End-to-end render of blog_system_prompt via real UPM (no mock).
+
+        Regresses Glad-Labs/poindexter#369: the YAML default declares
+        ``{target_audience}`` and ``{domain}`` placeholders; the call
+        site must pass them or KeyError fires inside ``str.format``.
+        """
+        from services.prompt_manager import UnifiedPromptManager
+
+        gen = _make_generator()
+        real_pm = UnifiedPromptManager()
+
+        with patch(
+            "services.ai_content_generator.get_prompt_manager",
+            return_value=real_pm,
+        ):
+            system, generation, refine_fn = gen._load_generation_prompts(
+                topic="dev diary daily roll-up",
+                style="first_person",
+                tone="candid",
+                target_length=600,
+                tags=["dev_diary"],
+                target_audience="indie-devs, ai-curious, build-in-public",
+                domain="dev_diary",
+            )
+
+        # Substitution actually happened; the rendered prompt has
+        # neither raw placeholder nor empty-string artifacts.
+        assert "{target_audience}" not in system
+        assert "{domain}" not in system
+        assert "indie-devs" in system
+        assert "dev_diary" in system
+
+    def test_system_prompt_falls_back_when_target_audience_missing(self):
+        """With no target_audience kwarg, render still succeeds via
+        a documented sentinel (``"a general audience"`` / ``"general"``
+        for domain). No silent default value masking; the sentinels are
+        explicit and observable in the rendered prompt.
+
+        Per CLAUDE.md ``feedback_no_silent_defaults``: the fallback is
+        a visible string the operator can grep for, not an invisible
+        empty-substitution.
+        """
+        from services.prompt_manager import UnifiedPromptManager
+
+        gen = _make_generator()
+        real_pm = UnifiedPromptManager()
+
+        with patch(
+            "services.ai_content_generator.get_prompt_manager",
+            return_value=real_pm,
+        ):
+            # Call without target_audience / domain — used to KeyError.
+            system, _, _ = gen._load_generation_prompts(
+                topic="x",
+                style="narrative",
+                tone="professional",
+                target_length=1200,
+                tags=[],
+            )
+        assert "{target_audience}" not in system
+        assert "{domain}" not in system
+
 
 # ---------------------------------------------------------------------------
 # _prepare_generation_context
@@ -832,13 +877,16 @@ class TestPrepareGenerationContext:
 
     @pytest.mark.asyncio
     async def test_skip_ollama_when_explicit_non_ollama_provider(self):
+        """Any provider value that isn't ollama/auto should route straight
+        to the fallback template. (Post-v2.8: there are no other real
+        providers, but the skip-branch itself still exists.)"""
         gen = _make_generator()
         gen._check_ollama_async = AsyncMock()
         gen._load_generation_prompts = MagicMock(return_value=("sys", "gen", lambda f, i, c: "x"))
 
         ctx = await gen._prepare_generation_context(
             topic="AI", style="s", tone="t", target_length=1000, tags=[],
-            preferred_model=None, preferred_provider="huggingface",
+            preferred_model=None, preferred_provider="disabled",
         )
 
         assert ctx["skip_ollama"] is True
@@ -1032,3 +1080,286 @@ class TestPrepareGenerationContext:
         assert ctx["tone"] == "expert"
         assert ctx["target_length"] == 2500
         assert ctx["tags"] == ["k8s", "containers", "devops"]
+
+
+# ---------------------------------------------------------------------------
+# Glad-Labs/poindexter#407 — dispatcher-routed writer path
+# ---------------------------------------------------------------------------
+
+
+def _make_completion(text: str, **raw_extras: object) -> object:
+    """Build a fake dispatcher Completion (mimics plugins.llm_provider.Completion).
+
+    Tests don't import the real dataclass to keep collection light.
+    """
+    return SimpleNamespace(
+        text=text,
+        model="ollama/test-model",
+        prompt_tokens=10,
+        completion_tokens=20,
+        total_tokens=30,
+        finish_reason="stop",
+        raw=dict(raw_extras),
+    )
+
+
+@pytest.mark.unit
+class TestResolveWriterModels:
+    """``_resolve_writer_models`` is the new in-process writer-model
+    fallback list. Pins the priority order so accidental reshuffles
+    surface in code review."""
+
+    @pytest.mark.asyncio
+    async def test_preferred_model_wins(self):
+        gen = _make_generator()
+        async def _no_tier(_pool, _tier):
+            raise RuntimeError("not set")
+        with patch(
+            "services.llm_providers.dispatcher.resolve_tier_model",
+            side_effect=_no_tier,
+        ):
+            ordered = await gen._resolve_writer_models("ui-model", pool=object())
+        assert ordered[0] == "ui-model"
+
+    @pytest.mark.asyncio
+    async def test_tier_model_resolves_via_dispatcher(self):
+        gen = _make_generator()
+        with patch(
+            "services.llm_providers.dispatcher.resolve_tier_model",
+            return_value="ollama/tier-model",
+        ):
+            ordered = await gen._resolve_writer_models(None, pool=object())
+        assert "tier-model" in ordered  # ollama/ prefix stripped
+
+    @pytest.mark.asyncio
+    async def test_falls_through_to_pipeline_writer_model_when_tier_unset(self):
+        gen = _make_generator()
+        with patch(
+            "services.llm_providers.dispatcher.resolve_tier_model",
+            side_effect=RuntimeError("no tier mapping"),
+        ), patch(
+            "services.ai_content_generator.site_config",
+        ) as sc:
+            sc.get.side_effect = lambda k, _d="": {
+                "pipeline_writer_model": "legacy-writer",
+                "pipeline_fallback_model": "legacy-fallback",
+            }.get(k, _d)
+            ordered = await gen._resolve_writer_models(None, pool=object())
+        assert ordered == ["legacy-writer", "legacy-fallback"]
+
+    @pytest.mark.asyncio
+    async def test_no_pool_skips_tier_lookup(self):
+        gen = _make_generator()
+        with patch(
+            "services.ai_content_generator.site_config",
+        ) as sc:
+            sc.get.side_effect = lambda k, _d="": (
+                "legacy" if k == "pipeline_writer_model" else _d
+            )
+            ordered = await gen._resolve_writer_models(None, pool=None)
+        assert ordered == ["legacy"]
+
+    @pytest.mark.asyncio
+    async def test_duplicates_dropped(self):
+        gen = _make_generator()
+        with patch(
+            "services.llm_providers.dispatcher.resolve_tier_model",
+            return_value="duplicate",
+        ), patch(
+            "services.ai_content_generator.site_config",
+        ) as sc:
+            sc.get.side_effect = lambda k, _d="": "duplicate" if k in (
+                "pipeline_writer_model", "pipeline_fallback_model",
+            ) else _d
+            ordered = await gen._resolve_writer_models("duplicate", pool=object())
+        assert ordered == ["duplicate"]
+
+
+@pytest.mark.unit
+class TestBuildCostLog:
+    """``_build_cost_log`` is the dispatcher-Completion → cost_logs row
+    adapter. Pins both LiteLLM (``response_cost``) and OllamaNative
+    (``cost`` + ``duration_seconds``) raw shapes."""
+
+    def test_litellm_shape(self):
+        gen = _make_generator()
+        completion = _make_completion(
+            "hello world this is content",
+            response_cost=0.001234,
+            _response_ms=1500.0,
+        )
+        log = gen._build_cost_log(completion, "gemma3:27b", "content body words")
+        assert log["provider"] == "ollama"  # from completion.model "ollama/test-model"
+        assert log["model"] == "gemma3:27b"
+        assert log["cost_usd"] == round(0.001234, 6)
+        assert log["duration_seconds"] == round(1500.0 / 1000.0, 2)
+        assert log["phase"] == "content_generation"
+
+    def test_ollama_native_shape(self):
+        gen = _make_generator()
+        completion = _make_completion(
+            "x",
+            cost=0.000456,
+            duration_seconds=42.7,
+        )
+        log = gen._build_cost_log(completion, "gemma3:27b", "body")
+        assert log["cost_usd"] == round(0.000456, 6)
+        assert log["duration_seconds"] == round(42.7, 2)
+
+    def test_token_fallback_when_provider_omits(self):
+        """If completion_tokens is 0, fall back to a word-count estimate."""
+        gen = _make_generator()
+        completion = SimpleNamespace(
+            text="x",
+            model="ollama/x",
+            prompt_tokens=0,
+            completion_tokens=0,
+            total_tokens=0,
+            finish_reason="stop",
+            raw={},
+        )
+        log = gen._build_cost_log(completion, "model", "one two three four five")
+        # 5 words * 1.3 = 6 (int)
+        assert log["output_tokens"] == 6
+
+    def test_dispatcher_fallback_tag_when_no_provider_prefix(self):
+        """Completion with a non-namespaced model gets ``dispatcher`` as
+        the provider attribution so cost_logs.provider is never empty."""
+        gen = _make_generator()
+        completion = SimpleNamespace(
+            text="x", model="bare-model", prompt_tokens=0, completion_tokens=0,
+            total_tokens=0, finish_reason="", raw={},
+        )
+        log = gen._build_cost_log(completion, "bare-model", "x")
+        assert log["provider"] == "dispatcher"
+
+
+@pytest.mark.unit
+class TestTryOllamaDispatcherRouting:
+    """The core #407 contract: ``_try_ollama`` routes via
+    ``dispatch_complete`` with ``tier='standard'`` — not OllamaClient.
+    """
+
+    @pytest.mark.asyncio
+    async def test_calls_dispatch_complete_with_tier_standard(self):
+        gen = _make_generator()
+        gen._validate_content = MagicMock(return_value=ContentValidationResult(
+            is_valid=True, quality_score=9.0, issues=[], feedback="ok",
+        ))
+        gen._resolve_writer_models = AsyncMock(return_value=["model-1"])
+        # Long enough content for the >100 chars gate.
+        body = "Topic phrase. " + ("Lorem ipsum dolor sit amet. " * 20)
+        dispatch_mock = AsyncMock(return_value=_make_completion(body))
+        ctx = {
+            "use_ollama": True,
+            "skip_ollama": False,
+            "effective_provider": "auto",
+            "preferred_model": None,
+            "metrics": {
+                "generation_attempts": 0,
+                "refinement_attempts": 0,
+                "validation_results": [],
+                "model_used": None,
+                "final_quality_score": 0.0,
+                "generation_time_seconds": 0,
+                "models_used_by_phase": {},
+                "model_selection_log": {},
+            },
+            "system_prompt": "sys",
+            "generation_prompt": "gen",
+            "target_length": 100,
+            "topic": "Topic phrase",
+            "attempts": [],
+            "start_time": 0.0,
+        }
+        with patch(
+            "services.llm_providers.dispatcher.dispatch_complete",
+            dispatch_mock,
+        ):
+            result = await gen._try_ollama(ctx)
+        assert result is not None
+        content, model_used, _metrics = result
+        assert model_used == "model-1"
+        dispatch_mock.assert_awaited()
+        for call in dispatch_mock.await_args_list:
+            assert call.kwargs.get("tier") == "standard"
+            assert call.kwargs.get("model") == "model-1"
+
+    @pytest.mark.asyncio
+    async def test_returns_none_when_no_writer_model_resolvable(self):
+        gen = _make_generator()
+        gen._resolve_writer_models = AsyncMock(return_value=[])
+        ctx = {
+            "use_ollama": True,
+            "skip_ollama": False,
+            "effective_provider": "auto",
+            "preferred_model": None,
+            "metrics": {"generation_attempts": 0, "validation_results": []},
+            "system_prompt": "s",
+            "generation_prompt": "g",
+            "target_length": 100,
+            "topic": "t",
+            "attempts": [],
+            "start_time": 0.0,
+        }
+        result = await gen._try_ollama(ctx)
+        assert result is None
+        assert ctx["attempts"] == [("dispatcher", "no writer model configured")]
+
+    @pytest.mark.asyncio
+    async def test_skipped_when_use_ollama_false(self):
+        """Test back-compat: ``use_ollama=False`` short-circuits before
+        any dispatcher call so test fixtures that set this flag don't
+        leak into the dispatcher mock."""
+        gen = _make_generator()
+        dispatch_mock = AsyncMock()
+        ctx = {
+            "use_ollama": False,
+            "skip_ollama": True,
+            "effective_provider": "disabled",
+            "preferred_model": None,
+            "metrics": {"generation_attempts": 0},
+            "system_prompt": "s", "generation_prompt": "g",
+            "target_length": 100, "topic": "t", "attempts": [], "start_time": 0.0,
+        }
+        with patch(
+            "services.llm_providers.dispatcher.dispatch_complete",
+            dispatch_mock,
+        ):
+            result = await gen._try_ollama(ctx)
+        assert result is None
+        dispatch_mock.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_cost_log_built_from_completion(self):
+        """The success path stamps a cost_log derived from Completion.raw,
+        not from OllamaClient's response dict — the migration's #1
+        observable side effect besides Langfuse spans."""
+        gen = _make_generator()
+        gen._validate_content = MagicMock(return_value=ContentValidationResult(
+            is_valid=True, quality_score=9.0, issues=[], feedback="ok",
+        ))
+        gen._resolve_writer_models = AsyncMock(return_value=["m1"])
+        body = "x " * 200  # > 100 chars
+        completion = _make_completion(body, response_cost=0.0042)
+        dispatch_mock = AsyncMock(return_value=completion)
+        ctx = {
+            "use_ollama": True, "skip_ollama": False,
+            "effective_provider": "auto", "preferred_model": None,
+            "metrics": {
+                "generation_attempts": 0, "refinement_attempts": 0,
+                "validation_results": [], "model_used": None,
+                "final_quality_score": 0.0, "generation_time_seconds": 0,
+                "models_used_by_phase": {}, "model_selection_log": {},
+            },
+            "system_prompt": "s", "generation_prompt": "g",
+            "target_length": 100, "topic": "t", "attempts": [], "start_time": 0.0,
+        }
+        with patch(
+            "services.llm_providers.dispatcher.dispatch_complete",
+            dispatch_mock,
+        ):
+            _, _, metrics = await gen._try_ollama(ctx)
+        assert "cost_log" in metrics
+        assert metrics["cost_log"]["cost_usd"] == round(0.0042, 6)
+        assert metrics["cost_log"]["model"] == "m1"

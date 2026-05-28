@@ -56,22 +56,58 @@ screenshots/
 # ============================================================
 # Environment variables & secrets
 # ============================================================
+# Wildcard-ignore every .env variant, then allowlist placeholder
+# files that are safe to commit. This covers .env.<anything-new>
+# automatically — previous explicit list missed new variants.
+.env*
+!.env.example
+!.env*.example
+!.env.template
+!.env*.template
+# Belt-and-suspenders: list common real-env filenames explicitly so
+# a misbehaving tool with weird ordering can't accidentally track them.
 .env
-.env.production
 .env.local
 .env.*.local
-# All real env files are ignored. For public/example configs, commit
-# *.template files instead (e.g., web/oversight-hub/.env.production.template).
-infrastructure/pgadmin/pgpass
-scripts/posts_audit.json
+# Auto-managed by scripts/start-stack.sh — holds decrypted Grafana
+# webhook JWT (Glad-Labs/poindexter#231 hardening). Per-operator
+# runtime secret, must never land in git.
+.poindexter-*.env
 .env.development
 .env.test
 .env.staging
+.env.production
 .env.old
 .env.local.mstr
+.env.local.backup
+.env.vercel
+# Auto-managed by scripts/start-stack.sh — operator-specific runtime
+# secrets (decrypted Grafana JWT, etc.). PR #604 carries the canonical
+# .poindexter-*.env entry; mirror here for branches that branch off
+# main before #604 merges.
+.poindexter-*.env
+# Non-.env secrets
 credentials.json
 service-account-key.json
 token.json
+# OpenClaw MCP config holds DSNs + API tokens — only the .template is committed
+openclaw.json
+infrastructure/openclaw/openclaw.json
+# Claude Code MCP configs (can carry provider tokens)
+mcp.json
+.mcp.json
+infrastructure/pgadmin/pgpass
+scripts/posts_audit.json
+scripts/glitchtip_audit_raw.json
+scripts/glitchtip_audit_report.md
+# Key material
+*.pem
+*.key
+*.p12
+*.pfx
+id_rsa
+id_ed25519
+id_ecdsa
 
 # ============================================================
 # AI & dev tooling state
@@ -117,10 +153,7 @@ docs/archive-*.tar.gz
 # ============================================================
 Modelfile*
 *.gguf
-.env.local.backup
 scripts/secrets-to-scrub.txt
-mcp.json
-.env.vercel
 *.html
 
 # Branded frontend (private — not part of the open-source engine)
@@ -144,3 +177,4 @@ scripts/install-watchdogs.ps1
 scripts/reinstall-watchdogs.ps1
 scripts/register-auto-embed-task.bat
 scripts/register-content-qa-task.bat
+.grafana-audit/

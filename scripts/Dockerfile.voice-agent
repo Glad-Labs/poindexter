@@ -1,0 +1,137 @@
+# Pipecat-based always-on voice agent (Glad-Labs/poindexter#383)
+#
+# One image powers two compose services:
+#   - voice-agent-livekit  : services.voice_agent_livekit --service
+#   - voice-agent-webrtc   : services.voice_agent_webrtc
+#
+# Both share the same Whisper -> Ollama -> Kokoro Pipecat pipeline; only
+# the transport differs (LiveKit room participant vs SmallWebRTC server).
+#
+# CUDA base — faster-whisper + Silero VAD both happily run on the 5090
+# under torch + onnxruntime-gpu. Pipecat's whisper service auto-selects
+# the GPU when one is reserved to the container (see compose `deploy:`).
+
+FROM pytorch/pytorch:2.5.1-cuda12.4-cudnn9-runtime
+
+# System deps:
+#   ffmpeg / libsndfile1 / portaudio  — Pipecat audio decode + Kokoro
+#   build-essential / libffi-dev      — onnxruntime-gpu wheels need them on
+#                                       this base image at install time
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        ffmpeg \
+        libsndfile1 \
+        libportaudio2 \
+        libportaudiocpp0 \
+        portaudio19-dev \
+        libffi-dev \
+        build-essential \
+        ca-certificates \
+        wget \
+    && rm -rf /var/lib/apt/lists/*
+
+# Pin pipecat + voice deps. Kept in lockstep with the imports in
+# services/voice_agent.py + services/voice_agent_livekit.py +
+# services/voice_agent_webrtc.py.
+#
+# Versions sourced from the docstring at the top of services/voice_agent.py
+# (the install command Matt's been running by hand). Locking explicitly so
+# `docker build` is reproducible, vs `pipecat-ai[silero,whisper,...]`
+# floating to whatever happens to be on PyPI today.
+RUN pip install --no-cache-dir --upgrade pip && pip install --no-cache-dir \
+        "pipecat-ai[silero,whisper,ollama,kokoro,local,webrtc,livekit]" \
+        pipecat-ai-small-webrtc-prebuilt \
+        sounddevice \
+        numpy \
+        asyncpg \
+        httpx \
+        fastapi \
+        "uvicorn[standard]" \
+        livekit \
+        livekit-api \
+        cryptography \
+        "pyroscope-io>=0.8.5"
+
+# Fail-fast verification — confirm the pyroscope-io wheel actually
+# landed in the image. services/voice_agent_livekit.py and
+# services/voice_agent_webrtc.py both call services.profiling.setup_pyroscope()
+# at startup; without the wheel the import silently fails and the voice
+# agents never show up in Pyroscope. Mirrors brain/Dockerfile and
+# src/cofounder_agent/Dockerfile.worker. Closes Glad-Labs/poindexter#418.
+RUN python -c "import pyroscope; assert hasattr(pyroscope, 'configure'), 'pyroscope wheel missing configure()'; print('[BUILD] pyroscope-io OK — configure available')"
+
+# Cache directories for first-boot model downloads (Silero ~2 MB,
+# Whisper base ~140 MB, Kokoro ~325 MB). Bind-mounted to a host volume
+# in compose so they survive container rebuilds. Created with the
+# non-root user's HOME below; HF_HOME and the pipecat path live under
+# /home/voiceagent.
+
+# Claude Code CLI — the voice agent bridges to Claude Code by spawning
+# `claude -p --output-format json --permission-mode dontAsk ...` as a
+# subprocess (services/voice_agent_claude_code.py). Without `claude` on
+# PATH the bridge dies with ENOENT and TTS reads the error to the user.
+#
+# Install via npm because it's the most stable distribution channel and
+# survives release-channel changes that an install-script URL can't.
+# Pin a Node major to avoid surprise breakage on rebuilds.
+#
+# Auth: claude reads $HOME/.claude. The compose service mounts the
+# host's ~/.claude RW at /home/voiceagent/.claude (the non-root user's
+# HOME — see the USER directive below). RW is required so per-call
+# session JSONL files (--session-id <uuid>) can be written;
+# --resume on subsequent turns needs them on disk. Trade-off: voice
+# agent shares the host's MEMORY.md, so memory updates can race with
+# the host Claude session. See Glad-Labs/poindexter#432 for a future
+# per-component split (creds RO, projects/ container-only).
+RUN curl -fsSL https://deb.nodesource.com/setup_20.x | bash - \
+    && apt-get install -y --no-install-recommends nodejs \
+    && rm -rf /var/lib/apt/lists/* \
+    && npm install -g @anthropic-ai/claude-code \
+    && claude --version
+
+# /opt/poindexter holds the brain package (sibling import path used by
+# require_database_url + SiteConfig); /app is the cofounder_agent root
+# so `from services.voice_agent import ...` resolves cleanly. Both
+# directories are mounted from the host in docker-compose.local.yml so
+# host-side edits land in the container without a rebuild.
+ENV PYTHONPATH="/app:/opt/poindexter" \
+    PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1
+
+WORKDIR /app
+
+# Drop privileges before running the agent. Trivy DS-0002 / CIS Docker
+# 4.1 — running as root broadens the blast radius of any RCE in pipecat
+# / faster-whisper / kokoro / the claude CLI subprocess. Same pattern as
+# Dockerfile.voice-bot (uid 1001).
+#
+# poindexter#488 — the prior trivyignore exemption warned that
+# switching users would break host-side ownership of the
+# ~/.claude/projects/-app/<uuid>.jsonl files written by the claude CLI
+# subprocess. The fix shipped in this PR:
+#
+#   1. Run as `voiceagent` (uid 1001 by default; build-arg
+#      `HOST_UID` lets Linux operators override to match `id -u`).
+#   2. Set HOME=/home/voiceagent. The claude CLI reads $HOME/.claude
+#      so all auth + session state goes there.
+#   3. docker-compose.local.yml mounts the host's ~/.claude at
+#      /home/voiceagent/.claude (instead of the old /root/.claude
+#      path). On Windows-Docker-Desktop the gRPC-FUSE / virtiofs
+#      layer maps the container UID loosely back to the host
+#      operator's user, so reads + writes still cross the boundary
+#      cleanly. On Linux hosts the operator rebuilds with
+#      `--build-arg HOST_UID=$(id -u)` to match.
+ARG HOST_UID=1001
+ARG HOST_GID=1001
+RUN groupadd --system --gid "${HOST_GID}" voiceagent \
+ && useradd  --system --uid "${HOST_UID}" --gid voiceagent --home-dir /home/voiceagent --create-home voiceagent \
+ && mkdir -p /home/voiceagent/.cache/huggingface /home/voiceagent/.cache/pipecat /home/voiceagent/.claude \
+ && chown -R voiceagent:voiceagent /app /opt /home/voiceagent
+ENV HOME=/home/voiceagent \
+    HF_HOME=/home/voiceagent/.cache/huggingface
+USER voiceagent
+
+# Default command — overridden by each compose service. Setting one here
+# so an interactive `docker run` of the image at least surfaces help text
+# instead of dropping into bash.
+CMD ["python", "-m", "services.voice_agent_livekit", "--help"]

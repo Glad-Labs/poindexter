@@ -19,11 +19,11 @@ All existing methods are delegated to appropriate modules.
 """
 
 import os
-from typing import Dict, List, Optional
 
 import asyncpg
 
 from config import get_config
+from schemas.typed_records import PaginatedTasksResult, TaskRecord
 from services.logger_config import get_logger
 
 from .admin_db import AdminDatabase
@@ -33,6 +33,20 @@ from .embeddings_db import EmbeddingsDatabase
 from .tasks_db import TasksDatabase
 from .users_db import UsersDatabase
 from .writing_style_db import WritingStyleDatabase
+from services.site_config import SiteConfig
+
+# Lifespan-bound SiteConfig; main.py wires this via set_site_config().
+# Defaults to a fresh env-fallback instance until the lifespan setter
+# fires. Tests can either patch this attribute directly or call
+# ``set_site_config()`` for explicit wiring.
+site_config: SiteConfig = SiteConfig()
+
+
+def set_site_config(sc: SiteConfig) -> None:
+    """Wire the lifespan-bound SiteConfig instance for this module."""
+    global site_config
+    site_config = sc
+
 
 logger = get_logger(__name__)
 
@@ -71,14 +85,62 @@ class DatabaseService:
         if database_url:
             self.database_url = database_url
         else:
-            database_url_env = os.getenv("DATABASE_URL")
-            if not database_url_env:
-                raise ValueError(
-                    "DATABASE_URL environment variable is required. "
-                    "PostgreSQL is REQUIRED for all development and production environments. "
-                    "Local development must use glad_labs_dev PostgreSQL database."
-                )
-            self.database_url = database_url_env
+            # #198: check ~/.poindexter/bootstrap.toml FIRST so worker can
+            # start on a fresh clone without a .env file. Falls back to
+            # DATABASE_URL env var for Docker/CI contexts.
+            #
+            # Issue #169: when DATABASE_URL is unset AND bootstrap.toml has
+            # the wrong key (e.g. ``database_dsn`` instead of
+            # ``database_url``), this used to fall through to a plain
+            # ``ValueError``. That was loud enough at the call site but
+            # bypassed the operator-notification pipeline (Telegram /
+            # Discord / alerts.log) the rest of the codebase relies on for
+            # missing-config failures. Worse, callers that swallowed the
+            # exception would end up dereferencing ``self.pool`` while it
+            # was still None — the silent boot crash described in #169.
+            # Match the "Fail loud + notify" principle in CLAUDE.md by
+            # routing through ``brain.bootstrap.require_database_url``,
+            # which calls ``notify_operator()`` then ``sys.exit(2)``.
+            resolved = None
+            _require = None
+            _resolve = None
+            try:
+                import sys as _sys
+                from pathlib import Path as _Path
+
+                _here = _Path(__file__).resolve()
+                for _p in _here.parents:
+                    if (_p / "brain" / "bootstrap.py").is_file():
+                        if str(_p) not in _sys.path:
+                            _sys.path.insert(0, str(_p))
+                        break
+                from brain.bootstrap import require_database_url as _require
+                from brain.bootstrap import resolve_database_url as _resolve
+
+                resolved = _resolve()
+            except Exception:
+                # Bootstrap module unavailable (odd — Docker test contexts
+                # without the brain mount). Fall through to env var.
+                resolved = None
+
+            if not resolved:
+                resolved = os.getenv("DATABASE_URL")
+
+            if not resolved:
+                if _require is not None:
+                    # Fail loud + notify operator (Telegram → Discord →
+                    # alerts.log → stderr) then sys.exit(2). Does not
+                    # return.
+                    resolved = _require(source="services.database_service")
+                else:
+                    # Bootstrap unavailable — at minimum raise so callers
+                    # can't dereference a None pool downstream (#169).
+                    raise ValueError(
+                        "DATABASE_URL is not configured. PostgreSQL is REQUIRED. "
+                        "Run `poindexter setup` to create ~/.poindexter/bootstrap.toml, "
+                        "or set DATABASE_URL in the environment."
+                    )
+            self.database_url = resolved
 
         # Local database URL (optional — falls back to primary pool when unset)
         self.local_database_url = local_database_url or os.getenv("LOCAL_DATABASE_URL") or None
@@ -111,8 +173,14 @@ class DatabaseService:
                 "dev",
                 "local",
             )
-            from services.site_config import site_config
-            min_size = int(site_config.get("database_pool_min_size", "5" if is_dev else "20"))
+            # GH-92: keep ``min_size`` small in every environment. Pools that
+            # pre-warm 20 connections reserve them against ``max_connections``
+            # even when the worker is idle — a direct contributor to the
+            # TooManyConnectionsError stress test that motivated GH-92.
+            # ``max_size`` stays higher so bursts can grow the pool on demand.
+            # Reads from app_settings (no silent env-var drift); defaults
+            # preserve backward compat for max_size.
+            min_size = int(site_config.get("database_pool_min_size", "2" if is_dev else "5"))
             max_size = int(site_config.get("database_pool_max_size", "20" if is_dev else "50"))
 
             self.pool = await asyncpg.create_pool(
@@ -128,7 +196,9 @@ class DatabaseService:
 
             # Create local pool if LOCAL_DATABASE_URL is configured, otherwise reuse primary
             if self.local_database_url:
-                local_min = int(site_config.get("local_database_pool_min_size", "3" if is_dev else "5"))
+                # GH-92: local pool min stays at 2 — rarely-called paths
+                # (tasks, writing_style, embeddings) shouldn't hoard.
+                local_min = int(site_config.get("local_database_pool_min_size", "2" if is_dev else "2"))
                 local_max = int(site_config.get("local_database_pool_max_size", "10" if is_dev else "20"))
                 self.local_pool = await asyncpg.create_pool(
                     self.local_database_url,
@@ -226,7 +296,7 @@ class DatabaseService:
         """Delegate to tasks module."""
         return await self.tasks.add_task(task_data)
 
-    async def get_task(self, task_id: str) -> dict | None:
+    async def get_task(self, task_id: str) -> TaskRecord | None:
         """Delegate to tasks module."""
         return await self.tasks.get_task(task_id)
 
@@ -255,8 +325,13 @@ class DatabaseService:
         status: str | None = None,
         category: str | None = None,
         search: str | None = None,
-    ) -> dict:
-        """Delegate to tasks module."""
+    ) -> PaginatedTasksResult:
+        """Delegate to tasks module.
+
+        Returns ``(rows, total)`` — destructure at the call site. The
+        prior ``-> dict`` annotation was a long-standing lie; callers
+        always received the leaf's tuple. See #201.
+        """
         return await self.tasks.get_tasks_paginated(offset, limit, status, category, search)
 
     async def get_task_counts(self) -> dict:
@@ -299,6 +374,22 @@ class DatabaseService:
         """Delegate to tasks module — reset stuck in_progress tasks."""
         return await self.tasks.sweep_stale_tasks(
             stale_threshold_minutes=timeout_minutes, max_retries=max_retries
+        )
+
+    async def heartbeat_task(self, task_id: str) -> bool:
+        """Delegate to tasks module — stamp updated_at during long stages (GH-90)."""
+        return await self.tasks.heartbeat_task(task_id)
+
+    async def update_task_status_guarded(
+        self,
+        task_id: str,
+        new_status: str,
+        allowed_from: tuple = ("in_progress", "pending"),
+        **fields,
+    ):
+        """Delegate to tasks module — status-guarded terminal write (GH-90)."""
+        return await self.tasks.update_task_status_guarded(
+            task_id, new_status, allowed_from=allowed_from, **fields
         )
 
     # CONTENT OPERATIONS
@@ -366,6 +457,20 @@ class DatabaseService:
     async def log_cost(self, cost_log: dict) -> dict:
         """Delegate to admin module."""
         return await self.admin.log_cost(cost_log)
+
+    async def mark_model_performance_outcome(
+        self,
+        task_id: str,
+        *,
+        human_approved: bool | None = None,
+        post_published: bool | None = None,
+    ) -> None:
+        """Delegate to admin module — part of internal tracker Phase 3.A1."""
+        await self.admin.mark_model_performance_outcome(
+            task_id,
+            human_approved=human_approved,
+            post_published=post_published,
+        )
 
     async def get_task_costs(self, task_id: str) -> dict:
         """Delegate to admin module."""

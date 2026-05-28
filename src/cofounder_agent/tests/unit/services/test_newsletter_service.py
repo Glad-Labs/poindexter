@@ -10,41 +10,70 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-# Ensure site_config has test values before importing newsletter_service
-from services.site_config import site_config
+import services.newsletter_service as _newsletter_service_mod  # noqa: E402
 
-site_config._config["site_url"] = "https://test.example.com"
-site_config._config["company_name"] = "Test Company"
-
-from services.newsletter_service import (
+from services.newsletter_service import (  # noqa: E402
     _build_html,
     _get_active_subscribers,
     send_post_newsletter,
 )
+
+
+# Seed the newsletter_service module's per-module ``site_config`` attr
+# (post-#330 sweep — each module owns its DI seam, no shared singleton).
+# Uses an autouse fixture instead of a module-import seed because the
+# conftest's _share_test_site_config rebinds the module attr on every
+# test; a module-level seed gets overwritten before the first test runs.
+@pytest.fixture(autouse=True)
+def _seed_newsletter_site_config():
+    sc = _newsletter_service_mod.site_config
+    prior_url = sc._config.get("site_url")
+    prior_co = sc._config.get("company_name")
+    sc._config["site_url"] = "https://test.example.com"
+    sc._config["company_name"] = "Test Company"
+    yield
+    if prior_url is None:
+        sc._config.pop("site_url", None)
+    else:
+        sc._config["site_url"] = prior_url
+    if prior_co is None:
+        sc._config.pop("company_name", None)
+    else:
+        sc._config["company_name"] = prior_co
 
 # ---------------------------------------------------------------------------
 # _build_html
 # ---------------------------------------------------------------------------
 
 
+_FAKE_TOKEN = "fake_unsubscribe_token_abcdef0123456789"
+
+
 class TestBuildHtml:
     def test_includes_title_and_link(self):
-        html = _build_html("My Post", "An excerpt", "my-post-slug")
+        html = _build_html("My Post", "An excerpt", "my-post-slug", unsubscribe_token=_FAKE_TOKEN)
         assert "My Post" in html
         assert "my-post-slug" in html
         assert "test.example.com/posts/my-post-slug" in html
 
     def test_includes_first_name_greeting(self):
-        html = _build_html("T", "E", "s", first_name="Matt")
+        html = _build_html("T", "E", "s", first_name="Matt", unsubscribe_token=_FAKE_TOKEN)
         assert "Hi Matt," in html
 
     def test_generic_greeting_when_no_name(self):
-        html = _build_html("T", "E", "s")
+        html = _build_html("T", "E", "s", unsubscribe_token=_FAKE_TOKEN)
         assert "Hi there," in html
 
     def test_includes_unsubscribe_link(self):
-        html = _build_html("T", "E", "s")
+        html = _build_html("T", "E", "s", unsubscribe_token=_FAKE_TOKEN)
         assert "unsubscribe" in html.lower()
+
+    def test_unsubscribe_link_contains_per_subscriber_token(self):
+        """Cycle-5 #252 — the email body's unsubscribe URL must carry
+        the subscriber's token; without it the endpoint refuses the
+        unsubscribe request."""
+        html = _build_html("T", "E", "s", unsubscribe_token=_FAKE_TOKEN)
+        assert f"token={_FAKE_TOKEN}" in html
 
 
 # ---------------------------------------------------------------------------
@@ -57,8 +86,8 @@ class TestGetActiveSubscribers:
     async def test_returns_list_of_dicts(self):
         pool = AsyncMock()
         pool.fetch = AsyncMock(return_value=[
-            {"id": 1, "email": "a@b.com", "first_name": "Alice"},
-            {"id": 2, "email": "c@d.com", "first_name": None},
+            {"id": 1, "email": "a@b.com", "first_name": "Alice", "unsubscribe_token": "tok_a"},
+            {"id": 2, "email": "c@d.com", "first_name": None, "unsubscribe_token": "tok_b"},
         ])
         result = await _get_active_subscribers(pool)
         assert len(result) == 2
@@ -71,6 +100,17 @@ class TestGetActiveSubscribers:
         result = await _get_active_subscribers(pool)
         assert result == []
 
+    @pytest.mark.asyncio
+    async def test_select_includes_unsubscribe_token(self):
+        """Cycle-5 #252: every send needs the per-subscriber token to
+        render the unsubscribe URL. Dropping the column from the SELECT
+        would silently render emails with broken unsubscribe links."""
+        pool = AsyncMock()
+        pool.fetch = AsyncMock(return_value=[])
+        await _get_active_subscribers(pool)
+        sql = pool.fetch.await_args.args[0]
+        assert "unsubscribe_token" in sql
+
 
 # ---------------------------------------------------------------------------
 # send_post_newsletter — disabled
@@ -81,28 +121,30 @@ class TestSendNewsletterDisabled:
     @pytest.mark.asyncio
     async def test_returns_skipped_when_disabled(self):
         pool = AsyncMock()
-        with patch("services.site_config.site_config") as mock_cfg:
+        with patch("services.newsletter_service.site_config") as mock_cfg:
             mock_cfg.get_bool.return_value = False
             mock_cfg.get.return_value = ""
             mock_cfg.get_int.return_value = 50
+            mock_cfg.get_secret = AsyncMock(return_value="")
             result = await send_post_newsletter(pool, "Title", "Excerpt", "slug")
         assert result["skipped_reason"] == "disabled"
 
     @pytest.mark.asyncio
     async def test_returns_skipped_when_no_resend_key(self):
         pool = AsyncMock()
-        with patch("services.site_config.site_config") as mock_cfg:
+        with patch("services.newsletter_service.site_config") as mock_cfg:
             mock_cfg.get_bool.return_value = True
             mock_cfg.get.side_effect = lambda k, d="": {
                 "newsletter_provider": "resend",
                 "newsletter_from_email": "x@y.com",
                 "newsletter_from_name": "Test",
-                "resend_api_key": "",
                 "smtp_host": "",
                 "smtp_user": "",
-                "smtp_password": "",
             }.get(k, d)
             mock_cfg.get_int.return_value = 50
+            # resend_api_key is is_secret=true — fetched via get_secret. This
+            # test exercises the missing-key branch so return "" for both.
+            mock_cfg.get_secret = AsyncMock(return_value="")
             result = await send_post_newsletter(pool, "T", "E", "s")
         assert result["skipped_reason"] == "no_api_key"
 
@@ -117,12 +159,12 @@ class TestSendNewsletterSuccess:
     async def test_sends_to_all_subscribers(self):
         pool = AsyncMock()
         pool.fetch = AsyncMock(return_value=[
-            {"id": 1, "email": "a@b.com", "first_name": "Alice"},
-            {"id": 2, "email": "c@d.com", "first_name": "Bob"},
+            {"id": 1, "email": "a@b.com", "first_name": "Alice", "unsubscribe_token": "tok_a"},
+            {"id": 2, "email": "c@d.com", "first_name": "Bob", "unsubscribe_token": "tok_b"},
         ])
         pool.execute = AsyncMock()
 
-        with patch("services.site_config.site_config") as mock_cfg:
+        with patch("services.newsletter_service.site_config") as mock_cfg:
             mock_cfg.get_bool.side_effect = lambda k, d=False: {
                 "newsletter_enabled": True,
                 "smtp_use_tls": True,
@@ -134,13 +176,21 @@ class TestSendNewsletterSuccess:
                 "resend_api_key": "re_test_key",
                 "smtp_host": "",
                 "smtp_user": "",
-                "smtp_password": "",
             }.get(k, d)
             mock_cfg.get_int.side_effect = lambda k, d=0: {
                 "smtp_port": 587,
                 "newsletter_batch_size": 50,
                 "newsletter_batch_delay_seconds": 0,
             }.get(k, d)
+            # smtp_password and resend_api_key are both is_secret=true rows
+            # — fetched via the async get_secret path. Mock as a side-effect
+            # function so resend_api_key still returns a usable value.
+            async def _get_secret(k, d=""):
+                return {
+                    "smtp_password": "",
+                    "resend_api_key": "re_test_key",
+                }.get(k, d)
+            mock_cfg.get_secret = AsyncMock(side_effect=_get_secret)
 
             with patch("services.newsletter_service._send_via_resend", new_callable=AsyncMock) as mock_send:
                 mock_send.return_value = True
@@ -155,13 +205,13 @@ class TestSendNewsletterSuccess:
     async def test_handles_partial_failure(self):
         pool = AsyncMock()
         pool.fetch = AsyncMock(return_value=[
-            {"id": 1, "email": "a@b.com", "first_name": "A"},
-            {"id": 2, "email": "bad@fail.com", "first_name": "B"},
-            {"id": 3, "email": "c@d.com", "first_name": "C"},
+            {"id": 1, "email": "a@b.com", "first_name": "A", "unsubscribe_token": "tok_1"},
+            {"id": 2, "email": "bad@fail.com", "first_name": "B", "unsubscribe_token": "tok_2"},
+            {"id": 3, "email": "c@d.com", "first_name": "C", "unsubscribe_token": "tok_3"},
         ])
         pool.execute = AsyncMock()
 
-        with patch("services.site_config.site_config") as mock_cfg:
+        with patch("services.newsletter_service.site_config") as mock_cfg:
             mock_cfg.get_bool.side_effect = lambda k, d=False: {
                 "newsletter_enabled": True,
                 "smtp_use_tls": True,
@@ -170,12 +220,14 @@ class TestSendNewsletterSuccess:
                 "newsletter_provider": "resend",
                 "newsletter_from_email": "x@y.com",
                 "newsletter_from_name": "Test",
-                "resend_api_key": "re_test_key",
             }.get(k, d)
             mock_cfg.get_int.side_effect = lambda k, d=0: {
                 "newsletter_batch_size": 50,
                 "newsletter_batch_delay_seconds": 0,
             }.get(k, d)
+            async def _get_secret(k, d=""):
+                return {"smtp_password": "", "resend_api_key": "re_test_key"}.get(k, d)
+            mock_cfg.get_secret = AsyncMock(side_effect=_get_secret)
 
             send_results = [True, False, True]
             with patch("services.newsletter_service._send_via_resend", new_callable=AsyncMock) as mock_send:
@@ -190,7 +242,7 @@ class TestSendNewsletterSuccess:
         pool = AsyncMock()
         pool.fetch = AsyncMock(return_value=[])
 
-        with patch("services.site_config.site_config") as mock_cfg:
+        with patch("services.newsletter_service.site_config") as mock_cfg:
             mock_cfg.get_bool.side_effect = lambda k, d=False: {
                 "newsletter_enabled": True,
             }.get(k, d)
@@ -204,6 +256,7 @@ class TestSendNewsletterSuccess:
                 "newsletter_batch_size": 50,
                 "newsletter_batch_delay_seconds": 0,
             }.get(k, d)
+            mock_cfg.get_secret = AsyncMock(return_value="")
 
             result = await send_post_newsletter(pool, "T", "E", "s")
 
@@ -301,7 +354,10 @@ class TestSendViaSmtp:
         fake_aiosmtplib.send = AsyncMock()
 
         with patch.dict("sys.modules", {"aiosmtplib": fake_aiosmtplib}):
-            result = await _send_via_smtp(cfg, "to@example.com", "Subject", "<html/>")
+            result = await _send_via_smtp(
+                cfg, "to@example.com", "Subject", "<html/>",
+                unsubscribe_token=_FAKE_TOKEN,
+            )
 
         assert result is True
         fake_aiosmtplib.send.assert_awaited_once()
@@ -324,7 +380,10 @@ class TestSendViaSmtp:
         fake_aiosmtplib.send = AsyncMock(side_effect=ConnectionError("smtp down"))
 
         with patch.dict("sys.modules", {"aiosmtplib": fake_aiosmtplib}):
-            result = await _send_via_smtp(cfg, "to@example.com", "S", "<html/>")
+            result = await _send_via_smtp(
+                cfg, "to@example.com", "S", "<html/>",
+                unsubscribe_token=_FAKE_TOKEN,
+            )
 
         assert result is False
 
@@ -347,7 +406,10 @@ class TestSendViaSmtp:
         fake_aiosmtplib.send = AsyncMock()
 
         with patch.dict("sys.modules", {"aiosmtplib": fake_aiosmtplib}):
-            await _send_via_smtp(cfg, "to@example.com", "S", "<html/>")
+            await _send_via_smtp(
+                cfg, "to@example.com", "S", "<html/>",
+                unsubscribe_token=_FAKE_TOKEN,
+            )
 
         kwargs = fake_aiosmtplib.send.await_args.kwargs
         assert kwargs["username"] is None
@@ -414,7 +476,7 @@ class TestSendNewsletterSmtpProvider:
 
         pool = AsyncMock()
 
-        with patch("services.site_config.site_config") as mock_cfg:
+        with patch("services.newsletter_service.site_config") as mock_cfg:
             mock_cfg.get_bool.side_effect = lambda k, d=False: {
                 "newsletter_enabled": True,
             }.get(k, d)
@@ -423,6 +485,7 @@ class TestSendNewsletterSmtpProvider:
                 "smtp_host": "",  # missing
             }.get(k, d)
             mock_cfg.get_int.side_effect = lambda k, d=0: d
+            mock_cfg.get_secret = AsyncMock(return_value="")
 
             result = await send_post_newsletter(pool, "T", "E", "s")
 
@@ -435,11 +498,11 @@ class TestSendNewsletterSmtpProvider:
 
         pool = AsyncMock()
         pool.fetch = AsyncMock(return_value=[
-            {"id": 1, "email": "a@x.com", "first_name": "Alice"},
+            {"id": 1, "email": "a@x.com", "first_name": "Alice", "unsubscribe_token": "tok_smtp"},
         ])
         pool.execute = AsyncMock()
 
-        with patch("services.site_config.site_config") as mock_cfg, \
+        with patch("services.newsletter_service.site_config") as mock_cfg, \
              patch("services.newsletter_service._send_via_smtp", new_callable=AsyncMock) as mock_smtp, \
              patch("services.newsletter_service._send_via_resend", new_callable=AsyncMock) as mock_resend:
             mock_cfg.get_bool.side_effect = lambda k, d=False: {
@@ -451,9 +514,10 @@ class TestSendNewsletterSmtpProvider:
                 "newsletter_from_email": "from@x.com",
                 "newsletter_from_name": "Test",
                 "smtp_user": "user",
-                "smtp_password": "pass",
             }.get(k, d)
             mock_cfg.get_int.side_effect = lambda k, d=0: d
+            # smtp_password is now a secret — fetched via the async path.
+            mock_cfg.get_secret = AsyncMock(return_value="pass")
             mock_smtp.return_value = True
             mock_resend.return_value = True
 

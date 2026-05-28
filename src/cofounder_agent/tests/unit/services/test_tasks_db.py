@@ -36,14 +36,28 @@ from services.tasks_db import TasksDatabase, serialize_value_for_postgres
 
 
 def _make_row(**kwargs):
+    """Create a mock asyncpg Record-like row.
+
+    Strict ``__getitem__`` (KeyError on missing key) so production code
+    that reads a column the test didn't set fails loudly instead of
+    silently getting ``None`` and passing — see GH#337.
+
+    Use this helper ONLY when production code reads ``row[<key>]`` — the
+    strict mapping is what gives the test signal value. When a test
+    just hands the row to a patched ``ModelConverter`` and asserts on
+    the converter's return value, prefer ``object()`` directly: a
+    literal sentinel makes it obvious the row contents are not under
+    test, and prevents the row-faker from quietly accumulating stale
+    columns over time (the original symptom in GH#30).
+    """
     row = MagicMock()
     _data = {**kwargs}
-    row.__getitem__ = lambda self, k: _data.get(k)
-    row.get = lambda k, default=None: _data.get(k, default)
+    row.__getitem__ = lambda self, k, _d=_data: _d[k]
+    row.get = lambda k, default=None, _d=_data: _d.get(k, default)
     row.__bool__ = lambda self: True
-    row.items = lambda: _data.items()
-    row.keys = lambda: _data.keys()
-    row.values = lambda: _data.values()
+    row.items = lambda _d=_data: _d.items()
+    row.keys = lambda _d=_data: _d.keys()
+    row.values = lambda _d=_data: _d.values()
     return row
 
 
@@ -54,6 +68,7 @@ def _make_pool(
     execute_result=None,
     fetchrow_side_effect=None,
     fetch_side_effect=None,
+    execute_side_effect=None,
 ):
     conn = MagicMock()
     if fetchrow_side_effect:
@@ -65,7 +80,23 @@ def _make_pool(
     else:
         conn.fetch = AsyncMock(return_value=fetch_result or [])
     conn.fetchval = AsyncMock(return_value=fetchval_result)
-    conn.execute = AsyncMock(return_value=execute_result or "DELETE 1")
+    if execute_side_effect:
+        conn.execute = AsyncMock(side_effect=execute_side_effect)
+    else:
+        conn.execute = AsyncMock(return_value=execute_result or "DELETE 1")
+    conn.executemany = AsyncMock()
+
+    # Add async context manager for conn.transaction() so callers that
+    # wrap their writes in `async with conn.transaction(): …` (notably
+    # add_task / bulk_add_tasks after the #188 view-INSERT fix) work
+    # against this lightweight mock. Each call returns a *fresh* CM so
+    # tests that create multiple tasks against the same pool work.
+    @asynccontextmanager
+    async def _tx_inner():
+        yield
+
+    conn.transaction = MagicMock(side_effect=lambda *a, **kw: _tx_inner())
+
     pool = MagicMock()
 
     @asynccontextmanager
@@ -150,8 +181,10 @@ class TestGetPendingTasks:
 
     @pytest.mark.asyncio
     async def test_success_returns_list_of_dicts(self):
-        row = _make_row(task_id="t-1", status="pending")
-        pool = _make_pool(fetch_result=[row])
+        # Opaque row — get_pending_tasks iterates fetch results and hands
+        # each row straight to the patched ModelConverter without reading
+        # any column. The row's column shape is not under test (GH#337).
+        pool = _make_pool(fetch_result=[object()])
         db = _make_db(pool)
 
         sentinel = {"task_id": "t-1"}
@@ -181,8 +214,10 @@ class TestGetPendingTasks:
 class TestGetAllTasks:
     @pytest.mark.asyncio
     async def test_success_returns_task_responses(self):
-        rows = [_make_row(task_id="t-1"), _make_row(task_id="t-2")]
-        pool = _make_pool(fetch_result=rows)
+        # Opaque rows — get_all_tasks hands each row straight to the
+        # patched ModelConverter.to_task_response without reading any
+        # column. Test asserts only on row count (GH#337).
+        pool = _make_pool(fetch_result=[object(), object()])
         db = _make_db(pool)
 
         sentinel = MagicMock()
@@ -208,22 +243,31 @@ class TestGetAllTasks:
 class TestAddTask:
     @pytest.mark.asyncio
     async def test_returns_task_id_string(self):
-        pool = _make_pool(fetchval_result="task-uuid-returned")
+        # #188: add_task now writes to pipeline_tasks + pipeline_versions
+        # via conn.execute (not fetchval). The returned task_id is the
+        # one we generated locally, not anything the DB hands back.
+        pool = _make_pool()
         db = _make_db(pool)
 
         result = await db.add_task({"task_name": "Blog post about AI", "topic": "AI"})
         assert isinstance(result, str)
+        assert len(result) > 0
 
     @pytest.mark.asyncio
-    async def test_task_name_stored_in_metadata(self):
-        pool = _make_pool(fetchval_result="t-1")
+    async def test_task_name_returned_as_uuid(self):
+        # Without an explicit id/task_id, add_task generates a UUID
+        # locally and returns it. The fetchval_result mock from the
+        # pre-#188 era is no longer wired through anything.
+        pool = _make_pool()
         db = _make_db(pool)
         result = await db.add_task({"task_name": "My Task", "topic": "Tech"})
-        assert result == "t-1"
+        assert isinstance(result, str)
+        # Generated UUIDs follow the standard hyphenated format
+        assert result.count("-") == 4
 
     @pytest.mark.asyncio
     async def test_custom_task_id_used(self):
-        pool = _make_pool(fetchval_result="custom-id-123")
+        pool = _make_pool()
         db = _make_db(pool)
 
         result = await db.add_task({"id": "custom-id-123", "topic": "AI"})
@@ -231,13 +275,211 @@ class TestAddTask:
 
     @pytest.mark.asyncio
     async def test_db_error_raises(self):
-        pool = _make_pool(fetchval_result=None)
-        async with pool.acquire() as conn:
-            conn.fetchval = AsyncMock(side_effect=RuntimeError("DB down"))
-
+        # The pipeline_tasks INSERT runs via conn.execute now (#188);
+        # any DB-side failure must bubble up, not get swallowed.
+        pool = _make_pool(execute_side_effect=RuntimeError("DB down"))
         db = _make_db(pool)
-        with pytest.raises(Exception):
+        with pytest.raises(RuntimeError):
             await db.add_task({"topic": "AI"})
+
+    @pytest.mark.asyncio
+    async def test_writes_to_pipeline_tasks_not_view(self):
+        """#188 regression guard — INSERTs must target pipeline_tasks
+        (the underlying table), never content_tasks (the view).
+        """
+        captured: list[str] = []
+
+        async def _capture(sql, *args, **kwargs):
+            captured.append(sql)
+            return "INSERT 0 1"
+
+        pool = _make_pool()
+        async with pool.acquire() as conn:
+            conn.execute = AsyncMock(side_effect=_capture)
+        db = _make_db(pool)
+
+        await db.add_task({"id": "t-1", "topic": "AI"})
+
+        joined = "\n".join(captured)
+        assert "pipeline_tasks" in joined
+        assert "pipeline_versions" in joined
+        assert "INSERT INTO content_tasks" not in joined
+
+    @pytest.mark.asyncio
+    async def test_metadata_routed_into_stage_data(self):
+        """task_metadata + metadata payloads must land inside
+        pipeline_versions.stage_data (which the view re-projects).
+        """
+        captured_args: list[tuple] = []
+
+        async def _capture(sql, *args, **kwargs):
+            captured_args.append((sql, args))
+            return "INSERT 0 1"
+
+        pool = _make_pool()
+        async with pool.acquire() as conn:
+            conn.execute = AsyncMock(side_effect=_capture)
+        db = _make_db(pool)
+
+        await db.add_task({
+            "id": "t-1",
+            "topic": "AI",
+            "task_metadata": {"k": "v"},
+            "metadata": {"discovered_by": "test"},
+        })
+
+        # The pipeline_versions INSERT is the second call; its stage_data
+        # arg (positional 12 in our INSERT signature → args index 11
+        # since first arg is task_id).
+        versions_call = next(
+            (sql, args) for sql, args in captured_args
+            if "pipeline_versions" in sql
+        )
+        sql, args = versions_call
+        # stage_data is the second-to-last arg (last is created_at).
+        stage_data_json = args[11]
+        stage_data = json.loads(stage_data_json)
+        assert "task_metadata" in stage_data
+        assert stage_data["task_metadata"]["k"] == "v"
+        assert "metadata" in stage_data
+        assert stage_data["metadata"]["discovered_by"] == "test"
+
+
+# ---------------------------------------------------------------------------
+# Lane C cutover seam — template_slug routing
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.unit
+class TestAddTaskTemplateSlug:
+    """``tasks_db.add_task`` resolves ``template_slug`` per
+    Glad-Labs/poindexter#355 Lane C cutover. Caller wins; otherwise
+    ``app_settings.default_template_slug``; otherwise NULL → legacy
+    chunked StageRunner path runs.
+
+    The pipeline_tasks INSERT is the FIRST execute call; template_slug
+    is the second-to-last positional arg (last is created_at).
+    """
+
+    @staticmethod
+    def _capture_pipeline_tasks_args(captured_args):
+        """Pull the args list from the first INSERT INTO pipeline_tasks
+        call captured by the mock."""
+        return next(
+            args for sql, args in captured_args
+            if "INSERT INTO pipeline_tasks" in sql
+        )
+
+    @pytest.mark.asyncio
+    async def test_caller_template_slug_wins(self):
+        captured_args: list[tuple] = []
+
+        async def _capture(sql, *args, **kwargs):
+            captured_args.append((sql, args))
+            return "INSERT 0 1"
+
+        pool = _make_pool()
+        # First call hits the template_slug lookup (fetchrow returns None
+        # → empty default); INSERT runs after.
+        async with pool.acquire() as conn:
+            conn.execute = AsyncMock(side_effect=_capture)
+            conn.fetchrow = AsyncMock(return_value=None)
+        db = _make_db(pool)
+
+        await db.add_task({
+            "id": "t-1", "topic": "AI",
+            "template_slug": "canonical_blog",
+        })
+
+        args = self._capture_pipeline_tasks_args(captured_args)
+        # template_slug is positional arg 17 in the INSERT (1-indexed
+        # in the SQL, so index 16 in the 0-indexed args tuple).
+        assert args[16] == "canonical_blog"
+
+    @pytest.mark.asyncio
+    async def test_default_setting_used_when_caller_omits(self):
+        captured_args: list[tuple] = []
+
+        async def _capture(sql, *args, **kwargs):
+            captured_args.append((sql, args))
+            return "INSERT 0 1"
+
+        pool = _make_pool()
+        async with pool.acquire() as conn:
+            conn.execute = AsyncMock(side_effect=_capture)
+            # Setting row returns 'canonical_blog'.
+            conn.fetchrow = AsyncMock(
+                return_value={"value": "canonical_blog"},
+            )
+        db = _make_db(pool)
+
+        await db.add_task({"id": "t-1", "topic": "AI"})
+
+        args = self._capture_pipeline_tasks_args(captured_args)
+        assert args[16] == "canonical_blog"
+
+    @pytest.mark.asyncio
+    async def test_empty_setting_yields_null_slug(self):
+        """The legacy default — empty setting → NULL slug → chunked
+        StageRunner runs (today's behavior preserved)."""
+        captured_args: list[tuple] = []
+
+        async def _capture(sql, *args, **kwargs):
+            captured_args.append((sql, args))
+            return "INSERT 0 1"
+
+        pool = _make_pool()
+        async with pool.acquire() as conn:
+            conn.execute = AsyncMock(side_effect=_capture)
+            conn.fetchrow = AsyncMock(return_value={"value": ""})
+        db = _make_db(pool)
+
+        await db.add_task({"id": "t-1", "topic": "AI"})
+
+        args = self._capture_pipeline_tasks_args(captured_args)
+        assert args[16] is None  # NULL → legacy path
+
+    @pytest.mark.asyncio
+    async def test_setting_lookup_failure_falls_back_to_null(self):
+        """If the app_settings query raises (transient hiccup), the
+        helper returns ''; INSERT writes NULL; legacy path runs.
+        Better to lose the cutover for one task than break task
+        creation entirely."""
+        captured_args: list[tuple] = []
+
+        async def _capture(sql, *args, **kwargs):
+            captured_args.append((sql, args))
+            return "INSERT 0 1"
+
+        pool = _make_pool()
+        async with pool.acquire() as conn:
+            conn.execute = AsyncMock(side_effect=_capture)
+            conn.fetchrow = AsyncMock(side_effect=RuntimeError("settings down"))
+        db = _make_db(pool)
+
+        await db.add_task({"id": "t-1", "topic": "AI"})
+
+        args = self._capture_pipeline_tasks_args(captured_args)
+        assert args[16] is None
+
+    @pytest.mark.asyncio
+    async def test_caller_slug_skips_setting_lookup(self):
+        """When the caller passes template_slug, the setting helper
+        is not called — saves a DB round-trip per task and isolates
+        per-call overrides (e.g. dev_diary cron) from the global flag."""
+        from unittest.mock import patch
+
+        pool = _make_pool()
+        db = _make_db(pool)
+        with patch(
+            "services.tasks_db._resolve_default_template_slug",
+            new=AsyncMock(return_value="canonical_blog"),
+        ) as resolver_mock:
+            await db.add_task({
+                "id": "t-1", "topic": "AI",
+                "template_slug": "dev_diary",
+            })
+        resolver_mock.assert_not_called()
 
 
 # ---------------------------------------------------------------------------
@@ -249,8 +491,10 @@ class TestAddTask:
 class TestGetTask:
     @pytest.mark.asyncio
     async def test_uuid_lookup_returns_dict(self):
-        row = _make_row(task_id="uuid-abc", status="completed")
-        pool = _make_pool(fetchrow_result=row)
+        # Opaque row — get_task hands fetchrow's result straight to the
+        # patched converter without reading any column. The truthiness
+        # check at tasks_db.py:495 is satisfied by ``object()`` (GH#337).
+        pool = _make_pool(fetchrow_result=object())
         db = _make_db(pool)
 
         sentinel = {"task_id": "uuid-abc"}
@@ -283,8 +527,9 @@ class TestGetTask:
         """Numeric-looking strings are looked up via task_id (the actual PK).
         The legacy numeric path was removed: content_tasks.id is UUID, not INTEGER,
         so int(task_id) always raised a DataError. (See issue #301)"""
-        row = _make_row(task_id="42")
-        pool = _make_pool(fetchrow_result=row)
+        # Opaque row — column shape not under test (GH#337). ``object()``
+        # is truthy so the ``if row`` check at tasks_db.py:495 passes.
+        pool = _make_pool(fetchrow_result=object())
         db = _make_db(pool)
 
         sentinel = {"task_id": "42"}
@@ -306,8 +551,12 @@ class TestGetTask:
 class TestUpdateTaskStatus:
     @pytest.mark.asyncio
     async def test_uuid_update_returns_dict(self):
-        row = _make_row(task_id="t-1", status="completed")
-        pool = _make_pool(fetchrow_result=row)
+        # Opaque row — update_task_status hands the row to the patched
+        # ``self._convert_row_to_dict``. The only direct read is
+        # ``row.get("task_type", "unknown") if hasattr(row, "get") ...``
+        # at tasks_db.py:587 — a plain ``object()`` has no ``.get`` so
+        # the fallback branch is taken (GH#337).
+        pool = _make_pool(fetchrow_result=object())
         db = _make_db(pool)
 
         with patch.object(db, "_convert_row_to_dict", return_value={"status": "completed"}):
@@ -317,8 +566,10 @@ class TestUpdateTaskStatus:
 
     @pytest.mark.asyncio
     async def test_with_result_includes_result_field(self):
-        row = _make_row(task_id="t-1", status="completed", result="some result")
-        pool = _make_pool(fetchrow_result=row)
+        # Opaque row — column shape not under test (GH#337). See
+        # ``test_uuid_update_returns_dict`` above for the row.get/
+        # _convert_row_to_dict reasoning.
+        pool = _make_pool(fetchrow_result=object())
         db = _make_db(pool)
 
         with patch.object(db, "_convert_row_to_dict", return_value={"status": "completed"}):
@@ -352,13 +603,23 @@ class TestUpdateTask:
     async def test_no_updates_calls_get_task(self):
         db = _make_db()
         db.get_task = AsyncMock(return_value={"task_id": "t-1"})
-        result = await db.update_task("t-1", {})
+        await db.update_task("t-1", {})
         db.get_task.assert_awaited_once_with("t-1")
 
     @pytest.mark.asyncio
     async def test_task_name_mapped_to_title(self):
-        """task_name in updates should be remapped to title."""
-        row = _make_row(task_id="t-1", title="My Task")
+        """task_name in updates should be remapped to title.
+
+        Data-flow test: the resolve-step SELECT at ``tasks_db.py:728-740``
+        reads ``resolved["task_id"]`` and ``resolved["status"]`` directly
+        to guard against overwriting cancelled/rejected tasks. Seeding
+        ONLY those keys on the strict row-faker means a future refactor
+        that adds another column-read will KeyError loudly instead of
+        coasting on the outer try/except — the GH#337 signal. The final
+        ``to_task_response`` / ``to_dict`` calls are patched so the row
+        is opaque to that branch.
+        """
+        row = _make_row(task_id="t-1", status="pending")
         pool = _make_pool(fetchrow_result=row)
         db = _make_db(pool)
 
@@ -387,8 +648,14 @@ class TestUpdateTask:
 
     @pytest.mark.asyncio
     async def test_metadata_fields_extracted_to_columns(self):
-        """Fields in task_metadata should be extracted to dedicated columns."""
-        row = _make_row(task_id="t-1", content="extracted content")
+        """Fields in task_metadata should be extracted to dedicated columns.
+
+        Data-flow test: production reads ``resolved["task_id"]`` and
+        ``resolved["status"]`` for the cancelled/rejected guard at
+        ``tasks_db.py:728-740``. Seed ONLY those keys on the strict
+        row-faker — see GH#337.
+        """
+        row = _make_row(task_id="t-1", status="pending")
         pool = _make_pool(fetchrow_result=row)
         db = _make_db(pool)
 
@@ -413,7 +680,12 @@ class TestUpdateTask:
 class TestGetTasksPaginated:
     @pytest.mark.asyncio
     async def test_returns_tasks_and_total(self):
-        row = _make_row(task_id="t-1", total_count=5)
+        # Data-flow test: production reads ``rows[0]["total_count"]``
+        # directly at tasks_db.py:973 to surface the COUNT(*) OVER ()
+        # window total. The per-row dict conversion goes through
+        # ``self._convert_row_to_dict``, which is patched — so seed
+        # ONLY ``total_count`` (GH#337).
+        row = _make_row(total_count=5)
         pool = _make_pool(fetch_result=[row])
         db = _make_db(pool)
 
@@ -458,6 +730,11 @@ class TestGetTasksPaginated:
 class TestGetTaskCounts:
     @pytest.mark.asyncio
     async def test_success_returns_counts(self):
+        # Data-flow test: production reads ``row["status"]`` and
+        # ``row["count"]`` directly at tasks_db.py:997. No converter
+        # patch in this path. Seed ONLY those two keys so the strict
+        # ``__getitem__`` KeyErrors loudly if a future refactor adds
+        # another column-read (GH#337).
         rows = [
             _make_row(status="pending", count=3),
             _make_row(status="completed", count=10),
@@ -489,8 +766,10 @@ class TestGetTaskCounts:
 class TestGetQueuedTasks:
     @pytest.mark.asyncio
     async def test_success_returns_task_responses(self):
-        rows = [_make_row(task_id="t-1")]
-        pool = _make_pool(fetch_result=rows)
+        # Opaque row — get_queued_tasks hands each fetch result straight
+        # to the patched ModelConverter.to_task_response without reading
+        # any column (GH#337).
+        pool = _make_pool(fetch_result=[object()])
         db = _make_db(pool)
 
         with patch(f"{_CONVERTER}.to_task_response", return_value=MagicMock()):
@@ -530,7 +809,16 @@ class TestGetTasksByDateRange:
 
     @pytest.mark.asyncio
     async def test_success_returns_dicts(self):
-        row = _make_row(task_id="t-1", status="completed")
+        # Data-flow test: production at tasks_db.py:1123 calls
+        # ``dict(row)`` — iterates ``keys()`` + ``__getitem__`` for every
+        # column. Whatever we seed flows verbatim into the result list,
+        # but the test asserts only on the row count, so an empty
+        # row-faker is enough to satisfy the iteration without
+        # accumulating stale columns (GH#337). The
+        # ``_convert_row_to_dict`` patch is unreachable here (production
+        # uses ``dict(row)`` not the mixin helper) and stays only to
+        # match the historical signature.
+        row = _make_row()
         pool = _make_pool(fetch_result=[row])
         db = _make_db(pool)
 
@@ -590,7 +878,12 @@ class TestDeleteTask:
 class TestGetDrafts:
     @pytest.mark.asyncio
     async def test_success_returns_tuple(self):
-        row = _make_row(task_id="t-1", status="draft", total_count=1)
+        # Data-flow test: production reads ``rows[0]["total_count"]``
+        # directly at tasks_db.py:1254 for the COUNT(*) OVER () window
+        # total. The per-row dict conversion goes through the patched
+        # ``self._convert_row_to_dict``, so ``task_id`` / ``status`` are
+        # never read from the row. Seed ONLY ``total_count`` (GH#337).
+        row = _make_row(total_count=1)
         pool = _make_pool(fetch_result=[row])
         db = _make_db(pool)
 
@@ -617,14 +910,43 @@ class TestGetDrafts:
 class TestGetStatusHistory:
     @pytest.mark.asyncio
     async def test_success_returns_list(self):
+        # Data-flow test: production at tasks_db.py:1346-1359 reads
+        # ``row["id"]``, ``row["task_id"]``, ``row["old_status"]``,
+        # ``row["new_status"]``, ``row["reason"]``, ``row["metadata"]``,
+        # ``row["created_at"]`` directly. Seed exactly those keys — the
+        # strict ``__getitem__`` will KeyError if a future refactor reads
+        # an unseeded column (GH#337).
         rows = [
-            _make_row(task_id="t-1", status="pending", created_at=None),
-            _make_row(task_id="t-1", status="completed", created_at=None),
+            _make_row(
+                id=1,
+                task_id="t-1",
+                old_status=None,
+                new_status="pending",
+                reason=None,
+                metadata=None,
+                created_at=None,
+            ),
+            _make_row(
+                id=2,
+                task_id="t-1",
+                old_status="pending",
+                new_status="completed",
+                reason=None,
+                metadata=None,
+                created_at=None,
+            ),
         ]
         pool = _make_pool(fetch_result=rows)
         db = _make_db(pool)
         result = await db.get_status_history("t-1")
-        assert isinstance(result, list)
+        # Assert on the actual success-path output rather than
+        # ``isinstance(result, list)``, which the outer except path also
+        # satisfies (returning ``[]``) — that's what let the original
+        # row-faker silently pass with most columns missing.
+        assert len(result) == 2
+        assert result[0]["task_id"] == "t-1"
+        assert result[0]["new_status"] == "pending"
+        assert result[1]["new_status"] == "completed"
 
     @pytest.mark.asyncio
     async def test_db_error_returns_empty(self):
@@ -648,9 +970,13 @@ class TestGetTasksByIds:
 
     @pytest.mark.asyncio
     async def test_returns_dict_keyed_by_task_id(self):
+        # Data-flow test: ``to_task_response`` is patched to identity
+        # and ``to_dict`` reads ``r["task_id"]`` + ``r["topic"]`` from
+        # the row. Seed ONLY those two keys so the strict mapping
+        # KeyErrors loudly if the test ever drifts (GH#337).
         rows = [
-            _make_row(task_id="t-1", topic="A", content="aa"),
-            _make_row(task_id="t-2", topic="B", content="bb"),
+            _make_row(task_id="t-1", topic="A"),
+            _make_row(task_id="t-2", topic="B"),
         ]
         pool = _make_pool(fetch_result=rows)
         db = _make_db(pool)
@@ -700,10 +1026,13 @@ class TestSweepStaleTasks:
 
     @pytest.mark.asyncio
     async def test_resets_under_max_retries(self):
-        # Two stale tasks: one with retry_count=0 (reset), one with retry_count=3 (fail)
+        """Cycle-5 #253: sweep partitions stale rows by retry_count.
+        Under max_retries → bumped to pending; at/over → marked failed.
+        Reads the real ``retry_count`` integer column on
+        ``pipeline_tasks`` (no JSON arithmetic, no view dependency)."""
         stale_rows = [
-            {"task_id": "t-1", "task_metadata": json.dumps({"retry_count": 0})},
-            {"task_id": "t-2", "task_metadata": json.dumps({"retry_count": 3})},
+            {"task_id": "t-1", "retry_count": 0},
+            {"task_id": "t-2", "retry_count": 3},
         ]
         conn = MagicMock()
         conn.fetch = AsyncMock(return_value=stale_rows)
@@ -728,6 +1057,77 @@ class TestSweepStaleTasks:
         assert conn.execute.await_count == 2
 
     @pytest.mark.asyncio
+    async def test_writes_target_pipeline_tasks_not_content_tasks_view(self):
+        """Cycle-5 #253 regression guard: the SELECT + the two UPDATE
+        statements must hit ``pipeline_tasks`` directly, not the
+        ``content_tasks`` view (which is a JOIN of pipeline_tasks ×
+        pipeline_versions and isn't updatable in PostgreSQL)."""
+        stale_rows = [
+            {"task_id": "t-reset", "retry_count": 1},
+            {"task_id": "t-fail", "retry_count": 99},
+        ]
+        conn = MagicMock()
+        conn.fetch = AsyncMock(return_value=stale_rows)
+        conn.execute = AsyncMock()
+
+        @asynccontextmanager
+        async def _txn():
+            yield None
+        conn.transaction = _txn
+
+        pool = MagicMock()
+
+        @asynccontextmanager
+        async def _acquire():
+            yield conn
+        pool.acquire = _acquire
+
+        db = TasksDatabase(pool=pool)
+        await db.sweep_stale_tasks(stale_threshold_minutes=60, max_retries=3)
+
+        # Verify the SELECT targets pipeline_tasks, not content_tasks.
+        select_sql = conn.fetch.await_args.args[0]
+        assert "FROM pipeline_tasks" in select_sql
+        assert "FROM content_tasks" not in select_sql
+
+        # Both UPDATE calls must also target pipeline_tasks.
+        update_sqls = [call.args[0] for call in conn.execute.await_args_list]
+        assert all("UPDATE pipeline_tasks" in sql for sql in update_sqls)
+        assert all("UPDATE content_tasks" not in sql for sql in update_sqls)
+
+    @pytest.mark.asyncio
+    async def test_reset_increments_retry_count_atomically(self):
+        """The reset branch must increment retry_count in-SQL (atom column
+        arithmetic), not via read-modify-write at the Python layer.
+        The atom form is concurrency-safe + avoids the JSON-arithmetic
+        path the old (broken) sweeper used."""
+        stale_rows = [{"task_id": "t-1", "retry_count": 0}]
+        conn = MagicMock()
+        conn.fetch = AsyncMock(return_value=stale_rows)
+        conn.execute = AsyncMock()
+
+        @asynccontextmanager
+        async def _txn():
+            yield None
+        conn.transaction = _txn
+
+        pool = MagicMock()
+
+        @asynccontextmanager
+        async def _acquire():
+            yield conn
+        pool.acquire = _acquire
+
+        db = TasksDatabase(pool=pool)
+        await db.sweep_stale_tasks(stale_threshold_minutes=60, max_retries=3)
+
+        reset_sql = conn.execute.await_args.args[0]
+        assert "retry_count = retry_count + 1" in reset_sql
+        # The old jsonb_set form must NOT be back.
+        assert "jsonb_set" not in reset_sql
+        assert "task_metadata" not in reset_sql
+
+    @pytest.mark.asyncio
     async def test_db_error_returns_zero_counts(self):
         pool = MagicMock()
         pool.acquire = MagicMock(side_effect=RuntimeError("conn lost"))
@@ -736,11 +1136,13 @@ class TestSweepStaleTasks:
         assert result == {"reset": 0, "failed": 0}
 
     @pytest.mark.asyncio
-    async def test_handles_empty_metadata(self):
-        # Task with NULL/empty metadata - retry_count defaults to 0
+    async def test_handles_null_retry_count(self):
+        """Defensive: if the column comes back NULL (shouldn't happen
+        post-migration since the column is NOT NULL DEFAULT 0, but guard
+        the consumer-side cast against it anyway)."""
         stale_rows = [
-            {"task_id": "t-1", "task_metadata": None},
-            {"task_id": "t-2", "task_metadata": ""},
+            {"task_id": "t-1", "retry_count": None},
+            {"task_id": "t-2", "retry_count": 0},
         ]
         conn = MagicMock()
         conn.fetch = AsyncMock(return_value=stale_rows)
@@ -901,15 +1303,20 @@ class TestReleaseTask:
 
 
 def _make_bulk_pool():
-    """Pool that supports both conn.executemany and a transaction context manager."""
+    """Pool that supports executemany + transaction context manager.
+
+    Captures all executemany calls in ``conn.executemany.call_args_list``
+    so tests can assert against both the pipeline_tasks INSERT and the
+    pipeline_versions INSERT (post-#188).
+    """
     conn = MagicMock()
     conn.executemany = AsyncMock()
 
     @asynccontextmanager
-    async def _tx():
+    async def _tx_inner():
         yield
 
-    conn.transaction = MagicMock(return_value=_tx())
+    conn.transaction = MagicMock(side_effect=lambda *a, **kw: _tx_inner())
     pool = MagicMock()
 
     @asynccontextmanager
@@ -943,7 +1350,9 @@ class TestBulkAddTasks:
 
         assert len(result) == 3
         assert all(isinstance(tid, str) for tid in result)
-        conn.executemany.assert_awaited_once()
+        # #188: now two executemany calls — pipeline_tasks +
+        # pipeline_versions — instead of a single content_tasks insert.
+        assert conn.executemany.await_count == 2
 
     @pytest.mark.asyncio
     async def test_uses_provided_task_id_when_present(self):
@@ -976,10 +1385,10 @@ class TestBulkAddTasks:
         pool, conn = _make_bulk_pool()
         db = _make_db(pool)
 
-        captured = {}
+        captured: list[tuple] = []
 
         async def _capture_executemany(sql, rows):
-            captured["rows"] = rows
+            captured.append((sql, rows))
 
         conn.executemany = AsyncMock(side_effect=_capture_executemany)
 
@@ -989,37 +1398,68 @@ class TestBulkAddTasks:
             "task_metadata": {},
         }])
 
-        # task_metadata is the 20th positional value ($20)
-        row = captured["rows"][0]
-        metadata_json = row[19]
-        metadata = json.loads(metadata_json)
-        assert metadata.get("task_name") == "My Post"
+        # #188: task_metadata now lives inside the pipeline_versions
+        # stage_data JSONB blob (positional arg 2 in the version row:
+        # task_id, title, stage_data_json, created_at).
+        version_call = next(
+            (sql, rows) for sql, rows in captured if "pipeline_versions" in sql
+        )
+        _, rows = version_call
+        stage_data_json = rows[0][2]
+        stage_data = json.loads(stage_data_json)
+        assert stage_data.get("task_metadata", {}).get("task_name") == "My Post"
 
     @pytest.mark.asyncio
     async def test_default_fields_when_unspecified(self):
         pool, conn = _make_bulk_pool()
         db = _make_db(pool)
 
-        captured = {}
+        captured: list[tuple] = []
 
         async def _capture(sql, rows):
-            captured["rows"] = rows
+            captured.append((sql, rows))
 
         conn.executemany = AsyncMock(side_effect=_capture)
 
         await db.bulk_add_tasks([{"topic": "AI"}])
 
-        row = captured["rows"][0]
-        # task_type is index 2, defaults to "blog_post"
-        assert row[2] == "blog_post"
-        # status is index 4, defaults to "pending"
-        assert row[4] == "pending"
-        # style is index 7, defaults to "technical"
-        assert row[7] == "technical"
-        # tone is index 8, defaults to "professional"
-        assert row[8] == "professional"
-        # target_length is index 9, defaults to 1500
-        assert row[9] == 1500
+        # #188: pipeline_tasks INSERT positional row layout:
+        #   $1 task_id, $2 task_type, $3 topic, $4 status, $5 stage,
+        #   $6 site_id, $7 style, $8 tone, $9 target_length,
+        #   $10 category, $11 primary_keyword, $12 target_audience,
+        #   $13 created_at (used twice for created_at + updated_at)
+        pt_call = next(
+            (sql, rows) for sql, rows in captured if "pipeline_tasks" in sql
+        )
+        _, rows = pt_call
+        row = rows[0]
+        assert row[1] == "blog_post"     # task_type
+        assert row[3] == "pending"       # status
+        assert row[4] == "pending"       # stage
+        assert row[6] == "technical"     # style
+        assert row[7] == "professional"  # tone
+        assert row[8] == 1500            # target_length
+
+    @pytest.mark.asyncio
+    async def test_writes_to_pipeline_tables_not_view(self):
+        """#188 regression guard — bulk_add_tasks must INSERT into
+        pipeline_tasks + pipeline_versions, never content_tasks (view).
+        """
+        pool, conn = _make_bulk_pool()
+        db = _make_db(pool)
+
+        seen_sql: list[str] = []
+
+        async def _capture(sql, rows):
+            seen_sql.append(sql)
+
+        conn.executemany = AsyncMock(side_effect=_capture)
+        await db.bulk_add_tasks([{"topic": "AI"}])
+
+        joined = "\n".join(seen_sql)
+        assert "pipeline_tasks" in joined
+        assert "pipeline_versions" in joined
+        assert "INSERT INTO content_tasks" not in joined
 
     @pytest.mark.asyncio
     async def test_db_exception_raised(self):
@@ -1029,6 +1469,120 @@ class TestBulkAddTasks:
 
         with pytest.raises(RuntimeError, match="unique violation"):
             await db.bulk_add_tasks([{"topic": "x"}])
+
+
+# ---------------------------------------------------------------------------
+# #188 regression — add_task / bulk_add_tasks against a real Postgres DB
+# ---------------------------------------------------------------------------
+#
+# These tests run against the per-session ``db_pool`` fixture (a real
+# Postgres instance with all migrations applied) and exist solely to
+# catch the kind of view-vs-table drift that took down the pipeline for
+# 2 days in #188.
+#
+# If the DB driver swings INSERTs back at the content_tasks view, asyncpg
+# will raise ``ObjectNotInPrerequisiteStateError: cannot insert into view``
+# and these tests will fail loud at CI time rather than at runtime. They
+# skip gracefully when no live Postgres is reachable.
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio(loop_scope="session")
+class TestAddTaskAgainstRealDb:
+    """#188: regression guard — add_task() must succeed against a real
+    Postgres regardless of whether the content_tasks view's INSTEAD OF
+    triggers are present. We INSERT into pipeline_tasks + pipeline_versions
+    directly, so the trigger state is irrelevant.
+    """
+
+    async def test_add_task_writes_row_visible_via_view(self, db_pool):
+        from services.tasks_db import TasksDatabase
+
+        db = TasksDatabase(pool=db_pool)
+        task_id = await db.add_task({
+            "topic": "issue-188 regression",
+            "task_type": "blog_post",
+            "category": "test_188",
+            "task_metadata": {"source": "test_188", "discovered_by": "regression"},
+        })
+        assert task_id
+
+        # Read back through the view — the projected columns must match.
+        async with db_pool.acquire() as conn:
+            row = await conn.fetchrow(
+                "SELECT topic, task_type, content_type, status, "
+                "category, task_metadata, metadata "
+                "FROM content_tasks WHERE task_id = $1",
+                task_id,
+            )
+
+        assert row is not None, "row must round-trip via the view"
+        assert row["topic"] == "issue-188 regression"
+        assert row["task_type"] == "blog_post"
+        assert row["content_type"] == "blog_post"  # view-derived from task_type
+        assert row["status"] == "pending"
+        assert row["category"] == "test_188"
+
+        meta = row["task_metadata"]
+        if isinstance(meta, str):
+            meta = json.loads(meta)
+        assert meta.get("source") == "test_188"
+        assert meta.get("discovered_by") == "regression"
+
+        # Cleanup
+        async with db_pool.acquire() as conn:
+            await conn.execute("DELETE FROM pipeline_tasks WHERE task_id = $1", task_id)
+
+    async def test_bulk_add_tasks_writes_rows_visible_via_view(self, db_pool):
+        from services.tasks_db import TasksDatabase
+
+        db = TasksDatabase(pool=db_pool)
+        ids = await db.bulk_add_tasks([
+            {"topic": "188-bulk-A", "category": "test_188_bulk", "task_name": "Bulk A"},
+            {"topic": "188-bulk-B", "category": "test_188_bulk", "task_name": "Bulk B"},
+        ])
+        assert len(ids) == 2
+
+        async with db_pool.acquire() as conn:
+            rows = await conn.fetch(
+                "SELECT topic, title, status FROM content_tasks "
+                "WHERE category = $1 ORDER BY topic ASC",
+                "test_188_bulk",
+            )
+
+        assert [r["topic"] for r in rows] == ["188-bulk-A", "188-bulk-B"]
+        assert [r["title"] for r in rows] == ["Bulk A", "Bulk B"]
+        assert all(r["status"] == "pending" for r in rows)
+
+        # Cleanup
+        async with db_pool.acquire() as conn:
+            await conn.execute(
+                "DELETE FROM pipeline_tasks WHERE task_id = ANY($1::text[])",
+                ids,
+            )
+
+    async def test_add_task_does_not_raise_view_insert_error(self, db_pool):
+        """Direct guard against the original #188 symptom:
+        ``asyncpg.exceptions.ObjectNotInPrerequisiteStateError:
+        cannot insert into view "content_tasks"``.
+        """
+        import asyncpg
+        from services.tasks_db import TasksDatabase
+
+        db = TasksDatabase(pool=db_pool)
+        try:
+            task_id = await db.add_task({
+                "topic": "188-no-view-error",
+                "category": "test_188_view_guard",
+            })
+        except asyncpg.exceptions.ObjectNotInPrerequisiteStateError as e:
+            pytest.fail(
+                f"add_task() raised the #188 view-INSERT error: {e}. "
+                "Writes must target pipeline_tasks, not content_tasks."
+            )
+
+        async with db_pool.acquire() as conn:
+            await conn.execute("DELETE FROM pipeline_tasks WHERE task_id = $1", task_id)
 
 
 # ---------------------------------------------------------------------------
@@ -1359,3 +1913,196 @@ class TestGetValidationFailures:
 
         assert captured["params"][0] == "t-1"
         assert captured["params"][1] == 25
+
+
+# ---------------------------------------------------------------------------
+# heartbeat_task (GH-90)
+# ---------------------------------------------------------------------------
+
+
+class TestHeartbeatTask:
+    """GH-90 AC #2: worker stamps updated_at during long stages."""
+
+    @pytest.mark.asyncio
+    async def test_heartbeat_updates_live_task(self):
+        """A task in in_progress gets updated_at=NOW() and returns True."""
+        conn = MagicMock()
+        # UPDATE ... RETURNING task_id returns the row when alive
+        conn.fetchrow = AsyncMock(return_value={"task_id": "t-live"})
+
+        pool = MagicMock()
+
+        @asynccontextmanager
+        async def _acquire():
+            yield conn
+        pool.acquire = _acquire
+
+        db = TasksDatabase(pool=pool)
+        result = await db.heartbeat_task("t-live")
+        assert result is True
+        # Verify the SQL included a status guard on pending/in_progress
+        # so a terminal row cannot be resurrected by a heartbeat.
+        call_args = conn.fetchrow.await_args
+        sql = call_args.args[0]
+        assert "UPDATE pipeline_tasks" in sql
+        assert "status IN ('pending', 'in_progress')" in sql
+        assert "updated_at = NOW()" in sql
+        assert call_args.args[1] == "t-live"
+
+    @pytest.mark.asyncio
+    async def test_heartbeat_returns_false_on_terminal_row(self):
+        """A task that already flipped to failed/cancelled returns False —
+        signal to the caller to abort downstream work."""
+        conn = MagicMock()
+        # UPDATE guard fails → RETURNING yields no row → fetchrow is None.
+        conn.fetchrow = AsyncMock(return_value=None)
+
+        pool = MagicMock()
+
+        @asynccontextmanager
+        async def _acquire():
+            yield conn
+        pool.acquire = _acquire
+
+        db = TasksDatabase(pool=pool)
+        result = await db.heartbeat_task("t-cancelled")
+        assert result is False
+
+    @pytest.mark.asyncio
+    async def test_heartbeat_swallows_db_errors(self):
+        """A DB outage during heartbeat MUST NOT kill the worker —
+        heartbeat is a best-effort freshness signal, not a correctness
+        requirement."""
+        pool = MagicMock()
+        pool.acquire = MagicMock(side_effect=RuntimeError("conn pool closed"))
+        db = TasksDatabase(pool=pool)
+        # Should not raise.
+        result = await db.heartbeat_task("t-whatever")
+        assert result is False
+
+    @pytest.mark.asyncio
+    async def test_heartbeat_returns_false_for_empty_task_id(self):
+        """Defensive: empty task_id short-circuits to False."""
+        db = _make_db()
+        assert await db.heartbeat_task("") is False
+
+
+# ---------------------------------------------------------------------------
+# update_task_status_guarded (GH-90)
+# ---------------------------------------------------------------------------
+
+
+class TestUpdateTaskStatusGuarded:
+    """GH-90 AC #3: terminal writes refuse to overwrite a cancelled row."""
+
+    @pytest.mark.asyncio
+    async def test_guard_allows_transition_from_in_progress(self):
+        """in_progress → awaiting_approval is allowed — returns 'in_progress'."""
+        conn = MagicMock()
+        # First fetchval returns the current status ('in_progress').
+        # Second fetchval returns task_id on successful UPDATE.
+        conn.fetchval = AsyncMock(side_effect=["in_progress", "t-1"])
+
+        @asynccontextmanager
+        async def _txn():
+            yield None
+        conn.transaction = _txn
+
+        pool = MagicMock()
+
+        @asynccontextmanager
+        async def _acquire():
+            yield conn
+        pool.acquire = _acquire
+
+        db = TasksDatabase(pool=pool)
+        prev = await db.update_task_status_guarded(
+            "t-1", "awaiting_approval",
+            allowed_from=("in_progress", "pending"),
+        )
+        assert prev == "in_progress"
+        assert conn.fetchval.await_count == 2
+
+    @pytest.mark.asyncio
+    async def test_guard_blocks_transition_from_failed(self):
+        """failed → awaiting_approval is BLOCKED — returns None, no UPDATE
+        executed. This is the core GH-90 fix: the sweeper already flipped
+        the row to failed, and the worker's in-flight finalize must NOT
+        resurrect it with generated content."""
+        conn = MagicMock()
+        # Row is already in terminal state.
+        conn.fetchval = AsyncMock(return_value="failed")
+
+        @asynccontextmanager
+        async def _txn():
+            yield None
+        conn.transaction = _txn
+
+        pool = MagicMock()
+
+        @asynccontextmanager
+        async def _acquire():
+            yield conn
+        pool.acquire = _acquire
+
+        db = TasksDatabase(pool=pool)
+        prev = await db.update_task_status_guarded(
+            "t-ghost", "awaiting_approval",
+            allowed_from=("in_progress", "pending"),
+        )
+        assert prev is None
+        # Only ONE fetchval happened — the FOR UPDATE lock read.
+        # No UPDATE attempted, no second fetchval.
+        assert conn.fetchval.await_count == 1
+
+    @pytest.mark.asyncio
+    async def test_guard_returns_none_when_task_missing(self):
+        """A missing task_id (prev=None) returns None — no UPDATE."""
+        conn = MagicMock()
+        conn.fetchval = AsyncMock(return_value=None)
+
+        @asynccontextmanager
+        async def _txn():
+            yield None
+        conn.transaction = _txn
+
+        pool = MagicMock()
+
+        @asynccontextmanager
+        async def _acquire():
+            yield conn
+        pool.acquire = _acquire
+
+        db = TasksDatabase(pool=pool)
+        result = await db.update_task_status_guarded(
+            "t-nope", "awaiting_approval"
+        )
+        assert result is None
+
+    @pytest.mark.asyncio
+    async def test_guard_rejects_non_whitelisted_fields(self):
+        """Ad-hoc field names are silently dropped (not SQL-interpolated).
+        Only whitelisted columns can be atomically updated."""
+        conn = MagicMock()
+        conn.fetchval = AsyncMock(side_effect=["in_progress", "t-1"])
+
+        @asynccontextmanager
+        async def _txn():
+            yield None
+        conn.transaction = _txn
+
+        pool = MagicMock()
+
+        @asynccontextmanager
+        async def _acquire():
+            yield conn
+        pool.acquire = _acquire
+
+        db = TasksDatabase(pool=pool)
+        prev = await db.update_task_status_guarded(
+            "t-1", "awaiting_approval",
+            arbitrary_field="injection attempt; DROP TABLE tasks;",
+        )
+        # Guard passes on the status check, but the arbitrary_field is not
+        # in the whitelist so it's silently dropped. No exception raised.
+        assert prev == "in_progress"

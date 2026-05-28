@@ -1,0 +1,305 @@
+"""Self-consistency rail for multi_model_qa (#196).
+
+Implements the HalluCounter-style technique: sample the writer model
+multiple times for a short summary of the generated content, embed
+each sample, compute pairwise cosine similarity. High agreement →
+the model is confident in its claims; low agreement → the model is
+inconsistent across regenerations, which correlates with hallucinated
+or unstable claims.
+
+Cheap signal:
+
+- N defaults to 3 samples (configurable via
+  ``self_consistency_sample_count``).
+- Each sample is a short summary (~200 tokens), not a full
+  regeneration of the article. Keeps Ollama cycles bounded.
+- Embeddings are reused across the parallel rails (same Ollama
+  ``nomic-embed-text``), so this rail's marginal cost is N
+  short LLM calls plus N embedding calls.
+
+Activation
+----------
+
+``app_settings.self_consistency_enabled = true`` exposes the rail
+inside ``MultiModelQA.review()`` (#196 Phase 2 wiring). Default off —
+the rail's value depends on whether the writer model is consistent
+enough to make the score meaningful at our scale.
+
+Output contract
+---------------
+
+``evaluate(content, topic, site_config)`` returns
+``(passed, score, reason)``:
+
+- ``passed``: True iff mean pairwise similarity >= ``self_
+  consistency_threshold`` (default 0.55).
+- ``score``: mean pairwise cosine similarity, range [-1, 1]
+  (effectively [0, 1] for sentence-transformers normalized vectors).
+- ``reason``: human-readable explanation that lands in the audit log.
+
+Never raises — Ollama errors / embedding errors are caught and
+surfaced as ``(True, 1.0, 'self-consistency-skipped: ...')`` so the
+rail can't take down the QA pass.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from typing import Any
+
+from services.logger_config import get_logger
+
+logger = get_logger(__name__)
+
+
+_DEFAULT_SAMPLE_COUNT = 3
+_DEFAULT_THRESHOLD = 0.55
+_DEFAULT_TEMPERATURE = 0.7
+_DEFAULT_SUMMARY_PROMPT = (
+    "Summarize the following article in two sentences. Stay strictly "
+    "grounded in the article — do not introduce facts that aren't "
+    "explicitly stated. Output only the summary, no preamble.\n\n"
+    "Article topic: {topic}\n\n"
+    "Article:\n{content}\n\nSummary:"
+)
+"""Inline bootstrap fallback — used only when the
+:class:`UnifiedPromptManager` is unavailable. Production reads come from
+``qa.self_consistency.summarize`` via Langfuse → YAML; this constant
+protects the cold-start / test path."""
+
+_SUMMARY_PROMPT_KEY = "qa.self_consistency.summarize"
+
+
+def _resolve_summary_prompt(*, topic: str, content: str) -> str:
+    """Fetch the summary prompt via UnifiedPromptManager, fall back to
+    the inline constant if the manager isn't reachable. Mirrors the
+    ``atoms/review_with_critic._resolve_system_prompt`` pattern so
+    operator-edited prompts in Langfuse win without a restart."""
+    try:
+        from services.prompt_manager import get_prompt_manager
+        return get_prompt_manager().get_prompt(
+            _SUMMARY_PROMPT_KEY, topic=topic, content=content,
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(
+            "[self_consistency] prompt_manager lookup for %r failed "
+            "(%s) — using inline fallback",
+            _SUMMARY_PROMPT_KEY, exc,
+        )
+        return _DEFAULT_SUMMARY_PROMPT.format(topic=topic, content=content)
+
+
+def is_enabled(site_config: Any) -> bool:
+    """Operator gate. ``app_settings.self_consistency_enabled = true``
+    to activate."""
+    if site_config is None:
+        return False
+    try:
+        return bool(site_config.get_bool("self_consistency_enabled", False))
+    except Exception as exc_primary:
+        try:
+            v = site_config.get("self_consistency_enabled", "")
+            return str(v).strip().lower() in ("true", "1", "yes", "on")
+        except Exception as exc_fallback:
+            # poindexter#455 — symmetric to guardrails / deepeval / ragas
+            # is_enabled fixes. Silent fallback masked broken SiteConfig
+            # wrappers as "self-consistency disabled".
+            from services.logger_config import get_logger
+            get_logger(__name__).warning(
+                "[self_consistency] is_enabled: both get_bool and get raised "
+                "while reading self_consistency_enabled — treating as disabled. "
+                "Primary: %s: %s. Fallback: %s: %s",
+                type(exc_primary).__name__, exc_primary,
+                type(exc_fallback).__name__, exc_fallback,
+            )
+            return False
+
+
+def _site_int(site_config: Any, key: str, default: int) -> int:
+    if site_config is None:
+        return default
+    try:
+        return int(site_config.get_int(key, default))
+    except Exception:
+        return default
+
+
+def _site_float(site_config: Any, key: str, default: float) -> float:
+    if site_config is None:
+        return default
+    try:
+        return float(site_config.get_float(key, default))
+    except Exception:
+        return default
+
+
+async def _sample_summaries(
+    *,
+    topic: str,
+    content: str,
+    n: int,
+    temperature: float,
+    site_config: Any,
+) -> list[str]:
+    """Sample N short summaries of the content from the writer model.
+
+    Truncate content to first 4000 chars so we don't blow the context
+    window. The summaries are deliberately short — we're testing the
+    model's CONSISTENCY about the article, not asking for original
+    output, so a tight prompt + low max_tokens keeps cost flat.
+
+    Routes through ``dispatch_complete`` so the call honors the
+    configured LLM provider per
+    ``plugin.llm_provider.primary.standard``. Returns an empty list
+    when no DB pool is available (tests / bootstrap) — the caller's
+    ``len(samples) < 2`` check then degrades gracefully to
+    "self-consistency-skipped".
+    """
+    pool = getattr(site_config, "_pool", None) if site_config is not None else None
+    if pool is None:
+        logger.debug(
+            "[self_consistency] no DB pool on site_config — skipping samples",
+        )
+        return []
+
+    from services.llm_providers.dispatcher import dispatch_complete
+
+    truncated = content[:4000]
+    prompt = _resolve_summary_prompt(
+        topic=topic[:200], content=truncated,
+    )
+    # poindexter#485 fail-loud sweep: was previously a literal
+    # ``ollama/glm-4.7-5090:latest`` fallback that silently masked a
+    # missing ``pipeline_writer_model`` setting. Now chains via the
+    # shared resolver — raises ValueError if neither
+    # ``pipeline_writer_model`` nor ``cost_tier.standard.model`` is
+    # set, which is the right answer (a self-consistency probe
+    # without a writer model has no work to do).
+    from services.llm_text import resolve_local_model
+    writer_model = resolve_local_model(site_config=site_config)
+
+    async def _one_sample(idx: int) -> str:
+        try:
+            result = await dispatch_complete(
+                pool=pool,
+                messages=[{"role": "user", "content": prompt}],
+                model=writer_model,
+                tier="standard",
+                temperature=temperature,
+                max_tokens=250,
+            )
+            return (getattr(result, "text", "") or "").strip()
+        except Exception as e:
+            logger.debug("[self_consistency] sample %d failed: %s", idx, e)
+            return ""
+
+    samples = await asyncio.gather(*[_one_sample(i) for i in range(n)])
+    return [s for s in samples if s]
+
+
+async def _pairwise_mean_cosine(
+    samples: list[str], *, site_config: Any = None,
+) -> float:
+    """Embed each sample, return mean pairwise cosine similarity.
+
+    sentence-transformers normalizes by default; dot product == cosine.
+    Returns 1.0 when N<2 (degenerate — treat single sample as
+    perfectly consistent with itself). Returns -1.0 when no pool
+    is available OR any embed call fails.
+    """
+    if len(samples) < 2:
+        return 1.0
+
+    pool = getattr(site_config, "_pool", None) if site_config is not None else None
+    if pool is None:
+        logger.debug(
+            "[self_consistency] no DB pool — cannot embed; signal failure",
+        )
+        return -1.0
+
+    from services.llm_providers.dispatcher import dispatch_embed
+    import numpy as np
+
+    embeddings: list[list[float]] = []
+    for s in samples:
+        try:
+            v = await dispatch_embed(
+                pool=pool, text=s, model="nomic-embed-text", tier="free",
+            )
+            embeddings.append(v)
+        except Exception as e:
+            logger.debug("[self_consistency] embed failed: %s", e)
+            return -1.0  # signal failure to caller
+
+    arr = np.array(embeddings, dtype=float)
+    # Normalize each row to unit length so dot product == cosine.
+    norms = np.linalg.norm(arr, axis=1, keepdims=True)
+    norms = np.where(norms == 0, 1.0, norms)
+    arr = arr / norms
+
+    sims = arr @ arr.T
+    n = arr.shape[0]
+    # Sum upper-triangular (exclude diagonal), divide by pair count.
+    total = 0.0
+    pairs = 0
+    for i in range(n):
+        for j in range(i + 1, n):
+            total += float(sims[i, j])
+            pairs += 1
+    return total / pairs if pairs else 1.0
+
+
+async def evaluate(
+    *,
+    content: str,
+    topic: str,
+    site_config: Any = None,
+) -> tuple[bool, float, str]:
+    """Run the self-consistency rail.
+
+    Returns ``(passed, score, reason)`` — see module docstring.
+    Never raises.
+    """
+    if not content or not content.strip():
+        return True, 1.0, "self-consistency-skipped: empty content"
+
+    n = _site_int(site_config, "self_consistency_sample_count", _DEFAULT_SAMPLE_COUNT)
+    temperature = _site_float(
+        site_config, "self_consistency_temperature", _DEFAULT_TEMPERATURE,
+    )
+    threshold = _site_float(
+        site_config, "self_consistency_threshold", _DEFAULT_THRESHOLD,
+    )
+
+    try:
+        samples = await _sample_summaries(
+            topic=topic, content=content, n=n,
+            temperature=temperature, site_config=site_config,
+        )
+        if len(samples) < 2:
+            return (
+                True, 1.0,
+                f"self-consistency-skipped: only {len(samples)} valid sample(s) "
+                f"(needed 2+, target N={n})",
+            )
+
+        score = await _pairwise_mean_cosine(samples, site_config=site_config)
+        if score < 0:
+            return True, 1.0, "self-consistency-skipped: embedding step failed"
+
+        passed = score >= threshold
+        reason = (
+            f"self-consistency: mean pairwise cosine={score:.3f} "
+            f"across {len(samples)} samples (threshold={threshold:.2f}) "
+            f"{'PASS' if passed else 'FAIL — model output is unstable'}"
+        )
+        return passed, float(score), reason
+    except Exception as e:
+        logger.warning("[self_consistency] evaluate failed: %s", e, exc_info=True)
+        return True, 1.0, f"self-consistency-skipped: {type(e).__name__}: {e}"
+
+
+__all__ = [
+    "evaluate",
+    "is_enabled",
+]

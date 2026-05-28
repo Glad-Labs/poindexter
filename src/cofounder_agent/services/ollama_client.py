@@ -14,15 +14,24 @@ Install Ollama: https://ollama.ai/download
 Pull models: ollama pull qwen3:8b
 """
 
-import asyncio
 import json
-import os
 from collections.abc import AsyncIterator
-from typing import Any, Dict, List, Optional
+from typing import Any
 
 import httpx
+from aiolimiter import AsyncLimiter
+from tenacity import (
+    AsyncRetrying,
+    RetryError,
+    retry_if_exception_type,
+    stop_after_attempt,
+    wait_exponential_jitter,
+)
 
+from services.langfuse_shim import langfuse_context, observe
 from services.logger_config import get_logger
+from services.site_config import SiteConfig
+from services.telemetry import traced_method
 
 logger = get_logger(__name__)
 
@@ -31,23 +40,161 @@ logger = get_logger(__name__)
 # CONSTANTS
 # ============================================================================
 
+# Lifespan-bound SiteConfig; main.py wires this via set_site_config().
+# Falls back to a fresh env-fallback instance when unset.
+site_config: SiteConfig = SiteConfig()
+
+
+def set_site_config(sc: SiteConfig) -> None:
+    """Wire the lifespan-bound SiteConfig instance for this module."""
+    global site_config
+    site_config = sc
+
+
+def _sc() -> SiteConfig:
+    """Return the wired SiteConfig (kept for back-compat; new code reads the module attr directly)."""
+    return site_config
+
+
 def _sc_get(key: str, default: str = "") -> str:
     """Get from site_config (falls back to env automatically)."""
-    from services.site_config import site_config
-    return site_config.get(key, default)
+    return _sc().get(key, default)
 
-DEFAULT_MODEL = _sc_get("default_ollama_model", "auto")
-DEFAULT_BASE_URL = (
-    _sc_get("ollama_base_url") or _sc_get("ollama_host") or "http://host.docker.internal:11434"
-)
+# All config below is resolved lazily via _default_*() helpers because
+# site_config is empty at module-import time (loaded later in the lifespan).
+# A cached module-level read would freeze env-fallback defaults and silently
+# ignore any app_settings overrides set after first import.
 
-# GPU electricity cost defaults (RTX 5090: 575W TDP, ~300W typical inference)
-DEFAULT_GPU_POWER_WATTS = float(_sc_get("gpu_inference_watts", "300"))
-DEFAULT_ELECTRICITY_RATE_KWH = float(_sc_get("electricity_rate_kwh", "0.12"))
 
-# Context window limit — prevents models from allocating massive KV caches.
-# Default 8192 is plenty for article generation and saves ~15GB VRAM vs 65K context.
-DEFAULT_NUM_CTX = int(_sc_get("ollama_num_ctx", "8192"))
+def _default_model() -> str:
+    return _sc_get("default_ollama_model", "auto")
+
+
+def _default_base_url() -> str:
+    return (
+        _sc_get("ollama_base_url")
+        or _sc_get("ollama_host")
+        or "http://host.docker.internal:11434"
+    )
+
+
+def _default_gpu_power_watts() -> float:
+    """GPU electricity cost default (RTX 5090: 575W TDP, ~300W typical inference)."""
+    try:
+        return float(_sc_get("gpu_inference_watts", "300"))
+    except (ValueError, TypeError) as exc:
+        raise RuntimeError(
+            f"Invalid app_settings value for gpu_inference_watts: {exc}"
+        ) from exc
+
+
+def _default_electricity_rate_kwh() -> float:
+    try:
+        return float(_sc_get("electricity_rate_kwh", "0.12"))
+    except (ValueError, TypeError) as exc:
+        raise RuntimeError(
+            f"Invalid app_settings value for electricity_rate_kwh: {exc}"
+        ) from exc
+
+
+def _default_num_ctx() -> int:
+    """Context window limit — prevents models from allocating massive KV caches.
+    Default 8192 is plenty for article generation and saves ~15GB VRAM vs 65K context."""
+    try:
+        return int(_sc_get("ollama_num_ctx", "8192"))
+    except (ValueError, TypeError) as exc:
+        raise RuntimeError(
+            f"Invalid app_settings value for ollama_num_ctx: {exc}"
+        ) from exc
+
+
+def _get_int_setting(key: str, default: int) -> int:
+    """Read a positive int from app_settings, falling back to ``default`` on
+    missing / invalid values. Wraps bad config in a warning log instead of
+    raising so a typo in app_settings can't silently take down the worker.
+    """
+    raw = _sc_get(key, "")
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+        return value if value > 0 else default
+    except (ValueError, TypeError):
+        logger.warning(
+            "Invalid app_settings value for %s=%r — using default %d",
+            key, raw, default,
+        )
+        return default
+
+
+# ============================================================================
+# CONCURRENCY LIMITER
+# ============================================================================
+# An aiolimiter.AsyncLimiter caps the number of concurrent in-flight requests
+# this client process makes against the local Ollama server. Without it, a
+# burst of pipeline tasks (or a forked stage that fans out) can pile work on
+# the GPU faster than it can drain — leading to VRAM thrash, OOM kills, and
+# the silent-fallback failure mode where the writer model gets evicted and
+# the next call lands on a smaller model.
+#
+# The limit is read from app_settings (`ollama_concurrency_limit`) on first
+# call. Tenacity's stop/wait config is decorator-level and frozen at module
+# import; the concurrency limiter is rebuildable at runtime via
+# ``rebuild_concurrency_limiter()`` for operators who want to tune live
+# without restarting the worker.
+
+_CONCURRENCY_DEFAULT = 10
+_concurrency_limiter: AsyncLimiter | None = None
+
+
+def _get_concurrency_limiter() -> AsyncLimiter:
+    """Lazy-init the module-level concurrency limiter.
+
+    Resolved on first use because site_config is empty at module-import
+    time — reading it here lets the operator change
+    ``ollama_concurrency_limit`` in app_settings before the worker has
+    made its first Ollama call without needing a restart.
+    """
+    global _concurrency_limiter
+    if _concurrency_limiter is None:
+        limit = _get_int_setting("ollama_concurrency_limit", _CONCURRENCY_DEFAULT)
+        # AsyncLimiter is a leaky-bucket rate limiter. With time_period=0
+        # (or any small interval) and max_rate=N, it caps in-flight
+        # entries to N. We want a true semaphore-style cap, so use a
+        # 1-second window — sustainably allows N parallel calls.
+        _concurrency_limiter = AsyncLimiter(max_rate=limit, time_period=1.0)
+        logger.info(
+            "Ollama concurrency limiter initialised",
+            ollama_concurrency_limit=limit,
+        )
+    return _concurrency_limiter
+
+
+def rebuild_concurrency_limiter() -> AsyncLimiter:
+    """Force a re-read of ``ollama_concurrency_limit`` and rebuild the
+    limiter. Call from an admin endpoint / settings-changed hook to apply
+    a new concurrency cap without restarting the worker. In-flight
+    requests against the old limiter complete normally; new requests go
+    through the new one.
+    """
+    global _concurrency_limiter
+    _concurrency_limiter = None
+    return _get_concurrency_limiter()
+
+
+def _log_retry_attempt(retry_state: Any) -> None:
+    """Tenacity ``before_sleep`` hook — log every retry attempt as a
+    structured warning. Uses our structlog wrapper so the event lands
+    in the same audit pipeline as the rest of the worker logs.
+    """
+    exc = retry_state.outcome.exception() if retry_state.outcome else None
+    sleep_for = getattr(retry_state.next_action, "sleep", 0.0)
+    logger.warning(
+        "[generate_with_retry] Attempt %d failed, retrying in %.2fs",
+        retry_state.attempt_number,
+        sleep_for,
+        error=str(exc) if exc else "unknown",
+    )
 
 
 # ============================================================================
@@ -57,8 +204,8 @@ DEFAULT_NUM_CTX = int(_sc_get("ollama_num_ctx", "8192"))
 
 def calculate_electricity_cost(
     duration_seconds: float,
-    gpu_power_watts: float = DEFAULT_GPU_POWER_WATTS,
-    electricity_rate_kwh: float = DEFAULT_ELECTRICITY_RATE_KWH,
+    gpu_power_watts: float | None = None,
+    electricity_rate_kwh: float | None = None,
 ) -> float:
     """Calculate electricity cost for a GPU inference call.
 
@@ -74,8 +221,10 @@ def calculate_electricity_cost(
     """
     if duration_seconds <= 0:
         return 0.0
-    kwh = (gpu_power_watts / 1000.0) * (duration_seconds / 3600.0)
-    return round(kwh * electricity_rate_kwh, 8)
+    watts = gpu_power_watts if gpu_power_watts is not None else _default_gpu_power_watts()
+    rate = electricity_rate_kwh if electricity_rate_kwh is not None else _default_electricity_rate_kwh()
+    kwh = (watts / 1000.0) * (duration_seconds / 3600.0)
+    return round(kwh * rate, 8)
 
 
 class OllamaError(Exception):
@@ -98,9 +247,19 @@ class OllamaClient:
     Model profiles are discovered dynamically from the Ollama server.
     """
 
-    def __init__(self, base_url: str | None = None, model: str | None = None, timeout: int = 120):
-        self.base_url = (base_url or DEFAULT_BASE_URL).rstrip("/")
-        self.model = model or DEFAULT_MODEL
+    def __init__(self, base_url: str | None = None, model: str | None = None, timeout: int | None = None):
+        self.base_url = (base_url or _default_base_url()).rstrip("/")
+        self.model = model or _default_model()
+        # Default timeout is high (600s) because a 70B+ writer model can
+        # easily take 3-10 minutes to generate a long blog post on a
+        # single GPU. The old default of 120s silently dropped big-model
+        # calls to httpx.ReadTimeout and the ai_content_generator
+        # fallback chain would switch to a smaller model — users thought
+        # they were writing with qwen2.5:72b but were actually on
+        # gemma3:27b the whole time. Callers can still override for
+        # short-timeout use cases (health checks, quick list calls).
+        if timeout is None:
+            timeout = int(_sc_get("ollama_client_timeout_seconds", "600") or 600)
         self.timeout = timeout
         self.client = httpx.AsyncClient(timeout=timeout)
         self._model_cache: dict[str, dict[str, Any]] = {}
@@ -108,8 +267,8 @@ class OllamaClient:
         self._resolved_default: str | None = None  # Lazily resolved from installed models
 
         # Electricity cost parameters — updated at runtime via configure_electricity()
-        self._gpu_power_watts: float = DEFAULT_GPU_POWER_WATTS
-        self._electricity_rate_kwh: float = DEFAULT_ELECTRICITY_RATE_KWH
+        self._gpu_power_watts: float = _default_gpu_power_watts()
+        self._electricity_rate_kwh: float = _default_electricity_rate_kwh()
 
         logger.info("Ollama client initialized", base_url=self.base_url, model=self.model)
 
@@ -139,7 +298,7 @@ class OllamaClient:
         4. First installed match from a quality-ranked preference list
         5. Largest non-embedding model by file size
 
-        Set PREFERRED_OLLAMA_MODEL in .env.local to pin your best model.
+        Set PREFERRED_OLLAMA_MODEL in the environment (or via app_settings) to pin your best model.
         """
         model = model or self.model
         if model != "auto":
@@ -295,6 +454,8 @@ class OllamaClient:
     # Generation
     # ========================================================================
 
+    @observe(as_type="generation", name="ollama_client.generate")
+    @traced_method("ollama.generate", attrs=("model", "prompt"))
     async def generate(
         self,
         prompt: str,
@@ -303,6 +464,7 @@ class OllamaClient:
         temperature: float = 0.7,
         max_tokens: int | None = None,
         stream: bool = False,
+        timeout: int | None = None,
     ) -> dict[str, Any]:
         """Generate completion from Ollama model.
 
@@ -310,8 +472,17 @@ class OllamaClient:
         the prompt/system into chat messages. The legacy /api/generate endpoint
         was removed in newer Ollama versions. Return shape is preserved for
         backwards compatibility with callers that read 'text' and 'response'.
+
+        ``timeout`` (seconds) overrides ``self.timeout`` for this single
+        call only — lets callers (QA reviewers, writer self-review) set
+        aggressive timeouts without constructing a whole new client.
+
+        Langfuse trace: every call lands a ``generation`` span with
+        model + input messages + output text + token usage. See
+        services/langfuse_shim.py for the wire-up.
         """
         model = await self.resolve_model(model)
+        call_timeout = timeout if timeout is not None else self.timeout
 
         # Build chat messages from prompt + optional system
         messages: list[dict[str, str]] = []
@@ -323,16 +494,30 @@ class OllamaClient:
             "model": model,
             "messages": messages,
             "stream": stream,
-            "options": {"temperature": temperature, "num_ctx": DEFAULT_NUM_CTX},
+            "options": {"temperature": temperature, "num_ctx": _default_num_ctx()},
         }
 
         if max_tokens:
             payload["options"]["num_predict"] = max_tokens
 
+        # Stamp model + input on the Langfuse generation span before the
+        # call so the trace records the request even if Ollama errors.
+        langfuse_context.update_current_observation(
+            model=model,
+            input=messages,
+            metadata={
+                "base_url": self.base_url,
+                "timeout": call_timeout,
+                "temperature": temperature,
+                "max_tokens": max_tokens,
+            },
+        )
+
         try:
-            response = await self.client.post(
-                f"{self.base_url}/api/chat", json=payload, timeout=self.timeout
-            )
+            async with _get_concurrency_limiter():
+                response = await self.client.post(
+                    f"{self.base_url}/api/chat", json=payload, timeout=call_timeout
+                )
             response.raise_for_status()
             result = response.json()
 
@@ -345,6 +530,24 @@ class OllamaClient:
             # plain string and not have to defensively (result.get("text")
             # or "").
             text = msg.get("content") or ""
+            # Thinking models (qwen3, qwen3.5, glm-4.7) split output into
+            # `message.content` (final answer) and `message.thinking`
+            # (reasoning trace). When num_predict is too small, the thinking
+            # phase eats the entire budget and content comes back empty.
+            _thinking = msg.get("thinking") or ""
+            if not text and _thinking:
+                logger.warning(
+                    "Ollama thinking-model returned empty content with %d-char thinking trace — extracting last paragraph from thinking as fallback",
+                    len(_thinking),
+                )
+                # Try to salvage the answer from the thinking trace.
+                # Thinking models often reach their conclusion in the final
+                # lines before the budget runs out.
+                lines = [ln.strip() for ln in _thinking.strip().splitlines() if ln.strip()]
+                if lines:
+                    # Take the last non-empty line as the likely answer
+                    text = lines[-1]
+                    logger.info("Salvaged %d-char answer from thinking trace", len(text))
 
             duration_s = result.get("total_duration", 0) / 1e9
             electricity_cost = calculate_electricity_cost(
@@ -359,6 +562,21 @@ class OllamaClient:
                 tokens=result.get("eval_count", 0),
                 duration=duration_s,
                 electricity_cost_usd=electricity_cost,
+            )
+
+            # Stamp output + token counts on the Langfuse generation span.
+            # No-op when Langfuse isn't configured (see langfuse_shim).
+            langfuse_context.update_current_observation(
+                output=text,
+                usage={
+                    "input": result.get("prompt_eval_count", 0),
+                    "output": result.get("eval_count", 0),
+                    "total": (
+                        result.get("eval_count", 0)
+                        + result.get("prompt_eval_count", 0)
+                    ),
+                    "unit": "TOKENS",
+                },
             )
 
             return {
@@ -377,6 +595,8 @@ class OllamaClient:
             logger.error("[generate] Ollama generation failed: %s", e, exc_info=True, model=model)
             raise
 
+    @observe(as_type="generation", name="ollama_client.chat")
+    @traced_method("ollama.chat", attrs=("model", "messages"))
     async def chat(
         self,
         messages: list[dict[str, str]],
@@ -387,6 +607,9 @@ class OllamaClient:
         """
         Chat completion using Ollama's native /api/chat endpoint.
         Supports full message history with roles.
+
+        Langfuse trace: every call lands a ``generation`` span with
+        model + messages + output + token usage.
         """
         model = await self.resolve_model(model)
 
@@ -394,16 +617,27 @@ class OllamaClient:
             "model": model,
             "messages": messages,
             "stream": False,
-            "options": {"temperature": temperature, "num_ctx": DEFAULT_NUM_CTX},
+            "options": {"temperature": temperature, "num_ctx": _default_num_ctx()},
         }
 
         if max_tokens:
             payload["options"]["num_predict"] = max_tokens
 
+        langfuse_context.update_current_observation(
+            model=model,
+            input=messages,
+            metadata={
+                "base_url": self.base_url,
+                "temperature": temperature,
+                "max_tokens": max_tokens,
+            },
+        )
+
         try:
-            response = await self.client.post(
-                f"{self.base_url}/api/chat", json=payload, timeout=self.timeout
-            )
+            async with _get_concurrency_limiter():
+                response = await self.client.post(
+                    f"{self.base_url}/api/chat", json=payload, timeout=self.timeout
+                )
             response.raise_for_status()
             result = response.json()
 
@@ -421,6 +655,19 @@ class OllamaClient:
                 model=model,
                 tokens=result.get("eval_count", 0),
                 electricity_cost_usd=electricity_cost,
+            )
+
+            langfuse_context.update_current_observation(
+                output=msg.get("content", ""),
+                usage={
+                    "input": result.get("prompt_eval_count", 0),
+                    "output": result.get("eval_count", 0),
+                    "total": (
+                        result.get("eval_count", 0)
+                        + result.get("prompt_eval_count", 0)
+                    ),
+                    "unit": "TOKENS",
+                },
             )
 
             return {
@@ -470,60 +717,73 @@ class OllamaClient:
         system: str | None = None,
         temperature: float = 0.7,
         max_tokens: int | None = None,
-        max_retries: int = 3,
-        base_delay: float = 1.0,
+        max_retries: int | None = None,
+        base_delay: float | None = None,
     ) -> dict[str, Any]:
-        """Generate completion with exponential backoff retry."""
+        """Generate completion with exponential-backoff retry on transient errors.
+
+        Retry policy is owned by ``tenacity`` — only ``httpx.HTTPError``
+        (network timeouts, connect errors, transient 5xx) and our own
+        ``OllamaConnectionError`` are retried. Non-retryable failures
+        (4xx, ValueError, programming bugs) propagate immediately.
+
+        ``max_retries`` and ``base_delay`` accept legacy explicit values
+        for backwards compatibility with existing callers (e.g.
+        ``script_for_video.py``). When omitted, they fall back to
+        ``app_settings`` keys ``ollama_max_retries`` (default 3) /
+        ``ollama_retry_initial_seconds`` (default 1) so operators can
+        tune the policy at runtime without redeploying.
+
+        Trade-off: tenacity's stop/wait config is read here once per
+        call (cheap), so app_settings changes apply on the next call —
+        no worker restart needed for these values. The module-level
+        concurrency limiter is rebuildable separately via
+        ``rebuild_concurrency_limiter()``.
+        """
         model = model or self.model
-        last_error = None
-
-        for attempt in range(max_retries):
-            try:
-                result = await self.generate(
-                    prompt=prompt,
-                    model=model,
-                    system=system,
-                    temperature=temperature,
-                    max_tokens=max_tokens,
-                    stream=False,
-                )
-                if result and result.get("text"):
-                    return result
-
-            except (httpx.ConnectError, httpx.ReadTimeout) as e:
-                last_error = e
-                if attempt < max_retries - 1:
-                    delay = base_delay * (2**attempt)
-                    logger.warning(
-                        "[generate_with_retry] Attempt %d failed, retrying in %ss",
-                        attempt + 1,
-                        delay,
-                        error=str(e),
-                        model=model,
-                    )
-                    await asyncio.sleep(delay)
-
-            except Exception as e:
-                last_error = e
-                if attempt < max_retries - 1:
-                    delay = base_delay * (2**attempt)
-                    logger.warning(
-                        "[generate_with_retry] Attempt %d failed, retrying in %ss",
-                        attempt + 1,
-                        delay,
-                        error=str(e),
-                        model=model,
-                    )
-                    await asyncio.sleep(delay)
-
-        logger.error(
-            "[generate_with_retry] All attempts exhausted",
-            error=str(last_error),
-            max_retries=max_retries,
-            model=model,
-            exc_info=True,
+        attempts = (
+            max_retries if max_retries is not None
+            else _get_int_setting("ollama_max_retries", 3)
         )
-        raise last_error if last_error else OllamaError("Generation failed after all retries")
+        initial = (
+            base_delay if base_delay is not None
+            else float(_sc_get("ollama_retry_initial_seconds", "1") or 1)
+        )
+        max_wait = float(_sc_get("ollama_retry_max_seconds", "30") or 30)
+
+        try:
+            async for attempt in AsyncRetrying(
+                retry=retry_if_exception_type((httpx.HTTPError, OllamaConnectionError)),
+                stop=stop_after_attempt(attempts),
+                wait=wait_exponential_jitter(initial=initial, max=max_wait, jitter=2.0),
+                before_sleep=_log_retry_attempt,
+                reraise=True,
+            ):
+                with attempt:
+                    result = await self.generate(
+                        prompt=prompt,
+                        model=model,
+                        system=system,
+                        temperature=temperature,
+                        max_tokens=max_tokens,
+                        stream=False,
+                    )
+                    return result
+        except RetryError as exc:
+            # Defensive — reraise=True should surface the original exception,
+            # but a RetryError wrapping a non-retryable check still surfaces
+            # here. Unwrap so callers see the real cause.
+            logger.error(
+                "[generate_with_retry] All attempts exhausted",
+                error=str(exc),
+                max_retries=attempts,
+                model=model,
+            )
+            raise exc.last_attempt.exception() from exc
+
+        # AsyncRetrying with reraise=True always either returns or raises
+        # — this fallback only fires if the loop never iterated (attempts<1).
+        raise OllamaError("Generation failed: no attempts were made")
 
     async def stream_generate(
         self,
@@ -546,7 +806,7 @@ class OllamaClient:
             "model": model,
             "messages": messages,
             "stream": True,
-            "options": {"temperature": temperature, "num_ctx": DEFAULT_NUM_CTX},
+            "options": {"temperature": temperature, "num_ctx": _default_num_ctx()},
         }
 
         if max_tokens:

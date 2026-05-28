@@ -1,32 +1,60 @@
 """
 Unified AI Content Generator Service
 
-Handles blog post generation with fallback through multiple providers:
-1. Local Ollama (free, RTX 5070 optimized)
-2. HuggingFace (free tier)
+Handles blog post generation by routing every LLM call through the
+LLMProvider dispatcher (``services/llm_providers/dispatcher.py``) so
+LiteLLM is the single trip point for cost tracking + Langfuse OTLP
+spans + provider routing.
 
 Features:
-- Intelligent provider fallback strategy
+- Cost-tier-aware writer-model resolution (operator pins via
+  ``app_settings.cost_tier.standard.model``; per-task override via
+  ``models_by_phase`` still honored)
 - Self-checking and validation throughout generation
 - Quality assurance with refinement loops
 - Content metrics and performance tracking
+- Cost / token attribution surfaced from the dispatcher's Completion
 
 ASYNC-FIRST: All I/O operations use httpx async client (no blocking calls)
+
+v2.9 (Glad-Labs/poindexter#407): the writer pipeline now routes through
+``dispatch_complete`` instead of constructing ``OllamaClient`` directly.
+Migration 0160 flipped every cost tier's provider to ``litellm``, so
+each call now passes through ``litellm.acompletion`` — which fires the
+``langfuse_otel`` success/failure callback registered at lifespan
+startup (``main.py``). Net effect: every writer call lands a Langfuse
+trace with prompt + cost + model attribution.
+
+HuggingFace fallback path removed in v2.8 per the no-paid-APIs policy —
+the HF gate was always returning False via ProviderChecker in
+production, so the ~70 LOC of HF retry plumbing was dead weight.
 """
 
 import asyncio
-import os
 import re
 import time
 from datetime import datetime, timezone
-from typing import Any, Dict, Optional, Tuple
+from typing import Any
 
 import httpx
 
 from services.logger_config import get_logger
 
 from .prompt_manager import get_prompt_manager
-from .provider_checker import ProviderChecker
+from services.site_config import SiteConfig
+
+# Lifespan-bound SiteConfig; main.py wires this via set_site_config().
+# Defaults to a fresh env-fallback instance until the lifespan setter
+# fires. Tests can either patch this attribute directly or call
+# ``set_site_config()`` for explicit wiring.
+site_config: SiteConfig = SiteConfig()
+
+
+def set_site_config(sc: SiteConfig) -> None:
+    """Wire the lifespan-bound SiteConfig instance for this module."""
+    global site_config
+    site_config = sc
+
 
 logger = get_logger(__name__)
 
@@ -60,13 +88,12 @@ class AIContentGenerator:
         self.ollama_available = False
         self.ollama_checked = False  # Track if we've checked Ollama async
         self.generation_attempts = 0
-        self.max_refinement_attempts = 3
+        # #198: tunable via app_settings so operators can widen/tighten
+        # refinement loops without a redeploy.
+        _sc = site_config
+        self.max_refinement_attempts = _sc.get_int("content_gen_max_refinement_attempts", 3)
 
         logger.info("AIContentGenerator initialized (Ollama check deferred to first async call)")
-        logger.debug(
-            "   HuggingFace token: %s",
-            "set" if ProviderChecker.is_huggingface_available() else "not set",
-        )
 
     async def _check_ollama_async(self):
         """Async check if Ollama is running - call this once before using Ollama"""
@@ -74,7 +101,7 @@ class AIContentGenerator:
             logger.debug("Ollama already checked previously: %s", self.ollama_available)
             return
 
-        from services.site_config import site_config as _sc
+        _sc = site_config
         ollama_url = _sc.get("ollama_base_url") or _sc.get("ollama_host", "http://host.docker.internal:11434")
         logger.info("Checking if Ollama server is running at %s...", ollama_url)
         try:
@@ -97,11 +124,26 @@ class AIContentGenerator:
     async def _populate_internal_links_cache(self):
         """Fetch published post titles + slugs so the LLM can include real internal links."""
         try:
-            from services.site_config import site_config as _sc
+            _sc = site_config
             site_url = _sc.get("site_url", "")
 
             import asyncpg
-            dsn = os.getenv("DATABASE_URL", "")
+            # brain.bootstrap.resolve_database_url() is the canonical DSN
+            # resolver across the project — it already checks
+            # LOCAL_DATABASE_URL / DATABASE_URL / bootstrap.toml in order,
+            # so services shouldn't reach into os.getenv directly.
+            try:
+                import sys as _sys
+                from pathlib import Path as _Path
+                for _p in _Path(__file__).resolve().parents:
+                    if (_p / "brain" / "bootstrap.py").is_file():
+                        if str(_p) not in _sys.path:
+                            _sys.path.insert(0, str(_p))
+                        break
+                from brain.bootstrap import resolve_database_url
+                dsn = resolve_database_url() or ""
+            except Exception:
+                dsn = ""
             if not dsn:
                 self._internal_links_cache = []
                 return
@@ -224,10 +266,31 @@ class AIContentGenerator:
         target_length: int,
         tags: list[str],
         research_context: str = "",
+        target_audience: str | None = None,
+        domain: str | None = None,
     ) -> tuple[str, str, Any]:
         """Load system prompt, generation prompt, and refinement prompt getter from prompt manager.
 
         Returns (system_prompt, generation_prompt, get_refinement_prompt_fn).
+
+        ``target_audience`` and ``domain`` flow in from the
+        ``pipeline_tasks`` row (target_audience column + category column,
+        respectively) via ``content_router_service`` -> ``stages.
+        generate_content`` -> ``generate_blog_post``. Both are required
+        placeholders in the YAML default
+        ``blog_generation.blog_system_prompt``; missing them used to
+        fall through to a DB-override prompt that didn't reference them,
+        but Phase 2 of poindexter#47 dropped that DB layer (commit
+        5b2cc543), so the call site has to supply them now. See
+        Glad-Labs/poindexter#369.
+
+        When a task row has these columns NULL (older tasks created
+        before the niche-pivot wiring) the values fall back to visible
+        sentinel strings -- ``"a general audience"`` / ``"general"`` --
+        chosen so the operator can grep for them in published posts and
+        retrofit the missing data. Per CLAUDE.md
+        ``feedback_no_silent_defaults``: the fallback is observable, not
+        an invisible empty-string substitution.
         """
         # Get prompt manager for centralized prompt management
         try:
@@ -241,8 +304,35 @@ class AIContentGenerator:
         # This ensures all prompts are versioned, documented, and easy to maintain
         try:
             logger.info("Loading system prompt...")
-            min_words = int(target_length * 0.9)
-            max_words = int(target_length * 1.1)
+            # Word-count window buffers — tunable via app_settings (#198).
+            _sc = site_config
+            _min_ratio = _sc.get_float("content_gen_min_word_ratio", 0.9)
+            _max_ratio = _sc.get_float("content_gen_max_word_ratio", 1.1)
+            min_words = int(target_length * _min_ratio)
+            max_words = int(target_length * _max_ratio)
+            # Sentinels for missing target_audience / domain are
+            # intentionally visible strings so the operator can spot
+            # them in rendered prompts + published posts and retrofit
+            # the missing pipeline_tasks columns. Per CLAUDE.md
+            # feedback_no_silent_defaults.
+            _audience = (target_audience or "").strip() or "a general audience"
+            _domain = (domain or "").strip() or "general"
+            if not (target_audience or "").strip():
+                logger.warning(
+                    "[blog_system_prompt] target_audience missing -- "
+                    "rendering with sentinel %r. Backfill the "
+                    "pipeline_tasks.target_audience column for this "
+                    "task to silence this warning.",
+                    _audience,
+                )
+            if not (domain or "").strip():
+                logger.warning(
+                    "[blog_system_prompt] domain missing -- rendering "
+                    "with sentinel %r. Backfill the "
+                    "pipeline_tasks.category column for this task to "
+                    "silence this warning.",
+                    _domain,
+                )
             system_prompt = pm.get_prompt(
                 "blog_generation.blog_system_prompt",
                 style=style,
@@ -251,6 +341,8 @@ class AIContentGenerator:
                 min_words=min_words,
                 max_words=max_words,
                 tags=", ".join(tags) if tags else "general",
+                target_audience=_audience,
+                domain=_domain,
             )
             logger.info("[OK] System prompt loaded (%d chars)", len(system_prompt))
         except Exception as e:
@@ -263,14 +355,25 @@ class AIContentGenerator:
             internal_link_titles = getattr(self, "_internal_links_cache", [])
             internal_links_str = "\n".join(internal_link_titles) if internal_link_titles else "No existing articles to link to."
 
+            # Kwargs match BOTH the YAML default placeholders
+            # ({topic}, {style}, {tone}, {target_length},
+            # {research_context}) AND the historical premium-prompt
+            # placeholders ({target_audience}, {primary_keyword},
+            # {internal_link_titles}). str.format ignores extras, so
+            # passing both shapes keeps Langfuse premium overrides
+            # working without the call site needing to know which
+            # variant is live. See Glad-Labs/poindexter#369 for why
+            # the historical-only set started crashing once the
+            # prompt_templates DB layer was retired (commit 5b2cc543).
             generation_prompt = pm.get_prompt(
                 "blog_generation.initial_draft",
                 topic=topic,
-                target_audience=style,
+                target_audience=_audience,
                 primary_keyword=tags[0] if tags else "",
                 research_context=research_context,
                 internal_link_titles=internal_links_str,
-                word_count=target_length,
+                target_length=target_length,
+                word_count=target_length,  # legacy alias for premium override
                 style=style,
                 tone=tone,
             )
@@ -284,12 +387,23 @@ class AIContentGenerator:
         # Create a callable refinement prompt getter
         def get_refinement_prompt(feedback: str, issues: list, content: str) -> str:
             try:
+                # Same dual-shape kwarg pattern as the initial_draft
+                # call above -- {content}/{feedback} are the YAML
+                # default placeholders; {draft}/{critique}/
+                # {word_count_constraint}/{target_audience} are the
+                # historical premium-prompt placeholders. Pass both
+                # so either variant renders cleanly. See #369.
+                _critique = (
+                    f"FEEDBACK: {feedback}\nISSUES: {chr(10).join(issues)}"
+                )
                 return pm.get_prompt(
                     "blog_generation.iterative_refinement",
-                    draft=content,
-                    critique=f"FEEDBACK: {feedback}\nISSUES: {chr(10).join(issues)}",
+                    content=content,
+                    feedback=_critique,
+                    draft=content,  # legacy alias for premium override
+                    critique=_critique,  # legacy alias for premium override
                     word_count_constraint=f"Target: {target_length} words",
-                    target_audience=style,
+                    target_audience=_audience,
                 )
             except Exception as e:
                 logger.error("Failed to load refinement prompt: %s", e, exc_info=True)
@@ -308,6 +422,8 @@ class AIContentGenerator:
         preferred_provider: str | None,
         writing_style_context: str | None = None,
         research_context: str | None = None,
+        target_audience: str | None = None,
+        domain: str | None = None,
     ) -> dict[str, Any]:
         """Set up logging, check providers, load prompts, and initialize metrics.
 
@@ -322,13 +438,9 @@ class AIContentGenerator:
         logger.info("Quality threshold: %s", self.quality_threshold)
         logger.info("Preferred model: %s", preferred_model or "auto")
         logger.info("Preferred provider: %s", preferred_provider or "auto")
-        logger.info(
-            "HuggingFace token: %s",
-            "yes" if ProviderChecker.is_huggingface_available() else "no",
-        )
         logger.info("%s\n", "=" * 80)
 
-        # Provider priority: Ollama → HuggingFace → template
+        # Provider priority: Ollama → template (HF removed in v2.8).
         effective_provider = preferred_provider
         if not effective_provider:
             logger.info("No provider specified, will try fallback chain (Ollama first)")
@@ -353,6 +465,8 @@ class AIContentGenerator:
             target_length,
             tags,
             research_context=research_context or "",
+            target_audience=target_audience,
+            domain=domain,
         )
 
         # Inject writing style context into system prompt if provided
@@ -386,7 +500,6 @@ class AIContentGenerator:
                 "skipped_ollama": skip_ollama,
                 "decision_tree": {
                     "ollama_available": use_ollama,
-                    "huggingface_token_available": ProviderChecker.is_huggingface_available(),
                 },
             },
         }
@@ -404,10 +517,6 @@ class AIContentGenerator:
         logger.info(
             "   ├─ Ollama (local):     %s",
             "available" if use_ollama else "not available/skipped",
-        )
-        logger.info(
-            "   ├─ HuggingFace (cloud): %s",
-            "token set" if ProviderChecker.is_huggingface_available() else "no token",
         )
         logger.info("   └─ Fallback:           Available (generic template)")
         logger.info("%s\n", "=" * 80)
@@ -465,12 +574,18 @@ class AIContentGenerator:
         return generated_content
 
     async def _refine_ollama_content(
-        self, ollama, model_name: str, generated_content: str, validation, ctx: dict[str, Any]
+        self, pool: Any, model_name: str, generated_content: str, validation, ctx: dict[str, Any]
     ) -> tuple[str, str, dict[str, Any]] | None:
-        """Attempt to refine Ollama-generated content that failed QA.
+        """Attempt to refine generated content that failed QA.
 
-        Returns result tuple if refinement produces acceptable content, or None.
-        Also updates generated_content in the caller via the return value.
+        Routes the refinement call through the dispatcher (#407) so the
+        retry pass also fires Langfuse traces and benefits from the
+        configured per-tier provider. ``pool`` is the asyncpg pool the
+        dispatcher needs to look up the tier→provider mapping.
+
+        Returns result tuple if refinement produces acceptable content,
+        or None. Also updates generated_content in the caller via the
+        return value.
         """
         metrics = ctx["metrics"]
         system_prompt = ctx["system_prompt"]
@@ -494,29 +609,35 @@ class AIContentGenerator:
             content=generated_content,
         )
 
-        # Try to refine with same model
-        # Calculate max tokens for refinement pass (4.5x multiplier for comprehensive refinement)
-        max_tokens_refinement = int(target_length * 4.5)
-        response = await ollama.generate(
-            prompt=refinement_prompt,
-            system=system_prompt,
+        # Calculate max tokens for refinement pass — extra headroom for thinking models.
+        # Token multipliers are tunable via app_settings (#198).
+        from services.llm_providers.dispatcher import dispatch_complete
+        from services.llm_providers.thinking_models import (
+            is_thinking_model,
+            resolve_thinking_substrings,
+        )
+        _sc = site_config
+        _is_thinking_refine = is_thinking_model(
+            model_name, substrings=resolve_thinking_substrings(_sc)
+        )
+        _thinking_mult = _sc.get_float("content_gen_token_mult_thinking", 7.0)
+        _standard_mult = _sc.get_float("content_gen_token_mult_standard", 4.5)
+        max_tokens_refinement = int(target_length * (_thinking_mult if _is_thinking_refine else _standard_mult))
+        completion = await dispatch_complete(
+            pool=pool,
+            messages=[
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": refinement_prompt},
+            ],
             model=model_name,
-            stream=False,
-            max_tokens=max_tokens_refinement,  # 4.5x multiplier for complete refinement with better word count
+            tier="standard",
+            max_tokens=max_tokens_refinement,
         )
 
-        # Extract text from response dict
-        refined_content = ""
-        if isinstance(response, dict):
-            refined_content = response.get("response", "")
-            logger.debug(
-                "      Refined response type: dict | Content: %d chars", len(refined_content)
-            )
-        elif isinstance(response, str):
-            refined_content = response
-            logger.debug(
-                "      Refined response type: str | Content: %d chars", len(refined_content)
-            )
+        refined_content = (getattr(completion, "text", "") or "").strip()
+        logger.debug(
+            "      Refined response: %d chars", len(refined_content),
+        )
 
         if refined_content and len(refined_content) > 100:
             logger.info("      [OK] Refined content generated: %d characters", len(refined_content))
@@ -562,8 +683,147 @@ class AIContentGenerator:
             ctx["_refined_content"] = refined_content
         return None
 
+    async def _resolve_writer_models(
+        self, preferred_model: str | None, pool: Any,
+    ) -> list[str]:
+        """Build the ordered writer-model fallback list.
+
+        Order (Glad-Labs/poindexter#407):
+        1. ``preferred_model`` (task-row override from ``models_by_phase``)
+        2. ``app_settings.cost_tier.standard.model`` via the dispatcher's
+           ``resolve_tier_model`` — the canonical operator-tunable knob.
+        3. Legacy ``pipeline_writer_model`` row (per-call-site backstop).
+        4. Legacy ``pipeline_fallback_model`` row.
+
+        Returns the bare model identifiers (``ollama/`` prefix stripped)
+        so logs / metrics stay backwards-compatible. The dispatcher's
+        provider is responsible for re-applying any namespacing it needs
+        (e.g. LiteLLM auto-prepends ``ollama/`` for bare names).
+        """
+        from services.llm_providers.dispatcher import resolve_tier_model
+
+        ordered: list[str] = []
+
+        def _push(candidate: str | None) -> None:
+            if not candidate:
+                return
+            clean = candidate.removeprefix("ollama/")
+            if clean and clean not in ordered:
+                ordered.append(clean)
+
+        # 1. Task-row override
+        _push(preferred_model)
+
+        # 2. Cost-tier resolution via dispatcher (operator-tunable).
+        if pool is not None:
+            try:
+                tier_model = await resolve_tier_model(pool, "standard")
+                _push(tier_model)
+            except (RuntimeError, ValueError) as exc:
+                logger.warning(
+                    "   cost_tier.standard resolution failed (%s); "
+                    "falling back to legacy pipeline_writer_model row",
+                    exc,
+                )
+
+        # 3. Legacy per-call-site writer model
+        try:
+            _push(site_config.get("pipeline_writer_model", ""))
+        except Exception as e:
+            logger.debug(
+                "   pipeline_writer_model read failed: %s — relying on tier "
+                "+ pipeline_fallback_model", e,
+            )
+
+        # 4. Legacy fallback model
+        try:
+            _push(site_config.get("pipeline_fallback_model", ""))
+        except Exception as e:
+            logger.debug(
+                "   pipeline_fallback_model read failed: %s", e,
+            )
+
+        return ordered
+
+    def _build_cost_log(
+        self,
+        completion: Any,
+        model_name: str,
+        generated_content: str,
+    ) -> dict[str, Any]:
+        """Construct a cost-log row from a dispatcher Completion.
+
+        LiteLLM provider exposes ``response_cost`` in ``Completion.raw``;
+        OllamaNative provider exposes the original Ollama dict (with
+        ``cost`` / ``duration_seconds`` fields). Try both shapes so the
+        cost_logs table stays populated regardless of which provider
+        served the request. The Langfuse trace itself remains the
+        canonical UI; cost_logs is the parallel record per the issue's
+        out-of-scope clause.
+        """
+        raw = getattr(completion, "raw", {}) or {}
+        cost_usd = 0.0
+        if "response_cost" in raw and raw["response_cost"] is not None:
+            try:
+                cost_usd = float(raw["response_cost"])
+            except (TypeError, ValueError):
+                cost_usd = 0.0
+        elif "cost" in raw:
+            try:
+                cost_usd = float(raw["cost"] or 0.0)
+            except (TypeError, ValueError):
+                cost_usd = 0.0
+
+        duration_s = 0.0
+        if "duration_seconds" in raw:
+            try:
+                duration_s = float(raw["duration_seconds"] or 0.0)
+            except (TypeError, ValueError):
+                duration_s = 0.0
+        elif "_response_ms" in raw:
+            try:
+                duration_s = float(raw["_response_ms"] or 0.0) / 1000.0
+            except (TypeError, ValueError):
+                duration_s = 0.0
+
+        input_tokens = int(getattr(completion, "prompt_tokens", 0) or 0)
+        output_tokens = int(getattr(completion, "completion_tokens", 0) or 0)
+        if not output_tokens:
+            output_tokens = int(len(generated_content.split()) * 1.3)
+
+        # Provider attribution: prefer the real model identifier on the
+        # Completion (which LiteLLM stamps with the provider prefix
+        # e.g. ``ollama/glm-4.7-5090:latest``); fall back to a literal
+        # ``dispatcher`` tag so cost_logs is never empty on this column.
+        completion_model = getattr(completion, "model", "") or model_name
+        provider_prefix = (
+            completion_model.split("/", 1)[0]
+            if "/" in completion_model else "dispatcher"
+        )
+
+        return {
+            "provider": provider_prefix,
+            "model": model_name,
+            "input_tokens": input_tokens,
+            "output_tokens": output_tokens,
+            "cost_usd": round(cost_usd, 6),
+            "phase": "content_generation",
+            "duration_seconds": round(duration_s, 2),
+        }
+
     async def _try_ollama(self, ctx: dict[str, Any]) -> tuple[str, str, dict[str, Any]] | None:
-        """Try Ollama local provider with refinement loop. Returns result tuple or None."""
+        """Run the writer pipeline via the LLMProvider dispatcher.
+
+        Renamed semantically to "dispatcher route" but the public method
+        name is preserved for callers + tests. The dispatcher resolves
+        the configured provider per cost tier
+        (``plugin.llm_provider.primary.standard``), so on default
+        installs every call lands in LiteLLM and fires the registered
+        ``langfuse_otel`` callback. See Glad-Labs/poindexter#407.
+
+        Returns result tuple ``(content, model_used, metrics)`` or None
+        when the dispatcher path produces no usable content.
+        """
         use_ollama = ctx["use_ollama"]
         skip_ollama = ctx["skip_ollama"]
         effective_provider = ctx["effective_provider"]
@@ -576,310 +836,200 @@ class AIContentGenerator:
         attempts = ctx["attempts"]
         start_time = ctx["start_time"]
 
-        # 1. Try Ollama (local, free, no internet, RTX 5070 optimized)
+        # ``use_ollama`` keeps its semantics for back-compat with tests:
+        # when the operator explicitly disables Ollama by setting a
+        # non-ollama provider in the request OR when the local reachability
+        # probe in ``_check_ollama_async`` fails, fall through to the
+        # template. The probe checks the legacy ``ollama_base_url``
+        # endpoint regardless of which provider the dispatcher is set to,
+        # so it stays useful as a fast-fail signal on default installs.
         if not use_ollama:
             logger.info(
-                "SKIPPING Ollama (skip_ollama=%s, effective_provider=%s)",
+                "SKIPPING dispatcher path (skip_ollama=%s, effective_provider=%s)",
                 skip_ollama, effective_provider,
             )
             return None
 
-        logger.info("[ATTEMPT 1/3] Trying Ollama (Local, GPU-accelerated)...")
-        from services.site_config import site_config as _sc
-        ollama_endpoint = _sc.get("ollama_base_url") or _sc.get("ollama_host", "http://host.docker.internal:11434")
-        logger.info("   ├─ Endpoint: %s", ollama_endpoint)
-        logger.info("   └─ Status: Connecting...\n")
-        ollama = None
-        try:
-            from .ollama_client import OllamaClient
+        from services.llm_providers.dispatcher import dispatch_complete
+        from services.llm_providers.thinking_models import (
+            is_thinking_model as _is_thinking_model,
+            resolve_thinking_substrings as _resolve_thinking_substrings,
+        )
 
-            ollama = OllamaClient()
-            logger.info("   [OK] OllamaClient initialized")
+        # Pool needed for dispatcher tier→provider lookup. The lifespan-bound
+        # SiteConfig holds it via ``_pool``; tests that pass a pool-less
+        # SiteConfig fall back to the no-pool path in resolve_tier_model
+        # and the dispatcher's get_provider_name swallows the read error
+        # and uses the registered defaults.
+        pool = getattr(site_config, "_pool", None)
+        logger.info("[ATTEMPT 1/3] Dispatching via LLMProvider (cost_tier=standard)...")
 
-            # Model selection priority:
-            # 1. UI-selected model (preferred_model from task request)
-            # 2. OllamaClient's configured model (from DEFAULT_OLLAMA_MODEL env var)
-            # 3. Dynamic discovery from installed models (sorted by size)
-            # No hardcoded model names — if nothing works, falls through to cloud providers.
-            if preferred_model:
-                model_list = [preferred_model]
-                logger.info("   ├─ Using UI-selected model: %s", preferred_model)
-            else:
-                # Read pipeline_writer_model from DB first (DB-first config)
-                try:
-                    from services.site_config import site_config
-                    db_model = site_config.get("pipeline_writer_model", "")
-                    if db_model:
-                        # Strip "ollama/" prefix if present
-                        db_model = db_model.removeprefix("ollama/")
-                except Exception:
-                    db_model = ""
-
-                if db_model:
-                    resolved = db_model
-                    logger.info("   ├─ Primary model (from DB): %s", resolved)
-                else:
-                    resolved = await ollama.resolve_model()
-                    logger.info("   ├─ Primary model (auto): %s", resolved)
-                model_list = [resolved]
-
-                # Read fallback model from DB
-                try:
-                    db_fallback = site_config.get("pipeline_fallback_model", "")
-                    if db_fallback:
-                        db_fallback = db_fallback.removeprefix("ollama/")
-                        if db_fallback != resolved:
-                            model_list.append(db_fallback)
-                except Exception:
-                    pass
-
-                # Add other installed models as fallbacks (smaller first for speed)
-                try:
-                    available = await ollama.list_models()
-                    fallbacks = [
-                        m["name"]
-                        for m in sorted(
-                            available,
-                            key=lambda x: x.get("size", 0),
-                        )
-                        if "embed" not in m.get("name", "").lower() and m["name"] not in model_list
-                    ]
-                    model_list.extend(fallbacks)
-                except Exception as e:
-                    logger.warning("   Could not discover fallback models: %s", e)
-
-                logger.info(
-                    "   ├─ Will try %d model(s): %s",
-                    len(model_list), [m.split(":")[0] for m in model_list[:5]],
-                )
-            for model_idx, model_name in enumerate(model_list, 1):
-                try:
-                    logger.info("   └─ Testing model %d/%d: %s", model_idx, len(model_list), model_name)
-                    metrics["generation_attempts"] += 1
-
-                    logger.info("      Generating content...")
-
-                    # Calculate max tokens: markdown content + headers + lists need ~2-2.5 tokens per word
-                    # Using 4x multiplier to prevent truncation mid-sentence
-                    max_tokens = int(target_length * 4.0)
-                    logger.debug("      Max tokens: %d (target_length: %d)", max_tokens, target_length)
-
-                    response = await ollama.generate(
-                        prompt=generation_prompt,
-                        system=system_prompt,
-                        model=model_name,
-                        stream=False,
-                        max_tokens=max_tokens,  # Set explicit token limit for proper word count control
-                    )
-
-                    generated_content = self._extract_ollama_response(response)
-
-                    logger.info(
-                        "      Final check: bool(content)=%s, len=%d, threshold=100",
-                        bool(generated_content), len(generated_content),
-                    )
-                    if generated_content and len(generated_content) > 100:
-                        logger.info(
-                            "      [OK] Content generated: %d characters", len(generated_content)
-                        )
-
-                        # Self-check: Validate content quality
-                        logger.info("      Validating content quality...")
-                        validation = self._validate_content(generated_content, topic, target_length)
-                        metrics["validation_results"].append(
-                            {
-                                "attempt": metrics["generation_attempts"],
-                                "score": validation.quality_score,
-                                "issues": validation.issues,
-                                "passed": validation.is_valid,
-                            }
-                        )
-
-                        word_count = len(generated_content.split())
-                        logger.info(
-                            "      Quality Score: %.1f/%s | Words: %d | Issues: %d",
-                            validation.quality_score, self.quality_threshold, word_count, len(validation.issues),
-                        )
-
-                        if validation.issues:
-                            for issue in validation.issues:
-                                logger.debug("         %s", issue)
-
-                        # If content passes QA, return it
-                        if validation.is_valid:
-                            logger.info("      [OK] Content APPROVED by QA")
-                            metrics["model_used"] = model_name
-                            metrics["models_used_by_phase"]["draft"] = metrics["model_used"]
-                            metrics["final_quality_score"] = validation.quality_score
-                            metrics["generation_time_seconds"] = time.time() - start_time
-                            # Track Ollama usage — NOT free, electricity costs money
-                            # Cost is calculated from GPU power draw * duration by the Ollama client
-                            electricity_cost = response.get("cost", 0.0)
-                            duration_s = response.get("duration_seconds", 0.0)
-                            input_tokens = response.get("prompt_tokens", 0)
-                            est_tokens = response.get("tokens", 0) or int(len(generated_content.split()) * 1.3)
-                            metrics["cost_log"] = {
-                                "provider": "ollama", "model": model_name,
-                                "input_tokens": input_tokens,
-                                "output_tokens": est_tokens,
-                                "cost_usd": round(electricity_cost, 6), "phase": "content_generation",
-                                "duration_seconds": round(duration_s, 2),
-                            }
-                            logger.info("\n%s", "=" * 80)
-                            logger.info("[OK] GENERATION COMPLETE")
-                            logger.info("   Model: %s", metrics["model_used"])
-                            logger.info(
-                                "   Quality: %.1f/%s", validation.quality_score, self.quality_threshold
-                            )
-                            logger.info("   Time: %.1fs", metrics["generation_time_seconds"])
-                            logger.info("%s\n", "=" * 80)
-                            return generated_content, metrics["model_used"], metrics
-
-                        # If content fails QA but we have refinement attempts left, try to improve
-                        refinement_result = await self._refine_ollama_content(
-                            ollama, model_name, generated_content, validation, ctx
-                        )
-                        if refinement_result:
-                            return refinement_result
-
-                        # Check if refinement produced updated content
-                        if "_refined_content" in ctx:
-                            generated_content = ctx.pop("_refined_content")
-
-                        # If still not passing after refinement, return best attempt
-                        if metrics["generation_attempts"] == len(model_list):
-                            logger.warning(
-                                "      Content below quality threshold but no more refinements available"
-                            )
-                            metrics["model_used"] = model_name
-                            metrics["models_used_by_phase"]["draft"] = metrics[
-                                "model_used"
-                            ]  # Track phase
-                            metrics["final_quality_score"] = validation.quality_score
-                            metrics["generation_time_seconds"] = time.time() - start_time
-                            logger.info("\n%s", "=" * 80)
-                            logger.warning("GENERATION COMPLETE (below quality threshold)")
-                            logger.info("   Model: %s", metrics["model_used"])
-                            logger.info(
-                                "   Quality: %.1f/%s", validation.quality_score, self.quality_threshold
-                            )
-                            logger.info("   Time: %.1fs", metrics["generation_time_seconds"])
-                            logger.info("%s\n", "=" * 80)
-                            return generated_content, metrics["model_used"], metrics
-                    else:
-                        logger.warning("      [FAIL] Generated content too short or empty")
-
-                except asyncio.TimeoutError:
-                    # Explicitly catch timeout - model too slow or server unresponsive
-                    error_msg = f"Timeout exceeded with {model_name}"
-                    logger.warning(
-                        "Ollama model %s timed out: %s", model_name, error_msg, exc_info=True
-                    )
-                    attempts.append(("Ollama", error_msg))
-                    continue
-                except Exception as e:
-                    # Catch other errors (500 errors, connection issues, etc.)
-                    error_msg = str(e)[:150]  # Truncate long error messages
-                    logger.warning("Ollama model %s failed: %s", model_name, error_msg, exc_info=True)
-                    attempts.append(("Ollama", f"{model_name}: {error_msg}"))
-                    continue
-
-        except Exception as e:
-            logger.warning("Ollama generation failed: %s", e, exc_info=True)
-            if not attempts:  # Only append if attempts list is still empty
-                attempts.append(("Ollama", str(e)[:150]))
-        finally:
-            # Close the httpx connection pool held by OllamaClient. Without
-            # this, every content-generation attempt leaked an AsyncClient
-            # (the client was only closed inside the success-return path).
-            if ollama is not None:
-                try:
-                    await ollama.close()
-                except Exception:
-                    pass
-
-        return None
-
-    async def _try_huggingface(
-        self, ctx: dict[str, Any]
-    ) -> tuple[str, str, dict[str, Any]] | None:
-        """Try HuggingFace provider. Returns result tuple or None."""
-        metrics = ctx["metrics"]
-        generation_prompt = ctx["generation_prompt"]
-        target_length = ctx["target_length"]
-        topic = ctx["topic"]
-        attempts = ctx["attempts"]
-        start_time = ctx["start_time"]
-
-        # 2. Try HuggingFace (free tier, online)
-        if not ProviderChecker.is_huggingface_available():
+        model_list = await self._resolve_writer_models(preferred_model, pool)
+        if not model_list:
+            logger.warning(
+                "   No writer model resolvable (preferred=%r, cost_tier.standard "
+                "unset, pipeline_writer_model unset) — skipping dispatcher path",
+                preferred_model,
+            )
+            attempts.append(("dispatcher", "no writer model configured"))
             return None
 
-        logger.info("Attempting content generation with HuggingFace...")
-        try:
-            from .huggingface_client import HuggingFaceClient
+        logger.info(
+            "   ├─ Will try %d model(s): %s",
+            len(model_list), [m.split(":")[0] for m in model_list[:5]],
+        )
 
-            hf = HuggingFaceClient(api_token=ProviderChecker.get_huggingface_api_key())
+        for model_idx, model_name in enumerate(model_list, 1):
+            try:
+                logger.info(
+                    "   └─ Testing model %d/%d: %s",
+                    model_idx, len(model_list), model_name,
+                )
+                metrics["generation_attempts"] += 1
 
-            # Try recommended models
-            for model_id in [
-                "mistralai/Mistral-7B-Instruct-v0.1",
-                "meta-llama/Llama-2-7b-chat",
-                "tiiuae/falcon-7b-instruct",
-            ]:
-                try:
-                    logger.debug("Trying HuggingFace model: %s", model_id)
-                    metrics["generation_attempts"] += 1
+                # Calculate max tokens: thinking models (qwen3, glm-4.7) split
+                # output between reasoning + answer; give them extra headroom.
+                _is_thinking = _is_thinking_model(
+                    model_name,
+                    substrings=_resolve_thinking_substrings(site_config),
+                )
+                _multiplier = 6.0 if _is_thinking else 4.0
+                max_tokens = int(target_length * _multiplier)
+                logger.debug(
+                    "      Max tokens: %d (target_length: %d, thinking=%s)",
+                    max_tokens, target_length, _is_thinking,
+                )
 
-                    # Calculate max tokens for HuggingFace generation (2.5x multiplier)
-                    max_tokens_hf = int(target_length * 3.0)
-                    generated_content = await asyncio.wait_for(
-                        hf.generate(
-                            model=model_id,
-                            prompt=generation_prompt,
-                            max_tokens=max_tokens_hf,  # 2.0x multiplier ensures full content generation
-                            temperature=0.7,
-                        ),
-                        timeout=60,
+                logger.info("      Generating content via dispatcher...")
+                completion = await dispatch_complete(
+                    pool=pool,
+                    messages=[
+                        {"role": "system", "content": system_prompt},
+                        {"role": "user", "content": generation_prompt},
+                    ],
+                    model=model_name,
+                    tier="standard",
+                    max_tokens=max_tokens,
+                )
+                generated_content = (getattr(completion, "text", "") or "").strip()
+
+                logger.info(
+                    "      Final check: bool(content)=%s, len=%d, threshold=100",
+                    bool(generated_content), len(generated_content),
+                )
+                if generated_content and len(generated_content) > 100:
+                    logger.info(
+                        "      [OK] Content generated: %d characters",
+                        len(generated_content),
                     )
 
-                    if generated_content and len(generated_content) > 100:
-                        # Self-check: Validate content quality
-                        validation = self._validate_content(generated_content, topic, target_length)
-                        metrics["validation_results"].append(
-                            {
-                                "attempt": metrics["generation_attempts"],
-                                "score": validation.quality_score,
-                                "issues": validation.issues,
-                                "passed": validation.is_valid,
-                            }
+                    # Self-check: validate content quality.
+                    logger.info("      Validating content quality...")
+                    validation = self._validate_content(
+                        generated_content, topic, target_length,
+                    )
+                    metrics["validation_results"].append(
+                        {
+                            "attempt": metrics["generation_attempts"],
+                            "score": validation.quality_score,
+                            "issues": validation.issues,
+                            "passed": validation.is_valid,
+                        }
+                    )
+
+                    word_count = len(generated_content.split())
+                    logger.info(
+                        "      Quality Score: %.1f/%s | Words: %d | Issues: %d",
+                        validation.quality_score, self.quality_threshold,
+                        word_count, len(validation.issues),
+                    )
+
+                    if validation.issues:
+                        for issue in validation.issues:
+                            logger.debug("         %s", issue)
+
+                    # If content passes QA, return it
+                    if validation.is_valid:
+                        logger.info("      [OK] Content APPROVED by QA")
+                        metrics["model_used"] = model_name
+                        metrics["models_used_by_phase"]["draft"] = metrics["model_used"]
+                        metrics["final_quality_score"] = validation.quality_score
+                        metrics["generation_time_seconds"] = time.time() - start_time
+                        metrics["cost_log"] = self._build_cost_log(
+                            completion, model_name, generated_content,
                         )
+                        logger.info("\n%s", "=" * 80)
+                        logger.info("[OK] GENERATION COMPLETE")
+                        logger.info("   Model: %s", metrics["model_used"])
+                        logger.info(
+                            "   Quality: %.1f/%s",
+                            validation.quality_score, self.quality_threshold,
+                        )
+                        logger.info(
+                            "   Time: %.1fs", metrics["generation_time_seconds"],
+                        )
+                        logger.info("%s\n", "=" * 80)
+                        return generated_content, metrics["model_used"], metrics
 
-                        if validation.is_valid:
-                            metrics["model_used"] = model_id.split("/")[-1]
-                            metrics["models_used_by_phase"]["draft"] = metrics[
-                                "model_used"
-                            ]  # Track phase
-                            metrics["final_quality_score"] = validation.quality_score
-                            metrics["generation_time_seconds"] = time.time() - start_time
-                            logger.info("[OK] Content generated and approved with HuggingFace")
-                            return generated_content, metrics["model_used"], metrics
+                    # If content fails QA but we have refinement attempts left, try to improve.
+                    refinement_result = await self._refine_ollama_content(
+                        pool, model_name, generated_content, validation, ctx,
+                    )
+                    if refinement_result:
+                        return refinement_result
 
-                except asyncio.TimeoutError:
-                    logger.debug("HuggingFace model %s timed out", model_id)
-                    continue
-                except Exception as e:
-                    logger.debug("HuggingFace model %s failed: %s", model_id, e)
-                    continue
+                    # Check if refinement produced updated content.
+                    if "_refined_content" in ctx:
+                        generated_content = ctx.pop("_refined_content")
 
-        except Exception as e:
-            logger.warning("HuggingFace generation failed: %s", e, exc_info=True)
-            attempts.append(("HuggingFace", str(e)))
+                    # If still not passing after refinement, return best attempt.
+                    if metrics["generation_attempts"] == len(model_list):
+                        logger.warning(
+                            "      Content below quality threshold but no more refinements available",
+                        )
+                        metrics["model_used"] = model_name
+                        metrics["models_used_by_phase"]["draft"] = metrics["model_used"]
+                        metrics["final_quality_score"] = validation.quality_score
+                        metrics["generation_time_seconds"] = time.time() - start_time
+                        metrics["cost_log"] = self._build_cost_log(
+                            completion, model_name, generated_content,
+                        )
+                        logger.info("\n%s", "=" * 80)
+                        logger.warning("GENERATION COMPLETE (below quality threshold)")
+                        logger.info("   Model: %s", metrics["model_used"])
+                        logger.info(
+                            "   Quality: %.1f/%s",
+                            validation.quality_score, self.quality_threshold,
+                        )
+                        logger.info(
+                            "   Time: %.1fs", metrics["generation_time_seconds"],
+                        )
+                        logger.info("%s\n", "=" * 80)
+                        return generated_content, metrics["model_used"], metrics
+                else:
+                    logger.warning("      [FAIL] Generated content too short or empty")
+
+            except asyncio.TimeoutError:
+                error_msg = f"Timeout exceeded with {model_name}"
+                logger.warning(
+                    "Dispatcher call for model %s timed out: %s",
+                    model_name, error_msg, exc_info=True,
+                )
+                attempts.append(("dispatcher", error_msg))
+                continue
+            except Exception as e:
+                error_msg = str(e)[:150]
+                logger.warning(
+                    "Dispatcher call for model %s failed: %s",
+                    model_name, error_msg, exc_info=True,
+                )
+                attempts.append(("dispatcher", f"{model_name}: {error_msg}"))
+                continue
 
         return None
 
-    # Paid provider methods (_try_anthropic, _try_gemini_fallback, _try_openai) removed.
-    # Policy: Ollama-only. See session 55 notes.
+    # v2.8 removed _try_huggingface + all paid-provider fallback methods.
+    # Only the Ollama path + fallback template remain.
 
     def _handle_all_providers_failed(self, ctx: dict[str, Any]) -> tuple[str, str, dict[str, Any]]:
         """Handle the case where all AI providers failed. Returns fallback content."""
@@ -901,10 +1051,6 @@ class AIContentGenerator:
             logger.warning("   [FAIL] %s: %s", provider, error)
         logger.warning("Provider summary:")
         logger.warning("   - Ollama:      %s (tried/available)", use_ollama)
-        logger.warning(
-            "   - HuggingFace: %s (token available)",
-            ProviderChecker.is_huggingface_available(),
-        )
         logger.warning("%s\n", "=" * 80)
 
         # Capture in Sentry as a distinct message so alert rules can target it.
@@ -943,13 +1089,15 @@ class AIContentGenerator:
         preferred_provider: str | None = None,
         writing_style_context: str | None = None,
         research_context: str | None = None,
+        target_audience: str | None = None,
+        domain: str | None = None,
     ) -> tuple[str, str, dict[str, Any]]:
         """
         Generate a blog post using best available model with self-checking.
 
         Features:
         - User-selected model support (respects frontend UI choices)
-        - Intelligent provider fallback (Ollama → HuggingFace)
+        - Ollama-only generation with fallback template if unreachable
         - Self-validation and quality checking
         - Refinement loop for rejected content
         - Full metrics tracking
@@ -961,7 +1109,8 @@ class AIContentGenerator:
             target_length: Target word count
             tags: Content tags
             preferred_model: User-selected model (e.g., 'qwen3.5:35b')
-            preferred_provider: User-selected provider ('ollama', 'huggingface')
+            preferred_provider: User-selected provider (accepts 'ollama';
+                any other value routes straight to the fallback template)
             writing_style_context: Optional writing style excerpts to include in the prompt
                 for voice/tone matching
 
@@ -975,6 +1124,8 @@ class AIContentGenerator:
             topic, style, tone, target_length, tags, preferred_model, preferred_provider,
             writing_style_context=writing_style_context,
             research_context=research_context,
+            target_audience=target_audience,
+            domain=domain,
         )
 
         # 1. Try Ollama (local, free, no internet, RTX 5070 optimized)
@@ -982,12 +1133,7 @@ class AIContentGenerator:
         if result:
             return result
 
-        # 2. Try HuggingFace (free tier, online)
-        result = await self._try_huggingface(ctx)
-        if result:
-            return result
-
-        # All providers failed — return fallback template
+        # Ollama failed — return fallback template. (HF path removed v2.8.)
         return self._handle_all_providers_failed(ctx)
 
     def _generate_fallback_content(
@@ -1078,7 +1224,6 @@ async def test_generation():
 
     logger.info("Testing content generation...")
     logger.debug("Ollama available: %s", generator.ollama_available)
-    logger.debug("HuggingFace token: %s", "yes" if generator.hf_token else "no")
 
     logger.info("Generating blog post...")
     content, model, metrics = await generator.generate_blog_post(
@@ -1095,6 +1240,145 @@ async def test_generation():
     logger.info("Generation attempts: %s", metrics["generation_attempts"])
     logger.info("Time taken: %.2f seconds", metrics["generation_time_seconds"])
     logger.info("First 500 characters:\n%s...", content[:500])
+
+
+# ---------------------------------------------------------------------------
+# Writer-RAG-mode helpers (Task 14 of the niche-discovery RAG pivot)
+# ---------------------------------------------------------------------------
+#
+# The four writer modes in services/writer_rag_modes/* call into these two
+# functions to render a draft from a topic + angle + retrieved snippets.
+# They are deliberately thin wrappers around _ollama_chat_json so unit tests
+# can monkeypatch this module to avoid a real Ollama call.
+
+
+async def _resolve_rag_writer_model() -> str:
+    """Resolve writer model for the RAG ``generate_with_*`` helpers.
+
+    Lane B sweep migration. Order:
+
+    1. ``resolve_tier_model(pool, 'standard')`` — operator-tuned tier
+       mapping (``app_settings.cost_tier.standard.model``).
+    2. ``app_settings[pipeline_writer_model]`` — legacy per-call-site
+       backstop. Pre-existing setting; the literal "glm-4.7-5090:latest"
+       default that lived in the inline lookup is removed per
+       ``feedback_no_silent_defaults.md``.
+    3. ``notify_operator()`` + raise — fail loud.
+
+    Returns the bare model name (``ollama/`` prefix stripped).
+
+    Note: the model-class detection at lines 607 + 776
+    (``is_thinking_model = any(t in model.lower() for t in ...)``) is
+    NOT a tier-migration target — it branches on model identity to pick
+    a token budget, not to pick which model to call. Leave it in place
+    pending the future ``is_thinking_model`` registry tracked in the
+    Lane B inventory.
+    """
+    from services.integrations.operator_notify import notify_operator
+    from services.llm_providers.dispatcher import resolve_tier_model
+
+    pool = getattr(site_config, "_pool", None)
+    if pool is not None:
+        try:
+            return (await resolve_tier_model(pool, "standard")).removeprefix(
+                "ollama/",
+            )
+        except (RuntimeError, ValueError, AttributeError) as exc:
+            tier_exc: Exception | None = exc
+        else:
+            tier_exc = None
+    else:
+        tier_exc = RuntimeError("no asyncpg pool available")
+
+    fallback = site_config.get("pipeline_writer_model") or ""
+    if fallback:
+        await notify_operator(
+            f"ai_content_generator (RAG): cost_tier='standard' resolution "
+            f"failed ({tier_exc}); falling back to "
+            f"pipeline_writer_model={fallback!r}",
+            critical=False,
+            site_config=site_config,
+        )
+        return fallback.removeprefix("ollama/")
+
+    await notify_operator(
+        f"ai_content_generator (RAG): cost_tier='standard' has no model AND "
+        f"pipeline_writer_model is empty — RAG draft generation aborted: {tier_exc}",
+        critical=True,
+        site_config=site_config,
+    )
+    raise RuntimeError(
+        "ai_content_generator: no writer model resolvable via tier or "
+        "pipeline_writer_model setting"
+    ) from tier_exc
+
+
+async def generate_with_context(
+    *, topic: str, angle: str, snippets: list[dict],
+    extra_instructions: str | None = None,
+) -> str:
+    """Build a prompt using the snippets as background context, generate the
+    draft. Wraps the existing generation path; tests can monkeypatch here.
+
+    Per-snippet length cap is operator-tunable via
+    ``writer_rag_context_snippet_max_chars``. Writer model is resolved
+    via the cost-tier API (Lane B sweep) — operators tune
+    ``app_settings.cost_tier.standard.model`` or the legacy
+    ``pipeline_writer_model`` per-call-site backstop.
+    """
+    from services.topic_ranking import _ollama_chat_json
+
+    snippet_max_chars = site_config.get_int(
+        "writer_rag_context_snippet_max_chars", 500,
+    )
+    model = await _resolve_rag_writer_model()
+    snippet_block = "\n".join(
+        f"[{s['source']}/{s['ref']}] {s['snippet'][:snippet_max_chars]}"
+        for s in snippets if s.get('snippet')
+    )
+    instructions = extra_instructions or ""
+    prompt = get_prompt_manager().get_prompt(
+        "writer_rag_modes.generate_with_context",
+        topic=topic,
+        angle=angle,
+        instructions=instructions,
+        snippet_block=snippet_block,
+    )
+    return await _ollama_chat_json(prompt, model=model)
+
+
+async def generate_with_outline(
+    *, topic: str, outline: dict, snippets: list[dict],
+) -> str:
+    """Expand a structured outline into a full blog post draft.
+
+    Used by the STORY_SPINE writer mode after it preprocesses the top
+    snippets into a {hook, what_happened, why_it_matters, ...} skeleton.
+
+    Per-snippet length cap is operator-tunable via
+    ``writer_rag_context_snippet_max_chars``. Writer model is resolved
+    via the cost-tier API (Lane B sweep) — operators tune
+    ``app_settings.cost_tier.standard.model`` or the legacy
+    ``pipeline_writer_model`` per-call-site backstop.
+    """
+    from services.topic_ranking import _ollama_chat_json
+
+    snippet_max_chars = site_config.get_int(
+        "writer_rag_context_snippet_max_chars", 500,
+    )
+    model = await _resolve_rag_writer_model()
+    snippet_block = "\n".join(
+        f"[{s['source']}/{s['ref']}] {s['snippet'][:snippet_max_chars]}"
+        for s in snippets if s.get('snippet')
+    )
+    outline_block = "\n".join(f"{k.replace('_',' ').title()}: {v}" for k, v in outline.items())
+    prompt = get_prompt_manager().get_prompt(
+        "writer_rag_modes.story_spine.expand_prompt",
+        topic=topic,
+        outline_block=outline_block,
+        snippet_block=snippet_block,
+    )
+    return await _ollama_chat_json(prompt, model=model)
 
 
 if __name__ == "__main__":

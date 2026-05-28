@@ -4,18 +4,20 @@ Startup Manager - Orchestrates application initialization and shutdown
 Handles all startup and shutdown operations for Poindexter (the AI cofounder pipeline):
 - Database initialization (PostgreSQL + asyncpg)
 - Cache setup (Redis)
-- Model consolidation service
-- Orchestrator initialization
-- Workflow history service
-- Intelligent orchestrator
-- Content critique loop
-- Background task executor
+- Migrations + module migrations
+- Retention janitor + SDXL warmup
 - Route service registration
 - Graceful shutdown
+
+Task dispatch lives in the Prefect server at ``http://localhost:4200``
+(Glad-Labs/poindexter#410). The legacy in-process polling daemon
+(``services/task_executor.py``) was deleted in Stage 4 of that cutover
+(2026-05-16).
 """
 
+import asyncio
 import os
-from typing import Any, Dict
+from typing import Any
 
 from services.logger_config import get_logger
 
@@ -25,15 +27,24 @@ logger = get_logger(__name__)
 class StartupManager:
     """Manages all startup and shutdown operations for the FastAPI application"""
 
-    def __init__(self):
-        """Initialize startup manager with empty service references"""
+    def __init__(self, site_config=None):
+        """Initialize startup manager with empty service references.
+
+        Args:
+            site_config: SiteConfig instance — threaded from main.py lifespan
+                into every sub-service that needs DB-backed config at startup
+                (Redis cache, retention janitor, SDXL warmup). Phase H (GH#95)
+                dropped the transitional module-singleton imports in favour
+                of this single construction site. Defaults to None so any
+                test that constructs StartupManager() bare still works.
+        """
+        self._site_config = site_config
         self.database_service = None
         self.redis_cache = None
-        self.orchestrator = None
-        self.task_executor = None
-        self.custom_workflows_service = None
-        self.template_execution_service = None
         self.startup_error = None
+        # Hold strong refs to long-running background tasks so asyncio's
+        # weakref tracking doesn't GC them mid-loop. (ruff RUF006)
+        self._background_tasks: set = set()
 
     def _validate_secrets(self) -> None:
         """Check that secrets have been set (auto-generated or explicit).
@@ -69,8 +80,14 @@ class StartupManager:
         Returns dict with all initialized services:
         {
             'database': DatabaseService,
-            'task_executor': TaskExecutor,
+            'redis_cache': RedisCache,
+            'startup_error': str | None,
         }
+
+        Task dispatch is owned by the Prefect server (Glad-Labs/poindexter#410);
+        the legacy in-process ``TaskExecutor`` polling daemon was deleted
+        in Stage 4 of that cutover (2026-05-16), so no executor is
+        constructed or returned here.
         """
         try:
             logger.info("🚀 Starting Poindexter application...")
@@ -88,14 +105,18 @@ class StartupManager:
             # Step 3: Setup Redis cache
             await self._setup_redis_cache()
 
-            # Step 4: Initialize model consolidation
-            await self._initialize_model_consolidation()
+            # Step 4: (v2.4) ModelConsolidationService removed — LLM access
+            # now flows through the plugin registry (OllamaNativeProvider +
+            # OpenAICompatProvider). Nothing to initialize at startup.
 
             # Step 5: Initialize content critique loop
             await self._initialize_content_critique()
 
-            # Step 6: Initialize background task executor
-            await self._initialize_task_executor()
+            # Step 6: (#410) Task dispatch lives in Prefect now — nothing
+            # to start in-process. The Prefect deployment is registered
+            # by ``scripts/deploy_content_flow.py`` against the local
+            # Prefect server at http://localhost:4200.
+            logger.info("  task dispatch: prefect (http://localhost:4200)")
 
             # Step 7: Verify connections
             await self._verify_connections()
@@ -103,14 +124,25 @@ class StartupManager:
             # Step 10: Register services with routes
             await self._register_route_services()
 
-            # Step 11: Initialize agent registry
-            await self._initialize_agent_registry()
-
-            # Step 12: Initialize custom workflows service
-            await self._initialize_custom_workflows_service()
-
-            # Step 13: Initialize template execution service
-            await self._initialize_template_execution_service()
+            # Step 13b: Start retention janitor (internal tracker Phase 4.1) —
+            # periodically prunes unbounded high-churn tables. Runs in the
+            # background; retention windows configurable per table via
+            # app_settings.retention_days__<table>.
+            try:
+                from services.retention_janitor import run_forever as _retention_loop
+                if self.database_service and self.database_service.pool:
+                    asyncio.create_task(
+                        _retention_loop(
+                            self.database_service.pool,
+                            site_config=self._site_config,
+                        ),
+                        name="retention_janitor",
+                    )
+                    logger.info("[retention_janitor] Started background loop")
+            except Exception as rj_err:
+                logger.warning(
+                    "[retention_janitor] Failed to start: %s", rj_err,
+                )
 
             # Step 14: Warmup SDXL models (async, non-blocking)
             # Only if GPU is available - this prevents timeout issues when users first request SDXL
@@ -132,22 +164,29 @@ class StartupManager:
             return {
                 "database": self.database_service,
                 "redis_cache": self.redis_cache,
-                "task_executor": self.task_executor,
-                "custom_workflows_service": self.custom_workflows_service,
-                "template_execution_service": self.template_execution_service,
                 "startup_error": self.startup_error,
             }
 
         except SystemExit:
             raise  # Re-raise SystemExit to stop startup
         except Exception as e:
-            self.startup_error = f"Critical startup failure: {str(e)}"
+            self.startup_error = f"Critical startup failure: {e!s}"
             logger.error(f" {self.startup_error}", exc_info=True)
             raise
 
     async def _initialize_database(self) -> None:
-        """Initialize PostgreSQL database connection"""
+        """Initialize PostgreSQL database connection with retry.
+
+        During `docker compose pull/up`, Postgres and the worker can
+        restart concurrently — the worker's first connect attempt can
+        lose the race and fail. Retry with exponential backoff for up
+        to ~30 seconds before notifying the operator (#198 follow-up).
+        """
         logger.info("  Connecting to PostgreSQL (REQUIRED)...")
+        import asyncio
+
+        max_attempts = 5  # 1 + 2 + 4 + 8 + 16 = 31s max backoff
+        backoff_s = 1.0
 
         try:
             from config import get_config
@@ -157,7 +196,21 @@ class StartupManager:
             self.database_service = DatabaseService(
                 local_database_url=config.local_database_url,
             )
-            await self.database_service.initialize()
+
+            for attempt in range(1, max_attempts + 1):
+                try:
+                    await self.database_service.initialize()
+                    break
+                except Exception as e:
+                    if attempt == max_attempts:
+                        raise
+                    logger.warning(
+                        "  PostgreSQL connect attempt %d/%d failed (%s) — "
+                        "retrying in %.0fs", attempt, max_attempts, e, backoff_s,
+                    )
+                    await asyncio.sleep(backoff_s)
+                    backoff_s *= 2
+
             logger.info("   PostgreSQL connected (pool + 5 delegate modules ready)")
 
             # Start connection pool health monitor if pool is available
@@ -168,7 +221,9 @@ class StartupManager:
                     pool_monitor = ConnectionPoolHealth(self.database_service.pool)
                     import asyncio
 
-                    asyncio.create_task(pool_monitor.auto_health_check())
+                    task = asyncio.create_task(pool_monitor.auto_health_check())
+                    self._background_tasks.add(task)
+                    task.add_done_callback(self._background_tasks.discard)
                     logger.info("   ConnectionPoolHealth monitor started")
                 except Exception as monitor_err:
                     logger.warning(
@@ -176,20 +231,61 @@ class StartupManager:
                         exc_info=True,
                     )
         except Exception as e:
-            startup_error = f"FATAL: PostgreSQL connection failed: {str(e)}"
+            startup_error = f"FATAL: PostgreSQL connection failed: {e!s}"
             logger.error(f"  {startup_error}", exc_info=True)
             logger.error("  [FATAL] PostgreSQL is REQUIRED - cannot continue", exc_info=True)
-            logger.error(
-                "   Set DATABASE_URL or DATABASE_USER environment variables", exc_info=True
-            )
-            logger.error(
-                "  Example DATABASE_URL: postgresql://user:password@localhost:5432/glad_labs_dev",
-                exc_info=True,
-            )
+
+            # Notify the operator via every channel we have (Telegram, Discord,
+            # alerts.log, stderr) before exiting. Import locally so a broken
+            # notifier doesn't prevent the logger output above. (#198)
+            try:
+                # brain/ is either a sibling of the repo (host) or mounted at
+                # /opt/poindexter/brain (worker container). Walk up __file__
+                # for the host layout; fall back to /opt/poindexter for the
+                # container. Parents[3] from /app/utils/ overshoots the
+                # filesystem root and raises IndexError in the container —
+                # that was silently breaking the operator notifier exactly
+                # in the scenario it was meant to cover (DB down at startup).
+                import sys as _sys
+                from pathlib import Path as _Path
+
+                _here = _Path(__file__).resolve()
+                for _candidate in list(_here.parents) + [_Path("/opt/poindexter")]:
+                    if (_candidate / "brain").is_dir():
+                        if str(_candidate) not in _sys.path:
+                            _sys.path.insert(0, str(_candidate))
+                        break
+                from brain.operator_notifier import notify_operator
+
+                notify_operator(
+                    title="Worker cannot start — database connection failed",
+                    detail=(
+                        f"{startup_error}\n\n"
+                        "Fix: check that Postgres is running and reachable, "
+                        "and that DATABASE_URL (or DATABASE_HOST/USER/...) is "
+                        "set correctly.\n\n"
+                        "For local dev the DSN usually looks like:\n"
+                        "  postgresql://poindexter:<password>@localhost:15432/poindexter_brain"
+                    ),
+                    source="worker.startup_manager",
+                    severity="critical",
+                )
+            except Exception as notify_err:
+                logger.error(
+                    "  operator_notifier failed: %s", notify_err, exc_info=True
+                )
             raise SystemExit(1) from e
 
     async def _run_migrations(self) -> None:
-        """Run database migrations"""
+        """Run database migrations, then seed any missing app_settings defaults.
+
+        ``seed_all_defaults`` runs AFTER ``run_migrations`` so any keys
+        the migrations explicitly seeded keep their migration value
+        (the seeder uses ``ON CONFLICT DO NOTHING``). Closes the
+        fresh-DB gap documented in #379 — out of the box every
+        ``site_config.get(key, default)`` call site has a real DB row
+        to read instead of falling through to the inline default.
+        """
         logger.info("  [INFO] Running database migrations...")
         try:
             from services.migrations import run_migrations
@@ -201,16 +297,101 @@ class StartupManager:
                 logger.warning("   [WARNING] Database migrations failed (proceeding anyway)")
         except Exception as e:
             logger.warning(
-                f"   [WARNING] Migration error: {str(e)} (proceeding anyway)", exc_info=True
+                f"   [WARNING] Migration error: {e!s} (proceeding anyway)", exc_info=True
             )
 
-        # Inject database service into content task store
+        # Seed any code-side defaults that migrations didn't cover (#379).
+        # Best-effort — a failure here doesn't abort startup; the lazy
+        # SettingsService default path still works as a fallback.
         try:
-            from services.content_router_service import get_content_task_store
+            from services.settings_defaults import seed_all_defaults
 
-            get_content_task_store(self.database_service)
+            if self.database_service and self.database_service.pool:
+                inserted = await seed_all_defaults(self.database_service.pool)
+                if inserted:
+                    logger.info(
+                        "   [OK] settings_defaults seeded %d missing app_settings key(s)",
+                        inserted,
+                    )
+                else:
+                    logger.debug(
+                        "   [INFO] settings_defaults: no missing keys to seed"
+                    )
         except Exception as e:
-            logger.warning(f"   [WARNING] Content task store setup failed: {str(e)}", exc_info=True)
+            logger.warning(
+                f"   [WARNING] settings_defaults seed failed: {e!s} "
+                "(falling back to lazy defaults)",
+                exc_info=True,
+            )
+
+        # Module v1 Phase 2 — per-module migrations. Substrate migrations
+        # (including the module_schema_migrations table itself) have
+        # already run above; now walk every registered Module and apply
+        # its own. Best-effort: a module migration failure logs +
+        # continues. Blast radius of one broken module's migration is
+        # one module.
+        try:
+            from pathlib import Path
+
+            from plugins.registry import get_modules
+            from services.module_migrations import run_module_migrations
+
+            modules = get_modules()
+            if not modules:
+                logger.debug("   [INFO] module_migrations: no modules registered")
+            else:
+                pool = self.database_service.pool if self.database_service else None
+                if pool is None:
+                    logger.warning(
+                        "   [WARNING] module_migrations: no pool — skipping"
+                    )
+                else:
+                    for mod in modules:
+                        try:
+                            manifest = mod.manifest()
+                            mod_name = manifest.name
+                            # Discovery: prefer an explicit migrations_dir
+                            # attr (test hook), then fall back to
+                            # <package>/migrations/ next to the module
+                            # source.
+                            migrations_dir = getattr(mod, "migrations_dir", None)
+                            if migrations_dir is None:
+                                import sys
+                                mod_pkg = sys.modules.get(type(mod).__module__)
+                                pkg_file = getattr(mod_pkg, "__file__", None) if mod_pkg else None
+                                if pkg_file:
+                                    migrations_dir = Path(pkg_file).parent / "migrations"
+                            if migrations_dir is None:
+                                logger.info(
+                                    "   [INFO] module_migrations: %s — "
+                                    "no migrations/ resolvable, skipping",
+                                    mod_name,
+                                )
+                                continue
+                            result = await run_module_migrations(
+                                pool, mod_name, Path(migrations_dir),
+                            )
+                            logger.info(
+                                "   [OK] module_migrations: %s — "
+                                "applied=%d skipped=%d failed=%d",
+                                mod_name, result.applied, result.skipped,
+                                result.failed,
+                            )
+                        except Exception as inner:
+                            logger.warning(
+                                "   [WARNING] module_migrations: module "
+                                "%r failed — %s",
+                                mod, inner, exc_info=True,
+                            )
+        except Exception as e:
+            logger.warning(
+                f"   [WARNING] module_migrations bootstrap error: {e!s} "
+                "(proceeding anyway)",
+                exc_info=True,
+            )
+
+        # ContentTaskStore: no longer a singleton (Phase G1). Routes that
+        # need a store instance construct one inline via Depends(db).
 
         # Initialize JWT blocklist service (issue #721 — server-side token invalidation)
         try:
@@ -221,7 +402,7 @@ class StartupManager:
             await jwt_blocklist.cleanup()
             logger.info("   [OK] JWT blocklist service initialized")
         except Exception as e:
-            logger.warning(f"   [WARNING] JWT blocklist init failed: {str(e)}", exc_info=True)
+            logger.warning(f"   [WARNING] JWT blocklist init failed: {e!s}", exc_info=True)
 
     async def _setup_redis_cache(self) -> None:
         """Initialize Redis cache for query optimization"""
@@ -240,72 +421,16 @@ class StartupManager:
                 )
         except Exception as e:
             logger.warning(
-                f"   [WARNING] Redis cache error: {str(e)} (continuing without cache)",
+                f"   [WARNING] Redis cache error: {e!s} (continuing without cache)",
                 exc_info=True,
             )
 
-    async def _initialize_model_consolidation(self) -> None:
-        """Initialize unified model consolidation service"""
-        logger.info("  [INFO] Initializing unified model consolidation service...")
-        try:
-            from services.model_consolidation_service import initialize_model_consolidation_service
-
-            initialize_model_consolidation_service()
-            logger.info(
-                "   Model consolidation service initialized (Ollama->HF->Google->Anthropic->OpenAI)"
-            )
-        except Exception as e:
-            error_msg = f"Model consolidation initialization failed: {str(e)}"
-            logger.error(f"   {error_msg}", exc_info=True)
-            # Don't fail startup - models are optional
-
     async def _initialize_content_critique(self) -> None:
-        """DEPRECATED: Content critique is now handled by UnifiedQualityService in TaskExecutor"""
+        """DEPRECATED: Content critique runs as a stage inside the
+        Prefect content_generation_flow via UnifiedQualityService."""
         logger.debug(
             "⏭️  Skipping _initialize_content_critique (now handled by UnifiedQualityService)"
         )
-
-    async def _initialize_task_executor(self) -> None:
-        """Initialize background task executor (WITHOUT starting it yet)
-
-        IMPORTANT: We create the TaskExecutor but do NOT call .start() here.
-        The executor will be started from main.py AFTER UnifiedOrchestrator is initialized.
-        This prevents the executor from processing tasks with legacy systems.
-        """
-        logger.info("  ⏳ Initializing background task executor (start deferred)...")
-        try:
-            from services.task_executor import TaskExecutor
-
-            logger.debug(f"  [DEBUG] TaskExecutor init: database_service={self.database_service}")
-            logger.debug(
-                f"  [DEBUG] TaskExecutor init: database_service.tasks={self.database_service.tasks}"
-            )
-            logger.debug(f"  [DEBUG] TaskExecutor init: orchestrator={self.orchestrator}")
-
-            logger.debug("  [DEBUG] Creating TaskExecutor instance...")
-            # Pass None for orchestrator - it will be injected from main.py lifespan
-            self.task_executor = TaskExecutor(
-                database_service=self.database_service,
-                orchestrator=None,  # Will be injected in main.py AFTER UnifiedOrchestrator is created
-                poll_interval=5,  # Poll every 5 seconds
-            )
-            logger.debug(f"  [DEBUG] TaskExecutor created: {self.task_executor}")
-            logger.debug(
-                f"  [DEBUG] TaskExecutor.database_service: {self.task_executor.database_service}"
-            )
-            logger.debug(
-                "  [DEBUG] TaskExecutor.orchestrator (initial): None (will be injected later)"
-            )
-
-            logger.info("   Background task executor initialized (not started yet)")
-            logger.info(
-                "     ⏸️  Will be fully configured and started after UnifiedOrchestrator is injected in main.py"
-            )
-        except Exception as e:
-            error_msg = f"Task executor initialization failed: {str(e)}"
-            logger.error(f"   {error_msg}", exc_info=True)
-            # Don't fail startup - task processing is optional
-            self.task_executor = None
 
     async def _verify_connections(self) -> None:
         """Verify all connections are healthy"""
@@ -329,67 +454,6 @@ class StartupManager:
                 "   Database service available via dependency injection (get_database_dependency)"
             )
 
-    async def _initialize_agent_registry(self) -> None:
-        """Initialize agent registry with available agents"""
-        try:
-            from agents.registry import get_agent_registry
-
-            registry = get_agent_registry()
-            agent_count = len(registry)
-            logger.info(f"  Agent registry initialized with {agent_count} agents")
-        except Exception as e:
-            logger.warning(
-                f"[WARNING] Agent registry initialization failed (non-critical): {type(e).__name__}: {e}",
-                exc_info=True,
-            )
-            # Continue anyway - system can function without agent registry
-
-    async def _initialize_custom_workflows_service(self) -> None:
-        """Initialize custom workflows service for workflow builder"""
-        logger.info("  🔧 Initializing custom workflows service...")
-        try:
-            from services.custom_workflows_service import CustomWorkflowsService
-
-            if self.database_service:
-                self.custom_workflows_service = CustomWorkflowsService(self.database_service)
-                logger.info(
-                    "   Custom workflows service initialized - users can create custom workflows"
-                )
-            else:
-                logger.warning(
-                    "   Custom workflows service not available - database service required"
-                )
-                self.custom_workflows_service = None
-        except Exception as e:
-            logger.warning(
-                f"   Custom workflows service initialization failed (non-critical): {type(e).__name__}: {e}",
-                exc_info=True,
-            )
-            self.custom_workflows_service = None
-
-    async def _initialize_template_execution_service(self) -> None:
-        """Initialize template execution service for workflow templates."""
-        logger.info("  🔧 Initializing template execution service...")
-        try:
-            from services.template_execution_service import TemplateExecutionService
-
-            if self.custom_workflows_service:
-                self.template_execution_service = TemplateExecutionService(
-                    self.custom_workflows_service
-                )
-                logger.info("   Template execution service initialized")
-            else:
-                logger.warning(
-                    "   Template execution service not available - custom workflows service required"
-                )
-                self.template_execution_service = None
-        except Exception as e:
-            logger.warning(
-                f"   Template execution service initialization failed (non-critical): {type(e).__name__}: {e}",
-                exc_info=True,
-            )
-            self.template_execution_service = None
-
     async def _warmup_sdxl_models(self) -> None:
         """Warmup SDXL models to avoid timeout on first request.
 
@@ -399,9 +463,11 @@ class StartupManager:
         """
         import os
 
-        # Skip warmup unless explicitly enabled (lazy loading is the default)
-        from services.site_config import site_config
-        if site_config.get("enable_sdxl_warmup", "").lower() not in ("true", "1", "yes"):
+        # Skip warmup unless explicitly enabled (lazy loading is the default).
+        # Uses the DI-seam'd SiteConfig from the constructor (glad-labs-stack#330).
+        sc = self._site_config
+        warmup_flag = sc.get("enable_sdxl_warmup", "") if sc is not None else ""
+        if warmup_flag.lower() not in ("true", "1", "yes"):
             logger.info(
                 "  SDXL warmup: Skipped (lazy loading on first request). Set ENABLE_SDXL_WARMUP=true to pre-load."
             )
@@ -442,7 +508,6 @@ class StartupManager:
                     output_path=output_path,
                     num_inference_steps=1,
                     guidance_scale=7.5,
-                    high_quality=False,
                 )
 
                 if success:
@@ -460,7 +525,7 @@ class StartupManager:
                     if os.path.exists(output_path):
                         os.remove(output_path)
                 except OSError as e:
-                    logger.debug(f"  [DEBUG] Temp file cleanup failed (non-critical): {str(e)}")
+                    logger.debug(f"  [DEBUG] Temp file cleanup failed (non-critical): {e!s}")
 
         except Exception as e:
             import traceback
@@ -478,30 +543,19 @@ class StartupManager:
         logger.info(
             f"  - Redis Cache: {self.redis_cache is not None and self.redis_cache._enabled}"
         )
-        logger.info(f"  - Orchestrator: {self.orchestrator is not None}")
-        logger.info(
-            f"  - Task Executor: {self.task_executor is not None and self.task_executor.running}"
-        )
+        logger.info("  - Task dispatch: prefect (http://localhost:4200)")
         logger.info(f"  - Startup Error: {self.startup_error}")
 
     async def shutdown(self) -> None:
-        """Gracefully shutdown all services"""
+        """Gracefully shutdown all services.
+
+        Task dispatch lives in Prefect (Glad-Labs/poindexter#410); the
+        in-process polling daemon was deleted in Stage 4 (2026-05-16),
+        so there's nothing to stop here for dispatch. Prefect's own
+        worker subprocess shuts down with its container.
+        """
         try:
             logger.info("[STOP] Shutting down Poindexter application...")
-
-            # Stop background task executor
-            try:
-                if self.task_executor and self.task_executor.running:
-                    logger.info("  Stopping background task executor...")
-                    await self.task_executor.stop()
-                    logger.info("   Task executor stopped")
-                    stats = self.task_executor.get_stats()
-                    logger.info(
-                        f"     Tasks processed: {stats.get('task_count', 0)}, "
-                        f"Success: {stats.get('success_count', 0)}, Failed: {stats.get('error_count', 0)}"
-                    )
-            except Exception as e:
-                logger.error(f"   Error stopping task executor: {e}", exc_info=True)
 
             # Close Redis connection
             if self.redis_cache:
@@ -512,18 +566,9 @@ class StartupManager:
                 except Exception as e:
                     logger.error(f"   Error closing Redis cache: {e}", exc_info=True)
 
-            # Close HuggingFace client session (prevents connection leak)
-            try:
-                logger.info("  Closing HuggingFace client sessions...")
-                try:
-                    from services.huggingface_client import _session_cleanup
-
-                    await _session_cleanup()
-                    logger.info("   HuggingFace sessions closed")
-                except (ImportError, AttributeError):
-                    logger.debug("   HuggingFace client sessions already cleaned or not in use")
-            except Exception as e:
-                logger.debug(f"   HuggingFace cleanup (non-critical): {e}")
+            # (v2.8) HuggingFace client cleanup block removed — the HF path
+            # is gone per the no-paid-APIs policy, so there are no sessions
+            # to close. The shutdown tests stopped patching the import too.
 
             # Close database connection
             if self.database_service:

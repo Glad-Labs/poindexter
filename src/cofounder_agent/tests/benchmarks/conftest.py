@@ -35,11 +35,10 @@ def app():
     """
     # Set required env vars so the app can import without crashing
     os.environ.setdefault("DATABASE_URL", "postgresql://test:test@localhost:5432/test")
-    os.environ.setdefault("ANTHROPIC_API_KEY", "benchmark-placeholder")
     os.environ.setdefault("SECRET_KEY", "benchmark-secret-key")
 
     try:
-        from main import app as _app  # noqa: PLC0415
+        from main import app as _app
     except Exception as exc:
         pytest.skip(f"Cannot import app for benchmarks: {exc}")
 

@@ -8,6 +8,7 @@ Heavy GPU/SDXL paths are not exercised; they are tested via flag checks only.
 """
 
 from contextlib import asynccontextmanager
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -55,9 +56,19 @@ async def mock_async_client(response):
 
 
 def make_image_service_with_key() -> ImageService:
-    """Return an ImageService with a fake Pexels API key injected."""
-    with patch.dict("os.environ", {"PEXELS_API_KEY": "fake-pexels-key"}):
-        return ImageService()
+    """Return an ImageService with a fake Pexels API key injected.
+
+    Post-encrypt refactor: ``ImageService()`` no longer reads the key
+    at __init__ (secrets aren't in site_config; require an async DB
+    fetch). Tests set the fields directly here and flip
+    ``_pexels_key_checked_db`` so the lazy DB lookup is skipped.
+    """
+    svc = ImageService()
+    svc.pexels_api_key = "fake-pexels-key"
+    svc.pexels_available = True
+    svc.pexels_headers = {"Authorization": "fake-pexels-key"}
+    svc._pexels_key_checked_db = True
+    return svc
 
 
 def make_image_service_no_key() -> ImageService:
@@ -76,18 +87,18 @@ def make_image_service_no_key() -> ImageService:
 
 class TestFeaturedImageMetadata:
     def _make_meta(self, **kwargs) -> FeaturedImageMetadata:
-        defaults = dict(
-            url="https://example.com/photo.jpg",
-            thumbnail="https://example.com/thumb.jpg",
-            photographer="John Smith",
-            photographer_url="https://example.com/@john",
-            width=1920,
-            height=1080,
-            alt_text="A photo",
-            caption="Photo caption",
-            source="pexels",
-            search_query="nature",
-        )
+        defaults = {
+            "url": "https://example.com/photo.jpg",
+            "thumbnail": "https://example.com/thumb.jpg",
+            "photographer": "John Smith",
+            "photographer_url": "https://example.com/@john",
+            "width": 1920,
+            "height": 1080,
+            "alt_text": "A photo",
+            "caption": "Photo caption",
+            "source": "pexels",
+            "search_query": "nature",
+        }
         defaults.update(kwargs)
         return FeaturedImageMetadata(**defaults)  # type: ignore[arg-type]
 
@@ -222,7 +233,7 @@ class TestSearchFeaturedImage:
     @pytest.mark.asyncio
     async def test_excludes_person_keywords(self):
         svc = make_image_service_with_key()
-        resp = make_mock_httpx_response({"photos": [SAMPLE_PHOTO]})
+        make_mock_httpx_response({"photos": [SAMPLE_PHOTO]})
         captured_queries = []
 
         async def capture_pexels_search(query, **kwargs):
@@ -406,7 +417,7 @@ class TestImageModelEnum:
         assert ImageModel("flux_schnell") is ImageModel.FLUX_SCHNELL
 
     def test_invalid_value_raises(self):
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError, match="nonexistent_model"):
             ImageModel("nonexistent_model")
 
 
@@ -856,73 +867,167 @@ class TestGenerateImage:
 
 
 class TestEnsurePexelsKey:
+    """Tests for the SiteConfig-first Pexels API key loader.
+
+    Post-#381 refactor, ``_ensure_pexels_key`` resolves through the
+    canonical Phase H DI seam — ``SiteConfig.get_secret`` — instead of
+    fishing for the legacy DI-container "database" registration that
+    was missed during Phase H cutover. Three paths:
+
+    1. Already-checked flag → no-op
+    2. SiteConfig has no DB pool → RuntimeError (loud failure per
+       feedback_no_silent_defaults — we cannot tell "key intentionally
+       unset" from "lookup broken")
+    3. SiteConfig.get_secret returns a value → set state and continue
+       (or empty value → leave unavailable, log info)
+    """
+
+    def _make_site_config(self, secret_value: str | None) -> Any:
+        """Build a SiteConfig stub with a mock pool + ``get_secret``.
+
+        Mirrors what the lifespan-loaded singleton looks like to
+        ImageService — non-None ``_pool`` (so the loud-failure guard
+        passes) plus an async ``get_secret`` returning ``secret_value``.
+        """
+        from services.site_config import SiteConfig
+
+        cfg = SiteConfig()
+        cfg._pool = MagicMock()  # non-None — passes the loud-failure guard
+
+        async def _fake_get_secret(key: str, default: str = "") -> str:
+            return secret_value if secret_value is not None else default
+
+        cfg.get_secret = _fake_get_secret  # type: ignore[assignment]
+        return cfg
+
     @pytest.mark.asyncio
-    async def test_already_has_key_noop(self):
-        svc = ImageService()
+    async def test_already_checked_noop(self):
+        cfg = self._make_site_config("never-fetched")
+        svc = ImageService(site_config=cfg)
         svc.pexels_api_key = "existing-key"
-        svc._pexels_key_checked_db = True  # already checked
+        svc._pexels_key_checked_db = True
 
-        # Should not import asyncpg or touch site_config
-        with patch("services.image_service.os.getenv") as mock_env:
-            await svc._ensure_pexels_key()
-        # If it short-circuited, getenv was never called
-        mock_env.assert_not_called()
+        # Should not call get_secret at all.
+        cfg.get_secret = AsyncMock(side_effect=AssertionError("must not run"))
+        await svc._ensure_pexels_key()
 
     @pytest.mark.asyncio
-    async def test_loads_from_site_config_when_missing(self):
-        svc = ImageService()
-        svc.pexels_api_key = ""
+    async def test_loads_from_site_config_get_secret(self):
+        cfg = self._make_site_config("decrypted-key")
+        svc = ImageService(site_config=cfg)
+        svc._pexels_key_checked_db = False
 
-        fake_sc = MagicMock()
-        fake_sc.get.return_value = "from-site-config"
+        await svc._ensure_pexels_key()
 
-        with patch.dict("sys.modules", {"services.site_config": MagicMock(site_config=fake_sc)}):
-            await svc._ensure_pexels_key()
-
-        assert svc.pexels_api_key == "from-site-config"
+        assert svc.pexels_api_key == "decrypted-key"
         assert svc.pexels_available is True
-        assert svc.pexels_headers == {"Authorization": "from-site-config"}
-
-    @pytest.mark.asyncio
-    async def test_no_db_url_logs_warning(self, monkeypatch):
-        svc = ImageService()
-        svc.pexels_api_key = ""
-
-        # site_config returns empty
-        fake_sc = MagicMock()
-        fake_sc.get.return_value = ""
-
-        # No DATABASE_URL or LOCAL_DATABASE_URL
-        monkeypatch.delenv("DATABASE_URL", raising=False)
-        monkeypatch.delenv("LOCAL_DATABASE_URL", raising=False)
-
-        with patch.dict("sys.modules", {"services.site_config": MagicMock(site_config=fake_sc)}):
-            await svc._ensure_pexels_key()
-
-        # No key loaded — graceful fallback, no exception
-        assert svc.pexels_api_key == ""
+        assert svc.pexels_headers == {"Authorization": "decrypted-key"}
         assert svc._pexels_key_checked_db is True
 
     @pytest.mark.asyncio
-    async def test_db_exception_logged_not_raised(self, monkeypatch):
-        svc = ImageService()
-        svc.pexels_api_key = ""
+    async def test_no_pool_raises_loud(self):
+        """SiteConfig with no DB pool → loud RuntimeError, not silent unavailable.
 
-        fake_sc = MagicMock()
-        fake_sc.get.return_value = ""
+        feedback_no_silent_defaults: we cannot distinguish "key
+        intentionally unset" from "lookup mechanism broken" without a
+        DB pool, so refuse to continue with pexels_available=False.
+        """
+        from services.site_config import SiteConfig
 
-        monkeypatch.setenv("LOCAL_DATABASE_URL", "postgresql://fake")
+        cfg = SiteConfig()  # no pool — fresh test instance
+        svc = ImageService(site_config=cfg)
+        svc._pexels_key_checked_db = False
 
-        fake_asyncpg = MagicMock()
-        fake_asyncpg.connect = AsyncMock(side_effect=RuntimeError("conn refused"))
+        with pytest.raises(RuntimeError, match="SiteConfig has no DB pool"):
+            await svc._ensure_pexels_key()
 
-        with patch.dict("sys.modules", {
-            "services.site_config": MagicMock(site_config=fake_sc),
-            "asyncpg": fake_asyncpg,
-        }):
-            await svc._ensure_pexels_key()  # should not raise
+    @pytest.mark.asyncio
+    async def test_db_returns_empty_leaves_unavailable(self):
+        """Empty value is a legitimate state — Pexels is a fallback source."""
+        cfg = self._make_site_config("")
+        svc = ImageService(site_config=cfg)
+        svc._pexels_key_checked_db = False
 
-        assert svc.pexels_api_key == ""
+        await svc._ensure_pexels_key()
+
+        assert svc.pexels_api_key is None
+        assert svc.pexels_available is False
+        assert svc._pexels_key_checked_db is True
+
+    @pytest.mark.asyncio
+    async def test_get_secret_exception_raises_loud(self):
+        """A DB error mid-lookup must raise, not silently fall back."""
+        from services.site_config import SiteConfig
+
+        cfg = SiteConfig()
+        cfg._pool = MagicMock()  # passes pool guard
+
+        async def _boom(key: str, default: str = "") -> str:
+            raise RuntimeError("db connection lost")
+
+        cfg.get_secret = _boom  # type: ignore[assignment]
+
+        svc = ImageService(site_config=cfg)
+        svc._pexels_key_checked_db = False
+
+        with pytest.raises(RuntimeError, match="pexels_api_key lookup failed"):
+            await svc._ensure_pexels_key()
+
+
+# ---------------------------------------------------------------------------
+# Regression test for poindexter#381 — pexels resolution does NOT depend on
+# the legacy `services.container.get_service("database")` registration.
+# ---------------------------------------------------------------------------
+
+
+class TestPexelsResolutionViaSiteConfigDI:
+    """Regression for poindexter#381.
+
+    Pre-fix: ``_ensure_pexels_key`` reached for ``get_service("database")``
+    in the global ``service_container``. main.py registers that service
+    under the key ``database_service`` (not ``database``), so the lookup
+    silently returned None and the worker emitted
+    "DatabaseService not registered in DI container — pexels_api_key
+    cannot be loaded." for every pipeline run.
+
+    Fix: route through the injected ``SiteConfig`` instance, which is
+    threaded from the lifespan-loaded ``app.state.site_config`` /
+    ``context['site_config']`` into the ImageService ctor.
+    """
+
+    @pytest.mark.asyncio
+    async def test_pexels_available_when_only_site_config_is_wired(self):
+        """Fresh ImageService + SiteConfig (no global container mutation)
+        → pexels_api_key resolves and pexels_available flips to True.
+
+        Critically, this test does NOT touch ``services.container`` at
+        all. If the implementation ever re-introduces a global lookup,
+        this test still passes — but the loud guard in
+        ``_ensure_pexels_key`` ensures the warning that triggered #381
+        cannot silently re-emerge.
+        """
+        from services.image_service import ImageService, get_image_service
+        from services.site_config import SiteConfig
+
+        cfg = SiteConfig()
+        cfg._pool = MagicMock()  # non-None: passes the loud-failure guard
+
+        async def _fake_get_secret(key: str, default: str = "") -> str:
+            assert key == "pexels_api_key"
+            return "stress-test-key-381"
+
+        cfg.get_secret = _fake_get_secret  # type: ignore[assignment]
+
+        # Construct via factory + ctor — both must accept site_config
+        svc_via_factory = get_image_service(site_config=cfg)
+        svc_via_ctor = ImageService(site_config=cfg)
+
+        for svc in (svc_via_factory, svc_via_ctor):
+            assert svc.pexels_available is False  # before key resolution
+            await svc._ensure_pexels_key()
+            assert svc.pexels_available is True
+            assert svc.pexels_api_key == "stress-test-key-381"
+            assert svc.pexels_headers == {"Authorization": "stress-test-key-381"}
 
 
 # ---------------------------------------------------------------------------
@@ -950,7 +1055,7 @@ class TestModelIntrospection:
 
     def test_list_available_models_entries_have_metadata(self):
         models = ImageService.list_available_models()
-        for value, meta in models.items():
+        for _value, meta in models.items():
             assert "display_name" in meta
             assert "default_steps" in meta
             assert "vram_gb" in meta

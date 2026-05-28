@@ -26,11 +26,25 @@ import json
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any
 
 import yaml
 
 from services.logger_config import get_logger
+from services.site_config import SiteConfig
+
+# Lifespan-bound SiteConfig; main.py wires this via set_site_config().
+# Defaults to a fresh env-fallback instance until the lifespan setter
+# fires. Tests can either patch this attribute directly or call
+# ``set_site_config()`` for explicit wiring.
+site_config: SiteConfig = SiteConfig()
+
+
+def set_site_config(sc: SiteConfig) -> None:
+    """Wire the lifespan-bound SiteConfig instance for this module."""
+    global site_config
+    site_config = sc
+
 
 logger = get_logger(__name__)
 
@@ -54,6 +68,8 @@ class PromptCategory(str, Enum):
     MARKET_ANALYSIS = "market_analysis"
     IMAGE_GENERATION = "image_generation"
     UTILITY = "utility"
+    VIDEO = "video"
+    PODCAST = "podcast"
 
 
 @dataclass
@@ -93,12 +109,32 @@ class UnifiedPromptManager:
         "market_analysis": PromptCategory.MARKET_ANALYSIS,
         "image_generation": PromptCategory.IMAGE_GENERATION,
         "utility": PromptCategory.UTILITY,
+        "video": PromptCategory.VIDEO,
+        "podcast": PromptCategory.PODCAST,
     }
 
     def __init__(self):
         self.prompts: dict[str, dict[str, Any]] = {}
         self.metadata: dict[str, PromptMetadata] = {}
         self._db_overrides: dict[str, str] = {}  # DB prompt overrides (loaded async)
+        # Site config injected by load_from_db — used by the Langfuse
+        # init path. The module-level site_config singleton is never
+        # .load()'d in process, so we have to capture the loaded one
+        # at the same DI seam as the DB pool.
+        self._site_config: Any = None
+        # Langfuse secret pre-fetched at load_from_db time. The Langfuse
+        # client init runs in a sync code path (get_prompt is sync), so
+        # the async-only get_secret call has to happen earlier and the
+        # value gets cached here.
+        self._langfuse_secret_key: str = ""
+        # Langfuse client — lazy-initialized on first get_prompt call so
+        # apps that don't use Langfuse don't pay the connect cost. None
+        # when langfuse SDK isn't installed OR app_settings lacks the
+        # connection config OR the connection failed. Per
+        # feedback_prompts_must_be_db_configurable, Langfuse is the
+        # editing/observability surface above the DB+YAML stack.
+        self._langfuse_client: Any = None
+        self._langfuse_enabled: bool | None = None  # None = unevaluated
         self._initialize_prompts()
 
     def _initialize_prompts(self):
@@ -166,33 +202,57 @@ class UnifiedPromptManager:
         )
         logger.debug("Registered prompt: %s (%s)", key, category.value)
 
-    async def load_from_db(self, pool) -> int:
-        """Load prompt overrides from the prompt_templates database table.
+    async def load_from_db(self, pool, *, site_config=None) -> int:
+        """Worker-startup hook: capture site_config + pre-fetch Langfuse secret.
 
-        Call this once at app startup (after DB pool is ready).
-        DB prompts take priority over YAML prompts — enabling runtime editing.
+        This used to ALSO load prompt overrides from the
+        ``prompt_templates`` table (migrations 0092 + 0141 wired premium
+        gating via the ``source`` column). Phase 2 of poindexter#47
+        retired the table — Langfuse is the live edit surface, YAML is
+        the OSS distribution default, and the parallel DB store added
+        no value over those two layers. The ``pool`` argument is kept
+        on the signature so the dozen callers don't churn.
 
-        Returns number of prompts loaded from DB.
+        ``site_config`` is captured on ``self._site_config`` for the
+        Langfuse client init path (sync code can't await get_secret).
+        Pre-fetching the Langfuse secret here is best-effort; an empty
+        cache trips the "Langfuse not configured" log + falls through
+        to YAML, which is the documented OSS path.
+
+        Returns 0 (no rows loaded — the DB layer is gone). The return
+        type stays `int` so callers that ignore-or-log the count don't
+        churn either.
         """
-        if pool is None:
-            return 0
-        try:
-            rows = await pool.fetch(
-                "SELECT key, template FROM prompt_templates WHERE is_active = true"
-            )
-            for row in rows:
-                self._db_overrides[row["key"]] = row["template"]
-            logger.info("Loaded %d prompt templates from database", len(rows))
-            return len(rows)
-        except Exception as e:
-            logger.warning("Could not load prompts from DB (using YAML fallback): %s", e)
-            return 0
+        del pool  # parameter kept for source-compat; see docstring
+        self._site_config = site_config
+
+        if site_config is not None:
+            try:
+                self._langfuse_secret_key = (
+                    await site_config.get_secret("langfuse_secret_key", "") or ""
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.debug(
+                    "[prompt_manager] langfuse secret pre-fetch failed: %s", exc,
+                )
+
+        return 0
 
     def get_prompt(self, key: str, **kwargs) -> str:
         """
         Get a prompt by key and format with provided kwargs.
 
-        Priority: DB override > YAML file > KeyError
+        Priority: Langfuse production label > YAML file > KeyError.
+        Langfuse is the operator's edit surface; edits in the Langfuse
+        UI take effect on the next get_prompt call without a worker
+        restart (the SDK caches in-process for ~60s). When Langfuse
+        isn't configured (OSS distribution without a Langfuse host /
+        key) or the lookup fails, the call falls through to the
+        baked-in YAML defaults — the open-source path.
+
+        Phase 2 of poindexter#47 dropped the prompt_templates DB
+        override layer; the parallel store added no value over Langfuse
+        + YAML and made it harder to know "which prompt is live."
 
         Args:
             key: Prompt key (e.g., "blog_generation.initial_draft")
@@ -202,12 +262,15 @@ class UnifiedPromptManager:
             Formatted prompt ready for LLM
 
         Raises:
-            KeyError: If prompt key not found
+            KeyError: If prompt key not found in any source
         """
-        # DB overrides take priority (editable at runtime, no redeploy)
-        template = self._db_overrides.get(key)
+        # Langfuse first — operator's preferred edit surface. The SDK
+        # caches in-process; first call hits the API, subsequent calls
+        # for the same key return the cached version until the cache
+        # window expires (default 60s in langfuse SDK).
+        template = self._fetch_from_langfuse(key)
 
-        # Fall back to YAML-loaded prompts
+        # Fall back to YAML-loaded prompts (the OSS default).
         if template is None:
             if key not in self.prompts:
                 available = ", ".join(self.prompts.keys())
@@ -221,7 +284,128 @@ class UnifiedPromptManager:
             raise KeyError(
                 f"Prompt '{key}' missing required variable: {missing_var}. "
                 f"Please provide: {missing_var}=..."
+            ) from e
+
+    def _fetch_from_langfuse(self, key: str) -> str | None:
+        """Look up the production prompt from Langfuse, or return None.
+
+        Lazy-initializes the Langfuse client on first call. Caches the
+        client + the per-prompt response (Langfuse SDK does its own
+        caching; we just don't fight it). All errors are swallowed —
+        the caller falls through to DB+YAML on any Langfuse failure.
+
+        Returns the prompt template string when Langfuse has a
+        ``production``-labeled version of the prompt; ``None`` otherwise.
+        """
+        # Has Langfuse been wired up at all?
+        if self._langfuse_enabled is False:
+            return None
+
+        client = self._init_langfuse_client()
+        if client is None:
+            self._langfuse_enabled = False
+            return None
+
+        try:
+            prompt = client.get_prompt(name=key, label="production")
+            # Langfuse Prompt objects expose .prompt for the template
+            # body. The SDK normalizes string + chat prompts; for our
+            # use we want the string form.
+            template = getattr(prompt, "prompt", None)
+            if isinstance(template, list):
+                # chat-prompt shape: render as a flattened single string
+                # for compatibility with the existing get_prompt API.
+                # Rare path; chat prompts are rare in our system.
+                template = "\n\n".join(
+                    f"{m.get('role', 'user')}: {m.get('content', '')}"
+                    for m in template
+                    if isinstance(m, dict)
+                )
+            if isinstance(template, str) and template.strip():
+                return template
+        except Exception as exc:  # noqa: BLE001
+            # Either the prompt doesn't exist in Langfuse yet (expected
+            # before the import script runs) or the API is unreachable.
+            # Demote to debug — this fires on every get_prompt call when
+            # Langfuse is configured but the specific prompt isn't yet
+            # synced. Caller falls through to DB+YAML.
+            logger.debug("[prompt_manager] Langfuse lookup for %r failed: %s", key, exc)
+        return None
+
+    def _init_langfuse_client(self):
+        """Build the Langfuse client lazily on first use.
+
+        Reads connection config from ``app_settings`` via the SiteConfig
+        the worker handed us at ``load_from_db`` time (no env-var
+        dependency per Matt's preference). When any required setting is
+        missing, returns None — the caller gracefully falls through to
+        the DB+YAML stack and Langfuse becomes a no-op until the
+        operator provisions credentials.
+
+        Per CLAUDE.md §Configuration: the module-level
+        ``site_config`` singleton was retired in Phase H step 5; the DI
+        seam is the one passed to ``load_from_db``. Falling back to the
+        module singleton keeps the no-DB unit-test paths green when
+        ``load_from_db`` was never called.
+        """
+        if self._langfuse_client is not None:
+            return self._langfuse_client
+        try:
+            from langfuse import Langfuse
+        except ImportError:
+            return None
+
+        site_config = self._site_config
+        if site_config is None:
+            try:
+                site_config = globals()["site_config"]
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("[prompt_manager] site_config unavailable: %s", exc)
+                return None
+
+        try:
+            host = site_config.get("langfuse_host", "")
+            public_key = site_config.get("langfuse_public_key", "")
+            # Secret pre-fetched at load_from_db time (async path);
+            # this sync init can't await get_secret itself.
+            secret_key = self._langfuse_secret_key
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("[prompt_manager] site_config read failed: %s", exc)
+            return None
+
+        host = (host or "").strip()
+        public_key = (public_key or "").strip()
+        secret_key = (secret_key or "").strip()
+        if not (host and public_key and secret_key):
+            logger.info(
+                "[prompt_manager] Langfuse not configured "
+                "(host=%s public_key=%s secret_key=%s) — using DB+YAML fallback. "
+                "Set langfuse_host / langfuse_public_key / langfuse_secret_key "
+                "in app_settings to enable.",
+                bool(host), bool(public_key), bool(secret_key),
             )
+            return None
+
+        try:
+            self._langfuse_client = Langfuse(
+                host=host,
+                public_key=public_key,
+                secret_key=secret_key,
+            )
+            self._langfuse_enabled = True
+            logger.info(
+                "[prompt_manager] Langfuse prompt management active (host=%s)",
+                host,
+            )
+            return self._langfuse_client
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "[prompt_manager] Langfuse client init failed: %s — "
+                "using DB+YAML fallback",
+                exc,
+            )
+            self._langfuse_enabled = False
+            return None
 
     def get_metadata(self, key: str) -> PromptMetadata:
         """Get metadata for a prompt"""

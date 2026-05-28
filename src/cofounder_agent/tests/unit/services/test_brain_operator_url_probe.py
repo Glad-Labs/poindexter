@@ -1,0 +1,738 @@
+"""Unit tests for brain/operator_url_probe.py (GH#214).
+
+Covers dashboard JSON link extraction, app_settings URL collection, tailscale
+drift detection, the HTTP probe entry point, and the maybe_run interval gate.
+All external I/O (httpx, asyncpg, subprocess) is mocked.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
+
+from brain import operator_url_probe as oup
+
+
+def _make_pool(rows=None):
+    """Build a mock asyncpg pool whose fetch/fetchrow return canned rows.
+
+    fetchval defaults to None so the operator_url_probe's
+    target-overrides loader resolves cleanly without firing its
+    JSON-parse warning. Tests that need specific fetchval results
+    override after construction.
+    """
+    pool = MagicMock()
+    pool.fetch = AsyncMock(return_value=rows or [])
+    pool.fetchrow = AsyncMock()
+    pool.fetchval = AsyncMock(return_value=None)
+    pool.execute = AsyncMock()
+    return pool
+
+
+@pytest.fixture(autouse=True)
+def _reset_module_state():
+    oup._last_run_ts = 0.0
+    yield
+    oup._last_run_ts = 0.0
+
+
+# ---------------------------------------------------------------------------
+# Dashboard link extraction
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.unit
+class TestExtractDashboardLinks:
+    def test_pulls_dashboard_level_links(self, tmp_path: Path):
+        dash = {
+            "title": "Mission Control",
+            "links": [
+                {"title": "Prefect UI", "url": "http://100.64.0.42:4200"},
+                {"title": "Grafana", "url": "http://localhost:3000"},
+            ],
+            "panels": [],
+        }
+        (tmp_path / "mission.json").write_text(json.dumps(dash))
+        out = oup.extract_dashboard_links(tmp_path)
+        urls = {item["url"] for item in out}
+        assert "http://100.64.0.42:4200" in urls
+        assert "http://localhost:3000" in urls
+        # Surface includes dashboard title + link title.
+        assert any("Mission Control :: Prefect UI" == i["surface"] for i in out)
+
+    def test_pulls_panel_level_links(self, tmp_path: Path):
+        dash = {
+            "title": "D1",
+            "panels": [
+                {
+                    "title": "API Stats",
+                    "links": [{"title": "Health", "url": "http://api/health"}],
+                }
+            ],
+        }
+        (tmp_path / "d1.json").write_text(json.dumps(dash))
+        out = oup.extract_dashboard_links(tmp_path)
+        assert any(i["url"] == "http://api/health" for i in out)
+        # Surface should reference the panel title.
+        assert any("API Stats" in i["surface"] for i in out)
+
+    def test_pulls_data_links(self, tmp_path: Path):
+        dash = {
+            "title": "D2",
+            "panels": [
+                {
+                    "title": "P",
+                    "fieldConfig": {
+                        "defaults": {
+                            "links": [{"title": "drill", "url": "http://drill.local"}]
+                        }
+                    },
+                }
+            ],
+        }
+        (tmp_path / "d2.json").write_text(json.dumps(dash))
+        out = oup.extract_dashboard_links(tmp_path)
+        assert any(i["url"] == "http://drill.local" for i in out)
+
+    def test_recurses_into_row_panels(self, tmp_path: Path):
+        dash = {
+            "title": "D3",
+            "panels": [
+                {
+                    "title": "Row",
+                    "panels": [
+                        {
+                            "title": "Inner",
+                            "links": [{"title": "x", "url": "http://inner"}],
+                        }
+                    ],
+                }
+            ],
+        }
+        (tmp_path / "d3.json").write_text(json.dumps(dash))
+        out = oup.extract_dashboard_links(tmp_path)
+        assert any(i["url"] == "http://inner" for i in out)
+
+    def test_skips_templated_urls(self, tmp_path: Path):
+        dash = {
+            "title": "D4",
+            "links": [
+                {"title": "OK", "url": "http://real.local"},
+                {"title": "Bad", "url": "http://${ip}:4200"},
+                {"title": "Var", "url": "http://x/$__url_time"},
+            ],
+            "panels": [],
+        }
+        (tmp_path / "d4.json").write_text(json.dumps(dash))
+        out = oup.extract_dashboard_links(tmp_path)
+        urls = [i["url"] for i in out]
+        assert "http://real.local" in urls
+        assert all("${" not in u and "$__" not in u for u in urls)
+
+    def test_dedupes_repeated_url(self, tmp_path: Path):
+        dash = {
+            "title": "D5",
+            "links": [
+                {"title": "A", "url": "http://x"},
+                {"title": "A", "url": "http://x"},
+            ],
+            "panels": [],
+        }
+        (tmp_path / "d5.json").write_text(json.dumps(dash))
+        out = oup.extract_dashboard_links(tmp_path)
+        assert len(out) == 1
+
+    def test_missing_dir_returns_empty(self, tmp_path: Path):
+        out = oup.extract_dashboard_links(tmp_path / "does-not-exist")
+        assert out == []
+
+    def test_malformed_json_does_not_raise(self, tmp_path: Path):
+        (tmp_path / "broken.json").write_text("{not valid json")
+        out = oup.extract_dashboard_links(tmp_path)
+        assert out == []  # silently skipped
+
+
+# ---------------------------------------------------------------------------
+# app_settings URL collection
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.unit
+class TestCollectAppSettingUrls:
+    @pytest.mark.asyncio
+    async def test_picks_up_url_suffix_keys(self):
+        pool = _make_pool([
+            {"key": "site_url", "value": "https://gladlabs.io"},
+            {"key": "storefront_url", "value": "https://gladlabs.ai"},
+            {"key": "unrelated_key", "value": "not a url"},
+        ])
+        out = await oup.collect_app_setting_urls(pool)
+        keys = {i["key"] for i in out}
+        assert keys == {"site_url", "storefront_url"}
+
+    @pytest.mark.asyncio
+    async def test_picks_up_internal_compose_keys(self):
+        pool = _make_pool([
+            {"key": "prefect_api_url", "value": "http://prefect:4200/api"},
+            {"key": "grafana_url", "value": "http://grafana:3000"},
+            {"key": "loki_url", "value": "http://loki:3100"},
+        ])
+        out = await oup.collect_app_setting_urls(pool)
+        assert len(out) == 3
+        assert all(i["surface"].startswith("app_settings.") for i in out)
+
+    @pytest.mark.asyncio
+    async def test_skips_values_without_scheme(self):
+        pool = _make_pool([
+            {"key": "site_url", "value": "gladlabs.io"},  # no scheme
+            {"key": "real_url", "value": "https://x.com"},
+        ])
+        out = await oup.collect_app_setting_urls(pool)
+        urls = {i["url"] for i in out}
+        assert urls == {"https://x.com"}
+
+    @pytest.mark.asyncio
+    async def test_db_failure_returns_empty(self):
+        pool = _make_pool()
+        pool.fetch = AsyncMock(side_effect=Exception("boom"))
+        out = await oup.collect_app_setting_urls(pool)
+        assert out == []
+
+    @pytest.mark.asyncio
+    async def test_skips_non_http_schemes(self):
+        # postgresql://, redis://, amqp:// etc are valid URIs but not
+        # things HEAD/GET can hit. Probing them returns ConnectError every
+        # cycle and clutters the report. They have keys ending in _url
+        # (local_database_url) so the existing filter doesn't catch them.
+        pool = _make_pool([
+            {"key": "site_url", "value": "https://gladlabs.io"},
+            {"key": "local_database_url", "value": "postgresql://u:p@db:5432/x"},
+            {"key": "redis_url", "value": "redis://cache:6379/0"},
+            {"key": "ws_url", "value": "ws://server:8080/socket"},
+            {"key": "amqp_url", "value": "amqp://broker:5672"},
+        ])
+        out = await oup.collect_app_setting_urls(pool)
+        urls = {i["url"] for i in out}
+        assert urls == {"https://gladlabs.io"}
+
+    @pytest.mark.asyncio
+    async def test_skips_keys_in_app_settings_skip_list(self):
+        # Operator can mute specific keys via
+        # `operator_url_probe_skip_keys` (comma-separated). Useful for
+        # social profiles (bot-protected, return 403) and any URL that
+        # legitimately shouldn't be HEAD/GET probed.
+        async def fetchval_skip_keys(_query, key):
+            if key == "operator_url_probe_skip_keys":
+                return "social_x_url,social_linkedin_url"
+            return None
+
+        pool = _make_pool([
+            {"key": "site_url", "value": "https://gladlabs.io"},
+            {"key": "social_x_url", "value": "https://x.com/_gladlabs"},
+            {"key": "social_linkedin_url", "value": "https://www.linkedin.com/in/m"},
+        ])
+        pool.fetchval = AsyncMock(side_effect=fetchval_skip_keys)
+        out = await oup.collect_app_setting_urls(pool)
+        keys = {i["key"] for i in out}
+        assert keys == {"site_url"}
+
+    @pytest.mark.asyncio
+    async def test_localizes_localhost_when_in_docker(self, monkeypatch):
+        # Brain runs in docker, so localhost loops back to the brain
+        # container itself — every probe of a host service via
+        # http://localhost: will fail. localize_url() rewrites these to
+        # host.docker.internal which IS reachable from the brain.
+        # Monkey-patch the probe's `_localize` adapter directly rather
+        # than chasing IN_DOCKER through whichever import path landed —
+        # the probe imports docker_utils at module load time, and the
+        # path varies between local pytest (flat `docker_utils` on path)
+        # and CI (`brain.docker_utils` only).
+        def fake_localize(url: str) -> str:
+            return (
+                url.replace("://localhost:", "://host.docker.internal:")
+                   .replace("://127.0.0.1:", "://host.docker.internal:")
+            )
+        monkeypatch.setattr(oup, "_localize", fake_localize)
+
+        pool = _make_pool([
+            {"key": "grafana_url", "value": "http://localhost:3000"},
+            {"key": "ollama_url", "value": "http://127.0.0.1:11434"},
+            {"key": "remote_url", "value": "https://gladlabs.io"},
+        ])
+        out = await oup.collect_app_setting_urls(pool)
+        urls = sorted(i["url"] for i in out)
+        assert urls == [
+            "http://host.docker.internal:11434",
+            "http://host.docker.internal:3000",
+            "https://gladlabs.io",
+        ]
+
+
+# ---------------------------------------------------------------------------
+# Tailscale drift detection
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.unit
+class TestTailscaleDrift:
+    @pytest.mark.asyncio
+    async def test_no_drift_returns_empty(self):
+        pool = _make_pool([
+            {"name": "workstation", "tailscale_ip": "100.64.0.42"},
+        ])
+        live = {"workstation": "100.64.0.42"}
+        with patch.object(oup, "_run_tailscale_status", return_value=live):
+            out = await oup.detect_tailscale_drift(pool)
+        assert out == []
+
+    @pytest.mark.asyncio
+    async def test_drift_returned_with_fix(self):
+        pool = _make_pool([
+            {"name": "workstation", "tailscale_ip": "100.64.0.1"},  # stale
+            {"name": "pixel-9", "tailscale_ip": "100.42.0.1"},
+        ])
+        live = {"workstation": "100.64.0.42", "pixel-9": "100.42.0.1"}
+        with patch.object(oup, "_run_tailscale_status", return_value=live):
+            out = await oup.detect_tailscale_drift(pool)
+        assert len(out) == 1
+        d = out[0]
+        assert d["name"] == "workstation"
+        assert d["db_ip"] == "100.64.0.1"
+        assert d["live_ip"] == "100.64.0.42"
+        assert "UPDATE system_devices" in d["fix"]
+
+    @pytest.mark.asyncio
+    async def test_tailscale_unavailable_returns_empty(self):
+        pool = _make_pool()
+        with patch.object(oup, "_run_tailscale_status", return_value=None):
+            out = await oup.detect_tailscale_drift(pool)
+        assert out == []
+
+    @pytest.mark.asyncio
+    async def test_table_missing_returns_empty(self):
+        pool = _make_pool()
+        pool.fetch = AsyncMock(side_effect=Exception("system_devices does not exist"))
+        with patch.object(oup, "_run_tailscale_status", return_value={"x": "1"}):
+            out = await oup.detect_tailscale_drift(pool)
+        assert out == []
+
+
+# ---------------------------------------------------------------------------
+# Top-level run_operator_url_probe
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.unit
+class TestRunOperatorUrlProbe:
+    @pytest.mark.asyncio
+    async def test_notifies_once_per_failed_surface(self, tmp_path: Path):
+        # Two dashboard links, both unreachable. notify_fn should be called
+        # twice (once per surface) — the cap is 1 per surface, not 1 total.
+        dash = {
+            "title": "D",
+            "links": [
+                {"title": "A", "url": "http://broken-a.local"},
+                {"title": "B", "url": "http://broken-b.local"},
+            ],
+            "panels": [],
+        }
+        (tmp_path / "d.json").write_text(json.dumps(dash))
+
+        pool = _make_pool([])  # no app_settings rows
+        notifies: list[dict] = []
+
+        def fake_notify(**kwargs):
+            notifies.append(kwargs)
+
+        async def fake_probe(targets, *, concurrency=10, overrides=None):
+            return [
+                {"surface": t["surface"], "url": t["url"], "ok": False,
+                 "status": 0, "detail": "ConnectError"}
+                for t in targets
+            ]
+
+        with patch.object(oup, "probe_urls", side_effect=fake_probe), \
+             patch.object(oup, "_run_tailscale_status", return_value=None):
+            summary = await oup.run_operator_url_probe(
+                pool, dashboards_dir=tmp_path, notify_fn=fake_notify
+            )
+
+        assert summary["url_failures"] == 2
+        assert summary["notifications_sent"] == 2
+        assert len(notifies) == 2
+        assert all("Operator surface unreachable" in n["title"] for n in notifies)
+
+    @pytest.mark.asyncio
+    async def test_no_notify_when_all_ok(self, tmp_path: Path):
+        dash = {"title": "D", "links": [{"title": "A", "url": "http://ok"}], "panels": []}
+        (tmp_path / "d.json").write_text(json.dumps(dash))
+        pool = _make_pool([])
+        notifies = []
+
+        async def fake_probe(targets, *, concurrency=10, overrides=None):
+            return [
+                {"surface": t["surface"], "url": t["url"], "ok": True,
+                 "status": 200, "detail": "HTTP 200"}
+                for t in targets
+            ]
+
+        with patch.object(oup, "probe_urls", side_effect=fake_probe), \
+             patch.object(oup, "_run_tailscale_status", return_value=None):
+            summary = await oup.run_operator_url_probe(
+                pool, dashboards_dir=tmp_path,
+                notify_fn=lambda **k: notifies.append(k),
+            )
+
+        assert summary["url_failures"] == 0
+        assert summary["notifications_sent"] == 0
+
+    @pytest.mark.asyncio
+    async def test_drift_triggers_notify(self, tmp_path: Path):
+        # Pool needs to return [] for the app_settings query and the
+        # device row for the system_devices query, so route by SQL keyword.
+        pool = MagicMock()
+
+        async def fake_fetch(query, *args, **kwargs):
+            if "system_devices" in query:
+                return [{"name": "workstation", "tailscale_ip": "100.64.0.1"}]
+            return []  # app_settings et al
+
+        pool.fetch = fake_fetch
+        pool.execute = AsyncMock()
+        notifies = []
+
+        async def fake_probe(targets, *, concurrency=10, overrides=None):
+            return []
+
+        with patch.object(oup, "probe_urls", side_effect=fake_probe), \
+             patch.object(oup, "_run_tailscale_status",
+                          return_value={"workstation": "100.64.0.42"}):
+            summary = await oup.run_operator_url_probe(
+                pool, dashboards_dir=tmp_path,
+                notify_fn=lambda **k: notifies.append(k),
+            )
+
+        assert summary["tailscale_drift_count"] == 1
+        assert any("Tailscale IP drift" in n["title"] for n in notifies)
+
+
+@pytest.mark.unit
+class TestProbeCompletedAuditLog:
+    """Closes cycle-4 audit #245: a healthy probe must leave an
+    ``audit_log`` row so operators can confirm it ran. Without this
+    the success path is silent and looks identical to a dead probe.
+    """
+
+    @pytest.mark.asyncio
+    async def test_writes_probe_completed_row_on_success(self, tmp_path: Path):
+        pool = _make_pool([])
+
+        async def fake_probe(targets, *, concurrency=10, overrides=None):
+            return []  # zero targets → zero failures → success path
+
+        with patch.object(oup, "probe_urls", side_effect=fake_probe), \
+             patch.object(oup, "_run_tailscale_status", return_value=None):
+            await oup.run_operator_url_probe(
+                pool, dashboards_dir=tmp_path,
+                notify_fn=lambda **k: None,
+            )
+
+        # The mock pool's execute() was called at least once for the audit_log
+        # INSERT. Find that call and assert its shape.
+        audit_calls = [
+            call for call in pool.execute.await_args_list
+            if call.args and "audit_log" in call.args[0]
+        ]
+        assert audit_calls, (
+            "expected an audit_log INSERT for probe_completed — got: "
+            f"{pool.execute.await_args_list}"
+        )
+        # Args: (sql, event_type, source, details_json, severity)
+        call_args = audit_calls[0].args
+        assert call_args[1] == "probe_completed"
+        assert call_args[2] == "brain.operator_url_probe"
+        details = json.loads(call_args[3])
+        assert "total_urls_probed" in details
+        assert "url_failures" in details
+        assert "tailscale_drift_count" in details
+        assert "notifications_sent" in details
+        assert call_args[4] == "info"
+
+    @pytest.mark.asyncio
+    async def test_writes_row_even_when_failures_are_present(self, tmp_path: Path):
+        """A probe with failures STILL writes the success row — the row
+        records 'I ran a cycle', not 'all targets passed'. Failures
+        get their own notify_operator calls already covered above."""
+        dash = {
+            "title": "D",
+            "links": [{"title": "broken", "url": "http://broken.local"}],
+            "panels": [],
+        }
+        (tmp_path / "d.json").write_text(json.dumps(dash))
+        pool = _make_pool([])
+
+        async def fake_probe(targets, *, concurrency=10, overrides=None):
+            return [
+                {"surface": t["surface"], "url": t["url"], "ok": False,
+                 "status": 0, "detail": "broken"}
+                for t in targets
+            ]
+
+        with patch.object(oup, "probe_urls", side_effect=fake_probe), \
+             patch.object(oup, "_run_tailscale_status", return_value=None):
+            summary = await oup.run_operator_url_probe(
+                pool, dashboards_dir=tmp_path,
+                notify_fn=lambda **k: None,
+            )
+
+        assert summary["url_failures"] == 1
+        audit_calls = [
+            c for c in pool.execute.await_args_list
+            if c.args and "audit_log" in c.args[0]
+        ]
+        assert len(audit_calls) == 1
+        details = json.loads(audit_calls[0].args[3])
+        assert details["url_failures"] == 1
+
+    @pytest.mark.asyncio
+    async def test_audit_write_failure_is_non_fatal(self, tmp_path: Path):
+        """If audit_log INSERT raises, the probe still returns its
+        summary — observability writes must never fail the cycle."""
+        pool = _make_pool([])
+        # First execute call succeeds (any internal DB writes), but the
+        # audit_log INSERT raises. The probe should swallow it and
+        # return normally. We use a side_effect that raises on the
+        # specific audit_log query.
+        original_execute = pool.execute
+
+        async def execute_with_audit_failure(*args, **kwargs):
+            if args and "audit_log" in args[0]:
+                raise RuntimeError("simulated DB outage")
+            return await original_execute(*args, **kwargs)
+
+        pool.execute = AsyncMock(side_effect=execute_with_audit_failure)
+
+        async def fake_probe(targets, *, concurrency=10, overrides=None):
+            return []
+
+        with patch.object(oup, "probe_urls", side_effect=fake_probe), \
+             patch.object(oup, "_run_tailscale_status", return_value=None):
+            # Must NOT raise.
+            summary = await oup.run_operator_url_probe(
+                pool, dashboards_dir=tmp_path,
+                notify_fn=lambda **k: None,
+            )
+        assert summary["url_failures"] == 0  # probe still produced a summary
+
+
+# ---------------------------------------------------------------------------
+# Interval gate
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.unit
+class TestMaybeRun:
+    @pytest.mark.asyncio
+    async def test_first_call_runs(self):
+        pool = _make_pool()
+        with patch.object(oup, "run_operator_url_probe",
+                          new=AsyncMock(return_value={"ok": True})) as m:
+            result = await oup.maybe_run_operator_url_probe(pool)
+        assert result == {"ok": True}
+        assert m.await_count == 1
+
+    @pytest.mark.asyncio
+    async def test_second_call_within_window_skips(self):
+        pool = _make_pool()
+        with patch.object(oup, "run_operator_url_probe",
+                          new=AsyncMock(return_value={"ok": True})) as m:
+            first = await oup.maybe_run_operator_url_probe(pool)
+            second = await oup.maybe_run_operator_url_probe(pool)
+        assert first == {"ok": True}
+        assert second is None  # gated
+        assert m.await_count == 1
+
+    @pytest.mark.asyncio
+    async def test_crash_returned_as_error_dict(self):
+        pool = _make_pool()
+        with patch.object(oup, "run_operator_url_probe",
+                          new=AsyncMock(side_effect=RuntimeError("boom"))):
+            result = await oup.maybe_run_operator_url_probe(pool)
+        assert result is not None
+        assert "error" in result
+        assert "RuntimeError" in result["error"]
+
+
+# ---------------------------------------------------------------------------
+# Per-URL probe overrides (#347 alternative-to-skip-list)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.unit
+class TestParseAliveCodes:
+    """``_parse_alive_codes`` accepts the operator-facing string DSL
+    that the override JSON specifies."""
+
+    def test_simple_range(self):
+        out = oup._parse_alive_codes("200-399")
+        assert any(200 in r for r in out)
+        assert any(399 in r for r in out)
+        assert not any(400 in r for r in out)
+
+    def test_extended_range_includes_4xx(self):
+        out = oup._parse_alive_codes("200-499")
+        assert any(404 in r for r in out)
+        assert any(405 in r for r in out)
+        assert not any(500 in r for r in out)
+
+    def test_singletons_in_csv(self):
+        out = oup._parse_alive_codes("200,201,418")
+        assert any(200 in r for r in out)
+        assert any(418 in r for r in out)
+        assert not any(202 in r for r in out)
+
+    def test_mixed_singleton_and_range(self):
+        out = oup._parse_alive_codes("200-299,418")
+        assert any(250 in r for r in out)
+        assert any(418 in r for r in out)
+        assert not any(300 in r for r in out)
+
+    def test_malformed_falls_back_to_default(self):
+        """Garbage in the override doesn't make every URL look alive —
+        falls back to the strict 200–399 range."""
+        out = oup._parse_alive_codes("not-a-range,abc,999-foo")
+        assert any(200 in r for r in out)
+        assert any(399 in r for r in out)
+        assert not any(404 in r for r in out)
+
+
+@pytest.mark.unit
+class TestIsAlivePerOverride:
+    """``_is_alive_per_override`` decides per-URL whether a status
+    code counts as alive based on the override config."""
+
+    def test_no_override_uses_default(self):
+        assert oup._is_alive_per_override(200, None) is True
+        assert oup._is_alive_per_override(404, None) is False
+        assert oup._is_alive_per_override(500, None) is False
+
+    def test_extended_alive_codes_accepts_4xx(self):
+        override = {"alive_codes": "200-499"}
+        assert oup._is_alive_per_override(404, override) is True
+        assert oup._is_alive_per_override(405, override) is True
+        assert oup._is_alive_per_override(500, override) is False
+        assert oup._is_alive_per_override(0, override) is False  # network error
+
+    def test_specific_codes_only(self):
+        override = {"alive_codes": "200,418"}
+        assert oup._is_alive_per_override(200, override) is True
+        assert oup._is_alive_per_override(418, override) is True
+        assert oup._is_alive_per_override(201, override) is False
+
+
+@pytest.mark.unit
+class TestLoadTargetOverrides:
+    """``_load_target_overrides`` reads the JSON config from
+    app_settings; degrades safely on errors."""
+
+    @pytest.mark.asyncio
+    async def test_missing_setting_returns_empty(self):
+        pool = _make_pool()
+        # fetchval already returns None by default
+        out = await oup._load_target_overrides(pool)
+        assert out == {}
+
+    @pytest.mark.asyncio
+    async def test_valid_json_parsed(self):
+        pool = _make_pool()
+        pool.fetchval = AsyncMock(return_value=json.dumps({
+            "google_sitemap_ping_url": {"alive_codes": "200-499"},
+        }))
+        out = await oup._load_target_overrides(pool)
+        assert "google_sitemap_ping_url" in out
+        assert out["google_sitemap_ping_url"]["alive_codes"] == "200-499"
+
+    @pytest.mark.asyncio
+    async def test_malformed_json_warns_returns_empty(self):
+        pool = _make_pool()
+        pool.fetchval = AsyncMock(return_value="{not-json")
+        out = await oup._load_target_overrides(pool)
+        assert out == {}  # safe degradation
+
+    @pytest.mark.asyncio
+    async def test_db_error_returns_empty(self):
+        pool = _make_pool()
+        pool.fetchval = AsyncMock(side_effect=RuntimeError("db down"))
+        out = await oup._load_target_overrides(pool)
+        assert out == {}
+
+
+@pytest.mark.unit
+class TestProbeUrlsHonorsOverrides:
+    """End-to-end: ``probe_urls`` plumbs overrides through to the
+    per-target probe so 4xx is rendered as 'ok' for outbound APIs."""
+
+    @pytest.mark.asyncio
+    async def test_outbound_api_4xx_marked_alive_with_override(self):
+        # Patch _probe_one_url to inspect what the caller passes for
+        # override + return a fake 405 response so we can confirm the
+        # override is what makes it alive (not the default).
+        captured = []
+
+        async def fake_probe_one(client, sem, surface, url, override=None):
+            captured.append((url, override))
+            return {
+                "surface": surface,
+                "url": url,
+                "ok": oup._is_alive_per_override(405, override),
+                "status": 405,
+                "detail": "HTTP 405",
+                "override_applied": bool(override),
+                "override_reason": (override or {}).get("reason", ""),
+            }
+
+        targets = [
+            {"surface": "app_settings.google_sitemap_ping_url",
+             "key": "google_sitemap_ping_url",
+             "url": "https://www.google.com/ping"},
+            {"surface": "app_settings.dashboards.grafana",
+             "key": "",  # dashboard targets have no key
+             "url": "https://grafana.example/health"},
+        ]
+        overrides = {
+            "google_sitemap_ping_url": {"alive_codes": "200-499"},
+        }
+
+        with patch.object(oup, "_probe_one_url", new=fake_probe_one):
+            results = await oup.probe_urls(
+                targets, concurrency=2, overrides=overrides,
+            )
+
+        # Override applied to the keyed target, not the dashboard one.
+        keyed = next(r for r in results if "google" in r["url"])
+        dash = next(r for r in results if "grafana" in r["url"])
+        assert keyed["ok"] is True       # 405 alive under 200-499
+        assert dash["ok"] is False       # 405 NOT alive under default
+
+    @pytest.mark.asyncio
+    async def test_no_overrides_uses_strict_default(self):
+        async def fake_probe_one(client, sem, surface, url, override=None):
+            return {
+                "surface": surface,
+                "url": url,
+                "ok": oup._is_alive_per_override(404, override),
+                "status": 404,
+                "detail": "HTTP 404",
+                "override_applied": bool(override),
+                "override_reason": "",
+            }
+
+        with patch.object(oup, "_probe_one_url", new=fake_probe_one):
+            results = await oup.probe_urls(
+                [{"surface": "x", "key": "anything", "url": "https://x"}],
+                concurrency=1,
+            )
+        assert results[0]["ok"] is False  # 404 fails strict check

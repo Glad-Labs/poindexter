@@ -68,6 +68,15 @@ def _make_db(
     conn = AsyncMock()
     row = {"cnt": today_count, "latest": latest_today}
     conn.fetchrow = AsyncMock(return_value=row)
+    # conn.transaction() must yield a real async context manager because
+    # publish_service wraps the promote + fire_post_distribution_hooks
+    # UPDATEs in ``async with conn.transaction()`` (2026-05-28 status-
+    # sync fix). Without this stub, the publisher crashes the moment it
+    # opens a transaction inside the existing-approved promote branch.
+    txn_cm = MagicMock()
+    txn_cm.__aenter__ = AsyncMock(return_value=conn)
+    txn_cm.__aexit__ = AsyncMock(return_value=False)
+    conn.transaction = MagicMock(return_value=txn_cm)
 
     pool = AsyncMock()
     ctx = AsyncMock()
@@ -115,10 +124,12 @@ def _stub_lazy_imports():
     json_encoder_mod.convert_decimals = lambda x: x
     json_encoder_mod.safe_json_dumps = json.dumps
 
-    # services.content_router_service
-    content_router_mod = MagicMock()
-    content_router_mod._get_or_create_default_author = AsyncMock(return_value="author-1")
-    content_router_mod._select_category_for_topic = AsyncMock(return_value="cat-1")
+    # services.default_author + services.category_resolver — author/category
+    # helpers lifted out of content_router_service during Phase E2.
+    default_author_mod = MagicMock()
+    default_author_mod.get_or_create_default_author = AsyncMock(return_value="author-1")
+    category_resolver_mod = MagicMock()
+    category_resolver_mod.select_category_for_topic = AsyncMock(return_value="cat-1")
 
     # services.webhook_delivery_service
     webhook_mod = MagicMock()
@@ -134,13 +145,22 @@ def _stub_lazy_imports():
     devto_mod = MagicMock()
     devto_mod.DevToCrossPostService = MagicMock(return_value=devto_svc_instance)
 
-    # routes.revalidate_routes
+    # services.revalidation_service — Glad-Labs/poindexter#327: publish_service
+    # now imports trigger_isr_revalidate (the slug-aware wrapper) from
+    # services.revalidation_service, not trigger_nextjs_revalidation from
+    # routes.revalidate_routes. Keep the legacy stub too for tests that
+    # still reach for the old import path.
     reval_mod = MagicMock()
     reval_mod.trigger_nextjs_revalidation = AsyncMock(return_value=True)
+    reval_mod.trigger_isr_revalidate = AsyncMock(return_value=True)
+    legacy_reval_routes = MagicMock()
+    legacy_reval_routes.trigger_nextjs_revalidation = AsyncMock(return_value=True)
 
-    # services.task_executor
-    task_executor_mod = MagicMock()
-    task_executor_mod._notify_openclaw = AsyncMock()
+    # services.integrations.operator_notify — replaces the legacy
+    # services.task_executor._notify_openclaw stub. publish_service now
+    # imports notify_operator from this module.
+    operator_notify_mod = MagicMock()
+    operator_notify_mod.notify_operator = AsyncMock()
 
     # services.podcast_service
     podcast_mod = MagicMock()
@@ -148,12 +168,14 @@ def _stub_lazy_imports():
 
     return {
         "utils.json_encoder": json_encoder_mod,
-        "services.content_router_service": content_router_mod,
+        "services.default_author": default_author_mod,
+        "services.category_resolver": category_resolver_mod,
         "services.webhook_delivery_service": webhook_mod,
         "services.social_poster": social_mod,
         "services.devto_service": devto_mod,
-        "routes.revalidate_routes": reval_mod,
-        "services.task_executor": task_executor_mod,
+        "services.revalidation_service": reval_mod,
+        "routes.revalidate_routes": legacy_reval_routes,
+        "services.integrations.operator_notify": operator_notify_mod,
         "services.podcast_service": podcast_mod,
     }
 
@@ -200,12 +222,14 @@ class TestPublishResult:
             published_url="/posts/my-slug",
             post_title="My Title",
             revalidation_success=True,
+            static_export_success=True,
         )
         d = r.to_dict()
         assert d["success"] is True
         assert d["post_id"] == "p1"
         assert d["post_slug"] == "my-slug"
         assert d["error"] is None
+        assert d["static_export_success"] is True
 
     def test_error_result_to_dict(self):
         r = PublishResult(success=False, error="boom")
@@ -213,6 +237,15 @@ class TestPublishResult:
         assert d["success"] is False
         assert d["error"] == "boom"
         assert d["post_id"] is None
+        # Default: static_export_success is False on an error result
+        assert d["static_export_success"] is False
+
+    def test_static_export_success_defaults_false(self):
+        """The new field defaults to False so existing callers keep working
+        without having to set it, but the field is always present in to_dict()."""
+        r = PublishResult(success=True, post_id="p1")
+        assert r.static_export_success is False
+        assert r.to_dict()["static_export_success"] is False
 
 
 # ---------------------------------------------------------------------------
@@ -254,10 +287,11 @@ class TestPublishHappyPath:
     """publish_post_from_task with valid data creates a post and returns success."""
 
     @pytest.mark.asyncio
+    @patch("services.static_export_service.export_post", new_callable=AsyncMock)
     @patch("services.publish_service._should_run_post_publish_hooks", return_value=False)
     @patch("services.publish_service._ping_search_engines", new_callable=AsyncMock)
     @patch("services.publish_service._calculate_scheduled_publish_time", new_callable=AsyncMock, return_value=None)
-    async def test_creates_post_with_correct_fields(self, mock_sched, mock_ping, mock_hooks):
+    async def test_creates_post_with_correct_fields(self, mock_sched, mock_ping, mock_hooks, mock_export):
         db = _make_db()
         task = _make_task(
             topic="AI Revolution",
@@ -290,6 +324,173 @@ class TestPublishHappyPath:
         assert post_data["status"] == "published"
         assert post_data["seo_description"] == "A great post"
         assert post_data["seo_keywords"] == "ai, ml"
+        # featured_image_data — sourced from merged task data when
+        # source_featured_image populated it. Empty dict when the
+        # task didn't carry the blob (this test). Closes the
+        # 2026-05-19 jank-audit dead-seam contract.
+        assert post_data["featured_image_data"] == {}
+
+    @pytest.mark.asyncio
+    @patch("services.static_export_service.export_post", new_callable=AsyncMock)
+    @patch("services.publish_service._should_run_post_publish_hooks", return_value=False)
+    @patch("services.publish_service._ping_search_engines", new_callable=AsyncMock)
+    @patch("services.publish_service._calculate_scheduled_publish_time", new_callable=AsyncMock, return_value=None)
+    async def test_threads_featured_image_data_from_task_result(self, mock_sched, mock_ping, mock_hooks, mock_export):
+        """SDXL reproducibility blob flows task.result → post_data.
+
+        ``source_featured_image`` writes ``featured_image_data`` into
+        the pipeline state, which lands on ``pipeline_versions.stage_data``
+        and then on ``task.result`` via the finalize_task hand-off.
+        ``publish_post_from_task`` must pluck it through to
+        ``content_db.create_post`` so it ends up on
+        ``posts.featured_image_data``.
+        """
+        db = _make_db()
+        sdxl_blob = {
+            "source": "sdxl_local",
+            "provider_plugin": "image.sdxl_local",
+            "sdxl_model": "sdxl_lightning",
+            "sdxl_seed": 1234,
+            "sdxl_prompt": "editorial illustration",
+            "generation_seconds": 2.05,
+            "width": 1024,
+            "height": 1024,
+            "topic": "AI",
+        }
+        task = _make_task(
+            content="# Hello\n\nBody.",
+            result={
+                "seo_description": "desc",
+                "seo_keywords": ["ai"],
+                "featured_image_data": sdxl_blob,
+            },
+        )
+
+        with _LazyImportContext():
+            await publish_post_from_task(
+                db_service=db,
+                task=task,
+                task_id="11111111-2222-3333-4444-555555555555",
+                publisher="t",
+                trigger_revalidation=False,
+                queue_social=False,
+            )
+
+        db.create_post.assert_awaited_once()
+        post_data = db.create_post.call_args[0][0]
+        assert post_data["featured_image_data"] == sdxl_blob
+
+    @pytest.mark.asyncio
+    @patch("services.static_export_service.export_post", new_callable=AsyncMock)
+    @patch("services.publish_service._should_run_post_publish_hooks", return_value=False)
+    @patch("services.publish_service._ping_search_engines", new_callable=AsyncMock)
+    @patch("services.publish_service._calculate_scheduled_publish_time", new_callable=AsyncMock, return_value=None)
+    async def test_featured_image_data_coerces_non_dict_to_empty(self, mock_sched, mock_ping, mock_hooks, mock_export):
+        """A legacy non-dict featured_image_data on the task is coerced safely.
+
+        Defensive — stage_data round-trips through JSONB so the value
+        should always be a dict on arrival, but the publisher must
+        never crash on a string / None.
+        """
+        db = _make_db()
+        task = _make_task(
+            content="# Hello\n\nBody.",
+            result={
+                "seo_description": "desc",
+                "seo_keywords": [],
+                "featured_image_data": "junk-string-value",
+            },
+        )
+
+        with _LazyImportContext():
+            await publish_post_from_task(
+                db_service=db,
+                task=task,
+                task_id="22222222-2222-3333-4444-555555555555",
+                publisher="t",
+                trigger_revalidation=False,
+                queue_social=False,
+            )
+
+        post_data = db.create_post.call_args[0][0]
+        assert post_data["featured_image_data"] == {}
+
+    @pytest.mark.asyncio
+    @patch("services.static_export_service.export_post", new_callable=AsyncMock)
+    @patch("services.publish_service._should_run_post_publish_hooks", return_value=False)
+    @patch("services.publish_service._ping_search_engines", new_callable=AsyncMock)
+    @patch("services.publish_service._calculate_scheduled_publish_time", new_callable=AsyncMock, return_value=None)
+    async def test_metadata_pipeline_task_id_stamped_on_insert(
+        self, mock_sched, mock_ping, mock_hooks, mock_export,
+    ):
+        """The 2026-05-28 status-sync fix: every post inserted via
+        ``publish_post_from_task`` must carry the source task_id in
+        ``metadata.pipeline_task_id``. This is the canonical seam back
+        to ``pipeline_tasks`` per ``feedback_filter_on_seams_not_slugs``
+        — ``scheduled_publisher`` reads it to keep ``pipeline_tasks.status``
+        in lockstep with ``posts.status`` promotions. Before this stamp
+        existed, posts published 2026-05-26/27 left their tasks stuck at
+        ``approved`` forever, making ``poindexter tasks list`` lie to the
+        operator."""
+        db = _make_db()
+        task = _make_task(
+            content="# Hello\n\nBody.",
+            result={"seo_description": "desc", "seo_keywords": ["ai"]},
+        )
+        tid = "deadbeef-cafe-1234-5678-abcdef012345"
+
+        with _LazyImportContext():
+            await publish_post_from_task(
+                db_service=db, task=task, task_id=tid,
+                publisher="t", trigger_revalidation=False,
+                queue_social=False,
+            )
+
+        post_data = db.create_post.call_args[0][0]
+        assert "metadata" in post_data, (
+            "publish_post_from_task must populate post_data['metadata']"
+        )
+        assert isinstance(post_data["metadata"], dict)
+        assert post_data["metadata"].get("pipeline_task_id") == tid, (
+            f"Expected metadata.pipeline_task_id={tid!r}, got "
+            f"{post_data['metadata'].get('pipeline_task_id')!r}"
+        )
+
+    @pytest.mark.asyncio
+    @patch("services.static_export_service.export_post", new_callable=AsyncMock)
+    @patch("services.publish_service._should_run_post_publish_hooks", return_value=False)
+    @patch("services.publish_service._ping_search_engines", new_callable=AsyncMock)
+    @patch("services.publish_service._calculate_scheduled_publish_time", new_callable=AsyncMock, return_value=None)
+    async def test_metadata_pipeline_task_id_preserves_existing_keys(
+        self, mock_sched, mock_ping, mock_hooks, mock_export,
+    ):
+        """Stamping pipeline_task_id must not clobber other metadata keys
+        the task may have brought along (devto_*, featured_image
+        provenance, etc.). The merge happens in-place on the dict from
+        the task's merged result/task_metadata."""
+        db = _make_db()
+        task = _make_task(
+            content="# Hello\n\nBody.",
+            result={
+                "seo_description": "desc",
+                "seo_keywords": [],
+                "metadata": {"devto_status": "queued", "custom_key": "x"},
+            },
+        )
+        tid = "11111111-2222-3333-4444-555566667777"
+
+        with _LazyImportContext():
+            await publish_post_from_task(
+                db_service=db, task=task, task_id=tid,
+                publisher="t", trigger_revalidation=False,
+                queue_social=False,
+            )
+
+        post_data = db.create_post.call_args[0][0]
+        meta = post_data["metadata"]
+        assert meta.get("pipeline_task_id") == tid
+        assert meta.get("devto_status") == "queued"
+        assert meta.get("custom_key") == "x"
 
     @pytest.mark.asyncio
     async def test_idempotency_guard_skips_duplicate(self):
@@ -557,7 +758,6 @@ class TestSearchEnginePing:
     @pytest.mark.asyncio
     async def test_ping_failure_does_not_raise(self):
         """Even if httpx calls fail, the function completes silently."""
-        import httpx
 
         from services.publish_service import _ping_search_engines
 
@@ -716,17 +916,26 @@ class TestRevalidation:
     """ISR revalidation behavior."""
 
     @pytest.mark.asyncio
+    @patch("services.publish_service._post_has_pending_gates", new_callable=AsyncMock, return_value=False)
     @patch("services.publish_service._should_run_post_publish_hooks", return_value=False)
     @patch("services.publish_service._ping_search_engines", new_callable=AsyncMock)
     @patch("services.publish_service._calculate_scheduled_publish_time", new_callable=AsyncMock, return_value=None)
-    async def test_revalidation_success_reflected_in_result(self, mock_sched, mock_ping, mock_hooks):
+    async def test_revalidation_success_reflected_in_result(self, mock_sched, mock_ping, mock_hooks, mock_gates):
         db = _make_db()
         task = _make_task()
 
+        # #327: publish_service now imports trigger_isr_revalidate from
+        # services.revalidation_service (not the legacy
+        # trigger_nextjs_revalidation). Stub both so this test stays
+        # valid regardless of which symbol is referenced inside.
+        # #24 strict-mode: also stub _post_has_pending_gates → False so
+        # the test asserts the no-gate path (revalidation fires). The
+        # gate-defer path is tested separately in TestGateDeferral.
         reval_mod = MagicMock()
         reval_mod.trigger_nextjs_revalidation = AsyncMock(return_value=True)
+        reval_mod.trigger_isr_revalidate = AsyncMock(return_value=True)
 
-        with _LazyImportContext(overrides={"routes.revalidate_routes": reval_mod}):
+        with _LazyImportContext(overrides={"services.revalidation_service": reval_mod}):
             result = await publish_post_from_task(
                 db_service=db, task=task, task_id="tid-reval",
                 trigger_revalidation=True, queue_social=False,
@@ -751,3 +960,714 @@ class TestRevalidation:
 
         assert result.success is True
         assert result.revalidation_success is False
+
+
+# ===========================================================================
+# Coverage fills for previously-untested helpers + fire_post_distribution_hooks
+# ===========================================================================
+#
+# Targets the 277 uncovered lines reported by:
+#   pytest --cov=services.publish_service ... → 48% baseline
+# Specifically:
+#   - 132-137: _post_has_pending_gates DB-error fallback
+#   - 142-154: _sync_published_post local-only / failure handling
+#   - 203-224: _embed_published_post happy path + provider-missing skip
+#   - 1066-1236: fire_post_distribution_hooks (entire function)
+#   - Gate-deferral branch in publish_post_from_task (line 685+)
+
+
+# ---------------------------------------------------------------------------
+# _post_has_pending_gates
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.unit
+class TestPostHasPendingGates:
+    """The probe used by both publish + fire_post_distribution_hooks to
+    decide whether to defer distribution."""
+
+    @pytest.mark.asyncio
+    async def test_returns_true_when_pending_row_exists(self):
+        from services.publish_service import _post_has_pending_gates
+        conn = AsyncMock()
+        conn.fetchrow = AsyncMock(return_value={"?column?": 1})
+        ctx = AsyncMock()
+        ctx.__aenter__ = AsyncMock(return_value=conn)
+        ctx.__aexit__ = AsyncMock(return_value=False)
+        pool = MagicMock()
+        pool.acquire = MagicMock(return_value=ctx)
+
+        assert await _post_has_pending_gates(pool, "post-1") is True
+
+    @pytest.mark.asyncio
+    async def test_returns_false_when_no_pending_rows(self):
+        from services.publish_service import _post_has_pending_gates
+        conn = AsyncMock()
+        conn.fetchrow = AsyncMock(return_value=None)
+        ctx = AsyncMock()
+        ctx.__aenter__ = AsyncMock(return_value=conn)
+        ctx.__aexit__ = AsyncMock(return_value=False)
+        pool = MagicMock()
+        pool.acquire = MagicMock(return_value=ctx)
+
+        assert await _post_has_pending_gates(pool, "post-1") is False
+
+    @pytest.mark.asyncio
+    async def test_returns_false_on_db_error(self):
+        """DB error → False (publish-friendly default; better to ship than block)."""
+        from services.publish_service import _post_has_pending_gates
+        conn = AsyncMock()
+        conn.fetchrow = AsyncMock(side_effect=RuntimeError("DB blip"))
+        ctx = AsyncMock()
+        ctx.__aenter__ = AsyncMock(return_value=conn)
+        ctx.__aexit__ = AsyncMock(return_value=False)
+        pool = MagicMock()
+        pool.acquire = MagicMock(return_value=ctx)
+
+        assert await _post_has_pending_gates(pool, "post-1") is False
+
+
+# ---------------------------------------------------------------------------
+# _sync_published_post
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.unit
+class TestSyncPublishedPost:
+    """Cloud-DB sync after a publish — only fires on the local worker.
+
+    Coverage target: lines 142-154 of services/publish_service.py.
+    """
+
+    @pytest.mark.asyncio
+    @patch("services.publish_service._should_run_post_publish_hooks", return_value=False)
+    async def test_skips_when_not_running_local(self, _hooks):
+        from services.publish_service import _sync_published_post
+        # Should silently no-op — no exception, no work
+        await _sync_published_post("post-1")
+
+    @pytest.mark.asyncio
+    @patch("services.publish_service._should_run_post_publish_hooks", return_value=True)
+    async def test_pushes_to_cloud_when_local(self, _hooks):
+        from services.publish_service import _sync_published_post
+        sync_instance = AsyncMock()
+        sync_instance.push_post = AsyncMock(return_value=True)
+        sync_instance.__aenter__ = AsyncMock(return_value=sync_instance)
+        sync_instance.__aexit__ = AsyncMock(return_value=False)
+
+        sync_mod = MagicMock()
+        sync_mod.SyncService = MagicMock(return_value=sync_instance)
+
+        with patch.dict(sys.modules, {"services.sync_service": sync_mod}):
+            await _sync_published_post("post-xyz")
+
+        sync_instance.push_post.assert_awaited_once_with("post-xyz")
+
+    @pytest.mark.asyncio
+    @patch("services.publish_service._should_run_post_publish_hooks", return_value=True)
+    async def test_swallows_sync_exception(self, _hooks):
+        """Sync failure must NOT propagate — the post is already published locally."""
+        from services.publish_service import _sync_published_post
+
+        sync_mod = MagicMock()
+        sync_mod.SyncService = MagicMock(side_effect=RuntimeError("cloud unreachable"))
+
+        with patch.dict(sys.modules, {"services.sync_service": sync_mod}):
+            # Must not raise
+            await _sync_published_post("post-fail")
+
+    @pytest.mark.asyncio
+    @patch("services.publish_service._should_run_post_publish_hooks", return_value=True)
+    async def test_logs_warning_on_push_returns_false(self, _hooks):
+        """push_post returning False is logged but doesn't raise."""
+        from services.publish_service import _sync_published_post
+        sync_instance = AsyncMock()
+        sync_instance.push_post = AsyncMock(return_value=False)
+        sync_instance.__aenter__ = AsyncMock(return_value=sync_instance)
+        sync_instance.__aexit__ = AsyncMock(return_value=False)
+
+        sync_mod = MagicMock()
+        sync_mod.SyncService = MagicMock(return_value=sync_instance)
+
+        with patch.dict(sys.modules, {"services.sync_service": sync_mod}):
+            await _sync_published_post("post-fail")  # no raise
+
+
+# ---------------------------------------------------------------------------
+# _embed_published_post
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.unit
+class TestEmbedPublishedPost:
+    """pgvector embedding of a freshly-published post (RAG fodder).
+
+    Coverage target: lines 203-224 of services/publish_service.py.
+    """
+
+    @pytest.mark.asyncio
+    async def test_skips_when_embeddings_db_unavailable(self):
+        from services.publish_service import _embed_published_post
+        db = MagicMock()
+        db.embeddings = None
+        # Should no-op silently
+        await _embed_published_post(db, {"id": "p", "title": "t", "content": "c"})
+
+    @pytest.mark.asyncio
+    async def test_skips_when_ollama_provider_not_registered(self):
+        from services.publish_service import _embed_published_post
+        db = MagicMock()
+        db.embeddings = MagicMock()
+
+        registry_mod = MagicMock()
+        registry_mod.get_all_llm_providers = MagicMock(return_value=[])  # no ollama
+        embed_svc_mod = MagicMock()
+
+        with patch.dict(sys.modules, {
+            "plugins.registry": registry_mod,
+            "services.embedding_service": embed_svc_mod,
+        }):
+            await _embed_published_post(db, {"id": "p", "title": "t", "content": "c"})
+
+    @pytest.mark.asyncio
+    async def test_happy_path_embeds_post(self):
+        from services.publish_service import _embed_published_post
+        db = MagicMock()
+        db.embeddings = MagicMock()
+
+        ollama_provider = MagicMock()
+        ollama_provider.name = "ollama_native"
+        registry_mod = MagicMock()
+        registry_mod.get_all_llm_providers = MagicMock(return_value=[ollama_provider])
+
+        embed_instance = MagicMock()
+        embed_instance.embed_post = AsyncMock()
+        embed_svc_mod = MagicMock()
+        embed_svc_mod.EmbeddingService = MagicMock(return_value=embed_instance)
+
+        post = {"id": "p1", "title": "Title", "content": "body"}
+        with patch.dict(sys.modules, {
+            "plugins.registry": registry_mod,
+            "services.embedding_service": embed_svc_mod,
+        }):
+            await _embed_published_post(db, post)
+
+        embed_instance.embed_post.assert_awaited_once_with(post)
+
+    @pytest.mark.asyncio
+    async def test_swallows_embedding_exception(self):
+        """Embedding failure is non-fatal — the published post is already live."""
+        from services.publish_service import _embed_published_post
+        db = MagicMock()
+        db.embeddings = MagicMock()
+
+        registry_mod = MagicMock()
+        registry_mod.get_all_llm_providers = MagicMock(side_effect=RuntimeError("registry boom"))
+        embed_svc_mod = MagicMock()
+
+        with patch.dict(sys.modules, {
+            "plugins.registry": registry_mod,
+            "services.embedding_service": embed_svc_mod,
+        }):
+            # Must not raise
+            await _embed_published_post(db, {"id": "p", "title": "t", "content": "c"})
+
+
+# ---------------------------------------------------------------------------
+# Gate-deferral branch in publish_post_from_task (#24)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.unit
+class TestPublishGateDeferral:
+    """When the post has pending approval gates, distribution hooks
+    (social/devto/podcast/video/short/RSS/ISR/static-export) are skipped.
+
+    Coverage target: branches around line 685+ in publish_post_from_task.
+    """
+
+    @pytest.mark.asyncio
+    @patch("services.publish_service._post_has_pending_gates", new_callable=AsyncMock, return_value=True)
+    @patch("services.publish_service._should_run_post_publish_hooks", return_value=True)
+    @patch("services.publish_service._ping_search_engines", new_callable=AsyncMock)
+    @patch("services.publish_service._calculate_scheduled_publish_time", new_callable=AsyncMock, return_value=None)
+    async def test_pending_gates_skips_devto_social_isr(
+        self, _sched, _ping, _hooks, mock_gates,
+    ):
+        """When gates are pending, social + devto + ISR + static-export are NOT fired."""
+        db = _make_db()
+        task = _make_task()
+
+        # Devto module — track whether the service was instantiated
+        devto_instance = AsyncMock()
+        devto_instance.cross_post_by_post_id = AsyncMock()
+        devto_mod = MagicMock()
+        devto_mod.DevToCrossPostService = MagicMock(return_value=devto_instance)
+
+        # Social module — track the call
+        social_mod = MagicMock()
+        social_mod.generate_and_distribute_social_posts = AsyncMock()
+
+        # Reval module
+        reval_mod = MagicMock()
+        reval_mod.trigger_isr_revalidate = AsyncMock(return_value=True)
+
+        with _LazyImportContext(overrides={
+            "services.devto_service": devto_mod,
+            "services.social_poster": social_mod,
+            "services.revalidation_service": reval_mod,
+        }):
+            result = await publish_post_from_task(
+                db_service=db, task=task, task_id="tid-gated",
+                queue_social=True, trigger_revalidation=True,
+            )
+
+        assert result.success is True
+        # NEITHER distribution path should have been triggered
+        social_mod.generate_and_distribute_social_posts.assert_not_called()
+        devto_mod.DevToCrossPostService.assert_not_called()
+        reval_mod.trigger_isr_revalidate.assert_not_called()
+        # ISR result reflects the deferral
+        assert result.revalidation_success is False
+
+
+# ---------------------------------------------------------------------------
+# fire_post_distribution_hooks — gate-engine re-trigger
+# ---------------------------------------------------------------------------
+
+
+def _make_post_row(
+    *, post_id="post-1", title="My Title", slug="my-title",
+    content="body", excerpt="excerpt", keywords="ai,ml",
+    media: list[str] | None = None,
+):
+    return {
+        "id": post_id,
+        "title": title,
+        "slug": slug,
+        "content": content,
+        "excerpt": excerpt,
+        "seo_keywords": keywords,
+        "media_to_generate": media or [],
+    }
+
+
+def _make_pool_for_fire(post_row, pending_gates: bool = False, status_flip: bool = True):
+    """Build a pool that:
+    - First acquire(): _post_has_pending_gates query → returns 1 row if pending_gates else None
+    - Second acquire(): SELECT post by id → returns post_row
+    - Third acquire(): UPDATE posts SET status='published' → returns 'UPDATE 1' or 'UPDATE 0'
+      AND in the same conn.transaction(), a second execute for the
+      pipeline_tasks status sync (2026-05-28 fix).
+    """
+    # Connections for each acquire() — same conn instance, but separate
+    # fetchrow / execute return values per call.
+    conn = AsyncMock()
+    pending_value = {"?column?": 1} if pending_gates else None
+    conn.fetchrow = AsyncMock(side_effect=[pending_value, post_row])
+    # The status-flip UPDATE returns "UPDATE 1"/"UPDATE 0" depending on
+    # whether the row was at awaiting_gates. The pipeline_tasks sync
+    # UPDATE inside the same transaction returns a benign default — the
+    # caller only inspects the first execute's return value.
+    conn.execute = AsyncMock(return_value="UPDATE 1" if status_flip else "UPDATE 0")
+    # 2026-05-28: fire_post_distribution_hooks wraps the status flip in
+    # ``async with conn.transaction()`` to atomically sync
+    # pipeline_tasks.status. The mock must yield a real async context
+    # manager so the publisher doesn't crash entering it.
+    txn_cm = MagicMock()
+    txn_cm.__aenter__ = AsyncMock(return_value=conn)
+    txn_cm.__aexit__ = AsyncMock(return_value=False)
+    conn.transaction = MagicMock(return_value=txn_cm)
+
+    ctx = AsyncMock()
+    ctx.__aenter__ = AsyncMock(return_value=conn)
+    ctx.__aexit__ = AsyncMock(return_value=False)
+    pool = MagicMock()
+    pool.acquire = MagicMock(return_value=ctx)
+    return pool, conn
+
+
+@pytest.mark.unit
+class TestFirePostDistributionHooks:
+    """fire_post_distribution_hooks re-fires distribution when approval gates clear.
+
+    Coverage target: lines 1051-1236 (the entire function).
+    """
+
+    @pytest.mark.asyncio
+    async def test_refuses_when_gates_still_pending(self):
+        from services.publish_service import fire_post_distribution_hooks
+        # Pool returns a pending row → refusal
+        post_row = _make_post_row()
+        pool, _conn = _make_pool_for_fire(post_row, pending_gates=True)
+        db = MagicMock()
+        db.pool = pool
+        db.cloud_pool = None
+
+        result = await fire_post_distribution_hooks(db, "post-1")
+        assert result == {"fired": False, "reason": "pending_gates"}
+
+    @pytest.mark.asyncio
+    async def test_returns_post_not_found_when_select_returns_none(self):
+        from services.publish_service import fire_post_distribution_hooks
+        # First fetchrow (pending) → None, second (post lookup) → None
+        conn = AsyncMock()
+        conn.fetchrow = AsyncMock(side_effect=[None, None])
+        ctx = AsyncMock()
+        ctx.__aenter__ = AsyncMock(return_value=conn)
+        ctx.__aexit__ = AsyncMock(return_value=False)
+        pool = MagicMock()
+        pool.acquire = MagicMock(return_value=ctx)
+
+        db = MagicMock()
+        db.pool = pool
+        db.cloud_pool = None
+
+        result = await fire_post_distribution_hooks(db, "ghost-post")
+        assert result == {"fired": False, "reason": "post_not_found"}
+
+    @pytest.mark.asyncio
+    @patch("services.publish_service._should_run_post_publish_hooks", return_value=False)
+    async def test_happy_path_flips_status_and_fires_social_devto(self, _hooks):
+        from services.publish_service import fire_post_distribution_hooks
+        post_row = _make_post_row()
+        pool, _conn = _make_pool_for_fire(post_row, pending_gates=False, status_flip=True)
+        db = MagicMock()
+        db.pool = pool
+        db.cloud_pool = None
+
+        # All the lazy imports
+        social_mod = MagicMock()
+        social_mod.generate_and_distribute_social_posts = AsyncMock()
+        devto_instance = AsyncMock()
+        devto_instance.cross_post_by_post_id = AsyncMock()
+        devto_mod = MagicMock()
+        devto_mod.DevToCrossPostService = MagicMock(return_value=devto_instance)
+        export_mod = MagicMock()
+        export_mod.export_post = AsyncMock()
+        reval_mod = MagicMock()
+        reval_mod.trigger_isr_revalidate = AsyncMock(return_value=True)
+
+        with patch.dict(sys.modules, {
+            "services.social_poster": social_mod,
+            "services.devto_service": devto_mod,
+            "services.static_export_service": export_mod,
+            "services.revalidation_service": reval_mod,
+        }):
+            result = await fire_post_distribution_hooks(db, "post-1")
+
+        assert result["fired"] is True
+        assert result["status_flipped"] is True
+        assert "social" in result["hooks"]
+        assert "devto" in result["hooks"]
+        assert "static_export" in result["hooks"]
+        assert "isr_revalidate" in result["hooks"]
+        # search_engines hook also fires (uses site_config.require)
+        assert "search_engines" in result["hooks"]
+
+    @pytest.mark.asyncio
+    @patch("services.publish_service._should_run_post_publish_hooks", return_value=False)
+    async def test_no_status_flip_when_post_already_published(self, _hooks):
+        """If the UPDATE returns 'UPDATE 0' (post not in awaiting_gates),
+        status_flipped is NOT in the response and static_export/ISR don't fire
+        (since they're inside the UPDATE-1 branch)."""
+        from services.publish_service import fire_post_distribution_hooks
+        post_row = _make_post_row()
+        pool, _conn = _make_pool_for_fire(post_row, pending_gates=False, status_flip=False)
+        db = MagicMock()
+        db.pool = pool
+        db.cloud_pool = None
+
+        social_mod = MagicMock()
+        social_mod.generate_and_distribute_social_posts = AsyncMock()
+        devto_mod = MagicMock()
+        devto_mod.DevToCrossPostService = MagicMock(return_value=AsyncMock(
+            cross_post_by_post_id=AsyncMock(),
+        ))
+
+        with patch.dict(sys.modules, {
+            "services.social_poster": social_mod,
+            "services.devto_service": devto_mod,
+        }):
+            result = await fire_post_distribution_hooks(db, "post-1")
+
+        assert result["fired"] is True
+        assert "status_flipped" not in result
+        assert "static_export" not in result["hooks"]
+        assert "isr_revalidate" not in result["hooks"]
+        # social + devto still fire — they're outside the UPDATE-1 branch
+        assert "social" in result["hooks"]
+        assert "devto" in result["hooks"]
+
+    @pytest.mark.asyncio
+    @patch("services.publish_service._should_run_post_publish_hooks", return_value=True)
+    async def test_fires_podcast_video_short_only_when_in_media_list(self, _hooks):
+        """Per-medium hooks only fire for media that is in media_to_generate."""
+        from services.publish_service import fire_post_distribution_hooks
+
+        # Only podcast + short — NOT video
+        post_row = _make_post_row(media=["podcast", "short"])
+        pool, _conn = _make_pool_for_fire(post_row, pending_gates=False, status_flip=False)
+        db = MagicMock()
+        db.pool = pool
+        db.cloud_pool = None
+
+        social_mod = MagicMock()
+        social_mod.generate_and_distribute_social_posts = AsyncMock()
+        devto_mod = MagicMock()
+        devto_mod.DevToCrossPostService = MagicMock(return_value=AsyncMock(
+            cross_post_by_post_id=AsyncMock(),
+        ))
+        podcast_mod = MagicMock()
+        podcast_mod.generate_podcast_episode = AsyncMock()
+        video_mod = MagicMock()
+        video_mod.generate_video_episode = AsyncMock()
+        video_mod.generate_short_video_for_post = AsyncMock()
+
+        with patch.dict(sys.modules, {
+            "services.social_poster": social_mod,
+            "services.devto_service": devto_mod,
+            "services.podcast_service": podcast_mod,
+            "services.video_service": video_mod,
+        }):
+            result = await fire_post_distribution_hooks(db, "post-1")
+
+        assert "podcast" in result["hooks"]
+        assert "short" in result["hooks"]
+        assert "video" not in result["hooks"]
+
+    @pytest.mark.asyncio
+    @patch("services.publish_service._should_run_post_publish_hooks", return_value=False)
+    async def test_swallows_individual_hook_failures(self, _hooks):
+        """Each hook is wrapped in try/except — one failure doesn't kill the rest."""
+        from services.publish_service import fire_post_distribution_hooks
+        post_row = _make_post_row()
+        pool, _conn = _make_pool_for_fire(post_row, pending_gates=False, status_flip=False)
+        db = MagicMock()
+        db.pool = pool
+        db.cloud_pool = None
+
+        # Social raises, devto succeeds — overall result still fired=True,
+        # devto still in hooks, social NOT in hooks.
+        social_mod = MagicMock()
+        social_mod.generate_and_distribute_social_posts = MagicMock(
+            side_effect=RuntimeError("social import busted"),
+        )
+        devto_mod = MagicMock()
+        devto_mod.DevToCrossPostService = MagicMock(return_value=AsyncMock(
+            cross_post_by_post_id=AsyncMock(),
+        ))
+
+        with patch.dict(sys.modules, {
+            "services.social_poster": social_mod,
+            "services.devto_service": devto_mod,
+        }):
+            result = await fire_post_distribution_hooks(db, "post-1")
+
+        assert result["fired"] is True
+        assert "social" not in result["hooks"]
+        assert "devto" in result["hooks"]
+
+    @pytest.mark.asyncio
+    @patch("services.publish_service._should_run_post_publish_hooks", return_value=False)
+    async def test_uses_cloud_pool_when_present(self, _hooks):
+        """If db_service has a cloud_pool, that's the pool used (not db.pool)."""
+        from services.publish_service import fire_post_distribution_hooks
+        post_row = _make_post_row()
+        cloud_pool, _conn = _make_pool_for_fire(post_row, pending_gates=False)
+
+        # local pool — should NEVER be acquired
+        local_pool = MagicMock()
+        local_pool.acquire = MagicMock(side_effect=AssertionError("should use cloud_pool"))
+
+        db = MagicMock()
+        db.pool = local_pool
+        db.cloud_pool = cloud_pool
+
+        social_mod = MagicMock()
+        social_mod.generate_and_distribute_social_posts = AsyncMock()
+        devto_mod = MagicMock()
+        devto_mod.DevToCrossPostService = MagicMock(return_value=AsyncMock(
+            cross_post_by_post_id=AsyncMock(),
+        ))
+
+        with patch.dict(sys.modules, {
+            "services.social_poster": social_mod,
+            "services.devto_service": devto_mod,
+        }):
+            result = await fire_post_distribution_hooks(db, "post-1")
+
+        assert result["fired"] is True
+
+
+# ---------------------------------------------------------------------------
+# _ping_search_engines — empty-key/empty-url skip branches (#198)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.unit
+class TestPingSearchEnginesEmptyConfig:
+    """Lines 169-198: when site_config returns '' for the ping URLs the
+    function skips that ping entirely."""
+
+    @pytest.mark.asyncio
+    async def test_empty_indexnow_url_skips_indexnow(self):
+        """indexnow_ping_url='' → IndexNow ping is skipped."""
+        from services.publish_service import _ping_search_engines
+
+        sc = MagicMock()
+        # IndexNow disabled, sitemap ping disabled too
+        sc.get = MagicMock(side_effect=lambda k, default="": "" if "indexnow" in k or "sitemap" in k else default)
+        # indexnow_key is is_secret=true since the 2026-05-12 hotfix —
+        # _ping_search_engines now awaits get_secret() for it. Mock as
+        # AsyncMock so the await resolves to '' (key absent → ping skipped).
+        sc.get_secret = AsyncMock(return_value="")
+
+        with patch("services.publish_service.site_config", sc):
+            mock_client = AsyncMock()
+            mock_client.get = AsyncMock()
+            with patch("httpx.AsyncClient") as mock_cls:
+                mock_cls.return_value.__aenter__ = AsyncMock(return_value=mock_client)
+                mock_cls.return_value.__aexit__ = AsyncMock(return_value=False)
+
+                await _ping_search_engines("https://gladlabs.io", "https://gladlabs.io/posts/test")
+
+        # Both pings were skipped → no GET calls
+        mock_client.get.assert_not_called()
+
+
+@pytest.mark.unit
+class TestMediaSpawnRespectsPolicy:
+    """Pins the contract that closes finding #196.
+
+    Pre-fix: ``publish_post_from_task`` sections 11b/c/d (podcast,
+    video, short) spawned background tasks for every non-gated,
+    non-draft publish — regardless of the post's
+    ``media_to_generate`` array. dev_diary posts (policy: ``[]``)
+    still got podcasts + videos kicked off, wasting GPU + creating
+    drift the reconciliation job then complained about.
+
+    Post-fix: each section checks the per-type policy. A post whose
+    array doesn't opt in to a media type doesn't spawn it.
+    """
+
+    @pytest.mark.asyncio
+    @patch("services.static_export_service.export_post", new_callable=AsyncMock)
+    @patch("services.publish_service._post_has_pending_gates", new_callable=AsyncMock, return_value=False)
+    @patch("services.publish_service._should_run_post_publish_hooks", return_value=True)
+    @patch("services.publish_service._ping_search_engines", new_callable=AsyncMock)
+    @patch("services.publish_service._calculate_scheduled_publish_time", new_callable=AsyncMock, return_value=None)
+    @patch("services.publish_service._spawn_background")
+    @patch("services.podcast_service.generate_podcast_episode", new_callable=AsyncMock)
+    @patch("services.video_service.generate_video_episode", new_callable=AsyncMock)
+    @patch("services.video_service.generate_short_video_for_post", new_callable=AsyncMock)
+    async def test_dev_diary_post_skips_all_media_spawns(
+        self,
+        mock_short, mock_video, mock_podcast, mock_spawn,
+        mock_sched, mock_ping, mock_hooks, mock_export, mock_gates,
+    ):
+        """A dev_diary task (niche_slug='dev_diary') should produce a
+        post whose policy is ``[]`` (per niche seed) and trigger NO
+        podcast / video / short spawns at publish time."""
+        db = _make_db()
+        task = _make_task(
+            topic="What we shipped",
+            content="# Daily diary\n\nSome work today.",
+        )
+        task["niche_slug"] = "dev_diary"
+        # Simulate the niches lookup returning an empty array.
+        # publish_service hits db_service.pool.acquire().fetchrow — the
+        # _make_db helper builds a db with a pool that returns whatever
+        # the niches lookup needs. Patch the niches lookup directly so
+        # the test stays self-contained.
+        async def _fake_niche_fetchrow(query, *args):
+            if "FROM niches" in query:
+                return {"default_media_to_generate": []}
+            return {"value": "https://test.example", "is_secret": False}
+        db.pool.acquire().__aenter__.return_value.fetchrow.side_effect = _fake_niche_fetchrow
+
+        with _LazyImportContext():
+            result = await publish_post_from_task(
+                db_service=db,
+                task=task,
+                task_id="dev-diary-task-id",
+                publisher="test-user",
+                trigger_revalidation=False,
+                queue_social=False,
+            )
+
+        assert result.success is True
+        # The post was created with empty media_to_generate.
+        post_data = db.create_post.call_args[0][0]
+        assert post_data["media_to_generate"] == []
+
+        # None of the media services should have been called.
+        mock_podcast.assert_not_called()
+        mock_video.assert_not_called()
+        mock_short.assert_not_called()
+        # _spawn_background may have been called for other things
+        # (ping_search_engines etc) but NOT with podcast/video/short
+        # task names.
+        spawn_names = [
+            c.kwargs.get("name", "")
+            for c in mock_spawn.call_args_list
+        ]
+        for nm in spawn_names:
+            assert "podcast_episode" not in nm
+            assert "video_episode" not in nm
+            assert "short_video" not in nm
+
+    @pytest.mark.asyncio
+    @patch("services.publish_service._post_has_pending_gates", new_callable=AsyncMock, return_value=False)
+    @patch("services.static_export_service.export_post", new_callable=AsyncMock)
+    @patch("services.publish_service._should_run_post_publish_hooks", return_value=True)
+    @patch("services.publish_service._ping_search_engines", new_callable=AsyncMock)
+    @patch("services.publish_service._calculate_scheduled_publish_time", new_callable=AsyncMock, return_value=None)
+    @patch("services.publish_service._spawn_background")
+    async def test_glad_labs_post_spawns_all_three_media(
+        self, mock_spawn, mock_sched, mock_ping, mock_hooks, mock_export, mock_gates,
+    ):
+        """Glad-labs niche policy is ``{podcast,video,video_short}`` —
+        all three sections must fire."""
+        db = _make_db()
+        task = _make_task(
+            topic="AI Revolution",
+            content="# Great title\n\nBody.",
+        )
+        task["niche_slug"] = "glad-labs"
+
+        async def _fake_niche_fetchrow(query, *args):
+            if "FROM niches" in query:
+                return {
+                    "default_media_to_generate": [
+                        "podcast", "video", "video_short",
+                    ],
+                }
+            return {"value": "https://test.example", "is_secret": False}
+        db.pool.acquire().__aenter__.return_value.fetchrow.side_effect = _fake_niche_fetchrow
+
+        with _LazyImportContext():
+            result = await publish_post_from_task(
+                db_service=db,
+                task=task,
+                task_id="glad-labs-task-id",
+                publisher="test-user",
+                trigger_revalidation=False,
+                queue_social=False,
+            )
+
+        assert result.success is True
+        post_data = db.create_post.call_args[0][0]
+        assert set(post_data["media_to_generate"]) == {
+            "podcast", "video", "video_short",
+        }
+
+        # All three spawn paths fired.
+        spawn_names = [
+            c.kwargs.get("name", "")
+            for c in mock_spawn.call_args_list
+        ]
+        joined = " ".join(spawn_names)
+        assert "podcast_episode" in joined
+        assert "video_episode" in joined
+        assert "short_video" in joined

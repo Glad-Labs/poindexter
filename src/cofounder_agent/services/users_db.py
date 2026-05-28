@@ -9,7 +9,7 @@ Handles all user-related database operations including:
 
 import json
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional
+from typing import Any
 from uuid import uuid4
 
 from asyncpg import Pool
@@ -322,7 +322,7 @@ class UsersDatabase(DatabaseServiceMixin):
             async with self.pool.acquire() as conn:
                 result = await conn.execute(sql, *params)
                 # Result is a string like "DELETE 1"
-                return "1" in result or "1" == result
+                return "1" in result or result == "1"
         except Exception as e:
             logger.error(
                 "[unlink_oauth_account] Error unlinking OAuth account for user_id=%s, provider=%s: %s",

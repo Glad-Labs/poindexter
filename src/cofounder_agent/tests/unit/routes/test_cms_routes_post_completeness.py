@@ -15,6 +15,7 @@ GET /api/posts/{slug} is complete enough to render a fully-featured blog post.
 """
 
 from datetime import datetime, timezone
+from importlib.util import find_spec
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -28,7 +29,8 @@ from routes.cms_routes import (
     map_featured_image_to_coverimage,
     router,
 )
-from tests.unit.routes.conftest import TEST_USER
+
+HAS_MARKDOWN = find_spec("markdown") is not None
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -123,13 +125,6 @@ SAMPLE_CATEGORY_ROW = {
 # Unit tests: convert_markdown_to_html
 # ---------------------------------------------------------------------------
 
-
-try:
-    import markdown as _md_check
-
-    HAS_MARKDOWN = True
-except ImportError:
-    HAS_MARKDOWN = False
 
 _skip_no_markdown = pytest.mark.skipif(
     not HAS_MARKDOWN, reason="python-markdown not installed in test env"
@@ -257,11 +252,12 @@ class TestExcerptGeneration:
         assert "(" not in excerpt
         assert ")" not in excerpt
 
-    def test_preserves_bold_formatting(self):
-        """Excerpt keeps markdown bold for frontend rendering."""
+    def test_strips_bold_formatting(self):
+        """Excerpt strips markdown bold to plain text."""
         content = "This is **important** content for readers."
         excerpt = generate_excerpt_from_content(content)
-        assert "**important**" in excerpt
+        assert "important" in excerpt
+        assert "**" not in excerpt
 
 
 # ---------------------------------------------------------------------------
@@ -455,7 +451,8 @@ class TestGetPostBySlugCompleteness:
         post = data["data"]
         for field in ("published_at", "created_at", "updated_at"):
             val = post[field]
-            assert val is not None and "T" in val, f"{field} not ISO formatted: {val}"
+            assert val is not None, f"{field} is None"
+            assert "T" in val, f"{field} not ISO formatted: {val}"
 
     def test_tags_gracefully_empty_on_error(self):
         """If tags query fails, tags should be empty list, not error."""

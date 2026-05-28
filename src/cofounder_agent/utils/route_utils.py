@@ -19,11 +19,25 @@ This eliminates the duplicate pattern of:
 Found in: content_routes, task_routes, subtask_routes, bulk_task_routes, settings_routes
 """
 
-from typing import Any, Optional
+from typing import Any
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 
 from services.logger_config import get_logger
+from services.site_config import SiteConfig
+
+# Lifespan-bound SiteConfig; main.py wires this via set_site_config().
+# Defaults to a fresh env-fallback instance until the lifespan setter
+# fires. Tests can either patch this attribute directly or call
+# ``set_site_config()`` for explicit wiring.
+site_config: SiteConfig = SiteConfig()
+
+
+def set_site_config(sc: SiteConfig) -> None:
+    """Wire the lifespan-bound SiteConfig instance for this module."""
+    global site_config
+    site_config = sc
+
 
 logger = get_logger(__name__)
 # ============================================================================
@@ -42,7 +56,6 @@ class ServiceContainer:
         # In main.py during startup
         services = ServiceContainer()
         services.set_database(db_service)
-        services.set_orchestrator(orchestrator)
 
         # In route files
         @app.get("/tasks")
@@ -55,14 +68,7 @@ class ServiceContainer:
     def __init__(self):
         """Initialize service container with None values"""
         self._database_service = None
-        self._orchestrator = None
-        self._task_executor = None
-        self._intelligent_orchestrator = None
-        self._workflow_history = None
-        self._workflow_engine = None
         self._redis_cache = None
-        self._custom_workflows_service = None
-        self._template_execution_service = None
         self._additional_services = {}
 
     def set_database(self, service: Any) -> None:
@@ -70,45 +76,10 @@ class ServiceContainer:
         self._database_service = service
         logger.info("Database service registered with ServiceContainer")
 
-    def set_orchestrator(self, service: Any) -> None:
-        """Set the orchestrator service"""
-        self._orchestrator = service
-        logger.info("Orchestrator service registered with ServiceContainer")
-
-    def set_task_executor(self, service: Any) -> None:
-        """Set the task executor service"""
-        self._task_executor = service
-        logger.info("Task executor service registered with ServiceContainer")
-
-    def set_intelligent_orchestrator(self, service: Any) -> None:
-        """Set the intelligent orchestrator service"""
-        self._intelligent_orchestrator = service
-        logger.info("Intelligent orchestrator service registered with ServiceContainer")
-
-    def set_workflow_history(self, service: Any) -> None:
-        """Set the workflow history service"""
-        self._workflow_history = service
-        logger.info("Workflow history service registered with ServiceContainer")
-
-    def set_workflow_engine(self, service: Any) -> None:
-        """Set the workflow engine service"""
-        self._workflow_engine = service
-        logger.info("Workflow engine service registered with ServiceContainer")
-
     def set_redis_cache(self, service: Any) -> None:
         """Set the Redis cache service"""
         self._redis_cache = service
         logger.info("Redis cache service registered with ServiceContainer")
-
-    def set_custom_workflows_service(self, service: Any) -> None:
-        """Set the custom workflows service"""
-        self._custom_workflows_service = service
-        logger.info("Custom workflows service registered with ServiceContainer")
-
-    def set_template_execution_service(self, service: Any) -> None:
-        """Set the template execution service"""
-        self._template_execution_service = service
-        logger.info("Template execution service registered with ServiceContainer")
 
     def set_service(self, name: str, service: Any) -> None:
         """Set an arbitrary service by name"""
@@ -119,37 +90,9 @@ class ServiceContainer:
         """Get the database service"""
         return self._database_service
 
-    def get_orchestrator(self) -> Any | None:
-        """Get the orchestrator service"""
-        return self._orchestrator
-
-    def get_task_executor(self) -> Any | None:
-        """Get the task executor service"""
-        return self._task_executor
-
-    def get_intelligent_orchestrator(self) -> Any | None:
-        """Get the intelligent orchestrator service"""
-        return self._intelligent_orchestrator
-
-    def get_workflow_history(self) -> Any | None:
-        """Get the workflow history service"""
-        return self._workflow_history
-
-    def get_workflow_engine(self) -> Any | None:
-        """Get the workflow engine service"""
-        return self._workflow_engine
-
     def get_redis_cache(self) -> Any | None:
         """Get the Redis cache service"""
         return self._redis_cache
-
-    def get_custom_workflows_service(self) -> Any | None:
-        """Get the custom workflows service"""
-        return self._custom_workflows_service
-
-    def get_template_execution_service(self) -> Any | None:
-        """Get the template execution service"""
-        return self._template_execution_service
 
     def get_service(self, name: str) -> Any | None:
         """Get an arbitrary service by name"""
@@ -159,14 +102,7 @@ class ServiceContainer:
         """Get all registered services"""
         return {
             "database": self._database_service,
-            "orchestrator": self._orchestrator,
-            "task_executor": self._task_executor,
-            "intelligent_orchestrator": self._intelligent_orchestrator,
-            "workflow_history": self._workflow_history,
-            "workflow_engine": self._workflow_engine,
             "redis_cache": self._redis_cache,
-            "custom_workflows_service": self._custom_workflows_service,
-            "template_execution_service": self._template_execution_service,
             **self._additional_services,
         }
 
@@ -222,20 +158,32 @@ def get_database_dependency() -> Any:
     return db
 
 
-def get_orchestrator_dependency() -> Any:
-    """FastAPI dependency for orchestrator service"""
-    orchestrator = _services.get_orchestrator()
-    if orchestrator is None:
-        raise RuntimeError("Orchestrator not initialized")
-    return orchestrator
+def get_site_config_dependency(request: Request) -> Any:
+    """FastAPI dependency that returns the lifespan-bound SiteConfig.
 
+    Phase H (#242) is migrating every caller from the module-level
+    ``services.site_config.site_config`` singleton to this DI pattern.
+    The singleton still exists in parallel during the transition; this
+    function returns the SAME instance (attached to ``app.state`` in
+    main.py's lifespan), so routes that switch to ``Depends()`` behave
+    identically to ones still importing directly.
 
-def get_task_executor_dependency() -> Any:
-    """FastAPI dependency for task executor service"""
-    executor = _services.get_task_executor()
-    if executor is None:
-        raise RuntimeError("Task executor not initialized")
-    return executor
+    Usage::
+
+        from fastapi import Depends
+        from utils.route_utils import get_site_config_dependency
+
+        @router.get("/foo")
+        async def handler(cfg = Depends(get_site_config_dependency)):
+            site_url = cfg.require("site_url")
+    """
+    sc = getattr(request.app.state, "site_config", None)
+    if sc is None:
+        # Fallback during transition — the module singleton is still
+        # loaded and usable. Once every caller uses Depends(), lifespan
+        # is the sole construction site and this branch goes away.
+        return site_config
+    return sc
 
 
 def get_enhanced_status_change_service() -> Any:
@@ -255,30 +203,6 @@ def get_enhanced_status_change_service() -> Any:
     return EnhancedStatusChangeService(task_db)
 
 
-def get_intelligent_orchestrator_dependency() -> Any:
-    """FastAPI dependency for intelligent orchestrator service"""
-    io = _services.get_intelligent_orchestrator()
-    if io is None:
-        raise RuntimeError("Intelligent orchestrator not initialized")
-    return io
-
-
-def get_workflow_history_dependency() -> Any:
-    """FastAPI dependency for workflow history service"""
-    wh = _services.get_workflow_history()
-    if wh is None:
-        raise RuntimeError("Workflow history service not initialized")
-    return wh
-
-
-def get_workflow_engine_dependency() -> Any:
-    """FastAPI dependency for workflow engine service"""
-    engine = _services.get_workflow_engine()
-    if engine is None:
-        raise RuntimeError("Workflow engine service not initialized")
-    return engine
-
-
 def get_redis_cache_dependency() -> Any:
     """FastAPI dependency for Redis cache service"""
     cache = _services.get_redis_cache()
@@ -290,32 +214,6 @@ def get_redis_cache_dependency() -> Any:
 def get_redis_cache_optional() -> Any:
     """FastAPI dependency for Redis cache service (optional, returns None if not initialized)"""
     return _services.get_redis_cache()
-
-
-def get_custom_workflows_service_dependency() -> Any:
-    """FastAPI dependency for custom workflows service"""
-    service = _services.get_custom_workflows_service()
-    if service is None:
-        raise RuntimeError("Custom workflows service not initialized")
-    return service
-
-
-def get_custom_workflows_service_optional() -> Any:
-    """FastAPI dependency for custom workflows service (optional, returns None if not initialized)"""
-    return _services.get_custom_workflows_service()
-
-
-def get_template_execution_service_dependency() -> Any:
-    """FastAPI dependency for template execution service"""
-    service = _services.get_template_execution_service()
-    if service is None:
-        raise RuntimeError("Template execution service not initialized")
-    return service
-
-
-def get_template_execution_service_optional() -> Any:
-    """FastAPI dependency for template execution service (optional, returns None if not initialized)"""
-    return _services.get_template_execution_service()
 
 
 def get_service_dependency(service_name: str) -> Any:
@@ -356,13 +254,7 @@ def register_legacy_db_service(service: Any) -> None:
 def initialize_services(
     app: FastAPI,
     database_service: Any = None,
-    orchestrator: Any = None,
-    task_executor: Any = None,
-    intelligent_orchestrator: Any = None,
-    workflow_history: Any = None,
     redis_cache: Any = None,
-    custom_workflows_service: Any = None,
-    template_execution_service: Any = None,
     **additional_services,
 ) -> ServiceContainer:
     """
@@ -373,13 +265,7 @@ def initialize_services(
     Args:
         app: FastAPI application instance
         database_service: Database service instance
-        orchestrator: Orchestrator instance
-        task_executor: Task executor instance
-        intelligent_orchestrator: Intelligent orchestrator instance
-        workflow_history: Workflow history service instance
         redis_cache: Redis cache service instance
-        custom_workflows_service: Custom workflows service instance
-        template_execution_service: Template execution service instance
         **additional_services: Any additional services to register
 
     Returns:
@@ -393,38 +279,14 @@ def initialize_services(
         initialize_services(
             app,
             database_service=services['database'],
-            orchestrator=services['orchestrator'],
-            task_executor=services['task_executor'],
-            intelligent_orchestrator=services['intelligent_orchestrator'],
-            workflow_history=services['workflow_history'],
             redis_cache=services['redis_cache'],
-            custom_workflows_service=services['custom_workflows_service'],
-            template_execution_service=services['template_execution_service']
         )
     """
     if database_service:
         _services.set_database(database_service)
 
-    if orchestrator:
-        _services.set_orchestrator(orchestrator)
-
-    if task_executor:
-        _services.set_task_executor(task_executor)
-
-    if intelligent_orchestrator:
-        _services.set_intelligent_orchestrator(intelligent_orchestrator)
-
-    if workflow_history:
-        _services.set_workflow_history(workflow_history)
-
     if redis_cache:
         _services.set_redis_cache(redis_cache)
-
-    if custom_workflows_service:
-        _services.set_custom_workflows_service(custom_workflows_service)
-
-    if template_execution_service:
-        _services.set_template_execution_service(template_execution_service)
 
     # Register additional services
     for name, service in additional_services.items():
@@ -453,11 +315,11 @@ In main.py:
 
 In task_routes.py:
     db_service = None
-    
+
     def set_db_service(service: DatabaseService):
         global db_service
         db_service = service
-    
+
     @app.get("/tasks")
     async def list_tasks():
         tasks = await db_service.tasks.get_all_tasks(limit=100)
@@ -476,17 +338,16 @@ NEW PATTERN 1 (Using global service function):
 
 In main.py:
     from utils.route_utils import initialize_services
-    
+
     services = await startup_manager.initialize_all_services()
     initialize_services(
         app,
         database_service=services['database'],
-        task_executor=services['task_executor']
     )
 
 In task_routes.py:
     from utils.route_utils import get_services
-    
+
     @app.get("/tasks")
     async def list_tasks():
         db = get_services().get_database()
@@ -505,13 +366,13 @@ NEW PATTERN 2 (Using FastAPI Depends):
 
 In main.py:
     from utils.route_utils import initialize_services
-    
+
     services = await startup_manager.initialize_all_services()
     initialize_services(app, database_service=services['database'])
 
 In task_routes.py:
     from utils.route_utils import get_database_dependency
-    
+
     @app.get("/tasks")
     async def list_tasks(db = Depends(get_database_dependency)):
         tasks = await db.tasks.get_all_tasks(limit=100)
@@ -533,7 +394,7 @@ In main.py:
 
 In task_routes.py:
     from utils.route_utils import get_db_from_request
-    
+
     @app.get("/tasks")
     async def list_tasks(request: Request):
         db = get_db_from_request(request)

@@ -8,7 +8,7 @@ Handles all writing sample operations including:
 """
 
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional
+from typing import Any
 
 from asyncpg import Pool
 
@@ -70,11 +70,11 @@ class WritingStyleDatabase(DatabaseServiceMixin):
                 row = await conn.fetchrow(
                     """
                     INSERT INTO writing_samples (
-                        user_id, title, description, content, 
+                        user_id, title, description, content,
                         is_active, word_count, char_count, created_at, updated_at
                     )
                     VALUES ($1, $2, $3, $4, $5, $6, $7, NOW(), NOW())
-                    RETURNING id, user_id, title, description, content, is_active, 
+                    RETURNING id, user_id, title, description, content, is_active,
                               word_count, char_count, created_at, updated_at
                     """,
                     user_id,
@@ -92,7 +92,7 @@ class WritingStyleDatabase(DatabaseServiceMixin):
 
         except Exception as e:
             logger.error(
-                f"[create_writing_sample] Failed to create sample for user_id={user_id}, title='{title}': {str(e)}",
+                f"[create_writing_sample] Failed to create sample for user_id={user_id}, title='{title}': {e!s}",
                 exc_info=True,
             )
             raise
@@ -112,7 +112,7 @@ class WritingStyleDatabase(DatabaseServiceMixin):
             async with self.pool.acquire() as conn:
                 row = await conn.fetchrow(
                     """
-                    SELECT id, user_id, title, description, content, is_active, 
+                    SELECT id, user_id, title, description, content, is_active,
                            word_count, char_count, metadata, created_at, updated_at
                     FROM writing_samples WHERE id = $1
                     """,
@@ -121,7 +121,7 @@ class WritingStyleDatabase(DatabaseServiceMixin):
                 return self._format_sample(row) if row else None
         except Exception as e:
             logger.error(
-                f"[get_writing_sample] Failed to get sample_id={sample_id}: {str(e)}",
+                f"[get_writing_sample] Failed to get sample_id={sample_id}: {e!s}",
                 exc_info=True,
             )
             raise
@@ -157,7 +157,7 @@ class WritingStyleDatabase(DatabaseServiceMixin):
                 return [self._format_sample(row) for row in rows]
         except Exception as e:
             logger.error(
-                f"[get_user_writing_samples] Failed to get samples for user_id={user_id}: {str(e)}",
+                f"[get_user_writing_samples] Failed to get samples for user_id={user_id}: {e!s}",
                 exc_info=True,
             )
             raise
@@ -179,9 +179,9 @@ class WritingStyleDatabase(DatabaseServiceMixin):
             async with self.pool.acquire() as conn:
                 row = await conn.fetchrow(
                     """
-                    SELECT id, user_id, title, description, content, is_active, 
+                    SELECT id, user_id, title, description, content, is_active,
                            word_count, char_count, metadata, created_at, updated_at
-                    FROM writing_samples 
+                    FROM writing_samples
                     WHERE user_id = $1 AND is_active = TRUE
                     LIMIT 1
                     """,
@@ -190,7 +190,7 @@ class WritingStyleDatabase(DatabaseServiceMixin):
                 return self._format_sample(row) if row else None
         except Exception as e:
             logger.error(
-                f"[get_active_writing_sample] Failed to get active sample for user_id={user_id}: {str(e)}",
+                f"[get_active_writing_sample] Failed to get active sample for user_id={user_id}: {e!s}",
                 exc_info=True,
             )
             raise
@@ -219,7 +219,7 @@ class WritingStyleDatabase(DatabaseServiceMixin):
                 # Activate the specified sample
                 row = await conn.fetchrow(
                     """
-                    UPDATE writing_samples 
+                    UPDATE writing_samples
                     SET is_active = TRUE, updated_at = NOW()
                     WHERE id = $1 AND user_id = $2
                     RETURNING id, user_id, title, description, content, is_active,
@@ -237,7 +237,7 @@ class WritingStyleDatabase(DatabaseServiceMixin):
 
         except Exception as e:
             logger.error(
-                f"[set_active_writing_sample] Failed to set active sample_id={sample_id} for user_id={user_id}: {str(e)}",
+                f"[set_active_writing_sample] Failed to set active sample_id={sample_id} for user_id={user_id}: {e!s}",
                 exc_info=True,
             )
             raise
@@ -318,7 +318,7 @@ class WritingStyleDatabase(DatabaseServiceMixin):
 
         except Exception as e:
             logger.error(
-                f"[update_writing_sample] Failed to update sample_id={sample_id} for user_id={user_id}: {str(e)}",
+                f"[update_writing_sample] Failed to update sample_id={sample_id} for user_id={user_id}: {e!s}",
                 exc_info=True,
             )
             raise
@@ -356,7 +356,7 @@ class WritingStyleDatabase(DatabaseServiceMixin):
 
         except Exception as e:
             logger.error(
-                f"[delete_writing_sample] Failed to delete sample_id={sample_id} for user_id={user_id}: {str(e)}",
+                f"[delete_writing_sample] Failed to delete sample_id={sample_id} for user_id={user_id}: {e!s}",
                 exc_info=True,
             )
             raise

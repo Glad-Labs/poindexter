@@ -17,17 +17,34 @@ Usage:
     # context is a formatted string ready for the generation prompt
 """
 
-import os
 import re
-from typing import Dict, List, Optional
 
 from services.logger_config import get_logger
+from services.site_config import SiteConfig
+
+# Lifespan-bound SiteConfig; main.py wires this via set_site_config().
+# Defaults to a fresh env-fallback instance until the lifespan setter
+# fires. Tests can either patch this attribute directly or call
+# ``set_site_config()`` for explicit wiring.
+site_config: SiteConfig = SiteConfig()
+
+
+def set_site_config(sc: SiteConfig) -> None:
+    """Wire the lifespan-bound SiteConfig instance for this module."""
+    global site_config
+    site_config = sc
+
 
 logger = get_logger(__name__)
 
 # Verified reference links — official documentation that won't go stale.
 # These are real URLs to real documentation. NO fabricated links.
-KNOWN_REFERENCES: dict[str, list[dict[str, str]]] = {
+#
+# The shipped defaults are a tech/developer-audience set. Customers in
+# other niches (cooking, legal, medical, gardening) override via
+# app_settings.known_references_json — a JSON blob of the same shape
+# as `_DEFAULT_KNOWN_REFERENCES` below. See `get_known_references()`. (#198)
+_DEFAULT_KNOWN_REFERENCES: dict[str, list[dict[str, str]]] = {
     "fastapi": [
         {"title": "FastAPI Official Documentation", "url": "https://fastapi.tiangolo.com"},
         {"title": "FastAPI Tutorial - First Steps", "url": "https://fastapi.tiangolo.com/tutorial/first-steps/"},
@@ -110,6 +127,55 @@ KNOWN_REFERENCES: dict[str, list[dict[str, str]]] = {
 }
 
 
+def get_known_references() -> dict[str, list[dict[str, str]]]:
+    """Return the reference-link database, preferring app_settings if set.
+
+    Looks up `known_references_json` in app_settings; if present and
+    valid, replaces the default tech-oriented list entirely. Malformed
+    JSON logs a warning and falls back to defaults. (#198)
+    """
+    import json as _json
+    try:
+        raw = site_config.get("known_references_json", "")
+        if not raw:
+            return _DEFAULT_KNOWN_REFERENCES
+        parsed = _json.loads(raw)
+        if not isinstance(parsed, dict):
+            logger.warning(
+                "[RESEARCH] known_references_json must be a JSON object — using defaults"
+            )
+            return _DEFAULT_KNOWN_REFERENCES
+        # Shape validation: each value must be a list of {title, url} dicts.
+        clean: dict[str, list[dict[str, str]]] = {}
+        for key, entries in parsed.items():
+            if not isinstance(entries, list):
+                continue
+            ok_entries = [
+                {"title": str(e.get("title", "")), "url": str(e.get("url", ""))}
+                for e in entries
+                if isinstance(e, dict) and e.get("url")
+            ]
+            if ok_entries:
+                clean[str(key).lower()] = ok_entries
+        return clean or _DEFAULT_KNOWN_REFERENCES
+    except (ValueError, TypeError) as e:
+        logger.warning(
+            "[RESEARCH] known_references_json is not valid JSON: %s — using defaults", e
+        )
+        return _DEFAULT_KNOWN_REFERENCES
+    except Exception as e:
+        logger.warning(
+            "[RESEARCH] known_references lookup failed: %s — using defaults", e
+        )
+        return _DEFAULT_KNOWN_REFERENCES
+
+
+# Backward-compat alias: modules that imported KNOWN_REFERENCES keep working
+# but get the DEFAULTS. Migrate callers to get_known_references() for the
+# settings-aware version.
+KNOWN_REFERENCES = _DEFAULT_KNOWN_REFERENCES
+
+
 class ResearchService:
     """Builds research context for content generation."""
 
@@ -117,7 +183,11 @@ class ResearchService:
         self.pool = pool
         self.settings = settings_service
 
-    async def build_context(self, topic: str, category: str = "technology") -> str:
+    async def build_context(
+        self,
+        topic: str,
+        category: str = "technology",  # noqa: ARG002 — reserved for future per-category research sources (e.g., HN for tech, Dribbble for design)
+    ) -> str:
         """Build research context string for the generation prompt.
 
         Returns a formatted string with:
@@ -172,7 +242,8 @@ class ResearchService:
         matched = []
         seen_urls = set()
 
-        for keyword, refs in KNOWN_REFERENCES.items():
+        _refs = get_known_references()
+        for keyword, refs in _refs.items():
             if keyword in topic_lower:
                 for ref in refs:
                     if ref["url"] not in seen_urls:
@@ -181,7 +252,7 @@ class ResearchService:
 
         # Also match individual words for broader coverage
         topic_words = set(re.findall(r"\b\w{4,}\b", topic_lower))
-        for keyword, refs in KNOWN_REFERENCES.items():
+        for keyword, refs in _refs.items():
             kw_words = set(keyword.lower().split())
             if kw_words & topic_words and keyword not in topic_lower:
                 for ref in refs[:1]:  # Only first ref for partial matches
@@ -229,3 +300,56 @@ class ResearchService:
         except Exception as e:
             logger.debug("[RESEARCH] Web search failed: %s", e)
             return []
+
+
+# ---------------------------------------------------------------------------
+# Module-level shim for the TWO_PASS writer mode (Task 14)
+# ---------------------------------------------------------------------------
+
+
+async def research_topic(query: str, max_sources: int | None = None) -> str:
+    """Shim for the TWO_PASS writer mode's external fact-augmentation step.
+
+    Wraps ``ResearchService.build_context`` so the writer can ask for a
+    single fact lookup without instantiating the full service with a DB
+    pool. Constructed with ``pool=None`` — that disables the
+    ``_find_internal_links`` step (returns []) but keeps the known-references
+    lookup and the free DuckDuckGo web search, which are the two sources
+    that matter for filling [EXTERNAL_NEEDED] markers.
+
+    ``max_sources`` defaults to the
+    ``writer_rag_research_topic_max_sources`` app_setting (migration
+    0119); falls back to 2 (the prior hardcoded default) when
+    site_config isn't loaded. Currently advisory — the underlying
+    ``build_context`` method caps internally (5 web results, 8
+    references). Plumbing a true cap requires refactoring
+    ``ResearchService.build_context`` itself, which is out of scope for
+    Task 14.
+    """
+    if max_sources is None:
+        try:
+            max_sources = site_config.get_int(
+                "writer_rag_research_topic_max_sources", 2,
+            )
+        except Exception:
+            max_sources = 2
+    try:
+        svc = ResearchService(pool=None)
+        ctx = await svc.build_context(query)
+        if not ctx:
+            logger.info(
+                "[RESEARCH] research_topic('%s') produced no context — "
+                "returning empty stub", query[:60],
+            )
+            return ""
+        return ctx
+    except Exception as e:
+        # Don't crash the TWO_PASS revise loop if research is unavailable
+        # (e.g. DuckDuckGo rate-limited, no network). Return a clearly-marked
+        # stub so the LLM can still produce a coherent revision and the
+        # downstream validator can flag the missing citation.
+        logger.warning(
+            "[RESEARCH] research_topic('%s') failed: %s — returning stub",
+            query[:60], e,
+        )
+        return f"[research stub for: {query}]"

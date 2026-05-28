@@ -13,7 +13,7 @@ Handles all content-related database operations including:
 import json
 import time
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional
+from typing import Any
 from uuid import uuid4
 
 import asyncpg
@@ -74,10 +74,7 @@ class ContentDatabase(DatabaseServiceMixin):
         if isinstance(seo_keywords, list):
             logger.warning("seo_keywords is list, converting to string: %s", seo_keywords)
             seo_keywords = ", ".join(str(kw) for kw in seo_keywords)  # Ensure each item is string
-        elif isinstance(seo_keywords, str):
-            # Already a string, no conversion needed (was causing character splitting)
-            seo_keywords = seo_keywords
-        else:
+        elif not isinstance(seo_keywords, str):
             # Convert other types to string
             seo_keywords = str(seo_keywords) if seo_keywords else ""
 
@@ -106,6 +103,75 @@ class ContentDatabase(DatabaseServiceMixin):
                 is_published = post_data.get("status") == "published"
                 explicit_published_at = post_data.get("published_at")
 
+                # media_to_generate — the niche's media policy stamped
+                # by publish_service.publish_post_from_task. Defaults
+                # to empty array when omitted so legacy callers don't
+                # silently inherit a "spawn everything" behavior.
+                # Closes the seam gap from Glad-Labs/poindexter#480.
+                media_to_generate = list(post_data.get("media_to_generate") or [])
+
+                # word_count + reading_time — both columns exist on the
+                # posts table since the baseline but never got persisted
+                # because they weren't in the INSERT (same dead-seam
+                # class as media_to_generate before #482). Always
+                # compute from the final content so the column matches
+                # what the SEO pipeline computed for its dataclass and
+                # what every other reader would derive. 200 wpm matches
+                # services/seo_content_generator.calculate_reading_time
+                # which is the existing canonical formula.
+                content_for_count = post_data.get("content") or ""
+                word_count = len(content_for_count.split())
+                reading_time = max(1, round(word_count / 200)) if word_count else 0
+
+                # featured_image_data — JSONB reproducibility blob from
+                # source_featured_image (SDXL prompt / model / seed /
+                # negative_prompt / generation_seconds for the SDXL
+                # branch; basic provenance for the Pexels branch).
+                # Defaults to {} so legacy callers that never carried
+                # this dict don't NULL the column out. Same dead-seam
+                # class as media_to_generate before #482 and word_count
+                # / reading_time before the 2026-05-19 audit. Closes
+                # the audit's featured_image_data dead-seam finding.
+                featured_image_data = post_data.get("featured_image_data") or {}
+                if not isinstance(featured_image_data, dict):
+                    featured_image_data = {}
+
+                # metadata — JSONB sidecar for cross-table seams that
+                # don't justify a top-level column. As of 2026-05-28
+                # carries ``pipeline_task_id`` (stamped by
+                # publish_service.publish_post_from_task) so
+                # scheduled_publisher can sync ``pipeline_tasks.status``
+                # in lockstep with promotions — closes the status-drift
+                # bug where 3 posts published 2026-05-26/27 left their
+                # tasks stuck at ``approved``. Defaults to {} so legacy
+                # callers don't NULL the column out (same dead-seam
+                # class as featured_image_data before this commit).
+                metadata = post_data.get("metadata") or {}
+                if not isinstance(metadata, dict):
+                    metadata = {}
+
+                # video_shot_list — JSONB director output from the
+                # ``generate_video_shot_list`` pipeline stage
+                # (Glad-Labs/poindexter#649 PR 2). Shape pinned by
+                # ``schemas/video_shot_list.VideoShotList``. NULL means
+                # the director didn't run (older posts, or stage
+                # skipped due to missing podcast script) — the shot-list
+                # renderer treats NULL as "fall back to legacy slideshow".
+                # We persist whatever the stage produced; the renderer
+                # re-validates against the Pydantic schema at load time
+                # so director drift doesn't crash the renderer.
+                video_shot_list = post_data.get("video_shot_list")
+                if video_shot_list is not None and not isinstance(
+                    video_shot_list, (dict, list),
+                ):
+                    # Defensive: a stringified JSON would silently
+                    # become a JSON string in the column. Force-parse
+                    # or drop.
+                    try:
+                        video_shot_list = json.loads(video_shot_list)
+                    except (TypeError, ValueError):
+                        video_shot_list = None
+
                 row = await conn.fetchrow(
                     """
                     INSERT INTO posts (
@@ -115,6 +181,7 @@ class ContentDatabase(DatabaseServiceMixin):
                         content,
                         excerpt,
                         featured_image_url,
+                        featured_image_data,
                         cover_image_url,
                         author_id,
                         category_id,
@@ -123,12 +190,17 @@ class ContentDatabase(DatabaseServiceMixin):
                         seo_title,
                         seo_description,
                         seo_keywords,
+                        media_to_generate,
+                        word_count,
+                        reading_time,
+                        metadata,
+                        video_shot_list,
                         created_by,
                         updated_by,
                         created_at,
                         updated_at
                     )
-                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, NOW(), NOW())
+                    VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19::jsonb, $20::jsonb, $21, $22, NOW(), NOW())
                     RETURNING id, title, slug, content, excerpt, featured_image_url, cover_image_url,
                               author_id, category_id, status, published_at, created_at, updated_at
                     """,
@@ -138,6 +210,7 @@ class ContentDatabase(DatabaseServiceMixin):
                     post_data.get("content"),
                     post_data.get("excerpt"),
                     post_data.get("featured_image_url"),
+                    json.dumps(featured_image_data),
                     post_data.get("cover_image_url"),
                     post_data.get("author_id"),
                     post_data.get("category_id"),
@@ -147,6 +220,11 @@ class ContentDatabase(DatabaseServiceMixin):
                     post_data.get("seo_title"),
                     post_data.get("seo_description"),
                     seo_keywords,
+                    media_to_generate,
+                    word_count,
+                    reading_time,
+                    json.dumps(metadata),
+                    json.dumps(video_shot_list) if video_shot_list is not None else None,
                     post_data.get("created_by"),
                     post_data.get("updated_by"),
                 )
@@ -156,13 +234,26 @@ class ContentDatabase(DatabaseServiceMixin):
                 # Also write to the post_tags junction table (authoritative source per migration 014).
                 # tag_ids on posts is kept in sync for backward compat but post_tags is canonical.
                 # Single INSERT with unnest() replaces N per-tag round-trips (issue #703).
+                # ``post_tags.tag_id`` is a uuid column — cast unnest to
+                # ``uuid[]`` so postgres coerces the str list. ``::text[]``
+                # was a leftover from when tag_ids lived in a text[]
+                # column on posts (pre-#703); after the post_tags split
+                # the cast stopped matching and every approve-with-tags
+                # publish raised ``column "tag_id" is of type uuid but
+                # expression is of type text``, partial-committing the
+                # post insert (the post row landed, but the post_tags
+                # insert + the media_to_generate stamp downstream of it
+                # both rolled back). Captured 2026-05-20 (finding #197)
+                # via the dcd86ea6 post whose media_to_generate landed
+                # as ``{}`` despite niche=glad-labs's
+                # ``{podcast,video,video_short}`` default.
                 if tag_ids:
                     clean_ids = [str(tid) for tid in tag_ids if tid]
                     if clean_ids:
                         await conn.execute(
                             """
                             INSERT INTO post_tags (post_id, tag_id)
-                            SELECT $1, unnest($2::text[])
+                            SELECT $1, unnest($2::uuid[])
                             ON CONFLICT (post_id, tag_id) DO NOTHING
                             """,
                             post_id,
@@ -182,7 +273,7 @@ class ContentDatabase(DatabaseServiceMixin):
                 return ModelConverter.to_post_response(row)
             except Exception as db_error:
                 logger.error("DATABASE ERROR while creating post: %s", db_error, exc_info=True)
-                raise DatabaseError(f"Failed to create post in database: {str(db_error)}") from db_error
+                raise DatabaseError(f"Failed to create post in database: {db_error!s}") from db_error
 
     @log_query_performance(
         operation="get_post_by_slug", category="content_retrieval", slow_threshold_ms=50
@@ -398,7 +489,7 @@ class ContentDatabase(DatabaseServiceMixin):
 
             sql = """
                 INSERT INTO quality_evaluations (
-                    content_id, task_id, overall_score, clarity, accuracy, 
+                    content_id, task_id, overall_score, clarity, accuracy,
                     completeness, relevance, seo_quality, readability, engagement,
                     passing, feedback, suggestions, evaluated_by, evaluation_method,
                     context_data, content_length,
@@ -535,8 +626,13 @@ class ContentDatabase(DatabaseServiceMixin):
                 # Kept as a separate query because cost_logs is a different table and
                 # may not exist in all environments.
                 total_cost = 0
+                # DI seam (glad-labs-stack#330) — content_db is called
+                # from a route handler with site_config-aware database
+                # service. Fall through to the documented 30-day default
+                # if the config isn't reachable from this scope.
+                _cost_days = 30
                 try:
-                    cost_query = "SELECT SUM(cost_usd) as total FROM cost_logs WHERE created_at >= NOW() - INTERVAL '30 days'"
+                    cost_query = f"SELECT SUM(cost_usd) as total FROM cost_logs WHERE created_at >= NOW() - INTERVAL '{_cost_days} days'"  # nosec B608  # _cost_days is int from app_settings
                     cost_result = await conn.fetchrow(cost_query)
                     if cost_result and cost_result["total"]:
                         total_cost = round(float(cost_result["total"]), 2)

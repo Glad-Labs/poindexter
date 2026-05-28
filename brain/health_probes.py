@@ -8,6 +8,7 @@ Results are stored in brain_knowledge for trend analysis.
 Standalone: only depends on asyncpg + urllib (no FastAPI imports).
 """
 
+import asyncio
 import json
 import logging
 import os
@@ -17,54 +18,114 @@ import subprocess
 import time
 import urllib.error
 import urllib.request
+from typing import Any
+
+try:
+    # When brain/ is on sys.path directly (container runtime), import bare.
+    from docker_utils import localize_url, resolve_url
+except ImportError:
+    # When imported as ``brain.health_probes`` (tests, notebooks), use
+    # package-qualified path.
+    from brain.docker_utils import localize_url, resolve_url
 
 logger = logging.getLogger("brain.probes")
 
-API_URL = os.getenv("API_URL", "http://localhost:8002")
-LOCAL_OLLAMA = os.getenv("OLLAMA_URL", "http://localhost:11434")
-GITEA_URL = os.getenv("GITEA_URL", "http://localhost:3001")
-GITEA_USER = os.getenv("GITEA_USER", "poindexter")
-GITEA_PASS = os.getenv("GITEA_PASS", "")
-GITEA_REPO = os.getenv("GITEA_REPO", "poindexter/poindexter")
+# OpenTelemetry is optional — health probes work with or without it.
+# When the opentelemetry SDK isn't installed, ``_tracer`` is a no-op
+# implementation that matches the real API's ``start_as_current_span``
+# contract. Same shape as src/cofounder_agent/services/llm_providers/dispatcher.py
+# so behavior stays uniform across the codebase.
+try:
+    from opentelemetry import trace as _otel_trace  # type: ignore[import-untyped]
 
-# Track which probe issues we've already created (avoid duplicates)
-_created_issues: set = set()
+    _tracer = _otel_trace.get_tracer("poindexter.brain.probes")
+except ImportError:  # pragma: no cover - exercised in minimal dev envs
+    from contextlib import contextmanager
+
+    @contextmanager
+    def _noop_span(_name: str, **_kwargs: Any):
+        class _NoopSpan:
+            def set_attribute(self, *_a: Any, **_k: Any) -> None:
+                pass
+
+            def record_exception(self, *_a: Any, **_k: Any) -> None:
+                pass
+
+            def set_status(self, *_a: Any, **_k: Any) -> None:
+                pass
+
+        yield _NoopSpan()
+
+    class _NoopTracer:
+        start_as_current_span = staticmethod(_noop_span)
+
+    _tracer = _NoopTracer()
+
+# Bootstrap defaults — overridden from app_settings on first probe run.
+# localize_url rewrites `localhost` to `host.docker.internal` when running
+# inside a container, so the same DB value works in both environments.
+API_URL = localize_url(os.getenv("API_URL") or "http://localhost:8002")
+LOCAL_OLLAMA = localize_url(os.getenv("OLLAMA_URL") or "http://localhost:11434")
+GITEA_URL = localize_url(os.getenv("GITEA_URL") or "http://localhost:3001")
+GITEA_USER = os.getenv("GITEA_USER") or ""
+GITEA_PASS = os.getenv("GITEA_PASS") or os.getenv("GITEA_PASSWORD") or ""
+GITEA_REPO = os.getenv("GITEA_REPO") or "gladlabs/glad-labs-codebase"
+
+_config_synced = False
 
 
-def _create_gitea_issue(probe_name: str, detail: str):
-    """Auto-create a Gitea issue when a probe fails 3x consecutively."""
-    if probe_name in _created_issues:
-        return  # Already created this session
+async def _sync_config_from_db(pool):
+    """Pull URL/connection config from app_settings so probes use the
+    canonical values instead of potentially stale env var defaults.
+    Runs once on first probe cycle.
+
+    Env vars take priority (Docker sets them correctly for the container
+    network), DB values are fallback for local dev where env vars may
+    not be set.
+    """
+    global API_URL, LOCAL_OLLAMA, GITEA_URL, GITEA_USER, GITEA_PASS, GITEA_REPO, _config_synced
+    if _config_synced:
+        return
     try:
-        import base64
-        auth = base64.b64encode(f"{GITEA_USER}:{GITEA_PASS}".encode()).decode()
-        data = json.dumps({
-            "title": f"ops: Probe '{probe_name}' failing — {detail[:60]}",
-            "body": (
-                f"## Health Probe Failure\n\n"
-                f"**Probe:** `{probe_name}`\n"
-                f"**Error:** {detail}\n"
-                f"**Consecutive failures:** 3+\n"
-                f"**Auto-created by:** brain_daemon health probes\n\n"
-                f"This issue was automatically created when the probe failed 3 consecutive times."
-            ),
-            "labels": [],
-        }).encode()
-        req = urllib.request.Request(
-            f"{GITEA_URL}/api/v1/repos/{GITEA_REPO}/issues",
-            data=data,
-            headers={
-                "Authorization": f"Basic {auth}",
-                "Content-Type": "application/json",
-            },
-            method="POST",
+        # URLs: shared resolver handles env-wins-over-DB + localize_url in one call.
+        API_URL = await resolve_url(
+            pool, "internal_api_base_url", "api_url",
+            default=API_URL, env_var="API_URL",
         )
-        resp = urllib.request.urlopen(req, timeout=5)
-        if resp.status < 300:
-            _created_issues.add(probe_name)
-            logger.info("[PROBES] Created Gitea issue for probe '%s'", probe_name)
+        LOCAL_OLLAMA = await resolve_url(
+            pool, "ollama_base_url",
+            default=LOCAL_OLLAMA, env_var="OLLAMA_URL",
+        )
+        GITEA_URL = await resolve_url(
+            pool, "gitea_url",
+            default=GITEA_URL, env_var="GITEA_URL",
+        )
+        # Non-URL settings: straightforward env-wins-over-DB, no localize_url.
+        rows = await pool.fetch(
+            "SELECT key, value FROM app_settings WHERE key IN "
+            "('gitea_user', 'gitea_password', 'gitea_repo')"
+        )
+        settings = {r["key"]: r["value"] for r in rows}
+        if not os.getenv("GITEA_USER") and settings.get("gitea_user"):
+            GITEA_USER = settings["gitea_user"]
+        if not (os.getenv("GITEA_PASS") or os.getenv("GITEA_PASSWORD")) and settings.get("gitea_password"):
+            GITEA_PASS = settings["gitea_password"]
+        if not os.getenv("GITEA_REPO") and settings.get("gitea_repo"):
+            GITEA_REPO = settings["gitea_repo"]
+        _config_synced = True
+        logger.info("[PROBES] Config synced: API=%s, Ollama=%s, Gitea=%s repo=%s (env wins over DB; URLs localized)",
+                     API_URL, LOCAL_OLLAMA, GITEA_URL, GITEA_REPO)
     except Exception as e:
-        logger.debug("[PROBES] Could not create Gitea issue: %s", e)
+        logger.warning("[PROBES] Failed to sync config from DB, using env defaults: %s", e)
+
+# Note: a previous version of this file had a `_create_gitea_issue` helper
+# that auto-filed Gitea tickets on 3-consecutive probe failures. Gitea was
+# decommissioned 2026-04-30 (see CLAUDE.md "Deployment" section); the
+# helper was removed in the same PR that wrapped these probes for async-
+# correctness. The `_created_issues` dedupe set used to live here too —
+# see `_failure_counts` below for the still-live consecutive-failure
+# tracking that drives notification escalation, which goes through the
+# brain's `notify_operator` (Telegram + Discord) instead now.
 
 # Probe schedules (seconds between runs)
 PROBE_SCHEDULES = {
@@ -79,10 +140,12 @@ PROBE_SCHEDULES = {
     "public_site": 300,          # 5 min
     "scheduled_tasks": 3600,     # 1 hour
     "disk_space": 3600,          # 1 hour
+    "gpu_temperature": 300,      # 5 min — temp can spike fast under SDXL + LLM
     # P0 — pipeline health
     "stuck_tasks": 1800,         # 30 min
     "approval_queue": 3600,      # 1 hour
     "failed_task_spike": 3600,   # 1 hour
+    "worker_error_rate": 300,    # 5 min — catches 100% failure rate fast
     # P1 — business continuity
     "publish_rate": 21600,       # 6 hours
     "cost_freshness": 3600,      # 1 hour
@@ -119,6 +182,10 @@ def _http_json(url: str, method: str = "GET", data: dict | None = None,
     try:
         body = json.dumps(data).encode() if data else None
         req = urllib.request.Request(url, data=body, method=method)
+        # Vercel's edge protection (BotID + bot-blocking ruleset) returns 403
+        # for the default Python-urllib UA. Identify as the brain probe so the
+        # public site treats us like any other infra check.
+        req.add_header("User-Agent", "brain-probe")
         if body:
             req.add_header("Content-Type", "application/json")
         resp = urllib.request.urlopen(req, timeout=timeout)
@@ -147,7 +214,7 @@ async def probe_db_ping(pool) -> dict:
 
 async def probe_ollama_models(_pool) -> dict:
     """Probe: List Ollama models — verify expected models are loaded."""
-    ok, result = _http_json(f"{LOCAL_OLLAMA}/api/tags", timeout=5)
+    ok, result = await asyncio.to_thread(_http_json, f"{LOCAL_OLLAMA}/api/tags", timeout=5)
     if not ok:
         return {"ok": False, "detail": f"Ollama unreachable: {result.get('error', 'unknown')}", "models": []}
 
@@ -171,7 +238,7 @@ async def probe_quality_score(pool) -> dict:
     # and check that quality_service data exists in recent tasks
     try:
         row = await pool.fetchrow("""
-            SELECT quality_score FROM content_tasks
+            SELECT quality_score FROM pipeline_tasks_view
             WHERE quality_score IS NOT NULL
             ORDER BY updated_at DESC LIMIT 1
         """)
@@ -189,7 +256,8 @@ async def probe_quality_score(pool) -> dict:
 
 async def probe_content_gen(_pool) -> dict:
     """Probe: Check Ollama can generate text — 1-sentence test."""
-    ok, result = _http_json(
+    ok, result = await asyncio.to_thread(
+        _http_json,
         f"{LOCAL_OLLAMA}/api/generate",
         method="POST",
         data={
@@ -202,7 +270,8 @@ async def probe_content_gen(_pool) -> dict:
     )
     if not ok:
         # Try fallback model
-        ok, result = _http_json(
+        ok, result = await asyncio.to_thread(
+            _http_json,
             f"{LOCAL_OLLAMA}/api/generate",
             method="POST",
             data={
@@ -245,7 +314,7 @@ async def probe_affiliate_linker(pool) -> dict:
 async def probe_research_service(pool) -> dict:
     """Probe: Verify research service endpoint responds."""
     api_reachable = True
-    ok, result = _http_json(f"{API_URL}/api/health", timeout=5)
+    ok, result = await asyncio.to_thread(_http_json, f"{API_URL}/api/health", timeout=5)
     if not ok:
         # API unreachable is degraded, not a hard failure — the DB check still matters
         api_reachable = False
@@ -279,25 +348,24 @@ async def probe_image_search(_pool) -> dict:
     if pexels_key:
         return {"ok": True, "detail": "Pexels API key configured (env)"}
     # No env var — check if API endpoint works with a test query
-    ok, result = _http_json(f"{API_URL}/api/health", timeout=5)
+    ok, result = await asyncio.to_thread(_http_json, f"{API_URL}/api/health", timeout=5)
     if not ok:
         return {"ok": True, "detail": "Pexels key not set but not critical — using fallback images"}
     return {"ok": True, "detail": "Pexels key not set — image search will use fallback"}
 
 
-async def probe_grafana_datasources(_pool) -> dict:
-    """Probe: Check all Grafana datasources can connect."""
-    grafana_url = os.getenv("GRAFANA_URL", "http://localhost:3000")
-    grafana_user = os.getenv("GRAFANA_USER", "admin")
-    grafana_pass = os.getenv("GRAFANA_PASSWORD", "admin")
-
+def _check_grafana_datasources_sync(grafana_url: str, grafana_user: str, grafana_pass: str) -> dict:
+    """Sync helper: list Grafana datasources + health-check each. Called via
+    asyncio.to_thread from the async probe so the loop doesn't block on
+    several urllib.urlopen calls in series.
+    """
     try:
         import base64
         auth = base64.b64encode(f"{grafana_user}:{grafana_pass}".encode()).decode()
         # List datasources
         req = urllib.request.Request(
             f"{grafana_url}/api/datasources",
-            headers={"Authorization": f"Basic {auth}"},
+            headers={"Authorization": f"Basic {auth}", "User-Agent": "brain-probe"},
         )
         resp = urllib.request.urlopen(req, timeout=10)
         datasources = json.loads(resp.read())
@@ -310,7 +378,7 @@ async def probe_grafana_datasources(_pool) -> dict:
             try:
                 hc_req = urllib.request.Request(
                     f"{grafana_url}/api/datasources/uid/{uid}/health",
-                    headers={"Authorization": f"Basic {auth}"},
+                    headers={"Authorization": f"Basic {auth}", "User-Agent": "brain-probe"},
                 )
                 hc_resp = urllib.request.urlopen(hc_req, timeout=10)
                 hc_data = json.loads(hc_resp.read())
@@ -326,11 +394,21 @@ async def probe_grafana_datasources(_pool) -> dict:
         return {"ok": False, "detail": f"Grafana unreachable: {str(e)[:100]}"}
 
 
+async def probe_grafana_datasources(_pool) -> dict:
+    """Probe: Check all Grafana datasources can connect."""
+    return await asyncio.to_thread(
+        _check_grafana_datasources_sync,
+        os.getenv("GRAFANA_URL", "http://localhost:3000"),
+        os.getenv("GRAFANA_USER", "admin"),
+        os.getenv("GRAFANA_PASSWORD", "admin"),
+    )
+
+
 async def probe_public_site(_pool) -> dict:
     """Probe: Check the public site returns content (not just 200)."""
     try:
         site_url = os.getenv("SITE_URL", "http://localhost:3000")
-        ok, data = _http_json(f"{site_url}/api/posts?limit=1", timeout=10)
+        ok, data = await asyncio.to_thread(_http_json, f"{site_url}/api/posts?limit=1", timeout=10)
         if not ok:
             return {"ok": False, "detail": f"API unreachable: {data.get('error', 'unknown')}"}
         # Check that posts are actually returned
@@ -394,6 +472,70 @@ async def probe_scheduled_tasks(_pool) -> dict:
         return {"ok": False, "detail": f"scheduled task check failed: {str(e)[:150]}"}
 
 
+async def probe_gpu_temperature(pool) -> dict:
+    """Probe: alert when GPU core temperature crosses the operator-tuned
+    threshold.
+
+    Reads ``gpu_temperature_high_threshold_c`` from app_settings (default
+    85 — see baseline seed). The 5-minute brain cycle samples the latest
+    row in ``gpu_metrics``; any temperature above the threshold flips the
+    probe to ``ok=False`` so the alert dispatcher pages on Telegram.
+
+    The threshold setting was seeded by the 2026-02-07 baseline but had
+    no probe consumer until #236 — operators tuning the row got no
+    behavior change. Wired here so the setting becomes load-bearing.
+    """
+    try:
+        row = await pool.fetchrow(
+            "SELECT temperature, timestamp FROM gpu_metrics "
+            "ORDER BY timestamp DESC LIMIT 1"
+        )
+        if row is None or row["temperature"] is None:
+            # No GPU metrics yet (fresh install, no GPU exporter wired).
+            # Return ok=True with a detail describing the absence so the
+            # operator can debug — never a hard fail when GPU is simply
+            # not present. The integer comparison below short-circuits.
+            return {
+                "ok": True,
+                "detail": "no gpu_metrics rows yet — exporter not wired or no GPU",
+            }
+        threshold_row = await pool.fetchrow(
+            "SELECT value FROM app_settings "
+            "WHERE key = 'gpu_temperature_high_threshold_c'"
+        )
+        try:
+            threshold_c = int(threshold_row["value"]) if threshold_row else 85
+        except (TypeError, ValueError):
+            threshold_c = 85
+        try:
+            temp_c = int(row["temperature"])
+        except (TypeError, ValueError):
+            return {
+                "ok": True,
+                "detail": f"gpu_metrics.temperature unparseable: {row['temperature']!r}",
+            }
+        if temp_c > threshold_c:
+            return {
+                "ok": False,
+                "detail": (
+                    f"GPU at {temp_c}C exceeds threshold "
+                    f"{threshold_c}C (gpu_temperature_high_threshold_c). "
+                    f"Most consumer NVIDIA cards throttle ~90C — check "
+                    f"airflow / fan curve / current workload."
+                ),
+                "temperature_c": temp_c,
+                "threshold_c": threshold_c,
+            }
+        return {
+            "ok": True,
+            "detail": f"GPU {temp_c}C / {threshold_c}C threshold",
+            "temperature_c": temp_c,
+            "threshold_c": threshold_c,
+        }
+    except Exception as e:
+        return {"ok": False, "detail": f"gpu_temperature probe failed: {str(e)[:150]}"}
+
+
 async def probe_disk_space(_pool) -> dict:
     """Probe: Alert if any drive drops below 10% free space."""
     try:
@@ -439,7 +581,7 @@ async def probe_stuck_tasks(pool) -> dict:
     try:
         rows = await pool.fetch("""
             SELECT task_id, topic, updated_at
-            FROM content_tasks
+            FROM pipeline_tasks_view
             WHERE status = 'in_progress'
               AND updated_at < NOW() - INTERVAL '4 hours'
             ORDER BY updated_at ASC LIMIT 5
@@ -461,7 +603,7 @@ async def probe_approval_queue(pool) -> dict:
     """Probe: Alert if approval queue backs up beyond threshold."""
     try:
         row = await pool.fetchrow("""
-            SELECT COUNT(*) as c FROM content_tasks
+            SELECT COUNT(*) as c FROM pipeline_tasks_view
             WHERE status = 'awaiting_approval'
         """)
         count = row["c"] if row else 0
@@ -481,9 +623,9 @@ async def probe_failed_task_spike(pool) -> dict:
     try:
         row = await pool.fetchrow("""
             SELECT
-                (SELECT COUNT(*) FROM content_tasks
+                (SELECT COUNT(*) FROM pipeline_tasks_view
                  WHERE status = 'failed' AND updated_at > NOW() - INTERVAL '24 hours') as recent_failures,
-                (SELECT COUNT(*) FROM content_tasks
+                (SELECT COUNT(*) FROM pipeline_tasks_view
                  WHERE status = 'failed' AND updated_at > NOW() - INTERVAL '7 days') as week_failures
         """)
         recent = row["recent_failures"] if row else 0
@@ -496,6 +638,57 @@ async def probe_failed_task_spike(pool) -> dict:
             "weekly_total": week,
             "daily_avg": round(daily_avg, 1),
             "detail": f"{recent} failures in 24h (avg {daily_avg:.1f}/day)" + (" — SPIKE" if spike else ""),
+        }
+    except Exception as e:
+        return {"ok": False, "detail": str(e)[:200]}
+
+
+async def probe_worker_error_rate(pool) -> dict:
+    """Probe: Check worker task executor error rate via /api/health.
+
+    Catches the case where the worker process is running and healthy
+    but every task silently fails (e.g., 100% error rate).  Runs every
+    5 minutes so a total pipeline outage is detected within 15 minutes
+    (3 consecutive failures → Telegram alert).
+    """
+    try:
+        ok, data = await asyncio.to_thread(_http_json, f"{API_URL}/api/health")
+        if not ok:
+            return {"ok": False, "detail": f"Worker API unreachable: {data.get('error', 'unknown')}"}
+
+        executor = data.get("components", {}).get("task_executor", {})
+        if isinstance(executor, str):
+            # executor might be "unavailable"
+            return {"ok": False, "detail": f"Task executor: {executor}"}
+
+        running = executor.get("running", False)
+        if not running:
+            return {"ok": False, "detail": "Task executor is not running"}
+
+        success = executor.get("success_count", 0)
+        errors = executor.get("error_count", 0)
+        total = success + errors
+
+        if total == 0:
+            return {"ok": True, "detail": "No tasks processed yet", "success": 0, "errors": 0}
+
+        error_rate = errors / total
+        # Critical: >50% error rate with at least 3 tasks processed
+        critical = error_rate > 0.5 and total >= 3
+        # Warning: 100% error rate even with few tasks
+        total_failure = success == 0 and errors > 0
+
+        return {
+            "ok": not (critical or total_failure),
+            "error_rate": round(error_rate * 100, 1),
+            "success": success,
+            "errors": errors,
+            "total": total,
+            "detail": (
+                f"{success}✓ {errors}✗ ({error_rate * 100:.0f}% errors)"
+                + (" — CRITICAL: 100% failure" if total_failure else "")
+                + (" — HIGH error rate" if critical and not total_failure else "")
+            ),
         }
     except Exception as e:
         return {"ok": False, "detail": str(e)[:200]}
@@ -542,14 +735,14 @@ async def probe_cost_freshness(pool) -> dict:
                 SELECT
                     (SELECT MAX(created_at) FROM cost_logs WHERE cost_type IS NULL OR cost_type = 'inference') as last_inference,
                     (SELECT MAX(created_at) FROM cost_logs) as last_any,
-                    (SELECT COUNT(*) FROM content_tasks WHERE status = 'awaiting_approval') as approval_queue
+                    (SELECT COUNT(*) FROM pipeline_tasks_view WHERE status = 'awaiting_approval') as approval_queue
             """)
         except Exception:
             row = await pool.fetchrow("""
                 SELECT
                     (SELECT MAX(created_at) FROM cost_logs) as last_inference,
                     (SELECT MAX(created_at) FROM cost_logs) as last_any,
-                    (SELECT COUNT(*) FROM content_tasks WHERE status = 'awaiting_approval') as approval_queue
+                    (SELECT COUNT(*) FROM pipeline_tasks_view WHERE status = 'awaiting_approval') as approval_queue
             """)
         if not row or not row["last_any"]:
             return {"ok": True, "detail": "no cost_logs entries yet (pipeline idle)"}
@@ -587,7 +780,7 @@ async def probe_podcast_health(pool) -> dict:
         row = await pool.fetchrow("""
             SELECT COUNT(*) as total,
                    MAX(updated_at) as last_gen
-            FROM content_tasks
+            FROM pipeline_tasks_view
             WHERE task_type = 'podcast' OR topic ILIKE '%podcast%'
         """)
         total = row["total"] if row else 0
@@ -693,12 +886,16 @@ async def probe_embeddings_freshness(pool) -> dict:
         return {"ok": False, "detail": str(e)[:200]}
 
 
-async def probe_r2_connectivity(_pool) -> dict:
-    """Probe: Verify R2 CDN is reachable by fetching the podcast feed."""
-    r2_url = os.getenv("R2_PUBLIC_URL", "https://pub-1432fdefa18e47ad98f213a8a2bf14d5.r2.dev")
+def _check_r2_sync(r2_url: str) -> dict:
+    """Sync helper: GET-with-Range to verify R2 CDN reachability. Called via
+    asyncio.to_thread from the async probe so the urllib call doesn't
+    block the event loop."""
     try:
         # Use GET with Range header to minimize data transfer (R2 blocks HEAD)
-        req = urllib.request.Request(f"{r2_url}/podcast/feed.xml")
+        req = urllib.request.Request(
+            f"{r2_url}/podcast/feed.xml",
+            headers={"User-Agent": "brain-probe"},
+        )
         req.add_header("Range", "bytes=0-64")
         resp = urllib.request.urlopen(req, timeout=10)
         ok = resp.status in (200, 206)
@@ -715,6 +912,14 @@ async def probe_r2_connectivity(_pool) -> dict:
         return {"ok": False, "status_code": e.code, "detail": f"R2 CDN error: HTTP {e.code}"}
     except Exception as e:
         return {"ok": False, "detail": f"R2 CDN unreachable: {str(e)[:100]}"}
+
+
+async def probe_r2_connectivity(_pool) -> dict:
+    """Probe: Verify R2 CDN is reachable by fetching the podcast feed."""
+    return await asyncio.to_thread(
+        _check_r2_sync,
+        os.getenv("R2_PUBLIC_URL", "https://pub-1432fdefa18e47ad98f213a8a2bf14d5.r2.dev"),
+    )
 
 
 async def probe_traffic_anomaly(pool) -> dict:
@@ -749,9 +954,9 @@ async def probe_quality_trend(pool) -> dict:
     try:
         row = await pool.fetchrow("""
             SELECT
-                (SELECT AVG(quality_score) FROM content_tasks
+                (SELECT AVG(quality_score) FROM pipeline_tasks_view
                  WHERE quality_score IS NOT NULL AND updated_at > NOW() - INTERVAL '7 days') as recent_avg,
-                (SELECT AVG(quality_score) FROM content_tasks
+                (SELECT AVG(quality_score) FROM pipeline_tasks_view
                  WHERE quality_score IS NOT NULL
                    AND updated_at BETWEEN NOW() - INTERVAL '14 days' AND NOW() - INTERVAL '7 days') as prior_avg
         """)
@@ -775,14 +980,22 @@ async def probe_quality_trend(pool) -> dict:
 
 
 async def probe_topic_quality(pool) -> dict:
-    """Probe: Monitor topic discovery quality via rejection and low-score rates (7d)."""
+    """Probe: Monitor rejection rate and attribute the dominant driver (7d).
+
+    Rejections come from multiple upstream stages, not just low quality.
+    Reporting just "72% rejected — topics too low quality" when 0% of
+    tasks failed the quality threshold was misleading (issue #235) —
+    the actual driver in that case was semantic dedup. The probe now
+    breaks down rejections by audit-log category and names the winner
+    in the detail message.
+    """
     try:
         row = await pool.fetchrow("""
             SELECT
                 COUNT(*) as total,
                 COUNT(*) FILTER (WHERE status = 'rejected') as rejected,
                 COUNT(*) FILTER (WHERE quality_score IS NOT NULL AND quality_score < 70) as low_quality
-            FROM content_tasks
+            FROM pipeline_tasks_view
             WHERE created_at > NOW() - INTERVAL '7 days'
         """)
         total = row["total"] if row else 0
@@ -792,7 +1005,46 @@ async def probe_topic_quality(pool) -> dict:
             return {"ok": True, "detail": "no tasks created in last 7 days (pipeline idle)"}
         rejection_rate = rejected / total * 100
         low_quality_rate = low_quality / total * 100
+
+        # Attribute rejections to their actual drivers by counting the
+        # rejection-category audit events in the same 7d window. If a
+        # task hits multiple gates, the first-written event wins — that
+        # matches the operator-facing reality (what stopped it first).
+        driver_rows = await pool.fetch("""
+            SELECT event_type, COUNT(*) AS n
+            FROM audit_log
+            WHERE event_type IN (
+                'semantic_dedup_rejected',
+                'qa_rejected',
+                'topic_rejected',
+                'title_not_original',
+                'content_validation_rejected'
+            )
+              AND timestamp > NOW() - INTERVAL '7 days'
+            GROUP BY event_type
+            ORDER BY n DESC
+            LIMIT 3
+        """)
+        drivers = {r["event_type"]: r["n"] for r in driver_rows}
+        top_driver = next(iter(drivers), None)
+
         healthy = rejection_rate <= 30
+        if healthy:
+            suffix = ""
+        elif top_driver:
+            # Be specific about the cause: "dedup" or "quality", not a
+            # generic "low quality" claim when quality wasn't the issue.
+            label = {
+                "semantic_dedup_rejected": "duplicate topics (feeds re-surfacing covered ground)",
+                "qa_rejected": "QA threshold (tighten writer or loosen gate)",
+                "topic_rejected": "topic selector rejecting (filters too strict)",
+                "title_not_original": "titles colliding with web content",
+                "content_validation_rejected": "content validator failing",
+            }.get(top_driver, top_driver)
+            suffix = f" — driver: {label} ({drivers[top_driver]}/{rejected})"
+        else:
+            suffix = " — cause unknown (no matching audit events)"
+
         return {
             "ok": healthy,
             "total_tasks": total,
@@ -800,8 +1052,13 @@ async def probe_topic_quality(pool) -> dict:
             "rejection_rate": round(rejection_rate, 1),
             "low_quality_count": low_quality,
             "low_quality_rate": round(low_quality_rate, 1),
-            "detail": f"{rejection_rate:.0f}% rejected, {low_quality_rate:.0f}% below 70 quality ({total} tasks)"
-            + ("" if healthy else " — topics too low quality"),
+            "drivers": drivers,
+            "top_driver": top_driver,
+            "detail": (
+                f"{rejection_rate:.0f}% rejected, "
+                f"{low_quality_rate:.0f}% below 70 quality ({total} tasks)"
+                + suffix
+            ),
         }
     except Exception as e:
         return {"ok": False, "detail": str(e)[:200]}
@@ -847,11 +1104,13 @@ PROBES = {
     "public_site": probe_public_site,
     "scheduled_tasks": probe_scheduled_tasks,
     "disk_space": probe_disk_space,
+    "gpu_temperature": probe_gpu_temperature,
     "r2_connectivity": probe_r2_connectivity,
     # Pipeline health (P0)
     "stuck_tasks": probe_stuck_tasks,
     "approval_queue": probe_approval_queue,
     "failed_task_spike": probe_failed_task_spike,
+    "worker_error_rate": probe_worker_error_rate,
     # Content quality
     "quality_score": probe_quality_score,
     "quality_trend": probe_quality_trend,
@@ -876,9 +1135,26 @@ PROBES = {
 _failure_counts: dict[str, int] = {}
 ALERT_AFTER_FAILURES = 3  # Alert on Telegram after 3 consecutive failures
 
+# Probes whose alerts are now owned by Prometheus + Alertmanager
+# (Phase D cutover). They still RUN — their results land in brain_knowledge
+# for observability and trigger remediation — they just don't fire duplicate
+# Telegram alerts. Moving them fully out of this file is tracked as a
+# follow-up; this set is the "one source of truth for pages" boundary.
+#
+# Keep in sync with infrastructure/prometheus/alerts/infrastructure.yml
+# + app_settings prometheus.rule.* (see services/prometheus_rule_builder.py).
+PROMETHEUS_COVERED_PROBES: frozenset[str] = frozenset({
+    "db_ping",                # → PoindexterPostgresDown
+    "ollama_models",          # → PoindexterOllamaDown
+    "embeddings_freshness",   # → EmbeddingsStale
+    "cost_freshness",         # → DailySpend*/MonthlySpend*
+    "publish_rate",           # → NoPublishedPostsRecently
+})
 
-async def run_health_probes(pool, send_telegram_fn=None):
+
+async def run_health_probes(pool, notify_fn=None):
     """Run all due health probes, store results in brain_knowledge, alert on failures."""
+    await _sync_config_from_db(pool)
     results = {}
 
     for name, probe_fn in PROBES.items():
@@ -886,10 +1162,25 @@ async def run_health_probes(pool, send_telegram_fn=None):
             continue
 
         _mark_run(name)
-        try:
-            result = await probe_fn(pool)
-        except Exception as e:
-            result = {"ok": False, "detail": f"probe crashed: {e}"}
+        # Per-probe child span — gives Tempo a flame-graph entry per probe so
+        # slow/failing probes are visible instead of aggregating under the
+        # parent run_health_probes span (issue #176).
+        with _tracer.start_as_current_span(
+            f"brain.probe.{name}",
+            attributes={"probe.name": name},
+        ) as span:
+            start = time.monotonic()
+            try:
+                try:
+                    result = await probe_fn(pool)
+                except Exception as e:
+                    result = {"ok": False, "detail": f"probe crashed: {e}"}
+                    span.record_exception(e)
+                span.set_attribute("probe.ok", bool(result.get("ok", False)))
+            finally:
+                span.set_attribute(
+                    "probe.duration_s", time.monotonic() - start,
+                )
 
         results[name] = result
         ok = result.get("ok", False)
@@ -912,10 +1203,19 @@ async def run_health_probes(pool, send_telegram_fn=None):
         except Exception as e:
             logger.debug("[PROBES] Failed to store result for %s: %s", name, e)
 
-        # Track failures and alert
+        # Track failures and alert.
+        # Probes in PROMETHEUS_COVERED_PROBES no longer Telegram-alert —
+        # Prometheus + Alertmanager own human-visible alerts for those
+        # signals. We still track failure counts so remediation logic
+        # fires and Gitea issues get filed.
+        prom_covered = name in PROMETHEUS_COVERED_PROBES
         if ok:
-            if _failure_counts.get(name, 0) >= ALERT_AFTER_FAILURES and send_telegram_fn:
-                send_telegram_fn(f"✅ Probe '{name}' recovered: {result.get('detail', '')}")
+            if (
+                _failure_counts.get(name, 0) >= ALERT_AFTER_FAILURES
+                and notify_fn
+                and not prom_covered
+            ):
+                notify_fn(f"✅ Probe '{name}' recovered: {result.get('detail', '')}")
             _failure_counts[name] = 0
         else:
             _failure_counts[name] = _failure_counts.get(name, 0) + 1
@@ -923,12 +1223,20 @@ async def run_health_probes(pool, send_telegram_fn=None):
                            name, _failure_counts[name], result.get("detail", ""))
             if _failure_counts[name] == ALERT_AFTER_FAILURES:
                 detail = result.get('detail', 'unknown error')
-                if send_telegram_fn:
-                    send_telegram_fn(
+                if notify_fn and not prom_covered:
+                    notify_fn(
                         f"🔴 Probe '{name}' failed {ALERT_AFTER_FAILURES}x: {detail}"
                     )
-                # Auto-create Gitea issue for tracking
-                _create_gitea_issue(name, detail)
+                # The Gitea-issue auto-create paper trail was removed when
+                # Gitea was decommissioned (2026-04-30). The notify_operator
+                # call above is now the only escalation; the brain's
+                # alert_dispatcher writes a row into alert_events for the
+                # broader monitoring view.
+
+    # --- Self-healing: execute remediation actions for persistent failures ---
+    for name, count in _failure_counts.items():
+        if count >= ALERT_AFTER_FAILURES and name in REMEDIATIONS:
+            _try_remediation(name, results.get(name, {}), notify_fn)
 
     if results:
         passed = sum(1 for r in results.values() if r.get("ok"))
@@ -936,3 +1244,92 @@ async def run_health_probes(pool, send_telegram_fn=None):
         logger.info("[PROBES] Ran %d probes: %d passed, %d failed", total, passed, total - passed)
 
     return results
+
+
+# ---------------------------------------------------------------------------
+# Self-healing: remediation actions
+# ---------------------------------------------------------------------------
+
+# Track remediation cooldowns (prevent restart loops)
+_last_remediation: dict[str, float] = {}
+REMEDIATION_COOLDOWN = 900  # 15 minutes between remediation attempts per probe
+
+
+def _restart_container(container_name: str) -> tuple[bool, str]:
+    """Restart a Docker container. Returns (success, message)."""
+    try:
+        import subprocess
+        result = subprocess.run(
+            ["docker", "restart", container_name],
+            capture_output=True, text=True, timeout=60,
+        )
+        if result.returncode == 0:
+            return True, f"Restarted {container_name}"
+        return False, f"docker restart failed: {result.stderr[:200]}"
+    except Exception as e:
+        return False, f"restart error: {str(e)[:200]}"
+
+
+def _try_remediation(probe_name: str, result: dict, notify_fn=None):
+    """Execute a remediation action if cooldown has elapsed."""
+    last = _last_remediation.get(probe_name, 0)
+    if (time.time() - last) < REMEDIATION_COOLDOWN:
+        return  # Too soon since last attempt
+
+    action = REMEDIATIONS.get(probe_name)
+    if not action:
+        return
+
+    logger.info("[SELF-HEAL] Attempting remediation for '%s': %s",
+                probe_name, action.get("description", "unknown"))
+
+    ok, msg = False, "no action taken"
+    action_type = action.get("type")
+
+    if action_type == "restart_container":
+        ok, msg = _restart_container(action["container"])
+    elif action_type == "restart_multiple":
+        msgs = []
+        for container in action["containers"]:
+            c_ok, c_msg = _restart_container(container)
+            msgs.append(c_msg)
+            ok = ok or c_ok
+        msg = "; ".join(msgs)
+
+    _last_remediation[probe_name] = time.time()
+
+    detail = result.get("detail", "")
+    if notify_fn:
+        emoji = "🔧" if ok else "⚠️"
+        notify_fn(
+            f"{emoji} Self-heal '{probe_name}': {msg}\n"
+            f"Trigger: {detail}"
+        )
+    logger.info("[SELF-HEAL] %s — %s (probe: %s)",
+                "SUCCESS" if ok else "FAILED", msg, probe_name)
+
+
+# Map probe names to remediation actions.
+# Only non-destructive, data-safe actions — restart services, never delete data.
+REMEDIATIONS = {
+    "worker_error_rate": {
+        "type": "restart_container",
+        "container": "poindexter-worker",
+        "description": "Restart worker when error rate is critical",
+    },
+    "stuck_tasks": {
+        "type": "restart_container",
+        "container": "poindexter-worker",
+        "description": "Restart worker when tasks are stuck",
+    },
+    "grafana_datasources": {
+        "type": "restart_container",
+        "container": "poindexter-grafana",
+        "description": "Restart Grafana when datasources are unhealthy",
+    },
+    "public_site": {
+        "type": "restart_container",
+        "container": "poindexter-worker",
+        "description": "Restart worker when public site API is down",
+    },
+}

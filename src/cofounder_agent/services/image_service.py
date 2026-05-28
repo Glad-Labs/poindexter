@@ -25,19 +25,57 @@ Cost: $0/month for all options (local GPU or CPU fallback)
 
 import asyncio
 import importlib
+import time
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from enum import Enum
+from typing import TYPE_CHECKING, Any
 
 from services.logger_config import get_logger
+from services.site_config import SiteConfig
+
+if TYPE_CHECKING:
+    import httpx
+
+# Lifespan-bound SiteConfig; main.py wires this via set_site_config().
+# Defaults to a fresh env-fallback instance until the lifespan setter
+# fires. Tests can either patch this attribute directly or call
+# ``set_site_config()`` for explicit wiring.
+site_config: SiteConfig = SiteConfig()
+
+
+def set_site_config(sc: SiteConfig) -> None:
+    """Wire the lifespan-bound SiteConfig instance for this module."""
+    global site_config
+    site_config = sc
+
+
+# Lifespan-bound shared httpx.AsyncClient — main.py wires this via
+# set_http_client() at startup. The Pexels search + SDXL generation
+# paths prefer it so the per-task connection pool is reused.
+http_client: "httpx.AsyncClient | None" = None
+
+
+def set_http_client(client: "httpx.AsyncClient | None") -> None:
+    """Wire the lifespan-bound shared httpx.AsyncClient."""
+    global http_client
+    http_client = client
 
 # Module-level logger (unified across the codebase). Used once at import
 # time below for the diffusers-missing warning — the rest of the file
 # uses `logger` from get_logger().
 _import_logger = get_logger(__name__)
-import os
-import time
-from dataclasses import dataclass
-from datetime import datetime
-from enum import Enum
-from typing import Any, Dict, List, Optional
+
+
+def _write_image_bytes(path: str, content: bytes) -> None:
+    """Sync helper for ``asyncio.to_thread`` — writes SDXL response to disk.
+
+    SDXL images are 1–5 MB on typical prompts; a blocking ``open()`` at
+    that size would stall the event loop for the duration of the write
+    under concurrent load (ASYNC230).
+    """
+    with open(path, "wb") as f:
+        f.write(content)
 
 try:
     import httpx
@@ -63,13 +101,14 @@ except (ImportError, RuntimeError) as e:
     StableDiffusionXLPipeline = None
     _import_logger.warning("Diffusers library not available: %s", e)
 
-# Optional optimization packages
-try:
-    import xformers  # noqa: F401
+# Optional optimization packages. find_spec instead of try/import —
+# lets us probe availability without holding a reference to the module
+# we never call (ruff F401). E402 suppressed because this deliberately
+# lives below the try/except ImportError block that provisions the
+# diffusers fallback.
+from importlib.util import find_spec as _find_spec  # noqa: E402
 
-    XFORMERS_AVAILABLE = True
-except ImportError:
-    XFORMERS_AVAILABLE = False
+XFORMERS_AVAILABLE = _find_spec("xformers") is not None
 
 logger = get_logger(__name__)
 
@@ -143,7 +182,6 @@ IMAGE_MODEL_REGISTRY: dict[ImageModel, ImageModelConfig] = {
 
 def get_default_image_model() -> ImageModel:
     """Get the default image model from config or fallback."""
-    from services.site_config import site_config
     model_name = site_config.get("image_model", "sdxl_lightning")
     try:
         return ImageModel(model_name)
@@ -178,7 +216,7 @@ class FeaturedImageMetadata:
         self.caption = caption
         self.source = source
         self.search_query = search_query
-        self.retrieved_at = datetime.now()
+        self.retrieved_at = datetime.now(timezone.utc)
 
     def to_dict(self) -> dict[str, Any]:
         """Convert to dictionary for database storage"""
@@ -220,19 +258,46 @@ class ImageService:
     All operations are async-first to prevent blocking in FastAPI event loop.
     """
 
-    def __init__(self):
-        """Initialize image service"""
-        from services.site_config import site_config
-        self.pexels_api_key = site_config.get("pexels_api_key")
-        self._pexels_key_checked_db = bool(self.pexels_api_key)
+    def __init__(self, site_config: Any = None):
+        """Initialize image service.
 
-        if not self.pexels_api_key:
-            logger.info(
-                "Pexels API key not in config or env — will check app_settings DB on first use"
-            )
+        The Pexels API key is a secret (encrypted in app_settings) and
+        therefore NOT loaded into site_config's in-memory cache at
+        startup. We defer the actual fetch to ``_ensure_pexels_key()``,
+        which runs on first use from an async context via
+        ``SiteConfig.get_secret()``.
 
-        self.pexels_available = bool(self.pexels_api_key)
-        self.pexels_base_url = "https://api.pexels.com/v1"
+        Args:
+            site_config: Injected ``SiteConfig`` instance. Required for
+                resolving the Pexels API key (a secret). Falls back to
+                the module-level singleton when not provided so legacy
+                callers (most ``get_image_service()`` sites) keep
+                working — but new code should pass the lifespan-loaded
+                instance from ``app.state.site_config`` /
+                ``context["site_config"]`` to avoid relying on a stale
+                singleton (poindexter#381).
+        """
+        # Resolve the SiteConfig DI seam. Prefer the explicit ctor arg;
+        # fall back to the module singleton, which lifespan rebinds to
+        # the DB-loaded instance (main.py — Phase H step 5). Tests that
+        # build a fresh ImageService() outside lifespan will get the
+        # empty default-only singleton, which is fine for the non-secret
+        # paths and is overridden by the explicit ctor arg in the
+        # regression tests.
+        # Use the module-level lifespan-bound site_config when caller
+        # didn't supply one. ``globals()`` reads the module attr (the
+        # parameter ``site_config`` shadows it within this function).
+        if site_config is None:
+            site_config = globals()["site_config"]
+        self._site_config = site_config
+
+        self.pexels_api_key: str | None = None
+        self._pexels_key_checked_db = False
+        self.pexels_available = False
+        # #198: tunable for API version changes / private image proxies
+        self.pexels_base_url = self._site_config.get(
+            "pexels_api_base", "https://api.pexels.com/v1"
+        ).rstrip("/")
         self.pexels_headers = {"Authorization": self.pexels_api_key} if self.pexels_api_key else {}
 
         # Image generation state (lazy-loaded on first generate_image call)
@@ -493,54 +558,62 @@ class ImageService:
     # =========================================================================
 
     async def _ensure_pexels_key(self) -> None:
-        """Load Pexels API key from app_settings DB if not already set.
+        """Load + decrypt the Pexels API key from app_settings.
 
-        DB-first: the key lives in app_settings (key='pexels_api_key').
-        Falls back to PEXELS_API_KEY env var (already checked in __init__).
-        Only queries the DB once per service lifetime to avoid repeated lookups.
+        Cached per service instance — subsequent calls are no-ops once
+        the key is resolved. Routes through ``SiteConfig.get_secret``
+        (the canonical Phase H DI seam — see CLAUDE.md "Configuration"
+        section) so any caller with a properly-wired ``SiteConfig``
+        gets the key without needing the legacy DI-container "database"
+        registration that was missed during the Phase H cutover
+        (poindexter#381).
+
+        Raises ``RuntimeError`` if the SiteConfig has no DB pool — that
+        means the lifespan hasn't run, and we cannot tell the
+        difference between "key intentionally unset" and "lookup
+        broken". Per ``feedback_no_silent_defaults``, surfacing the
+        gap is required.
         """
-        # Refresh from site_config in case it loaded after __init__
-        if not self.pexels_api_key:
-            from services.site_config import site_config
-            self.pexels_api_key = site_config.get("pexels_api_key", "")
-            if self.pexels_api_key:
-                self.pexels_available = True
-                self.pexels_headers = {"Authorization": self.pexels_api_key}
-                return
-
-        if self.pexels_api_key or self._pexels_key_checked_db:
+        if self._pexels_key_checked_db:
             return
 
-        self._pexels_key_checked_db = True
+        # The SiteConfig MUST have a DB pool to fetch secrets — without
+        # it, `get_secret` silently returns the env-var fallback (or
+        # default ""), masking config-loading bugs. Refuse to declare
+        # pexels unavailable in that state — surface the gap loudly.
+        if getattr(self._site_config, "_pool", None) is None:
+            raise RuntimeError(
+                "ImageService cannot resolve pexels_api_key: SiteConfig "
+                "has no DB pool. Wire site_config from app.state (FastAPI) "
+                "or context['site_config'] (pipeline stages) into "
+                "ImageService(site_config=...) — see CLAUDE.md "
+                "Configuration / poindexter#381."
+            )
 
         try:
-            import asyncpg
+            value = await self._site_config.get_secret("pexels_api_key", "")
+        except Exception as exc:
+            # Loud failure: a DB error mid-lookup is a real problem; do
+            # not silently mark pexels unavailable.
+            self._pexels_key_checked_db = True
+            raise RuntimeError(
+                f"pexels_api_key lookup failed: {exc}. Refusing to silently "
+                "fall back to pexels_available=False (feedback_no_silent_defaults)."
+            ) from exc
 
-            db_url = os.getenv(
-                "LOCAL_DATABASE_URL",
-                os.getenv("DATABASE_URL", ""),
+        self._pexels_key_checked_db = True
+        if value:
+            self.pexels_api_key = value
+            self.pexels_available = True
+            self.pexels_headers = {"Authorization": value}
+            logger.info("Pexels API key loaded from app_settings (encrypted)")
+        else:
+            # Empty key is a legitimate state — Pexels is a fallback
+            # image source, SDXL is primary. Log info, leave unavailable.
+            logger.info(
+                "pexels_api_key not set in app_settings — Pexels search "
+                "disabled (SDXL remains primary)"
             )
-            if not db_url:
-                logger.warning("No DATABASE_URL available — cannot load pexels_api_key from DB")
-                return
-
-            conn = await asyncpg.connect(db_url)
-            try:
-                row = await conn.fetchrow(
-                    "SELECT value FROM app_settings WHERE key = $1",
-                    "pexels_api_key",
-                )
-                if row and row["value"]:
-                    self.pexels_api_key = row["value"]
-                    self.pexels_available = True
-                    self.pexels_headers = {"Authorization": self.pexels_api_key}
-                    logger.info("Pexels API key loaded from app_settings DB")
-                else:
-                    logger.warning("pexels_api_key not found in app_settings table")
-            finally:
-                await conn.close()
-        except Exception:
-            logger.error("Failed to load pexels_api_key from DB", exc_info=True)
 
     # =========================================================================
     # FEATURED IMAGE SEARCH (Pexels - Free, Unlimited)
@@ -560,46 +633,103 @@ class ImageService:
         Returns None if Ollama is unavailable or the response is empty
         — callers fall back to the raw topic.
         """
-        try:
-            import asyncio
-            from services.ollama_client import OllamaClient
-        except Exception:
+        # Migrated v2.2: use the Provider Protocol rather than constructing
+        # OllamaClient directly. Keeps image_service swap-able across
+        # local inference backends (Ollama, vllm, llama.cpp) by
+        # changing ``plugin.llm_provider.primary.free`` in app_settings.
+        #
+        # 2026-05-12 fix: these are stdlib (asyncio) + first-party imports
+        # that must always resolve in a healthy worker. Swallowing
+        # ImportError as a "fall back to raw topic" path hid setup-time
+        # bugs as runtime degradation — the operator would see worse
+        # featured-image quality and never know why. Let ImportError
+        # propagate; the worker init path will fail loud at startup
+        # instead, which is the correct level of escalation for missing
+        # provider plumbing.
+        import asyncio
+
+        from plugins.registry import get_all_llm_providers
+        from services.llm_providers.dispatcher import resolve_tier_model
+
+        # Tuning constants via app_settings (#198).
+        _sc = site_config
+        _client_timeout = _sc.get_int("image_ollama_client_timeout_seconds", 30)
+        # Cost-tier API (Lane B sweep). Operators tune the standard tier
+        # via app_settings.cost_tier.standard.model — no code edit per
+        # niche. Per-call-site key (image_search_query_model) preserved
+        # as last-ditch fallback; both missing pages the operator and
+        # returns None (caller falls back to raw topic).
+        _pool = getattr(_sc, "_pool", None)
+        _model: str | None = None
+        if _pool is not None:
+            try:
+                _model = (
+                    await resolve_tier_model(_pool, "standard")
+                ).removeprefix("ollama/")
+            except (RuntimeError, ValueError) as tier_err:
+                logger.debug(
+                    "image_search_query: cost_tier.standard.model unresolved "
+                    "(%s); trying image_search_query_model fallback",
+                    tier_err,
+                )
+        if not _model:
+            _fallback = _sc.get("image_search_query_model") or ""
+            if not _fallback:
+                from services.integrations.operator_notify import notify_operator
+                await notify_operator(
+                    "image_service: cost_tier='standard' has no model AND "
+                    "image_search_query_model is empty — semantic Pexels "
+                    "query skipped (falling back to raw topic)",
+                    critical=False,
+                    site_config=_sc,
+                )
+                return None
+            _model = _fallback.removeprefix("ollama/")
+        _max_tokens = _sc.get_int("image_search_query_max_tokens", 30)
+        _temp = _sc.get_float("image_search_query_temperature", 0.4)
+        _generate_timeout = _sc.get_int("image_search_query_timeout_seconds", 20)
+
+        providers = {p.name: p for p in get_all_llm_providers()}
+        provider = providers.get("ollama_native")
+        if provider is None:
+            logger.debug("LLM semantic query: ollama_native provider not registered")
             return None
 
-        client = OllamaClient(timeout=30)
+        prompt = (
+            "Convert this blog topic into a 3-5 word Pexels stock photo "
+            "search query that represents the CONCEPT or ABSTRACT IDEA, "
+            "NOT the literal words. Avoid brand names, product names, and "
+            "technical jargon — Pexels doesn't have photos of software.\n\n"
+            "Focus on what the reader cares about: the work being done, "
+            "the problem being solved, the emotion involved, or the "
+            "industry context.\n\n"
+            "Examples:\n"
+            "- Topic: 'Postgres row-level security for multi-tenant SaaS'\n"
+            "  Query: secure database architecture\n"
+            "- Topic: 'When to choose DuckDB over Postgres for analytics'\n"
+            "  Query: data analytics dashboard\n"
+            "- Topic: 'Building a FastAPI background task queue'\n"
+            "  Query: server room infrastructure\n"
+            "- Topic: 'Why local LLMs beat cloud APIs for indie hackers'\n"
+            "  Query: modern developer workspace\n"
+            "- Topic: 'Kubernetes pod lifecycle debugging'\n"
+            "  Query: data center network cables\n\n"
+            f"Topic: {topic}\n\n"
+            "Respond with ONLY the search query (3-5 words, no quotes, no explanation):"
+        )
+
         try:
-            prompt = (
-                "Convert this blog topic into a 3-5 word Pexels stock photo "
-                "search query that represents the CONCEPT or ABSTRACT IDEA, "
-                "NOT the literal words. Avoid brand names, product names, and "
-                "technical jargon — Pexels doesn't have photos of software.\n\n"
-                "Focus on what the reader cares about: the work being done, "
-                "the problem being solved, the emotion involved, or the "
-                "industry context.\n\n"
-                "Examples:\n"
-                "- Topic: 'Postgres row-level security for multi-tenant SaaS'\n"
-                "  Query: secure database architecture\n"
-                "- Topic: 'When to choose DuckDB over Postgres for analytics'\n"
-                "  Query: data analytics dashboard\n"
-                "- Topic: 'Building a FastAPI background task queue'\n"
-                "  Query: server room infrastructure\n"
-                "- Topic: 'Why local LLMs beat cloud APIs for indie hackers'\n"
-                "  Query: modern developer workspace\n"
-                "- Topic: 'Kubernetes pod lifecycle debugging'\n"
-                "  Query: data center network cables\n\n"
-                f"Topic: {topic}\n\n"
-                "Respond with ONLY the search query (3-5 words, no quotes, no explanation):"
-            )
-            result = await asyncio.wait_for(
-                client.generate(
-                    prompt=prompt,
-                    model="gemma3:27b",
-                    temperature=0.4,
-                    max_tokens=30,
+            completion = await asyncio.wait_for(
+                provider.complete(
+                    messages=[{"role": "user", "content": prompt}],
+                    model=_model,
+                    temperature=_temp,
+                    max_tokens=_max_tokens,
+                    timeout_s=_client_timeout,
                 ),
-                timeout=20,
+                timeout=_generate_timeout,
             )
-            text = (result.get("text") or "").strip()
+            text = (completion.text or "").strip()
             # Strip common LLM quote/markdown wrappers
             text = text.strip('"').strip("'").strip("`").strip()
             # Take first non-empty line (models sometimes add an empty trailer)
@@ -609,11 +739,6 @@ class ImageService:
                     return line
         except Exception as e:
             logger.debug("LLM semantic query failed for '%s': %s", topic[:40], e)
-        finally:
-            try:
-                await client.close()
-            except Exception:
-                pass
         return None
 
     async def search_featured_image(
@@ -817,35 +942,43 @@ class ImageService:
                 "page": page,
             }
 
-            async with httpx.AsyncClient(timeout=10.0) as client:
-                response = await client.get(
+            if http_client is not None:
+                response = await http_client.get(
                     f"{self.pexels_base_url}/search",
                     headers=self.pexels_headers,
                     params=params,
+                    timeout=10.0,
                 )
-                response.raise_for_status()
-                data = response.json()
-
-                photos = data.get("photos", [])
-                logger.info(
-                    "Pexels search for '%s' (page %s) returned %s results",
-                    query, page, len(photos),
-                )
-
-                return [
-                    FeaturedImageMetadata(
-                        url=photo["src"]["large"],
-                        thumbnail=photo["src"]["small"],
-                        photographer=photo.get("photographer", "Unknown"),
-                        photographer_url=photo.get("photographer_url", ""),
-                        width=photo.get("width"),
-                        height=photo.get("height"),
-                        alt_text=photo.get("alt", ""),
-                        search_query=query,
-                        source="pexels",
+            else:
+                async with httpx.AsyncClient(timeout=10.0) as client:
+                    response = await client.get(
+                        f"{self.pexels_base_url}/search",
+                        headers=self.pexels_headers,
+                        params=params,
                     )
-                    for photo in photos
-                ]
+            response.raise_for_status()
+            data = response.json()
+
+            photos = data.get("photos", [])
+            logger.info(
+                "Pexels search for '%s' (page %s) returned %s results",
+                query, page, len(photos),
+            )
+
+            return [
+                FeaturedImageMetadata(
+                    url=photo["src"]["large"],
+                    thumbnail=photo["src"]["small"],
+                    photographer=photo.get("photographer", "Unknown"),
+                    photographer_url=photo.get("photographer_url", ""),
+                    width=photo.get("width"),
+                    height=photo.get("height"),
+                    alt_text=photo.get("alt", ""),
+                    search_query=query,
+                    source="pexels",
+                )
+                for photo in photos
+            ]
 
         except Exception as e:
             logger.error("Pexels search error: %s", e, exc_info=True)
@@ -862,7 +995,6 @@ class ImageService:
         negative_prompt: str | None = None,
         num_inference_steps: int | None = None,
         guidance_scale: float | None = None,
-        high_quality: bool = True,
         task_id: str | None = None,
         model: ImageModel | None = None,
     ) -> bool:
@@ -875,7 +1007,6 @@ class ImageService:
             negative_prompt: Negative prompt for quality improvement
             num_inference_steps: Override inference steps (defaults to model config)
             guidance_scale: Override guidance scale (defaults to model config)
-            high_quality: Optimize for high quality
             task_id: Optional task ID for progress tracking via WebSocket
             model: Which model to use (defaults to IMAGE_MODEL env or sdxl_lightning)
 
@@ -883,13 +1014,25 @@ class ImageService:
             True if successful, False otherwise
         """
         # Strategy 1: Try host SDXL server (runs on GPU outside Docker)
-        from services.site_config import site_config as _sc
+        _sc = site_config
         sdxl_server_url = _sc.get("sdxl_server_url", "http://host.docker.internal:9836")
         try:
             import httpx
+            from contextlib import AsyncExitStack
+
             # 60s per-call cap — Lightning generates in ~1-2s, cold-load
             # takes ~10s, allow headroom for network latency and retries.
-            async with httpx.AsyncClient(timeout=httpx.Timeout(60.0, connect=5.0)) as client:
+            # Prefer the lifespan-bound shared client (warm pool); fall
+            # back to a per-call client when nothing has been wired.
+            async with AsyncExitStack() as _stack:
+                if http_client is not None:
+                    client = http_client
+                else:
+                    client = await _stack.enter_async_context(
+                        httpx.AsyncClient(
+                            timeout=httpx.Timeout(60.0, connect=5.0),
+                        )
+                    )
                 resp = await client.post(
                     f"{sdxl_server_url}/generate",
                     json={
@@ -900,14 +1043,49 @@ class ImageService:
                     },
                     timeout=60,
                 )
-                if resp.status_code == 200 and resp.headers.get("content-type", "").startswith("image/"):
-                    with open(output_path, "wb") as f:
-                        f.write(resp.content)
+                # The sidecar at scripts/sdxl-server.py returns JSON
+                # (image_path + filename + generation_time_ms), NOT raw
+                # bytes. Fetch the actual image via the secondary endpoint
+                # ``GET /images/{filename}`` since the worker container
+                # doesn't share the sidecar's volume mount. Original code
+                # assumed Content-Type: image/* and broke against the JSON
+                # response — see Glad-Labs/poindexter#334.
+                ctype = resp.headers.get("content-type", "")
+                if resp.status_code == 200 and ctype.startswith("application/json"):
+                    body = resp.json()
+                    filename = body.get("filename")
+                    if not filename:
+                        logger.warning(
+                            "SDXL server response missing filename: %s", body,
+                        )
+                        return False
+                    img_resp = await client.get(
+                        f"{sdxl_server_url}/images/{filename}",
+                        timeout=60,
+                    )
+                    if img_resp.status_code != 200:
+                        logger.warning(
+                            "SDXL /images/%s returned %s",
+                            filename, img_resp.status_code,
+                        )
+                        return False
+                    await asyncio.to_thread(
+                        _write_image_bytes, output_path, img_resp.content,
+                    )
+                    logger.info(
+                        "SDXL image generated via host server in %sms: %s",
+                        body.get("generation_time_ms", "?"), output_path,
+                    )
+                    return True
+                # Legacy path — sidecar streamed image bytes directly.
+                # Kept for back-compat in case a future sidecar version
+                # reverts to the pre-JSON response shape.
+                if resp.status_code == 200 and ctype.startswith("image/"):
+                    await asyncio.to_thread(_write_image_bytes, output_path, resp.content)
                     elapsed = resp.headers.get("X-Elapsed-Seconds", "?")
                     logger.info("SDXL image generated via host server in %ss: %s", elapsed, output_path)
                     return True
-                else:
-                    logger.warning("SDXL server returned %s: %s", resp.status_code, resp.text[:200])
+                logger.warning("SDXL server returned %s: %s", resp.status_code, resp.text[:200])
         except Exception as e:
             logger.info("SDXL host server unavailable (%s), trying local diffusers...", e)
 
@@ -938,7 +1116,7 @@ class ImageService:
             )
 
             # Run generation in thread pool to avoid blocking
-            loop = asyncio.get_event_loop()
+            loop = asyncio.get_running_loop()
             await loop.run_in_executor(
                 None,
                 self._generate_image_sync,
@@ -1015,7 +1193,7 @@ class ImageService:
             progress_service = get_progress_service()
             progress_service.create_progress(task_id, num_inference_steps)
 
-        def progress_callback(step: int, timestep: Any, latents: Any) -> None:
+        def progress_callback(step: int, _timestep: Any, _latents: Any) -> None:
             """Callback for each generation step."""
             if progress_service and task_id:
                 elapsed = time.time() - start_time
@@ -1092,8 +1270,8 @@ class ImageService:
     async def optimize_image_for_web(
         self,
         image_url: str,
-        max_width: int = 1200,
-        max_height: int = 630,
+        max_width: int = 1200,  # noqa: ARG002 — placeholder, honored once impl lands
+        max_height: int = 630,  # noqa: ARG002 — same
     ) -> dict[str, Any] | None:
         """
         Optimize image for web delivery.
@@ -1125,6 +1303,14 @@ class ImageService:
         self.search_cache[query] = results
 
 
-def get_image_service() -> ImageService:
-    """Factory function for dependency injection"""
-    return ImageService()
+def get_image_service(site_config: Any = None) -> ImageService:
+    """Factory function for dependency injection.
+
+    Args:
+        site_config: Optional ``SiteConfig`` instance. Forwarded to
+            ``ImageService.__init__``. Pipeline stages should pull
+            this from ``context['site_config']`` and pass it through
+            so secrets resolve via the lifespan-loaded SiteConfig
+            instead of relying on the module singleton (#381).
+    """
+    return ImageService(site_config=site_config)

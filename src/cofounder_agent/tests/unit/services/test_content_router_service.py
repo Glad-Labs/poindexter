@@ -16,27 +16,31 @@ Covers ContentTaskStore:
 - get_drafts: returns ([], 0) when database_service is None
 - persistent_store property returns database_service
 
-Also covers get_content_task_store singleton behavior.
+ContentTaskStore is constructed inline per request; no singleton.
 """
 
-import asyncio
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from services.content_router_service import (
-    ContentTaskStore,
-    _check_title_originality,
-    _get_or_create_default_author,
-    _is_stage_enabled,
-    _load_stage_timeouts,
-    _normalize_text,
-    _parse_model_preferences,
-    _run_stage_with_timeout,
-    _scrub_fabricated_links,
-    _select_category_for_topic,
-    _stage_verify_task,
-    get_content_task_store,
+from services.category_resolver import (
+    select_category_for_topic as _select_category_for_topic,
+)
+from services.content_task_store import ContentTaskStore
+from services.default_author import (
+    get_or_create_default_author as _get_or_create_default_author,
+)
+from services.model_preferences import (
+    parse_model_preferences as _parse_model_preferences,
+)
+from services.text_utils import (
+    normalize_text as _normalize_text,
+)
+from services.text_utils import (
+    scrub_fabricated_links as _scrub_fabricated_links,
+)
+from services.title_generation import (
+    check_title_originality as _check_title_originality,
 )
 
 # ---------------------------------------------------------------------------
@@ -311,51 +315,6 @@ class TestContentTaskStorePersistentStore:
         assert store.persistent_store is None
 
 
-# ---------------------------------------------------------------------------
-# get_content_task_store singleton
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.unit
-class TestGetContentTaskStore:
-    """get_content_task_store singleton factory tests."""
-
-    def test_returns_content_task_store_instance(self):
-        import services.content_router_service as mod
-
-        # Reset singleton for isolated test
-        mod._content_task_store = None
-        db = _make_db()
-        store = get_content_task_store(database_service=db)
-        assert isinstance(store, ContentTaskStore)
-        assert store.database_service is db
-        mod._content_task_store = None  # cleanup
-
-    def test_second_call_returns_same_instance(self):
-        import services.content_router_service as mod
-
-        mod._content_task_store = None
-        db = _make_db()
-        store1 = get_content_task_store(database_service=db)
-        store2 = get_content_task_store(database_service=db)
-        assert store1 is store2
-        mod._content_task_store = None  # cleanup
-
-    def test_injects_db_service_if_not_set_on_singleton(self):
-        import services.content_router_service as mod
-
-        mod._content_task_store = None
-        # First call without db
-        store1 = get_content_task_store(database_service=None)
-        assert store1.database_service is None
-        # Second call with db — should inject
-        db = _make_db()
-        store2 = get_content_task_store(database_service=db)
-        assert store2 is store1
-        assert store2.database_service is db
-        mod._content_task_store = None  # cleanup
-
-
 # ===========================================================================
 # _normalize_text
 # ===========================================================================
@@ -412,47 +371,49 @@ class TestScrubFabricatedLinks:
     """Tests for link scrubbing that removes hallucinated URLs."""
 
     def test_keeps_trusted_markdown_links(self):
-        from services.content_router_service import _scrub_fabricated_links
+        from services.text_utils import scrub_fabricated_links as _scrub_fabricated_links
         content = "Check out [this repo](https://github.com/user/project) for details."
         assert "github.com/user/project" in _scrub_fabricated_links(content)
 
     def test_removes_fabricated_markdown_links(self):
-        from services.content_router_service import _scrub_fabricated_links
+        from services.text_utils import scrub_fabricated_links as _scrub_fabricated_links
         content = "See [definition](https://www.dictionary.com/browse/example) for more."
         result = _scrub_fabricated_links(content)
         assert "dictionary.com" not in result
         assert "definition" in result  # Link text preserved
 
     def test_removes_bare_fabricated_urls(self):
-        from services.content_router_service import _scrub_fabricated_links
+        from services.text_utils import scrub_fabricated_links as _scrub_fabricated_links
         content = "Visit https://www.randomsite.com/fake-article for info."
         result = _scrub_fabricated_links(content)
         assert "randomsite.com" not in result
 
     def test_keeps_bare_trusted_urls(self):
-        from services.content_router_service import _scrub_fabricated_links
+        from services.text_utils import scrub_fabricated_links as _scrub_fabricated_links
         content = "See https://arxiv.org/abs/2301.12345 for the paper."
         result = _scrub_fabricated_links(content)
         assert "arxiv.org" in result
 
     def test_keeps_own_domain_links(self):
-        from services.content_router_service import _scrub_fabricated_links
-        from services.site_config import site_config
-        domain = site_config.get("site_domain", "test-site.example.com")
+        # Use the conftest-seeded shared SiteConfig (post-#330 sweep —
+        # text_utils takes ``site_config`` as a function arg, no module attr).
+        from tests.unit.conftest import site_config as sc
+        from services.text_utils import scrub_fabricated_links as _scrub_fabricated_links
+        domain = sc.get("site_domain", "test-site.example.com")
         content = f"Read [our post](https://www.{domain}/posts/ai-trends) about this."
-        assert domain in _scrub_fabricated_links(content)
+        assert domain in _scrub_fabricated_links(content, site_config=sc)
 
     def test_empty_content_returns_empty(self):
-        from services.content_router_service import _scrub_fabricated_links
+        from services.text_utils import scrub_fabricated_links as _scrub_fabricated_links
         assert _scrub_fabricated_links("") == ""
 
     def test_no_links_returns_unchanged(self):
-        from services.content_router_service import _scrub_fabricated_links
+        from services.text_utils import scrub_fabricated_links as _scrub_fabricated_links
         content = "This is plain text with no links at all."
         assert _scrub_fabricated_links(content) == content
 
     def test_multiple_fabricated_links_all_removed(self):
-        from services.content_router_service import _scrub_fabricated_links
+        from services.text_utils import scrub_fabricated_links as _scrub_fabricated_links
         content = (
             "See [tools](https://www.techtools.io/list) and "
             "[guide](https://www.fakesite.com/guide) for more."
@@ -554,80 +515,10 @@ class TestParseModelPreferences:
 
 
 # ===========================================================================
-# _is_stage_enabled
-# ===========================================================================
-
-
-@pytest.mark.unit
-class TestIsStageEnabled:
-    """Tests for pipeline stage enable/disable checks."""
-
-    @pytest.mark.asyncio
-    async def test_returns_true_when_pool_is_none(self):
-        result = await _is_stage_enabled(None, "generate_content")
-        assert result is True
-
-    @pytest.mark.asyncio
-    async def test_returns_true_when_stage_not_in_db(self):
-        pool = MagicMock()
-        pool.fetchrow = AsyncMock(return_value=None)
-        result = await _is_stage_enabled(pool, "nonexistent_stage")
-        assert result is True
-
-    @pytest.mark.asyncio
-    async def test_returns_enabled_value_from_db(self):
-        pool = MagicMock()
-        pool.fetchrow = AsyncMock(return_value={"enabled": False})
-        result = await _is_stage_enabled(pool, "generate_content")
-        assert result is False
-
-    @pytest.mark.asyncio
-    async def test_returns_true_on_db_exception(self):
-        pool = MagicMock()
-        pool.fetchrow = AsyncMock(side_effect=Exception("DB down"))
-        result = await _is_stage_enabled(pool, "any_stage")
-        assert result is True
-
-
-# ===========================================================================
 # _run_stage_with_timeout
 # ===========================================================================
 
 
-@pytest.mark.unit
-class TestRunStageWithTimeout:
-    """Tests for stage timeout wrapper."""
-
-    @pytest.mark.asyncio
-    async def test_returns_result_on_success(self):
-        async def fast_stage():
-            return {"content": "hello"}
-
-        result = await _run_stage_with_timeout(fast_stage(), "verify_task", "task-123")
-        assert result == {"content": "hello"}
-
-    @pytest.mark.asyncio
-    async def test_returns_none_on_timeout(self):
-        async def slow_stage():
-            await asyncio.sleep(100)
-            return "never"
-
-        with patch.dict("services.content_router_service.STAGE_TIMEOUTS", {"slow": 0.01}):
-            result = await _run_stage_with_timeout(slow_stage(), "slow", "task-123")
-        assert result is None
-
-    @pytest.mark.asyncio
-    async def test_uses_default_timeout_for_unknown_stage(self):
-        async def fast_stage():
-            return "ok"
-
-        result = await _run_stage_with_timeout(fast_stage(), "unknown_stage", "task-123")
-        assert result == "ok"
-
-
-# ===========================================================================
-# _check_title_originality
-# ===========================================================================
 
 
 @pytest.mark.unit
@@ -641,7 +532,7 @@ class TestCheckTitleOriginality:
         mock_researcher.search_simple = AsyncMock(return_value=[])
 
         with patch("services.web_research.WebResearcher", return_value=mock_researcher):
-            with patch("services.site_config.site_config") as mock_cfg:
+            with patch("services.title_generation.site_config") as mock_cfg:
                 mock_cfg.get_float.return_value = 0.6
                 mock_cfg.get_bool.return_value = True
                 result = await _check_title_originality(
@@ -661,7 +552,7 @@ class TestCheckTitleOriginality:
         ])
 
         with patch("services.web_research.WebResearcher", return_value=mock_researcher):
-            with patch("services.site_config.site_config") as mock_cfg:
+            with patch("services.title_generation.site_config") as mock_cfg:
                 mock_cfg.get_float.return_value = 0.6
                 mock_cfg.get_bool.return_value = True
                 result = await _check_title_originality(
@@ -675,7 +566,7 @@ class TestCheckTitleOriginality:
     @pytest.mark.asyncio
     async def test_disabled_returns_original(self):
         """When disabled via config, should always return original."""
-        with patch("services.site_config.site_config") as mock_cfg:
+        with patch("services.title_generation.site_config") as mock_cfg:
             mock_cfg.get_float.return_value = 0.6
             mock_cfg.get_bool.return_value = False
             result = await _check_title_originality("Any Title")
@@ -689,7 +580,7 @@ class TestCheckTitleOriginality:
         mock_researcher.search_simple = AsyncMock(side_effect=Exception("Network error"))
 
         with patch("services.web_research.WebResearcher", return_value=mock_researcher):
-            with patch("services.site_config.site_config") as mock_cfg:
+            with patch("services.title_generation.site_config") as mock_cfg:
                 mock_cfg.get_float.return_value = 0.6
                 mock_cfg.get_bool.return_value = True
                 result = await _check_title_originality("Test Title")
@@ -705,7 +596,7 @@ class TestCheckTitleOriginality:
         ])
 
         with patch("services.web_research.WebResearcher", return_value=mock_researcher):
-            with patch("services.site_config.site_config") as mock_cfg:
+            with patch("services.title_generation.site_config") as mock_cfg:
                 mock_cfg.get_float.return_value = 0.6
                 mock_cfg.get_bool.return_value = True
                 result = await _check_title_originality(
@@ -736,45 +627,20 @@ class TestScrubFabricatedLinksEdgeCases:
 
     def test_internal_post_link_with_no_slug_cache_kept(self):
         """Without a populated slug cache, internal /posts/ links pass through."""
-        from services.site_config import site_config
-        domain = site_config.get("site_domain", "")
+        from tests.unit.conftest import site_config as sc
+        domain = sc.get("site_domain", "")
         if not domain:
             return  # skip if no domain configured
         content = f"[older post](https://{domain}/posts/some-old-post)"
-        result = _scrub_fabricated_links(content)
+        result = _scrub_fabricated_links(content, site_config=sc)
         assert "/posts/some-old-post" in result
 
 
 # ---------------------------------------------------------------------------
-# _load_stage_timeouts
+# _get_stage_timeout — lazy, DB-backed, loud on bad config
 # ---------------------------------------------------------------------------
 
 
-class TestLoadStageTimeouts:
-    def test_returns_dict_of_int_timeouts(self):
-        with patch("services.site_config.site_config") as mock_sc:
-            mock_sc.get.return_value = None  # no overrides
-            result = _load_stage_timeouts()
-        assert isinstance(result, dict)
-        # Should contain at least the well-known stage names
-        assert "verify_task" in result
-        assert "generate_content" in result
-        assert "quality_evaluation" in result
-        for value in result.values():
-            assert isinstance(value, int)
-
-    def test_app_settings_override_applied(self):
-        with patch("services.site_config.site_config") as mock_sc:
-            mock_sc.get.side_effect = lambda k, d=None: "999" if k == "stage_timeout_draft" else None
-            result = _load_stage_timeouts()
-        assert result["generate_content"] == 999
-
-    def test_invalid_override_value_silently_ignored(self):
-        with patch("services.site_config.site_config") as mock_sc:
-            mock_sc.get.side_effect = lambda k, d=None: "not-a-number" if k == "stage_timeout_qa" else None
-            result = _load_stage_timeouts()
-        # quality_evaluation falls back to its default
-        assert isinstance(result["quality_evaluation"], int)
 
 
 # ---------------------------------------------------------------------------
@@ -782,31 +648,6 @@ class TestLoadStageTimeouts:
 # ---------------------------------------------------------------------------
 
 
-class TestStageVerifyTask:
-    @pytest.mark.asyncio
-    async def test_existing_task_marks_stage_complete(self):
-        db = AsyncMock()
-        db.get_task = AsyncMock(return_value={"id": "t1", "topic": "x"})
-        result = {"stages": {}}
-        await _stage_verify_task(db, "t1", result)
-        assert result["content_task_id"] == "t1"
-        assert result["stages"]["1_content_task_created"] is True
-
-    @pytest.mark.asyncio
-    async def test_missing_task_marks_stage_failed(self):
-        db = AsyncMock()
-        db.get_task = AsyncMock(return_value=None)
-        result = {"stages": {}}
-        await _stage_verify_task(db, "missing-task", result)
-        assert result["stages"]["1_content_task_created"] is False
-
-    @pytest.mark.asyncio
-    async def test_db_exception_marks_stage_failed(self):
-        db = AsyncMock()
-        db.get_task = AsyncMock(side_effect=RuntimeError("db down"))
-        result = {"stages": {}}
-        await _stage_verify_task(db, "t1", result)
-        assert result["stages"]["1_content_task_created"] is False
 
 
 # ---------------------------------------------------------------------------
@@ -960,119 +801,68 @@ class TestGetOrCreateDefaultAuthor:
 
 
 @pytest.mark.unit
-class TestGenerateCanonicalTitle:
-    @pytest.mark.asyncio
-    async def test_returns_cleaned_title_on_success(self):
-        from services.content_router_service import _generate_canonical_title
+class TestSanitizeGeneratedTitle:
+    """Regression tests for the title sanitizer added 2026-04-16.
 
-        fake_response = MagicMock()
-        fake_response.text = '  "Why Local LLMs Beat the Cloud"  '
+    A thinking-model rejected a post at publish time because its title
+    was "*   Let's go with the **Question**. It is the most unique
+    structure in..." — raw deliberation leaked as the title. These
+    lock the salvage/reject logic.
+    """
 
-        fake_service = MagicMock()
-        fake_service.generate = AsyncMock(return_value=fake_response)
+    def test_returns_clean_title_unchanged(self):
+        from services.title_generation import sanitize_generated_title as _sanitize_generated_title
+        assert _sanitize_generated_title("Why Local LLMs Beat the Cloud") \
+            == "Why Local LLMs Beat the Cloud"
 
-        fake_pm = MagicMock()
-        fake_pm.get_prompt = MagicMock(return_value="Generate an SEO title for: {content}")
+    def test_strips_quotes_and_bold(self):
+        from services.title_generation import sanitize_generated_title as _sanitize_generated_title
+        assert _sanitize_generated_title('"**Running Stable Diffusion Locally**"') \
+            == "Running Stable Diffusion Locally"
 
-        with patch("services.model_consolidation_service.get_model_consolidation_service",
-                   return_value=fake_service), \
-             patch("services.content_router_service.get_prompt_manager",
-                   return_value=fake_pm):
-            result = await _generate_canonical_title(
-                topic="Local LLMs",
-                primary_keyword="Ollama",
-                content_excerpt="Running LLMs locally...",
-            )
+    def test_strips_leading_list_marker(self):
+        from services.title_generation import sanitize_generated_title as _sanitize_generated_title
+        assert _sanitize_generated_title("* Top 10 FastAPI Patterns") \
+            == "Top 10 FastAPI Patterns"
 
-        assert result == "Why Local LLMs Beat the Cloud"
+    def test_strips_heading_hash(self):
+        from services.title_generation import sanitize_generated_title as _sanitize_generated_title
+        assert _sanitize_generated_title("# The AI Agents Handbook") \
+            == "The AI Agents Handbook"
 
-    @pytest.mark.asyncio
-    async def test_truncates_long_title(self):
-        from services.content_router_service import _generate_canonical_title
+    def test_strips_think_block(self):
+        from services.title_generation import sanitize_generated_title as _sanitize_generated_title
+        raw = "<think>Let me consider the audience.</think>\nPostgres Sharding for Beginners"
+        assert _sanitize_generated_title(raw) == "Postgres Sharding for Beginners"
 
-        fake_response = MagicMock()
-        fake_response.text = "x" * 200
+    def test_rejects_deliberation_trace(self):
+        """This is the exact bug that shipped #8b13ff52 to awaiting_approval."""
+        from services.title_generation import sanitize_generated_title as _sanitize_generated_title
+        raw = "*   Let's go with the **Question**. It is the most unique structure in this set."
+        assert _sanitize_generated_title(raw) is None
 
-        fake_service = MagicMock()
-        fake_service.generate = AsyncMock(return_value=fake_response)
-        fake_pm = MagicMock()
-        fake_pm.get_prompt = MagicMock(return_value="prompt")
+    def test_walks_back_to_final_line_when_reasoning_precedes(self):
+        from services.title_generation import sanitize_generated_title as _sanitize_generated_title
+        raw = "Let me think about this.\nOptions:\n1. One\n2. Two\n\nThe GPU Memory Bottleneck"
+        assert _sanitize_generated_title(raw) == "The GPU Memory Bottleneck"
 
-        with patch("services.model_consolidation_service.get_model_consolidation_service",
-                   return_value=fake_service), \
-             patch("services.content_router_service.get_prompt_manager",
-                   return_value=fake_pm):
-            result = await _generate_canonical_title("topic", "kw", "excerpt")
+    def test_rejects_empty(self):
+        from services.title_generation import sanitize_generated_title as _sanitize_generated_title
+        assert _sanitize_generated_title("") is None
+        assert _sanitize_generated_title("   \n\n  ") is None
 
-        assert result is not None
-        assert len(result) <= 100
-        assert result.endswith("...")
+    def test_rejects_too_short(self):
+        from services.title_generation import sanitize_generated_title as _sanitize_generated_title
+        assert _sanitize_generated_title("hi") is None
 
-    @pytest.mark.asyncio
-    async def test_returns_none_when_model_returns_empty(self):
-        from services.content_router_service import _generate_canonical_title
+    def test_truncates_too_long(self):
+        from services.title_generation import sanitize_generated_title as _sanitize_generated_title
+        out = _sanitize_generated_title("x" * 200)
+        assert out is not None
+        assert len(out) <= 100
+        assert out.endswith("...")
 
-        fake_response = MagicMock()
-        fake_response.text = ""
-        fake_service = MagicMock()
-        fake_service.generate = AsyncMock(return_value=fake_response)
-        fake_pm = MagicMock()
-        fake_pm.get_prompt = MagicMock(return_value="prompt")
 
-        with patch("services.model_consolidation_service.get_model_consolidation_service",
-                   return_value=fake_service), \
-             patch("services.content_router_service.get_prompt_manager",
-                   return_value=fake_pm):
-            result = await _generate_canonical_title("topic", "kw", "excerpt")
-
-        assert result is None
-
-    @pytest.mark.asyncio
-    async def test_returns_none_on_exception(self):
-        from services.content_router_service import _generate_canonical_title
-
-        fake_service = MagicMock()
-        fake_service.generate = AsyncMock(side_effect=RuntimeError("LLM down"))
-        fake_pm = MagicMock()
-        fake_pm.get_prompt = MagicMock(return_value="prompt")
-
-        with patch("services.model_consolidation_service.get_model_consolidation_service",
-                   return_value=fake_service), \
-             patch("services.content_router_service.get_prompt_manager",
-                   return_value=fake_pm):
-            result = await _generate_canonical_title("topic", "kw", "excerpt")
-
-        assert result is None
-
-    @pytest.mark.asyncio
-    async def test_includes_existing_titles_warning_in_prompt(self):
-        """When existing_titles is provided, it's appended with an AVOID SIMILARITY warning."""
-        from services.content_router_service import _generate_canonical_title
-
-        captured_prompt = {}
-
-        async def _capture_generate(**kwargs):
-            captured_prompt["text"] = kwargs.get("prompt", "")
-            resp = MagicMock()
-            resp.text = "title"
-            return resp
-
-        fake_service = MagicMock()
-        fake_service.generate = AsyncMock(side_effect=_capture_generate)
-        fake_pm = MagicMock()
-        fake_pm.get_prompt = MagicMock(return_value="base prompt")
-
-        with patch("services.model_consolidation_service.get_model_consolidation_service",
-                   return_value=fake_service), \
-             patch("services.content_router_service.get_prompt_manager",
-                   return_value=fake_pm):
-            await _generate_canonical_title(
-                "topic", "kw", "excerpt",
-                existing_titles="- Existing Title 1\n- Existing Title 2",
-            )
-
-        assert "AVOID SIMILARITY" in captured_prompt["text"]
-        assert "Existing Title 1" in captured_prompt["text"]
 
 
 # ---------------------------------------------------------------------------
@@ -1100,78 +890,6 @@ def _make_quality_result(
     return qr
 
 
-@pytest.mark.unit
-class TestStageQualityEvaluation:
-    @pytest.mark.asyncio
-    async def test_populates_result_dict_on_success(self):
-        from services.content_router_service import _stage_quality_evaluation
-
-        qa = MagicMock()
-        qa.evaluate = AsyncMock(return_value=_make_quality_result(
-            overall_score=87.5, passing=True,
-        ))
-        result = {"stages": {}}
-
-        qr = await _stage_quality_evaluation(
-            topic="AI trends",
-            tags=["ai", "ml"],
-            content_text="Body text.",
-            quality_service=qa,
-            result=result,
-        )
-
-        assert result["quality_score"] == 87.5
-        assert result["quality_passing"] is True
-        assert result["truncation_detected"] is False
-        assert result["stages"]["2b_quality_evaluated_initial"] is True
-        assert "clarity" in result["quality_details_initial"]
-        assert qr.overall_score == 87.5
-
-    @pytest.mark.asyncio
-    async def test_truncation_detected_warning(self):
-        from services.content_router_service import _stage_quality_evaluation
-
-        qa = MagicMock()
-        qa.evaluate = AsyncMock(return_value=_make_quality_result(truncation=True))
-        result = {"stages": {}}
-
-        await _stage_quality_evaluation("t", ["x"], "body", qa, result)
-        assert result["truncation_detected"] is True
-
-    @pytest.mark.asyncio
-    async def test_none_quality_result_raises(self):
-        from services.content_router_service import _stage_quality_evaluation
-
-        qa = MagicMock()
-        qa.evaluate = AsyncMock(return_value=None)
-        result = {"stages": {}}
-
-        with pytest.raises(ValueError, match="no result"):
-            await _stage_quality_evaluation("t", ["x"], "body", qa, result)
-
-    @pytest.mark.asyncio
-    async def test_empty_tags_falls_back_to_topic_as_keyword(self):
-        from services.content_router_service import _stage_quality_evaluation
-
-        captured_context = {}
-
-        async def _capture(**kwargs):
-            captured_context.update(kwargs.get("context", {}))
-            return _make_quality_result()
-
-        qa = MagicMock()
-        qa.evaluate = AsyncMock(side_effect=_capture)
-        result = {"stages": {}}
-
-        await _stage_quality_evaluation(
-            topic="Docker",
-            tags=None,
-            content_text="body",
-            quality_service=qa,
-            result=result,
-        )
-
-        assert captured_context["keywords"] == ["Docker"]
 
 
 # ---------------------------------------------------------------------------
@@ -1179,169 +897,6 @@ class TestStageQualityEvaluation:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.unit
-class TestStageGenerateSeoMetadata:
-    def _make_seo_generator(self, seo_assets):
-        gen = MagicMock()
-        gen.metadata_gen = MagicMock()
-        gen.metadata_gen.generate_seo_assets = MagicMock(return_value=seo_assets)
-        return gen
-
-    @pytest.mark.asyncio
-    async def test_populates_result_on_success(self):
-        from services.content_router_service import _stage_generate_seo_metadata
-
-        seo = self._make_seo_generator({
-            "seo_title": "Why Docker Wins",
-            "meta_description": "Docker provides containerization that simplifies deployment.",
-            "meta_keywords": ["docker", "containers", "devops"],
-        })
-        result = {"stages": {}}
-
-        with patch("services.content_router_service.get_seo_content_generator", return_value=seo):
-            title, desc, keywords = await _stage_generate_seo_metadata(
-                topic="Docker",
-                tags=["docker"],
-                content_text="About docker.",
-                content_generator=MagicMock(),
-                result=result,
-            )
-
-        assert title == "Why Docker Wins"
-        assert "containerization" in desc
-        assert keywords == ["docker", "containers", "devops"]
-        assert result["stages"]["4_seo_metadata_generated"] is True
-        assert result["seo_title"] == "Why Docker Wins"
-
-    @pytest.mark.asyncio
-    async def test_title_truncated_to_60_chars(self):
-        from services.content_router_service import _stage_generate_seo_metadata
-
-        long_title = "x" * 200
-        seo = self._make_seo_generator({
-            "seo_title": long_title,
-            "meta_description": "desc",
-            "meta_keywords": [],
-        })
-        result = {"stages": {}}
-
-        with patch("services.content_router_service.get_seo_content_generator", return_value=seo):
-            title, _, _ = await _stage_generate_seo_metadata(
-                "topic", [], "text", MagicMock(), result,
-            )
-
-        assert len(title) == 60
-
-    @pytest.mark.asyncio
-    async def test_description_truncated_to_160_chars(self):
-        from services.content_router_service import _stage_generate_seo_metadata
-
-        long_desc = "x" * 500
-        seo = self._make_seo_generator({
-            "seo_title": "t",
-            "meta_description": long_desc,
-            "meta_keywords": [],
-        })
-        result = {"stages": {}}
-
-        with patch("services.content_router_service.get_seo_content_generator", return_value=seo):
-            _, desc, _ = await _stage_generate_seo_metadata(
-                "topic", [], "text", MagicMock(), result,
-            )
-
-        assert len(desc) == 160
-
-    @pytest.mark.asyncio
-    async def test_missing_title_falls_back_to_topic(self):
-        from services.content_router_service import _stage_generate_seo_metadata
-
-        seo = self._make_seo_generator({
-            "seo_title": None,
-            "meta_description": "desc",
-            "meta_keywords": [],
-        })
-        result = {"stages": {}}
-
-        with patch("services.content_router_service.get_seo_content_generator", return_value=seo):
-            title, _, _ = await _stage_generate_seo_metadata(
-                topic="Kubernetes deployment patterns",
-                tags=[],
-                content_text="text",
-                content_generator=MagicMock(),
-                result=result,
-            )
-
-        assert title == "Kubernetes deployment patterns"[:60]
-
-    @pytest.mark.asyncio
-    async def test_keywords_limited_to_ten(self):
-        from services.content_router_service import _stage_generate_seo_metadata
-
-        many_keywords = [f"kw{i}" for i in range(20)]
-        seo = self._make_seo_generator({
-            "seo_title": "t",
-            "meta_description": "d",
-            "meta_keywords": many_keywords,
-        })
-        result = {"stages": {}}
-
-        with patch("services.content_router_service.get_seo_content_generator", return_value=seo):
-            _, _, keywords = await _stage_generate_seo_metadata(
-                "topic", [], "text", MagicMock(), result,
-            )
-
-        assert len(keywords) == 10
-
-    @pytest.mark.asyncio
-    async def test_invalid_keywords_filtered(self):
-        """Empty strings, None, non-strings should be dropped."""
-        from services.content_router_service import _stage_generate_seo_metadata
-
-        seo = self._make_seo_generator({
-            "seo_title": "t",
-            "meta_description": "d",
-            "meta_keywords": ["docker", "", None, "  ", "k8s", 42],
-        })
-        result = {"stages": {}}
-
-        with patch("services.content_router_service.get_seo_content_generator", return_value=seo):
-            _, _, keywords = await _stage_generate_seo_metadata(
-                "topic", [], "text", MagicMock(), result,
-            )
-
-        assert keywords == ["docker", "k8s"]
-
-    @pytest.mark.asyncio
-    async def test_none_assets_raises(self):
-        from services.content_router_service import _stage_generate_seo_metadata
-
-        seo = self._make_seo_generator(None)
-        result = {"stages": {}}
-
-        with patch("services.content_router_service.get_seo_content_generator", return_value=seo):
-            with pytest.raises(ValueError, match="SEO metadata"):
-                await _stage_generate_seo_metadata(
-                    "topic", [], "text", MagicMock(), result,
-                )
-
-    @pytest.mark.asyncio
-    async def test_keywords_fall_back_to_tags(self):
-        """When meta_keywords is missing, the tags arg is used."""
-        from services.content_router_service import _stage_generate_seo_metadata
-
-        seo = self._make_seo_generator({
-            "seo_title": "t",
-            "meta_description": "d",
-            # no meta_keywords
-        })
-        result = {"stages": {}}
-
-        with patch("services.content_router_service.get_seo_content_generator", return_value=seo):
-            _, _, keywords = await _stage_generate_seo_metadata(
-                "topic", ["tag1", "tag2"], "text", MagicMock(), result,
-            )
-
-        assert keywords == ["tag1", "tag2"]
 
 
 # ---------------------------------------------------------------------------
@@ -1349,190 +904,6 @@ class TestStageGenerateSeoMetadata:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.unit
-class TestStageFinalizeTask:
-    @pytest.mark.asyncio
-    async def test_updates_task_with_all_fields(self):
-        from services.content_router_service import _stage_finalize_task
-
-        db = MagicMock()
-        db.update_task = AsyncMock()
-        qr = _make_quality_result(overall_score=82.0)
-        result = {
-            "stages": {},
-            "featured_image_url": "https://img.example/hero.jpg",
-            "quality_score": 82.0,
-        }
-
-        await _stage_finalize_task(
-            database_service=db,
-            task_id="task-1",
-            topic="Docker",
-            style="balanced",
-            tone="professional",
-            content_text="Body content here.",
-            quality_result=qr,
-            seo_title="Docker Guide",
-            seo_description="Learn Docker",
-            seo_keywords=["docker", "devops"],
-            category="technology",
-            target_audience="developers",
-            result=result,
-        )
-
-        db.update_task.assert_awaited_once()
-        kwargs = db.update_task.await_args.kwargs
-        assert kwargs["task_id"] == "task-1"
-        updates = kwargs["updates"]
-        assert updates["status"] == "awaiting_approval"
-        assert updates["approval_status"] == "pending"
-        assert updates["quality_score"] == 82
-        assert updates["featured_image_url"] == "https://img.example/hero.jpg"
-        assert updates["style"] == "balanced"
-        assert updates["tone"] == "professional"
-
-    @pytest.mark.asyncio
-    async def test_result_dict_marked_awaiting_approval(self):
-        from services.content_router_service import _stage_finalize_task
-
-        db = MagicMock()
-        db.update_task = AsyncMock()
-        qr = _make_quality_result()
-        result = {"stages": {}}
-
-        await _stage_finalize_task(
-            db, "t1", "topic", "s", "t", "content", qr,
-            "seo_title", "seo_desc", ["kw"], "tech", "devs", result,
-        )
-
-        assert result["status"] == "awaiting_approval"
-        assert result["approval_status"] == "pending"
-        assert result["stages"]["5_post_created"] is False
-
-    @pytest.mark.asyncio
-    async def test_seo_keywords_joined_to_string(self):
-        from services.content_router_service import _stage_finalize_task
-
-        db = MagicMock()
-        db.update_task = AsyncMock()
-        qr = _make_quality_result()
-        result = {"stages": {}}
-
-        await _stage_finalize_task(
-            db, "t1", "topic", "s", "t", "content", qr,
-            "seo_title", "seo_desc",
-            ["docker", "k8s", "devops"],
-            "tech", "devs", result,
-        )
-
-        updates = db.update_task.await_args.kwargs["updates"]
-        assert updates["seo_keywords"] == "docker, k8s, devops"
-
-    @pytest.mark.asyncio
-    async def test_prefers_multi_model_qa_score_over_early_eval(self):
-        """When result['quality_score'] is set (from multi-model QA), use it over quality_result.overall_score."""
-        from services.content_router_service import _stage_finalize_task
-
-        db = MagicMock()
-        db.update_task = AsyncMock()
-        qr = _make_quality_result(overall_score=65.0)  # Early eval score
-        result = {
-            "stages": {},
-            "quality_score": 88.0,  # Multi-model QA score (should win)
-        }
-
-        await _stage_finalize_task(
-            db, "t1", "topic", "s", "t", "content", qr,
-            "seo_title", "seo_desc", [], "tech", "devs", result,
-        )
-
-        updates = db.update_task.await_args.kwargs["updates"]
-        assert updates["quality_score"] == 88  # int(round(88.0))
-
-    @pytest.mark.asyncio
-    async def test_falls_back_to_early_eval_when_qa_score_missing(self):
-        from services.content_router_service import _stage_finalize_task
-
-        db = MagicMock()
-        db.update_task = AsyncMock()
-        qr = _make_quality_result(overall_score=72.7)
-        result = {"stages": {}}  # no quality_score
-
-        await _stage_finalize_task(
-            db, "t1", "topic", "s", "t", "content", qr,
-            "seo_title", "seo_desc", [], "tech", "devs", result,
-        )
-
-        updates = db.update_task.await_args.kwargs["updates"]
-        assert updates["quality_score"] == 73  # int(round(72.7))
-
-    @pytest.mark.asyncio
-    async def test_task_metadata_contains_all_fields(self):
-        from services.content_router_service import _stage_finalize_task
-
-        db = MagicMock()
-        db.update_task = AsyncMock()
-        qr = _make_quality_result()
-        result = {
-            "stages": {},
-            "featured_image_url": "https://img/hero.jpg",
-            "featured_image_alt": "alt text",
-            "podcast_script": "podcast body",
-            "video_scenes": [{"scene": 1}],
-            "short_summary_script": "short summary",
-        }
-
-        await _stage_finalize_task(
-            db, "t1", "topic", "s", "t", "Body content here", qr,
-            "seo_title", "seo_desc", [], "tech", "devs", result,
-        )
-
-        updates = db.update_task.await_args.kwargs["updates"]
-        meta = updates["task_metadata"]
-        assert meta["featured_image_url"] == "https://img/hero.jpg"
-        assert meta["featured_image_alt"] == "alt text"
-        assert meta["podcast_script"] == "podcast body"
-        assert meta["video_scenes"] == [{"scene": 1}]
-        assert meta["short_summary_script"] == "short summary"
-        assert meta["content"] == "Body content here"
-        assert meta["word_count"] == 3
-
-    @pytest.mark.asyncio
-    async def test_category_prefers_result_over_arg(self):
-        """If result['category'] is set, it wins over the category arg."""
-        from services.content_router_service import _stage_finalize_task
-
-        db = MagicMock()
-        db.update_task = AsyncMock()
-        qr = _make_quality_result()
-        result = {"stages": {}, "category": "ai"}
-
-        await _stage_finalize_task(
-            db, "t1", "topic", "s", "t", "content", qr,
-            "seo_title", "seo_desc", [], "tech", "devs", result,
-        )
-
-        updates = db.update_task.await_args.kwargs["updates"]
-        assert updates["category"] == "ai"  # from result, not from arg
-
-    @pytest.mark.asyncio
-    async def test_target_audience_defaults_to_general(self):
-        from services.content_router_service import _stage_finalize_task
-
-        db = MagicMock()
-        db.update_task = AsyncMock()
-        qr = _make_quality_result()
-        result = {"stages": {}}
-
-        await _stage_finalize_task(
-            db, "t1", "topic", "s", "t", "content", qr,
-            "seo_title", "seo_desc", [], "tech",
-            target_audience=None,
-            result=result,
-        )
-
-        updates = db.update_task.await_args.kwargs["updates"]
-        assert updates["target_audience"] == "General"
 
 
 # ---------------------------------------------------------------------------
@@ -1540,30 +911,6 @@ class TestStageFinalizeTask:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.unit
-class TestStageVerifyTaskErrorPaths:
-    @pytest.mark.asyncio
-    async def test_task_not_found_sets_stage_false(self):
-        db = AsyncMock()
-        db.get_task = AsyncMock(return_value=None)
-        result = {"stages": {}}
-
-        await _stage_verify_task(db, "missing-task", result)
-
-        assert result["stages"]["1_content_task_created"] is False
-        # content_task_id should NOT be set when task not found
-        assert "content_task_id" not in result
-
-    @pytest.mark.asyncio
-    async def test_db_exception_sets_stage_false_and_swallows(self):
-        db = AsyncMock()
-        db.get_task = AsyncMock(side_effect=RuntimeError("db down"))
-        result = {"stages": {}}
-
-        # Should not raise
-        await _stage_verify_task(db, "task-1", result)
-
-        assert result["stages"]["1_content_task_created"] is False
 
 
 # ---------------------------------------------------------------------------
@@ -1571,218 +918,6 @@ class TestStageVerifyTaskErrorPaths:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.unit
-class TestStageCaptureTrainingData:
-    def _make_qr(self, **overrides):
-        qr = _make_quality_result(**overrides)
-        qr.feedback = "Good content"
-        qr.suggestions = ["Add citations"]
-        qr.evaluation_method = "pattern-based"
-        return qr
-
-    @pytest.mark.asyncio
-    async def test_happy_path_writes_both_records(self):
-        from services.content_router_service import _stage_capture_training_data
-
-        db = MagicMock()
-        db.create_quality_evaluation = AsyncMock()
-        db.create_orchestrator_training_data = AsyncMock()
-        qr = self._make_qr(overall_score=85.0, passing=True)
-        result = {"stages": {}}
-
-        await _stage_capture_training_data(
-            database_service=db,
-            task_id="task-1",
-            topic="Docker",
-            style="balanced",
-            tone="professional",
-            target_length=1500,
-            tags=["docker", "devops"],
-            content_text="First paragraph.\n\nSecond paragraph with more content.",
-            quality_result=qr,
-            featured_image={"url": "https://img/hero.jpg"},
-            result=result,
-        )
-
-        db.create_quality_evaluation.assert_awaited_once()
-        db.create_orchestrator_training_data.assert_awaited_once()
-
-    @pytest.mark.asyncio
-    async def test_quality_eval_failure_non_fatal(self):
-        from services.content_router_service import _stage_capture_training_data
-
-        db = MagicMock()
-        db.create_quality_evaluation = AsyncMock(side_effect=RuntimeError("QA table missing"))
-        db.create_orchestrator_training_data = AsyncMock()
-        qr = self._make_qr()
-        result = {"stages": {}}
-
-        # Should not raise even though quality_eval insert failed
-        await _stage_capture_training_data(
-            db, "t1", "topic", "s", "t", 1000, [], "content text", qr, None, result,
-        )
-
-        # Training data still attempted despite earlier failure
-        db.create_orchestrator_training_data.assert_awaited_once()
-
-    @pytest.mark.asyncio
-    async def test_training_data_failure_non_fatal(self):
-        from services.content_router_service import _stage_capture_training_data
-
-        db = MagicMock()
-        db.create_quality_evaluation = AsyncMock()
-        db.create_orchestrator_training_data = AsyncMock(
-            side_effect=RuntimeError("ON CONFLICT race"),
-        )
-        qr = self._make_qr()
-        result = {"stages": {}}
-
-        # Should not raise
-        await _stage_capture_training_data(
-            db, "t1", "topic", "s", "t", 1000, [], "content", qr, None, result,
-        )
-
-    @pytest.mark.asyncio
-    async def test_quality_score_normalized_to_0_1(self):
-        """quality_score in training data is normalized from 0-100 to 0.0-1.0."""
-        from services.content_router_service import _stage_capture_training_data
-
-        captured = {}
-
-        async def _capture_td(data):
-            captured.update(data)
-
-        db = MagicMock()
-        db.create_quality_evaluation = AsyncMock()
-        db.create_orchestrator_training_data = AsyncMock(side_effect=_capture_td)
-        qr = self._make_qr(overall_score=85.0)
-        result = {"stages": {}}
-
-        await _stage_capture_training_data(
-            db, "t1", "topic", "s", "t", 1000, [], "content", qr, None, result,
-        )
-
-        assert captured["quality_score"] == 0.85
-
-    @pytest.mark.asyncio
-    async def test_quality_score_capped_at_1(self):
-        """Above-100 scores should clamp to 1.0."""
-        from services.content_router_service import _stage_capture_training_data
-
-        captured = {}
-
-        async def _capture_td(data):
-            captured.update(data)
-
-        db = MagicMock()
-        db.create_quality_evaluation = AsyncMock()
-        db.create_orchestrator_training_data = AsyncMock(side_effect=_capture_td)
-        qr = self._make_qr(overall_score=150.0)  # Over 100
-        result = {"stages": {}}
-
-        await _stage_capture_training_data(
-            db, "t1", "topic", "s", "t", 1000, [], "content", qr, None, result,
-        )
-
-        assert captured["quality_score"] == 1.0
-
-    @pytest.mark.asyncio
-    async def test_readability_metrics_computed(self):
-        from services.content_router_service import _stage_capture_training_data
-
-        captured_eval = {}
-
-        async def _capture(data):
-            captured_eval.update(data)
-
-        db = MagicMock()
-        db.create_quality_evaluation = AsyncMock(side_effect=_capture)
-        db.create_orchestrator_training_data = AsyncMock()
-        qr = self._make_qr()
-        result = {"stages": {}}
-
-        content = "First sentence. Second sentence. Third sentence.\n\nSecond paragraph here."
-
-        await _stage_capture_training_data(
-            db, "t1", "topic", "s", "t", 1000, [], content, qr, None, result,
-        )
-
-        ctx = captured_eval["context_data"]
-        metrics = ctx["readability_metrics"]
-        assert metrics["paragraph_count"] == 2
-        assert metrics["word_count"] == len(content.split())
-        assert metrics["sentence_count"] >= 3
-
-    @pytest.mark.asyncio
-    async def test_has_featured_image_flag_reflects_arg(self):
-        from services.content_router_service import _stage_capture_training_data
-
-        captured_eval = {}
-        captured_td = {}
-
-        async def _ce(data):
-            captured_eval.update(data)
-
-        async def _ct(data):
-            captured_td.update(data)
-
-        db = MagicMock()
-        db.create_quality_evaluation = AsyncMock(side_effect=_ce)
-        db.create_orchestrator_training_data = AsyncMock(side_effect=_ct)
-        qr = self._make_qr()
-        result = {"stages": {}}
-
-        # With featured image
-        await _stage_capture_training_data(
-            db, "t1", "topic", "s", "t", 1000, [], "content", qr,
-            featured_image={"url": "https://img/x.jpg"}, result=result,
-        )
-        assert captured_eval["context_data"]["has_featured_image"] is True
-
-        # Reset and test without featured image
-        captured_eval.clear()
-        captured_td.clear()
-        await _stage_capture_training_data(
-            db, "t1", "topic", "s", "t", 1000, [], "content", qr,
-            featured_image=None, result=result,
-        )
-        assert captured_eval["context_data"]["has_featured_image"] is False
-
-    @pytest.mark.asyncio
-    async def test_zero_word_content_does_not_divide_by_zero(self):
-        from services.content_router_service import _stage_capture_training_data
-
-        db = MagicMock()
-        db.create_quality_evaluation = AsyncMock()
-        db.create_orchestrator_training_data = AsyncMock()
-        qr = self._make_qr()
-        result = {"stages": {}}
-
-        # Empty content — word_count will be 0
-        await _stage_capture_training_data(
-            db, "t1", "topic", "s", "t", 1000, [], "", qr, None, result,
-        )
-        # Should not raise ZeroDivisionError
-
-    @pytest.mark.asyncio
-    async def test_training_data_passes_success_flag_from_passing(self):
-        from services.content_router_service import _stage_capture_training_data
-
-        captured = {}
-
-        async def _ct(data):
-            captured.update(data)
-
-        db = MagicMock()
-        db.create_quality_evaluation = AsyncMock()
-        db.create_orchestrator_training_data = AsyncMock(side_effect=_ct)
-        qr = self._make_qr(passing=False)
-        result = {"stages": {}}
-
-        await _stage_capture_training_data(
-            db, "t1", "topic", "s", "t", 1000, [], "content", qr, None, result,
-        )
-        assert captured["success"] is False
 
 
 # ---------------------------------------------------------------------------
@@ -1790,174 +925,10 @@ class TestStageCaptureTrainingData:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.unit
-class TestStageGenerateMediaScripts:
-    @pytest.mark.asyncio
-    async def test_happy_path_populates_result(self):
-        from services.content_router_service import _stage_generate_media_scripts
 
-        # Mock the dependencies that _stage_generate_media_scripts imports lazily
-        fake_site_config = MagicMock()
-        fake_site_config.get = MagicMock(side_effect=lambda k, d=None: {
-            "ollama_base_url": "http://localhost:11434",
-            "video_scene_model": "llama3:latest",
-            "default_ollama_model": "llama3:latest",
-            "site_name": "TestSite",
-        }.get(k, d))
 
-        # podcast_service mocks
-        fake_podcast_service = MagicMock()
-        fake_podcast_service._strip_markdown = MagicMock(return_value="clean content text")
-        fake_podcast_service._normalize_for_speech = MagicMock(side_effect=lambda t: t)
-        fake_podcast_service._build_script_with_llm = AsyncMock(
-            return_value="[HOST 1] Welcome to the show.\n" * 30  # > 200 chars
-        )
+# ---------------------------------------------------------------------------
+# Image style rotation dedup (#181)
+# ---------------------------------------------------------------------------
 
-        # gpu scheduler mock — gpu.lock is an async context manager
-        class _FakeLock:
-            async def __aenter__(self):
-                return None
-            async def __aexit__(self, *exc):
-                return False
 
-        fake_gpu = MagicMock()
-        fake_gpu.lock = MagicMock(return_value=_FakeLock())
-        fake_gpu_scheduler = MagicMock()
-        fake_gpu_scheduler.gpu = fake_gpu
-
-        # httpx.AsyncClient — returns fake scene output
-        scene_response_text = (
-            "1. Cinematic shot of a server rack\n"
-            "2. Close-up of code on a screen\n"
-            "3. Wide shot of a data center\n"
-            "4. Abstract digital network visualization\n"
-            "5. Developer workstation with multiple monitors\n"
-            "6. Cloud infrastructure diagram\n"
-            "\n"
-            "SHORT:\n"
-            "Here's a 60-second summary of the article. It covers key takeaways "
-            "and ends with a call to action. Full article at TestSite."
-        )
-
-        fake_response = MagicMock()
-        fake_response.json = MagicMock(return_value={"response": scene_response_text})
-        fake_response.raise_for_status = MagicMock()
-
-        fake_client = AsyncMock()
-        fake_client.post = AsyncMock(return_value=fake_response)
-        fake_client.__aenter__ = AsyncMock(return_value=fake_client)
-        fake_client.__aexit__ = AsyncMock(return_value=False)
-
-        fake_httpx = MagicMock()
-        fake_httpx.AsyncClient = MagicMock(return_value=fake_client)
-        fake_httpx.Timeout = MagicMock(return_value=None)
-
-        db = MagicMock()
-        result = {"stages": {}}
-
-        with patch.dict("sys.modules", {
-            "services.site_config": MagicMock(site_config=fake_site_config),
-            "services.podcast_service": fake_podcast_service,
-            "services.gpu_scheduler": fake_gpu_scheduler,
-        }), patch("httpx.AsyncClient", fake_httpx.AsyncClient), \
-             patch("httpx.Timeout", fake_httpx.Timeout):
-            await _stage_generate_media_scripts(
-                database_service=db,
-                task_id="t1",
-                title="Why Docker Wins",
-                content_text="Docker changed containerization.",
-                result=result,
-            )
-
-        assert result["stages"]["4b_media_scripts"] is True
-        assert result["podcast_script_length"] > 200
-        assert result["video_scenes_count"] >= 1
-        assert result["short_summary_length"] > 0
-
-    @pytest.mark.asyncio
-    async def test_exception_non_fatal(self):
-        """If the media generation blows up, the stage records false but the pipeline continues."""
-        from services.content_router_service import _stage_generate_media_scripts
-
-        fake_site_config = MagicMock()
-        fake_site_config.get = MagicMock(return_value="http://localhost:11434")
-
-        fake_podcast_service = MagicMock()
-        fake_podcast_service._strip_markdown = MagicMock(return_value="clean")
-        fake_podcast_service._build_script_with_llm = AsyncMock(side_effect=RuntimeError("LLM down"))
-
-        class _FakeLock:
-            async def __aenter__(self):
-                return None
-            async def __aexit__(self, *exc):
-                return False
-
-        fake_gpu = MagicMock()
-        fake_gpu.lock = MagicMock(return_value=_FakeLock())
-        fake_gpu_scheduler = MagicMock()
-        fake_gpu_scheduler.gpu = fake_gpu
-
-        db = MagicMock()
-        result = {"stages": {}}
-
-        with patch.dict("sys.modules", {
-            "services.site_config": MagicMock(site_config=fake_site_config),
-            "services.podcast_service": fake_podcast_service,
-            "services.gpu_scheduler": fake_gpu_scheduler,
-        }):
-            # Should not raise
-            await _stage_generate_media_scripts(db, "t1", "title", "content", result)
-
-        assert result["stages"]["4b_media_scripts"] is False
-
-    @pytest.mark.asyncio
-    async def test_short_podcast_script_is_rejected(self):
-        """Podcast scripts under 200 chars are discarded as unusable."""
-        from services.content_router_service import _stage_generate_media_scripts
-
-        fake_site_config = MagicMock()
-        fake_site_config.get = MagicMock(side_effect=lambda k, d=None: {
-            "ollama_base_url": "http://localhost:11434",
-            "site_name": "Site",
-        }.get(k, d))
-
-        fake_podcast_service = MagicMock()
-        fake_podcast_service._strip_markdown = MagicMock(return_value="clean")
-        fake_podcast_service._normalize_for_speech = MagicMock(side_effect=lambda t: t)
-        fake_podcast_service._build_script_with_llm = AsyncMock(
-            return_value="too short",  # Under 200 chars
-        )
-
-        class _FakeLock:
-            async def __aenter__(self):
-                return None
-            async def __aexit__(self, *exc):
-                return False
-
-        fake_gpu = MagicMock()
-        fake_gpu.lock = MagicMock(return_value=_FakeLock())
-        fake_gpu_scheduler = MagicMock()
-        fake_gpu_scheduler.gpu = fake_gpu
-
-        # httpx returns empty scene output so the second LLM call produces nothing
-        fake_response = MagicMock()
-        fake_response.json = MagicMock(return_value={"response": ""})
-        fake_response.raise_for_status = MagicMock()
-        fake_client = AsyncMock()
-        fake_client.post = AsyncMock(return_value=fake_response)
-        fake_client.__aenter__ = AsyncMock(return_value=fake_client)
-        fake_client.__aexit__ = AsyncMock(return_value=False)
-
-        db = MagicMock()
-        result = {"stages": {}}
-
-        with patch.dict("sys.modules", {
-            "services.site_config": MagicMock(site_config=fake_site_config),
-            "services.podcast_service": fake_podcast_service,
-            "services.gpu_scheduler": fake_gpu_scheduler,
-        }), patch("httpx.AsyncClient", MagicMock(return_value=fake_client)), \
-             patch("httpx.Timeout", MagicMock(return_value=None)):
-            await _stage_generate_media_scripts(db, "t1", "title", "content", result)
-
-        # The short script is discarded — result["podcast_script"] should be empty
-        assert result.get("podcast_script_length", 0) == 0

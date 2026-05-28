@@ -80,7 +80,7 @@ groups:
               from: 7200
               to: 0
             model:
-              rawSql: "SELECT count(*) as stuck_count FROM content_tasks WHERE status = 'in_progress' AND updated_at < NOW() - INTERVAL '2 hours'"
+              rawSql: "SELECT count(*) as stuck_count FROM pipeline_tasks_view WHERE status = 'in_progress' AND updated_at < NOW() - INTERVAL '2 hours'"
               format: table
               editorMode: code
           - refId: B
@@ -268,7 +268,22 @@ groups:
                   reducer:
                     type: last
 
-      # 6. CONTENT QUALITY DROP — avg quality_score over last 7 days below 70
+      # 6. CONTENT QUALITY DROP — avg quality_score of PUBLISHED/APPROVED
+      #    tasks over last 7 days below 70.
+      #
+      #    Filtering to status IN ('published','approved') is the whole point
+      #    of this alert: it should measure quality of what readers actually
+      #    see, NOT the quality of every generation attempt. Including
+      #    rejected tasks here makes the alert fire when the auto_publish_gate
+      #    is doing its job — catching bad output (scores like 0, 7, 27)
+      #    before it reaches the site.
+      #
+      #    2026-05-20 incident: alert firing at 69.36 with rejected scores
+      #    0/7/27/64 dragging the unfiltered average below 70, while the
+      #    published+approved-only average was 83.30 (healthy). Brain
+      #    auto-triage misdiagnosed the same incident as "outdated worker
+      #    build" via the unrelated probe.migration_drift_unknown signal —
+      #    see ~/.claude/.../memory/feedback_verify_brain_triage_before_acting.
       - uid: brain-content-quality-drop
         title: Content Quality Drop
         condition: C
@@ -279,8 +294,8 @@ groups:
           severity: warning
           team: glad-labs
         annotations:
-          summary: "Average content quality score dropped below 70"
-          description: "7-day average quality score is {{ $values.B.Value }}. Review pipeline prompts or model performance."
+          summary: "Average published-content quality score dropped below 70"
+          description: "7-day average quality score (published+approved tasks only) is {{ $values.B.Value }}. Review pipeline prompts or model performance."
         data:
           - refId: A
             datasourceUid: local-brain-db
@@ -288,7 +303,7 @@ groups:
               from: 604800
               to: 0
             model:
-              rawSql: "SELECT COALESCE(AVG(quality_score), 100) as avg_score FROM content_tasks WHERE quality_score IS NOT NULL AND updated_at > NOW() - INTERVAL '7 days'"
+              rawSql: "SELECT COALESCE(AVG(quality_score), 100) as avg_score FROM pipeline_tasks_view WHERE quality_score IS NOT NULL AND status IN ('published','approved') AND updated_at > NOW() - INTERVAL '7 days'"
               format: table
               editorMode: code
           - refId: B
@@ -383,7 +398,7 @@ groups:
                   reducer:
                     type: last
 
-      # 8. PIPELINE STALLED — zero new content_tasks in last 48h
+      # 8. PIPELINE STALLED — zero new pipeline_tasks_view in last 48h
       - uid: brain-pipeline-stalled
         title: Pipeline Stalled
         condition: C
@@ -403,7 +418,7 @@ groups:
               from: 172800
               to: 0
             model:
-              rawSql: "SELECT COUNT(*) as task_count FROM content_tasks WHERE created_at > NOW() - INTERVAL '48 hours'"
+              rawSql: "SELECT COUNT(*) as task_count FROM pipeline_tasks_view WHERE created_at > NOW() - INTERVAL '48 hours'"
               format: table
               editorMode: code
           - refId: B
@@ -435,7 +450,163 @@ groups:
                   reducer:
                     type: last
 
-      # 9. ZERO PUBLISHED POSTS THIS WEEK — no posts published in 7 days
+      # 9. WORKER OFFLINE — API health endpoint not returning healthy worker
+      - uid: brain-worker-offline
+        title: Worker Offline
+        condition: C
+        for: 5m
+        noDataState: Alerting
+        execErrState: Alerting
+        labels:
+          severity: critical
+          team: glad-labs
+        annotations:
+          summary: "Content worker has not checked in recently"
+          description: "No brain cycle has logged a decision in 30 minutes AND the worker has no recent task activity. The worker process may be crashed."
+        data:
+          - refId: A
+            datasourceUid: local-brain-db
+            relativeTimeRange:
+              from: 1800
+              to: 0
+            model:
+              rawSql: "SELECT CASE WHEN (SELECT MAX(created_at) FROM brain_decisions) > NOW() - INTERVAL '10 minutes' THEN 1 ELSE (SELECT COUNT(*) FROM pipeline_tasks_view WHERE updated_at > NOW() - INTERVAL '30 minutes' AND status IN ('in_progress', 'completed', 'failed')) END as worker_ok"
+              format: table
+              editorMode: code
+          - refId: B
+            datasourceUid: __expr__
+            relativeTimeRange:
+              from: 0
+              to: 0
+            model:
+              type: reduce
+              expression: A
+              reducer: last
+              settings:
+                mode: dropNN
+          - refId: C
+            datasourceUid: __expr__
+            relativeTimeRange:
+              from: 0
+              to: 0
+            model:
+              type: threshold
+              expression: B
+              conditions:
+                - evaluator:
+                    type: lt
+                    params:
+                      - 1
+                  operator:
+                    type: and
+                  reducer:
+                    type: last
+
+      # 10. OLLAMA DOWN — no cost_logs from local models in last 6 hours during active pipeline
+      - uid: brain-ollama-down
+        title: Ollama Unresponsive
+        condition: C
+        for: 10m
+        noDataState: OK
+        execErrState: Error
+        labels:
+          severity: warning
+          team: glad-labs
+        annotations:
+          summary: "No local model inference in the last 6 hours"
+          description: "No local model inference in 6 hours while tasks are pending. Ollama may be down or unresponsive."
+        data:
+          - refId: A
+            datasourceUid: local-brain-db
+            relativeTimeRange:
+              from: 21600
+              to: 0
+            model:
+              rawSql: "SELECT CASE WHEN (SELECT COUNT(*) FROM pipeline_tasks_view WHERE status IN ('pending', 'in_progress')) = 0 THEN 1 ELSE (SELECT COUNT(*) FROM cost_logs WHERE provider = 'ollama' AND cost_type = 'inference' AND created_at > NOW() - INTERVAL '6 hours') END as ollama_ok"
+              format: table
+              editorMode: code
+          - refId: B
+            datasourceUid: __expr__
+            relativeTimeRange:
+              from: 0
+              to: 0
+            model:
+              type: reduce
+              expression: A
+              reducer: last
+              settings:
+                mode: dropNN
+          - refId: C
+            datasourceUid: __expr__
+            relativeTimeRange:
+              from: 0
+              to: 0
+            model:
+              type: threshold
+              expression: B
+              conditions:
+                - evaluator:
+                    type: lt
+                    params:
+                      - 1
+                  operator:
+                    type: and
+                  reducer:
+                    type: last
+
+      # 11. BRAIN HEARTBEAT STALE — brain daemon hasn't logged a decision in 15 min
+      - uid: brain-heartbeat-stale
+        title: Brain Daemon Stale
+        condition: C
+        for: 0s
+        noDataState: Alerting
+        execErrState: Alerting
+        labels:
+          severity: critical
+          team: glad-labs
+        annotations:
+          summary: "Brain daemon has not completed a cycle in 15+ minutes"
+          description: "No brain_decisions logged in {{ $values.B.Value }} minutes. The daemon may be crashed or stuck. The OS-level watchdog should auto-restart it."
+        data:
+          - refId: A
+            datasourceUid: local-brain-db
+            relativeTimeRange:
+              from: 3600
+              to: 0
+            model:
+              rawSql: "SELECT EXTRACT(EPOCH FROM NOW() - MAX(created_at))/60 as minutes_since FROM brain_decisions"
+              format: table
+              editorMode: code
+          - refId: B
+            datasourceUid: __expr__
+            relativeTimeRange:
+              from: 0
+              to: 0
+            model:
+              type: reduce
+              expression: A
+              reducer: last
+              settings:
+                mode: dropNN
+          - refId: C
+            datasourceUid: __expr__
+            relativeTimeRange:
+              from: 0
+              to: 0
+            model:
+              type: threshold
+              expression: B
+              conditions:
+                - evaluator:
+                    type: gt
+                    params:
+                      - 15
+                  operator:
+                    type: and
+                  reducer:
+                    type: last
+
+      # 12. ZERO PUBLISHED POSTS THIS WEEK — no posts published in 7 days
       - uid: brain-zero-published-week
         title: Zero Published Posts This Week
         condition: C
@@ -482,6 +653,162 @@ groups:
                     type: lt
                     params:
                       - 1
+                  operator:
+                    type: and
+                  reducer:
+                    type: last
+
+      # 13. GPU METRICS STALE — gpu_metrics not updated in 30 minutes
+      - uid: brain-gpu-metrics-stale
+        title: GPU Metrics Stale
+        condition: C
+        for: 5m
+        noDataState: Alerting
+        execErrState: Error
+        labels:
+          severity: warning
+          team: glad-labs
+        annotations:
+          summary: "GPU metrics scraper stopped collecting data"
+          description: "No gpu_metrics rows in the last 30 minutes. The gpu-scraper.py process may have crashed or lost its DB connection."
+        data:
+          - refId: A
+            datasourceUid: local-brain-db
+            relativeTimeRange:
+              from: 1800
+              to: 0
+            model:
+              rawSql: "SELECT EXTRACT(EPOCH FROM NOW() - MAX(timestamp))/60 as minutes_since FROM gpu_metrics"
+              format: table
+              editorMode: code
+          - refId: B
+            datasourceUid: __expr__
+            relativeTimeRange:
+              from: 0
+              to: 0
+            model:
+              type: reduce
+              expression: A
+              reducer: last
+              settings:
+                mode: dropNN
+          - refId: C
+            datasourceUid: __expr__
+            relativeTimeRange:
+              from: 0
+              to: 0
+            model:
+              type: threshold
+              expression: B
+              conditions:
+                - evaluator:
+                    type: gt
+                    params:
+                      - 30
+                  operator:
+                    type: and
+                  reducer:
+                    type: last
+
+      # 14. GPU TEMPERATURE HIGH — GPU exceeds 85°C
+      - uid: brain-gpu-temp-high
+        title: GPU Temperature High
+        condition: C
+        for: 5m
+        noDataState: OK
+        execErrState: Error
+        labels:
+          severity: critical
+          team: glad-labs
+        annotations:
+          summary: "GPU temperature exceeded 85°C"
+          description: "GPU temperature is {{ $values.B.Value }}°C. Check cooling, fan speed, and workload. Sustained high temps can damage hardware."
+        data:
+          - refId: A
+            datasourceUid: local-brain-db
+            relativeTimeRange:
+              from: 300
+              to: 0
+            model:
+              rawSql: "SELECT temperature FROM gpu_metrics ORDER BY timestamp DESC LIMIT 1"
+              format: table
+              editorMode: code
+          - refId: B
+            datasourceUid: __expr__
+            relativeTimeRange:
+              from: 0
+              to: 0
+            model:
+              type: reduce
+              expression: A
+              reducer: last
+              settings:
+                mode: dropNN
+          - refId: C
+            datasourceUid: __expr__
+            relativeTimeRange:
+              from: 0
+              to: 0
+            model:
+              type: threshold
+              expression: B
+              conditions:
+                - evaluator:
+                    type: gt
+                    params:
+                      - 85
+                  operator:
+                    type: and
+                  reducer:
+                    type: last
+
+      # 15. DISK SPACE LOW — less than 50 GB free
+      - uid: brain-disk-space-low
+        title: Disk Space Low
+        condition: C
+        for: 0s
+        noDataState: OK
+        execErrState: Error
+        labels:
+          severity: warning
+          team: glad-labs
+        annotations:
+          summary: "Less than 50 GB disk space remaining"
+          description: "Free disk space is {{ $values.B.Value }} GB. Consider running docker-prune.ps1 or cleaning up old data."
+        data:
+          - refId: A
+            datasourceUid: local-brain-db
+            relativeTimeRange:
+              from: 300
+              to: 0
+            model:
+              rawSql: "SELECT pg_database_size('poindexter_brain') / (1024*1024*1024.0) as db_size_gb"
+              format: table
+              editorMode: code
+          - refId: B
+            datasourceUid: __expr__
+            relativeTimeRange:
+              from: 0
+              to: 0
+            model:
+              type: reduce
+              expression: A
+              reducer: last
+              settings:
+                mode: dropNN
+          - refId: C
+            datasourceUid: __expr__
+            relativeTimeRange:
+              from: 0
+              to: 0
+            model:
+              type: threshold
+              expression: B
+              conditions:
+                - evaluator:
+                    type: gt
+                    params:
+                      - 5
                   operator:
                     type: and
                   reducer:

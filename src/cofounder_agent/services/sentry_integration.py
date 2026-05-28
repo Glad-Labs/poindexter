@@ -1,8 +1,20 @@
 """
-Sentry Error Tracking Integration Service
+Error Tracking Integration — GlitchTip (Sentry-API-compatible)
 
-Provides enterprise-grade error tracking, performance monitoring, and issue management
-for Poindexter (the AI cofounder pipeline).
+Provides error tracking, performance monitoring, and issue management for
+Poindexter (the AI cofounder pipeline).
+
+The error sink for Glad-Labs/Poindexter is **GlitchTip** — the self-hosted,
+open-source Sentry-API-compatible alternative. Locked in 2026-05-17 per
+Glad-Labs/poindexter#414 to match ``feedback_no_paid_apis``. The
+``sentry-sdk`` Python package is still the client library because GlitchTip
+intentionally speaks the Sentry wire protocol; the "Sentry" naming in
+identifiers below is therefore the SDK's nomenclature, NOT a reference to
+sentry.io SaaS.
+
+Local GlitchTip URL: http://localhost:8080 (org ``glad-labs``, project
+``poindexter``). Dashboard at the local URL replaces the Sentry SaaS
+dashboard wherever the SDK docs reference it.
 
 Features:
 - Automatic exception capturing and reporting
@@ -14,20 +26,20 @@ Features:
 - Environment-specific configuration
 
 Configuration:
-Set SENTRY_DSN environment variable to enable:
-    export SENTRY_DSN="https://key@sentry.io/project-id"
+Set ``app_settings.sentry_dsn`` to a GlitchTip DSN to enable:
+    poindexter settings set sentry_dsn "http://<key>@localhost:8080/<project_id>"
 
-For local development, set SENTRY_ENABLED=false to disable reporting.
+Set ``sentry_enabled=false`` to disable reporting (e.g. local dev without
+GlitchTip running). The legacy ``SENTRY_DSN`` env var is also honoured for
+bootstrap paths that run before app_settings is reachable.
 """
 
 import logging
-import os
-from typing import Optional
+from typing import Any
 
 from fastapi import FastAPI
 
 from services.logger_config import get_logger
-from services.site_config import site_config
 
 try:
     import sentry_sdk
@@ -39,7 +51,7 @@ try:
 
     try:
         from sentry_sdk.integrations.sqlalchemy import SqlAlchemyIntegration  # type: ignore
-    except ImportError:
+    except Exception:
         SqlAlchemyIntegration = None  # type: ignore[assignment,misc]
 
     SENTRY_AVAILABLE = True
@@ -61,22 +73,36 @@ logger = get_logger(__name__)
 
 class SentryIntegration:
     """
-    Sentry error tracking and performance monitoring integration.
+    GlitchTip error tracking + performance monitoring integration.
 
-    Handles initialization, configuration, and usage of Sentry SDK for the FastAPI application.
-    Provides convenience methods for manual error/event reporting.
+    Handles initialization, configuration, and usage of the Sentry SDK
+    against GlitchTip (the local Sentry-API-compatible sink) for the
+    FastAPI application. Provides convenience methods for manual
+    error/event reporting. Class name is retained from the SDK
+    nomenclature for grep-ability with sentry-sdk docs; the underlying
+    sink is GlitchTip per Glad-Labs/poindexter#414.
     """
 
     _initialized = False
     _sentry_enabled = False
 
     @classmethod
-    def initialize(cls, app: FastAPI, service_name: str = "cofounder-agent"):
+    def initialize(
+        cls,
+        app: FastAPI,  # noqa: ARG003 — main.py passes the app; FastApiIntegration hooks globally, doesn't need the instance
+        site_config: Any | None = None,
+        service_name: str = "cofounder-agent",
+    ):
         """
         Initialize Sentry SDK with FastAPI integration.
 
         Args:
             app: FastAPI application instance
+            site_config: SiteConfig DI seam. Required at runtime — passing
+                ``None`` skips init with a loud warning rather than reaching
+                for the deprecated module-level singleton (Phase H, GH#95).
+                Optional in the signature only so existing callers that
+                pass it positionally don't get a keyword-only TypeError.
             service_name: Name of the service for tracking
 
         Returns:
@@ -90,19 +116,42 @@ class SentryIntegration:
             logger.debug("Sentry already initialized")
             return cls._sentry_enabled
 
-        # Get configuration from site_config (falls back to env vars)
-        sentry_dsn = site_config.get("sentry_dsn", "").strip()
-        sentry_enabled = site_config.get("sentry_enabled", "true").lower() in ("true", "1", "yes")
-        environment = os.getenv("ENVIRONMENT", "development")
-        release = site_config.get("app_version", "3.0.1")
-
-        # Skip initialization if DSN not configured or explicitly disabled
-        if not sentry_dsn:
-            logger.info("[WARNING] Sentry DSN not configured (SENTRY_DSN env var)")
-            logger.info(
-                "   To enable error tracking, set: export SENTRY_DSN='https://key@sentry.io/project-id'"
+        if site_config is None:
+            logger.warning(
+                "[SENTRY] setup_sentry called without site_config — "
+                "Phase H requires DI; skipping init. Caller: %s",
+                service_name,
             )
-            cls._initialized = True
+            cls._sentry_enabled = False
+            return False
+
+        # Get configuration from the injected site_config instance.
+        sentry_dsn = (site_config.get("sentry_dsn", "") or "").strip()
+        sentry_enabled = (
+            (site_config.get("sentry_enabled", "true") or "true").lower()
+            in ("true", "1", "yes")
+        )
+        environment = site_config.get("environment", "development") or "development"
+        release = site_config.get("app_version", "3.0.1")
+        # SDK-internal debug logging is gated by an explicit DB setting,
+        # NOT by `environment`. The SDK emits ~12 lines/sec of envelope
+        # dispatch + tracing baggage chatter under the `sentry_sdk.errors`
+        # logger when `debug=True` — the name is misleading (it's the
+        # SDK's diagnostic logger, level DEBUG), and any substring-match
+        # error counter in Grafana picks them all up as false positives.
+        # Operators flip this on only when actively troubleshooting the
+        # SDK; default off everywhere.
+        sentry_debug_logging = (
+            (site_config.get("sentry_debug_logging", "false") or "false").lower()
+            in ("true", "1", "yes")
+        )
+
+        # Skip initialization if DSN not configured or explicitly disabled.
+        # Do NOT set _initialized here — lifespan re-runs this after site_config
+        # loads, and if we latched to "already initialized" on the empty read
+        # from a module-level call, the real DSN would never take effect.
+        if not sentry_dsn:
+            logger.info("[SENTRY] DSN not configured (site_config.sentry_dsn) — SDK init skipped")
             cls._sentry_enabled = False
             return False
 
@@ -113,24 +162,22 @@ class SentryIntegration:
             return False
 
         try:
-            # Initialize Sentry with comprehensive integrations
+            integrations = [
+                FastApiIntegration(),  # type: ignore[misc]
+                StarletteIntegration(),  # type: ignore[misc]
+                AsyncioIntegration(),  # type: ignore[misc]
+                LoggingIntegration(  # type: ignore[misc]
+                    level=logging.INFO,
+                    event_level=logging.ERROR,
+                ),
+                ThreadingIntegration(propagate_hub=True),  # type: ignore[misc]
+            ]
+            if SqlAlchemyIntegration is not None:
+                integrations.append(SqlAlchemyIntegration())  # type: ignore[misc]
+
             sentry_sdk.init(
                 dsn=sentry_dsn,
-                integrations=[
-                    # Framework integrations
-                    FastApiIntegration(),  # type: ignore[misc]
-                    StarletteIntegration(),  # type: ignore[misc]
-                    AsyncioIntegration(),  # type: ignore[misc]
-                    # Database and ORM integrations
-                    SqlAlchemyIntegration(),  # type: ignore[misc]
-                    # Logging integration with custom level
-                    LoggingIntegration(  # type: ignore[misc]
-                        level=logging.INFO,  # Capture info level and above
-                        event_level=logging.ERROR,  # Send error level events to Sentry
-                    ),
-                    # Threading integration for background tasks
-                    ThreadingIntegration(propagate_hub=True),  # type: ignore[misc]
-                ],
+                integrations=integrations,
                 # Environment and release information
                 environment=environment,
                 release=release,
@@ -147,19 +194,33 @@ class SentryIntegration:
                 include_local_variables=True,
                 # Error attachment configurations
                 max_value_length=4096,  # Max value length for variable inspection
-                # Enable debug logging in development
-                debug=environment == "development",
+                # SDK-internal debug logging — gated by app_settings.sentry_debug_logging
+                # (default false). Avoids the ~290k/day false-positive
+                # "error" count from `sentry_sdk.errors` DEBUG chatter.
+                debug=sentry_debug_logging,
             )
 
             # Set user context for authenticated requests (if available)
             sentry_sdk.set_tag("service", service_name)
             sentry_sdk.set_tag("version", release)
 
-            logger.info("[OK] Sentry initialized successfully")
+            # The DSN host is the part operators will check against
+            # GlitchTip's URL, but the public key is a credential that
+            # shouldn't go in logs. Log only host+path.
+            try:
+                from urllib.parse import urlparse
+                _parsed = urlparse(sentry_dsn)
+                _safe_endpoint = f"{_parsed.scheme}://{_parsed.hostname or '?'}"
+                if _parsed.port:
+                    _safe_endpoint += f":{_parsed.port}"
+                _safe_endpoint += _parsed.path or ""
+            except Exception:  # noqa: BLE001
+                _safe_endpoint = "(redacted)"
+
+            logger.info("[SENTRY] SDK initialized — endpoint=%s", _safe_endpoint)
             logger.info("   Environment: %s", environment)
             logger.info("   Release: %s", release)
             logger.info("   Traces Sample Rate: %s", 0.1 if environment == 'production' else 1.0)
-            logger.info("   Dashboard: https://sentry.io")
 
             cls._initialized = True
             cls._sentry_enabled = True
@@ -349,19 +410,26 @@ class SentryIntegration:
         return cls._sentry_enabled
 
 
-def setup_sentry(app: FastAPI, service_name: str = "cofounder-agent") -> bool:
+def setup_sentry(
+    app: FastAPI,
+    site_config: Any | None = None,
+    service_name: str = "cofounder-agent",
+) -> bool:
     """
     Convenience function to initialize Sentry.
 
     Usage in main.py:
         from services.sentry_integration import setup_sentry
-        setup_sentry(app)
+        setup_sentry(app, site_config, service_name="poindexter-worker")
 
     Args:
         app: FastAPI application instance
+        site_config: The DI'd SiteConfig instance (Phase H). Required at
+            runtime — passing ``None`` skips init with a warning rather
+            than reaching for the deprecated module-level singleton.
         service_name: Name of the service
 
     Returns:
         bool: True if successfully initialized
     """
-    return SentryIntegration.initialize(app, service_name)
+    return SentryIntegration.initialize(app, site_config, service_name)

@@ -6,20 +6,50 @@ Thanks for your interest in contributing. Poindexter is built by Glad Labs LLC a
 
 1. Fork the repository
 2. Clone your fork: `git clone https://github.com/YOUR_USERNAME/poindexter.git`
-3. Run the bootstrap: `bash scripts/bootstrap.sh` — this creates `.env.local` with auto-generated secrets, starts the local Postgres + Grafana, installs dependencies, and pulls the minimum required Ollama models.
-4. Bring up the full stack: `docker compose -f docker-compose.local.yml up -d`
-5. Run tests: `cd src/cofounder_agent && python -m pytest tests/unit/ -q --ignore=tests/unit/services/test_web_research.py`
-
-The `--ignore` flag is a known temporary workaround tracked in issue #184.
+3. Run the bootstrap: `poindexter setup` — this creates `bootstrap.toml` with auto-generated secrets, starts the local Postgres + Grafana, installs dependencies, and pulls the minimum required Ollama models.
+4. Bring up the full stack: `bash scripts/start-stack.sh`
+5. Run tests: `cd src/cofounder_agent && python -m pytest tests/unit/ -q`
 
 ## Development Workflow
 
 1. Create a branch from `main`: `git checkout -b feat/your-feature`
-2. Make your changes
-3. Run tests and ensure they pass: `python -m pytest tests/unit/ -q --ignore=tests/unit/services/test_web_research.py`
-4. Run linting: `npm run lint`
-5. Commit with a clear message describing what and why
-6. Open a pull request against `main`
+2. Install the pre-commit hooks once per clone: `pip install pre-commit && pre-commit install` — this wires up `gitleaks` (secret scan) and a few formatting checks so commits are blocked before anything sensitive lands in history.
+3. Turn on commit signing: `bash scripts/setup-git-signing.sh` — see [Signed commits](#signed-commits) below.
+4. Make your changes
+5. Run tests and ensure they pass: `python -m pytest tests/unit/ -q`
+6. Run linting: `npm run lint`
+7. Commit with a clear message describing what and why
+8. Open a pull request against `main`
+
+## Signed commits
+
+Commits on `main` and all release tags are expected to be GPG-signed so they
+show a **Verified** badge on GitHub. Signed commits prove the work
+actually came from the author's key, not a compromised account.
+
+Quick setup (full walkthrough in [`docs/operations/commit-signing.md`](docs/operations/commit-signing.md)):
+
+1. Generate a GPG key if you don't have one: `gpg --full-generate-key`
+2. Tell git which key to use: `git config --global user.signingkey <KEYID>`
+3. From the repo root: `bash scripts/setup-git-signing.sh`
+   — sets `commit.gpgsign=true` and `tag.gpgsign=true` at the repo scope,
+   then verifies signing works by creating a throwaway signed commit.
+   **Fails loud** if anything is misconfigured, so you'll know immediately.
+4. Upload the public key (`gpg --armor --export <KEYID>`) to your
+   GitHub account settings so the Verified badge actually renders.
+
+The pre-commit hook warns (but does not block) when a commit would be
+unsigned — treat the warning as a signal to run the setup script.
+
+## CI security gates
+
+Every PR and every push to `main` runs three automated security gates (see `.github/workflows/security.yml`):
+
+- **gitleaks** — secret scan across the diff + full history, blocks on any finding
+- **Trivy** — filesystem CVE scan, fails the build on HIGH / CRITICAL fixed vulnerabilities
+- **syft + grype** — generates a CycloneDX SBOM, scans it for HIGH / CRITICAL CVEs, and uploads the SBOM as a workflow artifact
+
+Dependencies are kept current by Dependabot (`.github/dependabot.yml`) with a weekly PR batch — every ecosystem targets `main`. Patch and minor bumps auto-rebase against `main`; majors wait on human review.
 
 ## What We're Looking For
 
@@ -47,8 +77,8 @@ Open an issue with:
 
 ## Security
 
-Report security vulnerabilities to **security@gladlabs.io** — never in public GitHub issues. See [SECURITY.md](SECURITY.md) for the full policy.
+Report security vulnerabilities via GitHub Security Advisories: **<https://github.com/Glad-Labs/poindexter/security/advisories/new>** — never in public GitHub issues. See [SECURITY.md](SECURITY.md) for the full policy, including the email fallback if you can't use GitHub.
 
 ## License
 
-By contributing, you agree that your contributions will be licensed under the AGPL-3.0 license.
+By contributing, you agree that your contributions will be licensed under the Apache License 2.0.

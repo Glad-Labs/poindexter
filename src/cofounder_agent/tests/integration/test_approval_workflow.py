@@ -11,10 +11,9 @@ Covers:
 - Flow 4: Rejection with feedback stores feedback in metadata
 - Flow 5: Unauthenticated requests return 401/403
 - Flow 6: Approving a task that is not awaiting_approval returns 400
-- Flow 7: Rejecting with allow_revisions=True produces failed_revisions_requested status
+- Flow 7: Rejecting with allow_revisions=True produces rejected_retry status
 """
 
-import sys
 from datetime import datetime, timezone
 from unittest.mock import AsyncMock, patch
 
@@ -24,7 +23,6 @@ from fastapi.testclient import TestClient
 
 # Import task_routes first to resolve the circular import between
 # task_routes <-> task_publishing_routes.
-import routes.task_routes  # noqa: F401
 from middleware.api_token_auth import verify_api_token
 from utils.route_utils import get_database_dependency
 
@@ -282,7 +280,7 @@ class TestApproveTaskFlow:
 
 
 # ---------------------------------------------------------------------------
-# Flow 2: Reject task -- awaiting_approval -> failed / failed_revisions_requested
+# Flow 2: Reject task -- awaiting_approval -> failed / rejected_retry
 # ---------------------------------------------------------------------------
 
 
@@ -318,15 +316,19 @@ class TestRejectTaskFlow:
         with patch(_BROADCAST_APPROVAL, new=AsyncMock()), patch(_OPERATOR_IDENTITY_APPROVAL, return_value=TEST_OPERATOR):
             client = TestClient(_build_approval_app(db, for_reject=True))
             data = self._reject(client, payload=payload).json()
-        assert data["status"] == "failed_revisions_requested"
+        assert data["status"] == "rejected_retry"
 
-    def test_reject_without_revisions_sets_failed_status(self):
+    def test_reject_without_revisions_sets_rejected_final_status(self):
         db = _make_mock_db_for_reject()
         payload = {**REJECT_PAYLOAD, "allow_revisions": False}
         with patch(_BROADCAST_APPROVAL, new=AsyncMock()), patch(_OPERATOR_IDENTITY_APPROVAL, return_value=TEST_OPERATOR):
             client = TestClient(_build_approval_app(db, for_reject=True))
             data = self._reject(client, payload=payload).json()
-        assert data["status"] == "failed"
+        # routes/approval_routes.py:95 sets final_status = "rejected_final"
+        # when allow_revisions=False. The test's original assertion of
+        # "failed" predated that routing decision; updating here to match
+        # the current contract.
+        assert data["status"] == "rejected_final"
 
     def test_reject_response_includes_feedback(self):
         db = _make_mock_db_for_reject()

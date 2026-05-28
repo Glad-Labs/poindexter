@@ -1,7 +1,6 @@
 {
   "$schema": "https://raw.githubusercontent.com/googleapis/release-please/main/schemas/config.json",
   "release-type": "node",
-  "target-branch": "main",
   "packages": {
     ".": {
       "release-type": "node",
@@ -23,55 +22,26 @@
           "jsonpath": "$.tool.poetry.version"
         },
         {
-          "type": "json",
-          "path": "web/public-site/package.json",
-          "jsonpath": "$.version"
+          "type": "toml",
+          "path": "src/cofounder_agent/poindexter/pyproject.toml",
+          "jsonpath": "$.project.version"
         },
         {
           "type": "json",
           "path": "src/cofounder_agent/package.json",
           "jsonpath": "$.version"
         }
-      ],
-      "versioning-strategy": "always-bump-minor"
+      ]
     }
   },
   "changelog-sections": [
-    {
-      "type": "feat",
-      "section": "Features"
-    },
-    {
-      "type": "fix",
-      "section": "Bug Fixes"
-    },
-    {
-      "type": "perf",
-      "section": "Performance"
-    },
-    {
-      "type": "refactor",
-      "section": "Code Refactoring"
-    },
-    {
-      "type": "docs",
-      "section": "Documentation",
-      "hidden": true
-    },
-    {
-      "type": "chore",
-      "section": "Miscellaneous",
-      "hidden": true
-    },
-    {
-      "type": "test",
-      "section": "Tests",
-      "hidden": true
-    },
-    {
-      "type": "ci",
-      "section": "CI/CD",
-      "hidden": true
-    }
+    { "type": "feat", "section": "Features" },
+    { "type": "fix", "section": "Bug Fixes" },
+    { "type": "perf", "section": "Performance" },
+    { "type": "refactor", "section": "Code Refactoring" },
+    { "type": "docs", "section": "Documentation", "hidden": true },
+    { "type": "chore", "section": "Miscellaneous", "hidden": true },
+    { "type": "test", "section": "Tests", "hidden": true },
+    { "type": "ci", "section": "CI/CD", "hidden": true }
   ]
 }

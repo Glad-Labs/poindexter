@@ -1,0 +1,173 @@
+{
+  "$schema": "https://mintlify.com/docs.json",
+  "theme": "mint",
+  "name": "Poindexter",
+  "description": "Open-source AI content pipeline. Self-host, full local-LLM control, multi-niche.",
+  "colors": {
+    "primary": "#00b3cc",
+    "light": "#00e5ff",
+    "dark": "#00e5ff"
+  },
+  "favicon": "/favicon.svg",
+  "navigation": {
+    "tabs": [
+      {
+        "tab": "Documentation",
+        "groups": [
+          {
+            "group": "Get started",
+            "pages": [
+              "docs/welcome",
+              "docs/quickstart",
+              "docs/operations/local-development-setup",
+              "docs/operations/environment-variables"
+            ]
+          },
+          {
+            "group": "Concepts",
+            "pages": [
+              "docs/architecture/index",
+              "docs/architecture/overview",
+              "docs/architecture/multi-agent-pipeline",
+              "docs/architecture/anti-hallucination",
+              "docs/architecture/plugin-architecture",
+              "docs/architecture/module-v1",
+              "docs/architecture/poindexter-as-engine"
+            ]
+          },
+          {
+            "group": "Architecture deep dives",
+            "pages": [
+              "docs/architecture/database-schema",
+              "docs/architecture/rag-retrieval-stack",
+              "docs/architecture/niches-and-rag-modes",
+              "docs/architecture/cost-tier-routing",
+              "docs/architecture/prompt-management",
+              "docs/architecture/static-export-pipeline",
+              "docs/architecture/url-scraper-ssrf-guard",
+              "docs/architecture/worker-container-filesystem"
+            ]
+          },
+          {
+            "group": "Operations",
+            "pages": [
+              "docs/operations/index",
+              "docs/operations/fresh-db-setup",
+              "docs/operations/troubleshooting",
+              "docs/operations/incident-response",
+              "docs/operations/backups",
+              "docs/operations/disaster-recovery",
+              "docs/operations/secret-rotation",
+              "docs/operations/migrations"
+            ]
+          },
+          {
+            "group": "Runbooks",
+            "pages": [
+              "docs/operations/litellm-cutover-rollback",
+              "docs/operations/oauth-grafana",
+              "docs/operations/voice-bridge",
+              "docs/operations/voice-stt-tts",
+              "docs/operations/niche-topic-discovery-operator-guide"
+            ]
+          },
+          {
+            "group": "Platform",
+            "pages": [
+              "docs/operations/cli-reference",
+              "docs/operations/ports",
+              "docs/operations/ci-deploy-chain",
+              "docs/operations/extending-poindexter",
+              "docs/operations/claude-code-permissions",
+              "docs/operations/commit-signing"
+            ]
+          }
+        ]
+      },
+      {
+        "tab": "Reference",
+        "groups": [
+          {
+            "group": "Catalogs",
+            "pages": ["docs/reference/app-settings", "docs/reference/services"]
+          },
+          {
+            "group": "API",
+            "pages": ["docs/api/index"]
+          }
+        ]
+      },
+      {
+        "tab": "Integrations",
+        "groups": [
+          {
+            "group": "Overview",
+            "pages": ["docs/integrations/index"]
+          },
+          {
+            "group": "Inbound webhooks",
+            "pages": [
+              "docs/integrations/webhook_alertmanager_dispatch",
+              "docs/integrations/webhook_revenue_event_writer",
+              "docs/integrations/webhook_subscriber_event_writer"
+            ]
+          },
+          {
+            "group": "Outbound",
+            "pages": [
+              "docs/integrations/outbound_discord_post",
+              "docs/integrations/outbound_telegram_post",
+              "docs/integrations/outbound_vercel_isr"
+            ]
+          },
+          {
+            "group": "Publishing",
+            "pages": [
+              "docs/integrations/publishing_bluesky",
+              "docs/integrations/publishing_mastodon"
+            ]
+          },
+          {
+            "group": "Taps",
+            "pages": [
+              "docs/integrations/tap_builtin_topic_source",
+              "docs/integrations/tap_external_metrics_writer",
+              "docs/integrations/tap_singer_subprocess"
+            ]
+          },
+          {
+            "group": "Retention",
+            "pages": [
+              "docs/integrations/retention_downsample",
+              "docs/integrations/retention_ttl_prune"
+            ]
+          },
+          {
+            "group": "Setup guides",
+            "pages": ["docs/integrations/setup-gsc-and-ga4"]
+          }
+        ]
+      }
+    ],
+    "global": {
+      "anchors": [
+        {
+          "anchor": "GitHub",
+          "href": "https://github.com/Glad-Labs/poindexter",
+          "icon": "github"
+        },
+        {
+          "anchor": "Pro",
+          "href": "https://github.com/Glad-Labs/poindexter",
+          "icon": "star"
+        }
+      ]
+    }
+  },
+  "footer": {
+    "socials": {
+      "github": "https://github.com/Glad-Labs/poindexter",
+      "website": "https://github.com/Glad-Labs/poindexter"
+    }
+  }
+}

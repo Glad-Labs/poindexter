@@ -40,7 +40,7 @@ Usage:
 """
 
 import json
-from typing import Any, Dict, List, Optional
+from typing import Any
 
 from services.logger_config import get_logger
 
@@ -149,7 +149,7 @@ async def get_past_decisions(
             WHERE {where}
             ORDER BY created_at DESC
             LIMIT ${idx}
-        """, *params)
+        """, *params)  # nosec B608  # where is built from local literals; values use $N params
 
         return [dict(r) for r in rows]
     except Exception as e:

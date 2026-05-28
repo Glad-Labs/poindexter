@@ -22,25 +22,47 @@ Usage:
 """
 
 import asyncio
-import os
 import time
 from contextlib import asynccontextmanager
-from typing import Optional
+from datetime import datetime, timezone
+from typing import Any
 
 import httpx
 
 from services.logger_config import get_logger
+from services.site_config import SiteConfig
 
 logger = get_logger(__name__)
 
+# Lifespan-bound SiteConfig; main.py wires this via set_site_config().
+# Falls back to a fresh env-fallback instance when unset.
+site_config: SiteConfig = SiteConfig()
+
+
+def set_site_config(sc: SiteConfig) -> None:
+    """Wire the lifespan-bound SiteConfig instance for this module."""
+    global site_config
+    site_config = sc
+
+
+def _sc() -> SiteConfig:
+    """Return the wired SiteConfig (kept for back-compat; new code reads the module attr directly)."""
+    return site_config
+
+
 def _sc_get(key: str, default: str = "") -> str:
-    from services.site_config import site_config
-    return site_config.get(key, default)
+    return _sc().get(key, default)
 
-OLLAMA_BASE_URL = _sc_get("ollama_base_url") or _sc_get("ollama_host") or "http://host.docker.internal:11434"
 
-# nvidia-smi prometheus exporter on the host
-NVIDIA_EXPORTER_URL = _sc_get("nvidia_exporter_url", "http://host.docker.internal:9835/metrics")
+def _ollama_base_url() -> str:
+    """Lazy resolve so post-lifespan changes take effect."""
+    return _sc_get("ollama_base_url") or _sc_get("ollama_host") or "http://host.docker.internal:11434"
+
+
+def _nvidia_exporter_url() -> str:
+    """Lazy resolve so post-lifespan changes take effect."""
+    return _sc_get("nvidia_exporter_url", "http://host.docker.internal:9835/metrics")
+
 
 # Models under this VRAM threshold (in GB) skip the lock — they can coexist.
 SMALL_MODEL_THRESHOLD_GB = 2.0
@@ -53,21 +75,75 @@ _DEFAULT_GAMING_CLEAR_CHECKS = 3  # consecutive checks below threshold to resume
 
 
 def _cfg_int(key: str, default: int) -> int:
-    """Read an int from site_config (DB) with fallback."""
+    """Read an int from site_config (DB) with fallback.
+
+    poindexter#485 fail-loud sweep: previously a bare
+    ``except Exception: return default`` silently masked SiteConfig
+    failures (DB pool exhausted, missing column, etc.) as "using
+    defaults". The scheduler still falls back so the lock lifecycle
+    never breaks, but operators now see a warning log + persistent
+    finding row for the outage. Dedup key folds repeats into one
+    dispatcher notification per key.
+    """
     try:
-        from services.site_config import site_config
-        return site_config.get_int(key, default)
-    except Exception:
+        return _sc().get_int(key, default)
+    except Exception as exc:
+        _emit_cfg_fetch_finding("int", key, default, exc)
         return default
 
 
 def _cfg_float(key: str, default: float) -> float:
-    """Read a float from site_config (DB) with fallback."""
+    """Read a float from site_config (DB) with fallback.
+
+    Same fail-loud-but-recover pattern as :func:`_cfg_int`.
+    """
     try:
-        from services.site_config import site_config
-        return site_config.get_float(key, default)
-    except Exception:
+        return _sc().get_float(key, default)
+    except Exception as exc:
+        _emit_cfg_fetch_finding("float", key, default, exc)
         return default
+
+
+def _emit_cfg_fetch_finding(
+    kind: str, key: str, default: Any, exc: BaseException,
+) -> None:
+    """Log + emit a finding when SiteConfig.get_{int,float} raises.
+
+    Called from the scheduler's hot path so this function never raises
+    or blocks. Dedup key is keyed on (kind, key) so a transient
+    SiteConfig outage during a 5s scheduler tick produces one
+    operator-visible finding per affected setting rather than one per
+    tick.
+    """
+    logger.warning(
+        "[gpu_scheduler] SiteConfig.get_%s(%r) raised %s: %s — "
+        "falling back to default %r",
+        kind, key, type(exc).__name__, exc, default,
+    )
+    try:
+        from utils.findings import emit_finding
+        emit_finding(
+            source="gpu_scheduler.cfg_fetch",
+            kind="site_config_read_failed",
+            severity="warning",
+            title=f"gpu_scheduler cannot read {key} from SiteConfig",
+            body=(
+                f"SiteConfig.get_{kind}({key!r}) raised "
+                f"{type(exc).__name__}: {exc}. The scheduler fell back "
+                f"to its hardcoded safety default ({default!r}) so the "
+                "GPU lock lifecycle stays intact, but the operator's "
+                "tuned value is not in effect. Investigate the DB pool "
+                "/ app_settings cache + restart the worker if site_config "
+                "drift persists."
+            ),
+            dedup_key=f"gpu_scheduler_cfg_{kind}_{key}",
+        )
+    except Exception:
+        # Observability path must never gate the scheduler — log + move on.
+        logger.debug(
+            "[gpu_scheduler] emit_finding for site_config_read_failed unavailable",
+            exc_info=True,
+        )
 
 
 class GPUScheduler:
@@ -81,9 +157,44 @@ class GPUScheduler:
         self._gaming_detected: bool = False
         self._gaming_paused_since: float = 0
         self._total_gaming_paused_s: float = 0  # cumulative for metrics
+        # Lazily-initialised shared httpx client. Every public-API call
+        # used to spin up a fresh ``httpx.AsyncClient(...)`` for one GET
+        # (nvidia-smi exporter, Ollama /api/ps, SDXL /unload) — that's
+        # TCP handshake + httpx-init overhead amortised over a single
+        # request. With a shared client the underlying connection pool
+        # reuses keep-alive sockets across the scheduler's ~5s-cadence
+        # ticks, which matters because all four hot-path callers talk
+        # to localhost services (the nvidia-smi exporter, Ollama, SDXL
+        # server) on a single host port each.
+        self._http_client: httpx.AsyncClient | None = None
+
+    def _get_http_client(self) -> httpx.AsyncClient:
+        """Return the shared httpx client, building it on first use.
+
+        Per-request timeouts override the conservative default (30s)
+        when callers pass ``timeout=`` explicitly, so this single
+        client serves the quick health-check and slow Ollama-unload
+        paths alike.
+        """
+        if self._http_client is None or self._http_client.is_closed:
+            self._http_client = httpx.AsyncClient(timeout=httpx.Timeout(30.0, connect=5.0))
+        return self._http_client
+
+    async def aclose(self) -> None:
+        """Close the shared httpx client. Idempotent. Called from main.py
+        on app shutdown; safe to call when no client was ever built."""
+        if self._http_client is not None and not self._http_client.is_closed:
+            await self._http_client.aclose()
+        self._http_client = None
 
     @asynccontextmanager
-    async def lock(self, owner: str, model: str | None = None):
+    async def lock(
+        self,
+        owner: str,
+        model: str | None = None,
+        task_id: str | None = None,
+        phase: str | None = None,
+    ):
         """Acquire exclusive GPU access.
 
         Waits for any gaming/external workload to finish before acquiring.
@@ -91,6 +202,12 @@ class GPUScheduler:
         Args:
             owner: "ollama" or "sdxl"
             model: model name (for logging/tracking)
+            task_id: optional pipeline task UUID — when set, a row is
+                written to ``gpu_task_sessions`` on release so the
+                feedback loop (internal tracker Phase 3.A3) can attribute GPU
+                utilisation + electricity cost to the originating task.
+            phase: optional pipeline phase label (e.g. "generate_content",
+                "featured_image"). Defaults to ``owner`` when unset.
         """
         # Wait for gaming to stop before acquiring lock
         await self._wait_for_gaming_clear()
@@ -112,6 +229,7 @@ class GPUScheduler:
         self._current_owner = owner
         self._current_model = model
         self._acquired_at = time.monotonic()
+        session_start = datetime.now(timezone.utc)
 
         try:
             # Prepare GPU for the new owner
@@ -124,18 +242,178 @@ class GPUScheduler:
             self._current_owner = None
             self._current_model = None
             self._lock.release()
+            # internal tracker Phase 3.A3 — record the session so model/phase
+            # compute economics are queryable per task. Best-effort; a
+            # write failure never breaks the GPU lock lifecycle.
+            if task_id:
+                try:
+                    await self._record_task_session(
+                        task_id=task_id,
+                        phase=phase or owner,
+                        model=model,
+                        started_at=session_start,
+                        duration_seconds=duration,
+                    )
+                except Exception as exc:
+                    logger.debug("gpu_task_sessions write failed", error=str(exc))
+
+    async def _record_task_session(
+        self,
+        *,
+        task_id: str,
+        phase: str,
+        model: str | None,
+        started_at: datetime,
+        duration_seconds: float,
+    ) -> None:
+        """Insert a row into gpu_task_sessions for internal tracker Phase 3.A3.
+
+        Samples current GPU utilisation + power once at release time. A
+        future enhancement can take a rolling average over the window via
+        the nvidia-smi exporter's range queries; one sample is enough to
+        start populating the table with directional signal.
+        """
+        # Lazy DB connection — the scheduler shouldn't carry a pool
+        # reference; resolve via brain.bootstrap so it works the same in
+        # worker + test environments.
+        try:
+            import asyncpg
+            from brain.bootstrap import resolve_database_url
+        except Exception:
+            return
+        dsn = resolve_database_url()
+        if not dsn:
+            return
+
+        # Sample utilisation / power in parallel with the close path.
+        util_pct = await self._get_gpu_utilization()
+        power_w = await self._get_gpu_power_watts()
+        electricity_rate = _cfg_float(
+            "electricity_rate_kwh_usd", 0.12,
+        )
+        kwh = 0.0
+        cost_usd = 0.0
+        if power_w and duration_seconds > 0:
+            kwh = (power_w / 1000.0) * (duration_seconds / 3600.0)
+            cost_usd = kwh * electricity_rate
+
+        conn = None
+        try:
+            conn = await asyncpg.connect(dsn)
+            await conn.execute(
+                """
+                INSERT INTO gpu_task_sessions (
+                    task_id, phase, started_at, ended_at,
+                    duration_seconds, gpu_model, avg_utilization_pct,
+                    avg_power_watts, peak_power_watts, kwh_consumed,
+                    electricity_rate_kwh, electricity_cost_usd, model_name
+                )
+                VALUES ($1, $2, $3, NOW(), $4, $5, $6, $7, $7, $8, $9, $10, $11)
+                """,
+                str(task_id),
+                phase,
+                started_at,
+                float(duration_seconds),
+                "RTX 5090",
+                float(util_pct) if util_pct is not None else None,
+                float(power_w) if power_w is not None else None,
+                float(kwh) if kwh else None,
+                float(electricity_rate),
+                float(cost_usd) if cost_usd else None,
+                model,
+            )
+        finally:
+            if conn is not None:
+                await conn.close()
+
+    async def _emit_exporter_finding(self, metric: str, detail: str) -> None:
+        """Surface an nvidia-smi-exporter unreachability finding so the
+        operator hears about persistently-broken telemetry instead of
+        the scheduler silently treating it as "GPU idle".
+
+        Dedup key folds repeated identical failures into one alert per
+        operator cycle; the brain dispatcher applies its own dedup on
+        top so this is upper-bound noise control.
+        """
+        try:
+            from utils.findings import emit_finding
+            emit_finding(
+                source="gpu_scheduler",
+                kind="nvidia_exporter_unreachable",
+                severity="warning",
+                title=(
+                    f"GPU scheduler cannot read {metric} from nvidia-smi exporter"
+                ),
+                body=(
+                    f"GET {_nvidia_exporter_url()} failed: {detail}. "
+                    "The pipeline will treat the missing reading as 'idle' "
+                    "and proceed (poindexter#455 sweep — fail-loud rather "
+                    "than silent). If gaming is in progress, jobs will "
+                    "run on top of it. Investigate the gpu-exporter "
+                    "container + Tailscale connectivity."
+                ),
+                dedup_key=f"nvidia_exporter_unreachable_{metric}",
+            )
+        except Exception:
+            # findings emission is observability — never gate the scheduler
+            # path on a failed alert write. Log + move on.
+            logger.debug(
+                "emit_finding unavailable in gpu_scheduler", exc_info=True,
+            )
+
+    async def _get_gpu_power_watts(self) -> float | None:
+        """Query nvidia-smi exporter for current GPU power draw (watts)."""
+        try:
+            client = self._get_http_client()
+            resp = await client.get(_nvidia_exporter_url(), timeout=5)
+            if resp.status_code != 200:
+                logger.warning(
+                    "[GPU] nvidia exporter returned HTTP %s — power reading unavailable",
+                    resp.status_code,
+                )
+                await self._emit_exporter_finding(
+                    "power_watts", f"HTTP {resp.status_code}",
+                )
+                return None
+            for line in resp.text.splitlines():
+                if line.startswith("nvidia_gpu_power_usage_watts{"):
+                    return float(line.split("}")[1].strip())
+        except Exception as exc:
+            logger.warning(
+                "[GPU] nvidia exporter unreachable for power reading: %s: %s",
+                type(exc).__name__, exc,
+            )
+            await self._emit_exporter_finding(
+                "power_watts", f"{type(exc).__name__}: {exc}",
+            )
+            return None
+        return None
 
     async def _get_gpu_utilization(self) -> float | None:
         """Query nvidia-smi exporter for current GPU utilization %."""
         try:
-            async with httpx.AsyncClient(timeout=httpx.Timeout(5.0, connect=2.0)) as client:
-                resp = await client.get(NVIDIA_EXPORTER_URL, timeout=5)
-                if resp.status_code != 200:
-                    return None
-                for line in resp.text.splitlines():
-                    if line.startswith("nvidia_gpu_utilization_percent{"):
-                        return float(line.split("}")[1].strip())
-        except Exception:
+            client = self._get_http_client()
+            resp = await client.get(_nvidia_exporter_url(), timeout=5)
+            if resp.status_code != 200:
+                logger.warning(
+                    "[GPU] nvidia exporter returned HTTP %s — utilization unavailable",
+                    resp.status_code,
+                )
+                await self._emit_exporter_finding(
+                    "utilization_percent", f"HTTP {resp.status_code}",
+                )
+                return None
+            for line in resp.text.splitlines():
+                if line.startswith("nvidia_gpu_utilization_percent{"):
+                    return float(line.split("}")[1].strip())
+        except Exception as exc:
+            logger.warning(
+                "[GPU] nvidia exporter unreachable for utilization: %s: %s",
+                type(exc).__name__, exc,
+            )
+            await self._emit_exporter_finding(
+                "utilization_percent", f"{type(exc).__name__}: {exc}",
+            )
             return None
         return None
 
@@ -194,19 +472,19 @@ class GPUScheduler:
     async def _unload_ollama_models(self):
         """Unload all Ollama models to free VRAM for SDXL."""
         try:
-            async with httpx.AsyncClient(timeout=httpx.Timeout(15.0, connect=3.0)) as client:
-                resp = await client.get(f"{OLLAMA_BASE_URL}/api/ps", timeout=10)
-                if resp.status_code != 200:
-                    return
-                data = resp.json()
-                for model in data.get("models", []):
-                    name = model["name"]
-                    logger.info("Unloading Ollama model for SDXL", model=name)
-                    await client.post(
-                        f"{OLLAMA_BASE_URL}/api/generate",
-                        json={"model": name, "keep_alive": 0},
-                        timeout=30,
-                    )
+            client = self._get_http_client()
+            resp = await client.get(f"{_ollama_base_url()}/api/ps", timeout=10)
+            if resp.status_code != 200:
+                return
+            data = resp.json()
+            for model in data.get("models", []):
+                name = model["name"]
+                logger.info("Unloading Ollama model for SDXL", model=name)
+                await client.post(
+                    f"{_ollama_base_url()}/api/generate",
+                    json={"model": name, "keep_alive": 0},
+                    timeout=30,
+                )
         except Exception as e:
             logger.warning("Failed to unload Ollama models: %s", e)
 
@@ -234,14 +512,23 @@ class GPUScheduler:
 
     async def _unload_sdxl(self):
         """Tell the SDXL server to unload its model and free VRAM immediately."""
-        sdxl_url = _sc_get("sdxl_server_url", "http://localhost:9836")
+        from services.bootstrap_defaults import DEFAULT_SDXL_URL
+        sdxl_url = _sc_get("sdxl_server_url", DEFAULT_SDXL_URL)
         try:
-            async with httpx.AsyncClient(timeout=httpx.Timeout(10.0, connect=3.0)) as client:
-                resp = await client.post(f"{sdxl_url}/unload", timeout=10)
-                if resp.status_code == 200:
-                    logger.info("[GPU] SDXL model unloaded via /unload endpoint")
-        except Exception:
-            pass  # SDXL server not running — nothing to unload
+            client = self._get_http_client()
+            resp = await client.post(f"{sdxl_url}/unload", timeout=10)
+            if resp.status_code == 200:
+                logger.info("[GPU] SDXL model unloaded via /unload endpoint")
+        except Exception as exc:
+            # poindexter#455 — used to be `except: pass`. Log at debug
+            # because the SDXL server being offline is the common case
+            # (it's only running when SDXL phase is active), not a
+            # genuine bug. A persistent failure would surface via the
+            # nvidia-exporter finding when SDXL is supposed to be up.
+            logger.debug(
+                "[GPU] SDXL /unload call failed (server likely offline): %s: %s",
+                type(exc).__name__, exc,
+            )
 
     @property
     def is_busy(self) -> bool:

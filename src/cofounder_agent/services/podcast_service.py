@@ -29,10 +29,22 @@ import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional
 
 from services.logger_config import get_logger
-from services.site_config import site_config
+from services.site_config import SiteConfig
+
+# Lifespan-bound SiteConfig; main.py wires this via set_site_config().
+# Defaults to a fresh env-fallback instance until the lifespan setter
+# fires. Tests can either patch this attribute directly or call
+# ``set_site_config()`` for explicit wiring.
+site_config: SiteConfig = SiteConfig()
+
+
+def set_site_config(sc: SiteConfig) -> None:
+    """Wire the lifespan-bound SiteConfig instance for this module."""
+    global site_config
+    site_config = sc
+
 
 logger = get_logger(__name__)
 
@@ -41,9 +53,6 @@ logger = get_logger(__name__)
 # ---------------------------------------------------------------------------
 
 PODCAST_DIR = Path(os.path.expanduser("~")) / ".poindexter" / "podcast"
-
-# Default voice from DB config, with voice pool for rotation
-VOICE_PRIMARY = site_config.get("tts_voice", "en-US-AvaMultilingualNeural")
 
 # Voice rotation pool — cycle through for variety across episodes
 VOICE_POOL = [
@@ -303,99 +312,115 @@ def _strip_markdown(text: str) -> str:
 
 
 async def _build_script_with_llm(title: str, content: str) -> str:
-    """Use Ollama to rewrite a blog post as a natural podcast script.
+    """Use the configured LLM provider to rewrite a blog post as a natural podcast script.
 
-    The LLM handles all nuances: removing visual references, URLs, image credits,
-    converting written style to conversational spoken English, restructuring for
-    audio flow, etc. Falls back to regex stripping if Ollama is unavailable.
+    Routes through :func:`services.llm_providers.dispatcher.dispatch_complete`
+    so the call honors ``plugin.llm_provider.primary.standard`` (LiteLLM
+    on prod). Falls back to regex stripping if the LLM call fails OR if
+    no pool is available (tests / bootstrap).
     """
-    import httpx
+    from services.llm_providers.dispatcher import dispatch_complete, resolve_tier_model
 
-    ollama_url = site_config.get("ollama_base_url", "http://host.docker.internal:11434")
-    try:
-        # Use the podcast-specific model, fall back to writer model, then default
-        model = (
-            site_config.get("podcast_script_model")
-            or site_config.get("pipeline_writer_model", "").replace("ollama/", "")
-            or site_config.get("default_ollama_model", "gemma3:27b")
+    # Cost-tier API (Lane B sweep). Operators tune the standard tier via
+    # app_settings.cost_tier.standard.model — no code edit per niche.
+    # Resolution order: (1) podcast-specific override, (2) cost-tier
+    # mapping, (3) legacy default_ollama_model fallback. Per
+    # feedback_no_silent_defaults.md, if all three miss we page the
+    # operator and let the caller fall back to regex script.
+    pool = getattr(site_config, "_pool", None)
+    if pool is None:
+        # No DB pool — tests / bootstrap path. Skip the LLM call entirely
+        # and use the regex fallback so the episode still renders.
+        logger.debug(
+            "[PODCAST] no DB pool on site_config; falling back to regex script",
         )
-    except Exception:
-        model = site_config.get("default_ollama_model", "gemma3:27b")
-    if model == "auto" or not model:
-        model = "gemma3:27b"
+        return _build_script_fallback(title, content)
 
-    prompt = f"""Rewrite the following blog article as a podcast script for a single narrator.
+    model = (site_config.get("podcast_script_model") or "").removeprefix("ollama/")
+    if not model:
+        try:
+            model = (
+                await resolve_tier_model(pool, "standard")
+            ).removeprefix("ollama/")
+        except (RuntimeError, ValueError) as tier_err:
+            logger.debug(
+                "[PODCAST] cost_tier.standard.model unresolved (%s); "
+                "trying default_ollama_model fallback",
+                tier_err,
+            )
+    if not model:
+        fallback = site_config.get("default_ollama_model") or ""
+        if not fallback:
+            from services.integrations.operator_notify import notify_operator
+            await notify_operator(
+                "podcast_service: cost_tier='standard' has no model AND "
+                "default_ollama_model is empty — falling back to regex "
+                "script for this episode",
+                critical=False,
+                site_config=site_config,
+            )
+            return _build_script_fallback(title, content)
+        model = fallback.removeprefix("ollama/")
+    if model == "auto":
+        # Same fallback path — no silent literal default.
+        fallback = site_config.get("default_ollama_model") or ""
+        if not fallback:
+            from services.integrations.operator_notify import notify_operator
+            await notify_operator(
+                "podcast_service: podcast_script_model='auto' AND "
+                "default_ollama_model is empty — falling back to regex script",
+                critical=False,
+                site_config=site_config,
+            )
+            return _build_script_fallback(title, content)
+        model = fallback.removeprefix("ollama/")
 
-RULES:
-- This is for text-to-speech, so write exactly what should be spoken aloud
-- Convert ALL written/visual conventions to natural spoken English
-- Remove ALL URLs, links, image references, photo credits, and attribution lines
-- Remove any "Suggested Resources", "External Links", or reference sections at the end
-- Replace "this post", "this article", "this blog" with "this episode" or "today's episode"
-- Replace "see below", "shown below", "scroll down" with "coming up next" or "in a moment"
-- Replace "read on" with "stay with us" or "let's continue"
-- Replace "as shown above" with "as we discussed"
-- Don't read section headings as-is — weave transitions naturally ("Let's now turn to..." or "Next, let's explore...")
-- Expand abbreviations: "e.g." → "for example", "i.e." → "that is", "etc." → "and so on"
-- Spell out acronyms on first use if not commonly known
-- Don't include any markdown formatting, asterisks, brackets, or special characters
-- Keep the same depth, arguments, and structure — don't summarize or shorten
-- Write in a warm, conversational but authoritative tone
-- NEVER use first person ("I", "my", "I think", "what I call") — the narrator is presenting facts, not opinions
-- Use "we" sparingly and only when the original article does — prefer impersonal phrasing ("the industry is seeing", "developers are finding")
-- Do NOT add any meta-commentary like "Here's the script:" — just output the script text directly
-
-ARTICLE TITLE: {title}
-
-ARTICLE CONTENT:
-{_strip_markdown(content)}
-
-PODCAST SCRIPT:"""
+    from services.prompt_manager import get_prompt_manager
+    prompt = get_prompt_manager().get_prompt(
+        "podcast.script_rewrite",
+        title=title,
+        content=_strip_markdown(content),
+    )
 
     try:
-        # Podcast script generation is a long-form Ollama call (up to 8k
+        # Podcast script generation is a long-form completion (up to 8k
         # tokens). 180s is generous for local qwen3:30b/glm-4.7 on a 5090
         # while keeping the pipeline from ever stalling on a stuck model.
-        async with httpx.AsyncClient(
-            timeout=httpx.Timeout(180.0, connect=5.0)
-        ) as client:
-            resp = await client.post(
-                f"{ollama_url}/api/generate",
-                json={
-                    "model": model,
-                    "prompt": prompt,
-                    "stream": False,
-                    "options": {"num_predict": 8192, "temperature": 0.4, "num_ctx": 16384},
-                },
-                timeout=180,
+        messages = [{"role": "user", "content": prompt}]
+        result = await dispatch_complete(
+            pool=pool,
+            messages=messages,
+            model=model,
+            tier="standard",
+            timeout_s=180,
+            temperature=0.4,
+            max_tokens=8192,
+        )
+        script_body = (getattr(result, "text", "") or "").strip()
+
+        if len(script_body) < 200:
+            logger.warning(
+                "[PODCAST] LLM script too short (%d chars), falling back to regex",
+                len(script_body),
             )
-            resp.raise_for_status()
-            data = resp.json()
-            script_body = data.get("response", "").strip()
+            return _build_script_fallback(title, content)
 
-            if len(script_body) < 200:
-                logger.warning("[PODCAST] LLM script too short (%d chars), falling back to regex", len(script_body))
-                return _build_script_fallback(title, content)
-
-            logger.info("[PODCAST] LLM generated %d-char script for '%s'", len(script_body), title[:50])
+        logger.info(
+            "[PODCAST] LLM generated %d-char script for '%s'",
+            len(script_body), title[:50],
+        )
 
     except Exception as e:
-        logger.warning("[PODCAST] Ollama script generation failed (%s), falling back to regex", e)
+        logger.warning(
+            "[PODCAST] LLM script generation failed (%s), falling back to regex", e,
+        )
         return _build_script_fallback(title, content)
 
     # Still apply speech normalization for TTS pronunciation fixes
     script_body = _normalize_for_speech(script_body)
     spoken_title = _normalize_for_speech(title)
 
-    _pname = site_config.get("podcast_name", "the podcast")
-    _domain_tts = site_config.get("site_domain", "our site").replace(".", " dot ")
-    intro = f"Welcome to {_pname}. Today's episode: {spoken_title}."
-    outro = (
-        f"Thanks for listening to {_pname}. "
-        f"Visit {_domain_tts} for more episodes, articles, and insights. "
-        "See you next time."
-    )
-    return f"{intro}\n\n{script_body}\n\n{outro}"
+    return _wrap_with_intro_outro(script_body, spoken_title)
 
 
 def _build_script_fallback(title: str, content: str) -> str:
@@ -404,15 +429,84 @@ def _build_script_fallback(title: str, content: str) -> str:
     plain_text = _normalize_for_speech(plain_text)
     spoken_title = _normalize_for_speech(title)
 
+    return _wrap_with_intro_outro(plain_text, spoken_title)
+
+
+def _build_intro(spoken_title: str) -> str:
+    """Construct the canonical podcast intro line. Pure function so the
+    sibling ``_unwrap_intro_outro`` can reproduce it for stripping."""
+    _pname = site_config.get("podcast_name", "the podcast")
+    return f"Welcome to {_pname}. Today's episode: {spoken_title}."
+
+
+def _build_outro() -> str:
+    """Construct the canonical podcast outro lines. Pure function so the
+    sibling ``_unwrap_intro_outro`` can reproduce it for stripping."""
     _pname = site_config.get("podcast_name", "the podcast")
     _domain_tts = site_config.get("site_domain", "our site").replace(".", " dot ")
-    intro = f"Welcome to {_pname}. Today's episode: {spoken_title}."
-    outro = (
+    return (
         f"Thanks for listening to {_pname}. "
         f"Visit {_domain_tts} for more episodes, articles, and insights. "
         "See you next time."
     )
-    return f"{intro}\n\n{plain_text}\n\n{outro}"
+
+
+def _wrap_with_intro_outro(script_body: str, spoken_title: str) -> str:
+    """Prepend / append intro / outro to the spoken body for the podcast.
+
+    Default on — the podcast IS a show, so "Welcome to {name}" makes
+    sense there.
+
+    For the video composer's narration sibling, use
+    ``_unwrap_intro_outro`` (or build the body-only script directly and
+    feed it to a second edge_tts pass via ``PodcastService.generate_episode``,
+    which writes ``{post_id}-narration.mp3`` alongside the main file when
+    ``podcast_video_narration_sibling_enabled='true'``).
+    """
+    if site_config.get("podcast_include_intro", "true").lower() == "true":
+        intro = _build_intro(spoken_title)
+        script_body = f"{intro}\n\n{script_body}"
+
+    if site_config.get("podcast_include_outro", "true").lower() == "true":
+        outro = _build_outro()
+        script_body = f"{script_body}\n\n{outro}"
+
+    return script_body
+
+
+def _unwrap_intro_outro(wrapped: str, spoken_title: str) -> str:
+    """Inverse of ``_wrap_with_intro_outro`` — return the body-only
+    script.
+
+    Strips the canonical intro / outro produced by ``_build_intro`` /
+    ``_build_outro`` using exact-prefix / exact-suffix matching. If the
+    expected intro/outro isn't found at the boundary, leaves that side
+    alone (covers pre-existing scripts that were built before the
+    wrapper helper existed, or operator-curated overrides).
+
+    Used by ``PodcastService.generate_episode`` to produce the
+    body-only narration sibling MP3 that the video composer mixes in
+    — keeps the video from opening with "Welcome to {podcast_name}"
+    over a slideshow that isn't framed as a podcast episode.
+    """
+    body = wrapped or ""
+
+    if site_config.get("podcast_include_intro", "true").lower() == "true":
+        intro = _build_intro(spoken_title)
+        # The wrapper joins with "\n\n" — strip that separator too.
+        if body.startswith(intro + "\n\n"):
+            body = body[len(intro) + 2:]
+        elif body.startswith(intro):
+            body = body[len(intro):].lstrip("\n")
+
+    if site_config.get("podcast_include_outro", "true").lower() == "true":
+        outro = _build_outro()
+        if body.endswith("\n\n" + outro):
+            body = body[: -(len(outro) + 2)]
+        elif body.endswith(outro):
+            body = body[: -len(outro)].rstrip("\n")
+
+    return body.strip()
 
 
 def _estimate_duration_from_text(text: str) -> int:
@@ -520,13 +614,18 @@ class PodcastService:
             len(script),
         )
 
-        # Rotate voice based on post_id hash for variety across episodes
+        # Rotate voice based on post_id hash for variety across episodes.
+        # usedforsecurity=False — MD5 here is "pick a stable index from this
+        # post_id", not an integrity check; bandit's B324 (weak-hash-for-
+        # security) is a false positive on this path.
         import hashlib
-        voice_index = int(hashlib.md5(post_id.encode()).hexdigest(), 16) % len(VOICE_POOL)
+        voice_index = int(
+            hashlib.md5(post_id.encode(), usedforsecurity=False).hexdigest(), 16,
+        ) % len(VOICE_POOL)
         selected_voice = VOICE_POOL[voice_index]
         # Try selected voice first, then remaining pool voices, then fallbacks
         remaining_pool = [v for v in VOICE_POOL if v != selected_voice]
-        voices_to_try = [selected_voice] + remaining_pool + VOICE_FALLBACKS
+        voices_to_try = [selected_voice, *remaining_pool, *VOICE_FALLBACKS]
         last_error = None
         logger.info("[PODCAST] Voice rotation: selected '%s' (index %d) for post %s",
                     selected_voice, voice_index, post_id[:12])
@@ -542,6 +641,27 @@ class PodcastService:
                         result.duration_seconds,
                         voice,
                     )
+                    # Glad-Labs/poindexter#161 — record media_assets row
+                    # so cleanup / retention / cost-attribution find the
+                    # podcast file. Best-effort; never propagates.
+                    await self._record_episode_asset(
+                        post_id=post_id,
+                        result=result,
+                        voice=voice,
+                        title=title,
+                    )
+                    # Glad-Labs/poindexter#649 PR 2 — produce the
+                    # video-narration sibling MP3 alongside the main
+                    # podcast episode. The video composer mixes this in
+                    # so the slideshow doesn't open with "Welcome to
+                    # {podcast_name}". Best-effort: failure here MUST
+                    # NOT take the podcast result down.
+                    await self._maybe_generate_narration_sibling(
+                        post_id=post_id,
+                        script=script,
+                        title=title,
+                        voice=voice,
+                    )
                     return result
                 last_error = result.error
             except Exception as e:
@@ -552,12 +672,152 @@ class PodcastService:
         logger.error("[PODCAST] %s", error_msg)
         return EpisodeResult(success=False, error=error_msg)
 
+    async def _maybe_generate_narration_sibling(
+        self,
+        *,
+        post_id: str,
+        script: str,
+        title: str,
+        voice: str,
+    ) -> None:
+        """Emit ``{post_id}-narration.mp3`` — body-only TTS for the video
+        composer.
+
+        Gated by ``app_settings.podcast_video_narration_sibling_enabled``
+        (default ``true``). The video composer in
+        ``services/video_service.py::generate_video_for_post`` prefers
+        this file over ``{post_id}.mp3`` when present, so the slideshow
+        narration is the article body without the "Welcome to {name}"
+        intro / "Visit {site} for more" outro.
+
+        Cheap: edge-tts is local, so this is a second local TTS pass on
+        already-normalized text. Same voice as the main episode to keep
+        the audio identity consistent (the video isn't a different show,
+        just a different framing of the same content).
+
+        Never raises — narration sibling generation failure is non-fatal
+        (the main episode is fine; the video will just fall back to the
+        wrapped MP3 with the leading "Welcome to ..." per the comment in
+        ``video_service.generate_video_for_post``).
+        """
+        try:
+            enabled = (
+                site_config.get(
+                    "podcast_video_narration_sibling_enabled", "true",
+                ).lower()
+                == "true"
+            )
+        except Exception:
+            enabled = True
+        if not enabled:
+            return
+
+        try:
+            spoken_title = _normalize_for_speech(title)
+            body_only = _unwrap_intro_outro(script, spoken_title)
+            if len(body_only) < 20:
+                logger.debug(
+                    "[PODCAST] narration sibling skipped: body-only "
+                    "script too short (%d chars) — wrapper probably "
+                    "didn't add intro/outro, video will reuse main MP3",
+                    len(body_only),
+                )
+                return
+            sibling_path = self.output_dir / f"{post_id}-narration.mp3"
+            try:
+                import edge_tts
+            except ImportError:
+                logger.debug(
+                    "[PODCAST] narration sibling skipped: edge-tts not installed",
+                )
+                return
+            communicate = edge_tts.Communicate(body_only, voice)
+            await communicate.save(str(sibling_path))
+            if (
+                sibling_path.exists()
+                and sibling_path.stat().st_size > 1000
+            ):
+                logger.info(
+                    "[PODCAST] narration sibling: %s (%d bytes, voice=%s)",
+                    sibling_path.name,
+                    sibling_path.stat().st_size,
+                    voice,
+                )
+            else:
+                logger.warning(
+                    "[PODCAST] narration sibling produced empty file at %s",
+                    sibling_path,
+                )
+        except Exception as exc:  # noqa: BLE001 — never fatal
+            logger.warning(
+                "[PODCAST] narration sibling generation failed (non-fatal): %s",
+                exc,
+            )
+
+    async def _record_episode_asset(
+        self,
+        *,
+        post_id: str,
+        result: "EpisodeResult",
+        voice: str,
+        title: str,
+    ) -> None:
+        """Best-effort ``media_assets`` insert for the rendered podcast.
+
+        Closes Glad-Labs/poindexter#161 — pre-fix, the legacy podcast
+        path produced an MP3 on disk but never wrote the DB row, so
+        cleanup / retention / cost-attribution missed it. Failures
+        here must NEVER bubble up; the episode itself is fine.
+
+        Reads the asyncpg pool from the module-level ``site_config``
+        singleton (set by ``site_config.load(pool)`` during app
+        startup). Pool is best-effort: ``record_media_asset`` itself
+        no-ops cleanly when the pool is None.
+        """
+        try:
+            from services import media_asset_recorder
+        except Exception as exc:  # noqa: BLE001 — defensive import guard
+            logger.debug("[PODCAST] media_asset_recorder unavailable: %s", exc)
+            return
+        pool = getattr(site_config, "_pool", None)
+        try:
+            engine = (
+                site_config.get("podcast_tts_engine", "edge_tts")
+                or "edge_tts"
+            )
+        except Exception:
+            engine = "edge_tts"
+        try:
+            await media_asset_recorder.record_media_asset(
+                pool=pool,
+                post_id=post_id,
+                asset_type="podcast",
+                storage_path=result.file_path or "",
+                public_url="",  # podcasts upload separately via R2 sync
+                mime_type="audio/mpeg",
+                duration_ms=int((result.duration_seconds or 0) * 1000),
+                file_size_bytes=result.file_size_bytes or 0,
+                provider_plugin=f"tts.{engine}",
+                source="pipeline",
+                storage_provider="local",
+                metadata={
+                    "voice": voice,
+                    "title": title,
+                    "engine": engine,
+                },
+            )
+        except Exception as exc:
+            logger.debug(
+                "[PODCAST] media_assets record failed for %s: %s",
+                post_id, exc,
+            )
+
     async def _generate_with_voice(
         self, script: str, voice: str, output_path: Path
     ) -> EpisodeResult:
         """Generate audio using edge-tts with a specific voice."""
         try:
-            import edge_tts
+            import edge_tts  # type: ignore[import-not-found]
         except ImportError:
             return EpisodeResult(
                 success=False,

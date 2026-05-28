@@ -7,8 +7,13 @@ Provides enterprise-level task status management with:
 - Helper functions for UI and validation
 """
 
+from datetime import datetime, timezone
 from enum import Enum
-from typing import Dict, Optional, Set
+from typing import Any
+
+from services.logger_config import get_logger
+
+logger = get_logger(__name__)
 
 
 class TaskStatus(str, Enum):
@@ -293,13 +298,6 @@ def transition_with_validation(
 # STATUS TRANSITION VALIDATOR WITH HISTORY TRACKING
 # ============================================================================
 
-from datetime import datetime, timezone
-from typing import Any, List, Tuple
-
-from services.logger_config import get_logger
-
-logger = get_logger(__name__)
-
 
 class StatusTransitionValidator:
     """Validates status transitions with comprehensive error tracking."""
@@ -372,7 +370,10 @@ class StatusTransitionValidator:
         return len(errors) == 0, errors
 
     def _validate_context(
-        self, from_status: str, to_status: str, context: dict[str, Any]
+        self,
+        from_status: str,  # noqa: ARG002 — reserved for future source-status-aware rules (e.g., "draft→published must have publish_at")
+        to_status: str,
+        context: dict[str, Any],
     ) -> list[str]:
         """
         Validate additional context for specific transitions.

@@ -30,7 +30,28 @@ from services.sync_service import SyncService
 
 
 def _make_record(data: dict):
-    """Create a mock asyncpg.Record that supports dict-style access and .get()."""
+    """Create a mock asyncpg.Record that supports dict-style access and .get().
+
+    Strict ``__getitem__`` (KeyError on missing key) so production code
+    that reads a column the test didn't seed fails loudly instead of
+    silently getting ``None`` and passing — see GH#337.
+
+    Use this helper ONLY when production code reads ``rec[<key>]`` — the
+    strict mapping is what gives the test signal value. When a test
+    just hands the row to a patched ``ModelConverter`` and asserts on
+    the converter's return value, prefer ``object()`` directly: a
+    literal sentinel makes it obvious the row contents are not under
+    test, and prevents the row-faker from quietly accumulating stale
+    columns over time (the original symptom in GH#30 — e.g. the
+    long-removed ``tag_ids`` column previously seeded in the
+    push_post test below).
+
+    Note: ``services.sync_service`` reads every column it touches off
+    the asyncpg ``Record`` directly (via ``rec[<key>]`` / ``rec.get``)
+    in its ``_upsert_*`` static helpers and pull paths, so every
+    ``_make_record`` call in this file is data-flow, not orchestration —
+    no ``object()`` sentinels apply here.
+    """
     rec = MagicMock()
     rec.__getitem__ = lambda self, key: data[key]
     rec.get = lambda key, default=None: data.get(key, default)
@@ -73,10 +94,46 @@ class TestSyncServiceInit:
         assert svc.local_url == "postgres://local"
 
     def test_defaults_from_env(self):
-        with patch.dict("os.environ", {"CLOUD_DATABASE_URL": "postgres://env-cloud", "LOCAL_DATABASE_URL": "postgres://env-local"}):
+        # CLOUD_DATABASE_URL still wins for cloud (it's the explicit
+        # marker). LOCAL_DATABASE_URL routes through
+        # brain.bootstrap.resolve_database_url — which prefers
+        # bootstrap.toml > DATABASE_URL > LOCAL_DATABASE_URL >
+        # POINDEXTER_MEMORY_DSN. Clear DATABASE_URL so the test reaches
+        # the LOCAL_DATABASE_URL leg and is hermetic on machines whose
+        # ambient DATABASE_URL points elsewhere.
+        env_patch = {
+            "CLOUD_DATABASE_URL": "postgres://env-cloud",
+            "LOCAL_DATABASE_URL": "postgres://env-local",
+        }
+        with patch.dict("os.environ", env_patch), patch.dict(
+            "os.environ", {"DATABASE_URL": "", "POINDEXTER_MEMORY_DSN": ""},
+        ), patch("brain.bootstrap._read_bootstrap_toml", return_value={}):
             svc = SyncService()
             assert svc.cloud_url == "postgres://env-cloud"
             assert svc.local_url == "postgres://env-local"
+
+    def test_falls_back_to_database_url_for_cloud(self):
+        """CLOUD_DATABASE_URL absent — DATABASE_URL is the cloud fallback."""
+        env_patch = {"DATABASE_URL": "postgres://env-database-url"}
+        with patch.dict("os.environ", env_patch), patch.dict(
+            "os.environ", {"CLOUD_DATABASE_URL": ""},
+        ), patch("brain.bootstrap._read_bootstrap_toml", return_value={}):
+            svc = SyncService(local_url="postgres://local-explicit")
+            assert svc.cloud_url == "postgres://env-database-url"
+
+    def test_local_url_resolved_via_bootstrap_toml(self):
+        """When bootstrap.toml has a database_url, it wins over env vars
+        for the LOCAL leg — confirms we route through the canonical
+        bootstrap resolver."""
+        with patch.dict(
+            "os.environ",
+            {"LOCAL_DATABASE_URL": "postgres://env-loses", "DATABASE_URL": ""},
+        ), patch(
+            "brain.bootstrap._read_bootstrap_toml",
+            return_value={"database_url": "postgres://bootstrap-wins"},
+        ):
+            svc = SyncService(cloud_url="postgres://cloud-explicit")
+            assert svc.local_url == "postgres://bootstrap-wins"
 
     def test_pools_initially_none(self):
         svc = SyncService(cloud_url="x", local_url="y")
@@ -144,10 +201,15 @@ class TestPushPost:
         svc._local_pool = local_pool
         svc._cloud_pool = cloud_pool
 
+        # NOTE GH#337: dropped stale ``tag_ids`` field. Column was removed
+        # in migration 0035_drop_posts_tag_ids_column.py and production
+        # ``sync_service._upsert_post`` never reads it. Keeping it
+        # documented-as-tested a column the schema no longer has — exactly
+        # the audit (#30) failure mode.
         post_data = {
             "id": "p1", "title": "Test", "slug": "test", "content": "body",
             "excerpt": None, "featured_image_url": None, "cover_image_url": None,
-            "author_id": None, "category_id": "cat1", "tag_ids": [],
+            "author_id": None, "category_id": "cat1",
             "status": "published", "seo_title": None, "seo_description": None,
             "seo_keywords": None, "created_by": None, "updated_by": None,
             "created_at": "2025-01-01", "updated_at": "2025-01-01",

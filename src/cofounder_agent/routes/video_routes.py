@@ -9,6 +9,7 @@ Endpoints:
 """
 
 from datetime import datetime, timezone
+from typing import Any
 from xml.etree.ElementTree import Element, SubElement, tostring
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -17,18 +18,32 @@ from fastapi.responses import FileResponse, Response
 from middleware.api_token_auth import verify_api_token
 from services.logger_config import get_logger
 from services.video_service import VIDEO_DIR
+from utils.route_utils import get_site_config_dependency
 
 logger = get_logger(__name__)
 
 router = APIRouter(prefix="/api/video", tags=["video"])
 
-from services.site_config import site_config
+# 2026-05-12 (poindexter#485): removed the "_R2_FALLBACK" constant that
+# baked Matt's specific R2 bucket URL into a public OSS file. Forks
+# without R2 configured would have served video feeds pointing at
+# Matt's bucket. Feed handler now bails with 503 when r2_public_url
+# is unset.
 
-_R2_FALLBACK = "https://pub-1432fdefa18e47ad98f213a8a2bf14d5.r2.dev"
 
-
-def _r2_url() -> str:
-    return site_config.get("r2_public_url", _R2_FALLBACK)
+def _r2_url(site_config: Any) -> str:
+    """Get R2 CDN base URL or raise HTTPException(503) when unset."""
+    url = (site_config.get("r2_public_url", "") or "").rstrip("/")
+    if not url:
+        from fastapi import HTTPException
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                "r2_public_url not configured — video feed unavailable. "
+                "Set via `poindexter set-setting r2_public_url 'https://<bucket>.r2.dev'`."
+            ),
+        )
+    return url
 
 
 def _rfc2822(dt: datetime) -> str:
@@ -36,7 +51,9 @@ def _rfc2822(dt: datetime) -> str:
 
 
 @router.get("/feed.xml", response_class=Response)
-async def video_feed():
+async def video_feed(
+    site_config: Any = Depends(get_site_config_dependency),
+):
     """Video RSS feed — lists all generated video episodes."""
     from utils.route_utils import get_services
 
@@ -91,9 +108,12 @@ async def video_feed():
     )
     SubElement(channel, "language").text = "en-us"
 
+    # Atom self-link — points at the public proxy route on the site, not
+    # the worker's internal /api/video/feed.xml (which 404s on the public
+    # origin). Same fix as the podcast feed for the same reason.
     atom_link = SubElement(channel, "{http://www.w3.org/2005/Atom}link")
     _su = site_config.require("site_url")
-    atom_link.set("href", f"{_su}/api/video/feed.xml")
+    atom_link.set("href", f"{_su}/video-feed.xml")
     atom_link.set("rel", "self")
     atom_link.set("type", "application/rss+xml")
 
@@ -119,7 +139,7 @@ async def video_feed():
             SubElement(item, "pubDate").text = _rfc2822(pub_date)
 
         enclosure = SubElement(item, "enclosure")
-        enclosure.set("url", f"{_r2_url()}/video/{pid}.mp4")
+        enclosure.set("url", f"{_r2_url(site_config)}/video/{pid}.mp4")
         enclosure.set("length", str(disk_info.get("file_size_bytes", 0)))
         enclosure.set("type", "video/mp4")
 
@@ -188,7 +208,7 @@ async def generate_video(post_id: str):
             )
     except Exception as e:
         logger.error("Video generate DB error: %s", e, exc_info=True)
-        raise HTTPException(status_code=500, detail="Database error")
+        raise HTTPException(status_code=500, detail="Database error") from e
 
     if not row:
         raise HTTPException(status_code=404, detail="Published post not found")

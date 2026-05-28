@@ -7,15 +7,15 @@ Covers:
 - _initialize_database(): success, failure (raises SystemExit)
 - _run_migrations(): success (ok=True), success (ok=False), Exception, content store failure
 - _setup_redis_cache(): enabled, disabled, Exception
-- _initialize_model_consolidation(): success, Exception (non-fatal)
-- _initialize_task_executor(): success, Exception (non-fatal)
 - _verify_connections(): healthy, unhealthy status, Exception
-- _initialize_agent_registry(): dev mode skip, success, Exception
-- _initialize_custom_workflows_service(): with DB, without DB, Exception
-- _initialize_template_execution_service(): with service, without service, Exception
 - _log_startup_summary(): smoke test (no crash)
-- shutdown(): executor running, executor stopped/None, redis, DB, HuggingFace, Exception
+- shutdown(): redis, DB, Exception
 - initialize_all_services(): success path, Exception path, SystemExit re-raise
+
+Task dispatch lives in Prefect (Glad-Labs/poindexter#410); the legacy
+in-process TaskExecutor was deleted in Stage 4 (2026-05-16), so the
+``_initialize_task_executor`` lifecycle hook is gone and the shutdown
+path no longer stops an executor.
 
 All tests are pure — zero DB, LLM, or network calls.
 """
@@ -44,7 +44,12 @@ def _make_manager():
 
 def _run(coro):
     """Run a coroutine synchronously."""
-    return asyncio.get_event_loop().run_until_complete(coro)
+    try:
+        loop = asyncio.get_event_loop()
+    except RuntimeError:
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+    return loop.run_until_complete(coro)
 
 
 # ---------------------------------------------------------------------------
@@ -58,10 +63,6 @@ class TestInit:
         mgr = _make_manager()
         assert mgr.database_service is None
         assert mgr.redis_cache is None
-        assert mgr.orchestrator is None
-        assert mgr.task_executor is None
-        assert mgr.custom_workflows_service is None
-        assert mgr.template_execution_service is None
         assert mgr.startup_error is None
 
 
@@ -291,6 +292,79 @@ class TestRunMigrations:
         ):
             _run(mgr._run_migrations())  # Must not raise
 
+    def test_seed_all_defaults_called_after_migrations(self):
+        """After successful migrations, the #379 seeder runs against the same pool."""
+        mgr = _make_manager()
+        mgr.database_service = self._mock_db()
+        pool = mgr.database_service.pool
+
+        mock_migrations = MagicMock()
+        mock_migrations.run_migrations = AsyncMock(return_value=True)
+        mock_content = MagicMock()
+        mock_seeder = MagicMock()
+        mock_seeder.seed_all_defaults = AsyncMock(return_value=42)
+
+        with patch.dict(
+            "sys.modules",
+            {
+                "services.migrations": mock_migrations,
+                "services.content_router_service": mock_content,
+                "services.settings_defaults": mock_seeder,
+            },
+        ):
+            _run(mgr._run_migrations())
+
+        mock_seeder.seed_all_defaults.assert_awaited_once()
+        # Seeder receives the database pool, not the wrapper service
+        call_args = mock_seeder.seed_all_defaults.await_args
+        assert call_args.args[0] is pool
+
+    def test_seed_failure_does_not_abort_startup(self):
+        """seed_all_defaults() raising is logged but doesn't propagate (lazy default fallback)."""
+        mgr = _make_manager()
+        mgr.database_service = self._mock_db()
+
+        mock_migrations = MagicMock()
+        mock_migrations.run_migrations = AsyncMock(return_value=True)
+        mock_content = MagicMock()
+        mock_seeder = MagicMock()
+        mock_seeder.seed_all_defaults = AsyncMock(side_effect=Exception("seed exploded"))
+
+        with patch.dict(
+            "sys.modules",
+            {
+                "services.migrations": mock_migrations,
+                "services.content_router_service": mock_content,
+                "services.settings_defaults": mock_seeder,
+            },
+        ):
+            _run(mgr._run_migrations())  # Must not raise
+
+    def test_seed_skipped_when_no_pool(self):
+        """When the DB pool is None, the seeder import path is short-circuited."""
+        mgr = _make_manager()
+        mgr.database_service = MagicMock()
+        mgr.database_service.pool = None  # simulate degraded startup
+
+        mock_migrations = MagicMock()
+        mock_migrations.run_migrations = AsyncMock(return_value=True)
+        mock_content = MagicMock()
+        mock_seeder = MagicMock()
+        mock_seeder.seed_all_defaults = AsyncMock(return_value=0)
+
+        with patch.dict(
+            "sys.modules",
+            {
+                "services.migrations": mock_migrations,
+                "services.content_router_service": mock_content,
+                "services.settings_defaults": mock_seeder,
+            },
+        ):
+            _run(mgr._run_migrations())
+
+        # No pool — seeder should not be invoked at all
+        mock_seeder.seed_all_defaults.assert_not_awaited()
+
 
 # ---------------------------------------------------------------------------
 # _setup_redis_cache
@@ -338,83 +412,9 @@ class TestSetupRedisCache:
 
 
 # ---------------------------------------------------------------------------
-# _initialize_model_consolidation
+# _initialize_task_executor — deleted in Glad-Labs/poindexter#410 Stage 4
+# (2026-05-16). Prefect owns dispatch; nothing to construct in-process.
 # ---------------------------------------------------------------------------
-
-
-@pytest.mark.unit
-class TestInitializeModelConsolidation:
-    def test_success_calls_initialize(self):
-        mgr = _make_manager()
-        mock_init = MagicMock()
-        mock_module = MagicMock(initialize_model_consolidation_service=mock_init)
-
-        with patch.dict("sys.modules", {"services.model_consolidation_service": mock_module}):
-            _run(mgr._initialize_model_consolidation())
-
-        mock_init.assert_called_once()
-
-    def test_exception_does_not_raise(self):
-        mgr = _make_manager()
-        mock_init = MagicMock(side_effect=Exception("model init failed"))
-        mock_module = MagicMock(initialize_model_consolidation_service=mock_init)
-
-        with patch.dict("sys.modules", {"services.model_consolidation_service": mock_module}):
-            _run(mgr._initialize_model_consolidation())  # Non-fatal, must not raise
-
-
-
-
-# ---------------------------------------------------------------------------
-# _initialize_task_executor
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.unit
-class TestInitializeTaskExecutor:
-    def test_success_sets_executor(self):
-        mgr = _make_manager()
-        mgr.database_service = MagicMock()
-        mgr.database_service.tasks = MagicMock()
-        mgr.orchestrator = None
-
-        mock_executor = MagicMock()
-        mock_executor_cls = MagicMock(return_value=mock_executor)
-        mock_module = MagicMock(TaskExecutor=mock_executor_cls)
-
-        with patch.dict("sys.modules", {"services.task_executor": mock_module}):
-            _run(mgr._initialize_task_executor())
-
-        assert mgr.task_executor is mock_executor
-
-    def test_executor_created_with_none_orchestrator(self):
-        """Orchestrator is injected later; task executor starts without it."""
-        mgr = _make_manager()
-        mgr.database_service = MagicMock()
-        mgr.database_service.tasks = MagicMock()
-
-        mock_executor = MagicMock()
-        mock_executor_cls = MagicMock(return_value=mock_executor)
-        mock_module = MagicMock(TaskExecutor=mock_executor_cls)
-
-        with patch.dict("sys.modules", {"services.task_executor": mock_module}):
-            _run(mgr._initialize_task_executor())
-
-        call_kwargs = mock_executor_cls.call_args.kwargs
-        assert call_kwargs["orchestrator"] is None
-
-    def test_exception_sets_none_does_not_raise(self):
-        mgr = _make_manager()
-        mgr.database_service = MagicMock()
-        mgr.database_service.tasks = MagicMock()
-
-        mock_executor_cls = MagicMock(side_effect=Exception("executor init failed"))
-        mock_module = MagicMock(TaskExecutor=mock_executor_cls)
-
-        with patch.dict("sys.modules", {"services.task_executor": mock_module}):
-            _run(mgr._initialize_task_executor())
-
-        assert mgr.task_executor is None
 
 
 # ---------------------------------------------------------------------------
@@ -458,131 +458,6 @@ class TestVerifyConnections:
 
 
 # ---------------------------------------------------------------------------
-# _initialize_agent_registry
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.unit
-class TestInitializeAgentRegistry:
-    def test_initializes_registry(self):
-        mgr = _make_manager()
-
-        mock_registry = MagicMock()
-        mock_registry.__len__ = MagicMock(return_value=0)
-        mock_get_registry = MagicMock(return_value=mock_registry)
-
-        mock_registry_module = MagicMock(get_agent_registry=mock_get_registry)
-
-        with patch.dict(
-            "sys.modules",
-            {"agents.registry": mock_registry_module},
-        ):
-            _run(mgr._initialize_agent_registry())
-
-        mock_get_registry.assert_called_once()
-
-    def test_exception_logs_warning_not_raises(self):
-        mgr = _make_manager()
-
-        mock_registry_module = MagicMock()
-        mock_registry_module.get_agent_registry.side_effect = Exception("agent registry failed")
-
-        with patch.dict(
-            "sys.modules",
-            {"agents.registry": mock_registry_module},
-        ):
-            _run(mgr._initialize_agent_registry())  # Must not raise
-
-
-# ---------------------------------------------------------------------------
-# _initialize_custom_workflows_service
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.unit
-class TestInitializeCustomWorkflowsService:
-    def test_with_database_sets_service(self):
-        mgr = _make_manager()
-        mgr.database_service = MagicMock()
-
-        mock_service = MagicMock()
-        mock_cls = MagicMock(return_value=mock_service)
-        mock_module = MagicMock(CustomWorkflowsService=mock_cls)
-
-        with patch.dict("sys.modules", {"services.custom_workflows_service": mock_module}):
-            _run(mgr._initialize_custom_workflows_service())
-
-        assert mgr.custom_workflows_service is mock_service
-
-    def test_without_database_leaves_none(self):
-        mgr = _make_manager()
-        mgr.database_service = None
-
-        mock_module = MagicMock()
-
-        with patch.dict("sys.modules", {"services.custom_workflows_service": mock_module}):
-            _run(mgr._initialize_custom_workflows_service())
-
-        assert mgr.custom_workflows_service is None
-
-    def test_exception_sets_none_not_raises(self):
-        mgr = _make_manager()
-        mgr.database_service = MagicMock()
-
-        mock_cls = MagicMock(side_effect=Exception("custom workflows init failed"))
-        mock_module = MagicMock(CustomWorkflowsService=mock_cls)
-
-        with patch.dict("sys.modules", {"services.custom_workflows_service": mock_module}):
-            _run(mgr._initialize_custom_workflows_service())
-
-        assert mgr.custom_workflows_service is None
-
-
-# ---------------------------------------------------------------------------
-# _initialize_template_execution_service
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.unit
-class TestInitializeTemplateExecutionService:
-    def test_with_custom_workflows_service_sets_service(self):
-        mgr = _make_manager()
-        mgr.custom_workflows_service = MagicMock()
-
-        mock_service = MagicMock()
-        mock_cls = MagicMock(return_value=mock_service)
-        mock_module = MagicMock(TemplateExecutionService=mock_cls)
-
-        with patch.dict("sys.modules", {"services.template_execution_service": mock_module}):
-            _run(mgr._initialize_template_execution_service())
-
-        assert mgr.template_execution_service is mock_service
-
-    def test_without_custom_workflows_service_leaves_none(self):
-        mgr = _make_manager()
-        mgr.custom_workflows_service = None
-
-        mock_module = MagicMock()
-
-        with patch.dict("sys.modules", {"services.template_execution_service": mock_module}):
-            _run(mgr._initialize_template_execution_service())
-
-        assert mgr.template_execution_service is None
-
-    def test_exception_sets_none_not_raises(self):
-        mgr = _make_manager()
-        mgr.custom_workflows_service = MagicMock()
-
-        mock_cls = MagicMock(side_effect=Exception("template execution init failed"))
-        mock_module = MagicMock(TemplateExecutionService=mock_cls)
-
-        with patch.dict("sys.modules", {"services.template_execution_service": mock_module}):
-            _run(mgr._initialize_template_execution_service())
-
-        assert mgr.template_execution_service is None
-
-
-# ---------------------------------------------------------------------------
 # _log_startup_summary
 # ---------------------------------------------------------------------------
 
@@ -598,10 +473,6 @@ class TestLogStartupSummary:
         mgr.database_service = MagicMock()
         mgr.redis_cache = MagicMock()
         mgr.redis_cache._enabled = True
-        mgr.orchestrator = MagicMock()
-        mgr.task_executor = MagicMock()
-        mgr.task_executor.running = True
-        mgr.fine_tuning_service = MagicMock()
         mgr._log_startup_summary()  # Must not raise
 
 
@@ -612,70 +483,12 @@ class TestLogStartupSummary:
 
 @pytest.mark.unit
 class TestShutdown:
-    def test_shutdown_running_executor(self):
-        mgr = _make_manager()
-        mock_executor = AsyncMock()
-        mock_executor.running = True
-        mock_executor.stop = AsyncMock()
-        mock_executor.get_stats = MagicMock(
-            return_value={"task_count": 10, "success_count": 8, "error_count": 2}
-        )
-        mgr.task_executor = mock_executor
+    """Shutdown sequence — Redis + DB only.
 
-        # Stub out HuggingFace cleanup
-        mock_hf = MagicMock()
-        mock_hf.ModelConsolidationService = MagicMock()
-        mock_hf_client = MagicMock()
-        mock_hf_client._session_cleanup = AsyncMock()
-
-        with patch.dict(
-            "sys.modules",
-            {
-                "services.model_consolidation_service": mock_hf,
-                "services.huggingface_client": mock_hf_client,
-            },
-        ):
-            _run(mgr.shutdown())
-
-        mock_executor.stop.assert_awaited_once()
-
-    def test_shutdown_stopped_executor_skips_stop(self):
-        mgr = _make_manager()
-        mock_executor = MagicMock()
-        mock_executor.running = False
-        mgr.task_executor = mock_executor
-
-        mock_hf = MagicMock()
-        mock_hf_client = MagicMock()
-        mock_hf_client._session_cleanup = AsyncMock()
-
-        with patch.dict(
-            "sys.modules",
-            {
-                "services.model_consolidation_service": mock_hf,
-                "services.huggingface_client": mock_hf_client,
-            },
-        ):
-            _run(mgr.shutdown())
-
-        mock_executor.stop.assert_not_called()
-
-    def test_shutdown_no_executor_no_crash(self):
-        mgr = _make_manager()
-        mgr.task_executor = None
-
-        mock_hf = MagicMock()
-        mock_hf_client = MagicMock()
-        mock_hf_client._session_cleanup = AsyncMock()
-
-        with patch.dict(
-            "sys.modules",
-            {
-                "services.model_consolidation_service": mock_hf,
-                "services.huggingface_client": mock_hf_client,
-            },
-        ):
-            _run(mgr.shutdown())
+    Task dispatch lives in Prefect now (Glad-Labs/poindexter#410); the
+    legacy ``self.task_executor.stop()`` call was removed in Stage 4
+    (2026-05-16) alongside the deletion of ``services/task_executor.py``.
+    """
 
     def test_shutdown_closes_redis(self):
         mgr = _make_manager()
@@ -683,18 +496,7 @@ class TestShutdown:
         mock_redis.close = AsyncMock()
         mgr.redis_cache = mock_redis
 
-        mock_hf = MagicMock()
-        mock_hf_client = MagicMock()
-        mock_hf_client._session_cleanup = AsyncMock()
-
-        with patch.dict(
-            "sys.modules",
-            {
-                "services.model_consolidation_service": mock_hf,
-                "services.huggingface_client": mock_hf_client,
-            },
-        ):
-            _run(mgr.shutdown())
+        _run(mgr.shutdown())
 
         mock_redis.close.assert_awaited_once()
 
@@ -704,63 +506,13 @@ class TestShutdown:
         mock_db.close = AsyncMock()
         mgr.database_service = mock_db
 
-        mock_hf = MagicMock()
-        mock_hf_client = MagicMock()
-        mock_hf_client._session_cleanup = AsyncMock()
-
-        with patch.dict(
-            "sys.modules",
-            {
-                "services.model_consolidation_service": mock_hf,
-                "services.huggingface_client": mock_hf_client,
-            },
-        ):
-            _run(mgr.shutdown())
+        _run(mgr.shutdown())
 
         mock_db.close.assert_awaited_once()
 
-    def test_shutdown_executor_exception_does_not_block_rest(self):
-        """Executor stop failing should not prevent DB / Redis from closing."""
+    def test_shutdown_no_services_no_crash(self):
         mgr = _make_manager()
-        mock_executor = AsyncMock()
-        mock_executor.running = True
-        mock_executor.stop = AsyncMock(side_effect=Exception("stop failed"))
-        mgr.task_executor = mock_executor
-
-        mock_db = AsyncMock()
-        mock_db.close = AsyncMock()
-        mgr.database_service = mock_db
-
-        mock_hf = MagicMock()
-        mock_hf_client = MagicMock()
-        mock_hf_client._session_cleanup = AsyncMock()
-
-        with patch.dict(
-            "sys.modules",
-            {
-                "services.model_consolidation_service": mock_hf,
-                "services.huggingface_client": mock_hf_client,
-            },
-        ):
-            _run(mgr.shutdown())
-
-        mock_db.close.assert_awaited_once()
-
-    def test_shutdown_huggingface_import_error_handled(self):
-        """If huggingface_client doesn't have _session_cleanup, ImportError is caught."""
-        mgr = _make_manager()
-
-        mock_hf = MagicMock()
-        # No huggingface_client in sys.modules — force ImportError path
-        modules = dict(sys.modules)
-        modules.pop("services.huggingface_client", None)
-
-        with patch.dict(
-            "sys.modules", {"services.model_consolidation_service": mock_hf}, clear=False
-        ):
-            # Patch huggingface_client to raise ImportError on import
-            with patch.dict("sys.modules", {"services.huggingface_client": None}):
-                _run(mgr.shutdown())  # Must not raise
+        _run(mgr.shutdown())  # Must not raise when nothing is set
 
 
 # ---------------------------------------------------------------------------
@@ -776,12 +528,7 @@ class TestInitializeAllServices:
         mgr._initialize_database = AsyncMock()
         mgr._run_migrations = AsyncMock()
         mgr._setup_redis_cache = AsyncMock()
-        mgr._initialize_model_consolidation = AsyncMock()
-        mgr._initialize_task_executor = AsyncMock()
         mgr._verify_connections = AsyncMock()
-        mgr._initialize_agent_registry = AsyncMock()
-        mgr._initialize_custom_workflows_service = AsyncMock()
-        mgr._initialize_template_execution_service = AsyncMock()
         mgr._log_startup_summary = MagicMock()
 
     def test_success_returns_dict_with_expected_keys(self):
@@ -794,9 +541,6 @@ class TestInitializeAllServices:
         expected_keys = {
             "database",
             "redis_cache",
-            "task_executor",
-            "custom_workflows_service",
-            "template_execution_service",
             "startup_error",
         }
         assert set(result.keys()) == expected_keys
@@ -852,18 +596,7 @@ class TestInitializeAllServices:
         mgr._initialize_database = AsyncMock(side_effect=lambda: call_order.append("db"))
         mgr._run_migrations = AsyncMock(side_effect=lambda: call_order.append("migrations"))
         mgr._setup_redis_cache = AsyncMock(side_effect=lambda: call_order.append("redis"))
-        mgr._initialize_model_consolidation = AsyncMock(
-            side_effect=lambda: call_order.append("model")
-        )
-        mgr._initialize_task_executor = AsyncMock(side_effect=lambda: call_order.append("executor"))
         mgr._verify_connections = AsyncMock(side_effect=lambda: call_order.append("verify"))
-        mgr._initialize_agent_registry = AsyncMock(side_effect=lambda: call_order.append("agents"))
-        mgr._initialize_custom_workflows_service = AsyncMock(
-            side_effect=lambda: call_order.append("custom_wf")
-        )
-        mgr._initialize_template_execution_service = AsyncMock(
-            side_effect=lambda: call_order.append("template")
-        )
         mgr._log_startup_summary = MagicMock()
 
         _run(mgr.initialize_all_services())
@@ -873,10 +606,5 @@ class TestInitializeAllServices:
             "db",
             "migrations",
             "redis",
-            "model",
-            "executor",
             "verify",
-            "agents",
-            "custom_wf",
-            "template",
         ]

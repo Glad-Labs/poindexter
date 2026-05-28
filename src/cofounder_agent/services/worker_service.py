@@ -12,10 +12,10 @@ import os
 import platform
 import socket
 from datetime import datetime, timezone
-from typing import Any, Dict, Optional
+from typing import Any
 
 from services.logger_config import get_logger
-from services.site_config import site_config
+from services.site_config import SiteConfig
 
 logger = get_logger(__name__)
 
@@ -24,13 +24,14 @@ WORKER_TIMEOUT = 120  # seconds — worker considered offline after this
 
 
 class WorkerService:
-    def __init__(self, pool, worker_type: str = "local"):
+    def __init__(self, pool, worker_type: str = "local", *, site_config: SiteConfig | None = None):
         self.pool = pool
         self.worker_type = worker_type
         self.worker_id = f"{worker_type}-{socket.gethostname()}-{os.getpid()}"
         self._running = False
         self._capabilities = {}
         self._current_task_id = None
+        self._site_config: SiteConfig = site_config if site_config is not None else SiteConfig()
         # Strong ref to the heartbeat task so asyncio doesn't GC it.
         self._heartbeat_task: asyncio.Task | None = None
 
@@ -44,13 +45,13 @@ class WorkerService:
                 "python": platform.python_version(),
             }
             # Check for Ollama
-            ollama_url = site_config.get("ollama_base_url", "http://host.docker.internal:11434")
+            ollama_url = self._site_config.get("ollama_base_url", "http://host.docker.internal:11434")
             caps["ollama_url"] = ollama_url
             # Check for SDXL
-            caps["sdxl"] = bool(site_config.get("sdxl_api_url"))
+            caps["sdxl"] = bool(self._site_config.get("sdxl_api_url"))
             # GPU info (basic — enhance later with nvidia-smi)
-            caps["gpu"] = site_config.get("gpu_name", "unknown")
-            caps["vram_gb"] = int(site_config.get("gpu_vram_gb", "0"))
+            caps["gpu"] = self._site_config.get("gpu_name", "unknown")
+            caps["vram_gb"] = int(self._site_config.get("gpu_vram_gb", "0"))
             self._capabilities = caps
         return self._capabilities
 
@@ -110,7 +111,7 @@ class WorkerService:
                         SET last_heartbeat = NOW(),
                             health = $2::jsonb,
                             status = CASE
-                                WHEN $3 IS NOT NULL THEN 'busy'
+                                WHEN $3::text IS NOT NULL THEN 'busy'
                                 ELSE 'online'
                             END,
                             updated_at = NOW()
@@ -121,7 +122,12 @@ class WorkerService:
                         self._current_task_id,
                     )
             except Exception:
-                logger.debug("[WORKER] Heartbeat failed", exc_info=True)
+                # Per feedback_no_silent_defaults: heartbeat failures must
+                # surface — without them the brain can't see worker state.
+                # Log at WARNING (not DEBUG) so the suppressed exception
+                # actually shows up in production logs. Loop keeps running
+                # so a transient DB blip doesn't kill the heartbeat forever.
+                logger.warning("[WORKER] Heartbeat failed", exc_info=True)
             await asyncio.sleep(HEARTBEAT_INTERVAL)
 
     async def _collect_health_metrics(self) -> dict[str, Any]:

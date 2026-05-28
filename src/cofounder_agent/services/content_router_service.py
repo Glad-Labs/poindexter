@@ -1,2020 +1,133 @@
-"""Unified Content Router Service — centralized blog post generation pipeline."""
+"""Unified Content Router Service — LangGraph TemplateRunner dispatcher.
 
-import asyncio
-from typing import Any, Dict, List, Optional
+What this file is
+-----------------
+
+The single public entry point :func:`process_content_generation_task` is
+called by the Prefect flow (``services/flows/content_generation.py``) to
+run one ``pipeline_tasks`` row through the content pipeline. It is a
+thin dispatcher: it builds the shared pipeline context dict (image
+service, settings, style tracker, site_config, models_by_phase,
+experiment assignment) and hands it to
+:class:`services.template_runner.TemplateRunner` keyed on the task's
+``template_slug`` column.
+
+History (why the file is now this small)
+----------------------------------------
+
+Until 2026-05-16 this module ALSO contained the legacy chunked
+``StageRunner.run_all`` orchestration — five sequential calls to
+``_runner.run_all([...])`` that drove the 12-stage pipeline in-process.
+That path was the production default until the Lane C cutover
+(``Glad-Labs/poindexter#355`` / ``#450``) shipped the
+``canonical_blog`` LangGraph template and prod flipped
+``app_settings.default_template_slug='canonical_blog'`` on 2026-05-10.
+
+After 7+ clean days on TemplateRunner with zero ``template_slug IS
+NULL`` tasks rolling through, the legacy chunked block was deleted in
+the cleanup sweep (Lane C Stage 4, 2026-05-16). What remains is the
+shared-context construction + the TemplateRunner dispatch + the
+post-run experiment outcome attribution. The 12-stage flow itself
+lives in ``services/pipeline_templates/__init__.py:_CANONICAL_BLOG_ORDER``;
+new stages go there, NOT here.
+
+Dependencies
+------------
+
+Reads:
+    - ``services.container.get_service("settings")`` — DI seam, may be None outside lifespan
+    - ``services.image_style_rotation.ImageStyleTracker``
+    - ``services.image_service.get_image_service``
+    - ``services.site_config.site_config`` (per-module SiteConfig attr)
+    - ``services.pipeline_experiment_hook`` (best-effort)
+    - ``services.template_runner.TemplateRunner``
+    - ``pipeline_tasks.template_slug`` (per-row, set at task creation)
+
+Writes (via TemplateRunner → stages):
+    - ``content_tasks`` (status, error_message, task_metadata) via the
+      ``finalize_task`` stage and the failure branch below
+    - ``audit_log`` — ``task_started`` here, plus per-stage events
+      emitted from inside TemplateRunner / the stages themselves
+    - ``webhook_events`` indirectly via ``emit_webhook_event`` on the
+      failure path
+
+Failure modes
+-------------
+
+- **Missing ``template_slug`` on the task row** — per
+  ``feedback_no_silent_defaults`` we fail loud rather than running an
+  implicit legacy path. ``tasks_db.add_task`` consults
+  ``app_settings.default_template_slug`` at task creation, so a NULL
+  here means either the setting was empty when the task was queued
+  (stale config) or the row was inserted by a foreign writer that
+  bypassed ``tasks_db``. Both deserve operator attention; we mark the
+  task ``failed`` with a diagnostic ``error_message`` and return.
+- **TemplateRunner raises** — caught, task marked ``failed``, partial
+  context preserved in ``task_metadata`` so the operator can review
+  whatever generated before the crash.
+
+See also
+--------
+
+- ``services/template_runner.py`` — the LangGraph engine
+- ``services/pipeline_templates/__init__.py`` — where new stages go
+"""
+
+from __future__ import annotations
+
+from typing import Any
 
 from services.logger_config import get_logger
+from services.site_config import SiteConfig
 
-from .ai_content_generator import get_content_generator
 from .audit_log import audit_log_bg
 from .database_service import DatabaseService
 from .image_service import get_image_service
-from .prompt_manager import get_prompt_manager
-from .quality_service import EvaluationMethod, UnifiedQualityService
-from .seo_content_generator import get_seo_content_generator
 from .webhook_delivery_service import emit_webhook_event
+
+# Lifespan-bound SiteConfig; main.py wires this via set_site_config().
+# Defaults to a fresh env-fallback instance until the lifespan setter
+# fires. Tests can either patch this attribute directly or call
+# ``set_site_config()`` for explicit wiring.
+site_config: SiteConfig = SiteConfig()
+
+
+def set_site_config(sc: SiteConfig) -> None:
+    """Wire the lifespan-bound SiteConfig instance for this module."""
+    global site_config
+    site_config = sc
+
 
 logger = get_logger(__name__)
 
-# Per-stage timeouts in seconds — easy to tune in one place.
-# Prevents a single slow stage (e.g. Ollama generation) from eating the entire budget.
-_DEFAULT_STAGE_TIMEOUTS = {
-    "verify_task": 30,
-    "generate_content": 480,      # Stage 2: Draft — 8 min (long posts with code examples need time)
-    "quality_evaluation": 60,     # Stage 2B: Pattern QA — 1 min
-    "url_validation": 60,         # Stage 2B.1: URL checks — 1 min
-    "replace_inline_images": 120, # Stage 2C: Image replacement — 2 min
-    "source_featured_image": 120, # Stage 3: Image search — 2 min
-    "cross_model_qa": 180,        # Stage 3.5+3.7: Multi-model QA — 3 min
-    "generate_seo_metadata": 60,  # Stage 4: SEO — 1 min
-    "generate_media_scripts": 300, # Stage 4B: Podcast script + video scenes — 5 min
-    "capture_training_data": 30,  # Stage 5: Training data — 30s
-    "finalize_task": 30,          # Stage 6: Finalize — 30s
-}
 
+async def _load_template_slug(database_service: DatabaseService, task_id: str) -> str | None:
+    """Read ``pipeline_tasks.template_slug`` for ``task_id``.
 
-def _load_stage_timeouts() -> dict:
-    """Build stage timeouts from defaults, overridden by app_settings keys like stage_timeout_draft."""
-    from services.site_config import site_config
-
-    timeouts = dict(_DEFAULT_STAGE_TIMEOUTS)
-    # Map app_settings keys to stage names
-    _overrides = {
-        "stage_timeout_verify_task": "verify_task",
-        "stage_timeout_draft": "generate_content",
-        "stage_timeout_qa": "quality_evaluation",
-        "stage_timeout_url_validation": "url_validation",
-        "stage_timeout_inline_images": "replace_inline_images",
-        "stage_timeout_featured_image": "source_featured_image",
-        "stage_timeout_cross_model_qa": "cross_model_qa",
-        "stage_timeout_seo": "generate_seo_metadata",
-        "stage_timeout_media_scripts": "generate_media_scripts",
-        "stage_timeout_training_data": "capture_training_data",
-        "stage_timeout_finalize": "finalize_task",
-    }
-    for setting_key, stage_name in _overrides.items():
-        val = site_config.get(setting_key)
-        if val is not None:
-            try:
-                timeouts[stage_name] = int(val)
-            except (ValueError, TypeError):
-                pass
-    return timeouts
-
-
-STAGE_TIMEOUTS = _load_stage_timeouts()
-
-
-async def _run_stage_with_timeout(coro, stage_name: str, task_id: str):
-    """Wrap a stage coroutine with a timeout. On timeout, log and return None."""
-    timeout = STAGE_TIMEOUTS.get(stage_name, 120)
+    Returns the trimmed slug, or ``None`` if the row has no slug / the
+    lookup fails. The caller treats ``None`` as a hard error — see the
+    module docstring "Missing template_slug" note.
+    """
     try:
-        return await asyncio.wait_for(coro, timeout=timeout)
-    except asyncio.TimeoutError:
-        logger.error(
-            "Stage '%s' timed out after %ds for task %s",
-            stage_name, timeout, task_id[:8],
-        )
-        audit_log_bg(
-            "stage_timeout", "content_router",
-            {"stage": stage_name, "timeout_seconds": timeout},
-            task_id=task_id, severity="warning",
-        )
-        return None
-
-
-async def _is_stage_enabled(pool, stage_key: str) -> bool:
-    """Check if a pipeline stage is enabled in the database.
-
-    Returns True if the stage is enabled or if the table doesn't exist (backwards compatible).
-    """
-    if pool is None:
-        return True  # No DB = run everything (local dev)
-    try:
-        row = await pool.fetchrow(
-            "SELECT enabled FROM pipeline_stages WHERE key = $1", stage_key
-        )
-        if row is None:
-            return True  # Stage not in DB = run it (backwards compatible)
-        return row["enabled"]
-    except Exception:
-        return True  # Table doesn't exist = run everything
-
-
-# ============================================================================
-# TEXT NORMALIZATION — replace Unicode smart quotes / dashes with ASCII
-# ============================================================================
-
-def _normalize_text(text: str) -> str:
-    """Replace Unicode smart quotes, dashes, and special whitespace with ASCII equivalents.
-
-    Ollama (and other LLMs) frequently produce these characters, which can cause
-    encoding / rendering issues on the public site.
-    """
-    if not text:
-        return text
-    return (
-        text
-        .replace("\u2019", "'")   # right single quote
-        .replace("\u2018", "'")   # left single quote
-        .replace("\u201c", '"')   # left double quote
-        .replace("\u201d", '"')   # right double quote
-        .replace("\u2014", "--")  # em dash
-        .replace("\u2013", "-")   # en dash
-        .replace("\u2026", "...") # ellipsis
-        .replace("\u00a0", " ")   # non-breaking space
-        .replace("\u2011", "-")   # non-breaking hyphen
-    )
-
-
-def _scrub_fabricated_links(content: str) -> str:
-    """Remove fabricated/hallucinated URLs from LLM-generated content.
-
-    Local LLMs hallucinate URLs that don't exist — linking to random domains
-    like dictionary.com, example.com, or made-up paths on real domains.
-    This scrubs markdown links whose domains aren't in the trusted allowlist,
-    keeping the link text but removing the bogus href.
-    """
-    import re
-
-    from services.site_config import site_config
-
-    # Domains we trust (our own site + major reference sites)
-    trusted_domains = {
-        "github.com", "arxiv.org", "docs.python.org", "docs.rs",
-        "developer.mozilla.org", "stackoverflow.com", "wikipedia.org",
-        "en.wikipedia.org", "news.ycombinator.com", "dev.to",
-        "kubernetes.io", "docker.com", "docs.docker.com",
-        "vercel.com", "nextjs.org", "react.dev", "go.dev",
-        "pytorch.org", "huggingface.co", "openai.com",
-        "www.rust-lang.org", "blog.rust-lang.org", "crates.io",
-        "pypi.org", "npmjs.com", "www.npmjs.com",
-        "youtube.com", "www.youtube.com",
-    }
-    # Add own domain dynamically from config
-    _own_domain = site_config.get("site_domain", "")
-    if _own_domain:
-        trusted_domains.add(_own_domain)
-        trusted_domains.add(f"www.{_own_domain}")
-
-    # Cache of real internal post slugs (populated lazily)
-    _real_slugs: set = set()
-
-    def _is_trusted(url: str) -> bool:
-        try:
-            from urllib.parse import urlparse
-            host = urlparse(url).hostname or ""
-            return any(host == d or host.endswith("." + d) for d in trusted_domains)
-        except Exception:
-            return False
-
-    def _is_real_internal_link(url: str) -> bool:
-        """Check if an internal link points to an actual published post."""
-        from urllib.parse import urlparse
-        parsed = urlparse(url)
-        host = parsed.hostname or ""
-        if _own_domain and _own_domain not in host:
-            return True  # Not our link, don't check
-        path = parsed.path or ""
-        if not path.startswith("/posts/"):
-            return True  # Not a post link (could be /about, /archive, etc.)
-        slug = path.split("/posts/")[-1].strip("/")
-        if not slug:
-            return True
-        # Lazy-load real slugs from the internal links cache
-        if not _real_slugs:
-            try:
-                _cache = getattr(_scrub_fabricated_links, "_slug_cache", None)
-                if _cache:
-                    _real_slugs.update(_cache)
-            except Exception:
-                pass
-        if _real_slugs:
-            return slug in _real_slugs
-        # If no cache, accept it (will be caught at URL validation stage)
-        return True
-
-    scrubbed_count = 0
-
-    # Handle markdown links: [text](url)
-    def _replace_md_link(m):
-        nonlocal scrubbed_count
-        text, url = m.group(1), m.group(2)
-        if not _is_trusted(url):
-            scrubbed_count += 1
-            return text  # Keep text, drop fake link
-        if not _is_real_internal_link(url):
-            scrubbed_count += 1
-            return text  # Drop fabricated internal link, keep text
-        return m.group(0)  # Keep valid link
-
-    content = re.sub(r"\[([^\]]+)\]\((https?://[^\)]+)\)", _replace_md_link, content)
-
-    # Handle bare URLs that aren't in markdown links
-    def _replace_bare_url(m):
-        nonlocal scrubbed_count
-        url = m.group(0)
-        if _is_trusted(url):
-            return url
-        scrubbed_count += 1
-        return ""  # Remove bare fabricated URLs entirely
-
-    content = re.sub(r"(?<!\()https?://[^\s\)\]\"'>,]+", _replace_bare_url, content)
-
-    if scrubbed_count > 0:
-        logger.info("[LINK_SCRUB] Removed %d fabricated link(s) from generated content", scrubbed_count)
-
-    return content
-
-
-# ============================================================================
-# TASK STORE
-# ============================================================================
-
-
-class ContentTaskStore:
-    """Unified task storage adapter delegating to persistent DatabaseService backend."""
-
-    def __init__(self, database_service: DatabaseService | None = None):
-        self.database_service = database_service
-
-    @property
-    def persistent_store(self):
-        """Backward-compatible property — returns the DatabaseService."""
-        return self.database_service
-
-    async def create_task(
-        self,
-        topic: str,
-        style: str,
-        tone: str,
-        target_length: int,
-        tags: list[str] | None = None,
-        generate_featured_image: bool = True,
-        request_type: str = "basic",
-        task_type: str = "blog_post",
-        metadata: dict[str, Any] | None = None,
-    ) -> str:
-        """Create a new task in persistent storage. Returns task ID."""
-        logger.info("[CONTENT_TASK_STORE] Creating task (async)")
-        logger.info("   Topic: %s%s", topic[:60], '...' if len(topic) > 60 else '')
-        logger.info("   Style: %s | Tone: %s | Length: %sw", style, tone, target_length)
-        logger.info("   Tags: %s", ', '.join(tags) if tags else 'none')
-        logger.debug("   Type: %s | Image: %s", request_type, generate_featured_image)
-
-        # Add generate_featured_image to metadata
-        metadata = {"generate_featured_image": generate_featured_image}
-        logger.debug("   Metadata: %s", metadata)
-
-        try:
-            # Check if we have database service
-            if not self.database_service:
-                raise ValueError("DatabaseService not initialized - cannot persist tasks")
-
-            logger.debug("   Calling database_service.add_task() (async)...")
-
-            # Generate task_name from topic
-            task_name = f"{topic[:50]}" if len(topic) <= 50 else f"{topic[:47]}..."
-
-            task_id = await self.database_service.add_task(
-                {
-                    "task_name": task_name,  # REQUIRED: must be provided
-                    "topic": topic,
-                    "style": style,
-                    "tone": tone,
-                    "target_length": target_length,
-                    "tags": tags or [],
-                    "request_type": request_type,
-                    "task_type": task_type,
-                    "metadata": metadata or {},
-                }
+        async with database_service.pool.acquire() as conn:
+            raw = await conn.fetchval(
+                "SELECT template_slug FROM pipeline_tasks WHERE task_id = $1",
+                str(task_id),
             )
-
-            logger.info("[CONTENT_TASK_STORE] Task CREATED and PERSISTED (async)")
-            logger.info("   Task ID: %s", task_id)
-            logger.info("   Status: pending")
-            logger.debug("   Ready for processing")
-            audit_log_bg("task_created", "content_router", {
-                "topic": topic[:100], "style": style, "tone": tone,
-                "target_length": target_length, "request_type": request_type,
-            }, task_id=task_id)
-            return task_id
-
-        except Exception as e:
-            logger.error("[CONTENT_TASK_STORE] ERROR: %s", e, exc_info=True)
-            raise
-
-    async def get_task(self, task_id: str) -> dict[str, Any] | None:
-        """Get task by ID from persistent storage (async, non-blocking)"""
-        if not self.database_service:
-            return None
-        return await self.database_service.get_task(task_id)
-
-    async def update_task(self, task_id: str, updates: dict[str, Any]) -> dict[str, Any] | None:
-        """Update task data in persistent storage (async, non-blocking)"""
-        if not self.database_service:
-            return False
-
-        # Handle metadata updates by converting to JSON
-        import json
-
-        if "metadata" in updates:
-            updates["task_metadata"] = json.dumps(updates.pop("metadata"))
-
-        # Call database service to update
-        return await self.database_service.update_task(task_id, updates)
-
-    async def delete_task(self, task_id: str) -> bool:
-        """Delete task from persistent storage (async, non-blocking)"""
-        if not self.database_service:
-            return False
-        return await self.database_service.delete_task(task_id)
-
-    async def list_tasks(
-        self, status: str | None = None, limit: int = 50, offset: int = 0
-    ) -> list[dict[str, Any]]:
-        """List tasks from persistent storage with optional filtering (async, non-blocking)"""
-        if not self.database_service:
-            return []
-        tasks, total = await self.database_service.get_tasks_paginated(
-            offset=offset, limit=limit, status=status
-        )
-        return tasks
-
-    async def get_drafts(self, limit: int = 20, offset: int = 0) -> tuple:
-        """Get list of drafts from persistent storage (async, non-blocking)"""
-        if not self.database_service:
-            return []
-        return await self.database_service.get_drafts(limit=limit, offset=offset)
-
-
-# Global unified task store (lazy-initialized)
-_content_task_store: ContentTaskStore | None = None
-
-
-def get_content_task_store(database_service: DatabaseService | None = None) -> ContentTaskStore:
-    """
-    Get the global unified content task store (lazy-initialized).
-    Allows injecting database_service during startup.
-    """
-    global _content_task_store
-    if _content_task_store is None:
-        _content_task_store = ContentTaskStore(database_service)
-    elif database_service and _content_task_store.database_service is None:
-        # Inject service if it wasn't available during first init
-        _content_task_store.database_service = database_service
-
-    return _content_task_store
-
-
-# ============================================================================
-# BACKGROUND TASK PROCESSORS
-# ============================================================================
-
-
-async def _check_title_originality(title: str) -> dict:
-    """Check if a title is too similar to existing content via web search (threshold from app_settings)."""
-    from difflib import SequenceMatcher
-
-    result = {"is_original": True, "similar_titles": [], "max_similarity": 0.0}
-
-    try:
-        from services.site_config import site_config
-        threshold = site_config.get_float("qa_title_similarity_threshold", 0.6)
-        enabled = site_config.get_bool("qa_title_originality_enabled", True)
-        if not enabled:
-            return result
-    except Exception:
-        threshold = 0.6
-
-    try:
-        from services.web_research import WebResearcher
-        researcher = WebResearcher()
-        search_results = await researcher.search_simple(f'"{title}"', num_results=8)
-
-        if not search_results:
-            # Also try without quotes for broader match
-            search_results = await researcher.search_simple(title, num_results=8)
-
-        title_lower = title.lower().strip()
-        for r in search_results:
-            ext_title = (r.get("title") or "").lower().strip()
-            if not ext_title:
-                continue
-
-            sim = SequenceMatcher(None, title_lower, ext_title).ratio()
-            if sim > result["max_similarity"]:
-                result["max_similarity"] = sim
-            if sim >= threshold:
-                result["similar_titles"].append(r.get("title", ""))
-
-        result["is_original"] = len(result["similar_titles"]) == 0
-        if not result["is_original"]:
-            logger.warning(
-                "[TITLE] Originality check FAILED (%.0f%% similar): '%s' vs '%s'",
-                result["max_similarity"] * 100,
-                title,
-                result["similar_titles"][0] if result["similar_titles"] else "?",
-            )
-        else:
-            logger.info(
-                "[TITLE] Originality check passed (max %.0f%% similarity)",
-                result["max_similarity"] * 100,
-            )
-
-    except Exception as e:
-        logger.warning("[TITLE] Originality check skipped (non-fatal): %s", e)
-
-    return result
-
-
-async def _generate_canonical_title(
-    topic: str, primary_keyword: str, content_excerpt: str, existing_titles: str = ""
-) -> str | None:
-    """Generate an SEO-optimized title via LLM, avoiding similarity to existing titles."""
-    try:
-        from .model_consolidation_service import get_model_consolidation_service
-
-        pm = get_prompt_manager()
-        service = get_model_consolidation_service()
-
-        # Use unified prompt manager to get SEO title generation prompt
-        prompt = pm.get_prompt(
-            "seo.generate_title",
-            content=content_excerpt,
-            primary_keyword=primary_keyword or topic,
-        )
-
-        # Inject existing titles to avoid repetition
-        if existing_titles:
-            prompt += f"\n\n⚠️ AVOID SIMILARITY to these recent titles:\n{existing_titles}\n\nYour title must be DISTINCTLY DIFFERENT in structure and wording."
-
-        # Use model consolidation service for intelligent provider fallback
-        result = await service.generate(
-            prompt=prompt,
-            temperature=0.7,
-            # Service will automatically select best available model
-        )
-
-        if result and result.text:
-            # Clean up the title
-            title = result.text.strip().strip('"').strip("'").strip()
-            # Truncate if too long
-            if len(title) > 100:
-                title = title[:97] + "..."
-            logger.debug("Generated title: %s", title)
-            return title
-
-        return None
-
-    except Exception as e:
-        logger.warning("Error generating canonical title: %s", e, exc_info=True)
-        return None
-
-
-async def _stage_verify_task(database_service, task_id, result):
-    """Stage 1: Verify task record exists in database."""
-    logger.info("STAGE 1: Verifying task record exists...")
-    logger.debug("[BG-TASK] Verifying task %s exists in database...", task_id)
-    try:
-        existing_task = await database_service.get_task(task_id)
-        if existing_task:
-            logger.info("Task verified in database: %s", task_id)
-            result["content_task_id"] = task_id
-            result["stages"]["1_content_task_created"] = True
-        else:
-            logger.warning("Task %s not found - this should not happen", task_id)
-            result["stages"]["1_content_task_created"] = False
-    except Exception as e:
-        logger.error("Failed to verify task: %s", e, exc_info=True)
-        result["stages"]["1_content_task_created"] = False
-
-
-def _parse_model_preferences(models_by_phase):
-    """Stage 2A: Parse user model preferences from models_by_phase dict.
-
-    Returns (preferred_model, preferred_provider) tuple.
-    """
-    preferred_model = None
-    preferred_provider = None
-    logger.info("STEP 2A: Processing model selections from UI")
-    logger.info("   models_by_phase = %s", models_by_phase)
-    if not models_by_phase:
-        return preferred_model, preferred_provider
-
-    # Try to get model for 'draft' phase (main content generation)
-    draft_model = (
-        models_by_phase.get("draft")
-        or models_by_phase.get("generate")
-        or models_by_phase.get("content")
-    )
-    logger.info("   draft_model = %s", draft_model)
-    if not draft_model or draft_model == "auto":
-        return preferred_model, preferred_provider
-
-    draft_model = draft_model.strip()
-
-    # Parse provider and model from selection
-    if "/" in draft_model:
-        preferred_provider, preferred_model = draft_model.split("/", 1)
-    else:
-        # Infer provider from model name — Ollama-only policy
-        draft_model_lower = draft_model.lower()
-
-        if (
-            "ollama" in draft_model_lower
-            or "mistral" in draft_model_lower
-            or "llama" in draft_model_lower
-            or "qwen" in draft_model_lower
-            or "gemma" in draft_model_lower
-            or "deepseek" in draft_model_lower
-            or "phi" in draft_model_lower
-        ):
-            preferred_provider = "ollama"
-            preferred_model = draft_model
-        else:
-            # Default to ollama with model name as-is
-            preferred_provider = "ollama"
-            preferred_model = draft_model
-
-    logger.info(
-        "   FINAL: preferred_model='%s', preferred_provider='%s'",
-        preferred_model, preferred_provider,
-    )
-    logger.info(
-        "User selected model: %s (provider: %s)",
-        preferred_model or 'auto', preferred_provider or 'auto',
-    )
-    return preferred_model, preferred_provider
-
-
-async def _build_writing_style_context(
-    database_service: DatabaseService | None,
-    max_samples: int = 3,
-    max_words_per_sample: int = 500,
-) -> str | None:
-    """Fetch active writing style samples for voice matching. Returns None if unavailable."""
-    if not database_service:
-        return None
-
-    try:
-        writing_style_db = getattr(database_service, "writing_style", None)
-        if not writing_style_db:
-            return None
-
-        # Fetch all user samples (we don't know the user in this context,
-        # so we look for any active samples across users)
-        samples = await writing_style_db.get_user_writing_samples(
-            user_id="default", limit=max_samples
-        )
-
-        if not samples:
-            return None
-
-        excerpts = []
-        for sample in samples[:max_samples]:
-            content = sample.get("content", "")
-            title = sample.get("title", "Untitled")
-            if not content:
-                continue
-
-            # Truncate to max_words_per_sample words
-            words = content.split()
-            if len(words) > max_words_per_sample:
-                excerpt = " ".join(words[:max_words_per_sample]) + "..."
-            else:
-                excerpt = content
-
-            excerpts.append(f"### Sample: {title}\n{excerpt}")
-
-        if not excerpts:
-            return None
-
-        logger.info(
-            "Loaded %d writing style sample(s) for voice matching", len(excerpts)
-        )
-        return "\n\n".join(excerpts)
-
-    except Exception as e:
+    except Exception as exc:
         logger.warning(
-            "Failed to load writing style samples (non-fatal, proceeding without): %s",
-            e,
-            exc_info=True,
+            "[BG-TASK] template_slug lookup failed for task %s: %s",
+            task_id, exc,
         )
         return None
-
-
-async def _build_rag_context(
-    database_service: DatabaseService | None, topic: str
-) -> str | None:
-    """Search pgvector for similar published posts. Returns None if unavailable."""
-    if not database_service or not getattr(database_service, "embeddings", None):
-        return None
-
-    try:
-        from .ollama_client import OllamaClient
-
-        ollama = OllamaClient()
-        topic_embedding = await ollama.embed(topic)
-        await ollama.close()
-
-        similar_posts = await database_service.embeddings.search_similar(
-            embedding=topic_embedding,
-            limit=5,
-            source_type="post",
-            min_similarity=0.3,
-        )
-
-        if not similar_posts:
-            return None
-
-        # Look up post details (title, excerpt, slug) for each match
-        lines = [
-            "RELATED POSTS WE'VE PUBLISHED (reference for internal linking, avoid repeating same angles):"
-        ]
-        pool = database_service.pool if database_service else None
-        for i, match in enumerate(similar_posts, 1):
-            post_id = match.get("source_id", "")
-            similarity = match.get("similarity", 0)
-            metadata = match.get("metadata") or {}
-            title = metadata.get("title", "Untitled")
-
-            # Try to fetch slug and excerpt from the posts table
-            slug = ""
-            excerpt = ""
-            if pool:
-                try:
-                    row = await pool.fetchrow(
-                        "SELECT slug, excerpt FROM posts WHERE id::text = $1 LIMIT 1",
-                        post_id,
-                    )
-                    if row:
-                        slug = row.get("slug", "")
-                        excerpt = row.get("excerpt", "") or ""
-                except Exception:
-                    pass  # Non-critical — use metadata title only
-
-            excerpt_short = (excerpt[:120] + "...") if len(excerpt) > 120 else excerpt
-            url = f"/posts/{slug}" if slug else f"(post id: {post_id})"
-            lines.append(
-                f"{i}. [{title}] -- {excerpt_short} ({url}) [similarity: {similarity:.2f}]"
-            )
-
-        return "\n".join(lines)
-
-    except Exception as e:
-        logger.debug("RAG context build failed (non-fatal): %s", e)
-        return None
-
-
-# ============================================================================
-# WRITER SELF-REVIEW PASS
-# ============================================================================
-
-_SELF_REVIEW_DETECT_PROMPT = """You are a strict editor reviewing your own
-draft article for internal consistency. Read every section of the article
-below. Your ONLY job is to find cross-section contradictions.
-
-A contradiction is any of these:
-
-  1. Recommendation conflict. Section X recommends tool/approach A and
-     Section Y recommends tool/approach B without acknowledging the
-     switch, where A and B are incompatible. (e.g. "Don't use React" in
-     one section and "Use Next.js" in another — Next.js is React.)
-  2. Principle violation in code. The prose states a principle ("never
-     build custom auth") and then a code example in a different section
-     violates that principle.
-  3. Claim vs code mismatch. The prose says the code does X ("validates
-     the input") when the code actually does Y (no validation shown).
-  4. Numeric or factual conflict. Two sections state different numbers
-     or facts about the same thing.
-
-TITLE: {title}
-TOPIC: {topic}
-
-ARTICLE:
-{content}
-
-Respond with ONLY valid JSON:
-{{"contradictions_found": NUMBER, "contradictions": ["specific pair 1", "specific pair 2"]}}
-
-If none found, return {{"contradictions_found": 0, "contradictions": []}}.
-Be specific — name the sections and the conflict. Do NOT invent nitpicks
-or stylistic concerns. Only flag genuine logical contradictions."""
-
-
-_SELF_REVIEW_REVISE_PROMPT = """You are revising your own draft to fix
-specific contradictions that an editor identified. Do NOT rewrite the
-entire article. Do NOT add new sections. Only fix the specific conflicts
-listed below, making the minimum changes needed to resolve each one.
-
-Keep the same structure, same headings, same code examples where they
-aren't contradicted, same length (within 10%).
-
-TITLE: {title}
-
-CONTRADICTIONS TO FIX:
-{contradictions}
-
-ORIGINAL DRAFT:
-{content}
-
-Return ONLY the revised article text. Do not include meta-commentary,
-notes about what you changed, or markdown code fences around the output."""
-
-
-_QA_AGGREGATE_REWRITE_PROMPT = """You are revising your own draft to fix
-EVERY issue a team of editors identified. Do NOT rewrite the entire
-article. Do NOT add new sections. Only fix the specific problems
-listed below, making the minimum changes needed to resolve each one.
-
-Keep the same structure, same headings, same code examples where they
-aren't affected by the issues, same length (within 10%).
-
-TITLE: {title}
-
-ISSUES TO FIX (from programmatic validator + LLM critics + consistency checker):
-{issues_to_fix}
-
-How to interpret:
-- "[critical]" means the issue will block publishing if not fixed. Top priority.
-- "[warning]" means it will drag the score down but won't veto. Fix these too.
-- "Contradictions:" lines mean sections disagree with each other — rewrite the
-  weaker or later one to align with the stronger or earlier one.
-- "Fabricated" or "Impossible" lines mean the draft made up a person, statistic,
-  quote, or company claim. Remove the fabrication entirely; do NOT replace it
-  with another made-up fact — either soften to a general statement or cut.
-- "Generic section title" means replace the heading with a creative, benefit-
-  focused alternative (never "Introduction", "Conclusion", "Summary", etc.).
-- "Filler intro" means rewrite the first paragraph with a concrete hook, not
-  "In this post..." or "In today's fast-paced world...".
-
-ORIGINAL DRAFT:
-{content}
-
-Return ONLY the revised article text. Do not include meta-commentary,
-notes about what you changed, or markdown code fences around the output."""
-
-
-async def _self_review_and_revise(
-    content_text: str, title: str, topic: str
-) -> tuple:
-    """Writer self-review pass: detect and fix cross-section contradictions.
-
-    Returns (possibly_revised_content, meta) where meta is a dict with:
-        contradictions_found: int — how many the detector flagged
-        revised: bool — whether the draft was actually changed
-        skipped: bool — whether the pass was skipped (Ollama down, etc.)
-        reason: str — explanation if skipped
-    """
-    import asyncio
-    import json
-    import re
-
-    meta = {
-        "contradictions_found": 0,
-        "revised": False,
-        "skipped": False,
-        "reason": None,
-    }
-    if not content_text or len(content_text) < 200:
-        meta["skipped"] = True
-        meta["reason"] = "content too short for meaningful review"
-        return content_text, meta
-
-    try:
-        from services.ollama_client import OllamaClient
-        from services.site_config import site_config as _sc
-
-        # Use gemma3:27b for the reviewer by default — smaller than the
-        # writer, different strengths, less likely to rubber-stamp its own
-        # style preferences. Configurable via app_settings.
-        review_model = _sc.get("writer_self_review_model") or "gemma3:27b"
-        review_model = review_model.removeprefix("ollama/")
-
-        # 90s cap — review prompt is full article content.
-        client = OllamaClient(timeout=90)
-        try:
-            healthy = await asyncio.wait_for(client.check_health(), timeout=5)
-        except asyncio.TimeoutError:
-            healthy = False
-        if not healthy:
-            await client.close()
-            meta["skipped"] = True
-            meta["reason"] = "ollama unavailable for self-review"
-            return content_text, meta
-
-        detect_prompt = _SELF_REVIEW_DETECT_PROMPT.format(
-            title=title,
-            topic=topic or title,
-            content=content_text[:10000],
-        )
-        try:
-            detect_result = await asyncio.wait_for(
-                client.generate(
-                    prompt=detect_prompt,
-                    model=review_model,
-                    temperature=0.2,
-                    max_tokens=800,
-                ),
-                timeout=90,
-            )
-        except asyncio.TimeoutError:
-            await client.close()
-            meta["skipped"] = True
-            meta["reason"] = "self-review detect phase timed out"
-            return content_text, meta
-
-        detect_text = detect_result.get("text", "").strip()
-        if not detect_text:
-            await client.close()
-            meta["skipped"] = True
-            meta["reason"] = "detect phase returned empty response"
-            return content_text, meta
-
-        # Parse the JSON block out of the detect response
-        json_text = detect_text
-        if "```" in detect_text:
-            m = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", detect_text, re.DOTALL)
-            if m:
-                json_text = m.group(1)
-        try:
-            detect_data = json.loads(json_text)
-        except json.JSONDecodeError:
-            m = re.search(r"\{.*\}", detect_text, re.DOTALL)
-            if m:
-                try:
-                    detect_data = json.loads(m.group(0))
-                except json.JSONDecodeError:
-                    await client.close()
-                    meta["skipped"] = True
-                    meta["reason"] = "detect phase returned unparseable JSON"
-                    return content_text, meta
-            else:
-                await client.close()
-                meta["skipped"] = True
-                meta["reason"] = "detect phase returned no JSON"
-                return content_text, meta
-
-        contradictions = detect_data.get("contradictions") or []
-        count = int(detect_data.get("contradictions_found", len(contradictions)))
-        meta["contradictions_found"] = count
-
-        if count == 0 or not contradictions:
-            await client.close()
-            return content_text, meta  # passes, no revision needed
-
-        # Revise phase: ask the writer to fix the specific contradictions.
-        contradictions_list = "\n".join(
-            f"- {str(c)[:300]}" for c in contradictions[:10]
-        )
-        revise_prompt = _SELF_REVIEW_REVISE_PROMPT.format(
-            title=title,
-            contradictions=contradictions_list,
-            content=content_text[:10000],
-        )
-        # Reuse the same model for revision to keep voice consistent.
-        try:
-            revise_result = await asyncio.wait_for(
-                client.generate(
-                    prompt=revise_prompt,
-                    model=review_model,
-                    temperature=0.3,
-                    max_tokens=4096,
-                ),
-                timeout=180,
-            )
-        except asyncio.TimeoutError:
-            await client.close()
-            meta["skipped"] = True
-            meta["reason"] = "self-review revise phase timed out"
-            return content_text, meta
-
-        revised_text = revise_result.get("text", "").strip()
-        await client.close()
-
-        # Guardrails on the revision:
-        # 1. Must not be empty
-        # 2. Must be within 50% length of the original (neither dropped
-        #    critical content nor doubled it with new sections)
-        # 3. Must not be shorter than 60% of the original (writer dropped
-        #    whole sections instead of fixing them)
-        if not revised_text or len(revised_text) < 200:
-            meta["skipped"] = True
-            meta["reason"] = "revise phase returned empty or too-short content"
-            return content_text, meta
-        ratio = len(revised_text) / max(len(content_text), 1)
-        if ratio < 0.6 or ratio > 1.5:
-            logger.warning(
-                "[SELF_REVIEW] Revision size out of bounds (ratio=%.2f), keeping original",
-                ratio,
-            )
-            meta["skipped"] = True
-            meta["reason"] = f"revision length ratio {ratio:.2f} outside [0.6, 1.5]"
-            return content_text, meta
-
-        meta["revised"] = True
-        return revised_text, meta
-
-    except Exception as e:
-        logger.warning("[SELF_REVIEW] Pass failed (non-fatal): %s", e)
-        meta["skipped"] = True
-        meta["reason"] = f"exception: {type(e).__name__}"
-        return content_text, meta
-
-
-async def _stage_generate_content(
-    database_service, task_id, topic, style, tone, target_length, tags, models_by_phase, result
-):
-    """Stage 2: Generate blog content via AI and store in database.
-
-    Returns (content_text, model_used, metrics, title).
-    """
-    logger.info("STAGE 2: Generating blog content...")
-
-    content_generator = get_content_generator()
-    preferred_model, preferred_provider = _parse_model_preferences(models_by_phase)
-
-    # Fetch active writing style samples for voice/tone matching
-    writing_style_context = await _build_writing_style_context(database_service)
-
-    # Build research context — real links, internal posts, web sources
-    # First check if the task already has research_context from the API caller
-    research_context = ""
-    try:
-        _task_row = await database_service.get_task(task_id) if database_service else None
-        if _task_row:
-            import json as _json
-            _task_meta = _task_row.get("task_metadata") or "{}"
-            if isinstance(_task_meta, str):
-                try:
-                    _task_meta = _json.loads(_task_meta)
-                except Exception:
-                    _task_meta = {}
-            # Check task_metadata, then metadata JSONB, then top-level field
-            _metadata_jsonb = _task_row.get("metadata") or {}
-            if isinstance(_metadata_jsonb, str):
-                try:
-                    _metadata_jsonb = _json.loads(_metadata_jsonb)
-                except Exception:
-                    _metadata_jsonb = {}
-            _caller_context = (
-                _task_meta.get("research_context")
-                or _metadata_jsonb.get("research_context")
-                or _task_row.get("research_context")
-                or ""
-            )
-            if _caller_context:
-                research_context = _caller_context
-                logger.info("Research context from task: %d chars", len(research_context))
-    except Exception as e:
-        logger.debug("Failed to load task research_context: %s", e)
-
-    try:
-        from services.research_service import ResearchService
-        research_svc = ResearchService(pool=database_service.pool if database_service else None)
-        auto_context = await research_svc.build_context(topic)
-        if auto_context:
-            research_context = f"{research_context}\n\n{auto_context}" if research_context else auto_context
-            logger.info("Research context built: %d chars", len(research_context))
-    except Exception as e:
-        logger.warning("Research context skipped: %s", e)
-
-    # RAG: Embed the topic and find similar published posts via pgvector
-    try:
-        rag_context = await _build_rag_context(database_service, topic)
-        if rag_context:
-            research_context = f"{research_context}\n\n{rag_context}" if research_context else rag_context
-            logger.info("RAG context injected: %d chars", len(rag_context))
-    except Exception as e:
-        logger.warning("RAG context skipped (non-fatal): %s", e)
-
-    # Capture the research corpus on the result so the multi-model QA stage
-    # (Stage 3.5) can ground its fact-checking against the same sources the
-    # writer consulted. Without this the critic relies on stale training data.
-    result["research_context"] = research_context
-
-    from services.gpu_scheduler import gpu
-    async with gpu.lock("ollama", model=preferred_model):
-        content_text, model_used, metrics = await content_generator.generate_blog_post(
-            topic=topic,
-            style=style,
-            tone=tone,
-            target_length=target_length,
-            tags=tags or [],
-            preferred_model=preferred_model,
-            preferred_provider=preferred_provider,
-            writing_style_context=writing_style_context,
-            research_context=research_context,
-        )
-
-    # Validate content_text is not None
-    if not content_text:
-        logger.error("Content generation returned None or empty")
-        raise ValueError("Content generation failed: no content produced")
-
-    # Generate canonical title based on topic and content
-    # Inject recent titles so the LLM avoids repetition
-    logger.info("Generating title from content...")
-    primary_keyword = tags[0] if tags else topic
-    existing_titles = ""
-    try:
-        if database_service and hasattr(database_service, 'pool') and database_service.pool:
-            async with database_service.pool.acquire() as conn:
-                rows = await conn.fetch(
-                    "SELECT title FROM content_tasks WHERE status = 'published' ORDER BY created_at DESC LIMIT 20"
-                )
-                if rows:
-                    existing_titles = "\n".join(f"- {r['title']}" for r in rows if r['title'])
-    except Exception:
-        pass  # Non-critical — proceed without diversity check
-    title = await _generate_canonical_title(topic, primary_keyword, content_text[:500], existing_titles=existing_titles)
-    if not title:
-        title = topic  # Fallback to topic if title generation fails
-    logger.info("Title generated: %s", title)
-
-    # Title originality check — search the web for duplicate/near-duplicate titles
-    originality = await _check_title_originality(title)
-    if not originality["is_original"]:
-        logger.warning(
-            "[TITLE] Title too similar to existing content — regenerating with stronger uniqueness prompt"
-        )
-        # Build avoidance list from both our titles AND the web duplicates
-        avoid_list = existing_titles
-        for dup_title in originality["similar_titles"][:5]:
-            avoid_list += f"\n- {dup_title}"
-        # Retry with stronger uniqueness constraint
-        title_v2 = await _generate_canonical_title(
-            topic, primary_keyword, content_text[:500],
-            existing_titles=avoid_list,
-        )
-        if title_v2:
-            # Verify the new title is better
-            originality_v2 = await _check_title_originality(title_v2)
-            if originality_v2["max_similarity"] < originality["max_similarity"]:
-                logger.info(
-                    "[TITLE] Regenerated title is more original (%.0f%% → %.0f%%): %s",
-                    originality["max_similarity"] * 100,
-                    originality_v2["max_similarity"] * 100,
-                    title_v2,
-                )
-                title = title_v2
-            else:
-                logger.info("[TITLE] Keeping original title — regeneration wasn't more unique")
-
-    # Normalize smart quotes / special chars before persisting
-    content_text = _normalize_text(content_text)
-    title = _normalize_text(title)
-
-    # Populate real slug cache for link validation, then scrub fabricated links
-    try:
-        _links_cache = getattr(content_generator, "_internal_links_cache", [])
-        _real_slug_set = set()
-        for _link_line in _links_cache:
-            # Format: '- "Title" -> https://www.gladlabs.io/posts/slug-here'
-            if "/posts/" in _link_line:
-                _slug = _link_line.split("/posts/")[-1].strip().strip('"')
-                if _slug:
-                    _real_slug_set.add(_slug)
-        _scrub_fabricated_links._slug_cache = _real_slug_set
-    except Exception:
-        pass
-    content_text = _scrub_fabricated_links(content_text)
-
-    # Strip leaked image prompts/descriptions (LLMs sometimes output visual placeholders)
-    import re as _re_img
-    # Remove standalone italic scene descriptions: *A dramatic scene of...*
-    content_text = _re_img.sub(r'(?m)^\s*\*(?:A |An |Imagine |Visual |Split|Close)[^*]{40,}\*\s*$', '', content_text)
-    # Remove `: *description*` image caption patterns
-    content_text = _re_img.sub(r'(?m)^\s*:\s*\*[A-Z][^*]{30,}\*\s*$', '', content_text)
-    # Remove [IMAGE-N: description] placeholders
-    content_text = _re_img.sub(r'\[IMAGE(?:-\d+)?:\s*[^\]]+\]', '', content_text)
-    # Remove [FIGURE: description] placeholders
-    content_text = _re_img.sub(r'\[FIGURE:\s*[^\]]+\]', '', content_text)
-    # Clean up any double blank lines left behind
-    content_text = _re_img.sub(r'\n{3,}', '\n\n', content_text)
-
-    # Stage 2A: Writer self-review pass (catches internal contradictions
-    # before the QA stage rejects them). When enabled, runs a dedicated
-    # Ollama pass asking a reviewer model to find cross-section claim
-    # conflicts, then has the writer revise the draft with the specific
-    # corrections. Catches the qwen3:30b contradiction tendency at source
-    # rather than rejecting at QA and regenerating the whole topic.
-    try:
-        from services.site_config import site_config as _sr_sc
-        _self_review_enabled = str(
-            _sr_sc.get("enable_writer_self_review", "true")
-        ).lower() in ("true", "1", "yes")
-    except Exception:
-        _self_review_enabled = True
-    if _self_review_enabled:
-        try:
-            revised, sr_meta = await _self_review_and_revise(
-                content_text, title, topic,
-            )
-            if sr_meta.get("revised"):
-                logger.info(
-                    "[SELF_REVIEW] Writer revised draft — %d contradictions fixed",
-                    sr_meta.get("contradictions_found", 0),
-                )
-                content_text = revised
-            else:
-                logger.info(
-                    "[SELF_REVIEW] Draft passed self-review (%d chars)",
-                    len(content_text),
-                )
-            audit_log_bg(
-                "writer_self_review", "content_router",
-                {
-                    "contradictions_found": sr_meta.get("contradictions_found", 0),
-                    "revised": sr_meta.get("revised", False),
-                    "skipped": sr_meta.get("skipped", False),
-                    "reason": sr_meta.get("reason"),
-                },
-                task_id=task_id,
-            )
-        except Exception as _sr_err:
-            logger.warning(
-                "[SELF_REVIEW] Self-review pass failed (non-fatal): %s", _sr_err,
-            )
-
-    # Update content_task with generated content, title, and model tracking
-    await database_service.update_task(
-        task_id=task_id,
-        updates={
-            "status": "in_progress",
-            "content": content_text,
-            "title": title,
-            "model_used": model_used,
-            "models_used_by_phase": metrics.get("models_used_by_phase", {}),
-            "model_selection_log": metrics.get("model_selection_log", {}),
-        },
-    )
-
-    result["content"] = content_text
-    result["content_length"] = len(content_text)
-    result["title"] = title
-    result["model_used"] = model_used
-    result["models_used_by_phase"] = metrics.get("models_used_by_phase", {})
-    result["model_selection_log"] = metrics.get("model_selection_log", {})
-    result["stages"]["2_content_generated"] = True
-    logger.info("Content generated (%d chars) using %s", len(content_text), model_used)
-
-    # Log cloud API cost if tracked by the generator
-    cost_log = metrics.get("cost_log")
-    if cost_log and database_service:
-        try:
-            cost_log["task_id"] = task_id
-            await database_service.log_cost(cost_log)
-            logger.info("Cost logged: $%.4f (%s/%s)", cost_log["cost_usd"], cost_log["provider"], cost_log["model"])
-        except Exception as e:
-            logger.warning("Cost logging failed (non-critical): %s", e)
-
-    return content_text, model_used, metrics, title
-
-
-async def _stage_quality_evaluation(topic, tags, content_text, quality_service, result):
-    """Stage 2B: Early quality evaluation of generated content.
-
-    Returns the quality_result object.
-    """
-    logger.info("STAGE 2B: Early quality evaluation...")
-
-    quality_result = await quality_service.evaluate(
-        content=content_text,
-        context={
-            "topic": topic,
-            "keywords": tags or [topic],
-            "audience": "General",
-        },
-        method=EvaluationMethod.PATTERN_BASED,
-    )
-
-    # Validate quality_result is not None
-    if not quality_result:
-        logger.error("Quality evaluation returned None")
-        raise ValueError("Quality evaluation failed: no result produced")
-
-    result["quality_score"] = quality_result.overall_score
-    result["quality_passing"] = quality_result.passing
-    result["truncation_detected"] = quality_result.truncation_detected
-    result["quality_details_initial"] = {
-        "clarity": quality_result.dimensions.clarity,
-        "accuracy": quality_result.dimensions.accuracy,
-        "completeness": quality_result.dimensions.completeness,
-        "relevance": quality_result.dimensions.relevance,
-        "seo_quality": quality_result.dimensions.seo_quality,
-        "readability": quality_result.dimensions.readability,
-        "engagement": quality_result.dimensions.engagement,
-        "truncation_detected": quality_result.truncation_detected,
-    }
-    result["stages"]["2b_quality_evaluated_initial"] = True
-    logger.info("Initial quality evaluation complete:")
-    logger.info("   Overall Score: %.1f/100", quality_result.overall_score)
-    logger.info("   Passing: %s (threshold >=70.0)", quality_result.passing)
-    if quality_result.truncation_detected:
-        logger.warning("   TRUNCATION DETECTED -- content appears cut off mid-sentence")
-
-    return quality_result
-
-
-async def _stage_replace_inline_images(database_service, task_id, topic, content_text, image_service, result):
-    """Stage 2C: Use Image Decision Agent to plan and generate inline images.
-
-    The agent analyzes the finished article, reasons about what images
-    would best serve each section, and decides SDXL vs Pexels per image.
-    Returns the (possibly modified) content_text.
-    """
-    import re as _re
-
-    # First check for any existing [IMAGE-N] placeholders from the writer
-    image_placeholders = _re.findall(r"\[IMAGE-(\d+)(?::\s*([^\]]*))?\]", content_text)
-
-    # Use the Image Decision Agent to plan images intelligently
-    if not image_placeholders:
-        try:
-            from services.image_decision_agent import plan_images
-
-            category = result.get("category", "technology")
-            plan = await plan_images(content_text, topic, category, max_images=3)
-
-            if plan.images:
-                # Store the featured image plan for stage 3
-                if plan.featured_image:
-                    result["featured_image_plan"] = {
-                        "source": plan.featured_image.source,
-                        "style": plan.featured_image.style,
-                        "prompt": plan.featured_image.prompt,
-                    }
-
-                # Inject placeholders at the agent-selected positions
-                headings = list(_re.finditer(r"^#{2,4}\s+(.+)$", content_text, _re.MULTILINE))
-                heading_map = {_re.sub(r'^#+\s*', '', h.group()).strip().lower(): h for h in headings}
-
-                insert_positions = []
-                for i, img in enumerate(plan.images):
-                    # Find the matching heading
-                    for heading_text, h_match in heading_map.items():
-                        if img.section_heading.lower() in heading_text or heading_text in img.section_heading.lower():
-                            para_end = content_text.find("\n\n", h_match.end())
-                            if para_end > 0:
-                                # Encode source preference in the placeholder
-                                source_hint = f"{img.source}:{img.style}"
-                                insert_positions.append((para_end, i + 1, img.prompt, source_hint))
-                            break
-
-                # Insert in reverse order to preserve positions
-                for pos, img_num, prompt, source_hint in reversed(insert_positions):
-                    placeholder = f"\n[IMAGE-{img_num}: {prompt} ||{source_hint}||]\n"
-                    content_text = content_text[:pos] + placeholder + content_text[pos:]
-
-                image_placeholders = _re.findall(r"\[IMAGE-(\d+)(?::\s*([^\]]*))?\]", content_text)
-                if image_placeholders:
-                    logger.info(
-                        "[IMAGE_AGENT] Injected %d image placeholders via decision agent",
-                        len(image_placeholders),
-                    )
-        except Exception as _agent_err:
-            # Fail loud — no silent heuristic fallback. If the Image Decision Agent
-            # can't run, that's a pipeline orchestration bug (Ollama not loaded).
-            logger.error("[IMAGE_AGENT] Image Decision Agent FAILED: %s", _agent_err)
-            result["stages"]["2c_image_agent_error"] = str(_agent_err)
-
-    if not image_placeholders:
-        result["stages"]["2c_inline_images_replaced"] = False
-        logger.info("No [IMAGE-N] placeholders to replace")
-        return content_text
-
-    logger.info(
-        "STAGE 2C: Replacing %d inline image placeholders...",
-        len(image_placeholders),
-    )
-    used_image_ids = set()  # Avoid duplicate images
-
-    for num, desc in image_placeholders:
-        search_query = desc.strip() if desc else topic
-        alt_text = desc.strip() if desc else f"{topic} illustration"
-        alt_text = alt_text.replace("[", "").replace("]", "").replace("\n", " ")[:150]
-        # Clean common LLM artifacts from alt text
-        alt_text = _re.sub(r'^(?:IMAGE|FIGURE|Image|Figure)\s*[-:]\s*', '', alt_text).strip()
-        image_replaced = False
-
-        # Strategy 1: SDXL generation (unique, on-topic images)
-        try:
-            import os as _os
-            import tempfile as _tf
-
-            import httpx as _hx2
-
-            from services.gpu_scheduler import gpu as _gpu
-            from services.site_config import site_config as _sc2
-            sdxl_url = _sc2.get("sdxl_server_url", "http://host.docker.internal:9836")
-            ollama_url = _sc2.get("ollama_base_url", "http://host.docker.internal:11434")
-            # DB-configured: inline_image_prompt_model
-            _model = _sc2.get("inline_image_prompt_model", "llama3:latest")
-
-            # Generate SDXL prompt via Ollama with GPU lock
-            import random as _inline_rnd
-            _INLINE_STYLES = [
-                "photorealistic scene, cinematic lighting",
-                "isometric 3D illustration, clean vector style, soft shadows",
-                "dark moody editorial photograph, dramatic lighting",
-                "clean minimal flat design, pastel colors, geometric shapes",
-                "macro close-up photograph, extreme detail, bokeh",
-            ]
-            _inline_style = _inline_rnd.choice(_INLINE_STYLES)
-            _img_prompt_req = (
-                f"Write a Stable Diffusion XL image prompt for a blog illustration about: {search_query}\n"
-                f"Article topic: {topic}\n\n"
-                f"Requirements: {_inline_style}, no people, no text, no faces. "
-                "Describe a specific scene. 1 sentence only. Output ONLY the prompt."
-            )
-            async with _gpu.lock("ollama", model=_model):
-                async with _hx2.AsyncClient(timeout=90) as _c2:
-                    _pr = await _c2.post(f"{ollama_url}/api/generate", json={
-                        "model": _model, "prompt": _img_prompt_req, "stream": False,
-                        "options": {"num_predict": 100, "temperature": 0.8, "num_ctx": 4096},
-                    })
-                    _pr.raise_for_status()
-                    sdxl_inline_prompt = _pr.json().get("response", "").strip().strip('"')
-
-            if sdxl_inline_prompt and len(sdxl_inline_prompt) > 20:
-                logger.info("  [IMAGE-%s] SDXL prompt: %s...", num, sdxl_inline_prompt[:60])
-                # Generate the image with GPU lock
-                neg = "text, words, letters, watermark, face, person, hands, blurry, low quality, distorted, ugly, deformed"
-                async with _gpu.lock("sdxl", model="sdxl_lightning"):
-                    async with _hx2.AsyncClient(timeout=_hx2.Timeout(60.0, connect=5.0)) as _c3:
-                        _ir = await _c3.post(
-                            f"{sdxl_url}/generate",
-                            json={
-                                "prompt": sdxl_inline_prompt, "negative_prompt": neg,
-                                "steps": 8, "guidance_scale": 2.0,
-                            },
-                            timeout=60,
-                        )
-                if _ir.status_code == 200:
-                    # SDXL server returns JSON with image_path, or raw image bytes
-                    ct = _ir.headers.get("content-type", "")
-                    if ct.startswith("application/json"):
-                        _sdxl_data = _ir.json()
-                        tmp_path = _sdxl_data.get("image_path", "")
-                        # SDXL runs on host — translate host path to container path
-                        from services.site_config import site_config as _sc_img
-                        _host_home = _sc_img.get("host_home", "")
-                        if _host_home and tmp_path.startswith(_host_home):
-                            tmp_path = tmp_path.replace(_host_home, _os.path.expanduser("~"), 1)
-                        # Normalize Windows backslashes to forward slashes
-                        tmp_path = tmp_path.replace("\\", "/")
-                        if not tmp_path or not _os.path.exists(tmp_path):
-                            raise RuntimeError(f"SDXL returned JSON but image_path missing or invalid: {tmp_path}")
-                        logger.info("  [IMAGE-%s] SDXL generated: %s (%dms)", num, _os.path.basename(tmp_path), _sdxl_data.get("generation_time_ms", 0))
-                    elif ct.startswith("image/"):
-                        output_dir = _os.path.join(_os.path.expanduser("~"), "Downloads", "glad-labs-generated-images")
-                        _os.makedirs(output_dir, exist_ok=True)
-                        with _tf.NamedTemporaryFile(suffix=".png", delete=False, dir=output_dir) as _tmp:
-                            _tmp.write(_ir.content)
-                            tmp_path = _tmp.name
-                    else:
-                        raise RuntimeError(f"SDXL returned unexpected content-type: {ct}")
-
-                    # Upload to R2 CDN
-                    img_url = tmp_path
-                    try:
-                        import uuid as _uuid
-
-                        from services.r2_upload_service import upload_to_r2
-                        r2_key = f"images/inline/{_uuid.uuid4().hex[:12]}.png"
-                        r2_url = await upload_to_r2(tmp_path, r2_key, content_type="image/png")
-                        if r2_url:
-                            img_url = r2_url
-                            _os.remove(tmp_path)
-                    except Exception:
-                        logger.debug("[IMAGE] R2 upload failed for inline, using local path")
-
-                    # Rewrite local paths to serveable URLs
-                    if img_url.startswith("/") and "/glad-labs-generated-images/" in img_url:
-                        img_url = f"/images/generated/{_os.path.basename(img_url)}"
-
-                    if img_url not in used_image_ids:
-                        used_image_ids.add(img_url)
-                        # Use HTML img tag for SEO attributes (width, height, loading)
-                        markdown_img = (
-                            f'\n\n<img src="{img_url}" alt="{alt_text}" '
-                            f'width="1024" height="1024" loading="lazy" />\n\n'
-                        )
-                        content_text = _re.sub(
-                            rf"\[IMAGE-{num}[^\]]*\]", markdown_img, content_text, count=1
-                        )
-                        logger.info("  [IMAGE-%s] SDXL generated + R2 uploaded", num)
-                        image_replaced = True
-                else:
-                    logger.warning("  [IMAGE-%s] SDXL returned %s", num, _ir.status_code)
-        except Exception as sdxl_err:
-            logger.warning("  [IMAGE-%s] SDXL inline failed: %s", num, sdxl_err)
-
-        # Strategy 2: Pexels fallback
-        if not image_replaced:
-            search_words = search_query.split()[:5]
-            short_query = " ".join(search_words)
-            keywords = [topic.split()[0]] if topic and topic.strip() else []
-            try:
-                img = await image_service.search_featured_image(
-                    topic=short_query, keywords=keywords
-                )
-                if img and img.url and img.url not in used_image_ids:
-                    used_image_ids.add(img.url)
-                    photographer = getattr(img, "photographer", "Pexels")
-                    markdown_img = (
-                        f'\n\n<img src="{img.url}" alt="{alt_text}" '
-                        f'width="650" height="433" loading="lazy" />\n'
-                        f'<figcaption>Photo by {photographer} on Pexels</figcaption>\n\n'
-                    )
-                    content_text = _re.sub(
-                        rf"\[IMAGE-{num}[^\]]*\]", markdown_img, content_text, count=1
-                    )
-                    logger.info("  [IMAGE-%s] Pexels image by %s", num, photographer)
-                    image_replaced = True
-            except Exception as e:
-                logger.error("  [IMAGE-%s] Pexels search failed: %s", num, e)
-
-        if not image_replaced:
-            content_text = _re.sub(rf"\[IMAGE-{num}[^\]]*\]", "", content_text, count=1)
-            logger.warning("  [IMAGE-%s] no image source available, removed placeholder", num)
-
-    # Clean up leaked SDXL/image prompts after image tags
-    # Pattern 1: `: *description*` right after an image
-    content_text = _re.sub(r'(!\[[^\]]*\]\([^\)]+\))\s*\n\s*:\s+[^\n]+', r'\1', content_text)
-    # Pattern 2: standalone `*A description...*` or `*Imagine a...*` lines (italic image prompts)
-    content_text = _re.sub(
-        r'\n\s*\*(?:A |An |Imagine |Visual |The |Split|Close)[^*]{40,}\*\s*\n',
-        '\n', content_text
-    )
-    # Pattern 3: unclosed `*A description...` (missing closing *) — cap at next blank line
-    content_text = _re.sub(
-        r'\n\s*\*(?:A |An |Imagine |Visual |Split|Close)[^*\n]{40,}(?=\n\n)',
-        '', content_text
-    )
-    # Strip photo attribution lines — "*Photo by X on Pexels*" etc.
-    content_text = _re.sub(r'\n\s*\*?Photo by [^\n]+(?:Pexels|Unsplash|Pixabay)\*?\s*\n', '\n', content_text, flags=_re.IGNORECASE)
-    # Normalize again after image placeholder substitution
-    content_text = _normalize_text(content_text)
-    # Update DB with image-populated content
-    await database_service.update_task(task_id=task_id, updates={"content": content_text})
-    result["content"] = content_text
-    result["stages"]["2c_inline_images_replaced"] = True
-    result["inline_images_replaced"] = len(used_image_ids)
-    logger.info("Replaced %d inline images in content", len(used_image_ids))
-
-    return content_text
-
-
-async def _stage_source_featured_image(topic, tags, generate_featured_image, image_service, result, task_id=None):
-    """Stage 3: Source a featured image — try SDXL generation first, fall back to Pexels.
-
-    Returns the featured_image object (or None).
-    """
-    logger.info("STAGE 3: Sourcing featured image...")
-
-    featured_image = None
-
-    if not generate_featured_image:
-        result["stages"]["3_featured_image_found"] = False
-        logger.info("Image search skipped (disabled)")
-        return featured_image
-
-    # Strategy 1: Try SDXL generation with category-specific style from DB
-    if image_service.sdxl_available or not image_service.sdxl_initialized:
-        try:
-            import os
-            import tempfile
-
-            from services.site_config import site_config
-
-            # Use LLM-generated image prompt if available, otherwise fall back to generic
-            negative = site_config.get("image_negative_prompt", "text, words, letters, watermark, face, person, hands, blurry, low quality, distorted, ugly, deformed")
-
-            # Check if the content pipeline already generated an image prompt
-            sdxl_prompt = result.get("featured_image_prompt", "")
-            if not sdxl_prompt:
-                # Style diversity: check recent images and pick least-used style
-                # Featured image styles — editorial illustration, mood-setting
-                # Goal: trigger imagination, set the stage — NOT literal depiction
-                _IMAGE_STYLES = [
-                    ("editorial illustration of a busy futuristic workspace", "stylized, warm lighting, faceless figures, conceptual art"),
-                    ("dark atmospheric cityscape at night", "neon accents, rain-slicked streets, moody, cinematic"),
-                    ("stylized bird's-eye view of a sprawling tech campus", "golden hour, miniature tilt-shift effect, dreamy"),
-                    ("abstract tech prototype sketch", "blueprint style, glowing lines, futuristic engineering concept art"),
-                    ("conceptual art of a vast digital landscape", "flowing data streams, abstract geometric shapes, ethereal lighting"),
-                ]
-                import random as _rnd
-                # Check what styles were used recently
-                try:
-                    import asyncpg as _apg
-                    _cloud_url = os.environ.get("DATABASE_URL", "")
-                    if _cloud_url:
-                        _cconn = await _apg.connect(_cloud_url)
-                        _recent = await _cconn.fetch("""
-                            SELECT metadata->>'image_style' as style
-                            FROM posts WHERE status = 'published'
-                            AND metadata->>'image_style' IS NOT NULL
-                            ORDER BY published_at DESC LIMIT 5
-                        """)
-                        await _cconn.close()
-                        _recent_styles = [r["style"] for r in _recent if r["style"]]
-                        # Filter out recently used styles, pick from remaining
-                        _available = [s for s in _IMAGE_STYLES if s[0] not in _recent_styles]
-                        if not _available:
-                            _available = _IMAGE_STYLES  # All used recently, reset
-                        _chosen_style, _style_tags = _rnd.choice(_available)
-                    else:
-                        _chosen_style, _style_tags = _rnd.choice(_IMAGE_STYLES)
-                except Exception:
-                    _chosen_style, _style_tags = _rnd.choice(_IMAGE_STYLES)
-
-                # Store chosen style in result metadata for tracking
-                result["image_style"] = _chosen_style
-
-                # Generate SDXL prompt via Ollama with the chosen style
-                try:
-                    import httpx as _hx
-                    _ollama_url = site_config.get("ollama_base_url", "http://host.docker.internal:11434")
-                    _img_prompt = (
-                        f"Write a Stable Diffusion XL image prompt for a magazine-style editorial cover image.\n"
-                        f"The article is about: {topic}\n"
-                        f"DO NOT depict the topic literally. Instead, create an atmospheric scene that evokes the FEELING of the topic.\n"
-                        f"Style direction: {_chosen_style}\n\n"
-                        f"Requirements: {_style_tags}, faceless silhouettes OK but no identifiable faces, "
-                        "no text or words in the image, no hands. "
-                        "Think editorial magazine art — mood, atmosphere, imagination. "
-                        "1-2 sentences only. Output ONLY the prompt, nothing else."
-                    )
-                    from services.site_config import site_config as _feat_prompt_sc
-                    _prompt_model = _feat_prompt_sc.get("inline_image_prompt_model", "llama3:latest")
-                    async with _hx.AsyncClient(timeout=_hx.Timeout(30.0, connect=3.0)) as _c:
-                        _r = await _c.post(
-                            f"{_ollama_url}/api/generate",
-                            json={
-                                "model": _prompt_model, "prompt": _img_prompt, "stream": False,
-                                "options": {"num_predict": 150, "temperature": 0.7, "num_ctx": 4096},
-                            },
-                            timeout=30,
-                        )
-                        _r.raise_for_status()
-                        sdxl_prompt = _r.json().get("response", "").strip().strip('"')
-                    logger.info("[IMAGE] Style: %s | SDXL prompt: %s", _chosen_style, sdxl_prompt[:80])
-                except Exception as prompt_err:
-                    logger.warning("[IMAGE] LLM prompt generation failed, using fallback: %s", prompt_err)
-                    sdxl_prompt = f"{_chosen_style}, {_style_tags}, no text, no faces"
-            # Use external SDXL server (same as inline images) instead of internal diffusers
-            from services.site_config import site_config as _feat_sc
-            _feat_sdxl_url = _feat_sc.get("sdxl_server_url", "http://host.docker.internal:9836")
-
-            from services.gpu_scheduler import gpu
-            output_path = None
-            async with gpu.lock("sdxl", model="sdxl_lightning"):
-                import httpx as _feat_hx
-                # 60s cap per SDXL request — Lightning generates in ~2s,
-                # leave headroom for cold load (~10s) and upload.
-                async with _feat_hx.AsyncClient(timeout=_feat_hx.Timeout(60.0, connect=5.0)) as _feat_client:
-                    _feat_resp = await _feat_client.post(
-                        f"{_feat_sdxl_url}/generate",
-                        json={
-                            "prompt": sdxl_prompt, "negative_prompt": negative,
-                            "steps": 8, "guidance_scale": 2.0,
-                        },
-                        timeout=60,
-                    )
-
-            if _feat_resp.status_code == 200:
-                ct = _feat_resp.headers.get("content-type", "")
-                if ct.startswith("application/json"):
-                    _feat_data = _feat_resp.json()
-                    output_path = _feat_data.get("image_path", "")
-                    # Translate host path to container path
-                    _feat_host_home = _feat_sc.get("host_home", "")
-                    if _feat_host_home and output_path.startswith(_feat_host_home):
-                        output_path = output_path.replace(_feat_host_home, os.path.expanduser("~"), 1)
-                    output_path = output_path.replace("\\", "/")
-                    logger.info("[IMAGE] Featured SDXL generated: %s (%dms)",
-                                os.path.basename(output_path), _feat_data.get("generation_time_ms", 0))
-                elif ct.startswith("image/"):
-                    output_dir = os.path.join(os.path.expanduser("~"), "Downloads", "glad-labs-generated-images")
-                    os.makedirs(output_dir, exist_ok=True)
-                    with tempfile.NamedTemporaryFile(suffix=".png", delete=False, dir=output_dir) as tmp:
-                        tmp.write(_feat_resp.content)
-                        output_path = tmp.name
-
-            if output_path and os.path.exists(output_path):
-                # Upload to R2 CDN (replaced Cloudinary — zero egress fees)
-                image_url = output_path  # Fallback to local path
-                try:
-                    import uuid as _r2_uuid
-
-                    from services.r2_upload_service import upload_to_r2
-                    _r2_id = task_id or _r2_uuid.uuid4().hex[:12]
-                    r2_key = f"images/featured/{_r2_id}.jpg"
-                    r2_url = await upload_to_r2(output_path, r2_key, content_type="image/jpeg")
-                    if r2_url:
-                        image_url = r2_url
-                        logger.info("Uploaded to R2: %s", image_url[:80])
-                        os.remove(output_path)  # Clean up local file
-                    else:
-                        logger.warning("R2 upload returned None, using local path")
-                except Exception as upload_err:
-                    logger.warning("R2 upload failed (using local): %s", upload_err)
-
-                from dataclasses import dataclass
-
-                @dataclass
-                class GeneratedImage:
-                    url: str
-                    photographer: str
-                    source: str
-
-                # Rewrite local paths to serveable URLs
-                if "/glad-labs-generated-images/" in image_url and not image_url.startswith("http"):
-                    import os as _img_os
-                    image_url = f"/images/generated/{_img_os.path.basename(image_url)}"
-
-                featured_image = GeneratedImage(
-                    url=image_url,
-                    photographer="AI Generated (SDXL)",
-                    source="sdxl_cloudinary" if "cloudinary" in image_url else "sdxl_local",
-                )
-                result["featured_image_url"] = image_url
-                result["featured_image_alt"] = f"{topic} — AI generated illustration"[:200]
-                result["featured_image_width"] = 1024
-                result["featured_image_height"] = 1024
-                result["featured_image_photographer"] = "AI Generated (SDXL)"
-                result["featured_image_source"] = featured_image.source
-                result["stages"]["3_featured_image_found"] = True
-                result["stages"]["3_image_source"] = "sdxl"
-                logger.info("Featured image generated via SDXL + Cloudinary\n")
-                return featured_image
-        except Exception as e:
-            logger.info("SDXL generation skipped (%s), falling back to Pexels", e)
-
-    # Strategy 2: Fall back to Pexels (free stock photos)
-    search_keywords = tags or [topic]
-    try:
-        featured_image = await image_service.search_featured_image(
-            topic=topic, keywords=search_keywords
-        )
-        if featured_image:
-            result["featured_image_url"] = featured_image.url
-            result["featured_image_alt"] = f"{topic} — Photo by {featured_image.photographer} on Pexels"[:200]
-            result["featured_image_width"] = getattr(featured_image, "width", 650)
-            result["featured_image_height"] = getattr(featured_image, "height", 433)
-            result["featured_image_photographer"] = featured_image.photographer
-            result["featured_image_source"] = featured_image.source
-            result["stages"]["3_featured_image_found"] = True
-            result["stages"]["3_image_source"] = "pexels"
-            logger.info(
-                "Featured image found: %s (Pexels)",
-                featured_image.photographer,
-            )
-        else:
-            result["stages"]["3_featured_image_found"] = False
-            logger.warning("No featured image found for '%s'", topic)
-    except Exception as e:
-        logger.error("Image search failed: %s", e, exc_info=True)
-        result["stages"]["3_featured_image_found"] = False
-
-    return featured_image
-
-
-async def _stage_generate_seo_metadata(topic, tags, content_text, content_generator, result):
-    """Stage 4: Generate SEO metadata (title, description, keywords).
-
-    Returns (seo_title, seo_description, seo_keywords).
-    """
-    logger.info("STAGE 4: Generating SEO metadata...")
-
-    seo_generator = get_seo_content_generator(content_generator)
-    # SEOOptimizedContentGenerator wraps ContentMetadataGenerator which has generate_seo_assets
-    seo_assets = seo_generator.metadata_gen.generate_seo_assets(
-        title=topic, content=content_text, topic=topic
-    )
-
-    # Validate seo_assets is not None and is a dict
-    if not seo_assets or not isinstance(seo_assets, dict):
-        logger.error("SEO generation returned None or invalid format")
-        raise ValueError("SEO metadata generation failed: invalid result")
-
-    seo_keywords = seo_assets.get("meta_keywords") or (tags or [])
-    # Ensure seo_keywords is a list, filter out None/empty values
-    if isinstance(seo_keywords, list):
-        seo_keywords = [kw for kw in seo_keywords if kw and isinstance(kw, str) and kw.strip()][
-            :10
-        ]
-    elif seo_keywords and isinstance(seo_keywords, str):
-        seo_keywords = [seo_keywords.strip()][:10] if seo_keywords.strip() else []
-    else:
-        seo_keywords = []
-
-    seo_title = seo_assets.get("seo_title", topic)
-    if seo_title:
-        seo_title = seo_title[:60]
-    else:
-        seo_title = topic[:60]
-
-    seo_description = seo_assets.get("meta_description", "")
-    if seo_description:
-        seo_description = seo_description[:160]
-    else:
-        seo_description = topic[:160]
-
-    result["seo_title"] = seo_title
-    result["seo_description"] = seo_description
-    result["seo_keywords"] = ", ".join(seo_keywords) if isinstance(seo_keywords, list) else (seo_keywords or "")
-    result["stages"]["4_seo_metadata_generated"] = True
-    logger.info("SEO metadata generated:")
-    logger.info("   Title: %s", seo_title)
-    logger.info("   Description: %s...", seo_description[:80])
-    logger.info("   Keywords: %s...", ', '.join(seo_keywords[:5]))
-
-    return seo_title, seo_description, seo_keywords
-
-
-async def _stage_generate_media_scripts(
-    database_service, task_id, title, content_text, result
-):
-    """Stage 4B: Generate podcast script, video scenes, and short summary.
-
-    Uses two separate LLM calls for reliability:
-    1. Podcast script (reuses proven podcast_service logic)
-    2. Video scenes + short summary (single call, simpler parsing)
-
-    Non-critical — pipeline continues on failure.
-    """
-    logger.info("STAGE 4B: Generating media scripts (podcast + video scenes)...")
-
-    import os
-    import re
-
-    import httpx
-
-    from services.site_config import site_config
-
-    ollama_url = site_config.get("ollama_base_url", "http://host.docker.internal:11434")
-    # DB-configured: video_scene_model (falls back to default_ollama_model, then llama3:latest)
-    model = (
-        site_config.get("video_scene_model")
-        or site_config.get("default_ollama_model")
-        or "llama3:latest"
-    )
-    if model == "auto":
-        model = "llama3:latest"
-
-    from services.podcast_service import _normalize_for_speech, _strip_markdown
-    clean_content = _strip_markdown(content_text)
-
-    podcast_script = ""
-    video_scenes = []
-    short_summary = ""
-
-    try:
-        from services.gpu_scheduler import gpu
-
-        # --- Call 1: Podcast script (use proven podcast_service approach) ---
-        from services.podcast_service import _build_script_with_llm
-        async with gpu.lock("ollama", model=model):
-            podcast_script = await _build_script_with_llm(title, content_text)
-
-        if podcast_script and len(podcast_script) > 200:
-            logger.info("[MEDIA] Podcast script: %d chars", len(podcast_script))
-        else:
-            logger.warning("[MEDIA] Podcast script too short (%d chars)", len(podcast_script or ""))
-            podcast_script = ""
-
-        # --- Call 2: Video scenes + short summary ---
-        scene_prompt = f"""Generate TWO things for a blog post video:
-
-PART 1 — Write 6-8 numbered lines, each describing a photorealistic image for a video slideshow about this article. Each line is a Stable Diffusion XL prompt. Requirements: cinematic lighting, no people, no text, no faces, no hands, 4K quality. One scene per line.
-
-PART 2 — After a blank line, write "SHORT:" on its own line, then write a 60-second narration (about 150 words) summarizing the article for TikTok/YouTube Shorts. Start with a hook, cover 2-3 key takeaways, end with "Full article at {site_config.get('site_name', 'our site')}."
-
-ARTICLE: {title}
-
-{clean_content[:3000]}
-
-SCENES:"""
-
-        async with gpu.lock("ollama", model=model):
-            async with httpx.AsyncClient(
-                timeout=httpx.Timeout(120.0, connect=5.0)
-            ) as client:
-                resp = await client.post(
-                    f"{ollama_url}/api/generate",
-                    json={
-                        "model": model,
-                        "prompt": scene_prompt,
-                        "stream": False,
-                        "options": {"num_predict": 2048, "temperature": 0.7},
-                    },
-                    timeout=120,
-                )
-                resp.raise_for_status()
-                scene_output = resp.json().get("response", "").strip()
-
-        if scene_output:
-            # Split on "SHORT:" line
-            short_split = re.split(r'(?:^|\n)\s*SHORT:\s*\n', scene_output, maxsplit=1, flags=re.IGNORECASE)
-            scenes_raw = short_split[0].strip()
-            if len(short_split) >= 2:
-                short_summary = _normalize_for_speech(short_split[1].strip())
-
-            # Parse numbered scene lines
-            for line in scenes_raw.split("\n"):
-                line = line.strip()
-                if not line:
-                    continue
-                cleaned = re.sub(r"^\d+[.):\-]\s*", "", line).strip().strip('"')
-                if len(cleaned) > 20:
-                    video_scenes.append(cleaned)
-
-            logger.info("[MEDIA] Video scenes: %d, Short summary: %d chars",
-                        len(video_scenes), len(short_summary))
-
-        # Store in result dict so finalize stage includes them in task_metadata
-        result["podcast_script"] = podcast_script
-        result["video_scenes"] = video_scenes
-        result["short_summary_script"] = short_summary
-        result["podcast_script_length"] = len(podcast_script)
-        result["video_scenes_count"] = len(video_scenes)
-        result["short_summary_length"] = len(short_summary)
-        result["stages"]["4b_media_scripts"] = True
-
-        logger.info(
-            "[MEDIA] Generated podcast script (%d chars) + %d video scenes for '%s'",
-            len(podcast_script), len(video_scenes), title[:50],
-        )
-
-    except Exception as e:
-        logger.warning("[MEDIA] Script generation failed (non-fatal): %s", e)
-        result["stages"]["4b_media_scripts"] = False
-
-
-async def _stage_capture_training_data(
-    database_service, task_id, topic, style, tone, target_length, tags,
-    content_text, quality_result, featured_image, result
-):
-    """Stage 6: Capture quality evaluation and training data in PostgreSQL.
-
-    This entire stage is non-critical — failures must never crash the pipeline.
-    """
-    logger.info("STAGE 6: Capturing training data...")
-
-    try:
-        # Capture readability metrics for context_data
-        word_count = len(content_text.split())
-        paragraph_count = len([p for p in content_text.split("\n\n") if p.strip()])
-        sentences = [s.strip() for s in content_text.split(".") if s.strip()]
-        avg_sentence_length = len(sentences) / word_count if word_count > 0 else 0
-
-        await database_service.create_quality_evaluation(
-            {
-                "content_id": task_id,
-                "task_id": task_id,
-                "overall_score": quality_result.overall_score,
-                "clarity": quality_result.dimensions.clarity,
-                "accuracy": quality_result.dimensions.accuracy,
-                "completeness": quality_result.dimensions.completeness,
-                "relevance": quality_result.dimensions.relevance,
-                "seo_quality": quality_result.dimensions.seo_quality,
-                "readability": quality_result.dimensions.readability,
-                "engagement": quality_result.dimensions.engagement,
-                "passing": quality_result.passing,
-                "feedback": quality_result.feedback,
-                "suggestions": quality_result.suggestions,
-                "evaluated_by": "ContentQualityService",
-                "evaluation_method": quality_result.evaluation_method,
-                "content_length": len(content_text),
-                "content": content_text,
-                "context_data": {
-                    "topic": topic,
-                    "style": style,
-                    "tone": tone,
-                    "target_length": target_length,
-                    "has_featured_image": featured_image is not None,
-                    "readability_metrics": {
-                        "word_count": word_count,
-                        "paragraph_count": paragraph_count,
-                        "average_sentence_length": round(avg_sentence_length, 2),
-                        "sentence_count": len(sentences),
-                    },
-                },
-            }
-        )
-    except Exception as _qe_err:
-        logger.warning("Quality evaluation insert failed (non-critical): %s", _qe_err)
-
-    # Upsert training data — ON CONFLICT in content_db handles duplicates,
-    # but wrap in try/except as a safety net for any DB errors.
-    try:
-        # quality_score is DECIMAL(3,2) i.e. 0.00-9.99; schema expects 0.0-1.0
-        normalized_score = min(quality_result.overall_score / 100, 1.0)
-
-        await database_service.create_orchestrator_training_data(
-            {
-                "execution_id": task_id,
-                "user_request": f"Generate blog post on: {topic}",
-                "intent": "content_generation",
-                "business_state": {
-                    "topic": topic,
-                    "style": style,
-                    "tone": tone,
-                    "featured_image": featured_image is not None,
-                },
-                "execution_result": "success",
-                "quality_score": normalized_score,
-                "success": quality_result.passing,
-                "tags": tags or [],
-                "source_agent": "content_router_service",
-            }
-        )
-    except Exception as _td_err:
-        logger.warning("Training data insert skipped (likely re-processed task): %s", _td_err)
-
-    result["stages"]["6_training_data_captured"] = True
-    logger.info("Training data captured for learning pipeline")
-
-
-async def _stage_finalize_task(
-    database_service, task_id, topic, style, tone, content_text,
-    quality_result, seo_title, seo_description, seo_keywords,
-    category, target_audience, result
-):
-    """Final stage: Update content_task with final status and all metadata."""
-    # ⚠️ STAGE 5 NOTE: Posts record creation is SKIPPED here.
-    # Posts should ONLY be created when task is approved via POST /api/tasks/{task_id}/approve.
-    # This maintains clean separation: generation != publishing.
-    logger.info("STAGE 5: Posts record creation SKIPPED")
-    logger.info("   Posts will be created when task is approved by user")
-    result["post_id"] = None
-    result["post_slug"] = None
-    result["stages"]["5_post_created"] = False
-    logger.info("Skipping automatic post creation")
-
-    # Normalize SEO text fields before final persist
-    seo_title = _normalize_text(seo_title) if seo_title else seo_title
-    seo_description = _normalize_text(seo_description) if seo_description else seo_description
-    content_text = _normalize_text(content_text)
-
-    # 🔑 CRITICAL: Store featured_image_url and all other metadata so approval endpoint can find it
-    # quality_score: prefer the multi-model QA score (already promoted into
-    # result["quality_score"] when QA ran). Fall back to the early pattern eval
-    # only when QA is disabled or timed out.
-    final_quality_score = int(round(float(
-        result.get("quality_score") or quality_result.overall_score
-    )))
-    await database_service.update_task(
-        task_id=task_id,
-        updates={
-            "status": "awaiting_approval",
-            "approval_status": "pending",
-            "quality_score": final_quality_score,
-            "featured_image_url": result.get("featured_image_url"),
-            "seo_title": seo_title,
-            "seo_description": seo_description,
-            "seo_keywords": ", ".join(seo_keywords) if isinstance(seo_keywords, list) else (seo_keywords or ""),
-            "style": style,
-            "tone": tone,
-            "category": result.get("category") or category,
-            "target_audience": target_audience or "General",
-            # 🖼️ Store featured_image_url in task_metadata for later retrieval by approval endpoint
-            "task_metadata": {
-                "featured_image_url": result.get("featured_image_url"),
-                "featured_image_alt": result.get("featured_image_alt", ""),
-                "featured_image_width": result.get("featured_image_width"),
-                "featured_image_height": result.get("featured_image_height"),
-                "featured_image_photographer": result.get("featured_image_photographer"),
-                "featured_image_source": result.get("featured_image_source"),
-                "content": content_text,
-                "seo_title": seo_title,
-                "seo_description": seo_description,
-                "seo_keywords": seo_keywords,
-                "topic": topic,
-                "style": style,
-                "tone": tone,
-                "category": result.get("category") or category,
-                "target_audience": target_audience or "General",
-                "post_id": result.get("post_id"),
-                "quality_score": final_quality_score,
-                "quality_score_early_eval": quality_result.overall_score,
-                "qa_final_score": result.get("qa_final_score"),
-                "content_length": len(content_text),
-                "word_count": len(content_text.split()),
-                # Media scripts from Stage 4B
-                "podcast_script": result.get("podcast_script", ""),
-                "video_scenes": result.get("video_scenes", []),
-                "short_summary_script": result.get("short_summary_script", ""),
-            },
-        },
-    )
-
-    result["status"] = "awaiting_approval"
-    result["approval_status"] = "pending"
+    # Tight isinstance check — test fixtures bind ``db.pool`` as a
+    # MagicMock that auto-generates AsyncMocks for attribute access,
+    # so ``fetchval`` can return a truthy AsyncMock object rather than
+    # a string. Without the isinstance gate, a non-string slug flows
+    # into TemplateRunner.run and KeyErrors out.
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip()
+    return None
 
 
 async def process_content_generation_task(
@@ -2026,16 +139,28 @@ async def process_content_generation_task(
     generate_featured_image: bool = True,
     database_service: DatabaseService | None = None,
     task_id: str | None = None,
-    # NEW: Model selection parameters (Week 1)
     models_by_phase: dict[str, str] | None = None,
     quality_preference: str | None = None,
     category: str | None = None,
     target_audience: str | None = None,
 ) -> dict[str, Any]:
-    """Run the full content generation pipeline (verify, generate, QA, images, SEO, finalize)."""
+    """Dispatch one ``pipeline_tasks`` row through its LangGraph template.
+
+    Builds the shared pipeline context (service handles + per-task
+    inputs + experiment assignment) and hands it to
+    :class:`services.template_runner.TemplateRunner` keyed on
+    ``pipeline_tasks.template_slug``. The TemplateRunner drives the
+    12-node ``canonical_blog`` graph (or whichever template the row
+    declares) to completion; this function returns the final state
+    dict.
+
+    Per ``feedback_no_silent_defaults``: a row without a
+    ``template_slug`` is a configuration bug, not a fallback case. We
+    mark the task ``failed`` with a diagnostic message instead of
+    silently running an undefined pipeline.
+    """
     from uuid import uuid4
 
-    # Generate task_id if not provided
     if not task_id:
         task_id = str(uuid4())
 
@@ -2044,7 +169,7 @@ async def process_content_generation_task(
         raise ValueError("DatabaseService is required for content_tasks persistence")
 
     logger.info("=" * 80)
-    logger.info("COMPLETE CONTENT GENERATION PIPELINE")
+    logger.info("CONTENT GENERATION PIPELINE")
     logger.info("=" * 80)
     logger.info("   Task ID: %s", task_id)
     logger.info("   Topic: %s", topic)
@@ -2054,519 +179,242 @@ async def process_content_generation_task(
     logger.info("   Image Search: %s", generate_featured_image)
     logger.info("=" * 80)
 
-    result = {"task_id": task_id, "topic": topic, "status": "pending", "stages": {}, "category": category or "technology"}
+    # Build the shared pipeline context.
+    #
+    # TemplateRunner extracts service handles from this dict via
+    # ``_KNOWN_SERVICE_KEYS`` ({database_service, image_service,
+    # settings_service, image_style_tracker, site_config}). Stages
+    # read inputs (topic / style / tone / target_length / tags /
+    # generate_featured_image / models_by_phase / category /
+    # target_audience) and accumulate outputs (content, quality_result,
+    # featured_image_url, seo_*, status, ...) on the same dict.
+    #
+    # Pull the lifespan-loaded SiteConfig and thread it into the
+    # ImageService ctor so the Pexels secret lookup goes through the
+    # canonical Phase H DI seam (poindexter#381).
+    image_service = get_image_service(site_config=site_config)
+
+    # Settings + style tracker — pulled from the container/app.state
+    # during DI transition (#242). Falls back to fresh instances when
+    # invoked outside the lifespan-wired context (tests, ad-hoc CLI).
+    try:
+        from services.container import get_service as _get_service
+        _settings_service = _get_service("settings")
+    except Exception:
+        _settings_service = None
+    from services.image_style_rotation import ImageStyleTracker as _IST
+    _style_tracker = _IST()
+
+    # Mutable copy — the experiment hook may set ``models_by_phase["writer"]``
+    # below if an A/B experiment is active. Always seed the dict before
+    # the hook runs so the merge is in-place + observable to downstream
+    # stages.
+    _models_by_phase: dict[str, str] = dict(models_by_phase or {})
+
+    # Glad-Labs/poindexter#27: assign this task to a variant of the
+    # active pipeline experiment (if any). Best-effort — failure
+    # returns a no-op assignment and the pipeline runs with default
+    # config. The assignment dict is threaded through so finalize can
+    # ``record_outcome`` on the same row.
+    try:
+        from services.pipeline_experiment_hook import assign_pipeline_variant
+        _experiment_assignment = await assign_pipeline_variant(
+            task_id=task_id,
+            database_service=database_service,
+            site_config=site_config,
+            models_by_phase=_models_by_phase,
+        )
+    except Exception as _exc:
+        # assign_pipeline_variant is itself wrapped in try/except, but
+        # if the import fails for some bizarre reason we still want
+        # the pipeline to run.
+        logger.debug("[BG-TASK] experiment hook unavailable: %s", _exc)
+        _experiment_assignment = {"experiment_key": None, "variant_key": None}
+
+    result: dict[str, Any] = {
+        "task_id": task_id,
+        "topic": topic,
+        "status": "pending",
+        "stages": {},
+        "category": category or "technology",
+        # Orchestrator inputs — stages read these directly.
+        "style": style,
+        "tone": tone,
+        "target_length": target_length,
+        "tags": tags or [],
+        "generate_featured_image": generate_featured_image,
+        "database_service": database_service,
+        "image_service": image_service,
+        # Phase H DI seam — every stage can pull ``site_config`` from
+        # context.get('site_config') and forward it into services that
+        # need DB-backed settings or secrets (poindexter#381).
+        "site_config": site_config,
+        "models_by_phase": _models_by_phase,
+        "quality_preference": quality_preference,
+        "target_audience": target_audience,
+        # Shared services threaded via context (replaces singletons).
+        "settings_service": _settings_service,
+        "image_style_tracker": _style_tracker,
+        # Experiment context — present for the duration of the run so
+        # finalize can ``record_outcome`` on the same assignment row.
+        "experiment_assignment": _experiment_assignment,
+    }
+
+    # Resolve the template slug for this task. Per Lane C cutover
+    # (poindexter#355), ``tasks_db.add_task`` reads
+    # ``app_settings.default_template_slug`` at task creation and stores
+    # the resolved slug on the ``pipeline_tasks`` row. Reading it back
+    # here gives us per-task pipeline selection (e.g. ``dev_diary`` cron
+    # tasks pass their own slug; everything else gets the operator's
+    # global default).
+    template_slug = await _load_template_slug(database_service, task_id)
+
+    # Per ``feedback_no_silent_defaults``: a missing slug is a config
+    # error, not a fallback. The legacy chunked StageRunner flow was
+    # deleted in the 2026-05-16 sweep (see module docstring); there is
+    # no implicit pipeline to run. Mark the task failed with a
+    # diagnostic so the operator notices the misconfiguration instead
+    # of silently dropping the task on the floor.
+    if not template_slug:
+        msg = (
+            f"pipeline_tasks.template_slug is NULL for task {task_id} — "
+            "set app_settings.default_template_slug or pass template_slug "
+            "at task creation. The legacy chunked StageRunner path was "
+            "deleted 2026-05-16."
+        )
+        logger.error("[BG-TASK] %s", msg)
+        audit_log_bg(
+            "missing_template_slug", "content_router",
+            {"task_id": task_id, "topic": topic[:100]},
+            task_id=task_id, severity="error",
+        )
+        try:
+            await database_service.update_task(
+                task_id, {"status": "failed", "error_message": msg[:500]},
+            )
+        except Exception as _exc:
+            logger.error("[BG-TASK] failed to mark task failed: %s", _exc)
+        result["status"] = "failed"
+        result["error"] = msg
+        return result
+
+    logger.info(
+        "[BG-TASK] template_slug=%r — dispatching via TemplateRunner (LangGraph)",
+        template_slug,
+    )
+    audit_log_bg(
+        "task_started", "content_router",
+        {"topic": topic[:100], "template_slug": template_slug},
+        task_id=task_id,
+    )
 
     try:
-        # Initialize unified services
-        logger.info("[BG-TASK] Starting content generation for task %s...", task_id[:8])
-        logger.debug("[BG-TASK] database_service = %s", database_service)
-        logger.debug(
-            "[BG-TASK] database_service.tasks = %s",
-            database_service.tasks if database_service else None,
+        from services.template_runner import TemplateRunner
+        _tmpl_runner = TemplateRunner(database_service.pool)
+        _tmpl_summary = await _tmpl_runner.run(
+            template_slug, result, thread_id=str(task_id),
+        )
+        # Mirror the stage-summary shape expected by callers — task
+        # routes through ``finalize_task`` inside the template, which
+        # already updates the row to ``awaiting_approval`` (or auto-
+        # publishes when the score clears the gate).
+        result.update(_tmpl_summary.final_state)
+        audit_log_bg(
+            "template_completed", "content_router",
+            {
+                "template": template_slug,
+                "ok": _tmpl_summary.ok,
+                "halted_at": _tmpl_summary.halted_at,
+                "records": [r.name for r in _tmpl_summary.records],
+            },
+            task_id=task_id,
         )
 
-        image_service = get_image_service()
-        quality_service = UnifiedQualityService(database_service=database_service)
-        logger.debug(
-            "[BG-TASK] Services initialized: image_service=%s, quality_service=%s",
-            image_service, quality_service,
-        )
-
-        # Stage 1: Verify task record
-        await _run_stage_with_timeout(
-            _stage_verify_task(database_service, task_id, result),
-            "verify_task", task_id,
-        )
-        audit_log_bg("task_started", "content_router", {"topic": topic[:100]}, task_id=task_id)
-
-        # Stage 2: Generate blog content (critical — fail pipeline on timeout)
-        gen_result = await _run_stage_with_timeout(
-            _stage_generate_content(
-                database_service, task_id, topic, style, tone, target_length, tags, models_by_phase, result
-            ),
-            "generate_content", task_id,
-        )
-        if gen_result is None:
-            raise RuntimeError(f"Stage 'generate_content' timed out after {STAGE_TIMEOUTS['generate_content']}s — cannot continue without content")
-        content_text, model_used, metrics, title = gen_result
-        audit_log_bg("generation_complete", "content_router", {
-            "model": model_used, "word_count": len(content_text.split()) if content_text else 0,
-        }, task_id=task_id)
-
-        # Stage 2B: Quality evaluation (critical — fail pipeline on timeout)
-        quality_result = await _run_stage_with_timeout(
-            _stage_quality_evaluation(topic, tags, content_text, quality_service, result),
-            "quality_evaluation", task_id,
-        )
-        if quality_result is None:
-            raise RuntimeError(f"Stage 'quality_evaluation' timed out after {STAGE_TIMEOUTS['quality_evaluation']}s — cannot continue without QA score")
-        audit_log_bg("qa_passed" if quality_result.overall_score >= 50 else "qa_failed", "content_router", {
-            "score": quality_result.overall_score, "stage": "early_eval",
-        }, task_id=task_id)
-
-        # Stage 2B.1: URL validation (non-blocking — gate-checked via pipeline_stages)
-        _pool = database_service.pool if database_service else None
-        _url_validation_enabled = await _is_stage_enabled(_pool, "url_validation")
+        # Glad-Labs/poindexter#27: attribute pipeline outcome to the
+        # experiment assignment row (no-op when no experiment active).
+        # Best-effort — failure here must not poison a successful run.
         try:
-            if not _url_validation_enabled:
-                logger.info("URL validation skipped (disabled in pipeline_stages)")
-                result["url_validation"] = {"skipped": True}
-                raise Exception("stage_disabled")
-            from services.url_validator import get_url_validator
-            _url_validator = get_url_validator()
-            _extracted_urls = _url_validator.extract_urls(content_text)
-            if _extracted_urls:
-                _url_results = await _url_validator.validate_urls(_extracted_urls)
-                _broken = {u: s for u, s in _url_results.items() if s == "invalid"}
-                result["url_validation"] = {
-                    "total_urls": len(_extracted_urls),
-                    "valid": sum(1 for v in _url_results.values() if v == "valid"),
-                    "invalid": len(_broken),
-                    "broken_urls": list(_broken.keys()),
-                }
-                if _broken:
-                    logger.warning(
-                        "URL validation: %d/%d broken links in task %s: %s",
-                        len(_broken), len(_extracted_urls), task_id[:8],
-                        ", ".join(list(_broken.keys())[:5]),
-                    )
-                else:
-                    logger.info("URL validation: all %d links valid for task %s", len(_extracted_urls), task_id[:8])
-            else:
-                result["url_validation"] = {"total_urls": 0, "valid": 0, "invalid": 0, "broken_urls": []}
-        except Exception as _url_err:
-            logger.warning("URL validation failed (non-critical): %s", _url_err)
-            result["url_validation"] = {"error": str(_url_err)}
-
-        # ---------------------------------------------------------------
-        # IMAGE PIPELINE: Plan (Ollama) → Switch GPU → Generate (SDXL/Pexels)
-        #
-        # The Image Decision Agent runs NOW while Ollama is still loaded.
-        # It plans what images to generate and where. Then we switch GPU
-        # to SDXL mode and execute the plan. No race conditions, no timeouts.
-        # ---------------------------------------------------------------
-
-        # Stage 2C (planning): Image Decision Agent analyzes content (uses Ollama)
-        # This MUST run before GPU switches to SDXL mode
-        _img_result = await _run_stage_with_timeout(
-            _stage_replace_inline_images(
-                database_service, task_id, topic, content_text, image_service, result
-            ),
-            "replace_inline_images", task_id,
-        )
-        if _img_result is not None:
-            content_text = _img_result
-
-        # Switch GPU: Ollama → SDXL for image generation
-        try:
-            from services.gpu_scheduler import gpu as _gpu_sched
-            await _gpu_sched.prepare_mode("sdxl")
-        except Exception:
-            logger.debug("GPU mode switch to SDXL failed (non-fatal)")
-
-        # Stage 3: Generate featured image (now in SDXL mode)
-        if await _is_stage_enabled(_pool, "featured_image"):
-            featured_image = await _run_stage_with_timeout(
-                _stage_source_featured_image(
-                    topic, tags, generate_featured_image, image_service, result, task_id=task_id
-                ),
-                "source_featured_image", task_id,
+            from services.pipeline_experiment_hook import record_pipeline_outcome
+            await record_pipeline_outcome(
+                assignment=result.get("experiment_assignment") or {},
+                task_id=task_id,
+                database_service=database_service,
+                site_config=site_config,
+                metrics={
+                    "quality_score": float(result.get("quality_score") or 0.0),
+                    "qa_final_score": float(result.get("qa_final_score") or 0.0),
+                    "status": str(result.get("status", "unknown")),
+                    "model_used": str(result.get("model_used", "")),
+                    "outcome": "success" if _tmpl_summary.ok else "halted",
+                },
             )
-        else:
-            featured_image = None
-            logger.info("Featured image skipped (disabled in pipeline_stages)")
-
-        # Switch GPU back: SDXL → Ollama for QA review
-        try:
-            await _gpu_sched.prepare_mode("ollama")
-        except Exception:
-            logger.debug("GPU mode switch to Ollama failed (non-fatal)")
-
-        # Stage 3.5 + 3.7: Multi-Model QA (gate-checked)
-        if not await _is_stage_enabled(_pool, "cross_model_qa"):
-            logger.info("Cross-model QA skipped (disabled in pipeline_stages)")
-            result["qa_final_score"] = quality_result.overall_score
-            result["qa_reviews"] = []
-        else:
-            from services.container import get_service
-            from services.multi_model_qa import MultiModelQA
-            # Pass the DB-backed settings service so qa_validator_weight,
-            # qa_critic_weight, qa_gate_weight, qa_final_score_threshold,
-            # and qa_consistency_veto_threshold are actually read from
-            # app_settings. Without it, MultiModelQA silently uses its
-            # hardcoded defaults and the DB-as-config story is broken.
-            _settings_service = get_service("settings")
-            _qa = MultiModelQA(
-                pool=database_service.pool,
-                settings_service=_settings_service,
-            )
-
-            # Consistency rewrite loop: if QA rejects for cross-section
-            # contradictions, send the draft back through the writer
-            # with EVERY issue the QA reviewers flagged (validator warnings,
-            # critic complaints, topic delivery issues, contradictions,
-            # image relevance, preview visuals) then re-run QA. Allow up
-            # to qa_max_rewrites attempts (default 2) before giving up.
-            # Rationale (2026-04-11): contradictions and fabrications make
-            # us look stupid in public. A full rewrite pass is cheap compared
-            # to publishing bad content or hard-rejecting good content that
-            # just needs a fix.
-            _max_rewrites = 2
-            try:
-                _mr = (
-                    await _settings_service.get("qa_max_rewrites")
-                    or await _settings_service.get("qa_consistency_max_rewrites")
-                )
-                if _mr is not None:
-                    _max_rewrites = int(_mr)
-            except Exception:
-                pass
-
-            def _aggregate_issues_to_fix(qa_result) -> str:
-                """Collect every flagged issue into a structured list the
-                writer can act on in a single rewrite pass.
-
-                Pulls from:
-                  - ValidationResult (programmatic validator)
-                  - Each ReviewerResult in qa_result.reviews where the
-                    reviewer reported non-approval OR a sub-threshold score
-
-                Returns a multi-line string with [severity] tags so the
-                writer prompt can prioritize.
-                """
-                lines: list[str] = []
-                # Programmatic validator — every ValidationIssue comes through
-                # with a severity (critical/warning) AND a description. Priority.
-                try:
-                    _vr = qa_result.validation
-                    if _vr is not None and _vr.issues:
-                        for _issue in _vr.issues:
-                            lines.append(
-                                f"[{_issue.severity}] {_issue.category}: {_issue.description}"
-                            )
-                except Exception:
-                    pass
-                # Reviewers — include any that didn't approve. For the
-                # consistency gate specifically, also include moderate-
-                # confidence reports because the gate's soft-veto might
-                # let those through but the issue is still real.
-                for _r in qa_result.reviews:
-                    if _r.reviewer == "programmatic_validator":
-                        continue  # already surfaced via validation above
-                    if _r.approved:
-                        # Skip approved reviewers unless the score is
-                        # borderline (< 75). Borderline is often the
-                        # model saying "fine but could be better."
-                        if _r.score >= 75:
-                            continue
-                    severity = "critical" if not _r.approved else "warning"
-                    lines.append(f"[{severity}] {_r.reviewer}: {_r.feedback}")
-                return "\n".join(lines[:30])  # cap so the prompt stays bounded
-
-            _qa_result = None
-            _rewrite_attempts = 0
-            while True:
-                _qa_result = await _run_stage_with_timeout(
-                    _qa.review(
-                        title=_normalize_text(result.get("seo_title", topic)),
-                        content=_normalize_text(content_text),
-                        topic=topic,
-                        research_sources=result.get("research_context"),
-                    ),
-                    "cross_model_qa", task_id,
-                )
-                if _qa_result is None:
-                    break
-
-                _issues_to_fix = _aggregate_issues_to_fix(_qa_result)
-
-                # Clean pass — approved AND no aggregated issues. Done.
-                if _qa_result.approved and not _issues_to_fix:
-                    break
-
-                # Topic-delivery failure means the content is about the
-                # wrong thing — can't be fixed with targeted edits, bail.
-                _topic_delivery_failed = any(
-                    (not r.approved) and r.reviewer == "topic_delivery"
-                    for r in _qa_result.reviews
-                )
-                if _topic_delivery_failed:
-                    break
-
-                if _rewrite_attempts >= _max_rewrites:
-                    break  # Out of attempts — fall through with whatever we have.
-
-                if not _issues_to_fix:
-                    break  # Nothing specific to rewrite against
-
-                _issue_count_current = _issues_to_fix.count("\n") + 1
-                logger.warning(
-                    "[QA_REWRITE] Task %s: %d issues flagged, attempting aggregate rewrite (%d/%d)",
-                    task_id[:8],
-                    _issue_count_current,
-                    _rewrite_attempts + 1,
-                    _max_rewrites,
-                )
-                audit_log_bg(
-                    "rewrite_decision",
-                    "content_router",
-                    {
-                        "event": "rewrite_started",
-                        "attempt": _rewrite_attempts + 1,
-                        "max_attempts": _max_rewrites,
-                        "issue_count": _issue_count_current,
-                        "issues_sample": _issues_to_fix[:500],
-                        "prior_score": float(_qa_result.final_score),
-                    },
-                    task_id=task_id,
-                    severity="info",
-                )
-
-                try:
-                    _revise_prompt = _QA_AGGREGATE_REWRITE_PROMPT.format(
-                        title=result.get("seo_title", topic),
-                        issues_to_fix=_issues_to_fix,
-                        content=content_text,
-                    )
-                    from services.ollama_client import OllamaClient
-                    _rev_client = OllamaClient(timeout=240)
-                    try:
-                        _writer_model = (
-                            await _settings_service.get("pipeline_writer_model")
-                            or "qwen3:30b"
-                        )
-                        _writer_model = _writer_model.removeprefix("ollama/")
-                        _rev_result = await _rev_client.generate(
-                            prompt=_revise_prompt,
-                            model=_writer_model,
-                            temperature=0.4,
-                            max_tokens=8000,
-                        )
-                        # Fallback to gemma3:27b if the primary writer
-                        # returns empty or too-short — known pattern with
-                        # thinking models on long prompts.
-                        _revised_text = (_rev_result.get("text") or "").strip()
-                        if len(_revised_text) < int(0.5 * len(content_text)):
-                            logger.info(
-                                "[QA_REWRITE] Task %s: primary writer returned %d chars, trying fallback",
-                                task_id[:8], len(_revised_text),
-                            )
-                            _fb_result = await _rev_client.generate(
-                                prompt=_revise_prompt,
-                                model="gemma3:27b",
-                                temperature=0.4,
-                                max_tokens=8000,
-                            )
-                            _revised_text = (_fb_result.get("text") or "").strip()
-                    finally:
-                        try:
-                            await _rev_client.close()
-                        except Exception:
-                            pass
-                    if len(_revised_text) >= int(0.5 * len(content_text)):
-                        content_text = _revised_text
-                        await database_service.update_task(task_id, {
-                            "content": content_text,
-                        })
-                        logger.info(
-                            "[QA_REWRITE] Task %s: rewrite succeeded (%d chars), re-running QA",
-                            task_id[:8], len(content_text),
-                        )
-                        _rewrite_attempts += 1
-                        continue
-                    else:
-                        logger.warning(
-                            "[QA_REWRITE] Task %s: rewrite + fallback both returned too-short output (%d chars)",
-                            task_id[:8], len(_revised_text),
-                        )
-                        break
-                except Exception as _rw_err:
-                    logger.warning(
-                        "[QA_REWRITE] Task %s: rewrite failed (non-fatal): %s",
-                        task_id[:8], _rw_err,
-                    )
-                    break
-
-            if _qa_result is None:
-                logger.warning("Cross-model QA timed out for task %s — using early QA score", task_id[:8])
-                result["qa_final_score"] = quality_result.overall_score
-                result["qa_reviews"] = [{"reviewer": "timeout", "score": 0, "approved": True,
-                                         "feedback": "QA stage timed out — skipped", "provider": "none"}]
-            else:
-                result["qa_final_score"] = _qa_result.final_score
-                # Promote the multi-model QA score to the canonical quality_score that
-                # downstream gates (task_executor auto-curation, finalize_task DB write)
-                # read. The early pattern-based eval is too pessimistic on its own — it
-                # was rejecting posts the LLM critics scored 90+. Take the max so we
-                # never go backwards.
-                result["quality_score"] = max(
-                    float(result.get("quality_score", 0) or 0),
-                    float(_qa_result.final_score),
-                )
-                result["qa_reviews"] = [
-                    {"reviewer": r.reviewer, "score": r.score, "approved": r.approved,
-                     "feedback": r.feedback, "provider": r.provider}
-                    for r in _qa_result.reviews
-                ]
-                result["qa_rewrite_attempts"] = _rewrite_attempts
-
-                # Per-reviewer structured audit events. One row per
-                # gate decision, plus one aggregate row for the final
-                # MultiModelResult. This is what every visibility layer
-                # (Grafana panels, Discord ops channel, mobile event
-                # stream) reads from. Keep the fields stable so
-                # downstream consumers don't break on upgrades.
-                for _r in _qa_result.reviews:
-                    audit_log_bg(
-                        "qa_decision",
-                        "multi_model_qa",
-                        {
-                            "reviewer": _r.reviewer,
-                            "provider": _r.provider,
-                            "score": float(_r.score),
-                            "approved": bool(_r.approved),
-                            "feedback": _r.feedback[:500],
-                            "stage": "multi_model_qa",
-                            "rewrite_attempts_so_far": _rewrite_attempts,
-                        },
-                        task_id=task_id,
-                        severity="info" if _r.approved else "warning",
-                    )
-                audit_log_bg(
-                    "qa_aggregate",
-                    "multi_model_qa",
-                    {
-                        "final_score": float(_qa_result.final_score),
-                        "approved": bool(_qa_result.approved),
-                        "reviewer_count": len(_qa_result.reviews),
-                        "failed_reviewers": [
-                            r.reviewer for r in _qa_result.reviews if not r.approved
-                        ],
-                        "rewrite_attempts": _rewrite_attempts,
-                    },
-                    task_id=task_id,
-                    severity="info" if _qa_result.approved else "warning",
-                )
-                # Log QA review cost to database
-                if _qa_result.cost_log and database_service:
-                    try:
-                        _qa_result.cost_log["task_id"] = task_id
-                        await database_service.log_cost(_qa_result.cost_log)
-                        logger.info("QA cost logged: $%.4f (%s/%s)", _qa_result.cost_log["cost_usd"], _qa_result.cost_log["provider"], _qa_result.cost_log["model"])
-                        audit_log_bg("cost_logged", "content_router", {
-                            "cost_usd": _qa_result.cost_log.get("cost_usd"),
-                            "provider": _qa_result.cost_log.get("provider"),
-                            "model": _qa_result.cost_log.get("model"),
-                            "phase": "multi_model_qa",
-                        }, task_id=task_id)
-                    except Exception as e:
-                        logger.warning("QA cost logging failed (non-critical): %s", e)
-
-                if not _qa_result.approved:
-                    logger.warning(
-                        "[MULTI_QA] Content rejected for task %s after %d rewrite attempt(s):\n%s",
-                        task_id[:8], _rewrite_attempts, _qa_result.summary,
-                    )
-                    audit_log_bg("qa_failed", "content_router", {
-                        "score": _qa_result.final_score, "stage": "multi_model_qa",
-                        "summary": _qa_result.summary[:300],
-                        "rewrite_attempts": _rewrite_attempts,
-                    }, task_id=task_id, severity="warning")
-                    result["status"] = "rejected"
-                    await database_service.update_task(task_id, {
-                        "status": "rejected",
-                        "error_message": f"Multi-model QA rejected (score: {_qa_result.final_score:.0f}): "
-                            + (_qa_result.reviews[-1].feedback[:200] if _qa_result.reviews else "No feedback"),
-                    })
-                    return result
-                audit_log_bg("qa_passed", "content_router", {
-                    "score": _qa_result.final_score, "stage": "multi_model_qa",
-                    "rewrite_attempts": _rewrite_attempts,
-                }, task_id=task_id)
-                logger.info("[MULTI_QA] Content approved for task %s: %s", task_id[:8], _qa_result.summary.split("\\n")[0])
-
-        # Stage 4: Generate SEO metadata (non-critical — use fallbacks on timeout)
-        content_generator = get_content_generator()
-        seo_result = await _run_stage_with_timeout(
-            _stage_generate_seo_metadata(
-                topic, tags, content_text, content_generator, result
-            ),
-            "generate_seo_metadata", task_id,
-        )
-        if seo_result is not None:
-            seo_title, seo_description, seo_keywords = seo_result
-        else:
-            logger.warning("SEO metadata timed out for task %s — using topic as fallback", task_id[:8])
-            seo_title, seo_description, seo_keywords = topic[:60], topic[:160], tags or []
-
-        # Stage 4B: Generate media scripts (podcast + video scenes)
-        await _run_stage_with_timeout(
-            _stage_generate_media_scripts(
-                database_service, task_id, title, content_text, result
-            ),
-            "generate_media_scripts", task_id,
-        )
-
-        # Stage 5/6: Capture training data (non-critical — skip on timeout)
-        await _run_stage_with_timeout(
-            _stage_capture_training_data(
-                database_service, task_id, topic, style, tone, target_length, tags,
-                content_text, quality_result, featured_image, result
-            ),
-            "capture_training_data", task_id,
-        )
-
-        # Final: Update task with status and metadata
-        await _run_stage_with_timeout(
-            _stage_finalize_task(
-                database_service, task_id, topic, style, tone, content_text,
-                quality_result, seo_title, seo_description, seo_keywords,
-                category, target_audience, result
-            ),
-            "finalize_task", task_id,
-        )
-
-        audit_log_bg("pipeline_complete", "content_router", {
-            # quality_score is the promoted score that downstream gates read
-            # (matches content_tasks.quality_score). early_eval_score is kept
-            # alongside for diagnostic visibility.
-            "quality_score": result.get("quality_score", quality_result.overall_score),
-            "qa_final_score": result.get("qa_final_score"),
-            "early_eval_score": quality_result.overall_score,
-            "status": result["status"],
-        }, task_id=task_id)
+        except Exception as _exc:
+            logger.debug("[BG-TASK] experiment record_outcome failed: %s", _exc)
 
         logger.info("=" * 80)
-        logger.info("COMPLETE CONTENT GENERATION PIPELINE FINISHED")
+        logger.info("CONTENT GENERATION PIPELINE FINISHED")
         logger.info("=" * 80)
         logger.info("   Task ID: %s", task_id)
         logger.info("   Post ID: %s", result.get('post_id', 'NOT_YET_CREATED'))
-        logger.info(
-            "   Featured Image: %s",
-            result.get('featured_image_url', 'NONE')[:100] if result.get('featured_image_url') else 'NONE',
-        )
-        logger.info("   Quality Score: %.1f/100", quality_result.overall_score)
-        logger.info("   Status: %s", result['status'])
-        logger.info("   Next: Human review & approval")
+        logger.info("   Status: %s", result.get('status', 'unknown'))
+        logger.info("   Template: %s", template_slug)
         logger.info("=" * 80)
-
         return result
 
-    except Exception as e:
-        logger.error("[BG-TASK] Pipeline error for task %s...: %s", task_id[:8], e, exc_info=True)
-        logger.error("[BG-TASK] Detailed traceback:", exc_info=True)
-        audit_log_bg("error", "content_router", {
-            "error": str(e)[:500], "stages_completed": list(result.get("stages", {}).keys()),
-        }, task_id=task_id, severity="error")
+    except Exception as exc:
+        # TemplateRunner raised. Log loud, preserve partial context in
+        # task_metadata so the operator can still review what generated
+        # before the crash, and emit a task.failed webhook so OpenClaw
+        # / Discord notifies downstream consumers.
+        logger.exception(
+            "[BG-TASK] TemplateRunner raised for task %s template=%r: %s",
+            task_id, template_slug, exc,
+        )
 
-        # Update content_task with failure status
-        # 🔑 CRITICAL: Preserve all partially-generated data (content, image, metadata)
-        # so it's available for review/approval workflow
+        # Per poindexter#260: when pipeline_dry_run_mode is on, the
+        # writer chain short-circuits with AllModelsFailedError ("no
+        # attempts recorded") because dry-run intentionally suppresses
+        # model calls. That's expected behaviour, NOT a real failure —
+        # logging it as severity='error' was drowning the 24h error
+        # count (277/277 in one window were dry-run noise) and hiding
+        # actual ollama/db errors. Demote to severity='info' with a
+        # filterable event_type so dashboards/alerts can ignore it.
+        _is_dry_run_halt = False
         try:
-            logger.debug("[BG-TASK] Attempting to update task status to 'failed'...")
-            logger.debug("[BG-TASK] Preserving partial results: %s", list(result.keys()))
+            _dry_raw = site_config.get("pipeline_dry_run_mode", "")
+            _is_dry_run = str(_dry_raw).strip().lower() in ("true", "1", "yes", "on")
+            _err_text = str(exc)
+            _is_dry_run_halt = _is_dry_run and (
+                "no attempts recorded" in _err_text
+                or "AllModelsFailedError" in _err_text
+            )
+        except Exception as _dry_exc:
+            logger.debug("[BG-TASK] dry-run severity-demote check failed: %s", _dry_exc)
 
-            # Build task_metadata with whatever we successfully generated
+        if _is_dry_run_halt:
+            audit_log_bg(
+                "dry_run_halt", "content_router",
+                {
+                    "error": str(exc)[:500],
+                    "stages_completed": list(result.get("stages", {}).keys()),
+                    "reason": "pipeline_dry_run_mode short-circuited the writer chain",
+                },
+                task_id=task_id, severity="info",
+            )
+        else:
+            audit_log_bg(
+                "error", "content_router",
+                {
+                    "error": str(exc)[:500],
+                    "stages_completed": list(result.get("stages", {}).keys()),
+                    "template": template_slug,
+                },
+                task_id=task_id, severity="error",
+            )
+
+        # Preserve all partially-generated data (content, image,
+        # metadata) so it's available for review/approval workflow.
+        try:
             failure_metadata = {
                 "content": result.get("content"),
                 "featured_image_url": result.get("featured_image_url"),
@@ -2582,116 +430,36 @@ async def process_content_generation_task(
                 "style": style,
                 "tone": tone,
                 "quality_score": result.get("quality_score"),
-                "error_stage": str(e)[:200],  # Which stage failed
-                "error_message": str(e),  # Full error for debugging
+                "error_stage": str(exc)[:200],
+                "error_message": str(exc),
                 "stages_completed": result.get("stages", {}),
+                "template_slug": template_slug,
             }
-
-            # Remove None values from metadata
             failure_metadata = {k: v for k, v in failure_metadata.items() if v is not None}
 
             await database_service.update_task(
                 task_id=task_id,
                 updates={
                     "status": "failed",
-                    "error_message": str(e),
-                    "task_metadata": failure_metadata,  # ✅ Preserve all data
+                    "error_message": str(exc),
+                    "task_metadata": failure_metadata,
                 },
             )
-            logger.debug("[BG-TASK] Task status updated to 'failed' with preserved data")
 
-            # Emit webhook so OpenClaw is notified of pipeline failure
             try:
                 await emit_webhook_event(database_service.pool, "task.failed", {
-                    "task_id": task_id, "topic": topic, "error": str(e)[:200],
+                    "task_id": task_id, "topic": topic, "error": str(exc)[:200],
                 })
             except Exception:
-                logger.warning("[WEBHOOK] Failed to emit task.failed event from pipeline", exc_info=True)
+                logger.warning(
+                    "[WEBHOOK] Failed to emit task.failed event from pipeline",
+                    exc_info=True,
+                )
         except Exception as db_error:
-            logger.error("[BG-TASK] Failed to update task status: %s", db_error, exc_info=True)
+            logger.error(
+                "[BG-TASK] Failed to update task status: %s", db_error, exc_info=True,
+            )
 
         result["status"] = "failed"
-        result["error"] = str(e)
+        result["error"] = str(exc)
         return result
-
-
-async def _select_category_for_topic(
-    topic: str, database_service: DatabaseService, requested_category: str | None = None
-) -> str | None:
-    """Select category by requested slug, keyword matching, or default to 'technology'. Returns UUID."""
-    # Priority 1: Use the requested category if valid
-    if requested_category:
-        try:
-            async with database_service.pool.acquire() as conn:
-                cat_id = await conn.fetchval(
-                    "SELECT id FROM categories WHERE slug = $1 OR name ILIKE $1", requested_category
-                )
-            if cat_id:
-                return cat_id
-        except Exception:
-            pass
-
-    topic_lower = topic.lower()
-
-    category_keywords = {
-        "technology": ["ai", "tech", "software", "cloud", "machine learning", "data", "coding", "python", "javascript", "docker", "kubernetes", "api", "database"],
-        "business": ["business", "strategy", "management", "entrepreneur", "growth", "revenue", "marketing", "saas"],
-        "startup": ["startup", "founder", "bootstrapper", "mvp", "launch", "validate", "solo founder", "side project"],
-        "security": ["security", "hack", "owasp", "zero trust", "vulnerability", "auth", "encryption", "secrets"],
-        "engineering": ["engineering", "architecture", "monorepo", "git", "technical debt", "migration", "ci/cd", "testing"],
-        "insights": ["trend", "landscape", "state of", "productivity", "remote work", "future of", "prediction"],
-    }
-
-    # Priority 2: Keyword matching
-    matched_category = "technology"  # Default
-    best_score = 0
-    for category, keywords in category_keywords.items():
-        score = sum(1 for kw in keywords if kw in topic_lower)
-        if score > best_score:
-            best_score = score
-            matched_category = category
-
-    # Get category ID
-    try:
-        async with database_service.pool.acquire() as conn:
-            cat_id = await conn.fetchval(
-                "SELECT id FROM categories WHERE slug = $1", matched_category
-            )
-        return cat_id
-    except Exception as e:
-        logger.error("Error selecting category: %s", e, exc_info=True)
-        return None
-
-
-async def _get_or_create_default_author(database_service: DatabaseService) -> str | None:
-    """Get or create the default 'Poindexter AI' author. Returns UUID."""
-    try:
-        async with database_service.pool.acquire() as conn:
-            # Try to get existing Poindexter AI author
-            author_id = await conn.fetchval(
-                "SELECT id FROM authors WHERE slug = 'poindexter-ai' LIMIT 1"
-            )
-
-            if author_id:
-                return author_id
-
-            # Create if doesn't exist
-            author_id = await conn.fetchval("""
-                INSERT INTO authors (name, slug, email, bio, avatar_url)
-                VALUES ('Poindexter AI', 'poindexter-ai', 'poindexter@glad-labs.ai', 
-                        'AI Content Generation Engine', NULL)
-                ON CONFLICT (slug) DO NOTHING
-                RETURNING id
-                """)
-
-            if author_id:
-                logger.info("Created default author: Poindexter AI (%s)", author_id)
-                return author_id
-
-            # Fallback: return any author
-            fallback_id = await conn.fetchval("SELECT id FROM authors LIMIT 1")
-            return fallback_id
-
-    except Exception as e:
-        logger.error("Error getting/creating default author: %s", e, exc_info=True)
-        return None

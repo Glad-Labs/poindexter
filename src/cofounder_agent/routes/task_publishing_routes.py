@@ -14,24 +14,55 @@ import os
 import re
 import uuid as uuid_lib
 from datetime import datetime, timezone
-from typing import Dict, Optional
+from typing import Any
 from uuid import UUID
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
 from pydantic import BaseModel
 
 from middleware.api_token_auth import verify_api_token
-from routes.task_routes import _check_task_ownership
 from schemas.model_converter import ModelConverter
 from schemas.unified_task_response import UnifiedTaskResponse
 from services.database_service import DatabaseService
 from services.logger_config import get_logger
 from utils.json_encoder import convert_decimals, safe_json_dumps
-from utils.route_utils import get_database_dependency
+from utils.route_utils import get_database_dependency, get_site_config_dependency
+
+# Stable gate name for the legacy `awaiting_approval` HITL flow.
+# Mirrors `routes.approval_routes.LEGACY_APPROVAL_GATE` — kept duplicated
+# rather than imported across route modules so neither route grows a new
+# inter-module dependency. Both must stay in sync; the
+# `content_tasks` view's approval_status / approved_by / human_feedback
+# columns key off this gate value.
+LEGACY_APPROVAL_GATE = "final_approval"
 
 logger = get_logger(__name__)
 
 publishing_router = APIRouter(tags=["Task Publishing"])
+
+
+def _check_task_ownership(task: dict, current_user: Any) -> None:
+    """Ownership check — local copy to avoid circular import.
+
+    `routes.task_routes` imports `publishing_router` from this module (late
+    import at the bottom of task_routes.py). If this module imports
+    `_check_task_ownership` from `task_routes` at the top, Python enters
+    the circular-import trap: test files that `patch("routes.task_
+    publishing_routes._check_task_ownership")` fail with "module 'routes'
+    has no attribute 'task_publishing_routes'" because task_routes gets
+    partially initialized first.
+
+    Kept byte-identical to `task_routes._check_task_ownership` so behaviour
+    stays in lockstep. Moving it to a shared `utils/` module is the cleaner
+    long-term fix (GH#93 has room for it); duplicating here is the minimum
+    surgery to unstick the integration test suite today.
+    """
+    if isinstance(current_user, str):
+        return
+    task_owner = task.get("user_id")
+    request_user = current_user.get("id") if isinstance(current_user, dict) else None
+    if task_owner and request_user and str(task_owner) != str(request_user):
+        raise HTTPException(status_code=403, detail="Access denied")
 
 
 async def _embed_published_post(db_service: DatabaseService, post_dict: dict) -> None:
@@ -41,18 +72,25 @@ async def _embed_published_post(db_service: DatabaseService, post_dict: dict) ->
     and returns silently so the publish flow is never interrupted.
     """
     try:
+        from plugins.registry import get_all_llm_providers
         from services.embedding_service import EmbeddingService
-        from services.ollama_client import OllamaClient
 
         embeddings_db = getattr(db_service, "embeddings", None)
         if not embeddings_db:
             logger.debug("[RAG] Skipping post embedding: embeddings DB not available")
             return
 
-        ollama = OllamaClient()
-        embedding_svc = EmbeddingService(ollama_client=ollama, embeddings_db=embeddings_db)
+        # v2.2b: Provider Protocol instead of concrete OllamaClient.
+        # ``plugin.llm_provider.primary.free`` in app_settings decides
+        # which backend does the embedding without editing this code.
+        providers = {p.name: p for p in get_all_llm_providers()}
+        provider = providers.get("ollama_native")
+        if provider is None:
+            logger.debug("[RAG] Skipping post embedding: ollama_native provider not registered")
+            return
+
+        embedding_svc = EmbeddingService(provider=provider, embeddings_db=embeddings_db)
         await embedding_svc.embed_post(post_dict)
-        await ollama.close()
         logger.info("[RAG] Embedded published post for future RAG: %s", post_dict.get("title", "")[:60])
     except Exception as e:
         logger.warning("[RAG] Failed to embed published post (non-fatal): %s", e)
@@ -170,52 +208,70 @@ async def approve_task(
     reviewer_id: str | None = None,
     featured_image_url: str | None = None,
     image_source: str | None = None,
-    auto_publish: bool = True,
+    auto_publish: bool = False,
+    publish_at: str | None = None,
     token: str = Depends(verify_api_token),
     db_service: DatabaseService = Depends(get_database_dependency),
 ):
     """
     Approve or reject a task for publishing.
 
-    Changes task status from 'awaiting_approval' to 'approved' or 'rejected'.
-    Can include human feedback, image URL, and reviewer information.
-    Publishing is now a SEPARATE step - call /publish endpoint to publish.
+    Changes task status from ``awaiting_approval`` to ``approved`` or
+    ``rejected``. Can include human feedback, image URL, and reviewer
+    information.
+
+    **Approve != Publish.** ``approve`` stages the task; ``/publish`` is a
+    separate explicit step. This matches the operator memory rule
+    ``feedback_approve_does_not_mean_publish`` — picking the best N from
+    ``awaiting_approval`` is staging, NOT publishing. Pass
+    ``auto_publish=true`` explicitly only when you intend a single-step
+    approve-and-ship; default is ``false`` (stage only).
 
     **Parameters:**
     - task_id: Task ID (UUID or numeric ID for backwards compatibility)
-    - approved: Boolean - true to approve, false to reject
+    - approved: Boolean — true to approve, false to reject
     - human_feedback: Optional feedback from reviewer
     - reviewer_id: Optional ID of reviewer
     - featured_image_url: Optional featured image URL for the task
     - image_source: Optional source of image (pexels, sdxl)
-    - auto_publish: Automatically publish after approval (default: true - approve = publish)
+    - auto_publish: Stage-and-ship in one call (default: ``false``).
+      The Telegram/Discord/MCP approval surfaces should leave this off
+      and call ``/publish`` separately.
 
     **Returns:**
-    - Updated task with status 'approved' or 'rejected' (and 'published' if auto_publish=true)
+    - Updated task with status ``approved`` or ``rejected`` (and
+      ``published`` only when ``auto_publish=true`` was passed
+      explicitly).
 
     **Example cURL:**
     ```bash
-    curl -X POST http://localhost:8000/api/tasks/550e8400-e29b-41d4-a716-446655440000/approve \
-      -H "Content-Type: application/json" \
-      -H "Authorization: Bearer YOUR_JWT_TOKEN" \
+    curl -X POST http://localhost:8000/api/tasks/550e8400-e29b-41d4-a716-446655440000/approve \\
+      -H "Content-Type: application/json" \\
+      -H "Authorization: Bearer YOUR_JWT_TOKEN" \\
       -d '{
         "approved": true,
         "human_feedback": "Great content!",
         "reviewer_id": "user123",
-        "featured_image_url": "https://...",
-        "image_source": "pexels",
-        "auto_publish": true
+        "featured_image_url": "https://..."
       }'
     ```
     """
     try:
-        # Accept both UUID and numeric task IDs (backwards compatibility)
+        # Accept UUID, numeric ID, or short prefix (first 6+ chars of UUID) (#176)
         try:
             UUID(task_id)
-        except ValueError as exc:
-            # If not a valid UUID, check if it's a numeric ID (legacy tasks)
-            if not task_id.isdigit():
-                raise HTTPException(status_code=400, detail="Invalid task ID format") from exc
+        except ValueError:
+            if len(task_id) >= 6 and hasattr(db_service, 'pool') and db_service.pool:
+                resolved = await db_service.pool.fetchval(
+                    "SELECT task_id FROM pipeline_tasks WHERE task_id::text LIKE $1 || '%' LIMIT 1",
+                    task_id,
+                )
+                if resolved:
+                    task_id = str(resolved)
+                elif not task_id.isdigit():
+                    raise HTTPException(status_code=400, detail=f"No task found matching prefix '{task_id}'") from None
+            elif not task_id.isdigit():
+                raise HTTPException(status_code=400, detail="Invalid task ID format") from None
 
         # Fetch task
         task = await db_service.get_task(task_id)
@@ -311,11 +367,110 @@ async def approve_task(
             logger.error("Failed to update task status to %s: %s", new_status, e, exc_info=True)
             raise HTTPException(status_code=500, detail="Failed to update task status") from e
 
+        # Record the decision on pipeline_gate_history so `content_tasks`
+        # view's approval_status / approved_by / human_feedback columns
+        # resolve non-NULL. event_kind matches the public column semantic
+        # (`approved` / `rejected`) so the view can read it directly.
+        event_kind = "approved" if approved else "rejected"
+        try:
+            await db_service.pool.execute(
+                """
+                INSERT INTO pipeline_gate_history
+                    (task_id, gate_name, event_kind, feedback, metadata)
+                VALUES ($1, $2, $3, $4, $5::jsonb)
+                """,
+                task_id,
+                LEGACY_APPROVAL_GATE,
+                event_kind,
+                human_feedback,
+                json.dumps(
+                    {
+                        "reviewer": reviewer_id or "operator",
+                        "decision": event_kind,
+                    },
+                    default=str,
+                ),
+            )
+        except Exception as review_err:
+            logger.warning(
+                "[approve_task] pipeline_gate_history write failed for %s: %s",
+                task_id, review_err,
+            )
+
+        # Flip the outcome columns on every model_performance row for this
+        # task so the learning signal has the human verdict attached
+        # (internal tracker Phase 3.A1).
+        try:
+            await db_service.mark_model_performance_outcome(
+                task_id, human_approved=approved,
+            )
+        except Exception as mp_err:
+            logger.debug(
+                "[approve_task] mark_model_performance_outcome failed: %s", mp_err,
+            )
+
         # NOTE: staging_mode is still present in app_settings but no longer
         # gates publish — approval now goes live immediately. The setting is
         # reserved for a future scheduling / release-time-optimization feature
         # that will honor pacing and scheduled slots instead of the previous
         # "create a draft and wait for a second publish step" semantics.
+
+        # Scheduled publish: write publish_at to scheduled_at, skip immediate publish
+        if approved and publish_at:
+            try:
+                from datetime import datetime as _dt
+                _pa = _dt.fromisoformat(publish_at.replace("Z", "+00:00"))
+                await db_service.pool.execute(
+                    "UPDATE pipeline_tasks SET scheduled_at = $1 WHERE task_id = $2::uuid OR id = $3",
+                    _pa, task_id if len(task_id) > 10 else None, int(task_id) if task_id.isdigit() else 0,
+                )
+                logger.info("Scheduled task %s for publish at %s", task_id, _pa.isoformat())
+                auto_publish = False
+            except Exception as e:
+                logger.warning("Failed to parse publish_at '%s': %s — publishing immediately", publish_at, e)
+
+        # When the operator approves without an auto_publish flag AND
+        # without an explicit publish_at slot, stage the post into the
+        # posts table at status='approved' so it becomes eligible for
+        # `poindexter schedule batch` (which queries posts, not
+        # pipeline_tasks). Without this the approve handler left a
+        # pipeline_tasks.status='approved' row with no corresponding
+        # posts row, and schedule batch reported "No eligible posts"
+        # — Matt's 2026-05-26 paper cut. See feedback_approve_does_not_mean_publish.
+        if approved and not auto_publish and not publish_at:
+            logger.info(
+                "Staging approved task %s (approve → posts.status='approved')",
+                task_id,
+            )
+            try:
+                from services.publish_service import publish_post_from_task
+
+                stage_result = await publish_post_from_task(
+                    db_service, task, task_id,
+                    publisher="operator",
+                    trigger_revalidation=False,
+                    queue_social=False,
+                    draft_mode=False,
+                    stage_only=True,
+                    honor_pacing=False,
+                )
+                if stage_result.success:
+                    merged_result["post_id"] = stage_result.post_id
+                    merged_result["post_slug"] = stage_result.post_slug
+                    merged_result["staged"] = True
+                else:
+                    logger.warning(
+                        "[approve_task] stage_only post creation failed for "
+                        "task %s: %s — posts.status='approved' bridge is broken, "
+                        "schedule batch will not see this task",
+                        task_id, stage_result.error,
+                    )
+            except Exception as e:
+                logger.warning(
+                    "[approve_task] stage_only path raised for task %s: %s — "
+                    "posts row was NOT created, schedule batch will not see this",
+                    task_id, e,
+                )
 
         if approved and auto_publish:
             logger.info("Publishing approved task %s (approve → go-live)", task_id)
@@ -334,6 +489,35 @@ async def approve_task(
                     merged_result["post_id"] = pub_result.post_id
                     merged_result["post_slug"] = pub_result.post_slug
                     merged_result["published_url"] = pub_result.published_url
+                    # Record the distribution so `content_tasks` view's
+                    # post_id / post_slug / published_at columns resolve
+                    # non-NULL. The view pulls from pipeline_distributions
+                    # where REDACTED.
+                    try:
+                        from services.pipeline_db import PipelineDB
+                        await PipelineDB(db_service.pool).add_distribution(
+                            task_id=task_id,
+                            REDACTED,
+                            post_id=pub_result.post_id,
+                            post_slug=pub_result.post_slug,
+                            external_url=pub_result.published_url,
+                            status="published",
+                        )
+                    except Exception as dist_err:
+                        logger.warning(
+                            "[approve_task] pipeline_distributions write failed for %s: %s",
+                            task_id, dist_err,
+                        )
+                    # Mark model_performance rows as published (internal tracker Phase 3.A1).
+                    try:
+                        await db_service.mark_model_performance_outcome(
+                            task_id, post_published=True,
+                        )
+                    except Exception as mp_err:
+                        logger.debug(
+                            "[approve_task] mark_model_performance_outcome publish flip failed: %s",
+                            mp_err,
+                        )
                 else:
                     logger.warning(
                         "[approve_task] Publish failed: %s", pub_result.error
@@ -417,13 +601,21 @@ async def publish_task(
     ```
     """
     try:
-        # Accept both UUID and numeric task IDs (backwards compatibility)
+        # Accept UUID, numeric ID, or short prefix (first 6+ chars of UUID) (#176)
         try:
             UUID(task_id)
-        except ValueError as exc:
-            # If not a valid UUID, check if it's a numeric ID (legacy tasks)
-            if not task_id.isdigit():
-                raise HTTPException(status_code=400, detail="Invalid task ID format") from exc
+        except ValueError:
+            if len(task_id) >= 6 and hasattr(db_service, 'pool') and db_service.pool:
+                resolved = await db_service.pool.fetchval(
+                    "SELECT task_id FROM pipeline_tasks WHERE task_id::text LIKE $1 || '%' LIMIT 1",
+                    task_id,
+                )
+                if resolved:
+                    task_id = str(resolved)
+                elif not task_id.isdigit():
+                    raise HTTPException(status_code=400, detail=f"No task found matching prefix '{task_id}'") from None
+            elif not task_id.isdigit():
+                raise HTTPException(status_code=400, detail="Invalid task ID format") from None
 
         # Fetch task
         task = await db_service.get_task(task_id)
@@ -459,6 +651,24 @@ async def publish_task(
             logger.error("[publish_task] Post creation failed: %s", pub_result.error)
             # Task stays in approved state — don't fail the request entirely
             # but warn about the issue
+        else:
+            # Record the distribution so `content_tasks` view resolves
+            # post_id / post_slug / published_at non-NULL.
+            try:
+                from services.pipeline_db import PipelineDB
+                await PipelineDB(db_service.pool).add_distribution(
+                    task_id=task_id,
+                    REDACTED,
+                    post_id=pub_result.post_id,
+                    post_slug=pub_result.post_slug,
+                    external_url=pub_result.published_url,
+                    status="published",
+                )
+            except Exception as dist_err:
+                logger.warning(
+                    "[publish_task] pipeline_distributions write failed for %s: %s",
+                    task_id, dist_err,
+                )
 
         # Fetch updated task
         updated_task = await db_service.get_task(task_id)
@@ -508,6 +718,7 @@ async def go_live(
     post_id: str,
     token: str = Depends(verify_api_token),
     db_service: DatabaseService = Depends(get_database_dependency),
+    site_config_dep = Depends(get_site_config_dependency),
 ):
     """Promote a draft post to published status. Triggers RSS, social, revalidation."""
     pool = getattr(db_service, "cloud_pool", None) or db_service.pool
@@ -521,25 +732,51 @@ async def go_live(
     if row["status"] != "draft":
         raise HTTPException(status_code=400, detail=f"Post is '{row['status']}', not 'draft'")
 
-    # Promote to published
+    # Promote to published — and sync any linked pipeline_tasks row in
+    # the same transaction. Drafts may not have come from a pipeline
+    # task (admin-uploaded), so the metadata->>'pipeline_task_id' seam
+    # may be NULL — the sync UPDATE simply matches no rows in that
+    # case. When the seam IS present (post originated in the pipeline
+    # and was hand-routed through /go-live), the task gets promoted to
+    # 'published' alongside the post, keeping `poindexter tasks list`
+    # consistent.
     from datetime import datetime, timezone
-    await pool.execute(
-        """UPDATE posts SET status = 'published', published_at = $1, preview_token = NULL
-           WHERE id::text = $2""",
-        datetime.now(timezone.utc), post_id,
-    )
+    async with pool.acquire() as _conn:
+        async with _conn.transaction():
+            await _conn.execute(
+                """UPDATE posts SET status = 'published', published_at = $1, preview_token = NULL
+                   WHERE id::text = $2""",
+                datetime.now(timezone.utc), post_id,
+            )
+            await _conn.execute(
+                """
+                UPDATE pipeline_tasks pt
+                   SET status = 'published',
+                       updated_at = NOW()
+                  FROM posts p
+                 WHERE p.id::text = $1
+                   AND p.metadata ->> 'pipeline_task_id' = pt.task_id
+                   AND pt.status IN ('approved', 'scheduled')
+                """,
+                post_id,
+            )
 
-    # Trigger ISR revalidation on the public site so Vercel busts its cache
-    # for the post page, the home page, the archive, and the /posts index.
+    # Trigger ISR revalidation on the public site so Vercel busts its cache.
+    # Glad-Labs/poindexter#327: routed through the shared helper in
+    # services.revalidation_service so this admin path picks up the
+    # same canonical paths/tags + async get_secret() resolution as
+    # publish_service.publish_post_from_task. Previously this endpoint
+    # bypassed publish_service entirely (direct UPDATE posts SET
+    # status='published') and silently relied on its own copy-paste
+    # revalidation block — when the resolution chain drifted, posts
+    # went live in the DB but stuck on the 5-minute ISR window.
     try:
-        from routes.revalidate_routes import trigger_nextjs_revalidation
-        reval_ok = await trigger_nextjs_revalidation([
-            f"/posts/{row['slug']}",
-            "/",
-            "/archive",
-            "/archive/1",
-            "/posts",
-        ])
+        from services.revalidation_service import trigger_isr_revalidate
+        reval_ok = await trigger_isr_revalidate(
+            row["slug"],
+            paths=["/archive/1"],  # legacy paginated index, not in canonical set
+            site_config=site_config_dep,
+        )
         if reval_ok:
             logger.info("[GO-LIVE] ISR revalidation triggered for %s", row["slug"])
         else:
@@ -550,15 +787,14 @@ async def go_live(
     # Queue social/podcast/video (they check for existing files)
     if _should_run_post_publish_hooks():
         try:
-            from services.site_config import site_config as _sc
-            from services.task_executor import _notify_openclaw
-            _site_url = _sc.require("site_url")
-            await _notify_openclaw(
+            from services.integrations.operator_notify import notify_operator
+            _site_url = site_config_dep.require("site_url")
+            await notify_operator(
                 f"🚀 Published: \"{row['title']}\"\n{_site_url}/posts/{row['slug']}",
                 critical=True,
             )
         except Exception:
-            logger.warning("[GO-LIVE] Openclaw notification failed (non-fatal)", exc_info=True)
+            logger.warning("[GO-LIVE] Operator notification failed (non-fatal)", exc_info=True)
 
     logger.info("[GO-LIVE] Post %s promoted to published: %s", post_id, row["slug"])
     return {
@@ -597,13 +833,21 @@ async def reject_task(
     ```
     """
     try:
-        # Accept both UUID and numeric task IDs (backwards compatibility)
+        # Accept UUID, numeric ID, or short prefix (first 6+ chars of UUID) (#176)
         try:
             UUID(task_id)
-        except ValueError as exc:
-            # If not a valid UUID, check if it's a numeric ID (legacy tasks)
-            if not task_id.isdigit():
-                raise HTTPException(status_code=400, detail="Invalid task ID format") from exc
+        except ValueError:
+            if len(task_id) >= 6 and hasattr(db_service, 'pool') and db_service.pool:
+                resolved = await db_service.pool.fetchval(
+                    "SELECT task_id FROM pipeline_tasks WHERE task_id::text LIKE $1 || '%' LIMIT 1",
+                    task_id,
+                )
+                if resolved:
+                    task_id = str(resolved)
+                elif not task_id.isdigit():
+                    raise HTTPException(status_code=400, detail=f"No task found matching prefix '{task_id}'") from None
+            elif not task_id.isdigit():
+                raise HTTPException(status_code=400, detail="Invalid task ID format") from None
 
         # Fetch task
         task = await db_service.get_task(task_id)
@@ -632,6 +876,27 @@ async def reject_task(
         await db_service.update_task_status(
             task_id, "rejected", result=json.dumps({"metadata": reject_metadata})
         )
+
+        # Record the rejection on pipeline_gate_history so `content_tasks`
+        # view's approval_status / approved_by columns resolve non-NULL.
+        try:
+            await db_service.pool.execute(
+                """
+                INSERT INTO pipeline_gate_history
+                    (task_id, gate_name, event_kind, feedback, metadata)
+                VALUES ($1, $2, $3, $4, $5::jsonb)
+                """,
+                task_id,
+                LEGACY_APPROVAL_GATE,
+                "rejected",
+                None,
+                json.dumps({"reviewer": "operator", "decision": "rejected"}, default=str),
+            )
+        except Exception as review_err:
+            logger.warning(
+                "[reject_task] pipeline_gate_history write failed for %s: %s",
+                task_id, review_err,
+            )
 
         # Fetch updated task
         updated_task = await db_service.get_task(task_id)
@@ -668,6 +933,7 @@ async def generate_task_image(
     request: GenerateImageRequest,
     token: str = Depends(verify_api_token),
     db_service: DatabaseService = Depends(get_database_dependency),
+    site_config_dep = Depends(get_site_config_dependency),
 ) -> dict[str, str]:
     """
     Generate or fetch an image for a task using Pexels or SDXL.
@@ -713,8 +979,7 @@ async def generate_task_image(
             try:
                 import aiohttp
 
-                from services.site_config import site_config as _sc
-                pexels_key = _sc.get("pexels_api_key")
+                pexels_key = site_config_dep.get("pexels_api_key")
                 if not pexels_key:
                     raise HTTPException(status_code=400, detail="Pexels API key not configured")
 
@@ -731,9 +996,12 @@ async def generate_task_image(
                 else:
                     logger.info("   - No current image")
 
+                _pex_base = site_config_dep.get(
+                    "pexels_api_base", "https://api.pexels.com/v1",
+                ).rstrip("/")
                 async with aiohttp.ClientSession() as session:
                     async with session.get(
-                        "https://api.pexels.com/v1/search",
+                        f"{_pex_base}/search",
                         params={
                             "query": search_query,
                             "per_page": 50,  # Get more results for better variety
@@ -818,7 +1086,7 @@ async def generate_task_image(
                                         # Store image URL and metadata in task for persistence
                                         # Track this image URL in recent_image_urls for future filtering
                                         updated_recent_urls = (
-                                            recently_used + [image_url]
+                                            [*recently_used, image_url]
                                             if recently_used
                                             else [image_url]
                                         )
@@ -843,7 +1111,7 @@ async def generate_task_image(
                                 logger.error(
                                     "Failed to parse Pexels response JSON: %s", je, exc_info=True
                                 )
-                                raise ValueError(f"Invalid JSON from Pexels API: {str(je)}") from je
+                                raise ValueError(f"Invalid JSON from Pexels API: {je!s}") from je
                         elif resp.status == 429:
                             logger.warning("Pexels rate limit exceeded")
                             raise HTTPException(
@@ -904,7 +1172,6 @@ async def generate_task_image(
                     output_path=output_path,
                     num_inference_steps=50,  # Good quality/speed balance
                     guidance_scale=7.5,
-                    high_quality=False,
                     task_id=task_id,
                 )
 

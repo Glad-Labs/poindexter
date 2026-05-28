@@ -6,7 +6,7 @@ Using pure asyncpg for non-blocking database access.
 """
 
 from datetime import datetime, timezone
-from typing import Any, Dict, Optional
+from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse
@@ -15,7 +15,7 @@ from middleware.api_token_auth import verify_api_token, verify_api_token_optiona
 from services.logger_config import get_logger
 from utils.error_handler import handle_route_error
 from utils.rate_limiter import limiter
-from utils.route_utils import get_database_dependency
+from utils.route_utils import get_database_dependency, get_site_config_dependency
 
 logger = get_logger(__name__)
 router = APIRouter(tags=["cms"])
@@ -42,6 +42,13 @@ def convert_markdown_to_html(markdown_content: str) -> str:
     """Convert markdown content to HTML. Falls back to raw content on error.
 
     Content is stored as markdown in the DB; converted to HTML on read.
+
+    Historical bug (#198 follow-up): this function used to early-return
+    when content started with `<`, assuming the whole thing was already
+    HTML. That broke posts with a leading `<img>` tag followed by
+    markdown — they shipped raw `##` and `**` markers to the frontend.
+    The markdown library passes HTML through unmodified, so we can
+    safely convert mixed content.
     """
     if not markdown_content:
         return ""
@@ -49,9 +56,16 @@ def convert_markdown_to_html(markdown_content: str) -> str:
     try:
         import markdown as md
 
-        # If content already looks like HTML (starts with a tag), return as-is
         stripped = markdown_content.strip()
-        if stripped.startswith("<") and not stripped.startswith("<!["):
+
+        # Only skip conversion if the content has NO markdown markers —
+        # i.e. it's pure HTML / plain text. If markdown is present
+        # anywhere, convert the whole thing; python-markdown passes
+        # existing HTML tags through unchanged.
+        _has_markdown = bool(
+            _MARKDOWN_MARKER_RE.search(stripped)
+        )
+        if stripped.startswith("<") and not _has_markdown:
             return markdown_content
 
         html = md.markdown(
@@ -65,34 +79,57 @@ def convert_markdown_to_html(markdown_content: str) -> str:
         return markdown_content
 
 
+# Cheap heuristic: look for any of `##` headers, `**bold**`, fenced code
+# blocks, markdown links, or list bullets. Much faster than a full parse
+# and good enough to gate the HTML-passthrough shortcut.
+_MARKDOWN_MARKER_RE = __import__("re").compile(
+    r"(?m)"  # multiline
+    r"(?:"
+    r"^\#{1,6}\s"              # headers
+    r"|\*\*[^*\n]{1,200}\*\*"   # bold
+    r"|```"                     # code fence
+    r"|^\s*[-*+]\s+\w"          # bulleted list
+    r"|\[[^\]]+\]\([^)]+\)"    # markdown link
+    r")"
+)
+
+
+_STRIP_MD_RE = __import__("re").compile(
+    r"\*{1,3}|_{1,3}"           # bold/italic markers
+    r"|!\[[^\]]*\]\([^)]*\)"    # images
+    r"|\[[^\]]*\]\([^)]*\)"     # links → keeps anchor text below
+    r"|```[^`]*```"             # fenced code blocks
+    r"|`[^`]+`"                 # inline code
+    r"|^\s*>+\s?"               # blockquotes
+    r"|^\s*[-*+]\s"             # list markers
+    r"|^\#{1,6}\s"              # headers
+)
+
+_LINK_TEXT_RE = __import__("re").compile(r"\[([^\]]+)\]\([^)]*\)")
+
+
 def generate_excerpt_from_content(content: str, length: int = 200) -> str:
-    """Generate an excerpt from markdown content, preserving basic formatting."""
+    """Generate a plain-text excerpt from markdown content."""
     if not content:
         return ""
 
-    # Remove markdown headers and get meaningful paragraphs
     lines = content.split("\n")
     excerpt_parts = []
 
     for line in lines:
-        # Skip empty lines and markdown headers
         if not line.strip() or line.startswith("#"):
             continue
 
-        # Keep line as-is to preserve **bold**, *italic* formatting
-        # Only remove problematic markdown syntax
-        cleaned = line.replace("[", "").replace("]", "").replace("(", "").replace(")", "")
-        cleaned = cleaned.replace("`", "").replace("~", "")
+        cleaned = _LINK_TEXT_RE.sub(r"\1", line)
+        cleaned = _STRIP_MD_RE.sub("", cleaned).strip()
 
-        if cleaned.strip():
-            excerpt_parts.append(cleaned.strip())
+        if cleaned:
+            excerpt_parts.append(cleaned)
 
-        # Stop when we have enough content
         if len(" ".join(excerpt_parts)) >= length:
             break
 
     excerpt = " ".join(excerpt_parts)[:length].strip()
-    # Add ellipsis if truncated (before markdown closes)
     if len(" ".join(excerpt_parts)) > length:
         excerpt = excerpt.rsplit(" ", 1)[0] + "..."
 
@@ -184,7 +221,7 @@ async def list_posts(
                 {where_sql}
                 ORDER BY COALESCE(published_at, created_at) DESC NULLS LAST
                 LIMIT ${len(params) - 1} OFFSET ${len(params)}
-            """
+            """  # nosec B608  # where_sql is "" or " WHERE status = 'published'" (literal, line 207); LIMIT/OFFSET use $N placeholders, values via $N params
 
             rows = await conn.fetch(query, *params)
             total = rows[0]["total_count"] if rows else 0
@@ -217,11 +254,14 @@ async def list_posts(
                 "limit": limit,
             }
     except Exception as e:
-        raise await handle_route_error(e, "list_posts", logger)
+        raise await handle_route_error(e, "list_posts", logger) from e
 
 
 @router.get("/api/posts/preview/{preview_token}")
-async def preview_post(preview_token: str):
+async def preview_post(
+    preview_token: str,
+    site_config_dep = Depends(get_site_config_dependency),
+):
     """
     Preview a draft post using a secret token. No auth required — the token IS the auth.
     Used for mobile preview before publishing.
@@ -256,22 +296,28 @@ async def preview_post(preview_token: str):
                 post["has_podcast"] = (PODCAST_DIR / f"{post_id}.mp3").exists()
                 post["has_video"] = (VIDEO_DIR / f"{post_id}.mp4").exists()
                 post["is_preview"] = True
-                # Include direct media URLs for preview players
-                from services.site_config import site_config as _sc
-                _r2_url = _sc.get("r2_public_url", "https://pub-1432fdefa18e47ad98f213a8a2bf14d5.r2.dev")
-                if post["has_podcast"]:
-                    post["podcast_url"] = f"{_r2_url}/podcast/{post_id}.mp3"
-                if post["has_video"]:
-                    post["video_url"] = f"{_r2_url}/video/{post_id}.mp4"
+                # Include direct media URLs for preview players. 2026-05-12
+                # (poindexter#485): removed the hardcoded R2 bucket fallback —
+                # when r2_public_url isn't configured, omit the URLs so the
+                # preview UI just hides the media section rather than serving
+                # broken links to Matt's bucket.
+                _r2_url = (site_config_dep.get("r2_public_url", "") or "").rstrip("/")
+                if _r2_url:
+                    if post["has_podcast"]:
+                        post["podcast_url"] = f"{_r2_url}/podcast/{post_id}.mp3"
+                    if post["has_video"]:
+                        post["video_url"] = f"{_r2_url}/video/{post_id}.mp4"
 
                 return post
 
             # No post row yet — check content_tasks (pre-approval preview)
+            # Use COALESCE(title, topic) so the generated canonical title
+            # is preferred over the raw topic string.
             task_row = await conn.fetchrow(
                 """
-                SELECT task_id, topic AS title, content, excerpt, featured_image_url,
-                       seo_title, seo_description, seo_keywords, category, quality_score,
-                       status, created_at, updated_at, metadata
+                SELECT task_id, COALESCE(title, topic) AS title, content, excerpt,
+                       featured_image_url, seo_title, seo_description, seo_keywords,
+                       category, quality_score, status, created_at, updated_at, metadata
                 FROM content_tasks
                 WHERE metadata->>'preview_token' = $1
                 """,
@@ -298,7 +344,7 @@ async def preview_post(preview_token: str):
         raise
     except Exception as e:
         logger.error("Preview fetch error: %s", e, exc_info=True)
-        raise HTTPException(status_code=500, detail="Failed to fetch preview")
+        raise HTTPException(status_code=500, detail="Failed to fetch preview") from e
 
 
 @router.get("/preview/{preview_token}", response_class=Response)
@@ -321,16 +367,28 @@ async def preview_post_html(preview_token: str):
         import json as _json
         post = _json.loads(post.body)
 
-    title = post.get("title", "Untitled")
-    content = post.get("content", "")
-    status = post.get("status", "unknown")
-    quality = post.get("quality_score", "?")
-    excerpt = post.get("excerpt", "")
-    featured_img = post.get("featured_image_url", "")
+    # dict.get(key, default) returns None when the key exists with a None value,
+    # so coerce to fallback strings explicitly with `or` before any string ops.
+    title = post.get("title") or "Untitled"
+    content = post.get("content") or ""
+    status = post.get("status") or "unknown"
+    quality = post.get("quality_score") if post.get("quality_score") is not None else "?"
+    excerpt = post.get("excerpt") or ""
+    from html import escape as _esc
+    featured_img = _esc(post.get("featured_image_url") or "")
     has_podcast = post.get("has_podcast", False)
     has_video = post.get("has_video", False)
-    podcast_url = post.get("podcast_url", "")
-    video_url = post.get("video_url", "")
+    podcast_url = _esc(post.get("podcast_url") or "")
+    video_url = _esc(post.get("video_url") or "")
+    safe_title = _esc(title)
+    # 2026-05-12 security audit P0 #6: title/excerpt/status are operator-
+    # facing strings derived from LLM output (via research_service) which
+    # an attacker-controlled web page could poison through a prompt-
+    # injection vector. They flowed into the HTML body raw pre-fix.
+    # Escape them explicitly before any string interpolation below.
+    safe_excerpt = _esc(excerpt)
+    safe_status = _esc(status)
+    safe_quality = _esc(str(quality))
 
     # Build podcast/video players
     media_html = ""
@@ -341,7 +399,7 @@ async def preview_post_html(preview_token: str):
 
     img_html = ""
     if featured_img:
-        img_html = f'<img src="{featured_img}" style="width:100%;border-radius:12px;margin:16px 0" alt="{title}">'
+        img_html = f'<img src="{featured_img}" style="width:100%;border-radius:12px;margin:16px 0" alt="{safe_title}">'
 
     # Clean up preview content — strip the same junk the publish pipeline removes
     import re as _clean_re
@@ -370,7 +428,7 @@ async def preview_post_html(preview_token: str):
 <html><head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="robots" content="noindex,nofollow">
-<title>[PREVIEW] {title}</title>
+<title>[PREVIEW] {safe_title}</title>
 <style>
 body{{font-family:-apple-system,system-ui,sans-serif;background:#0f172a;color:#cbd5e1;margin:0;padding:0}}
 .banner{{background:#f59e0b;color:#000;text-align:center;padding:8px;font-weight:bold;font-size:13px;position:sticky;top:0;z-index:50}}
@@ -397,14 +455,14 @@ article img{{max-width:100%;height:auto;aspect-ratio:auto;border-radius:8px;marg
 .approve{{margin:24px 0;padding:16px;background:#1e293b;border-radius:12px;text-align:center}}
 .approve a{{display:inline-block;padding:12px 32px;background:#22c55e;color:#000;text-decoration:none;border-radius:8px;font-weight:bold;font-size:16px}}
 </style></head><body>
-<div class="banner">PREVIEW MODE<small>{status.upper()} | Q: {quality}</small></div>
+<div class="banner">PREVIEW MODE<small>{safe_status.upper()} | Q: {safe_quality}</small></div>
 <div class="container">
 {img_html}
-<h1>{title}</h1>
-{"<p class='excerpt'>" + excerpt + "</p>" if excerpt else ""}
+<h1>{safe_title}</h1>
+{"<p class='excerpt'>" + safe_excerpt + "</p>" if excerpt else ""}
 <div class="badges">
-<span class="badge-status">{status.upper()}</span>
-<span class="badge-quality">Quality: {quality}</span>
+<span class="badge-status">{safe_status.upper()}</span>
+<span class="badge-quality">Quality: {safe_quality}</span>
 {"<span class='badge-podcast'>Podcast Ready</span>" if has_podcast else ""}
 {"<span class='badge-video'>Video Ready</span>" if has_video else ""}
 </div>
@@ -412,7 +470,35 @@ article img{{max-width:100%;height:auto;aspect-ratio:auto;border-radius:8px;marg
 <article>{content}</article>
 </div></body></html>"""
 
-    return Response(content=html, media_type="text/html; charset=utf-8")
+    # 2026-05-12 security audit P0 #6: strict Content-Security-Policy
+    # blocks every script execution path even if an attacker manages
+    # to inject markup through the markdown body (the LLM writer reads
+    # from web research and could echo back attacker-controlled
+    # `<script>` tags). The preview page doesn't need any JS, so the
+    # policy can be aggressively narrow: no scripts at all (no
+    # 'unsafe-inline' or 'unsafe-eval'), no fonts, no XHR. Style stays
+    # inline-allowed because the page CSS lives in a <style> block.
+    csp = (
+        "default-src 'none'; "
+        "style-src 'unsafe-inline'; "
+        "img-src https: data:; "
+        "media-src https: blob:; "
+        "base-uri 'none'; "
+        "form-action 'none'; "
+        "frame-ancestors 'none'"
+    )
+    return Response(
+        content=html,
+        media_type="text/html; charset=utf-8",
+        headers={
+            "Content-Security-Policy": csp,
+            "X-Content-Type-Options": "nosniff",
+            "Referrer-Policy": "no-referrer",
+            # No-cache so a rotated/revoked preview token doesn't sit
+            # in a CDN edge after the operator burns it.
+            "Cache-Control": "private, no-cache, no-store, must-revalidate",
+        },
+    )
 
 
 @router.get("/api/posts/search")
@@ -473,7 +559,7 @@ async def search_posts(
                 "limit": limit,
             }
     except Exception as e:
-        raise await handle_route_error(e, "search_posts", logger)
+        raise await handle_route_error(e, "search_posts", logger) from e
 
 
 @router.get("/api/posts/{slug}")
@@ -492,7 +578,7 @@ async def get_post_by_slug(
             # Get post
             post_row = await conn.fetchrow(
                 """
-                SELECT id, title, slug, content, excerpt, featured_image_url, cover_image_url, 
+                SELECT id, title, slug, content, excerpt, featured_image_url, cover_image_url,
                        category_id, published_at, created_at, updated_at,
                        seo_title, seo_description, seo_keywords, status, author_id
                 FROM posts
@@ -539,7 +625,7 @@ async def get_post_by_slug(
             except Exception as tag_error:
                 # If tags table doesn't exist or query fails, just return empty tags
                 logger.warning(
-                    f"Could not fetch tags for post {post_id}: {str(tag_error)}", exc_info=True
+                    f"Could not fetch tags for post {post_id}: {tag_error!s}", exc_info=True
                 )
                 tags = []
 
@@ -567,7 +653,7 @@ async def get_post_by_slug(
     except HTTPException:
         raise
     except Exception as e:
-        raise await handle_route_error(e, "get_post_by_slug", logger)
+        raise await handle_route_error(e, "get_post_by_slug", logger) from e
 
 
 @router.patch("/api/posts/{post_id}")
@@ -650,8 +736,8 @@ async def update_post(
 
         set_parts = []
         params = []
-        for i, (col, val) in enumerate(filtered.items(), 1):
-            col = SQLIdentifierValidator.safe_identifier(col, "column")
+        for i, (raw_col, val) in enumerate(filtered.items(), 1):
+            col = SQLIdentifierValidator.safe_identifier(raw_col, "column")
             set_parts.append(f"{col} = ${i}")
             params.append(val)
         params.append(post_id)
@@ -660,7 +746,7 @@ async def update_post(
         pool = await get_db_pool()
         async with pool.acquire() as conn:
             result = await conn.execute(
-                f"UPDATE posts SET {set_clause}, updated_at = NOW() WHERE id = ${len(params)}",
+                f"UPDATE posts SET {set_clause}, updated_at = NOW() WHERE id = ${len(params)}",  # nosec B608  # set_clause built from `allowed` allowlist (line 637) + SQLIdentifierValidator.safe_identifier (line 702); values use $N params
                 *params,
             )
             if result == "UPDATE 0":
@@ -669,7 +755,7 @@ async def update_post(
     except HTTPException:
         raise
     except Exception as e:
-        raise await handle_route_error(e, "update_post", logger)
+        raise await handle_route_error(e, "update_post", logger) from e
 
 
 @router.delete("/api/posts/{post_id}", status_code=204)
@@ -687,7 +773,7 @@ async def delete_post(
     except HTTPException:
         raise
     except Exception as e:
-        raise await handle_route_error(e, "delete_post", logger)
+        raise await handle_route_error(e, "delete_post", logger) from e
 
 
 # ============================================================================
@@ -726,7 +812,7 @@ async def list_categories(
             categories = all_categories[offset : offset + limit]
             return {"categories": categories, "total": total, "offset": offset, "limit": limit}
     except Exception as e:
-        raise await handle_route_error(e, "list_categories", logger)
+        raise await handle_route_error(e, "list_categories", logger) from e
 
 
 @router.get("/api/categories/{slug}")
@@ -764,7 +850,7 @@ async def get_category_by_slug(request: Request, slug: str) -> dict[str, Any]:
     except HTTPException:
         raise
     except Exception as e:
-        raise await handle_route_error(e, "get_category_by_slug", logger)
+        raise await handle_route_error(e, "get_category_by_slug", logger) from e
 
 
 # ============================================================================
@@ -803,7 +889,7 @@ async def list_tags(
             tags = all_tags[offset : offset + limit]
             return {"tags": tags, "total": total, "offset": offset, "limit": limit}
     except Exception as e:
-        raise await handle_route_error(e, "list_tags", logger)
+        raise await handle_route_error(e, "list_tags", logger) from e
 
 
 # ============================================================================
@@ -818,7 +904,15 @@ async def track_page_view(request: Request) -> JSONResponse:
 
     Body: {"path": "/posts/slug-here", "slug": "slug-here", "referrer": "..."}
     Returns: 204 No Content
+
+    Also writes a ``page_view_received`` row to ``audit_log`` so silent
+    beacon failure surfaces in Grafana: if the audit-event rate falls to
+    zero while Cloudflare reports real traffic, the beacon path has
+    broken somewhere between the browser and this endpoint. This is the
+    drift detector for the silent-since-2026-04-09 regression.
     """
+    import json as _json
+
     try:
         body = await request.json()
         path = body.get("path", "")[:500]
@@ -843,6 +937,26 @@ async def track_page_view(request: Request) -> JSONResponse:
                     "UPDATE posts SET view_count = COALESCE(view_count, 0) + 1 WHERE slug = $1",
                     slug,
                 )
+
+        # Drift detector — append to audit_log so Grafana can chart beacon
+        # rate. A flatline here while Cloudflare shows traffic means the
+        # beacon path has regressed (the 2026-04-09 silent-failure mode).
+        # Wrapped in its own try/except — never let the drift signal break
+        # the beacon itself.
+        try:
+            async with pool.acquire() as conn:
+                await conn.execute(
+                    """
+                    INSERT INTO audit_log (event_type, source, details, severity)
+                    VALUES ($1, $2, $3::jsonb, $4)
+                    """,
+                    "page_view_received",
+                    "track_page_view",
+                    _json.dumps({"path": path, "slug": slug, "has_referrer": bool(referrer)}),
+                    "info",
+                )
+        except Exception:
+            logger.debug("[TRACK_VIEW] audit_log drift-row insert failed (non-fatal)", exc_info=True)
     except Exception:
         logger.warning("[TRACK_VIEW] Page view tracking failed (non-fatal)", exc_info=True)
 
@@ -915,4 +1029,4 @@ async def rebuild_static_export(db_service=Depends(get_database_dependency)):
         return JSONResponse(content=result, status_code=status_code)
     except Exception as e:
         logger.error("[STATIC_EXPORT] Rebuild failed: %s", e, exc_info=True)
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail=str(e)) from e

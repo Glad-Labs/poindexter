@@ -1,10 +1,31 @@
 """Tests for sentry_integration service."""
 
-from unittest.mock import AsyncMock, MagicMock, patch
+from importlib.util import find_spec
+from unittest.mock import MagicMock, patch
 
 import pytest
 
+_has_sentry = find_spec("sentry_sdk") is not None
 
+
+def _stub_site_config(values: dict | None = None) -> MagicMock:
+    """Build a SiteConfig stub that responds to ``.get(key, default)``.
+
+    Mirrors the DI seam introduced in Phase H — sentry_integration no
+    longer reaches for the deprecated module-level singleton, so tests
+    inject a per-test stub instead of patching env vars.
+    """
+    cfg = MagicMock()
+    data = values or {}
+
+    def _get(key, default=""):
+        return data.get(key, default)
+
+    cfg.get = _get
+    return cfg
+
+
+@pytest.mark.skipif(not _has_sentry, reason="sentry-sdk not installed")
 class TestSentryIntegration:
     """Tests for the SentryIntegration class."""
 
@@ -15,26 +36,38 @@ class TestSentryIntegration:
         SentryIntegration._initialized = False
         SentryIntegration._sentry_enabled = False
 
+    def test_initialize_no_site_config_returns_false(self):
+        """Without a DI'd SiteConfig the integration must skip cleanly."""
+        from services.sentry_integration import SentryIntegration
+
+        app = MagicMock()
+        result = SentryIntegration.initialize(app)
+        assert result is False
+        assert SentryIntegration._initialized is False
+        assert SentryIntegration._sentry_enabled is False
+
     def test_initialize_no_dsn_returns_false(self):
         from services.sentry_integration import SentryIntegration
 
         app = MagicMock()
-        with patch.dict("os.environ", {"SENTRY_DSN": ""}, clear=False):
-            result = SentryIntegration.initialize(app)
+        cfg = _stub_site_config({"sentry_dsn": ""})
+        result = SentryIntegration.initialize(app, cfg)
         assert result is False
-        assert SentryIntegration._initialized is True
+        # _initialized intentionally stays False on the no-DSN path so the
+        # lifespan re-init (after site_config loads) can retry once the DSN
+        # is actually configured.
+        assert SentryIntegration._initialized is False
         assert SentryIntegration._sentry_enabled is False
 
-    def test_initialize_disabled_via_env(self):
+    def test_initialize_disabled_via_setting(self):
         from services.sentry_integration import SentryIntegration
 
         app = MagicMock()
-        with patch.dict(
-            "os.environ",
-            {"SENTRY_DSN": "https://key@sentry.io/123", "SENTRY_ENABLED": "false"},
-            clear=False,
-        ):
-            result = SentryIntegration.initialize(app)
+        cfg = _stub_site_config({
+            "sentry_dsn": "https://key@sentry.io/123",
+            "sentry_enabled": "false",
+        })
+        result = SentryIntegration.initialize(app, cfg)
         assert result is False
         assert SentryIntegration._sentry_enabled is False
 
@@ -44,19 +77,57 @@ class TestSentryIntegration:
         from services.sentry_integration import SentryIntegration
 
         app = MagicMock()
-        with patch.dict(
-            "os.environ",
-            {
-                "SENTRY_DSN": "https://key@sentry.io/123",
-                "SENTRY_ENABLED": "true",
-                "ENVIRONMENT": "production",
-            },
-            clear=False,
-        ):
-            result = SentryIntegration.initialize(app)
+        cfg = _stub_site_config({
+            "sentry_dsn": "https://key@sentry.io/123",
+            "sentry_enabled": "true",
+            "environment": "production",
+        })
+        result = SentryIntegration.initialize(app, cfg)
         assert result is True
         assert SentryIntegration._sentry_enabled is True
         mock_sentry.init.assert_called_once()
+
+    @patch("services.sentry_integration.SqlAlchemyIntegration", MagicMock())
+    @patch("services.sentry_integration.sentry_sdk")
+    def test_sdk_debug_off_by_default_even_in_development(self, mock_sentry):
+        """Default is debug=False everywhere — environment must not auto-enable it.
+
+        The Sentry SDK's `debug=True` mode emits ~12 lines/sec under the
+        `sentry_sdk.errors` logger name (DEBUG level, despite the name).
+        Substring-matching error dashboards count every one as a false
+        positive, producing ~290k spurious "errors"/day. Gating debug on
+        an explicit DB key keeps the default quiet.
+        """
+        from services.sentry_integration import SentryIntegration
+
+        cfg = _stub_site_config({
+            "sentry_dsn": "https://key@sentry.io/123",
+            "sentry_enabled": "true",
+            "environment": "development",
+            # sentry_debug_logging deliberately absent → default false
+        })
+        SentryIntegration.initialize(MagicMock(), cfg)
+        kwargs = mock_sentry.init.call_args.kwargs
+        assert kwargs["debug"] is False, (
+            "SDK debug-logging must default off even in development "
+            "(false-positive error-count source)"
+        )
+
+    @patch("services.sentry_integration.SqlAlchemyIntegration", MagicMock())
+    @patch("services.sentry_integration.sentry_sdk")
+    def test_sdk_debug_opt_in_via_app_settings(self, mock_sentry):
+        """Operator can flip on SDK debug for active troubleshooting."""
+        from services.sentry_integration import SentryIntegration
+
+        cfg = _stub_site_config({
+            "sentry_dsn": "https://key@sentry.io/123",
+            "sentry_enabled": "true",
+            "environment": "production",
+            "sentry_debug_logging": "true",
+        })
+        SentryIntegration.initialize(MagicMock(), cfg)
+        kwargs = mock_sentry.init.call_args.kwargs
+        assert kwargs["debug"] is True
 
     @patch("services.sentry_integration.sentry_sdk")
     def test_initialize_already_initialized_skips(self, mock_sentry):
@@ -65,7 +136,8 @@ class TestSentryIntegration:
         SentryIntegration._initialized = True
         SentryIntegration._sentry_enabled = True
         app = MagicMock()
-        result = SentryIntegration.initialize(app)
+        cfg = _stub_site_config({"sentry_dsn": "https://key@sentry.io/123"})
+        result = SentryIntegration.initialize(app, cfg)
         assert result is True
         mock_sentry.init.assert_not_called()
 
@@ -75,12 +147,11 @@ class TestSentryIntegration:
 
         mock_sentry.init.side_effect = RuntimeError("init failed")
         app = MagicMock()
-        with patch.dict(
-            "os.environ",
-            {"SENTRY_DSN": "https://key@sentry.io/123", "SENTRY_ENABLED": "true"},
-            clear=False,
-        ):
-            result = SentryIntegration.initialize(app)
+        cfg = _stub_site_config({
+            "sentry_dsn": "https://key@sentry.io/123",
+            "sentry_enabled": "true",
+        })
+        result = SentryIntegration.initialize(app, cfg)
         assert result is False
         assert SentryIntegration._sentry_enabled is False
 
@@ -239,18 +310,20 @@ class TestSetupSentryConvenience:
         from services.sentry_integration import SentryIntegration, setup_sentry
 
         app = MagicMock()
+        cfg = _stub_site_config({"sentry_dsn": "https://k@s.io/1"})
         with patch.object(SentryIntegration, "initialize", return_value=True) as mock_init:
-            result = setup_sentry(app, "test-service")
-        mock_init.assert_called_once_with(app, "test-service")
+            result = setup_sentry(app, cfg, service_name="test-service")
+        mock_init.assert_called_once_with(app, cfg, "test-service")
         assert result is True
 
     def test_setup_sentry_default_service_name(self):
         from services.sentry_integration import SentryIntegration, setup_sentry
 
         app = MagicMock()
+        cfg = _stub_site_config({})
         with patch.object(SentryIntegration, "initialize", return_value=False) as mock_init:
-            setup_sentry(app)
-        mock_init.assert_called_once_with(app, "cofounder-agent")
+            setup_sentry(app, cfg)
+        mock_init.assert_called_once_with(app, cfg, "cofounder-agent")
 
 
 class TestCaptureExceptionEdgeCases:
@@ -521,7 +594,8 @@ class TestInitializeSdkUnavailable:
         from services.sentry_integration import SentryIntegration
 
         app = MagicMock()
-        result = SentryIntegration.initialize(app)
+        cfg = _stub_site_config({"sentry_dsn": "https://key@sentry.io/1"})
+        result = SentryIntegration.initialize(app, cfg)
         assert result is False
         # Should not have set _initialized=True (returns early)
         assert SentryIntegration._initialized is False

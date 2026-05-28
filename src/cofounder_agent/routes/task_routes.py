@@ -8,7 +8,7 @@ Uses asyncpg DatabaseService for async database access.
 import json
 import uuid as uuid_lib
 from datetime import datetime, timezone
-from typing import Any, Dict, Optional
+from typing import Any
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request
 
@@ -19,8 +19,9 @@ from schemas.unified_task_response import UnifiedTaskResponse
 # Import async database service
 from services.database_service import DatabaseService
 from services.logger_config import get_logger
+from services.site_config import SiteConfig
 from utils.rate_limiter import limiter
-from utils.route_utils import get_database_dependency
+from utils.route_utils import get_database_dependency, get_site_config_dependency
 
 # Configure logging
 logger = get_logger(__name__)
@@ -82,6 +83,112 @@ def _check_task_ownership(task: dict, current_user: Any) -> None:
     # Allow access if ownership can't be determined (legacy tasks without user_id)
     if task_owner and request_user and str(task_owner) != str(request_user):
         raise HTTPException(status_code=403, detail="Access denied")
+
+
+# ============================================================================
+# SEED URL RESOLUTION (GH-42)
+# ============================================================================
+# Matt often sees a link and wants to riff on that topic. Instead of
+# requiring him to extract the topic + submit via the API, we accept
+# ``seed_url`` directly, fetch it, and extract a topic from the page's
+# <title>/<h1>. Attribution is injected into the writer's research
+# context so the resulting post cites the source — see GH-42 AC#3 for
+# the Herrington-pattern reasoning behind the "Source article:" block.
+
+
+async def _resolve_seed_url(task_request: UnifiedTaskRequest) -> None:
+    """If ``seed_url`` is set, fetch it and populate topic + research context.
+
+    Mutates ``task_request`` in place:
+      - If ``topic`` is empty, sets it to the extracted page title.
+      - If ``topic`` is also present, keeps the caller's topic but still
+        stores the URL + title/excerpt in metadata so the writer can
+        attribute.
+      - Stores the seed URL, title, excerpt, and a pre-formatted
+        "Source article:" research_context block in
+        ``task_request.metadata`` so the downstream stage
+        :mod:`services.stages.generate_content` picks it up via
+        ``_extract_caller_research``.
+
+    On any fetch/parse failure, raises HTTPException 400 with a clear
+    reason — we do NOT create a task and fall back to autodiscovery,
+    because the caller explicitly asked for this URL.
+    """
+    seed_url = (task_request.seed_url or "").strip()
+    if not seed_url:
+        return
+
+    # Import late so tests that don't exercise seed_url don't pay the
+    # httpx import cost and so the module is easy to monkeypatch in
+    # route tests without the full http stack loaded.
+    from services.seed_url_fetcher import (
+        SeedURLError,
+        build_source_attribution,
+        fetch_seed_url,
+    )
+
+    try:
+        result = await fetch_seed_url(seed_url)
+    except SeedURLError as exc:
+        logger.info(
+            "[SEED_URL] Fetch rejected for %s (reason=%s): %s",
+            seed_url, exc.reason, exc,
+        )
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "error": "seed_url_fetch_failed",
+                "reason": exc.reason,
+                "message": str(exc),
+                "url": seed_url,
+            },
+        ) from exc
+    except Exception as exc:  # pragma: no cover — defensive catch-all
+        logger.error("[SEED_URL] Unexpected fetch crash for %s: %s", seed_url, exc, exc_info=True)
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "error": "seed_url_fetch_failed",
+                "reason": "network",
+                "message": f"Unexpected error fetching {seed_url}",
+                "url": seed_url,
+            },
+        ) from exc
+
+    # Promote the extracted title to ``topic`` only when the caller
+    # didn't provide one. If both are present, the caller's topic wins
+    # — they may want a specific angle ("rebut this post", "summarize
+    # for beginners") while still pinning the source URL.
+    if not task_request.topic or not str(task_request.topic).strip():
+        # ``topic`` has a max_length=200 Pydantic validator; titles
+        # sometimes exceed that, so we trim here to stay inside the
+        # schema bound while preserving as much context as possible.
+        task_request.topic = result.title[:200]
+
+    # Build the research-context block with the "Source article:"
+    # attribution header. The writer's _extract_caller_research helper
+    # reads research_context from metadata JSONB — that's how we get it
+    # in front of the LLM without adding new pipeline wiring.
+    attribution = build_source_attribution(result)
+
+    merged_metadata = dict(task_request.metadata or {})
+    # If the caller ALREADY supplied research_context, prepend ours so
+    # attribution wins but their additional context is preserved.
+    existing_research = merged_metadata.get("research_context", "")
+    if existing_research:
+        merged_metadata["research_context"] = f"{attribution}\n\n{existing_research}"
+    else:
+        merged_metadata["research_context"] = attribution
+
+    # Persist seed URL + extracted pieces as first-class metadata keys
+    # so the Oversight Hub / MCP can display them without re-parsing
+    # the research_context string.
+    merged_metadata["seed_url"] = result.url
+    merged_metadata["seed_url_title"] = result.title
+    merged_metadata["seed_url_excerpt"] = result.excerpt
+    merged_metadata["discovered_by"] = merged_metadata.get("discovered_by") or "seed_url"
+
+    task_request.metadata = merged_metadata
 
 
 # Configure router with prefix and tags
@@ -159,6 +266,7 @@ async def create_task(
     task_request: UnifiedTaskRequest,
     token: str = Depends(verify_api_token),
     db_service: DatabaseService = Depends(get_database_dependency),
+    site_config: SiteConfig = Depends(get_site_config_dependency),
     background_tasks: BackgroundTasks = None,  # type: ignore[assignment]
 ):
     """Unified task creation endpoint - routes to appropriate handler based on task_type.
@@ -168,7 +276,16 @@ async def create_task(
     See UnifiedTaskRequest schema for all parameters.
     """
     try:
-        # Validate required fields
+        # GH-42: if the caller only sent ``seed_url`` (no topic), fetch
+        # the URL and extract a topic from its <title>/<h1>. Mutates the
+        # request in-place so downstream handlers see a resolved topic.
+        # Failures bubble up as HTTPException 400 with a clear reason —
+        # we deliberately do NOT fall back to autodiscovery, because the
+        # caller asked for THIS specific URL.
+        await _resolve_seed_url(task_request)
+
+        # Validate required fields (belt-and-suspenders — Pydantic also
+        # enforces this, but the check keeps the 422 message specific).
         if not task_request.topic or not str(task_request.topic).strip():
             raise HTTPException(
                 status_code=422,
@@ -187,7 +304,7 @@ async def create_task(
             )
         # Solo-operator: pass a dict with "id" for backward compat with handlers
         operator_user = {"id": "operator"}
-        return await handler(task_request, operator_user, db_service)
+        return await handler(task_request, operator_user, db_service, site_config=site_config)
 
     except HTTPException:
         raise
@@ -205,7 +322,8 @@ async def create_task(
 
 
 async def _handle_blog_post_creation(
-    request: UnifiedTaskRequest, current_user: dict, db_service: DatabaseService
+    request: UnifiedTaskRequest, current_user: dict, db_service: DatabaseService,
+    site_config: SiteConfig | None = None,
 ) -> dict[str, Any]:
     """Handle blog post task creation"""
     task_id = str(uuid_lib.uuid4())
@@ -237,7 +355,7 @@ async def _handle_blog_post_creation(
                 raise ValueError("No fresh topics found — all discovered topics are duplicates of recent content")
         except Exception as e:
             logger.warning("[create_task] Auto-topic resolution failed: %s", e)
-            raise HTTPException(status_code=422, detail=f"Could not resolve auto topic: {e}")
+            raise HTTPException(status_code=422, detail=f"Could not resolve auto topic: {e}") from e
 
     task_data = {
         "id": task_id,
@@ -262,11 +380,42 @@ async def _handle_blog_post_creation(
         "created_at": datetime.now(timezone.utc).isoformat(),
     }
 
+    # Check approval-queue throttle BEFORE insert so the response body
+    # can tell the caller whether this task is going to sit behind a
+    # wall of unreviewed work. The task is still queued (201) — we do
+    # not reject it — but the caller sees ``queue_full: true`` plus
+    # ``queue_position`` so MCP / dashboards can surface "this won't
+    # run until you approve something" instead of silently stalling.
+    # See GH-89 AC#1. Chose 201+flag over 429 because the caller
+    # explicitly asked for this topic; refusing outright would drop
+    # the request on the floor, and the whole point of the approval
+    # queue is an asynchronous hand-off.
+    queue_full = False
+    queue_position = 0
+    queue_limit = 0
+    try:
+        from services.pipeline_throttle import is_queue_full
+
+        queue_full, queue_position, queue_limit = await is_queue_full(
+            db_service.pool if db_service else None,
+            site_config=site_config,
+        )
+    except Exception as e:
+        logger.debug("[create_task] Throttle state check failed: %s", e)
+
+    if queue_full:
+        logger.warning(
+            "[create_task] Approval queue full (%d/%d) — task %s accepted but will "
+            "block until a slot opens. Free one via /approve-post or raise "
+            "max_approval_queue.",
+            queue_position, queue_limit, task_id[:8],
+        )
+
     # Store in database as pending — task executor will pick it up
     returned_task_id = await db_service.add_task(task_data)
     logger.info("Blog task created: %s", returned_task_id)
 
-    return {
+    response: dict[str, Any] = {
         "id": returned_task_id,
         "task_id": returned_task_id,
         "task_type": "blog_post",
@@ -275,10 +424,24 @@ async def _handle_blog_post_creation(
         "created_at": task_data["created_at"],
         "message": "Blog post task created and queued",
     }
+    if queue_full:
+        response["queue_full"] = True
+        # queue_position = current awaiting_approval count. The new task
+        # sits behind roughly ``(queue_position - queue_limit + 1)`` human
+        # approvals before the executor will pick it up.
+        response["queue_position"] = queue_position
+        response["queue_limit"] = queue_limit
+        response["message"] = (
+            f"Blog post task created but pipeline is throttled: "
+            f"{queue_position} tasks awaiting approval (limit {queue_limit}). "
+            f"Task stays pending until approvals free a slot."
+        )
+    return response
 
 
 async def _handle_social_media_creation(
-    request: UnifiedTaskRequest, current_user: dict, db_service: DatabaseService
+    request: UnifiedTaskRequest, current_user: dict, db_service: DatabaseService,
+    site_config: SiteConfig | None = None,
 ) -> dict[str, Any]:
     """Handle social media task creation"""
     task_id = str(uuid_lib.uuid4())
@@ -318,7 +481,8 @@ async def _handle_social_media_creation(
 
 
 async def _handle_email_creation(
-    request: UnifiedTaskRequest, current_user: dict, db_service: DatabaseService
+    request: UnifiedTaskRequest, current_user: dict, db_service: DatabaseService,
+    site_config: SiteConfig | None = None,
 ) -> dict[str, Any]:
     """Handle email task creation"""
     task_id = str(uuid_lib.uuid4())
@@ -352,7 +516,8 @@ async def _handle_email_creation(
 
 
 async def _handle_newsletter_creation(
-    request: UnifiedTaskRequest, current_user: dict, db_service: DatabaseService
+    request: UnifiedTaskRequest, current_user: dict, db_service: DatabaseService,
+    site_config: SiteConfig | None = None,
 ) -> dict[str, Any]:
     """Handle newsletter task creation"""
     task_id = str(uuid_lib.uuid4())
@@ -385,7 +550,8 @@ async def _handle_newsletter_creation(
 
 
 async def _handle_business_analytics_creation(
-    request: UnifiedTaskRequest, current_user: dict, db_service: DatabaseService
+    request: UnifiedTaskRequest, current_user: dict, db_service: DatabaseService,
+    site_config: SiteConfig | None = None,
 ) -> dict[str, Any]:
     """Handle business analytics task creation"""
     task_id = str(uuid_lib.uuid4())
@@ -423,7 +589,8 @@ async def _handle_business_analytics_creation(
 
 
 async def _handle_data_retrieval_creation(
-    request: UnifiedTaskRequest, current_user: dict, db_service: DatabaseService
+    request: UnifiedTaskRequest, current_user: dict, db_service: DatabaseService,
+    site_config: SiteConfig | None = None,
 ) -> dict[str, Any]:
     """Handle data retrieval task creation"""
     task_id = str(uuid_lib.uuid4())
@@ -459,7 +626,8 @@ async def _handle_data_retrieval_creation(
 
 
 async def _handle_market_research_creation(
-    request: UnifiedTaskRequest, current_user: dict, db_service: DatabaseService
+    request: UnifiedTaskRequest, current_user: dict, db_service: DatabaseService,
+    site_config: SiteConfig | None = None,
 ) -> dict[str, Any]:
     """Handle market research task creation"""
     task_id = str(uuid_lib.uuid4())
@@ -492,7 +660,8 @@ async def _handle_market_research_creation(
 
 
 async def _handle_financial_analysis_creation(
-    request: UnifiedTaskRequest, current_user: dict, db_service: DatabaseService
+    request: UnifiedTaskRequest, current_user: dict, db_service: DatabaseService,
+    site_config: SiteConfig | None = None,
 ) -> dict[str, Any]:
     """Handle financial analysis task creation"""
     task_id = str(uuid_lib.uuid4())
@@ -570,7 +739,8 @@ async def list_tasks(
 
         # Convert raw task dicts to UnifiedTaskResponse objects if needed
         validated_tasks = []
-        for task in tasks:
+        for raw_task in tasks:
+            task = raw_task
             if isinstance(task, dict):
                 # Normalize seo_keywords in all nested locations
                 task = _normalize_seo_keywords_in_task(task)
@@ -582,6 +752,19 @@ async def list_tasks(
                     task["id"] = str(task["task_id"])
                 elif task.get("id"):
                     task["id"] = str(task["id"])
+
+                # Pydantic v2 strict-mode rejects asyncpg's UUID instances
+                # against ``str | None`` field declarations. Cast every UUID
+                # column we know about up front so ``UnifiedTaskResponse``
+                # validates cleanly. Without this, listing tasks 500s the
+                # moment any one row has post_id/site_id/agent_id set --
+                # which is most rows once the pipeline writes a published
+                # post back. See traceback: ``UnifiedTaskResponse.post_id
+                # Input should be a valid string ... input_type=UUID``.
+                for _uuid_key in ("post_id", "site_id", "agent_id"):
+                    val = task.get(_uuid_key)
+                    if val is not None and not isinstance(val, str):
+                        task[_uuid_key] = str(val)
 
                 # CRITICAL: Parse cost_breakdown from JSON string to dict
                 if "cost_breakdown" in task and isinstance(task["cost_breakdown"], str):
@@ -690,12 +873,12 @@ async def delete_task(
         raise HTTPException(status_code=500, detail="Failed to delete task") from e
 
 
-from routes.task_publishing_routes import publishing_router
-
 # ============================================================================
 # SUB-ROUTERS
 # ============================================================================
-from routes.task_status_routes import status_router
+# Imported late to avoid circular imports — these routers depend on `router`.
+from routes.task_publishing_routes import publishing_router  # noqa: E402
+from routes.task_status_routes import status_router  # noqa: E402
 
 router.include_router(status_router)
 router.include_router(publishing_router)

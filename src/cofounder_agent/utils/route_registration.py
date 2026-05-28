@@ -23,7 +23,7 @@ Worker routes (local PC — everything):
 """
 
 import importlib
-from typing import Any, Dict, Optional
+from typing import Any
 
 from fastapi import FastAPI
 
@@ -50,8 +50,16 @@ _COORDINATOR_ROUTES = [
 # Routes for worker mode (local PC — full power, all operations)
 # Workers run content generation, task management, and serve preview.
 _WORKER_ROUTES = [
+    # OAuth issuer (#241 Phase 1) — must register before any auth-protected
+    # route so the discovery + grant endpoints are reachable without a
+    # Bearer token. Worker only; the coordinator stays read-only.
+    # Two routers: metadata (well-known) + authorization endpoints
+    # (/authorize, /token, /register, /revoke).
+    ("routes.oauth_routes", "metadata_router", "oauth_metadata_router", "OAuth 2.1 + RFC 8414 + RFC 9728 + OIDC discovery metadata"),
+    ("routes.oauth_routes", "authorization_router", "oauth_auth_router", "OAuth 2.1 authorization, token, register, revoke endpoints"),
     ("routes.approval_routes", "router", "approval_router", "task approval workflow"),
     ("routes.task_routes", "router", "task_router", "task management"),
+    ("routes.topics_routes", "router", "topics_router", "URL-based topic seeding (#230)"),
     ("routes.cms_routes", "router", "cms_router", "CMS (posts, preview, categories)"),
     ("routes.newsletter_routes", "router", "newsletter_router", "newsletter subscribe/unsubscribe"),
     ("routes.revalidate_routes", "router", "revalidate_router", "ISR cache invalidation"),
@@ -60,6 +68,12 @@ _WORKER_ROUTES = [
     ("routes.settings_routes", "router", "settings_router", "settings read/write"),
     ("routes.metrics_routes", "metrics_router", "metrics_router", "metrics & analytics"),
     ("routes.pipeline_events_routes", "router", "pipeline_events_router", "pipeline events observability (/api/pipeline, /pipeline)"),
+    ("routes.memory_dashboard_routes", "router", "memory_dashboard_router", "shared-memory observability (/api/memory/*, /memory)"),
+    ("routes.alertmanager_webhook_routes", "router", "alertmanager_webhook_router", "Alertmanager webhook consumer (Phase D4)"),
+    ("routes.triage_routes", "router", "triage_router", "firefighter ops LLM diagnosis route (#347 step 3)"),
+    ("routes.external_webhooks", "external_webhooks_router", "external_webhooks_router", "Lemon Squeezy + Resend webhook sinks (internal tracker Phase 3.B)"),
+    ("routes.voice_routes", "router", "voice_router", "voice agent web client (LiveKit web join page, poindexter#389)"),
+    ("routes.module_probes_routes", "router", "module_probes_router", "Module v1 brain-probe inventory (/api/modules/probes, #239)"),
 ]
 
 # Backward-compatible alias: defaults to coordinator manifest
@@ -116,6 +130,43 @@ def register_all_routes(
         registered_routes,
         total_routes,
     )
+
+    # Module v1 Phase 4-lite (Glad-Labs/poindexter#490) — after the
+    # substrate routes are mounted, iterate discovered Modules and let
+    # each contribute its own routes. ContentModule's register_routes
+    # is a no-op in Phase 3-lite, so this is currently a no-op iteration;
+    # future modules (finance, customer support, ops/security) plug in
+    # here without editing this file. Failures log + continue so one
+    # bad module can't take down the worker's HTTP surface.
+    try:
+        from plugins.registry import get_modules
+
+        modules = get_modules()
+        if modules:
+            logger.info(
+                " Module v1: iterating %d module(s) for route registration",
+                len(modules),
+            )
+            for mod in modules:
+                try:
+                    mod_name = mod.manifest().name
+                    mod.register_routes(app)
+                    logger.info(" module %s — register_routes() complete", mod_name)
+                    status[f"module:{mod_name}"] = True
+                except Exception as exc:
+                    mod_repr = getattr(getattr(mod, "manifest", lambda: None)(), "name", repr(mod))
+                    logger.error(
+                        " module %s — register_routes failed: %s",
+                        mod_repr, exc, exc_info=True,
+                    )
+                    status[f"module:{mod_repr}"] = False
+        else:
+            logger.debug(" Module v1: no modules registered")
+    except Exception as exc:
+        logger.warning(
+            " Module v1 route iteration bootstrap error: %s (proceeding)",
+            exc, exc_info=True,
+        )
 
     return status
 

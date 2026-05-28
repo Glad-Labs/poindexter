@@ -5,9 +5,18 @@ Tests the deterministic heuristic functions without any database or LLM calls.
 All tests are synchronous — the scoring helpers are pure functions.
 """
 
+from unittest.mock import AsyncMock, MagicMock
+
 import pytest
 
-from services.quality_service import QualityDimensions, UnifiedQualityService
+from services.quality_service import (
+    EvaluationMethod,
+    QualityAssessment,
+    QualityDimensions,
+    UnifiedQualityService,
+    get_content_quality_service,
+    get_quality_service,
+)
 
 # ---------------------------------------------------------------------------
 # Fixtures
@@ -425,16 +434,6 @@ class TestQualityDimensionsAverage:
 # ---------------------------------------------------------------------------
 
 
-from unittest.mock import AsyncMock, MagicMock
-
-from services.quality_service import (
-    EvaluationMethod,
-    QualityAssessment,
-    get_content_quality_service,
-    get_quality_service,
-)
-
-
 class TestEvaluatePublicAPI:
     @pytest.mark.asyncio
     async def test_pattern_based_returns_assessment(self, svc):
@@ -448,7 +447,8 @@ class TestEvaluatePublicAPI:
         assert isinstance(result, QualityAssessment)
         assert result.evaluation_method == EvaluationMethod.PATTERN_BASED
         assert 0 <= result.overall_score <= 100
-        assert result.word_count is not None and result.word_count > 10
+        assert result.word_count is not None
+        assert result.word_count > 10
         assert result.content_length == len(content)
 
     @pytest.mark.asyncio

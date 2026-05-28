@@ -8,9 +8,22 @@ from Serper API results to improve research quality.
 import re
 from dataclasses import dataclass
 from difflib import SequenceMatcher
-from typing import Dict, List, Optional
 
 from services.logger_config import get_logger
+from services.site_config import SiteConfig
+
+# Lifespan-bound SiteConfig; main.py wires this via set_site_config().
+# Defaults to a fresh env-fallback instance until the lifespan setter
+# fires. Tests can either patch this attribute directly or call
+# ``set_site_config()`` for explicit wiring.
+site_config: SiteConfig = SiteConfig()
+
+
+def set_site_config(sc: SiteConfig) -> None:
+    """Wire the lifespan-bound SiteConfig instance for this module."""
+    global site_config
+    site_config = sc
+
 
 logger = get_logger(__name__)
 
@@ -49,21 +62,36 @@ class ResearchQualityService:
     - Result filtering and ranking
     """
 
-    # Weights for overall source score
+    # Weights for overall source score — tunable via app_settings so
+    # different niches can prioritize differently (e.g. a news blog
+    # weighs recency higher, a how-to site weighs credibility higher). (#198)
+    @staticmethod
+    def _weight(key: str, default: float) -> float:
+        try:
+            _sc = site_config
+            return _sc.get_float(f"research_{key}_weight", default)
+        except Exception:
+            return default
+
+    # Class-level snapshots, re-resolved on each instance init below.
     CREDIBILITY_WEIGHT = 0.4
     SNIPPET_QUALITY_WEIGHT = 0.3
     RECENCY_WEIGHT = 0.2
     UNIQUENESS_WEIGHT = 0.1
 
-    # Domain credibility tiers
-    TIER_1_DOMAINS = {  # Education, government, major publishers
+    # Domain credibility tiers — shipped defaults matched to a tech /
+    # developer audience. Customers in other niches (legal, medical,
+    # finance) want completely different tier lists. Both tiers are
+    # overridable via app_settings as comma-separated domain lists (#198):
+    #   research_tier1_domains, research_tier2_domains
+    _DEFAULT_TIER_1_DOMAINS = {
         "edu",  # Educational institutions
         "gov",  # Government
         "ac.uk",  # UK academic
         "org",  # Non-profits/trusted orgs
     }
 
-    TIER_2_DOMAINS = {  # Major publications, well-known tech sites
+    _DEFAULT_TIER_2_DOMAINS = {
         "medium.com",
         "dev.to",
         "github.com",
@@ -77,15 +105,54 @@ class ResearchQualityService:
         "apple.com",
     }
 
-    # Minimum snippet length to be useful
+    # Keep class attrs as the default snapshot; __init__ re-resolves per instance.
+    TIER_1_DOMAINS = _DEFAULT_TIER_1_DOMAINS
+    TIER_2_DOMAINS = _DEFAULT_TIER_2_DOMAINS
+
+    # Minimum snippet length to be useful — tunable via app_settings.
     MIN_SNIPPET_LENGTH = 50
     MIN_SNIPPET_WORDS = 10
 
-    # Similarity threshold for deduplication
+    # Similarity threshold for deduplication — tunable via app_settings.
     SIMILARITY_THRESHOLD = 0.7  # 70% similar = duplicate
 
     def __init__(self):
         self.logger = logger
+        # Resolve tunables from app_settings on init. Re-instantiate the
+        # service to pick up app_settings changes.
+        self.credibility_weight = self._weight("credibility", self.CREDIBILITY_WEIGHT)
+        self.snippet_quality_weight = self._weight("snippet_quality", self.SNIPPET_QUALITY_WEIGHT)
+        self.recency_weight = self._weight("recency", self.RECENCY_WEIGHT)
+        self.uniqueness_weight = self._weight("uniqueness", self.UNIQUENESS_WEIGHT)
+        try:
+            _sc = site_config
+            self.min_snippet_length = _sc.get_int(
+                "research_min_snippet_length", self.MIN_SNIPPET_LENGTH
+            )
+            self.min_snippet_words = _sc.get_int(
+                "research_min_snippet_words", self.MIN_SNIPPET_WORDS
+            )
+            self.similarity_threshold = _sc.get_float(
+                "research_dedup_similarity_threshold", self.SIMILARITY_THRESHOLD
+            )
+            # Domain tier overrides — comma-separated, lowercased. Empty
+            # setting keeps shipped defaults.
+            _t1 = _sc.get("research_tier1_domains", "")
+            _t2 = _sc.get("research_tier2_domains", "")
+            self.tier1_domains = (
+                {d.strip().lower() for d in _t1.split(",") if d.strip()}
+                if _t1 else set(self._DEFAULT_TIER_1_DOMAINS)
+            )
+            self.tier2_domains = (
+                {d.strip().lower() for d in _t2.split(",") if d.strip()}
+                if _t2 else set(self._DEFAULT_TIER_2_DOMAINS)
+            )
+        except Exception:
+            self.min_snippet_length = self.MIN_SNIPPET_LENGTH
+            self.min_snippet_words = self.MIN_SNIPPET_WORDS
+            self.similarity_threshold = self.SIMILARITY_THRESHOLD
+            self.tier1_domains = set(self._DEFAULT_TIER_1_DOMAINS)
+            self.tier2_domains = set(self._DEFAULT_TIER_2_DOMAINS)
 
     def filter_and_score(
         self, results: list[dict], query: str | None = None
@@ -126,12 +193,12 @@ class ResearchQualityService:
             recency = self._score_recency(result)
             uniqueness = 1.0  # Will be adjusted after deduplication
 
-            # Overall score
+            # Overall score (weights settings-backed, see __init__)
             overall = (
-                credibility * self.CREDIBILITY_WEIGHT
-                + snippet_quality * self.SNIPPET_QUALITY_WEIGHT
-                + recency * self.RECENCY_WEIGHT
-                + uniqueness * self.UNIQUENESS_WEIGHT
+                credibility * self.credibility_weight
+                + snippet_quality * self.snippet_quality_weight
+                + recency * self.recency_weight
+                + uniqueness * self.uniqueness_weight
             )
 
             source = ScoredSource(
@@ -184,10 +251,10 @@ class ResearchQualityService:
 
         # Minimum snippet quality
         snippet = result.get("snippet", "")
-        if len(snippet) < self.MIN_SNIPPET_LENGTH:
+        if len(snippet) < self.min_snippet_length:
             return False
 
-        if len(snippet.split()) < self.MIN_SNIPPET_WORDS:
+        if len(snippet.split()) < self.min_snippet_words:
             return False
 
         return True
@@ -213,12 +280,12 @@ class ResearchQualityService:
         domain_lower = domain.lower()
 
         # Check tier 1 (education, government)
-        for tier1_domain in self.TIER_1_DOMAINS:
+        for tier1_domain in self.tier1_domains:
             if domain_lower.endswith(f".{tier1_domain}"):
                 return 0.95
 
         # Check tier 2 (major publications)
-        if domain_lower in self.TIER_2_DOMAINS:
+        if domain_lower in self.tier2_domains:
             return 0.85
 
         # Check common tech/business domains
@@ -340,7 +407,7 @@ class ResearchQualityService:
                 # Calculate snippet similarity
                 similarity = self._calculate_similarity(source_a.snippet, source_b.snippet)
 
-                if similarity >= self.SIMILARITY_THRESHOLD:
+                if similarity >= self.similarity_threshold:
                     similar_idx = j
                     break
 

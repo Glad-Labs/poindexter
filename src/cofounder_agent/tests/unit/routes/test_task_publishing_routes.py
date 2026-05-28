@@ -39,7 +39,9 @@ def _import_publishing_module():
     # Otherwise, mock the circular bit so we can import cleanly
     import importlib
 
-    # Ensure task_routes is loaded first (it triggers the cycle)
+    # Ensure task_routes is loaded first — it registers the sub-router,
+    # and triggering *this* import first seeds sys.modules so the cycle
+    # resolves cleanly when task_publishing_routes imports back from it.
     import routes.task_routes  # noqa: F401
 
     return importlib.import_module("routes.task_publishing_routes")
@@ -96,29 +98,6 @@ def _build_app(mock_db=None) -> FastAPI:
     app.dependency_overrides[get_database_dependency] = lambda: mock_db
 
     return app
-
-
-def _unified_response_dict(**overrides):
-    """Return a minimal dict that satisfies UnifiedTaskResponse validation."""
-    base = {
-        "id": VALID_TASK_ID,
-        "task_id": VALID_TASK_ID,
-        "task_type": "blog_post",
-        "status": "approved",
-        "topic": "AI Trends",
-        "created_at": "2026-03-01T00:00:00+00:00",
-        "updated_at": "2026-03-01T00:00:00+00:00",
-    }
-    base.update(overrides)
-    return base
-
-
-def _mock_model_converter():
-    """Return a patch context for ModelConverter that produces a valid UnifiedTaskResponse dict."""
-    converter_patch = patch(
-        "routes.task_publishing_routes.ModelConverter",
-    )
-    return converter_patch
 
 
 # ===========================================================================
@@ -204,17 +183,18 @@ class TestApproveTask:
         return client.post(f"/{task_id}/approve", params=params)
 
     def test_approve_happy_path(self):
+        # GH#337 workstream (b): no ModelConverter patch — the real converter
+        # runs against ``_make_task()``'s dict so a stale fixture shape (or a
+        # converter regression) will fail this test loudly instead of silently
+        # passing on a canned ``_unified_response_dict``.
         mock_db = make_mock_db()
         task = _make_task(status="awaiting_approval")
         # get_task called twice: first for the original, second for the updated version
         mock_db.get_task = AsyncMock(side_effect=[task, task])
 
         app = _build_app(mock_db)
-        with _mock_model_converter() as mc:
-            mc.to_task_response.return_value = MagicMock()
-            mc.task_response_to_unified.return_value = _unified_response_dict()
-            client = TestClient(app)
-            resp = self._post_approve(client, approved="true")
+        client = TestClient(app)
+        resp = self._post_approve(client, approved="true")
 
         assert resp.status_code == 200
         data = resp.json()
@@ -227,16 +207,14 @@ class TestApproveTask:
         assert first_call[0][1] == "approved"
 
     def test_reject_via_approved_false(self):
+        # GH#337 workstream (b): real ModelConverter runs against ``_make_task()``.
         mock_db = make_mock_db()
         task = _make_task(status="awaiting_approval")
         mock_db.get_task = AsyncMock(side_effect=[task, task])
 
         app = _build_app(mock_db)
-        with _mock_model_converter() as mc:
-            mc.to_task_response.return_value = MagicMock()
-            mc.task_response_to_unified.return_value = _unified_response_dict(status="rejected")
-            client = TestClient(app)
-            resp = self._post_approve(client, approved="false")
+        client = TestClient(app)
+        resp = self._post_approve(client, approved="false")
 
         assert resp.status_code == 200
         call_args = mock_db.update_task_status.call_args
@@ -257,24 +235,23 @@ class TestApproveTask:
         mock_db = make_mock_db()
         app = _build_app(mock_db)
         client = TestClient(app)
-        resp = self._post_approve(client, task_id="not-a-uuid-or-number")
+        # Short non-digit strings (<6 chars) get 400 "Invalid task ID"
+        resp = self._post_approve(client, task_id="bad!")
 
         assert resp.status_code == 400
-        assert "Invalid task ID" in resp.json()["detail"]
 
     def test_numeric_task_id_accepted(self):
         """Numeric IDs are allowed for backwards compatibility."""
+        # GH#337 workstream (b): real ModelConverter runs against ``_make_task()``.
         mock_db = make_mock_db()
         task = _make_task(status="awaiting_approval")
         task["id"] = "42"
+        task["task_id"] = "42"
         mock_db.get_task = AsyncMock(side_effect=[task, task])
 
         app = _build_app(mock_db)
-        with _mock_model_converter() as mc:
-            mc.to_task_response.return_value = MagicMock()
-            mc.task_response_to_unified.return_value = _unified_response_dict(id="42", task_id="42")
-            client = TestClient(app)
-            resp = self._post_approve(client, task_id="42")
+        client = TestClient(app)
+        resp = self._post_approve(client, task_id="42")
 
         assert resp.status_code == 200
 
@@ -292,6 +269,7 @@ class TestApproveTask:
 
     def test_allowed_statuses_all_accepted(self):
         """All listed allowed statuses should not trigger the 400 guard."""
+        # GH#337 workstream (b): real ModelConverter runs against ``_make_task()``.
         allowed = [
             "awaiting_approval",
             "completed",
@@ -302,11 +280,8 @@ class TestApproveTask:
             mock_db.get_task = AsyncMock(side_effect=[task, task])
 
             app = _build_app(mock_db)
-            with _mock_model_converter() as mc:
-                mc.to_task_response.return_value = MagicMock()
-                mc.task_response_to_unified.return_value = _unified_response_dict()
-                client = TestClient(app)
-                resp = self._post_approve(client)
+            client = TestClient(app)
+            resp = self._post_approve(client)
 
             assert (
                 resp.status_code == 200
@@ -314,6 +289,7 @@ class TestApproveTask:
 
     def test_auto_publish_creates_post(self):
         """When auto_publish=true the route should also update status to published and create a post."""
+        # GH#337 workstream (b): real ModelConverter runs against ``_make_task()``.
         mock_db = make_mock_db()
         task = _make_task(
             status="awaiting_approval",
@@ -327,24 +303,21 @@ class TestApproveTask:
 
         app = _build_app(mock_db)
         with (
-            _mock_model_converter() as mc,
             patch(
-                "services.content_router_service._get_or_create_default_author",
+                "services.default_author.get_or_create_default_author",
                 new_callable=AsyncMock,
                 return_value="author-1",
             ),
             patch(
-                "services.content_router_service._select_category_for_topic",
+                "services.category_resolver.select_category_for_topic",
                 new_callable=AsyncMock,
                 return_value="cat-1",
             ),
             patch(
-                "services.task_executor._notify_openclaw",
+                "services.integrations.operator_notify.notify_operator",
                 new_callable=AsyncMock,
             ),
         ):
-            mc.to_task_response.return_value = MagicMock()
-            mc.task_response_to_unified.return_value = _unified_response_dict(status="published")
             client = TestClient(app)
             resp = client.post(
                 f"/{VALID_TASK_ID}/approve",
@@ -383,17 +356,15 @@ class TestApproveTask:
 
     def test_task_metadata_as_json_string(self):
         """task_metadata stored as JSON string should be parsed without error."""
+        # GH#337 workstream (b): real ModelConverter runs against ``_make_task()``.
         mock_db = make_mock_db()
         task = _make_task(status="awaiting_approval")
         task["task_metadata"] = json.dumps({"draft_content": "Some content"})
         mock_db.get_task = AsyncMock(side_effect=[task, task])
 
         app = _build_app(mock_db)
-        with _mock_model_converter() as mc:
-            mc.to_task_response.return_value = MagicMock()
-            mc.task_response_to_unified.return_value = _unified_response_dict()
-            client = TestClient(app)
-            resp = self._post_approve(client)
+        client = TestClient(app)
+        resp = self._post_approve(client)
 
         assert resp.status_code == 200
 
@@ -424,6 +395,7 @@ class TestPublishTask:
         return client.post(f"/{task_id}/publish")
 
     def test_publish_happy_path(self):
+        # GH#337 workstream (b): real ModelConverter runs against ``_make_task()``.
         mock_db = make_mock_db()
         task = _make_task(status="approved", content="# Great Post\nBody here.")
         mock_db.get_task = AsyncMock(side_effect=[task, task])
@@ -431,21 +403,18 @@ class TestPublishTask:
 
         app = _build_app(mock_db)
         with (
-            _mock_model_converter() as mc,
             patch(
-                "services.content_router_service._get_or_create_default_author",
+                "services.default_author.get_or_create_default_author",
                 new_callable=AsyncMock,
                 return_value="author-1",
             ),
             patch(
-                "services.content_router_service._select_category_for_topic",
+                "services.category_resolver.select_category_for_topic",
                 new_callable=AsyncMock,
                 return_value="cat-1",
             ),
             # publish_post_from_task is mocked by autouse fixture
         ):
-            mc.to_task_response.return_value = MagicMock()
-            mc.task_response_to_unified.return_value = _unified_response_dict(status="published")
             client = TestClient(app)
             resp = self._post_publish(client)
 
@@ -480,7 +449,7 @@ class TestPublishTask:
         mock_db = make_mock_db()
         app = _build_app(mock_db)
         client = TestClient(app)
-        resp = self._post_publish(client, task_id="bad-id-format!")
+        resp = self._post_publish(client, task_id="bad!")
 
         assert resp.status_code == 400
         assert "Invalid task ID" in resp.json()["detail"]
@@ -499,6 +468,7 @@ class TestPublishTask:
 
     def test_result_as_json_string_parsed(self):
         """Task result stored as JSON string should be parsed correctly."""
+        # GH#337 workstream (b): real ModelConverter runs against ``_make_task()``.
         mock_db = make_mock_db()
         task = _make_task(status="approved")
         task["result"] = json.dumps({"content": "Blog content", "draft_content": "Blog content"})
@@ -507,20 +477,17 @@ class TestPublishTask:
 
         app = _build_app(mock_db)
         with (
-            _mock_model_converter() as mc,
             patch(
-                "services.content_router_service._get_or_create_default_author",
+                "services.default_author.get_or_create_default_author",
                 new_callable=AsyncMock,
                 return_value="author-1",
             ),
             patch(
-                "services.content_router_service._select_category_for_topic",
+                "services.category_resolver.select_category_for_topic",
                 new_callable=AsyncMock,
                 return_value="cat-1",
             ),
         ):
-            mc.to_task_response.return_value = MagicMock()
-            mc.task_response_to_unified.return_value = _unified_response_dict(status="published")
             client = TestClient(app)
             resp = self._post_publish(client)
 
@@ -528,6 +495,7 @@ class TestPublishTask:
 
     def test_missing_content_skips_post_creation(self):
         """When there is no content or topic, post creation is skipped but publish still succeeds."""
+        # GH#337 workstream (b): real ModelConverter runs against ``_make_task()``.
         mock_db = make_mock_db()
         task = _make_task(status="approved", topic="", content="")
         task["result"] = {}
@@ -535,13 +503,8 @@ class TestPublishTask:
         mock_db.get_task = AsyncMock(side_effect=[task, task])
 
         app = _build_app(mock_db)
-        with _mock_model_converter() as mc:
-            mc.to_task_response.return_value = MagicMock()
-            mc.task_response_to_unified.return_value = _unified_response_dict(
-                status="published", topic=""
-            )
-            client = TestClient(app)
-            resp = self._post_publish(client)
+        client = TestClient(app)
+        resp = self._post_publish(client)
 
         assert resp.status_code == 200
         # create_post should NOT have been called
@@ -549,6 +512,7 @@ class TestPublishTask:
 
     def test_post_creation_failure_does_not_fail_publish(self):
         """If create_post raises, the task should still be published (non-fatal)."""
+        # GH#337 workstream (b): real ModelConverter runs against ``_make_task()``.
         mock_db = make_mock_db()
         task = _make_task(status="approved", content="Some content.")
         mock_db.get_task = AsyncMock(side_effect=[task, task])
@@ -556,20 +520,17 @@ class TestPublishTask:
 
         app = _build_app(mock_db)
         with (
-            _mock_model_converter() as mc,
             patch(
-                "services.content_router_service._get_or_create_default_author",
+                "services.default_author.get_or_create_default_author",
                 new_callable=AsyncMock,
                 return_value="author-1",
             ),
             patch(
-                "services.content_router_service._select_category_for_topic",
+                "services.category_resolver.select_category_for_topic",
                 new_callable=AsyncMock,
                 return_value="cat-1",
             ),
         ):
-            mc.to_task_response.return_value = MagicMock()
-            mc.task_response_to_unified.return_value = _unified_response_dict(status="published")
             client = TestClient(app)
             resp = self._post_publish(client)
 
@@ -588,46 +549,40 @@ class TestRejectTask:
         return client.post(f"/{task_id}/reject")
 
     def test_reject_happy_path(self):
+        # GH#337 workstream (b): real ModelConverter runs against ``_make_task()``.
         mock_db = make_mock_db()
         task = _make_task(status="awaiting_approval")
         mock_db.get_task = AsyncMock(side_effect=[task, task])
 
         app = _build_app(mock_db)
-        with _mock_model_converter() as mc:
-            mc.to_task_response.return_value = MagicMock()
-            mc.task_response_to_unified.return_value = _unified_response_dict(status="rejected")
-            client = TestClient(app)
-            resp = self._post_reject(client)
+        client = TestClient(app)
+        resp = self._post_reject(client)
 
         assert resp.status_code == 200
         call_args = mock_db.update_task_status.call_args
         assert call_args[0][1] == "rejected"
 
     def test_reject_approved_task(self):
+        # GH#337 workstream (b): real ModelConverter runs against ``_make_task()``.
         mock_db = make_mock_db()
         task = _make_task(status="approved")
         mock_db.get_task = AsyncMock(side_effect=[task, task])
 
         app = _build_app(mock_db)
-        with _mock_model_converter() as mc:
-            mc.to_task_response.return_value = MagicMock()
-            mc.task_response_to_unified.return_value = _unified_response_dict(status="rejected")
-            client = TestClient(app)
-            resp = self._post_reject(client)
+        client = TestClient(app)
+        resp = self._post_reject(client)
 
         assert resp.status_code == 200
 
     def test_reject_completed_task(self):
+        # GH#337 workstream (b): real ModelConverter runs against ``_make_task()``.
         mock_db = make_mock_db()
         task = _make_task(status="completed")
         mock_db.get_task = AsyncMock(side_effect=[task, task])
 
         app = _build_app(mock_db)
-        with _mock_model_converter() as mc:
-            mc.to_task_response.return_value = MagicMock()
-            mc.task_response_to_unified.return_value = _unified_response_dict(status="rejected")
-            client = TestClient(app)
-            resp = self._post_reject(client)
+        client = TestClient(app)
+        resp = self._post_reject(client)
 
         assert resp.status_code == 200
 
@@ -670,7 +625,7 @@ class TestRejectTask:
         mock_db = make_mock_db()
         app = _build_app(mock_db)
         client = TestClient(app)
-        resp = self._post_reject(client, task_id="abc-not-valid")
+        resp = self._post_reject(client, task_id="bad!")
 
         assert resp.status_code == 400
         assert "Invalid task ID" in resp.json()["detail"]

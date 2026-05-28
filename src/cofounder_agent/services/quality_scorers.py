@@ -10,9 +10,23 @@ All functions that previously accessed self._qa_cfg() now accept a
 """
 
 import re
-from typing import Any, Dict, List
+from typing import Any
 
 from services.logger_config import get_logger
+from services.site_config import SiteConfig
+
+# Lifespan-bound SiteConfig; main.py wires this via set_site_config().
+# Defaults to a fresh env-fallback instance until the lifespan setter
+# fires. Tests can either patch this attribute directly or call
+# ``set_site_config()`` for explicit wiring.
+site_config: SiteConfig = SiteConfig()
+
+
+def set_site_config(sc: SiteConfig) -> None:
+    """Wire the lifespan-bound SiteConfig instance for this module."""
+    global site_config
+    site_config = sc
+
 
 logger = get_logger(__name__)
 
@@ -28,8 +42,6 @@ def qa_cfg() -> dict:
     (key prefix: qa_). Returns a dict of all values with sensible defaults.
     Change any value with a simple SQL UPDATE on app_settings.
     """
-    from services.site_config import site_config
-
     return {
         # --- Overall pipeline ---
         "pass_threshold": site_config.get_float("qa_pass_threshold", 70.0),
@@ -111,16 +123,26 @@ def score_accuracy(content: str, context: dict[str, Any], cfg: dict | None = Non
     content_lower = content.lower()
 
     # External links: only count links to known reputable domains.
+    # Shares the same settings key (trusted_source_domains) as the
+    # content_router, so one list covers both external-link validation
+    # and citation credibility (#198).
     all_links = re.findall(r"https?://([^\s\)\]\"'>]+)", content)
-    from services.site_config import site_config as _sc
+    _sc = site_config
     _domain = _sc.get("site_domain", "")
-    reputable_domains = {
+    _override_csv = _sc.get("trusted_source_domains", "")
+    _default_reputable = {
         "github.com", "arxiv.org", "docs.python.org", "docs.rs",
         "developer.mozilla.org", "stackoverflow.com", "wikipedia.org",
         "news.ycombinator.com", "devto.dev", "dev.to", "blog.rust-lang.org",
         "go.dev", "kubernetes.io", "docker.com", "vercel.com", "nextjs.org",
         "react.dev", "pytorch.org", "huggingface.co", "openai.com",
     }
+    if _override_csv:
+        reputable_domains = {
+            d.strip().lower() for d in _override_csv.split(",") if d.strip()
+        }
+    else:
+        reputable_domains = set(_default_reputable)
     if _domain:
         reputable_domains.add(_domain)
         reputable_domains.add(f"www.{_domain}")
@@ -148,29 +170,40 @@ def score_accuracy(content: str, context: dict[str, Any], cfg: dict | None = Non
     if named_quote:
         score += 0.5
 
-    # Voice violation: penalize first-person claims about building/creating things
-    first_person_claims = len(re.findall(
-        r"\b(?:I|we)\s+(?:built|created|developed|designed|made|launched|shipped|released|wrote)\b",
-        content, re.IGNORECASE,
-    ))
-    if first_person_claims > 0:
-        score -= min(
-            first_person_claims * cfg["accuracy_first_person_penalty"],
-            cfg["accuracy_first_person_max"],
-        )
+    # Voice violation: penalize first-person claims about building/creating things.
+    # Niche scoping + per-rule disable now lives in the `content_validator_rules`
+    # table (migration 0135). The legacy CSV `qa_allow_first_person_niches` is
+    # still honored inside `is_validator_enabled` for backwards compatibility
+    # with PR #160.
+    from services.validator_config import is_validator_enabled
 
-    # Meta-commentary penalty
-    meta_commentary = len(re.findall(
-        r"\b(?:this\s+(?:post|article|blog|piece)\s+(?:explores?|examines?|discusses?|looks\s+at|covers?|delves?))"
-        r"|\b(?:in\s+this\s+(?:post|article|blog|piece))"
-        r"|\b(?:(?:we.ll|let.s|we\s+will)\s+(?:explore|discuss|examine|look\s+at|dive\s+into))",
-        content, re.IGNORECASE,
-    ))
-    if meta_commentary > 0:
-        score -= min(
-            meta_commentary * cfg["accuracy_meta_commentary_penalty"],
-            cfg["accuracy_meta_commentary_max"],
-        )
+    _post_niche = (context.get("niche") or context.get("category") or "")
+    _post_niche = str(_post_niche).strip().lower() or None
+
+    if is_validator_enabled("first_person_claims", niche=_post_niche):
+        first_person_claims = len(re.findall(
+            r"\b(?:I|we)\s+(?:built|created|developed|designed|made|launched|shipped|released|wrote)\b",
+            content, re.IGNORECASE,
+        ))
+        if first_person_claims > 0:
+            score -= min(
+                first_person_claims * cfg["accuracy_first_person_penalty"],
+                cfg["accuracy_first_person_max"],
+            )
+
+    # Meta-commentary penalty — same DB-driven gate.
+    if is_validator_enabled("meta_commentary", niche=_post_niche):
+        meta_commentary = len(re.findall(
+            r"\b(?:this\s+(?:post|article|blog|piece)\s+(?:explores?|examines?|discusses?|looks\s+at|covers?|delves?))"
+            r"|\b(?:in\s+this\s+(?:post|article|blog|piece))"
+            r"|\b(?:(?:we.ll|let.s|we\s+will)\s+(?:explore|discuss|examine|look\s+at|dive\s+into))",
+            content, re.IGNORECASE,
+        ))
+        if meta_commentary > 0:
+            score -= min(
+                meta_commentary * cfg["accuracy_meta_commentary_penalty"],
+                cfg["accuracy_meta_commentary_max"],
+            )
 
     return min(max(score, 0.0), 10.0)
 
@@ -348,7 +381,7 @@ def score_engagement(content: str, cfg: dict | None = None) -> float:
     paragraphs = [p for p in content.split("\n\n") if p.strip()]
     if len(paragraphs) >= 4:
         score += 0.5
-    if len(set(len(p.split()) // 10 for p in paragraphs)) > 2:
+    if len({len(p.split()) // 10 for p in paragraphs}) > 2:
         score += 0.5
 
     # Code blocks (technical engagement signal)
@@ -467,7 +500,7 @@ def detect_truncation(content: str) -> bool:
         return False
 
     # Get the last non-empty line
-    lines = [l.strip() for l in text.split("\n") if l.strip()]
+    lines = [line.strip() for line in text.split("\n") if line.strip()]
     if not lines:
         return False
 
@@ -486,7 +519,7 @@ def detect_truncation(content: str) -> bool:
         return True
 
     # If the last line is very short and looks like a fragment, it's truncated
-    if not last_line[-1] in ".!?)\"':*" and len(last_line) > 20:
+    if last_line[-1] not in ".!?)\"':*" and len(last_line) > 20:
         logger.warning(
             f"[TRUNCATION] Content appears truncated -- last line: ...{last_line[-80:]}"
         )

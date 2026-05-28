@@ -10,27 +10,138 @@ Usage:
     result = await generate_video_for_post(
         post_id="abc123",
         title="Why Local LLMs Beat Cloud APIs",
-        image_urls=["https://cdn.example.com/img1.png", ...],
         podcast_path="/root/.poindexter/podcast/abc123.mp3",
     )
 """
 
+import asyncio
 import os
-import tempfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional
+from typing import Any
 
 import httpx
 
+from services.integrations.operator_notify import notify_operator
+from services.llm_providers.dispatcher import resolve_tier_model
 from services.logger_config import get_logger
-from services.site_config import site_config
+from services.site_config import SiteConfig
+
+# Lifespan-bound SiteConfig; main.py wires this via set_site_config().
+# Defaults to a fresh env-fallback instance until the lifespan setter
+# fires. Tests can either patch this attribute directly or call
+# set_site_config() for explicit wiring.
+site_config: SiteConfig = SiteConfig()
+
+
+def set_site_config(sc: SiteConfig) -> None:
+    """Wire the lifespan-bound SiteConfig instance for this module."""
+    global site_config
+    site_config = sc
+
 
 logger = get_logger(__name__)
 
 VIDEO_DIR = Path(os.path.expanduser("~")) / ".poindexter" / "video"
-VIDEO_SERVER_URL = site_config.get("video_server_url", "http://host.docker.internal:9837")
-SDXL_SERVER_URL = site_config.get("sdxl_server_url", "http://host.docker.internal:9836")
+
+
+def _write_bytes(path: str, content: bytes) -> None:
+    """Sync file-write helper suitable for ``asyncio.to_thread``.
+
+    Used throughout video generation to write SDXL frames / downloaded
+    MP4 chunks without blocking the event loop (ASYNC230). Binary
+    mode; caller supplies the full bytes payload.
+    """
+    with open(path, "wb") as f:
+        f.write(content)
+
+
+def _video_server_url() -> str:
+    """Resolve VIDEO_SERVER_URL from site_config per-call.
+
+    Previously captured at module-import time. Since this module
+    imports before site_config.load() completes, the cached value was
+    always the hardcoded default — changing video_server_url in
+    app_settings had no effect until worker restart.
+
+    Glad-Labs/poindexter#649 PR 2 — emit a loud warning when the
+    URL points at port 9840. That port belongs to the wan-server
+    (Wan2.1 T2V model), which is a different service that only
+    accepts a ``prompt`` field. POSTing the slideshow body
+    (``image_paths`` / ``audio_path`` / ``ken_burns``) to it returns
+    422 on every call. Migration 20260528_040918 fixes existing DBs;
+    this guard catches operator-introduced regressions.
+    """
+    url = site_config.get("video_server_url", "http://host.docker.internal:9837")
+    if ":9840" in url:
+        logger.warning(
+            "[VIDEO] video_server_url=%r points at the Wan2.1 T2V model server "
+            "(port 9840), which expects {'prompt': ...} not the slideshow body. "
+            "Every /generate POST will 422. Repoint to the slideshow server "
+            "(default http://host.docker.internal:9837) — see migration "
+            "20260528_040918 and Glad-Labs/poindexter#649 PR 2.",
+            url,
+        )
+    return url
+
+
+def _sdxl_server_url() -> str:
+    """Resolve SDXL_SERVER_URL from site_config per-call (same rationale)."""
+    return site_config.get("sdxl_server_url", "http://host.docker.internal:9836")
+
+
+async def _resolve_slideshow_prompt_model() -> str:
+    """Bridge ``cost_tier='standard'`` -> concrete model id for SDXL prompt-gen.
+
+    Lane B batch 2 sweep migration. Order:
+
+    1. ``resolve_tier_model(pool, 'standard')`` — operator-tuned tier mapping
+       (``app_settings.cost_tier.standard.model``).
+    2. ``app_settings[video_slideshow_prompt_model]`` — per-call-site backstop
+       (seeded with ``ollama/llama3:latest`` by migration
+       ``20260509_220000_seed_lane_b_misc_keys``).
+    3. Operator-notify + raise — per ``feedback_no_silent_defaults.md``.
+
+    The standard tier maps to a non-thinking model (``gemma3:27b``);
+    that's deliberate. Some thinking-model variants (qwen3, glm-4) return
+    empty completions on the structured-list prompt this helper feeds,
+    so the cost-tier bridge MUST stay on a non-thinking writer. Operators
+    pinning ``cost_tier.standard.model`` to a thinking model should also
+    set ``video_slideshow_prompt_model`` to override per-call.
+    """
+    pool = getattr(site_config, "_pool", None)
+    if pool is not None:
+        try:
+            return await resolve_tier_model(pool, "standard")
+        except (RuntimeError, ValueError, AttributeError) as exc:
+            tier_exc: Exception | None = exc
+        else:
+            tier_exc = None
+    else:
+        tier_exc = RuntimeError("no asyncpg pool available")
+
+    fallback = site_config.get("video_slideshow_prompt_model")
+    if fallback:
+        await notify_operator(
+            f"video_service: cost_tier='standard' resolution failed "
+            f"({tier_exc}); falling back to "
+            f"video_slideshow_prompt_model={fallback!r}",
+            critical=False,
+            site_config=site_config,
+        )
+        return str(fallback)
+
+    await notify_operator(
+        f"video_service: cost_tier='standard' has no model AND "
+        f"video_slideshow_prompt_model is empty — slideshow prompt generation "
+        f"will use deterministic fallback prompts: {tier_exc}",
+        critical=True,
+        site_config=site_config,
+    )
+    raise RuntimeError(
+        "video_service: no model resolvable via tier or "
+        "video_slideshow_prompt_model setting"
+    ) from tier_exc
 
 
 @dataclass
@@ -44,6 +155,95 @@ class VideoResult:
     error: str | None = None
 
 
+async def _consume_sdxl_image_response(
+    resp: httpx.Response,
+    *,
+    sdxl_url: str,
+    output_path: str,
+    frame_label: str,
+) -> str | None:
+    """Materialise SDXL image bytes from either response shape.
+
+    The SDXL server returns either:
+
+    - **Raw image bytes** (``Content-Type: image/png``) — older behaviour;
+      caller writes the bytes directly to ``output_path``.
+    - **JSON** (``Content-Type: application/json``) with
+      ``{"filename": "sdxl_<hash>.png", "image_path": ...}`` — current
+      behaviour. The image is sitting on the SDXL container's disk; the
+      worker fetches it via ``GET <sdxl_url>/images/<filename>`` (matches
+      the helper for the featured-image path, see
+      ``services/stages/source_featured_image._download_featured_sdxl_image``).
+
+    Prior to 2026-05-20, the video-slideshow path only handled the
+    ``image/*`` branch — every JSON response was logged as a failure with
+    "SDXL returned 200 for frame N" and the image path was discarded. All
+    8 frames per cycle would silently fail, surfacing as
+    ``VideoResult.error = "No images could be generated"`` even though
+    SDXL was succeeding. Closes
+    Glad-Labs/poindexter#198 follow-up (the underlying
+    ``poindexter#459`` fix was already applied to the featured-image
+    path; this extends it to the slideshow path).
+    """
+    if resp.status_code != 200:
+        body = resp.text[:200] if resp.text else "(empty)"
+        logger.warning(
+            "[VIDEO] SDXL returned %d for %s: %s",
+            resp.status_code, frame_label, body,
+        )
+        return None
+    ct = resp.headers.get("content-type", "")
+    if ct.startswith("image/"):
+        await asyncio.to_thread(_write_bytes, output_path, resp.content)
+        return output_path
+    if ct.startswith("application/json"):
+        try:
+            data = resp.json()
+        except Exception as exc:  # noqa: BLE001 — defensive
+            logger.warning(
+                "[VIDEO] SDXL returned non-JSON for %s: %s", frame_label, exc,
+            )
+            return None
+        filename = data.get("filename") or os.path.basename(
+            data.get("image_path", "") or "",
+        )
+        if not filename:
+            logger.warning(
+                "[VIDEO] SDXL JSON missing filename/image_path for %s: %s",
+                frame_label, str(data)[:120],
+            )
+            return None
+        safe_name = os.path.basename(filename)
+        url = f"{sdxl_url.rstrip('/')}/images/{safe_name}"
+        try:
+            async with httpx.AsyncClient(
+                timeout=httpx.Timeout(30.0, connect=5.0),
+            ) as fetch_client:
+                fetch_resp = await fetch_client.get(url)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "[VIDEO] SDXL /images fetch failed for %s: %s",
+                safe_name, exc,
+            )
+            return None
+        if fetch_resp.status_code != 200:
+            logger.warning(
+                "[VIDEO] SDXL /images returned %d for %s",
+                fetch_resp.status_code, safe_name,
+            )
+            return None
+        await asyncio.to_thread(
+            _write_bytes, output_path, fetch_resp.content,
+        )
+        return output_path
+    body = resp.text[:200] if resp.text else "(empty)"
+    logger.warning(
+        "[VIDEO] SDXL unknown content-type %r for %s: %s",
+        ct, frame_label, body,
+    )
+    return None
+
+
 async def _generate_images_for_video(
     title: str, content: str, num_images: int = 4
 ) -> list[str]:
@@ -52,11 +252,19 @@ async def _generate_images_for_video(
     Uses Ollama to create topic-specific prompts, then SDXL to generate images.
     Returns list of local file paths to generated images.
     """
-    ollama_url = site_config.get("ollama_base_url", "http://host.docker.internal:11434")
-    # Use llama3 for prompt generation — some models (glm, qwen thinking mode) return empty
-    model = "llama3:latest"
+    # Cost-tier API (Lane B sweep). The standard tier resolves to a
+    # non-thinking model (gemma3:27b by default) — deliberate, since
+    # qwen3/glm-4 thinking variants return empty completions on the
+    # structured-list prompt below. video_slideshow_prompt_model is the
+    # per-call-site override; both miss -> notify_operator + we fall
+    # through to the deterministic fallback prompts further down.
+    try:
+        resolved = await _resolve_slideshow_prompt_model()
+        model = resolved.removeprefix("ollama/")
+    except RuntimeError:
+        model = ""
 
-    # Ask Ollama to generate multiple distinct image prompts
+    # Ask the LLM to generate multiple distinct image prompts
     prompt_request = (
         f"Generate exactly {num_images} Stable Diffusion XL image prompts for a video slideshow "
         f"about: {title}\n\n"
@@ -66,19 +274,29 @@ async def _generate_images_for_video(
         "Output ONLY the prompts, one per line, numbered 1-{num_images}. No other text."
     )
 
-    image_paths = []
-    prompts = []
+    image_paths: list[str] = []
+    prompts: list[str] = []
 
-    try:
-        async with httpx.AsyncClient(timeout=120) as client:
-            logger.info("[VIDEO] Requesting %d image prompts from Ollama (%s)", num_images, model)
-            resp = await client.post(f"{ollama_url}/api/generate", json={
-                "model": model, "prompt": prompt_request, "stream": False,
-                "options": {"num_predict": 500, "temperature": 0.8},
-            })
-            resp.raise_for_status()
-            raw = resp.json().get("response", "")
-            logger.info("[VIDEO] Ollama returned %d chars of prompts", len(raw))
+    pool = getattr(site_config, "_pool", None)
+    if model and pool is not None:
+        try:
+            from services.llm_providers.dispatcher import dispatch_complete
+
+            logger.info(
+                "[VIDEO] Requesting %d image prompts via dispatcher (%s)",
+                num_images, model,
+            )
+            result = await dispatch_complete(
+                pool=pool,
+                messages=[{"role": "user", "content": prompt_request}],
+                model=model,
+                tier="standard",
+                timeout_s=120,
+                temperature=0.8,
+                max_tokens=500,
+            )
+            raw = getattr(result, "text", "") or ""
+            logger.info("[VIDEO] LLM returned %d chars of prompts", len(raw))
 
             # Parse numbered prompts
             for line in raw.strip().split("\n"):
@@ -92,9 +310,18 @@ async def _generate_images_for_video(
                     prompts.append(cleaned)
                 if len(prompts) >= num_images:
                     break
-    except Exception as e:
-        logger.warning("[VIDEO] Failed to generate image prompts via Ollama: %s", e)
-        # Fallback prompts
+        except Exception as e:
+            logger.warning("[VIDEO] Failed to generate image prompts via dispatcher: %s", e)
+    elif model and pool is None:
+        logger.debug(
+            "[VIDEO] no DB pool — skipping LLM prompt generation, "
+            "using fallback prompts",
+        )
+
+    if not prompts:
+        # Fallback prompts — fires when the LLM call fails OR the cost-tier
+        # resolver couldn't find a model (notify_operator has already paged
+        # the operator in the latter case).
         prompts = [
             f"photorealistic {title} concept, cinematic lighting, 4k, detailed",
             f"futuristic technology scene related to {title}, blue lighting, photorealistic",
@@ -113,22 +340,23 @@ async def _generate_images_for_video(
             try:
                 logger.info("[VIDEO] SDXL frame %d: %s", i + 1, prompt[:80])
                 resp = await client.post(
-                    f"{SDXL_SERVER_URL}/generate",
+                    f"{_sdxl_server_url()}/generate",
                     json={
                         "prompt": prompt, "negative_prompt": neg,
                         "steps": 4, "guidance_scale": 1.0,
                     },
                     timeout=60,
                 )
-                if resp.status_code == 200 and resp.headers.get("content-type", "").startswith("image/"):
-                    img_path = str(output_dir / f"frame_{i:02d}.png")
-                    with open(img_path, "wb") as f:
-                        f.write(resp.content)
-                    image_paths.append(img_path)
-                    logger.info("[VIDEO] Generated frame %d/%d (%d bytes)", i + 1, len(prompts), len(resp.content))
-                else:
-                    body = resp.text[:200] if resp.text else "(empty)"
-                    logger.warning("[VIDEO] SDXL returned %d for frame %d: %s", resp.status_code, i, body)
+                img_path = str(output_dir / f"frame_{i:02d}.png")
+                got = await _consume_sdxl_image_response(
+                    resp,
+                    sdxl_url=_sdxl_server_url(),
+                    output_path=img_path,
+                    frame_label=f"frame {i}",
+                )
+                if got:
+                    image_paths.append(got)
+                    logger.info("[VIDEO] Generated frame %d/%d", i + 1, len(prompts))
             except Exception as e:
                 logger.warning("[VIDEO] Failed to generate frame %d: %s", i, e)
 
@@ -170,8 +398,7 @@ async def _extract_images_from_content(content: str) -> list[str]:
                 if resp.status_code == 200 and len(resp.content) > 5000:
                     ext = ".jpg" if "jpeg" in resp.headers.get("content-type", "") else ".png"
                     img_path = str(output_dir / f"post_img_{i:02d}{ext}")
-                    with open(img_path, "wb") as f:
-                        f.write(resp.content)
+                    await asyncio.to_thread(_write_bytes, img_path, resp.content)
                     image_paths.append(img_path)
                     logger.info("[VIDEO] Downloaded post image %d: %s", i + 1, url[:80])
             except Exception as e:
@@ -196,26 +423,140 @@ async def _generate_images_from_scenes(scenes: list[str]) -> list[str]:
             try:
                 logger.info("[VIDEO] SDXL frame %d: %s", i + 1, prompt[:80])
                 resp = await client.post(
-                    f"{SDXL_SERVER_URL}/generate",
+                    f"{_sdxl_server_url()}/generate",
                     json={
                         "prompt": prompt, "negative_prompt": neg,
                         "steps": 4, "guidance_scale": 1.0,
                     },
                     timeout=60,
                 )
-                if resp.status_code == 200 and resp.headers.get("content-type", "").startswith("image/"):
-                    img_path = str(output_dir / f"frame_{i:02d}.png")
-                    with open(img_path, "wb") as f:
-                        f.write(resp.content)
-                    image_paths.append(img_path)
-                    logger.info("[VIDEO] Generated frame %d/%d (%d bytes)", i + 1, len(scenes), len(resp.content))
-                else:
-                    body = resp.text[:200] if resp.text else "(empty)"
-                    logger.warning("[VIDEO] SDXL returned %d for frame %d: %s", resp.status_code, i, body)
+                img_path = str(output_dir / f"frame_{i:02d}.png")
+                got = await _consume_sdxl_image_response(
+                    resp,
+                    sdxl_url=_sdxl_server_url(),
+                    output_path=img_path,
+                    frame_label=f"frame {i}",
+                )
+                if got:
+                    image_paths.append(got)
+                    logger.info("[VIDEO] Generated frame %d/%d", i + 1, len(scenes))
             except Exception as e:
                 logger.warning("[VIDEO] Failed to generate frame %d: %s", i, e)
 
     return image_paths
+
+
+async def _load_video_shot_list(post_id: str) -> Any:
+    """Load + validate ``posts.video_shot_list`` for ``post_id``.
+
+    Glad-Labs/poindexter#649 PR 2 — the director stage writes the
+    shot list to ``posts.video_shot_list jsonb``. Returns a
+    ``VideoShotList`` Pydantic model on success, or ``None`` when:
+
+    - no asyncpg pool is wired (tests / bootstrap),
+    - the post has NULL shot list (director hasn't run),
+    - the JSON fails schema validation (director output drifted from
+      the contract — operator should regenerate via the director
+      stage; we fall back to the legacy slideshow rather than
+      crashing the renderer).
+
+    Never raises. Validation failures land in the worker log so
+    operators can grep for ``[VIDEO] shot list validation failed``.
+    """
+    pool = getattr(site_config, "_pool", None)
+    if pool is None:
+        return None
+    try:
+        from schemas.video_shot_list import VideoShotList
+
+        row = await pool.fetchrow(
+            "SELECT video_shot_list FROM posts WHERE id = $1",
+            post_id,
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.debug(
+            "[VIDEO] shot list lookup failed for %s (%s) — "
+            "falling back to legacy slideshow",
+            post_id, exc,
+        )
+        return None
+
+    if row is None or row["video_shot_list"] is None:
+        return None
+
+    raw = row["video_shot_list"]
+    try:
+        if isinstance(raw, str):
+            import json as _json
+            raw = _json.loads(raw)
+        return VideoShotList.model_validate(raw)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(
+            "[VIDEO] shot list validation failed for %s: %s — "
+            "falling back to legacy slideshow",
+            post_id, exc,
+        )
+        return None
+
+
+async def _render_via_shot_list(
+    *,
+    post_id: str,
+    shot_list: Any,
+    podcast_path: str,
+    output_path: Path,
+    title: str,
+) -> VideoResult:
+    """Dispatch to ``shot_list_renderer.render_shot_list`` and adapt
+    the result to ``VideoResult``.
+
+    Wraps the renderer so ``generate_video_for_post`` can branch on a
+    single VideoResult shape regardless of which renderer ran.
+    """
+    from services.video_renderers.shot_list_renderer import render_shot_list
+
+    pool = getattr(site_config, "_pool", None)
+    sdxl_url = _sdxl_server_url()
+
+    render_result = await render_shot_list(
+        post_id=post_id,
+        shot_list=shot_list,
+        audio_path=podcast_path,
+        output_path=str(output_path),
+        sdxl_url=sdxl_url,
+        site_config=site_config,
+        pool=pool,
+    )
+
+    if not render_result.success or not render_result.output_path:
+        return VideoResult(
+            success=False,
+            error=(
+                render_result.error
+                or "shot-list renderer returned no output"
+            ),
+        )
+
+    # Glad-Labs/poindexter#161 — record media_assets row for the
+    # shot-list-rendered video, mirroring the legacy slideshow path.
+    await _record_video_asset(
+        post_id=post_id,
+        asset_type="video",
+        output_path=render_result.output_path,
+        duration_seconds=int(render_result.duration_s),
+        file_size_bytes=render_result.file_size_bytes,
+        width=1920,
+        height=1080,
+        images_used=render_result.shots_rendered,
+        title=title,
+    )
+    return VideoResult(
+        success=True,
+        file_path=render_result.output_path,
+        duration_seconds=int(render_result.duration_s),
+        file_size_bytes=render_result.file_size_bytes,
+        images_used=render_result.shots_rendered,
+    )
 
 
 async def generate_video_for_post(
@@ -223,9 +564,9 @@ async def generate_video_for_post(
     title: str,
     content: str = "",
     podcast_path: str | None = None,
-    image_urls: list[str] | None = None,
     force: bool = False,
     pre_generated_scenes: list[str] | None = None,
+    **provider_kwargs: Any,
 ) -> VideoResult:
     """Generate a video for a published post.
 
@@ -236,12 +577,19 @@ async def generate_video_for_post(
         title: Post title (used for image prompt generation).
         content: Post content excerpt (context for image prompts).
         podcast_path: Path to podcast MP3 file. If None, checks default location.
-        image_urls: Optional pre-existing image URLs to download. If None, generates new ones.
         force: Regenerate even if video exists.
+        **provider_kwargs: Swallows extra kwargs passed by the
+            ``KenBurnsSlideshowProvider`` wrapper (e.g.
+            ``site_config=...``). The function reads its
+            ``site_config`` from the lifespan-bound module-level
+            attribute (see ``set_site_config``) regardless, so
+            forwarding is a no-op — but accepting the kwarg keeps the
+            wrapper's existing keyword call from raising TypeError.
 
     Returns:
         VideoResult with file path and duration info.
     """
+    del provider_kwargs  # explicit no-op; lifespan site_config wins
     VIDEO_DIR.mkdir(parents=True, exist_ok=True)
     output_path = VIDEO_DIR / f"{post_id}.mp4"
 
@@ -254,13 +602,84 @@ async def generate_video_for_post(
             file_size_bytes=output_path.stat().st_size,
         )
 
-    # Find podcast audio
+    # Find podcast audio. Glad-Labs/poindexter#649 PR 2 — prefer
+    # the body-only narration sibling ({post_id}-narration.mp3) over
+    # the main podcast MP3. The sibling is produced by
+    # PodcastService.generate_episode when
+    # podcast_video_narration_sibling_enabled is true (default); it has
+    # the same body text but without the "Welcome to {podcast_name}" /
+    # "Visit {site} for more" wrappers that make sense for the podcast
+    # surface but not over a video slideshow. Falls back to the wrapped
+    # MP3 when the sibling is absent (older posts, or operator disabled
+    # the sibling).
     if not podcast_path:
         from services.podcast_service import PODCAST_DIR
-        podcast_path = str(PODCAST_DIR / f"{post_id}.mp3")
+        narration_sibling = PODCAST_DIR / f"{post_id}-narration.mp3"
+        wrapped_path = PODCAST_DIR / f"{post_id}.mp3"
+        if narration_sibling.exists() and narration_sibling.stat().st_size > 1000:
+            podcast_path = str(narration_sibling)
+            logger.info(
+                "[VIDEO] using narration sibling %s (body-only TTS)",
+                narration_sibling.name,
+            )
+        else:
+            podcast_path = str(wrapped_path)
+    else:
+        # Caller passed an explicit path — check if a sibling exists
+        # next to it and prefer that (same body content, no intro/outro).
+        candidate_parent = os.path.dirname(podcast_path)
+        candidate_stem = os.path.splitext(os.path.basename(podcast_path))[0]
+        sibling_candidate = os.path.join(
+            candidate_parent, f"{candidate_stem}-narration.mp3",
+        )
+        try:
+            sibling_ok = (
+                os.path.exists(sibling_candidate)
+                and os.path.getsize(sibling_candidate) > 1000
+            )
+        except OSError:
+            # Mixed-separator paths can confuse os.path on Windows;
+            # treat any probe failure as "no sibling".
+            sibling_ok = False
+        if sibling_ok:
+            logger.info(
+                "[VIDEO] using narration sibling %s alongside caller-supplied podcast",
+                os.path.basename(sibling_candidate),
+            )
+            podcast_path = sibling_candidate
 
     if not os.path.exists(podcast_path):
         return VideoResult(success=False, error=f"Podcast not found: {podcast_path}")
+
+    # Glad-Labs/poindexter#649 PR 2 — director-driven shot list path.
+    # When ``posts.video_shot_list`` is populated for this post, hand off
+    # to ``services/video_renderers/shot_list_renderer.render_shot_list``
+    # which composes the video from per-shot SDXL / Pexels / Wan2.1
+    # clips via FFmpegLocalCompositor. NULL shot list = director hasn't
+    # run for this post → fall through to the legacy slideshow path.
+    shot_list = await _load_video_shot_list(post_id)
+    if shot_list is not None:
+        logger.info(
+            "[VIDEO] shot list found for %s (%d shots, %.1fs) — "
+            "using director-driven renderer",
+            post_id, len(shot_list.shots), shot_list.total_duration_s,
+        )
+        result = await _render_via_shot_list(
+            post_id=post_id,
+            shot_list=shot_list,
+            podcast_path=podcast_path,
+            output_path=output_path,
+            title=title,
+        )
+        if result.success:
+            return result
+        # Shot-list render failed — log + fall back to slideshow so the
+        # post still gets a video. Better degraded than missing.
+        logger.warning(
+            "[VIDEO] shot-list render failed for %s (%s) — falling back "
+            "to legacy slideshow",
+            post_id, result.error,
+        )
 
     # Collect images: reuse from post content + supplement with SDXL
     logger.info("[VIDEO] Collecting images for '%s'", title[:50])
@@ -290,11 +709,32 @@ async def generate_video_for_post(
     if not image_paths:
         return VideoResult(success=False, error="No images could be generated")
 
-    # Convert container paths to host paths for the video server
-    # Container mount: /root/.poindexter → REDACTED/.poindexter (bind mount)
-    host_home = site_config.get("host_home", "REDACTED")
+    # Convert container paths to host paths for the video server.
+    # The worker container's ~/.poindexter is bind-mounted from the host's
+    # $host_home/.poindexter. The container home prefix is derived
+    # dynamically from the running process so changing the container user
+    # (e.g. root → appuser on 2026-04-something) doesn't silently break
+    # path translation — the previous version hardcoded "/root/.poindexter"
+    # and silently no-op'd on /home/appuser/... paths, so the video-server
+    # received an unmangled container path and returned "Audio file not
+    # found" for every video regen attempt (Glad-Labs/poindexter#198).
+    host_home = site_config.get("host_home", "")
+    if not host_home:
+        return VideoResult(
+            success=False,
+            error=(
+                "host_home is unset — set app_settings.host_home to your "
+                "host's home directory (e.g. C:/Users/<you> on Windows or "
+                "/home/<you> on Linux) so video paths can be translated "
+                "from the container mount."
+            ),
+        )
+    _container_poindexter_root = (
+        f"{os.path.expanduser('~')}/.poindexter".replace("\\", "/")
+    )
+    _host_poindexter_root = f"{host_home}/.poindexter"
     def _to_host_path(container_path: str) -> str:
-        return container_path.replace("/root/.poindexter", f"{host_home}/.poindexter")
+        return container_path.replace(_container_poindexter_root, _host_poindexter_root)
 
     host_image_paths = [_to_host_path(p) for p in image_paths]
     host_audio_path = _to_host_path(podcast_path)
@@ -303,7 +743,7 @@ async def generate_video_for_post(
     logger.info("[VIDEO] Rendering video (%d images + audio)", len(image_paths))
     try:
         async with httpx.AsyncClient(timeout=600) as client:
-            resp = await client.post(f"{VIDEO_SERVER_URL}/generate", json={
+            resp = await client.post(f"{_video_server_url()}/generate", json={
                 "image_paths": host_image_paths,
                 "audio_path": host_audio_path,
                 "title": title,
@@ -313,8 +753,7 @@ async def generate_video_for_post(
             })
 
             if resp.status_code == 200 and resp.headers.get("content-type", "").startswith("video/"):
-                with open(str(output_path), "wb") as f:
-                    f.write(resp.content)
+                await asyncio.to_thread(_write_bytes, str(output_path), resp.content)
 
                 duration = int(resp.headers.get("X-Duration-Seconds", "0"))
                 elapsed = resp.headers.get("X-Elapsed-Seconds", "?")
@@ -323,6 +762,20 @@ async def generate_video_for_post(
                 logger.info(
                     "[VIDEO] Generated: %s (%d bytes, %ds, rendered in %ss)",
                     post_id, size, duration, elapsed,
+                )
+                # Glad-Labs/poindexter#161 — legacy video path now records
+                # the media_assets row that the V0 stitch Stage already
+                # lands. Best-effort.
+                await _record_video_asset(
+                    post_id=post_id,
+                    asset_type="video",
+                    output_path=str(output_path),
+                    duration_seconds=duration,
+                    file_size_bytes=size,
+                    width=1920,
+                    height=1080,
+                    images_used=len(image_paths),
+                    title=title,
                 )
                 return VideoResult(
                     success=True,
@@ -338,8 +791,64 @@ async def generate_video_for_post(
                 return VideoResult(success=False, error=error_msg)
 
     except Exception as e:
-        logger.error("[VIDEO] Video server error: %s", e)
+        logger.exception("[VIDEO] Video server error: %s", e)
         return VideoResult(success=False, error=str(e))
+
+
+async def _record_video_asset(
+    *,
+    post_id: str,
+    asset_type: str,
+    output_path: str,
+    duration_seconds: int,
+    file_size_bytes: int,
+    width: int,
+    height: int,
+    images_used: int,
+    title: str,
+) -> None:
+    """Best-effort ``media_assets`` insert for a legacy-pipeline video.
+
+    Closes Glad-Labs/poindexter#161 — the V0 stitch Stages already
+    write rows; this brings the legacy slideshow path to parity so
+    cleanup / retention / cost-attribution find every video.
+
+    Reads the asyncpg pool from the module-level ``site_config``
+    singleton (set by ``site_config.load(pool)`` during app startup).
+    Pool is best-effort: ``record_media_asset`` itself no-ops cleanly
+    when the pool is None.
+    """
+    try:
+        from services import media_asset_recorder
+    except Exception as exc:  # noqa: BLE001 — defensive import guard
+        logger.debug("[VIDEO] media_asset_recorder unavailable: %s", exc)
+        return
+    pool = getattr(site_config, "_pool", None)
+    try:
+        await media_asset_recorder.record_media_asset(
+            pool=pool,
+            post_id=post_id,
+            asset_type=asset_type,
+            storage_path=output_path,
+            public_url="",  # uploaded separately via upload_video_episode
+            mime_type="video/mp4",
+            duration_ms=int(duration_seconds * 1000),
+            file_size_bytes=file_size_bytes,
+            width=width,
+            height=height,
+            provider_plugin="video.ken_burns_slideshow",
+            source="pipeline",
+            storage_provider="local",
+            metadata={
+                "title": title,
+                "images_used": images_used,
+            },
+        )
+    except Exception as exc:
+        logger.debug(
+            "[VIDEO] media_assets record failed for %s: %s",
+            post_id, exc,
+        )
 
 
 async def _generate_short_summary_audio(
@@ -350,37 +859,49 @@ async def _generate_short_summary_audio(
     Uses Ollama to write a tight ~150-word hook + key takeaways,
     then Edge TTS to convert to speech.
     """
-    ollama_url = site_config.get("ollama_base_url", "http://host.docker.internal:11434")
-    model = "llama3:latest"
+    # Cost-tier API (Lane B sweep). Same non-thinking-model rationale as
+    # _generate_images_for_video — the structured-narration prompt below
+    # returns empty on qwen3/glm-4 thinking variants, so the standard
+    # tier (gemma3:27b default) or the per-call-site override is the
+    # right surface to swap. Operator-notify on miss; bail to None which
+    # the caller treats as "no short audio available".
+    try:
+        resolved = await _resolve_slideshow_prompt_model()
+        model = resolved.removeprefix("ollama/")
+    except RuntimeError:
+        return None
+
+    pool = getattr(site_config, "_pool", None)
+    if pool is None:
+        # No DB pool (tests / bootstrap). Bail like the resolver-failure
+        # path — caller falls back to the full podcast audio.
+        logger.debug(
+            "[SHORT] no DB pool on site_config; skipping summary audio LLM",
+        )
+        return None
 
     # Strip markdown for cleaner input
     from services.podcast_service import _normalize_for_speech, _strip_markdown
-
-    prompt = f"""Write a 60-second video narration (about 150 words) summarizing this article.
-
-RULES:
-- Start with a compelling hook that grabs attention in the first 5 seconds
-- Cover the 2-3 most important takeaways
-- End with a call to action: "Full article at glad labs dot io"
-- Conversational, energetic tone — this is for TikTok/YouTube Shorts
-- No URLs, no markdown, no special characters
-- Write ONLY the narration text, nothing else
-
-ARTICLE TITLE: {title}
-
-ARTICLE CONTENT:
-{_strip_markdown(content)[:3000]}
-
-NARRATION:"""
+    from services.prompt_manager import get_prompt_manager
+    prompt = get_prompt_manager().get_prompt(
+        "video.short_form_narration",
+        title=title,
+        content=_strip_markdown(content)[:3000],
+    )
 
     try:
-        async with httpx.AsyncClient(timeout=120) as client:
-            resp = await client.post(f"{ollama_url}/api/generate", json={
-                "model": model, "prompt": prompt, "stream": False,
-                "options": {"num_predict": 300, "temperature": 0.6},
-            })
-            resp.raise_for_status()
-            summary_script = resp.json().get("response", "").strip()
+        from services.llm_providers.dispatcher import dispatch_complete
+
+        result = await dispatch_complete(
+            pool=pool,
+            messages=[{"role": "user", "content": prompt}],
+            model=model,
+            tier="standard",
+            timeout_s=120,
+            temperature=0.6,
+            max_tokens=300,
+        )
+        summary_script = (getattr(result, "text", "") or "").strip()
 
         if len(summary_script) < 50:
             logger.warning("[SHORT] Summary script too short (%d chars)", len(summary_script))
@@ -413,13 +934,19 @@ async def generate_short_video_for_post(
     pre_generated_scenes: list[str] | None = None,
     pre_generated_summary: str | None = None,
     force: bool = False,
+    **provider_kwargs: Any,
 ) -> VideoResult:
     """Generate a vertical short-form video (TikTok/YouTube Shorts).
 
     Generates a separate 60-second summary narration (not the full podcast).
     Uses post images + SDXL images for visuals.
     Output: 1080x1920 MP4, max 60 seconds.
+
+    ``**provider_kwargs`` swallows extras passed by the
+    ``KenBurnsSlideshowProvider`` wrapper (``site_config=...``) — same
+    rationale as ``generate_video_for_post``.
     """
+    del provider_kwargs  # explicit no-op; lifespan site_config wins
     VIDEO_DIR.mkdir(parents=True, exist_ok=True)
     output_path = VIDEO_DIR / f"{post_id}-short.mp4"
 
@@ -476,9 +1003,25 @@ async def generate_short_video_for_post(
     if not image_paths:
         return VideoResult(success=False, error="No images could be generated")
 
-    host_home = site_config.get("host_home", "REDACTED")
+    # See path-translation comment in ``generate_video_for_post``; same
+    # bind-mount shape applies to the shorts pipeline.
+    host_home = site_config.get("host_home", "")
+    if not host_home:
+        return VideoResult(
+            success=False,
+            error=(
+                "host_home is unset — set app_settings.host_home to your "
+                "host's home directory (e.g. C:/Users/<you> on Windows or "
+                "/home/<you> on Linux) so video paths can be translated "
+                "from the container mount."
+            ),
+        )
+    _container_poindexter_root = (
+        f"{os.path.expanduser('~')}/.poindexter".replace("\\", "/")
+    )
+    _host_poindexter_root = f"{host_home}/.poindexter"
     def _to_host_path(container_path: str) -> str:
-        return container_path.replace("/root/.poindexter", f"{host_home}/.poindexter")
+        return container_path.replace(_container_poindexter_root, _host_poindexter_root)
 
     host_image_paths = [_to_host_path(p) for p in image_paths]
     host_audio_path = _to_host_path(short_audio)
@@ -486,7 +1029,7 @@ async def generate_short_video_for_post(
     logger.info("[SHORT] Rendering short video (%d images, summary audio)", len(image_paths))
     try:
         async with httpx.AsyncClient(timeout=300) as client:
-            resp = await client.post(f"{VIDEO_SERVER_URL}/generate-short", json={
+            resp = await client.post(f"{_video_server_url()}/generate-short", json={
                 "image_paths": host_image_paths,
                 "audio_path": host_audio_path,
                 "title": title,
@@ -496,13 +1039,25 @@ async def generate_short_video_for_post(
             })
 
             if resp.status_code == 200 and resp.headers.get("content-type", "").startswith("video/"):
-                with open(str(output_path), "wb") as f:
-                    f.write(resp.content)
+                await asyncio.to_thread(_write_bytes, str(output_path), resp.content)
 
                 duration = int(resp.headers.get("X-Duration-Seconds", "0"))
                 size = output_path.stat().st_size
 
                 logger.info("[SHORT] Generated: %s (%d bytes, %ds)", post_id, size, duration)
+                # Glad-Labs/poindexter#161 — short-form variant of the
+                # legacy slideshow path.
+                await _record_video_asset(
+                    post_id=post_id,
+                    asset_type="video_short",
+                    output_path=str(output_path),
+                    duration_seconds=duration,
+                    file_size_bytes=size,
+                    width=1080,
+                    height=1920,
+                    images_used=len(image_paths),
+                    title=title,
+                )
                 return VideoResult(
                     success=True,
                     file_path=str(output_path),
@@ -517,7 +1072,7 @@ async def generate_short_video_for_post(
                 return VideoResult(success=False, error=error_msg)
 
     except Exception as e:
-        logger.error("[SHORT] Video server error: %s", e)
+        logger.exception("[SHORT] Video server error: %s", e)
         return VideoResult(success=False, error=str(e))
 
 

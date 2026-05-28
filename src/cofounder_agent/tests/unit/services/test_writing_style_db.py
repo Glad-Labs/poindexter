@@ -29,14 +29,27 @@ from services.writing_style_db import WritingStyleDatabase
 
 
 def _make_row(**kwargs):
-    """Create a mock asyncpg Record-like row."""
+    """Create a mock asyncpg Record-like row.
+
+    Strict ``__getitem__`` (KeyError on missing key) so production code
+    that reads a column the test didn't set fails loudly instead of
+    silently getting ``None`` and passing — see GH#337.
+
+    Use this helper ONLY when production code reads ``row[<key>]`` — the
+    strict mapping is what gives the test signal value. When a test
+    just hands the row to a patched ``ModelConverter`` and asserts on
+    the converter's return value, prefer ``object()`` directly: a
+    literal sentinel makes it obvious the row contents are not under
+    test, and prevents the row-faker from quietly accumulating stale
+    columns over time (the original symptom in GH#30).
+    """
     row = MagicMock()
     _data = {**kwargs}
-    row.__getitem__ = lambda self, k: _data.get(k)
-    row.get = lambda k, default=None: _data.get(k, default)
+    row.__getitem__ = lambda self, k, _d=_data: _d[k]
+    row.get = lambda k, default=None, _d=_data: _d.get(k, default)
     row.__bool__ = lambda self: True
-    row.items = lambda: _data.items()
-    row.keys = lambda: _data.keys()
+    row.items = lambda _d=_data: _d.items()
+    row.keys = lambda _d=_data: _d.keys()
     return row
 
 
@@ -213,7 +226,6 @@ class TestCreateWritingSample:
         # Track execute calls
         execute_calls = []
         async with pool.acquire() as conn:
-            original_execute = conn.execute
 
             async def _capture_execute(sql, *args):
                 execute_calls.append(sql.strip()[:60])
@@ -221,7 +233,7 @@ class TestCreateWritingSample:
 
             conn.execute = _capture_execute
 
-        result = await db.create_writing_sample(
+        await db.create_writing_sample(
             user_id="user-123",
             title="Active Sample",
             content="Content here",

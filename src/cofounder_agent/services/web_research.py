@@ -17,20 +17,50 @@ Usage:
 """
 
 import asyncio
-from typing import Dict, List, Optional
 
 import httpx
 from bs4 import BeautifulSoup
 
 from services.logger_config import get_logger
+from services.site_config import SiteConfig
 
 logger = get_logger(__name__)
 
-# Max content to extract per page (chars)
+# Lifespan-bound SiteConfig; main.py wires this via set_site_config().
+# Falls back to a fresh env-fallback instance when unset.
+site_config: SiteConfig = SiteConfig()
+
+
+def set_site_config(sc: SiteConfig) -> None:
+    """Wire the lifespan-bound SiteConfig instance for this module."""
+    global site_config
+    site_config = sc
+
+
+def _sc() -> SiteConfig:
+    """Return the wired SiteConfig (kept for back-compat; new code reads the module attr directly)."""
+    return site_config
+
+
+def _web_research_int(key: str, default: int) -> int:
+    """Read a web_research_* tunable from app_settings with a safe default.
+
+    Indirected through a function so the lookup happens at call time
+    (picks up live app_settings changes without a restart) rather than
+    being frozen at import time (#198).
+    """
+    try:
+        return _sc().get_int(f"web_research_{key}", default)
+    except Exception:
+        return default
+
+
+# Max content to extract per page (chars) — default only, tunable via
+# app_settings.web_research_max_content_chars.
 MAX_CONTENT_CHARS = 2000
-# Request timeout
+# Request timeout — default only, tunable via app_settings.web_research_fetch_timeout_seconds.
 FETCH_TIMEOUT = 10
-# Max concurrent fetches
+# Max concurrent fetches — default only, tunable via app_settings.web_research_max_concurrent.
 MAX_CONCURRENT = 3
 
 
@@ -49,7 +79,7 @@ class WebResearcher:
             return []
 
         # Step 2: Fetch and extract content from top results (concurrent)
-        sem = asyncio.Semaphore(MAX_CONCURRENT)
+        sem = asyncio.Semaphore(_web_research_int("max_concurrent", MAX_CONCURRENT))
         async def fetch_one(result):
             async with sem:
                 content = await self._extract_content(result["url"])
@@ -74,7 +104,10 @@ class WebResearcher:
     async def _ddg_search(self, query: str, num_results: int) -> list[dict[str, str]]:
         """Search DuckDuckGo (free, no API key needed)."""
         try:
-            from duckduckgo_search import DDGS
+            try:
+                from ddgs import DDGS
+            except ImportError:
+                from duckduckgo_search import DDGS  # legacy fallback
 
             # Run in thread to avoid blocking (ddgs is sync)
             def _search():
@@ -82,17 +115,18 @@ class WebResearcher:
                     results = list(ddgs.text(query, max_results=num_results))
                 return results
 
-            loop = asyncio.get_event_loop()
+            loop = asyncio.get_running_loop()
             # Hard cap: DDG sometimes hangs or rate-limits silently.
             # asyncio.wait_for guarantees the pipeline won't stall on search.
+            _search_timeout = _web_research_int("search_timeout_seconds", 20)
             try:
                 raw = await asyncio.wait_for(
-                    loop.run_in_executor(None, _search), timeout=20
+                    loop.run_in_executor(None, _search), timeout=_search_timeout
                 )
             except asyncio.TimeoutError:
                 logger.warning(
-                    "[RESEARCH] DuckDuckGo search timed out after 20s for: %s",
-                    query[:50],
+                    "[RESEARCH] DuckDuckGo search timed out after %ds for: %s",
+                    _search_timeout, query[:50],
                 )
                 return []
 
@@ -115,9 +149,10 @@ class WebResearcher:
         if not url:
             return ""
 
+        _fetch_timeout = _web_research_int("fetch_timeout_seconds", FETCH_TIMEOUT)
         try:
             async with httpx.AsyncClient(
-                timeout=httpx.Timeout(FETCH_TIMEOUT, connect=3.0),
+                timeout=httpx.Timeout(_fetch_timeout, connect=3.0),
                 follow_redirects=True,
             ) as client:
                 resp = await client.get(
@@ -125,7 +160,7 @@ class WebResearcher:
                     headers={
                         "User-Agent": "Mozilla/5.0 (compatible; ContentResearcher/1.0)",
                     },
-                    timeout=FETCH_TIMEOUT,
+                    timeout=_fetch_timeout,
                 )
                 if resp.status_code != 200:
                     return ""
@@ -148,7 +183,7 @@ class WebResearcher:
                 lines = [line.strip() for line in text.split("\n") if line.strip()]
                 clean = "\n".join(lines)
 
-                return clean[:MAX_CONTENT_CHARS]
+                return clean[: _web_research_int("max_content_chars", MAX_CONTENT_CHARS)]
 
         except Exception as e:
             logger.debug("[RESEARCH] Content extraction failed for %s: %s", url[:50], e)

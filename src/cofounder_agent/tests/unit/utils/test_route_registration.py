@@ -10,6 +10,9 @@ Covers:
 - _ROUTE_MANIFEST / _COORDINATOR_ROUTES / _WORKER_ROUTES: structure is valid
 """
 
+import importlib.util
+
+import pytest
 from unittest.mock import MagicMock, patch
 
 from utils.route_registration import (
@@ -17,6 +20,20 @@ from utils.route_registration import (
     _ROUTE_MANIFEST,
     _WORKER_ROUTES,
     register_all_routes,
+)
+
+
+# Marker — FinanceModule is private (Glad Labs operator overlay). The
+# sync filter strips ``src/cofounder_agent/modules/finance/`` from the
+# public ``poindexter`` mirror, so the finance-specific tests below
+# must skip on the public side rather than fail. The check uses
+# ``importlib.util.find_spec`` so the spec lookup itself doesn't try
+# to import (and therefore execute) the module — it just answers
+# "is this importable?".
+_FINANCE_MODULE_PRESENT = importlib.util.find_spec("modules.finance") is not None
+_finance_only = pytest.mark.skipif(
+    not _FINANCE_MODULE_PRESENT,
+    reason="modules.finance is private (operator overlay) — stripped from public mirror",
 )
 
 
@@ -39,19 +56,23 @@ class TestRouteManifestStructure:
 
     def test_all_module_paths_are_non_empty_strings(self):
         for module_path, _, _, _ in _ROUTE_MANIFEST:
-            assert isinstance(module_path, str) and module_path
+            assert isinstance(module_path, str)
+            assert module_path
 
     def test_all_router_attrs_are_non_empty_strings(self):
         for _, router_attr, _, _ in _ROUTE_MANIFEST:
-            assert isinstance(router_attr, str) and router_attr
+            assert isinstance(router_attr, str)
+            assert router_attr
 
     def test_all_status_keys_are_non_empty_strings(self):
         for _, _, status_key, _ in _ROUTE_MANIFEST:
-            assert isinstance(status_key, str) and status_key
+            assert isinstance(status_key, str)
+            assert status_key
 
     def test_all_descriptions_are_non_empty_strings(self):
         for _, _, _, description in _ROUTE_MANIFEST:
-            assert isinstance(description, str) and description
+            assert isinstance(description, str)
+            assert description
 
     def test_status_keys_are_unique(self):
         keys = [entry[2] for entry in _ROUTE_MANIFEST]
@@ -76,20 +97,39 @@ class TestRouteManifestStructure:
         for entry in _COORDINATOR_ROUTES:
             assert entry[2] in worker_keys, f"Coordinator route {entry[2]} not in worker"
 
-    def test_worker_manifest_has_9_routes(self):
-        """Worker manifest should have exactly 9 route entries."""
-        assert len(_WORKER_ROUTES) == 9
+    def test_worker_manifest_has_expected_routes(self):
+        """Worker manifest count guard — bump alongside _WORKER_ROUTES.
+
+        Updated 2026-04-12: added pipeline_events (observability) +
+        memory_dashboard (shared-memory stats/search) routes.
+        Updated 2026-04-16 (#230): added topics_routes (URL-based seeding).
+        Updated 2026-04-19 (Phase D4): added alertmanager_webhook_router
+        for the Prometheus/Alertmanager consumer.
+        Updated 2026-04-21 (internal tracker Phase 3.B): added external_webhooks_router
+        for Lemon Squeezy + Resend webhook sinks.
+        Updated 2026-05-02 (PR #166 OAuth recovery): added oauth_metadata_router
+        + oauth_token_router (RFC 8414 + RFC 6749 §4.4).
+        Updated 2026-05-05 (#389): added voice_routes (LiveKit web join page).
+        Updated 2026-05-06 (#347 step 3): added triage_router (firefighter
+        ops LLM diagnosis route).
+        Updated 2026-05-27 (#239): added module_probes_router (Module v1
+        brain-probe inventory at /api/modules/probes).
+        """
+        assert len(_WORKER_ROUTES) == 19
 
     def test_worker_approval_router_is_first(self):
-        """Approval router should be first in the worker manifest."""
-        assert _WORKER_ROUTES[0][2] == "approval_router"
+        """OAuth metadata router is first now (PR #166); approval was first
+        until OAuth recovery added the well-known endpoints at the top of the
+        manifest."""
+        assert _WORKER_ROUTES[0][2] == "oauth_metadata_router"
 
     def test_worker_manifest_structure_valid(self):
         """All worker manifest entries should be valid 4-tuples."""
         for entry in _WORKER_ROUTES:
             assert len(entry) == 4
             for field in entry:
-                assert isinstance(field, str) and field
+                assert isinstance(field, str)
+                assert field
 
 
 class TestRegisterAllRoutes:
@@ -220,7 +260,7 @@ class TestRegisterAllRoutes:
         with patch("utils.route_registration.importlib.import_module") as mock_import:
             mock_module = MagicMock()
             mock_import.return_value = mock_module
-            result = register_all_routes(app, deployment_mode="coordinator")
+            register_all_routes(app, deployment_mode="coordinator")
         assert app.include_router.call_count == len(_COORDINATOR_ROUTES)
 
     def test_default_mode_is_coordinator(self):
@@ -228,6 +268,63 @@ class TestRegisterAllRoutes:
         with patch("utils.route_registration.importlib.import_module") as mock_import:
             mock_module = MagicMock()
             mock_import.return_value = mock_module
-            result = register_all_routes(app)
+            register_all_routes(app)
         # Default should register coordinator route count
         assert app.include_router.call_count == len(_COORDINATOR_ROUTES)
+
+
+class TestModuleV1RouteIteration:
+    """Phase 4-lite — ``register_all_routes`` iterates ``get_modules()``
+    after substrate routes mount, and calls ``register_routes(app)`` on
+    each.
+
+    Test strategy: use the REAL ``ContentModule`` (registered via
+    core-samples in ``plugins/registry.py:_SAMPLES``). It's a Phase-4
+    stub whose ``register_routes`` is a no-op — perfect for verifying
+    the iteration fires without side effects. Trying to patch the
+    registry from the test harness fights Python's import mechanics
+    (multiple ``plugins.registry`` entries can exist in sys.modules
+    under different qualified names with pytest's path layout); the
+    real module is more reliable AND tests the actual code path."""
+
+    def test_iteration_calls_register_routes_on_content_module(self):
+        """The in-tree ContentModule (registered via _SAMPLES) shows
+        up in the result dict as ``module:content`` after register_all_routes
+        runs. Implicit assertion: ``ContentModule.register_routes(app)``
+        ran without raising (Phase-3-lite no-op stub).
+
+        NOTE: this test does NOT patch ``importlib.import_module`` like
+        its sibling tests do — that patch corrupts core-samples
+        discovery (ContentModule would load as a MagicMock and fail
+        validation). The substrate routes may fail to load against the
+        unconfigured test environment; we only care about the module
+        iteration here, which appends to the same status dict."""
+        app = _make_app()
+        result = register_all_routes(app)
+
+        assert "module:content" in result, (
+            f"expected 'module:content' in result, got module keys: "
+            f"{[k for k in result if k.startswith('module:')]}"
+        )
+        assert result["module:content"] is True
+
+    @_finance_only
+    def test_iteration_calls_register_routes_on_finance_module(self):
+        """FinanceModule (also registered via _SAMPLES) appears in the
+        result dict as ``module:finance`` after register_all_routes runs.
+        Pins the Phase 4 wiring added 2026-05-16 (route auto-discovery
+        actually mounts ``/api/finance/*``).
+
+        Skipped on the public ``poindexter`` mirror — FinanceModule is
+        a Glad Labs operator-overlay module and the sync filter
+        strips it. The skip means the test still validates the
+        contract on glad-labs-stack while the public mirror's
+        ``unit-tests`` workflow stays green."""
+        app = _make_app()
+        result = register_all_routes(app)
+
+        assert "module:finance" in result, (
+            f"expected 'module:finance' in result, got module keys: "
+            f"{[k for k in result if k.startswith('module:')]}"
+        )
+        assert result["module:finance"] is True

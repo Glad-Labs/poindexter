@@ -11,18 +11,30 @@ Integrates all missing features from the original content agent:
 - Social media optimization (OG tags, Twitter cards)
 """
 
-import os
 import re
 import time
 from dataclasses import dataclass, field
-from datetime import datetime
-from typing import Any, Dict, List, Optional
+from datetime import datetime, timezone
+from typing import Any
 
 from services.logger_config import get_logger
 from utils.text_utils import extract_keywords_from_text
 
 from .prompt_manager import get_prompt_manager
-from .site_config import site_config
+from .site_config import SiteConfig
+
+# Lifespan-bound SiteConfig; main.py wires this via set_site_config().
+# Defaults to a fresh env-fallback instance until the lifespan setter
+# fires. Tests can either patch this attribute directly or call
+# ``set_site_config()`` for explicit wiring.
+site_config: SiteConfig = SiteConfig()
+
+
+def set_site_config(sc: SiteConfig) -> None:
+    """Wire the lifespan-bound SiteConfig instance for this module."""
+    global site_config
+    site_config = sc
+
 
 logger = get_logger(__name__)
 
@@ -82,7 +94,7 @@ class EnhancedBlogPost:
             "content": self.content,
             "excerpt": self.excerpt,
             "slug": self.metadata.slug,
-            "date": datetime.now().isoformat(),
+            "date": datetime.now(timezone.utc).isoformat(),
             "featured": False,
             "category": self.metadata.category,
             "tags": self.metadata.tags,
@@ -107,7 +119,12 @@ class ContentMetadataGenerator:
     def __init__(self, llm_provider_manager=None):
         self.llm = llm_provider_manager
 
-    def generate_seo_assets(self, title: str, content: str, topic: str) -> dict[str, Any]:
+    def generate_seo_assets(
+        self,
+        title: str,
+        content: str,
+        topic: str,  # noqa: ARG002 — kept for signature parity with the LLM-backed variant; pattern-based extractors use title + content only
+    ) -> dict[str, Any]:
         """
         Generate SEO assets: title, meta description, keywords, slug.
 
@@ -187,12 +204,16 @@ class ContentMetadataGenerator:
             "headline": blog_post.get("title"),
             "description": blog_post.get("excerpt"),
             "author": {"@type": "Organization", "name": site_config.get("site_name", "AI Content Pipeline")},
-            "datePublished": datetime.now().isoformat(),
+            "datePublished": datetime.now(timezone.utc).isoformat(),
             "keywords": ",".join(blog_post.get("keywords", [])),
             "image": blog_post.get("featured_image_url"),
         }
 
-    def generate_category_and_tags(self, content: str, topic: str) -> dict[str, Any]:
+    def generate_category_and_tags(
+        self,
+        content: str,
+        topic: str,  # noqa: ARG002 — signature parity; keyword match runs on content only
+    ) -> dict[str, Any]:
         """Suggest appropriate category and tags"""
         # Category inference based on keywords
         categories = {
@@ -254,7 +275,7 @@ class SEOOptimizedContentGenerator:
         tone: str = "professional",
         target_length: int = 1500,
         tags_input: list[str] | None = None,
-        generate_images: bool = True,
+        generate_images: bool = True,  # noqa: ARG002 — legacy kwarg; image generation is now driven by stages/source_featured_image.py regardless of this flag
     ) -> EnhancedBlogPost:
         """
         Generate a complete, SEO-optimized blog post with all metadata and assets.

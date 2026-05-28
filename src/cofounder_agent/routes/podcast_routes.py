@@ -9,6 +9,7 @@ Endpoints:
 """
 
 from datetime import datetime, timezone
+from typing import Any
 from xml.etree.ElementTree import Element, SubElement, tostring
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -17,7 +18,7 @@ from fastapi.responses import FileResponse, Response
 from middleware.api_token_auth import verify_api_token
 from services.logger_config import get_logger
 from services.podcast_service import PODCAST_DIR, PodcastService
-from services.site_config import site_config
+from utils.route_utils import get_site_config_dependency
 
 logger = get_logger(__name__)
 
@@ -27,16 +28,37 @@ router = APIRouter(prefix="/api/podcast", tags=["podcast"])
 # Helpers
 # ---------------------------------------------------------------------------
 
-_R2_FALLBACK = "https://pub-1432fdefa18e47ad98f213a8a2bf14d5.r2.dev"
+# 2026-05-12 (poindexter#485): removed the "_R2_FALLBACK" constant that
+# baked Matt's specific R2 bucket URL into a public OSS file. Forks
+# without R2 configured would have served podcast feeds pointing at
+# Matt's bucket. Now the helper returns the configured value or empty
+# string; routes detect empty and bail with 503.
 
 
-def _site_url() -> str:
+def _site_url(site_config: Any) -> str:
     return site_config.require("site_url")
 
 
-def _r2_url() -> str:
-    """Get R2 CDN base URL, with DB override support."""
-    return site_config.get("r2_public_url", _R2_FALLBACK)
+def _r2_url(site_config: Any) -> str:
+    """Get R2 CDN base URL. Returns '' when unconfigured — caller must
+    check before composing media URLs (use ``_r2_url_or_503``)."""
+    return (site_config.get("r2_public_url", "") or "").rstrip("/")
+
+
+def _r2_url_or_503(site_config: Any) -> str:
+    """Variant that raises HTTP 503 when r2_public_url is unset. Use this
+    in feed/route handlers where the URL is mandatory."""
+    url = _r2_url(site_config)
+    if not url:
+        from fastapi import HTTPException
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                "r2_public_url not configured — podcast feed unavailable. "
+                "Set via `poindexter set-setting r2_public_url 'https://<bucket>.r2.dev'`."
+            ),
+        )
+    return url
 
 
 def _format_duration(seconds: int) -> str:
@@ -58,7 +80,9 @@ def _rfc2822(dt: datetime) -> str:
 
 
 @router.get("/feed.xml", response_class=Response)
-async def podcast_feed():
+async def podcast_feed(
+    site_config: Any = Depends(get_site_config_dependency),
+):
     """Generate a valid podcast RSS feed (Apple Podcasts / Spotify compatible)."""
     # Lazy import to avoid circular deps
     from utils.route_utils import get_services
@@ -71,7 +95,7 @@ async def podcast_feed():
     if not episodes_on_disk:
         # Return a valid but empty feed
         return Response(
-            content=_build_rss_xml([]),
+            content=_build_rss_xml([], site_config),
             media_type="application/rss+xml; charset=utf-8",
         )
 
@@ -84,11 +108,41 @@ async def podcast_feed():
     if pool:
         try:
             async with pool.acquire() as conn:
+                # Two stacked filters:
+                #
+                # 1. ``'podcast' = ANY(media_to_generate)`` — the
+                #    canonical niche-policy seam. Matches
+                #    ``backfill_podcasts.py``'s query so the feed and
+                #    the backfill agree on what counts as a real
+                #    podcast episode. dev_diary niche's policy is
+                #    ``{}``, which excludes those posts even when an
+                #    orphan MP3 sits on disk from before the per-niche
+                #    policy landed (2026-05-19). Slug-pattern filtering
+                #    on dev_diary post slugs is the hack Matt rejected
+                #    — see ``feedback_filter_on_seams_not_slugs``.
+                #
+                # 2. ``media_approvals.status='approved'`` — the
+                #    operator-approval gate. Per
+                #    ``feedback_human_approval``, audio that reaches
+                #    Apple Podcasts / Spotify must have an operator
+                #    decision behind it. Auto-approve at the niche
+                #    level (``niche.<slug>.media.podcast.auto_approve``)
+                #    short-circuits the manual step on niches the
+                #    operator trusts. See
+                #    ``services/media_approval_service.py``.
                 rows = await conn.fetch(
                     """
                     SELECT id::text, title, slug, excerpt, published_at
-                    FROM posts
-                    WHERE id::text = ANY($1) AND status = 'published'
+                    FROM posts p
+                    WHERE id::text = ANY($1)
+                      AND status = 'published'
+                      AND 'podcast' = ANY(media_to_generate)
+                      AND EXISTS (
+                          SELECT 1 FROM media_approvals ma
+                          WHERE ma.post_id = p.id
+                            AND ma.medium = 'podcast'
+                            AND ma.status = 'approved'
+                      )
                     ORDER BY published_at DESC
                     """,
                     post_ids,
@@ -114,14 +168,14 @@ async def podcast_feed():
             "duration_seconds": 0,  # Estimated on the fly if needed
         })
 
-    xml_content = _build_rss_xml(episodes)
+    xml_content = _build_rss_xml(episodes, site_config)
     return Response(
         content=xml_content,
         media_type="application/rss+xml; charset=utf-8",
     )
 
 
-def _build_rss_xml(episodes: list[dict]) -> str:
+def _build_rss_xml(episodes: list[dict], site_config: Any) -> str:
     """Build a podcast RSS XML string following Apple Podcasts spec."""
     rss = Element("rss")
     rss.set("version", "2.0")
@@ -133,7 +187,7 @@ def _build_rss_xml(episodes: list[dict]) -> str:
 
     # Channel metadata
     SubElement(channel, "title").text = site_config.get("podcast_name", "Podcast")
-    SubElement(channel, "link").text = _site_url()
+    SubElement(channel, "link").text = _site_url(site_config)
     SubElement(channel, "language").text = "en-us"
     SubElement(channel, "description").text = site_config.get(
         "podcast_description", "Podcast feed"
@@ -168,9 +222,32 @@ def _build_rss_xml(episodes: list[dict]) -> str:
         channel, "{http://www.itunes.com/dtds/podcast-1.0.dtd}explicit"
     ).text = "no"
 
-    # Atom self-link
+    # itunes:image — Spotify + Apple require a square cover (1400-3000px).
+    # Sourced from podcast_cover_url in app_settings so operators can swap
+    # branding without a deploy. When the row is empty we skip the element
+    # entirely rather than emit a broken href — podcast validators are
+    # stricter about a missing href than they are about a missing image.
+    cover_url = (site_config.get("podcast_cover_url", "") or "").strip()
+    if cover_url:
+        img = SubElement(
+            channel, "{http://www.itunes.com/dtds/podcast-1.0.dtd}image"
+        )
+        img.set("href", cover_url)
+        # Apple wants a top-level <image> too — same URL.
+        top_img = SubElement(channel, "image")
+        SubElement(top_img, "url").text = cover_url
+        SubElement(top_img, "title").text = site_config.get(
+            "podcast_name", "Podcast"
+        )
+        SubElement(top_img, "link").text = _site_url(site_config)
+
+    # Atom self-link — points at the public proxy route on the site, not
+    # the worker's internal /api/podcast/feed.xml (which 404s on the
+    # public origin). Spotify's crawler validates this self-reference.
     atom_link = SubElement(channel, "{http://www.w3.org/2005/Atom}link")
-    atom_link.set("href", f"{_site_url()}/api/podcast/feed.xml")
+    atom_link.set(
+        "href", f"{_site_url(site_config)}/podcast-feed.xml",
+    )
     atom_link.set("rel", "self")
     atom_link.set("type", "application/rss+xml")
 
@@ -178,8 +255,8 @@ def _build_rss_xml(episodes: list[dict]) -> str:
     _domain = site_config.get("site_domain", "podcast")
     # Bump via: UPDATE app_settings SET value = 'v3' WHERE key = 'podcast_cdn_version';
     _cdn_ver = site_config.get("podcast_cdn_version", "v2")
-    _r2 = _r2_url()
-    _site = _site_url()
+    _r2 = _r2_url_or_503(site_config)
+    _site = _site_url(site_config)
 
     # Episodes
     for ep in episodes:
@@ -293,7 +370,7 @@ async def generate_episode(post_id: str):
             )
     except Exception as e:
         logger.error("Podcast generate DB error: %s", e, exc_info=True)
-        raise HTTPException(status_code=500, detail="Database error")
+        raise HTTPException(status_code=500, detail="Database error") from e
 
     if not row:
         raise HTTPException(status_code=404, detail="Published post not found")

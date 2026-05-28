@@ -4,7 +4,7 @@ Tests for video service — narrated slideshow video generation from posts.
 
 import os
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock, mock_open, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -18,6 +18,44 @@ from services.video_service import (
     generate_video_episode,
     generate_video_for_post,
 )
+
+
+@pytest.fixture(autouse=True)
+def _autopatch_resolve_slideshow_prompt_model():
+    """Lane B sweep — short-circuit ``_resolve_slideshow_prompt_model``.
+
+    The production resolver hits the cost-tier dispatcher and the
+    ``video_slideshow_prompt_model`` setting; in unit tests neither
+    exists, so the resolver would raise + notify_operator and the
+    Ollama-mocked tests would fall straight through to the
+    deterministic fallback prompts. Patching the helper keeps the
+    Ollama-mocked tests honest about the prompt-gen path. The
+    dedicated ``test_lane_b_misc_migration.py`` suite pins the
+    resolver branches.
+    """
+    with patch(
+        "services.video_service._resolve_slideshow_prompt_model",
+        AsyncMock(return_value="ollama/gemma3:27b"),
+    ):
+        yield
+
+
+@pytest.fixture
+def _seed_host_home(monkeypatch):
+    """Seed app_settings.host_home in the module-level site_config so the
+    path-translation tests can run without tripping the new no-silent-
+    defaults guard added 2026-05-14. Use this fixture in tests that
+    exercise the host-path conversion logic; ``test_unset_host_home_
+    fails_loud`` deliberately does NOT use it to pin the unset path."""
+    monkeypatch.setattr(
+        "services.video_service.site_config",
+        type("StubSC", (), {"get": staticmethod(lambda key, default=None: {
+            "host_home": "/host/home",
+            "video_server_url": "http://video:9837",
+            "sdxl_server_url": "http://sdxl:9836",
+            "ollama_base_url": "http://ollama:11434",
+        }.get(key, default))}),
+    )
 
 # ---------------------------------------------------------------------------
 # VideoResult dataclass
@@ -80,7 +118,7 @@ class TestGenerateVideoForPost:
         assert result.file_size_bytes == len(b"fake video content")
 
     @pytest.mark.asyncio
-    async def test_force_regenerates_existing(self, tmp_path):
+    async def test_force_regenerates_existing(self, _seed_host_home, tmp_path):
         """With force=True, should not skip even if file exists."""
         video_dir = tmp_path / "video"
         video_dir.mkdir()
@@ -161,7 +199,7 @@ class TestGenerateVideoForPost:
         assert "No images" in result.error
 
     @pytest.mark.asyncio
-    async def test_successful_generation(self, tmp_path):
+    async def test_successful_generation(self, _seed_host_home, tmp_path):
         """Full happy path: podcast exists, images generated, video rendered."""
         video_dir = tmp_path / "video"
         video_dir.mkdir()
@@ -204,7 +242,7 @@ class TestGenerateVideoForPost:
         assert (video_dir / "post123.mp4").exists()
 
     @pytest.mark.asyncio
-    async def test_video_server_error_status(self, tmp_path):
+    async def test_video_server_error_status(self, _seed_host_home, tmp_path):
         """Non-200 from the video server returns failure result."""
         video_dir = tmp_path / "video"
         video_dir.mkdir()
@@ -235,7 +273,7 @@ class TestGenerateVideoForPost:
         assert "GPU OOM" in result.error
 
     @pytest.mark.asyncio
-    async def test_video_server_exception(self, tmp_path):
+    async def test_video_server_exception(self, _seed_host_home, tmp_path):
         """Network error to video server returns failure result."""
         video_dir = tmp_path / "video"
         video_dir.mkdir()
@@ -288,7 +326,15 @@ class TestGenerateVideoForPost:
 
     @pytest.mark.asyncio
     async def test_host_path_conversion(self, tmp_path):
-        """Container paths should be converted to host paths for the video server."""
+        """Container paths should be converted to host paths for the video server.
+
+        The container's ``$HOME/.poindexter`` prefix is derived dynamically
+        from ``os.path.expanduser('~')`` — patched here to a known value
+        so the test is independent of the test runner's actual home dir.
+        Previous version hardcoded ``/root/.poindexter`` which silently
+        no-op'd once the container user changed from root to appuser
+        (Glad-Labs/poindexter#198).
+        """
         video_dir = tmp_path / "video"
         video_dir.mkdir()
         podcast_file = tmp_path / "podcast.mp3"
@@ -312,15 +358,16 @@ class TestGenerateVideoForPost:
              patch("services.video_service._generate_images_for_video", new_callable=AsyncMock) as mock_gen, \
              patch("services.video_service.httpx.AsyncClient", return_value=mock_client), \
              patch.dict(os.environ, {"HOST_HOME": "/host/home"}), \
+             patch("services.video_service.os.path.expanduser", return_value="/home/appuser"), \
              patch("services.video_service.os.path.exists", return_value=True):
             mock_gen.return_value = [
-                "/root/.poindexter/video/frames/frame_00.png",
-                "/root/.poindexter/video/frames/frame_01.png",
+                "/home/appuser/.poindexter/video/frames/frame_00.png",
+                "/home/appuser/.poindexter/video/frames/frame_01.png",
             ]
             await generate_video_for_post(
                 post_id="post123",
                 title="Test",
-                podcast_path="/root/.poindexter/podcast/post123.mp3",
+                podcast_path="/home/appuser/.poindexter/podcast/post123.mp3",
             )
 
         # Inspect the JSON payload sent to the video server
@@ -332,67 +379,248 @@ class TestGenerateVideoForPost:
             "/host/home/.poindexter/video/frames/frame_01.png",
         ]
 
+    @pytest.mark.asyncio
+    async def test_host_path_translation_no_ops_on_wrong_container_prefix(self, tmp_path):
+        """Regression for #198: a hardcoded /root prefix silently passed
+        /home/appuser/... paths through to the host-side video-server,
+        which then returned "Audio file not found" for every regen.
+
+        This test pins the contract: paths NOT matching the container's
+        actual ``$HOME/.poindexter`` prefix must pass through unchanged
+        — the bug only happens when the prefix the code looks for and the
+        prefix in the actual paths don't match, so the assertion is "if
+        we ever change the container prefix again, no path translation
+        happens" (i.e. we'd see this test fail and remember to fix the
+        code, instead of failing silently in production).
+        """
+        video_dir = tmp_path / "video"
+        video_dir.mkdir()
+
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_resp.headers = {
+            "content-type": "video/mp4",
+            "X-Duration-Seconds": "60",
+            "X-Elapsed-Seconds": "5",
+        }
+        mock_resp.content = b"video"
+        mock_client = AsyncMock()
+        mock_client.__aenter__ = AsyncMock(return_value=mock_client)
+        mock_client.__aexit__ = AsyncMock(return_value=False)
+        mock_client.post = AsyncMock(return_value=mock_resp)
+
+        with patch("services.video_service.VIDEO_DIR", video_dir), \
+             patch("services.video_service._generate_images_for_video", new_callable=AsyncMock) as mock_gen, \
+             patch("services.video_service.httpx.AsyncClient", return_value=mock_client), \
+             patch.dict(os.environ, {"HOST_HOME": "/host/home"}), \
+             patch("services.video_service.os.path.expanduser", return_value="/home/appuser"), \
+             patch("services.video_service.os.path.exists", return_value=True):
+            # Paths NOT prefixed with the container's $HOME/.poindexter
+            # (e.g. the old /root/.poindexter shape) — should pass through
+            # without translation since they don't match the replace's
+            # search key. This pins the failure mode for future regressions.
+            mock_gen.return_value = ["/root/.poindexter/video/frames/frame_00.png"]
+            await generate_video_for_post(
+                post_id="post123",
+                title="Test",
+                podcast_path="/root/.poindexter/podcast/post123.mp3",
+            )
+
+        call_kwargs = mock_client.post.call_args
+        payload = call_kwargs.kwargs.get("json") or call_kwargs[1].get("json")
+        # Pass-through — NOT translated. This is the symptom the production
+        # bug exhibited: /root/... paths reaching the host-side video-server
+        # unchanged because the replace's search key didn't match.
+        assert payload["audio_path"] == "/root/.poindexter/podcast/post123.mp3"
+
 
 # ---------------------------------------------------------------------------
 # _generate_images_for_video
 # ---------------------------------------------------------------------------
 
-class TestGenerateImagesForVideo:
-    """Image generation pipeline (Ollama prompts + SDXL rendering)."""
+def _stub_site_config_with_pool():
+    """Patch ``services.video_service.site_config._pool`` so the
+    dispatcher branch fires in tests. Returns a MagicMock pool."""
+    sc = MagicMock()
+    sc.get = MagicMock(side_effect=lambda k, d=None: d)
+    pool = MagicMock()
+    sc._pool = pool
+    return sc, pool
+
+
+class TestConsumeSdxlImageResponse:
+    """``_consume_sdxl_image_response`` — handles both raw-bytes and JSON SDXL responses.
+
+    Production bug 2026-05-20: the SDXL server returns 200 with
+    Content-Type: application/json + a JSON body {"filename": ...},
+    but the video-slideshow path required Content-Type: image/* and
+    treated every JSON response as a failure. Every SDXL frame was
+    silently lost. Pin both branches so a future revert is caught.
+    """
 
     @pytest.mark.asyncio
-    async def test_ollama_prompt_generation_and_sdxl(self, tmp_path):
-        """Ollama generates prompts, SDXL generates images from them."""
-        ollama_resp = MagicMock()
-        ollama_resp.status_code = 200
-        ollama_resp.raise_for_status = MagicMock()
-        ollama_resp.json.return_value = {
-            "response": (
-                "1. A futuristic server room with blue neon lights and rows of GPUs\n"
-                "2. Cinematic landscape of data flowing through fiber optic cables\n"
+    async def test_image_bytes_branch_writes_directly(self, tmp_path):
+        from services.video_service import _consume_sdxl_image_response
+
+        resp = MagicMock()
+        resp.status_code = 200
+        resp.headers = {"content-type": "image/png"}
+        resp.content = b"\x89PNG raw-bytes-here"
+
+        out = str(tmp_path / "frame.png")
+        got = await _consume_sdxl_image_response(
+            resp, sdxl_url="http://sdxl:9836", output_path=out, frame_label="t",
+        )
+        assert got == out
+        assert (tmp_path / "frame.png").read_bytes() == b"\x89PNG raw-bytes-here"
+
+    @pytest.mark.asyncio
+    async def test_json_branch_fetches_from_images_endpoint(self, tmp_path):
+        """JSON shape with filename → GET <sdxl>/images/<filename> → write bytes."""
+        from services.video_service import _consume_sdxl_image_response
+
+        primary_resp = MagicMock()
+        primary_resp.status_code = 200
+        primary_resp.headers = {"content-type": "application/json"}
+        primary_resp.json = MagicMock(return_value={
+            "filename": "sdxl_abc123.png",
+            "image_path": "/home/appuser/.poindexter/generated-images/sdxl_abc123.png",
+            "model": "sdxl_lightning",
+        })
+
+        fetch_resp = MagicMock()
+        fetch_resp.status_code = 200
+        fetch_resp.content = b"fetched-image-bytes"
+
+        fetch_client = AsyncMock()
+        fetch_client.__aenter__ = AsyncMock(return_value=fetch_client)
+        fetch_client.__aexit__ = AsyncMock(return_value=False)
+        fetch_client.get = AsyncMock(return_value=fetch_resp)
+
+        out = str(tmp_path / "frame.png")
+        with patch(
+            "services.video_service.httpx.AsyncClient",
+            return_value=fetch_client,
+        ):
+            got = await _consume_sdxl_image_response(
+                resp=primary_resp,
+                sdxl_url="http://sdxl:9836",
+                output_path=out,
+                frame_label="t",
             )
-        }
+        assert got == out
+        assert (tmp_path / "frame.png").read_bytes() == b"fetched-image-bytes"
+        # Confirm the fetch URL was the /images/<filename> endpoint
+        fetch_client.get.assert_called_once_with(
+            "http://sdxl:9836/images/sdxl_abc123.png",
+        )
+
+    @pytest.mark.asyncio
+    async def test_json_branch_falls_back_to_image_path_when_filename_missing(self, tmp_path):
+        from services.video_service import _consume_sdxl_image_response
+
+        primary_resp = MagicMock()
+        primary_resp.status_code = 200
+        primary_resp.headers = {"content-type": "application/json"}
+        primary_resp.json = MagicMock(return_value={
+            "image_path": "/home/appuser/.poindexter/generated-images/sdxl_xyz.png",
+        })
+        fetch_resp = MagicMock()
+        fetch_resp.status_code = 200
+        fetch_resp.content = b"x"
+
+        fetch_client = AsyncMock()
+        fetch_client.__aenter__ = AsyncMock(return_value=fetch_client)
+        fetch_client.__aexit__ = AsyncMock(return_value=False)
+        fetch_client.get = AsyncMock(return_value=fetch_resp)
+
+        with patch(
+            "services.video_service.httpx.AsyncClient",
+            return_value=fetch_client,
+        ):
+            got = await _consume_sdxl_image_response(
+                resp=primary_resp, sdxl_url="http://sdxl:9836",
+                output_path=str(tmp_path / "f.png"), frame_label="t",
+            )
+        assert got is not None
+        # filename derived from os.path.basename(image_path)
+        fetch_client.get.assert_called_once_with(
+            "http://sdxl:9836/images/sdxl_xyz.png",
+        )
+
+    @pytest.mark.asyncio
+    async def test_json_branch_returns_none_when_filename_missing(self, tmp_path):
+        from services.video_service import _consume_sdxl_image_response
+        resp = MagicMock()
+        resp.status_code = 200
+        resp.headers = {"content-type": "application/json"}
+        resp.json = MagicMock(return_value={"model": "sdxl_lightning"})
+
+        got = await _consume_sdxl_image_response(
+            resp=resp, sdxl_url="http://sdxl:9836",
+            output_path=str(tmp_path / "f.png"), frame_label="t",
+        )
+        assert got is None
+
+    @pytest.mark.asyncio
+    async def test_non_2xx_returns_none(self, tmp_path):
+        from services.video_service import _consume_sdxl_image_response
+        resp = MagicMock()
+        resp.status_code = 500
+        resp.text = "internal error"
+        got = await _consume_sdxl_image_response(
+            resp=resp, sdxl_url="http://sdxl:9836",
+            output_path=str(tmp_path / "f.png"), frame_label="t",
+        )
+        assert got is None
+
+
+class TestGenerateImagesForVideo:
+    """Image generation pipeline (LLM prompts via dispatcher + SDXL rendering)."""
+
+    @pytest.mark.asyncio
+    async def test_dispatcher_prompt_generation_and_sdxl(self, tmp_path):
+        """Dispatcher generates prompts, SDXL renders the images."""
+        completion = MagicMock()
+        completion.text = (
+            "1. A futuristic server room with blue neon lights and rows of GPUs\n"
+            "2. Cinematic landscape of data flowing through fiber optic cables\n"
+        )
 
         sdxl_resp = MagicMock()
         sdxl_resp.status_code = 200
         sdxl_resp.headers = {"content-type": "image/png"}
         sdxl_resp.content = b"\x89PNG fake image data"
 
-        # We need two separate client instances (two `async with` blocks)
-        mock_client_ollama = AsyncMock()
-        mock_client_ollama.__aenter__ = AsyncMock(return_value=mock_client_ollama)
-        mock_client_ollama.__aexit__ = AsyncMock(return_value=False)
-        mock_client_ollama.post = AsyncMock(return_value=ollama_resp)
-
         mock_client_sdxl = AsyncMock()
         mock_client_sdxl.__aenter__ = AsyncMock(return_value=mock_client_sdxl)
         mock_client_sdxl.__aexit__ = AsyncMock(return_value=False)
         mock_client_sdxl.post = AsyncMock(return_value=sdxl_resp)
 
-        frames_dir = tmp_path / "video" / "frames"
+        sc, _ = _stub_site_config_with_pool()
+        dispatch_mock = AsyncMock(return_value=completion)
 
         with patch("services.video_service.VIDEO_DIR", tmp_path / "video"), \
-             patch("services.video_service.httpx.AsyncClient", side_effect=[
-                 mock_client_ollama, mock_client_sdxl,
-             ]):
+             patch("services.video_service.site_config", sc), \
+             patch(
+                 "services.llm_providers.dispatcher.dispatch_complete",
+                 dispatch_mock,
+             ), \
+             patch(
+                 "services.video_service.httpx.AsyncClient",
+                 return_value=mock_client_sdxl,
+             ):
             paths = await _generate_images_for_video("GPU Computing", "content", num_images=2)
 
         assert len(paths) == 2
-        # Ollama was called once, SDXL called twice (one per prompt)
-        mock_client_ollama.post.assert_called_once()
+        dispatch_mock.assert_awaited_once()
         assert mock_client_sdxl.post.call_count == 2
-        # Files should exist
         for p in paths:
             assert Path(p).exists()
 
     @pytest.mark.asyncio
-    async def test_fallback_prompts_on_ollama_failure(self, tmp_path):
-        """When Ollama fails, uses hardcoded fallback prompts for SDXL."""
-        mock_client_ollama = AsyncMock()
-        mock_client_ollama.__aenter__ = AsyncMock(return_value=mock_client_ollama)
-        mock_client_ollama.__aexit__ = AsyncMock(return_value=False)
-        mock_client_ollama.post = AsyncMock(side_effect=Exception("Ollama down"))
-
+    async def test_fallback_prompts_on_dispatcher_failure(self, tmp_path):
+        """When dispatch_complete fails, uses hardcoded fallback prompts for SDXL."""
         sdxl_resp = MagicMock()
         sdxl_resp.status_code = 200
         sdxl_resp.headers = {"content-type": "image/png"}
@@ -403,10 +631,18 @@ class TestGenerateImagesForVideo:
         mock_client_sdxl.__aexit__ = AsyncMock(return_value=False)
         mock_client_sdxl.post = AsyncMock(return_value=sdxl_resp)
 
+        sc, _ = _stub_site_config_with_pool()
+
         with patch("services.video_service.VIDEO_DIR", tmp_path / "video"), \
-             patch("services.video_service.httpx.AsyncClient", side_effect=[
-                 mock_client_ollama, mock_client_sdxl,
-             ]):
+             patch("services.video_service.site_config", sc), \
+             patch(
+                 "services.llm_providers.dispatcher.dispatch_complete",
+                 AsyncMock(side_effect=Exception("LLM down")),
+             ), \
+             patch(
+                 "services.video_service.httpx.AsyncClient",
+                 return_value=mock_client_sdxl,
+             ):
             paths = await _generate_images_for_video("AI Tools", "content about AI", num_images=3)
 
         # Should get 3 images from fallback prompts
@@ -416,15 +652,11 @@ class TestGenerateImagesForVideo:
     @pytest.mark.asyncio
     async def test_sdxl_failure_skips_frame(self, tmp_path):
         """When SDXL fails for one frame, that frame is skipped."""
-        ollama_resp = MagicMock()
-        ollama_resp.status_code = 200
-        ollama_resp.raise_for_status = MagicMock()
-        ollama_resp.json.return_value = {
-            "response": (
-                "1. A cinematic scene of a modern AI research laboratory\n"
-                "2. Futuristic quantum computing hardware with glowing circuits\n"
-            )
-        }
+        completion = MagicMock()
+        completion.text = (
+            "1. A cinematic scene of a modern AI research laboratory\n"
+            "2. Futuristic quantum computing hardware with glowing circuits\n"
+        )
 
         success_resp = MagicMock()
         success_resp.status_code = 200
@@ -436,21 +668,24 @@ class TestGenerateImagesForVideo:
         fail_resp.headers = {"content-type": "application/json"}
         fail_resp.text = "Internal Server Error"
 
-        mock_client_ollama = AsyncMock()
-        mock_client_ollama.__aenter__ = AsyncMock(return_value=mock_client_ollama)
-        mock_client_ollama.__aexit__ = AsyncMock(return_value=False)
-        mock_client_ollama.post = AsyncMock(return_value=ollama_resp)
-
         mock_client_sdxl = AsyncMock()
         mock_client_sdxl.__aenter__ = AsyncMock(return_value=mock_client_sdxl)
         mock_client_sdxl.__aexit__ = AsyncMock(return_value=False)
         # First SDXL call succeeds, second fails
         mock_client_sdxl.post = AsyncMock(side_effect=[success_resp, fail_resp])
 
+        sc, _ = _stub_site_config_with_pool()
+
         with patch("services.video_service.VIDEO_DIR", tmp_path / "video"), \
-             patch("services.video_service.httpx.AsyncClient", side_effect=[
-                 mock_client_ollama, mock_client_sdxl,
-             ]):
+             patch("services.video_service.site_config", sc), \
+             patch(
+                 "services.llm_providers.dispatcher.dispatch_complete",
+                 AsyncMock(return_value=completion),
+             ), \
+             patch(
+                 "services.video_service.httpx.AsyncClient",
+                 return_value=mock_client_sdxl,
+             ):
             paths = await _generate_images_for_video("Quantum AI", "content", num_images=2)
 
         # Only the first image should be in the list
@@ -459,63 +694,61 @@ class TestGenerateImagesForVideo:
     @pytest.mark.asyncio
     async def test_sdxl_exception_skips_frame(self, tmp_path):
         """Network exception during SDXL call skips that frame gracefully."""
-        ollama_resp = MagicMock()
-        ollama_resp.status_code = 200
-        ollama_resp.raise_for_status = MagicMock()
-        ollama_resp.json.return_value = {
-            "response": "1. A beautiful cinematic scene of neural network visualization\n"
-        }
-
-        mock_client_ollama = AsyncMock()
-        mock_client_ollama.__aenter__ = AsyncMock(return_value=mock_client_ollama)
-        mock_client_ollama.__aexit__ = AsyncMock(return_value=False)
-        mock_client_ollama.post = AsyncMock(return_value=ollama_resp)
+        completion = MagicMock()
+        completion.text = "1. A beautiful cinematic scene of neural network visualization\n"
 
         mock_client_sdxl = AsyncMock()
         mock_client_sdxl.__aenter__ = AsyncMock(return_value=mock_client_sdxl)
         mock_client_sdxl.__aexit__ = AsyncMock(return_value=False)
         mock_client_sdxl.post = AsyncMock(side_effect=Exception("SDXL timeout"))
 
+        sc, _ = _stub_site_config_with_pool()
+
         with patch("services.video_service.VIDEO_DIR", tmp_path / "video"), \
-             patch("services.video_service.httpx.AsyncClient", side_effect=[
-                 mock_client_ollama, mock_client_sdxl,
-             ]):
+             patch("services.video_service.site_config", sc), \
+             patch(
+                 "services.llm_providers.dispatcher.dispatch_complete",
+                 AsyncMock(return_value=completion),
+             ), \
+             patch(
+                 "services.video_service.httpx.AsyncClient",
+                 return_value=mock_client_sdxl,
+             ):
             paths = await _generate_images_for_video("Test", "content", num_images=1)
 
         assert len(paths) == 0
 
     @pytest.mark.asyncio
     async def test_short_prompts_filtered_out(self, tmp_path):
-        """Ollama lines shorter than 20 chars are ignored."""
-        ollama_resp = MagicMock()
-        ollama_resp.status_code = 200
-        ollama_resp.raise_for_status = MagicMock()
-        ollama_resp.json.return_value = {
-            "response": (
-                "1. short\n"
-                "2. A very detailed cinematic photorealistic scene of neural networks\n"
-            )
-        }
+        """Lines shorter than 20 chars are ignored."""
+        completion = MagicMock()
+        completion.text = (
+            "1. short\n"
+            "2. A very detailed cinematic photorealistic scene of neural networks\n"
+        )
 
         sdxl_resp = MagicMock()
         sdxl_resp.status_code = 200
         sdxl_resp.headers = {"content-type": "image/png"}
         sdxl_resp.content = b"\x89PNG image"
 
-        mock_client_ollama = AsyncMock()
-        mock_client_ollama.__aenter__ = AsyncMock(return_value=mock_client_ollama)
-        mock_client_ollama.__aexit__ = AsyncMock(return_value=False)
-        mock_client_ollama.post = AsyncMock(return_value=ollama_resp)
-
         mock_client_sdxl = AsyncMock()
         mock_client_sdxl.__aenter__ = AsyncMock(return_value=mock_client_sdxl)
         mock_client_sdxl.__aexit__ = AsyncMock(return_value=False)
         mock_client_sdxl.post = AsyncMock(return_value=sdxl_resp)
 
+        sc, _ = _stub_site_config_with_pool()
+
         with patch("services.video_service.VIDEO_DIR", tmp_path / "video"), \
-             patch("services.video_service.httpx.AsyncClient", side_effect=[
-                 mock_client_ollama, mock_client_sdxl,
-             ]):
+             patch("services.video_service.site_config", sc), \
+             patch(
+                 "services.llm_providers.dispatcher.dispatch_complete",
+                 AsyncMock(return_value=completion),
+             ), \
+             patch(
+                 "services.video_service.httpx.AsyncClient",
+                 return_value=mock_client_sdxl,
+             ):
             paths = await _generate_images_for_video("Test", "content", num_images=2)
 
         # Only 1 prompt passes the 20-char filter
@@ -564,26 +797,19 @@ class TestToHostPath:
     """Path conversion from container to host (tested via integration)."""
 
     @pytest.mark.asyncio
-    async def test_default_host_home(self, tmp_path):
-        """Without HOST_HOME env var, uses default REDACTED."""
+    async def test_unset_host_home_fails_loud(self, tmp_path):
+        """An unset host_home must return an explicit error instead of
+        silently translating to a hardcoded operator default — per
+        feedback_no_silent_defaults. Pins the post-2026-05-14 contract:
+        public OSS installs must seed host_home themselves."""
         video_dir = tmp_path / "video"
         video_dir.mkdir()
         podcast = tmp_path / "podcast.mp3"
         podcast.write_bytes(b"audio")
 
-        mock_resp = MagicMock()
-        mock_resp.status_code = 200
-        mock_resp.headers = {
-            "content-type": "video/mp4",
-            "X-Duration-Seconds": "10",
-            "X-Elapsed-Seconds": "1",
-        }
-        mock_resp.content = b"vid"
-
         mock_client = AsyncMock()
         mock_client.__aenter__ = AsyncMock(return_value=mock_client)
         mock_client.__aexit__ = AsyncMock(return_value=False)
-        mock_client.post = AsyncMock(return_value=mock_resp)
 
         env = {k: v for k, v in os.environ.items() if k != "HOST_HOME"}
 
@@ -593,17 +819,19 @@ class TestToHostPath:
              patch.dict(os.environ, env, clear=True), \
              patch("services.video_service.os.path.exists", return_value=True):
             mock_gen.return_value = ["/root/.poindexter/video/frames/f.png"]
-            await generate_video_for_post(
+            result = await generate_video_for_post(
                 post_id="p1",
                 title="T",
                 podcast_path="/root/.poindexter/podcast/p1.mp3",
             )
 
-        payload = mock_client.post.call_args.kwargs.get("json") or mock_client.post.call_args[1]["json"]
-        assert payload["audio_path"] == "REDACTED/.poindexter/podcast/p1.mp3"
+        assert result.success is False
+        assert "host_home" in (result.error or "")
+        # The video server should NOT have been called.
+        mock_client.post.assert_not_called()
 
     @pytest.mark.asyncio
-    async def test_non_gladlabs_paths_unchanged(self, tmp_path):
+    async def test_non_gladlabs_paths_unchanged(self, _seed_host_home, tmp_path):
         """Paths that don't contain /root/.poindexter remain unchanged."""
         video_dir = tmp_path / "video"
         video_dir.mkdir()
@@ -886,34 +1114,34 @@ class TestGenerateImagesFromScenes:
 # ---------------------------------------------------------------------------
 
 class TestGenerateShortSummaryAudio:
-    """Ollama summary script + edge_tts narration generation."""
+    """LLM summary script + edge_tts narration generation."""
 
     @pytest.mark.asyncio
     async def test_too_short_returns_none(self, tmp_path):
-        ollama_resp = MagicMock()
-        ollama_resp.json.return_value = {"response": "tiny."}
-        ollama_resp.raise_for_status = MagicMock()
+        completion = MagicMock()
+        completion.text = "tiny."
 
-        mock_client = AsyncMock()
-        mock_client.__aenter__ = AsyncMock(return_value=mock_client)
-        mock_client.__aexit__ = AsyncMock(return_value=False)
-        mock_client.post = AsyncMock(return_value=ollama_resp)
+        sc, _ = _stub_site_config_with_pool()
 
         with patch("services.video_service.VIDEO_DIR", tmp_path), \
-             patch("services.video_service.httpx.AsyncClient", return_value=mock_client):
+             patch("services.video_service.site_config", sc), \
+             patch(
+                 "services.llm_providers.dispatcher.dispatch_complete",
+                 AsyncMock(return_value=completion),
+             ):
             result = await _generate_short_summary_audio("p1", "Title", "Some content body here")
 
         assert result is None
 
     @pytest.mark.asyncio
-    async def test_ollama_failure_returns_none(self, tmp_path):
-        mock_client = AsyncMock()
-        mock_client.__aenter__ = AsyncMock(return_value=mock_client)
-        mock_client.__aexit__ = AsyncMock(return_value=False)
-        mock_client.post = AsyncMock(side_effect=RuntimeError("ollama down"))
-
+    async def test_dispatcher_failure_returns_none(self, tmp_path):
+        sc, _ = _stub_site_config_with_pool()
         with patch("services.video_service.VIDEO_DIR", tmp_path), \
-             patch("services.video_service.httpx.AsyncClient", return_value=mock_client):
+             patch("services.video_service.site_config", sc), \
+             patch(
+                 "services.llm_providers.dispatcher.dispatch_complete",
+                 AsyncMock(side_effect=RuntimeError("LLM down")),
+             ):
             result = await _generate_short_summary_audio("p1", "Title", "Body")
 
         assert result is None
@@ -921,14 +1149,8 @@ class TestGenerateShortSummaryAudio:
     @pytest.mark.asyncio
     async def test_happy_path_returns_audio_path(self, tmp_path):
         long_script = "x" * 200  # >50 chars to pass the gate
-        ollama_resp = MagicMock()
-        ollama_resp.json.return_value = {"response": long_script}
-        ollama_resp.raise_for_status = MagicMock()
-
-        mock_client = AsyncMock()
-        mock_client.__aenter__ = AsyncMock(return_value=mock_client)
-        mock_client.__aexit__ = AsyncMock(return_value=False)
-        mock_client.post = AsyncMock(return_value=ollama_resp)
+        completion = MagicMock()
+        completion.text = long_script
 
         # Fake edge_tts.Communicate that writes the file when .save() is called
         fake_communicate = MagicMock()
@@ -937,8 +1159,14 @@ class TestGenerateShortSummaryAudio:
         fake_edge_tts = MagicMock()
         fake_edge_tts.Communicate = MagicMock(return_value=fake_communicate)
 
+        sc, _ = _stub_site_config_with_pool()
+
         with patch("services.video_service.VIDEO_DIR", tmp_path), \
-             patch("services.video_service.httpx.AsyncClient", return_value=mock_client), \
+             patch("services.video_service.site_config", sc), \
+             patch(
+                 "services.llm_providers.dispatcher.dispatch_complete",
+                 AsyncMock(return_value=completion),
+             ), \
              patch.dict("sys.modules", {"edge_tts": fake_edge_tts}):
             result = await _generate_short_summary_audio("p1", "Title", "Body" * 100)
 
@@ -949,14 +1177,8 @@ class TestGenerateShortSummaryAudio:
     @pytest.mark.asyncio
     async def test_audio_file_too_small_returns_none(self, tmp_path):
         long_script = "x" * 200
-        ollama_resp = MagicMock()
-        ollama_resp.json.return_value = {"response": long_script}
-        ollama_resp.raise_for_status = MagicMock()
-
-        mock_client = AsyncMock()
-        mock_client.__aenter__ = AsyncMock(return_value=mock_client)
-        mock_client.__aexit__ = AsyncMock(return_value=False)
-        mock_client.post = AsyncMock(return_value=ollama_resp)
+        completion = MagicMock()
+        completion.text = long_script
 
         # Edge TTS produces a tiny (<=1000 byte) file
         fake_communicate = MagicMock()
@@ -965,8 +1187,14 @@ class TestGenerateShortSummaryAudio:
         fake_edge_tts = MagicMock()
         fake_edge_tts.Communicate = MagicMock(return_value=fake_communicate)
 
+        sc, _ = _stub_site_config_with_pool()
+
         with patch("services.video_service.VIDEO_DIR", tmp_path), \
-             patch("services.video_service.httpx.AsyncClient", return_value=mock_client), \
+             patch("services.video_service.site_config", sc), \
+             patch(
+                 "services.llm_providers.dispatcher.dispatch_complete",
+                 AsyncMock(return_value=completion),
+             ), \
              patch.dict("sys.modules", {"edge_tts": fake_edge_tts}):
             result = await _generate_short_summary_audio("p1", "T", "Body" * 100)
 
@@ -1038,7 +1266,7 @@ class TestGenerateShortVideoForPost:
         assert "images" in (result.error or "").lower()
 
     @pytest.mark.asyncio
-    async def test_happy_path_renders_short(self, tmp_path):
+    async def test_happy_path_renders_short(self, _seed_host_home, tmp_path):
         video_dir = tmp_path / "video"
         video_dir.mkdir()
         audio_path = tmp_path / "audio.mp3"
@@ -1081,7 +1309,7 @@ class TestGenerateShortVideoForPost:
         assert "generate-short" in call_url
 
     @pytest.mark.asyncio
-    async def test_video_server_error_returns_failure(self, tmp_path):
+    async def test_video_server_error_returns_failure(self, _seed_host_home, tmp_path):
         video_dir = tmp_path / "video"
         video_dir.mkdir()
         audio_path = tmp_path / "audio.mp3"
@@ -1157,7 +1385,7 @@ class TestGenerateShortVideoForPost:
         mock_gen.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_falls_back_to_full_podcast_when_summary_audio_fails(self, tmp_path):
+    async def test_falls_back_to_full_podcast_when_summary_audio_fails(self, _seed_host_home, tmp_path):
         video_dir = tmp_path / "video"
         video_dir.mkdir()
         # Pre-existing podcast file at the default location

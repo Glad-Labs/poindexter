@@ -1,51 +1,126 @@
 """
-Simple Bearer token authentication for solo operator.
+Bearer token authentication for the worker API.
 
-Replaces the JWT + GitHub OAuth system. All API requests must include
-Authorization: Bearer <API_TOKEN> header where API_TOKEN matches the
-API_TOKEN environment variable.
+All API requests must include ``Authorization: Bearer <token>``. The
+only token shape accepted is an **OAuth JWT** issued by
+``services.auth.oauth_issuer`` (Glad-Labs/poindexter#241 — Phase 3 cleanup
+landed in #249, removing the legacy static-Bearer fallback).
 
-OpenClaw skills and Grafana alerts use this token.
+The JWT is verified by signature + expiry + issuer. Every authenticated
+request is logged with the resolved client_id and scope set so the audit
+trail captures who made the call.
+
+A narrow ``dev-token`` bypass remains behind ``app_settings.development_mode``
+for local-only smoke tests (see ``_dev_token_blocked`` — refused outright
+when ``ENVIRONMENT=production``). It is not a fallback for missing OAuth
+credentials; production deployments must mint JWTs through ``/token``.
 """
 
 import os
-from typing import Optional
+from typing import Any
 
-from fastapi import Depends, HTTPException
+from fastapi import Depends, HTTPException, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
+from services.auth.oauth_issuer import InvalidToken, verify_token
 from services.logger_config import get_logger
-from services.site_config import site_config
 
 logger = get_logger(__name__)
 
+
+def _looks_like_jwt(token: str) -> bool:
+    """Cheap shape check: a JWT is three base64url segments joined by '.'.
+
+    Lets us reject obviously-malformed tokens (including legacy static
+    bearers that may still be in operator shell history) with a clean
+    401 BEFORE invoking ``signing_key()`` — that lookup raises
+    ``OAuthError`` when the server isn't configured, which would
+    otherwise surface as a 500 to a request that should just be a 401.
+    """
+    parts = token.split(".")
+    return len(parts) == 3 and all(parts)
+
+
+def _verify_oauth_jwt(token: str) -> str:
+    """Verify an OAuth JWT minted by ``services.auth.oauth_issuer``.
+
+    Returns the token on success. Raises ``HTTPException(401)`` on any
+    failure (malformed shape, expired, bad signature, wrong issuer) —
+    there is no fall-through path now that static Bearer is gone.
+    """
+    if not _looks_like_jwt(token):
+        logger.warning("OAuth JWT rejected: malformed shape")
+        raise HTTPException(
+            status_code=401,
+            detail="invalid_token: malformed",
+            headers={"WWW-Authenticate": 'Bearer error="invalid_token"'},
+        )
+    try:
+        claims = verify_token(token)
+    except InvalidToken as e:
+        logger.warning("OAuth JWT rejected: %s", e)
+        raise HTTPException(
+            status_code=401,
+            detail=f"invalid_token: {e}",
+            headers={"WWW-Authenticate": 'Bearer error="invalid_token"'},
+        ) from e
+    logger.debug(
+        "auth=oauth client_id=%s scopes=%s",
+        claims.client_id, sorted(claims.scopes),
+    )
+    return token
+
+
 security = HTTPBearer(auto_error=False)
 
-# Startup safety check: refuse dev-token bypass in production
-_dev_mode = site_config.get("development_mode", "").lower() == "true"
-_environment = os.getenv("ENVIRONMENT", "").lower()
-_dev_token_blocked = False
 
-if _dev_mode and _environment == "production":
-    logger.critical(
-        "DEVELOPMENT_MODE is enabled in a PRODUCTION environment! "
-        "Dev-token bypass will be REFUSED. Unset DEVELOPMENT_MODE or fix ENVIRONMENT."
-    )
-    _dev_token_blocked = True
+def _request_site_config(request: Request) -> Any:
+    """Pull the SiteConfig from app.state (DI seam, glad-labs-stack#330).
+
+    Returns None when the lifespan hasn't populated it yet — callers
+    coalesce to fail-safe defaults so middleware never crashes a request
+    on a missing config (we'd rather refuse the request via the
+    downstream auth path than 500).
+    """
+    return getattr(request.app.state, "site_config", None)
+
+
+def _is_dev_token_blocked(sc: Any) -> bool:
+    """Refuse dev-token bypass when DEVELOPMENT_MODE is on in a production env.
+
+    Previously a module-level constant — but that read the singleton at
+    import time (before main.py's lifespan shim), so it was always False
+    and the safety check never fired. Now evaluated per-request against
+    the live config.
+    """
+    if sc is None:
+        return False
+    dev_mode = sc.get("development_mode", "").lower() == "true"
+    environment = os.getenv("ENVIRONMENT", "").lower()
+    if dev_mode and environment == "production":
+        # Log once per request that hits the bypass — operator visibility.
+        logger.critical(
+            "DEVELOPMENT_MODE is enabled in a PRODUCTION environment! "
+            "Dev-token bypass REFUSED. Unset DEVELOPMENT_MODE or fix ENVIRONMENT.",
+        )
+        return True
+    return False
 
 
 async def verify_api_token(
+    request: Request,
     credentials: HTTPAuthorizationCredentials = Depends(security),
 ) -> str:
-    """Verify the Bearer token matches API_TOKEN env var.
+    """Verify the Bearer token as an OAuth JWT.
 
-    Also allows the existing dev-token bypass when DEVELOPMENT_MODE=true.
+    Also allows the existing dev-token bypass when ``DEVELOPMENT_MODE=true``
+    (refused if ``ENVIRONMENT=production``).
 
     Returns:
         The verified token string.
     """
-    api_token = site_config.get("api_token", "")
-    dev_mode = site_config.get("development_mode", "").lower() == "true"
+    sc = _request_site_config(request)
+    dev_mode = sc.get("development_mode", "").lower() == "true" if sc is not None else False
 
     if not credentials:
         raise HTTPException(status_code=401, detail="Missing authorization header")
@@ -54,7 +129,7 @@ async def verify_api_token(
 
     # Dev mode bypass: only accept the explicit dev-token
     if dev_mode and token == "dev-token":
-        if _dev_token_blocked:
+        if _is_dev_token_blocked(sc):
             raise HTTPException(
                 status_code=401,
                 detail="Dev-token rejected: DEVELOPMENT_MODE is not allowed in production",
@@ -65,34 +140,44 @@ async def verify_api_token(
         )
         return token
 
-    if not api_token:
-        raise HTTPException(status_code=500, detail="API_TOKEN not configured")
-
-    import hmac
-    if not hmac.compare_digest(token, api_token):
-        raise HTTPException(status_code=401, detail="Invalid token")
-
-    return token
-
+    # OAuth JWT path (#241). Phase 3 (#249) removed the static-Bearer
+    # fallback — every other request must present a JWT.
+    return _verify_oauth_jwt(token)
 
 
 # Fixed operator identity for solo-operator mode.
 # In a single-operator system, all authenticated requests come from the owner.
-OPERATOR_ID = site_config.get("operator_id", "operator")
+#
+# Kept as a module-level constant for test back-compat (conftest fixtures
+# monkeypatch this to TEST_USER's id). Production callers should use
+# ``_operator_id(sc)`` to get the LIVE value from the request-scoped
+# SiteConfig — the constant defaults to "operator" because the singleton
+# was empty at import time, which is the bug the migration fixes.
+OPERATOR_ID = "operator"
 
 
-def get_operator_identity() -> dict:
+def _operator_id(sc: Any) -> str:
+    """Operator identity, deferred to request time (was a module-level constant
+    that read the singleton before lifespan startup populated it)."""
+    if sc is None:
+        return OPERATOR_ID
+    return sc.get("operator_id", OPERATOR_ID)
+
+
+def get_operator_identity(request: Request | None = None) -> dict:
     """Return a fixed operator identity dict for solo-operator mode."""
+    sc = _request_site_config(request) if request is not None else None
     return {
-        "id": OPERATOR_ID,
+        "id": _operator_id(sc),
         "email": "operator@glad-labs.ai",
         "username": "operator",
-        "auth_provider": "api_token",
+        "auth_provider": "oauth",
         "is_active": True,
     }
 
 
 async def verify_api_token_optional(
+    request: Request,
     credentials: HTTPAuthorizationCredentials = Depends(security),
 ) -> str | None:
     """Like verify_api_token but returns None instead of raising 401.
@@ -100,8 +185,8 @@ async def verify_api_token_optional(
     Used for public endpoints that optionally accept auth (e.g. list_posts
     shows drafts only when authenticated).
     """
-    api_token = site_config.get("api_token", "")
-    dev_mode = site_config.get("development_mode", "").lower() == "true"
+    sc = _request_site_config(request)
+    dev_mode = sc.get("development_mode", "").lower() == "true" if sc is not None else False
 
     if not credentials:
         return None
@@ -109,7 +194,7 @@ async def verify_api_token_optional(
     token = credentials.credentials
 
     if dev_mode and token == "dev-token":
-        if _dev_token_blocked:
+        if _is_dev_token_blocked(sc):
             return None
         logger.warning(
             "REQUEST AUTHENTICATED VIA DEV-TOKEN BYPASS (optional auth). "
@@ -117,8 +202,14 @@ async def verify_api_token_optional(
         )
         return token
 
-    import hmac
-    if not api_token or not hmac.compare_digest(token, api_token):
+    # OAuth JWT path. The optional helper returns None on any verification
+    # failure rather than raising — matches the "missing creds" behaviour
+    # that callers of this dependency expect. Shape-check first so a
+    # legacy non-JWT token doesn't trigger the signing-key lookup.
+    if not _looks_like_jwt(token):
         return None
-
-    return token
+    try:
+        verify_token(token)
+        return token
+    except InvalidToken:
+        return None

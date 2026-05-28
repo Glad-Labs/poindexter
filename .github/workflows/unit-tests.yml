@@ -1,0 +1,90 @@
+# Python unit-test gate. Mirrors the test-backend job in
+# .gitea/workflows/ci.yml — added 2026-05-01 to fill the gap left by the
+# Gitea decommission. Without this, GitHub branch protection only ran
+# migrations-smoke (which doesn't install the full poetry env), so dep/venv
+# regressions like the aiolimiter scare from PR #113 only surfaced on
+# someone's local machine.
+#
+# Splits unit tests by directory (matches the Gitea split) so cross-directory
+# singleton pollution (ServiceContainer, site_config, etc.) doesn't make
+# tests flaky. Services dir uses --forked for the same reason.
+name: unit-tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+# Cancel older in-progress runs of the same ref/PR — saves Actions minutes
+# when multiple commits land back-to-back on the same PR.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+# Least-privilege GITHUB_TOKEN — read-only checkout is all this workflow
+# needs. Bump per-job if a step ever needs write access (none does today).
+permissions:
+  contents: read
+
+jobs:
+  test-backend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v4.3.1 as of 2026-05-12
+        with:
+          fetch-depth: 1
+
+      - name: Setup Python
+        uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405  # v5.6.0 as of 2026-05-12
+        with:
+          python-version: "3.13"
+          cache: "pip"
+
+      - name: Install Poetry
+        run: pip install "poetry==2.2.1"
+
+      - name: Install dependencies
+        working-directory: src/cofounder_agent
+        run: |
+          poetry config virtualenvs.create false
+          poetry install --no-root --no-interaction
+
+      - name: Unit tests — middleware
+        working-directory: src/cofounder_agent
+        run: python -m pytest tests/unit/middleware/ -q --tb=short -p no:cacheprovider
+
+      - name: Unit tests — routes
+        working-directory: src/cofounder_agent
+        run: python -m pytest tests/unit/routes/ -q --tb=short -p no:cacheprovider
+
+      - name: Unit tests — plugins
+        working-directory: src/cofounder_agent
+        run: python -m pytest tests/unit/plugins/ -q --tb=short -p no:cacheprovider
+
+      - name: Unit tests — cli
+        working-directory: src/cofounder_agent
+        run: python -m pytest tests/unit/cli/ -q --tb=short -p no:cacheprovider
+
+      # `--forked` isolates ServiceContainer / site_config singletons that
+      # leak across tests in the services directory.
+      #
+      # The ignore list was retired in Glad-Labs/poindexter#345
+      # (fix/345-triage-ignored-tests). Each path was either re-enabled
+      # against current production, fixed test-side, gated behind an
+      # `importorskip` for opt-in deps, or deleted along with orphan code
+      # (services/pipeline_flow.py — Prefect was never adopted). Production
+      # gaps surfaced during the triage are tracked separately as
+      # poindexter#398 (plugin discovery) / #399 (qa_gates runtime) /
+      # #400 (queue cap in auto-discovery), with the failing test cases
+      # removed in-line and the rest of each file restored to CI.
+      - name: Unit tests — services (forked)
+        working-directory: src/cofounder_agent
+        run: python -m pytest tests/unit/services/ -q --tb=short --forked -p no:cacheprovider
+
+      - name: Unit tests — utils
+        working-directory: src/cofounder_agent
+        run: python -m pytest tests/unit/utils/ -q --tb=short -p no:cacheprovider

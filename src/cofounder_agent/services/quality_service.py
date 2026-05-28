@@ -32,16 +32,29 @@ Critical Floor = 50/100 — if clarity, readability, or relevance falls below th
 
 import json
 import re
-from typing import Any, Dict, List, Optional
+from typing import Any
 
 from services.logger_config import get_logger
-from services.quality_models import (  # noqa: F401 — re-exported below
+from services.quality_models import (
     EvaluationMethod,
     QualityAssessment,
     QualityDimensions,
     QualityScore,
     RefinementType,
 )
+from services.site_config import SiteConfig
+
+# Lifespan-bound SiteConfig; main.py wires this via set_site_config().
+# Defaults to a fresh env-fallback instance until the lifespan setter
+# fires. Tests can either patch this attribute directly or call
+# ``set_site_config()`` for explicit wiring.
+site_config: SiteConfig = SiteConfig()
+
+
+def set_site_config(sc: SiteConfig) -> None:
+    """Wire the lifespan-bound SiteConfig instance for this module."""
+    global site_config
+    site_config = sc
 from services.quality_scorers import (
     check_keywords as _check_keywords_fn,
 )
@@ -88,6 +101,37 @@ from services.quality_scorers import (
 logger = get_logger(__name__)
 
 
+_QUALITY_EVAL_PROMPT_FALLBACK = (
+    "You are a content quality evaluator. Score the following content on 7 dimensions, "
+    "each from 0 to 10 (integers only). Respond ONLY with a JSON object — no markdown, "
+    "no explanation.\n\n"
+    "Topic: {topic}\n\n"
+    "Content:\n{content_excerpt}\n\n"
+    "Return JSON with these keys:\n"
+    '{{"clarity": N, "accuracy": N, "completeness": N, "relevance": N, '
+    '"seo_quality": N, "readability": N, "engagement": N, "feedback": "one sentence summary", '
+    '"suggestions": ["suggestion1", "suggestion2"]}}'
+)
+
+
+def _resolve_quality_prompt(key: str, **kwargs: Any) -> str:
+    """Fetch a QA prompt via UnifiedPromptManager with inline fallback.
+
+    Mirrors the resolver pattern from ``atoms/review_with_critic`` per
+    ``feedback_prompts_must_be_db_configurable``.
+    """
+    try:
+        from services.prompt_manager import get_prompt_manager
+        return get_prompt_manager().get_prompt(key, **kwargs)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(
+            "[quality_service] prompt_manager lookup for %r failed (%s) — "
+            "using inline fallback",
+            key, exc,
+        )
+        return _QUALITY_EVAL_PROMPT_FALLBACK.format(**kwargs)
+
+
 class UnifiedQualityService:
     """
     Unified service for all content quality assessment.
@@ -101,20 +145,22 @@ class UnifiedQualityService:
     - Complete audit trail
     """
 
-    def __init__(self, model_router=None, database_service=None, qa_agent=None, llm_client=None):
+    def __init__(self, database_service=None, qa_agent=None, llm_client=None, site_config=None):
         """
         Initialize quality service
 
         Args:
-            model_router: Optional ModelRouter for LLM access
             database_service: Optional DatabaseService for persistence
             qa_agent: Optional QA Agent for binary approval
             llm_client: Optional LLMClient for direct LLM evaluation calls
+            site_config: Optional SiteConfig — Phase H DI seam (GH#95).
+                Stored on the instance for any sub-method that needs
+                DB-backed config without re-importing the singleton.
         """
-        self.model_router = model_router
         self.database_service = database_service
         self.qa_agent = qa_agent
         self.llm_client = llm_client
+        self._site_config = site_config
 
         # Statistics
         self.total_evaluations = 0
@@ -204,7 +250,7 @@ class UnifiedQualityService:
                 ),
                 overall_score=5.0,
                 passing=False,
-                feedback=f"Evaluation error: {str(e)}",
+                feedback=f"Evaluation error: {e!s}",
                 suggestions=["Unable to evaluate at this time"],
                 evaluation_method=method,
                 evaluated_by="UnifiedQualityService-Error",
@@ -339,16 +385,10 @@ class UnifiedQualityService:
         # Truncate very long content to avoid excessive token usage
         content_excerpt = content[:4000] if len(content) > 4000 else content
 
-        evaluation_prompt = (
-            "You are a content quality evaluator. Score the following content on 7 dimensions, "
-            "each from 0 to 10 (integers only). Respond ONLY with a JSON object — no markdown, "
-            "no explanation.\n\n"
-            f"Topic: {topic}\n\n"
-            f"Content:\n{content_excerpt}\n\n"
-            "Return JSON with these keys:\n"
-            '{"clarity": N, "accuracy": N, "completeness": N, "relevance": N, '
-            '"seo_quality": N, "readability": N, "engagement": N, "feedback": "one sentence summary", '
-            '"suggestions": ["suggestion1", "suggestion2"]}'
+        evaluation_prompt = _resolve_quality_prompt(
+            "qa.quality_evaluation_llm_rubric",
+            topic=topic,
+            content_excerpt=content_excerpt,
         )
 
         try:
@@ -430,15 +470,15 @@ class UnifiedQualityService:
 
         # Average dimension scores (equal weight)
         p = pattern_assessment.dimensions
-        l = llm_assessment.dimensions
+        ll = llm_assessment.dimensions
         combined_dims = QualityDimensions(
-            clarity=(p.clarity + l.clarity) / 2,
-            accuracy=(p.accuracy + l.accuracy) / 2,
-            completeness=(p.completeness + l.completeness) / 2,
-            relevance=(p.relevance + l.relevance) / 2,
-            seo_quality=(p.seo_quality + l.seo_quality) / 2,
-            readability=(p.readability + l.readability) / 2,
-            engagement=(p.engagement + l.engagement) / 2,
+            clarity=(p.clarity + ll.clarity) / 2,
+            accuracy=(p.accuracy + ll.accuracy) / 2,
+            completeness=(p.completeness + ll.completeness) / 2,
+            relevance=(p.relevance + ll.relevance) / 2,
+            seo_quality=(p.seo_quality + ll.seo_quality) / 2,
+            readability=(p.readability + ll.readability) / 2,
+            engagement=(p.engagement + ll.engagement) / 2,
         )
 
         overall = combined_dims.average()
@@ -581,8 +621,6 @@ class UnifiedQualityService:
 
         All thresholds are tunable via app_settings (key prefix: qa_llm_).
         """
-        from services.site_config import site_config
-
         # Load tunable thresholds from DB (with sensible defaults)
         _t = {
             "buzzword_warn": site_config.get_int("qa_llm_buzzword_warn_threshold", 3),
@@ -759,7 +797,7 @@ class UnifiedQualityService:
                 avg = sum(section_lengths) / len(section_lengths)
                 # If all sections are within 20% of the same length, it's formulaic
                 if avg > _t["formulaic_min_avg"] and all(
-                    abs(l - avg) / avg < _t["formulaic_variance"] for l in section_lengths
+                    abs(length - avg) / avg < _t["formulaic_variance"] for length in section_lengths
                 ):
                     issues.append("Formulaic structure (all sections same length)")
                     penalty -= _t["formulaic_penalty"]
@@ -869,21 +907,21 @@ class UnifiedQualityService:
 
 
 def get_quality_service(
-    model_router=None, database_service=None, llm_client=None
+    database_service=None, llm_client=None
 ) -> UnifiedQualityService:
     """Factory function for UnifiedQualityService dependency injection"""
     return UnifiedQualityService(
-        model_router=model_router, database_service=database_service, llm_client=llm_client
+        database_service=database_service, llm_client=llm_client
     )
 
 
 # Backward compatibility alias
 def get_content_quality_service(
-    model_router=None, database_service=None, llm_client=None
+    database_service=None, llm_client=None
 ) -> UnifiedQualityService:
     """Backward compatibility alias for get_quality_service"""
     return UnifiedQualityService(
-        model_router=model_router, database_service=database_service, llm_client=llm_client
+        database_service=database_service, llm_client=llm_client
     )
 
 

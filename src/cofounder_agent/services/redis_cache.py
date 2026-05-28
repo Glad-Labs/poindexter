@@ -21,15 +21,33 @@ For local development without Redis, set REDIS_ENABLED=false
 The system will work normally but without cache benefits.
 """
 
+# Lazy type-hint evaluation — the ``Redis`` type may resolve to ``None``
+# when the ``redis`` package isn't installed, which makes the union
+# ``Redis | None`` evaluate to ``None | None`` at class-definition time
+# and crash with TypeError. Keeping hints as strings defers the
+# resolution until a type-checker consumes them (never at runtime).
+from __future__ import annotations
+
 import asyncio
 import json
 import logging
-import os
 from collections.abc import Callable
-from typing import TYPE_CHECKING, Any, Dict, Optional
+from typing import TYPE_CHECKING, Any
 
 from services.logger_config import get_logger
-from services.site_config import site_config
+from services.site_config import SiteConfig
+
+# Lifespan-bound SiteConfig; main.py wires this via set_site_config().
+# Defaults to a fresh env-fallback instance until the lifespan setter
+# fires. Tests can either patch this attribute directly or call
+# set_site_config() for explicit wiring.
+site_config: SiteConfig = SiteConfig()
+
+
+def set_site_config(sc: SiteConfig) -> None:
+    """Wire the lifespan-bound SiteConfig instance for this module."""
+    global site_config
+    site_config = sc
 
 try:
     import redis.asyncio as aioredis  # type: ignore[import-untyped]
@@ -49,16 +67,33 @@ except ImportError:
 logger = get_logger(__name__)
 
 
-class CacheConfig:
-    """Configuration for cache behavior."""
+def _cache_ttl(key: str, default: int) -> int:
+    """Resolve a TTL from app_settings (cache_<key>_ttl_seconds) with a default.
 
-    # Default TTLs (Time-To-Live) in seconds
-    DEFAULT_TTL = 3600  # 1 hour
-    QUERY_CACHE_TTL = 1800  # 30 minutes for DB queries
-    USER_CACHE_TTL = 300  # 5 minutes for user data
-    METRICS_CACHE_TTL = 60  # 1 minute for rapidly changing metrics
-    CONTENT_CACHE_TTL = 7200  # 2 hours for content
-    MODEL_CACHE_TTL = 86400  # 1 day for model configs
+    Read at class-load time — restart the worker to pick up app_settings
+    changes. (#198)
+    """
+    try:
+        return site_config.get_int(f"cache_{key}_ttl_seconds", default)
+    except Exception:
+        return default
+
+
+class CacheConfig:
+    """Configuration for cache behavior.
+
+    All TTLs read from app_settings with sensible defaults; operators
+    tune per-category without a code change via keys like
+    `cache_default_ttl_seconds`, `cache_query_ttl_seconds`, etc. (#198)
+    """
+
+    # Default TTLs (Time-To-Live) in seconds — values come from app_settings
+    DEFAULT_TTL = _cache_ttl("default", 3600)        # 1 hour
+    QUERY_CACHE_TTL = _cache_ttl("query", 1800)       # 30 minutes for DB queries
+    USER_CACHE_TTL = _cache_ttl("user", 300)          # 5 minutes for user data
+    METRICS_CACHE_TTL = _cache_ttl("metrics", 60)     # 1 minute for rapidly changing metrics
+    CONTENT_CACHE_TTL = _cache_ttl("content", 7200)   # 2 hours for content
+    MODEL_CACHE_TTL = _cache_ttl("model", 86400)      # 1 day for model configs
 
     # Cache key prefixes for organization
     PREFIX_QUERY = "query:"
@@ -99,7 +134,7 @@ class RedisCache:
         self._enabled = enabled
 
     @classmethod
-    async def create(cls) -> "RedisCache":
+    async def create(cls) -> RedisCache:
         """
         Factory method to create a RedisCache instance with environment configuration.
 
@@ -110,8 +145,15 @@ class RedisCache:
             logger.warning("Redis not available - caching disabled")
             return cls(redis_instance=None, enabled=False)
 
-        # Get configuration from site_config (falls back to env vars)
-        redis_url = site_config.get("redis_url", "redis://localhost:6379/0")
+        # `redis_url` is is_secret=true (the URL embeds the auth password,
+        # encrypted with the enc:v1: prefix). Sync .get() returns the
+        # ciphertext for is_secret rows — aioredis would then fail to parse
+        # it as a URL and Redis would silently fall through to disabled mode.
+        # Same #325 bug class as the auth/webhook/newsletter fixes. Use the
+        # async get_secret accessor to read the decrypted plaintext.
+        redis_url = await site_config.get_secret(
+            "redis_url", "redis://localhost:6379/0"
+        )
         redis_enabled = site_config.get("redis_enabled", "true").lower() in ("true", "1", "yes")
 
         if not redis_enabled:
@@ -405,25 +447,6 @@ class RedisCache:
                 logger.info("Redis connection closed")
             except Exception as e:
                 logger.error("[_close] Error closing Redis connection: %s", e, exc_info=True)
-
-
-# Convenience function for backward compatibility
-async def setup_redis_cache() -> bool:
-    """
-    Initialize Redis cache service (backward compatibility).
-
-    DEPRECATED: Use RedisCache.create() instead in main startup code.
-    This function is kept for compatibility but doesn't follow DI pattern.
-
-    Usage (old way - do not use):
-        await setup_redis_cache()
-
-    Usage (new way - recommended):
-        redis_cache = await RedisCache.create()
-        app.state.redis_cache = redis_cache
-    """
-    redis_cache = await RedisCache.create()
-    return redis_cache._enabled
 
 
 # Decorator for automatic caching

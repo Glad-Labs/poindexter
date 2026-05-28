@@ -1,22 +1,31 @@
-# AI Co-Founder Agent (Backend)
+# Poindexter Worker (Backend)
 
-FastAPI orchestrator for the Glad Labs AI system. Coordinates specialized agents through a multi-provider model router with task management and real-time monitoring.
+FastAPI orchestrator for the Poindexter AI content pipeline. Coordinates specialized agents through a model router with task management, QA gates, and real-time monitoring.
 
 **Version:** 0.1.0
-**Runtime:** Python 3.10+ with FastAPI
-**Port:** 8000
+**Runtime:** Python 3.13+ with FastAPI
+**Port:** 8002
 **Database:** PostgreSQL via asyncpg (raw SQL, no ORM)
 **Dependencies:** Poetry (`pyproject.toml`)
 
 ## Quick Start
 
+Recommended: run via Docker Compose from the repo root.
+
+```bash
+# From repo root
+docker compose -f docker-compose.local.yml up -d worker
+```
+
+For local Python development (requires Postgres running on port 15432):
+
 ```bash
 cd src/cofounder_agent
 poetry install
-poetry run uvicorn main:app --reload --port 8000
+poetry run uvicorn main:app --reload --port 8002
 ```
 
-Requires `.env.local` at project root with `DATABASE_URL` and at least one LLM API key. See root `.env.example` for all options.
+Requires `~/.poindexter/bootstrap.toml` with `database_url` (created by `poindexter setup`). Ollama is the default LLM provider — no cloud API keys required. All other config lives in the `app_settings` DB table.
 
 ## Directory Structure
 
@@ -25,16 +34,21 @@ src/cofounder_agent/
 ├── main.py                    # FastAPI app entry point
 ├── config/                    # Configuration loading
 ├── routes/                    # 31 REST endpoint modules
-├── services/                  # ~76 service modules
+├── services/                  # ~298 substantive service modules
 │   ├── database_service.py    # Coordinates 5 DB domain modules
-│   ├── model_router.py        # LLM provider selection + fallback
-│   ├── unified_orchestrator.py # Master agent choreography
-│   ├── workflow_executor.py   # Phase-based workflow execution
+│   ├── llm_providers/         # LLMProvider plugins (LiteLLM primary, OpenAI-compat, Ollama-native)
+│   │   ├── litellm_provider.py    # PRIMARY LLM router as of 2026-05-16
+│   │   └── dispatcher.py          # `dispatch_complete` — every LLM call routes through this
+│   ├── prompt_manager.py      # UnifiedPromptManager — Langfuse → DB → YAML resolution
+│   ├── template_runner.py     # LangGraph-backed pipeline orchestrator (PRIMARY path)
+│   ├── pipeline_templates/    # canonical_blog + dev_diary template definitions
+│   ├── flows/                 # Prefect flows — content_generation.py is the sole dispatcher
+│   ├── stages/                # Stage Protocol implementations (12 nodes in canonical_blog)
+│   ├── modules/               # Module v1 business modules (content, finance)
 │   ├── capability_registry.py # Intent-based task routing
-│   ├── migrations/            # Python migration modules (raw SQL inside)
-│   └── phases/                # Workflow phase implementations
+│   └── migrations/            # Python migration modules (raw SQL inside)
 ├── agents/                    # AI agent implementations
-│   ├── content_agent/         # 6-stage content pipeline
+│   ├── content_agent/         # Research + sub-agents called by stages
 │   ├── financial_agent/       # Cost tracking + analysis
 │   ├── market_insight_agent/  # Market research
 │   └── compliance_agent/      # Compliance checks
@@ -42,18 +56,20 @@ src/cofounder_agent/
 ├── middleware/                 # 5 middleware modules (auth, validation, etc.)
 ├── utils/                     # 20 utility modules
 └── tests/                     # pytest suite
-    └── unit/                  # Unit tests (~6,000 passing)
+    └── unit/                  # 8,400+ unit tests
 ```
 
 ## Key Architecture
 
-**Model Router** (`services/model_router.py`): Routes LLM calls by cost tier (`free`/`budget`/`standard`/`premium`/`flagship`). Automatic fallback: Ollama → Anthropic → OpenAI → Google → echo/mock. Never hardcode model names.
+**LLM Router** (`services/llm_providers/litellm_provider.py` via `services/llm_providers/dispatcher.py`): LiteLLM-backed `LLMProvider` plugin is the primary router as of 2026-05-16. Operators tune per-tier model via `app_settings.cost_tier.<tier>.model` rows. Callers do `await resolve_tier_model(pool, "standard")` then `await dispatch_complete(pool=pool, messages=..., tier="standard")`. The hand-rolled `model_router.py` / `usage_tracker.py` / `model_constants.py` trio was deleted in Phase 2 cleanup (2026-05-08).
+
+**Prompt Manager** (`services/prompt_manager.py`): `UnifiedPromptManager` — Langfuse-first, then DB overrides, then YAML defaults. Operator edits land in the Langfuse UI; takes effect on next `get_prompt` call (60s SDK cache). Activate via the three `langfuse_*` settings in `app_settings`.
 
 **Database** (`services/database_service.py`): asyncpg connection pool with 5 domain modules (Users, Tasks, Content, Admin, WritingStyle). All queries are raw SQL. Migrations in `services/migrations/`.
 
-**Content Pipeline**: 6-stage self-critiquing pipeline: Research → Creative Draft → QA Critique → Creative Refinement → Image Selection → Publishing Prep.
+**Content Pipeline**: The `canonical_blog` LangGraph template (12 nodes) orchestrated by `TemplateRunner`. Dispatch happens via the Prefect `content_generation_flow`.
 
-**Workflow Engine** (`services/workflow_executor.py`): Phase-based execution with real-time WebSocket progress events. Phases defined in `services/phases/`.
+**Gate History** (`pipeline_gate_history` table): Typed history of HITL gate approvals + regen retries (poindexter#366 phase 1 — replaces the dropped `pipeline_events` event-bus table). Approval service writes; `atoms.approval_gate` + `rejection_handlers` read.
 
 ## API
 
@@ -75,10 +91,8 @@ Markers: `unit`, `integration`, `api`, `e2e`, `performance`, `slow`, `voice`, `w
 
 ## Configuration
 
-Environment variables loaded from root `.env.local` via `config/__init__.py`. Key vars:
+Bootstrap config loaded from `~/.poindexter/bootstrap.toml` (created by `poindexter setup`). Runtime config from `app_settings` DB table (200+ keys).
 
-- `DATABASE_URL` — PostgreSQL connection string (required)
-- `ANTHROPIC_API_KEY` / `OPENAI_API_KEY` / `GOOGLE_API_KEY` / `OLLAMA_BASE_URL` — LLM providers (at least one required)
-- `DEVELOPMENT_MODE=true` — Enables dev bypasses (dev-token auth, etc.)
-- `SENTRY_DSN` — Error tracking
-- `REDIS_URL` — Optional caching layer
+- `database_url` — in bootstrap.toml (the only disk-based config)
+- `api_token` — in bootstrap.toml (auto-generated)
+- Everything else — in app_settings via the settings API

@@ -11,14 +11,11 @@ Endpoints:
 """
 
 from datetime import datetime, timezone
-from typing import Any, Optional
+from typing import Any
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Path, Query, status
 
 from middleware.api_token_auth import verify_api_token
-from services.logger_config import get_logger
-
-logger = get_logger(__name__)
 from schemas.settings_schemas import (
     SettingCategoryEnum,
     SettingCreate,
@@ -29,7 +26,11 @@ from schemas.settings_schemas import (
     SettingUpdate,
 )
 from services.database_service import DatabaseService
-from utils.route_utils import get_database_dependency
+from services.logger_config import get_logger
+from services.site_config import SiteConfig
+from utils.route_utils import get_database_dependency, get_site_config_dependency
+
+logger = get_logger(__name__)
 
 
 def _setting_attr(setting: Any, attr: str, default: Any = None) -> Any:
@@ -60,7 +61,12 @@ router = APIRouter(prefix="/api/settings", tags=["settings"])
     },
 )
 async def list_settings(
-    category: SettingCategoryEnum | None = Query(None, description="Filter by category"),
+    # Accept raw strings — the DB has many categories beyond the original
+    # enum (pipeline, quality, models, content, tokens, identity, etc.) and
+    # locking this to SettingCategoryEnum rejects every real-world filter.
+    # Same pattern as SettingResponse.category which overrides the strict
+    # enum for the same reason.
+    category: str | None = Query(None, description="Filter by category"),
     environment: SettingEnvironmentEnum | None = Query(
         None, description="Filter by environment"
     ),
@@ -75,7 +81,7 @@ async def list_settings(
     try:
         # Get all active settings from database (optionally filtered by category)
         all_settings = await db_service.get_all_settings(
-            category=category.value if category else None
+            category=category if category else None
         )
 
         # Apply pagination
@@ -320,3 +326,92 @@ async def update_setting(
     except Exception as exc:
         logger.error("[settings_routes] Failed to update setting", exc_info=True)
         raise HTTPException(status_code=500, detail="Failed to update setting") from exc
+
+
+@router.post(
+    "/{setting_id}/activate",
+    status_code=status.HTTP_200_OK,
+    summary="Toggle is_active on a setting (soft delete / re-enable)",
+    responses={
+        200: {"description": "Activation state updated"},
+        401: {"description": "Unauthorized"},
+        403: {"description": "Forbidden"},
+        404: {"description": "Setting not found"},
+    },
+)
+async def toggle_setting_active(
+    setting_id: str = Path(..., description="Setting key name"),
+    active: bool = Body(..., embed=True, description="New is_active value"),
+    token: str = Depends(verify_api_token),
+    db_service: DatabaseService = Depends(get_database_dependency),
+):
+    """Enable or disable a setting without rewriting its value.
+
+    Added for Gitea #192 / Matt 2026-04-12 soft-delete + fallback testing
+    work. Flips the `is_active` flag via `admin_db.set_setting_active`,
+    which also invalidates the worker's 60s settings cache so the next
+    `get_setting` call reflects the change immediately.
+
+    Body:
+        {"active": true}  → re-enable
+        {"active": false} → soft-delete
+    """
+    try:
+        updated = await db_service.admin.set_setting_active(setting_id, active)
+        if not updated:
+            raise HTTPException(
+                status_code=404, detail=f"Setting '{setting_id}' not found"
+            )
+        return {
+            "key": setting_id,
+            "is_active": active,
+            "message": f"Setting {'enabled' if active else 'disabled'}",
+        }
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.error(
+            "[settings_routes] Failed to toggle setting_id=%s active=%s",
+            setting_id, active, exc_info=True,
+        )
+        raise HTTPException(
+            status_code=500, detail=f"Failed to toggle setting: {exc}"
+        ) from exc
+
+
+@router.post(
+    "/reload",
+    summary="Force-reload the in-memory site_config cache from the DB",
+    responses={
+        200: {"description": "Reload succeeded; returns the new row count."},
+        500: {"description": "Reload failed — see logs for the underlying error."},
+    },
+)
+async def reload_site_config(
+    token: str = Depends(verify_api_token),  # noqa: ARG001 — token auth decorator
+    db_service: DatabaseService = Depends(get_database_dependency),
+    site_config: SiteConfig = Depends(get_site_config_dependency),
+):
+    """Refresh the in-memory site_config snapshot from `app_settings`.
+
+    Fixes the class of bugs filed as internal tracker: any UPDATE to `app_settings`
+    (via this route's own PUT endpoints, a SQL client, or the OpenClaw admin
+    UI) is invisible to the running worker until either a container restart
+    or this endpoint fires. The 60s periodic reload job (services/jobs/
+    reload_site_config.py) covers the background case; this endpoint exists
+    so interactive UIs can call it immediately after Save for a sub-second
+    turnaround.
+    """
+    try:
+        count = await site_config.reload(db_service.pool)
+        logger.info("[settings_routes] site_config reloaded: %d keys", count)
+        return {
+            "reloaded": True,
+            "keys_loaded": count,
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+        }
+    except Exception as exc:
+        logger.exception("[settings_routes] site_config reload failed")
+        raise HTTPException(
+            status_code=500, detail=f"site_config reload failed: {exc}"
+        ) from exc
