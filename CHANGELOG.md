@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+## [0.14.2](https://github.com/Glad-Labs/poindexter/compare/v0.14.1...v0.14.2) (2026-05-28)
+
+
+### Bug Fixes
+
+* **cost:** auto-log cost_logs row on every dispatch_complete call ([#681](https://github.com/Glad-Labs/poindexter/issues/681))
+* **dev_diary:** stop leaking private-repo URLs into published posts ([#680](https://github.com/Glad-Labs/poindexter/issues/680))
+
 ## [0.14.1](https://github.com/Glad-Labs/poindexter/compare/v0.14.0...v0.14.1) (2026-05-28)
 
 
