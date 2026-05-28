@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## [0.14.4](https://github.com/Glad-Labs/poindexter/compare/v0.14.3...v0.14.4) (2026-05-28)
+
+
+### Bug Fixes
+
+* **security:** patch CVE-2026-48710 (Starlette BadHost auth bypass) ([#690](https://github.com/Glad-Labs/poindexter/issues/690))
+
 ## [0.14.3](https://github.com/Glad-Labs/poindexter/compare/v0.14.2...v0.14.3) (2026-05-28)
 
 
