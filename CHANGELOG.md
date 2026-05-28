@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## [0.16.0](https://github.com/Glad-Labs/poindexter/compare/v0.15.0...v0.16.0) (2026-05-28)
+
+
+### Features
+
+* **lab:** Phase 0 — instrument outcomes tables + lab_outcomes_v1 view ([#695](https://github.com/Glad-Labs/poindexter/issues/695))
+
 ## [0.15.0](https://github.com/Glad-Labs/poindexter/compare/v0.14.4...v0.15.0) (2026-05-28)
 
 
