@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+## [0.27.0](https://github.com/Glad-Labs/poindexter/compare/v0.26.1...v0.27.0) (2026-05-29)
+
+
+### Features
+
+* **di:** migrate telegram_config to constructor DI (DI migration PR 3) ([#722](https://github.com/Glad-Labs/poindexter/issues/722))
+
+## [0.26.1](https://github.com/Glad-Labs/poindexter/compare/v0.26.0...v0.26.1) (2026-05-29)
+
+
+### Bug Fixes
+
+* **youtube:** make channel read-back best-effort in setup
+
 ## [0.26.0](https://github.com/Glad-Labs/poindexter/compare/v0.25.0...v0.26.0) (2026-05-29)
 
 
