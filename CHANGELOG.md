@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## [0.26.0](https://github.com/Glad-Labs/poindexter/compare/v0.25.0...v0.26.0) (2026-05-29)
+
+
+### Features
+
+* **di:** migrate redis_cache to constructor DI (DI migration PR 5) ([#721](https://github.com/Glad-Labs/poindexter/issues/721))
+
 ## [0.25.0](https://github.com/Glad-Labs/poindexter/compare/v0.24.0...v0.25.0) (2026-05-29)
 
 
