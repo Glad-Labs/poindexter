@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## [0.21.2](https://github.com/Glad-Labs/poindexter/compare/v0.21.1...v0.21.2) (2026-05-29)
+
+
+### Bug Fixes
+
+* **settings-cli:** auto-strip category/ prefix, reshape list output, retire phantom-key guard ([#711](https://github.com/Glad-Labs/poindexter/issues/711))
+
 ## [0.21.1](https://github.com/Glad-Labs/poindexter/compare/v0.21.0...v0.21.1) (2026-05-29)
 
 
