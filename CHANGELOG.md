@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## [0.22.0](https://github.com/Glad-Labs/poindexter/compare/v0.21.2...v0.22.0) (2026-05-29)
+
+
+### Features
+
+* **youtube:** finish E2E publishing path — deps + OAuth setup CLI + smoke test ([#713](https://github.com/Glad-Labs/poindexter/issues/713))
+
 ## [0.21.2](https://github.com/Glad-Labs/poindexter/compare/v0.21.1...v0.21.2) (2026-05-29)
 
 
