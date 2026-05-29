@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## [0.32.0](https://github.com/Glad-Labs/poindexter/compare/v0.31.0...v0.32.0) (2026-05-29)
+
+
+### Features
+
+* **di:** migrate web_research + citation_verifier + seed_url_fetcher + title_originality_external ([#272](https://github.com/Glad-Labs/poindexter/issues/272) leaf batch 2) ([#748](https://github.com/Glad-Labs/poindexter/issues/748))
+
 ## [0.31.0](https://github.com/Glad-Labs/poindexter/compare/v0.30.0...v0.31.0) (2026-05-29)
 
 
