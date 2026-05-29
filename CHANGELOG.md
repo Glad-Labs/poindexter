@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## [0.18.0](https://github.com/Glad-Labs/poindexter/compare/v0.17.0...v0.18.0) (2026-05-29)
+
+
+### Features
+
+* **lab:** Phase 1 PR 1 — experiments harness foundation (tables + scorecard view) ([#699](https://github.com/Glad-Labs/poindexter/issues/699))
+
 ## [0.17.0](https://github.com/Glad-Labs/poindexter/compare/v0.16.0...v0.17.0) (2026-05-29)
 
 
