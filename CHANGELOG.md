@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## [0.17.0](https://github.com/Glad-Labs/poindexter/compare/v0.16.0...v0.17.0) (2026-05-29)
+
+
+### Features
+
+* **analytics:** Cloudflare Analytics Engine beacon (closes [#269](https://github.com/Glad-Labs/poindexter/issues/269)) ([#697](https://github.com/Glad-Labs/poindexter/issues/697))
+
 ## [0.16.0](https://github.com/Glad-Labs/poindexter/compare/v0.15.0...v0.16.0) (2026-05-28)
 
 
