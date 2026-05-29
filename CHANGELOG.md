@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## [0.28.1](https://github.com/Glad-Labs/poindexter/compare/v0.28.0...v0.28.1) (2026-05-29)
+
+
+### Bug Fixes
+
+* **storage:** finish storage_* cutover, retire r2 public_url + delay key reads ([#731](https://github.com/Glad-Labs/poindexter/issues/731)) ([#733](https://github.com/Glad-Labs/poindexter/issues/733))
+
 ## [0.28.0](https://github.com/Glad-Labs/poindexter/compare/v0.27.0...v0.28.0) (2026-05-29)
 
 
