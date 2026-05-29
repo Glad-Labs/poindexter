@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## [0.24.0](https://github.com/Glad-Labs/poindexter/compare/v0.23.0...v0.24.0) (2026-05-29)
+
+
+### Features
+
+* **di:** wire AppContainer at every entry point (DI migration PR 2) ([#715](https://github.com/Glad-Labs/poindexter/issues/715))
+
 ## [0.23.0](https://github.com/Glad-Labs/poindexter/compare/v0.22.0...v0.23.0) (2026-05-29)
 
 
