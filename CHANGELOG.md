@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## [0.20.0](https://github.com/Glad-Labs/poindexter/compare/v0.19.0...v0.20.0) (2026-05-29)
+
+
+### Features
+
+* **di:** AppContainer scaffold + bootstrap.build_container (PR 1) ([#705](https://github.com/Glad-Labs/poindexter/issues/705))
+
 ## [0.19.0](https://github.com/Glad-Labs/poindexter/compare/v0.18.0...v0.19.0) (2026-05-29)
 
 
