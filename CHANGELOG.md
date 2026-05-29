@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## [0.29.0](https://github.com/Glad-Labs/poindexter/compare/v0.28.1...v0.29.0) (2026-05-29)
+
+
+### Features
+
+* **di:** migrate url_validator + url_scraper to constructor DI ([#272](https://github.com/Glad-Labs/poindexter/issues/272) leaf batch 1) ([#734](https://github.com/Glad-Labs/poindexter/issues/734))
+
 ## [0.28.1](https://github.com/Glad-Labs/poindexter/compare/v0.28.0...v0.28.1) (2026-05-29)
 
 
