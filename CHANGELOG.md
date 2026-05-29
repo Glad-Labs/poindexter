@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+## [0.28.0](https://github.com/Glad-Labs/poindexter/compare/v0.27.0...v0.28.0) (2026-05-29)
+
+
+### Features
+
+* **di:** migrate r2_upload_service to constructor DI (DI migration PR 4) ([#723](https://github.com/Glad-Labs/poindexter/issues/723))
+
+
+### Bug Fixes
+
+* **youtube:** publish videos with SEO description + tags + back-link ([#275](https://github.com/Glad-Labs/poindexter/issues/275)) ([#728](https://github.com/Glad-Labs/poindexter/issues/728))
+
 ## [0.27.0](https://github.com/Glad-Labs/poindexter/compare/v0.26.1...v0.27.0) (2026-05-29)
 
 
