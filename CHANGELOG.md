@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## [0.30.0](https://github.com/Glad-Labs/poindexter/compare/v0.29.0...v0.30.0) (2026-05-29)
+
+
+### Features
+
+* **podcast:** emit itunes:keywords + itunes:summary per episode from SEO metadata ([#736](https://github.com/Glad-Labs/poindexter/issues/736))
+
 ## [0.29.0](https://github.com/Glad-Labs/poindexter/compare/v0.28.1...v0.29.0) (2026-05-29)
 
 
