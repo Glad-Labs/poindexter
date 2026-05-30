@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## [0.32.3](https://github.com/Glad-Labs/poindexter/compare/v0.32.2...v0.32.3) (2026-05-30)
+
+
+### Bug Fixes
+
+* **sessions:** isolate each overnight Claude session in its own worktree ([#799](https://github.com/Glad-Labs/poindexter/issues/799))
+
 ## [0.32.2](https://github.com/Glad-Labs/poindexter/compare/v0.32.1...v0.32.2) (2026-05-30)
 
 
