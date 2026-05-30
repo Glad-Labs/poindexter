@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## [0.32.7](https://github.com/Glad-Labs/poindexter/compare/v0.32.6...v0.32.7) (2026-05-30)
+
+
+### Bug Fixes
+
+* **skills:** correct stale/broken operator skills (reject 422, settings list, approve default, pipeline prose, vercel ID scrub) ([#814](https://github.com/Glad-Labs/poindexter/issues/814))
+
 ## [0.32.6](https://github.com/Glad-Labs/poindexter/compare/v0.32.5...v0.32.6) (2026-05-30)
 
 
