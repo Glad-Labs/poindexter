@@ -35,17 +35,15 @@ from .users_db import UsersDatabase
 from .writing_style_db import WritingStyleDatabase
 from services.site_config import SiteConfig
 
-# Lifespan-bound SiteConfig; main.py wires this via set_site_config().
-# Defaults to a fresh env-fallback instance until the lifespan setter
-# fires. Tests can either patch this attribute directly or call
-# ``set_site_config()`` for explicit wiring.
-site_config: SiteConfig = SiteConfig()
-
-
-def set_site_config(sc: SiteConfig) -> None:
-    """Wire the lifespan-bound SiteConfig instance for this module."""
-    global site_config
-    site_config = sc
+# #272 Phase-2g: the module-level ``site_config`` global + ``set_site_config``
+# setter are DELETED. injection is now mandatory — ``__init__`` takes a
+# REQUIRED ``site_config`` and stores it on ``self._site_config``. Bootstrap
+# nuance: ``DatabaseService`` is constructed very early (before site_config
+# has loaded from the DB, which it does via this very pool), so the caller
+# passes the app's lifespan-bound SiteConfig instance — initially empty,
+# populated in-place by ``site_config.load(pool)`` AFTER construction. The
+# pool-size reads in ``initialize()`` therefore use literal defaults exactly
+# as before. ``database_service`` is removed from ``di_wiring.WIRED_MODULES``.
 
 
 logger = get_logger(__name__)
@@ -71,6 +69,8 @@ class DatabaseService:
         self,
         database_url: str | None = None,
         local_database_url: str | None = None,
+        *,
+        site_config: SiteConfig,
     ):
         """
         Initialize database service coordinator with asyncpg.
@@ -81,7 +81,17 @@ class DatabaseService:
             local_database_url: PostgreSQL connection URL (local brain DB)
                                Optional: LOCAL_DATABASE_URL env var or passed explicitly
                                When not set, local_pool = pool (backward compatible)
+            site_config: Injected SiteConfig (#272 Phase-2g). REQUIRED. Bootstrap
+                         nuance: this service is constructed very early, before
+                         ``site_config`` has loaded from the DB (it loads via this
+                         very pool), so callers pass the app's lifespan-bound
+                         SiteConfig instance — initially empty, populated in-place
+                         by ``site_config.load(pool)`` after construction. At
+                         pool-creation time in ``initialize()`` ``.get()`` returns
+                         literal defaults, which is the intended behaviour.
         """
+        # #272 Phase-2g: injection is mandatory; store the run-bound instance.
+        self._site_config = site_config
         if database_url:
             self.database_url = database_url
         else:
@@ -180,8 +190,8 @@ class DatabaseService:
             # ``max_size`` stays higher so bursts can grow the pool on demand.
             # Reads from app_settings (no silent env-var drift); defaults
             # preserve backward compat for max_size.
-            min_size = int(site_config.get("database_pool_min_size", "2" if is_dev else "5"))
-            max_size = int(site_config.get("database_pool_max_size", "20" if is_dev else "50"))
+            min_size = int(self._site_config.get("database_pool_min_size", "2" if is_dev else "5"))
+            max_size = int(self._site_config.get("database_pool_max_size", "20" if is_dev else "50"))
 
             self.pool = await asyncpg.create_pool(
                 self.database_url,
@@ -198,8 +208,8 @@ class DatabaseService:
             if self.local_database_url:
                 # GH-92: local pool min stays at 2 — rarely-called paths
                 # (tasks, writing_style, embeddings) shouldn't hoard.
-                local_min = int(site_config.get("local_database_pool_min_size", "2" if is_dev else "2"))
-                local_max = int(site_config.get("local_database_pool_max_size", "10" if is_dev else "20"))
+                local_min = int(self._site_config.get("local_database_pool_min_size", "2" if is_dev else "2"))
+                local_max = int(self._site_config.get("local_database_pool_max_size", "10" if is_dev else "20"))
                 self.local_pool = await asyncpg.create_pool(
                     self.local_database_url,
                     min_size=local_min,

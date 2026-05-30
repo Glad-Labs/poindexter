@@ -22,19 +22,6 @@ import re
 from services.logger_config import get_logger
 from services.site_config import SiteConfig
 
-# Lifespan-bound SiteConfig; main.py wires this via set_site_config().
-# Defaults to a fresh env-fallback instance until the lifespan setter
-# fires. Tests can either patch this attribute directly or call
-# ``set_site_config()`` for explicit wiring.
-site_config: SiteConfig = SiteConfig()
-
-
-def set_site_config(sc: SiteConfig) -> None:
-    """Wire the lifespan-bound SiteConfig instance for this module."""
-    global site_config
-    site_config = sc
-
-
 logger = get_logger(__name__)
 
 # Verified reference links — official documentation that won't go stale.
@@ -127,16 +114,23 @@ _DEFAULT_KNOWN_REFERENCES: dict[str, list[dict[str, str]]] = {
 }
 
 
-def get_known_references() -> dict[str, list[dict[str, str]]]:
+def get_known_references(
+    *, site_config: SiteConfig
+) -> dict[str, list[dict[str, str]]]:
     """Return the reference-link database, preferring app_settings if set.
 
     Looks up `known_references_json` in app_settings; if present and
     valid, replaces the default tech-oriented list entirely. Malformed
     JSON logs a warning and falls back to defaults. (#198)
+
+    DI (#272 Phase-2b): ``site_config`` is keyword-required. The module
+    no longer carries a lifespan-bound global; callers (``ResearchService``
+    via ``self._site_config``) thread the injected instance.
     """
+    _sc = site_config
     import json as _json
     try:
-        raw = site_config.get("known_references_json", "")
+        raw = _sc.get("known_references_json", "")
         if not raw:
             return _DEFAULT_KNOWN_REFERENCES
         parsed = _json.loads(raw)
@@ -179,9 +173,12 @@ KNOWN_REFERENCES = _DEFAULT_KNOWN_REFERENCES
 class ResearchService:
     """Builds research context for content generation."""
 
-    def __init__(self, pool=None, settings_service=None):
+    def __init__(self, pool=None, settings_service=None, *, site_config: SiteConfig):
         self.pool = pool
         self.settings = settings_service
+        # DI (#272 Phase-2b): ``site_config`` is keyword-required — the
+        # module no longer carries a lifespan-bound global to fall back to.
+        self._site_config = site_config
 
     async def build_context(
         self,
@@ -242,7 +239,7 @@ class ResearchService:
         matched = []
         seen_urls = set()
 
-        _refs = get_known_references()
+        _refs = get_known_references(site_config=self._site_config)
         for keyword, refs in _refs.items():
             if keyword in topic_lower:
                 for ref in refs:
@@ -294,7 +291,7 @@ class ResearchService:
         """Search the web for fresh sources (free — DuckDuckGo, no API key)."""
         try:
             from services.web_research import WebResearcher
-            researcher = WebResearcher(site_config=site_config)
+            researcher = WebResearcher(site_config=self._site_config)
             results = await researcher.search_simple(topic, num_results=5)
             return results
         except Exception as e:
@@ -307,7 +304,12 @@ class ResearchService:
 # ---------------------------------------------------------------------------
 
 
-async def research_topic(query: str, max_sources: int | None = None) -> str:
+async def research_topic(
+    query: str,
+    max_sources: int | None = None,
+    *,
+    site_config: SiteConfig,
+) -> str:
     """Shim for the TWO_PASS writer mode's external fact-augmentation step.
 
     Wraps ``ResearchService.build_context`` so the writer can ask for a
@@ -325,16 +327,20 @@ async def research_topic(query: str, max_sources: int | None = None) -> str:
     references). Plumbing a true cap requires refactoring
     ``ResearchService.build_context`` itself, which is out of scope for
     Task 14.
+
+    DI (#272 Phase-2b): ``site_config`` is keyword-required — the
+    ``two_pass_writer`` atom threads the run's lifespan-bound instance.
     """
+    _sc = site_config
     if max_sources is None:
         try:
-            max_sources = site_config.get_int(
+            max_sources = _sc.get_int(
                 "writer_rag_research_topic_max_sources", 2,
             )
         except Exception:
             max_sources = 2
     try:
-        svc = ResearchService(pool=None)
+        svc = ResearchService(pool=None, site_config=_sc)
         ctx = await svc.build_context(query)
         if not ctx:
             logger.info(

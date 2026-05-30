@@ -115,47 +115,130 @@ for _key, _value in _TEST_BRAND_CONFIG.items():
 # DI seam in place. ``set_site_config()`` is the canonical wiring path
 # main.py uses; we use it here for parity.
 _SHARED_TEST_MODULES = (
-    "services.publish_service",
-    "services.image_service",
-    "services.content_router_service",
-    "services.seo_content_generator",
-    "services.image_decision_agent",
-    "services.podcast_service",
-    "services.video_service",
-    "services.newsletter_service",
-    "services.content_validator",
-    "services.multi_model_qa",
-    "services.research_service",
-    "services.research_quality_service",
+    # ``services.publish_service`` removed from _SHARED_TEST_MODULES 2026-05-29
+    # (#272 Phase-2g); no module-level site_config attr to share. Tests pass
+    # ``site_config=`` to ``publish_post_from_task`` /
+    # ``fire_post_distribution_hooks`` / ``_ping_search_engines`` directly.
+    # ``services.image_service`` removed from _SHARED_TEST_MODULES 2026-05-29
+    # (#272 Phase-2e); no module-level site_config attr to share. Tests
+    # construct ``ImageService(site_config=...)`` / ``get_image_service(
+    # site_config=...)`` and pass ``site_config=`` to ``get_default_image_model``.
+    # ``services.content_router_service`` removed from _SHARED_TEST_MODULES
+    # 2026-05-29 (#272 Phase-2f); no module-level site_config attr to share.
+    # The content-router pipeline tests thread a stub directly into
+    # ``process_content_generation_task(site_config=...)``.
+    # ``services.seo_content_generator`` migrated to constructor DI 2026-05-29
+    # (#272 leaf batch 5); no module-level site_config attr to share. Tests
+    # construct ``ContentMetadataGenerator(site_config=...)`` /
+    # ``SEOOptimizedContentGenerator(ai, site_config=...)`` directly.
+    # ``services.image_decision_agent`` + ``services.quality_scorers`` +
+    # ``services.pipeline_architect`` + ``services.ai_content_generator``
+    # migrated to required-keyword DI 2026-05-29 (#272 Phase-2c); no
+    # module-level site_config attr to share. Tests pass ``site_config=``
+    # to ``plan_images`` / ``qa_cfg`` + ``score_*`` / ``compose`` /
+    # ``AIContentGenerator(...)`` / ``generate_with_context`` directly (or
+    # via ``UnifiedQualityService(site_config=...)``).
+    # ``services.podcast_service`` removed from _SHARED_TEST_MODULES
+    # 2026-05-29 (#272 Phase-2f); no module-level site_config attr to share.
+    # Tests thread a shared ``_TEST_SC`` SiteConfig into
+    # ``PodcastService(site_config=...)`` / ``generate_podcast_episode(
+    # site_config=...)`` and the internal free functions.
+    # ``services.video_service`` removed from _SHARED_TEST_MODULES 2026-05-29
+    # (#272 Phase-2e); no module-level site_config attr to share. Tests pass
+    # ``site_config=`` to the public entries + internal helpers (the
+    # ``_seed_host_home`` fixture supplies a host_home-bearing stub).
+    # ``services.newsletter_service`` migrated to required-keyword DI
+    # 2026-05-29 (#272 Phase-2b); no module-level site_config attr to
+    # share. Tests pass ``site_config=`` to ``send_post_newsletter`` /
+    # ``_build_html`` / ``_send_via_smtp`` directly.
+    # ``services.content_validator`` removed from _SHARED_TEST_MODULES
+    # 2026-05-29 (#272 Phase-2g); the module global + ``set_site_config`` are
+    # deleted. Tests pass ``site_config=`` to ``validate_content`` /
+    # ``_check_code_block_density`` / ``verify_content_urls`` directly (and the
+    # import-time ``GLAD_LABS_FACTS`` derives from a fresh env-fallback
+    # SiteConfig, identical to before).
+    # ``services.multi_model_qa`` migrated to constructor DI 2026-05-29 (#272
+    # Phase-2 bulk cleanup); no module-level site_config attr to wire — tests
+    # pass ``site_config=`` to the MultiModelQA constructor.
+    # ``services.research_service`` migrated to required-keyword DI
+    # 2026-05-29 (#272 Phase-2b); no module-level site_config attr to
+    # share. Tests construct ``ResearchService(site_config=...)`` and pass
+    # ``site_config=`` to ``research_topic`` / ``get_known_references``.
+    # ``services.research_quality_service`` migrated to constructor DI
+    # 2026-05-29 (#272 leaf batch 4); no module-level site_config attr to
+    # share. Tests construct ``ResearchQualityService(site_config=...)``
+    # directly.
     # ``services.seed_url_fetcher`` + ``services.title_originality_external``
     # migrated to constructor DI 2026-05-29 (#272 leaf batch 2); no
     # module-level site_config attr to share. Tests construct
     # ``SeedURLFetcher(site_config=...)`` /
     # ``TitleOriginalityExternalChecker(site_config=...)`` directly.
-    "services.self_review",
-    "services.title_generation",
-    "services.internal_rag_source",
-    "services.scheduled_publisher",
-    "services.topic_ranking",
-    "services.topic_batch_service",
-    "services.database_service",
-    "services.quality_scorers",
-    "services.quality_models",
-    "services.quality_service",
-    "services.validator_config",
-    "services.template_runner",
-    "services.pipeline_architect",
-    "services.prompt_manager",
+    # ``services.self_review`` + ``services.title_generation`` +
+    # ``services.scheduled_publisher`` migrated to required-keyword DI
+    # 2026-05-29 (#272 Phase-2a); no module-level site_config attr to wire —
+    # tests pass ``site_config=`` to the free functions
+    # (``self_review_and_revise`` / ``generate_canonical_title`` /
+    # ``check_title_originality`` / ``run_scheduled_publisher``).
+    # ``services.internal_rag_source`` migrated to constructor DI 2026-05-29
+    # (#272 leaf batch 5); no module-level site_config attr to share. Tests
+    # construct ``InternalRagSource(pool, site_config=...)`` directly.
+    # ``services.topic_ranking`` migrated to required-keyword DI
+    # 2026-05-29 (#272 Phase-2b); no module-level site_config attr to
+    # share. Tests pass ``site_config=`` to ``embed_text`` /
+    # ``goal_vector_for`` / ``llm_final_score`` (and their fakes accept it).
+    # ``services.topic_batch_service`` removed from _SHARED_TEST_MODULES
+    # 2026-05-29 (#272 Phase-2d); no module-level site_config attr to share.
+    # Tests construct ``TopicBatchService(pool, site_config=SiteConfig())``.
+    # ``services.database_service`` removed from _SHARED_TEST_MODULES
+    # 2026-05-29 (#272 Phase-2g); the module global + ``set_site_config`` are
+    # deleted and ``DatabaseService.__init__`` takes a REQUIRED ``site_config``.
+    # Tests construct ``DatabaseService(site_config=SiteConfig(...))`` directly.
+    # ``services.quality_scorers`` removed from _SHARED_TEST_MODULES
+    # 2026-05-29 (#272 Phase-2c) — see the batch note above.
+    # ``services.quality_models`` migrated to constructor DI 2026-05-29 (#272
+    # Phase-2 bulk cleanup); no module-level site_config attr to wire — tests
+    # pass ``site_config=`` to the QualityDimensions dataclass.
+    # ``services.quality_service`` + ``services.validator_config`` removed from
+    # _SHARED_TEST_MODULES 2026-05-29 (#272 Phase-2d); no module-level
+    # site_config attr to share. Tests construct
+    # ``UnifiedQualityService(site_config=...)`` and pass ``site_config=`` to
+    # ``is_validator_enabled`` / ``UnifiedQualityService._score_llm_patterns``.
+    # ``services.template_runner`` removed from _SHARED_TEST_MODULES
+    # 2026-05-29 (#272 Phase-2f); no module-level site_config attr to share.
+    # Tests construct ``TemplateRunner(pool, site_config=SiteConfig(...))``
+    # (the flag_on/flag_off fixtures return the configured SiteConfig).
+    # ``services.pipeline_architect`` removed from _SHARED_TEST_MODULES
+    # 2026-05-29 (#272 Phase-2c) — see the batch note above.
+    # ``services.prompt_manager`` migrated to the process-wide AppContainer
+    # accessor 2026-05-29 (#272 capstone); the module global +
+    # set_site_config setter are deleted. Its ctor / Langfuse-init path now
+    # sources SiteConfig from ``container_registry.get_container()`` via the
+    # module ``_sc()`` helper. The conftest's ``default_container_active``
+    # fixture (below) registers the seeded test SiteConfig on a container so
+    # ``get_prompt_manager()`` sees the brand seed.
     # ``services.retention_janitor`` migrated to constructor DI 2026-05-29
     # (#272 leaf batch 3); no module-level site_config attr to share. Tests
     # construct ``RetentionJanitor(site_config=...)`` directly.
-    "services.ai_content_generator",
-    "services.social_poster",
-    "services.gpu_scheduler",
+    # ``services.ai_content_generator`` removed from _SHARED_TEST_MODULES
+    # 2026-05-29 (#272 Phase-2c) — see the batch note above.
+    # ``services.social_poster`` removed from _SHARED_TEST_MODULES 2026-05-29
+    # (#272 Phase-2e); no module-level site_config attr to share. Tests pass
+    # ``site_config=`` to the public entries + internal helpers (shared
+    # ``_TEST_SC`` env-backed instance).
+    # ``services.gpu_scheduler`` migrated to the process-wide AppContainer
+    # accessor 2026-05-29 (#272 capstone); the module global +
+    # set_site_config setter are deleted. ``_sc()`` / ``_cfg_int`` /
+    # ``_cfg_float`` now source SiteConfig from
+    # ``container_registry.get_container()``; tests patch ``_sc`` directly
+    # or rely on the ``default_container_active`` fixture below.
     # ``services.decorators`` migrated to AppContainer (DI migration PR 6,
     # 2026-05-28). The module-level ``Decorators`` facade is seeded below
     # via ``_share_test_decorators()`` using the same shared SiteConfig.
-    "services.ollama_client",
+    # ``services.ollama_client`` migrated to the process-wide AppContainer
+    # accessor 2026-05-29 (#272 capstone); the module global +
+    # set_site_config setter are deleted. ``_sc_get`` stays the patchable
+    # test seam — it now reads ``_sc()`` (container) when no instance is
+    # injected. Tests that patch ``_sc_get`` are unaffected.
     # ``services.url_validator`` + ``services.url_scraper`` migrated to
     # constructor DI 2026-05-29 (#272 leaf batch 1); no module-level
     # site_config attr to share. Tests construct ``URLValidator(site_config=...)``
@@ -167,14 +250,24 @@ _SHARED_TEST_MODULES = (
     # (#272 leaf batch 3); no module-level site_config attr to share. Tests
     # construct ``RevalidationService(site_config=...)`` directly (or call
     # the back-compat free-function wrappers with an explicit site_config).
-    "services.static_export_service",
+    # ``services.static_export_service`` removed from _SHARED_TEST_MODULES
+    # 2026-05-29 (#272 Phase-2d); no module-level site_config attr to share.
+    # Tests pass ``site_config=`` to ``export_post`` / ``export_full_rebuild`` /
+    # ``_upload_json``.
     # ``services.telegram_config`` migrated to constructor DI 2026-05-28
     # (SiteConfig DI migration PR 3); no module-level site_config attr
     # to share. Tests construct ``TelegramConfig(site_config=...)``
     # directly.
-    "services.webhook_delivery_service",
+    # ``services.webhook_delivery_service`` migrated to constructor DI
+    # 2026-05-29 (#272 leaf batch 4); no module-level site_config attr to
+    # share. Tests construct ``WebhookDeliveryService(pool, site_config=...)``
+    # directly.
     "services.devto_service",
-    "utils.route_utils",
+    # ``utils.route_utils`` migrated to the process-wide AppContainer
+    # accessor 2026-05-29 (#272 capstone); the module global +
+    # set_site_config setter are deleted. ``get_site_config_dependency``
+    # resolves from ``app.state.container`` / ``app.state.site_config`` /
+    # the registered container / an empty fallback.
 )
 
 
@@ -216,6 +309,40 @@ def _share_test_decorators() -> None:
 
 
 _share_test_decorators()
+
+
+def _register_test_container() -> None:
+    """Register a process-wide ``AppContainer`` holding the seeded test
+    SiteConfig (#272 capstone).
+
+    The final four ambient-singleton modules (gpu_scheduler /
+    ollama_client / prompt_manager / utils.route_utils) now source their
+    SiteConfig from ``services.container_registry.get_container()`` instead
+    of a per-module global. Registering a container that wraps the SAME
+    ``site_config`` instance the conftest seeded with ``_TEST_BRAND_CONFIG``
+    preserves the previous semantic: those modules see the brand seed
+    everywhere (e.g. ``get_prompt_manager()`` reading ``langfuse_*`` keys,
+    ``gpu_scheduler._sc()`` reads). Best-effort — if the heavy
+    ``services.container`` import fails, the modules fall back to their
+    empty ``_FALLBACK_SITE_CONFIG``, which is also non-crashing.
+    """
+    try:
+        from unittest.mock import MagicMock
+
+        from services.container import AppContainer
+        from services.container_registry import set_container
+
+        set_container(
+            AppContainer(
+                site_config=site_config,
+                pool=MagicMock(name="conftest_test_container.pool"),
+            )
+        )
+    except Exception:
+        pass
+
+
+_register_test_container()
 
 
 # ---------------------------------------------------------------------------
@@ -343,6 +470,12 @@ def _reset_singletons_between_tests():
         _share_test_site_config()
         # Same reasoning for the migrated ``services.decorators`` facade.
         _share_test_decorators()
+        # #272 capstone: re-register the process-wide container so the four
+        # accessor-migrated modules (gpu_scheduler / ollama_client /
+        # prompt_manager / utils.route_utils) keep seeing the seeded
+        # SiteConfig after a test that bootstrapped its own container or
+        # cleared the registration via ``set_container(None)``.
+        _register_test_container()
     except Exception:
         pass
 

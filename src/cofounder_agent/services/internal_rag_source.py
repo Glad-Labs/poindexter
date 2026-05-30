@@ -15,18 +15,16 @@ from uuid import UUID
 from services.logger_config import get_logger
 from services.site_config import SiteConfig
 
-# Lifespan-bound SiteConfig; main.py wires this via set_site_config().
-# Defaults to a fresh env-fallback instance until the lifespan setter
-# fires. Tests can either patch this attribute directly or call
-# ``set_site_config()`` for explicit wiring.
-site_config: SiteConfig = SiteConfig()
-
-
-def set_site_config(sc: SiteConfig) -> None:
-    """Wire the lifespan-bound SiteConfig instance for this module."""
-    global site_config
-    site_config = sc
-
+# 2026-05-29 — SiteConfig DI migration (#272 leaf batch 5) converted this
+# module from the module-level ``site_config`` singleton + ``set_site_config``
+# setter to constructor DI via ``InternalRagSource`` taking ``site_config``
+# in ``__init__`` (stored as ``self._site_config``). The
+# ``niche_internal_rag_per_kind_limit`` / ``niche_internal_rag_snippet_max_chars``
+# reads + the ``resolve_local_model`` writer-model lookup now go through
+# ``self._site_config``. The runtime ``pool`` is supplied by the caller, so
+# there is no container build-time cached_property; ``topic_batch_service``
+# constructs ``InternalRagSource(pool, site_config=...)`` from its own
+# lifespan-bound SiteConfig (caller-bridge pattern).
 
 logger = get_logger(__name__)
 
@@ -48,8 +46,9 @@ class InternalCandidate:
 
 
 class InternalRagSource:
-    def __init__(self, pool):
+    def __init__(self, pool, *, site_config: SiteConfig):
         self._pool = pool
+        self._site_config = site_config
 
     async def generate(
         self,
@@ -63,7 +62,7 @@ class InternalRagSource:
         # 0119). The prior hardcoded default was 5; falls back to that
         # when site_config isn't loaded so unit-test fixtures still work.
         if per_kind_limit is None:
-            per_kind_limit = site_config.get_int(
+            per_kind_limit = self._site_config.get_int(
                 "niche_internal_rag_per_kind_limit", 5,
             )
         bad = [s for s in source_kinds if s not in VALID_SOURCE_KINDS]
@@ -74,9 +73,17 @@ class InternalRagSource:
         for kind in source_kinds:
             snippets = await self._fetch_recent_snippets(kind, per_kind_limit)
             for primary_ref, snippet, supporting in snippets:
-                topic, angle = await self._distill_topic_angle(
+                distilled = await self._distill_topic_angle(
                     [snippet] + [s["snippet"] for s in supporting],
                 )
+                # Per-candidate resilience: a single empty / unparseable LLM
+                # response must not sink the whole discovery sweep (it did —
+                # 2026-05-28 content-gen stall, where one empty json.loads
+                # bubbled out of run_sweep and discarded every external
+                # candidate too). Skip the bad candidate, keep the rest.
+                if distilled is None:
+                    continue
+                topic, angle = distilled
                 results.append(InternalCandidate(
                     source_kind=kind,
                     primary_ref=primary_ref,
@@ -128,37 +135,56 @@ class InternalRagSource:
             )
         return [(str(r["source_id"]), r["text_preview"] or "", []) for r in rows]
 
-    async def _distill_topic_angle(self, snippets: list[str]) -> tuple[str, str]:
+    async def _distill_topic_angle(
+        self, snippets: list[str]
+    ) -> tuple[str, str] | None:
         """Run a small LLM call to extract a proposed (topic, angle) from raw snippets.
 
-        Snippet truncation length and the LLM model are operator-tunable
-        via ``niche_internal_rag_snippet_max_chars`` and the existing
-        ``pipeline_writer_model`` app_setting (the latter is the codebase-
-        wide writer-model lookup; matches the pattern in
-        ``ai_content_generator.py``).
+        Returns ``None`` when the model returns an empty or unparseable
+        response so the caller can skip this candidate instead of crashing
+        the whole sweep (2026-05-28 content-gen stall).
+
+        Snippet truncation length is operator-tunable via
+        ``niche_internal_rag_snippet_max_chars``. The model resolves via
+        ``resolve_structured_model`` (DB-configurable
+        ``structured_extraction_model``, default ``gemma3:27b``) — a
+        JSON-reliable instruct model — NOT the writer model, because a
+        reasoning writer model (``glm-4.7-5090``) returns empty ``content``
+        under ``response_format=json_object``.
         """
         from services.topic_ranking import _ollama_chat_json
 
-        snippet_max = site_config.get_int(
+        snippet_max = self._site_config.get_int(
             "niche_internal_rag_snippet_max_chars", 600,
         )
-        # poindexter#485 fail-loud sweep: previously this baked
-        # Matt's "glm-4.7-5090:latest" model name in as a Python-side
-        # fallback. Forks installing Poindexter wouldn't have that
-        # model on Ollama and would hit a confusing "model not found"
-        # at call time. Now chains through the cost-tier API and
-        # raises ValueError if no writer model is resolvable.
-        from services.llm_text import resolve_local_model
-        model = resolve_local_model(site_config=site_config)
+        from services.llm_text import resolve_structured_model
+        model = resolve_structured_model(site_config=self._site_config)
         joined = "\n---\n".join(s[:snippet_max] for s in snippets if s)
         from services.prompt_manager import get_prompt_manager
         prompt = get_prompt_manager().get_prompt(
             "research.distill_topic_angle",
             joined=joined,
         )
-        raw = await _ollama_chat_json(prompt, model=model)
+        # #272 Phase-2b: topic_ranking._ollama_chat_json no longer carries a
+        # lifespan-bound module global — pass our injected SiteConfig.
+        raw = await _ollama_chat_json(
+            prompt, model=model, site_config=self._site_config,
+        )
         import json
-        parsed = json.loads(raw)
+        if not raw or not raw.strip():
+            logger.warning(
+                "[internal_rag] distill returned empty response (model=%s) — "
+                "skipping candidate", model,
+            )
+            return None
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError as e:
+            logger.warning(
+                "[internal_rag] distill response not valid JSON (model=%s): "
+                "%s — skipping candidate", model, e,
+            )
+            return None
         # `dict.get(k, default)` returns the actual None/empty when the key
         # exists with that value — the default never fires. The LLM
         # occasionally returns `{"topic": ""}`, so fall back to truthy-or

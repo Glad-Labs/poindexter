@@ -85,18 +85,12 @@ from .database_service import DatabaseService
 from .image_service import get_image_service
 from .webhook_delivery_service import emit_webhook_event
 
-# Lifespan-bound SiteConfig; main.py wires this via set_site_config().
-# Defaults to a fresh env-fallback instance until the lifespan setter
-# fires. Tests can either patch this attribute directly or call
-# ``set_site_config()`` for explicit wiring.
-site_config: SiteConfig = SiteConfig()
-
-
-def set_site_config(sc: SiteConfig) -> None:
-    """Wire the lifespan-bound SiteConfig instance for this module."""
-    global site_config
-    site_config = sc
-
+# SiteConfig is now injected exclusively (#272 Phase-2f). The
+# module-level ``site_config`` global + ``set_site_config`` setter were
+# deleted; ``process_content_generation_task`` requires a ``site_config=``
+# kwarg. The Prefect flow (``services/flows/content_generation.py``)
+# threads the subprocess-wired instance from
+# ``build_and_wire_subprocess_with_container``.
 
 logger = get_logger(__name__)
 
@@ -175,6 +169,8 @@ async def process_content_generation_task(
     quality_preference: str | None = None,
     category: str | None = None,
     target_audience: str | None = None,
+    *,
+    site_config: SiteConfig,
 ) -> dict[str, Any]:
     """Dispatch one ``pipeline_tasks`` row through its LangGraph template.
 
@@ -192,6 +188,10 @@ async def process_content_generation_task(
     silently running an undefined pipeline.
     """
     from uuid import uuid4
+
+    # SiteConfig is injected (#272 Phase-2f — module global deleted).
+    # Bind to ``_sc`` so the existing reads below stay unchanged.
+    _sc = site_config
 
     if not task_id:
         task_id = str(uuid4())
@@ -224,7 +224,7 @@ async def process_content_generation_task(
     # Pull the lifespan-loaded SiteConfig and thread it into the
     # ImageService ctor so the Pexels secret lookup goes through the
     # canonical Phase H DI seam (poindexter#381).
-    image_service = get_image_service(site_config=site_config)
+    image_service = get_image_service(site_config=_sc)
 
     # Settings + style tracker — pulled from the container/app.state
     # during DI transition (#242). Falls back to fresh instances when
@@ -253,7 +253,7 @@ async def process_content_generation_task(
         _experiment_assignment = await assign_pipeline_variant(
             task_id=task_id,
             database_service=database_service,
-            site_config=site_config,
+            site_config=_sc,
             models_by_phase=_models_by_phase,
         )
     except Exception as _exc:
@@ -280,7 +280,7 @@ async def process_content_generation_task(
         # Phase H DI seam — every stage can pull ``site_config`` from
         # context.get('site_config') and forward it into services that
         # need DB-backed settings or secrets (poindexter#381).
-        "site_config": site_config,
+        "site_config": _sc,
         "models_by_phase": _models_by_phase,
         "quality_preference": quality_preference,
         "target_audience": target_audience,
@@ -351,7 +351,7 @@ async def process_content_generation_task(
 
     try:
         from services.template_runner import TemplateRunner
-        _tmpl_runner = TemplateRunner(database_service.pool)
+        _tmpl_runner = TemplateRunner(database_service.pool, site_config=_sc)
         _tmpl_summary = await _tmpl_runner.run(
             template_slug, result, thread_id=str(task_id),
         )
@@ -380,7 +380,7 @@ async def process_content_generation_task(
                 assignment=result.get("experiment_assignment") or {},
                 task_id=task_id,
                 database_service=database_service,
-                site_config=site_config,
+                site_config=_sc,
                 metrics={
                     "quality_score": float(result.get("quality_score") or 0.0),
                     "qa_final_score": float(result.get("qa_final_score") or 0.0),
@@ -422,7 +422,7 @@ async def process_content_generation_task(
         # filterable event_type so dashboards/alerts can ignore it.
         _is_dry_run_halt = False
         try:
-            _dry_raw = site_config.get("pipeline_dry_run_mode", "")
+            _dry_raw = _sc.get("pipeline_dry_run_mode", "")
             _is_dry_run = str(_dry_raw).strip().lower() in ("true", "1", "yes", "on")
             _err_text = str(exc)
             _is_dry_run_halt = _is_dry_run and (

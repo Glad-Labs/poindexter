@@ -24,10 +24,15 @@ from services.content_validator import (
     _is_tech_post,
     validate_content,
 )
-# The content_validator module owns its own ``site_config`` attr
-# (post-#330 sweep). Use that for seeding density-test settings.
-import services.content_validator as _content_validator_mod
-site_config = _content_validator_mod.site_config
+from services.site_config import SiteConfig
+
+# #272 Phase-2g: content_validator's module-level ``site_config`` global was
+# deleted; injection is mandatory. The density tests own a local SiteConfig
+# instance, seed its ``_config`` via ``_seed_density_settings`` (which sets
+# every density key each test, so there's no cross-test leak), and thread it
+# into ``validate_content`` / ``_check_code_block_density`` via the required
+# ``site_config=`` kwarg.
+site_config = SiteConfig()
 
 
 # ---------------------------------------------------------------------------
@@ -152,6 +157,7 @@ class TestCodeBlockDensityGate:
             body,
             topic="python",
             tags=["python", "programming"],
+                    site_config=site_config,
         )
         density_issues = [i for i in result.issues if i.category == "code_block_density"]
         assert density_issues, "Expected a code_block_density warning for prose-only tech post"
@@ -169,6 +175,7 @@ class TestCodeBlockDensityGate:
             body,
             topic="python",
             tags=["python", "programming"],
+                    site_config=site_config,
         )
         density_issues = [i for i in result.issues if i.category == "code_block_density"]
         assert not density_issues, (
@@ -186,6 +193,7 @@ class TestCodeBlockDensityGate:
             body,
             topic="cooking",
             tags=["coffee", "lifestyle"],
+                    site_config=site_config,
         )
         density_issues = [i for i in result.issues if i.category == "code_block_density"]
         assert not density_issues, (
@@ -200,6 +208,7 @@ class TestCodeBlockDensityGate:
             body,
             topic="python",
             tags=["python", "programming"],
+                    site_config=site_config,
         )
         density_issues = [i for i in result.issues if i.category == "code_block_density"]
         assert not density_issues, (
@@ -221,6 +230,7 @@ class TestDensityGateEdgeCases:
             body,
             topic="python",
             tags=["python"],
+                    site_config=site_config,
         )
         density_issues = [i for i in result.issues if i.category == "code_block_density"]
         assert not density_issues
@@ -237,6 +247,7 @@ class TestDensityGateEdgeCases:
             body,
             topic="python",
             tags=["python"],
+                    site_config=site_config,
         )
         ratio_issues = [
             i for i in result.issues
@@ -258,6 +269,7 @@ class TestDensityGateEdgeCases:
             body,
             topic="python",
             tags=["python"],
+                    site_config=site_config,
         )
         density_issues = [i for i in result.issues if i.category == "code_block_density"]
         assert not density_issues
@@ -267,7 +279,8 @@ class TestDensityGateEdgeCases:
         # so callers that bypass validate_content() still get correct behavior.
         _seed_density_settings(enabled=False)
         issues = _check_code_block_density(
-            _prose_post(800), "python", ["python"]
+            _prose_post(800), "python", ["python"],
+            site_config=site_config,
         )
         assert issues == []
 
@@ -282,6 +295,7 @@ class TestDensityGateEdgeCases:
             body,
             topic="python",
             tags=["python"],
+                    site_config=site_config,
         )
         density_issues = [i for i in result.issues if i.category == "code_block_density"]
         assert density_issues, "Sanity: should have triggered the gate"

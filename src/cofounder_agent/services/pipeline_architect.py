@@ -54,17 +54,11 @@ from services.template_runner import (
     make_stage_node,
 )
 
-# Lifespan-bound SiteConfig; main.py wires this via set_site_config().
-# Defaults to a fresh env-fallback instance until the lifespan setter
-# fires. Tests can either patch this attribute directly or call
-# ``set_site_config()`` for explicit wiring.
-site_config: SiteConfig = SiteConfig()
-
-
-def set_site_config(sc: SiteConfig) -> None:
-    """Wire the lifespan-bound SiteConfig instance for this module."""
-    global site_config
-    site_config = sc
+# Phase-2c (#272): the module-global ``site_config`` + ``set_site_config``
+# shim were removed. ``compose`` now requires an explicit ``site_config=``
+# kwarg; callers thread the run-bound instance (stages →
+# ``context.get("site_config")``). The module is no longer in
+# ``di_wiring.WIRED_MODULES``.
 
 logger = logging.getLogger(__name__)
 
@@ -187,6 +181,7 @@ class ArchitectResult:
 async def compose(
     intent: str,
     *,
+    site_config: SiteConfig,
     context: dict[str, Any] | None = None,
     max_attempts: int = 3,
     pool: Any = None,
@@ -205,7 +200,13 @@ async def compose(
     honors ``plugin.llm_provider.primary.standard`` (LiteLLM / Ollama /
     OpenAI-compat per app_settings). When ``None``, the call falls
     back to direct httpx → local Ollama (tests / bootstrap only).
+
+    ``site_config`` is REQUIRED (#272 Phase-2c): callers thread the
+    run-bound :class:`SiteConfig` (pipeline stages →
+    ``context.get("site_config")``).
     """
+    _sc = site_config
+
     catalog_text = to_catalog_text()
     if not catalog_text.strip():
         return ArchitectResult(
@@ -221,13 +222,13 @@ async def compose(
     # → ValueError). The architect cannot compose pipelines without
     # a model, so raising is the right answer for unset config.
     architect_override = (
-        site_config.get("pipeline_architect_model") or ""
+        _sc.get("pipeline_architect_model") or ""
     ).strip()
     if architect_override:
         model = architect_override.removeprefix("ollama/")
     else:
         from services.llm_text import resolve_local_model
-        model = resolve_local_model(site_config=site_config)
+        model = resolve_local_model(site_config=_sc)
 
     base_user_prompt = f"INTENT: {intent}\n\n"
     if context:
@@ -265,7 +266,7 @@ async def compose(
         raw = await _ollama_chat_text(
             full_prompt,
             model=model,
-            site_config=site_config,
+            site_config=_sc,
             pool=pool,
             timeout_setting="pipeline_architect_timeout_seconds",
         )

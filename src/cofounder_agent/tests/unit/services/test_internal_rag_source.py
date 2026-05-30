@@ -7,6 +7,7 @@ from services.internal_rag_source import (
     InternalCandidate,
     VALID_SOURCE_KINDS,
 )
+from services.site_config import SiteConfig
 
 
 pytestmark = pytest.mark.asyncio(loop_scope="session")
@@ -63,7 +64,7 @@ class _FakePool:
 async def test_generate_pulls_top_k_per_source_kind(db_pool, monkeypatch):
     # The source should query the embeddings table for each enabled source_kind
     # and return distilled candidates.
-    src = InternalRagSource(db_pool)
+    src = InternalRagSource(db_pool, site_config=SiteConfig())
     # Mock the LLM distillation step — it turns a snippet into (topic, angle).
     async def fake_distill(snippets):
         return ("How we handled OAuth phase 1", "Why client credentials grant first")
@@ -87,7 +88,7 @@ async def test_generate_pulls_top_k_per_source_kind(db_pool, monkeypatch):
 
 async def test_generate_rejects_unknown_source_kind():
     pool = _FakePool()
-    src = InternalRagSource(pool)
+    src = InternalRagSource(pool, site_config=SiteConfig())
     with pytest.raises(ValueError, match="unknown source_kinds"):
         await src.generate(
             niche_id="00000000-0000-0000-0000-000000000001",
@@ -98,7 +99,7 @@ async def test_generate_rejects_unknown_source_kind():
 
 async def test_generate_rejects_unknown_kinds_lists_only_invalid_ones():
     pool = _FakePool()
-    src = InternalRagSource(pool)
+    src = InternalRagSource(pool, site_config=SiteConfig())
     with pytest.raises(ValueError) as exc_info:
         await src.generate(
             niche_id="00000000-0000-0000-0000-000000000001",
@@ -114,7 +115,7 @@ async def test_generate_rejects_unknown_kinds_lists_only_invalid_ones():
 
 async def test_generate_with_empty_source_kinds_returns_empty():
     pool = _FakePool()
-    src = InternalRagSource(pool)
+    src = InternalRagSource(pool, site_config=SiteConfig())
     result = await src.generate(
         niche_id="00000000-0000-0000-0000-000000000001",
         source_kinds=[],
@@ -128,7 +129,7 @@ async def test_generate_skips_git_commit_kind_silently(monkeypatch):
     # _fetch_recent_snippets returns [] for it, so generate should
     # produce no candidates without raising.
     pool = _FakePool()
-    src = InternalRagSource(pool)
+    src = InternalRagSource(pool, site_config=SiteConfig())
     distill = AsyncMock(return_value=("t", "a"))
     monkeypatch.setattr(src, "_distill_topic_angle", distill)
 
@@ -153,7 +154,7 @@ async def test_fetch_recent_snippets_maps_source_kinds_to_tables():
     }
     for kind, table in expected.items():
         pool = _FakePool(rows=[])
-        src = InternalRagSource(pool)
+        src = InternalRagSource(pool, site_config=SiteConfig())
         await src._fetch_recent_snippets(kind, limit=3)
         assert pool.last_conn is not None
         assert pool.last_conn.last_args is not None
@@ -164,7 +165,7 @@ async def test_fetch_recent_snippets_maps_source_kinds_to_tables():
 
 async def test_fetch_recent_snippets_returns_empty_for_unmapped_kind():
     pool = _FakePool()
-    src = InternalRagSource(pool)
+    src = InternalRagSource(pool, site_config=SiteConfig())
     rows = await src._fetch_recent_snippets("git_commit", limit=5)
     assert rows == []
     # Pool should never have been acquired for an unmapped kind.
@@ -177,7 +178,7 @@ async def test_fetch_recent_snippets_handles_null_text_preview():
         {"source_id": "def-456", "text_preview": "real preview"},
     ]
     pool = _FakePool(rows=rows)
-    src = InternalRagSource(pool)
+    src = InternalRagSource(pool, site_config=SiteConfig())
     out = await src._fetch_recent_snippets("brain_knowledge", limit=2)
     assert out == [
         ("abc-123", "", []),
@@ -196,7 +197,7 @@ async def test_generate_aggregates_across_multiple_kinds(monkeypatch):
         ],
     }
     pool = _FakePool(rows_by_table=rows_by_table)
-    src = InternalRagSource(pool)
+    src = InternalRagSource(pool, site_config=SiteConfig())
 
     seen_snippets: list[list[str]] = []
 
@@ -225,7 +226,7 @@ async def test_generate_aggregates_across_multiple_kinds(monkeypatch):
 
 async def test_generate_propagates_per_kind_limit_to_fetch(monkeypatch):
     pool = _FakePool(rows=[])
-    src = InternalRagSource(pool)
+    src = InternalRagSource(pool, site_config=SiteConfig())
 
     seen_limits: list[int] = []
     real_fetch = src._fetch_recent_snippets
@@ -262,6 +263,86 @@ async def test_internal_candidate_defaults():
         distilled_angle="a2",
     )
     assert c2.supporting_refs == []
+
+
+async def test_generate_skips_candidates_when_distill_returns_none(monkeypatch):
+    # 2026-05-28 stall fix: a None from _distill_topic_angle (empty /
+    # unparseable LLM response) must be skipped, not turned into a
+    # candidate or allowed to crash the loop.
+    rows_by_table = {
+        "claude_sessions": [
+            {"source_id": "cs-1", "text_preview": "good"},
+            {"source_id": "cs-2", "text_preview": "bad"},
+        ],
+    }
+    pool = _FakePool(rows_by_table=rows_by_table)
+    src = InternalRagSource(pool, site_config=SiteConfig())
+
+    async def fake_distill(snippets):
+        # First snippet distills fine; second returns None (bad response).
+        return ("topic", "angle") if snippets == ["good"] else None
+
+    monkeypatch.setattr(src, "_distill_topic_angle", fake_distill)
+
+    result = await src.generate(
+        niche_id="00000000-0000-0000-0000-000000000001",
+        source_kinds=["claude_session"],
+        per_kind_limit=10,
+    )
+    # Only the good snippet survives — the None one was skipped, not raised.
+    assert len(result) == 1
+    assert result[0].primary_ref == "cs-1"
+
+
+async def test_distill_returns_none_on_empty_response(monkeypatch):
+    # The exact 2026-05-28 failure: a reasoning model returns "" under
+    # json mode. _distill_topic_angle must return None, not crash on
+    # json.loads("").
+    import services.topic_ranking as tr
+    import services.llm_text as llm_text
+    import services.prompt_manager as pm
+
+    src = InternalRagSource(_FakePool(), site_config=SiteConfig())
+    monkeypatch.setattr(llm_text, "resolve_structured_model", lambda **kw: "gemma3:27b")
+    monkeypatch.setattr(tr, "_ollama_chat_json", AsyncMock(return_value=""))
+    fake_pm = AsyncMock()
+    fake_pm.get_prompt = lambda *a, **k: "prompt"
+    monkeypatch.setattr(pm, "get_prompt_manager", lambda: fake_pm)
+
+    assert await src._distill_topic_angle(["snippet"]) is None
+
+
+async def test_distill_returns_none_on_invalid_json(monkeypatch):
+    import services.topic_ranking as tr
+    import services.llm_text as llm_text
+    import services.prompt_manager as pm
+
+    src = InternalRagSource(_FakePool(), site_config=SiteConfig())
+    monkeypatch.setattr(llm_text, "resolve_structured_model", lambda **kw: "gemma3:27b")
+    monkeypatch.setattr(tr, "_ollama_chat_json", AsyncMock(return_value="not json at all"))
+    fake_pm = AsyncMock()
+    fake_pm.get_prompt = lambda *a, **k: "prompt"
+    monkeypatch.setattr(pm, "get_prompt_manager", lambda: fake_pm)
+
+    assert await src._distill_topic_angle(["snippet"]) is None
+
+
+async def test_distill_parses_valid_json(monkeypatch):
+    import services.topic_ranking as tr
+    import services.llm_text as llm_text
+    import services.prompt_manager as pm
+
+    src = InternalRagSource(_FakePool(), site_config=SiteConfig())
+    monkeypatch.setattr(llm_text, "resolve_structured_model", lambda **kw: "gemma3:27b")
+    monkeypatch.setattr(
+        tr, "_ollama_chat_json",
+        AsyncMock(return_value='{"topic": "T", "angle": "A"}'),
+    )
+    fake_pm = AsyncMock()
+    fake_pm.get_prompt = lambda *a, **k: "prompt"
+    monkeypatch.setattr(pm, "get_prompt_manager", lambda: fake_pm)
+
+    assert await src._distill_topic_angle(["snippet"]) == ("T", "A")
 
 
 async def test_valid_source_kinds_includes_all_supported_kinds():

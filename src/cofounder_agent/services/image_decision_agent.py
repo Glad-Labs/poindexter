@@ -30,17 +30,11 @@ from services.site_config import SiteConfig
 if TYPE_CHECKING:
     import httpx
 
-# Lifespan-bound SiteConfig; main.py wires this via set_site_config().
-# Defaults to a fresh env-fallback instance until the lifespan setter
-# fires. Tests can either patch this attribute directly or call
-# ``set_site_config()`` for explicit wiring.
-site_config: SiteConfig = SiteConfig()
-
-
-def set_site_config(sc: SiteConfig) -> None:
-    """Wire the lifespan-bound SiteConfig instance for this module."""
-    global site_config
-    site_config = sc
+# Phase-2c (#272): the module-global ``site_config`` + ``set_site_config``
+# shim were removed. ``plan_images`` now requires an explicit
+# ``site_config=`` kwarg; callers thread the run-bound instance (the
+# ``replace_inline_images`` stage → ``context.get("site_config")``). The
+# module is no longer in ``di_wiring.WIRED_MODULES``.
 
 
 # Lifespan-bound shared httpx.AsyncClient — main.py wires this via
@@ -84,6 +78,8 @@ async def plan_images(
     topic: str,
     category: str = "technology",
     max_images: int = 4,
+    *,
+    site_config: SiteConfig,
 ) -> ImagePlanResult:
     """Analyze article content and plan image placement + sourcing.
 
@@ -95,6 +91,9 @@ async def plan_images(
         topic: Article topic/title
         category: Content category (technology, gaming, etc.)
         max_images: Maximum number of inline images (excluding featured)
+        site_config: REQUIRED (#272 Phase-2c) — the run-bound SiteConfig,
+            threaded by the ``replace_inline_images`` stage via
+            ``context.get("site_config")``.
 
     Returns:
         ImagePlanResult with per-image decisions
@@ -103,14 +102,16 @@ async def plan_images(
 
     from services.llm_providers.dispatcher import resolve_tier_model
 
-    ollama_url = site_config.get("ollama_base_url", "http://host.docker.internal:11434")
+    _sc = site_config
+
+    ollama_url = _sc.get("ollama_base_url", "http://host.docker.internal:11434")
 
     # Cost-tier API (Lane B sweep). Image decision is a small JSON-shaped
     # task — budget tier (qwen3:8b-class) is the right home, not standard.
     # Operators tune via app_settings.cost_tier.budget.model. Per-call-site
     # key (model_role_image_decision) preserved as last-ditch fallback;
     # if both miss we page the operator and return an empty plan.
-    pool = getattr(site_config, "_pool", None)
+    pool = getattr(_sc, "_pool", None)
     model: str | None = None
     if pool is not None:
         try:
@@ -124,14 +125,14 @@ async def plan_images(
                 tier_err,
             )
     if not model:
-        fallback = site_config.get("model_role_image_decision") or ""
+        fallback = _sc.get("model_role_image_decision") or ""
         if not fallback:
             from services.integrations.operator_notify import notify_operator
             await notify_operator(
                 "image_decision_agent: cost_tier='budget' has no model AND "
                 "model_role_image_decision is empty — image planning skipped",
                 critical=False,
-                site_config=site_config,
+                site_config=_sc,
             )
             return ImagePlanResult()
         model = fallback.removeprefix("ollama/")
@@ -234,7 +235,7 @@ async def plan_images(
                 resolve_thinking_substrings,
             )
             _is_thinking = _is_thinking_model(
-                model, substrings=resolve_thinking_substrings(site_config)
+                model, substrings=resolve_thinking_substrings(_sc)
             )
             actual_prompt = f"/nothink\n{prompt}" if _is_thinking else prompt
 
@@ -348,7 +349,7 @@ async def plan_images(
             import asyncpg
 
             from services.decision_service import log_decision
-            _dsn = site_config.get("database_url", "")
+            _dsn = _sc.get("database_url", "")
             if _dsn:
                 _conn = await asyncpg.connect(_dsn)
                 try:

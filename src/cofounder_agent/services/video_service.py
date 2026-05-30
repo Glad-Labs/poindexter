@@ -27,17 +27,13 @@ from services.llm_providers.dispatcher import resolve_tier_model
 from services.logger_config import get_logger
 from services.site_config import SiteConfig
 
-# Lifespan-bound SiteConfig; main.py wires this via set_site_config().
-# Defaults to a fresh env-fallback instance until the lifespan setter
-# fires. Tests can either patch this attribute directly or call
-# set_site_config() for explicit wiring.
-site_config: SiteConfig = SiteConfig()
-
-
-def set_site_config(sc: SiteConfig) -> None:
-    """Wire the lifespan-bound SiteConfig instance for this module."""
-    global site_config
-    site_config = sc
+# SiteConfig DI (#272 Phase-2e): the module-level ``site_config`` global +
+# ``set_site_config`` setter were removed. Injection is mandatory — the
+# public entries (``generate_video_for_post`` / ``generate_short_video_for_post``)
+# take a required ``site_config=`` kwarg and thread it into every internal
+# helper. Callers pass the run-bound instance (the video stage /
+# ``publish_service`` / ``ken_burns_slideshow`` provider / backfill +
+# media-reconciliation jobs / the ``poindexter media`` CLI).
 
 
 logger = get_logger(__name__)
@@ -56,7 +52,7 @@ def _write_bytes(path: str, content: bytes) -> None:
         f.write(content)
 
 
-def _video_server_url() -> str:
+def _video_server_url(*, site_config: SiteConfig) -> str:
     """Resolve VIDEO_SERVER_URL from site_config per-call.
 
     Previously captured at module-import time. Since this module
@@ -85,12 +81,14 @@ def _video_server_url() -> str:
     return url
 
 
-def _sdxl_server_url() -> str:
+def _sdxl_server_url(*, site_config: SiteConfig) -> str:
     """Resolve SDXL_SERVER_URL from site_config per-call (same rationale)."""
     return site_config.get("sdxl_server_url", "http://host.docker.internal:9836")
 
 
-async def _resolve_slideshow_prompt_model() -> str:
+async def _resolve_slideshow_prompt_model(
+    *, site_config: SiteConfig
+) -> str:
     """Bridge ``cost_tier='standard'`` -> concrete model id for SDXL prompt-gen.
 
     Lane B batch 2 sweep migration. Order:
@@ -109,7 +107,8 @@ async def _resolve_slideshow_prompt_model() -> str:
     pinning ``cost_tier.standard.model`` to a thinking model should also
     set ``video_slideshow_prompt_model`` to override per-call.
     """
-    pool = getattr(site_config, "_pool", None)
+    _sc = site_config
+    pool = getattr(_sc, "_pool", None)
     if pool is not None:
         try:
             return await resolve_tier_model(pool, "standard")
@@ -120,14 +119,14 @@ async def _resolve_slideshow_prompt_model() -> str:
     else:
         tier_exc = RuntimeError("no asyncpg pool available")
 
-    fallback = site_config.get("video_slideshow_prompt_model")
+    fallback = _sc.get("video_slideshow_prompt_model")
     if fallback:
         await notify_operator(
             f"video_service: cost_tier='standard' resolution failed "
             f"({tier_exc}); falling back to "
             f"video_slideshow_prompt_model={fallback!r}",
             critical=False,
-            site_config=site_config,
+            site_config=_sc,
         )
         return str(fallback)
 
@@ -136,7 +135,7 @@ async def _resolve_slideshow_prompt_model() -> str:
         f"video_slideshow_prompt_model is empty — slideshow prompt generation "
         f"will use deterministic fallback prompts: {tier_exc}",
         critical=True,
-        site_config=site_config,
+        site_config=_sc,
     )
     raise RuntimeError(
         "video_service: no model resolvable via tier or "
@@ -245,7 +244,7 @@ async def _consume_sdxl_image_response(
 
 
 async def _generate_images_for_video(
-    title: str, content: str, num_images: int = 4
+    title: str, content: str, num_images: int = 4, *, site_config: SiteConfig
 ) -> list[str]:
     """Generate SDXL images for the video slideshow.
 
@@ -259,7 +258,7 @@ async def _generate_images_for_video(
     # per-call-site override; both miss -> notify_operator + we fall
     # through to the deterministic fallback prompts further down.
     try:
-        resolved = await _resolve_slideshow_prompt_model()
+        resolved = await _resolve_slideshow_prompt_model(site_config=site_config)
         model = resolved.removeprefix("ollama/")
     except RuntimeError:
         model = ""
@@ -335,12 +334,13 @@ async def _generate_images_for_video(
     output_dir.mkdir(parents=True, exist_ok=True)
 
     logger.info("[VIDEO] Generating %d SDXL images from %d prompts", len(prompts), len(prompts))
+    sdxl_url = _sdxl_server_url(site_config=site_config)
     async with httpx.AsyncClient(timeout=httpx.Timeout(60.0, connect=5.0)) as client:
         for i, prompt in enumerate(prompts):
             try:
                 logger.info("[VIDEO] SDXL frame %d: %s", i + 1, prompt[:80])
                 resp = await client.post(
-                    f"{_sdxl_server_url()}/generate",
+                    f"{sdxl_url}/generate",
                     json={
                         "prompt": prompt, "negative_prompt": neg,
                         "steps": 4, "guidance_scale": 1.0,
@@ -350,7 +350,7 @@ async def _generate_images_for_video(
                 img_path = str(output_dir / f"frame_{i:02d}.png")
                 got = await _consume_sdxl_image_response(
                     resp,
-                    sdxl_url=_sdxl_server_url(),
+                    sdxl_url=sdxl_url,
                     output_path=img_path,
                     frame_label=f"frame {i}",
                 )
@@ -407,7 +407,9 @@ async def _extract_images_from_content(content: str) -> list[str]:
     return image_paths
 
 
-async def _generate_images_from_scenes(scenes: list[str]) -> list[str]:
+async def _generate_images_from_scenes(
+    scenes: list[str], *, site_config: SiteConfig
+) -> list[str]:
     """Generate SDXL images from pre-generated scene descriptions.
 
     Skips Ollama prompt generation since scenes are already written.
@@ -418,12 +420,13 @@ async def _generate_images_from_scenes(scenes: list[str]) -> list[str]:
     image_paths = []
 
     logger.info("[VIDEO] Generating %d SDXL images from pre-generated scenes", len(scenes))
+    sdxl_url = _sdxl_server_url(site_config=site_config)
     async with httpx.AsyncClient(timeout=httpx.Timeout(60.0, connect=5.0)) as client:
         for i, prompt in enumerate(scenes):
             try:
                 logger.info("[VIDEO] SDXL frame %d: %s", i + 1, prompt[:80])
                 resp = await client.post(
-                    f"{_sdxl_server_url()}/generate",
+                    f"{sdxl_url}/generate",
                     json={
                         "prompt": prompt, "negative_prompt": neg,
                         "steps": 4, "guidance_scale": 1.0,
@@ -433,7 +436,7 @@ async def _generate_images_from_scenes(scenes: list[str]) -> list[str]:
                 img_path = str(output_dir / f"frame_{i:02d}.png")
                 got = await _consume_sdxl_image_response(
                     resp,
-                    sdxl_url=_sdxl_server_url(),
+                    sdxl_url=sdxl_url,
                     output_path=img_path,
                     frame_label=f"frame {i}",
                 )
@@ -446,7 +449,7 @@ async def _generate_images_from_scenes(scenes: list[str]) -> list[str]:
     return image_paths
 
 
-async def _load_video_shot_list(post_id: str) -> Any:
+async def _load_video_shot_list(post_id: str, *, site_config: SiteConfig) -> Any:
     """Load + validate ``posts.video_shot_list`` for ``post_id``.
 
     Glad-Labs/poindexter#649 PR 2 — the director stage writes the
@@ -506,6 +509,7 @@ async def _render_via_shot_list(
     podcast_path: str,
     output_path: Path,
     title: str,
+    site_config: SiteConfig,
 ) -> VideoResult:
     """Dispatch to ``shot_list_renderer.render_shot_list`` and adapt
     the result to ``VideoResult``.
@@ -516,7 +520,7 @@ async def _render_via_shot_list(
     from services.video_renderers.shot_list_renderer import render_shot_list
 
     pool = getattr(site_config, "_pool", None)
-    sdxl_url = _sdxl_server_url()
+    sdxl_url = _sdxl_server_url(site_config=site_config)
 
     render_result = await render_shot_list(
         post_id=post_id,
@@ -549,6 +553,7 @@ async def _render_via_shot_list(
         height=1080,
         images_used=render_result.shots_rendered,
         title=title,
+        site_config=site_config,
     )
     return VideoResult(
         success=True,
@@ -566,6 +571,8 @@ async def generate_video_for_post(
     podcast_path: str | None = None,
     force: bool = False,
     pre_generated_scenes: list[str] | None = None,
+    *,
+    site_config: SiteConfig,
     **provider_kwargs: Any,
 ) -> VideoResult:
     """Generate a video for a published post.
@@ -578,18 +585,20 @@ async def generate_video_for_post(
         content: Post content excerpt (context for image prompts).
         podcast_path: Path to podcast MP3 file. If None, checks default location.
         force: Regenerate even if video exists.
-        **provider_kwargs: Swallows extra kwargs passed by the
-            ``KenBurnsSlideshowProvider`` wrapper (e.g.
-            ``site_config=...``). The function reads its
-            ``site_config`` from the lifespan-bound module-level
-            attribute (see ``set_site_config``) regardless, so
-            forwarding is a no-op — but accepting the kwarg keeps the
-            wrapper's existing keyword call from raising TypeError.
+        site_config: Injected SiteConfig (required — #272 Phase-2e). Used for
+            every config read and threaded into every internal helper this
+            function calls.
+        **provider_kwargs: Swallows any other extra kwargs passed by the
+            ``KenBurnsSlideshowProvider`` wrapper. ``site_config`` is now
+            an explicit keyword-only param above; remaining unknown
+            kwargs are still accepted to keep the wrapper's existing
+            keyword call from raising TypeError.
 
     Returns:
         VideoResult with file path and duration info.
     """
-    del provider_kwargs  # explicit no-op; lifespan site_config wins
+    del provider_kwargs  # explicit no-op; only site_config is threaded
+    _sc = site_config
     VIDEO_DIR.mkdir(parents=True, exist_ok=True)
     output_path = VIDEO_DIR / f"{post_id}.mp4"
 
@@ -657,7 +666,7 @@ async def generate_video_for_post(
     # which composes the video from per-shot SDXL / Pexels / Wan2.1
     # clips via FFmpegLocalCompositor. NULL shot list = director hasn't
     # run for this post → fall through to the legacy slideshow path.
-    shot_list = await _load_video_shot_list(post_id)
+    shot_list = await _load_video_shot_list(post_id, site_config=_sc)
     if shot_list is not None:
         logger.info(
             "[VIDEO] shot list found for %s (%d shots, %.1fs) — "
@@ -670,6 +679,7 @@ async def generate_video_for_post(
             podcast_path=podcast_path,
             output_path=output_path,
             title=title,
+            site_config=_sc,
         )
         if result.success:
             return result
@@ -691,9 +701,9 @@ async def generate_video_for_post(
     new_images = []
     if supplement_count > 0:
         if pre_generated_scenes and len(pre_generated_scenes) >= 2:
-            new_images = await _generate_images_from_scenes(pre_generated_scenes[:supplement_count])
+            new_images = await _generate_images_from_scenes(pre_generated_scenes[:supplement_count], site_config=_sc)
         else:
-            new_images = await _generate_images_for_video(title, content, num_images=supplement_count)
+            new_images = await _generate_images_for_video(title, content, num_images=supplement_count, site_config=_sc)
 
     # Interleave: post image, new image, post image, new image...
     image_paths = []
@@ -718,7 +728,7 @@ async def generate_video_for_post(
     # and silently no-op'd on /home/appuser/... paths, so the video-server
     # received an unmangled container path and returned "Audio file not
     # found" for every video regen attempt (Glad-Labs/poindexter#198).
-    host_home = site_config.get("host_home", "")
+    host_home = _sc.get("host_home", "")
     if not host_home:
         return VideoResult(
             success=False,
@@ -743,7 +753,7 @@ async def generate_video_for_post(
     logger.info("[VIDEO] Rendering video (%d images + audio)", len(image_paths))
     try:
         async with httpx.AsyncClient(timeout=600) as client:
-            resp = await client.post(f"{_video_server_url()}/generate", json={
+            resp = await client.post(f"{_video_server_url(site_config=_sc)}/generate", json={
                 "image_paths": host_image_paths,
                 "audio_path": host_audio_path,
                 "title": title,
@@ -776,6 +786,7 @@ async def generate_video_for_post(
                     height=1080,
                     images_used=len(image_paths),
                     title=title,
+                    site_config=_sc,
                 )
                 return VideoResult(
                     success=True,
@@ -806,6 +817,7 @@ async def _record_video_asset(
     height: int,
     images_used: int,
     title: str,
+    site_config: SiteConfig,
 ) -> None:
     """Best-effort ``media_assets`` insert for a legacy-pipeline video.
 
@@ -813,10 +825,9 @@ async def _record_video_asset(
     write rows; this brings the legacy slideshow path to parity so
     cleanup / retention / cost-attribution find every video.
 
-    Reads the asyncpg pool from the module-level ``site_config``
-    singleton (set by ``site_config.load(pool)`` during app startup).
-    Pool is best-effort: ``record_media_asset`` itself no-ops cleanly
-    when the pool is None.
+    Reads the asyncpg pool from the injected ``site_config`` (set by
+    ``site_config.load(pool)`` during app startup). Pool is best-effort:
+    ``record_media_asset`` itself no-ops cleanly when the pool is None.
     """
     try:
         from services import media_asset_recorder
@@ -852,7 +863,7 @@ async def _record_video_asset(
 
 
 async def _generate_short_summary_audio(
-    post_id: str, title: str, content: str,
+    post_id: str, title: str, content: str, *, site_config: SiteConfig,
 ) -> str | None:
     """Generate a 60-second summary TTS audio for the short-form video.
 
@@ -866,7 +877,7 @@ async def _generate_short_summary_audio(
     # right surface to swap. Operator-notify on miss; bail to None which
     # the caller treats as "no short audio available".
     try:
-        resolved = await _resolve_slideshow_prompt_model()
+        resolved = await _resolve_slideshow_prompt_model(site_config=site_config)
         model = resolved.removeprefix("ollama/")
     except RuntimeError:
         return None
@@ -907,7 +918,7 @@ async def _generate_short_summary_audio(
             logger.warning("[SHORT] Summary script too short (%d chars)", len(summary_script))
             return None
 
-        summary_script = _normalize_for_speech(summary_script)
+        summary_script = _normalize_for_speech(summary_script, site_config=site_config)
         logger.info("[SHORT] Generated summary script: %d chars", len(summary_script))
 
         # Generate TTS audio
@@ -934,6 +945,8 @@ async def generate_short_video_for_post(
     pre_generated_scenes: list[str] | None = None,
     pre_generated_summary: str | None = None,
     force: bool = False,
+    *,
+    site_config: SiteConfig,
     **provider_kwargs: Any,
 ) -> VideoResult:
     """Generate a vertical short-form video (TikTok/YouTube Shorts).
@@ -942,11 +955,13 @@ async def generate_short_video_for_post(
     Uses post images + SDXL images for visuals.
     Output: 1080x1920 MP4, max 60 seconds.
 
-    ``**provider_kwargs`` swallows extras passed by the
-    ``KenBurnsSlideshowProvider`` wrapper (``site_config=...``) — same
-    rationale as ``generate_video_for_post``.
+    ``site_config`` is a required injected SiteConfig (#272 Phase-2e) —
+    threaded into every internal helper. ``**provider_kwargs`` still
+    swallows any other extras passed by the ``KenBurnsSlideshowProvider``
+    wrapper.
     """
-    del provider_kwargs  # explicit no-op; lifespan site_config wins
+    del provider_kwargs  # explicit no-op; only site_config is threaded
+    _sc = site_config
     VIDEO_DIR.mkdir(parents=True, exist_ok=True)
     output_path = VIDEO_DIR / f"{post_id}-short.mp4"
 
@@ -966,7 +981,7 @@ async def generate_short_video_for_post(
             import edge_tts
 
             from services.podcast_service import _normalize_for_speech
-            script = _normalize_for_speech(pre_generated_summary)
+            script = _normalize_for_speech(pre_generated_summary, site_config=_sc)
             short_audio_path = str(VIDEO_DIR / f"{post_id}-short-audio.mp3")
             communicate = edge_tts.Communicate(script, "en-US-AndrewMultilingualNeural")
             await communicate.save(short_audio_path)
@@ -977,7 +992,7 @@ async def generate_short_video_for_post(
             logger.warning("[SHORT] Pre-generated summary TTS failed: %s", e)
 
     if not short_audio:
-        short_audio = await _generate_short_summary_audio(post_id, title, content)
+        short_audio = await _generate_short_summary_audio(post_id, title, content, site_config=_sc)
     if not short_audio:
         # Fall back to full podcast if summary generation fails
         if not podcast_path:
@@ -994,9 +1009,9 @@ async def generate_short_video_for_post(
     new_images = []
     if supplement_count > 0:
         if pre_generated_scenes and len(pre_generated_scenes) >= 2:
-            new_images = await _generate_images_from_scenes(pre_generated_scenes[:supplement_count])
+            new_images = await _generate_images_from_scenes(pre_generated_scenes[:supplement_count], site_config=_sc)
         else:
-            new_images = await _generate_images_for_video(title, content, num_images=supplement_count)
+            new_images = await _generate_images_for_video(title, content, num_images=supplement_count, site_config=_sc)
 
     image_paths = (post_images + new_images)[:4]
 
@@ -1005,7 +1020,7 @@ async def generate_short_video_for_post(
 
     # See path-translation comment in ``generate_video_for_post``; same
     # bind-mount shape applies to the shorts pipeline.
-    host_home = site_config.get("host_home", "")
+    host_home = _sc.get("host_home", "")
     if not host_home:
         return VideoResult(
             success=False,
@@ -1029,7 +1044,7 @@ async def generate_short_video_for_post(
     logger.info("[SHORT] Rendering short video (%d images, summary audio)", len(image_paths))
     try:
         async with httpx.AsyncClient(timeout=300) as client:
-            resp = await client.post(f"{_video_server_url()}/generate-short", json={
+            resp = await client.post(f"{_video_server_url(site_config=_sc)}/generate-short", json={
                 "image_paths": host_image_paths,
                 "audio_path": host_audio_path,
                 "title": title,
@@ -1057,6 +1072,7 @@ async def generate_short_video_for_post(
                     height=1920,
                     images_used=len(image_paths),
                     title=title,
+                    site_config=_sc,
                 )
                 return VideoResult(
                     success=True,
@@ -1082,12 +1098,18 @@ async def generate_video_episode(
     content: str,
     *,
     pre_generated_scenes: list[str] | None = None,
+    site_config: SiteConfig,
 ) -> None:
-    """Fire-and-forget full-length video generation. Logs errors but never raises."""
+    """Fire-and-forget full-length video generation. Logs errors but never raises.
+
+    ``site_config`` is a required injected SiteConfig (#272 Phase-2e),
+    forwarded to ``generate_video_for_post``.
+    """
     try:
         result = await generate_video_for_post(
             post_id, title, content,
             pre_generated_scenes=pre_generated_scenes,
+            site_config=site_config,
         )
         if not result.success:
             logger.warning("[VIDEO] Failed for post %s: %s", post_id, result.error)

@@ -22,6 +22,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from services.multi_model_qa import MultiModelQA
+from services.site_config import SiteConfig
 
 
 # ---------------------------------------------------------------------------
@@ -32,7 +33,7 @@ from services.multi_model_qa import MultiModelQA
 class TestMultiModelQAResolveCriticModel:
     @pytest.mark.asyncio
     async def test_returns_tier_model_on_success(self):
-        qa = MultiModelQA(pool=MagicMock(), settings_service=AsyncMock())
+        qa = MultiModelQA(pool=MagicMock(), settings_service=AsyncMock(), site_config=SiteConfig())
         with patch(
             "services.multi_model_qa.resolve_tier_model",
             AsyncMock(return_value="ollama/gemma3:27b"),
@@ -46,7 +47,7 @@ class TestMultiModelQAResolveCriticModel:
     async def test_falls_back_to_setting_when_tier_missing(self):
         settings = AsyncMock()
         settings.get = AsyncMock(return_value="ollama/gemma3:27b-it-qat")
-        qa = MultiModelQA(pool=MagicMock(), settings_service=settings)
+        qa = MultiModelQA(pool=MagicMock(), settings_service=settings, site_config=SiteConfig())
         notify = AsyncMock()
         with patch(
             "services.multi_model_qa.resolve_tier_model",
@@ -64,7 +65,7 @@ class TestMultiModelQAResolveCriticModel:
     async def test_raises_when_tier_and_setting_both_missing(self):
         settings = AsyncMock()
         settings.get = AsyncMock(return_value=None)
-        qa = MultiModelQA(pool=MagicMock(), settings_service=settings)
+        qa = MultiModelQA(pool=MagicMock(), settings_service=settings, site_config=SiteConfig())
         notify = AsyncMock()
         with patch(
             "services.multi_model_qa.resolve_tier_model",
@@ -80,7 +81,7 @@ class TestMultiModelQAResolveCriticModel:
 
     @pytest.mark.asyncio
     async def test_raises_when_no_settings_service_and_tier_missing(self):
-        qa = MultiModelQA(pool=MagicMock(), settings_service=None)
+        qa = MultiModelQA(pool=MagicMock(), settings_service=None, site_config=SiteConfig())
         notify = AsyncMock()
         with patch(
             "services.multi_model_qa.resolve_tier_model",
@@ -107,7 +108,9 @@ class TestSelfReviewResolveModel:
             "services.self_review.resolve_tier_model",
             AsyncMock(return_value="ollama/gemma3:27b"),
         ):
-            model = await _resolve_self_review_model(MagicMock())
+            model = await _resolve_self_review_model(
+                MagicMock(), site_config=MagicMock(),
+            )
         assert model == "ollama/gemma3:27b"
 
     @pytest.mark.asyncio
@@ -121,10 +124,8 @@ class TestSelfReviewResolveModel:
         with patch(
             "services.self_review.resolve_tier_model",
             AsyncMock(side_effect=RuntimeError("no model configured")),
-        ), patch("services.self_review.notify_operator", notify), patch(
-            "services.self_review.site_config", sc,
-        ):
-            model = await _resolve_self_review_model(MagicMock())
+        ), patch("services.self_review.notify_operator", notify):
+            model = await _resolve_self_review_model(MagicMock(), site_config=sc)
         assert model == "gemma3:27b-it-qat"
         assert notify.await_count == 1
 
@@ -138,11 +139,9 @@ class TestSelfReviewResolveModel:
         with patch(
             "services.self_review.resolve_tier_model",
             AsyncMock(side_effect=RuntimeError("no model configured")),
-        ), patch("services.self_review.notify_operator", notify), patch(
-            "services.self_review.site_config", sc,
-        ):
+        ), patch("services.self_review.notify_operator", notify):
             with pytest.raises(RuntimeError):
-                await _resolve_self_review_model(MagicMock())
+                await _resolve_self_review_model(MagicMock(), site_config=sc)
         assert notify.await_count == 1
         assert notify.await_args.kwargs.get("critical") is True
 
@@ -155,10 +154,8 @@ class TestSelfReviewResolveModel:
         notify = AsyncMock()
         sc = MagicMock()
         sc.get = MagicMock(return_value="gemma3:27b")
-        with patch("services.self_review.notify_operator", notify), patch(
-            "services.self_review.site_config", sc,
-        ):
-            model = await _resolve_self_review_model(None)
+        with patch("services.self_review.notify_operator", notify):
+            model = await _resolve_self_review_model(None, site_config=sc)
         assert model == "gemma3:27b"
         assert notify.await_count == 1
 

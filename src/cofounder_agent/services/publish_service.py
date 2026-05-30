@@ -24,17 +24,15 @@ from services.logger_config import get_logger
 from services.site_config import SiteConfig
 from utils.text_utils import extract_title_from_content
 
-# Lifespan-bound SiteConfig; main.py wires this via set_site_config().
-# Defaults to a fresh env-fallback instance until the lifespan setter
-# fires. Tests can either patch this attribute directly or call
-# ``set_site_config()`` for explicit wiring.
-site_config: SiteConfig = SiteConfig()
-
-
-def set_site_config(sc: SiteConfig) -> None:
-    """Wire the lifespan-bound SiteConfig instance for this module."""
-    global site_config
-    site_config = sc
+# #272 Phase-2g: the module-level ``site_config`` global + ``set_site_config``
+# setter (and the ``_resolve_site_config`` fallback shim) are DELETED.
+# injection is now mandatory — the public entries (``publish_post_from_task`` /
+# ``fire_post_distribution_hooks``) and the internal ``_ping_search_engines``
+# all take a REQUIRED keyword ``site_config`` and callers thread the run-bound
+# instance (routes via ``Depends(get_site_config_dependency)``; the Prefect
+# post-pipeline auto-publish path via its threaded SiteConfig; the
+# scheduled-publisher / idle-worker via their wired instance).
+# ``publish_service`` is removed from ``di_wiring.WIRED_MODULES``.
 
 
 logger = get_logger(__name__)
@@ -226,9 +224,21 @@ async def _sync_published_post(post_id: str) -> None:
             pass
 
 
-async def _ping_search_engines(site_url: str, post_url: str) -> None:
-    """Notify search engines about new content via IndexNow and Google ping."""
+async def _ping_search_engines(
+    site_url: str,
+    post_url: str,
+    *,
+    site_config: SiteConfig,
+) -> None:
+    """Notify search engines about new content via IndexNow and Google ping.
+
+    #272 Phase-2g: ``site_config`` is REQUIRED (keyword-only). The only
+    callers are ``publish_post_from_task`` / ``fire_post_distribution_hooks``
+    in this module, which thread their own required ``_sc``.
+    """
     import httpx
+
+    _sc = site_config
 
     # Tight caps on external SEO pings — they're fire-and-forget, we don't
     # want them to delay anything else if the target is slow.
@@ -241,8 +251,8 @@ async def _ping_search_engines(site_url: str, post_url: str) -> None:
         # indexnow_key is is_secret=true since 2026-05-12 — must fetch via
         # async get_secret. The endpoint URL is NOT a secret so it stays
         # on the sync cache.
-        _indexnow_key = await site_config.get_secret("indexnow_key", "")
-        _indexnow_url = site_config.get(
+        _indexnow_key = await _sc.get_secret("indexnow_key", "")
+        _indexnow_url = _sc.get(
             "indexnow_ping_url", "https://api.indexnow.org/indexnow"
         )
         if _indexnow_url:
@@ -258,7 +268,7 @@ async def _ping_search_engines(site_url: str, post_url: str) -> None:
 
         # Search-engine sitemap ping (Google's /ping endpoint by default;
         # set google_sitemap_ping_url='' to skip).
-        _sitemap_ping = site_config.get(
+        _sitemap_ping = _sc.get(
             "google_sitemap_ping_url", "https://www.google.com/ping"
         )
         if _sitemap_ping:
@@ -485,6 +495,7 @@ async def publish_post_from_task(
     stage_only: bool = False,
     honor_pacing: bool = False,
     background_tasks=None,
+    site_config: SiteConfig,
 ) -> PublishResult:
     """Create a published post from a completed content task.
 
@@ -518,6 +529,8 @@ async def publish_post_from_task(
             "publish_post_from_task: stage_only and draft_mode are "
             "mutually exclusive (status='approved' vs status='draft')."
         )
+    # #272 Phase-2g: site_config is REQUIRED — thread/read via _sc below.
+    _sc = site_config
     from utils.json_encoder import convert_decimals, safe_json_dumps
 
     # ---------------------------------------------------------------
@@ -667,7 +680,9 @@ async def publish_post_from_task(
             try:
                 from services.static_export_service import export_post
 
-                promote_export_success = await export_post(pool, existing["slug"])
+                promote_export_success = await export_post(
+                    pool, existing["slug"], site_config=_sc,
+                )
                 if not promote_export_success:
                     logger.warning(
                         "[STATIC_EXPORT] Promote-path export_post returned "
@@ -1068,12 +1083,14 @@ async def publish_post_from_task(
                         generate_and_distribute_social_posts,
                         title=_title, slug=slug,
                         excerpt=seo_description, keywords=_seo_kw,
+                        site_config=_sc,
                     )
                 else:
                     _spawn_background(
                         generate_and_distribute_social_posts(
                             title=_title, slug=slug,
                             excerpt=seo_description, keywords=_seo_kw,
+                            site_config=_sc,
                         ),
                         name=f"social_posts({slug})",
                     )
@@ -1095,7 +1112,7 @@ async def publish_post_from_task(
             # observed during the 2026-05-17 auto-publish stress test.
             devto_svc = DevToCrossPostService(
                 getattr(db_service, "cloud_pool", None) or db_service.pool,
-                site_config=site_config,
+                site_config=_sc,
             )
             if background_tasks:
                 background_tasks.add_task(
@@ -1127,7 +1144,7 @@ async def publish_post_from_task(
         try:
             from services.revalidation_service import trigger_isr_revalidate
 
-            revalidation_success = await trigger_isr_revalidate(slug, site_config=site_config)
+            revalidation_success = await trigger_isr_revalidate(slug, site_config=_sc)
             if not revalidation_success:
                 logger.warning("[publish_service] ISR revalidation returned failure for %s", slug)
         except Exception as reval_err:
@@ -1159,7 +1176,7 @@ async def publish_post_from_task(
             from services.static_export_service import export_post
 
             _pool = getattr(db_service, "cloud_pool", None) or db_service.pool
-            static_export_success = await export_post(_pool, slug)
+            static_export_success = await export_post(_pool, slug, site_config=_sc)
             if static_export_success:
                 logger.info("[STATIC_EXPORT] Synchronous export complete for %s", slug)
             else:
@@ -1178,11 +1195,11 @@ async def publish_post_from_task(
     # ---------------------------------------------------------------
     # 11. Ping search engines (fire-and-forget)
     # ---------------------------------------------------------------
-    site_url = site_config.require("site_url")
+    site_url = _sc.require("site_url")
     published_url_full = f"{site_url}/posts/{slug}"
     if not _gates_block_distribution:
         _spawn_background(
-            _ping_search_engines(site_url, published_url_full),
+            _ping_search_engines(site_url, published_url_full, site_config=_sc),
             name=f"ping_search_engines({slug})",
         )
 
@@ -1230,6 +1247,7 @@ async def publish_post_from_task(
                     result = await generate_podcast_episode(
                         pid, ptitle, pcontent,
                         pre_generated_script=script,
+                        site_config=_sc,
                     )
                 except Exception as gen_err:
                     logger.warning(
@@ -1296,11 +1314,13 @@ async def publish_post_from_task(
                 background_tasks.add_task(
                     generate_video_episode, post_id, post_title, post_content,
                     pre_generated_scenes=_video_scenes,
+                    site_config=_sc,
                 )
             else:
                 _spawn_background(
                     generate_video_episode(post_id, post_title, post_content,
-                                          pre_generated_scenes=_video_scenes),
+                                          pre_generated_scenes=_video_scenes,
+                                          site_config=_sc),
                     name=f"video_episode({post_id})",
                 )
             logger.info("[VIDEO] Queued video generation for post %s", post_id)
@@ -1320,13 +1340,14 @@ async def publish_post_from_task(
                 """Wait for podcast, then generate short video."""
                 import asyncio as _aio
 
-                _delay = int(site_config.get("short_video_post_publish_delay_seconds", "180"))
+                _delay = int(_sc.get("short_video_post_publish_delay_seconds", "180"))
                 await _aio.sleep(_delay)
                 try:
                     result = await generate_short_video_for_post(
                         pid, ptitle, pcontent,
                         pre_generated_scenes=scenes,
                         pre_generated_summary=short_script,
+                        site_config=_sc,
                     )
                     if not result.success:
                         logger.warning("[SHORT] Failed for post %s: %s", pid, result.error)
@@ -1351,9 +1372,9 @@ async def publish_post_from_task(
             from pathlib import Path
 
             from services.r2_upload_service import R2UploadService
-            _r2 = R2UploadService(site_config=site_config)
+            _r2 = R2UploadService(site_config=_sc)
             # Give podcast/video/short generation time to complete
-            _delay = int(site_config.get("media_upload_delay_seconds", "240"))
+            _delay = int(_sc.get("media_upload_delay_seconds", "240"))
             await _aio.sleep(_delay)
             await _r2.upload_podcast_episode(pid)
             await _r2.upload_video_episode(pid)
@@ -1366,7 +1387,7 @@ async def publish_post_from_task(
                 import httpx as _hx
 
                 from services.bootstrap_defaults import DEFAULT_WORKER_API_URL
-                _api_base = site_config.get("internal_api_base_url", DEFAULT_WORKER_API_URL)
+                _api_base = _sc.get("internal_api_base_url", DEFAULT_WORKER_API_URL)
                 # Per-call temp file via tempfile.mkstemp avoids hardcoded
                 # /tmp paths (Bandit B108) and prevents collisions when
                 # multiple publishes run concurrently.
@@ -1395,7 +1416,7 @@ async def publish_post_from_task(
                 import httpx as _hx
 
                 from services.bootstrap_defaults import DEFAULT_WORKER_API_URL
-                _api_base = site_config.get("internal_api_base_url", DEFAULT_WORKER_API_URL)
+                _api_base = _sc.get("internal_api_base_url", DEFAULT_WORKER_API_URL)
                 # Per-call temp file via tempfile.mkstemp avoids hardcoded
                 # /tmp paths (Bandit B108).
                 _fd, _feed_path = tempfile.mkstemp(suffix=".xml", prefix="poindexter-video-")
@@ -1433,7 +1454,15 @@ async def publish_post_from_task(
             try:
                 from services.newsletter_service import send_post_newsletter
                 _pool = getattr(db_service, "cloud_pool", None) or db_service.pool
-                result = await send_post_newsletter(_pool, ptitle, pexcerpt, pslug)
+                # #272 Phase-2b/2g: newsletter_service requires a site_config —
+                # pass the run-bound instance resolved at the top of
+                # ``publish_post_from_task`` (the ``_sc`` closure variable).
+                # (Pre-2g this read the outer ``site_config`` param, which was
+                # the as-passed kwarg — possibly None — a latent bug now that
+                # injection is mandatory.)
+                result = await send_post_newsletter(
+                    _pool, ptitle, pexcerpt, pslug, site_config=_sc,
+                )
                 logger.info("[NEWSLETTER] Result: %s", result)
             except Exception as e:
                 logger.warning("[NEWSLETTER] Failed (non-fatal): %s", e)
@@ -1518,6 +1547,8 @@ async def publish_post_from_task(
 async def fire_post_distribution_hooks(
     db_service,
     post_id: str,
+    *,
+    site_config: SiteConfig,
 ) -> dict[str, Any]:
     """Re-fire the distribution hooks (social/devto/podcast/video/short/RSS)
     for a post whose approval gates have just cleared.
@@ -1530,6 +1561,8 @@ async def fire_post_distribution_hooks(
     swallowed and logged — distribution hooks are best-effort by
     design (the post is already on the public site at this point).
     """
+    # #272 Phase-2g: site_config is REQUIRED — read/thread via _sc below.
+    _sc = site_config
     pool = getattr(db_service, "cloud_pool", None) or db_service.pool
 
     # Defensive: don't fire if there are still pending gates. Concurrent
@@ -1626,7 +1659,7 @@ async def fire_post_distribution_hooks(
         try:
             from services.static_export_service import export_post
             _spawn_background(
-                export_post(pool, slug),
+                export_post(pool, slug, site_config=_sc),
                 name=f"static_export({slug})",
             )
             fired["hooks"].append("static_export")
@@ -1640,7 +1673,7 @@ async def fire_post_distribution_hooks(
         # rather than waiting for natural ISR expiry.
         try:
             from services.revalidation_service import trigger_isr_revalidate
-            ok = await trigger_isr_revalidate(slug, site_config=site_config)
+            ok = await trigger_isr_revalidate(slug, site_config=_sc)
             if ok:
                 fired["hooks"].append("isr_revalidate")
         except Exception as e:
@@ -1656,6 +1689,7 @@ async def fire_post_distribution_hooks(
             generate_and_distribute_social_posts(
                 title=post_title, slug=slug,
                 excerpt=seo_description, keywords=seo_keywords,
+                site_config=_sc,
             ),
             name=f"social_posts({slug})",
         )
@@ -1666,7 +1700,7 @@ async def fire_post_distribution_hooks(
     # 2. Dev.to
     try:
         from services.devto_service import DevToCrossPostService
-        devto_svc = DevToCrossPostService(pool, site_config=site_config)
+        devto_svc = DevToCrossPostService(pool, site_config=_sc)
         _spawn_background(
             devto_svc.cross_post_by_post_id(post_id),
             name=f"devto_crosspost({post_id})",
@@ -1677,9 +1711,9 @@ async def fire_post_distribution_hooks(
 
     # 3. Search engine pings
     try:
-        site_url = site_config.require("site_url")
+        site_url = _sc.require("site_url")
         _spawn_background(
-            _ping_search_engines(site_url, f"{site_url}/posts/{slug}"),
+            _ping_search_engines(site_url, f"{site_url}/posts/{slug}", site_config=_sc),
             name=f"ping_search_engines({slug})",
         )
         fired["hooks"].append("search_engines")
@@ -1692,7 +1726,9 @@ async def fire_post_distribution_hooks(
             try:
                 from services.podcast_service import generate_podcast_episode
                 _spawn_background(
-                    generate_podcast_episode(post_id, post_title, post_content),
+                    generate_podcast_episode(
+                        post_id, post_title, post_content, site_config=_sc,
+                    ),
                     name=f"podcast_episode({post_id})",
                 )
                 fired["hooks"].append("podcast")
@@ -1702,7 +1738,8 @@ async def fire_post_distribution_hooks(
             try:
                 from services.video_service import generate_video_episode
                 _spawn_background(
-                    generate_video_episode(post_id, post_title, post_content),
+                    generate_video_episode(post_id, post_title, post_content,
+                                          site_config=_sc),
                     name=f"video_episode({post_id})",
                 )
                 fired["hooks"].append("video")
@@ -1712,7 +1749,8 @@ async def fire_post_distribution_hooks(
             try:
                 from services.video_service import generate_short_video_for_post
                 _spawn_background(
-                    generate_short_video_for_post(post_id, post_title, post_content),
+                    generate_short_video_for_post(post_id, post_title, post_content,
+                                                 site_config=_sc),
                     name=f"short_video({post_id})",
                 )
                 fired["hooks"].append("short")

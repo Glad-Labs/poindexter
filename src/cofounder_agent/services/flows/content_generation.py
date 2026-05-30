@@ -284,6 +284,12 @@ async def content_generation_flow(
             task_id=task_id,
             category=category,
             target_audience=target_audience,
+            # #272 Phase-2f: site_config is now a required kwarg. Thread
+            # the subprocess-wired instance from
+            # build_and_wire_subprocess_with_container above (None only in
+            # the degenerate no-pool branch, which already logged a
+            # warning and is a real misconfiguration we surface loudly).
+            site_config=_wired_site_config,
         )
     except Exception as exc:
         await _mark_task_failed_on_flow_crash(
@@ -410,9 +416,16 @@ async def _build_default_database_service() -> Any:
     from brain.bootstrap import resolve_database_url
 
     from services.database_service import DatabaseService
+    from services.site_config import SiteConfig
 
     dsn = resolve_database_url()
-    db = DatabaseService(local_database_url=dsn)
+    # #272 Phase-2g: DatabaseService takes a REQUIRED site_config. This path
+    # opens the pool BEFORE the subprocess SiteConfig is loaded from it (the
+    # flow body calls ``build_and_wire_subprocess_with_container`` on this
+    # pool afterwards), so a fresh env-fallback SiteConfig() is correct here —
+    # the pool-size reads in ``initialize()`` use defaults, matching the
+    # empty module global this path resolved before.
+    db = DatabaseService(local_database_url=dsn, site_config=SiteConfig())
     await db.initialize()
     return db
 

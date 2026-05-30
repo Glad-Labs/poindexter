@@ -10,8 +10,8 @@ No LLM judgment — deterministic pattern matching that catches:
 
 Usage:
     from services.content_validator import validate_content
-    issues = validate_content(title, content, topic)
-    if issues:
+    result = validate_content(title, content, topic, site_config=site_config)
+    if not result.passed:
         # Reject — content has quality issues
 """
 
@@ -26,17 +26,17 @@ from services.site_config import SiteConfig
 if TYPE_CHECKING:
     import httpx
 
-# Lifespan-bound SiteConfig; main.py wires this via set_site_config().
-# Defaults to a fresh env-fallback instance until the lifespan setter
-# fires. Tests can either patch this attribute directly or call
-# ``set_site_config()`` for explicit wiring.
-site_config: SiteConfig = SiteConfig()
-
-
-def set_site_config(sc: SiteConfig) -> None:
-    """Wire the lifespan-bound SiteConfig instance for this module."""
-    global site_config
-    site_config = sc
+# #272 Phase-2g: the module-level ``site_config`` global + ``set_site_config``
+# setter are DELETED. injection is now mandatory — the public entry points
+# (``validate_content`` / ``_check_code_block_density`` / ``verify_content_urls``)
+# all REQUIRE an explicit keyword ``site_config`` and callers thread the
+# run-bound instance. The sole remaining import-time read
+# (``GLAD_LABS_FACTS = _get_company_facts()`` below) builds the fact patterns
+# from a fresh env-fallback ``SiteConfig()`` — identical to the previous
+# behaviour, since at module-import time the old global was still its empty
+# default (the lifespan setter never ran before this module finished
+# importing). ``content_validator`` is therefore removed from
+# ``di_wiring.WIRED_MODULES``.
 
 
 # Lifespan-bound shared httpx.AsyncClient — main.py wires this via
@@ -105,17 +105,26 @@ _NAMED_SOURCE_KEYWORDS = (
 # ============================================================================
 
 
-def _get_company_facts() -> dict:
-    """Load company facts from DB (site_config) with env fallback."""
+def _get_company_facts(site_config: SiteConfig | None = None) -> dict:
+    """Load company facts from DB (site_config) with env fallback.
+
+    #272 Phase-2g: ``site_config`` is OPTIONAL only because the import-time
+    call (``GLAD_LABS_FACTS = _get_company_facts()`` below) has no SiteConfig
+    in scope. When omitted, a fresh env-fallback ``SiteConfig()`` is used —
+    which is exactly what the deleted module global resolved to at import
+    time (the lifespan setter never ran before import completed), so the
+    derived fact patterns are byte-for-byte identical to before.
+    """
+    _sc = site_config if site_config is not None else SiteConfig()
     return {
-        "company_name": site_config.get("company_name", "My Company"),
-        "founded_date": site_config.get("company_founded_date", "2025-01-01"),
-        "founded_year": site_config.get_int("company_founded_year", 2025),
-        "age_months": site_config.get_int("company_age_months", 12),
-        "team_size": site_config.get_int("company_team_size", 1),
-        "founder_name": site_config.get("company_founder_name", "Founder"),
+        "company_name": _sc.get("company_name", "My Company"),
+        "founded_date": _sc.get("company_founded_date", "2025-01-01"),
+        "founded_year": _sc.get_int("company_founded_year", 2025),
+        "age_months": _sc.get_int("company_age_months", 12),
+        "team_size": _sc.get_int("company_team_size", 1),
+        "founder_name": _sc.get("company_founder_name", "Founder"),
         "known_employees": set(),
-        "real_products": set(site_config.get("company_products", "").split(",")) if site_config.get("company_products") else set(),
+        "real_products": set(_sc.get("company_products", "").split(",")) if _sc.get("company_products") else set(),
         "real_tech": {"fastapi", "next.js", "postgresql", "ollama", "vercel", "grafana"},
     }
 
@@ -1129,18 +1138,23 @@ def _check_code_block_density(
     content: str,
     topic: str,
     tags: list[str],
+    site_config: SiteConfig,
 ) -> list[ValidationIssue]:
     """GH-234: warn when tech-tagged posts ship without enough code.
 
     All thresholds + the tag list are read from ``app_settings`` via
     ``site_config`` so operators can tune per niche without redeploys.
     Returns warnings only — never critical.
+
+    #272 Phase-2d: ``site_config`` is REQUIRED — threaded from
+    ``validate_content``.
     """
-    if not site_config.get_bool("code_density_check_enabled", True):
+    _sc = site_config
+    if not _sc.get_bool("code_density_check_enabled", True):
         return []
     tech_tags = {
         t.strip().lower()
-        for t in site_config.get_list(
+        for t in _sc.get_list(
             "code_density_tag_filter",
             "technical,ai,programming,ml,python,javascript,rust,go",
         )
@@ -1149,9 +1163,9 @@ def _check_code_block_density(
     if not _is_tech_post(tags, topic, tech_tags):
         return []
 
-    min_blocks_per_700w = site_config.get_int("code_density_min_blocks_per_700w", 1)
-    min_line_ratio_pct = site_config.get_int("code_density_min_line_ratio_pct", 20)
-    long_post_floor_words = site_config.get_int("code_density_long_post_floor_words", 300)
+    min_blocks_per_700w = _sc.get_int("code_density_min_blocks_per_700w", 1)
+    min_line_ratio_pct = _sc.get_int("code_density_min_line_ratio_pct", 20)
+    long_post_floor_words = _sc.get_int("code_density_long_post_floor_words", 300)
 
     block_count, code_lines, total_non_empty = _count_code_blocks_and_lines(content)
     prose_text = _strip_code_blocks_for_word_count(content)
@@ -1217,12 +1231,21 @@ def validate_content(
     topic: str = "",
     tags: list[str] | None = None,
     niche: str | None = None,
+    *,
+    site_config: SiteConfig,
 ) -> ValidationResult:
     """
     Validate content against hard quality rules.
 
     Returns ValidationResult with pass/fail and list of issues.
     Content fails if ANY critical issue is found.
+
+    site_config (#272 Phase-2d): REQUIRED (keyword-only) SiteConfig
+    instance. Threaded down to internal readers
+    (``_check_code_block_density`` + ``is_validator_enabled`` rule
+    enable/scope checks). Callers thread the run-bound instance
+    (pipeline ``url_validation`` / ``cross_model_qa`` stages →
+    ``context.get("site_config")``).
 
     tags (GH-83 part b): optional list of the post's topic tags. When
     provided, the hallucinated-reference rule uses them to detect
@@ -1241,8 +1264,10 @@ def validate_content(
     # never reach validate_content().
     from services.validator_config import is_validator_enabled
 
+    _sc = site_config
+
     def _enabled(rule_name: str) -> bool:
-        return is_validator_enabled(rule_name, niche=niche)
+        return is_validator_enabled(rule_name, niche=niche, site_config=_sc)
 
     issues: list[ValidationIssue] = []
     title = title or ""
@@ -1332,7 +1357,7 @@ def validate_content(
     # or whether the writer surface-summarized a topic that needed
     # demonstration. Tag list + thresholds are DB-tunable.
     if _enabled("code_block_density"):
-        issues.extend(_check_code_block_density(content, topic, tags))
+        issues.extend(_check_code_block_density(content, topic, tags, site_config=_sc))
 
     # 6. Check for brand contradictions (promoting paid cloud APIs)
     if _enabled("brand_contradiction"):
@@ -1471,7 +1496,7 @@ def validate_content(
     # score penalty applies once even if the writer over-used several
     # different openers. Tunable via app_settings.
     if _enabled("banned_transition_opener"):
-        _bto_threshold = site_config.get_int("banned_transition_opener_threshold", 2)
+        _bto_threshold = _sc.get_int("banned_transition_opener_threshold", 2)
         # Match either at the start of a line (paragraph break / heading
         # break) or right after a sentence terminator + whitespace. Both
         # lookbehinds are fixed length, which Python's re module requires.
@@ -1506,7 +1531,7 @@ def validate_content(
     # >2 = 3 distinct, mirroring the banned_transition_opener pattern
     # of "> threshold").
     if _enabled("buzzword_density"):
-        _bd_threshold = site_config.get_int("buzzword_density_threshold", 2)
+        _bd_threshold = _sc.get_int("buzzword_density_threshold", 2)
         _bd_matches = list(_LLM_TELL_RE.finditer(content))
         _bd_distinct = sorted({m.group(0).lower() for m in _bd_matches})
         if len(_bd_distinct) > _bd_threshold:
@@ -1666,7 +1691,7 @@ def validate_content(
     # instance being a hard veto. Flip the setting back to ``true``
     # if a future writer regression starts emitting fabricated
     # attributions and the threshold path doesn't catch it.
-    _named_source_promote_enabled = site_config.get_bool(
+    _named_source_promote_enabled = _sc.get_bool(
         "content_validator_named_source_promote_enabled", False,
     )
     if _named_source_promote_enabled:
@@ -1698,7 +1723,7 @@ def validate_content(
     # (a) Per-rule threshold promotion. Read the threshold from
     # site_config (DB-first) with a hardcoded floor of 3 so the guard
     # still fires on a cold-boot environment with no settings loaded.
-    _warning_threshold = site_config.get_int(
+    _warning_threshold = _sc.get_int(
         "content_validator_warning_reject_threshold", 3,
     )
     # Per-category override: ``unlinked_citation`` is more tolerant than the
@@ -1709,7 +1734,7 @@ def validate_content(
     # other categories still use the global threshold. Tunable via
     # ``content_validator_unlinked_citation_warning_threshold``.
     _per_category_overrides = {
-        "unlinked_citation": site_config.get_int(
+        "unlinked_citation": _sc.get_int(
             "content_validator_unlinked_citation_warning_threshold", 6,
         ),
     }
@@ -1759,13 +1784,24 @@ def validate_content(
 # Call separately from the async pipeline (validate_content is sync)
 # ============================================================================
 
-async def verify_content_urls(content: str) -> list[ValidationIssue]:
+async def verify_content_urls(
+    content: str,
+    *,
+    site_config: SiteConfig,
+) -> list[ValidationIssue]:
     """Extract all URLs from content and verify they resolve.
 
     Returns a list of ValidationIssues for dead/broken links.
     This is async because it makes HTTP requests.
+
+    site_config (#272 Phase-2d): REQUIRED (keyword-only) SiteConfig used
+    to read the ``site_domains`` skip-list. Callers thread the run-bound
+    instance (the ``url_validation`` pipeline stage →
+    ``context.get("site_config")``).
     """
     import httpx
+
+    _sc = site_config
 
     issues: list[ValidationIssue] = []
     # Extract markdown links: [text](url) and bare https:// URLs
@@ -1787,7 +1823,7 @@ async def verify_content_urls(content: str) -> list[ValidationIssue]:
     # Skip internal links (our own site) and known-good domains.
     # Domain list comes from site_config (site_domains = comma-separated),
     # not hardcoded — lets operators bring their own brand (#198).
-    _raw = site_config.get("site_domains", "")
+    _raw = _sc.get("site_domains", "")
     skip_domains = {d.strip().lower() for d in _raw.split(",") if d.strip()}
     skip_domains.add("localhost")
 

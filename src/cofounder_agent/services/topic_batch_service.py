@@ -39,17 +39,12 @@ from services.topic_ranking import (
 )
 from services.site_config import SiteConfig
 
-# Lifespan-bound SiteConfig; main.py wires this via set_site_config().
-# Defaults to a fresh env-fallback instance until the lifespan setter
-# fires. Tests can either patch this attribute directly or call
-# ``set_site_config()`` for explicit wiring.
-site_config: SiteConfig = SiteConfig()
-
-
-def set_site_config(sc: SiteConfig) -> None:
-    """Wire the lifespan-bound SiteConfig instance for this module."""
-    global site_config
-    site_config = sc
+# #272 Phase-2d: the module-level ``site_config`` global + ``set_site_config``
+# setter were removed. ``TopicBatchService`` now REQUIRES a keyword-only
+# ``site_config`` in its constructor; construction sites thread it
+# (jobs read ``config.get("_site_config")``, the CLI passes
+# ``container.site_config``, tests pass ``SiteConfig()``). The internal
+# ``topic_ranking`` helpers receive ``self._site_config``.
 
 logger = get_logger(__name__)
 
@@ -100,9 +95,11 @@ class BatchView:
 
 
 class TopicBatchService:
-    def __init__(self, pool):
+    def __init__(self, pool, *, site_config: SiteConfig):
         self._pool = pool
         self._niche_svc = NicheService(pool)
+        # #272 Phase-2d: injection is mandatory — no module-global fallback.
+        self._site_config = site_config
 
     async def run_sweep(self, *, niche_id: UUID) -> BatchSnapshot | None:
         niche = await self._niche_svc.get_by_id(niche_id)
@@ -130,7 +127,22 @@ class TopicBatchService:
 
         try:
             external = await self._discover_external(niche)
-            internal = await self._discover_internal(niche)
+            # Internal discovery is best-effort: a failure here (e.g. an
+            # LLM distill call returning empty/unparseable JSON) must NOT
+            # sink the whole sweep and discard the external candidates we
+            # already gathered. This was the 2026-05-28 content-gen stall —
+            # one empty json.loads in _discover_internal bubbled out of
+            # run_sweep, so no batch formed for ~2 days even though external
+            # taps were returning candidates fine.
+            try:
+                internal = await self._discover_internal(niche)
+            except Exception:
+                logger.warning(
+                    "Niche %s: internal RAG discovery failed — proceeding "
+                    "with external candidates only this sweep",
+                    niche.slug, exc_info=True,
+                )
+                internal = []
             carried = await self._load_carry_forward(niche.id)
 
             pool_external, pool_internal = await self._embed_and_pre_rank(
@@ -144,14 +156,16 @@ class TopicBatchService:
             # slice — pre-rank + LLM-final-score then sees up to 2*N
             # candidates. Same key gates the slice inside
             # _embed_and_pre_rank so both ends of the funnel stay consistent.
-            top_n = site_config.get_int("niche_top_n_per_pool", 5)
+            top_n = self._site_config.get_int("niche_top_n_per_pool", 5)
             top10 = pool_external[:top_n] + pool_internal[:top_n]
 
             # Lazy import so tests can patch services.topic_ranking.llm_final_score.
             from services.topic_ranking import llm_final_score
 
             goals = await self._niche_svc.get_goals(niche.id)
-            scored = await llm_final_score(top10, goals)
+            # #272 Phase-2d: topic_ranking has no module global — pass the
+            # DI-injected ``self._site_config``.
+            scored = await llm_final_score(top10, goals, site_config=self._site_config)
 
             ranked = sorted(
                 scored.values(), key=lambda c: -(c.llm_score or 0)
@@ -269,7 +283,7 @@ class TopicBatchService:
                 plugin_cfg.config if plugin_cfg else {}
             )
             extract_config.update({
-                "_site_config": site_config,
+                "_site_config": self._site_config,
                 "niche_slug": niche.slug,
                 "niche_id": str(niche.id),
             })
@@ -322,7 +336,10 @@ class TopicBatchService:
         ):
             return []
         from services.internal_rag_source import InternalRagSource
-        rag = InternalRagSource(self._pool)
+        # Pass the DI-injected ``self._site_config`` down to the migrated
+        # ``InternalRagSource`` (caller-bridge, #272 leaf batch 5 →
+        # Phase-2d: topic_batch_service is now required-DI, no module global).
+        rag = InternalRagSource(self._pool, site_config=self._site_config)
         # Per spec: per-kind limit defaults to 4, all 6 valid kinds
         # except git_commit (which still needs git-log plumbing).
         # Operator-tunable via niche_internal_rag_per_kind_limit
@@ -335,7 +352,7 @@ class TopicBatchService:
             "memory_file",
             "post_history",
         ]
-        per_kind_limit = site_config.get_int(
+        per_kind_limit = self._site_config.get_int(
             "niche_internal_rag_per_kind_limit", 4,
         )
         cands = await rag.generate(
@@ -356,7 +373,7 @@ class TopicBatchService:
         the default). Tunable via
         ``niche_carry_forward_decay_factor`` (migration 0119).
         """
-        decay = site_config.get_float(
+        decay = self._site_config.get_float(
             "niche_carry_forward_decay_factor", 0.7,
         )
         async with self._pool.acquire() as conn:
@@ -413,8 +430,11 @@ class TopicBatchService:
         from services.topic_ranking import embed_text
 
         goals = await self._niche_svc.get_goals(niche.id)
+        # #272 Phase-2d: thread the DI-injected site_config into the
+        # topic_ranking helpers (no module global there anymore).
         goal_vecs = {
-            g.goal_type: await goal_vector_for(g.goal_type) for g in goals
+            g.goal_type: await goal_vector_for(g.goal_type, site_config=self._site_config)
+            for g in goals
         }
 
         async def score_one(text: str, decay: float) -> tuple[float, dict[str, float]]:
@@ -425,7 +445,7 @@ class TopicBatchService:
             # operator to see + reject.
             if not text or not text.strip():
                 return 0.0, {g.goal_type: 0.0 for g in goals}
-            vec = await embed_text(text)
+            vec = await embed_text(text, site_config=self._site_config)
             raw, breakdown = weighted_cosine_score(vec, goal_vecs, goals)
             return apply_decay(score=raw, decay_factor=decay), breakdown
 
@@ -490,7 +510,7 @@ class TopicBatchService:
         int_scored.sort(key=lambda c: -c.embedding_score)
         # Same niche_top_n_per_pool key the run_sweep funnel uses so the
         # two ends of the pre-rank/final-score pipeline stay in lockstep.
-        top_n = site_config.get_int("niche_top_n_per_pool", 5)
+        top_n = self._site_config.get_int("niche_top_n_per_pool", 5)
         return ext_scored[:top_n], int_scored[:top_n]
 
     async def _write_batch(
@@ -516,7 +536,7 @@ class TopicBatchService:
 
         # Batch lifetime — operator-tunable via niche_batch_expires_days
         # (migration 0119). Default 7 matches the prior hardcoded value.
-        expires_days = site_config.get_int("niche_batch_expires_days", 7)
+        expires_days = self._site_config.get_int("niche_batch_expires_days", 7)
         expires = datetime.now(timezone.utc) + timedelta(days=expires_days)
         rank_in_batch = 0
 

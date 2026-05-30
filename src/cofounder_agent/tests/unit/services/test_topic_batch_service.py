@@ -14,6 +14,7 @@ import pytest
 
 from services.niche_service import Niche, NicheService, NicheGoal, NicheSource
 from services.internal_rag_source import InternalCandidate
+from services.site_config import SiteConfig
 from services.topic_batch_service import CandidateView, TopicBatchService
 
 pytestmark = pytest.mark.asyncio(loop_scope="session")
@@ -71,7 +72,7 @@ async def test_run_sweep_creates_open_batch_with_candidates(db_pool, monkeypatch
     # ``embed_text`` (used for candidate texts via lazy import in
     # TopicBatchService) AND the private ``_embed_text_cached`` (used by
     # ``goal_vector_for`` to embed goal description anchors).
-    async def fake_embed_text(text):
+    async def fake_embed_text(text, *, site_config=None):
         return [0.1] * 768
 
     monkeypatch.setattr("services.topic_ranking.embed_text", fake_embed_text)
@@ -79,7 +80,7 @@ async def test_run_sweep_creates_open_batch_with_candidates(db_pool, monkeypatch
         "services.topic_ranking._embed_text_cached", fake_embed_text,
     )
 
-    async def fake_llm_score(candidates, weights, *, model=None):
+    async def fake_llm_score(candidates, weights, *, model=None, site_config=None):
         # Return the same candidates with a descending llm_score so order
         # is deterministic. Use enumerate to mimic the spec: first → 80,
         # then 75, 70, …
@@ -92,7 +93,7 @@ async def test_run_sweep_creates_open_batch_with_candidates(db_pool, monkeypatch
 
     monkeypatch.setattr("services.topic_ranking.llm_final_score", fake_llm_score)
 
-    svc = TopicBatchService(db_pool)
+    svc = TopicBatchService(db_pool, site_config=SiteConfig())
     batch = await svc.run_sweep(niche_id=n.id)
 
     assert batch is not None
@@ -124,6 +125,97 @@ async def test_run_sweep_creates_open_batch_with_candidates(db_pool, monkeypatch
     assert run_row["batch_id"] == batch.id
     assert run_row["finished_at"] is not None
     assert run_row["candidates_generated"] == 5
+
+
+async def test_run_sweep_survives_internal_discovery_failure(db_pool, monkeypatch):
+    """2026-05-28 content-gen stall regression guard.
+
+    If internal-RAG discovery raises (e.g. a reasoning model returns
+    empty JSON and json.loads explodes), the sweep must NOT bail and
+    discard the external candidates it already gathered. A batch should
+    still form from the external pool.
+    """
+    nsvc = NicheService(db_pool)
+    n = await nsvc.create(
+        slug="resilient-sweep", name="Resilient", batch_size=2,
+    )
+    await nsvc.set_goals(n.id, [NicheGoal("TRAFFIC", 100)])
+
+    # External discovery yields 2 candidates; internal discovery blows up.
+    async def fake_external(self, niche):
+        return [
+            {"kind": "external", "data": {
+                "title": f"Ext topic {i}",
+                "summary": f"summary {i}",
+                "source_name": "hacker_news",
+                "source_ref": f"hn-{i}",
+                "source_url": f"https://news.example/{i}",
+                "category": "ai",
+                "relevance_score": 0.9 - i * 0.1,
+            }}
+            for i in range(2)
+        ]
+
+    async def boom_internal(self, niche):
+        raise ValueError("Expecting value: line 1 column 1 (char 0)")
+
+    monkeypatch.setattr(
+        "services.topic_batch_service.TopicBatchService._discover_external",
+        fake_external,
+    )
+    monkeypatch.setattr(
+        "services.topic_batch_service.TopicBatchService._discover_internal",
+        boom_internal,
+    )
+
+    async def fake_embed_text(text, *, site_config=None):
+        return [0.1] * 768
+
+    monkeypatch.setattr("services.topic_ranking.embed_text", fake_embed_text)
+    monkeypatch.setattr(
+        "services.topic_ranking._embed_text_cached", fake_embed_text,
+    )
+
+    async def fake_llm_score(candidates, weights, *, model=None, site_config=None):
+        result = {}
+        for idx, c in enumerate(candidates):
+            c.llm_score = 80 - idx * 5
+            c.score_breakdown = {}
+            result[c.id] = c
+        return result
+
+    monkeypatch.setattr("services.topic_ranking.llm_final_score", fake_llm_score)
+
+    svc = TopicBatchService(db_pool, site_config=SiteConfig())
+    batch = await svc.run_sweep(niche_id=n.id)
+
+    # A batch formed despite the internal failure.
+    assert batch is not None
+    assert batch.status == "open"
+    assert batch.candidate_count == 2
+
+    async with db_pool.acquire() as conn:
+        external_count = await conn.fetchval(
+            "SELECT count(*) FROM topic_candidates WHERE batch_id = $1",
+            batch.id,
+        )
+        internal_count = await conn.fetchval(
+            "SELECT count(*) FROM internal_topic_candidates WHERE batch_id = $1",
+            batch.id,
+        )
+        run_row = await conn.fetchrow(
+            "SELECT * FROM discovery_runs WHERE niche_id = $1 "
+            "ORDER BY started_at DESC LIMIT 1",
+            n.id,
+        )
+    # External candidates survived; internal contributed nothing.
+    assert external_count == 2
+    assert internal_count == 0
+    # The run completed successfully (no error recorded) — internal failure
+    # was swallowed, not propagated.
+    assert run_row is not None
+    assert run_row["batch_id"] == batch.id
+    assert run_row["error"] is None
 
 
 async def test_only_one_open_batch_per_niche(db_pool, monkeypatch):
@@ -163,7 +255,7 @@ async def test_only_one_open_batch_per_niche(db_pool, monkeypatch):
         fake_internal_generate,
     )
 
-    async def fake_embed_text(text):
+    async def fake_embed_text(text, *, site_config=None):
         return [0.1] * 768
 
     monkeypatch.setattr("services.topic_ranking.embed_text", fake_embed_text)
@@ -171,7 +263,7 @@ async def test_only_one_open_batch_per_niche(db_pool, monkeypatch):
         "services.topic_ranking._embed_text_cached", fake_embed_text,
     )
 
-    async def fake_llm_score(candidates, weights, *, model=None):
+    async def fake_llm_score(candidates, weights, *, model=None, site_config=None):
         result = {}
         for idx, c in enumerate(candidates):
             c.llm_score = 50 - idx
@@ -181,7 +273,7 @@ async def test_only_one_open_batch_per_niche(db_pool, monkeypatch):
 
     monkeypatch.setattr("services.topic_ranking.llm_final_score", fake_llm_score)
 
-    svc = TopicBatchService(db_pool)
+    svc = TopicBatchService(db_pool, site_config=SiteConfig())
     first = await svc.run_sweep(niche_id=n.id)
     assert first is not None
     assert first.status == "open"
@@ -284,7 +376,7 @@ async def test_show_batch_returns_unified_ranked_view(db_pool):
         db_pool, slug="show-batch-niche", n_external=2, n_internal=3,
     )
 
-    svc = TopicBatchService(db_pool)
+    svc = TopicBatchService(db_pool, site_config=SiteConfig())
     view = await svc.show_batch(batch_id=batch_id)
 
     assert view.id == batch_id
@@ -312,7 +404,7 @@ async def test_rank_batch_records_operator_order(db_pool):
     # external-first-then-internal fallback.
     ordered = [int_ids[2], ext_ids[0], int_ids[0], ext_ids[1], int_ids[1]]
 
-    svc = TopicBatchService(db_pool)
+    svc = TopicBatchService(db_pool, site_config=SiteConfig())
     await svc.rank_batch(batch_id=batch_id, ordered_candidate_ids=ordered)
 
     view = await svc.show_batch(batch_id=batch_id)
@@ -331,7 +423,7 @@ async def test_edit_winner_sets_operator_edit_fields(db_pool):
     )
     # Make an INTERNAL candidate the winner so we exercise the fallback.
     ordered = [int_ids[0], ext_ids[0], int_ids[1], ext_ids[1], int_ids[2]]
-    svc = TopicBatchService(db_pool)
+    svc = TopicBatchService(db_pool, site_config=SiteConfig())
     await svc.rank_batch(batch_id=batch_id, ordered_candidate_ids=ordered)
 
     await svc.edit_winner(
@@ -352,7 +444,7 @@ async def test_resolve_batch_advances_winner_and_marks_resolved(db_pool, monkeyp
         db_pool, slug="resolve-batch-niche", n_external=2, n_internal=3,
     )
     ordered = [ext_ids[0], int_ids[0], ext_ids[1], int_ids[1], int_ids[2]]
-    svc = TopicBatchService(db_pool)
+    svc = TopicBatchService(db_pool, site_config=SiteConfig())
     await svc.rank_batch(batch_id=batch_id, ordered_candidate_ids=ordered)
 
     handoff_calls: list[tuple[str, str, str]] = []
@@ -388,7 +480,7 @@ async def test_reject_batch_marks_expired_and_can_re_discover(db_pool):
     niche, batch_id, ext_ids, int_ids = await _seed_batch_with_mixed_candidates(
         db_pool, slug="reject-batch-niche", n_external=2, n_internal=3,
     )
-    svc = TopicBatchService(db_pool)
+    svc = TopicBatchService(db_pool, site_config=SiteConfig())
     await svc.reject_batch(batch_id=batch_id, reason="none of these")
 
     view = await svc.show_batch(batch_id=batch_id)
@@ -480,7 +572,7 @@ async def test_discover_external_dispatches_registered_plugins(db_pool, monkeypa
         lambda: [hn, devto],
     )
 
-    svc = TopicBatchService(db_pool)
+    svc = TopicBatchService(db_pool, site_config=SiteConfig())
     out = await svc._discover_external(n)
 
     assert len(out) == 3
@@ -535,7 +627,7 @@ async def test_discover_external_skips_unknown_source_with_warning(
     ])
     monkeypatch.setattr("plugins.registry.get_topic_sources", lambda: [hn])
 
-    svc = TopicBatchService(db_pool)
+    svc = TopicBatchService(db_pool, site_config=SiteConfig())
     import logging
     with caplog.at_level(logging.WARNING):
         out = await svc._discover_external(n)
@@ -578,7 +670,7 @@ async def test_discover_external_isolates_per_source_failures(
         "plugins.registry.get_topic_sources", lambda: [bad, good],
     )
 
-    svc = TopicBatchService(db_pool)
+    svc = TopicBatchService(db_pool, site_config=SiteConfig())
     out = await svc._discover_external(n)
 
     assert len(out) == 1
@@ -616,7 +708,7 @@ async def test_discover_external_disabled_sources_skipped(
         "plugins.registry.get_topic_sources", lambda: [hn, devto],
     )
 
-    svc = TopicBatchService(db_pool)
+    svc = TopicBatchService(db_pool, site_config=SiteConfig())
     out = await svc._discover_external(n)
 
     assert len(out) == 1
@@ -729,7 +821,7 @@ class TestHandoffToPipelineSQL:
             return "INSERT 0 1"
 
         pool, _conn = _make_mock_pool(execute_side_effect=_capture)
-        svc = TopicBatchService(pool)
+        svc = TopicBatchService(pool, site_config=SiteConfig())
 
         await svc._handoff_to_pipeline(
             winner=_make_candidate(),
@@ -745,7 +837,7 @@ class TestHandoffToPipelineSQL:
     async def test_emits_two_inserts_per_handoff(self):
         # One INSERT into pipeline_tasks + one into pipeline_versions.
         pool, conn = _make_mock_pool()
-        svc = TopicBatchService(pool)
+        svc = TopicBatchService(pool, site_config=SiteConfig())
 
         await svc._handoff_to_pipeline(
             winner=_make_candidate(),
@@ -763,7 +855,7 @@ class TestHandoffToPipelineSQL:
             return "INSERT 0 1"
 
         pool, _conn = _make_mock_pool(execute_side_effect=_capture)
-        svc = TopicBatchService(pool)
+        svc = TopicBatchService(pool, site_config=SiteConfig())
 
         winner = CandidateView(
             id="cand-1",
@@ -825,7 +917,7 @@ class TestHandoffTemplateSlugResolution:
             return "INSERT 0 1"
 
         pool, _ = _make_mock_pool(execute_side_effect=_capture)
-        svc = TopicBatchService(pool)
+        svc = TopicBatchService(pool, site_config=SiteConfig())
 
         await svc._handoff_to_pipeline(
             winner=_make_candidate(),
@@ -857,7 +949,7 @@ class TestHandoffTemplateSlugResolution:
             niche_template_slug="dev_diary",
             app_setting_template_slug="canonical_blog",
         )
-        svc = TopicBatchService(pool)
+        svc = TopicBatchService(pool, site_config=SiteConfig())
 
         await svc._handoff_to_pipeline(
             winner=_make_candidate(),
@@ -891,7 +983,7 @@ class TestHandoffTemplateSlugResolution:
             niche_template_slug=None,
             app_setting_template_slug=None,
         )
-        svc = TopicBatchService(pool)
+        svc = TopicBatchService(pool, site_config=SiteConfig())
 
         with pytest.raises(TemplateSlugUnresolvable):
             await svc._handoff_to_pipeline(

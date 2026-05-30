@@ -13,19 +13,6 @@ from services.niche_service import NicheGoal
 from services.prompt_manager import get_prompt_manager
 from services.site_config import SiteConfig
 
-# Lifespan-bound SiteConfig; main.py wires this via set_site_config().
-# Defaults to a fresh env-fallback instance until the lifespan setter
-# fires. Tests can either patch this attribute directly or call
-# ``set_site_config()`` for explicit wiring.
-site_config: SiteConfig = SiteConfig()
-
-
-def set_site_config(sc: SiteConfig) -> None:
-    """Wire the lifespan-bound SiteConfig instance for this module."""
-    global site_config
-    site_config = sc
-
-
 logger = get_logger(__name__)
 
 
@@ -48,15 +35,20 @@ GOAL_DESCRIPTIONS: dict[str, str] = {
 }
 
 
-def _resolve_goal_descriptions() -> dict[str, str]:
+def _resolve_goal_descriptions(*, site_config: SiteConfig) -> dict[str, str]:
     """Return goal-type → prose mapping, preferring the
     ``niche_goal_descriptions`` app_setting (JSON blob) over the in-code
     default. Falls back silently to ``GOAL_DESCRIPTIONS`` if the setting
     is missing, empty, or malformed — keeps test fixtures and bare
     installs working without the migration applied.
+
+    DI (#272 Phase-2b): ``site_config`` is keyword-required — the public
+    callers (``goal_vector_for`` / ``llm_final_score``) thread the
+    injected instance.
     """
+    _sc = site_config
     try:
-        raw = site_config.get("niche_goal_descriptions", "")
+        raw = _sc.get("niche_goal_descriptions", "")
         if not raw:
             return GOAL_DESCRIPTIONS
         parsed = json.loads(raw)
@@ -74,7 +66,7 @@ def _resolve_goal_descriptions() -> dict[str, str]:
 _GOAL_VEC_CACHE: dict[str, list[float]] = {}
 
 
-async def _embed_text_cached(text: str) -> list[float]:
+async def _embed_text_cached(text: str, *, site_config: SiteConfig) -> list[float]:
     """Embed via the registered ollama_native provider.
 
     The embedding service is responsible for its own caching (or not).
@@ -84,7 +76,13 @@ async def _embed_text_cached(text: str) -> list[float]:
     embed_text`` but no such module-level helper exists — embeddings go
     through the ``LLMProvider`` Protocol (matches the pattern in
     ``services.publish_service`` etc.).
+
+    DI (#272 Phase-2b): ``site_config`` is keyword-required. The
+    embed-model read drives only the provider call, not the
+    ``_GOAL_VEC_CACHE`` key (which is keyed on goal_type prose), so
+    threading the param is cache-safe.
     """
+    _sc = site_config
     from plugins.registry import get_all_llm_providers
     providers = {p.name: p for p in get_all_llm_providers()}
     provider = providers.get("ollama_native")
@@ -92,24 +90,27 @@ async def _embed_text_cached(text: str) -> list[float]:
         raise RuntimeError(
             "ollama_native provider not registered — cannot generate embeddings"
         )
-    embed_model = site_config.get("niche_embedding_model", "nomic-embed-text")
+    embed_model = _sc.get("niche_embedding_model", "nomic-embed-text")
     return await provider.embed(text, model=embed_model)
 
 
-async def embed_text(text: str) -> list[float]:
+async def embed_text(text: str, *, site_config: SiteConfig) -> list[float]:
     """Public embedding helper. Writer modes and the batch service import
     this rather than reaching into ``_embed_text_cached`` directly.
+
+    DI (#272 Phase-2b): ``site_config`` is keyword-required and threaded
+    straight down to the reader.
     """
-    return await _embed_text_cached(text)
+    return await _embed_text_cached(text, site_config=site_config)
 
 
-async def goal_vector_for(goal_type: str) -> list[float]:
+async def goal_vector_for(goal_type: str, *, site_config: SiteConfig) -> list[float]:
     if goal_type in _GOAL_VEC_CACHE:
         return _GOAL_VEC_CACHE[goal_type]
-    descriptions = _resolve_goal_descriptions()
+    descriptions = _resolve_goal_descriptions(site_config=site_config)
     if goal_type not in descriptions:
         raise ValueError(f"unknown goal_type: {goal_type!r}")
-    vec = await _embed_text_cached(descriptions[goal_type])
+    vec = await _embed_text_cached(descriptions[goal_type], site_config=site_config)
     _GOAL_VEC_CACHE[goal_type] = vec
     return vec
 
@@ -167,6 +168,7 @@ from services.langfuse_shim import langfuse_context, observe
 @observe(as_type="generation", name="topic_ranking._ollama_chat_json")
 async def _ollama_chat_json(
     prompt: str, *, model: str, pool: object | None = None,
+    site_config: SiteConfig,
 ) -> str:
     """One-shot LLM chat call returning the assistant's content as a string.
 
@@ -204,8 +206,13 @@ async def _ollama_chat_json(
     through here, so wrapping at this layer covers all three call sites
     at once.
     """
+    # DI (#272 Phase-2b): ``site_config`` is keyword-required — every
+    # caller (``llm_final_score``, ``ai_content_generator``,
+    # ``internal_rag_source``) threads its own wired instance.
+    _sc = site_config
+
     messages = [{"role": "user", "content": prompt}]
-    timeout = site_config.get_float(
+    timeout = _sc.get_float(
         "niche_ollama_chat_timeout_seconds", 60.0,
     )
 
@@ -213,7 +220,7 @@ async def _ollama_chat_json(
     # uses (``site_config._pool``). Lets every existing caller pick up
     # dispatcher routing without a signature change; tests + bootstrap
     # paths that don't wire ``_pool`` keep the httpx fallback.
-    resolved_pool = pool if pool is not None else getattr(site_config, "_pool", None)
+    resolved_pool = pool if pool is not None else getattr(_sc, "_pool", None)
 
     if resolved_pool is not None:
         from services.llm_providers.dispatcher import dispatch_complete
@@ -251,7 +258,7 @@ async def _ollama_chat_json(
     # asyncpg pool; bootstrap scripts run before any pool is established).
     import httpx
     base_url = (
-        site_config.get("local_llm_api_url", "http://localhost:11434").rstrip("/")
+        _sc.get("local_llm_api_url", "http://localhost:11434").rstrip("/")
     )
     payload = {
         "model": model,
@@ -285,6 +292,7 @@ async def llm_final_score(
     weights: list[NicheGoal],
     *,
     model: str | None = None,
+    site_config: SiteConfig,
 ) -> dict[str, ScoredCandidate]:
     """Single LLM call ranks the (already-shortlisted) candidates against weighted goals.
 
@@ -304,10 +312,19 @@ async def llm_final_score(
     raises ``ValueError`` if neither is set — surfaces misconfig at
     pipeline-entry instead of as an opaque Ollama 404 mid-call.
     """
+    # DI (#272 Phase-2b): ``site_config`` is keyword-required — threaded
+    # down into resolve_local_model, the goal-descriptions reader, and
+    # the LLM-chat helper so every downstream read honors the injected
+    # instance.
+    _sc = site_config
     if model is None:
-        from services.llm_text import resolve_local_model
-        model = resolve_local_model(site_config=site_config)
-    descriptions = _resolve_goal_descriptions()
+        # Structured-JSON ranking call: resolve a JSON-reliable model
+        # (DB-configurable ``structured_extraction_model``), NOT the writer
+        # model — a reasoning writer model returns empty ``content`` under
+        # ``response_format=json_object`` (2026-05-28 content-gen stall).
+        from services.llm_text import resolve_structured_model
+        model = resolve_structured_model(site_config=_sc)
+    descriptions = _resolve_goal_descriptions(site_config=_sc)
     weights_descr = "\n".join(f"- {g.goal_type} (weight {g.weight_pct}%): {descriptions[g.goal_type]}" for g in weights)
     cand_block = "\n".join(f"[{c.id}] {c.title} — {c.summary or ''}" for c in candidates)
     prompt = get_prompt_manager().get_prompt(
@@ -315,7 +332,17 @@ async def llm_final_score(
         weights_descr=weights_descr,
         cand_block=cand_block,
     )
-    raw = await _ollama_chat_json(prompt, model=model)
+    raw = await _ollama_chat_json(prompt, model=model, site_config=_sc)
+    if not raw or not raw.strip():
+        # Empty LLM response would explode json.loads("") with the opaque
+        # "Expecting value: line 1 column 1" — fail loud with context
+        # instead. Caller (run_sweep) degrades the sweep gracefully.
+        raise ValueError(
+            f"topic_ranking.llm_final_score: empty response from model "
+            f"{model!r} (response_format=json_object). A reasoning model "
+            f"may be configured for structured extraction — set "
+            f"``structured_extraction_model`` to a JSON-reliable instruct model."
+        )
     parsed = json.loads(raw)
     result: dict[str, ScoredCandidate] = {}
     for c in candidates:

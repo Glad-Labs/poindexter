@@ -112,7 +112,9 @@ class GenerateContentStage:
 
         logger.info("STAGE 2: Generating blog content...")
 
-        content_generator = get_content_generator()
+        content_generator = get_content_generator(
+            site_config=context.get("site_config"),
+        )
         preferred_model, preferred_provider = _parse_model_preferences(models_by_phase)
 
         # Fetch active writing style samples for voice/tone matching.
@@ -126,6 +128,7 @@ class GenerateContentStage:
             database_service, task_id, topic,
             source_tags=context.get("tags") or [],
             source_category=context.get("category") or "",
+            site_config=context.get("site_config"),
         )
 
         # Surface the research corpus on the context so the downstream
@@ -197,6 +200,7 @@ class GenerateContentStage:
         existing_titles = await self._fetch_existing_titles(database_service)
         llm_title = await _generate_canonical_title(
             topic, primary_keyword, content_text[:500], existing_titles=existing_titles,
+            site_config=context.get("site_config"),
         )
         # poindexter#471: prefer the writer's H1 over the raw topic when
         # the LLM title-gen call returns nothing. The raw topic carries
@@ -209,7 +213,9 @@ class GenerateContentStage:
         # Title originality: if the title collides with something on the
         # web, regenerate with a stronger avoidance list. Only take the
         # regenerated version if it's actually more original.
-        originality = await _check_title_originality(title)
+        originality = await _check_title_originality(
+            title, site_config=context.get("site_config"),
+        )
         if not originality["is_original"]:
             logger.warning(
                 "[TITLE] Title too similar to existing content — regenerating with stronger uniqueness prompt"
@@ -220,9 +226,12 @@ class GenerateContentStage:
             title_v2 = await _generate_canonical_title(
                 topic, primary_keyword, content_text[:500],
                 existing_titles=avoid_list,
+                site_config=context.get("site_config"),
             )
             if title_v2:
-                originality_v2 = await _check_title_originality(title_v2)
+                originality_v2 = await _check_title_originality(
+                    title_v2, site_config=context.get("site_config"),
+                )
                 # GH-87: prefer the regenerated title if it drops below
                 # either the internal-corpus similarity threshold OR the
                 # external-duplicate flag. Previously we only looked at
@@ -290,6 +299,7 @@ class GenerateContentStage:
                 _sr_pool = getattr(database_service, "pool", None)
                 revised, sr_meta = await _self_review_and_revise(
                     content_text, title, topic, pool=_sr_pool,
+                    site_config=context.get("site_config"),
                 )
                 if sr_meta.get("revised"):
                     logger.info(
@@ -423,6 +433,8 @@ class GenerateContentStage:
         topic: str,
         source_tags: list[str] | None = None,
         source_category: str | None = None,
+        *,
+        site_config: Any = None,
     ) -> str:
         """Layer caller-provided + ResearchService + RAG contexts into one blob.
 
@@ -449,7 +461,8 @@ class GenerateContentStage:
         try:
             from services.research_service import ResearchService
             research_svc = ResearchService(
-                pool=database_service.pool if database_service else None
+                pool=database_service.pool if database_service else None,
+                site_config=site_config,
             )
             auto = await research_svc.build_context(topic)
             if auto:

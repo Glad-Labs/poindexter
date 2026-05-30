@@ -41,81 +41,32 @@ from typing import Any
 logger = logging.getLogger(__name__)
 
 
-# Single source of truth for "every module that exposes
-# ``set_site_config()``". Adding a new wired module is a one-line edit
-# here; both ``main.py``'s lifespan and the Prefect flow pick it up
-# automatically.
+# Single source of truth for "every module that still exposes a
+# ``set_site_config()`` setter for the lifespan/subprocess wiring loop to
+# call".
 #
-# Order is informational only — ``__import__`` is idempotent. Grouped
-# by lifecycle for readability:
-WIRED_MODULES: tuple[str, ...] = (
-    # Core infra: scheduler, decorators, HTTP/Ollama clients
-    # ``services.decorators`` migrated to AppContainer (PR 6, 2026-05-28
-    # — see ``docs/architecture/2026-05-28-site-config-di-migration.md``).
-    "services.gpu_scheduler",
-    "services.ollama_client",
-    # ``services.url_validator`` + ``services.url_scraper`` migrated to
-    # constructor DI 2026-05-29 (#272 leaf batch 1). Reach them via
-    # ``container.url_validator`` / ``container.url_scraper``, or build a
-    # per-call instance from a lifespan-bound SiteConfig (caller-bridge).
-    # ``services.web_research`` migrated to constructor DI 2026-05-29
-    # (#272 leaf batch 2). Reach it via ``container.web_research`` or build
-    # ``WebResearcher(site_config=...)`` per call (caller-bridge).
-    # ``services.revalidation_service`` migrated to constructor DI 2026-05-29
-    # (#272 leaf batch 3). Reach it via ``container.revalidation_service`` or
-    # build a per-call instance from a lifespan-bound SiteConfig
-    # (caller-bridge); the back-compat free-function wrappers now require an
-    # explicit ``site_config=`` kwarg.
-    "services.static_export_service",
-    # ``services.telegram_config`` migrated to constructor DI 2026-05-28
-    # (SiteConfig DI migration PR 3). Reach it via
-    # ``container.telegram_config`` instead of importing free functions.
-    "services.video_service",
-    "services.webhook_delivery_service",
-    # Content pipeline + QA
-    "services.publish_service",
-    # ``services.citation_verifier`` + ``services.seed_url_fetcher`` +
-    # ``services.title_originality_external`` migrated to constructor DI
-    # 2026-05-29 (#272 leaf batch 2). Reach them via
-    # ``container.citation_verifier`` / ``container.seed_url_fetcher`` /
-    # ``container.title_originality_external``, or build a per-call instance
-    # from a lifespan-bound SiteConfig (caller-bridge). NOTE:
-    # ``citation_verifier`` still exposes ``set_http_client`` and stays in
-    # ``http_client.WIRED_HTTP_CLIENT_MODULES`` — that's the separate shared
-    # httpx-client plumbing, not the SiteConfig seam.
-    "services.newsletter_service",
-    "services.podcast_service",
-    "services.multi_model_qa",
-    "services.image_decision_agent",
-    "services.content_validator",
-    "services.research_service",
-    "services.research_quality_service",
-    "services.self_review",
-    "services.title_generation",
-    "services.internal_rag_source",
-    "services.scheduled_publisher",
-    "services.topic_ranking",
-    "services.database_service",
-    "services.quality_scorers",
-    "services.quality_models",
-    "services.quality_service",
-    "services.validator_config",
-    "services.template_runner",
-    "services.topic_batch_service",
-    "services.pipeline_architect",
-    "services.prompt_manager",
-    # ``services.retention_janitor`` migrated to constructor DI 2026-05-29
-    # (#272 leaf batch 3). Reach it via ``container.retention_janitor`` or
-    # build a per-call instance from a lifespan-bound SiteConfig
-    # (caller-bridge); ``startup_manager`` constructs ``RetentionJanitor``.
-    "services.ai_content_generator",
-    "services.image_service",
-    "services.content_router_service",
-    "services.seo_content_generator",
-    "services.social_poster",
-    # Cross-cutting
-    "utils.route_utils",
-)
+# #272 CAPSTONE (2026-05-29): this tuple is now EMPTY. The last four
+# ambient-singleton modules — ``services.gpu_scheduler``,
+# ``services.ollama_client``, ``services.prompt_manager``, and
+# ``utils.route_utils`` — were migrated off their per-module
+# ``site_config`` globals + ``set_site_config`` setters and onto the
+# process-wide ``AppContainer`` accessor (``services.container_registry``
+# .get_container()). ``bootstrap.build_container`` calls ``set_container``
+# at the single chokepoint every entry point flows through, so each of
+# the four sources its SiteConfig from the registered container (or a
+# module-local empty ``_FALLBACK_SITE_CONFIG`` when none is registered —
+# the no-container path that behaves exactly like the old empty global).
+#
+# All earlier batches (Phase-2a..2g + leaf batches 1-5) had already
+# either migrated to constructor/required-keyword DI or moved to
+# ``AppContainer`` cached_properties. With those four converted, the
+# ambient-singleton + lifespan-rebind pattern (GH#330) is fully retired;
+# ``wire_site_config_modules`` below becomes a no-op over the empty tuple
+# (it still publishes to ``shared_context`` — a separate seam). The
+# cleanup PR can retire this module + the wiring calls in ``main.py`` /
+# the Prefect flow once we confirm nothing else depends on the
+# ``shared_context`` publish side-effect.
+WIRED_MODULES: tuple[str, ...] = ()
 
 
 def wire_site_config_modules(site_cfg: Any) -> int:

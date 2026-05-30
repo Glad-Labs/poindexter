@@ -44,17 +44,12 @@ from services.quality_models import (
 )
 from services.site_config import SiteConfig
 
-# Lifespan-bound SiteConfig; main.py wires this via set_site_config().
-# Defaults to a fresh env-fallback instance until the lifespan setter
-# fires. Tests can either patch this attribute directly or call
-# ``set_site_config()`` for explicit wiring.
-site_config: SiteConfig = SiteConfig()
-
-
-def set_site_config(sc: SiteConfig) -> None:
-    """Wire the lifespan-bound SiteConfig instance for this module."""
-    global site_config
-    site_config = sc
+# #272 Phase-2d: the module-level ``site_config`` global + ``set_site_config``
+# setter were removed. ``UnifiedQualityService`` now REQUIRES a ``site_config``
+# in its constructor; the QA-stage caller threads ``context.get("site_config")``
+# and the factory helpers pass their wired config. The
+# ``_score_llm_patterns`` staticmethod likewise requires an explicit
+# ``site_config`` param (the instance caller passes ``self._site_config``).
 from services.quality_scorers import (
     check_keywords as _check_keywords_fn,
 )
@@ -145,7 +140,7 @@ class UnifiedQualityService:
     - Complete audit trail
     """
 
-    def __init__(self, database_service=None, qa_agent=None, llm_client=None, site_config=None):
+    def __init__(self, database_service=None, qa_agent=None, llm_client=None, *, site_config: SiteConfig):
         """
         Initialize quality service
 
@@ -153,13 +148,17 @@ class UnifiedQualityService:
             database_service: Optional DatabaseService for persistence
             qa_agent: Optional QA Agent for binary approval
             llm_client: Optional LLMClient for direct LLM evaluation calls
-            site_config: Optional SiteConfig — Phase H DI seam (GH#95).
-                Stored on the instance for any sub-method that needs
-                DB-backed config without re-importing the singleton.
+            site_config: REQUIRED SiteConfig — Phase H DI seam (GH#95),
+                made mandatory in #272 Phase-2d. Stored on the instance and
+                threaded into every ``quality_scorers`` call. The
+                ``quality_evaluation`` stage passes
+                ``context.get("site_config")``; the factory helpers pass
+                their wired config.
         """
         self.database_service = database_service
         self.qa_agent = qa_agent
         self.llm_client = llm_client
+        # #272 Phase-2d: injection is mandatory — no module-global fallback.
         self._site_config = site_config
 
         # Statistics
@@ -170,13 +169,21 @@ class UnifiedQualityService:
 
         logger.info("UnifiedQualityService initialized")
 
-    @staticmethod
-    def _qa_cfg() -> dict:
+    def _resolve_site_config(self) -> SiteConfig:
+        """Return the DI-injected SiteConfig threaded into ``quality_scorers``.
+
+        #272 Phase-2d: ``self._site_config`` is always populated (the
+        constructor requires it), so this is a thin accessor kept for the
+        many internal call sites that already route through it.
+        """
+        return self._site_config
+
+    def _qa_cfg(self) -> dict:
         """Load all QA pipeline thresholds from DB via site_config.
 
         Delegates to :func:`quality_scorers.qa_cfg`.
         """
-        return _qa_cfg_fn()
+        return _qa_cfg_fn(site_config=self._resolve_site_config())
 
     async def evaluate(
         self,
@@ -247,6 +254,7 @@ class UnifiedQualityService:
                     seo_quality=5.0,
                     readability=5.0,
                     engagement=5.0,
+                    site_config=self._site_config,
                 ),
                 overall_score=5.0,
                 passing=False,
@@ -288,6 +296,7 @@ class UnifiedQualityService:
             seo_quality=self._score_seo(content, context) * 10,
             readability=readability_score * 10,
             engagement=self._score_engagement(content) * 10,
+            site_config=self._site_config,
         )
 
         overall_score = dimensions.average()
@@ -309,7 +318,7 @@ class UnifiedQualityService:
             )
 
         # LLM pattern detection: buzzwords, filler, cliché openers, etc.
-        llm_penalty, llm_issues = self._score_llm_patterns(content)
+        llm_penalty, llm_issues = self._score_llm_patterns(content, self._site_config)
         if llm_issues:
             overall_score = max(0, overall_score + llm_penalty)  # penalty is negative
             logger.warning(
@@ -419,6 +428,7 @@ class UnifiedQualityService:
                 seo_quality=_clamp_score(scores.get("seo_quality", 5)),
                 readability=_clamp_score(scores.get("readability", 5)),
                 engagement=_clamp_score(scores.get("engagement", 5)),
+                site_config=self._site_config,
             )
 
             overall_score = dimensions.average()
@@ -479,6 +489,7 @@ class UnifiedQualityService:
             seo_quality=(p.seo_quality + ll.seo_quality) / 2,
             readability=(p.readability + ll.readability) / 2,
             engagement=(p.engagement + ll.engagement) / 2,
+            site_config=self._site_config,
         )
 
         overall = combined_dims.average()
@@ -509,11 +520,16 @@ class UnifiedQualityService:
 
     def _score_clarity(self, content: str, sentence_count: int, word_count: int) -> float:
         """Score clarity. Delegates to quality_scorers."""
-        return _score_clarity_fn(content, sentence_count, word_count)
+        return _score_clarity_fn(
+            content, sentence_count, word_count,
+            site_config=self._resolve_site_config(),
+        )
 
     def _score_accuracy(self, content: str, context: dict[str, Any]) -> float:
         """Score accuracy. Delegates to quality_scorers."""
-        return _score_accuracy_fn(content, context)
+        return _score_accuracy_fn(
+            content, context, site_config=self._resolve_site_config(),
+        )
 
     @staticmethod
     def detect_truncation(content: str) -> bool:
@@ -522,15 +538,21 @@ class UnifiedQualityService:
 
     def _score_completeness(self, content: str, context: dict[str, Any]) -> float:
         """Score completeness. Delegates to quality_scorers."""
-        return _score_completeness_fn(content, context)
+        return _score_completeness_fn(
+            content, context, site_config=self._resolve_site_config(),
+        )
 
     def _score_relevance(self, content: str, context: dict[str, Any]) -> float:
         """Score relevance. Delegates to quality_scorers."""
-        return _score_relevance_fn(content, context)
+        return _score_relevance_fn(
+            content, context, site_config=self._resolve_site_config(),
+        )
 
     def _score_seo(self, content: str, context: dict[str, Any]) -> float:
         """Score SEO quality. Delegates to quality_scorers."""
-        return _score_seo_fn(content, context)
+        return _score_seo_fn(
+            content, context, site_config=self._resolve_site_config(),
+        )
 
     def _score_readability(self, content: str) -> float:
         """Score readability. Delegates to quality_scorers."""
@@ -613,43 +635,50 @@ class UnifiedQualityService:
         return artifacts
 
     @staticmethod
-    def _score_llm_patterns(content: str) -> tuple[float, list[str]]:
+    def _score_llm_patterns(content: str, site_config: SiteConfig) -> tuple[float, list[str]]:
         """Detect and penalize common LLM-generated content patterns.
 
         Returns (penalty, list_of_issues) where penalty is a NEGATIVE number
         to subtract from the overall score (0 to -25 range).
 
         All thresholds are tunable via app_settings (key prefix: qa_llm_).
+
+        #272 Phase-2d: this is a ``@staticmethod`` (no ``self``), so the
+        injected SiteConfig is threaded in as a REQUIRED ``site_config``
+        param (no module-global fallback). The instance caller passes
+        ``self._site_config``; direct callers (unit tests) pass an explicit
+        ``SiteConfig``.
         """
+        _sc = site_config
         # Load tunable thresholds from DB (with sensible defaults)
         _t = {
-            "buzzword_warn": site_config.get_int("qa_llm_buzzword_warn_threshold", 3),
-            "buzzword_fail": site_config.get_int("qa_llm_buzzword_fail_threshold", 5),
-            "buzzword_penalty": site_config.get_float("qa_llm_buzzword_penalty_per", 0.5),
-            "buzzword_max": site_config.get_float("qa_llm_buzzword_max_penalty", 5.0),
-            "buzzword_warn_penalty": site_config.get_float("qa_llm_buzzword_warn_penalty_per", 0.3),
-            "buzzword_warn_max": site_config.get_float("qa_llm_buzzword_warn_max_penalty", 2.0),
-            "filler_warn": site_config.get_int("qa_llm_filler_warn_threshold", 2),
-            "filler_fail": site_config.get_int("qa_llm_filler_fail_threshold", 4),
-            "filler_penalty": site_config.get_float("qa_llm_filler_penalty_per", 0.5),
-            "filler_max": site_config.get_float("qa_llm_filler_max_penalty", 4.0),
-            "filler_warn_penalty": site_config.get_float("qa_llm_filler_warn_penalty_per", 0.3),
-            "opener_penalty": site_config.get_float("qa_llm_opener_penalty", 5.0),
-            "transition_penalty": site_config.get_float("qa_llm_transition_penalty_per", 1.0),
-            "listicle_penalty": site_config.get_float("qa_llm_listicle_title_penalty", 2.0),
-            "hedge_ratio": site_config.get_float("qa_llm_hedge_ratio_threshold", 0.02),
-            "hedge_penalty": site_config.get_float("qa_llm_hedge_penalty", 2.0),
-            "repetitive_penalty": site_config.get_float("qa_llm_repetitive_starter_penalty_per", 1.0),
-            "repetitive_max": site_config.get_float("qa_llm_repetitive_starter_max_penalty", 4.0),
-            "formulaic_penalty": site_config.get_float("qa_llm_formulaic_structure_penalty", 2.0),
-            "formulaic_min_avg": site_config.get_int("qa_llm_formulaic_min_avg_words", 50),
-            "formulaic_variance": site_config.get_float("qa_llm_formulaic_variance", 0.2),
-            "exclamation_threshold": site_config.get_int("qa_llm_exclamation_threshold", 5),
-            "exclamation_penalty": site_config.get_float("qa_llm_exclamation_penalty_per", 0.3),
-            "exclamation_max": site_config.get_float("qa_llm_exclamation_max_penalty", 2.0),
-            "repetitive_min_count": site_config.get_int("qa_llm_repetitive_min_count", 3),
-            "transition_min_count": site_config.get_int("qa_llm_transition_min_count", 2),
-            "enabled": site_config.get_bool("qa_llm_patterns_enabled", True),
+            "buzzword_warn": _sc.get_int("qa_llm_buzzword_warn_threshold", 3),
+            "buzzword_fail": _sc.get_int("qa_llm_buzzword_fail_threshold", 5),
+            "buzzword_penalty": _sc.get_float("qa_llm_buzzword_penalty_per", 0.5),
+            "buzzword_max": _sc.get_float("qa_llm_buzzword_max_penalty", 5.0),
+            "buzzword_warn_penalty": _sc.get_float("qa_llm_buzzword_warn_penalty_per", 0.3),
+            "buzzword_warn_max": _sc.get_float("qa_llm_buzzword_warn_max_penalty", 2.0),
+            "filler_warn": _sc.get_int("qa_llm_filler_warn_threshold", 2),
+            "filler_fail": _sc.get_int("qa_llm_filler_fail_threshold", 4),
+            "filler_penalty": _sc.get_float("qa_llm_filler_penalty_per", 0.5),
+            "filler_max": _sc.get_float("qa_llm_filler_max_penalty", 4.0),
+            "filler_warn_penalty": _sc.get_float("qa_llm_filler_warn_penalty_per", 0.3),
+            "opener_penalty": _sc.get_float("qa_llm_opener_penalty", 5.0),
+            "transition_penalty": _sc.get_float("qa_llm_transition_penalty_per", 1.0),
+            "listicle_penalty": _sc.get_float("qa_llm_listicle_title_penalty", 2.0),
+            "hedge_ratio": _sc.get_float("qa_llm_hedge_ratio_threshold", 0.02),
+            "hedge_penalty": _sc.get_float("qa_llm_hedge_penalty", 2.0),
+            "repetitive_penalty": _sc.get_float("qa_llm_repetitive_starter_penalty_per", 1.0),
+            "repetitive_max": _sc.get_float("qa_llm_repetitive_starter_max_penalty", 4.0),
+            "formulaic_penalty": _sc.get_float("qa_llm_formulaic_structure_penalty", 2.0),
+            "formulaic_min_avg": _sc.get_int("qa_llm_formulaic_min_avg_words", 50),
+            "formulaic_variance": _sc.get_float("qa_llm_formulaic_variance", 0.2),
+            "exclamation_threshold": _sc.get_int("qa_llm_exclamation_threshold", 5),
+            "exclamation_penalty": _sc.get_float("qa_llm_exclamation_penalty_per", 0.3),
+            "exclamation_max": _sc.get_float("qa_llm_exclamation_max_penalty", 2.0),
+            "repetitive_min_count": _sc.get_int("qa_llm_repetitive_min_count", 3),
+            "transition_min_count": _sc.get_int("qa_llm_transition_min_count", 2),
+            "enabled": _sc.get_bool("qa_llm_patterns_enabled", True),
         }
 
         issues = []
@@ -806,7 +835,9 @@ class UnifiedQualityService:
 
     def _score_engagement(self, content: str) -> float:
         """Score engagement. Delegates to quality_scorers."""
-        return _score_engagement_fn(content)
+        return _score_engagement_fn(
+            content, site_config=self._resolve_site_config(),
+        )
 
     # ========================================================================
     # UTILITY METHODS
@@ -907,21 +938,30 @@ class UnifiedQualityService:
 
 
 def get_quality_service(
-    database_service=None, llm_client=None
+    database_service=None, llm_client=None, *, site_config: SiteConfig
 ) -> UnifiedQualityService:
-    """Factory function for UnifiedQualityService dependency injection"""
+    """Factory function for UnifiedQualityService dependency injection.
+
+    #272 Phase-2d: ``site_config`` is REQUIRED and threaded into the
+    constructed service.
+    """
     return UnifiedQualityService(
-        database_service=database_service, llm_client=llm_client
+        database_service=database_service, llm_client=llm_client,
+        site_config=site_config,
     )
 
 
 # Backward compatibility alias
 def get_content_quality_service(
-    database_service=None, llm_client=None
+    database_service=None, llm_client=None, *, site_config: SiteConfig
 ) -> UnifiedQualityService:
-    """Backward compatibility alias for get_quality_service"""
+    """Backward compatibility alias for get_quality_service.
+
+    #272 Phase-2d: ``site_config`` is REQUIRED.
+    """
     return UnifiedQualityService(
-        database_service=database_service, llm_client=llm_client
+        database_service=database_service, llm_client=llm_client,
+        site_config=site_config,
     )
 
 

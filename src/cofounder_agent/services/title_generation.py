@@ -22,19 +22,6 @@ import re
 from difflib import SequenceMatcher
 from services.site_config import SiteConfig
 
-# Lifespan-bound SiteConfig; main.py wires this via set_site_config().
-# Defaults to a fresh env-fallback instance until the lifespan setter
-# fires. Tests can either patch this attribute directly or call
-# ``set_site_config()`` for explicit wiring.
-site_config: SiteConfig = SiteConfig()
-
-
-def set_site_config(sc: SiteConfig) -> None:
-    """Wire the lifespan-bound SiteConfig instance for this module."""
-    global site_config
-    site_config = sc
-
-
 logger = logging.getLogger(__name__)
 
 
@@ -244,8 +231,15 @@ async def generate_canonical_title(
     primary_keyword: str,
     content_excerpt: str,
     existing_titles: str = "",
+    *,
+    site_config: SiteConfig,
 ) -> str | None:
-    """Generate an SEO-optimized title via LLM, avoiding similarity to existing titles."""
+    """Generate an SEO-optimized title via LLM, avoiding similarity to existing titles.
+
+    Phase-2 DI (#272): ``site_config`` is a required keyword arg — the
+    module global + ``set_site_config`` shim was retired.
+    """
+    _sc = site_config
     try:
         from plugins.registry import get_all_llm_providers
         from services.llm_providers.dispatcher import resolve_tier_model
@@ -273,7 +267,7 @@ async def generate_canonical_title(
         # niche. Falls back to the legacy pipeline_writer_model setting
         # if the tier mapping isn't seeded; pages the operator and
         # aborts (no silent default) if both miss.
-        pool = getattr(site_config, "_pool", None)
+        pool = getattr(_sc, "_pool", None)
         model: str | None = None
         if pool is not None:
             try:
@@ -287,14 +281,14 @@ async def generate_canonical_title(
                     tier_err,
                 )
         if not model:
-            fallback = site_config.get("pipeline_writer_model") or ""
+            fallback = _sc.get("pipeline_writer_model") or ""
             if not fallback:
                 from services.integrations.operator_notify import notify_operator
                 await notify_operator(
                     "title_generation: cost_tier='standard' has no model "
                     "AND pipeline_writer_model is empty — title regen aborted",
                     critical=False,
-                    site_config=site_config,
+                    site_config=_sc,
                 )
                 return None
             model = fallback.removeprefix("ollama/")
@@ -302,7 +296,7 @@ async def generate_canonical_title(
             messages=[{"role": "user", "content": prompt}],
             model=model,
             temperature=0.7,
-            max_tokens=site_config.get_int(
+            max_tokens=_sc.get_int(
                 "content_router_seo_title_max_tokens", 4000,
             ),
         )
@@ -323,7 +317,11 @@ async def generate_canonical_title(
         return None
 
 
-async def check_title_originality(title: str) -> dict:
+async def check_title_originality(
+    title: str,
+    *,
+    site_config: SiteConfig,
+) -> dict:
     """Web-search the title; return similarity summary.
 
     Return shape::
@@ -355,6 +353,10 @@ async def check_title_originality(title: str) -> dict:
     network is down, ``external_fail_open=True`` and the pipeline
     continues as if nothing matched.
     """
+    # Phase-2 DI (#272): ``site_config`` is a required keyword arg — the
+    # module global + ``set_site_config`` shim was retired.
+    _sc = site_config
+
     result: dict = {
         "is_original": True,
         "similar_titles": [],
@@ -367,8 +369,8 @@ async def check_title_originality(title: str) -> dict:
     }
 
     try:
-        threshold = site_config.get_float("qa_title_similarity_threshold", 0.6)
-        enabled = site_config.get_bool("qa_title_originality_enabled", True)
+        threshold = _sc.get_float("qa_title_similarity_threshold", 0.6)
+        enabled = _sc.get_bool("qa_title_originality_enabled", True)
         if not enabled:
             return result
     except Exception:
@@ -376,7 +378,7 @@ async def check_title_originality(title: str) -> dict:
 
     try:
         from services.web_research import WebResearcher
-        researcher = WebResearcher(site_config=site_config)
+        researcher = WebResearcher(site_config=_sc)
         search_results = await researcher.search_simple(
             f'"{title}"', num_results=8,
         )
@@ -420,7 +422,7 @@ async def check_title_originality(title: str) -> dict:
             TitleOriginalityExternalChecker,
         )
         ext = await TitleOriginalityExternalChecker(
-            site_config=site_config
+            site_config=_sc
         ).check_external_title_duplicates(title)
         result["external_verbatim_match"] = ext.verbatim_match
         result["external_near_match"] = ext.near_match
