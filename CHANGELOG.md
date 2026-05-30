@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+## [0.36.0](https://github.com/Glad-Labs/poindexter/compare/v0.35.0...v0.36.0) (2026-05-30)
+
+
+### Features
+
+* **skills:** migrate image_generation prompt pack to skill catalog ([#528](https://github.com/Glad-Labs/poindexter/issues/528)) ([#821](https://github.com/Glad-Labs/poindexter/issues/821))
+* **skills:** migrate social_media prompt pack to skill catalog ([#528](https://github.com/Glad-Labs/poindexter/issues/528)) ([#822](https://github.com/Glad-Labs/poindexter/issues/822))
+
 ## [0.35.0](https://github.com/Glad-Labs/poindexter/compare/v0.34.0...v0.35.0) (2026-05-30)
 
 
