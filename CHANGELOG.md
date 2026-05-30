@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+## [0.41.0](https://github.com/Glad-Labs/poindexter/compare/v0.40.0...v0.41.0) (2026-05-30)
+
+
+### Features
+
+* **observability:** delivery-plane dead-man's switch ([#524](https://github.com/Glad-Labs/poindexter/issues/524))
+
+
+### Bug Fixes
+
+* **skills:** apply the package-relative loader path (was left uncommitted)
+
 ## [0.40.0](https://github.com/Glad-Labs/poindexter/compare/v0.39.0...v0.40.0) (2026-05-30)
 
 
