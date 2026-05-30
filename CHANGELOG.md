@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## [0.38.1](https://github.com/Glad-Labs/poindexter/compare/v0.38.0...v0.38.1) (2026-05-30)
+
+
+### Bug Fixes
+
+* **skills:** restore video CTA via {site_name} placeholder + wire video_service ([#528](https://github.com/Glad-Labs/poindexter/issues/528)) ([#828](https://github.com/Glad-Labs/poindexter/issues/828))
+
 ## [0.38.0](https://github.com/Glad-Labs/poindexter/compare/v0.37.0...v0.38.0) (2026-05-30)
 
 
