@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+## [0.38.0](https://github.com/Glad-Labs/poindexter/compare/v0.37.0...v0.38.0) (2026-05-30)
+
+
+### Features
+
+* **skills:** migrate blog_generation prompt pack to skill catalog ([#528](https://github.com/Glad-Labs/poindexter/issues/528)) ([#826](https://github.com/Glad-Labs/poindexter/issues/826))
+* **skills:** migrate content_qa prompt pack to skill catalog ([#528](https://github.com/Glad-Labs/poindexter/issues/528)) ([#825](https://github.com/Glad-Labs/poindexter/issues/825))
+
 ## [0.37.0](https://github.com/Glad-Labs/poindexter/compare/v0.36.0...v0.37.0) (2026-05-30)
 
 
