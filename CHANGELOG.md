@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## [0.37.0](https://github.com/Glad-Labs/poindexter/compare/v0.36.0...v0.37.0) (2026-05-30)
+
+
+### Features
+
+* **skills:** migrate two_pass_writer prompt pack to skill catalog ([#528](https://github.com/Glad-Labs/poindexter/issues/528)) ([#823](https://github.com/Glad-Labs/poindexter/issues/823))
+
 ## [0.36.0](https://github.com/Glad-Labs/poindexter/compare/v0.35.0...v0.36.0) (2026-05-30)
 
 
