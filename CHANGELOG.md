@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+## [0.35.0](https://github.com/Glad-Labs/poindexter/compare/v0.34.0...v0.35.0) (2026-05-30)
+
+
+### Features
+
+* **skills:** migrate podcast prompt pack to skill catalog ([#528](https://github.com/Glad-Labs/poindexter/issues/528)) ([#819](https://github.com/Glad-Labs/poindexter/issues/819))
+* **skills:** migrate seo_metadata prompt pack to skill catalog ([#528](https://github.com/Glad-Labs/poindexter/issues/528)) ([#820](https://github.com/Glad-Labs/poindexter/issues/820))
+* **skills:** migrate video prompt pack to skill catalog ([#528](https://github.com/Glad-Labs/poindexter/issues/528)) ([#818](https://github.com/Glad-Labs/poindexter/issues/818))
+
 ## [0.34.0](https://github.com/Glad-Labs/poindexter/compare/v0.33.0...v0.34.0) (2026-05-30)
 
 
