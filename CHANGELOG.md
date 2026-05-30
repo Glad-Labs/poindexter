@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## [0.39.0](https://github.com/Glad-Labs/poindexter/compare/v0.38.1...v0.39.0) (2026-05-30)
+
+
+### Features
+
+* **skills:** split system+tasks prompts into content + ops skill packs ([#528](https://github.com/Glad-Labs/poindexter/issues/528)) ([#831](https://github.com/Glad-Labs/poindexter/issues/831))
+
 ## [0.38.1](https://github.com/Glad-Labs/poindexter/compare/v0.38.0...v0.38.1) (2026-05-30)
 
 
