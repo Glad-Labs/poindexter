@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## [0.32.4](https://github.com/Glad-Labs/poindexter/compare/v0.32.3...v0.32.4) (2026-05-30)
+
+
+### Bug Fixes
+
+* normalize + validate `post create --media` flavors (closes Glad-Labs/poindexter[#795](https://github.com/Glad-Labs/poindexter/issues/795)) ([#801](https://github.com/Glad-Labs/poindexter/issues/801))
+
 ## [0.32.3](https://github.com/Glad-Labs/poindexter/compare/v0.32.2...v0.32.3) (2026-05-30)
 
 
