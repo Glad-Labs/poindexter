@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## [0.45.15](https://github.com/Glad-Labs/poindexter/compare/v0.45.14...v0.45.15) (2026-05-31)
+
+
+### Bug Fixes
+
+* **pipeline:** dispatcher claims rejected_retry so reject --retry regenerates
+
 ## [0.45.14](https://github.com/Glad-Labs/poindexter/compare/v0.45.13...v0.45.14) (2026-05-31)
 
 
