@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## [0.42.1](https://github.com/Glad-Labs/poindexter/compare/v0.42.0...v0.42.1) (2026-05-31)
+
+
+### Bug Fixes
+
+* **brain:** create missing alert_actions table (auto-triage threw every service-down)
+
 ## [0.42.0](https://github.com/Glad-Labs/poindexter/compare/v0.41.3...v0.42.0) (2026-05-31)
 
 
