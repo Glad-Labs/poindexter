@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## [0.41.3](https://github.com/Glad-Labs/poindexter/compare/v0.41.2...v0.41.3) (2026-05-31)
+
+
+### Bug Fixes
+
+* **observability:** atomic write for rendered alertmanager config (EACCES)
+
 ## [0.41.2](https://github.com/Glad-Labs/poindexter/compare/v0.41.1...v0.41.2) (2026-05-30)
 
 
