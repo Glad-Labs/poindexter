@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## [0.45.5](https://github.com/Glad-Labs/poindexter/compare/v0.45.4...v0.45.5) (2026-05-31)
+
+
+### Reverts
+
+* **brain:** remove duplicate probe_anomaly; detect_anomalies is canonical ([#440](https://github.com/Glad-Labs/poindexter/issues/440))
+
 ## [0.45.4](https://github.com/Glad-Labs/poindexter/compare/v0.45.3...v0.45.4) (2026-05-31)
 
 
