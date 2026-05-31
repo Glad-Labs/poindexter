@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## [0.45.14](https://github.com/Glad-Labs/poindexter/compare/v0.45.13...v0.45.14) (2026-05-31)
+
+
+### Bug Fixes
+
+* **preview:** forward resolved SiteConfig into preview_post_html ([#540](https://github.com/Glad-Labs/poindexter/issues/540))
+
 ## [0.45.13](https://github.com/Glad-Labs/poindexter/compare/v0.45.12...v0.45.13) (2026-05-31)
 
 
