@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## [0.45.2](https://github.com/Glad-Labs/poindexter/compare/v0.45.1...v0.45.2) (2026-05-31)
+
+
+### Bug Fixes
+
+* **content:** unwrap {title,post_body} writer envelope in preview + publish
+
 ## [0.45.1](https://github.com/Glad-Labs/poindexter/compare/v0.45.0...v0.45.1) (2026-05-31)
 
 
