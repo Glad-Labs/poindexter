@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## [0.45.3](https://github.com/Glad-Labs/poindexter/compare/v0.45.2...v0.45.3) (2026-05-31)
+
+
+### Bug Fixes
+
+* **brain:** repair glitchtip auto-resolve patterns (invalid JSON) + alertmanager 0644 ([#298](https://github.com/Glad-Labs/poindexter/issues/298))
+
 ## [0.45.2](https://github.com/Glad-Labs/poindexter/compare/v0.45.1...v0.45.2) (2026-05-31)
 
 
