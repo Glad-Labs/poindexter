@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## [0.45.4](https://github.com/Glad-Labs/poindexter/compare/v0.45.3...v0.45.4) (2026-05-31)
+
+
+### Reverts
+
+* **brain:** remove duplicate findings_dispatcher; keep existing router ([#461](https://github.com/Glad-Labs/poindexter/issues/461))
+
 ## [0.45.3](https://github.com/Glad-Labs/poindexter/compare/v0.45.2...v0.45.3) (2026-05-31)
 
 
