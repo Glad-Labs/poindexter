@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## [0.43.0](https://github.com/Glad-Labs/poindexter/compare/v0.42.2...v0.43.0) (2026-05-31)
+
+
+### Features
+
+* **doctor:** add `poindexter doctor` health check-graph v1 ([#527](https://github.com/Glad-Labs/poindexter/issues/527))
+
 ## [0.42.2](https://github.com/Glad-Labs/poindexter/compare/v0.42.1...v0.42.2) (2026-05-31)
 
 
