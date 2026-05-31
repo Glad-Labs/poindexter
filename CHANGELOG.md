@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## [0.42.0](https://github.com/Glad-Labs/poindexter/compare/v0.41.3...v0.42.0) (2026-05-31)
+
+
+### Features
+
+* **brain:** default-on stuck-flow auto-crash + queue-backlog detection ([#526](https://github.com/Glad-Labs/poindexter/issues/526))
+
 ## [0.41.3](https://github.com/Glad-Labs/poindexter/compare/v0.41.2...v0.41.3) (2026-05-31)
 
 
