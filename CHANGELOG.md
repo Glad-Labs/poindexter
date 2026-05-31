@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## [0.45.0](https://github.com/Glad-Labs/poindexter/compare/v0.44.1...v0.45.0) (2026-05-31)
+
+
+### Features
+
+* **brain:** findings dispatcher Phase 1 — route audit_log findings ([#461](https://github.com/Glad-Labs/poindexter/issues/461))
+
 ## [0.44.1](https://github.com/Glad-Labs/poindexter/compare/v0.44.0...v0.44.1) (2026-05-31)
 
 
