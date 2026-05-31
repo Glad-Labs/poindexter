@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## [0.45.9](https://github.com/Glad-Labs/poindexter/compare/v0.45.8...v0.45.9) (2026-05-31)
+
+
+### Bug Fixes
+
+* **alerting:** close 5 monitoring blind-spots in the auto-triage/probe layer ([#304](https://github.com/Glad-Labs/poindexter/issues/304))
+
 ## [0.45.8](https://github.com/Glad-Labs/poindexter/compare/v0.45.7...v0.45.8) (2026-05-31)
 
 
