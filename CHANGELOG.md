@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## [0.42.2](https://github.com/Glad-Labs/poindexter/compare/v0.42.1...v0.42.2) (2026-05-31)
+
+
+### Bug Fixes
+
+* **ci:** always run unit-tests on push to main ([#534](https://github.com/Glad-Labs/poindexter/issues/534))
+
 ## [0.42.1](https://github.com/Glad-Labs/poindexter/compare/v0.42.0...v0.42.1) (2026-05-31)
 
 
