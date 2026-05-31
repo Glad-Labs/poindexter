@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## [0.45.13](https://github.com/Glad-Labs/poindexter/compare/v0.45.12...v0.45.13) (2026-05-31)
+
+
+### Bug Fixes
+
+* **preview:** render posts-path content like the task path so preview matches published
+
 ## [0.45.12](https://github.com/Glad-Labs/poindexter/compare/v0.45.11...v0.45.12) (2026-05-31)
 
 
