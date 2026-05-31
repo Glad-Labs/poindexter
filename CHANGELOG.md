@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## [0.45.18](https://github.com/Glad-Labs/poindexter/compare/v0.45.17...v0.45.18) (2026-05-31)
+
+
+### Bug Fixes
+
+* **seo:** strip unbalanced/trailing ** markdown from generated titles
+
 ## [0.45.17](https://github.com/Glad-Labs/poindexter/compare/v0.45.16...v0.45.17) (2026-05-31)
 
 
