@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## [0.44.0](https://github.com/Glad-Labs/poindexter/compare/v0.43.0...v0.44.0) (2026-05-31)
+
+
+### Features
+
+* **brain:** rolling-baseline anomaly probe ([#440](https://github.com/Glad-Labs/poindexter/issues/440))
+
 ## [0.43.0](https://github.com/Glad-Labs/poindexter/compare/v0.42.2...v0.43.0) (2026-05-31)
 
 
