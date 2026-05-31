@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## [0.45.11](https://github.com/Glad-Labs/poindexter/compare/v0.45.10...v0.45.11) (2026-05-31)
+
+
+### Bug Fixes
+
+* **findings:** honor per-kind log_only policy in the alert router ([#300](https://github.com/Glad-Labs/poindexter/issues/300))
+
 ## [0.45.10](https://github.com/Glad-Labs/poindexter/compare/v0.45.9...v0.45.10) (2026-05-31)
 
 
