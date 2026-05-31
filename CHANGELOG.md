@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+## [0.45.12](https://github.com/Glad-Labs/poindexter/compare/v0.45.11...v0.45.12) (2026-05-31)
+
+
+### Bug Fixes
+
+* **image:** stop the SDXL prompt-builder emitting anthropomorphic/hand prompts
+* **observability:** GPU-metrics-stale gate — distinguish exporter-alive from writing-fresh-data
+* **validator:** flag citation artifacts + leaked internal path tokens
+
 ## [0.45.11](https://github.com/Glad-Labs/poindexter/compare/v0.45.10...v0.45.11) (2026-05-31)
 
 
