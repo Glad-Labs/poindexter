@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## [0.47.0](https://github.com/Glad-Labs/poindexter/compare/v0.46.0...v0.47.0) (2026-06-01)
+
+
+### Features
+
+* **media:** thread SEO into niche-aware backfill generate calls ([#539](https://github.com/Glad-Labs/poindexter/issues/539) completion)
+
 ## [0.46.0](https://github.com/Glad-Labs/poindexter/compare/v0.45.19...v0.46.0) (2026-06-01)
 
 
