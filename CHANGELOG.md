@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## [0.48.3](https://github.com/Glad-Labs/poindexter/compare/v0.48.2...v0.48.3) (2026-06-01)
+
+
+### Bug Fixes
+
+* **mcp:** self-heal MCP/brain OAuth when POINDEXTER_SECRET_KEY is late/missing
+
 ## [0.48.2](https://github.com/Glad-Labs/poindexter/compare/v0.48.1...v0.48.2) (2026-06-01)
 
 
