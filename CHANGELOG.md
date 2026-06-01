@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## [0.49.0](https://github.com/Glad-Labs/poindexter/compare/v0.48.5...v0.49.0) (2026-06-01)
+
+
+### Features
+
+* media-gated publish — wire the dormant per-medium gate engine ([#893](https://github.com/Glad-Labs/poindexter/issues/893))
+
 ## [0.48.5](https://github.com/Glad-Labs/poindexter/compare/v0.48.4...v0.48.5) (2026-06-01)
 
 
