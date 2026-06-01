@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## [0.48.4](https://github.com/Glad-Labs/poindexter/compare/v0.48.3...v0.48.4) (2026-06-01)
+
+
+### Bug Fixes
+
+* **cli:** let `tasks list --status` filter on approved + other live statuses
+
 ## [0.48.3](https://github.com/Glad-Labs/poindexter/compare/v0.48.2...v0.48.3) (2026-06-01)
 
 
