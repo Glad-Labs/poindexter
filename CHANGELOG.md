@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## [0.64.2](https://github.com/Glad-Labs/poindexter/compare/v0.64.1...v0.64.2) (2026-06-02)
+
+
+### Bug Fixes
+
+* **security:** block dev-token via DB environment, not just ENVIRONMENT env ([#986](https://github.com/Glad-Labs/poindexter/issues/986))
+
 ## [0.64.1](https://github.com/Glad-Labs/poindexter/compare/v0.64.0...v0.64.1) (2026-06-02)
 
 
