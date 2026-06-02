@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+## [0.64.1](https://github.com/Glad-Labs/poindexter/compare/v0.64.0...v0.64.1) (2026-06-02)
+
+
+### Bug Fixes
+
+* **brand:** hoist Google Fonts [@import](https://github.com/import) to tokens/index.css top (glad-labs-stack[#977](https://github.com/Glad-Labs/poindexter/issues/977) CI)
+* **ci:** restore poetry.lock consistency + resilient Playwright install
+* **ci:** set NEXT_PUBLIC_API_BASE_URL for the Playwright build (glad-labs-stack[#977](https://github.com/Glad-Labs/poindexter/issues/977))
+* **db:** embeddings chunk_index + deterministic fetch + create_post txn + index hygiene (audit batch 2)
+* **observability:** fail loud instead of silently degrading (audit batch 4)
+* **web:** cache-tag invalidation + dead FastAPI client removal + a11y landmarks/contrast/headings (audit batch 7+8)
+
 ## [0.64.0](https://github.com/Glad-Labs/poindexter/compare/v0.63.0...v0.64.0) (2026-06-02)
 
 
