@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## [0.53.0](https://github.com/Glad-Labs/poindexter/compare/v0.52.0...v0.53.0) (2026-06-02)
+
+
+### Features
+
+* **pipeline:** atom-cutover 4/5 — graph_def cutover seam ([#355](https://github.com/Glad-Labs/poindexter/issues/355)) ([#917](https://github.com/Glad-Labs/poindexter/issues/917))
+
 ## [0.52.0](https://github.com/Glad-Labs/poindexter/compare/v0.51.0...v0.52.0) (2026-06-02)
 
 
