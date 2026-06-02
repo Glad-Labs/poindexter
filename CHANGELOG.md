@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## [0.60.1](https://github.com/Glad-Labs/poindexter/compare/v0.60.0...v0.60.1) (2026-06-02)
+
+
+### Bug Fixes
+
+* **pipeline:** retry RAG embedding + DDG research under concurrent load ([#876](https://github.com/Glad-Labs/poindexter/issues/876), [#877](https://github.com/Glad-Labs/poindexter/issues/877)) ([#935](https://github.com/Glad-Labs/poindexter/issues/935))
+
 ## [0.60.0](https://github.com/Glad-Labs/poindexter/compare/v0.59.0...v0.60.0) (2026-06-02)
 
 
