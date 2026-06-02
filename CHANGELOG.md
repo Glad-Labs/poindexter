@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## [0.58.0](https://github.com/Glad-Labs/poindexter/compare/v0.57.0...v0.58.0) (2026-06-02)
+
+
+### Features
+
+* **findings:** honor per-kind telegram/discord delivery + Phase 4 triage surfaces ([#461](https://github.com/Glad-Labs/poindexter/issues/461)) ([#927](https://github.com/Glad-Labs/poindexter/issues/927))
+
 ## [0.57.0](https://github.com/Glad-Labs/poindexter/compare/v0.56.0...v0.57.0) (2026-06-02)
 
 
