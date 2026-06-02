@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+## [0.60.0](https://github.com/Glad-Labs/poindexter/compare/v0.59.0...v0.60.0) (2026-06-02)
+
+
+### Features
+
+* **grafana:** dashboard audit — close gaps, surface unused metrics, add Revenue dashboard ([#933](https://github.com/Glad-Labs/poindexter/issues/933))
+
+
+### Bug Fixes
+
+* **metrics:** register social-adapter counters at import (poindexter[#455](https://github.com/Glad-Labs/poindexter/issues/455)) ([#932](https://github.com/Glad-Labs/poindexter/issues/932))
+
 ## [0.59.0](https://github.com/Glad-Labs/poindexter/compare/v0.58.0...v0.59.0) (2026-06-02)
 
 
