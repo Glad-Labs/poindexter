@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## [0.57.0](https://github.com/Glad-Labs/poindexter/compare/v0.56.0...v0.57.0) (2026-06-02)
+
+
+### Features
+
+* **triage:** auto-triage issues across both repos (cite-or-surface) ([#925](https://github.com/Glad-Labs/poindexter/issues/925))
+
 ## [0.56.0](https://github.com/Glad-Labs/poindexter/compare/v0.55.0...v0.56.0) (2026-06-02)
 
 
