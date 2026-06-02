@@ -1,6 +1,6 @@
 {
   "name": "poindexter-monorepo",
-  "version": "0.62.0",
+  "version": "0.63.0",
   "private": true,
   "description": "Poindexter — AI content pipeline with autonomous agents. Built by Glad Labs LLC.",
   "license": "Apache-2.0",
@@ -128,7 +128,7 @@
     "baseline-browser-mapping": "^2.10.33",
     "concurrently": "^10.0.1",
     "cross-env": "^10.1.0",
-    "eslint": "^10.4.1",
+    "eslint": "^9.39.4",
     "husky": "^9.1.7",
     "jsdom": "^29.1.1",
     "lint-staged": "^17.0.7",

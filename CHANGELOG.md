@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## [0.63.0](https://github.com/Glad-Labs/poindexter/compare/v0.62.0...v0.63.0) (2026-06-02)
+
+
+### Features
+
+* **atom_runs:** wire capture into runner + approval path ([#552](https://github.com/Glad-Labs/poindexter/issues/552)) ([#965](https://github.com/Glad-Labs/poindexter/issues/965))
+
 ## [0.62.0](https://github.com/Glad-Labs/poindexter/compare/v0.61.1...v0.62.0) (2026-06-02)
 
 
