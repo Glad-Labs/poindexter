@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## [0.62.0](https://github.com/Glad-Labs/poindexter/compare/v0.61.1...v0.62.0) (2026-06-02)
+
+
+### Features
+
+* **pipeline:** run dev_diary through the atom graph_def — both templates on atoms now ([#355](https://github.com/Glad-Labs/poindexter/issues/355)) ([#960](https://github.com/Glad-Labs/poindexter/issues/960))
+
 ## [0.61.1](https://github.com/Glad-Labs/poindexter/compare/v0.61.0...v0.61.1) (2026-06-02)
 
 
