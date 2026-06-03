@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+## [0.69.3](https://github.com/Glad-Labs/poindexter/compare/v0.69.2...v0.69.3) (2026-06-03)
+
+
+### Bug Fixes
+
+* **grafana-alert:** surface page-worthy DB rules on no-data instead of resolving OK ([#1026](https://github.com/Glad-Labs/poindexter/issues/1026))
+* **qa:** thread research_context to grounding rails on graph_def path (poindexter[#553](https://github.com/Glad-Labs/poindexter/issues/553)) ([#1025](https://github.com/Glad-Labs/poindexter/issues/1025))
+
 ## [0.69.2](https://github.com/Glad-Labs/poindexter/compare/v0.69.1...v0.69.2) (2026-06-03)
 
 
