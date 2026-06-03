@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+## [0.66.3](https://github.com/Glad-Labs/poindexter/compare/v0.66.2...v0.66.3) (2026-06-03)
+
+
+### Bug Fixes
+
+* **rag:** coerce string JSONB metadata so hybrid retriever stops crashing (poindexter[#554](https://github.com/Glad-Labs/poindexter/issues/554)) ([#1005](https://github.com/Glad-Labs/poindexter/issues/1005))
+* **social:** thread pool into social auto-post dispatch (poindexter[#556](https://github.com/Glad-Labs/poindexter/issues/556)) ([#1008](https://github.com/Glad-Labs/poindexter/issues/1008))
+
 ## [0.66.2](https://github.com/Glad-Labs/poindexter/compare/v0.66.1...v0.66.2) (2026-06-03)
 
 
