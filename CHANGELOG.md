@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## [0.64.4](https://github.com/Glad-Labs/poindexter/compare/v0.64.3...v0.64.4) (2026-06-03)
+
+
+### Bug Fixes
+
+* **voice:** refresh LiveKit JWT so the always-on bot survives past its token TTL ([#989](https://github.com/Glad-Labs/poindexter/issues/989))
+
 ## [0.64.3](https://github.com/Glad-Labs/poindexter/compare/v0.64.2...v0.64.3) (2026-06-02)
 
 
