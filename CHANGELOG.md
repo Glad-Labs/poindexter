@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## [0.69.0](https://github.com/Glad-Labs/poindexter/compare/v0.68.0...v0.69.0) (2026-06-03)
+
+
+### Features
+
+* **deps:** add atproto so Bluesky can post (poindexter[#557](https://github.com/Glad-Labs/poindexter/issues/557)) ([#1021](https://github.com/Glad-Labs/poindexter/issues/1021))
+
 ## [0.68.0](https://github.com/Glad-Labs/poindexter/compare/v0.67.0...v0.68.0) (2026-06-03)
 
 
