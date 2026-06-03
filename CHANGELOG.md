@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## [0.66.2](https://github.com/Glad-Labs/poindexter/compare/v0.66.1...v0.66.2) (2026-06-03)
+
+
+### Bug Fixes
+
+* **voice-bridge:** migrate host audio plane to Pipecat 1.2 + CPU Whisper ([#1007](https://github.com/Glad-Labs/poindexter/issues/1007))
+
 ## [0.66.1](https://github.com/Glad-Labs/poindexter/compare/v0.66.0...v0.66.1) (2026-06-03)
 
 
