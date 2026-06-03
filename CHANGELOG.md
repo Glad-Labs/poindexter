@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## [0.66.1](https://github.com/Glad-Labs/poindexter/compare/v0.66.0...v0.66.1) (2026-06-03)
+
+
+### Bug Fixes
+
+* **brain:** restore-test probe false-positives + every-cycle runs (poindexter[#441](https://github.com/Glad-Labs/poindexter/issues/441)) ([#1003](https://github.com/Glad-Labs/poindexter/issues/1003))
+
 ## [0.66.0](https://github.com/Glad-Labs/poindexter/compare/v0.65.0...v0.66.0) (2026-06-03)
 
 
