@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## [0.70.3](https://github.com/Glad-Labs/poindexter/compare/v0.70.2...v0.70.3) (2026-06-03)
+
+
+### Bug Fixes
+
+* **lab:** variant writer_model override falls back to default writer (poindexter[#574](https://github.com/Glad-Labs/poindexter/issues/574)) ([#1046](https://github.com/Glad-Labs/poindexter/issues/1046))
+
 ## [0.70.2](https://github.com/Glad-Labs/poindexter/compare/v0.70.1...v0.70.2) (2026-06-03)
 
 
