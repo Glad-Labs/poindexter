@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## [0.67.0](https://github.com/Glad-Labs/poindexter/compare/v0.66.4...v0.67.0) (2026-06-03)
+
+
+### Features
+
+* **voice-bridge:** DB-configurable turn-detection; raise defaults to stop sentence-chopping ([#1013](https://github.com/Glad-Labs/poindexter/issues/1013))
+
 ## [0.66.4](https://github.com/Glad-Labs/poindexter/compare/v0.66.3...v0.66.4) (2026-06-03)
 
 
