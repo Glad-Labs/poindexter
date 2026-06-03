@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+## [0.66.0](https://github.com/Glad-Labs/poindexter/compare/v0.65.0...v0.66.0) (2026-06-03)
+
+
+### Features
+
+* **brain:** branch-drift deploy canary (glad-labs-stack[#942](https://github.com/Glad-Labs/poindexter/issues/942)) ([#999](https://github.com/Glad-Labs/poindexter/issues/999))
+* **docs:** hybrid CLAUDE.md drift automation — DB-count sync + migration narrative (closes [#988](https://github.com/Glad-Labs/poindexter/issues/988)) ([#1001](https://github.com/Glad-Labs/poindexter/issues/1001))
+
 ## [0.65.0](https://github.com/Glad-Labs/poindexter/compare/v0.64.4...v0.65.0) (2026-06-03)
 
 
