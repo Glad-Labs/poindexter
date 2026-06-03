@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## [0.70.8](https://github.com/Glad-Labs/poindexter/compare/v0.70.7...v0.70.8) (2026-06-03)
+
+
+### Bug Fixes
+
+* **analytics:** stop sync_cloudflare_analytics masking a dead page_views ingest
+
 ## [0.70.7](https://github.com/Glad-Labs/poindexter/compare/v0.70.6...v0.70.7) (2026-06-03)
 
 
