@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## [0.68.0](https://github.com/Glad-Labs/poindexter/compare/v0.67.0...v0.68.0) (2026-06-03)
+
+
+### Features
+
+* **obs:** HTTP RED metrics + fix broken disk-space alert (audit follow-up) ([#1018](https://github.com/Glad-Labs/poindexter/issues/1018))
+
 ## [0.67.0](https://github.com/Glad-Labs/poindexter/compare/v0.66.4...v0.67.0) (2026-06-03)
 
 
