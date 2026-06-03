@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## [0.69.4](https://github.com/Glad-Labs/poindexter/compare/v0.69.3...v0.69.4) (2026-06-03)
+
+
+### Bug Fixes
+
+* **metrics:** unambiguous published-post gauge — dashboard read archived (23) not published (91) (poindexter[#576](https://github.com/Glad-Labs/poindexter/issues/576)) ([#1033](https://github.com/Glad-Labs/poindexter/issues/1033))
+
 ## [0.69.3](https://github.com/Glad-Labs/poindexter/compare/v0.69.2...v0.69.3) (2026-06-03)
 
 
