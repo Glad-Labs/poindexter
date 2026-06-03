@@ -2,11 +2,19 @@
 
 ## Unreleased
 
+## [0.70.6](https://github.com/Glad-Labs/poindexter/compare/v0.70.5...v0.70.6) (2026-06-03)
+
+
+### Bug Fixes
+
+* raise MCP export read timeout to stop false-failure on slow rebuild (closes Glad-Labs/poindexter[#657](https://github.com/Glad-Labs/poindexter/issues/657)) ([#1061](https://github.com/Glad-Labs/poindexter/issues/1061))
+
 ## [0.70.5](https://github.com/Glad-Labs/poindexter/compare/v0.70.4...v0.70.5) (2026-06-03)
 
 
 ### Bug Fixes
 
+* **qa:** restore qa_gates counters + qa_pass_completed on graph_def path; add rail-skip-rate alert (poindexter[#553](https://github.com/Glad-Labs/poindexter/issues/553)) ([#1039](https://github.com/Glad-Labs/poindexter/issues/1039))
 * **qa:** thread preview_url to a qa.vision rail on the graph_def path (poindexter[#563](https://github.com/Glad-Labs/poindexter/issues/563)) ([#1049](https://github.com/Glad-Labs/poindexter/issues/1049))
 
 ## [0.70.4](https://github.com/Glad-Labs/poindexter/compare/v0.70.3...v0.70.4) (2026-06-03)
