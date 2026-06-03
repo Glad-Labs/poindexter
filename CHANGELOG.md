@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## [0.70.2](https://github.com/Glad-Labs/poindexter/compare/v0.70.1...v0.70.2) (2026-06-03)
+
+
+### Bug Fixes
+
+* **newsletter:** genericize name field placeholders (drop founder's name) ([#1044](https://github.com/Glad-Labs/poindexter/issues/1044))
+
 ## [0.70.1](https://github.com/Glad-Labs/poindexter/compare/v0.70.0...v0.70.1) (2026-06-03)
 
 
