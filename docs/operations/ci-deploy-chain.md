@@ -1,6 +1,6 @@
 # How Poindexter itself is tested and deployed
 
-**Last Updated:** 2026-05-27
+**Last Updated:** 2026-06-03
 
 > **What this doc is.** A transparency record of how Poindexter (the
 > project, not your self-host) is tested and shipped to gladlabs.io.
@@ -17,10 +17,13 @@
 ```
 Glad-Labs/poindexter (private GitHub, source of truth)
     │
-    ├─→ GitHub Actions (.github/workflows/ci.yml)
-    │       runs backend pytest + frontend tests + lint
-    │       + migrations smoke + link-rot CI
-    │       on every push to main
+    ├─→ GitHub Actions (several workflows — there is no single ci.yml)
+    │       required checks: unit-tests.yml (job test-backend,
+    │       backend pytest) + migrations-smoke.yml, on every PR +
+    │       push to main (expensive steps short-circuit on docs-only
+    │       changes — see "CI minutes / cost discipline" below)
+    │       non-required, paths-gated: playwright-e2e.yml (frontend
+    │       E2E), security.yml, grafana-panels-lint.yml
     │
     ├─→ Vercel (auto-deploy on push to main)
     │       └─→ www.gladlabs.io
@@ -96,8 +99,22 @@ decorators in `test_database_service.py` and
 
 ## Key files
 
-- `.github/workflows/ci.yml` — GitHub Actions pipeline, runs backend
-  pytest + frontend Jest on every push. No deploy step.
+- `.github/workflows/unit-tests.yml` — backend pytest, exposed as the
+  `test-backend` status check. One of the **two** branch-protection
+  required checks; a `detect-changes` step short-circuits the
+  expensive pytest steps on docs-only changes while still reporting
+  green (a required check must always report — see "CI minutes / cost
+  discipline" below). No deploy step.
+- `.github/workflows/migrations-smoke.yml` — applies every migration
+  against a clean Postgres + pgvector. The **other** branch-protection
+  required check; fires on every PR + push to main.
+- `.github/workflows/playwright-e2e.yml` — frontend E2E (Playwright),
+  `paths:`-gated to `web/public-site/**`. Non-required. The frontend
+  Jest unit run + JS lint are **hook-only**, not run in CI (see the
+  workflow header).
+- `.github/workflows/security.yml` / `grafana-panels-lint.yml` —
+  non-required scans: gitleaks / trivy / sbom + path-specific lints,
+  and the paths-gated Grafana panel lint, respectively.
 - `.github/workflows/sync-to-public-poindexter.yml` — auto-mirror
   from glad-labs-stack to poindexter on every push to main.
 - `scripts/sync-to-github.sh` — filter that runs inside the sync
@@ -118,8 +135,8 @@ decorators in `test_database_service.py` and
   `chore/regen-app-settings-doc` when the file drifts; the branch
   is force-pushed every run so the PR always reflects the latest
   regen. Per [poindexter#439](https://github.com/Glad-Labs/poindexter/issues/439).
-- `src/cofounder_agent/tests/` — Python unit tests (pytest), 8,400+
-  cases across 382 test files.
+- `src/cofounder_agent/tests/` — Python unit tests (pytest), 8,748
+  cases across ~516 test files.
 - `web/public-site/next.config.js` — has a `validateEnv` check that
   rejects localhost URLs in production. `SKIP_ENV_VALIDATION=true`
   bypasses for local dev.
@@ -158,6 +175,42 @@ bots, dependabot) multiplies fast. The rules that keep the bill down:
   suite is reliably green. **CodeQL** is moving to advanced setup
   (PR + weekly schedule, `paths-ignore` for docs/infra) to drop its
   per-push-to-main scan — tracked as the fast-follow to this sweep.
+
+### Coverage (#995)
+
+Coverage reuses the **existing** `test-backend` matrix in
+`unit-tests.yml` — we do **not** add a second test job or a parallel
+coverage workflow (that would duplicate the per-dir/`--forked` split and
+drift as test dirs are added). But it is **gated to the nightly schedule
+(`cron: 0 9 * * *`) + manual `workflow_dispatch` only** — NOT every PR.
+A job-level `COV` env var holds `--cov=cofounder_agent --cov-append
+--cov-report=` on those events and is **empty on push/PR**, so every
+pytest step appends `$COV`: on a PR that expands to nothing (lean ~8m
+run), on the nightly run it turns on coverage. The `Initialize coverage
+data` / `Coverage report` / `Upload coverage.xml artifact` steps are
+likewise gated to schedule/dispatch. **Why gated, not per-PR:**
+coverage instrumentation across the `--forked` split roughly _doubled_
+`test-backend` (8m → 17m). Your nightly agents open several backend PRs
+a day, so paying that on every PR would erode the CI-minutes win — a
+once-a-day trend line gives the signal without the per-PR tax.
+
+**Coverage is ADVISORY right now — it never fails the build.** There is
+deliberately **no `--cov-fail-under`** yet:
+
+- `test-backend` is a **required** branch-protection check. A blind
+  `--cov-fail-under` would block every PR before we even know the
+  current percentage.
+- The plan is a **ratchet, not a target**: read the baseline % from the
+  first few CI runs (the `Coverage report` step log / the `coverage-xml`
+  artifact), then set `--cov-fail-under=<baseline>` and bump it upward
+  over time as coverage improves. The number only ever goes up — a PR
+  that drops below the current floor fails; one that holds or improves
+  passes. This avoids gating on the long tail while still catching
+  regressions once a floor is set.
+
+Until the floor is set, the signal is the printed total % and the
+uploaded `coverage.xml` — "N tests pass" plus "X% of `cofounder_agent`
+is exercised", instead of just the test count.
 
 ## The public release repo is separate
 

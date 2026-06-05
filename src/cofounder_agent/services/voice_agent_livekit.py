@@ -81,6 +81,7 @@ from services.voice_agent import build_voice_pipeline_task
 from services.voice_pipecat import (
     mint_livekit_token as _shared_mint_livekit_token,
     resolve_livekit_creds as _shared_resolve_livekit_creds,
+    resolve_livekit_creds_async as _shared_resolve_livekit_creds_async,
 )
 
 logging.basicConfig(level=logging.INFO)
@@ -834,6 +835,15 @@ def _resolve_livekit_creds(site_config: Any | None = None) -> tuple[str, str, st
     return _shared_resolve_livekit_creds(site_config)
 
 
+async def _resolve_livekit_creds_async(
+    site_config: Any | None = None,
+) -> tuple[str, str, str]:
+    """Async, DB-first creds (#1000) — key/secret from app_settings, env
+    fallback. Used by ``run_bot`` (which has a loaded SiteConfig pool). Kept
+    as a module-level name so tests can patch it."""
+    return await _shared_resolve_livekit_creds_async(site_config)
+
+
 # ---------------------------------------------------------------------------
 # Proactive JWT refresh (#564)
 # ---------------------------------------------------------------------------
@@ -1043,6 +1053,67 @@ def _ensure_brain_on_path() -> None:
 
 
 _VALID_BRAIN_MODES = ("ollama", "claude-code")
+# Fallback when the DB-config brain mode is missing or invalid. A typo in
+# app_settings must keep the always-on voice line UP (warn + default), not
+# crash-loop it — see _resolve_brain_mode.
+_DEFAULT_BRAIN_MODE = "ollama"
+
+
+# Always-on service profiles (#1006 two-room split). Each profile maps a
+# ``--service`` invocation to the app_settings key namespace it reads for
+# its enabled-flag / room / identity, plus an optional pinned brain. The
+# two-room split runs ONE container per profile:
+#
+#   default      — the original poindexter room. Emma/GLM ops bot. Brain is
+#                  resolved from ``voice_agent_brain_mode`` at pipeline-build
+#                  time (``brain=None``) so the start_voice_call MCP tool can
+#                  still flip it mid-shift.
+#   claude-code  — the dev-on-the-go room. Brain is PINNED to ``claude-code``
+#                  (this container IS the dev brain — it must never silently
+#                  fall back to ollama if the global brain_mode changes), and
+#                  it reads its own ``voice_agent_claude_code_*`` namespace
+#                  (which already holds the session/host-brain keys).
+#
+# Keeping room/identity/enabled in the DB (not compose flags) preserves the
+# DB-first config posture: the operator turns the claude-code room on/off
+# from a phone via ``voice_agent_claude_code_enabled`` exactly like the
+# poindexter room's ``voice_agent_livekit_enabled``.
+_SERVICE_PROFILES: dict[str, dict[str, Any]] = {
+    "default": {
+        "enabled_key": "voice_agent_livekit_enabled",
+        "room_key": "voice_agent_room_name",
+        "room_default": "poindexter",
+        "identity_key": "voice_agent_identity",
+        "identity_default": "poindexter-bot",
+        "brain": None,  # resolve from voice_agent_brain_mode at build time
+    },
+    "claude-code": {
+        "enabled_key": "voice_agent_claude_code_enabled",
+        "room_key": "voice_agent_claude_code_room_name",
+        "room_default": "claude-code",
+        "identity_key": "voice_agent_claude_code_identity",
+        "identity_default": "claude-code-bot",
+        "brain": "claude-code",  # pinned — this container IS the dev brain
+    },
+}
+
+
+def _coerce_int(raw: Any, default: int) -> int:
+    """Coerce an app_settings string to int, falling back to ``default``.
+
+    Guards the auto-reset tunables (#1006): a blank or malformed
+    ``voice_agent_claude_code_session_{token_budget,max_age_seconds}`` value
+    must not take the surface offline — it logs and uses the documented
+    default instead.
+    """
+    try:
+        return int(str(raw).strip())
+    except (TypeError, ValueError):
+        log.warning(
+            "voice-agent: invalid int setting %r — using default %s (#1006)",
+            raw, default,
+        )
+        return default
 
 
 def _resolve_brain_mode(site_config: Any, override: str | None) -> str:
@@ -1051,40 +1122,50 @@ def _resolve_brain_mode(site_config: Any, override: str | None) -> str:
     Resolution order (Half B — runtime brain-mode toggle):
 
     1. ``override`` — the explicit ``--brain`` CLI flag or the ``brain``
-       kwarg passed to :func:`run_bot`. When set, wins outright. Lets
-       the operator force a specific mode for an ad-hoc invocation
-       without touching the DB.
-    2. ``site_config['voice_agent_brain_mode']`` — the canonical key
-       seeded by migration ``20260506_220613``. This is the surface the
-       ``start_voice_call`` MCP tool flips at runtime so the next
-       pipeline build picks up a different brain without bouncing the
-       always-on container.
-    3. ``site_config['voice_agent_brain']`` — the legacy key seeded by
-       ``20260505_135518``. Read second so older deployments that
-       explicitly set the legacy key keep working through the soft
-       transition; new operators only ever touch the ``_mode`` key.
-    4. ``"ollama"`` — the documented default.
+       kwarg passed to :func:`run_bot`. When set, wins outright. An
+       invalid override is a caller bug and raises ``SystemExit``.
+    2. ``site_config['voice_agent_brain_mode']`` — the canonical (and
+       now only) DB key. This is the surface the ``start_voice_call``
+       MCP tool flips at runtime so the next pipeline build picks up a
+       different brain without bouncing the always-on container.
+    3. :data:`_DEFAULT_BRAIN_MODE` — the documented default, used when
+       the DB key is empty OR holds an invalid value.
 
-    Validates the result against :data:`_VALID_BRAIN_MODES` and raises
-    ``SystemExit`` (no silent fallback) on an unknown value, per
-    ``feedback_no_silent_defaults``. Whitespace and casing are
-    normalised before validation so a stray space in app_settings
-    doesn't take the surface offline.
+    The DB value is operator-editable, so an invalid one (a typo) is
+    logged loudly and falls back to the default rather than crashing:
+    a bad app_settings value must never crash-loop the always-on voice
+    line (a fat-fingered value did exactly that on 2026-06-04). The
+    legacy ``voice_agent_brain`` fallback key was retired here.
+    Whitespace and casing are normalised.
     """
+    # An explicit override (the --brain CLI flag / the brain kwarg passed by
+    # the start_voice_call MCP tool) is a deliberate per-invocation choice, so
+    # an invalid one is a caller bug — surface it loudly rather than silently
+    # picking something else.
     if override is not None:
-        candidate = override
-    else:
-        candidate = (
-            site_config.get("voice_agent_brain_mode", None)
-            or site_config.get("voice_agent_brain", None)
-            or "ollama"
-        )
-    candidate = str(candidate).strip().lower()
+        candidate = str(override).strip().lower()
+        if candidate not in _VALID_BRAIN_MODES:
+            raise SystemExit(
+                f"voice brain override={candidate!r} is invalid. "
+                f"Valid values: {', '.join(_VALID_BRAIN_MODES)}.",
+            )
+        return candidate
+
+    # DB-config path (the always-on --service container). This value is
+    # operator-editable, so a typo must NOT crash-loop the voice line — a
+    # fat-fingered ``voice_agent_brain_mode`` (set to the room name) took the
+    # bot down on a restart loop 2026-06-04. Warn loudly and fall back to the
+    # documented default so the surface stays up.
+    candidate = str(site_config.get("voice_agent_brain_mode", "") or "").strip().lower()
+    if not candidate:
+        return _DEFAULT_BRAIN_MODE
     if candidate not in _VALID_BRAIN_MODES:
-        raise SystemExit(
-            f"voice_agent_brain_mode={candidate!r} is invalid. "
-            f"Valid values: {', '.join(_VALID_BRAIN_MODES)}.",
+        log.error(
+            "voice_agent_brain_mode=%r is invalid (valid: %s) — falling back to "
+            "%r so the voice line stays up. Fix the app_settings value.",
+            candidate, ", ".join(_VALID_BRAIN_MODES), _DEFAULT_BRAIN_MODE,
         )
+        return _DEFAULT_BRAIN_MODE
     return candidate
 
 
@@ -1132,7 +1213,8 @@ async def run_bot(
     try:
         _bootstrap_cfg = SiteConfig()
         await _bootstrap_cfg.load(_bootstrap_pool)
-        url, key, secret = _resolve_livekit_creds(_bootstrap_cfg)
+        # DB-first (#1000): key/secret from app_settings, env fallback.
+        url, key, secret = await _resolve_livekit_creds_async(_bootstrap_cfg)
     finally:
         await _bootstrap_pool.close()
 
@@ -1200,17 +1282,104 @@ async def run_bot(
             log.warning("Pyroscope setup failed (livekit): %s", e)
 
         if resolved_brain == "claude-code":
+            import uuid as _uuid
+
+            from services.admin_db import AdminDatabase
             from services.voice_agent_claude_code import ClaudeCodeBridgeLLMService
 
             extra = os.environ.get("CLAUDE_BOT_EXTRA_ARGS", "").split()
-            sess = os.environ.get("CLAUDE_BOT_SESSION_ID", "").strip() or None
+
+            # Resolve the pinned session id (#1006). Precedence:
+            #   env CLAUDE_BOT_SESSION_ID (operator override, kept working)
+            #   > app_settings.voice_agent_claude_code_session_id (persisted
+            #     across restarts; '' counts as unset)
+            #   > a fresh uuid4.
+            # When the id did NOT come from a non-empty app_settings value we
+            # persist the resolved id back so the next container boot reuses
+            # the same on-disk claude session and keeps its context.
+            env_sess = os.environ.get("CLAUDE_BOT_SESSION_ID", "").strip()
+            stored_sess = (site_config.get("voice_agent_claude_code_session_id", "") or "").strip()
+            admin_db = AdminDatabase(pool)
+
+            async def _persist_session_id(new_id: str) -> None:
+                await admin_db.set_setting(
+                    "voice_agent_claude_code_session_id",
+                    new_id,
+                    category="voice",
+                    description=(
+                        "Pinned claude -p voice session for the always-on "
+                        "claude-code room (#1006)"
+                    ),
+                )
+
+            if env_sess:
+                sess = env_sess
+                persist_resolved = True  # env override — persist so it pins
+            elif stored_sess:
+                sess = stored_sess
+                persist_resolved = False  # already the stored value
+            else:
+                sess = str(_uuid.uuid4())
+                persist_resolved = True  # fresh id — persist it
+
+            if persist_resolved:
+                await _persist_session_id(sess)
+
+            # Auto-reset config (#1006) — token budget + max age, DB-driven
+            # with sane defaults and a guard against malformed values.
+            token_budget = _coerce_int(
+                site_config.get("voice_agent_claude_code_session_token_budget", "200000"),
+                200000,
+            )
+            max_age_seconds = _coerce_int(
+                site_config.get("voice_agent_claude_code_session_max_age_seconds", "14400"),
+                14400,
+            )
+
+            # Host-brain mode (#1006): when a daemon URL is configured the turn
+            # runs on the HOST (full repo + git + write + all MCP) and this
+            # read-only container only does audio. Unset => local subprocess.
+            host_brain_url = str(
+                site_config.get("voice_agent_claude_code_host_brain_url", "") or "",
+            ).strip()
+            # Only fetch the (secret) token when host mode is actually on —
+            # the get_secret round-trip is a per-restart DB hit we skip in the
+            # common local-mode case.
+            host_brain_token = ""
+            if host_brain_url:
+                host_brain_token = (
+                    await site_config.get_secret(
+                        "voice_agent_claude_code_host_brain_token", "",
+                    )
+                    or ""
+                ).strip()
+                if not host_brain_token:
+                    # Fail loud (no silent default): the daemon requires a
+                    # bearer token, so a URL with no token would 401 every turn.
+                    log.warning(
+                        "voice-agent: host_brain_url is set but "
+                        "voice_agent_claude_code_host_brain_token is empty — the "
+                        "host daemon will reject every turn with 401 (#1006).",
+                    )
+
             llm_service = ClaudeCodeBridgeLLMService(
                 cwd=project_dir or os.getcwd(),
                 extra_args=extra or None,
                 session_id=sess,
+                token_budget=token_budget,
+                max_age_seconds=max_age_seconds,
+                persist_session_id=_persist_session_id,
+                host_brain_url=host_brain_url or None,
+                host_brain_token=host_brain_token or None,
             )
-            if sess:
-                log.info("Resuming Claude session_id=%s (preserves prior turns)", sess)
+            log.info(
+                "Pinned Claude session_id=%s (source=%s, token_budget=%s, "
+                "max_age_seconds=%s, brain=%s) — preserves prior turns + auto-resets",
+                sess,
+                "env" if env_sess else ("app_settings" if stored_sess else "generated"),
+                token_budget, max_age_seconds,
+                "host" if host_brain_url else "container",
+            )
             # The Claude bridge ignores Pipecat-side tools (it has its
             # own MCP harness); we also override the system prompt so
             # we don't double-prompt Claude with Emma's local-LLM
@@ -1227,6 +1396,13 @@ async def run_bot(
                     "file, run a command, push a PR) summarise the "
                     "outcome in one sentence rather than narrating the "
                     "steps."
+                ),
+                # Let the dev (claude-code) room run a distinct Kokoro
+                # voice from the public poindexter room. Empty = fall
+                # back to the shared ``voice_agent_tts_voice`` so this
+                # is a no-op until an operator sets the override.
+                tts_voice_override=site_config.get(
+                    "voice_agent_claude_code_tts_voice", "",
                 ),
             )
         else:
@@ -1282,64 +1458,80 @@ def _print_client_token(room: str, identity: str) -> None:
 # ---------------------------------------------------------------------------
 
 
-async def run_service() -> int:
-    """Start the always-on LiveKit voice bot.
+async def run_service(profile: str = "default") -> int:
+    """Start the always-on LiveKit voice bot for one room ``profile``.
 
-    Reads room + identity + enabled flag from ``app_settings``; the
-    brain mode is intentionally NOT read here — it's resolved inside
-    :func:`run_bot` at pipeline-build time so the
-    ``start_voice_call`` MCP tool can flip it mid-shift without
-    bouncing the container (Half B runtime toggle).
+    The two-room split (#1006) runs one container per profile (see
+    :data:`_SERVICE_PROFILES`):
 
-    Settings read here:
-      - ``voice_agent_livekit_enabled`` — if false/0/no/off, exit 0 immediately
-      - ``voice_agent_room_name``      — LiveKit room to join
-      - ``voice_agent_identity``       — bot identity in the room
+      - ``default``     — the poindexter room. Brain resolved from
+        ``voice_agent_brain_mode`` inside :func:`run_bot` at
+        pipeline-build time so the ``start_voice_call`` MCP tool can flip
+        it mid-shift without bouncing the container (Half B runtime
+        toggle); ``brain`` stays ``None`` here.
+      - ``claude-code`` — the dev-on-the-go room. Brain is PINNED to
+        ``claude-code`` so a change to the global ``voice_agent_brain_mode``
+        (e.g. the poindexter room flipping to ollama) can never silently
+        turn this container into an ollama bot.
 
-    Settings read inside ``run_bot`` (per pipeline build):
-      - ``voice_agent_brain_mode`` (then ``voice_agent_brain`` legacy)
+    Settings read here (keys vary by profile — the ``claude-code`` profile
+    reads its own ``voice_agent_claude_code_*`` namespace):
+      - enabled flag — if false/0/no/off, exit 0 immediately so docker's
+        ``unless-stopped`` policy leaves us stopped without crash-looping
+      - room name    — LiveKit room to join
+      - identity     — bot identity in the room
 
     Returns the desired process exit code.
     """
+    spec = _SERVICE_PROFILES.get(profile)
+    if spec is None:
+        # No silent fallback to the default profile — a typo'd profile in
+        # the container command must fail loud (feedback_no_silent_defaults).
+        raise SystemExit(
+            f"--service-profile={profile!r} is invalid. "
+            f"Valid values: {', '.join(sorted(_SERVICE_PROFILES))}.",
+        )
+
     _ensure_brain_on_path()
     import asyncpg
     from brain.bootstrap import require_database_url
 
     from services.site_config import SiteConfig
 
-    dsn = require_database_url(source="voice_agent_livekit_service")
+    dsn = require_database_url(source=f"voice_agent_livekit_service[{profile}]")
     pool = await asyncpg.create_pool(dsn, min_size=1, max_size=2)
     try:
         site_config = SiteConfig()
         await site_config.load(pool)
 
         enabled = str(
-            site_config.get("voice_agent_livekit_enabled", "true"),
+            site_config.get(spec["enabled_key"], "true"),
         ).strip().lower()
         if enabled in {"false", "0", "no", "off"}:
             log.info(
-                "voice_agent_livekit_enabled=%s — surface disabled, "
-                "exiting 0 so docker leaves us stopped under unless-stopped.",
-                enabled,
+                "%s=%s — voice room %r disabled, exiting 0 so docker leaves "
+                "us stopped under unless-stopped.",
+                spec["enabled_key"], enabled, profile,
             )
             return 0
 
         room = str(
-            site_config.get("voice_agent_room_name", "poindexter"),
-        ).strip() or "poindexter"
+            site_config.get(spec["room_key"], spec["room_default"]),
+        ).strip() or spec["room_default"]
         identity = str(
-            site_config.get("voice_agent_identity", "poindexter-bot"),
-        ).strip() or "poindexter-bot"
+            site_config.get(spec["identity_key"], spec["identity_default"]),
+        ).strip() or spec["identity_default"]
     finally:
         # ``run_bot`` opens its own pool (it needs the lifecycle to
         # mirror the Pipecat task), so close this one and avoid double
         # use.
         await pool.close()
 
-    # brain=None signals "resolve from app_settings each pipeline build".
-    # Validation lives in `_resolve_brain_mode` and still raises SystemExit
-    # on an invalid value, so the loud-fail posture is preserved.
-    await run_bot(room, identity, brain=None)
+    # ``brain`` per profile: None ("default") = resolve from app_settings
+    # each pipeline build; "claude-code" = pinned. Either way validation
+    # lives in `_resolve_brain_mode`, which raises SystemExit on an invalid
+    # value, so the loud-fail posture is preserved.
+    await run_bot(room, identity, brain=spec["brain"])
     return 0
 
 
@@ -1352,8 +1544,18 @@ def main() -> None:
         help=(
             "Run as the always-on container daemon (#383). Reads room, "
             "identity, brain, and enabled-flag from app_settings; ignores "
-            "--room/--identity/--brain. Exits 0 if voice_agent_livekit_"
-            "enabled is false."
+            "--room/--identity/--brain. Exits 0 if the profile's enabled "
+            "flag is false. Pair with --service-profile to pick the room."
+        ),
+    )
+    parser.add_argument(
+        "--service-profile", default="default", choices=sorted(_SERVICE_PROFILES),
+        help=(
+            "Which always-on room profile to run under --service (#1006 "
+            "two-room split). 'default' = the poindexter room (brain from "
+            "voice_agent_brain_mode); 'claude-code' = the dev-on-the-go room "
+            "(brain pinned to claude-code, reads the voice_agent_claude_code_* "
+            "key namespace). Ignored without --service. Default: default."
         ),
     )
     parser.add_argument(
@@ -1404,7 +1606,7 @@ def main() -> None:
 
     if args.service:
         try:
-            rc = asyncio.run(run_service())
+            rc = asyncio.run(run_service(profile=args.service_profile))
         except KeyboardInterrupt:
             rc = 0
         sys.exit(rc)

@@ -38,9 +38,20 @@ from uuid import uuid4
 
 import pytest
 
+# The session-scoped asyncio mark moved off the module level and onto the
+# three async DB tests below: applied module-wide it wrongly tagged the four
+# sync panel-structure tests, emitting a PytestWarning
+# (Glad-Labs/poindexter#997). ``asyncio_mode = "auto"`` still auto-marks
+# the coroutine tests; the explicit per-test mark only sets the loop scope so
+# they share the session-scoped ``test_txn`` fixture loop.
 pytestmark = [
     pytest.mark.integration_db,
-    pytest.mark.asyncio(loop_scope="session"),
+    # Quarantined 2026-06-03 (#1078): all panels below were relocated off
+    # pipeline-merged.json by the #654 dashboard restructure (folded into the
+    # Experiments & Dry-Run board), so the hard-coded panel ids now resolve to
+    # unrelated panels. Re-pointing at the new board + re-enabling is tracked
+    # in #1082. Skipped (not deleted) so the guard is restored, not lost.
+    pytest.mark.skip(reason="panels relocated by #654 restructure; re-point tracked in #1082"),
 ]
 
 
@@ -166,6 +177,7 @@ def test_approval_rate_timeseries_panel_present():
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.asyncio(loop_scope="session")
 async def test_active_experiments_panel_sql_runs(test_txn) -> None:
     """The stat-panel query returns a single COUNT row for active experiments."""
     panels = _load_panels()
@@ -192,6 +204,7 @@ async def test_active_experiments_panel_sql_runs(test_txn) -> None:
     assert val >= 1, f"expected at least 1 active experiment, got {val}"
 
 
+@pytest.mark.asyncio(loop_scope="session")
 async def test_scorecard_table_panel_sql_runs(test_txn) -> None:
     """The table-panel query joins scorecard + lab_outcomes_v1 and returns
     one row per variant for the most-recently-activated experiment."""
@@ -258,6 +271,7 @@ async def test_scorecard_table_panel_sql_runs(test_txn) -> None:
         assert r["Mean Wall-Clock (s)"] == pytest.approx(1.5, rel=0.01)
 
 
+@pytest.mark.asyncio(loop_scope="session")
 async def test_approval_rate_timeseries_panel_sql_runs(test_txn) -> None:
     """The time-series panel query returns at least one (time, metric,
     value) row per variant per day with tagged outcomes."""

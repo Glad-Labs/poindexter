@@ -14,11 +14,11 @@ from __future__ import annotations
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
-from services.stages.generate_content import (
+from modules.content.stages.generate_content import (
     GenerateContentStage,
     _extract_caller_research,
     _self_review_enabled,
@@ -151,7 +151,7 @@ def _patch_everything():
     """Returns a tuple of patch context managers wrapping every external dep."""
     return [
         patch(
-            "services.ai_content_generator.get_content_generator",
+            "modules.content.ai_content_generator.get_content_generator",
             return_value=SimpleNamespace(
                 _internal_links_cache=[
                     '- "Real Post" -> https://www.gladlabs.io/posts/real-slug'
@@ -193,7 +193,6 @@ def _patch_everything():
               SimpleNamespace(lock=_no_gpu_lock)),
         patch("services.research_service.ResearchService",
               return_value=SimpleNamespace(build_context=AsyncMock(return_value="auto research"))),
-        patch("services.audit_log.audit_log_bg", MagicMock()),
     ]
 
 
@@ -310,7 +309,7 @@ class TestGenerateContentStageExecute:
         try:
             # Replace the generator so it returns empty content
             with patch(
-                "services.ai_content_generator.get_content_generator",
+                "modules.content.ai_content_generator.get_content_generator",
                 return_value=SimpleNamespace(
                     _internal_links_cache=[],
                     generate_blog_post=AsyncMock(return_value=("", "model", {})),

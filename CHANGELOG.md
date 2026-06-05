@@ -2,6 +2,78 @@
 
 ## Unreleased
 
+## [0.72.0](https://github.com/Glad-Labs/poindexter/compare/v0.71.0...v0.72.0) (2026-06-05)
+
+
+### Features
+
+* **#673:** add cross-signal page-view capture liveness alert ([#1145](https://github.com/Glad-Labs/poindexter/issues/1145))
+* **platform:** construct + bind the Platform handle at boot (Wave 3b-i, [#667](https://github.com/Glad-Labs/poindexter/issues/667)) ([#1134](https://github.com/Glad-Labs/poindexter/issues/1134))
+* **platform:** expand ConfigCapability with typed getters (Wave 3e-0, [#667](https://github.com/Glad-Labs/poindexter/issues/667)) ([#1141](https://github.com/Glad-Labs/poindexter/issues/1141))
+* **platform:** migrate clean stage dispatch onto the handle (Wave 3d-i, [#667](https://github.com/Glad-Labs/poindexter/issues/667)) ([#1140](https://github.com/Glad-Labs/poindexter/issues/1140))
+* **platform:** migrate clean-stage config reads onto the handle (Wave 3e-1, [#667](https://github.com/Glad-Labs/poindexter/issues/667)) ([#1147](https://github.com/Glad-Labs/poindexter/issues/1147))
+* **platform:** migrate content's audit sites onto the handle (Wave 3c, [#667](https://github.com/Glad-Labs/poindexter/issues/667)) ([#1135](https://github.com/Glad-Labs/poindexter/issues/1135))
+* **platform:** migrate multi_model_qa audit onto the handle (Wave 3c-ii, [#667](https://github.com/Glad-Labs/poindexter/issues/667)) ([#1137](https://github.com/Glad-Labs/poindexter/issues/1137))
+* **platform:** migrate qa.aggregate config reads onto the handle (Wave 3e-2, [#667](https://github.com/Glad-Labs/poindexter/issues/667)) ([#1156](https://github.com/Glad-Labs/poindexter/issues/1156))
+* **platform:** module&lt;-&gt;platform binding contract (Wave 2 contract, [#667](https://github.com/Glad-Labs/poindexter/issues/667)) ([#1132](https://github.com/Glad-Labs/poindexter/issues/1132))
+* **platform:** Platform handle — contract + concrete impls (Seam 1, Waves 0–1, [#667](https://github.com/Glad-Labs/poindexter/issues/667)) ([#1130](https://github.com/Glad-Labs/poindexter/issues/1130))
+* **voice:** host bridge resolves LiveKit creds DB-first ([#1000](https://github.com/Glad-Labs/poindexter/issues/1000)) ([#1148](https://github.com/Glad-Labs/poindexter/issues/1148))
+* **voice:** warm Speaches STT/TTS sidecar — kill the ~12s cold-start ([#1088](https://github.com/Glad-Labs/poindexter/issues/1088)) ([#1138](https://github.com/Glad-Labs/poindexter/issues/1138))
+
+
+### Bug Fixes
+
+* **#671:** add page-view beacon Worker origin to CSP connect-src ([#1142](https://github.com/Glad-Labs/poindexter/issues/1142))
+* **#671:** send page-view beacon as text/plain to avoid CORS preflight ([#1143](https://github.com/Glad-Labs/poindexter/issues/1143))
+* key branch-drift dedup on local HEAD only (closes Glad-Labs/poindexter[#1105](https://github.com/Glad-Labs/poindexter/issues/1105)) ([#1119](https://github.com/Glad-Labs/poindexter/issues/1119))
+* **seo:** retire de-published post exports so takedowns return a true 404 ([#1146](https://github.com/Glad-Labs/poindexter/issues/1146)) ([#1155](https://github.com/Glad-Labs/poindexter/issues/1155))
+* **seo:** stop robots.txt blocking /_next/ render assets; fix privacy redirects ([#1144](https://github.com/Glad-Labs/poindexter/issues/1144))
+* **sync:** rewrite pass now covers .ps1 — delegate to guard's _is_text_file
+* **voice:** access VALID_VOICES from class, not module ([#1153](https://github.com/Glad-Labs/poindexter/issues/1153)) ([#1157](https://github.com/Glad-Labs/poindexter/issues/1157))
+* **voice:** pass Kokoro voice through Speaches TTS, not OpenAI catalog ([#1088](https://github.com/Glad-Labs/poindexter/issues/1088)) ([#1153](https://github.com/Glad-Labs/poindexter/issues/1153))
+* **voice:** spawn host-brain claude with CREATE_NO_WINDOW — no popup per turn ([#1006](https://github.com/Glad-Labs/poindexter/issues/1006)) ([#1139](https://github.com/Glad-Labs/poindexter/issues/1139))
+* **voice:** unique LiveKit identity per device so phone + PC don't collide ([#1006](https://github.com/Glad-Labs/poindexter/issues/1006)) ([#1125](https://github.com/Glad-Labs/poindexter/issues/1125))
+
+## [0.71.0](https://github.com/Glad-Labs/poindexter/compare/v0.70.8...v0.71.0) (2026-06-04)
+
+
+### Features
+
+* **brain:** fall back to iCUE PSU tap when HWiNFO drops + graduated watchdog
+* **brain:** iCUE corsair_csv feed-freshness watchdog ([#868](https://github.com/Glad-Labs/poindexter/issues/868)) + fix brain Dockerfile to ship psu_power/corsair_feed_probe (latent crashloop)
+* **edge:** shared CDN bot-challenge guard across verify / check_links / revalidation ([#1096](https://github.com/Glad-Labs/poindexter/issues/1096))
+* **grafana:** add HWiNFO/AIDA64 sensor panels (temps/fans/per-core power/PSU/voltages) to Hardware & Power board
+* **modules:** Module v1 Phase 5 — presence-based visibility sync ([#1109](https://github.com/Glad-Labs/poindexter/issues/1109))
+* **qa:** reimplement guardrails rails natively, drop guardrails-ai dep ([#996](https://github.com/Glad-Labs/poindexter/issues/996)) ([#1079](https://github.com/Glad-Labs/poindexter/issues/1079))
+* **voice:** /voice/join?room= routing for the two-room split ([#1006](https://github.com/Glad-Labs/poindexter/issues/1006)) ([#1097](https://github.com/Glad-Labs/poindexter/issues/1097))
+* **voice:** claude-code room container + DB-driven service profiles ([#1006](https://github.com/Glad-Labs/poindexter/issues/1006)) ([#1098](https://github.com/Glad-Labs/poindexter/issues/1098))
+* **voice:** DB-driven pinned + auto-resetting claude-code voice session ([#1006](https://github.com/Glad-Labs/poindexter/issues/1006)) ([#1085](https://github.com/Glad-Labs/poindexter/issues/1085))
+* **voice:** deprecate in-container claude-code mode; host-brain is the path ([#1006](https://github.com/Glad-Labs/poindexter/issues/1006)) ([#1102](https://github.com/Glad-Labs/poindexter/issues/1102))
+* **voice:** durable host-brain daemon — hidden self-restarting task ([#1006](https://github.com/Glad-Labs/poindexter/issues/1006)) ([#1101](https://github.com/Glad-Labs/poindexter/issues/1101))
+* **voice:** host-side brain — full dev-on-the-go for the voice room ([#1006](https://github.com/Glad-Labs/poindexter/issues/1006)) ([#1093](https://github.com/Glad-Labs/poindexter/issues/1093))
+* **voice:** move the claude-code voice transcript from Telegram to Discord ([#1006](https://github.com/Glad-Labs/poindexter/issues/1006)) ([#1108](https://github.com/Glad-Labs/poindexter/issues/1108))
+* **voice:** per-room TTS voice override for the claude-code room ([#1006](https://github.com/Glad-Labs/poindexter/issues/1006)) ([#1107](https://github.com/Glad-Labs/poindexter/issues/1107))
+* **voice:** read LiveKit key/secret from app_settings, env fallback ([#1000](https://github.com/Glad-Labs/poindexter/issues/1000)) ([#1103](https://github.com/Glad-Labs/poindexter/issues/1103))
+* **web:** time-based ISR backstop (1h) on canonical index routes ([#1100](https://github.com/Glad-Labs/poindexter/issues/1100))
+
+
+### Bug Fixes
+
+* **analytics:** CF AE query must ORDER BY the alias, not the raw timestamp col ([#1074](https://github.com/Glad-Labs/poindexter/issues/1074))
+* **analytics:** point the page-views beacon + sync at the analytics_events AE dataset
+* **analytics:** reset page_views.id sequence past max(id) (poindexter[#555](https://github.com/Glad-Labs/poindexter/issues/555)) ([#1076](https://github.com/Glad-Labs/poindexter/issues/1076))
+* **brain:** widen iCUE PSU fallback window to 90m to match hourly tap cadence
+* **ci:** green the public mirror — strip playwright-e2e, make repo-scrub substitution-proof ([#1084](https://github.com/Glad-Labs/poindexter/issues/1084))
+* **ci:** tolerate pytest exit-5 on the modules step (empty on the public mirror) ([#1086](https://github.com/Glad-Labs/poindexter/issues/1086))
+* **deps:** bump aiohttp to 3.14.0 (untrusted-data deserialization CVE) ([#1091](https://github.com/Glad-Labs/poindexter/issues/1091))
+* **exporter:** stop :9835 port stacking + capture full HWiNFO/AIDA sensors
+* **publish:** ISR-revalidate on the promote-existing-approved path ([#1099](https://github.com/Glad-Labs/poindexter/issues/1099))
+* **sdxl:** self-heal degraded state so a Postgres boot race can't latch forever ([#1110](https://github.com/Glad-Labs/poindexter/issues/1110))
+* **tests:** set torch stub __spec__ to prevent find_spec ValueError cascade ([#1116](https://github.com/Glad-Labs/poindexter/issues/1116))
+* **verify:** don't page critical on a Cloudflare bot-challenge (edge ≠ outage) ([#1094](https://github.com/Glad-Labs/poindexter/issues/1094))
+* **voice:** create pinned session on --resume "no conversation found" ([#1006](https://github.com/Glad-Labs/poindexter/issues/1006)) ([#1090](https://github.com/Glad-Labs/poindexter/issues/1090))
+* **voice:** resilient brain-mode + secrets in lean image; drop legacy key ([#1006](https://github.com/Glad-Labs/poindexter/issues/1006)) ([#1095](https://github.com/Glad-Labs/poindexter/issues/1095))
+
 ## [0.70.8](https://github.com/Glad-Labs/poindexter/compare/v0.70.7...v0.70.8) (2026-06-03)
 
 

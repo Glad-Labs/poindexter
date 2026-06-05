@@ -117,6 +117,15 @@ main.add_command(reject_publish_command)
 main.add_command(list_pending_publish_command)
 main.add_command(show_pending_publish_command)
 
+# Module-contributed CLI groups (Module v1 Phase 5). Each registered module
+# mounts its own subcommands via register_cli, so a private module's CLI
+# travels with its package — there is no module-specific line to strip from
+# this shared bootstrap on the public mirror.
+from plugins.registry import get_modules  # noqa: E402 — after the static groups
+
+for _module in get_modules():
+    _module.register_cli(main)
+
 
 if __name__ == "__main__":
     main()

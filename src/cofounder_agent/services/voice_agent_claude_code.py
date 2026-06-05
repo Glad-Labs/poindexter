@@ -55,8 +55,9 @@ import json
 import logging
 import os
 import re
+import time
 import uuid as _uuid
-from typing import Any
+from typing import Any, Callable
 
 logger = logging.getLogger(__name__)
 
@@ -121,6 +122,13 @@ except ImportError as _exc:  # noqa: BLE001
 _TURN_TIMEOUT_SECONDS = 90.0
 
 
+# Host-brain mode (#1006): the in-container HTTP call to the host daemon must
+# outlast the daemon's own per-turn subprocess timeout, so it never pre-empts a
+# turn the daemon is still running. Keep comfortably above the daemon's
+# VOICE_BRAIN_TIMEOUT (default 120s).
+_HOST_BRAIN_HTTP_TIMEOUT = 180.0
+
+
 # Matches claude CLI's stderr when --session-id targets a UUID whose
 # JSONL already exists on disk: "Error: Session ID <uuid> is already in
 # use." Whatever spawned the session (pipecat warmup probe, healthcheck,
@@ -128,6 +136,30 @@ _TURN_TIMEOUT_SECONDS = 90.0
 # first audio turn — at this point claude refuses --session-id but
 # happily accepts --resume on the same UUID. See poindexter#431.
 _SESSION_ALREADY_IN_USE = re.compile(r"already in use", re.IGNORECASE)
+
+
+# The mirror of #431: claude's stderr when --resume targets a UUID that has
+# no JSONL on disk — "No conversation found with session ID: <uuid>". This
+# happens on the FIRST deploy of a pinned session (run_bot mints + persists a
+# fresh UUID, then asks the service to --resume it before it's been created),
+# and whenever a previously-pinned session's on-disk JSONL gets cleaned up
+# (claude prunes ~/.claude/projects/ by cleanupPeriodDays). In both cases the
+# fix is the same: create the session with that same id (flip --resume ->
+# --session-id) and keep the pinned id stable. See #1006.
+_NO_CONVERSATION_FOUND = re.compile(
+    r"no conversation found", re.IGNORECASE,
+)
+
+
+# Manual session-rotation phrases the operator can speak to start a fresh
+# claude -p session mid-call (#1006). Matched against the user turn at the
+# top of the turn handler so the rest of that same turn lands in the new
+# session. Kept liberal: "start fresh", "new session", and
+# "reset (the) session/conversation".
+_MANUAL_RESET_PHRASE = re.compile(
+    r"^\s*(start fresh|new session|reset (the )?(session|conversation))\b",
+    re.IGNORECASE,
+)
 
 
 class ClaudeCodeBridgeLLMService(LLMService):
@@ -149,6 +181,12 @@ class ClaudeCodeBridgeLLMService(LLMService):
         session_id: str | None = None,
         permission_mode: str = "dontAsk",
         extra_args: list[str] | None = None,
+        token_budget: int | None = None,
+        max_age_seconds: int | None = None,
+        persist_session_id: "Callable[[str], Any] | None" = None,
+        monotonic: "Callable[[], float]" = time.monotonic,
+        host_brain_url: str | None = None,
+        host_brain_token: str | None = None,
         **kwargs,
     ):
         """
@@ -165,6 +203,24 @@ class ClaudeCodeBridgeLLMService(LLMService):
                 prompting the operator (who isn't watching a terminal).
             extra_args: Additional CLI flags appended to every invocation.
                 Example: ``["--allowed-tools", "Read,Bash,Edit"]``.
+            token_budget: Rotate the pinned session once cumulative
+                input+output tokens exceed this. ``None`` disables the
+                token-based rotation (#1006).
+            max_age_seconds: Rotate the pinned session once it's older
+                than this many seconds. ``None`` disables the age-based
+                rotation (#1006).
+            persist_session_id: Async callable invoked with the freshly
+                minted UUID whenever the session rotates, so the new
+                pinned id survives a container restart. ``None`` = don't
+                persist (e.g. tests, ad-hoc invocations). (#1006)
+            monotonic: Injectable monotonic clock. Defaults to
+                :func:`time.monotonic`; tests pass a fake for
+                deterministic age-trip assertions (#1006).
+            host_brain_url: If set, run each turn on the HOST via this daemon
+                URL (full repo + git + write + all MCP) instead of locally in
+                this read-only container — the container then only does audio.
+                Unset => local subprocess (back-compat) (#1006).
+            host_brain_token: Bearer token for the host-brain daemon.
         """
         super().__init__(**kwargs)
         self._cwd = cwd or os.getcwd()
@@ -184,10 +240,51 @@ class ClaudeCodeBridgeLLMService(LLMService):
             self._resumed = False
         self._permission_mode = permission_mode
         self._extra_args = list(extra_args or [])
+        # Host-brain mode (#1006): when a daemon URL is configured the turn is
+        # executed by `claude -p` on the HOST (full repo + git + write + all
+        # MCP) instead of locally in this read-only container; the container
+        # only shuttles audio<->transcript. Unset => local subprocess.
+        self._host_brain_url = (host_brain_url or "").strip() or None
+        self._host_brain_token = host_brain_token or None
+        # Auto-reset config (#1006). The session rotates when it ages out,
+        # burns through its token budget, or the operator says a manual
+        # phrase — see _maybe_reset.
+        self._token_budget = token_budget
+        self._max_age_seconds = max_age_seconds
+        self._persist_session_id = persist_session_id
+        self._monotonic = monotonic
+        self._session_started = monotonic()
+        self._cumulative_tokens = 0
         logger.info(
-            "ClaudeCodeBridgeLLMService init session_id=%s resumed=%s cwd=%s permission=%s",
+            "ClaudeCodeBridgeLLMService init session_id=%s resumed=%s cwd=%s "
+            "permission=%s token_budget=%s max_age_seconds=%s",
             self._session_id, self._resumed, self._cwd, self._permission_mode,
+            self._token_budget, self._max_age_seconds,
         )
+        if self._host_brain_url:
+            logger.info(
+                "ClaudeCodeBridgeLLMService HOST-BRAIN mode: turns execute on "
+                "the host via %s (container does audio only) (#1006)",
+                self._host_brain_url,
+            )
+        else:
+            # Container-mode (in-container ``claude -p``) is a DEPRECATED,
+            # degraded fallback (#1006). It runs read-only inside the voice
+            # container (``/app`` is ``:ro``, no .git/toolchain, and the
+            # container has no ``~/.claude.json`` so the CLI may not even
+            # start) — useless for actual coding. The supported path is
+            # host-brain: set ``voice_agent_claude_code_host_brain_url`` so
+            # turns run on the host with full repo/git/write/MCP. We keep this
+            # fallback only as graceful degradation when the host daemon is
+            # unreachable (it can still read + talk), and warn loudly so a
+            # missing host_brain_url doesn't pass silently.
+            logger.warning(
+                "ClaudeCodeBridgeLLMService CONTAINER mode (DEPRECATED, #1006): "
+                "running claude -p read-only in-container — degraded, no "
+                "coding ability, may fail without ~/.claude.json. Set "
+                "voice_agent_claude_code_host_brain_url to use host-brain "
+                "(the supported dev-on-the-go path).",
+            )
 
     # ------------------------------------------------------------------
     # Pipecat plumbing
@@ -212,6 +309,12 @@ class ClaudeCodeBridgeLLMService(LLMService):
             logger.debug("Empty user turn — nothing to send to Claude")
             return
 
+        # Rotate the pinned session BEFORE the send if it aged out, blew its
+        # token budget, or the user spoke a manual-reset phrase (#1006). Done
+        # at the top of the turn so a manual "start fresh" lands this very
+        # turn in the new session.
+        await self._maybe_reset(user_text)
+
         await self.push_frame(LLMFullResponseStartFrame())
         try:
             reply = await self._run_claude(user_text)
@@ -224,16 +327,71 @@ class ClaudeCodeBridgeLLMService(LLMService):
         if reply:
             spoken = _strip_markdown_for_speech(reply)
             await self.push_frame(LLMTextFrame(spoken))
-            # Best-effort transcript mirror to Telegram. Fire-and-forget;
-            # never let a Telegram failure interrupt the audio path.
+            # Best-effort transcript mirror to Discord (the routine channel;
+            # Telegram is reserved for critical alerts). Fire-and-forget —
+            # never let a Discord failure interrupt the audio path.
             try:
-                await _push_transcript_to_telegram(user_text, reply)
+                await _push_transcript_to_discord(user_text, reply)
             except Exception as e:  # noqa: BLE001
                 logger.warning(
-                    "Telegram transcript push failed (audio unaffected): %s: %s",
+                    "Discord transcript push failed (audio unaffected): %s: %s",
                     type(e).__name__, e,
                 )
         await self.push_frame(LLMFullResponseEndFrame())
+
+    # ------------------------------------------------------------------
+    # Auto-reset (#1006)
+    # ------------------------------------------------------------------
+
+    async def _maybe_reset(self, user_text: str) -> None:
+        """Rotate the pinned ``claude -p`` session when it should roll over.
+
+        Mints a fresh UUID, flips back to first-turn CREATE state, resets the
+        age/token counters, logs the reason, and (if configured) awaits the
+        persist callback so the new id survives a container restart. Rotates
+        when ANY of:
+
+        * the session is older than ``max_age_seconds`` (measured by the
+          injected ``monotonic`` clock);
+        * cumulative input+output tokens have exceeded ``token_budget``;
+        * the user text matches a manual-reset phrase.
+        """
+        reason: str | None = None
+        if (
+            self._max_age_seconds is not None
+            and self._monotonic() - self._session_started >= self._max_age_seconds
+        ):
+            reason = (
+                f"age {self._monotonic() - self._session_started:.0f}s "
+                f">= max_age_seconds {self._max_age_seconds}"
+            )
+        elif (
+            self._token_budget is not None
+            and self._cumulative_tokens > self._token_budget
+        ):
+            reason = (
+                f"cumulative_tokens {self._cumulative_tokens} "
+                f"> token_budget {self._token_budget}"
+            )
+        elif _MANUAL_RESET_PHRASE.match(user_text or ""):
+            reason = "manual reset phrase"
+
+        if reason is None:
+            return
+
+        old_id = self._session_id
+        new_id = str(_uuid.uuid4())
+        self._session_id = new_id
+        self._first_turn = True
+        self._resumed = False
+        self._session_started = self._monotonic()
+        self._cumulative_tokens = 0
+        logger.info(
+            "voice-agent: rotating claude session %s -> %s (reason: %s) (#1006)",
+            old_id, new_id, reason,
+        )
+        if self._persist_session_id is not None:
+            await self._persist_session_id(new_id)
 
     # ------------------------------------------------------------------
     # Subprocess driver
@@ -258,15 +416,92 @@ class ClaudeCodeBridgeLLMService(LLMService):
         # First turn establishes the session — every subsequent turn
         # must use --resume.
         self._first_turn = False
+        # Accumulate this turn's token spend so _maybe_reset can roll the
+        # session over once it crosses the budget (#1006).
+        self._cumulative_tokens += self._extract_usage(stdout_bytes)
         return self._extract_text(stdout_bytes)
 
-    async def _spawn_claude(self, user_text: str) -> bytes:
-        """Run `claude -p` once; recover from a first-turn session collision.
+    async def _spawn_claude(self, user_text: str, *, _recovered: bool = False) -> bytes:
+        """Run `claude -p` once; recover from a session create/resume mismatch.
 
-        Split off of :meth:`_run_claude` so the session-collision recovery
-        path can re-enter the same exec without re-decoding the prior
-        call's stdout.
+        Split off of :meth:`_run_claude` so the session-recovery path can
+        re-enter the same exec without re-decoding the prior call's stdout.
+        Two symmetric recoveries, each attempted at most once (``_recovered``
+        guards against ping-ponging between them):
+
+        * #431 — a first-turn ``--session-id`` hits an already-existing JSONL
+          ("already in use") -> flip to ``--resume``.
+        * #1006 — a ``--resume`` hits a missing JSONL ("no conversation
+          found": a freshly-minted pinned id on first deploy, or a pinned id
+          whose JSONL was pruned) -> flip to ``--session-id`` (create), so the
+          pinned id stays stable.
         """
+        returncode, stdout_bytes, stderr_bytes = await self._exec_turn(user_text)
+
+        if returncode != 0:
+            stderr_txt = stderr_bytes.decode("utf-8", errors="replace").strip()
+            if (
+                not _recovered
+                and self._first_turn
+                and _SESSION_ALREADY_IN_USE.search(stderr_txt)
+            ):
+                # poindexter#431 — something spawned claude with this
+                # UUID before the user's first turn (pipecat warmup,
+                # healthcheck, restarted bot reusing a UUID). Flip to
+                # --resume and retry once; the JSONL on disk IS the
+                # session we want to continue.
+                logger.warning(
+                    "voice-agent: session %s already exists on disk "
+                    "before first user turn; retrying with --resume "
+                    "(poindexter#431). claude stderr=%r",
+                    self._session_id, stderr_txt[:200],
+                )
+                self._first_turn = False
+                self._resumed = True
+                return await self._spawn_claude(user_text, _recovered=True)
+            if (
+                not _recovered
+                and not self._first_turn
+                and _NO_CONVERSATION_FOUND.search(stderr_txt)
+            ):
+                # #1006 — we asked claude to --resume a pinned session whose
+                # JSONL isn't on disk: either a freshly-minted pinned id on
+                # its first-ever turn (run_bot persisted the id but never
+                # created the session), or a pinned id whose JSONL was pruned.
+                # Create it with the SAME id (flip to --session-id) so the pin
+                # stays stable and continuity resumes from here.
+                logger.warning(
+                    "voice-agent: session %s has no conversation on disk; "
+                    "creating it with --session-id (the pin stays stable, "
+                    "#1006). claude stderr=%r",
+                    self._session_id, stderr_txt[:200],
+                )
+                self._first_turn = True
+                self._resumed = False
+                return await self._spawn_claude(user_text, _recovered=True)
+            raise RuntimeError(
+                f"claude -p exited {returncode}: {stderr_txt[:300]}",
+            )
+
+        return stdout_bytes
+
+    # ------------------------------------------------------------------
+    # Turn execution — local subprocess OR the host-brain daemon (#1006)
+    # ------------------------------------------------------------------
+
+    async def _exec_turn(self, user_text: str) -> tuple[int, bytes, bytes]:
+        """Run one claude turn and return ``(returncode, stdout, stderr)``.
+
+        Dispatches to the host-brain daemon when configured, else the local
+        subprocess. Both return the same shape so :meth:`_spawn_claude`'s
+        create/resume recovery is identical regardless of where claude ran.
+        """
+        if self._host_brain_url:
+            return await self._exec_host(user_text)
+        return await self._exec_local(user_text)
+
+    async def _exec_local(self, user_text: str) -> tuple[int, bytes, bytes]:
+        """Run claude -p as a local subprocess (the in-container path)."""
         argv = self._build_argv()
         logger.info(
             "claude turn (first=%s session=%s) cmd=%s",
@@ -290,29 +525,55 @@ class ClaudeCodeBridgeLLMService(LLMService):
             raise RuntimeError(
                 f"claude -p timed out after {_TURN_TIMEOUT_SECONDS}s",
             ) from None
+        return (proc.returncode or 0, stdout_bytes, stderr_bytes)
 
-        if proc.returncode != 0:
-            stderr_txt = stderr_bytes.decode("utf-8", errors="replace").strip()
-            if self._first_turn and _SESSION_ALREADY_IN_USE.search(stderr_txt):
-                # poindexter#431 — something spawned claude with this
-                # UUID before the user's first turn (pipecat warmup,
-                # healthcheck, restarted bot reusing a UUID). Flip to
-                # --resume and retry once; the JSONL on disk IS the
-                # session we want to continue.
-                logger.warning(
-                    "voice-agent: session %s already exists on disk "
-                    "before first user turn; retrying with --resume "
-                    "(poindexter#431). claude stderr=%r",
-                    self._session_id, stderr_txt[:200],
-                )
-                self._first_turn = False
-                self._resumed = True
-                return await self._spawn_claude(user_text)
+    async def _exec_host(self, user_text: str) -> tuple[int, bytes, bytes]:
+        """Run the turn on the HOST brain daemon over HTTP (#1006).
+
+        The container only does audio; `claude -p` runs on the host (full repo
+        + git + write + all MCP). We POST the turn params; the daemon builds
+        the same argv and runs claude with cwd=repo-root, returning
+        ``{returncode, stdout, stderr}`` — the same shape as the local path, so
+        the recovery logic (re-POST with the flipped flag) works unchanged. A
+        non-200 (auth/transport) is surfaced as a failed turn.
+        """
+        import httpx  # lazy — only the host-brain path needs an HTTP client
+
+        url = self._host_brain_url
+        assert url, "_exec_host called without host_brain_url"
+        payload = {
+            "text": user_text,
+            "session_id": self._session_id,
+            "first_turn": self._first_turn,
+            "permission_mode": self._permission_mode,
+            "extra_args": list(self._extra_args),
+        }
+        headers = {}
+        if self._host_brain_token:
+            headers["Authorization"] = f"Bearer {self._host_brain_token}"
+        logger.info(
+            "claude turn via host brain (first=%s session=%s url=%s)",
+            self._first_turn, self._session_id, self._host_brain_url,
+        )
+        try:
+            async with httpx.AsyncClient(timeout=_HOST_BRAIN_HTTP_TIMEOUT) as client:
+                resp = await client.post(url, json=payload, headers=headers)
+        except Exception as e:  # noqa: BLE001 — surface any transport error loudly
             raise RuntimeError(
-                f"claude -p exited {proc.returncode}: {stderr_txt[:300]}",
+                f"host brain unreachable at {self._host_brain_url}: "
+                f"{type(e).__name__}: {e}",
+            ) from e
+        if resp.status_code != 200:
+            # 401 (bad/absent token), 400 (bad body), 500 (daemon error).
+            raise RuntimeError(
+                f"host brain HTTP {resp.status_code}: {resp.text[:200]}",
             )
-
-        return stdout_bytes
+        data = resp.json()
+        return (
+            int(data.get("returncode", 1)),
+            (data.get("stdout") or "").encode("utf-8"),
+            (data.get("stderr") or "").encode("utf-8"),
+        )
 
     @staticmethod
     def _extract_text(stdout_bytes: bytes) -> str:
@@ -365,6 +626,50 @@ class ClaudeCodeBridgeLLMService(LLMService):
                 return hit
 
         return text
+
+    @staticmethod
+    def _extract_usage(stdout_bytes: bytes) -> int:
+        """Pull ``input_tokens + output_tokens`` from the result event's
+        ``usage`` block, for cumulative token accounting (#1006).
+
+        The ``--output-format json`` result element looks like
+        ``{"type":"result","result":"...","usage":{"input_tokens":N,
+        "output_tokens":N,...}}``. Returns 0 when the payload is
+        unparseable or carries no usage block — never raises, so a turn
+        with a weird payload doesn't crash the audio path.
+        """
+        text = stdout_bytes.decode("utf-8", errors="replace").strip()
+        if not text:
+            return 0
+        try:
+            parsed = json.loads(text)
+        except json.JSONDecodeError:
+            return 0
+
+        def _usage_tokens(obj: Any) -> int | None:
+            if not isinstance(obj, dict):
+                return None
+            usage = obj.get("usage")
+            if not isinstance(usage, dict):
+                return None
+            in_tok = usage.get("input_tokens", 0) or 0
+            out_tok = usage.get("output_tokens", 0) or 0
+            try:
+                return int(in_tok) + int(out_tok)
+            except (TypeError, ValueError):
+                return None
+
+        candidates: list[dict[str, Any]] = []
+        if isinstance(parsed, list):
+            candidates = [e for e in reversed(parsed) if isinstance(e, dict)]
+        elif isinstance(parsed, dict):
+            candidates = [parsed]
+
+        for event in candidates:
+            tokens = _usage_tokens(event)
+            if tokens is not None:
+                return tokens
+        return 0
 
     @staticmethod
     def _latest_user_text(context: LLMContext) -> str:  # noqa: D401
@@ -444,32 +749,41 @@ def _strip_markdown_for_speech(text: str) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Telegram transcript mirror — pushes each turn (user → reply) to Matt's
-# Telegram chat so he can scan a written transcript while listening.
-# Bot token is stored encrypted in app_settings; chat_id is plaintext.
+# Discord transcript mirror — posts each turn (user → reply) to the routine
+# Discord channel so Matt can scan a written transcript while listening.
+# Telegram is reserved for CRITICAL alerts, so the transcript goes to Discord
+# (the routine channel). Gated by ``voice_agent_claude_code_transcript_enabled``
+# (default on); the webhook is ``voice_transcript_discord_webhook_url``, falling
+# back to the already-configured ``discord_ops_webhook_url`` so it works out of
+# the box without extra setup.
 # ---------------------------------------------------------------------------
 
 
-_TG_BOT_TOKEN_CACHE: str | None = None
-_TG_CHAT_ID_CACHE: str | None = None
+_DISCORD_WEBHOOK_CACHE: str | None = None
+_TRANSCRIPT_DISABLED_CACHE: bool = False
 
 
-async def _telegram_creds() -> tuple[str, str] | None:
-    """Load + cache the Telegram transcript-push credentials.
+async def _transcript_discord_webhook() -> str | None:
+    """Resolve + cache the Discord transcript webhook, or None if disabled.
 
-    Reads ``telegram_bot_token`` (encrypted) and ``telegram_chat_id``
-    (plaintext) from app_settings via the centralized
-    ``SiteConfig.get_secret`` path. That delegates decryption to
-    ``plugins.secrets.get_secret``, which is the single owner of the
-    ``enc:v1:`` Fernet handling — inlined decryption here was a sharp
-    edge that could drift from the canonical scheme. The voice agent's
-    bot-startup path can absorb the extra ~5ms of the get_secret call
-    (one DB round-trip per cred, after which both are cached on this
-    module).
+    Reads via the centralized ``SiteConfig.get_secret`` path (which also reads
+    non-secret rows, returning their plain value):
+
+      - ``voice_agent_claude_code_transcript_enabled`` — ``false/0/no/off``
+        disables the mirror entirely.
+      - ``voice_transcript_discord_webhook_url`` — the dedicated webhook; when
+        empty it falls back to ``discord_ops_webhook_url`` (already configured)
+        so an operator can split the transcript to its own channel later by
+        setting the dedicated key, or leave it on the ops channel.
+
+    Returns ``None`` (and latches ``_TRANSCRIPT_DISABLED_CACHE``) when disabled
+    or no webhook is configured, so we don't re-hit the DB every turn.
     """
-    global _TG_BOT_TOKEN_CACHE, _TG_CHAT_ID_CACHE
-    if _TG_BOT_TOKEN_CACHE and _TG_CHAT_ID_CACHE:
-        return _TG_BOT_TOKEN_CACHE, _TG_CHAT_ID_CACHE
+    global _DISCORD_WEBHOOK_CACHE, _TRANSCRIPT_DISABLED_CACHE
+    if _TRANSCRIPT_DISABLED_CACHE:
+        return None
+    if _DISCORD_WEBHOOK_CACHE:
+        return _DISCORD_WEBHOOK_CACHE
 
     import asyncpg
     from brain.bootstrap import resolve_database_url
@@ -478,82 +792,66 @@ async def _telegram_creds() -> tuple[str, str] | None:
     db_url = resolve_database_url()
     if not db_url:
         logger.warning(
-            "Telegram transcript: no DATABASE_URL resolvable; "
-            "transcript push disabled.",
+            "Discord transcript: no DATABASE_URL resolvable; mirror disabled.",
         )
+        _TRANSCRIPT_DISABLED_CACHE = True
         return None
 
-    # Pool sized at min=1/max=1 because get_secret runs at most twice on
-    # this path and the bot never re-uses the pool elsewhere.
+    # Pool sized min=1/max=1 — get_secret runs at most a few times on this
+    # cold path, after which the webhook is cached on this module.
     pool = await asyncpg.create_pool(
         db_url, min_size=1, max_size=1, timeout=2.0, command_timeout=5.0,
     )
     try:
         site_config = SiteConfig(pool=pool)
-        telegram_bot_token = await site_config.get_secret(
-            "telegram_bot_token", "",
+        enabled = await site_config.get_secret(
+            "voice_agent_claude_code_transcript_enabled", "true",
         )
-        telegram_chat_id = await site_config.get_secret(
-            "telegram_chat_id", "",
-        )
-
-        if not telegram_bot_token or not telegram_chat_id:
-            logger.warning(
-                "Telegram transcript: missing creds "
-                "(token_present=%s, chat_id_present=%s). "
-                "Transcript push disabled.",
-                bool(telegram_bot_token), bool(telegram_chat_id),
-            )
+        if str(enabled).strip().lower() in {"false", "0", "no", "off"}:
+            logger.info("Discord transcript: disabled via setting.")
+            _TRANSCRIPT_DISABLED_CACHE = True
             return None
-
-        _TG_BOT_TOKEN_CACHE = str(telegram_bot_token)
-        _TG_CHAT_ID_CACHE = str(telegram_chat_id)
-        logger.info(
-            "Telegram transcript: creds loaded for chat_id=%s",
-            _TG_CHAT_ID_CACHE,
+        webhook = await site_config.get_secret(
+            "voice_transcript_discord_webhook_url", "",
         )
-        return _TG_BOT_TOKEN_CACHE, _TG_CHAT_ID_CACHE
+        if not webhook:
+            webhook = await site_config.get_secret("discord_ops_webhook_url", "")
+        if not webhook:
+            logger.warning(
+                "Discord transcript: no webhook configured "
+                "(voice_transcript_discord_webhook_url / "
+                "discord_ops_webhook_url); mirror disabled.",
+            )
+            _TRANSCRIPT_DISABLED_CACHE = True
+            return None
+        _DISCORD_WEBHOOK_CACHE = str(webhook)
+        logger.info("Discord transcript: webhook loaded.")
+        return _DISCORD_WEBHOOK_CACHE
     finally:
         await pool.close()
 
 
-async def _push_transcript_to_telegram(user_text: str, reply: str) -> None:
-    creds = await _telegram_creds()
-    if not creds:
+async def _push_transcript_to_discord(user_text: str, reply: str) -> None:
+    webhook = await _transcript_discord_webhook()
+    if not webhook:
         return
-    token, chat_id = creds
     import httpx
 
-    user_block = user_text if len(user_text) <= 800 else user_text[:780] + "…"
-    reply_block = reply if len(reply) <= 3000 else reply[:2900] + "…"
-    # HTML mode — only <, >, & need escaping. MarkdownV2's "every period
-    # must be backslash-escaped" rule was a footgun; HTML is the calm path.
-    body = (
-        "🎙 <b>You</b>\n"
-        f"<i>{_html_escape(user_block)}</i>\n\n"
-        "🤖 <b>Claude</b>\n"
-        f"{_html_escape(reply_block)}"
-    )
+    # Discord's message content cap is 2000 chars — budget the two blocks
+    # under it (markdown renders natively; no escaping needed for a webhook
+    # to the operator's own channel).
+    user_block = user_text if len(user_text) <= 500 else user_text[:480] + "…"
+    reply_block = reply if len(reply) <= 1300 else reply[:1280] + "…"
+    content = f"🎙 **You:** {user_block}\n🤖 **Claude:** {reply_block}"
+    if len(content) > 1990:
+        content = content[:1990] + "…"
     async with httpx.AsyncClient(timeout=4.0) as client:
-        resp = await client.post(
-            f"https://api.telegram.org/bot{token}/sendMessage",
-            json={
-                "chat_id": chat_id,
-                "text": body,
-                "parse_mode": "HTML",
-                "disable_notification": True,  # don't ping the phone for every turn
-            },
-        )
+        resp = await client.post(webhook, json={"content": content})
         if resp.status_code >= 400:
             logger.warning(
-                "Telegram transcript: sendMessage returned %s — body: %s",
-                resp.status_code, resp.text[:300],
+                "Discord transcript: webhook returned %s — body: %s",
+                resp.status_code, resp.text[:200],
             )
-
-
-def _html_escape(text: str) -> str:
-    """Escape the three chars Telegram's HTML parser cares about."""
-    return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
 def _latest_user_text_impl(context: LLMContext) -> str:

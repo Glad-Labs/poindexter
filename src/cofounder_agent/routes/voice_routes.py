@@ -45,10 +45,11 @@ import hashlib
 import hmac
 import json
 import os
+import secrets
 import time
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse
 
 router = APIRouter(prefix="/voice", tags=["voice"])
@@ -92,6 +93,26 @@ def require_tailnet(request: Request) -> str:
 # misconfiguration instead of silently shipping forgeable tokens.
 _DEV_PLACEHOLDER_SECRET = "devsecret_change_me_change_me_change_me"
 
+# Two-room voice split (#1006). The join page mints a token scoped to ONE of
+# these rooms, picked via ``?room=``. Allow-listed so a typo or hostile value
+# can't mint a token for an arbitrary room; anything else -> the default.
+#   * poindexter  — always-on Emma (local GLM ops assistant)
+#   * claude-code — the claude -p dev brain (host-side; full repo/git/write)
+_ALLOWED_VOICE_ROOMS = ("poindexter", "claude-code")
+
+
+def _resolve_voice_room(requested: str | None) -> str:
+    """Pick the LiveKit room for a join request (#1006 two-room split).
+
+    Allow-listed against :data:`_ALLOWED_VOICE_ROOMS`; whitespace/case are
+    normalised. An unknown or absent value falls back to the operator default
+    (``LIVEKIT_ROOM`` env, itself defaulting to ``poindexter``) so a typo can't
+    mint a token for an arbitrary room.
+    """
+    default_room = os.environ.get("LIVEKIT_ROOM", "poindexter")
+    req = (requested or "").strip().lower()
+    return req if req in _ALLOWED_VOICE_ROOMS else default_room
+
 
 # ---------------------------------------------------------------------------
 # JWT minter — HS256 with LIVEKIT_API_SECRET. We don't pull in PyJWT for
@@ -109,8 +130,14 @@ def _mint_livekit_token(
     identity: str,
     room: str,
     ttl_seconds: int = 7 * 24 * 3600,
+    name: str | None = None,
 ) -> str:
-    """LiveKit JWT shape per https://docs.livekit.io/realtime/concepts/authentication/."""
+    """LiveKit JWT shape per https://docs.livekit.io/realtime/concepts/authentication/.
+
+    ``identity`` must be UNIQUE per room (LiveKit kicks a duplicate-identity
+    participant), so it carries a per-device suffix; ``name`` is the
+    human-facing display label (defaults to ``identity``).
+    """
     now = int(time.time())
     header = {"alg": "HS256", "typ": "JWT"}
     payload: dict[str, Any] = {
@@ -119,7 +146,7 @@ def _mint_livekit_token(
         "iat": now,
         "exp": now + ttl_seconds,
         "nbf": now,
-        "name": identity,
+        "name": name or identity,
         "video": {
             "roomJoin": True,
             "room": room,
@@ -142,14 +169,23 @@ def _mint_livekit_token(
 
 @router.get("/join", response_class=HTMLResponse)
 async def voice_join(
+    request: Request,
+    room: str | None = Query(
+        default=None,
+        description=(
+            "LiveKit room to join: 'poindexter' (Emma/GLM ops) or "
+            "'claude-code' (the dev brain). Unknown/absent -> operator default."
+        ),
+    ),
     _tailnet_user: str = Depends(require_tailnet),
 ) -> HTMLResponse:
     """Render the LiveKit web client with a freshly-minted JWT.
 
-    Reads LIVEKIT_API_KEY + LIVEKIT_API_SECRET from env (matches the
-    voice-agent-livekit container's env shape). LIVEKIT_WSS_URL points
-    at the Tailscale-funneled wss endpoint; default assumes the
-    standard /livekit-signal/ path on this funnel hostname.
+    Resolves LIVEKIT_API_KEY + LIVEKIT_API_SECRET **DB-first** (#1000): from
+    ``app_settings`` (``livekit_api_key`` / ``livekit_api_secret``) via the
+    lifespan-bound SiteConfig, falling back to the env vars when those rows are
+    empty — so rotation is one place instead of every minter copy.
+    ``LIVEKIT_PUBLIC_WSS_URL`` still points at the funneled wss endpoint.
 
     Requires a tailnet caller — the ``Tailscale-User-Login`` header set
     by Tailscale Serve, verified by ``require_tailnet`` (NOT an OAuth
@@ -157,9 +193,19 @@ async def voice_join(
     traffic never carries that header, so the voice room stays protected
     even if the route is accidentally re-exposed over a Funnel.
     """
-    api_key = os.environ.get("LIVEKIT_API_KEY", "")
-    api_secret = os.environ.get("LIVEKIT_API_SECRET", "")
-    if not api_secret or api_secret == _DEV_PLACEHOLDER_SECRET or not api_key:
+    # DB-first creds (#1000) — app_settings, then env. site_config is bound to
+    # app.state by main.py's lifespan; absent in router-only tests, where the
+    # resolver falls back to env (monkeypatched LIVEKIT_API_* there).
+    from services.voice_pipecat import resolve_livekit_creds_async
+
+    site_config = getattr(getattr(request.app, "state", None), "site_config", None)
+    _url, api_key, api_secret = await resolve_livekit_creds_async(site_config)
+    if (
+        not api_secret
+        or api_secret == _DEV_PLACEHOLDER_SECRET
+        or not api_key
+        or api_key == "devkey"  # the resolver's dev default == unconfigured
+    ):
         # Fail-loud per the no-silent-defaults rule. Pre-fix this branch
         # silently minted forgeable tokens against the well-known dev
         # placeholder; that's worse than a 503 because forged tokens
@@ -174,8 +220,19 @@ async def voice_join(
             ),
         )
 
-    room = os.environ.get("LIVEKIT_ROOM", "poindexter")
-    identity = os.environ.get("LIVEKIT_DEFAULT_IDENTITY", "operator")
+    # Room routing (#1006 two-room split): the phone picks via ?room=.
+    room = _resolve_voice_room(room)
+    # UNIQUE identity per device/page-load (#1006). LiveKit requires a unique
+    # identity per room — two clients sharing one identity collide
+    # (DUPLICATE_IDENTITY) and flap, each kicking the other every few seconds
+    # (observed 2026-06-04: phone + idle PC both joined as "operator"/"matt"
+    # and booted each other, so neither heard replies). Appending a random
+    # suffix lets multiple devices coexist; the bot keys on speech (VAD), not
+    # identity, so this is transparent to it. A LiveKit auto-reconnect reuses
+    # the same minted token (same suffix → resumes); only a fresh page-load
+    # gets a new identity. ``name`` keeps a clean human-facing label.
+    display_name = os.environ.get("LIVEKIT_DEFAULT_IDENTITY", "operator")
+    identity = f"{display_name}-{secrets.token_hex(3)}"
     # Default to the local LiveKit signal endpoint. Operators exposing
     # voice over a Tailscale Funnel or other public hostname override
     # with their wss URL via the ``LIVEKIT_PUBLIC_WSS_URL`` env var.
@@ -186,7 +243,7 @@ async def voice_join(
 
     secret_warn = ""
 
-    token = _mint_livekit_token(api_key, api_secret, identity, room)
+    token = _mint_livekit_token(api_key, api_secret, identity, room, name=display_name)
 
     html = f"""<!doctype html>
 <html lang="en"><head>
