@@ -2,6 +2,35 @@
 
 ## Unreleased
 
+## [0.73.0](https://github.com/Glad-Labs/poindexter/compare/v0.72.0...v0.73.0) (2026-06-06)
+
+
+### Features
+
+* **platform:** migrate auto_publish_gate + finalize_task config reads onto the handle (Wave 3e-3, [#667](https://github.com/Glad-Labs/poindexter/issues/667)) ([#1167](https://github.com/Glad-Labs/poindexter/issues/1167))
+
+
+### Bug Fixes
+
+* **backfill_videos:** dispatch stranded approved videos (poindexter[#558](https://github.com/Glad-Labs/poindexter/issues/558)) ([#1169](https://github.com/Glad-Labs/poindexter/issues/1169))
+* **backfill:** handle missing site_config gracefully in run method
+* **ci:** enable auto-merge on nightly docs PRs
+* fetch R2 manifest via S3 API to resolve recurring drift alerts
+* **gpu:** skip gaming detection when pipeline holds the lock (poindexter[#579](https://github.com/Glad-Labs/poindexter/issues/579))
+* linter/type-checker correctness sweep
+* **metrics:** emit NODE_DURATION_SECONDS for graph_def atom path (poindexter[#652](https://github.com/Glad-Labs/poindexter/issues/652))
+* **monitoring:** exclude master-flag-off skips from QaRailFullySkipped; add smartmontools to brain
+* **pipeline:** propagate resolved [posts/] placeholders via context_updates
+* **probe:** mcp_http_probe discovery path /healthz, re-enable (poindexter[#670](https://github.com/Glad-Labs/poindexter/issues/670))
+* **prometheus:** add self-scrape + Alertmanager scrape jobs (poindexter[#649](https://github.com/Glad-Labs/poindexter/issues/649)) ([#1168](https://github.com/Glad-Labs/poindexter/issues/1168))
+* refuse log_only fallback for critical findings (closes Glad-Labs/poindexter[#548](https://github.com/Glad-Labs/poindexter/issues/548)) ([#1163](https://github.com/Glad-Labs/poindexter/issues/1163))
+* **sdxl-server:** preserve pipeline on transient Postgres restart (stack[#1152](https://github.com/Glad-Labs/poindexter/issues/1152)) ([#1170](https://github.com/Glad-Labs/poindexter/issues/1170))
+* **taps:** parallelize CodebaseSource embed queries to avoid 60s timeout
+* **tests:** re-point phase1 Grafana panel tests at experiments-dryrun.json (stack[#1082](https://github.com/Glad-Labs/poindexter/issues/1082))
+* **validator:** don't flag emphasis-wrapped final sentences as truncated
+* **video:** video_slideshow_prompt_model now overrides cost_tier.standard
+* **youtube:** strip bare angle brackets from video descriptions (invalidDescription 400)
+
 ## [0.72.0](https://github.com/Glad-Labs/poindexter/compare/v0.71.0...v0.72.0) (2026-06-05)
 
 

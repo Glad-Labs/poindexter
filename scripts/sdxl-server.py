@@ -81,8 +81,8 @@ class ModelConfig:
     model_id: str
     default_steps: int
     default_guidance_scale: float
-    lora_repo: Optional[str] = None
-    lora_weight_name: Optional[str] = None
+    lora_repo: str | None = None
+    lora_weight_name: str | None = None
     scheduler_trailing: bool = False
     notes: str = ""
 
@@ -124,11 +124,11 @@ REGISTRY: Dict[str, ModelConfig] = {
 
 class ServerState:
     def __init__(self):
-        self.pipeline: Optional[Any] = None
-        self.config: Optional[ModelConfig] = None
+        self.pipeline: Any | None = None
+        self.config: ModelConfig | None = None
         self.last_used: float = 0.0
         self.degraded: bool = False
-        self.degraded_reason: Optional[str] = None
+        self.degraded_reason: str | None = None
 
     def mark_degraded(self, reason: str):
         self.degraded = True
@@ -149,7 +149,7 @@ state = ServerState()
 # CONFIG LOADING
 # ============================================================================
 
-async def read_model_setting() -> Optional[str]:
+async def read_model_setting() -> str | None:
     """Read the configured model friendly name from app_settings.
 
     Returns None if the row exists but is empty. Raises on connection failure.
@@ -168,13 +168,24 @@ async def read_model_setting() -> Optional[str]:
 
 async def reload_config() -> None:
     """Read DB, resolve config, drop active pipeline so the next request
-    lazy-loads the new model. Enters degraded state on any failure."""
+    lazy-loads the new model. Enters degraded state on any failure.
+
+    DB-unreachable (exception) vs bad-config (wrong model name) are handled
+    differently (stack#1152): a transient DB failure preserves the current
+    config + pipeline — the model didn't change, only the DB went away.
+    Clearing them on a 30-second Postgres restart caused a 2-minute SDXL
+    model reload delay after recovery (the Postgres-restart cascade).
+    Bad config (unknown model, setting removed) still unloads because we
+    have definitive information the current config is wrong.
+    """
     try:
         friendly = await read_model_setting()
     except Exception as e:
+        # DB is temporarily unreachable. Mark degraded so /generate returns
+        # 503, but preserve state.config + pipeline — the model hasn't
+        # changed. When the DB recovers the pipeline is immediately available
+        # without a model reload. See stack#1152.
         state.mark_degraded(f"DB read failed for {MODEL_SETTING_KEY!r}: {e}")
-        state.config = None
-        unload_pipeline()
         return
 
     if friendly is None:
@@ -308,8 +319,8 @@ class GenerateRequest(BaseModel):
     )
     width: int = Field(default=1024, ge=256, le=2048)
     height: int = Field(default=1024, ge=256, le=2048)
-    steps: Optional[int] = Field(default=None, ge=1, le=50)
-    guidance_scale: Optional[float] = Field(default=None, ge=0, le=20)
+    steps: int | None = Field(default=None, ge=1, le=50)
+    guidance_scale: float | None = Field(default=None, ge=0, le=20)
     seed: int = Field(default=-1)
 
 

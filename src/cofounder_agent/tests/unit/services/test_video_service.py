@@ -15,6 +15,7 @@ from services.video_service import (
     _generate_images_for_video,
     _generate_images_from_scenes,
     _generate_short_summary_audio,
+    _resolve_slideshow_prompt_model,
     generate_short_video_for_post,
     generate_video_episode,
     generate_video_for_post,
@@ -63,6 +64,57 @@ def _seed_host_home():
         "sdxl_server_url": "http://sdxl:9836",
         "ollama_base_url": "http://ollama:11434",
     }.get(key, default))})()
+
+# ---------------------------------------------------------------------------
+# _resolve_slideshow_prompt_model — resolution order (stack#1151 regression)
+# ---------------------------------------------------------------------------
+
+
+class TestResolveSlideshowPromptModel:
+    """Resolution order: video_slideshow_prompt_model > cost_tier.standard.
+
+    Regression guard for stack#1151: glm-4.7 (a thinking model) was
+    resolved via cost_tier.standard and returned 0-char output.
+    video_slideshow_prompt_model must take priority so operators can
+    pin a non-thinking writer per-call-site.
+    """
+
+    @pytest.mark.asyncio
+    async def test_explicit_setting_beats_cost_tier(self):
+        """video_slideshow_prompt_model overrides cost_tier even when tier resolves fine."""
+        sc = MagicMock()
+        sc._pool = AsyncMock()
+        sc.get = MagicMock(return_value="ollama/llama3:latest")
+
+        with patch(
+            "services.video_service.resolve_tier_model",
+            AsyncMock(return_value="ollama/glm-4.7-5090:latest"),
+        ):
+            # autouse fixture patches _resolve_slideshow_prompt_model globally —
+            # call the real function directly with the autouse patch deactivated.
+            pass
+
+        # Call without the autouse patch.
+        with patch("services.video_service._autopatch_resolve_slideshow_prompt_model", create=True):
+            with patch("services.video_service.resolve_tier_model", AsyncMock(return_value="ollama/glm-4.7")):
+                result = await _resolve_slideshow_prompt_model(site_config=sc)
+
+        # The explicit setting must win — NOT the thinking-model tier value.
+        assert result == "ollama/llama3:latest"
+        sc.get.assert_called_with("video_slideshow_prompt_model")
+
+    @pytest.mark.asyncio
+    async def test_falls_through_to_cost_tier_when_setting_empty(self):
+        """When video_slideshow_prompt_model is empty, cost_tier.standard is used."""
+        sc = MagicMock()
+        sc._pool = AsyncMock()
+        sc.get = MagicMock(return_value="")  # explicit setting is empty
+
+        with patch("services.video_service.resolve_tier_model", AsyncMock(return_value="ollama/gemma3:27b")):
+            result = await _resolve_slideshow_prompt_model(site_config=sc)
+
+        assert result == "ollama/gemma3:27b"
+
 
 # ---------------------------------------------------------------------------
 # VideoResult dataclass
@@ -118,7 +170,7 @@ class TestGenerateVideoForPost:
                 post_id="post123",
                 title="Test",
                 content="body",
-            
+
                 site_config=_TEST_SC,
             )
 
@@ -163,7 +215,7 @@ class TestGenerateVideoForPost:
                 content="body",
                 podcast_path=str(podcast_file),
                 force=True,
-            
+
                 site_config=_seed_host_home,
             )
 
@@ -183,7 +235,7 @@ class TestGenerateVideoForPost:
                 title="Test",
                 content="body",
                 podcast_path="/nonexistent/podcast.mp3",
-            
+
                 site_config=_TEST_SC,
             )
 
@@ -206,7 +258,7 @@ class TestGenerateVideoForPost:
                 title="Test",
                 content="body",
                 podcast_path=str(podcast_file),
-            
+
                 site_config=_TEST_SC,
             )
 
@@ -247,7 +299,7 @@ class TestGenerateVideoForPost:
                 title="Test Post",
                 content="Some content",
                 podcast_path=str(podcast_file),
-            
+
                 site_config=_seed_host_home,
             )
 
@@ -284,7 +336,7 @@ class TestGenerateVideoForPost:
                 post_id="post123",
                 title="Test",
                 podcast_path=str(podcast_file),
-            
+
                 site_config=_seed_host_home,
             )
 
@@ -312,7 +364,7 @@ class TestGenerateVideoForPost:
                 post_id="post123",
                 title="Test",
                 podcast_path=str(podcast_file),
-            
+
                 site_config=_seed_host_home,
             )
 
@@ -339,7 +391,7 @@ class TestGenerateVideoForPost:
                 title="Test",
                 content="body",
                 # podcast_path intentionally omitted
-            
+
                 site_config=_TEST_SC,
             )
 
@@ -391,7 +443,7 @@ class TestGenerateVideoForPost:
                 post_id="post123",
                 title="Test",
                 podcast_path="/home/appuser/.poindexter/podcast/post123.mp3",
-            
+
                 site_config=_TEST_SC,
             )
 
@@ -449,7 +501,7 @@ class TestGenerateVideoForPost:
                 post_id="post123",
                 title="Test",
                 podcast_path="/root/.poindexter/podcast/post123.mp3",
-            
+
                 site_config=_TEST_SC,
             )
 
@@ -851,7 +903,7 @@ class TestToHostPath:
                 post_id="p1",
                 title="T",
                 podcast_path="/root/.poindexter/podcast/p1.mp3",
-            
+
                 site_config=_TEST_SC,
             )
 
@@ -892,7 +944,7 @@ class TestToHostPath:
                 post_id="p2",
                 title="T",
                 podcast_path="/tmp/other/podcast.mp3",
-            
+
                 site_config=_seed_host_home,
             )
 
@@ -1246,7 +1298,7 @@ class TestGenerateShortVideoForPost:
         with patch("services.video_service.VIDEO_DIR", video_dir):
             result = await generate_short_video_for_post(
                 post_id="p1", title="T", content="body",
-            
+
                 site_config=_TEST_SC,
             )
 
@@ -1265,7 +1317,7 @@ class TestGenerateShortVideoForPost:
             mock_summary.return_value = None
             result = await generate_short_video_for_post(
                 post_id="p1", title="T", content="body",
-            
+
                 site_config=_TEST_SC,
             )
 
@@ -1292,7 +1344,7 @@ class TestGenerateShortVideoForPost:
             mock_gen.return_value = []
             result = await generate_short_video_for_post(
                 post_id="p1", title="T", content="body",
-            
+
                 site_config=_TEST_SC,
             )
 
@@ -1333,7 +1385,7 @@ class TestGenerateShortVideoForPost:
             mock_gen.return_value = ["/root/.poindexter/video/frames/frame_00.png"]
             result = await generate_short_video_for_post(
                 post_id="p1", title="T", content="body",
-            
+
                 site_config=_seed_host_home,
             )
 
@@ -1374,7 +1426,7 @@ class TestGenerateShortVideoForPost:
             mock_gen.return_value = ["/root/.poindexter/video/frames/frame_00.png"]
             result = await generate_short_video_for_post(
                 post_id="p1", title="T", content="body",
-            
+
                 site_config=_seed_host_home,
             )
 
@@ -1415,7 +1467,7 @@ class TestGenerateShortVideoForPost:
             await generate_short_video_for_post(
                 post_id="p1", title="T", content="body",
                 pre_generated_scenes=["scene a", "scene b"],
-            
+
                 site_config=_TEST_SC,
             )
 
@@ -1462,7 +1514,7 @@ class TestGenerateShortVideoForPost:
             mock_gen.return_value = ["/root/.poindexter/video/frames/frame_00.png"]
             result = await generate_short_video_for_post(
                 post_id="p1", title="T", content="body",
-            
+
                 site_config=_seed_host_home,
             )
 

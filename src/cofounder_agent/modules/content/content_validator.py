@@ -814,7 +814,7 @@ _HALLUCINATION_WHITELIST_BASE = {
     "yarn", "pnpm", "bundler", "maven", "gradle",
     "kubectl", "helmfile", "skaffold", "kustomize",
     "make", "cmake", "ninja", "bazel", "buck",
-    "vim", "nvim", "emacs", "vscode", "cursor", "zed", "sublime",
+    "vim", "nvim", "emacs", "vscode", "zed", "sublime",
     "tmux", "zsh", "bash", "fish", "powershell",
     "ssh", "scp", "rsync", "curl", "wget", "jq", "yq",
     "ffmpeg", "imagemagick", "graphviz", "pandoc",
@@ -837,10 +837,10 @@ _HALLUCINATION_WHITELIST_BASE = {
     "ml", "ai", "nlp", "cv", "ar", "vr", "xr",
     # ---- Common English nouns the writer uses narratively (NOT libraries)
     "blog", "photo", "reports", "impact", "level", "library",
-    "action", "bridge", "length", "result", "system", "text",
+    "action", "bridge", "length", "system", "text",
     "main.py", "requirements.txt", "read_file", "content_status",
     # ---- File-extensions + common script names
-    "py", "js", "ts", "tsx", "jsx", "go", "rs", "rb", "sh", "ps1",
+    "py", "js", "ts", "tsx", "jsx", "rs", "rb", "sh", "ps1",
 }
 
 
@@ -1681,8 +1681,17 @@ def validate_content(
     if _enabled("truncated_content"):
         stripped_content = content.rstrip()
         if stripped_content and len(stripped_content) > 200:
-            # Check if content ends with a sentence-ending character
-            last_char = stripped_content[-1]
+            # A finished sentence wrapped in markdown emphasis ends with the
+            # emphasis marker, not terminal punctuation — e.g. an italic CTA
+            # closer "*Read more on X.*" or a bold takeaway "**The point.**".
+            # Peel a trailing run of * _ ` before the terminal-punctuation
+            # check so a complete-but-emphasized final line isn't misread as a
+            # token-limit cutoff (captured live 2026-06-06: task b9aab2fe,
+            # quality 97, hard-rejected on "*Read more on AI Health and
+            # monitoring.*"). A sentence cut off *inside* emphasis still fails:
+            # peeling the markers leaves a non-terminal char, so it still fires.
+            _deemphasized_tail = stripped_content.rstrip("*_`")
+            last_char = _deemphasized_tail[-1] if _deemphasized_tail else ""
             if last_char not in '.!?"”)’':
                 # Check it's not a code block or list that legitimately ends without punctuation
                 last_line = stripped_content.split('\n')[-1].strip()

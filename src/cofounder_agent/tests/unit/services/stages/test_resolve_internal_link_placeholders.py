@@ -13,14 +13,13 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from modules.content.stages.resolve_internal_link_placeholders import (
-    ResolveInternalLinkPlaceholdersStage,
     _PLACEHOLDER_RE,
+    ResolveInternalLinkPlaceholdersStage,
     _resolve_all_placeholders,
     _resolve_one,
     _strip_empty_brackets,
     scrub_unresolved_placeholders,
 )
-
 
 # ---- scrub_unresolved_placeholders (safety-net helper) ---------------------
 # Pins the rewrite-loop-poisoning fix captured 2026-05-25 — the QA
@@ -342,6 +341,34 @@ async def test_stage_execute_writes_resolved_content_back_to_context():
     assert ctx["internal_link_placeholders_resolved"] == 1
     assert ctx["internal_link_placeholders_stripped"] == 0
     assert ctx["stages"]["resolve_internal_link_placeholders"] is True
+
+
+@pytest.mark.asyncio
+async def test_stage_execute_returns_cleaned_content_in_context_updates():
+    """REGRESSION (2026-06-06): on the graph_def path ``make_stage_node`` runs
+    the stage on a COPY of the LangGraph state and merges back ONLY
+    ``StageResult.context_updates`` — a stage that merely mutates its local
+    ``context`` has its changes silently discarded. So the stage MUST RETURN
+    the cleaned content via ``context_updates``; otherwise the strip happens
+    in a thrown-away copy and ``[posts/<uuid>]`` placeholders reach
+    ``qa.programmatic`` (the unresolved_placeholder rejections that resumed
+    after the #355 atom-cutover — prod logs showed ``stripped=9`` for task
+    5979b399 yet the validator still vetoed 7 leaked placeholders because the
+    cleaned content never propagated)."""
+    stage = ResolveInternalLinkPlaceholdersStage()
+    pool = _pool_returning([])  # no posts -> hallucinated id gets stripped
+    ctx: dict = {"content": "Hello [posts/hallucinated-id] world", "pool": pool}
+
+    result = await stage.execute(ctx, {})
+
+    assert result.ok is True
+    assert result.context_updates is not None, (
+        "stage must RETURN cleaned content via context_updates — make_stage_node "
+        "discards the mutated local context on the graph_def path"
+    )
+    cleaned = result.context_updates.get("content")
+    assert cleaned is not None and "[posts/" not in cleaned
+    assert result.context_updates["internal_link_placeholders_stripped"] == 1
 
 
 @pytest.mark.asyncio
