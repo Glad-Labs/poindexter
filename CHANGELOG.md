@@ -2,6 +2,33 @@
 
 ## Unreleased
 
+## [0.74.0](https://github.com/Glad-Labs/poindexter/compare/v0.73.0...v0.74.0) (2026-06-07)
+
+
+### Features
+
+* **analytics:** wire GA4 into rollup + post-performance probe ([#520](https://github.com/Glad-Labs/poindexter/issues/520)/[#672](https://github.com/Glad-Labs/poindexter/issues/672))
+* **db:** add actor column to pipeline_gate_history (poindexter[#656](https://github.com/Glad-Labs/poindexter/issues/656)) ([#1192](https://github.com/Glad-Labs/poindexter/issues/1192))
+* **obs:** add cAdvisor + postgres_exporter + wire gh auth for findings ([#1189](https://github.com/Glad-Labs/poindexter/issues/1189))
+* **obs:** add cAdvisor + postgres_exporter Grafana panels ([#1191](https://github.com/Glad-Labs/poindexter/issues/1191))
+* **platform:** wave 3d-ii — thread platform.dispatch.complete into image stages ([#1180](https://github.com/Glad-Labs/poindexter/issues/1180))
+* **seam-1:** wave 3e-4 — multi_model_qa config reads via platform.config ([#1178](https://github.com/Glad-Labs/poindexter/issues/1178))
+* **seam1:** Wave 3f + Wave 4 — clear module-purity violations + CI lint (poindexter[#667](https://github.com/Glad-Labs/poindexter/issues/667))
+
+
+### Bug Fixes
+
+* **alert_dispatcher:** cap concurrent triage tasks + enrich observability
+* **brain:** add post_performance_probe.py to Dockerfile COPY+cp
+* **brain:** fix compose drift auto-recover for containerized context
+* **brain:** make compose project name configurable via app_settings
+* **brain:** pass LOCAL_POSTGRES_* vars to brain-daemon container
+* **brain:** remove deleted gate probes from Dockerfile COPY + cp list ([#1190](https://github.com/Glad-Labs/poindexter/issues/1190))
+* prefect queue-backlog probe fires on scheduling jitter (false positive) ([#1182](https://github.com/Glad-Labs/poindexter/issues/1182))
+* **startup:** syntax-check modules/ before boot to catch conflict markers
+* **startup:** use compile() not py_compile to avoid read-only __pycache__ error
+* structured skip_type taxonomy for QA-rail skip ratio (closes Glad-Labs/poindexter[#1181](https://github.com/Glad-Labs/poindexter/issues/1181)) ([#1187](https://github.com/Glad-Labs/poindexter/issues/1187))
+
 ## [0.73.0](https://github.com/Glad-Labs/poindexter/compare/v0.72.0...v0.73.0) (2026-06-06)
 
 

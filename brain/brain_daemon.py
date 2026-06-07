@@ -28,6 +28,7 @@ import signal
 import subprocess
 import sys
 import time
+from typing import Literal
 import urllib.error
 import urllib.request
 from datetime import datetime, timezone
@@ -250,23 +251,6 @@ except ImportError:  # pragma: no cover — package-qualified path
         _HAS_DOCKER_PORT_FORWARD_PROBE = False
 
 try:
-    # GH#338 — auto-expire stale pending approval gates. Pulls every
-    # post_approval_gates row in state='pending' older than
-    # gate_pending_max_age_hours (default 168 = 7d), transitions them
-    # to rejected with the sentinel ``auto_rejected_after_<N>_hours``
-    # reason, writes one pipeline_gate_history + one audit_log row per
-    # cycle, and sends a single coalesced Telegram notification when
-    # the batch meets the configurable threshold.
-    from gate_auto_expire_probe import run_gate_auto_expire_probe
-    _HAS_GATE_AUTO_EXPIRE_PROBE = True
-except ImportError:  # pragma: no cover — package-qualified path
-    try:
-        from brain.gate_auto_expire_probe import run_gate_auto_expire_probe
-        _HAS_GATE_AUTO_EXPIRE_PROBE = True
-    except ImportError:
-        _HAS_GATE_AUTO_EXPIRE_PROBE = False
-
-try:
     # #868 — iCUE corsair_csv sensor-feed freshness watchdog. The tap that
     # backs PSU wall-power (psu_power.py) ingests hourly via run_taps; this
     # probe emits a `finding` when sensor_samples goes stale past the
@@ -279,27 +263,6 @@ except ImportError:  # pragma: no cover — package-qualified path
         _HAS_CORSAIR_FEED_PROBE = True
     except ImportError:
         _HAS_CORSAIR_FEED_PROBE = False
-
-try:
-    # GH#338 — coalesced "N posts pending review" summary probe.
-    # SELECTs count + oldest age from post_approval_gates each cycle and
-    # sends ONE Telegram page per gate_pending_summary_telegram_dedup_minutes
-    # window (default 60 min) when the queue is non-empty AND the oldest
-    # gate is older than gate_pending_summary_min_age_minutes (default 60).
-    # Inside the dedup window it re-pages only when the queue grew by
-    # strictly more than gate_pending_summary_telegram_growth_threshold
-    # (default 3) new gates. Optional low-noise Discord queue-status fires
-    # every cycle (gate_pending_summary_discord_per_cycle, default true).
-    # Pairs with the per-flip Telegram demotion in
-    # services/gates/post_approval_gates.notify_gate_pending.
-    from gate_pending_summary_probe import run_gate_pending_summary_probe
-    _HAS_GATE_PENDING_SUMMARY_PROBE = True
-except ImportError:  # pragma: no cover — package-qualified path
-    try:
-        from brain.gate_pending_summary_probe import run_gate_pending_summary_probe
-        _HAS_GATE_PENDING_SUMMARY_PROBE = True
-    except ImportError:
-        _HAS_GATE_PENDING_SUMMARY_PROBE = False
 
 try:
     # PR staleness probe — every cycle, pull open PRs from GitHub and
@@ -359,6 +322,20 @@ except ImportError:  # pragma: no cover — package-qualified path
     except ImportError:
         _HAS_MCP_HTTP_PROBE = False
 
+try:
+    # poindexter#520 Stage 4 — post-performance probe. Reads the latest
+    # post_performance snapshot per published post, classifies into
+    # broken / fading / performing buckets, and pages on broken posts
+    # (0 views_30d despite age >30d). Enriches once GA4 data flows.
+    from post_performance_probe import probe_post_performance
+    _HAS_POST_PERFORMANCE_PROBE = True
+except ImportError:  # pragma: no cover — package-qualified path
+    try:
+        from brain.post_performance_probe import probe_post_performance
+        _HAS_POST_PERFORMANCE_PROBE = True
+    except ImportError:
+        _HAS_POST_PERFORMANCE_PROBE = False
+
 
 # --- Boot-time import audit (poindexter#504) ---------------------------------
 #
@@ -406,12 +383,8 @@ _BRAIN_REQUIRED_MODULES: tuple[tuple[str, str, str], ...] = (
      "Backup RESTORE verification offline — a corrupt dump goes unnoticed (#441)"),
     ("_HAS_DOCKER_PORT_FORWARD_PROBE", "brain/docker_port_forward_probe.py",
      "Windows wslrelay stuck-state auto-recovery offline (#222)"),
-    ("_HAS_GATE_AUTO_EXPIRE_PROBE", "brain/gate_auto_expire_probe.py",
-     "Stale pending approval gates stop auto-expiring — queue grows unboundedly"),
     ("_HAS_CORSAIR_FEED_PROBE", "brain/corsair_feed_probe.py",
      "iCUE corsair_csv sensor feed staleness goes unalerted (#868)"),
-    ("_HAS_GATE_PENDING_SUMMARY_PROBE", "brain/gate_pending_summary_probe.py",
-     "Pending-queue daily summary Telegram pages stop"),
     ("_HAS_PR_STALENESS_PROBE", "brain/pr_staleness_probe.py",
      "Stale PR detection offline — agent PRs sit unmerged forever"),
     ("_HAS_DISCORD_BOT_PROBE", "brain/discord_bot_probe.py",
@@ -420,6 +393,8 @@ _BRAIN_REQUIRED_MODULES: tuple[tuple[str, str, str], ...] = (
      "MCP HTTP server reachability monitor offline"),
     ("_HAS_BRANCH_DRIFT_PROBE", "brain/branch_drift_probe.py",
      "Branch-drift deploy canary offline — prod checkout falling behind origin/main goes undetected (#942)"),
+    ("_HAS_POST_PERFORMANCE_PROBE", "brain/post_performance_probe.py",
+     "Post-performance signal detection offline — broken/fading posts go undetected (#520/#672)"),
 )
 
 
@@ -533,7 +508,8 @@ def _alert_dispatch_died(task) -> tuple[bool, BaseException | None]:
 
 
 def _page_operator_failsafe(
-    title: str, detail: str, *, source: str, severity: str = "critical"
+    title: str, detail: str, *, source: str,
+    severity: Literal["info", "warning", "error", "critical"] = "critical",
 ) -> bool:
     """Page the operator through the DB-independent operator_notifier failsafe.
 
@@ -1982,41 +1958,45 @@ async def auto_remediate(pool):
 
 
 async def generate_daily_digest(pool):
-    """Send a daily summary to Telegram at ~9 AM (runs every cycle, fires once/day)."""
+    """Send an operator digest on a tunable cadence.
+
+    The operator can choose a shorter cadence via
+    ``brain_digest_window_hours`` (default 6). When the window is
+    24 hours or longer the digest is gated to the 13:00-14:00 UTC
+    morning window to preserve the existing daily-summary behaviour.
+    """
     try:
-        # Check if we already sent today
         row = await pool.fetchrow("""
             SELECT value FROM brain_knowledge
             WHERE entity = 'digest' AND attribute = 'last_sent'
         """)
         from datetime import datetime, timezone
         now = datetime.now(timezone.utc)
+        _digest_h = await _setting_int(pool, "brain_digest_window_hours", 6)
+
         if row:
             last_sent = row["value"]
-            # Parse date and skip if same day
             try:
-                last_date = last_sent[:10]
-                today = now.strftime("%Y-%m-%d")
-                if last_date == today:
-                    return  # Already sent today
+                last_sent_dt = datetime.fromisoformat(last_sent)
+                if _digest_h >= 24:
+                    # Preserve the daily morning digest semantics when the
+                    # operator chooses a daily or longer cadence.
+                    if last_sent_dt.date() == now.date():
+                        return
+                    if not (13 <= now.hour < 14):
+                        return
+                else:
+                    if (now - last_sent_dt).total_seconds() < _digest_h * 3600:
+                        return
             except Exception as exc:
-                # poindexter#455 — used to be silent. If last_sent is
-                # malformed (e.g. operator manually edited app_settings),
-                # we fall through to "may send today" — log the malformed
-                # value so the operator can clean it up.
                 logger.warning(
-                    "[BRAIN] daily summary last-sent timestamp malformed "
-                    "(%r): %s: %s — will resend",
+                    "[BRAIN] digest last-sent timestamp malformed (%r): %s: %s — will resend",
                     last_sent, type(exc).__name__, exc,
                 )
 
-        # Only send between 13:00-14:00 UTC (~9 AM ET)
-        if not (13 <= now.hour < 14):
+        if _digest_h >= 24 and not (13 <= now.hour < 14):
             return
 
-        # Build digest — window is tunable for weekly / daily / hourly
-        # digest cadence per operator preference (#198).
-        _digest_h = await _setting_int(pool, "brain_digest_window_hours", 24)
         stats = await pool.fetchrow(f"""
             SELECT
                 (SELECT COUNT(*) FROM posts WHERE status = 'published') as total_posts,
@@ -2034,7 +2014,7 @@ async def generate_daily_digest(pool):
             return
 
         msg = (
-            f"📊 Daily Digest ({now.strftime('%b %d')})\n"
+            f"📊 Operator Digest ({now.strftime('%b %d')})\n"
             f"Posts: {stats['total_posts']} published, {stats['published_24h']} new today\n"
             f"Pipeline: {stats['pending']} pending, {stats['approval_queue']} awaiting approval, {stats['failed_24h']} failed\n"
             f"Traffic: {stats['views_today']} views today\n"
@@ -2043,17 +2023,16 @@ async def generate_daily_digest(pool):
         await send_telegram(msg, pool=pool)
         await send_discord(msg, pool=pool)  # #lab-logs channel
 
-        # Mark sent
         await pool.execute("""
             INSERT INTO brain_knowledge (entity, attribute, value, confidence, source)
             VALUES ('digest', 'last_sent', $1, 1.0, 'brain_daemon')
             ON CONFLICT (entity, attribute) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()
         """, now.isoformat())
 
-        logger.info("[BRAIN] Daily digest sent")
+        logger.info("[BRAIN] Operator digest sent")
 
     except Exception as e:
-        logger.debug("[BRAIN] Daily digest failed: %s", e)
+        logger.debug("[BRAIN] Operator digest failed: %s", e)
 
 
 async def self_maintain(pool):
@@ -2377,6 +2356,15 @@ async def run_cycle(pool):
         except Exception as e:
             logger.warning("[BRAIN] Business probes failed: %s", e)
 
+    # Post-performance probe — broken/fading/performing traffic signals (#520/#672).
+    # Internally gated to its own interval (default 24h); ok to call every cycle.
+    if _HAS_POST_PERFORMANCE_PROBE:
+        try:
+            pp_result = await probe_post_performance(pool, notify_fn=notify)
+            probe_results["post_performance"] = pp_result
+        except Exception as e:
+            logger.warning("[BRAIN] post_performance_probe failed: %s", e)
+
     # Operator URL/IP drift probe (#214). Internally gated to ~15 min so it
     # doesn't run every 5-min cycle. Returns None when the gate skips, a
     # summary dict on real runs.
@@ -2493,21 +2481,6 @@ async def run_cycle(pool):
         except Exception as e:
             logger.warning("[BRAIN] docker_port_forward probe failed: %s", e)
 
-    # Gate auto-expire (#338). Sweeps post_approval_gates for pending
-    # rows older than gate_pending_max_age_hours (default 168 = 7d),
-    # transitions them to rejected with the sentinel reason
-    # ``auto_rejected_after_<N>_hours``.
-    if _HAS_GATE_AUTO_EXPIRE_PROBE:
-        try:
-            ge_summary = await run_gate_auto_expire_probe(pool)
-            probe_results["gate_auto_expire"] = {
-                "ok": bool(ge_summary.get("ok", False)),
-                "detail": ge_summary.get("detail", ""),
-                "summary": ge_summary,
-            }
-        except Exception as e:
-            logger.warning("[BRAIN] gate_auto_expire probe failed: %s", e)
-
     # iCUE corsair_csv sensor-feed freshness watchdog (#868). Emits a
     # `finding` when the feed goes stale past the threshold so the
     # findings_alert_router pages the operator (a stopped feed used to go
@@ -2522,21 +2495,6 @@ async def run_cycle(pool):
             }
         except Exception as e:
             logger.warning("[BRAIN] corsair_feed probe failed: %s", e)
-
-    # Gate pending summary (#338). Coalesces the per-flip Telegram noise
-    # from the HITL gate spine into ONE "N posts pending review" page per
-    # dedup window. Pairs with the per-flip Telegram demotion in
-    # services/gates/post_approval_gates.notify_gate_pending.
-    if _HAS_GATE_PENDING_SUMMARY_PROBE:
-        try:
-            gps_summary = await run_gate_pending_summary_probe(pool)
-            probe_results["gate_pending_summary"] = {
-                "ok": bool(gps_summary.get("ok", False)),
-                "detail": gps_summary.get("detail", ""),
-                "summary": gps_summary,
-            }
-        except Exception as e:
-            logger.warning("[BRAIN] gate_pending_summary probe failed: %s", e)
 
     # GlitchTip triage probe — pulls open issues every cycle, auto-resolves
     # known noise per glitchtip_triage_auto_resolve_patterns, and pages on
@@ -2674,7 +2632,7 @@ async def run_cycle(pool):
     # heartbeat audit_log row so operators can detect dead probes via
     # "no recent heartbeat in N minutes" rather than waiting for the
     # absence-of-noise to be noticed. Pre-fix, the silent probes
-    # (gate_auto_expire, gate_pending_summary, prefect_stuck_flow,
+    # (prefect_stuck_flow,
     # discord_bot, mcp_http, docker_port_forward, business_probes,
     # backup_watcher) only wrote audit_log rows on issue — 8 days
     # without a row looked identical to "all clean" and "probe dead."
