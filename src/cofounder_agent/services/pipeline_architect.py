@@ -35,12 +35,14 @@ Issue: Glad-Labs/poindexter#364.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
+from langgraph.errors import GraphInterrupt
 from langgraph.graph import END, StateGraph
 
 from services.atom_registry import (
@@ -574,6 +576,7 @@ def build_graph_from_spec(
     *,
     pool: Any,
     record_sink: list | None = None,
+    on_event: Any = None,
 ) -> StateGraph:
     """Compile a validated spec into an executable LangGraph.
 
@@ -585,6 +588,13 @@ def build_graph_from_spec(
     legacy 12 stages) are wrapped via ``make_stage_node``; pure atoms
     are wrapped with a tiny adapter that records to ``record_sink``
     on the same shape as stage nodes.
+
+    ``on_event`` (Glad-Labs/poindexter#361 part 2) is the optional async
+    progress callback threaded down from ``TemplateRunner.run``. It is
+    forwarded to BOTH ``make_stage_node`` (stage nodes) and ``_wrap_atom``
+    (atom nodes) so every node emits node_started / node_completed /
+    node_failed, with ``index``/``total`` reflecting position in the graph.
+    A callback failure never breaks the run (see ``_safe_on_event``).
     """
     from plugins.registry import get_core_samples
 
@@ -593,10 +603,11 @@ def build_graph_from_spec(
 
     nodes = spec["nodes"]
     edges = spec.get("edges") or []
+    total_nodes = len(nodes)
 
     # Build node map.
     node_ids: list[str] = []
-    for n in nodes:
+    for index, n in enumerate(nodes):
         nid = n["id"]
         atom_name = n["atom"]
         meta = get_atom_meta(atom_name)
@@ -610,14 +621,34 @@ def build_graph_from_spec(
                     f"node {nid!r} references stage {stage_short!r} "
                     f"which is not registered"
                 )
-            g.add_node(nid, make_stage_node(stage, pool, record_sink=record_sink))
+            g.add_node(
+                nid,
+                make_stage_node(
+                    stage, pool, record_sink=record_sink, on_event=on_event,
+                ),
+            )
         else:
             if meta is None:
                 raise KeyError(f"unknown atom {atom_name!r} in node {nid!r}")
             run_fn = get_atom_callable(atom_name)
             if run_fn is None:
                 raise KeyError(f"atom {atom_name!r} has no callable")
-            g.add_node(nid, _wrap_atom(run_fn, atom_name, nid, record_sink))
+            # Thread the node's static ``config`` dict from the spec into
+            # the atom adapter so per-node config (e.g. an approval_gate's
+            # {"gate_name": "draft_gate"}) seeds the atom_input. State
+            # values take precedence; config is the fallback/seed.
+            node_config = n.get("config") if isinstance(n.get("config"), dict) else None
+            g.add_node(
+                nid,
+                _wrap_atom(
+                    run_fn, atom_name, nid, record_sink,
+                    node_config=node_config,
+                    on_event=on_event,
+                    index=index,
+                    total=total_nodes,
+                    retry_policy=meta.retry if meta else None,
+                ),
+            )
         node_ids.append(nid)
 
     # Wire entry + edges.
@@ -695,6 +726,12 @@ def _wrap_atom(
     atom_name: str,
     node_id: str,
     record_sink: list | None,
+    *,
+    node_config: dict[str, Any] | None = None,
+    on_event: Any = None,
+    index: int | None = None,
+    total: int | None = None,
+    retry_policy: Any = None,
 ) -> Callable[..., Any]:
     """Wrap a pure atom into the LangGraph node signature with
     record_sink integration so observability matches stage nodes.
@@ -706,15 +743,60 @@ def _wrap_atom(
     keep working unchanged. ``config`` MUST be annotated as bare
     ``RunnableConfig`` — see the matching note in ``make_stage_node``.
 
+    The spec node's static ``node_config`` dict is seeded into the atom
+    input as a FALLBACK (state and threaded services both take precedence)
+    so per-node config — e.g. an ``approval_gate``'s
+    ``{"gate_name": "draft_gate"}`` — reaches the atom's ``run(state)``.
+
     Stamps ``node_id`` + input/output state-key lists + digests onto the
     record so ``atom_runs`` captures the composition shape (#355 Plan 2).
+
+    GraphInterrupt (raised by ``langgraph.types.interrupt`` inside an atom
+    like ``approval_gate``) propagates UNTOUCHED — the broad ``except
+    Exception`` below would otherwise convert a real checkpoint-pause into
+    an error record + ``_halt``, defeating true interrupt()-based resume
+    (Glad-Labs/poindexter#363). GraphInterrupt is a LangGraph control-flow
+    signal, not a failure — and crucially it does NOT emit a node_failed
+    progress event (no record, no on_event), matching make_stage_node.
+
+    ``on_event`` / ``index`` / ``total`` (Glad-Labs/poindexter#361 part 2)
+    wire the atom node into the streaming progress feed: node_started fires
+    before ``run_fn``, then node_completed (or node_halted) on success /
+    node_failed on exception. ``index``/``total`` are the node's position in
+    the graph so a streaming channel can render a checklist. Callback
+    failures are swallowed (``_safe_on_event``) — they never break the run.
     """
 
     from langchain_core.runnables import RunnableConfig
 
     from services.atom_runs import digest_keys
     from services.template_runner import NODE_DURATION_SECONDS as _node_duration
-    from services.template_runner import TemplateRunRecord, _services_from_config
+    from services.template_runner import (
+        TemplateRunRecord,
+        _safe_on_event,
+        _services_from_config,
+    )
+
+    def _progress_payload(
+        task_id: Any, *, extra: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Build the on_event payload for this atom node.
+
+        Carries node identity + graph position (index/total) so a
+        streaming channel can render a checklist. ``extra`` merges in
+        per-event fields (elapsed_ms / reason).
+        """
+        payload: dict[str, Any] = {
+            "task_id": str(task_id or ""),
+            "node": atom_name,
+        }
+        if index is not None:
+            payload["index"] = index
+        if total is not None:
+            payload["total"] = total
+        if extra:
+            payload.update(extra)
+        return payload
 
     async def node(
         state: PipelineState,
@@ -725,9 +807,46 @@ def _wrap_atom(
         atom_input: dict[str, Any] = dict(state)
         for svc_key, svc_value in _services_from_config(config).items():
             atom_input.setdefault(svc_key, svc_value)
+        # Seed per-node static config LAST as a fallback — setdefault means
+        # state + threaded services already present win over config.
+        if node_config:
+            for cfg_key, cfg_value in node_config.items():
+                atom_input.setdefault(cfg_key, cfg_value)
         input_keys = sorted(str(k) for k in atom_input.keys())
+        task_id = atom_input.get("task_id")
+        # node_started — fires before run_fn so a streaming channel shows the
+        # atom as in-flight. _safe_on_event maps the internal event_type to
+        # the public contract name + swallows callback failures (#361).
+        await _safe_on_event(
+            on_event, "template.node_started", _progress_payload(task_id),
+        )
         try:
-            result = await run_fn(atom_input)
+            _max_a = retry_policy.max_attempts if retry_policy else 1
+            result: dict[str, Any] = {}
+            for _attempt in range(1, _max_a + 1):
+                try:
+                    result = await run_fn(atom_input)
+                    break
+                except GraphInterrupt:
+                    raise
+                except Exception as _exc:
+                    _retryable = (
+                        _attempt < _max_a
+                        and retry_policy is not None
+                        and any(
+                            pat == cls.__name__ or pat.endswith(f".{cls.__name__}")
+                            for cls in type(_exc).__mro__
+                            for pat in retry_policy.retry_on
+                        )
+                    )
+                    if not _retryable:
+                        raise
+                    _sleep = (retry_policy.backoff_s or 0.0) * (2 ** (_attempt - 1))
+                    logger.warning(
+                        "[architect] atom %s attempt %d/%d (%s), retry in %.1fs",
+                        atom_name, _attempt, _max_a, type(_exc).__name__, _sleep,
+                    )
+                    await asyncio.sleep(_sleep)
             elapsed_ms = int((_time.time() - t0) * 1000)
             out = result if isinstance(result, dict) else {}
             halted = bool(out.get("_halt"))
@@ -735,6 +854,17 @@ def _wrap_atom(
                 node=atom_name, outcome="halted" if halted else "ok",
             ).observe(elapsed_ms / 1000.0)
             output_keys = sorted(str(k) for k in out.keys())
+            await _safe_on_event(
+                on_event,
+                "template.node_halted" if halted else "template.node_completed",
+                _progress_payload(
+                    task_id,
+                    extra={
+                        "elapsed_ms": elapsed_ms,
+                        **({"reason": str(out.get("_halt_reason") or "")} if halted else {}),
+                    },
+                ),
+            )
             if record_sink is not None:
                 record_sink.append(
                     TemplateRunRecord(
@@ -751,10 +881,26 @@ def _wrap_atom(
                     )
                 )
             return out
+        except GraphInterrupt:
+            # Control-flow signal — the atom called interrupt() to pause the
+            # graph for operator approval. LangGraph checkpoints here and
+            # bubbles this up to ainvoke; we MUST NOT swallow it. No record
+            # is written (the node didn't complete or fail — it suspended).
+            raise
         except Exception as exc:
             elapsed_ms = int((_time.time() - t0) * 1000)
             logger.exception("[architect] atom %s raised: %s", atom_name, exc)
             _node_duration.labels(node=atom_name, outcome="error").observe(elapsed_ms / 1000.0)
+            await _safe_on_event(
+                on_event, "template.node_failed",
+                _progress_payload(
+                    task_id,
+                    extra={
+                        "elapsed_ms": elapsed_ms,
+                        "reason": f"{type(exc).__name__}: {exc}",
+                    },
+                ),
+            )
             if record_sink is not None:
                 record_sink.append(
                     TemplateRunRecord(

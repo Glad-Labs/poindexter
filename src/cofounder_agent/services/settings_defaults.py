@@ -271,12 +271,36 @@ DEFAULTS: dict[str, str] = {
 
     # ----- Video / podcast / TTS -----
     'audio_gen_engine': '',
+    # Stage-2 media trigger (#689 Plan 7) — the dispatch_media_pipeline job is
+    # scheduled but DORMANT until media_pipeline_trigger_enabled flips on; this
+    # is what takes media_pipeline from dormant to LIVE in prod.
+    # media_pipeline_max_per_cycle caps GPU-bound renders kicked off per cycle.
+    'media_pipeline_max_per_cycle': '1',
+    'media_pipeline_trigger_enabled': 'false',
+    # media_distribute (#689 Plan 8 / 8b-2) links rendered media_assets to their
+    # published post + seeds Gate-2 approvals; caps assets linked per cycle.
+    # Gated on the same media_pipeline_trigger_enabled master switch.
+    'media_distribute_max_per_cycle': '20',
+    # Gate-2 earned-autonomy (#531) — automatic Tier-2 approval when the last N
+    # dispatches for a (niche, medium) combo all succeeded. Disabled by default;
+    # operator flips media.gate2.earned_autonomy_enabled to 'true' once they are
+    # satisfied with the track record. min_dispatches is the consecutive-success
+    # window; per-niche overrides (niche.<slug>.media.<medium>.earned_autonomy_
+    # min_dispatches) take precedence over the global value when set.
+    'media.gate2.earned_autonomy_enabled': 'false',
+    'media.gate2.earned_autonomy_min_dispatches': '5',
     'podcast_description': '',
     'podcast_name': '',
     'podcast_tts_engine': '',
     'scheduled_publisher_poll_seconds': '60',
     'tts_acronym_replacements': '',
     'tts_pronunciations': '',
+    # Voice-rotation pool (#689 Plan 7) — DB-configurable override of the
+    # podcast_service VOICE_POOL constant. Default-off / empty falls back to
+    # the constant (zero behavior change); an operator supplies engine-
+    # appropriate, comma-separated voice names to customise rotation.
+    'tts_voice_pool': '',
+    'tts_voice_rotation_enabled': 'false',
     'video_compositor': '',
     'video_feed_name': '',
     'video_negative_prompt': '',
@@ -327,6 +351,23 @@ DEFAULTS: dict[str, str] = {
     # time to finish. Storage-agnostic rename of the deprecated
     # ``media_r2_upload_delay_seconds`` (#731).
     'media_upload_delay_seconds': '240',
+    # Minimum ASR-vs-script similarity ratio for the Stage-2 caption
+    # fidelity check (media.transcribe_narration, Plan 5 #676). When the
+    # one-ASR-pass transcript diverges below this normalized
+    # SequenceMatcher ratio from the source narration script, an advisory
+    # ``caption_fidelity`` finding fires (likely a TTS dropout / truncation).
+    # Advisory only — never fails the render.
+    'media.caption.fidelity_min_ratio': '0.80',
+    # Gate for the Stage-2 media QA frame human-detection check
+    # (media.qa, Plan 6 #1193). When 'true', a midpoint frame of each
+    # rendered video is vision-checked for a photorealistic human (policy
+    # #675). Fail-soft: a missing ffmpeg / vision error is a no-op (no
+    # finding). Set 'false' to skip the vision call entirely.
+    'media_qa_frame_detection_enabled': 'true',
+    # Max allowed drift (seconds) between the probed render duration and the
+    # director shot-list's planned total_duration_s before media.qa emits an
+    # advisory ``av_desync`` finding (Plan 6 #1193). Advisory only.
+    'media.qa.av_sync_tolerance_s': '2.0',
 
     # ----- Observability / monitoring -----
     'enable_pyroscope': 'false',
@@ -370,6 +411,20 @@ DEFAULTS: dict[str, str] = {
     'brain_anomaly_baseline_window_days': '30',
     'brain_anomaly_current_window_hours': '24',
     'brain_digest_window_hours': '6',
+
+    # ----- Migration-drift in-flight guard (brain/migration_drift_probe.py, #228) -----
+    # When true, the migration-drift auto-recover path defers the worker
+    # restart while a content task is mid-generation (pipeline_tasks.status
+    # = 'in_progress'). A restart mid-run orphans a multi-minute
+    # canonical_blog task in 'in_progress' (the claim path never re-picks
+    # it) until the 180-min stale sweep. Deferring lets the in-flight job
+    # finish before applying pending migrations.
+    'migration_drift_defer_while_inflight': 'true',
+    # Safety cap on consecutive defers (≈ one per 5-min brain cycle, so 6
+    # ≈ 30 min). Once reached the probe STOPS deferring and falls through
+    # to the normal restart — pending migrations matter too, and a wedged
+    # 'in_progress' row shouldn't block recovery forever.
+    'migration_drift_max_inflight_defers': '6',
 
     # ----- Cadence SLO probe (brain probe_cadence_slo, issue #525) -----
     # Compares ACTUAL publish output against this CONFIGURED target so a
@@ -507,6 +562,11 @@ DEFAULTS: dict[str, str] = {
     'shared_http_client_timeout_seconds': '30.0',
     'shared_http_client_max_connections': '100',
     'shared_http_client_max_keepalive': '20',
+
+    # ----- MCP HTTP probe recovery (brain/mcp_http_probe.py) -----
+    # Empty = HTTP recovery disabled. Set to http://host.docker.internal:9841/recover
+    # once the Recovery Agent Task Scheduler task is running on the host.
+    'mcp_http_probe_recovery_url': '',
 
 }
 

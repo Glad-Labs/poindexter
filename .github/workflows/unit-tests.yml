@@ -62,7 +62,7 @@ jobs:
       COV: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && '--cov=cofounder_agent --cov-append --cov-report=' || '' }}
 
     steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v4.3.1 as of 2026-05-12
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10  # v4.3.1 as of 2026-05-12
         with:
           # Need >=2 so `git diff` against the previous commit works on
           # push events. For PRs, the detect-changes step additionally
@@ -187,6 +187,14 @@ jobs:
       - name: Module purity lint (Seam 1 Wave 4)
         if: steps.changes.outputs.needs_tests == 'true'
         run: python scripts/ci/module_purity_lint.py
+
+      # Seam 2 (#666): kernel-purity guard — services/ + plugins/ must not
+      # import modules.* at top level. Exits 0 if no new violations; baselined
+      # lazy imports are allowed while the module public-service interface is
+      # built out. Pure-Python AST scan, no deps beyond stdlib.
+      - name: Kernel purity lint (Seam 2 #666)
+        if: steps.changes.outputs.needs_tests == 'true'
+        run: python scripts/ci/kernel_purity_lint.py
 
       # #995: turn "N tests pass" into a coverage SIGNAL — gated to the nightly
       # schedule + manual dispatch only. The `COV` env var (job level, above) is

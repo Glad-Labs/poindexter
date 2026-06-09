@@ -52,7 +52,9 @@ import ormsgpack
 from langchain_core.runnables import RunnableConfig
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.checkpoint.memory import MemorySaver
+from langgraph.errors import GraphInterrupt
 from langgraph.graph import END, StateGraph
+from langgraph.types import Command
 from prometheus_client import Histogram
 
 from services.site_config import SiteConfig
@@ -67,6 +69,71 @@ from services.site_config import SiteConfig
 # ``self._site_config``.
 
 logger = logging.getLogger(__name__)
+
+
+# ---------------------------------------------------------------------------
+# on_event streaming callback contract (Glad-Labs/poindexter#361 part 2)
+#
+# ``on_event(event_type, payload)`` is an async callback the operator can
+# pass to ``TemplateRunner.run`` to receive a live stream of pipeline
+# progress — so multi-minute runs surface per-node instead of staying
+# silent. It is threaded down through ``_emit_progress`` (run-level + stage
+# nodes) and ``pipeline_architect._wrap_atom`` (atom nodes), so BOTH node
+# kinds emit. A callback failure must NEVER break the run — every invocation
+# is wrapped in try/except (see ``_emit_progress`` / ``_safe_on_event``).
+#
+# event_type ∈ {
+#   "run_started", "node_started", "node_completed", "node_failed",
+#   "node_halted", "run_completed", "run_failed",
+# }
+# payload carries: {task_id, node?, template_slug?, elapsed_ms?, index?,
+#                   total?, reason?}
+#
+# Note the event_type values above are the CONTRACT names exposed to
+# on_event callbacks. The internal ``_emit_progress`` event_type strings
+# (``template.node_started`` etc.) are mapped to these via _CONTRACT_EVENT.
+# ---------------------------------------------------------------------------
+
+OnEventCallback = Callable[[str, dict[str, Any]], Awaitable[None]]
+
+# Map the internal ``template.*`` event_type strings to the public on_event
+# contract names. Internal run-level "halted"/"completed" both collapse to
+# the contract's run_completed/run_halted distinction below.
+_CONTRACT_EVENT: dict[str, str] = {
+    "template.run_started": "run_started",
+    "template.node_started": "node_started",
+    "template.node_completed": "node_completed",
+    "template.node_failed": "node_failed",
+    "template.node_halted": "node_halted",
+    "template.node_skipped": "node_completed",
+    "template.run_completed": "run_completed",
+    "template.run_halted": "run_completed",
+    "template.run_failed": "run_failed",
+}
+
+
+async def _safe_on_event(
+    on_event: OnEventCallback | None,
+    event_type: str,
+    payload: dict[str, Any],
+) -> None:
+    """Invoke ``on_event`` with the public-contract event_type, never raising.
+
+    ``event_type`` is the INTERNAL ``template.*`` string; it is mapped to
+    the public contract name before the callback sees it. A callback that
+    raises (or hangs synchronously) must not break the pipeline — per the
+    #361 rule, every failure is swallowed + logged at debug.
+    """
+    if on_event is None:
+        return
+    contract = _CONTRACT_EVENT.get(event_type, event_type)
+    try:
+        await on_event(contract, payload)
+    except Exception as exc:  # noqa: BLE001 — callback must never break the run
+        logger.debug(
+            "[template_runner] on_event callback failed for %s: %s",
+            contract, exc,
+        )
 
 
 # Per-node execution latency (audit gap close — 2026-06-02). Every
@@ -229,19 +296,35 @@ async def _emit_progress(
     payload: dict[str, Any],
     notify_operator_message: str | None = None,
     site_config: SiteConfig,
+    on_event: OnEventCallback | None = None,
 ) -> None:
-    """Fan progress events out to Discord (when enabled).
+    """Fan progress events out to Discord (when enabled) + ``on_event``.
 
-    The ``pool`` and ``event_type`` / ``payload`` parameters are kept
-    on the signature so the dozen call sites don't churn — they're now
-    unused at this layer. A future Langfuse-tracing wire-up will read
-    ``event_type`` + ``payload`` to populate span attributes.
+    Two independent sinks:
+
+    1. **Discord** — gated by ``template_runner_progress_streaming`` (default
+       ON). Posts ``notify_operator_message`` via
+       ``notify_operator(critical=False)``. Unchanged from before — Discord
+       is the routine spam channel, NEVER Telegram for routine progress.
+    2. **on_event** (Glad-Labs/poindexter#361 part 2) — when a callback is
+       set, ALWAYS fires ``on_event(event_type, payload)`` regardless of the
+       Discord flag, so an opt-in streaming channel (e.g. Telegram
+       edit-streaming) sees every node event. A callback failure is swallowed
+       (``_safe_on_event``) — it must never break the run.
+
+    The ``pool`` parameter is kept on the signature so the dozen call sites
+    don't churn — it's unused at this layer.
 
     ``site_config`` is mandatory (#272 Phase-2f — the module global was
     deleted): run-level callers pass ``self._site_config`` and node-level
     callers pass ``context.get("site_config")``.
     """
-    del pool, event_type, payload  # see docstring — kept for source-compat
+    del pool  # kept for source-compat — unused at this layer
+    # on_event ALWAYS fires (independent of the Discord progress flag) so an
+    # opt-in streaming channel gets every event. _safe_on_event maps the
+    # internal event_type to the public contract name + swallows failures.
+    await _safe_on_event(on_event, event_type, payload)
+
     if not notify_operator_message:
         return
     _sc = site_config
@@ -349,12 +432,71 @@ class PipelineState(TypedDict, total=False):
     # pointed at the same URL.
     preview_token: str
     preview_url: str
+    # Media artifacts (#674): the media stages produce these for the
+    # downstream media_pipeline. Declared as last-value channels so they
+    # survive LangGraph's graph_def state merge — undeclared keys are
+    # silently dropped on the graph_def path (same lesson as
+    # seo_keywords_list / research_context above).
+    podcast_script: str
+    video_scenes: list
+    short_summary_script: str
+    video_shot_list: dict
+    # short_shot_list (#517 Plan 3): the purpose-built 9:16 short-form director
+    # output, sibling to the 16:9 video_shot_list. Same last-value-channel
+    # discipline — undeclared keys are dropped on the graph_def path.
+    short_shot_list: dict
+    video_ambient_audio_path: str
+    # podcast audio assets (#690): TTS narration + intro sting. Same
+    # last-value-channel discipline as video_ambient_audio_path — undeclared
+    # keys are dropped on the graph_def path.
+    podcast_audio_path: str
+    podcast_intro_audio_path: str
+    # rendered video paths (#675 Plan 4): the media_pipeline render atoms
+    # (media.render_long_video / media.render_short_video) produce these.
+    # Same last-value-channel discipline — undeclared keys are dropped on
+    # the graph_def path, so a render atom's output would vanish without them.
+    long_video_path: str
+    short_video_path: str
+    # ASR caption track + transcript (#676 Plan 5): media.transcribe_narration
+    # runs one whisper pass over podcast_audio_path BEFORE the renders and
+    # produces these. caption_srt_path is read opportunistically by the render
+    # atoms (_media_render) to burn captions in; asr_transcript feeds the
+    # fidelity QA check. Same last-value-channel discipline — undeclared keys
+    # are dropped on the graph_def path, so the captions would vanish without them.
+    caption_srt_path: str
+    asr_transcript: str
+    # Stage-2 media QA result (#1193 Plan 6): media.qa runs AFTER the renders
+    # and produces a per-asset QA signals dict (A/V duration sync, caption
+    # presence, gated frame human-detection). Same last-value-channel
+    # discipline — undeclared keys are dropped on the graph_def path, so the
+    # QA result would vanish without this declaration (#674 trap).
+    media_qa_result: dict
+    # Stage-2 audio QA result (#1193 Phase 2): qa.audio runs after
+    # transcribe_narration (before the renders) and checks the raw narration
+    # audio for long silences, volume levels (clipping / too quiet), and
+    # duration vs script-word-count estimate. All deterministic (no AI model).
+    # Same last-value-channel discipline (#674 trap).
+    audio_qa_result: dict
     stages: dict
     generate_metrics: dict
     cost_log: dict
     model_used: str
     models_used_by_phase: dict
     model_selection_log: dict
+
+    # Halt + approval-gate channels (#363). ``_halt`` / ``_halt_reason``
+    # short-circuit the graph via the conditional-edge routers
+    # (halt_or_continue / pipeline_architect._halt_router_*). The
+    # approval_gate atom surfaces awaiting_gate / gate_artifact for operator
+    # dashboards. These are declared as last-value channels so they survive
+    # the graph_def adapter's state merge (same lesson as seo_keywords_list —
+    # undeclared keys get dropped by LangGraph on the graph_def path).
+    _halt: bool
+    _halt_reason: str
+    gate_name: str
+    awaiting_gate: str
+    gate_artifact: dict
+    gate_artifact_keys: list
 
     # Plumbing the runner needs but doesn't constrain:
     database_service: object
@@ -372,6 +514,10 @@ class PipelineState(TypedDict, total=False):
     content_task_id: int
     content_length: int
     models_by_phase: dict
+    # Added by #362 atom granularity refactor
+    image_plans: list                # content.plan_image_markers output: [{num, desc}, ...]
+    image_results: list              # content.generate_images output: [{num, url, alt_text, source}, ...]
+    qa_feedback_formatted: str       # content.compile_meta: formatted QA rail feedback
 
 
 # ---------------------------------------------------------------------------
@@ -438,6 +584,7 @@ def make_stage_node(
     pool: Any,
     *,
     record_sink: list[TemplateRunRecord] | None = None,
+    on_event: OnEventCallback | None = None,
 ) -> Callable[..., Awaitable[dict[str, Any]]]:
     """Wrap an existing Stage instance as a LangGraph node.
 
@@ -519,6 +666,7 @@ def make_stage_node(
                 event_type="template.node_skipped",
                 payload={"task_id": str(task_id or ""), "node": name},
                 site_config=node_site_config,
+                on_event=on_event,
             )
             return {}
 
@@ -532,6 +680,7 @@ def make_stage_node(
             payload={"task_id": str(task_id or ""), "node": name},
             notify_operator_message=f"⚙️ {name}… (task {str(task_id or '')[:8]})",
             site_config=node_site_config,
+            on_event=on_event,
         )
 
         timeout = int(
@@ -571,10 +720,19 @@ def make_stage_node(
                     f"(task {str(task_id or '')[:8]})"
                 ),
                 site_config=node_site_config,
+                on_event=on_event,
             )
             if halts:
                 raise RuntimeError(f"stage {name!r} timed out after {timeout}s") from te
             return {}
+        except GraphInterrupt:
+            # Control-flow signal — a stage (or an atom surfaced as a
+            # ``stage.*`` virtual atom that calls interrupt()) suspended the
+            # graph for operator approval. LangGraph checkpoints here and
+            # bubbles this to ainvoke; swallowing it into an error record
+            # would defeat true interrupt()-based resume
+            # (Glad-Labs/poindexter#363). Re-raise untouched.
+            raise
         except Exception as exc:
             elapsed = int((time.time() - t0) * 1000)
             NODE_DURATION_SECONDS.labels(node=name, outcome="error").observe(elapsed / 1000.0)
@@ -600,6 +758,7 @@ def make_stage_node(
                     f"(task {str(task_id or '')[:8]})"
                 ),
                 site_config=node_site_config,
+                on_event=on_event,
             )
             if halts:
                 raise
@@ -645,6 +804,7 @@ def make_stage_node(
                     f"(task {str(task_id or '')[:8]})"
                 ),
                 site_config=node_site_config,
+                on_event=on_event,
             )
         else:
             await _emit_progress(
@@ -659,6 +819,7 @@ def make_stage_node(
                     f"(task {str(task_id or '')[:8]})"
                 ),
                 site_config=node_site_config,
+                on_event=on_event,
             )
 
         return updates
@@ -755,12 +916,57 @@ class TemplateRunner:
         initial_state: dict[str, Any],
         *,
         thread_id: str | None = None,
+        resume: bool = False,
+        resume_value: Any = None,
+        on_event: OnEventCallback | None = None,
     ) -> TemplateRunSummary:
         """Run a template by slug.
 
         ``thread_id`` is the LangGraph checkpointer thread ID. Defaults
         to the task_id from initial_state, falling back to the slug
         itself for ad-hoc runs.
+
+        Resume (Glad-Labs/poindexter#363)
+        ---------------------------------
+
+        When ``resume=True``, the graph is NOT restarted from
+        ``initial_state``; instead LangGraph loads the durable checkpoint
+        for ``thread_id`` and continues from the ``interrupt()`` that paused
+        it. The runner invokes ``ainvoke(Command(resume=resume_value),
+        config)`` so the paused ``interrupt()`` call returns ``resume_value``
+        and execution proceeds past the gate (skipping every already-run
+        node).
+
+        ``resume=True`` REQUIRES a durable checkpointer — set
+        ``template_runner_use_postgres_checkpointer=true`` (the prod
+        default). With MemorySaver the checkpoint does not survive the
+        process that created it, so a resume in a fresh process finds no
+        saved state and LangGraph re-runs from the entry point.
+
+        ``initial_state`` is still partitioned on resume so the live
+        service handles (DatabaseService etc.) are re-threaded into the
+        RunnableConfig — services are never checkpointed, so they must be
+        re-supplied on every invocation, including resume. The data half of
+        the partition is ignored by ``ainvoke(Command(...))`` (LangGraph
+        reads the checkpoint), but partitioning it keeps the services dict
+        correct.
+
+        Progress streaming (Glad-Labs/poindexter#361 part 2)
+        ----------------------------------------------------
+
+        ``on_event`` is an optional async callback
+        ``on_event(event_type, payload)`` that receives a live stream of
+        per-node progress (run_started / node_started / node_completed /
+        node_failed / node_halted / run_completed / run_failed) so a
+        multi-minute run surfaces incrementally instead of staying silent.
+        It is threaded into BOTH the stage-node adapter (``make_stage_node``)
+        and the atom-node adapter (``build_graph_from_spec`` →
+        ``_wrap_atom``), so every node emits regardless of kind. A callback
+        failure NEVER breaks the run (each invocation is wrapped). Independent
+        of the Discord ``_emit_progress`` feed — both can be active at once.
+        ``content_router_service`` wires a default callback per the
+        ``pipeline_streaming_channel`` setting (default ``discord`` → no-op
+        callback so Discord isn't double-posted; ``telegram`` → edit-stream).
         """
         # Lazy import to avoid module-load cycle: pipeline_templates.__init__
         # imports adapters from here, here imports from there → cycle if
@@ -787,6 +993,7 @@ class TemplateRunner:
                 )
                 graph = build_graph_from_spec(
                     graph_def, pool=self._pool, record_sink=records,
+                    on_event=on_event,
                 )
 
         if graph is None:
@@ -796,7 +1003,21 @@ class TemplateRunner:
                     f"unknown template_slug={template_slug!r}; "
                     f"registered={sorted(TEMPLATES)}"
                 )
-            graph = factory(pool=self._pool, record_sink=records)
+            # Legacy TEMPLATES factories don't all accept on_event; thread it
+            # only when the factory's signature advertises it (dev_diary's
+            # factory threads to make_stage_node). Probe via inspect so older
+            # factories stay callable unchanged.
+            import inspect
+            if "on_event" in inspect.signature(factory).parameters:
+                graph = factory(
+                    pool=self._pool, record_sink=records, on_event=on_event,
+                )
+            else:
+                graph = factory(pool=self._pool, record_sink=records)
+
+        # Both branches above assign graph; narrow away the Optional so
+        # the later graph.compile() call type-checks.
+        assert graph is not None
 
         thread_id = (
             thread_id
@@ -818,10 +1039,11 @@ class TemplateRunner:
                 "thread_id": thread_id,
             },
             notify_operator_message=(
-                f"▶️ Pipeline {template_slug} starting "
+                f"▶️ Pipeline {template_slug} {'resuming' if resume else 'starting'} "
                 f"(task {str(initial_state.get('task_id') or '')[:8]})"
             ),
             site_config=self._site_config,
+            on_event=on_event,
         )
 
         # Partition input into (data_state, services) so the
@@ -853,11 +1075,22 @@ class TemplateRunner:
                     },
                 }
                 compiled = graph.compile(checkpointer=checkpointer)
+                # Resume seam (#363): on resume LangGraph loads the durable
+                # checkpoint for thread_id and continues from the paused
+                # interrupt() — so we pass Command(resume=...) instead of the
+                # full data_state. The paused interrupt() call returns
+                # resume_value; execution proceeds past the gate without
+                # re-running already-completed nodes. Normal runs pass the
+                # full data_state (graph starts at the entry point).
+                invoke_input: Any = (
+                    Command(resume=resume_value) if resume else data_state
+                )
                 try:
-                    final_state = await compiled.ainvoke(data_state, config)
+                    final_state = await compiled.ainvoke(invoke_input, config)
                 except Exception as exc:
                     return await self._handle_run_exception(
                         exc, template_slug, initial_state, records,
+                        on_event=on_event,
                     )
         except _CheckpointerSetupError:
             # Re-raise — _handle_run_exception already logged the upstream
@@ -884,6 +1117,7 @@ class TemplateRunner:
                 f"(task {str(initial_state.get('task_id') or '')[:8]}, {len(records)} nodes)"
             ),
             site_config=self._site_config,
+            on_event=on_event,
         )
 
         # Outcome feedback loop — write one capability_outcomes row per
@@ -946,6 +1180,8 @@ class TemplateRunner:
         template_slug: str,
         initial_state: dict[str, Any],
         records: list[TemplateRunRecord],
+        *,
+        on_event: OnEventCallback | None = None,
     ) -> TemplateRunSummary:
         """Build the run-failed summary + emit progress. Centralized so
         the new checkpointer-context-managed call site stays readable."""
@@ -965,6 +1201,7 @@ class TemplateRunner:
                 f"(task {str(initial_state.get('task_id') or '')[:8]})"
             ),
             site_config=self._site_config,
+            on_event=on_event,
         )
         return TemplateRunSummary(
             ok=False,

@@ -23,6 +23,7 @@ from .integrations import integrations_group
 from .media import media_group
 from .memory import memory_group
 from .migrate import migrate_group
+from .pipeline import pipeline_group
 from .posts import post_group, posts_group
 from .premium import premium_group
 from .publish_approval import (
@@ -40,6 +41,7 @@ from .setup import setup_command
 from .stores import stores_group
 from .taps import taps_group
 from .tasks import tasks_group
+from .skills import skills_group
 from .topics import topics_group
 from .validators import validators_group
 from .vercel import vercel_group
@@ -77,6 +79,7 @@ main.add_command(settings_group, name="settings")
 main.add_command(costs_group, name="costs")
 main.add_command(vercel_group, name="vercel")
 main.add_command(premium_group, name="premium")
+main.add_command(skills_group, name="skills")
 main.add_command(topics_group, name="topics")
 main.add_command(experiments_group, name="experiments")
 main.add_command(integrations_group, name="integrations")
@@ -110,6 +113,10 @@ main.add_command(reject_command)
 main.add_command(list_pending_command)
 main.add_command(show_pending_command)
 main.add_command(gates_group)
+
+# Interrupt()-paused pipeline operator commands (list-paused / status /
+# resume) — true LangGraph checkpoint resume (Glad-Labs/poindexter#363).
+main.add_command(pipeline_group, name="pipeline")
 
 # Publish-time approval-gate operator commands (post-scheduling).
 main.add_command(approve_publish_command)
