@@ -79,7 +79,7 @@ DEFAULTS: dict[str, str] = {
     'monthly_spend_limit_usd': '100.0',
 
     # ----- LLM model selection -----
-    'default_ollama_model': 'gemma3:27b',
+    'default_ollama_model': 'auto',
     'embed_model': 'nomic-embed-text',
     'embedding_model': '',
     'inline_image_prompt_model': 'llama3:latest',
@@ -92,14 +92,14 @@ DEFAULTS: dict[str, str] = {
     # operators on 80+GB hardware can flip to 'false' to skip the
     # ~3-5s reload tax (see services/llm_providers/ollama_unload.py).
     'pipeline_explicit_writer_unload_before_sdxl': 'true',
-    'pipeline_fallback_model': 'gemma3:27b',
-    'pipeline_writer_model': 'gemma3:27b',
+    'pipeline_fallback_model': 'ollama/gemma-4-31B-it-qat:latest',
+    'pipeline_writer_model': 'ollama/glm-4.7-5090:latest',
     # why: asyncio.sleep() after issuing keep_alive=0 so Ollama actually
     # releases VRAM before the inline-image /generate lands. 2s is the
     # sweet spot — long enough for the kernel to free, short enough to
     # stay invisible in pipeline latency.
     'pipeline_writer_unload_grace_seconds': '2',
-    'qa_fallback_writer_model': 'gemma3:27b',
+    'qa_fallback_writer_model': 'ollama/gemma-4-31B-it-qat:latest',
     # why: structured-JSON extraction calls (topic discovery distill +
     # candidate ranking) need a JSON-reliable INSTRUCT model. The writer
     # model (pipeline_writer_model) may be a reasoning model that returns
@@ -107,7 +107,7 @@ DEFAULTS: dict[str, str] = {
     # whole topic-discovery sweep (2026-05-28 content-gen stall). Kept
     # separate + DB-configurable so operators can pin a writing model
     # without breaking structured extraction.
-    'structured_extraction_model': 'gemma3:27b',
+    'structured_extraction_model': 'ollama/gemma-4-31B-it-qat:latest',
     'use_ollama': 'false',
 
     # ----- LLM providers / endpoints -----
@@ -151,6 +151,12 @@ DEFAULTS: dict[str, str] = {
     'rag_rerank_model': 'cross-encoder/ms-marco-MiniLM-L-6-v2',
     'rag_rrf_k': '60',
     'rag_source_filter': '',
+    # Minimum acceptable writer-draft length; below this the draft is treated
+    # as a generation failure (empty/too-short → status='failed' + finding,
+    # not a misleading reviewer_count:0 QA reject). A real canonical_blog post
+    # is never this short — a sub-threshold draft means the reasoning writer
+    # model returned (near-)empty content. poindexter#691.
+    'writer_min_draft_chars': '200',
     'writer_rag_context_snippet_max_chars': '500',
     'writer_rag_research_topic_max_sources': '2',
     'writer_rag_two_pass_research_max_sources': '2',
@@ -252,6 +258,14 @@ DEFAULTS: dict[str, str] = {
     'content_router_qa_rewrite_max_tokens': '8000',
     'content_router_qa_rewrite_timeout_seconds': '240',
     'content_router_seo_title_max_tokens': '4000',
+    # Content-validator per-category promotion thresholds. 0 = never promote
+    # this warning category to a hard critical (Glad-Labs/poindexter#692):
+    # both rules are pattern heuristics that can't tell a fabricated external
+    # ref from a rhetorical phrase / real post-cutoff product / internal file,
+    # so the hard veto lives with the LLM critic + qa.web_factcheck (#661).
+    # Raise > 0 to re-arm count-based promotion for that category.
+    'content_validator_hallucinated_reference_warning_threshold': '0',
+    'content_validator_unlinked_citation_warning_threshold': '0',
     # why: advisory rail, cheap to run, data flows to audit_log for tuning per 2026-05-10 Lane D close-out
     'deepeval_enabled': 'true',
     'enable_training_capture': 'true',
@@ -346,6 +360,11 @@ DEFAULTS: dict[str, str] = {
     # key. Replaces the deprecated ``r2_public_url`` (storage_* cutover,
     # Glad-Labs/poindexter#731).
     'storage_public_url': '',
+    # Custom vanity domain for image objects (e.g. ``https://images.gladlabs.io``).
+    # When set, image URLs use this base instead of the rate-limited r2.dev
+    # public bucket URL. Empty = fall back to storage_public_url (poindexter#732).
+    # Configure via: poindexter settings set storage_image_custom_domain https://images.gladlabs.io
+    'storage_image_custom_domain': '',
     # Wait this many seconds after a post publishes before uploading
     # podcast/video/short to the object-store CDN — gives generation
     # time to finish. Storage-agnostic rename of the deprecated
@@ -529,6 +548,13 @@ DEFAULTS: dict[str, str] = {
     # exhaustion); raise the ceiling only on a bigger GPU.
     'prefect_content_flow_concurrency': '3',
     'content_flow_max_concurrency': '3',
+    # Minutes after which a pipeline_tasks row stuck in status='in_progress'
+    # is treated as orphaned (killed flow / OOM / container restart mid-graph).
+    # The reclaim step in content_generation_flow resets orphaned rows to
+    # 'pending' (or 'failed' if retry_count >= max_retries) and clears the
+    # poisoned LangGraph checkpoint so the retry runs a fresh graph.
+    # 30 min = ~15 missed 2-min Prefect polling cycles — clearly orphaned.
+    'content_flow_stale_inprogress_minutes': '30',
 
     # ----- Title originality / SEO -----
     'google_sitemap_ping_url': 'https://www.google.com/ping',
@@ -543,6 +569,11 @@ DEFAULTS: dict[str, str] = {
     'dev_diary_auto_publish_max_edit_distance': '50',
     'dev_diary_auto_publish_min_clean_runs': '3',
     'dev_diary_auto_publish_threshold': '-1',
+    # Niche allowlist publish gate (#729). When 'true', publish_service
+    # refuses to publish a task whose niche_slug is not an active niche
+    # (the manual-approve backstop; auto_publish_gate already blocks the
+    # auto path). Set 'false' to disable the gate.
+    'enforce_niche_allowlist': 'true',
 
     # ----- Gitea / external integrations -----
     'publish_quiet_hours': '',
@@ -567,6 +598,10 @@ DEFAULTS: dict[str, str] = {
     # Empty = HTTP recovery disabled. Set to http://host.docker.internal:9841/recover
     # once the Recovery Agent Task Scheduler task is running on the host.
     'mcp_http_probe_recovery_url': '',
+    # Consecutive probe failures required before paging. Default 3 suppresses
+    # transient single-shot misses (fast restart, momentary load) while still
+    # catching genuine sustained outages (#1301).
+    'mcp_http_probe_min_consecutive_failures': '3',
 
 }
 

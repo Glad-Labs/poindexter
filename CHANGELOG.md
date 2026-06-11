@@ -2,6 +2,86 @@
 
 ## Unreleased
 
+## [0.75.0](https://github.com/Glad-Labs/poindexter/compare/v0.74.0...v0.75.0) (2026-06-10)
+
+
+### Features
+
+* **atoms:** decompose generate_content/replace_inline_images/finalize_task (poindexter[#362](https://github.com/Glad-Labs/poindexter/issues/362)) ([#1210](https://github.com/Glad-Labs/poindexter/issues/1210))
+* **auto-publish:** structural gate for dev_diary — body/excerpt/title checks ([#1334](https://github.com/Glad-Labs/poindexter/issues/1334))
+* **brain:** DataFabric cross-store query helpers (poindexter[#429](https://github.com/Glad-Labs/poindexter/issues/429)) ([#1204](https://github.com/Glad-Labs/poindexter/issues/1204))
+* **brain:** genuine migration-drift self-heal — sync deploy checkout + exp backoff ([#1218](https://github.com/Glad-Labs/poindexter/issues/1218))
+* **console:** add operator console SPA + static mount ([#1265](https://github.com/Glad-Labs/poindexter/issues/1265))
+* **content:** seed media-artifact channels during graph construction for proper version registration
+* **deploy:** repoint stack code mounts at deploy clone for genuine self-heal ([#1222](https://github.com/Glad-Labs/poindexter/issues/1222))
+* **dispatcher:** enhance local model cost tracking with electricity estimation
+* **eval:** cost/energy eval harness for tier routing validation (poindexter[#530](https://github.com/Glad-Labs/poindexter/issues/530)) ([#1212](https://github.com/Glad-Labs/poindexter/issues/1212))
+* **flow:** reclaim stale in_progress tasks at start of content_generation_flow ([#1274](https://github.com/Glad-Labs/poindexter/issues/1274))
+* **grafana:** add Media Pipeline (Stage 2) row to Pipeline board ([#678](https://github.com/Glad-Labs/poindexter/issues/678) Plan 8c)
+* MCP HTTP auto-recovery agent (container-safe) ([#1245](https://github.com/Glad-Labs/poindexter/issues/1245))
+* **media:** director long + short shot-lists ([#517](https://github.com/Glad-Labs/poindexter/issues/517))
+* **media:** earned-autonomy Gate-2 tiering for auto-approve ([#531](https://github.com/Glad-Labs/poindexter/issues/531))
+* **media:** media_distribute dispatch pass — approved long+Shorts → YouTube ([#689](https://github.com/Glad-Labs/poindexter/issues/689) Plan 8 / [#682](https://github.com/Glad-Labs/poindexter/issues/682)) ([#1252](https://github.com/Glad-Labs/poindexter/issues/1252))
+* **media:** media_distribute job — link rendered assets to post + seed Gate 2 ([#689](https://github.com/Glad-Labs/poindexter/issues/689) Plan 8) ([#1251](https://github.com/Glad-Labs/poindexter/issues/1251))
+* **media:** media_pipeline Stage-2 graph_def spine ([#689](https://github.com/Glad-Labs/poindexter/issues/689)) ([#1234](https://github.com/Glad-Labs/poindexter/issues/1234))
+* **media:** media.persist node — durable storage + task-keyed media_assets ([#689](https://github.com/Glad-Labs/poindexter/issues/689) Plan 8) ([#1250](https://github.com/Glad-Labs/poindexter/issues/1250))
+* **media:** media.qa atom — A/V sync, caption presence, frame human-detection ([#1193](https://github.com/Glad-Labs/poindexter/issues/1193)) ([#1240](https://github.com/Glad-Labs/poindexter/issues/1240))
+* **media:** one-ASR-pass captions + fidelity check in media_pipeline ([#676](https://github.com/Glad-Labs/poindexter/issues/676))
+* **media:** qa.audio atom — deterministic narration audio QA ([#1193](https://github.com/Glad-Labs/poindexter/issues/1193) Phase 2)
+* **media:** render long + short video atoms in media_pipeline ([#675](https://github.com/Glad-Labs/poindexter/issues/675)/[#679](https://github.com/Glad-Labs/poindexter/issues/679))
+* **media:** Stage-2 trigger — dispatch_media_pipeline job ([#689](https://github.com/Glad-Labs/poindexter/issues/689) Plan 7, [#677](https://github.com/Glad-Labs/poindexter/issues/677)) ([#1247](https://github.com/Glad-Labs/poindexter/issues/1247))
+* **media:** wire qa.audio atom, Gate-2 re-eval job, and pipeline Grafana panels ([#1193](https://github.com/Glad-Labs/poindexter/issues/1193)/[#531](https://github.com/Glad-Labs/poindexter/issues/531)/[#678](https://github.com/Glad-Labs/poindexter/issues/678)) ([#1260](https://github.com/Glad-Labs/poindexter/issues/1260))
+* **obs:** add cAdvisor + postgres_exporter + wire gh auth for findings ([#1208](https://github.com/Glad-Labs/poindexter/issues/1208))
+* **pipeline:** approval gates via LangGraph interrupt() + checkpoint resume (poindexter[#363](https://github.com/Glad-Labs/poindexter/issues/363)) ([#1211](https://github.com/Glad-Labs/poindexter/issues/1211))
+* **pipeline:** progress streaming via on_event + opt-in Telegram edit-stream ([#361](https://github.com/Glad-Labs/poindexter/issues/361) part 2) ([#1214](https://github.com/Glad-Labs/poindexter/issues/1214))
+* **podcast:** make voice-rotation pool DB-configurable ([#689](https://github.com/Glad-Labs/poindexter/issues/689) Plan 7) ([#1246](https://github.com/Glad-Labs/poindexter/issues/1246))
+* **qa:** graduate deepeval + ragas eval rails to required_to_pass ([#454](https://github.com/Glad-Labs/poindexter/issues/454)) ([#1205](https://github.com/Glad-Labs/poindexter/issues/1205))
+* **router:** outcome→variant-weight feedback loop ([#361](https://github.com/Glad-Labs/poindexter/issues/361) part 1) ([#1213](https://github.com/Glad-Labs/poindexter/issues/1213))
+* **seam2:** kernel-purity guard CI lint + fix top-level modules import (poindexter[#666](https://github.com/Glad-Labs/poindexter/issues/666))
+* **skills:** skill importer service + CLI (poindexter[#529](https://github.com/Glad-Labs/poindexter/issues/529)) ([#1209](https://github.com/Glad-Labs/poindexter/issues/1209))
+* **taps/memory:** add scope_allowlist to dedupe the canonical/junction scopes
+* **video:** media_pipeline Plan 1 — Stage-1 artifact persistence ([#674](https://github.com/Glad-Labs/poindexter/issues/674), [#517](https://github.com/Glad-Labs/poindexter/issues/517), [#679](https://github.com/Glad-Labs/poindexter/issues/679)) ([#1226](https://github.com/Glad-Labs/poindexter/issues/1226))
+
+
+### Bug Fixes
+
+* **alerts:** use 7-day rolling avg for traffic anomaly; document settings_defaults seeder
+* **analytics:** filter bot traffic from page_views ingest ([#1248](https://github.com/Glad-Labs/poindexter/issues/1248))
+* **brain:** defer migration-drift restart while content is generating + repair content_gen probe ([#1261](https://github.com/Glad-Labs/poindexter/issues/1261))
+* **brain:** kill operator-URL-probe false pages for Loki/Tempo + disabled podcast TTS ([#228](https://github.com/Glad-Labs/poindexter/issues/228)) ([#1216](https://github.com/Glad-Labs/poindexter/issues/1216))
+* **brain:** stop migration-drift auto-recover restart/page storm ([#228](https://github.com/Glad-Labs/poindexter/issues/228)) ([#1215](https://github.com/Glad-Labs/poindexter/issues/1215))
+* **brand:** show real Poindexter version instead of stale "V3.1" ([#1346](https://github.com/Glad-Labs/poindexter/issues/1346))
+* **ci:** activate dormant frontend Jest gate + fix zero-data coverage ([#1290](https://github.com/Glad-Labs/poindexter/issues/1290) [#1292](https://github.com/Glad-Labs/poindexter/issues/1292)) ([#1349](https://github.com/Glad-Labs/poindexter/issues/1349))
+* **ci:** unbreak public-mirror unit-tests, triage-on-open, runner disk ([#1277](https://github.com/Glad-Labs/poindexter/issues/1277))
+* **config:** drop fabricated LiveKit creds + dev_diary env bypass ([#1266](https://github.com/Glad-Labs/poindexter/issues/1266))
+* **content:** fail loud on empty/too-short writer draft instead of misleading reviewer_count:0 QA reject ([#691](https://github.com/Glad-Labs/poindexter/issues/691)) ([#1278](https://github.com/Glad-Labs/poindexter/issues/1278))
+* **content:** publish-boundary guards — title-label/slug/excerpt + niche gate (poindexter[#728](https://github.com/Glad-Labs/poindexter/issues/728) [#729](https://github.com/Glad-Labs/poindexter/issues/729)) ([#1338](https://github.com/Glad-Labs/poindexter/issues/1338))
+* **content:** strip leaked reasoning/control tokens from model output ([#1285](https://github.com/Glad-Labs/poindexter/issues/1285))
+* **content:** thread platform handle into get_content_generator ([#667](https://github.com/Glad-Labs/poindexter/issues/667) regression) ([#1262](https://github.com/Glad-Labs/poindexter/issues/1262))
+* **content:** unblock niche content — research grounding + distinct QA critic + validator whitelist ([#1271](https://github.com/Glad-Labs/poindexter/issues/1271))
+* **embeddings:** thread embedding_model setting into post-publish and CLI write paths ([#1264](https://github.com/Glad-Labs/poindexter/issues/1264))
+* **flows:** drop unused _app_container + narrow task_id type at post-pipeline call ([#1273](https://github.com/Glad-Labs/poindexter/issues/1273))
+* **frontend:** display-layer guards for sort, title, excerpt, loading (audit [#1](https://github.com/Glad-Labs/poindexter/issues/1) [#2](https://github.com/Glad-Labs/poindexter/issues/2) [#5](https://github.com/Glad-Labs/poindexter/issues/5) [#7](https://github.com/Glad-Labs/poindexter/issues/7)) ([#1317](https://github.com/Glad-Labs/poindexter/issues/1317))
+* **media:** persist podcast TTS + intro-sting audio paths ([#690](https://github.com/Glad-Labs/poindexter/issues/690)) ([#1233](https://github.com/Glad-Labs/poindexter/issues/1233))
+* **pipeline:** clear LangGraph checkpoint when stale-task sweeper resets a task ([#1263](https://github.com/Glad-Labs/poindexter/issues/1263))
+* **pipeline:** enforce ATOM_META.retry in _wrap_atom ([#1254](https://github.com/Glad-Labs/poindexter/issues/1254))
+* **pipeline:** propagate resolved placeholders via context_updates ([#1207](https://github.com/Glad-Labs/poindexter/issues/1207))
+* **plugins:** dedup Modules by manifest name to silence duplicate-module warnings ([#1336](https://github.com/Glad-Labs/poindexter/issues/1336))
+* **poetry:** correct version formatting for dependencies and metadata
+* **publish:** go-live route uses DEPLOYMENT_MODE for post-publish hooks ([#1253](https://github.com/Glad-Labs/poindexter/issues/1253))
+* **qa:** alias-aware vacuous-pass guard so passing posts aren't rejected ([#1275](https://github.com/Glad-Labs/poindexter/issues/1275))
+* **qa:** fail closed when required rail emits no review (poindexter[#680](https://github.com/Glad-Labs/poindexter/issues/680)) ([#1255](https://github.com/Glad-Labs/poindexter/issues/1255))
+* **qa:** stop validator false-positive criticals on internal files + rhetorical citations ([#1276](https://github.com/Glad-Labs/poindexter/issues/1276))
+* **restore-probe:** exclude _-prefixed helpers from migration file glob + precise page title ([#1217](https://github.com/Glad-Labs/poindexter/issues/1217))
+* **security:** remove hardcoded GlitchTip password + untrack audit script ([#1272](https://github.com/Glad-Labs/poindexter/issues/1272))
+* **security:** strip operator mirror-tooling from public mirror ([#1287](https://github.com/Glad-Labs/poindexter/issues/1287)) ([#1347](https://github.com/Glad-Labs/poindexter/issues/1347))
+* **seeds:** restore dev_diary niche_goals dropped in the 2026-05-08 squash ([#1199](https://github.com/Glad-Labs/poindexter/issues/1199))
+* **taps/memory:** strip NUL bytes before embeddings INSERT
+* **validator:** don't flag emphasis-wrapped final sentences as truncated ([#1206](https://github.com/Glad-Labs/poindexter/issues/1206))
+* **video:** replace hardcoded photorealistic prompts + wire video_negative_prompt (poindexter[#675](https://github.com/Glad-Labs/poindexter/issues/675)) ([#1256](https://github.com/Glad-Labs/poindexter/issues/1256))
+* **voice:** guard VALID_VOICES — pipecat 1.1.0 removed it, agents crash-looped ([#1225](https://github.com/Glad-Labs/poindexter/issues/1225))
+* **youtube:** map PublishResult fields + add #Shorts marker ([#682](https://github.com/Glad-Labs/poindexter/issues/682)) ([#1249](https://github.com/Glad-Labs/poindexter/issues/1249))
+
 ## [0.74.0](https://github.com/Glad-Labs/poindexter/compare/v0.73.0...v0.74.0) (2026-06-07)
 
 

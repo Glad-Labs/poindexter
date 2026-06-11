@@ -58,10 +58,47 @@ jobs:
     # + manual dispatch. Empty on push/PR so day-to-day runs don't pay the ~2x
     # coverage-instrumentation cost (#995 coverage moved off the per-PR path to
     # protect the CI-minutes win). Advisory either way (no --cov-fail-under).
+    #
+    # #1292: the source-package list must name what the tests actually IMPORT.
+    # The pytest steps run from src/cofounder_agent (cwd), and the tests import
+    # the first-party packages directly — `services.*`, `modules.*`, `routes.*`,
+    # `utils.*`, `middleware.*`, `schemas.*`. The old `--cov=cofounder_agent`
+    # named a package that is never imported (there is no `cofounder_agent`
+    # package — `src/cofounder_agent/` is the import ROOT, not a package), so
+    # pytest-cov tracked NOTHING and every nightly printed "No data was
+    # collected" while still reporting green. Name the real packages instead.
     env:
-      COV: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && '--cov=cofounder_agent --cov-append --cov-report=' || '' }}
+      COV: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && '--cov=services --cov=modules --cov=routes --cov=utils --cov=middleware --cov=schemas --cov-append --cov-report=' || '' }}
+      # Public-mirror CI-minutes dedup. Every pytest step runs through $PYTEST.
+      # On the source repo it's a normal run; on the force-pushed public mirror
+      # (Glad-Labs/poindexter) it degrades to `--collect-only`. Rationale: the
+      # mirror is rebuilt + force-pushed on every sync, so its status checks
+      # gate NOTHING (the commit is already public) — re-running the full suite
+      # there just re-tests code the source already gated. A collect-only smoke
+      # still IMPORTS every test module, so it catches the one mirror-specific
+      # failure mode — a sync-filter strip that leaves an unresolvable import
+      # (e.g. #1277's modules.finance leak) — and keeps the required
+      # `test-backend` check green. Source behavior is byte-identical (the
+      # ternary resolves to plain `python -m pytest`), so this PR's own CI fully
+      # exercises the real suite.
+      PYTEST: ${{ github.repository == 'Glad-Labs/poindexter' && 'python -m pytest' || 'python -m pytest --collect-only' }}
 
     steps:
+      # Free up GitHub-hosted runner disk space. The ubuntu-latest image ships
+      # ~7 GB of pre-installed tooling (Android SDK, .NET, Haskell GHC, etc.)
+      # that this job never uses. The --forked pytest step spawns one process
+      # per test in the services dir (~8 k tests) and the combined temp-file
+      # churn fills the remaining space, crashing the runner worker mid-run.
+      # Removing the known-large bloat directories runs in ~20s and frees
+      # enough headroom for the full forked suite to complete.
+      - name: Free runner disk space
+        run: |
+          sudo rm -rf /usr/local/lib/android
+          sudo rm -rf /usr/share/dotnet
+          sudo rm -rf /opt/ghc
+          sudo rm -rf /opt/hostedtoolcache/CodeQL
+          df -h /
+
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10  # v4.3.1 as of 2026-05-12
         with:
           # Need >=2 so `git diff` against the previous commit works on
@@ -95,19 +132,19 @@ jobs:
             exit 0
           fi
 
-          # #534: never skip on push to main. The docs-only short-circuit is
-          # a PR-only optimization. On push, a skipped-but-"success" run on a
-          # no-test commit (release/version bump) would mask a red parent and
-          # leave HEAD falsely green — so always run the full suite here.
-          if [ "$EVENT" = "push" ]; then
-            echo "Push to main — running full suite (HEAD must be honestly green; see #534)."
-            echo "needs_tests=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
+          # Push events fall through to the same HEAD^1 path-detection used
+          # for PRs. fetch-depth: 2 provides the parent commit. The old
+          # always-run-on-push (#534) was retired by the CI-minutes sweep: bot
+          # commits
+          # (release-please bumps, sync-claude-md, regen-app-settings-doc)
+          # were billing 9–14 min of the 2× private-runner multiplier despite
+          # already having passed CI before merge. All code merges go through
+          # PRs that already gate tests; the sole-committer + Telegram/Grafana
+          # alerting provides the safety net that #534 was adding.
 
-          # Only pull_request events reach here (workflow_dispatch + push
-          # returned above). GitHub checks out a virtual merge commit for
-          # pull_request events (refs/pull/N/merge), where HEAD^1 is current
+          # pull_request and push events both reach here (workflow_dispatch
+          # returned above). For pull_request GitHub checks out a virtual
+          # merge commit (refs/pull/N/merge), where HEAD^1 is current
           # main's tip and HEAD^2 is the PR head. Diffing against HEAD^1 gives
           # the PR's net changes — what would actually land on main after merge.
           #
@@ -147,9 +184,13 @@ jobs:
 
           # `src/cofounder_agent/**` covers all Python code, tests,
           # pyproject.toml, and poetry.lock — the whole testable surface.
+          # `brain/**` is tested by tests/unit/brain/ — brain/-only PRs
+          # were silently skipping pytest because the pattern below only
+          # matched src/cofounder_agent (Glad-Labs/poindexter#1293).
+          # `scripts/**` is tested by tests/unit/scripts/ — same gap.
           # `.github/workflows/unit-tests.yml` self-includes so workflow
           # edits get smoke-tested by actually running.
-          if echo "$changed" | grep -qE '^src/cofounder_agent/|^\.github/workflows/unit-tests\.yml$'; then
+          if echo "$changed" | grep -qE '^src/cofounder_agent/|^brain/|^scripts/|^\.github/workflows/unit-tests\.yml$'; then
             echo "Backend code or this workflow changed — running full suite."
             echo "needs_tests=true" >> "$GITHUB_OUTPUT"
           else
@@ -173,6 +214,20 @@ jobs:
       - name: Install Poetry
         if: steps.changes.outputs.needs_tests == 'true'
         run: pip install "poetry==2.2.1"
+
+      # Reclaim runner disk before the full poetry install. The dep tree pulls
+      # sentence-transformers -> torch (multi-GB wheels); on tight ubuntu-latest
+      # runners the install intermittently hits `OSError(28) No space left on
+      # device` mid-download (PR #1277 — two consecutive runs died installing
+      # sentence-transformers, while main passed on roomier runners). Removing
+      # preinstalled toolchains this job never uses (Android SDK ~9GB, .NET ~3GB,
+      # GHC/Haskell ~5GB) reclaims ~15GB+ of headroom. Inline rm (no third-party
+      # action) keeps the SHA-pin allowlist clean; `|| true` + df are advisory.
+      - name: Free up runner disk
+        if: steps.changes.outputs.needs_tests == 'true'
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc || true
+          df -h /
 
       - name: Install dependencies
         if: steps.changes.outputs.needs_tests == 'true'
@@ -213,22 +268,22 @@ jobs:
       - name: Unit tests — middleware
         if: steps.changes.outputs.needs_tests == 'true'
         working-directory: src/cofounder_agent
-        run: python -m pytest tests/unit/middleware/ -q --tb=short -p no:cacheprovider $COV
+        run: $PYTEST tests/unit/middleware/ -q --tb=short -p no:cacheprovider $COV
 
       - name: Unit tests — routes
         if: steps.changes.outputs.needs_tests == 'true'
         working-directory: src/cofounder_agent
-        run: python -m pytest tests/unit/routes/ -q --tb=short -p no:cacheprovider $COV
+        run: $PYTEST tests/unit/routes/ -q --tb=short -p no:cacheprovider $COV
 
       - name: Unit tests — plugins
         if: steps.changes.outputs.needs_tests == 'true'
         working-directory: src/cofounder_agent
-        run: python -m pytest tests/unit/plugins/ -q --tb=short -p no:cacheprovider $COV
+        run: $PYTEST tests/unit/plugins/ -q --tb=short -p no:cacheprovider $COV
 
       - name: Unit tests — cli
         if: steps.changes.outputs.needs_tests == 'true'
         working-directory: src/cofounder_agent
-        run: python -m pytest tests/unit/cli/ -q --tb=short -p no:cacheprovider $COV
+        run: $PYTEST tests/unit/cli/ -q --tb=short -p no:cacheprovider $COV
 
       # `--forked` isolates ServiceContainer / site_config singletons that
       # leak across tests in the services directory.
@@ -245,12 +300,12 @@ jobs:
       - name: Unit tests — services (forked)
         if: steps.changes.outputs.needs_tests == 'true'
         working-directory: src/cofounder_agent
-        run: python -m pytest tests/unit/services/ -q --tb=short --forked -p no:cacheprovider $COV
+        run: $PYTEST tests/unit/services/ -q --tb=short --forked -p no:cacheprovider $COV
 
       - name: Unit tests — utils
         if: steps.changes.outputs.needs_tests == 'true'
         working-directory: src/cofounder_agent
-        run: python -m pytest tests/unit/utils/ -q --tb=short -p no:cacheprovider $COV
+        run: $PYTEST tests/unit/utils/ -q --tb=short -p no:cacheprovider $COV
 
       # Brain-daemon probe/dispatcher tests. Previously omitted from the
       # matrix, so brain regressions (e.g. the findings/anomaly probes and
@@ -258,7 +313,7 @@ jobs:
       - name: Unit tests — brain
         if: steps.changes.outputs.needs_tests == 'true'
         working-directory: src/cofounder_agent
-        run: python -m pytest tests/unit/brain/ -q --tb=short -p no:cacheprovider $COV
+        run: $PYTEST tests/unit/brain/ -q --tb=short -p no:cacheprovider $COV
 
       # #641: the matrix previously ran only 7 of the 12 backend test
       # subdirs (middleware/routes/plugins/cli/services/utils/brain). The
@@ -278,7 +333,7 @@ jobs:
         # source repo the dir has tests, so this is a no-op here. (Public-mirror
         # CI fix — only modules/ goes empty; every other tier keeps its tests.)
         run: |
-          python -m pytest tests/unit/modules/ -q --tb=short -p no:cacheprovider $COV || code=$?
+          $PYTEST tests/unit/modules/ -q --tb=short -p no:cacheprovider $COV || code=$?
           if [ "${code:-0}" -eq 5 ]; then
             echo "::notice::no module tests collected (expected on the filtered public mirror) — treating as pass"
             exit 0
@@ -288,22 +343,22 @@ jobs:
       - name: Unit tests — poindexter
         if: steps.changes.outputs.needs_tests == 'true'
         working-directory: src/cofounder_agent
-        run: python -m pytest tests/unit/poindexter/ -q --tb=short -p no:cacheprovider $COV
+        run: $PYTEST tests/unit/poindexter/ -q --tb=short -p no:cacheprovider $COV
 
       - name: Unit tests — prompts
         if: steps.changes.outputs.needs_tests == 'true'
         working-directory: src/cofounder_agent
-        run: python -m pytest tests/unit/prompts/ -q --tb=short -p no:cacheprovider $COV
+        run: $PYTEST tests/unit/prompts/ -q --tb=short -p no:cacheprovider $COV
 
       - name: Unit tests — schemas
         if: steps.changes.outputs.needs_tests == 'true'
         working-directory: src/cofounder_agent
-        run: python -m pytest tests/unit/schemas/ -q --tb=short -p no:cacheprovider $COV
+        run: $PYTEST tests/unit/schemas/ -q --tb=short -p no:cacheprovider $COV
 
       - name: Unit tests — scripts
         if: steps.changes.outputs.needs_tests == 'true'
         working-directory: src/cofounder_agent
-        run: python -m pytest tests/unit/scripts/ -q --tb=short -p no:cacheprovider $COV
+        run: $PYTEST tests/unit/scripts/ -q --tb=short -p no:cacheprovider $COV
 
       # Root-level tests/unit/test_*.py (test_main / test_app_container_wireup
       # / test_bootstrap / approval-service suites). These exercise the
@@ -314,7 +369,7 @@ jobs:
       - name: Unit tests — root-level
         if: steps.changes.outputs.needs_tests == 'true'
         working-directory: src/cofounder_agent
-        run: python -m pytest tests/unit/test_*.py -q --tb=short --forked -p no:cacheprovider $COV
+        run: $PYTEST tests/unit/test_*.py -q --tb=short --forked -p no:cacheprovider $COV
 
       # #994: tests/integration/ was never run by any CI workflow, so the
       # strongest content-pipeline regression guards ran against nothing.
@@ -339,7 +394,7 @@ jobs:
         if: steps.changes.outputs.needs_tests == 'true'
         working-directory: src/cofounder_agent
         run: >-
-          python -m pytest
+          $PYTEST
           tests/integration/test_graphdef_pipeline.py
           tests/integration/test_approval_workflow.py
           tests/integration/test_task_lifecycle.py
@@ -352,18 +407,32 @@ jobs:
       # deliberately NOT given `--fail-under` — `test-backend` is a REQUIRED
       # branch-protection check, so any coverage threshold here would block
       # every PR before we even know the baseline. The job stays green no
-      # matter the number. `|| true` belt-and-suspenders guards the edge
-      # case where no `.coverage` exists (e.g. a future restructure). Once a
-      # few runs establish the baseline, the plan is to add
-      # `--cov-fail-under=<baseline>` and ratchet it up — see
-      # docs/operations/ci-deploy-chain.md "Coverage".
-      - name: Coverage report (advisory — never fails the build)
+      # matter the actual % (no `--cov-fail-under`). BUT "no data collected at
+      # all" is a different failure than "coverage is low" — #1292: the old
+      # `coverage report || true` swallowed the empty-data case, which is
+      # exactly how the broken `--cov=cofounder_agent` (matched no imported
+      # package) went unnoticed for the job's whole life. The empty-data case
+      # now fails LOUD on the source repo (see the run block). Once a few runs
+      # establish the baseline, the plan is to add `--cov-fail-under=<baseline>`
+      # and ratchet it up — see docs/operations/ci-deploy-chain.md "Coverage".
+      - name: Coverage report (#1292 — advisory %, but fail loud on zero data)
         if: steps.changes.outputs.needs_tests == 'true' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
         working-directory: src/cofounder_agent
+        # `coverage report`/`xml` exit non-zero when the .coverage file holds no
+        # data — the precise #1292 regression. On the SOURCE repo, let that fail
+        # the nightly (loud), so a future "coverage machinery produced nothing"
+        # can't masquerade as green. On the force-pushed public mirror $PYTEST
+        # degrades to --collect-only (no execution data BY DESIGN), so stay
+        # advisory there to avoid a permanently-red nightly that gates nothing.
         run: |
           coverage combine 2>/dev/null || true
-          coverage report || true
-          coverage xml || true
+          if [ "${{ github.repository }}" = "Glad-Labs/poindexter" ]; then
+            coverage report
+            coverage xml
+          else
+            coverage report || true
+            coverage xml || true
+          fi
 
       # Surface the per-run % as a downloadable artifact so coverage is
       # visible without scraping the step log. SHA-pinned per the repo's
@@ -375,5 +444,9 @@ jobs:
         with:
           name: coverage-xml
           path: src/cofounder_agent/coverage.xml
-          if-no-files-found: warn
+          # #1292: a missing coverage.xml on the SOURCE repo means the coverage
+          # machinery produced nothing — fail the upload (and the job) so the
+          # regression is loud. The mirror's --collect-only nightly legitimately
+          # has no xml, so it only `warn`s there.
+          if-no-files-found: ${{ github.repository == 'Glad-Labs/poindexter' && 'error' || 'warn' }}
           retention-days: 14

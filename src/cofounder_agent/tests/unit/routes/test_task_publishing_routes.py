@@ -302,7 +302,8 @@ class TestApproveTask:
 
         assert resp.status_code == 200
 
-    def test_invalid_status_returns_400(self):
+    def test_invalid_status_returns_409(self):
+        """Wrong-state approve now returns 409 Conflict (poindexter#743)."""
         mock_db = make_mock_db()
         task = _make_task(status="some_weird_status")
         mock_db.get_task = AsyncMock(return_value=task)
@@ -311,8 +312,9 @@ class TestApproveTask:
         client = TestClient(app)
         resp = self._post_approve(client)
 
-        assert resp.status_code == 400
-        assert "not in approvable state" in resp.json()["detail"]
+        assert resp.status_code == 409
+        detail = resp.json()["detail"]
+        assert "some_weird_status" in detail
 
     def test_allowed_statuses_all_accepted(self):
         """All listed allowed statuses should not trigger the 400 guard."""
@@ -480,7 +482,8 @@ class TestPublishTask:
         assert resp.status_code == 404
         assert "not found" in resp.json()["detail"]
 
-    def test_non_approved_status_returns_400(self):
+    def test_non_approved_status_returns_409(self):
+        """Wrong-state publish now returns 409 Conflict (poindexter#743)."""
         mock_db = make_mock_db()
         task = _make_task(status="pending")
         mock_db.get_task = AsyncMock(return_value=task)
@@ -489,7 +492,7 @@ class TestPublishTask:
         client = TestClient(app)
         resp = self._post_publish(client)
 
-        assert resp.status_code == 400
+        assert resp.status_code == 409
         assert "Must be 'approved'" in resp.json()["detail"]
 
     def test_invalid_task_id_returns_400(self):
@@ -583,6 +586,59 @@ class TestPublishTask:
 
         # Should still succeed despite post creation failure
         assert resp.status_code == 200
+
+    def test_publish_failure_fails_loud_not_false_success(self):
+        """poindexter#740 — when publish_post_from_task reports failure, the
+        endpoint must fail loud (502), NOT return 200 with a hardcoded
+        'published'. The task stays 'approved'; the MCP publish tool layered
+        on this response then inherits truthful reporting for free."""
+        mock_db = make_mock_db()
+        task = _make_task(status="approved", content="Body here.")
+        mock_db.get_task = AsyncMock(side_effect=[task, task])
+
+        failed = MagicMock(
+            success=False,
+            error="R2 upload failed",
+            post_id=None,
+            post_slug=None,
+            published_url=None,
+            revalidation_success=False,
+            staged=False,
+        )
+        app = _build_app(mock_db)
+        # Overrides the autouse success=True mock for this test only.
+        with patch(
+            "services.publish_service.publish_post_from_task",
+            new_callable=AsyncMock,
+            return_value=failed,
+        ):
+            client = TestClient(app)
+            resp = self._post_publish(client)
+
+        assert resp.status_code == 502
+        assert "publish failed" in resp.json()["detail"].lower()
+
+    def test_fallback_response_echoes_real_status_not_hardcoded(self):
+        """poindexter#740 — when response-model conversion fails after a
+        successful publish, the minimal fallback must echo the task's real DB
+        status (re-fetched), not a hardcoded 'published'."""
+        mock_db = make_mock_db()
+        task = _make_task(status="approved", content="Body.")
+        # The re-fetched task carries the real post-publish status. Use a
+        # distinct value so a regression that hardcodes 'published' fails here.
+        updated = _make_task(status="scheduled", content="Body.")
+        mock_db.get_task = AsyncMock(side_effect=[task, updated])
+
+        app = _build_app(mock_db)
+        with patch(
+            "routes.task_publishing_routes.ModelConverter.task_response_to_unified",
+            side_effect=RuntimeError("converter boom"),
+        ):
+            client = TestClient(app)
+            resp = self._post_publish(client)
+
+        assert resp.status_code == 200
+        assert resp.json()["status"] == "scheduled"
 
 
 @pytest.mark.unit

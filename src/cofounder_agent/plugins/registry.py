@@ -185,10 +185,20 @@ def _scan_intree_modules() -> dict[str, list[Any]]:
     ``_intree_module_names`` that fails to load raises
     ``ModuleDiscoveryError`` (present-but-broken = loud); an absent
     directory is simply never listed (expected-absent = silent, but the
-    final discovered set is logged)."""
+    final discovered set is logged).
+
+    If the ``modules`` package itself is not on ``sys.path`` (e.g.
+    lightweight satellite runners like auto-embed that ship only
+    ``services/taps/``) the scan returns empty lists rather than
+    crashing — absent-root is not the same as present-but-broken."""
+    try:
+        names = _intree_module_names()
+    except ImportError:
+        logger.debug("module discovery: 'modules' package absent — skipping in-tree scan")
+        return {"modules": [], "jobs": []}
     modules_out: list[Any] = []
     jobs_out: list[Any] = []
-    for name in _intree_module_names():
+    for name in names:
         try:
             modules_out.append(_load_intree_module(name))
             jobs_out.extend(_load_intree_module_jobs(name))
@@ -255,6 +265,35 @@ def _cached(group: str) -> tuple[Any, ...]:
     return tuple(_load_group(group))
 
 
+def _dedup_key(inst: Any) -> Any:
+    """De-dup identity for a discovered plugin/module instance.
+
+    Capability plugins (LLMProvider, Tap, Stage, …) carry a ``.name``
+    attribute, so that's the key — the entry_point copy and the core-sample
+    copy collapse to one entry (entry_point wins, see ``_merge_with_core_samples``).
+
+    ``Module`` instances are the exception: their canonical slug lives on
+    ``manifest().name``, not a ``.name`` attribute (see ``_validate_modules``).
+    Falling back to ``manifest().name`` keeps Modules on the same de-dup path
+    as everything else. Without it a Module keys on ``id()`` — which never
+    collides across the two discovery sources — so ``content`` / ``finance``
+    survived twice and tripped the 'duplicate module' WARNING in
+    ``_validate_modules`` on every boot once the package was editable-installed.
+    """
+    name = getattr(inst, "name", None)
+    if isinstance(name, str) and name:
+        return name
+    manifest_fn = getattr(inst, "manifest", None)
+    if callable(manifest_fn):
+        try:
+            mname = getattr(manifest_fn(), "name", None)
+        except Exception:
+            mname = None
+        if isinstance(mname, str) and mname:
+            return mname
+    return id(inst)
+
+
 def _merge_with_core_samples(group_key: str, ep_group: str) -> list[Any]:
     """Merge entry_point-discovered plugins with imperatively-loaded
     core samples.
@@ -268,17 +307,19 @@ def _merge_with_core_samples(group_key: str, ep_group: str) -> list[Any]:
     ``get_topic_sources()``, etc.) silently sees an empty list — which
     is how niche topic discovery has been quietly broken.
 
-    De-dup is by ``.name`` attribute: an entry_point provider with the
-    same name as a core sample wins, so third-party overrides still
-    take precedence when packaging is fixed.
+    De-dup is by :func:`_dedup_key` (``.name`` attribute, falling back to
+    ``manifest().name`` for Modules): an entry_point instance with the same
+    key as a core sample wins, so third-party overrides still take precedence
+    once the package is editable-installed. Modules MUST share this path or
+    they survive twice and warn — see :func:`_dedup_key`.
     """
     ep_instances = list(_cached(ep_group))
     samples = get_core_samples().get(group_key, [])
     by_name: dict[Any, Any] = {}
     for inst in samples:
-        by_name[getattr(inst, "name", id(inst))] = inst
+        by_name[_dedup_key(inst)] = inst
     for inst in ep_instances:
-        by_name[getattr(inst, "name", id(inst))] = inst
+        by_name[_dedup_key(inst)] = inst
     return list(by_name.values())
 
 
@@ -564,6 +605,7 @@ def get_core_samples() -> dict[str, list[Any]]:
             "services.jobs.render_alertmanager_config",
             "RenderAlertmanagerConfigJob",
         ),
+        ("jobs", "services.jobs.render_grafana_alerts", "RenderGrafanaAlertsJob"),
         ("jobs", "services.jobs.postgres_vacuum", "PostgresVacuumJob"),
         ("jobs", "services.jobs.check_published_links", "CheckPublishedLinksJob"),
         ("jobs", "services.jobs.flag_missing_seo", "FlagMissingSeoJob"),

@@ -327,15 +327,15 @@ class TasksDatabase(DatabaseServiceMixin):
                             site_id, style, tone, target_length,
                             category, primary_keyword, target_audience,
                             percentage, message, model_used,
-                            error_message, template_slug,
+                            error_message, template_slug, niche_slug,
                             created_at, updated_at
                         ) VALUES (
                             $1, $2, $3, $4, $5,
                             $6, $7, $8, $9,
                             $10, $11, $12,
                             $13, $14, $15,
-                            $16, $17,
-                            $18, $18
+                            $16, $17, $18,
+                            $19, $19
                         )
                         """,
                         task_id,
@@ -355,6 +355,7 @@ class TasksDatabase(DatabaseServiceMixin):
                         task_data.get("model_used"),
                         task_data.get("error_message"),
                         template_slug,
+                        task_data.get("niche_slug") or None,
                         now,
                     )
                     await conn.execute(
@@ -481,6 +482,7 @@ class TasksDatabase(DatabaseServiceMixin):
                     task_data.get("primary_keyword"),
                     task_data.get("target_audience"),
                     row_slug,
+                    task_data.get("niche_slug") or None,
                     now,
                 )
             )
@@ -498,12 +500,12 @@ class TasksDatabase(DatabaseServiceMixin):
                 task_id, task_type, topic, status, stage,
                 site_id, style, tone, target_length,
                 category, primary_keyword, target_audience,
-                template_slug, created_at, updated_at
+                template_slug, niche_slug, created_at, updated_at
             ) VALUES (
                 $1, $2, $3, $4, $5,
                 $6, $7, $8, $9,
                 $10, $11, $12,
-                $13, $14, $14
+                $13, $14, $15, $15
             )
         """
 
@@ -1783,86 +1785,3 @@ class TasksDatabase(DatabaseServiceMixin):
             logger.error("Failed to bulk update task statuses: %s", e, exc_info=True)
             raise
 
-    @log_query_performance(operation="claim_next_task", category="task_write")
-    async def claim_next_task(
-        self, worker_id: str, task_categories: list | None = None
-    ) -> dict[str, Any] | None:
-        """Atomically claim the next pending task using FOR UPDATE SKIP LOCKED.
-
-        This prevents race conditions when multiple workers poll simultaneously.
-        The task is locked and immediately set to 'in_progress' in a single query.
-
-        Args:
-            worker_id: The claiming worker's ID
-            task_categories: Optional list of task categories this worker handles
-
-        Returns:
-            The claimed task dict, or None if no tasks available
-        """
-        try:
-            async with self.pool.acquire() as conn:
-                # Build category filter
-                category_filter = ""
-                params = [worker_id]
-                if task_categories:
-                    placeholders = ", ".join(
-                        f"${i+2}" for i in range(len(task_categories))
-                    )
-                    category_filter = f"AND (task_category IN ({placeholders}) OR task_category IS NULL)"
-                    params.extend(task_categories)
-
-                row = await conn.fetchrow(
-                    f"""
-                    UPDATE content_tasks
-                    SET status = 'in_progress',
-                        assigned_worker = $1,
-                        worker_claimed_at = NOW(),
-                        updated_at = NOW()
-                    WHERE id = (
-                        SELECT id FROM content_tasks
-                        WHERE status = 'pending'
-                        {category_filter}
-                        ORDER BY
-                            is_urgent DESC NULLS LAST,
-                            created_at ASC
-                        LIMIT 1
-                        FOR UPDATE SKIP LOCKED
-                    )
-                    RETURNING *
-                    """,  # nosec B608  # category_filter built from generated "${N}" placeholders only; task_categories values use $N params
-                    *params,
-                )
-
-                if row:
-                    return dict(row)
-                return None
-        except Exception:
-            logger.error("[claim_next_task] Failed to claim task", exc_info=True)
-            return None
-
-    async def release_task(
-        self, task_id: str, worker_id: str, error_message: str | None = None
-    ):
-        """Release a claimed task back to pending (e.g., on worker failure)."""
-        try:
-            status = "failed" if error_message else "pending"
-            async with self.pool.acquire() as conn:
-                await conn.execute(
-                    """
-                    UPDATE content_tasks
-                    SET status = $3,
-                        assigned_worker = NULL,
-                        worker_claimed_at = NULL,
-                        error_message = $4,
-                        updated_at = NOW()
-                    WHERE task_id = $1 AND assigned_worker = $2
-                    """,
-                    task_id,
-                    worker_id,
-                    status,
-                    error_message,
-                )
-        except Exception:
-            logger.error(
-                "[release_task] Failed to release task %s", task_id, exc_info=True
-            )

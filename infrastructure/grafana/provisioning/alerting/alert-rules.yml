@@ -1,5 +1,8 @@
 # Grafana Alert Rules — Brain DB health monitoring
-# These fire against the local-brain-db PostgreSQL datasource and notify via Telegram.
+# Template file — rendered by RenderGrafanaAlertsJob into alert-rules.yml.
+# All numeric thresholds use {threshold.X} tokens sourced from
+# app_settings.grafana.threshold.* (defaults in grafana_alert_builder.py).
+# DO NOT edit alert-rules.yml directly; edit this template.
 apiVersion: 1
 
 groups:
@@ -8,7 +11,8 @@ groups:
     folder: Glad Labs Alerts
     interval: 1m
     rules:
-      # 1. HIGH ERROR RATE — more than 5 errors in audit_log in the last hour
+      # 1. HIGH ERROR RATE — more than 5 errors
+      #    in audit_log in the last 1 hour(s)
       - uid: brain-high-error-rate
         title: High Error Rate
         condition: C
@@ -24,7 +28,7 @@ groups:
           team: glad-labs
         annotations:
           summary: "High error rate detected in audit_log"
-          description: "More than 5 errors logged in the last hour (current: {{ $values.B.Value }}). Investigate recent failures in the brain pipeline."
+          description: "More than 5 errors logged in the last 1 hour(s) (current: {{ $values.B.Value }}). Investigate recent failures in the brain pipeline."
         data:
           - refId: A
             datasourceUid: local-brain-db
@@ -32,7 +36,7 @@ groups:
               from: 3600
               to: 0
             model:
-              rawSql: "SELECT count(*) as error_count FROM audit_log WHERE severity = 'error' AND timestamp > NOW() - INTERVAL '1 hour'"
+              rawSql: "SELECT count(*) as error_count FROM audit_log WHERE severity = 'error' AND timestamp > NOW() - INTERVAL '1 hours'"
               format: table
               editorMode: code
           - refId: B
@@ -172,7 +176,7 @@ groups:
                   reducer:
                     type: last
 
-      # 4. DB SIZE WARNING — database exceeds 1 GB
+      # 4. DB SIZE WARNING — database exceeds 5 GB
       - uid: brain-db-size-warning
         title: DB Size Warning
         condition: C
@@ -190,8 +194,8 @@ groups:
           severity: warning
           team: glad-labs
         annotations:
-          summary: "Brain database exceeds 1 GB"
-          description: "poindexter_brain database size is {{ $values.B.Value }} GB. Consider archiving old data or increasing storage allocation."
+          summary: "Brain database exceeds 5 GB"
+          description: "poindexter_brain database size is {{ $values.B.Value }} GB. Consider archiving old data or pruning retention_policies rows (sensor_samples, cost_logs, embeddings)."
         data:
           - refId: A
             datasourceUid: local-brain-db
@@ -225,7 +229,7 @@ groups:
                 - evaluator:
                     type: gt
                     params:
-                      - 1
+                      - 5
                   operator:
                     type: and
                   reducer:
@@ -245,7 +249,7 @@ groups:
           severity: warning
           team: glad-labs
         annotations:
-          summary: "Daily LLM spending exceeded $5 budget"
+          summary: "LLM spending exceeded $5 in the last 24h"
           description: "Total cost in the last 24 hours is ${{ $values.B.Value }}. Check cost_logs for runaway API calls."
         data:
           - refId: A
@@ -357,7 +361,7 @@ groups:
                   reducer:
                     type: last
 
-      # 7. TRAFFIC ANOMALY — page_views dropped >50% vs previous 24h
+      # 7. TRAFFIC ANOMALY — page_views dropped >0.5 vs previous 24h
       - uid: brain-traffic-anomaly
         title: Traffic Anomaly
         condition: C
@@ -373,7 +377,7 @@ groups:
           team: glad-labs
         annotations:
           summary: "Page views dropped over 50% compared to 7-day rolling average"
-          description: "Today: {{ $values.B.Value }} ratio vs 7-day avg. Possible site issue, SEO penalty, or CDN problem."
+          description: "Today: {{ $values.B.Value }} ratio vs 7-day avg. Only fires when baseline >= 20 views/day (low-traffic days return ratio=1.0 to prevent false positives). Possible site issue, SEO penalty, or CDN problem."
         data:
           - refId: A
             datasourceUid: local-brain-db
@@ -386,7 +390,9 @@ groups:
                   SELECT COUNT(*) as cnt FROM page_views
                   WHERE created_at > NOW() - INTERVAL '24 hours'
                 ), baseline AS (
-                  SELECT GREATEST(AVG(daily_cnt), 1.0) as avg_cnt
+                  SELECT
+                    GREATEST(AVG(daily_cnt), 1.0) as avg_cnt,
+                    AVG(daily_cnt) >= 20 as has_sufficient_baseline
                   FROM (
                     SELECT DATE(created_at) as day, COUNT(*) as daily_cnt
                     FROM page_views
@@ -394,7 +400,11 @@ groups:
                     GROUP BY DATE(created_at)
                   ) daily
                 )
-                SELECT today.cnt::float / baseline.avg_cnt as ratio
+                SELECT
+                  CASE WHEN baseline.has_sufficient_baseline
+                    THEN today.cnt::float / baseline.avg_cnt
+                    ELSE 1.0
+                  END as ratio
                 FROM today, baseline
               format: table
               editorMode: code
@@ -607,7 +617,8 @@ groups:
                   reducer:
                     type: last
 
-      # 10. OLLAMA DOWN — no cost_logs from local models in last 6 hours during active pipeline
+      # 10. OLLAMA DOWN — no cost_logs from local models in last 6 hours
+      #     during active pipeline
       - uid: brain-ollama-down
         title: Ollama Unresponsive
         condition: C
@@ -663,7 +674,8 @@ groups:
                   reducer:
                     type: last
 
-      # 11. BRAIN HEARTBEAT STALE — brain daemon hasn't logged a decision in 15 min
+      # 11. BRAIN HEARTBEAT STALE — brain daemon hasn't logged a decision
+      #     in 15 min
       - uid: brain-heartbeat-stale
         title: Brain Daemon Stale
         condition: C
@@ -882,7 +894,7 @@ groups:
       # measure free disk space (<50 GB), but the query was
       # `pg_database_size('poindexter_brain')` with a `> 5` threshold — i.e.
       # it actually fired on DB size > 5 GB and duplicated rule #4
-      # "DB Size Warning". Real host disk-space alerting now lives in
-      # Prometheus (infrastructure/prometheus/alerts/infrastructure.yml ->
-      # PoindexterDiskSpaceLow / PoindexterDiskSpaceCritical), sourced from
+      # "DB Size Warning". Real host disk-space alerting lives in
+      # Prometheus (prometheus_rule_builder.py -> PoindexterDiskSpaceLow /
+      # PoindexterDiskSpaceCritical), sourced from
       # windows_exporter's `windows_logical_disk_free_bytes`.
