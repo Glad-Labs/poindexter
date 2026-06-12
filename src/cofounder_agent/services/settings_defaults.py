@@ -100,6 +100,11 @@ DEFAULTS: dict[str, str] = {
     # stay invisible in pipeline latency.
     'pipeline_writer_unload_grace_seconds': '2',
     'qa_fallback_writer_model': 'ollama/gemma-4-31B-it-qat:latest',
+    # poindexter#716: vision QA model keys — seeded here so the DB always has
+    # a value and code never falls back to a hardcoded literal.  Empty string =
+    # operator deliberately cleared the key — the vision check is skipped.
+    'qa_preview_vision_model': 'qwen3-vl:30b',
+    'qa_vision_model': 'qwen3-vl:30b',
     # why: structured-JSON extraction calls (topic discovery distill +
     # candidate ranking) need a JSON-reliable INSTRUCT model. The writer
     # model (pipeline_writer_model) may be a reasoning model that returns
@@ -108,7 +113,16 @@ DEFAULTS: dict[str, str] = {
     # separate + DB-configurable so operators can pin a writing model
     # without breaking structured extraction.
     'structured_extraction_model': 'ollama/gemma-4-31B-it-qat:latest',
+    # poindexter#716: vision alt-text + media-qa human-detect model key.
+    # The baseline seeds this as 'qwen3-vl:30b'; seeded here too so fresh
+    # installs without the baseline seeds can still get a sensible default.
+    'vision_alt_model': 'qwen3-vl:30b',
     'use_ollama': 'false',
+    # Boot-time validation of *_model / cost_tier.*.model keys against
+    # installed Ollama models (glad-labs-stack#1284). Flip to 'false' on
+    # non-Ollama deployments or when Ollama is deliberately unreachable at
+    # startup (e.g. remote-only LiteLLM routing).
+    'ollama_model_validation_enabled': 'true',
 
     # ----- LLM providers / endpoints -----
     'flux_schnell_server_url': '',
@@ -232,6 +246,7 @@ DEFAULTS: dict[str, str] = {
     'qa_seo_baseline': '6.0',
     'qa_title_originality_enabled': 'true',
     'qa_title_similarity_threshold': '0.6',
+    'title_max_length': '90',
     'qa_topic_dedup_hours': '48',
 
     # ----- Topic discovery / dedup / ranking -----
@@ -276,6 +291,18 @@ DEFAULTS: dict[str, str] = {
     'ragas_enabled': 'true',
     'ragas_judge_model': '',
     'self_consistency_enabled': 'false',
+    # Citation reconciliation + advisory unlinked-attribution rail (#765).
+    # why: deterministic repair that re-links named sources the writer dropped
+    # the URL for, matched against the research corpus by domain handle — free,
+    # high-precision, on by default.
+    'citation_reconcile_enabled': 'true',
+    # why: advisory rail scoring named-source attributions left unlinked +
+    # unmatched against the corpus; on by default, feeds qa_feedback + Grafana.
+    'unlinked_attribution_enabled': 'true',
+    # Gentle score: each unmatched attribution shaves N points down to a floor,
+    # so a single missing link nudges the weighted QA mean without sinking a post.
+    'unlinked_attribution_penalty_per': '8',
+    'unlinked_attribution_score_floor': '60',
 
     # ----- Image generation -----
     'enable_sdxl_warmup': '',
@@ -295,6 +322,26 @@ DEFAULTS: dict[str, str] = {
     # published post + seeds Gate-2 approvals; caps assets linked per cycle.
     # Gated on the same media_pipeline_trigger_enabled master switch.
     'media_distribute_max_per_cycle': '20',
+    # Stage-3 podcast lane (#689 deviation — separate isolated graph). Its own
+    # master switch so podcast goes live independently of the video media_pipeline
+    # (default off — safe for OSS forks; the operator flips prod to 'true').
+    # The dispatch job caps renders/cycle; distribute caps link+seed+deliver/cycle.
+    'podcast_pipeline_trigger_enabled': 'false',
+    'podcast_pipeline_max_per_cycle': '2',
+    'podcast_distribute_max_per_cycle': '20',
+    # Per-medium call-to-action outros (DB-tunable; ML-optimizable later).
+    # ``media.cta.podcast`` is LIVE — ``podcast.render`` appends it to the script
+    # before TTS so the episode asks for ratings/reviews. The video CTAs are
+    # seeded ahead of their reader: the video render appends them as an end beat,
+    # which lands with the deferred video-side half of #689 (the video render
+    # shares the base narration, so a spoken video CTA needs its own render path —
+    # see docs/architecture/podcast-pipeline-stage3.md §11).
+    'media.cta.podcast': (
+        'If this was useful, follow the show and leave a quick rating or review '
+        'on Spotify or Apple Podcasts — it genuinely helps us reach more people.'
+    ),
+    'media.cta.video': 'If this helped, like the video and subscribe for more.',
+    'media.cta.video_short': 'Follow for more — like and subscribe.',
     # Gate-2 earned-autonomy (#531) — automatic Tier-2 approval when the last N
     # dispatches for a (niche, medium) combo all succeeded. Disabled by default;
     # operator flips media.gate2.earned_autonomy_enabled to 'true' once they are
@@ -602,6 +649,45 @@ DEFAULTS: dict[str, str] = {
     # transient single-shot misses (fast restart, momentary load) while still
     # catching genuine sustained outages (#1301).
     'mcp_http_probe_min_consecutive_failures': '3',
+
+    # ----- API rate limits (slowapi — poindexter#748) -----
+    # slowapi limit strings: "<count>/<period>" e.g. "5/minute", "100/hour".
+    # Limits are read at request time so operators can tune via app_settings
+    # without redeploying. All keys use per-IP keying (get_remote_address).
+    'rate_limit_token_per_ip': '10/minute',         # POST /token — OAuth token mint
+    'rate_limit_triage_per_ip': '20/minute',        # POST /api/triage — LLM per call
+    'rate_limit_topics_from_url_per_ip': '10/minute',  # POST /api/topics/from-url — outbound fetch
+    'rate_limit_podcast_generate_per_ip': '5/minute',  # POST /api/podcast/generate/{id} — GPU
+    'rate_limit_video_generate_per_ip': '5/minute',    # POST /api/video/generate/{id} — GPU
+
+    # ----- SEO Harvest Loop (Phase 1) -----
+    # The read-only analyzer is safe-on so the opportunity list populates day
+    # one. Content-mutating refresh (Phase 2) gates separately on
+    # seo.refresh.enabled (default off). See
+    # docs/superpowers/specs/2026-06-11-seo-harvest-loop-design.md.
+    'seo.harvest.analyzer_enabled': 'true',
+    'seo.refresh.enabled': 'false',
+    'seo.striking_distance.position_min': '5',
+    'seo.striking_distance.position_max': '20',
+    'seo.push_candidate.position_min': '3',
+    'seo.push_candidate.position_max': '10',
+    'seo.push_candidate.min_impressions': '100',
+    'seo.low_ctr.min_impressions': '100',
+    'seo.low_ctr.max_ctr': '0.01',
+    'seo.opportunity.target_ctr': '0.05',
+    # ----- SEO Harvest Loop (Phase 2 — seo_refresh, #763) -----
+    # meta_only: re-optimize seo_title + seo_description only; never the body.
+    'seo.refresh.scope': 'meta_only',
+    # Approval-FIRST: the refresh_gate ships ENABLED, so re-publishing a live
+    # post pauses for operator sign-off (unlike draft_gate, which ships off).
+    # is_gate_enabled reads pipeline_gate_<gate_name>; gate_name='seo_refresh_gate'.
+    # Lock-2 graduation flips this to auto-publish once the trailing clean-run
+    # count below is met.
+    'pipeline_gate_seo_refresh_gate': 'true',
+    'seo.refresh.auto_publish_after_clean_runs': '5',
+    # Phase-2 / Task-8 forward-decls (seeded for completeness):
+    'seo.query_ingestion.enabled': 'false',
+    'seo.refresh.outcome_measure_after_days': '14',
 
 }
 

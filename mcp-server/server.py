@@ -25,6 +25,7 @@ import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 from typing import Any
+from uuid import UUID
 
 import asyncpg
 import httpx
@@ -182,6 +183,9 @@ _http: httpx.AsyncClient | None = None
 # app_settings (and we want to defer that until someone actually calls
 # a tool that talks to the worker).
 _oauth: McpOAuthClient | None = None
+# SiteConfig — lazy-loaded on first topic-tool call (mirrors the
+# ``_make_site_config`` helper in poindexter/cli/approval.py).
+_site_config: Any = None
 
 
 async def _get_pool() -> asyncpg.Pool:
@@ -239,6 +243,27 @@ async def _get_oauth() -> McpOAuthClient:
             scopes=None,
         )
     return _oauth
+
+
+async def _get_site_config() -> Any:
+    """Get or build a SiteConfig loaded from app_settings.
+
+    Mirrors ``_make_site_config`` in poindexter/cli/approval.py. Cached
+    for the process lifetime — the MCP server is a short-lived tool
+    caller, not the worker's long-running refresh loop.
+    src/cofounder_agent is already on sys.path via the boot block above.
+    """
+    global _site_config
+    if _site_config is None:
+        from services.site_config import SiteConfig
+
+        pool = await _get_pool()
+        _site_config = SiteConfig(pool=pool)
+        try:
+            await _site_config.load(pool)
+        except Exception:
+            pass  # fall back to empty config — gate reads still work
+    return _site_config
 
 
 async def _embed_text(text: str) -> list[float]:
@@ -619,15 +644,19 @@ async def set_setting(key: str, value: str) -> str:
     """Update a configuration setting in the database.
 
     Accepts either a bare ``key`` or the ``category/key`` form printed by
-    :func:`list_settings`. If a category prefix is supplied but does not
-    match the row's existing category, a warning is logged and the
-    update proceeds against the bare key.
+    :func:`list_settings`. The category prefix is stripped before use; only
+    the bare key is sent as the REST path parameter.
 
-    Respects agent_permissions table — checks if mcp_server is allowed to write app_settings.
+    Routes through ``PUT /api/settings/{key}`` so the service layer enforces
+    read-only protection, secret handling, and cache invalidation.
+    Respects the ``agent_permissions`` table; fails CLOSED — if the permission
+    check errors, the write is blocked rather than passed through. poindexter#750.
     """
-    bare_key, declared_category = _strip_category_prefix(key)
+    bare_key, _declared_category = _strip_category_prefix(key)
 
-    # Permission check
+    # Permission check — fail CLOSED: any exception blocks the write.
+    # The previous `except Exception: pass` silently let writes through when
+    # the agent_permissions query failed (poindexter#750).
     try:
         pool = await _get_pool()
         perm = await pool.fetchrow(
@@ -643,29 +672,16 @@ async def set_setting(key: str, value: str) -> str:
                 )
                 return f"Permission denied: change to {bare_key} queued for approval"
             return f"Permission denied: mcp_server cannot write to app_settings"
-    except Exception:
-        pass  # Permission check failed — fall through to direct DB write
-
-    try:
-        pool = await _get_pool()
-        if declared_category:
-            existing_category = await pool.fetchval(
-                "SELECT category FROM app_settings WHERE key = $1", bare_key
-            )
-            if existing_category is not None and declared_category != (existing_category or ""):
-                logger.warning(
-                    "set_setting: supplied category prefix %r does not match "
-                    "row's existing category %r for key %r — updating value anyway",
-                    declared_category, existing_category or "", bare_key,
-                )
-        await pool.execute(
-            "INSERT INTO app_settings (key, value) VALUES ($1, $2) "
-            "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()",
-            bare_key, value,
-        )
-        return f"Updated: {bare_key} = {value}"
     except Exception as e:
-        return f"Error: {e}"
+        return _format_tool_error("set_setting [permission_check]", e)
+
+    # Route through the REST API — avoids bypassing read-only protection,
+    # secret overwrite prevention, and settings-cache invalidation enforced
+    # by the service layer.  poindexter#750.
+    result = await _api("PUT", f"/api/settings/{bare_key}", {"value": value})
+    if "error" in result:
+        return f"Failed to update {bare_key}: {result['error']}"
+    return f"Updated: {bare_key} = {value}"
 
 
 @mcp.tool()
@@ -1298,7 +1314,8 @@ async def topics_show_batch(niche: str) -> str:
             )
         if bid is None:
             return f"No open batch for niche {niche}."
-        view = await TopicBatchService(pool).show_batch(batch_id=bid)
+        site_config = await _get_site_config()
+        view = await TopicBatchService(pool, site_config=site_config).show_batch(batch_id=bid)
         lines = [f"Batch {view.id} (status={view.status}, niche={niche})"]
         for c in view.candidates:
             marker = f"#{c.operator_rank}" if c.operator_rank else f"sys#{c.rank_in_batch}"
@@ -1316,8 +1333,9 @@ async def topics_rank_batch(batch_id: str, ordered_candidate_ids: list[str]) -> 
     try:
         pool = await _get_pool()
         from services.topic_batch_service import TopicBatchService
-        await TopicBatchService(pool).rank_batch(
-            batch_id=batch_id, ordered_candidate_ids=ordered_candidate_ids,
+        site_config = await _get_site_config()
+        await TopicBatchService(pool, site_config=site_config).rank_batch(
+            batch_id=UUID(batch_id), ordered_candidate_ids=ordered_candidate_ids,
         )
         return f"Ranked {len(ordered_candidate_ids)} candidates in batch {batch_id}"
     except Exception as e:
@@ -1332,8 +1350,9 @@ async def topics_edit_winner(batch_id: str, topic: str = "", angle: str = "") ->
     try:
         pool = await _get_pool()
         from services.topic_batch_service import TopicBatchService
-        await TopicBatchService(pool).edit_winner(
-            batch_id=batch_id,
+        site_config = await _get_site_config()
+        await TopicBatchService(pool, site_config=site_config).edit_winner(
+            batch_id=UUID(batch_id),
             topic=topic or None,
             angle=angle or None,
         )
@@ -1348,7 +1367,8 @@ async def topics_resolve_batch(batch_id: str) -> str:
     try:
         pool = await _get_pool()
         from services.topic_batch_service import TopicBatchService
-        await TopicBatchService(pool).resolve_batch(batch_id=batch_id)
+        site_config = await _get_site_config()
+        await TopicBatchService(pool, site_config=site_config).resolve_batch(batch_id=UUID(batch_id))
         return f"Resolved {batch_id}"
     except Exception as e:
         return _format_tool_error("topics_resolve_batch", e)
@@ -1360,7 +1380,8 @@ async def topics_reject_batch(batch_id: str, reason: str = "") -> str:
     try:
         pool = await _get_pool()
         from services.topic_batch_service import TopicBatchService
-        await TopicBatchService(pool).reject_batch(batch_id=batch_id, reason=reason)
+        site_config = await _get_site_config()
+        await TopicBatchService(pool, site_config=site_config).reject_batch(batch_id=UUID(batch_id), reason=reason)
         return f"Rejected {batch_id}"
     except Exception as e:
         return _format_tool_error("topics_reject_batch", e)

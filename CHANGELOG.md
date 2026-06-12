@@ -2,6 +2,62 @@
 
 ## Unreleased
 
+## [0.76.0](https://github.com/Glad-Labs/poindexter/compare/v0.75.0...v0.76.0) (2026-06-11)
+
+
+### Features
+
+* **alerting:** externalize all alert thresholds to app_settings ([#1370](https://github.com/Glad-Labs/poindexter/issues/1370))
+* **db:** sensor_samples_unified view + Hardware & Power dashboard continuous history ([#1394](https://github.com/Glad-Labs/poindexter/issues/1394))
+* **docs:** add Poindexter Pro deliverable implementation plan and structure
+* **frontend:** dev_diary feed section — /dev-diary route, exclude from main feed ([#1339](https://github.com/Glad-Labs/poindexter/issues/1339))
+* **retention:** downsample sensor_samples_hourly instead of hard-delete ([#1393](https://github.com/Glad-Labs/poindexter/issues/1393))
+* **site:** agent discovery — Link headers, API catalog, MCP card, markdown negotiation, WebMCP ([#1404](https://github.com/Glad-Labs/poindexter/issues/1404))
+* **tts:** replace edge-tts (GPL-3.0) with Speaches/Kokoro across all TTS paths
+
+
+### Bug Fixes
+
+* **a11y:** card alt, footer targets, cookie links, aria-labels, search title ([#1332](https://github.com/Glad-Labs/poindexter/issues/1332))
+* **a11y:** remove static opacity on text, fix ESLint TS coverage ([#1329](https://github.com/Glad-Labs/poindexter/issues/1329), [#1320](https://github.com/Glad-Labs/poindexter/issues/1320)) ([#1362](https://github.com/Glad-Labs/poindexter/issues/1362))
+* **a11y:** skip-link contrast, AdUnit aria-hidden, search focus, heading skips ([#1331](https://github.com/Glad-Labs/poindexter/issues/1331))
+* **api:** standardize wrong-state responses on 409 Conflict ([#1398](https://github.com/Glad-Labs/poindexter/issues/1398))
+* **api:** stop reporting false success/empty on failure paths ([#1363](https://github.com/Glad-Labs/poindexter/issues/1363))
+* **atoms:** add qa_known_wrong_fact_only to qa.programmatic ATOM_META.produces ([#1390](https://github.com/Glad-Labs/poindexter/issues/1390))
+* **brain:** probe_scheduled_tasks reports unwatched instead of fake-healthy ([#1357](https://github.com/Glad-Labs/poindexter/issues/1357))
+* **brain:** stop restore-test probe leaking 1.3GB anon volumes (poindexter[#441](https://github.com/Glad-Labs/poindexter/issues/441)) ([#1352](https://github.com/Glad-Labs/poindexter/issues/1352))
+* **brain:** use --force-recreate in compose drift auto-recover ([#1371](https://github.com/Glad-Labs/poindexter/issues/1371))
+* **ci:** include brain/ and scripts/ in test-backend change-detection ([#1377](https://github.com/Glad-Labs/poindexter/issues/1377))
+* **ci:** reduce Actions minutes ~45% — path-detect push, gate security scans, remove redundant integration-db push trigger ([#1386](https://github.com/Glad-Labs/poindexter/issues/1386))
+* **content:** keep preview_token on graph_def finalize via task_metadata channel ([#693](https://github.com/Glad-Labs/poindexter/issues/693)) ([#1354](https://github.com/Glad-Labs/poindexter/issues/1354))
+* **dispatch:** gate dispatch_media_pipeline on podcast_script, not shot list ([#1402](https://github.com/Glad-Labs/poindexter/issues/1402))
+* **frontend:** consent loaders, aria-live, newsletter, FastAPI plumbing, global-error, JSON-LD, tag/author 404 ([#1361](https://github.com/Glad-Labs/poindexter/issues/1361))
+* **frontend:** throw on R2 5xx, fix posts pagination math ([#1360](https://github.com/Glad-Labs/poindexter/issues/1360))
+* **gpu:** replace process-local mutex with PostgreSQL pg_advisory_lock ([#1373](https://github.com/Glad-Labs/poindexter/issues/1373))
+* **grafana:** cloud-fallback panel false-positives — model-prefix gate for litellm ([#1401](https://github.com/Glad-Labs/poindexter/issues/1401))
+* **media:** dispatch_media_pipeline skips published tasks — status race with auto-publish ([#1372](https://github.com/Glad-Labs/poindexter/issues/1372))
+* **monitoring:** reduce chronic alert noise — QaRailFullySkipped root cause + mcp probe debounce + Traffic Anomaly floor ([#1395](https://github.com/Glad-Labs/poindexter/issues/1395))
+* **observability:** restore Langfuse traces broken by SDK 4.x upgrade ([#1387](https://github.com/Glad-Labs/poindexter/issues/1387))
+* **obs:** initialize Sentry in the Prefect pipeline subprocess ([#703](https://github.com/Glad-Labs/poindexter/issues/703)) ([#1378](https://github.com/Glad-Labs/poindexter/issues/1378))
+* **openapi:** strip misleading 422 from spec, document real 400 envelope ([#742](https://github.com/Glad-Labs/poindexter/issues/742)) ([#1397](https://github.com/Glad-Labs/poindexter/issues/1397))
+* **ops:** deploy-worker syncs deploy clone before restart; branch_drift_probe watches deploy tree ([#1392](https://github.com/Glad-Labs/poindexter/issues/1392))
+* **ops:** re-disable LANGFUSE_TRACING_ENABLED in compose for worker + prefect-worker ([#1405](https://github.com/Glad-Labs/poindexter/issues/1405))
+* **pipeline:** validate atom produces/requires keys against PipelineState schema at compile time ([#1388](https://github.com/Glad-Labs/poindexter/issues/1388))
+* **retention:** add ttl_prune policies for sensor_samples + cost_logs; bump DB size alert to 5 GB
+* **retention:** create summary tables + fail loud on missing target (poindexter[#694](https://github.com/Glad-Labs/poindexter/issues/694)) ([#1356](https://github.com/Glad-Labs/poindexter/issues/1356))
+* **security:** route web_research fetches through url_scraper SSRF guard ([#1355](https://github.com/Glad-Labs/poindexter/issues/1355))
+* **settings:** repoint dangling gemma3 model defaults to installed successors ([#1358](https://github.com/Glad-Labs/poindexter/issues/1358))
+* **tasks:** suppress console windows on all scheduled tasks ([#1383](https://github.com/Glad-Labs/poindexter/issues/1383))
+* **tasks:** wire niche_slug through direct-create API path ([#729](https://github.com/Glad-Labs/poindexter/issues/729) followup)
+* **tasks:** wire niche_slug through direct-create API path ([#729](https://github.com/Glad-Labs/poindexter/issues/729) followup) ([#1374](https://github.com/Glad-Labs/poindexter/issues/1374))
+* **test:** loosen flaky parallel-timing threshold from 0.15s to 0.5s ([#1400](https://github.com/Glad-Labs/poindexter/issues/1400))
+
+
+### Performance Improvements
+
+* **images:** serve post images as WebP@80 with immutable Cache-Control ([#1379](https://github.com/Glad-Labs/poindexter/issues/1379))
+* **qa:** parallelize DeepEval judges, drop dead qa.guardrails, skip advisory rails on retry ([#1375](https://github.com/Glad-Labs/poindexter/issues/1375))
+
 ## [0.75.0](https://github.com/Glad-Labs/poindexter/compare/v0.74.0...v0.75.0) (2026-06-10)
 
 

@@ -477,6 +477,12 @@ class PipelineState(TypedDict, total=False):
     # duration vs script-word-count estimate. All deterministic (no AI model).
     # Same last-value-channel discipline (#674 trap).
     audio_qa_result: dict
+    # Pipeline progress fields (#1282): content.persist_task stamps these on
+    # every run so the dashboard can show awaiting_approval + 100% completion.
+    # Declared as last-value channels — undeclared keys are dropped on the
+    # graph_def path (same last-value-channel lesson as seo_keywords_list).
+    stage: str
+    percentage: int
     stages: dict
     generate_metrics: dict
     cost_log: dict
@@ -554,6 +560,14 @@ class PipelineState(TypedDict, total=False):
     validator_issues: list           # run_validators: list of ValidationIssue dicts
     validator_critical_count: int    # run_validators: count of critical-severity issues
     validator_warning_count: int     # run_validators: count of warning-severity issues
+
+    # SEO Harvest Loop Phase 2 (#763): the seo_refresh graph hydrates these
+    # from the source posts row + its seo_opportunities row at entry. Declared
+    # so build_graph_from_spec's #753 schema gate accepts the new atoms'
+    # requires/produces (undeclared keys raise ValueError at seed time).
+    target_query: str            # the GSC query the refresh optimizes toward ('' = page-level only)
+    seo_opportunity_id: str      # seo_opportunities.id (uuid) — stamped on republish for outcome tracking
+    seo_refresh_scope: str       # 'meta_only' | 'meta_and_intro' | 'full' (default meta_only)
 
 
 # ---------------------------------------------------------------------------
