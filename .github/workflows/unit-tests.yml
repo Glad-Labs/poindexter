@@ -16,13 +16,19 @@
 # pytest steps on whether any backend code actually changed. Docs-only
 # PRs land the required check in ~30s; backend PRs run the full suite.
 #
-# #534: the docs-only short-circuit applies to PULL REQUESTS ONLY. On a
-# push to `main` the full suite ALWAYS runs. Otherwise a no-test commit
-# (e.g. a release-please changelog/version bump) layered on top of a
-# failing code commit would skip → report `success` → leave main's HEAD
-# showing a green check over a red tree. Pushes to main are infrequent
-# enough that the extra minutes buy an honest "green means tested" signal
-# on the branch everything else trusts.
+# #534 retired / cost-trim 2026-06-12: this gate runs the full suite on PRs
+# and the nightly schedule, but is SKIPPED on pushes to main on the PRIVATE
+# source repo (the job-level `if:` below). A merged PR already ran this exact
+# suite, so the post-merge push run was near-pure re-test — the single biggest
+# line on the private-repo Actions bill (~875 wall-min / 3 days). A skipped job
+# provisions no runner, so the saving is the whole run. The nightly schedule
+# run (full suite + coverage) is the "green means tested on main" backstop: a
+# semantic merge-conflict two concurrent PRs slip past PR gating surfaces there
+# within 24h. The PUBLIC mirror (Glad-Labs/poindexter) is EXEMPT from the skip —
+# public repos don't bill Actions, and `test-backend` is a required check there,
+# so it keeps running on push to stay green. (The earlier sweep already made
+# push reuse the PR path-detection short-circuit; this goes further and skips
+# source pushes outright.)
 name: unit-tests
 
 on:
@@ -51,7 +57,29 @@ permissions:
 
 jobs:
   test-backend:
-    runs-on: ubuntu-latest
+    # Cost-trim: skip on pushes to main on the PRIVATE source repo — the merged
+    # PR already ran this suite and a skipped job bills $0 (no runner provisioned,
+    # yet the required `test-backend` check still reports `skipped` = satisfied).
+    # PRs, the nightly schedule, workflow_dispatch, and the FREE public mirror's
+    # push (required `test-backend` check) all still run.
+    #
+    # Guard on `github.event.repository.private`, NOT the repo NAME: the public
+    # mirror sync rewrites the literal string `glad-labs-stack` -> `poindexter`
+    # in every file, which would INVERT a `github.repository == '...stack'` check
+    # (it silently flipped jest-unit.yml's guard and the PYTEST line at :90 the
+    # same way — the mirror runs them instead of skipping). `.private` is the real
+    # billing discriminator (public repos don't bill Actions) and carries no
+    # repo-name string for the sync to rewrite. Only read when event=='push'
+    # (push always carries github.event.repository), so the nullable schedule
+    # payload never reaches it. See the #534-retired / cost-trim note in the header.
+    if: ${{ !(github.event_name == 'push' && github.event.repository.private) }}
+    # runs-on seam. When the `CI_RUNNER` repo variable is set (a JSON array of
+    # runner labels — configured only on the private source repo) this job runs
+    # on those self-hosted labels for $0 cloud minutes; when it's unset — the
+    # default, and the case on any public mirror or fork — it falls back to
+    # ubuntu-latest. The `&&`/`||` short-circuit means fromJSON never receives
+    # an empty string. Runbook: docs/operations/self-hosted-ci-runner.md.
+    runs-on: ${{ vars.CI_RUNNER && fromJSON(vars.CI_RUNNER) || 'ubuntu-latest' }}
     timeout-minutes: 25
 
     # Coverage args applied to every pytest step — ONLY on the nightly schedule
@@ -92,6 +120,10 @@ jobs:
       # Removing the known-large bloat directories runs in ~20s and frees
       # enough headroom for the full forked suite to complete.
       - name: Free runner disk space
+        # Hosted-image cleanup only. These ubuntu-latest preinstall paths don't
+        # exist on the self-hosted container, and `sudo` may be unavailable
+        # there, so skip the whole step when CI_RUNNER is set (self-hosted).
+        if: ${{ !vars.CI_RUNNER }}
         run: |
           sudo rm -rf /usr/local/lib/android
           sudo rm -rf /usr/share/dotnet
@@ -133,14 +165,13 @@ jobs:
           fi
 
           # Push events fall through to the same HEAD^1 path-detection used
-          # for PRs. fetch-depth: 2 provides the parent commit. The old
-          # always-run-on-push (#534) was retired by the CI-minutes sweep: bot
-          # commits
-          # (release-please bumps, sync-claude-md, regen-app-settings-doc)
-          # were billing 9–14 min of the 2× private-runner multiplier despite
-          # already having passed CI before merge. All code merges go through
-          # PRs that already gate tests; the sole-committer + Telegram/Grafana
-          # alerting provides the safety net that #534 was adding.
+          # for PRs. fetch-depth: 2 provides the parent commit. #534's
+          # always-run-on-push was retired by the CI-minutes sweep, and the
+          # 2026-06-12 cost-trim went further: the job-level `if:` above skips
+          # SOURCE pushes outright (the merged PR already gated tests; the
+          # nightly + Telegram/Grafana alerting are the safety net #534 added).
+          # So on the source this path now serves only PRs / schedule / dispatch;
+          # the public mirror's sync push still reaches it (collect-only).
 
           # pull_request and push events both reach here (workflow_dispatch
           # returned above). For pull_request GitHub checks out a virtual
@@ -224,7 +255,9 @@ jobs:
       # GHC/Haskell ~5GB) reclaims ~15GB+ of headroom. Inline rm (no third-party
       # action) keeps the SHA-pin allowlist clean; `|| true` + df are advisory.
       - name: Free up runner disk
-        if: steps.changes.outputs.needs_tests == 'true'
+        # Hosted-only (see the "Free runner disk space" step above) AND only
+        # when tests actually run. `!vars.CI_RUNNER` skips it on self-hosted.
+        if: ${{ steps.changes.outputs.needs_tests == 'true' && !vars.CI_RUNNER }}
         run: |
           sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc || true
           df -h /
@@ -250,6 +283,16 @@ jobs:
       - name: Kernel purity lint (Seam 2 #666)
         if: steps.changes.outputs.needs_tests == 'true'
         run: python scripts/ci/kernel_purity_lint.py
+
+      # Silent-failure audit (H2): no NEW silently-swallowed exceptions in
+      # production code. A handler whose body is only `pass` or
+      # `<logger>.debug(...)` hides the failure below the prod log level AND
+      # GlitchTip's ERROR event gate. Existing sites are baselined
+      # (silent_excepts_baseline.json, ratchet-only-shrinks); the lint fails
+      # on net-new swallows. Pure-Python AST scan, no deps beyond stdlib.
+      - name: Silent-except lint (audit H2)
+        if: steps.changes.outputs.needs_tests == 'true'
+        run: python scripts/ci/lint_silent_excepts.py
 
       # #995: turn "N tests pass" into a coverage SIGNAL — gated to the nightly
       # schedule + manual dispatch only. The `COV` env var (job level, above) is
@@ -285,8 +328,26 @@ jobs:
         working-directory: src/cofounder_agent
         run: $PYTEST tests/unit/cli/ -q --tb=short -p no:cacheprovider $COV
 
-      # `--forked` isolates ServiceContainer / site_config singletons that
-      # leak across tests in the services directory.
+      # Parallelized with pytest-xdist (`-n 4`) instead of per-test `--forked`.
+      # This is the slowest CI step by far — ~8k tests, and `--forked` spawns one
+      # subprocess PER TEST, serially. `--forked` existed only to isolate
+      # ServiceContainer / site_config singleton leakage; the autouse
+      # `_reset_singletons_between_tests` + `_reset_env_between_tests` fixtures
+      # (tests/unit/conftest.py) already reset that shared state between every test
+      # in-process, and each xdist worker is its own process — together those cover
+      # what `--forked` did. These tests were written to run forked (fully isolated)
+      # so they carry no inter-test ordering deps and are safe to distribute;
+      # `--dist loadfile` keeps each test FILE on one worker (run together, in
+      # order) as a safety margin while spreading files across cores.
+      #
+      # Worker count is FIXED at 4, NOT `-n auto`: auto saw the WSL2 VM's 16 procs
+      # and spawned 16 workers, each importing the heavy tree (torch /
+      # sentence-transformers ~hundreds of MB resident), which blew past the
+      # runner container's 8g mem_limit — workers got OOM-reaped (`node down: Not
+      # properly terminated`) and pytest died with INTERNALERROR. 4 workers fit
+      # the memory budget (docker-compose.local.yml `CI_RUNNER_MEM`) and still cut
+      # this step from ~11 min (forked) to a few minutes. Bump only alongside the
+      # runner's mem_limit / the WSL2 RAM budget — see the self-hosted runbook.
       #
       # The ignore list was retired in Glad-Labs/poindexter#345
       # (fix/345-triage-ignored-tests). Each path was either re-enabled
@@ -297,10 +358,10 @@ jobs:
       # poindexter#398 (plugin discovery) / #399 (qa_gates runtime) /
       # #400 (queue cap in auto-discovery), with the failing test cases
       # removed in-line and the rest of each file restored to CI.
-      - name: Unit tests — services (forked)
+      - name: Unit tests — services (xdist)
         if: steps.changes.outputs.needs_tests == 'true'
         working-directory: src/cofounder_agent
-        run: $PYTEST tests/unit/services/ -q --tb=short --forked -p no:cacheprovider $COV
+        run: $PYTEST tests/unit/services/ -q --tb=short -n 4 --dist loadfile -p no:cacheprovider $COV
 
       - name: Unit tests — utils
         if: steps.changes.outputs.needs_tests == 'true'
@@ -450,3 +511,71 @@ jobs:
           # has no xml, so it only `warn`s there.
           if-no-files-found: ${{ github.repository == 'Glad-Labs/poindexter' && 'error' || 'warn' }}
           retention-days: 14
+
+  # Main-branch guard for the pure-AST ratchet lints (silent-except / module-
+  # purity / kernel-purity). Those three also run INSIDE test-backend for PRs,
+  # but test-backend is skipped on PRIVATE-main pushes (the cost-trim above), so
+  # a violation that reaches main through a branch whose own CI predated the lint
+  # is never re-checked on main — and then EVERY PR branched off that main
+  # inherits it and goes red at once (the 2026-06-13 #1499 incident: a silent
+  # except from a pre-lint branch (#1495) poisoned every open PR until #1519
+  # fixed main). This job re-runs the lints on the push to main with NO skip, so
+  # a poisoned main is caught at the source in minutes (and auto-files an issue)
+  # instead of being discovered via N red PRs.
+  #
+  # Scope = exactly the gap: `push && repository.private`. PRs (any repo) and the
+  # PUBLIC mirror's main push already run test-backend un-skipped, so they're
+  # covered there — only the private source's main push is blind. Guarding on
+  # `.private` (not the repo NAME) is deliberate: the mirror sync byte-rewrites
+  # `glad-labs-stack`->`poindexter` in every file and would invert a name check;
+  # `.private` carries no rewritable string. Push-only ⇒ ZERO per-PR overhead.
+  # The lints are pure stdlib AST scans (no poetry/torch), so this job needs only
+  # checkout + Python and finishes in seconds.
+  lint-main:
+    if: ${{ github.event_name == 'push' && github.event.repository.private }}
+    runs-on: ${{ vars.CI_RUNNER && fromJSON(vars.CI_RUNNER) || 'ubuntu-latest' }}
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write  # the failure handler files an issue on the source repo
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10  # v4.3.1 as of 2026-05-12
+      - name: Setup Python
+        uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405  # v5.6.0 as of 2026-05-12
+        with:
+          python-version: "3.13"
+      - name: Module purity lint (Seam 1 Wave 4)
+        run: python scripts/ci/module_purity_lint.py
+      - name: Kernel purity lint (Seam 2 #666)
+        run: python scripts/ci/kernel_purity_lint.py
+      - name: Silent-except lint (audit H2)
+        run: python scripts/ci/lint_silent_excepts.py
+      - name: Notify operator — main fails a ratchet lint
+        # File an issue (GH notification -> phone) so a poisoned main is caught
+        # in minutes, not via every PR going red. GITHUB_TOKEN can write issues
+        # on the source repo; no extra secret. Mirrors the sync-to-public
+        # failure handler. (No dedup — main-red is rare and short-lived; a couple
+        # of duplicate issues across back-to-back red pushes is acceptable.)
+        if: failure()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          gh issue create \
+            --repo "${{ github.repository }}" \
+            --title "⚠️ main fails a ratchet lint (run ${{ github.run_id }})" \
+            --label "bug" \
+            --body "A pure-AST ratchet lint (silent-except / module-purity / kernel-purity) failed on the push to **main**.
+
+          **Run:** ${RUN_URL}
+          **Commit:** \`${{ github.sha }}\`
+
+          ### Why this matters
+          test-backend (which carries these lints for PRs) is skipped on private-main pushes, so this job is main's only guard. A red run here means a violation reached main through a branch whose CI predated the lint — and **every open PR branched off this main will inherit it and go red** until main is fixed.
+
+          ### Fix
+          1. Open the run above — the failing step names the file and the offending count vs baseline.
+          2. Fix the violation on a branch (add logging / re-raise / route the import) and merge — or, if intentional, re-baseline (\`python scripts/ci/<lint>.py --update-baseline\`).
+          3. Open PRs go green again once they rebase onto the fixed main.
+
+          _Auto-filed by the lint-main guard (unit-tests.yml)._"

@@ -12,25 +12,34 @@
       origin. Then BASE can stay '' (same-origin) and there is no
       CORS to configure. Otherwise add your console's origin to the
       worker's CORSMiddleware allow_origins and set BASE below.
-   2. SET A TOKEN: your routes use verify_api_token (Bearer). Drop a
-      token in once — PX.api.setToken('…') — it persists in
-      localStorage and rides every request as Authorization: Bearer.
+   2. SET OAUTH CREDS: routes use verify_api_token, which now accepts ONLY
+      an OAuth2 JWT (static Bearer was removed in #249). Provision a DEDICATED
+      console client — `poindexter auth register-client --name
+      poindexter-console --scopes "api:read api:write" --grant-type
+      client_credentials` (prints the secret once) — and call
+      PX.api.setClient('client_id','client_secret'). The adapter mints a
+      short-lived JWT from POST /token and refreshes it automatically.
    3. FLIP THE SWITCH: PX.api.setLive(true)  (persists). Or set
       window.PX_API_LIVE = true before this script loads.
    4. GO ONE AT A TIME: each method below has a `live:` branch and a
       `mock:` branch. Implement/verify the live branch for one
       surface, leave the rest on mock, repeat. Search "TODO(live)".
 
-   Endpoint map (all confirmed in src/cofounder_agent/routes/):
+   Endpoint map (VERIFIED against src/cofounder_agent/routes/):
+     token         POST /token   (grant_type=client_credentials → JWT)
+     health        GET  /api/health
      settings      GET  /api/settings           · PUT /api/settings/{id}
-     approvals     GET  /api/approvals          · POST /api/approvals/{id}/{approve|reject}
-     tasks         GET  /api/tasks, /{id}        · POST /api/tasks/{id}/{retry|cancel}
+     approvals     GET  /api/tasks/pending-approval
+                   POST /api/tasks/{id}/{approve|reject|publish}  (approve != publish)
+     tasks         GET  /api/tasks, /{id}        · PUT /api/tasks/{id}/status  (retry→pending)
+                   DELETE /api/tasks/{id}  (cancel)
      events        GET  /api/pipeline/events
      memory        GET  /api/memory/stats, /api/memory/search
-     probes        GET  /probes
      posts         GET  /api/posts
      analytics     GET  /api/analytics/views
-     gpu           Prometheus GET /api/v1/query  (separate origin, :9090)
+     gpu           Prometheus GET /api/v1/query  (separate origin, :9091)
+   NOTE: /api/modules/probes returns {count:0,probes:[]} today — it is module
+   discovery, NOT service health. Service health = Prometheus up{} + /api/health.
    ══════════════════════════════════════════════════════════════ */
 (function () {
   const LS = window.localStorage;
@@ -38,27 +47,78 @@
     // Same-origin when served from the worker. Else e.g. 'http://localhost:8002'
     base: LS.getItem('px_base') ?? '',
     // Prometheus is a different service/port; GPU + some rates come from here.
-    prometheus: LS.getItem('px_prom') ?? 'http://localhost:9090',
-    token: LS.getItem('px_token') ?? '',
+    // NOTE: the local stack runs Prometheus on :9091 (not the upstream default :9090).
+    prometheus: LS.getItem('px_prom') ?? 'http://localhost:9091',
+    // OAuth2 client-credentials. Static Bearer was removed in #249 — every
+    // request now rides a short-lived JWT minted from POST /token. Provision a
+    // dedicated client with `poindexter auth register-client --name
+    // poindexter-console` (it prints the secret once — paste it below).
+    clientId: LS.getItem('px_client_id') ?? '',
+    clientSecret: LS.getItem('px_client_secret') ?? '',
+    scope: LS.getItem('px_scope') ?? '',
     live: (window.PX_API_LIVE ?? false) || LS.getItem('px_live') === '1',
     // DEV-ONLY: simulate real-world async on the MOCK branch so we can test
     // loading / error / empty states without a backend. Ignored when live.
     sim: LS.getItem('px_sim') ?? 'normal', // normal | slow | error | empty
   };
 
-  const headers = () => ({
-    'Content-Type': 'application/json',
-    ...(cfg.token ? { Authorization: 'Bearer ' + cfg.token } : {}),
-  });
+  // In-memory OAuth token cache (never persisted — short-lived JWT).
+  let _tok = { value: '', exp: 0 };
 
-  // Thin fetch wrapper with sane errors. Used only by live branches.
+  // Mint (or reuse) a client-credentials JWT. Refreshes ~60s before expiry.
+  async function getToken() {
+    const now = Date.now();
+    if (_tok.value && now < _tok.exp - 60_000) return _tok.value;
+    if (!cfg.clientId || !cfg.clientSecret)
+      throw new Error(
+        'No OAuth client configured. Set client_id + client_secret in App Settings → Connection.'
+      );
+    const form = new URLSearchParams({
+      grant_type: 'client_credentials',
+      client_id: cfg.clientId,
+      client_secret: cfg.clientSecret,
+    });
+    if (cfg.scope) form.set('scope', cfg.scope);
+    const res = await fetch((cfg.base || '') + '/token', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: form.toString(),
+    });
+    if (!res.ok) {
+      const detail = await res.text().catch(() => '');
+      throw new Error(
+        `/token → ${res.status} ${res.statusText} ${detail}`.trim()
+      );
+    }
+    const j = await res.json();
+    _tok = {
+      value: j.access_token,
+      exp: Date.now() + (Number(j.expires_in) || 3600) * 1000,
+    };
+    return _tok.value;
+  }
+
+  // Thin fetch wrapper with sane errors + OAuth. Used only by live branches.
+  // Mints a JWT, and on a 401 clears the cache and retries once (token rotated
+  // or expired early).
   async function http(method, path, body, root) {
     const url = (root ?? cfg.base) + path;
-    const res = await fetch(url, {
-      method,
-      headers: headers(),
-      ...(body ? { body: JSON.stringify(body) } : {}),
-    });
+    const doFetch = async () => {
+      const tok = await getToken();
+      return fetch(url, {
+        method,
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: 'Bearer ' + tok,
+        },
+        ...(body ? { body: JSON.stringify(body) } : {}),
+      });
+    };
+    let res = await doFetch();
+    if (res.status === 401) {
+      _tok = { value: '', exp: 0 };
+      res = await doFetch();
+    }
     if (!res.ok)
       throw new Error(`${method} ${path} → ${res.status} ${res.statusText}`);
     return res.status === 204 ? null : res.json();
@@ -102,6 +162,80 @@
     return a;
   };
 
+  // ── settings shape adapter ────────────────────────────────
+  // GET /api/settings returns SettingListResponse {total,page,per_page,pages,
+  // items:[SettingResponse]} — NOT the {categories,settings} shape the panel
+  // reads. Map a SettingResponse row → the console row shape. Secrets arrive
+  // pre-masked '********' (is_encrypted / enc: ciphertext) and must never be
+  // treated as a real value. data_type ∈ string|int|float|bool|json.
+  function adaptSetting(it) {
+    const secret = !!it.is_encrypted || it.value === '********';
+    let type = 'text';
+    if (secret) type = 'secret';
+    else if (it.data_type === 'bool') type = 'bool';
+    else if (it.data_type === 'int') type = 'int';
+    else if (it.data_type === 'float') type = 'float';
+    else if (it.data_type === 'json') type = 'textarea';
+    return {
+      id: it.id,
+      key: it.key,
+      value: it.value == null ? '' : String(it.value),
+      category: it.category || 'general',
+      description: it.description || '',
+      type,
+      is_secret: secret,
+      readOnly: !!it.is_read_only,
+    };
+  }
+
+  // Derive the category sidebar from the distinct categories actually present.
+  // Reuse the curated mock labels where known; else Title-Case the raw id.
+  function deriveCategories(rows) {
+    const known = {};
+    ((window.PX_SETTINGS && window.PX_SETTINGS.categories) || []).forEach(
+      (c) => (known[c.id] = c.label)
+    );
+    const seen = {};
+    const out = [];
+    rows.forEach((r) => {
+      if (seen[r.category]) return;
+      seen[r.category] = 1;
+      out.push({
+        id: r.category,
+        label:
+          known[r.category] ||
+          r.category
+            .replace(/[_.]/g, ' ')
+            .replace(/\b\w/g, (m) => m.toUpperCase()),
+      });
+    });
+    out.sort((a, b) => a.label.localeCompare(b.label));
+    return out;
+  }
+
+  // Page through GET /api/settings (per_page caps at 100) until all `total`
+  // rows are loaded — the console needs the full ~685-key set, not page 1.
+  // Page 1 is awaited to learn `total`; the rest fetch in parallel.
+  async function loadAllSettings(category) {
+    const PAGE = 100;
+    const qs = (off) =>
+      '/api/settings?limit=' +
+      PAGE +
+      '&offset=' +
+      off +
+      (category ? '&category=' + encodeURIComponent(category) : '');
+    const first = await http('GET', qs(0));
+    const items = (first && first.items) || [];
+    const total = (first && first.total) || items.length;
+    const offsets = [];
+    for (let off = PAGE; off < total && off < 5000; off += PAGE)
+      offsets.push(off);
+    const more = await Promise.all(offsets.map((off) => http('GET', qs(off))));
+    more.forEach((p) => items.push(...((p && p.items) || [])));
+    const settings = items.map(adaptSetting);
+    return { settings, categories: deriveCategories(settings), total };
+  }
+
   PX.api = {
     // ── config ──────────────────────────────────────────────
     config: cfg,
@@ -111,9 +245,18 @@
       LS.setItem('px_live', on ? '1' : '0');
       return cfg.live;
     },
-    setToken(t) {
-      cfg.token = t || '';
-      LS.setItem('px_token', cfg.token);
+    setClient(id, secret) {
+      cfg.clientId = id || '';
+      cfg.clientSecret = secret || '';
+      LS.setItem('px_client_id', cfg.clientId);
+      // Same-origin local operator tool; the secret lives in this browser's
+      // localStorage. Document the trade-off; rotate via `poindexter auth`.
+      LS.setItem('px_client_secret', cfg.clientSecret);
+      _tok = { value: '', exp: 0 };
+    },
+    setScope(s) {
+      cfg.scope = s || '';
+      LS.setItem('px_scope', cfg.scope);
     },
     setBase(b) {
       cfg.base = b || '';
@@ -161,13 +304,9 @@
 
     // ── settings ────────────────────────────────────────────
     listSettings(category) {
+      // Live: page through + adapt SettingListResponse → {settings,categories}.
       return pick(
-        () =>
-          http(
-            'GET',
-            '/api/settings' +
-              (category ? `?category=${category}&limit=100` : '?limit=100')
-          ),
+        () => loadAllSettings(category),
         () =>
           pair(window.PX_SETTINGS, {
             categories: window.PX_SETTINGS.categories,
@@ -175,30 +314,52 @@
           })
       );
     },
-    // PUT /api/settings/{id} — body shape = SettingUpdate { value, ... }
-    updateSetting(id, value) {
+    // PUT /api/settings/{key} — the path segment is the setting KEY. The numeric
+    // row id is unreliable (often just a pagination index server-side), so saves
+    // MUST key off `key`. Body = SettingUpdate { value }.
+    updateSetting(key, value) {
       return pick(
-        () => http('PUT', `/api/settings/${id}`, { value: String(value) }),
-        () => ({ id, value, ok: true }) // mock: pretend it persisted
+        () =>
+          http('PUT', `/api/settings/${encodeURIComponent(key)}`, {
+            value: String(value),
+          }),
+        () => ({ key, value, ok: true }) // mock: pretend it persisted
       );
     },
 
     // ── approvals (Action Inbox · approve kind) ─────────────
+    // Real endpoints live under /api/tasks — there is NO /api/approvals.
+    // pending-approval → {total, count, tasks:[…]}. approve / reject / publish
+    // are three distinct operator gates: approve only STAGES (auto_publish
+    // defaults false), publish ships. (See feedback_human_approval.)
     listApprovals() {
       return pick(
-        () => http('GET', '/api/approvals'),
-        () => mock().inbox.filter((i) => i.kind === 'approve')
+        () => http('GET', '/api/tasks/pending-approval?limit=50'),
+        () => ({ tasks: mock().inbox.filter((i) => i.kind === 'approve') })
       );
     },
-    approve(id) {
+    approve(id, opts = {}) {
+      // Stage only — never auto-publish from the approve action.
       return pick(
-        () => http('POST', `/api/approvals/${id}/approve`),
+        () =>
+          http('POST', `/api/tasks/${id}/approve`, {
+            approved: true,
+            auto_publish: false,
+            ...opts,
+          }),
         () => ({ ok: true })
       );
     },
-    reject(id) {
+    reject(id, human_feedback = '') {
       return pick(
-        () => http('POST', `/api/approvals/${id}/reject`),
+        () => http('POST', `/api/tasks/${id}/reject`, { human_feedback }),
+        () => ({ ok: true })
+      );
+    },
+    publishTask(id) {
+      // Separate gate after approve. Ships the staged task.
+      return pick(
+        () => http('POST', `/api/tasks/${id}/publish`),
         () => ({ ok: true })
       );
     },
@@ -217,14 +378,17 @@
       );
     },
     retryTask(id) {
+      // No dedicated /retry route — reset to pending so the flow re-claims it
+      // (also the moment to clear any poisoned LangGraph checkpoint).
       return pick(
-        () => http('POST', `/api/tasks/${id}/retry`),
+        () => http('PUT', `/api/tasks/${id}/status`, { status: 'pending' }),
         () => ({ ok: true })
       );
     },
     killTask(id) {
+      // Cancel == DELETE the task row (there is no POST /cancel).
       return pick(
-        () => http('POST', `/api/tasks/${id}/cancel`),
+        () => http('DELETE', `/api/tasks/${id}`),
         () => ({ ok: true })
       );
     },
@@ -305,9 +469,8 @@
 
   // Tiny boot hint in the console for whoever wires this up.
   if (!cfg.live) {
-     
     console.info(
-      '[PX.api] MOCK mode. PX.api.setToken("…"); PX.api.setBase("http://localhost:8002"); PX.api.setLive(true) to go live.'
+      '[PX.api] MOCK mode. PX.api.setClient("client_id","client_secret"); PX.api.setBase("http://localhost:8002"); PX.api.setLive(true) to go live.'
     );
   }
 })();

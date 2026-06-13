@@ -171,6 +171,34 @@ class TopicBatchService:
                 scored.values(), key=lambda c: -(c.llm_score or 0)
             )[: niche.batch_size]
 
+            # Guard against the empty-batch wedge. If discovery + ranking
+            # yielded nothing this sweep (every source dry, everything
+            # deduped away, or the LLM final-score returned no usable
+            # rows), do NOT persist an empty ``open`` batch. A
+            # candidate-less open batch can never be resolved, yet
+            # ``_open_batch_exists`` would then short-circuit every future
+            # sweep for this niche — a silent, multi-day content stall (the
+            # shape of the 2026-05-28 and 2026-06-11 incidents). Record the
+            # empty run on ``discovery_runs`` for observability and bail;
+            # because no open batch is left behind, the next sweep retries
+            # cleanly once the underlying source/LLM issue clears.
+            if not ranked:
+                logger.warning(
+                    "Niche %s: sweep produced 0 rankable candidates "
+                    "(external=%d internal=%d) — suppressing empty-batch "
+                    "creation so the niche isn't wedged",
+                    niche.slug, len(external), len(internal),
+                )
+                async with self._pool.acquire() as conn:
+                    await conn.execute(
+                        "UPDATE discovery_runs SET finished_at = NOW(), "
+                        "candidates_generated = $1, error = $2 WHERE id = $3",
+                        len(external) + len(internal),
+                        "no rankable candidates — empty batch suppressed",
+                        run_id,
+                    )
+                return None
+
             batch = await self._write_batch(
                 niche, ranked, pool_external, pool_internal,
             )
@@ -483,11 +511,11 @@ class TopicBatchService:
             # ``data`` is either an InternalCandidate dataclass (fresh) or a
             # row dict (carry-forward). Reach in via getattr-with-fallback
             # so both shapes work.
-            def _field(name: str, default: str = "") -> str:
-                if hasattr(data, name):
-                    return getattr(data, name) or default
-                if isinstance(data, dict):
-                    return data.get(name) or default
+            def _field(name: str, default: str = "", _d: Any = data) -> str:
+                if hasattr(_d, name):
+                    return getattr(_d, name) or default
+                if isinstance(_d, dict):
+                    return _d.get(name) or default
                 return default
 
             topic = _field("distilled_topic", "")
@@ -755,7 +783,8 @@ class TopicBatchService:
         """Resolve the batch: hand the rank-1 candidate to the content
         pipeline, then mark the batch ``resolved`` + record provenance.
 
-        Raises ``ValueError`` if no operator_rank=1 candidate exists.
+        Raises ``ValueError`` if no operator_rank=1 candidate exists, or if
+        the batch references a niche that no longer exists.
         """
         view = await self.show_batch(batch_id=batch_id)
         winner = next(
@@ -764,6 +793,16 @@ class TopicBatchService:
         if winner is None:
             raise ValueError("no operator_rank=1 candidate; rank first")
         niche = await self._niche_svc.get_by_id(view.niche_id)
+        if niche is None:
+            # Defensive: topic_batches.niche_id is ON DELETE CASCADE, so an
+            # orphaned batch shouldn't occur in practice — but if the niche
+            # row is somehow gone, _handoff_to_pipeline would AttributeError
+            # on ``niche.slug`` mid-write. Fail loud with context per
+            # feedback_no_silent_defaults instead of a cryptic NoneType crash.
+            raise ValueError(
+                f"resolve_batch: batch {batch_id} references unknown niche "
+                f"{view.niche_id} — cannot hand off to pipeline"
+            )
         # Pass batch_id explicitly so content_tasks.topic_batch_id
         # provenance points at the batch (not the candidate). The
         # candidate id can be reconstructed from picked_candidate_id +

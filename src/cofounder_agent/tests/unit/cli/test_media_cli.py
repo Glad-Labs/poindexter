@@ -14,8 +14,7 @@ from __future__ import annotations
 
 import sys
 import types
-from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from click.testing import CliRunner
@@ -129,17 +128,56 @@ def test_open_linux_uses_xdg_open(monkeypatch, runner, _stub_producing_services)
 # ---------------------------------------------------------------------------
 
 
-def test_open_invalid_post_id_raises_click_error(runner, _stub_producing_services):
-    """A non-UUID post_id triggers Click's BadParameter handling."""
+def test_open_unresolvable_post_id_raises_click_error(runner, _stub_producing_services):
+    """A post_id that resolves to no post fails loud (BadParameter), never a
+    silent 'file not found'.
+
+    ``open`` is prefix-aware now (shared resolver), so the old strict
+    ``uuid.UUID()`` guard became a ``posts.id`` lookup — but the
+    fail-loud-on-bad-input contract (``feedback_no_silent_defaults``)
+    survives: a non-resolvable id still aborts before touching the FS.
+    """
     media = _import_media_module()
 
-    result = runner.invoke(media.media_group, ["open", "not-a-uuid", "podcast"])
+    with patch.object(
+        media, "_make_pool",
+        new=AsyncMock(return_value=MagicMock(close=AsyncMock())),
+    ), patch.object(
+        media, "resolve_uuid_prefix", new=AsyncMock(return_value=None),
+    ):
+        result = runner.invoke(media.media_group, ["open", "not-a-uuid", "podcast"])
 
     # Click returns exit_code=2 for BadParameter via UsageError.
     assert result.exit_code != 0
-    assert "post_id must be a UUID" in result.output or "must be a UUID" in str(
+    assert "no post matches" in result.output or "no post matches" in str(
         result.exception
     )
+
+
+def test_open_prefix_resolves_then_opens(monkeypatch, runner, _stub_producing_services):
+    """An 8-char prefix resolves to the full id, then the file opens — the
+    operator can use the same prefix they passed to ``media approve``."""
+    media = _import_media_module()
+
+    full = "12345678-1234-1234-1234-123456789012"
+    media_path = _stub_producing_services / "podcast" / f"{full}.mp3"
+    media_path.write_bytes(b"fake mp3")
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    import os as _os
+    mock_startfile = MagicMock()
+    monkeypatch.setattr(_os, "startfile", mock_startfile, raising=False)
+
+    with patch.object(
+        media, "_make_pool",
+        new=AsyncMock(return_value=MagicMock(close=AsyncMock())),
+    ), patch.object(
+        media, "resolve_uuid_prefix", new=AsyncMock(return_value=full),
+    ), patch.object(media.subprocess, "run"):
+        result = runner.invoke(media.media_group, ["open", "12345678", "podcast"])
+
+    assert result.exit_code == 0, result.output
+    mock_startfile.assert_called_once_with(str(media_path))
 
 
 def test_open_missing_file_prints_clean_error_and_exits_nonzero(
@@ -174,3 +212,73 @@ def test_open_invalid_medium_rejected_by_click(runner, _stub_producing_services)
     result = runner.invoke(media.media_group, ["open", post_id, "audio"])
     assert result.exit_code != 0
     assert "Invalid value" in result.output or "invalid choice" in result.output.lower()
+
+
+# ---------------------------------------------------------------------------
+# Short post_id prefix resolution — operators paste the 8-char prefix that
+# ``media pending`` prints, but media_approvals.post_id is a UUID column.
+# Before the fix, asyncpg crashed encoding the prefix as a UUID.
+# ---------------------------------------------------------------------------
+
+
+def _make_pool_with(*, exact=None, prefix_rows=None):
+    """asyncpg pool double: ``.acquire()`` yields a conn whose ``.fetchrow``
+    returns ``exact`` (the exact-match branch) and ``.fetch`` returns
+    ``prefix_rows`` (the LIKE branch)."""
+    from contextlib import asynccontextmanager
+
+    conn = MagicMock()
+    conn.fetchrow = AsyncMock(return_value=exact)
+    conn.fetch = AsyncMock(return_value=list(prefix_rows or []))
+
+    pool = MagicMock()
+
+    @asynccontextmanager
+    async def _acquire():
+        yield conn
+
+    pool.acquire = _acquire
+    return pool
+
+
+class TestDecideResolvesPrefix:
+    def test_approve_resolves_prefix_before_decide(self, runner, monkeypatch):
+        """``media approve <prefix> <medium>`` resolves to the full UUID and
+        hands THAT to the service — never the bare prefix."""
+        media = _import_media_module()
+        full = "b938661c-1111-2222-3333-444455556666"
+
+        pool = _make_pool_with(exact=None, prefix_rows=[{"post_id": full}])
+        # pool.close() is awaited in _decide's finally block.
+        pool.close = AsyncMock()
+
+        async def _fake_pool():
+            return pool
+
+        monkeypatch.setattr(media, "_make_pool", _fake_pool)
+
+        decide_calls: list[tuple] = []
+
+        async def _fake_decide(_db, post_id, medium, **kwargs):
+            decide_calls.append((post_id, medium, kwargs))
+
+        fake_service = types.ModuleType("services.media_approval_service")
+        fake_service.decide = _fake_decide  # type: ignore[attr-defined]
+        monkeypatch.setitem(
+            sys.modules, "services.media_approval_service", fake_service
+        )
+        # _decide does `from services import media_approval_service`; make the
+        # attribute resolve to our fake on the parent package too.
+        import services as _services_pkg
+        monkeypatch.setattr(
+            _services_pkg, "media_approval_service", fake_service, raising=False
+        )
+
+        result = runner.invoke(media.media_group, ["approve", "b938661c", "video"])
+
+        assert result.exit_code == 0, result.output
+        assert len(decide_calls) == 1
+        # The service got the FULL uuid, not the 8-char prefix.
+        assert decide_calls[0][0] == full
+        assert decide_calls[0][1] == "video"
+        assert "approved: video for post b938661c" in result.output

@@ -2,6 +2,102 @@
 
 ## Unreleased
 
+## [0.78.0](https://github.com/Glad-Labs/poindexter/compare/v0.77.0...v0.78.0) (2026-06-13)
+
+
+### Features
+
+* **api:** mirror 5 operator surfaces over HTTP — gates, posts-approval, scheduling, topic-batch, media-approval ([#1343](https://github.com/Glad-Labs/poindexter/issues/1343)) ([#1491](https://github.com/Glad-Labs/poindexter/issues/1491))
+* **console:** operator-console foundation — load + OAuth2 auth ([#1523](https://github.com/Glad-Labs/poindexter/issues/1523))
+* **console:** Phase 1 — real content-approvals surface (approve ≠ publish) ([#1529](https://github.com/Glad-Labs/poindexter/issues/1529))
+* **console:** Phase 2 — settings surface wired to the real API shape ([#1531](https://github.com/Glad-Labs/poindexter/issues/1531))
+* **console:** Phase 3 — pipeline panel models the real graph_def ([#1532](https://github.com/Glad-Labs/poindexter/issues/1532))
+* **console:** Phase 3.3 — task Retry/Cancel actions go live ([#1533](https://github.com/Glad-Labs/poindexter/issues/1533))
+* **console:** Phase 3.4 — QA panel re-labeled to the real rails ([#1534](https://github.com/Glad-Labs/poindexter/issues/1534))
+* **content:** service layer as API contract — PostsService + MCP convergence ([#1341](https://github.com/Glad-Labs/poindexter/issues/1341), [#1342](https://github.com/Glad-Labs/poindexter/issues/1342)) ([#1482](https://github.com/Glad-Labs/poindexter/issues/1482))
+* **observability:** count metrics_refresh per-phase failures (audit H2b) ([#1504](https://github.com/Glad-Labs/poindexter/issues/1504))
+* **observability:** detect Cloudflare page-views beacon outages ([#1502](https://github.com/Glad-Labs/poindexter/issues/1502))
+* **scripts:** MCP orphan-sweep host-maintenance task ([#1525](https://github.com/Glad-Labs/poindexter/issues/1525))
+* **seo:** route seo_refresh queued/outcome findings to Discord + awaiting-signoff Grafana panel ([#1469](https://github.com/Glad-Labs/poindexter/issues/1469))
+* **seo:** SEO Harvest Loop Milestone B — auto-enqueue + outcome measurement ([#763](https://github.com/Glad-Labs/poindexter/issues/763)) ([#1466](https://github.com/Glad-Labs/poindexter/issues/1466))
+* **topics:** self-heal reaper for stuck open topic_batches ([#1527](https://github.com/Glad-Labs/poindexter/issues/1527))
+
+
+### Bug Fixes
+
+* **api:** accept 8-char id prefixes on tasks/posts mutate routes ([#1517](https://github.com/Glad-Labs/poindexter/issues/1517))
+* **approval:** pause_at_gate sets status=awaiting_gate; sweep skips it ([#1480](https://github.com/Glad-Labs/poindexter/issues/1480))
+* **brain:** exclude gate-paused tasks from the stuck-in_progress auto-cancel ([#1513](https://github.com/Glad-Labs/poindexter/issues/1513))
+* **cli:** accept short post_id prefixes in media approve/reject ([#1511](https://github.com/Glad-Labs/poindexter/issues/1511))
+* **cli:** accept short UUID prefixes in pipeline resume/status ([#1490](https://github.com/Glad-Labs/poindexter/issues/1490))
+* **cli:** force SelectorEventLoop on Windows so pipeline resume keeps its checkpoint ([#1510](https://github.com/Glad-Labs/poindexter/issues/1510))
+* **cli:** unify UUID-prefix resolution across poindexter CLI ([#1514](https://github.com/Glad-Labs/poindexter/issues/1514))
+* **findings:** emit topic_gap at warn so the discord policy actually routes ([#1471](https://github.com/Glad-Labs/poindexter/issues/1471))
+* **observability:** log webhook emit_finding failure instead of swallowing it ([#1518](https://github.com/Glad-Labs/poindexter/issues/1518)) ([#1519](https://github.com/Glad-Labs/poindexter/issues/1519))
+* **observability:** surface two swallowed failure paths (audit M1/M3) ([#1503](https://github.com/Glad-Labs/poindexter/issues/1503))
+* **observability:** surface webhook dead-letters + auto-publish gate failures ([#1495](https://github.com/Glad-Labs/poindexter/issues/1495))
+* **pipeline:** make approve+resume atomic so a failed resume can't auto-publish ([#1516](https://github.com/Glad-Labs/poindexter/issues/1516)), closes [#1515](https://github.com/Glad-Labs/poindexter/issues/1515)
+* **plugins:** repoint poindexter.stages entry-points to modules/content/stages ([#1512](https://github.com/Glad-Labs/poindexter/issues/1512))
+* **settings:** retire vestigial findings.topic_gap.min_severity='info' ([#1473](https://github.com/Glad-Labs/poindexter/issues/1473))
+* **test:** make compose-drift probe tests hermetic re: docker pre-flight ([#1496](https://github.com/Glad-Labs/poindexter/issues/1496)) ([#1498](https://github.com/Glad-Labs/poindexter/issues/1498))
+* **topics:** auto-resolve internal-only batches + suppress empty-batch wedge ([#1521](https://github.com/Glad-Labs/poindexter/issues/1521))
+* **topics:** guard resolve_batch against a missing niche ([#1524](https://github.com/Glad-Labs/poindexter/issues/1524))
+* **voice:** voice_join reads room/identity/wss_url DB-first from app_settings ([#717](https://github.com/Glad-Labs/poindexter/issues/717)) ([#1465](https://github.com/Glad-Labs/poindexter/issues/1465))
+
+## [0.77.0](https://github.com/Glad-Labs/poindexter/compare/v0.76.0...v0.77.0) (2026-06-12)
+
+
+### Features
+
+* **content:** deterministic citation reconciliation + advisory unlinked-attribution rail ([#765](https://github.com/Glad-Labs/poindexter/issues/765)) ([#1448](https://github.com/Glad-Labs/poindexter/issues/1448))
+* **media:** Stage-3 podcast pipeline — fix the Spotify freeze ([#689](https://github.com/Glad-Labs/poindexter/issues/689)) ([#1458](https://github.com/Glad-Labs/poindexter/issues/1458))
+* **ops:** validate *_model settings against installed Ollama models at boot ([#1430](https://github.com/Glad-Labs/poindexter/issues/1430))
+* **ops:** validate *_model settings against installed Ollama models at boot ([#1441](https://github.com/Glad-Labs/poindexter/issues/1441))
+* **security:** settings-driven rate limits on 5 expensive endpoints ([#748](https://github.com/Glad-Labs/poindexter/issues/748)) ([#1439](https://github.com/Glad-Labs/poindexter/issues/1439))
+* **seo:** SEO Harvest Loop — Phase 1 (read-only opportunity analyzer) ([#1444](https://github.com/Glad-Labs/poindexter/issues/1444))
+* **seo:** SEO Harvest Loop Phase 2A — seo_refresh graph (hand-triggerable, default-off) ([#1451](https://github.com/Glad-Labs/poindexter/issues/1451))
+* **site:** branded favicon — Glad Labs controller logo ([#1454](https://github.com/Glad-Labs/poindexter/issues/1454))
+
+
+### Bug Fixes
+
+* **ai_generation:** update fallback prompt description to include stylistic or abstract options
+* **alerts+mcp:** WindowsExporterDown + absent() guards; set_setting fail-closed + REST delegation ([#1455](https://github.com/Glad-Labs/poindexter/issues/1455))
+* **alerts:** remove obsolete alert rules and clean up provisioning configuration
+* **api:** /api/health returns 503 when unhealthy/degraded; /api/metrics adds auth + no-DB 503 ([#1412](https://github.com/Glad-Labs/poindexter/issues/1412))
+* **api:** publish/approve state-confirming retries return 200 instead of 409 ([#1418](https://github.com/Glad-Labs/poindexter/issues/1418))
+* **brain:** resolve relative bind-mounts in compose drift auto-recover via --project-directory ([#1443](https://github.com/Glad-Labs/poindexter/issues/1443))
+* **content:** add junk-guard to title generator — reject instructional meta-text ([#1280](https://github.com/Glad-Labs/poindexter/issues/1280)) ([#1423](https://github.com/Glad-Labs/poindexter/issues/1423))
+* **content:** hard-gate placeholder citations + tighten writer prompt ([#766](https://github.com/Glad-Labs/poindexter/issues/766)) ([#1453](https://github.com/Glad-Labs/poindexter/issues/1453))
+* **content:** make pipeline_writer_model primary in all three writer resolvers ([#1281](https://github.com/Glad-Labs/poindexter/issues/1281)) ([#1426](https://github.com/Glad-Labs/poindexter/issues/1426))
+* **css:** remove pre-E3 animations and align global p/a rules to tokens ([#1415](https://github.com/Glad-Labs/poindexter/issues/1415))
+* **css:** replace hardcoded cyan/slate values with brand tokens; add lint guard ([#1421](https://github.com/Glad-Labs/poindexter/issues/1421))
+* **deps:** bump web/starter Next.js floor ^15.5.14 → ^15.5.18 (poindexter[#738](https://github.com/Glad-Labs/poindexter/issues/738)) ([#1438](https://github.com/Glad-Labs/poindexter/issues/1438))
+* **deps:** correct glitchtip image tag v6.1.6 → 6.1.6 (no v-prefix) ([#1440](https://github.com/Glad-Labs/poindexter/issues/1440))
+* **deps:** declare Mastodon.py in backend pyproject — fixes phantom dep in worker image ([#1413](https://github.com/Glad-Labs/poindexter/issues/1413))
+* **grafana:** add deleteRules for zombie brain-disk-space-low + fold api-provenance pdx-* rules ([#1429](https://github.com/Glad-Labs/poindexter/issues/1429))
+* **infra:** add host-gateway extra_hosts for Linux Docker + hardware spec in docs (poindexter[#759](https://github.com/Glad-Labs/poindexter/issues/759)) ([#1425](https://github.com/Glad-Labs/poindexter/issues/1425))
+* **llm:** remove hardcoded model-name fallbacks, route through cost-tier resolver ([#1407](https://github.com/Glad-Labs/poindexter/issues/1407))
+* **mcp:** pass site_config + UUID(batch_id) to TopicBatchService topic tools ([#1457](https://github.com/Glad-Labs/poindexter/issues/1457))
+* **media:** bake ffmpeg into worker image for Stage-2 media rendering ([#1449](https://github.com/Glad-Labs/poindexter/issues/1449))
+* **media:** reconcile director shot lists so Stage-2 video actually renders ([#1445](https://github.com/Glad-Labs/poindexter/issues/1445))
+* **media:** tolerant SHORT: parse so Stage-2 short_summary_script populates ([#689](https://github.com/Glad-Labs/poindexter/issues/689)) ([#1450](https://github.com/Glad-Labs/poindexter/issues/1450))
+* **pipeline:** finalize atoms advance stage/percentage to terminal values ([#1282](https://github.com/Glad-Labs/poindexter/issues/1282)) ([#1422](https://github.com/Glad-Labs/poindexter/issues/1422))
+* **qa:** add reasoning_token_leak programmatic validator rule ([#1283](https://github.com/Glad-Labs/poindexter/issues/1283)) ([#1427](https://github.com/Glad-Labs/poindexter/issues/1427))
+* **qa:** alias citation_verifier/topic_delivery/self_consistency so qa_gates counters bump ([#1446](https://github.com/Glad-Labs/poindexter/issues/1446))
+* **qa:** mark self_consistency review advisory so a failing run can't hard-veto ([#1447](https://github.com/Glad-Labs/poindexter/issues/1447))
+* **seo:** mark seo_refresh task terminal in content.republish_post ([#763](https://github.com/Glad-Labs/poindexter/issues/763)) ([#1461](https://github.com/Glad-Labs/poindexter/issues/1461))
+* **seo:** sanitize optimizer titles + surface proposed meta at the gate ([#1456](https://github.com/Glad-Labs/poindexter/issues/1456))
+* **settings:** allow empty-string value writes via PUT /api/settings/{id} ([#1406](https://github.com/Glad-Labs/poindexter/issues/1406))
+* **tasks:** surface swallowed exceptions in background task handlers ([#1408](https://github.com/Glad-Labs/poindexter/issues/1408))
+* three alerting/reliability hardening fixes ([#705](https://github.com/Glad-Labs/poindexter/issues/705), [#750](https://github.com/Glad-Labs/poindexter/issues/750), [#697](https://github.com/Glad-Labs/poindexter/issues/697)) ([#1459](https://github.com/Glad-Labs/poindexter/issues/1459))
+
+
+### Performance Improvements
+
+* **inline-images:** batch GPU locks — one Ollama + one SDXL lock for all placeholders ([#733](https://github.com/Glad-Labs/poindexter/issues/733)) ([#1435](https://github.com/Glad-Labs/poindexter/issues/1435))
+* **seo:** collapse 3 serial SEO atoms into one structured call — saves ~2 min/post ([#1417](https://github.com/Glad-Labs/poindexter/issues/1417))
+
 ## [0.76.0](https://github.com/Glad-Labs/poindexter/compare/v0.75.0...v0.76.0) (2026-06-11)
 
 

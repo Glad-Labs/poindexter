@@ -265,6 +265,17 @@ DEFAULTS: dict[str, str] = {
     'topic_discovery_news_patterns': '',
     'topic_discovery_streak_window_hours': '6',
     'topic_discovery_style_distribution': '',
+    # Stale-batch reaper (services/jobs/reap_stale_topic_batches.py). A
+    # topic_batch stuck status='open' wedges its niche content-dark via the
+    # one-open-batch-per-niche index. The reaper alerts on any batch open
+    # past _stuck_hours and — when _reaper_enabled — auto-expires the dead
+    # (already past expires_at) ones to self-heal the niche. Default OFF:
+    # flipping it on auto-clears expired batches, which reactivates sweeps on
+    # any active niche that has since moved to its own content path (e.g.
+    # dev_diary's daily cron) — an explicit operator decision. Set such a
+    # niche active=false first; the reaper is scoped to active niches.
+    'topic_batch_reaper_enabled': 'false',
+    'topic_batch_stuck_hours': '24',
 
     # ----- Content router / writer / self-review -----
     'content_router_contradiction_review_max_tokens': '1500',
@@ -291,6 +302,8 @@ DEFAULTS: dict[str, str] = {
     'ragas_enabled': 'true',
     'ragas_judge_model': '',
     'self_consistency_enabled': 'false',
+    'self_consistency_sample_count': '3',
+    'self_consistency_threshold': '0.7',
     # Citation reconciliation + advisory unlinked-attribution rail (#765).
     # why: deterministic repair that re-links named sources the writer dropped
     # the URL for, matched against the research corpus by domain handle — free,
@@ -353,6 +366,11 @@ DEFAULTS: dict[str, str] = {
     'podcast_description': '',
     'podcast_name': '',
     'podcast_tts_engine': '',
+    'podcast_tts_enabled': 'false',
+    'podcast_tts_base_url': 'http://speaches:8000/v1',
+    'podcast_tts_voice': 'bf_emma',
+    'podcast_tts_model': 'speaches-ai/Kokoro-82M-v1.0-ONNX',
+    'podcast_tts_format': 'wav',
     'scheduled_publisher_poll_seconds': '60',
     'tts_acronym_replacements': '',
     'tts_pronunciations': '',
@@ -370,6 +388,7 @@ DEFAULTS: dict[str, str] = {
     # ----- Voice agent -----
     'voice_agent_brain': 'ollama',
     'voice_agent_brain_mode': 'ollama',
+    'voice_agent_default_identity': 'operator',
     'voice_agent_identity': 'poindexter-bot',
     'voice_agent_livekit_enabled': 'true',
     'voice_agent_livekit_url': '',
@@ -436,6 +455,12 @@ DEFAULTS: dict[str, str] = {
     'media.qa.av_sync_tolerance_s': '2.0',
 
     # ----- Observability / monitoring -----
+    # DataFabric store URLs (#429). Defaults match Docker-local ports from CLAUDE.md.
+    # Override to http://host.docker.internal:<port> when running inside a container.
+    'data_fabric_prometheus_url': 'http://localhost:9091',
+    'data_fabric_loki_url': 'http://localhost:3100',
+    'data_fabric_tempo_url': 'http://localhost:3200',
+    'data_fabric_pyroscope_url': 'http://localhost:4040',
     'enable_pyroscope': 'false',
     # Defaulted true 2026-05-17 (Glad-Labs/poindexter#409) — the
     # OTLP gRPC exporter + Tempo container + per-probe instrumentation
@@ -464,6 +489,11 @@ DEFAULTS: dict[str, str] = {
     # used MemorySaver (no durability across runs) — exactly the kind of
     # silent fallback ``feedback_no_silent_defaults`` calls out.
     'template_runner_use_postgres_checkpointer': 'true',
+    # Pipeline progress streaming (#361): where per-node on_event progress lands.
+    # 'discord' keeps the existing Discord progress feed (on_event no-op, no double-post);
+    # 'telegram' edit-streams a single message in place; 'off' silences on_event.
+    'pipeline_streaming_channel': 'discord',
+    'pipeline_streaming_min_edit_interval_s': '5',
 
     # ----- Security / auth -----
     'max_approval_queue': '3',
@@ -491,6 +521,13 @@ DEFAULTS: dict[str, str] = {
     # to the normal restart — pending migrations matter too, and a wedged
     # 'in_progress' row shouldn't block recovery forever.
     'migration_drift_max_inflight_defers': '6',
+    # Auto-sync knobs (#228). Ships dark (auto_sync_enabled=false) until the
+    # operator wires up the dedicated deploy checkout + bind-mount. When on, the
+    # probe resyncs the checkout (git reset --hard origin/main + clean -fd)
+    # before restarting, with exponential backoff across recover_max_attempts.
+    'migration_drift_auto_sync_enabled': 'false',
+    'migration_drift_deploy_checkout_path': '/host-deploy',
+    'migration_drift_recover_max_attempts': '3',
 
     # ----- Cadence SLO probe (brain probe_cadence_slo, issue #525) -----
     # Compares ACTUAL publish output against this CONFIGURED target so a
@@ -549,7 +586,15 @@ DEFAULTS: dict[str, str] = {
     'findings.topic_gap.delivery': 'discord',
     'findings.topic_gap.fallback': 'log_only',
     'findings.topic_gap.cooldown_minutes': '1440',
-    'findings.topic_gap.min_severity': 'info',
+    # Stale-batch reaper (reap_stale_topic_batches). A wedged open batch =
+    # niche content-dark, so route the alert to the ops channel. severity is
+    # 'warn' when the batch still wedges the niche (pages) and 'info' when the
+    # reaper already auto-expired it (dropped by the router floor — no page);
+    # 12h cooldown keeps a persistent wedge to twice-daily, not hourly.
+    'findings.topic_batch_stuck.delivery': 'discord',
+    'findings.topic_batch_stuck.fallback': 'log_only',
+    'findings.topic_batch_stuck.cooldown_minutes': '720',
+    'findings.topic_batch_stuck.min_severity': 'warn',
     'findings.media_drift.delivery': 'log_only',
     'findings.r2_static_drift.delivery': 'discord',
     'findings.r2_static_drift.fallback': 'log_only',
@@ -568,6 +613,21 @@ DEFAULTS: dict[str, str] = {
     'findings.cloud_sync_returned_false.fallback': 'log_only',
     'findings.cloud_sync_returned_false.cooldown_minutes': '360',
     'findings.cloud_sync_returned_false.min_severity': 'warn',
+    # SEO Harvest Loop (#763) — routine operator notifications, NOT pages.
+    # enqueue_seo_refreshes emits seo_refresh_queued when N refresh tasks are
+    # parked at seo_refresh_gate awaiting per-post sign-off; measure_seo_refresh
+    # _outcomes emits seo_refresh_outcome when post-refresh GSC deltas land.
+    # Both emit at severity='warn' so the router fetches them (it filters out
+    # 'info'); delivery='discord' pins the Glad Labs ops channel per
+    # feedback_telegram_vs_discord (Telegram=critical, Discord=routine).
+    'findings.seo_refresh_queued.delivery': 'discord',
+    'findings.seo_refresh_queued.fallback': 'log_only',
+    'findings.seo_refresh_queued.cooldown_minutes': '360',
+    'findings.seo_refresh_queued.min_severity': 'warn',
+    'findings.seo_refresh_outcome.delivery': 'discord',
+    'findings.seo_refresh_outcome.fallback': 'log_only',
+    'findings.seo_refresh_outcome.cooldown_minutes': '1440',
+    'findings.seo_refresh_outcome.min_severity': 'warn',
 
     # ----- Findings issue labels (content-derived from kind; cite-or-surface) -----
     # Comma-separated labels stamped on the GitHub issue a github_issue-delivery
@@ -660,6 +720,19 @@ DEFAULTS: dict[str, str] = {
     'rate_limit_podcast_generate_per_ip': '5/minute',  # POST /api/podcast/generate/{id} — GPU
     'rate_limit_video_generate_per_ip': '5/minute',    # POST /api/video/generate/{id} — GPU
 
+    # ----- Experiment / variant selection (#361) -----
+    # EWMA damping for the outcome→experiment-variant-weight feedback loop.
+    # new_weight = (1 - alpha) * old + alpha * signal (approve=1.0 / reject=0.0).
+    'router_feedback_alpha': '0.2',
+    # When true, pick_variant allocates proportional to experiment_variants.weight
+    # (nudged by the feedback loop) instead of uniform random. Default off.
+    'experiment_weighted_selection_enabled': 'false',
+
+    # ----- Pipeline approval gates (#363) -----
+    # draft_gate: pause after writer stage for operator review. Default off —
+    # prod runs are unaffected until `poindexter gates set draft_gate on`.
+    'pipeline_gate_draft_gate': 'off',
+
     # ----- SEO Harvest Loop (Phase 1) -----
     # The read-only analyzer is safe-on so the opportunity list populates day
     # one. Content-mutating refresh (Phase 2) gates separately on
@@ -688,6 +761,23 @@ DEFAULTS: dict[str, str] = {
     # Phase-2 / Task-8 forward-decls (seeded for completeness):
     'seo.query_ingestion.enabled': 'false',
     'seo.refresh.outcome_measure_after_days': '14',
+    # Phase 2b (#763) — cap on refresh tasks auto-enqueued per run. Conservative:
+    # each refresh still needs operator sign-off at seo_refresh_gate. The job
+    # schedules themselves are auto-persisted by PluginScheduler from each job's
+    # `schedule` class attribute (plugin.job.<name>), not seeded here.
+    'seo.refresh.max_per_run': '3',
+
+    # ----- Cloudflare page-views beacon outage probe -----
+    # URL of the Cloudflare Worker that the public-site ViewTracker beacon
+    # POSTs page-view pings to (infrastructure/cloudflare/page-views-beacon).
+    # ProbeCloudflareBeaconJob health-pings this every 5 min and alerts via
+    # the poindexter_cloudflare_beacon_reachable gauge if it stops responding.
+    # Re-seeded empty here after the key was dropped as an orphan 2026-06-03
+    # (no reader then); the probe job is now the reader. Empty ⇒ probe skips
+    # and the gauge stays healthy (an unconfigured beacon must not alert).
+    # The production beacon URL is also set in Vercel as NEXT_PUBLIC_BEACON_URL
+    # for the browser-side beacon; set this app_setting to the same URL.
+    'cloudflare_beacon_url': '',
 
 }
 

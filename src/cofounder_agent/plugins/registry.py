@@ -597,6 +597,18 @@ def get_core_samples() -> dict[str, list[Any]]:
             "services.jobs.sync_cloudflare_analytics",
             "SyncCloudflareAnalyticsJob",
         ),
+        # Active outage detector for the page-views beacon Worker (the ingest
+        # side above goes silent if the Worker is down). POSTs a side-effect-
+        # free health ping every 5 min, sets the
+        # poindexter_cloudflare_beacon_reachable gauge (→
+        # PoindexterCloudflareBeaconDown alert) and emits a finding on failure.
+        # Decoupled from refresh_metrics so the external round-trip stays off
+        # the /metrics scrape path.
+        (
+            "jobs",
+            "services.jobs.probe_cloudflare_beacon",
+            "ProbeCloudflareBeaconJob",
+        ),
         ("jobs", "services.jobs.expire_stale_approvals", "ExpireStaleApprovalsJob"),
         ("jobs", "services.jobs.db_backup", "DbBackupJob"),
         ("jobs", "services.jobs.render_prometheus_rules", "RenderPrometheusRulesJob"),
@@ -670,6 +682,13 @@ def get_core_samples() -> dict[str, list[Any]]:
         # SEO Harvest Loop Phase 1 — read-only analyzer that classifies
         # published posts into opportunity tiers from the latest GSC snapshot.
         ("jobs", "services.jobs.run_seo_opportunity_analyzer", "RunSeoOpportunityAnalyzerJob"),
+        # SEO Harvest Loop Phase 2b — auto-enqueue seo_refresh tasks from the
+        # analyzer's ranked open opportunities. Gated on seo.refresh.enabled
+        # (default off); fires every 6h but no-ops until the operator opts in.
+        ("jobs", "services.jobs.enqueue_seo_refreshes", "EnqueueSeoRefreshesJob"),
+        # SEO Harvest Loop Phase 2c — measure GSC position/CTR delta N days after
+        # a refresh (read-only). Proves the loop works.
+        ("jobs", "services.jobs.measure_seo_refresh_outcomes", "MeasureSeoRefreshOutcomesJob"),
         # Niche topic-discovery sweep — calls TopicBatchService.run_sweep
         # per active niche on a 30-min cadence. Per-niche cadence floor
         # (niches.discovery_cadence_minute_floor) gates the actual work.
@@ -692,6 +711,14 @@ def get_core_samples() -> dict[str, list[Any]]:
         # ``topic_auto_resolve_enabled`` (default false). See
         # services/jobs/topic_auto_resolve.py docstring for rails.
         ("jobs", "services.jobs.topic_auto_resolve", "TopicAutoResolveJob"),
+        # Stale-batch reaper (hourly). Self-heal watchdog for the recurring
+        # "content went dark" wedge: a topic_batch stuck status='open' blocks
+        # every future sweep for its niche (uq_one_open_batch_per_niche).
+        # Alerts on any batch open past ``topic_batch_stuck_hours`` and —
+        # when ``topic_batch_reaper_enabled`` (default false) — auto-expires
+        # the dead (past expires_at) ones so the niche self-recovers. See
+        # services/jobs/reap_stale_topic_batches.py docstring for the rails.
+        ("jobs", "services.jobs.reap_stale_topic_batches", "ReapStaleTopicBatchesJob"),
         # Bridge: ``audit_log`` findings -> ``alert_events`` so the brain's
         # existing alert_dispatcher (with its dedup matrix) actually pages
         # operators on severity>=warn findings. Closes the "audit_log row

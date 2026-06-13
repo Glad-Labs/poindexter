@@ -13,10 +13,6 @@ Targets:
 
 from __future__ import annotations
 
-from unittest.mock import AsyncMock, MagicMock, patch
-
-import pytest
-
 from modules.content.content_validator import ValidationIssue, ValidationResult
 from modules.content.multi_model_qa import (
     MultiModelResult,
