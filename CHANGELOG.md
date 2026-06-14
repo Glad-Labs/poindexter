@@ -2,6 +2,38 @@
 
 ## Unreleased
 
+## [0.79.0](https://github.com/Glad-Labs/poindexter/compare/v0.78.0...v0.79.0) (2026-06-14)
+
+
+### Features
+
+* **cli:** canonical secret-setting via `settings set --secret` + `settings get --reveal` ([#1556](https://github.com/Glad-Labs/poindexter/issues/1556))
+* **console:** Brain on real /api/memory/stats corpus + memory recall search (Phase 8) ([#1571](https://github.com/Glad-Labs/poindexter/issues/1571))
+* **console:** findings triage — GET /api/findings (TDD) + Findings panel (Phase 7) ([#1570](https://github.com/Glad-Labs/poindexter/issues/1570))
+* **console:** Media Gate-2 — live pending queue + approve/reject (Phase 9) ([#1572](https://github.com/Glad-Labs/poindexter/issues/1572))
+* **console:** Phase 4 — topics triage (rank/resolve/reject open discovery batches) ([#1553](https://github.com/Glad-Labs/poindexter/issues/1553))
+* **console:** real audit feed + voice/rebuild actions (Phase 12) ([#1575](https://github.com/Glad-Labs/poindexter/issues/1575))
+* **console:** real service health from cAdvisor + live GPU HUD (Phase 5.1/5.2) ([#1565](https://github.com/Glad-Labs/poindexter/issues/1565))
+* **console:** reframe Cost to the honest model — $0 infra + LLM/API spend vs cap (Phase 6) ([#1568](https://github.com/Glad-Labs/poindexter/issues/1568))
+* **console:** revenue honest empty-state + mobile fit + README truth pass (Phase 13) ([#1576](https://github.com/Glad-Labs/poindexter/issues/1576))
+* **console:** Scheduled-publish queue panel + per-row reschedule (Phase 10) ([#1573](https://github.com/Glad-Labs/poindexter/issues/1573))
+* **console:** SEO refresh panel + GET /api/seo (TDD) (Phase 11) ([#1574](https://github.com/Glad-Labs/poindexter/issues/1574))
+
+
+### Bug Fixes
+
+* **ci:** catch Claude-projects + escaped Windows operator home-path encodings in leak guard ([#1554](https://github.com/Glad-Labs/poindexter/issues/1554))
+* **cli:** load POINDEXTER_SECRET_KEY in `pipeline` commands so secrets decrypt on host ([#1558](https://github.com/Glad-Labs/poindexter/issues/1558))
+* **cli:** load POINDEXTER_SECRET_KEY in the root callback for all subcommands ([#1559](https://github.com/Glad-Labs/poindexter/issues/1559))
+* **content:** reject rubric-leak titles structurally + repair 2 published rows ([#1567](https://github.com/Glad-Labs/poindexter/issues/1567))
+* correct phantom `poindexter set` command to `poindexter settings set` ([#1562](https://github.com/Glad-Labs/poindexter/issues/1562))
+* **scripts:** ASCII-ify em-dashes in PowerShell scripts (PS 5.1 parse failure) ([#1563](https://github.com/Glad-Labs/poindexter/issues/1563))
+* **topics:** dedupe niche-batch sweep candidates (intra-batch + vs-existing) ([#1561](https://github.com/Glad-Labs/poindexter/issues/1561))
+* **types:** _check_task_ownership accepts Mapping (arg-type burndown) ([#1555](https://github.com/Glad-Labs/poindexter/issues/1555))
+* **types:** _emit_progress site_config Optional (arg-type burndown 3/N) ([#1557](https://github.com/Glad-Labs/poindexter/issues/1557))
+* **types:** clear all [index] mypy errors — health_data annotation + None guards ([#1552](https://github.com/Glad-Labs/poindexter/issues/1552))
+* **types:** restore the mypy type-check (npm run type:check was fully broken) ([#1551](https://github.com/Glad-Labs/poindexter/issues/1551))
+
 ## [0.78.0](https://github.com/Glad-Labs/poindexter/compare/v0.77.0...v0.78.0) (2026-06-13)
 
 

@@ -1,10 +1,10 @@
 # App settings reference
 
-> **Auto-generated from live `app_settings` table on 2026-06-12.**  
+> **Auto-generated from live `app_settings` table on 2026-06-14.**  
 > Every runtime-configurable knob in the Poindexter pipeline.
 > 842 active rows across 62 categories. 2 stored encrypted via pgcrypto (`is_secret=true`); 1 additional values redacted as secret-shaped (defense-in-depth); 10 values redacted as operator-specific (Tailnet IPs, financial reality, etc.) so this file is safe to ship to the public OSS mirror.
 
-> Generated values are example/per-operator. Set yours via `poindexter set <key> <value>` or `poindexter settings set <key> <value> --secret` for `is_secret=true` rows.
+> Generated values are example/per-operator. Set yours via `poindexter settings set <key> <value>` (add `--secret` to store the value encrypted with `is_secret=true`).
 
 > **To regenerate:** `python scripts/regen-app-settings-doc.py`
 
@@ -17,8 +17,8 @@ SELECT key, value, updated_at FROM app_settings WHERE key = 'content_quality_min
 -- Write (non-secret)
 UPDATE app_settings SET value = '78', updated_at = NOW() WHERE key = 'content_quality_minimum';
 
--- Write (secret — use the helper so pgcrypto encrypts on write)
--- See services/plugins/secrets.py::set_secret() for the Python API.
+-- Write (secret) — raw SQL can't encrypt; use the CLI instead:
+--   poindexter settings set <key> <value> --secret
 ```
 
 The worker re-reads on every poll; no restart needed.
@@ -201,7 +201,7 @@ The worker re-reads on every poll; no restart needed.
 | `title_originality_external_penalty` | `-50` |  | GH-87: points subtracted from the QA score when the post title appears verbatim in external search results. Stored as... |
 | `topic_discovery_category_searches` | `{}` |  | JSON object mapping category name -> list of keyword search strings. Used by TopicDiscovery._classify_category to buc... |
 | `topic_discovery_news_patterns` | `[]` |  | JSON array of regex strings (case-insensitive). When non-empty, TopicDiscovery uses these patterns to reject titles a... |
-| `writing_style_reference` | `*(per-operator)*` | per-operator | Operator-specific writing style traits injected into content-generation prompts. Set via `poindexter set writing_styl... |
+| `writing_style_reference` | `*(per-operator)*` | per-operator | Operator-specific writing style traits injected into content-generation prompts. Set via `poindexter settings set wri... |
 | `writing_styles` | `[{"name": "technical", "voice": "prec...` |  | Configurable writing styles for content generation. Same pattern as image_styles. |
 
 ## content_qa

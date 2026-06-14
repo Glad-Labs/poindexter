@@ -45,7 +45,7 @@ await deliver("vercel_isr",
 ### First-time setup
 
 1. Generate a shared secret (any random string). Store it on both sides:
-   - Poindexter: `poindexter set-secret revalidate_secret '<paste>'`
+   - Poindexter: `poindexter settings set revalidate_secret '<paste>' --secret`
    - Next.js `.env`: `REVALIDATE_SECRET=<same value>`
 2. Ensure the Next.js app has a route at `/api/revalidate` that reads `x-revalidate-secret` and calls `revalidatePath()` / `revalidateTag()` accordingly.
 3. Enable the row:
@@ -65,7 +65,7 @@ UPDATE webhook_endpoints SET url = 'https://newdomain.example' WHERE name = 'ver
 
 ### Rotating the secret
 
-1. Update both sides: `poindexter set-secret revalidate_secret '<new>'` AND Next.js env.
+1. Update both sides: `poindexter settings set revalidate_secret '<new>' --secret` AND Next.js env.
 2. Redeploy Next.js so it picks up the new env.
 
 ### Disabling
@@ -83,7 +83,7 @@ The caller (typically the publish pipeline) should catch `OutboundWebhookError` 
 
 ## Related
 
-- RFC: `docs/architecture/declarative-data-plane-rfc-2026-04-24.md`
+- Framework overview: [Integrations](/docs/integrations/index)
 - Sibling handlers: `outbound.discord_post`, `outbound.telegram_post`
 - Legacy call site being migrated: `services.revalidation_service.trigger_nextjs_revalidation`
 - GH-114 (cache_invalidation_backends — the eventual more-general table for SvelteKit/Nuxt/Cloudflare-purge destinations)

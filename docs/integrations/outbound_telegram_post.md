@@ -37,7 +37,7 @@ await deliver("telegram_ops", "Critical alert: pipeline stopped",
 1. Chat with @BotFather on Telegram → `/newbot` → save the bot token.
 2. Start a chat with your bot and send it any message (so Telegram registers you as a valid recipient).
 3. Find your chat_id (visit `https://api.telegram.org/bot<TOKEN>/getUpdates`).
-4. Store the token: `poindexter set-secret telegram_bot_token '<paste>'`
+4. Store the token: `poindexter settings set telegram_bot_token '<paste>' --secret`
 5. Seed or update the row:
    ```sql
    UPDATE webhook_endpoints
@@ -73,6 +73,6 @@ UPDATE webhook_endpoints SET enabled = FALSE WHERE name = 'telegram_ops';
 
 ## Related
 
-- RFC: `docs/architecture/declarative-data-plane-rfc-2026-04-24.md`
+- Framework overview: [Integrations](/docs/integrations/index)
 - Sibling handlers: `outbound.discord_post`, `outbound.vercel_isr`
 - Operator-notify entry point (replaces the deleted `services.task_executor._notify_telegram`): `services.integrations.operator_notify.notify_operator(message, critical=True, site_config=...)` routes to the `telegram_ops` row defined here (Prefect Stage 4 cutover, 2026-05-16).

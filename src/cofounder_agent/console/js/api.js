@@ -37,9 +37,18 @@
      memory        GET  /api/memory/stats, /api/memory/search
      posts         GET  /api/posts
      analytics     GET  /api/analytics/views
-     gpu           Prometheus GET /api/v1/query  (separate origin, :9091)
+     budget        GET  /api/metrics/costs/budget  (spend vs cap; by-model NOT routed)
+     findings      GET  /api/findings  (probe-routing triage, #461; read-only)
+     media         GET  /api/media-approval/pending  · POST /{post_id}/{medium}/decide (Gate-2)
+     schedule      GET  /api/scheduling  · PATCH /api/scheduling/shift (reschedule)
+     seo           GET  /api/seo  (SEO-refresh queue + outcomes, #1466; read-only)
+     voice         GET  /api/settings (voice_agent_public_join_url; operator config)
+     rebuild       POST /api/export/rebuild  (full static re-export + ISR revalidate)
+     health/svc    Prometheus GET /api/v1/query  (cAdvisor container_* :9091) + /api/health
+     gpu           Prometheus GET /api/v1/query  (nvidia_gpu_* :9091)
    NOTE: /api/modules/probes returns {count:0,probes:[]} today — it is module
-   discovery, NOT service health. Service health = Prometheus up{} + /api/health.
+   discovery, NOT service health. Service health = cAdvisor container_last_seen
+   (covers all ~39 containers; up{} only has the ~12 scrape targets) + /api/health.
    ══════════════════════════════════════════════════════════════ */
 (function () {
   const LS = window.localStorage;
@@ -131,6 +140,127 @@
     const j = await (await fetch(u)).json();
     const v = j?.data?.result?.[0]?.value?.[1];
     return v != null ? Number(v) : null;
+  }
+
+  // Prometheus instant query → full vector: [{labels, value:Number}]. Used when
+  // one query carries a value PER series (e.g. per-container liveness) and we
+  // need to key the results by a label instead of taking result[0].
+  async function promVector(promql) {
+    const u =
+      cfg.prometheus + '/api/v1/query?query=' + encodeURIComponent(promql);
+    const j = await (await fetch(u)).json();
+    return (j?.data?.result || []).map((r) => ({
+      labels: r.metric || {},
+      value: r.value ? Number(r.value[1]) : null,
+    }));
+  }
+
+  // ISO timestamp → compact relative age ('22m', '3h', '2d'). Used to render
+  // server-side created_at columns the same way the mock's ago() helper does.
+  function relAge(iso) {
+    if (!iso) return '—';
+    const secs = (Date.now() - new Date(iso).getTime()) / 1000;
+    if (!isFinite(secs) || secs < 0) return '—';
+    if (secs < 60) return Math.round(secs) + 's';
+    if (secs < 3600) return Math.floor(secs / 60) + 'm';
+    if (secs < 86400) return Math.floor(secs / 3600) + 'h';
+    return Math.floor(secs / 86400) + 'd';
+  }
+
+  // HTML-escape an interpolated value. The audit feed renders each line's
+  // `html` via dangerouslySetInnerHTML, so any value pulled from audit_log
+  // details (reviewer feedback, topic titles, exception text — all
+  // LLM/research-derived, NOT trusted markup) MUST pass through here before
+  // being embedded. The surrounding <b>/<span class="c-*"> tags are ours.
+  function escHtml(s) {
+    return String(s == null ? '' : s).replace(
+      /[&<>"']/g,
+      (c) =>
+        ({
+          '&': '&amp;',
+          '<': '&lt;',
+          '>': '&gt;',
+          '"': '&quot;',
+          "'": '&#39;',
+        })[c]
+    );
+  }
+
+  // Map one /api/pipeline/events row (a flattened audit_log entry) onto the
+  // console's feed-line shape {id, ts, tag:[tone,label], html}. Mirrors the
+  // mobile pipeline dashboard's colour logic (approved→mint, rejected→red,
+  // rewrite→amber) but as a single escaped line. `id` lets the live poll
+  // dedup against what's already on the feed.
+  function eventToFeedLine(ev) {
+    const d = (ev && ev.details) || {};
+    const type = (ev && ev.event_type) || 'event';
+    const task =
+      ev && ev.task_id ? escHtml(String(ev.task_id).slice(0, 8)) : '';
+    const ts =
+      ev && ev.timestamp
+        ? new Date(ev.timestamp).toTimeString().slice(0, 8)
+        : '';
+    const tail = task ? ` · <b>#${task}</b>` : '';
+    let tag, html;
+    switch (type) {
+      case 'qa_decision': {
+        const ok = d.approved !== false;
+        tag = [ok ? 'mint' : 'red', 'QA'];
+        html = `<b>${escHtml(d.reviewer || 'reviewer')}</b> <span class="c-${ok ? 'mint' : 'red'}">${ok ? 'PASS' : 'FAIL'}</span> · score <b>${escHtml(d.score ?? '?')}</b>${tail}`;
+        break;
+      }
+      case 'qa_aggregate': {
+        const ok = d.approved !== false;
+        tag = [ok ? 'mint' : 'red', 'QA'];
+        const failed =
+          Array.isArray(d.failed_reviewers) && d.failed_reviewers.length
+            ? ` · failed ${escHtml(d.failed_reviewers.join(', '))}`
+            : '';
+        html = `multi-model <span class="c-${ok ? 'mint' : 'red'}">${ok ? 'APPROVED' : 'REJECTED'}</span> · <b>${escHtml(d.final_score ?? '?')}</b>/100${failed}${tail}`;
+        break;
+      }
+      case 'qa_passed':
+        tag = ['mint', 'QA'];
+        html = `<span class="c-mint">passed</span>${tail}`;
+        break;
+      case 'qa_failed':
+        tag = ['red', 'QA'];
+        html = `<span class="c-red">failed</span>${tail}`;
+        break;
+      case 'rewrite_decision':
+      case 'qa_rewrite_triggered': {
+        tag = ['amber', 'REWRITE'];
+        const att =
+          d.attempt != null
+            ? `attempt <b>${escHtml(d.attempt)}</b>${d.max_attempts ? '/' + escHtml(d.max_attempts) : ''}`
+            : 'triggered';
+        const iss =
+          d.issue_count != null ? ` · ${escHtml(d.issue_count)} issues` : '';
+        html = `rewrite ${att}${iss}${tail}`;
+        break;
+      }
+      case 'task_started':
+      case 'task_created': {
+        tag = ['cyan', 'TASK'];
+        const topic = d.topic || d.title;
+        const t = topic ? ` · “${escHtml(topic)}”` : '';
+        html = `task <span class="c-cyan">${type === 'task_created' ? 'created' : 'started'}</span>${tail}${t}`;
+        break;
+      }
+      case 'pipeline_complete':
+      case 'generation_complete':
+        tag = ['mint', 'PIPELINE'];
+        html = `<span class="c-mint">${type === 'pipeline_complete' ? 'pipeline complete' : 'generation complete'}</span>${tail}`;
+        break;
+      default: {
+        const sev = (ev && ev.severity) || 'info';
+        const tone =
+          sev === 'error' ? 'red' : sev === 'warning' ? 'amber' : 'cyan';
+        tag = [tone, 'EVENT'];
+        html = `${escHtml(type)}${tail}`;
+      }
+    }
+    return { id: ev && ev.id, ts, tag, html };
   }
 
   const PX = window.PX || (window.PX = {});
@@ -393,43 +523,370 @@
       );
     },
 
+    // ── topics triage (open discovery batches) ──────────────
+    // GET /api/topics/proposals + POST /api/topics/{batch_id}/{rank|resolve|reject}.
+    // {batch_id} is a topic BATCH id: resolve advances the operator-ranked
+    // rank-1 candidate into the content pipeline; reject discards the batch and
+    // frees the niche's one-open-batch slot. (See routes/topics_routes.py.)
+    listTopicProposals() {
+      return pick(
+        () => http('GET', '/api/topics/proposals'),
+        () => pair(mock().topics, { count: 0, batches: [] })
+      );
+    },
+    rankTopicBatch(batchId, orderedCandidateIds) {
+      return pick(
+        () =>
+          http('POST', `/api/topics/${batchId}/rank`, {
+            ordered_candidate_ids: orderedCandidateIds,
+          }),
+        () => ({ ok: true, ranked: orderedCandidateIds.length })
+      );
+    },
+    resolveTopicBatch(batchId) {
+      // Advances the rank-1 winner; 400s if the batch wasn't ranked first.
+      return pick(
+        () => http('POST', `/api/topics/${batchId}/resolve`),
+        () => ({ ok: true, status: 'resolved' })
+      );
+    },
+    rejectTopicBatch(batchId, reason = '') {
+      return pick(
+        () => http('POST', `/api/topics/${batchId}/reject`, { reason }),
+        () => ({ ok: true, status: 'expired' })
+      );
+    },
+
+    // ── findings (probe-routing triage, #461) ───────────────
+    // GET /api/findings → {findings[], counts{emitted,pending}, by_kind[],
+    // by_severity[], delivery_by_kind{}, watermark, hours}. READ-ONLY: the
+    // brain's findings_alert_router delivers findings autonomously (watermark-
+    // based), so there is no ack/route HTTP surface to wire — the panel is a
+    // triage view, not a mutation surface.
+    findings(params = '') {
+      return pick(
+        () => http('GET', '/api/findings' + params),
+        () =>
+          pair(mock().findings, {
+            counts: { emitted: 0, pending: 0 },
+            by_kind: [],
+            by_severity: [],
+            delivery_by_kind: {},
+            findings: [],
+            hours: 168,
+            watermark: 0,
+          })
+      );
+    },
+
     // ── live event stream ───────────────────────────────────
-    // Worker exposes GET /api/pipeline/events. For a true live tail,
-    // swap to SSE/WebSocket if you add one; polling works today.
+    // Worker exposes GET /api/pipeline/events → {count, events[], server_time}.
+    // On live we map each event onto the feed-line shape (newest-first; the
+    // route orders timestamp DESC) so the audit feed shows REAL QA decisions /
+    // rewrites / task lifecycle instead of the mock simulator's fabricated
+    // lines. For a true live tail, swap to SSE/WebSocket if you add one;
+    // polling works today. Mock keeps the seed (the simulator drives the feed
+    // in mock mode, so this branch is only hit if something polls offline).
     pipelineEvents() {
       return pick(
-        () => http('GET', '/api/pipeline/events'),
+        async () => {
+          const r = await http(
+            'GET',
+            '/api/pipeline/events?limit=50&since_minutes=120'
+          );
+          const evs = (r && r.events) || [];
+          return evs.map(eventToFeedLine);
+        },
         () => mock().auditSeed
       );
     },
 
+    // ── voice (operator config, NOT hardcoded) ──────────────
+    // The tap-to-join URL is operator-specific tailnet infra, so it lives in
+    // app_settings.voice_agent_public_join_url (empty on fresh installs / the
+    // public mirror, set on the operator's stack). Hardcoding it would leak
+    // operator infra AND trip the mirror redact filter. Returns '' when unset
+    // so the caller renders an honest "voice not configured" state.
+    voiceJoinUrl() {
+      return pick(
+        async () => {
+          const r = await http(
+            'GET',
+            '/api/settings?search=voice_agent_public_join_url&limit=10'
+          );
+          const hit = ((r && r.items) || []).find(
+            (s) => s.key === 'voice_agent_public_join_url'
+          );
+          return (hit && hit.value) || '';
+        },
+        () => '' // mock: no operator voice URL (honest-empty)
+      );
+    },
+
+    // ── static-export rebuild ───────────────────────────────
+    // POST /api/export/rebuild — full re-export of every static JSON to the
+    // CDN + ISR revalidation. The operator "ship it" button.
+    rebuildExport() {
+      return pick(
+        () => http('POST', '/api/export/rebuild'),
+        () => ({ ok: true }) // mock: no-op
+      );
+    },
+
     // ── brain / memory ──────────────────────────────────────
+    // GET /api/memory/stats → {total, embed_model, embed_dim, by_source_table[],
+    // by_writer[]}. Map it onto the BrainPanel shape (totalEmbeddings / bySource
+    // / byWriter). queueDepth / lastCycle / decisions / growth / recent are
+    // brain-daemon internals (brain_queue / brain_decisions) with NO HTTP route,
+    // so live mode leaves them null/[] and the panel renders an honest-empty
+    // state — never the mock's queue/decisions (feedback_no_dummy_data).
     memoryStats() {
       return pick(
-        () => http('GET', '/api/memory/stats'),
+        async () => {
+          const s = await http('GET', '/api/memory/stats');
+          const src = (s && s.by_source_table) || [];
+          const wr = (s && s.by_writer) || [];
+          return {
+            totalEmbeddings: (s && s.total) || 0,
+            model: (s && s.embed_model) || 'nomic-embed-text',
+            dim: (s && s.embed_dim) || null,
+            bySource: src.map((r) => [r.key, r.count]),
+            byWriter: wr.map((r) => ({
+              key: r.key,
+              count: r.count,
+              age: r.age_seconds,
+              stale: !!r.stale,
+            })),
+            // brain-daemon internals — no HTTP route → honest-empty in live.
+            queueDepth: null,
+            lastCycle: null,
+            decisions: [],
+            growth: [],
+            recent: [],
+          };
+        },
         () => mock().brain
       );
     },
 
-    // ── service health / probes ─────────────────────────────
-    probes() {
+    // GET /api/memory/search?q=&source_table=&limit= → {query, count, hits[]}.
+    // Semantic recall over the pgvector corpus — also the "recall decision"
+    // surface (scope source_table to memory/brain). Read-only. `opts` is an
+    // already-encoded query-string tail (e.g. '&source_table=memory&limit=10').
+    memorySearch(q, opts = '') {
       return pick(
-        () => http('GET', '/probes'),
+        () =>
+          http('GET', '/api/memory/search?q=' + encodeURIComponent(q) + opts),
+        () => ({
+          query: q,
+          count: mock().brain.recent.length,
+          hits: mock().brain.recent.map((r, i) => ({
+            source_table: r.src,
+            source_id: r.id,
+            similarity: Number((0.82 - i * 0.06).toFixed(3)),
+            writer: 'worker',
+            text_preview: r.preview,
+            metadata: {},
+          })),
+        })
+      );
+    },
+
+    // ── media Gate-2 (podcast / video approval, #1343) ──────
+    // GET /api/media-approval/pending → {media:[{post_id, medium, title, slug,
+    // quality_score, created_at}], total}. gate2Pending (= total) + the queue
+    // are real; render-rate KPIs (renderSuccess24h / dispatched / videosPersisted)
+    // have no read here → null, and the panel shows '—' (feedback_no_dummy_data).
+    mediaQueue() {
+      return pick(
+        async () => {
+          const r = await http('GET', '/api/media-approval/pending');
+          const rows = (r && r.media) || [];
+          return {
+            gate2Pending: r && r.total != null ? r.total : rows.length,
+            renderSuccess24h: null,
+            dispatched: null,
+            videosPersisted: null,
+            queue: rows.map((m) => ({
+              id: m.post_id + ':' + m.medium,
+              post_id: m.post_id,
+              medium: m.medium,
+              title: m.title || m.slug || m.post_id,
+              slug: m.slug,
+              quality:
+                m.quality_score != null ? Math.round(m.quality_score) : null,
+              dur: null,
+              age: relAge(m.created_at),
+            })),
+          };
+        },
+        () => mock().media
+      );
+    },
+
+    // POST /api/media-approval/{post_id}/{medium}/decide {approved, notes?}.
+    // approved=true clears the post for dispatch; approved=false marks it
+    // rejected so it regenerates. The Gate-2 mutation (write surface).
+    mediaDecide(postId, medium, approved, notes = '') {
+      return pick(
+        () =>
+          http(
+            'POST',
+            `/api/media-approval/${encodeURIComponent(postId)}/${encodeURIComponent(medium)}/decide`,
+            { approved: !!approved, notes: notes || null }
+          ),
+        () => ({ ok: true, post_id: postId, medium, approved: !!approved })
+      );
+    },
+
+    // ── scheduled-publish queue (scheduling_routes.py, #1343) ──
+    // GET /api/scheduling → {rows:[{post_id, slug, title, published_at, status}],
+    // count}. Read; the panel derives depth / next-slot / past-due / upcoming-24h
+    // from published_at (calculated, not stored — feedback_calculated_vs_generated).
+    schedule() {
+      return pick(
+        async () => {
+          const r = await http('GET', '/api/scheduling');
+          const rows = (r && r.rows) || [];
+          return { rows, count: r && r.count != null ? r.count : rows.length };
+        },
+        () => mock().schedule
+      );
+    },
+
+    // PATCH /api/scheduling/shift {by_delta, post_ids?} — nudge slot(s) by a
+    // duration string ('1 hour', '-1 hour'). post_ids null = shift the whole
+    // schedule. The reschedule mutation (write surface).
+    scheduleShift(byDelta, postIds) {
+      return pick(
+        () =>
+          http('PATCH', '/api/scheduling/shift', {
+            by_delta: byDelta,
+            post_ids: postIds && postIds.length ? postIds : null,
+          }),
+        () => ({ ok: true, by_delta: byDelta, post_ids: postIds || [] })
+      );
+    },
+
+    // ── SEO refresh pipeline (seo_routes.py, #1466) ─────────
+    // GET /api/seo → {queue, refreshes, by_status, by_tier}. The live shape
+    // already matches the panel, so no mapping. Read-only — the seo.refresh
+    // loop runs autonomously; the console observes the opportunity queue + the
+    // baseline→outcome position deltas.
+    seo() {
+      return pick(
+        () => http('GET', '/api/seo'),
+        () => mock().seo
+      );
+    },
+
+    // ── service health (real liveness from cAdvisor) ────────
+    // Service health is NOT /api/modules/probes (that's module discovery and
+    // returns {count:0}). The real per-container signal is cAdvisor's
+    // container_last_seen — it covers ALL ~39 containers, whereas Prometheus
+    // up{} only has the ~12 scrape targets. From one instant query per metric
+    // (keyed by the `name` label) we derive:
+    //   status  ← age = time() - container_last_seen (<60s ok · ≥60s stale · absent down)
+    //   img     ← the series' `image` label
+    //   uptime  ← time() - container_start_time_seconds
+    //   cpu     ← rate(container_cpu_usage_seconds_total[1m]) * 100
+    //   mem     ← container_memory_usage_bytes / 1e6 (MB)
+    // plus a worker /api/health overlay — the container can be up while FastAPI
+    // is wedged. host:true rows (ollama at :11434) have no cAdvisor series, so
+    // they're shown neutral, never faked.
+    serviceHealth() {
+      return pick(
+        async () => {
+          const byName = (vec) => {
+            const m = {};
+            vec.forEach((s) => {
+              if (s.labels.name) m[s.labels.name] = s;
+            });
+            return m;
+          };
+          const sel = '{name=~"poindexter.+"}';
+          const [age, cpu, mem, up] = await Promise.all([
+            promVector('time() - container_last_seen' + sel)
+              .then(byName)
+              .catch(() => ({})),
+            promVector(
+              'rate(container_cpu_usage_seconds_total' + sel + '[1m]) * 100'
+            )
+              .then(byName)
+              .catch(() => ({})),
+            promVector('container_memory_usage_bytes' + sel)
+              .then(byName)
+              .catch(() => ({})),
+            promVector('time() - container_start_time_seconds' + sel)
+              .then(byName)
+              .catch(() => ({})),
+          ]);
+          let workerOk = null;
+          try {
+            await http('GET', '/api/health');
+            workerOk = true;
+          } catch (e) {
+            workerOk = false;
+          }
+          const fmtUptime = (secs) => {
+            if (secs == null) return '—';
+            const d = Math.floor(secs / 86400);
+            const h = Math.floor((secs % 86400) / 3600);
+            const m = Math.floor((secs % 3600) / 60);
+            return d > 0 ? `${d}d ${h}h` : h > 0 ? `${h}h ${m}m` : `${m}m`;
+          };
+          return mock().services.map((s) => {
+            if (s.host) {
+              // cAdvisor can't see host processes — don't fabricate liveness.
+              return { ...s, status: 'off', metric: 'host · not scraped' };
+            }
+            const a = age[s.container];
+            let status, metric;
+            if (!a || a.value == null) {
+              status = 'err';
+              metric = 'down';
+            } else if (a.value < 60) {
+              status = 'ok';
+              metric = 'up · ' + Math.round(a.value) + 's';
+            } else {
+              status = 'warn';
+              metric = 'stale · ' + Math.round(a.value) + 's';
+            }
+            if (workerOk === false && s.container === 'poindexter-worker') {
+              status = 'warn';
+              metric = 'api unreachable';
+            }
+            const cpuV = cpu[s.container]?.value;
+            const memV = mem[s.container]?.value;
+            return {
+              ...s,
+              status,
+              metric,
+              img: (a && a.labels.image) || s.img,
+              uptime: fmtUptime(up[s.container]?.value),
+              cpu: cpuV != null ? Math.round(cpuV) : 0,
+              mem: memV != null ? Math.round(memV / 1e6) : 0,
+              probe:
+                status === 'ok'
+                  ? 'cAdvisor ✓'
+                  : status === 'warn'
+                    ? 'cAdvisor ⚠'
+                    : 'absent ✕',
+            };
+          });
+        },
         () => mock().services
       );
     },
-    // No public "restart" route on the worker — restarts are a brain/docker
-    // action. Wire this to your own admin endpoint or a brain webhook.
-    // TODO(live): point at your restart mechanism.
+    // Restart is a brain/docker.sock action — the worker container has NO
+    // docker.sock mount (only poindexter-brain-daemon does), so it CANNOT
+    // restart containers directly. Phase 5.3 wires this through the brain via
+    // the DB spinal cord (write a restart intent the brain-daemon claims).
+    // Until then the live branch has no endpoint; mock stays a no-op. See
+    // docs/superpowers/plans/2026-06-13-operator-console.md.
     restartService(name) {
       return pick(
         () => http('POST', `/api/admin/restart`, { service: name }),
-        () => ({ ok: true })
-      );
-    },
-    runAllProbes() {
-      return pick(
-        () => http('POST', '/api/admin/run-probes'),
         () => ({ ok: true })
       );
     },
@@ -448,21 +905,71 @@
       );
     },
 
-    // ── GPU (Prometheus, not the worker) ────────────────────
-    // Metric names depend on your exporter (nvidia_gpu_exporter / DCGM).
-    // TODO(live): match these to your actual series names.
+    // ── cost / budget (real LLM/API spend vs cap) ───────────
+    // GET /api/metrics/costs/budget → {amount_spent, monthly_budget,
+    // percent_used, daily_burn_rate, projected_final_cost, alerts, status}.
+    // This is the ONE cost read with an HTTP surface. The by-model + daily-series
+    // breakdowns (CostAggregationService.get_breakdown_by_model / get_daily) are
+    // NOT routed, so the live CostPanel renders those as "backend read pending"
+    // (empty, not mocked — feedback_no_dummy_data).
+    budget() {
+      return pick(
+        () => http('GET', '/api/metrics/costs/budget'),
+        () => {
+          const c = mock().cost;
+          return {
+            amount_spent: c.monthToDate,
+            monthly_budget: c.budget,
+            percent_used: (c.monthToDate / c.budget) * 100,
+            daily_burn_rate: c.dailyBurn,
+            projected_final_cost: c.projected,
+            alerts: c.alerts,
+            status: c.status,
+          };
+        }
+      );
+    },
+
+    // ── GPU (Prometheus :9091, not the worker) ──────────────
+    // Verified against the local poindexter-gpu-exporter series (the same ones
+    // the Hardware & Power dashboard reads). VRAM is exported in MiB → /1024 for
+    // the GB the gauges expect. driver/procs aren't in nvidia_gpu_* so they're
+    // left empty in live rather than carrying mock values (no fabricated data).
+    // utilHist/tempHist seed FLAT at the current real reading; the GPU poll in
+    // app.jsx shifts real samples in each tick. clockMax/name are display
+    // scaffolding (the card really is an RTX 5090).
     async gpu() {
       if (!cfg.live) return mock().gpu;
-      const [util, temp, power] = await Promise.all([
-        promScalar('nvidia_smi_utilization_gpu_ratio * 100').catch(() => null),
-        promScalar('nvidia_smi_temperature_gpu').catch(() => null),
-        promScalar('nvidia_smi_power_draw_watts').catch(() => null),
-      ]);
+      const g = mock().gpu;
+      const [util, temp, power, powerMax, vu, vt, fan, clock] =
+        await Promise.all([
+          promScalar('nvidia_gpu_utilization_percent').catch(() => null),
+          promScalar('nvidia_gpu_temperature_celsius').catch(() => null),
+          promScalar('nvidia_gpu_power_draw_watts').catch(() => null),
+          promScalar('nvidia_gpu_power_limit_watts').catch(() => null),
+          promScalar('nvidia_gpu_memory_used_mib').catch(() => null),
+          promScalar('nvidia_gpu_memory_total_mib').catch(() => null),
+          promScalar('nvidia_gpu_fan_speed_percent').catch(() => null),
+          promScalar('nvidia_gpu_clock_graphics_mhz').catch(() => null),
+        ]);
+      const mibToGb = (m) =>
+        m == null ? null : Math.round((m / 1024) * 10) / 10;
+      const u = Math.round(util ?? g.util);
+      const t = Math.round(temp ?? g.temp);
       return {
-        ...mock().gpu,
-        util: util ?? mock().gpu.util,
-        temp: temp ?? mock().gpu.temp,
-        power: power ?? mock().gpu.power,
+        ...g,
+        driver: '', // not exported by nvidia_gpu_* — don't fabricate a version
+        procs: [], // no per-process VRAM series — empty beats fake rows
+        util: u,
+        temp: t,
+        power: power != null ? Math.round(power) : g.power,
+        powerMax: powerMax != null ? Math.round(powerMax) : g.powerMax,
+        vramUsed: mibToGb(vu) ?? g.vramUsed,
+        vramTotal: mibToGb(vt) ?? g.vramTotal,
+        fan: fan != null ? Math.round(fan) : g.fan,
+        clock: clock != null ? Math.round(clock) : g.clock,
+        utilHist: util != null ? Array(g.utilHist.length).fill(u) : g.utilHist,
+        tempHist: temp != null ? Array(g.tempHist.length).fill(t) : g.tempHist,
       };
     },
   };

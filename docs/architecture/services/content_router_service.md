@@ -95,7 +95,7 @@ Every other tunable lives on the individual stages — see
 - **Cross-model QA rejection** — on the graph_def path `qa.aggregate`
   (the qa.\* rail block that replaced the deleted `cross_model_qa` stage,
   #355) sets `status="rejected"`, persists the reject via
-  `services/atoms/_qa_persist.py`, and halts the graph; not raised as an
+  `modules/content/atoms/_qa_persist.py`, and halts the graph; not raised as an
   error.
 - **Silent writer fallback** — primary model timed out or 500'd, writer
   chain succeeded with the next model. Detected by comparing
@@ -114,7 +114,7 @@ Every other tunable lives on the individual stages — see
   function tolerates re-entry; downstream stages handle idempotency
   (e.g. publish_service has a slug-suffix guard).
 - **Toggle dry-run:** set `pipeline_dry_run_mode=true` via OpenClaw or
-  `poindexter set` to short-circuit the writer chain without
+  `poindexter settings set` to short-circuit the writer chain without
   consuming GPU/cloud time.
 - **Check writer-fallback events:**
   `SELECT * FROM audit_log WHERE event_type = 'writer_fallback' ORDER BY created_at DESC LIMIT 20;`
@@ -131,6 +131,6 @@ Every other tunable lives on the individual stages — see
   stages slot into the run order.
 - `docs/architecture/services/multi_model_qa.md` — the `MultiModelQA`
   rail library that the `qa.*` atoms delegate to.
-- `~/.claude/projects/REDACTED/memory/feedback_writer_model_canary.md`
+- `feedback_writer_model_canary` (operator design note)
   — operator playbook for diagnosing pipeline-wide approval-rate drops
   via the writer-fallback event.

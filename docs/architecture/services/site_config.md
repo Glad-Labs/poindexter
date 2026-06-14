@@ -66,8 +66,8 @@ wired module via `set_site_config` at collection time).
 settings. The set of keys depends entirely on what's in the table —
 717 keys (62 secret) as of May 2026. See
 [`docs/reference/app-settings.md`](../../reference/app-settings.md)
-for the current inventory, or
-`scripts/list_app_settings.py` to query the table directly.
+for the current inventory, or run
+`poindexter settings list` to query the table directly.
 
 The only env vars `SiteConfig` itself touches:
 
@@ -110,7 +110,7 @@ in app_settings table or as env var <KEY>.")`. This is the "fail
 
 ## Common ops
 
-- **Set a value via CLI:** `poindexter set <key> <value>`.
+- **Set a value via CLI:** `poindexter settings set <key> <value>`.
 - **List all settings:** `poindexter list-settings` or
   `SELECT key, value, is_secret FROM app_settings ORDER BY key;`
 - **Reload after a manual DB edit:** call
@@ -141,5 +141,5 @@ WHERE key = '<key>';` — then update callers to use `get_secret()`
   `_limit()` helper.
 - `services.settings_service.SettingsService` — the write path
   (mutates settings; logs to `audit_log` for the change history).
-- `~/.claude/projects/REDACTED/memory/feedback_no_env_vars.md`
+- `feedback_no_env_vars` (operator design note)
   and `feedback_db_first_config.md` — why this exists.

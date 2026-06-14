@@ -133,7 +133,7 @@ TIMESTAMP`.
       category="cost_guard", description="Daily LLM spend cap"
   )
   ```
-- **Set a value via CLI:** `poindexter set <key> <value>` — wraps
+- **Set a value via CLI:** `poindexter settings set <key> <value>` — wraps
   this service through the API.
 - **List everything (with secrets revealed):**
   ```python
@@ -159,10 +159,10 @@ TIMESTAMP`.
 - `services.bootstrap_defaults.ensure_defaults` — populates new keys
   with sensible defaults at startup so a fresh DB doesn't need
   manual seeding.
-- `~/.claude/projects/REDACTED/memory/feedback_db_first_config.md`
+- `feedback_db_first_config` (operator design note)
   — the project's "everything tunable in DB" policy this service
   enforces.
-- `~/.claude/projects/REDACTED/memory/feedback_no_silent_defaults.md`
+- `feedback_no_silent_defaults` (operator design note)
   — note that the env-var fallback in `get()` is the ONE silent
   default the project tolerates, kept only for migration
   compatibility.

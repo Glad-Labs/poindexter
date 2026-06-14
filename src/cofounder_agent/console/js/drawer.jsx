@@ -361,8 +361,9 @@ function Drawer({ entity, onClose, actions }) {
               >
                 <h4 style={{ fontSize: 16 }}>{e.detail.title}</h4>
                 <p className="mono c-dim" style={{ margin: 0, fontSize: 11 }}>
-                  {e.detail.medium} · {e.detail.dur} · quality{' '}
-                  {e.detail.quality}
+                  {e.detail.medium}
+                  {e.detail.dur ? ` · ${e.detail.dur}` : ''} · quality{' '}
+                  {e.detail.quality ?? '—'}
                   {e.detail.shots ? ` · ${e.detail.shots} shots` : ''}
                 </p>
               </div>
@@ -370,31 +371,30 @@ function Drawer({ entity, onClose, actions }) {
               <DL
                 rows={[
                   ['Medium', e.detail.medium],
-                  ['Duration', e.detail.dur],
-                  ['Quality', e.detail.quality],
+                  ['Duration', e.detail.dur || '—'],
+                  ['Quality', e.detail.quality ?? '—'],
                   ['Stage', e.detail.stage],
                   ['Shot list', e.detail.shots || '—'],
                 ]}
               />
             </>
           );
+          // Gate-2 approve/reject → media-approval decide (not the post-approval
+          // reject). The handlers close the drawer + roll back on failure.
           foot = (
             <>
               <button
                 className="mbtn mbtn--primary"
                 style={{ flex: 1, justifyContent: 'center', padding: '10px' }}
-                onClick={() => {
-                  actions.mediaApprove(e.detail);
-                  onClose();
-                }}
+                onClick={() => actions.mediaApprove(e.detail)}
               >
                 <Icon name="check" size={13} />
-                Publish to channel
+                Approve · clear for dispatch
               </button>
               <button
                 className="mbtn mbtn--danger mbtn--ghost"
                 style={{ padding: '10px 14px' }}
-                onClick={() => actions.reject(e)}
+                onClick={() => actions.mediaReject(e.detail)}
               >
                 <Icon name="x" size={13} />
                 Reject
@@ -725,142 +725,233 @@ function Drawer({ entity, onClose, actions }) {
         title = 'Brain';
         body = (
           <>
-            <div className="section-label">Embeddings · growth (30d)</div>
-            <div
-              style={{
-                background: 'var(--gl-surface)',
-                padding: 12,
-                border: '1px solid var(--gl-hairline)',
-              }}
-            >
-              <MiniBars
-                data={b.growth}
-                color="cyan"
-                labels={['30d', 'today']}
-                height={80}
-              />
-            </div>
-            <div className="section-label">Recently embedded</div>
+            <MemorySearch sources={b.bySource} />
+            <div className="section-label">Corpus · by writer</div>
             <table
               className="tbl"
               style={{ border: '1px solid var(--gl-hairline)' }}
             >
               <thead>
                 <tr>
-                  <th>Source</th>
-                  <th>Preview</th>
-                  <th className="num">When</th>
+                  <th>Writer</th>
+                  <th className="num">Vectors</th>
+                  <th className="num">Age</th>
                 </tr>
               </thead>
               <tbody>
-                {b.recent.map((r, i) => (
-                  <tr key={i}>
-                    <td className="c-cyan">
-                      {r.src}#{r.id}
-                    </td>
-                    <td className="truncate" title={r.preview}>
-                      {r.preview}
-                    </td>
-                    <td className="num c-dim">{r.at}</td>
-                  </tr>
-                ))}
+                {(b.byWriter || []).map((w, i) => {
+                  const a = w.age;
+                  const ageStr =
+                    a == null
+                      ? '—'
+                      : a < 60
+                        ? a + 's'
+                        : a < 3600
+                          ? Math.floor(a / 60) + 'm'
+                          : a < 86400
+                            ? Math.floor(a / 3600) + 'h'
+                            : Math.floor(a / 86400) + 'd';
+                  return (
+                    <tr key={i}>
+                      <td className={w.stale ? 'c-amber' : 'c-text'}>
+                        {w.key}
+                        {w.stale ? ' · stale' : ''}
+                      </td>
+                      <td className="num tnum">
+                        {(w.count || 0).toLocaleString()}
+                      </td>
+                      <td className={`num ${w.stale ? 'c-amber' : 'c-dim'}`}>
+                        {ageStr}
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
+            {/* growth + recent are brain_queue/daemon internals (no HTTP route)
+                — present in mock, honest-empty in live (feedback_no_dummy_data). */}
+            {b.growth && b.growth.length > 0 && (
+              <>
+                <div className="section-label">Embeddings · growth (30d)</div>
+                <div
+                  style={{
+                    background: 'var(--gl-surface)',
+                    padding: 12,
+                    border: '1px solid var(--gl-hairline)',
+                  }}
+                >
+                  <MiniBars
+                    data={b.growth}
+                    color="cyan"
+                    labels={['30d', 'today']}
+                    height={80}
+                  />
+                </div>
+              </>
+            )}
+            {b.recent && b.recent.length > 0 && (
+              <>
+                <div className="section-label">Recently embedded</div>
+                <table
+                  className="tbl"
+                  style={{ border: '1px solid var(--gl-hairline)' }}
+                >
+                  <thead>
+                    <tr>
+                      <th>Source</th>
+                      <th>Preview</th>
+                      <th className="num">When</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {b.recent.map((r, i) => (
+                      <tr key={i}>
+                        <td className="c-cyan">
+                          {r.src}#{r.id}
+                        </td>
+                        <td className="truncate" title={r.preview}>
+                          {r.preview}
+                        </td>
+                        <td className="num c-dim">{r.at}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </>
+            )}
             <div className="section-label">Memory</div>
             <DL
               rows={[
-                ['Total vectors', b.totalEmbeddings.toLocaleString()],
-                ['Model', b.model],
-                ['Queue depth', b.queueDepth],
-                ['Last cycle', b.lastCycle],
+                ['Total vectors', (b.totalEmbeddings ?? 0).toLocaleString()],
+                ['Model', b.model + (b.dim ? ` · ${b.dim}d` : '')],
+                [
+                  'Queue depth',
+                  b.queueDepth == null ? '— · no HTTP route' : b.queueDepth,
+                ],
+                [
+                  'Last cycle',
+                  b.lastCycle == null ? '— · no HTTP route' : b.lastCycle,
+                ],
               ]}
             />
           </>
         );
-        foot = (
-          <button
-            className="mbtn mbtn--amber"
-            style={{ flex: 1, justifyContent: 'center', padding: '10px' }}
-            onClick={() => actions.embed()}
-          >
-            <Icon name="bolt" size={13} />
-            Trigger embed cycle
-          </button>
-        );
+        // Embed-trigger has no HTTP route — offer it only in mock (queueDepth
+        // known); live mode shows no fake action button.
+        foot =
+          b.queueDepth != null ? (
+            <button
+              className="mbtn mbtn--amber"
+              style={{ flex: 1, justifyContent: 'center', padding: '10px' }}
+              onClick={() => actions.embed()}
+            >
+              <Icon name="bolt" size={13} />
+              Trigger embed cycle
+            </button>
+          ) : null;
         break;
       }
       case 'cost': {
         const c = e;
         eyebrow = 'COST CONTROL';
-        title = 'Cloud Spend';
+        title = 'Cost — spend, energy, infra';
+        // Empty arrays mean live mode with no backend route — show an explicit
+        // "backend read pending" note rather than a fabricated chart/table
+        // (feedback_no_dummy_data).
+        const pending = (label) => (
+          <div
+            className="mono c-dim"
+            style={{
+              fontSize: 11,
+              padding: '10px 12px',
+              border: '1px dashed var(--gl-hairline)',
+            }}
+          >
+            {label} — backend read pending (no HTTP route yet)
+          </div>
+        );
+        const energyUsd =
+          c.energyKwhMonth != null
+            ? c.energyKwhMonth * c.electricityRate
+            : null;
         body = (
           <>
-            <div className="section-label">Daily spend · 30 days</div>
-            <div
-              style={{
-                background: 'var(--gl-surface)',
-                padding: 12,
-                border: '1px solid var(--gl-hairline)',
-              }}
-            >
-              <MiniBars
-                data={c.daily}
-                color="amber"
-                labels={['30d', 'today']}
-                height={80}
-              />
-            </div>
-            <div className="section-label">By provider</div>
-            {c.byProvider.map((p) => (
-              <div key={p.name} style={{ marginBottom: 8 }}>
-                <div
-                  className="mono"
-                  style={{
-                    fontSize: 11,
-                    display: 'flex',
-                    justifyContent: 'space-between',
-                    marginBottom: 3,
-                  }}
-                >
-                  <span className="c-muted">{p.name}</span>
-                  <span className="c-text tnum">${p.amt.toFixed(2)}</span>
-                </div>
-                <Meter value={p.amt} max={c.byProvider[0].amt} color="amber" />
+            <div className="section-label">LLM/API spend · 30 days</div>
+            {c.daily && c.daily.length ? (
+              <div
+                style={{
+                  background: 'var(--gl-surface)',
+                  padding: 12,
+                  border: '1px solid var(--gl-hairline)',
+                }}
+              >
+                <MiniBars
+                  data={c.daily}
+                  color="amber"
+                  labels={['30d', 'today']}
+                  height={80}
+                />
               </div>
-            ))}
-            <div className="section-label">LLM cost by model</div>
-            <table
-              className="tbl"
-              style={{ border: '1px solid var(--gl-hairline)' }}
-            >
-              <thead>
-                <tr>
-                  <th>Model</th>
-                  <th className="num">Calls</th>
-                  <th className="num">Tokens</th>
-                  <th className="num">kWh</th>
-                </tr>
-              </thead>
-              <tbody>
-                {(c.byModel || []).map((m) => (
-                  <tr key={m.model}>
-                    <td className="c-cyan">{m.model}</td>
-                    <td className="num">{m.calls.toLocaleString()}</td>
-                    <td className="num">{m.tokens}</td>
-                    <td className="num c-amber">{m.kwh}</td>
+            ) : (
+              pending('Daily spend series')
+            )}
+            <div className="section-label">LLM spend by model</div>
+            {c.byModel && c.byModel.length ? (
+              <table
+                className="tbl"
+                style={{ border: '1px solid var(--gl-hairline)' }}
+              >
+                <thead>
+                  <tr>
+                    <th>Model</th>
+                    <th className="num">Calls</th>
+                    <th className="num">Tokens</th>
+                    <th className="num">kWh</th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
-            <div className="section-label">Budget</div>
+                </thead>
+                <tbody>
+                  {c.byModel.map((m) => (
+                    <tr key={m.model}>
+                      <td className="c-cyan">{m.model}</td>
+                      <td className="num">{m.calls.toLocaleString()}</td>
+                      <td className="num">{m.tokens}</td>
+                      <td className="num c-amber">{m.kwh}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            ) : (
+              pending('By-model breakdown')
+            )}
+            <div className="section-label">Budget · spend vs cap</div>
             <DL
               rows={[
                 ['Month to date', '$' + c.monthToDate.toFixed(2)],
+                ['Monthly cap', '$' + c.budget],
                 ['Projected', '$' + c.projected.toFixed(2)],
-                ['Budget', '$' + c.budget],
-                ['Saved / mo', '~$' + c.saved.toLocaleString()],
+                ['Daily burn', '$' + (c.dailyBurn ?? 0).toFixed(2) + '/day'],
+                ['Status', c.status || '—'],
               ]}
             />
+            <div className="section-label">Infra &amp; energy</div>
+            <DL
+              rows={[
+                ['Infra', '$0/mo · self-hosted'],
+                [
+                  'Energy',
+                  energyUsd != null
+                    ? `~$${energyUsd.toFixed(2)}/mo · ${c.energyKwhMonth} kWh`
+                    : '— pending',
+                ],
+                ['Agent API', '$' + (c.agentApiMonth ?? 0).toFixed(2) + '/mo'],
+              ]}
+            />
+            <div
+              className="mono c-dim"
+              style={{ fontSize: 10.5, marginTop: 8 }}
+            >
+              {c.agentApiNote}
+            </div>
           </>
         );
         foot = (
@@ -875,11 +966,142 @@ function Drawer({ entity, onClose, actions }) {
         );
         break;
       }
+      case 'findings': {
+        const fd = e;
+        eyebrow = 'PROBE FINDINGS · #461';
+        title = 'Findings — routing triage';
+        const rows = fd.findings || [];
+        // Read-only: findings are delivered by the brain's router (watermark-
+        // based). No ack/route footer — the drawer is a triage view.
+        const SEVT = {
+          critical: 'red',
+          warn: 'amber',
+          warning: 'amber',
+          info: 'cyan',
+        };
+        const STAT = { PENDING: 'amber', routed: 'mint', 'log-only': 'cyan' };
+        body = (
+          <>
+            <div className="section-label">Counts · {fd.hours || 168}h</div>
+            <DL
+              rows={[
+                ['Emitted', String((fd.counts && fd.counts.emitted) || 0)],
+                [
+                  'Pending delivery',
+                  String((fd.counts && fd.counts.pending) || 0),
+                ],
+                ['Route watermark', 'id ' + (fd.watermark || 0)],
+              ]}
+            />
+            <div className="section-label">By severity</div>
+            <div
+              style={{
+                display: 'flex',
+                gap: 6,
+                flexWrap: 'wrap',
+                marginBottom: 10,
+              }}
+            >
+              {(fd.by_severity || []).map((s) => (
+                <span
+                  key={s.severity}
+                  className={`tag tag--${SEVT[s.severity] || 'cyan'}`}
+                >
+                  {s.severity} · {s.count}
+                </span>
+              ))}
+            </div>
+            <div className="section-label">Kind → delivery policy</div>
+            <table
+              className="tbl"
+              style={{ border: '1px solid var(--gl-hairline)' }}
+            >
+              <thead>
+                <tr>
+                  <th>Kind</th>
+                  <th className="num">Count</th>
+                  <th>Delivery</th>
+                </tr>
+              </thead>
+              <tbody>
+                {(fd.by_kind || []).map((k) => (
+                  <tr key={k.kind}>
+                    <td className="c-cyan">{k.kind}</td>
+                    <td className="num">{k.count}</td>
+                    <td>
+                      {(fd.delivery_by_kind && fd.delivery_by_kind[k.kind]) ||
+                        'route'}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+            <div className="section-label">Latest findings</div>
+            {rows.length === 0 ? (
+              <div className="mono c-dim" style={{ fontSize: 11 }}>
+                No findings in the window.
+              </div>
+            ) : (
+              rows.map((row) => (
+                <div
+                  key={row.id}
+                  style={{
+                    marginBottom: 8,
+                    paddingBottom: 8,
+                    borderBottom: '1px solid var(--gl-hairline)',
+                  }}
+                >
+                  <div
+                    className="mono"
+                    style={{
+                      fontSize: 11,
+                      display: 'flex',
+                      justifyContent: 'space-between',
+                    }}
+                  >
+                    <span className="c-text">{row.kind}</span>
+                    <span className={`tag tag--${STAT[row.status] || 'cyan'}`}>
+                      {row.status}
+                    </span>
+                  </div>
+                  <div className="c-dim" style={{ fontSize: 11, marginTop: 2 }}>
+                    {row.title || '—'}
+                  </div>
+                  <div
+                    className="mono c-dim"
+                    style={{ fontSize: 10, marginTop: 2 }}
+                  >
+                    {row.severity} · {row.source} · → {row.delivery} · id{' '}
+                    {row.id}
+                  </div>
+                </div>
+              ))
+            )}
+          </>
+        );
+        break;
+      }
       case 'revenue': {
         const r = e;
-        eyebrow = 'REVENUE · LEMON SQUEEZY';
+        // Pre-revenue (billing gated) → honest empty state, no fabricated
+        // charts. Fills in once the revenue engine records a real sale.
+        const rLive = !!r.live && (r.month > 0 || (r.byType || []).length > 0);
+        eyebrow = rLive ? 'REVENUE · LEMON SQUEEZY' : 'REVENUE · PRE-REVENUE';
         title = 'Revenue';
-        body = (
+        body = !rLive ? (
+          <>
+            <div className="section-label">Status</div>
+            <div
+              className="c-dim"
+              style={{ fontSize: 12, lineHeight: 1.6, padding: '4px 0' }}
+            >
+              Billing isn’t live yet. The Lemon Squeezy store and Pro
+              subscription are built but gated — no orders have been placed, so
+              there’s nothing to chart. This view fills in the moment the
+              revenue engine records a first sale.
+            </div>
+          </>
+        ) : (
           <>
             <div className="section-label">Daily revenue · 30 days</div>
             <div
@@ -913,7 +1135,7 @@ function Drawer({ entity, onClose, actions }) {
                 </div>
                 <Meter
                   value={amt}
-                  max={r.byType[0][1]}
+                  max={r.byType.length ? r.byType[0][1] : 1}
                   color={name.includes('sub') ? 'amber' : 'mint'}
                 />
               </div>

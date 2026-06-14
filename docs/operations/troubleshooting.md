@@ -38,6 +38,49 @@ The output should end in `\n`, not `\r \n`. After the next 12h tick (or a manual
 
 ---
 
+## PowerShell script dies with `Unexpected token '}'` (and the brace looks fine)
+
+**Symptom.** Running a repo `.ps1` under Windows PowerShell 5.1 (`powershell.exe`) -- e.g. `./scripts/deploy-worker.ps1` -- aborts at parse time before a single line executes:
+
+```
+At C:\...\scripts\deploy-worker.ps1:125 char:1
++ }
++ ~
+Unexpected token '}' in expression or statement.
+```
+
+The reported brace is balanced and correct. Deleting it does not help (the error just moves or persists), and `git status` shows the file is **unmodified** vs `HEAD`. The same file parses cleanly under PowerShell 7 (`pwsh`).
+
+**Root cause.** The file is UTF-8 **without a BOM** and contains a non-ASCII character -- almost always an em-dash (`U+2014`) in a string or comment. Windows PowerShell 5.1 decodes BOM-less `.ps1` files using the system ANSI code page (Windows-1252), not UTF-8. The em-dash's three UTF-8 bytes (`E2 80 94`) are mis-decoded as three Windows-1252 characters whose last one is `U+201D`, a "smart" closing double-quote. PowerShell accepts smart-quotes as string delimiters, so that phantom quote prematurely terminates the surrounding string. Everything after it re-tokenizes in the wrong context, the brace nesting desyncs, and the parser finally fails on the next `}` it cannot match -- typically a few lines downstream of the real culprit. The reported line is where the parser gave up, not where the bad byte is.
+
+Confirm it is an encoding issue (not a real brace bug):
+
+```powershell
+$b=[System.IO.File]::ReadAllBytes($f)
+# parses clean as UTF-8 but fails as ANSI == this bug
+function P($s){$e=$null;$t=$null;[System.Management.Automation.Language.Parser]::ParseInput($s,[ref]$t,[ref]$e)|Out-Null;if($e){'err'}else{'clean'}}
+'utf8 : '+(P ([System.Text.Encoding]::UTF8.GetString($b)))
+'ansi : '+(P ([System.Text.Encoding]::GetEncoding(1252).GetString($b)))
+```
+
+**Fix.** Replace the non-ASCII characters with ASCII equivalents (em-dash -> `-`, ellipsis -> `...`, smart-quotes -> straight quotes). Reference the char by codepoint so your own tooling does not re-introduce it:
+
+```powershell
+$t=[System.IO.File]::ReadAllText($f,[System.Text.Encoding]::UTF8)
+$enc=New-Object System.Text.UTF8Encoding($false)  # UTF-8, no BOM (file is now pure ASCII)
+[System.IO.File]::WriteAllText($f,$t.Replace([char]0x2014,'-'),$enc)
+```
+
+(Re-saving as UTF-8 **with** a BOM also works -- 5.1 honours the BOM -- but plain ASCII is the most portable.) `.gitattributes` keeps `.ps1` at `eol=crlf`; the ReadAllText/Replace/WriteAllText sequence above preserves line endings.
+
+**Immediate unblock.** Run it under PowerShell 7, which reads BOM-less files as UTF-8: `pwsh -File .\scripts\deploy-worker.ps1`. (These scripts already expect `pwsh` -- `deploy-worker.ps1` invokes `& pwsh` internally.)
+
+**Regression gate.** The `shell-line-endings` job in `.github/workflows/security.yml` runs `scripts/ci/check-powershell-encoding.py`, which fails the build if any tracked `*.ps1` / `*.psm1` / `*.psd1` carries non-ASCII bytes without a BOM. Unit tests in `src/cofounder_agent/tests/unit/scripts/test_check_powershell_encoding.py` pin the contract.
+
+**Windows editor note.** If your editor inserts typographic dashes/quotes (Word-style "smart" autocorrect, or paste from a rendered doc), disable it for `.ps1` files. The CI lint catches it next push, but ASCII-only PowerShell sidesteps the whole class.
+
+---
+
 ## Post is "Not Found" on the public site immediately after publishing
 
 **Symptom.** You hit approve on a post, the backend logs say it went live, IndexNow and Google sitemap were pinged, but `https://www.gladlabs.io/posts/<slug>` returns a "Post Not Found" page. Refreshing doesn't help for the first 30 seconds to a few minutes.
@@ -54,11 +97,11 @@ The output should end in `\n`, not `\r \n`. After the next 12h tick (or a manual
 
 **Symptom.** Discord notification fires "CI failed" or "Vercel deploy failed." Matt checks Vercel dashboard — the deploy job is red. But running `npm run test:ci` and `pytest` locally shows everything passing.
 
-**Root cause.** The GitHub Actions workflow at `.github/workflows/ci.yml` declares `deploy: needs: test`. When the `test` job fails, the `deploy` job is _skipped_, not retried, not failed-for-an-unrelated-reason. In the GitHub Actions UI and downstream notifications this shows up as "CI failed AND Vercel didn't deploy." The Vercel failure is a consequence of the upstream test failure, not an independent Vercel issue.
+**Root cause.** Vercel builds independently of the GitHub Actions test workflows — it watches `Glad-Labs/poindexter` and builds on every push to `main` (see [ci-deploy-chain.md](./ci-deploy-chain)); there is no single `ci.yml` that gates deploy on a `test` job. A red Vercel deploy while local tests pass is therefore a genuine **Vercel-side build failure** — a step that only fails in Vercel's build environment, a missing env var, or a Next.js build error — not a deploy skipped by a failing Python test.
 
-**Fix.** Check the test job first. Look at the specific failing test. If it's a Python unit test failure, reproduce with `docker exec poindexter-worker python -m pytest tests/unit/ -q`. If it's a frontend test, `cd web/public-site && npm run test:ci`. Fix the test, push, CI re-runs, deploy unblocks automatically.
+**Fix.** Open the failing deployment in the Vercel dashboard and read its build logs; that's where the real error is. Reproduce the frontend build locally with `cd web/public-site && npm run build`. A red GitHub Actions check (e.g. `unit-tests.yml`) is a separate signal — fix it on its own, but it neither blocks nor unblocks the Vercel deploy.
 
-**Debugging anti-pattern.** Do NOT go poking at Vercel settings, env vars, build commands, or the `next.config.js` first. The Vercel deploy step almost certainly never ran.
+**Debugging anti-pattern.** Don't assume a green local `pytest` means the deploy is fine — the frontend build runs in Vercel's environment with its own Node version and env vars, so it can fail there while everything passes locally. Start from the Vercel build log, not from guesses about the Python suite.
 
 **Related.** [docs/operations/ci-deploy-chain.md](./ci-deploy-chain) has the full chain diagram.
 
@@ -845,7 +888,7 @@ Re-enable after the trend passes. Long-term fix: pgvector-based thematic dedup (
 
 **Symptom.** New blog-post tasks keep firing on schedule (hourly, per the content router cadence), they run to completion, but every single one comes back `status=rejected`. The Prometheus `NoPublishedPostsRecently` alert goes pending, then firing. `pipeline_reviews` shows the rejections concentrated under `reviewer=auto_curator` ("Quality score X below threshold 75.0") and `reviewer=multi_model_qa` ("programmatic_validator @ N: Unlinked citation — possible hallucinated reference"). No genuine operator intervention has changed in this window.
 
-**Root cause.** `app_settings.pipeline_writer_model` silently got flipped off the intended writer (`ollama/glm-4.7-5090:latest`) and onto a smaller budget-tier model like `ollama/gemma3:27b`. The content generator reads that key on every run via `services.ai_content_generator._resolve_model_list` (see `ai_content_generator.py` ~line 636) — **not** `model_role_writer`, which looks like a sibling setting but is orphaned and unused by the generator. With the weaker writer active the content hits fact-fabrication / citation-hallucination patterns that the anti-hallucination gates (`services/content_validator.py` `UNLINKED_CITATION_PATTERNS`, `HALLUCINATED_LINK_PATTERNS`) correctly kill.
+**Root cause.** `app_settings.pipeline_writer_model` silently got flipped off the intended writer (`ollama/glm-4.7-5090:latest`) and onto a smaller budget-tier model like `ollama/gemma3:27b`. The content generator reads that key on every run via `services.ai_content_generator._resolve_model_list` (see `ai_content_generator.py` ~line 636) — **not** `model_role_writer`, which looks like a sibling setting but is orphaned and unused by the generator. With the weaker writer active the content hits fact-fabrication / citation-hallucination patterns that the anti-hallucination gates (`modules/content/content_validator.py` `UNLINKED_CITATION_PATTERNS`, `HALLUCINATED_LINK_PATTERNS`) correctly kill.
 
 Once this flip is in place the approval rate stays at ~0–5% until the setting is reverted. The `pipeline_tasks.model_used` column reflects what was actually used (will show `gemma3:27b` during the bad window, `glm-4.7-5090:latest` before and after).
 
@@ -949,6 +992,8 @@ All four fixes have regression tests.
 3. No reviews at all → explicit "No reviews recorded"
 
 The function also mirrors the special-case gate logic for `internal_consistency` — `approved=False` with score ≥ `qa_consistency_veto_threshold` is advisory, not a veto. Two regression tests pin both branches.
+
+**Note (#355).** `cross_model_qa` was later retired; rejection-reason building now lives in the `qa.aggregate` atom (`modules/content/atoms/`). This entry is the original postmortem on the retired stage — if the symptom recurs on the current graph_def path, check `qa.aggregate`.
 
 ---
 

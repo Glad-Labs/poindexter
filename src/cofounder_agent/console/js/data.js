@@ -254,45 +254,58 @@
   ];
 
   // ── Services / containers ───────────────────────────────────
+  // Curated to the operator-meaningful subsystems (matches the CLAUDE.md
+  // local-services table), NOT all 39 containers — redis/minio/db sidecars and
+  // backups are plumbing an operator never acts on directly. `container` is the
+  // REAL cAdvisor `name` label used by the live health query
+  //   time() - container_last_seen{name="<container>"}
+  // (see js/api.js serviceHealth). `host:true` = a host process cAdvisor can't
+  // see (ollama at :11434) — never faked live. The status/metric/cpu/mem/img/
+  // uptime values here are MOCK-mode realism; live mode overwrites every one of
+  // them from cAdvisor (img comes from the series' `image` label).
   const services = [
     {
-      name: 'poindexter-worker',
-      port: 8000,
+      name: 'worker',
+      container: 'poindexter-worker',
+      port: 8002,
       status: 'ok',
       metric: 'p95 142ms',
-      sub: 'FastAPI',
+      sub: 'FastAPI API',
       uptime: '6d 4h',
       cpu: 18,
       mem: 1240,
       probe: 'content_gen ✓',
-      img: 'poindexter/worker:v3.1.4',
+      img: 'glad-labs-website-worker',
     },
     {
-      name: 'poindexter-brain-daemon',
+      name: 'prefect-worker',
+      container: 'poindexter-prefect-worker',
+      port: null,
+      status: 'ok',
+      metric: 'task #2241',
+      sub: 'pipeline runner',
+      uptime: '6d 4h',
+      cpu: 22,
+      mem: 1680,
+      probe: 'flow heartbeat ✓',
+      img: 'glad-labs-website-prefect-worker',
+    },
+    {
+      name: 'brain-daemon',
+      container: 'poindexter-brain-daemon',
       port: null,
       status: 'ok',
       metric: 'cycle 4.2s',
-      sub: 'supervisor',
+      sub: 'self-heal watchdog',
       uptime: '6d 4h',
       cpu: 3,
       mem: 210,
       probe: '28/28 probes ✓',
-      img: 'poindexter/brain:v3.1.4',
+      img: 'glad-labs-website-brain-daemon',
     },
     {
-      name: 'ollama',
-      port: 11434,
-      status: 'warn',
-      metric: 'GPU queue 2',
-      sub: 'glm-4.7-50b',
-      uptime: '2d 11h',
-      cpu: 64,
-      mem: 9800,
-      probe: 'ollama_models ⚠',
-      img: 'ollama/ollama:0.5.7',
-    },
-    {
-      name: 'postgres',
+      name: 'postgres-local',
+      container: 'poindexter-postgres-local',
       port: 5432,
       status: 'ok',
       metric: '17.3 GB',
@@ -304,8 +317,49 @@
       img: 'pgvector/pgvector:pg16',
     },
     {
+      name: 'ollama',
+      container: null,
+      host: true,
+      port: 11434,
+      status: 'warn',
+      metric: 'GPU queue 2',
+      sub: 'glm-4.7-50b · host',
+      uptime: '2d 11h',
+      cpu: 64,
+      mem: 9800,
+      probe: 'ollama_models ⚠',
+      img: 'host process',
+    },
+    {
+      name: 'sdxl-server',
+      container: 'poindexter-sdxl-server',
+      port: 9836,
+      status: 'ok',
+      metric: 'gen 8.4s',
+      sub: 'image gen',
+      uptime: '2d 11h',
+      cpu: 71,
+      mem: 6200,
+      probe: 'image_gen ✓',
+      img: 'glad-labs-website-sdxl-server',
+    },
+    {
+      name: 'prefect-server',
+      container: 'poindexter-prefect-server',
+      port: 4200,
+      status: 'err',
+      metric: 'unreachable',
+      sub: 'orchestration',
+      uptime: '—',
+      cpu: 0,
+      mem: 0,
+      probe: 'connect ✕',
+      img: 'prefecthq/prefect:3',
+    },
+    {
       name: 'prometheus',
-      port: 9090,
+      container: 'poindexter-prometheus',
+      port: 9091,
       status: 'ok',
       metric: '142 series',
       sub: 'metrics',
@@ -316,7 +370,21 @@
       img: 'prom/prometheus:v2.54',
     },
     {
+      name: 'grafana',
+      container: 'poindexter-grafana',
+      port: 3000,
+      status: 'ok',
+      metric: '13 boards',
+      sub: 'dashboards',
+      uptime: '21d 9h',
+      cpu: 2,
+      mem: 360,
+      probe: 'ready ✓',
+      img: 'grafana/grafana:11.3.0',
+    },
+    {
       name: 'loki',
+      container: 'poindexter-loki',
       port: 3100,
       status: 'ok',
       metric: '4.1 GB',
@@ -325,10 +393,11 @@
       cpu: 1,
       mem: 320,
       probe: 'ready ✓',
-      img: 'grafana/loki:3.2',
+      img: 'grafana/loki:3.3.2',
     },
     {
       name: 'tempo',
+      container: 'poindexter-tempo',
       port: 3200,
       status: 'ok',
       metric: '12k spans/h',
@@ -340,32 +409,48 @@
       img: 'grafana/tempo:2.6',
     },
     {
-      name: 'prefect-server',
-      port: 4200,
-      status: 'err',
-      metric: 'unreachable',
-      sub: 'orchestration',
-      uptime: '—',
-      cpu: 0,
-      mem: 0,
-      probe: 'connect ✕',
-      img: 'prefecthq/prefect:3.1',
-    },
-    {
-      name: 'sdxl-server',
-      port: 7860,
+      name: 'pyroscope',
+      container: 'poindexter-pyroscope',
+      port: 4040,
       status: 'ok',
-      metric: 'gen 8.4s',
-      sub: 'illustrate',
-      uptime: '2d 11h',
-      cpu: 71,
-      mem: 6200,
-      probe: 'image_gen ✓',
-      img: 'poindexter/sdxl:v2',
+      metric: 'profiling',
+      sub: 'flame graphs',
+      uptime: '21d 9h',
+      cpu: 1,
+      mem: 290,
+      probe: 'ready ✓',
+      img: 'grafana/pyroscope:1.9',
     },
     {
-      name: 'glitchtip',
-      port: 8001,
+      name: 'alertmanager',
+      container: 'poindexter-alertmanager',
+      port: 9093,
+      status: 'ok',
+      metric: '0 firing',
+      sub: 'alert routing',
+      uptime: '21d 9h',
+      cpu: 1,
+      mem: 120,
+      probe: 'ready ✓',
+      img: 'prom/alertmanager:v0.27',
+    },
+    {
+      name: 'langfuse-web',
+      container: 'poindexter-langfuse-web',
+      port: 3010,
+      status: 'ok',
+      metric: 'traces ✓',
+      sub: 'LLM traces',
+      uptime: '14d 2h',
+      cpu: 2,
+      mem: 640,
+      probe: 'ready ✓',
+      img: 'langfuse/langfuse:3',
+    },
+    {
+      name: 'glitchtip-web',
+      container: 'poindexter-glitchtip-web',
+      port: 8080,
       status: 'ok',
       metric: '0 new',
       sub: 'errors',
@@ -374,6 +459,73 @@
       mem: 540,
       probe: 'triage ✓',
       img: 'glitchtip/glitchtip:4.1',
+    },
+    {
+      name: 'pgadmin',
+      container: 'poindexter-pgadmin',
+      port: 18443,
+      status: 'ok',
+      metric: 'idle',
+      sub: 'db admin',
+      uptime: '14d 2h',
+      cpu: 0,
+      mem: 280,
+      probe: 'ready ✓',
+      img: 'dpage/pgadmin4:8',
+    },
+    {
+      name: 'cadvisor',
+      container: 'poindexter-cadvisor',
+      port: 8080,
+      status: 'ok',
+      metric: '39 cntrs',
+      sub: 'container metrics',
+      uptime: '21d 9h',
+      cpu: 4,
+      mem: 220,
+      probe: 'scrape ✓',
+      img: 'gcr.io/cadvisor/cadvisor:v0.49.1',
+    },
+    {
+      name: 'uptime-kuma',
+      container: 'poindexter-uptime-kuma',
+      port: 3002,
+      status: 'ok',
+      metric: 'all up',
+      sub: 'uptime',
+      uptime: '21d 9h',
+      cpu: 1,
+      mem: 160,
+      probe: 'ready ✓',
+      img: 'louislam/uptime-kuma:1',
+    },
+    {
+      name: 'livekit',
+      container: 'poindexter-livekit',
+      tailnet: true,
+      port: 7880,
+      status: 'ok',
+      metric: '0 rooms',
+      sub: 'voice · tailnet',
+      uptime: '6d 4h',
+      cpu: 1,
+      mem: 180,
+      probe: 'ready ✓',
+      img: 'livekit/livekit-server:v1.7',
+    },
+    {
+      name: 'speaches',
+      container: 'poindexter-speaches',
+      tailnet: true,
+      port: null,
+      status: 'ok',
+      metric: 'STT/TTS',
+      sub: 'voice models',
+      uptime: '6d 4h',
+      cpu: 3,
+      mem: 1400,
+      probe: 'ready ✓',
+      img: 'ghcr.io/speaches-ai/speaches',
     },
   ];
 
@@ -567,22 +719,34 @@
   };
 
   // ── Brain / embeddings ──────────────────────────────────────
+  // Shape mirrors GET /api/memory/stats (see memory_dashboard_routes.py):
+  //   totalEmbeddings ← total · bySource ← by_source_table · byWriter ← by_writer
+  // Live mode replaces those three from the real read. queueDepth / lastCycle /
+  // growth / decisions / recent are brain-daemon internals (brain_queue /
+  // brain_decisions) with NO HTTP route — they stay mock-only and render an
+  // honest-empty state in live (feedback_no_dummy_data). Corpus keys are the
+  // real source_tables (posts/issues/audit/memory/brain/claude_sessions).
   const brain = {
-    totalEmbeddings: 957,
+    totalEmbeddings: 16932,
     model: 'nomic-embed-text',
-    queueDepth: 24,
+    dim: 768,
+    queueDepth: 6,
     lastCycle: ago(41),
     bySource: [
-      ['issues', 612],
-      ['posts', 211],
-      ['docs', 88],
-      ['shared-context', 46],
+      ['posts', 8210],
+      ['issues', 4120],
+      ['audit', 2980],
+      ['memory', 902],
+      ['claude_sessions', 498],
+      ['brain', 222],
     ],
-    byOrigin: [
-      ['unknown', 894],
-      ['claude-code', 44],
-      ['openclaw', 10],
-      ['shared-context', 9],
+    // By writer, with per-writer staleness (mirrors by_writer rows).
+    byWriter: [
+      { key: 'worker', count: 11240, age: 95, stale: false },
+      { key: 'claude-code', count: 3010, age: 220, stale: false },
+      { key: 'user', count: 1605, age: 5400, stale: false },
+      { key: 'openclaw', count: 720, age: 28800, stale: true },
+      { key: 'brain', count: 357, age: 410, stale: false },
     ],
     growth: [
       12, 8, 21, 15, 32, 18, 9, 24, 41, 17, 28, 53, 22, 19, 36, 44, 31, 27, 48,
@@ -591,9 +755,9 @@
     decisions: [
       {
         ts: '14:31:08',
-        kind: 'probe',
-        msg: 'embeddings_freshness → WARN · queue depth 24',
-        tone: 'amber',
+        kind: 'observe',
+        msg: 'embeddings_freshness → OK · 6 queued, last cycle 41s',
+        tone: 'mint',
       },
       {
         ts: '14:28:44',
@@ -646,38 +810,48 @@
         at: ago(52),
       },
       {
-        src: 'docs',
+        src: 'memory',
         id: 88,
         chunk: 1,
         model: 'nomic-embed-text',
-        preview: 'Brain Daemon — operator URL probe reference',
+        preview: 'decision_log — why we pick cost tiers over hardcoded models',
         at: ago(67),
       },
     ],
   };
 
-  // ── Cost ────────────────────────────────────────────────────
+  // ── Cost — the honest model ─────────────────────────────────
+  // Infra is ~$0/mo (fully self-hosted). The real levers are LLM/API SPEND
+  // against the monthly cap (live: GET /api/metrics/costs/budget) and local
+  // ENERGY (kWh × rate). The old Cloudflare/B2 cloud-egress `byProvider` framing
+  // overstated cloud cost and is dropped. `byModel`/`daily` have no HTTP route
+  // yet, so live mode renders them as an explicit "backend read pending" empty
+  // (never mocked — see app.jsx budget poll + CostPanel).
   const cost = {
-    monthToDate: 11.42,
-    budget: 50,
-    projected: 28.6,
-    byProvider: [
-      {
-        name: 'Cloudflare R2',
-        amt: 4.12,
-        pct: 36,
-        note: 'object storage + egress',
-      },
-      { name: 'Cloudflare', amt: 3.0, pct: 26, note: 'Workers + Pages' },
-      { name: 'Domain / DNS', amt: 2.5, pct: 22, note: 'gladlabs.io + .ai' },
-      { name: 'Backblaze B2', amt: 1.8, pct: 16, note: 'offsite backup' },
-    ],
+    monthToDate: 11.42, // LLM/API spend MTD — live: budget.amount_spent
+    budget: 50, // monthly cap — live: budget.monthly_budget
+    projected: 28.6, // live: budget.projected_final_cost
+    dailyBurn: 0.41, // live: budget.daily_burn_rate
+    percentUsed: 22.8, // live: budget.percent_used
+    status: 'healthy', // live: budget.status (healthy | warning)
+    alerts: [], // live: budget.alerts
+    // Infra is self-hosted → $0. The honest replacement for the cloud-egress mock.
+    infraMonth: 0,
+    infraNote:
+      'fully self-hosted — local Docker · GPU · Postgres; only Vercel / R2 / Resend touch cloud',
+    // Local energy: the real physical cost of running the box (cost_guard + EIA).
+    energyKwhMonth: 9.5,
+    electricityRate: 0.142, // $/kWh (EIA residential)
+    // Scheduled-agent Anthropic API spend (Phase 6.2). Agents were paused
+    // 2026-06-09 for cost control and bill to Anthropic at full rate from
+    // 2026-06-15. No by-provider cost route yet → rolls into monthToDate.
+    agentApiMonth: 0,
+    agentApiNote:
+      'scheduled agents paused 2026-06-09 · full Anthropic rate from 2026-06-15',
     daily: [
       0.2, 0.3, 0.4, 0.4, 0.5, 0.6, 0.6, 0.7, 0.8, 0.4, 0.5, 0.6, 0.6, 0.4, 0.7,
       0.6, 0.5, 0.5, 0.7, 0.4, 0.3, 0.6, 0.9, 0.7, 0.5, 0.8, 0.6, 0.4, 0.7, 0.5,
     ],
-    saved: 1840,
-    savedNote: 'vs equivalent managed stack (Vercel + Datadog + OpenAI)',
   };
 
   // ── Audit / event feed (live) ───────────────────────────────
@@ -763,71 +937,28 @@
   ];
 
   // ── Revenue (Lemon Squeezy) ─────────────────────────────────
+  // Pre-revenue: the Lemon Squeezy store + Pro subscription are built but
+  // billing is GATED (project_monetization), so there are zero real orders.
+  // The console shows an honest $0 / "billing not live yet" until the revenue
+  // engine records a first sale — never a fabricated figure (feedback_no_dummy_data).
+  // `live:false` drives every revenue surface (panel KPI, drawer detail, mode
+  // stat) to its empty state; flip to a real read when a /api/revenue route
+  // lands and the store opens.
   const revenue = {
-    today: 87,
-    month: 1284,
-    net: 1196,
-    prevMonth: 1042,
-    orders: 34,
-    subscriptions: 11,
-    refunds: 1,
-    mrr: 318,
-    byType: [
-      ['Guide — one-time', 642, 'cyan'],
-      ['Quick Start sub', 318, 'amber'],
-      ['Templates pack', 224, 'cyan'],
-      ['Other', 100, 'mint'],
-    ],
-    bySource: [
-      ['gladlabs.io organic', 58],
-      ['Newsletter', 22],
-      ['Direct', 13],
-      ['Referral', 7],
-    ],
-    daily: [
-      22, 0, 41, 18, 0, 67, 12, 0, 34, 55, 0, 29, 48, 0, 18, 72, 33, 0, 41, 29,
-      12, 0, 58, 44, 0, 31, 67, 0, 22, 87,
-    ],
-    topPosts: [
-      { title: 'The 200-Line Supervisor Pattern', rev: 312, orders: 9 },
-      { title: 'Why We Killed Our Observability Vendor', rev: 248, orders: 7 },
-      { title: 'Cost Telemetry Without a SaaS Bill', rev: 184, orders: 5 },
-      {
-        title: 'A Field Guide to pgvector at Small Scale',
-        rev: 142,
-        orders: 4,
-      },
-    ],
-    recent: [
-      {
-        ts: '14:08',
-        kind: 'order',
-        amt: 29,
-        what: 'Quick Start Guide',
-        src: 'organic',
-      },
-      {
-        ts: '12:51',
-        kind: 'sub',
-        amt: 9,
-        what: 'Quick Start monthly',
-        src: 'newsletter',
-      },
-      {
-        ts: '11:32',
-        kind: 'order',
-        amt: 49,
-        what: 'Templates pack',
-        src: 'direct',
-      },
-      {
-        ts: '09:14',
-        kind: 'refund',
-        amt: -29,
-        what: 'Quick Start Guide',
-        src: 'support',
-      },
-    ],
+    live: false,
+    today: 0,
+    month: 0,
+    net: 0,
+    prevMonth: 0,
+    orders: 0,
+    subscriptions: 0,
+    refunds: 0,
+    mrr: 0,
+    byType: [],
+    bySource: [],
+    daily: [],
+    topPosts: [],
+    recent: [],
   };
 
   // ── Media pipeline — Stage 2 (video + podcast) ──────────────
@@ -921,8 +1052,6 @@
     { model: 'qwen3:8b', calls: 980, tokens: '0.6M', kwh: 0.7, share: 12 },
     { model: 'sdxl-lightning', calls: 128, tokens: '—', kwh: 0.9, share: 4 },
   ];
-  cost.electricityRate = 0.142; // $/kWh
-  cost.kwhMonth = 9.5;
 
   // ── Container restarts (24h) — cAdvisor signal ──────────────
   const restarts = [
@@ -970,6 +1099,365 @@
     },
   ];
 
+  // ── Topic discovery batches (operator triage) ──────────────
+  // Mirrors GET /api/topics/proposals exactly: open batches per niche, each
+  // with its ranked candidate list. The operator picks a winner (rank #1),
+  // then resolves (→ content pipeline) or rejects (→ fresh sweep).
+  // operator_rank is null until the operator ranks; rank_in_batch is the
+  // system pre-rank. A stuck open batch = content goes dark, so this is the
+  // surface to drain it. (Brand niches: AI/ML, gaming, PC hardware.)
+  const topics = {
+    count: 2,
+    batches: [
+      {
+        batch_id: 'b1a2c3d4-aiml-open-batch',
+        niche_id: 'niche-aiml',
+        niche_slug: 'ai-ml',
+        niche_name: 'AI / ML',
+        status: 'open',
+        candidate_count: 4,
+        candidates: [
+          {
+            id: 'cand-aiml-1',
+            kind: 'external',
+            title: 'Speculative decoding is quietly eating inference costs',
+            summary: 'Why draft-model speculative decoding is the cheapest 2x',
+            score: 88.4,
+            effective_score: 88.4,
+            rank_in_batch: 1,
+            operator_rank: null,
+            operator_edited_topic: null,
+            operator_edited_angle: null,
+          },
+          {
+            id: 'cand-aiml-2',
+            kind: 'internal',
+            title: 'What we learned running a 70B writer on one 5090',
+            summary: 'VRAM math, quant trade-offs, and where it broke',
+            score: 81.0,
+            effective_score: 81.0,
+            rank_in_batch: 2,
+            operator_rank: null,
+            operator_edited_topic: null,
+            operator_edited_angle: null,
+          },
+          {
+            id: 'cand-aiml-3',
+            kind: 'external',
+            title: 'The case against agent frameworks for solo builders',
+            summary: 'When a graph engine is overkill and a for-loop wins',
+            score: 74.6,
+            effective_score: 74.6,
+            rank_in_batch: 3,
+            operator_rank: null,
+            operator_edited_topic: null,
+            operator_edited_angle: null,
+          },
+          {
+            id: 'cand-aiml-4',
+            kind: 'external',
+            title: 'pgvector vs a dedicated vector DB at 100k rows',
+            summary: 'Latency and recall benchmarks at small scale',
+            score: 69.2,
+            effective_score: 69.2,
+            rank_in_batch: 4,
+            operator_rank: null,
+            operator_edited_topic: null,
+            operator_edited_angle: null,
+          },
+        ],
+      },
+      {
+        batch_id: 'b5e6f7a8-hw-open-batch',
+        niche_id: 'niche-hw',
+        niche_slug: 'pc-hardware',
+        niche_name: 'PC Hardware',
+        status: 'open',
+        candidate_count: 3,
+        candidates: [
+          {
+            id: 'cand-hw-1',
+            kind: 'external',
+            title: 'The 5090 power-spike problem nobody warns you about',
+            summary: 'Transient loads, PSU headroom, and HX1500i logs',
+            score: 84.1,
+            effective_score: 84.1,
+            rank_in_batch: 1,
+            operator_rank: null,
+            operator_edited_topic: null,
+            operator_edited_angle: null,
+          },
+          {
+            id: 'cand-hw-2',
+            kind: 'external',
+            title: 'Undervolting a 5090: a repeatable curve',
+            summary: 'Holds clocks at roughly 60W less draw',
+            score: 78.5,
+            effective_score: 78.5,
+            rank_in_batch: 2,
+            operator_rank: null,
+            operator_edited_topic: null,
+            operator_edited_angle: null,
+          },
+          {
+            id: 'cand-hw-3',
+            kind: 'internal',
+            title: 'Our local-first GPU scheduler, one year in',
+            summary: 'Time-sharing one card across SDXL and Ollama',
+            score: 72.3,
+            effective_score: 72.3,
+            rank_in_batch: 3,
+            operator_rank: null,
+            operator_edited_topic: null,
+            operator_edited_angle: null,
+          },
+        ],
+      },
+    ],
+  };
+
+  // ── Findings — probe-routing triage (#461) ──────────────────
+  // Mirrors GET /api/findings exactly: emitted/pending counts, by-kind /
+  // by-severity rollups, the kind→delivery policy, and the latest finding rows
+  // with routed/PENDING/log-only status. Counts cover the window; the detail
+  // list is the latest slice (so emitted > rows is expected, as in the route).
+  // status: routed (id≤watermark) · PENDING (routable, above watermark) ·
+  // log-only (info severity, never paged). Brand niches: AI/ML, gaming, PC HW.
+  const findings = {
+    counts: { emitted: 9, pending: 2 },
+    watermark: 18432,
+    hours: 168,
+    by_severity: [
+      { severity: 'warn', count: 5 },
+      { severity: 'info', count: 3 },
+      { severity: 'critical', count: 1 },
+    ],
+    by_kind: [
+      { kind: 'broken_external_link', count: 3 },
+      { kind: 'quality_regression', count: 2 },
+      { kind: 'embeddings_freshness', count: 2 },
+      { kind: 'media_drift', count: 1 },
+      { kind: 'cadence_slo', count: 1 },
+    ],
+    delivery_by_kind: {
+      broken_external_link: 'github_issue',
+      quality_regression: 'discord',
+      media_drift: 'discord',
+      cadence_slo: 'log_only',
+    },
+    findings: [
+      {
+        id: 18440,
+        timestamp: '2026-06-08T13:58:00',
+        source: 'audit_published_quality',
+        severity: 'critical',
+        kind: 'quality_regression',
+        title: 'Avg quality fell to 76 over the trailing 5 posts',
+        status: 'PENDING',
+        delivery: 'discord',
+      },
+      {
+        id: 18439,
+        timestamp: '2026-06-08T13:51:00',
+        source: 'brain.probe.embeddings_freshness',
+        severity: 'warn',
+        kind: 'embeddings_freshness',
+        title: 'Semantic memory 41m behind (queue depth 24)',
+        status: 'PENDING',
+        delivery: 'route',
+      },
+      {
+        id: 18431,
+        timestamp: '2026-06-08T11:20:00',
+        source: 'audit_external_links',
+        severity: 'warn',
+        kind: 'broken_external_link',
+        title: '2 dead links in "Tailscale as the Only Network You Need"',
+        status: 'routed',
+        delivery: 'github_issue',
+      },
+      {
+        id: 18402,
+        timestamp: '2026-06-08T09:04:00',
+        source: 'audit_media',
+        severity: 'warn',
+        kind: 'media_drift',
+        title: 'Video render 18% slower week-over-week',
+        status: 'routed',
+        delivery: 'discord',
+      },
+      {
+        id: 18377,
+        timestamp: '2026-06-07T22:40:00',
+        source: 'audit_published_quality',
+        severity: 'info',
+        kind: 'note',
+        title: 'SEO score steady at 84 across the last 10 posts',
+        status: 'log-only',
+        delivery: 'route',
+      },
+      {
+        id: 18361,
+        timestamp: '2026-06-07T19:12:00',
+        source: 'brain.probe.cadence_slo',
+        severity: 'info',
+        kind: 'cadence_slo',
+        title: 'Publish cadence 0.8/day vs 1.0/day target (7d)',
+        status: 'log-only',
+        delivery: 'log_only',
+      },
+    ],
+  };
+
+  // ── Scheduled-publish queue ─────────────────────────────────
+  // Mirrors GET /api/scheduling: posts with status='scheduled' + a future
+  // published_at slot. The panel DERIVES depth / next-slot / past-due /
+  // upcoming-24h from published_at (calculated, not stored). published_at is an
+  // ISO string in both mock + live so the derivation is identical.
+  const _sch = (h) => new Date(Date.now() + h * 3600000).toISOString();
+  const schedule = {
+    count: 5,
+    rows: [
+      // one past-due slot (scheduled_publisher hasn't fired yet) — operator flag
+      {
+        post_id: 'p-512',
+        slug: 'gpu-scheduler-one-year',
+        title: 'Our local-first GPU scheduler, one year in',
+        published_at: _sch(-0.5),
+        status: 'scheduled',
+      },
+      {
+        post_id: 'p-514',
+        slug: 'why-we-killed-observability-vendor',
+        title: 'Why We Killed Our Observability Vendor',
+        published_at: _sch(2),
+        status: 'scheduled',
+      },
+      {
+        post_id: 'p-517',
+        slug: 'tailscale-only-network',
+        title: 'Tailscale as the Only Network You Need',
+        published_at: _sch(8),
+        status: 'scheduled',
+      },
+      {
+        post_id: 'p-520',
+        slug: 'supervisor-pattern',
+        title: 'The 200-Line Supervisor Pattern',
+        published_at: _sch(26),
+        status: 'scheduled',
+      },
+      {
+        post_id: 'p-523',
+        slug: 'cost-tiers-over-models',
+        title: 'Cost Tiers Beat Hardcoded Model Names',
+        published_at: _sch(50),
+        status: 'scheduled',
+      },
+    ],
+  };
+
+  // ── SEO refresh pipeline ────────────────────────────────────
+  // Mirrors GET /api/seo (seo_opportunities). queue = open+queued by gap_score;
+  // refreshes = acted-on rows with a baseline→outcome SERP-position delta
+  // (positive = moved up). Read-only — the seo.refresh loop runs autonomously,
+  // the panel only observes. Timestamps are ISO (matching the live read).
+  const _ago = (h) => new Date(Date.now() - h * 3600000).toISOString();
+  const seo = {
+    queue: [
+      {
+        id: 'o1',
+        slug: 'best-budget-gpu-2026',
+        target_query: 'best budget gpu 2026',
+        tier: 'quick_win',
+        status: 'open',
+        position: 8.4,
+        impressions: 2100,
+        gap_score: 142.0,
+        detected_at: _ago(1),
+      },
+      {
+        id: 'o2',
+        slug: 'local-llm-vram-guide',
+        target_query: 'llm vram requirements',
+        tier: 'quick_win',
+        status: 'queued',
+        position: 11.2,
+        impressions: 1680,
+        gap_score: 98.5,
+        detected_at: _ago(2),
+      },
+      {
+        id: 'o3',
+        slug: 'tailscale-funnel-vs-serve',
+        target_query: 'tailscale funnel vs serve',
+        tier: 'high_value',
+        status: 'open',
+        position: 14.0,
+        impressions: 1340,
+        gap_score: 76.0,
+        detected_at: _ago(3),
+      },
+      {
+        id: 'o4',
+        slug: 'sdxl-on-5090',
+        target_query: 'sdxl rtx 5090',
+        tier: 'long_tail',
+        status: 'open',
+        position: 19.5,
+        impressions: 540,
+        gap_score: 31.0,
+        detected_at: _ago(5),
+      },
+    ],
+    refreshes: [
+      {
+        id: 'r1',
+        slug: 'supervisor-pattern',
+        target_query: '200 line supervisor',
+        tier: 'high_value',
+        status: 'refreshed',
+        baseline_position: 12.0,
+        outcome_position: 6.0,
+        delta: 6.0,
+        measured_at: _ago(24),
+      },
+      {
+        id: 'r2',
+        slug: 'observability-vendor',
+        target_query: 'self-hosted observability',
+        tier: 'quick_win',
+        status: 'refreshed',
+        baseline_position: 9.0,
+        outcome_position: 7.5,
+        delta: 1.5,
+        measured_at: _ago(48),
+      },
+      {
+        id: 'r3',
+        slug: 'gpu-scheduler',
+        target_query: 'gpu scheduler ollama sdxl',
+        tier: 'long_tail',
+        status: 'refreshed',
+        baseline_position: 15.0,
+        outcome_position: 16.0,
+        delta: -1.0,
+        measured_at: _ago(72),
+      },
+    ],
+    by_status: [
+      { status: 'open', count: 18 },
+      { status: 'queued', count: 4 },
+      { status: 'refreshed', count: 11 },
+      { status: 'dismissed', count: 3 },
+    ],
+    by_tier: [
+      { tier: 'quick_win', count: 14 },
+      { tier: 'high_value', count: 12 },
+      { tier: 'long_tail', count: 10 },
+    ],
+  };
+
   window.PX = {
     now,
     hhmmss,
@@ -986,6 +1474,10 @@
     revenue,
     media,
     qa,
+    topics,
+    findings,
+    schedule,
+    seo,
     restarts,
     launcher,
     nextTs() {

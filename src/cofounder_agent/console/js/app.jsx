@@ -12,10 +12,12 @@ const POINDEXTER_VERSION = '0.74.0'; // x-release-please-version
 const RAIL = [
   { id: 'overview', icon: 'overview', label: 'Overview' },
   { id: 'pipeline', icon: 'pipeline', label: 'Pipeline' },
+  { id: 'topics', icon: 'overview', label: 'Topics' },
   { id: 'brain', icon: 'brain', label: 'Brain' },
   { id: 'gpu', icon: 'gpu', label: 'GPU' },
   { id: 'services', icon: 'services', label: 'Services' },
   { id: 'audit', icon: 'audit', label: 'Audit' },
+  { id: 'findings', icon: 'bell', label: 'Findings' },
   { id: 'cost', icon: 'cost', label: 'Cost' },
   { id: 'revenue', icon: 'pulse', label: 'Revenue' },
 ];
@@ -27,8 +29,19 @@ function App() {
   const [services, setServices] = useS(PX.services);
   const [gpu, setGpu] = useS(PX.gpu);
   const [pipeline, setPipeline] = useS(PX.pipeline); // live: real /api/tasks
+  const [topics, setTopics] = useS(PX.topics); // live: GET /api/topics/proposals
+  const [cost, setCost] = useS(PX.cost); // live: GET /api/metrics/costs/budget
+  const [findings, setFindings] = useS(PX.findings); // live: GET /api/findings
+  const [brain, setBrain] = useS(PX.brain); // live: GET /api/memory/stats
+  const [media, setMedia] = useS(PX.media); // live: GET /api/media-approval/pending
+  const [schedule, setSchedule] = useS(PX.schedule); // live: GET /api/scheduling
+  const [seo, setSeo] = useS(PX.seo); // live: GET /api/seo
   const [feed, setFeed] = useS(() =>
-    PX.auditSeed.map((l, i) => ({ ...l, key: 'seed' + i }))
+    // Live starts empty — the real /api/pipeline/events poll fills it (never
+    // show the mock seed on live, feedback_no_dummy_data). Mock seeds the demo.
+    PX.api.isLive()
+      ? []
+      : PX.auditSeed.map((l, i) => ({ ...l, key: 'seed' + i }))
   );
   const [entity, setEntity] = useS(null);
   const [filter, setFilter] = useS('all');
@@ -44,6 +57,9 @@ function App() {
   // ── Live simulation (subtle) ──────────────────────────────
   useE(() => {
     const feedTimer = setInterval(() => {
+      // Live mode's feed is driven by the real /api/pipeline/events poll
+      // (effect below); the random simulator is mock-only.
+      if (PX.api.isLive()) return;
       const tpl =
         PX.liveTemplates[Math.floor(Math.random() * PX.liveTemplates.length)]();
       const line = {
@@ -63,6 +79,23 @@ function App() {
       );
     }, 5200);
     const gpuTimer = setInterval(() => {
+      // Live: poll the real nvidia_gpu_* gauges (api.gpu) and shift the real
+      // reading into the sparkline history. Mock: subtle local jitter so the
+      // gauges feel alive without a backend.
+      if (PX.api.isLive()) {
+        PX.api
+          .gpu()
+          .then((real) =>
+            setGpu((g) => ({
+              ...g,
+              ...real,
+              utilHist: [...g.utilHist.slice(1), Math.round(real.util)],
+              tempHist: [...g.tempHist.slice(1), Math.round(real.temp)],
+            }))
+          )
+          .catch(() => {});
+        return;
+      }
       setGpu((g) => {
         const util = Math.max(
           40,
@@ -88,6 +121,51 @@ function App() {
     return () => {
       clearInterval(feedTimer);
       clearInterval(gpuTimer);
+    };
+  }, []);
+
+  // ── Live: real audit feed (GET /api/pipeline/events) ──────────────────
+  // Mock keeps the local simulator above. On live we poll the real pipeline
+  // events (QA decisions, rewrites, task lifecycle), map them to feed lines in
+  // the adapter, and prepend new ones — deduped by audit_log event id — so the
+  // feed shows ACTUAL decisions, never fabricated lines (feedback_no_dummy_data).
+  useE(() => {
+    if (!PX.api.isLive()) return undefined;
+    let alive = true;
+    const seen = new Set();
+    const tick = async () => {
+      try {
+        const lines = await PX.api.pipelineEvents();
+        if (!alive || !Array.isArray(lines)) return;
+        const incoming = lines.filter(
+          (l) => l && l.id != null && !seen.has(l.id)
+        );
+        if (!incoming.length) return;
+        incoming.forEach((l) => seen.add(l.id));
+        const add = incoming.map((l) => ({
+          ...l,
+          fresh: true,
+          key: 'ev' + l.id,
+        }));
+        setClock(PX.hhmmss(new Date()));
+        setFeed((f) => [...add, ...f].slice(0, 40));
+        add.forEach((l) =>
+          setTimeout(() => {
+            if (alive)
+              setFeed((g) =>
+                g.map((x) => (x.key === l.key ? { ...x, fresh: false } : x))
+              );
+          }, 1200)
+        );
+      } catch (_e) {
+        /* honest-empty: leave the feed as-is on a transient error */
+      }
+    };
+    tick();
+    const id = setInterval(tick, 5000);
+    return () => {
+      alive = false;
+      clearInterval(id);
     };
   }, []);
 
@@ -134,6 +212,213 @@ function App() {
         setPipeline((p) => withLiveCounts(p, rows));
       } catch (e) {
         pushToast(`Tasks load failed — ${e.message}`, 'red', '✕');
+      }
+    };
+    load();
+    const timer = setInterval(load, 5 * 60 * 1000);
+    return () => {
+      alive = false;
+      clearInterval(timer);
+    };
+  }, []);
+
+  // ── Live: load open topic batches into the Topics panel ───
+  // Surfaces what discovery proposed but hasn't been acted on — a stuck open
+  // batch is the recurring "content goes dark" failure, so this is the drain
+  // valve. Mock mode keeps PX.topics. Polls on the 5-min SYNC cadence.
+  useE(() => {
+    if (!PX.api.isLive()) return;
+    let alive = true;
+    const load = async () => {
+      try {
+        const res = await PX.api.listTopicProposals();
+        if (!alive) return;
+        setTopics(res && res.batches ? res : { count: 0, batches: [] });
+      } catch (e) {
+        pushToast(`Topics load failed — ${e.message}`, 'red', '✕');
+      }
+    };
+    load();
+    const timer = setInterval(load, 5 * 60 * 1000);
+    return () => {
+      alive = false;
+      clearInterval(timer);
+    };
+  }, []);
+
+  // ── Live: real service health from cAdvisor + worker /api/health ──
+  // Replaces the mock liveness with derived container_last_seen status (plus
+  // real cpu/mem/uptime/image). Faster cadence than the 5-min data polls — a
+  // down container is the thing an operator wants to see immediately. cAdvisor
+  // scrapes ~15s, so 30s is two scrapes of headroom. Mock mode keeps PX.services.
+  useE(() => {
+    if (!PX.api.isLive()) return;
+    let alive = true;
+    const load = async () => {
+      try {
+        const rows = await PX.api.serviceHealth();
+        if (!alive) return;
+        if (Array.isArray(rows)) setServices(rows);
+      } catch (e) {
+        pushToast(`Service health load failed — ${e.message}`, 'red', '✕');
+      }
+    };
+    load();
+    const timer = setInterval(load, 30 * 1000);
+    return () => {
+      alive = false;
+      clearInterval(timer);
+    };
+  }, []);
+
+  // ── Live: real LLM/API spend vs cap (budget) ──────────────
+  // The one cost read with an HTTP surface (GET /api/metrics/costs/budget). The
+  // by-model / daily breakdowns aren't routed, so live mode clears them to [] and
+  // the panel/drawer render an explicit "backend read pending" — honest, never
+  // mocked. $0 infra + energy are facts (not reads), so they stay as-is. Mock
+  // mode keeps the full PX.cost. 5-min cadence (spend moves slowly).
+  useE(() => {
+    if (!PX.api.isLive()) return;
+    let alive = true;
+    const load = async () => {
+      try {
+        const b = await PX.api.budget();
+        if (!alive || !b) return;
+        setCost((c) => ({
+          ...c,
+          monthToDate: b.amount_spent ?? c.monthToDate,
+          budget: b.monthly_budget ?? c.budget,
+          projected: b.projected_final_cost ?? c.projected,
+          dailyBurn: b.daily_burn_rate ?? c.dailyBurn,
+          percentUsed: b.percent_used ?? c.percentUsed,
+          status: b.status ?? c.status,
+          alerts: b.alerts ?? [],
+          byModel: [],
+          daily: [],
+          energyKwhMonth: null,
+        }));
+      } catch (e) {
+        pushToast(`Budget load failed — ${e.message}`, 'red', '✕');
+      }
+    };
+    load();
+    const timer = setInterval(load, 5 * 60 * 1000);
+    return () => {
+      alive = false;
+      clearInterval(timer);
+    };
+  }, []);
+
+  // ── Live: probe-findings triage (#461) ────────────────────
+  // Mirrors the Findings dashboard — emitted/pending counts + per-finding
+  // routing status. Read-only (the brain's findings_alert_router delivers them).
+  // Mock mode keeps PX.findings. 5-min cadence.
+  useE(() => {
+    if (!PX.api.isLive()) return;
+    let alive = true;
+    const load = async () => {
+      try {
+        const res = await PX.api.findings();
+        if (!alive || !res) return;
+        setFindings(res);
+      } catch (e) {
+        pushToast(`Findings load failed — ${e.message}`, 'red', '✕');
+      }
+    };
+    load();
+    const timer = setInterval(load, 5 * 60 * 1000);
+    return () => {
+      alive = false;
+      clearInterval(timer);
+    };
+  }, []);
+
+  // ── Live: real embedding corpus (GET /api/memory/stats) ───
+  // Maps total + by_source_table + by_writer onto the Brain panel. queueDepth /
+  // decisions / growth / recent have no HTTP route → honest-empty in live.
+  // Mock mode keeps PX.brain. 60s cadence (the corpus grows slowly).
+  useE(() => {
+    if (!PX.api.isLive()) return;
+    let alive = true;
+    const load = async () => {
+      try {
+        const res = await PX.api.memoryStats();
+        if (!alive || !res) return;
+        setBrain(res);
+      } catch (e) {
+        pushToast(`Memory stats load failed — ${e.message}`, 'red', '✕');
+      }
+    };
+    load();
+    const timer = setInterval(load, 60 * 1000);
+    return () => {
+      alive = false;
+      clearInterval(timer);
+    };
+  }, []);
+
+  // ── Live: media Gate-2 queue (GET /api/media-approval/pending) ──
+  // Real pending podcast/video awaiting review + the gate2Pending count. The
+  // render-rate KPIs have no read → honest '—' in live. Mock keeps PX.media.
+  // 60s cadence.
+  useE(() => {
+    if (!PX.api.isLive()) return;
+    let alive = true;
+    const load = async () => {
+      try {
+        const res = await PX.api.mediaQueue();
+        if (!alive || !res) return;
+        setMedia(res);
+      } catch (e) {
+        pushToast(`Media queue load failed — ${e.message}`, 'red', '✕');
+      }
+    };
+    load();
+    const timer = setInterval(load, 60 * 1000);
+    return () => {
+      alive = false;
+      clearInterval(timer);
+    };
+  }, []);
+
+  // ── Live: scheduled-publish queue (GET /api/scheduling) ──
+  // Real posts with status='scheduled' + a future published_at. The panel
+  // derives depth / next-slot / past-due / upcoming-24h. Mock keeps PX.schedule.
+  // 60s cadence.
+  useE(() => {
+    if (!PX.api.isLive()) return;
+    let alive = true;
+    const load = async () => {
+      try {
+        const res = await PX.api.schedule();
+        if (!alive || !res) return;
+        setSchedule(res);
+      } catch (e) {
+        pushToast(`Schedule load failed — ${e.message}`, 'red', '✕');
+      }
+    };
+    load();
+    const timer = setInterval(load, 60 * 1000);
+    return () => {
+      alive = false;
+      clearInterval(timer);
+    };
+  }, []);
+
+  // ── Live: SEO refresh pipeline (GET /api/seo) ────────────
+  // Real seo_opportunities — the actionable queue + recent refresh outcomes.
+  // Read-only (the seo.refresh loop is autonomous). Mock keeps PX.seo. 5-min
+  // cadence (opportunities move on the harvest cycle, not second-to-second).
+  useE(() => {
+    if (!PX.api.isLive()) return;
+    let alive = true;
+    const load = async () => {
+      try {
+        const res = await PX.api.seo();
+        if (!alive || !res) return;
+        setSeo(res);
+      } catch (e) {
+        pushToast(`SEO load failed — ${e.message}`, 'red', '✕');
       }
     };
     load();
@@ -402,28 +687,188 @@ function App() {
     editBudget: () =>
       pushToast('Budget editing — coming in detail view', 'cyan', '✎'),
     openLemon: () => pushToast('Opening Lemon Squeezy dashboard…', 'cyan', '↗'),
-    mediaApprove: (it) => {
-      pushToast(
-        `${it.title ? trunc(it.title) : 'Media'} → publish queue`,
-        'mint',
-        '✓'
-      );
-      pushFeed(
-        ['mint', 'MEDIA'],
-        `operator published <b>${it.medium || 'media'}</b> · ${trunc(it.title || '', 36)}`
-      );
+    // Gate-2 decide (POST /api/media-approval/{post_id}/{medium}/decide).
+    // Optimistic queue removal + gate2Pending decrement, rolled back on failure.
+    // approved=true clears the asset for dispatch; reject sends it to regenerate.
+    mediaApprove: async (it) => {
+      const prev = media;
+      setMedia((m) => ({
+        ...m,
+        queue: (m.queue || []).filter((q) => q.id !== it.id),
+        gate2Pending: Math.max(0, (m.gate2Pending || 0) - 1),
+      }));
+      closeDrawer();
+      try {
+        await PX.api.mediaDecide(it.post_id || it.id, it.medium, true);
+        pushToast(
+          `${it.title ? trunc(it.title) : 'Media'} approved · cleared for dispatch`,
+          'mint',
+          '✓'
+        );
+        pushFeed(
+          ['mint', 'MEDIA'],
+          `operator approved <b>${it.medium || 'media'}</b> · ${trunc(it.title || '', 36)}`
+        );
+      } catch (err) {
+        setMedia(prev);
+        pushToast(`Media approve failed — ${err.message}`, 'red', '✕');
+      }
+    },
+    mediaReject: async (it) => {
+      const prev = media;
+      setMedia((m) => ({
+        ...m,
+        queue: (m.queue || []).filter((q) => q.id !== it.id),
+        gate2Pending: Math.max(0, (m.gate2Pending || 0) - 1),
+      }));
+      closeDrawer();
+      try {
+        await PX.api.mediaDecide(it.post_id || it.id, it.medium, false);
+        pushToast(
+          `${it.medium || 'Media'} rejected — will regenerate`,
+          'amber',
+          '⚠'
+        );
+        pushFeed(
+          ['amber', 'MEDIA'],
+          `operator rejected <b>${it.medium || 'media'}</b> · ${trunc(it.title || '', 36)}`
+        );
+      } catch (err) {
+        setMedia(prev);
+        pushToast(`Media reject failed — ${err.message}`, 'red', '✕');
+      }
+    },
+    // Reschedule a scheduled post by a duration (PATCH /api/scheduling/shift).
+    // Optimistic: shift the row's published_at locally, roll back on failure.
+    scheduleShift: async (postId, byDelta) => {
+      const prev = schedule;
+      const neg = byDelta.trim().startsWith('-');
+      const mm = byDelta.match(/(\d+)\s*hour/i);
+      const dMs = (mm ? parseInt(mm[1], 10) : 0) * 3600000 * (neg ? -1 : 1);
+      setSchedule((s) => ({
+        ...s,
+        rows: (s.rows || []).map((r) =>
+          r.post_id === postId
+            ? {
+                ...r,
+                published_at: new Date(
+                  new Date(r.published_at).getTime() + dMs
+                ).toISOString(),
+              }
+            : r
+        ),
+      }));
+      try {
+        await PX.api.scheduleShift(byDelta, [postId]);
+        pushToast(`Slot shifted ${byDelta}`, 'cyan', '↻');
+      } catch (err) {
+        setSchedule(prev);
+        pushToast(`Reschedule failed — ${err.message}`, 'red', '✕');
+      }
+    },
+    // ── Topics triage ─────────────────────────────────────
+    // Pick a winner (operator_rank #1), resolve (advance winner → pipeline),
+    // or reject (discard the batch). Optimistic with honest red-toast
+    // rollback. Resolve requires a prior pick — the backend 400s an unranked
+    // resolve and we surface that message verbatim.
+    topicPick: async (b, c) => {
+      const rest = (b.candidates || [])
+        .filter((x) => x.id !== c.id)
+        .map((x) => x.id);
+      const ordered = [c.id, ...rest];
+      const prev = topics;
+      setTopics((t) => reRankBatch(t, b.batch_id, ordered));
+      try {
+        await PX.api.rankTopicBatch(b.batch_id, ordered);
+        pushToast(
+          `Picked “${trunc(c.operator_edited_topic || c.title)}” as winner`,
+          'cyan',
+          '★'
+        );
+        pushFeed(
+          ['cyan', 'TOPICS'],
+          `operator ranked <b>${trunc(c.title)}</b> #1 · ${b.niche_slug || ''}`
+        );
+      } catch (err) {
+        setTopics(prev);
+        pushToast(`Rank failed — ${err.message}`, 'red', '✕');
+      }
+    },
+    topicResolve: async (b) => {
+      const prev = topics;
+      setTopics((t) => removeBatch(t, b.batch_id));
+      try {
+        await PX.api.resolveTopicBatch(b.batch_id);
+        pushToast('Batch resolved — winner queued to pipeline', 'mint', '✓');
+        pushFeed(
+          ['mint', 'TOPICS'],
+          `operator resolved batch <b>${String(b.batch_id).slice(0, 8)}</b> → pipeline`
+        );
+      } catch (err) {
+        setTopics(prev);
+        pushToast(`Resolve failed — ${err.message}`, 'red', '✕');
+      }
+    },
+    topicReject: async (b) => {
+      const prev = topics;
+      setTopics((t) => removeBatch(t, b.batch_id));
+      try {
+        await PX.api.rejectTopicBatch(b.batch_id, '');
+        pushToast(
+          'Batch rejected — niche freed for a fresh sweep',
+          'amber',
+          '⚠'
+        );
+        pushFeed(
+          ['amber', 'TOPICS'],
+          `operator rejected batch <b>${String(b.batch_id).slice(0, 8)}</b>`
+        );
+      } catch (err) {
+        setTopics(prev);
+        pushToast(`Reject failed — ${err.message}`, 'red', '✕');
+      }
     },
     launch: (t) => pushToast(`Opening ${t.name}…`, 'cyan', '↗'),
-    voice: () =>
-      pushToast('Connecting to Poindexter voice (LiveKit)…', 'cyan', '🎙'),
-  };
-
-  const runAllProbes = () => {
-    pushToast('Running all 28 probes…', 'cyan', '◐');
-    pushFeed(
-      ['cyan', 'PROBE'],
-      `operator triggered <b>run-all-probes</b> · 28 checks`
-    );
+    // Open the REAL tap-to-join URL (operator config, fetched from
+    // app_settings.voice_agent_public_join_url — never hardcoded). Honest
+    // toast when it's unset rather than faking a connection.
+    voice: async () => {
+      let url = '';
+      try {
+        url = await PX.api.voiceJoinUrl();
+      } catch (_e) {
+        url = '';
+      }
+      if (url) {
+        window.open(url, '_blank', 'noopener,noreferrer');
+        pushToast('Opening Poindexter voice…', 'cyan', '🎙');
+      } else {
+        pushToast(
+          'Voice not configured — set voice_agent_public_join_url',
+          'amber',
+          '🎙'
+        );
+      }
+    },
+    // Trigger a full static-export rebuild (POST /api/export/rebuild): re-export
+    // every static JSON to the CDN + ISR-revalidate the live site.
+    rebuild: async () => {
+      pushToast('Rebuilding static export…', 'cyan', '⟳');
+      try {
+        await PX.api.rebuildExport();
+        pushToast('Static export rebuilt — site refreshing', 'mint', '✓');
+        pushFeed(
+          ['mint', 'PUBLISH'],
+          'operator triggered <b>static export rebuild</b>'
+        );
+      } catch (err) {
+        pushToast(
+          'Rebuild failed — ' + (err && err.message ? err.message : 'error'),
+          'red',
+          '✕'
+        );
+      }
+    },
   };
 
   const open = (type, data) => setEntity({ type, data });
@@ -502,13 +947,6 @@ function App() {
       });
     });
     cmds.push({
-      id: 'probes',
-      group: 'Run',
-      icon: 'bolt',
-      label: 'Run all 28 probes',
-      run: runAllProbes,
-    });
-    cmds.push({
       id: 'embed',
       group: 'Run',
       icon: 'bolt',
@@ -580,6 +1018,14 @@ function App() {
       hint: 'livekit',
       run: () => A.voice(),
     });
+    cmds.push({
+      id: 'rebuild',
+      group: 'Actions',
+      icon: 'refresh',
+      label: 'Rebuild static export',
+      hint: 'publish',
+      run: () => A.rebuild(),
+    });
     return cmds;
   }, [inbox, services]);
 
@@ -607,7 +1053,9 @@ function App() {
               ? inbox.length
               : r.id === 'services'
                 ? services.filter((s) => s.status === 'err').length
-                : 0;
+                : r.id === 'topics'
+                  ? ((topics && topics.batches) || []).length
+                  : 0;
           return (
             <button
               key={r.id}
@@ -711,12 +1159,14 @@ function App() {
                   <PublishQueue items={approved} onPublish={A.publish} />
                 </div>
               )}
+              <div id="sec-schedule">
+                <SchedulePanel schedule={schedule} onShift={A.scheduleShift} />
+              </div>
               <div id="sec-services">
                 <ServiceGrid
                   services={services}
                   onOpen={(s) => open('service', s)}
                   onRestart={A.restart}
-                  onProbe={runAllProbes}
                 />
               </div>
               <div id="sec-pipeline">
@@ -727,22 +1177,28 @@ function App() {
                   onRetry={A.retry}
                 />
               </div>
+              <div id="sec-topics">
+                <TopicsPanel
+                  topics={topics}
+                  onPick={A.topicPick}
+                  onResolve={A.topicResolve}
+                  onReject={A.topicReject}
+                />
+              </div>
               <div id="sec-gpu">
                 <GpuHud gpu={gpu} onOpen={() => open('gpu', gpu)} />
               </div>
               <div id="sec-media">
                 <MediaPanel
-                  media={PX.media}
+                  media={media}
                   onOpenItem={(it) =>
-                    open(
-                      'inbox',
-                      PX.inbox.find((x) => x.id === 'media-318') || {
-                        kind: 'media',
-                        detail: { ...it, stage: 'gate_2_review' },
-                      }
-                    )
+                    open('inbox', {
+                      kind: 'media',
+                      detail: { ...it, stage: 'gate_2_review' },
+                    })
                   }
                   onApprove={A.mediaApprove}
+                  onReject={A.mediaReject}
                 />
               </div>
               <div id="sec-revenue">
@@ -753,19 +1209,19 @@ function App() {
               </div>
               <div id="sec-brain">
                 <BrainPanel
-                  brain={PX.brain}
-                  onOpen={() => open('brain', PX.brain)}
+                  brain={brain}
+                  onOpen={() => open('brain', brain)}
                   onEmbed={A.embed}
                 />
               </div>
               <div id="sec-qa">
                 <QAPanel qa={PX.qa} onOpen={() => open('qa', PX.qa)} />
               </div>
+              <div id="sec-seo">
+                <SeoPanel seo={seo} />
+              </div>
               <div id="sec-cost">
-                <CostPanel
-                  cost={PX.cost}
-                  onOpen={() => open('cost', PX.cost)}
-                />
+                <CostPanel cost={cost} onOpen={() => open('cost', cost)} />
               </div>
               <div id="sec-launch">
                 <LauncherPanel
@@ -780,6 +1236,12 @@ function App() {
                   onOpen={() =>
                     pushToast('Opening full audit log', 'cyan', '↗')
                   }
+                />
+              </div>
+              <div id="sec-findings">
+                <FindingsPanel
+                  findings={findings}
+                  onOpen={() => open('findings', findings)}
                 />
               </div>
             </div>
@@ -830,7 +1292,7 @@ function App() {
             kpis={PX.kpis}
             gpu={gpu}
             pipeline={pipeline}
-            brain={PX.brain}
+            brain={brain}
             services={services}
             inbox={inbox}
             clock={clock}
@@ -979,6 +1441,33 @@ function withLiveCounts(p, rows) {
       state: counts[b.name] ? 'hot' : '',
     })),
   };
+}
+
+// Topic-batch optimistic-update helpers (pure). removeBatch drops a resolved/
+// rejected batch from the open list; reRankBatch stamps operator_rank by
+// 1-based position so the Picked winner shows as #1 immediately, before the
+// server round-trip lands (rolled back on error by the caller).
+function removeBatch(topics, batchId) {
+  const batches = ((topics && topics.batches) || []).filter(
+    (b) => b.batch_id !== batchId
+  );
+  return { count: batches.length, batches };
+}
+function reRankBatch(topics, batchId, orderedIds) {
+  const rankById = {};
+  orderedIds.forEach((id, i) => (rankById[id] = i + 1));
+  const batches = ((topics && topics.batches) || []).map((b) => {
+    if (b.batch_id !== batchId) return b;
+    return {
+      ...b,
+      candidates: (b.candidates || []).map((c) => ({
+        ...c,
+        operator_rank:
+          rankById[c.id] != null ? rankById[c.id] : c.operator_rank,
+      })),
+    };
+  });
+  return { ...topics, batches };
 }
 
 // Ready-to-publish list — staged (approved) tasks awaiting the publish gate.

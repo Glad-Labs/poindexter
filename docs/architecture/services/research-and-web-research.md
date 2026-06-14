@@ -64,7 +64,7 @@ returns an empty list/string rather than crashing the pipeline.
 - `KNOWN_REFERENCES` — backward-compat module alias to the DEFAULT
   map. New callers should use `get_known_references()`.
 - `await research_topic(query, max_sources=None) -> str` — module-level
-  shim used by the TWO_PASS writer mode (`writer_rag_modes/two_pass.py`)
+  shim used by the TWO_PASS writer mode (`modules/content/atoms/two_pass_writer.py`)
   to fill `[EXTERNAL_NEEDED]` markers without needing a DB pool. Wraps
   `ResearchService(pool=None).build_context(query)`. Returns
   `"[research stub for: <query>]"` on failure so the writer keeps moving.
@@ -132,7 +132,7 @@ app_settings changes apply without a restart (#198):
   - `services.stages.generate_content` — primary writer pipeline.
   - `services.writer_rag_modes.two_pass` — TWO_PASS revise loop via
     the `research_topic()` shim.
-  - `services.multi_model_qa` — the web fact-check gate constructs
+  - `modules.content.multi_model_qa` — the web fact-check gate constructs
     its own `WebResearcher()` directly.
   - `services.title_generation` — title generator searches for
     competing titles in the niche.
@@ -172,7 +172,7 @@ app_settings changes apply without a restart (#198):
   WHERE key = 'known_references_json';
   ```
 - **Tighten DDG timeout when it's hanging:**
-  `poindexter set web_research_search_timeout_seconds 10`
+  `poindexter settings set web_research_search_timeout_seconds 10`
 - **Test research output for a topic without running the pipeline:**
   ```python
   python -c "import asyncio; from services.research_service import ResearchService; print(asyncio.run(ResearchService(pool=None).build_context('FastAPI streaming')))"
@@ -191,5 +191,5 @@ app_settings changes apply without a restart (#198):
 - `docs/architecture/anti-hallucination.md` — research is the FIRST
   line of defense (real citations beat downstream link-verification).
 - `docs/architecture/content-pipeline.md` — pipeline ordering.
-- `~/.claude/projects/REDACTED/memory/feedback_no_paid_apis.md`
+- `feedback_no_paid_apis` (operator design note)
   — why DuckDuckGo replaced Serper.

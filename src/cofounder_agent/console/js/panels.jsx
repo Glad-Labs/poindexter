@@ -269,7 +269,7 @@ function ActionInbox({
 
 /* ─── Service health grid ───────────────────────────────────── */
 const LED = { ok: 'led-ok', warn: 'led-warn', err: 'led-err', off: 'led-off' };
-function ServiceGrid({ services, onOpen, onRestart, onProbe }) {
+function ServiceGrid({ services, onOpen, onRestart }) {
   const down = services.filter((s) => s.status === 'err').length;
   const warn = services.filter((s) => s.status === 'warn').length;
   return (
@@ -278,8 +278,6 @@ function ServiceGrid({ services, onOpen, onRestart, onProbe }) {
       title="SERVICE HEALTH"
       meta={`${services.length} CONTAINERS · ${down} DOWN · ${warn} DEGRADED`}
       flush
-      action="Run all probes"
-      onAction={onProbe}
     >
       <div>
         {services.map((s) => (
@@ -316,7 +314,7 @@ function GpuHud({ gpu, onOpen }) {
     <Panel
       idx="G1"
       title="GPU · RTX 5090"
-      meta={`DRIVER ${gpu.driver}`}
+      meta={gpu.driver ? `DRIVER ${gpu.driver}` : 'LIVE · nvidia_gpu'}
       flush
       action="Detail"
       onAction={onOpen}
@@ -436,14 +434,23 @@ function PipelinePanel({ pipeline, onOpen, onOpenTask, onRetry }) {
   );
 }
 
-/* ─── Brain panel ───────────────────────────────────────────── */
+/* ─── Brain panel ───────────────────────────────────────────────
+   Corpus headline (total + by-source) is the real /api/memory/stats read.
+   Queue depth + the decisions feed are brain-daemon internals (brain_queue /
+   brain_decisions) with NO HTTP route, so in live mode (queueDepth == null /
+   decisions == []) they render an honest "no HTTP route" state instead of the
+   mock's fabricated numbers (feedback_no_dummy_data). */
 function BrainPanel({ brain, onOpen, onEmbed }) {
-  const queueHot = brain.queueDepth > 15;
+  const queueKnown = brain.queueDepth != null;
+  const queueHot = queueKnown && brain.queueDepth > 15;
+  const sources = brain.bySource || [];
+  const max = sources[0]?.[1] || 1;
+  const decisions = brain.decisions || [];
   return (
     <Panel
       idx="B1"
       title="BRAIN · SEMANTIC MEMORY"
-      meta={`${brain.totalEmbeddings.toLocaleString()} VECTORS`}
+      meta={`${(brain.totalEmbeddings ?? 0).toLocaleString()} VECTORS`}
       flush
       action="Detail"
       onAction={onOpen}
@@ -458,58 +465,73 @@ function BrainPanel({ brain, onOpen, onEmbed }) {
       >
         <div style={{ background: 'var(--gl-surface)', padding: 12 }}>
           <div className="kpi__label">Queue depth</div>
-          <div
-            className="kpi__value"
-            style={{
-              fontSize: 30,
-              color: queueHot ? 'var(--gl-amber)' : 'var(--gl-text)',
-            }}
-          >
-            {brain.queueDepth}
-          </div>
-          <div className="mono c-dim" style={{ fontSize: 10, marginTop: 4 }}>
-            last cycle {brain.lastCycle}
-          </div>
-          {queueHot && (
-            <button
-              className="mbtn mbtn--amber"
-              style={{ marginTop: 8 }}
-              onClick={onEmbed}
-            >
-              <Icon name="bolt" size={11} />
-              Trigger embed cycle
-            </button>
+          {queueKnown ? (
+            <>
+              <div
+                className="kpi__value"
+                style={{
+                  fontSize: 30,
+                  color: queueHot ? 'var(--gl-amber)' : 'var(--gl-text)',
+                }}
+              >
+                {brain.queueDepth}
+              </div>
+              <div
+                className="mono c-dim"
+                style={{ fontSize: 10, marginTop: 4 }}
+              >
+                last cycle {brain.lastCycle}
+              </div>
+              {queueHot && (
+                <button
+                  className="mbtn mbtn--amber"
+                  style={{ marginTop: 8 }}
+                  onClick={onEmbed}
+                >
+                  <Icon name="bolt" size={11} />
+                  Trigger embed cycle
+                </button>
+              )}
+            </>
+          ) : (
+            <>
+              <div
+                className="kpi__value"
+                style={{ fontSize: 30, color: 'var(--gl-text-muted)' }}
+              >
+                —
+              </div>
+              <div
+                className="mono c-dim"
+                style={{ fontSize: 10, marginTop: 4 }}
+              >
+                brain_queue · no HTTP route
+              </div>
+            </>
           )}
         </div>
         <div style={{ background: 'var(--gl-surface)', padding: 12 }}>
           <div className="kpi__label" style={{ marginBottom: 8 }}>
             By source
           </div>
-          {brain.bySource.map(([k, v]) => {
-            const max = brain.bySource[0][1];
-            return (
-              <div key={k} style={{ marginBottom: 6 }}>
-                <div
-                  className="mono"
-                  style={{
-                    fontSize: 10,
-                    display: 'flex',
-                    justifyContent: 'space-between',
-                    color: 'var(--gl-text-muted)',
-                    marginBottom: 2,
-                  }}
-                >
-                  <span>{k}</span>
-                  <span className="c-text tnum">{v}</span>
-                </div>
-                <Meter
-                  value={v}
-                  max={max}
-                  color={k === 'issues' ? '' : 'amber'}
-                />
+          {sources.map(([k, v], i) => (
+            <div key={k} style={{ marginBottom: 6 }}>
+              <div
+                className="mono"
+                style={{
+                  fontSize: 10,
+                  display: 'flex',
+                  justifyContent: 'space-between',
+                  color: 'var(--gl-text-muted)',
+                  marginBottom: 2,
+                }}
+              >
+                <span>{k}</span>
+                <span className="c-text tnum">{v.toLocaleString()}</span>
               </div>
-            );
-          })}
+              <Meter value={v} max={max} color={i === 0 ? '' : 'amber'} />
+            </div>
+          ))}
         </div>
       </div>
       <div
@@ -519,19 +541,25 @@ function BrainPanel({ brain, onOpen, onEmbed }) {
         }}
       >
         <div className="kpi__label" style={{ marginBottom: 8 }}>
-          Brain decisions · live
+          Brain decisions
         </div>
-        <div className="feed" style={{ padding: 0 }}>
-          {brain.decisions.slice(0, 4).map((d, i) => (
-            <div key={i} className="feed__line" style={{ padding: '2px 0' }}>
-              <span className="feed__ts">{d.ts}</span>
-              <span className={`feed__tag c-${d.tone}`}>
-                {d.kind.toUpperCase()}
-              </span>
-              <span className="feed__msg">{d.msg}</span>
-            </div>
-          ))}
-        </div>
+        {decisions.length > 0 ? (
+          <div className="feed" style={{ padding: 0 }}>
+            {decisions.slice(0, 4).map((d, i) => (
+              <div key={i} className="feed__line" style={{ padding: '2px 0' }}>
+                <span className="feed__ts">{d.ts}</span>
+                <span className={`feed__tag c-${d.tone}`}>
+                  {d.kind.toUpperCase()}
+                </span>
+                <span className="feed__msg">{d.msg}</span>
+              </div>
+            ))}
+          </div>
+        ) : (
+          <div className="mono c-dim" style={{ fontSize: 10 }}>
+            brain_decisions · no HTTP route — see Grafana / Langfuse
+          </div>
+        )}
       </div>
     </Panel>
   );
@@ -539,7 +567,39 @@ function BrainPanel({ brain, onOpen, onEmbed }) {
 
 /* ─── Cost panel ────────────────────────────────────────────── */
 function CostPanel({ cost, onOpen }) {
-  const pct = (cost.monthToDate / cost.budget) * 100;
+  const pct =
+    cost.percentUsed != null
+      ? cost.percentUsed
+      : (cost.monthToDate / cost.budget) * 100;
+  const warn = pct > 80 || cost.status === 'warning';
+  const energyUsd =
+    cost.energyKwhMonth != null
+      ? cost.energyKwhMonth * cost.electricityRate
+      : null;
+  // The honest cost rows. Infra is $0 (self-hosted); the real levers are LLM/API
+  // spend vs cap (the headline) + local energy. `energyKwhMonth === null` means
+  // live mode with no backend read → explicit "backend read pending", never a
+  // fabricated number (feedback_no_dummy_data).
+  const rows = [
+    ['Infra', '$0/mo', cost.infraNote],
+    [
+      'Energy',
+      energyUsd != null ? `~$${energyUsd.toFixed(2)}/mo` : '— pending',
+      energyUsd != null
+        ? `${cost.energyKwhMonth} kWh × $${cost.electricityRate}/kWh`
+        : 'cost_guard energy read not yet routed',
+    ],
+    [
+      'Daily burn',
+      `$${(cost.dailyBurn ?? 0).toFixed(2)}/day`,
+      `projected $${cost.projected.toFixed(2)} this month`,
+    ],
+    [
+      'Agent API',
+      `$${(cost.agentApiMonth ?? 0).toFixed(2)}/mo`,
+      cost.agentApiNote,
+    ],
+  ];
   return (
     <Panel
       idx="C1"
@@ -565,18 +625,18 @@ function CostPanel({ cost, onOpen }) {
             {cost.monthToDate.toFixed(2)}
           </span>
           <span className="mono c-dim" style={{ fontSize: 11 }}>
-            month to date · {pct.toFixed(0)}% of budget
+            LLM/API spend · month · {pct.toFixed(0)}% of cap
           </span>
         </div>
         <Meter
           value={cost.monthToDate}
           max={cost.budget}
-          color={pct > 80 ? 'amber' : 'mint'}
+          color={warn ? 'amber' : 'mint'}
         />
         <div style={{ marginTop: 14 }}>
-          {cost.byProvider.map((p) => (
+          {rows.map(([label, val, note]) => (
             <div
-              key={p.name}
+              key={label}
               className="svc"
               style={{
                 gridTemplateColumns: '1fr auto',
@@ -586,10 +646,10 @@ function CostPanel({ cost, onOpen }) {
               }}
             >
               <span className="svc__name" style={{ fontSize: 11 }}>
-                {p.name}
-                <small>{p.note}</small>
+                {label}
+                <small>{note}</small>
               </span>
-              <span className="svc__metric c-text">${p.amt.toFixed(2)}</span>
+              <span className="svc__metric c-text">{val}</span>
             </div>
           ))}
         </div>
@@ -603,8 +663,8 @@ function CostPanel({ cost, onOpen }) {
             gap: 6,
           }}
         >
-          <span aria-hidden="true">✓</span> ~${cost.saved.toLocaleString()}/mo
-          saved {cost.savedNote}
+          <span aria-hidden="true">✓</span> infra fully self-hosted — only
+          energy + LLM/API spend cost real money
         </div>
       </div>
     </Panel>

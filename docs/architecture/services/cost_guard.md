@@ -149,7 +149,7 @@ Known cloud providers: `gemini`, `openai`, `anthropic`, `openrouter`.
 - **Inspect today's spend:**
   `SELECT provider, model, SUM(cost_usd) FROM cost_logs WHERE created_at >= date_trunc('day', NOW()) AND provider NOT IN ('electricity','ollama','ollama_native') GROUP BY 1,2 ORDER BY 3 DESC;`
 - **Raise the daily cap temporarily:**
-  `poindexter set daily_spend_limit_usd 10` (then unset after the burst).
+  `poindexter settings set daily_spend_limit_usd 10` (then unset after the burst).
 - **Check whether a model is known to LiteLLM:** see
   `services.cost_lookup` lookup; or query
   `SELECT key, value FROM app_settings WHERE key LIKE 'plugin.llm_provider.%.cost_per_1k_%';`
@@ -164,12 +164,12 @@ Known cloud providers: `gemini`, `openai`, `anthropic`, `openrouter`.
 
 ## See also
 
-- `~/.claude/projects/REDACTED/memory/feedback_cost_controls.md`
+- `feedback_cost_controls` (operator design note)
   — Matt's $300 Gemini-in-one-night origin story for why this guard
   exists.
-- `~/.claude/projects/REDACTED/memory/feedback_no_paid_apis.md`
+- `feedback_no_paid_apis` (operator design note)
   — local-default + opt-in cloud LLM policy.
-- `~/.claude/projects/REDACTED/memory/feedback_no_silent_defaults.md`
+- `feedback_no_silent_defaults` (operator design note)
   — why `CostGuardExhausted` MUST surface and not silently fall back.
 - `docs/architecture/services/site_config.md` — how the guard reads
   its limits and rate overrides.
