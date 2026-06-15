@@ -452,6 +452,7 @@ async def decide(
     approved: bool,
     decided_by: str,
     notes: str | None = None,
+    site_config: Any = None,
 ) -> None:
     """Operator decision — set status to ``approved`` or ``rejected``.
 
@@ -464,6 +465,14 @@ async def decide(
     ``feedback_no_silent_defaults``; a silent INSERT-on-decide would
     let an operator pre-approve a not-yet-generated medium, which
     bypasses the whole gate.
+
+    When ``approved`` and a ``site_config`` is supplied, the matching R2
+    RSS feed is rebuilt immediately (non-fatal) so the approval reaches
+    Apple / Spotify / the video feed without waiting for the next publish —
+    media is approved *after* the post publishes, when the publish-time R2
+    rebuild has already run. Callers without a ``site_config`` (jobs, tests,
+    legacy call sites) simply skip the rebuild — backcompat preserved
+    (``feedback_backcompat_now_required``).
 
     ``db`` accepts either an asyncpg Pool or Connection.
     """
@@ -490,6 +499,22 @@ async def decide(
         "[media_approval] %s by %s: %s for post %s",
         new_status, decided_by, medium, post_id,
     )
+
+    # Self-healing feed propagation: media is approved AFTER publish, so the
+    # R2 feed (rebuilt only on publish in publish_service) is stale until the
+    # next publish — an approval would otherwise never reach Apple/Spotify/the
+    # video feed. Rebuild the matching feed now. Non-fatal + idempotent; the
+    # approval is already committed above, so a rebuild failure must not bubble.
+    if approved and site_config is not None:
+        try:
+            from services.media_feed_rebuild import rebuild_feed_for_medium
+
+            await rebuild_feed_for_medium(site_config, medium)
+        except Exception as e:  # noqa: BLE001 — feed rebuild is additive
+            logger.warning(
+                "[media_approval] feed rebuild after approving %s for post %s "
+                "failed (non-fatal): %s", medium, post_id, e,
+            )
 
 
 async def record_dispatched(
@@ -540,6 +565,15 @@ async def list_approved_undispatched(
     Used by BackfillVideosJob to find videos approved before dispatch
     tracking was introduced (poindexter#558), or for any retry pass
     on transiently-failed uploads.
+
+    Excludes ``decided_by LIKE '%grandfather%'`` rows. Grandfathering blesses
+    already-live media as ``approved`` so a newly-gated RSS feed keeps showing
+    it (``is_approved`` / the feed query rightly KEEP those rows) — but the
+    media is already distributed, so the *upload* dispatchers must never queue
+    it. Conflating the two re-uploaded 9 videos to YouTube on 2026-06-15
+    (glad-labs-stack#1596); this exclusion is defense-in-depth against a future
+    grandfather migration that forgets to stamp ``dispatched_at`` at insert.
+    NULL-safe via COALESCE so operator rows with a NULL ``decided_by`` dispatch.
     """
     if medium is not None:
         _validate_medium(medium)
@@ -557,6 +591,7 @@ async def list_approved_undispatched(
         JOIN posts p ON p.id = ma.post_id
         WHERE ma.status = 'approved'
           AND ma.dispatched_at IS NULL
+          AND COALESCE(ma.decided_by, '') NOT LIKE '%grandfather%'
           AND ($1::text IS NULL OR ma.medium = $1)
         ORDER BY ma.created_at ASC
         LIMIT $2

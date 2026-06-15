@@ -472,6 +472,17 @@ class PipelineState(TypedDict, total=False):
     # are dropped on the graph_def path, so the captions would vanish without them.
     caption_srt_path: str
     asr_transcript: str
+    # Per-media narration (poindexter#689): each video lane renders its OWN
+    # narration audio from its own script + CTA, replacing the shared
+    # podcast_audio_path the renders used to read. media.render_narration
+    # produces the audio paths; media.transcribe_narration produces the per-lane
+    # SRTs. Same #674 last-value-channel discipline — undeclared keys are dropped
+    # on the graph_def path.
+    video_long_script: str
+    long_narration_audio_path: str
+    short_narration_audio_path: str
+    long_caption_srt_path: str
+    short_caption_srt_path: str
     # Stage-2 media QA result (#1193 Plan 6): media.qa runs AFTER the renders
     # and produces a per-asset QA signals dict (A/V duration sync, caption
     # presence, gated frame human-detection). Same last-value-channel
@@ -1453,8 +1464,19 @@ class TemplateRunner:
             from brain.bootstrap import resolve_database_url
             return resolve_database_url()
         except Exception as exc:  # noqa: BLE001
-            logger.debug(
-                "[template_runner] resolve_database_url raised: %s", exc,
+            # Warn, not debug: this swallow is what made the seo_refresh
+            # resume failure a two-step mystery. ``brain.bootstrap`` is NOT
+            # on sys.path in the installed CLI venv (poindexter-backend ships
+            # only ``cofounder_agent``; ``brain`` lives at the repo root), so
+            # this fallback raises ModuleNotFoundError there. Surfacing the
+            # cause makes the downstream "no DSN resolved — MemorySaver" line
+            # self-diagnosing instead of silent.
+            logger.warning(
+                "[template_runner] checkpointer DSN fallback via "
+                "brain.bootstrap failed (%s: %s) — pass checkpointer_dsn "
+                "explicitly or set DATABASE_URL. Falling back to MemorySaver "
+                "(no durable checkpoints).",
+                type(exc).__name__, exc,
             )
             return None
 

@@ -76,6 +76,16 @@ SAFETY NET — media_reconciliation
   (clear podcast_dispatched_at, capped attempts); keep drift alert. No inline regen.
 ```
 
+> **Interim self-healing seed (shipped 2026-06-14, ahead of §11).** Until the
+> §11 re-dispatch refactor lands, `media_reconciliation._record_media_asset`
+> seeds the per-medium `media_approvals` gate inline (via `_seed_approval_gate`
+> → `record_pending`, idempotent + non-fatal) for **every** stamped podcast /
+> video asset. This closes the freeze vector directly: the watchdog can no
+> longer stamp a `media_assets` row without also entering the asset into the
+> approval queue — regardless of whether `podcast_distribute` is dormant. It's
+> the durable fix for the 2026-05-27→06-13 Spotify/Apple freeze
+> (`feedback_approval_gate_all_media`).
+
 ## 4. Components
 
 ### New files
@@ -103,7 +113,7 @@ SAFETY NET — media_reconciliation
 | ⏸ `services/media_pipeline_spec.py` / `media_persist.py` | Drop `video_long` → write `video` (+ `video_short`). (§11)                                                                                                                                                                                       |
 | ⏸ `services/jobs/dispatch_media_pipeline.py`             | Already uses `media_pipeline_dispatched_at` (the de-facto video marker); no rename needed. (§11)                                                                                                                                                 |
 | ⏸ `services/jobs/media_distribute.py`                    | Type map → `{video:video, video_short:video_short}`; join `mas.type = ma.medium`; de-dup to avoid double-send. (§11)                                                                                                                             |
-| ⏸ `modules/content/atoms/` video render atoms            | Append `media.cta.video` outro as an end beat (own render path — base narration is shared). (§11)                                                                                                                                                |
+| ✅ `modules/content/atoms/media_render_narration.py`     | Each video lane renders its OWN narration audio (own script + `media.cta.video` / `media.cta.video_short` outro) via the shared `_narration_render` helper — no shared base narration. Shipped #689. (§6)                                        |
 | ⏸ `services/jobs/media_reconciliation.py`                | Replace `_regen_*`/`_record_media_asset` with per-medium **re-dispatch** (clear marker, capped attempts). Keep drift alert. (§11)                                                                                                                |
 | ✅ `services/settings_defaults.py`                       | Seed `podcast_pipeline_trigger_enabled` (+ caps) and `media.cta.{podcast,video,video_short}` (podcast CTA live; video CTAs seeded ahead of their §11 reader).                                                                                    |
 | ✅/⏸ `plugins/registry.py`                               | ✅ Register `dispatch_podcast_pipeline` + `podcast_distribute`. ⏸ **deregister** `backfill_podcasts` + `backfill_videos` (§11 — `media_distribute` still imports `backfill_videos` helpers).                                                     |
@@ -112,6 +122,22 @@ SAFETY NET — media_reconciliation
 
 - ⏸ `services/jobs/backfill_podcasts.py`, `services/jobs/backfill_videos.py` (subsumed — closes #668). Deferred to §11: `media_distribute` imports `backfill_videos._build_youtube_description` / `_parse_seo_keywords`, so the helpers must be extracted first.
 - ⏸ `video_long` strings (`media_asset_recorder.py`, etc. — #569 partial, closes #573). Deferred to §11.
+
+### Feed rebuild on approval (shipped 2026-06-14)
+
+Media is approved _after_ the post publishes, but R2 feed copies are rebuilt
+only at publish time (`publish_service`), so an approval never propagated to
+Apple/Spotify/the video feed until some _later_ publish — a second mechanism of
+the 2026-05-27→06-13 freeze. Fixed: `media_approval_service.decide()` rebuilds
+the matching R2 feed on approve (when `approved` and a `site_config` is passed),
+via a shared `services/media_feed_rebuild.py` helper — `rebuild_feed_for_medium`
+routes podcast → `podcast/feed.xml`, video → `video/feed.xml`, and `video_short`
+→ no-op (shorts have no RSS surface). `podcast_distribute._rebuild_feed` now
+delegates to the same helper (one rebuild seam, not two copies). Both the CLI
+(`poindexter media approve`) and the HTTP route
+(`POST /api/media-approval/{post_id}/{medium}/decide`) load + pass a
+`site_config`. Non-fatal + idempotent — a rebuild failure never breaks the
+already-committed approval.
 
 ## 5. Vocabulary
 
@@ -141,8 +167,15 @@ video side is deferred — see §11.
 
 `app_settings`: `media.cta.podcast` (default: "If you enjoyed this, rate and review the
 show on Spotify or Apple Podcasts — it genuinely helps."), `media.cta.video` /
-`media.cta.video_short` (default: "Like and subscribe for more."). Render atoms append
-the medium's outro before TTS / as the end beat. ML-tunable later.
+`media.cta.video_short` (default: "Like and subscribe for more.").
+
+Each medium renders its OWN narration audio from its OWN script with the medium's
+CTA appended before TTS — there is **no shared base narration** (#689). The
+podcast lane (`podcast.render`) and the two video lanes (`media.render_narration`,
+which produces `long_narration_audio_path` + `short_narration_audio_path`) all
+delegate to the shared `_narration_render.render_narration(script, cta_key, …)`
+helper, so the CTA-append + TTS + fail-soft contract lives in one place.
+ML-tunable later.
 
 ## 7. Reject → recreate
 
@@ -198,8 +231,27 @@ PR rather than an unattended autonomous pass. It must land as one unit:
    `media_distribute`) to a shared home.
 5. **Data migration** — relabel/de-dup the 10 existing `video_long` rows → one `video`
    row per post.
-6. **Video CTA** — append `media.cta.video` as an end beat; the video shares the base
-   narration, so a _spoken_ CTA needs its own render path (don't reuse the
-   podcast-CTA'd audio).
+6. **Video CTA** — ✅ shipped (#689). Each video lane renders its OWN narration
+   from its OWN script with its OWN spoken CTA (`media.cta.video` /
+   `media.cta.video_short`) via `media.render_narration` → the shared
+   `_narration_render` helper. (The earlier "video shares the base podcast
+   narration" plan is superseded — Stage-2 never carried the podcast audio
+   across, which is what left every rendered video silent.)
 7. **`recorder` + `cli/posts.py` + reconciliation read-side** — drop the `video_long`
    strings (closes #573).
+
+> **Video-feed approval gate + grandfather (shipped 2026-06-14, ahead of the
+> full §11 cutover).** `routes/video_routes.py::video_feed` now mirrors the
+> podcast feed — sourced from `media_assets` and gated on
+> `media_approvals(medium='video', status='approved')` plus the
+> `media_to_generate` niche-policy seam — so un-reviewed video never reaches
+> the public RSS feed (`feedback_approval_gate_all_media`). To avoid the
+> footgun of freezing the already-live videos when the gate flips, a one-shot
+> migration (`*_grandfather_video_media_approvals_for_already_live_videos.py`)
+> inserts `status='approved'` rows (`decided_by='auto:grandfather'`) for every
+> published post that already has a `video`/`video_long` asset but no `video`
+> approval row. It's INSERT-where-absent (`NOT EXISTS` + `ON CONFLICT`), so
+> genuine `pending`/`rejected` decisions are untouched and freshly-generated
+> un-reviewed video correctly stays off the feed until approved. This gates the
+> read-side surface independently of the §11 `video_long`→`video` rename +
+> distributor re-dispatch cutover above.

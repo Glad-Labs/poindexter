@@ -2,15 +2,24 @@
 """CI lint: no NEW silently-swallowed exceptions in production code.
 
 Silent-failure audit follow-up (H2). A swallowed exception is invisible to
-the operator when its handler body is *only* one of:
+the operator when a single-statement handler records the failure with *only*:
 
-  - ``pass``                       — nothing is recorded at all
-  - ``<logger>.debug(...)``        — below the prod log level AND below
-                                     GlitchTip's ERROR event gate
-                                     (LoggingIntegration event_level=ERROR)
+  - ``pass`` — nothing recorded at all
+  - ``<logger>.debug(...)`` — below the prod Loki level (INFO)
+  - ``<logger>.info(...)`` — reaches Loki but is below GlitchTip's ERROR event
+    gate (LoggingIntegration event_level=ERROR), so it never pages
+  - ``return <sentinel>`` under a *broad* except (``except:`` /
+    ``except Exception`` / ``except BaseException``) — swallows anything and
+    returns None / a constant / an empty collection with no log, no finding,
+    no re-raise. A *narrow* except returning a sentinel
+    (``except ValueError: return None``) is a deliberate fallback, left alone.
 
-Either way the failure never reaches Loki (at prod level), never creates a
-GlitchTip issue, and never pages. This lint stops that category from
+…or when a whole block is wrapped in broad ``contextlib.suppress(Exception)``
+(an ``ast.With`` node, not an ``ExceptHandler``, so the handler scan alone
+never sees it).
+
+Either way the failure never reaches the operator's alerting bar. This lint
+stops that category from
 GROWING. It does NOT try to fix the ~existing sites in one pass — those are
 captured in a per-file BASELINE (``silent_excepts_baseline.json``) and the
 lint only fails when a file's count exceeds its baseline (i.e. a NEW silent
@@ -46,42 +55,108 @@ BASELINE_PATH = Path(__file__).resolve().parent / "silent_excepts_baseline.json"
 SCAN_ROOTS = [
     (REPO_ROOT / "src" / "cofounder_agent", ("tests",)),
     (REPO_ROOT / "brain", ()),
+    # The public MCP server — operator phone-facing tools. A swallowed
+    # exception here means an operator action silently no-ops. The private
+    # ``mcp-server-gladlabs/`` overlay is intentionally NOT scanned: its paths
+    # must never enter this baseline, which ships in the public mirror.
+    (REPO_ROOT / "mcp-server", ("tests",)),
 ]
 
 OVERRIDE_MARKER = "silent-ok"
 
+# The "catch everything" exception types. Catching one — via ``except
+# Exception:`` or ``contextlib.suppress(Exception)`` — and then not recording
+# the failure is the swallow this lint guards. Narrow, named exceptions
+# (OSError, ValueError, …) are deliberate control flow.
+_BROAD_EXCEPTION_NAMES = {"Exception", "BaseException"}
 
-def _is_debug_call(stmt: ast.stmt) -> bool:
-    """True if stmt is a bare ``<anything>.debug(...)`` expression statement."""
+# debug is below the prod Loki level (INFO); info reaches Loki but is below
+# GlitchTip's ERROR event gate. For an *exception*, a handler that only logs at
+# one of these never pages — both sit below the operator's alerting bar.
+_LOW_VISIBILITY_LOG_METHODS = {"debug", "info"}
+
+
+def _is_low_visibility_log_call(stmt: ast.stmt) -> bool:
+    """True if stmt is a bare ``<anything>.debug(...)`` / ``.info(...)`` call."""
     if not isinstance(stmt, ast.Expr):
         return False
     call = stmt.value
     if not isinstance(call, ast.Call):
         return False
     func = call.func
-    return isinstance(func, ast.Attribute) and func.attr == "debug"
+    return isinstance(func, ast.Attribute) and func.attr in _LOW_VISIBILITY_LOG_METHODS
+
+
+def _is_broad_except(handler: ast.ExceptHandler) -> bool:
+    """True if the ``except`` clause catches everything — bare ``except:`` or
+    ``except Exception`` / ``except BaseException`` (alone or in a tuple)."""
+    exc = handler.type
+    if exc is None:
+        return True  # bare ``except:``
+    candidates = exc.elts if isinstance(exc, ast.Tuple) else [exc]
+    for node in candidates:
+        name = (
+            node.id
+            if isinstance(node, ast.Name)
+            else node.attr
+            if isinstance(node, ast.Attribute)
+            else None
+        )
+        if name in _BROAD_EXCEPTION_NAMES:
+            return True
+    return False
+
+
+def _is_sentinel_return(stmt: ast.stmt) -> bool:
+    """True if stmt returns a sentinel — bare ``return``, a constant (None /
+    bool / number / str / bytes), or an empty collection literal. Returning a
+    named value or a non-empty literal is a meaningful fallback, not a
+    sentinel, and is NOT flagged."""
+    if not isinstance(stmt, ast.Return):
+        return False
+    val = stmt.value
+    if val is None:  # bare ``return``
+        return True
+    if isinstance(val, ast.Constant):  # return None / False / 0 / "" / b""
+        return True
+    if isinstance(val, (ast.List, ast.Set, ast.Tuple)):
+        return len(val.elts) == 0
+    if isinstance(val, ast.Dict):
+        return len(val.keys) == 0
+    return False
 
 
 def _handler_is_silent(handler: ast.ExceptHandler) -> bool:
-    """True if the handler body swallows silently (pass-only or debug-only).
+    """True if a single-statement handler swallows below operator visibility.
 
-    A handler with any second statement (a finding emit, a re-raise, a
-    state mutation, a higher-severity log) is NOT silent — the failure is
-    being recorded or acted on.
+    The lone statement is one of: ``pass``; a ``<logger>.debug/info(...)`` call
+    (below the alerting bar); or — under a *broad* except — a ``return`` of a
+    sentinel (None / constant / empty collection), which swallows anything and
+    reports "empty". A *narrow* except returning a sentinel
+    (``except ValueError: return None``) is a deliberate fallback, not a
+    swallow. A handler with any second statement (a finding emit, a re-raise, a
+    state mutation, a higher-severity log) is NOT silent.
     """
     body = handler.body
     if len(body) != 1:
         return False
     only = body[0]
-    return isinstance(only, ast.Pass) or _is_debug_call(only)
+    if isinstance(only, ast.Pass) or _is_low_visibility_log_call(only):
+        return True
+    return _is_broad_except(handler) and _is_sentinel_return(only)
 
 
-def _handler_has_override(handler: ast.ExceptHandler, lines: list[str]) -> bool:
-    """True if a ``silent-ok`` marker appears anywhere in the handler span."""
-    start = handler.lineno
+def _node_has_override(node: ast.AST, lines: list[str]) -> bool:
+    """True if a ``silent-ok`` marker appears anywhere in the node's span.
+
+    Works for both an ``except`` handler and a ``with suppress(...)`` block —
+    the escape hatch is identical: a ``# noqa: silent-ok <reason>`` comment on
+    the opening line or anywhere inside the body exempts an intentional swallow.
+    """
+    start = getattr(node, "lineno", 1)
     end = start
-    for node in ast.walk(handler):
-        node_end = getattr(node, "end_lineno", None)
+    for child in ast.walk(node):
+        node_end = getattr(child, "end_lineno", None)
         if node_end is not None and node_end > end:
             end = node_end
     # lines is 0-indexed; AST linenos are 1-indexed.
@@ -91,8 +166,46 @@ def _handler_has_override(handler: ast.ExceptHandler, lines: list[str]) -> bool:
     return False
 
 
+def _is_broad_suppress(node: ast.With | ast.AsyncWith) -> bool:
+    """True if a ``with`` statement swallows a broad exception via suppress().
+
+    Matches ``with suppress(Exception):`` and ``with contextlib.suppress(
+    BaseException):`` — both silence the whole body with no log, no finding,
+    no re-raise, exactly like ``except Exception: pass``. Narrow suppression
+    (``suppress(OSError)``, ``suppress(ValueError, TypeError)``) names the
+    exception it expects and is NOT counted.
+    """
+    for item in node.items:
+        call = item.context_expr
+        if not isinstance(call, ast.Call):
+            continue
+        func = call.func
+        is_suppress = (isinstance(func, ast.Name) and func.id == "suppress") or (
+            isinstance(func, ast.Attribute) and func.attr == "suppress"
+        )
+        if not is_suppress:
+            continue
+        for arg in call.args:
+            arg_name = (
+                arg.id
+                if isinstance(arg, ast.Name)
+                else arg.attr
+                if isinstance(arg, ast.Attribute)
+                else None
+            )
+            if arg_name in _BROAD_EXCEPTION_NAMES:
+                return True
+    return False
+
+
 def scan_file(path: Path) -> int:
-    """Count un-overridden silent except handlers in one file."""
+    """Count un-overridden silent swallows in one file.
+
+    Two shapes count: an ``except`` handler whose body is only ``pass`` /
+    ``<logger>.debug(...)``, and a ``with contextlib.suppress(Exception)``
+    block (broad suppression). Both hide the failure below operator
+    visibility; both are exempt with a ``# noqa: silent-ok`` marker.
+    """
     try:
         source = path.read_text(encoding="utf-8")
         tree = ast.parse(source)
@@ -102,7 +215,10 @@ def scan_file(path: Path) -> int:
     count = 0
     for node in ast.walk(tree):
         if isinstance(node, ast.ExceptHandler) and _handler_is_silent(node):
-            if not _handler_has_override(node, lines):
+            if not _node_has_override(node, lines):
+                count += 1
+        elif isinstance(node, (ast.With, ast.AsyncWith)) and _is_broad_suppress(node):
+            if not _node_has_override(node, lines):
                 count += 1
     return count
 
@@ -167,14 +283,14 @@ def main() -> int:
         for r in regressions:
             print(r)
         print(
-            "\nA handler whose body is only `pass` or `<logger>.debug(...)` "
-            "swallows the failure below the operator's visibility "
-            "(prod log level + GlitchTip ERROR gate). Make it visible — "
-            "escalate the log level, emit_finding(severity>=warn), or "
-            "re-raise. If the swallow is genuinely fine (best-effort "
-            "cleanup), add `# noqa: silent-ok <reason>` on the except line. "
-            "If you intentionally reduced a count, re-run with "
-            "--update-baseline."
+            "\nThese handlers swallow a failure below the operator's alerting "
+            "bar — body is only `pass`, `<logger>.debug/info(...)`, or "
+            "`return <sentinel>` under a broad except, or a broad "
+            "`contextlib.suppress(...)`. Make it visible — escalate to "
+            "warning+/error, emit_finding(severity>=warn), or re-raise. If the "
+            "swallow is genuinely fine (best-effort cleanup), add "
+            "`# noqa: silent-ok <reason>`. If you intentionally reduced a "
+            "count, re-run with --update-baseline."
         )
         return 1
 
