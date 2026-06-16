@@ -2,6 +2,55 @@
 
 ## Unreleased
 
+## [0.80.1](https://github.com/Glad-Labs/poindexter/compare/v0.80.0...v0.80.1) (2026-06-16)
+
+
+### Bug Fixes
+
+* **backup:** cast asyncpg Decimal→float in _age_of_event ([#386](https://github.com/Glad-Labs/poindexter/issues/386))
+* **backup:** pass AWS_DEFAULT_REGION to restic for non-us-east-1 buckets ([#386](https://github.com/Glad-Labs/poindexter/issues/386))
+* **backup:** use correct audit_log.\"timestamp\" column (not created_at) ([#386](https://github.com/Glad-Labs/poindexter/issues/386)) ([#1628](https://github.com/Glad-Labs/poindexter/issues/1628))
+* **ci:** make mirror-guard checks inversion-proof ([#1481](https://github.com/Glad-Labs/poindexter/issues/1481)) ([#1631](https://github.com/Glad-Labs/poindexter/issues/1631))
+* **cli:** stamp LOG_LEVEL=WARNING into env so service imports don't flood terminal ([#1630](https://github.com/Glad-Labs/poindexter/issues/1630))
+* **cost_logs:** thread task_id/phase through ollama_chat_text to cost_logs ([#1627](https://github.com/Glad-Labs/poindexter/issues/1627))
+* **db:** drop two zero-scan dead indexes (poindexter[#701](https://github.com/Glad-Labs/poindexter/issues/701)) ([#1635](https://github.com/Glad-Labs/poindexter/issues/1635))
+* **db:** enforce pipeline_tasks.status values + app_settings.value NOT NULL (poindexter[#700](https://github.com/Glad-Labs/poindexter/issues/700)) ([#1634](https://github.com/Glad-Labs/poindexter/issues/1634))
+* **observability:** add cycle-safe patch to Langfuse EventSerializer ([#1626](https://github.com/Glad-Labs/poindexter/issues/1626))
+* **security:** stop echoing exception detail in HTTP error responses (poindexter[#724](https://github.com/Glad-Labs/poindexter/issues/724)) ([#1633](https://github.com/Glad-Labs/poindexter/issues/1633))
+
+## [0.80.0](https://github.com/Glad-Labs/poindexter/compare/v0.79.0...v0.80.0) (2026-06-15)
+
+
+### Features
+
+* **backup:** Tier 2 off-machine backup wizard (S3/B2/R2 via restic) ([#386](https://github.com/Glad-Labs/poindexter/issues/386)) ([#1620](https://github.com/Glad-Labs/poindexter/issues/1620))
+* **ci:** lint broad `except: return None` + info-only; noqa cleanup suppress ([#1588](https://github.com/Glad-Labs/poindexter/issues/1588))
+* **cli+mcp+api:** draft post body/image editing via shared post_edit_service ([#1618](https://github.com/Glad-Labs/poindexter/issues/1618))
+* **deploy:** auto-restart bind-mount containers on code sync ([#1607](https://github.com/Glad-Labs/poindexter/issues/1607))
+* **media:** capture YouTube id/url on backfill_videos dispatch ([#1596](https://github.com/Glad-Labs/poindexter/issues/1596)) ([#1601](https://github.com/Glad-Labs/poindexter/issues/1601))
+* **media:** gate video RSS feed on approval + grandfather live videos ([#1587](https://github.com/Glad-Labs/poindexter/issues/1587))
+* **media:** rebuild matching R2 feed on media approval (self-healing) ([#1589](https://github.com/Glad-Labs/poindexter/issues/1589))
+* **media:** seed approval gate at reconciliation asset-creation ([#1586](https://github.com/Glad-Labs/poindexter/issues/1586))
+* **topic-sourcing:** niche-aware topic_pool + real tap ingestion (b1) ([#1598](https://github.com/Glad-Labs/poindexter/issues/1598))
+
+
+### Bug Fixes
+
+* **auto-publish:** surface bookkeeping-write failures + lint broad suppress ([#1564](https://github.com/Glad-Labs/poindexter/issues/1564))
+* **brain:** stop operator URL probe false-positive on POST-only beacon ([#1594](https://github.com/Glad-Labs/poindexter/issues/1594))
+* **brain:** stop operator_url_probe false-positive pages ([#1594](https://github.com/Glad-Labs/poindexter/issues/1594) follow-up) ([#1616](https://github.com/Glad-Labs/poindexter/issues/1616))
+* **brain:** surface silent exception handlers in watchdog + alert dispatcher ([#1583](https://github.com/Glad-Labs/poindexter/issues/1583))
+* **cli:** pass explicit checkpointer DSN on `pipeline resume` ([#1610](https://github.com/Glad-Labs/poindexter/issues/1610))
+* **cli:** silence langgraph allowed_objects warning on every CLI run ([#1590](https://github.com/Glad-Labs/poindexter/issues/1590))
+* **db:** stamp app_settings.updated_at on value change ([#1594](https://github.com/Glad-Labs/poindexter/issues/1594) follow-up) ([#1619](https://github.com/Glad-Labs/poindexter/issues/1619))
+* **dev_diary:** emit headline as body H1 so published title matches preview ([#1560](https://github.com/Glad-Labs/poindexter/issues/1560))
+* **media:** exclude grandfather rows from upload dispatchers ([#1596](https://github.com/Glad-Labs/poindexter/issues/1596) durable fix) ([#1614](https://github.com/Glad-Labs/poindexter/issues/1614))
+* **media:** per-media narration — give long/short video their own script, CTA & audio ([#689](https://github.com/Glad-Labs/poindexter/issues/689)) ([#1621](https://github.com/Glad-Labs/poindexter/issues/1621))
+* **media:** record YouTube external_id/url on successful dispatch ([#1584](https://github.com/Glad-Labs/poindexter/issues/1584))
+* **media:** stamp dispatched_at on grandfather media_approvals (defuse re-dispatch) ([#1599](https://github.com/Glad-Labs/poindexter/issues/1599))
+* **taps:** add TopicSource.extract() shim to InternalRagSource ([#1615](https://github.com/Glad-Labs/poindexter/issues/1615))
+* **template_runner:** warn (not silent debug) when checkpointer DSN fallback fails ([#1612](https://github.com/Glad-Labs/poindexter/issues/1612))
+
 ## [0.79.0](https://github.com/Glad-Labs/poindexter/compare/v0.78.0...v0.79.0) (2026-06-14)
 
 

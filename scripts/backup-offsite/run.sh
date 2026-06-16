@@ -71,7 +71,7 @@ seconds_since_event() {
     local event="$1"
     PGPASSWORD="${PGPASSWORD}" psql -h "${PG_HOST}" -p "${PG_PORT}" \
         -U "${PG_USER}" -d "${PG_DATABASE}" -tAc \
-        "SELECT COALESCE(EXTRACT(EPOCH FROM (now() - MAX(created_at)))::bigint, -1)
+        "SELECT COALESCE(EXTRACT(EPOCH FROM (now() - MAX(\"timestamp\")))::bigint, -1)
          FROM audit_log WHERE event_type='${event}'" \
         2>/dev/null | tr -d '[:space:]'
 }
@@ -171,6 +171,14 @@ tick() {
     if [[ -z "${repo}" || -z "${RESTIC_PASSWORD:-}" ]]; then
         log "offsite backup not configured (repo/password empty) — run \`poindexter backup setup\`. Idling."
         return 0
+    fi
+    # SigV4 region — restic signs with us-east-1 by default, which a
+    # non-us-east-1 bucket (e.g. B2 us-east-005) rejects ("Signature validation
+    # failed"). The wizard derives + stores this; export it so restic inherits.
+    local region
+    region=$(read_setting offsite_backup_s3_region "")
+    if [[ -n "${region}" ]]; then
+        export AWS_DEFAULT_REGION="${region}"
     fi
     source_tier=$(read_setting offsite_backup_source_tier "${DEFAULT_SOURCE_TIER}")
     if run_backup "${repo}" "${source_tier}"; then
