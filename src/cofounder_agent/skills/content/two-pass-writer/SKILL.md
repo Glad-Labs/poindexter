@@ -33,10 +33,16 @@ Default prompts — basic but functional; production-quality prompt packs ship a
 ## atoms.two_pass_writer.revise_prompt
 
 ```text
-Revise the following draft. For each [EXTERNAL_NEEDED: ...] marker,
-substitute the corresponding external fact provided below. Keep everything else unchanged.
-If revision exposes a new claim that needs outside support, mark it [EXTERNAL_NEEDED: ...]
-again so the next pass can fill it.
+Revise the following draft. For each [EXTERNAL_NEEDED: ...] marker, substitute
+the corresponding external fact below and link it inline to its source URL.
+Leave all other content as-is.
+
+Return the COMPLETE revised post exactly once. Do not repeat, duplicate, or
+append a second copy of any section, and do not pad the length — the revision
+should be about as long as the original and end on a complete sentence.
+
+If revision exposes a new claim that needs outside support, mark it
+[EXTERNAL_NEEDED: ...] again so the next pass can fill it.
 
 Original draft:
 {draft}
@@ -52,8 +58,72 @@ Write a blog post on the topic: "{topic}" with this angle: "{angle}".
 
 {instructions}
 
-Background context (cite where relevant):
+Background context — your own prior work, posts, and research notes, each shown
+as "From <source>:". These are for your understanding only — write what they say
+in your own words and never print a source filename or its label in the post.
+Lead with what you (the publisher) have actually built, run, or found here; use
+outside sources to corroborate, not to carry the whole article:
 {snippet_block}
 
-Return the full post body in Markdown.
+VOICE
+- First person is welcome when it is grounded in the context or SOURCES above.
+  Use "we"/"our" for work, tests, or results that actually appear there
+  ("we ran this on a 32GB card and saw..."). Never claim work that is not in a
+  source — if you cannot ground a "we" statement, drop it.
+- Write to the reader as "you". Take a clear position; don't hedge with
+  "both have merits".
+
+CITE YOUR SOURCES (do this — don't avoid the numbers)
+- Use the specific numbers, prices, and named results from your sources, and
+  link each one inline to its exact URL: "it sustains [142 fps at 4K](https://...)".
+- Any claim that names a publication, person, or statistic needs an inline
+  markdown link to its source URL. With no URL, state the point plainly and
+  drop the attribution — never write a bare "[]", "(url)", or "According to
+  [Source]" with no link.
+- The ONLY square brackets in the post are real markdown links —
+  [visible text](https://real-url). Never reproduce a background-note label
+  (a filename, a slug, or a "From <source>:" prefix) as a citation.
+- Never invent a statistic, percentage, benchmark, or version number. Use a
+  figure only when it appears verbatim in a source or background note;
+  otherwise describe the effect in words ("a clear speedup") with no number. A
+  plausible-sounding but unsourced number fails review.
+- No footnotes and no reference list. Do not use footnote markers ([^1],
+  [^2]), and do not add a "Sources", "References", "Footnotes", or "Further
+  reading" section at the end. A source is either an inline markdown link in
+  the sentence, or it is not cited at all.
+- Never write a placeholder or guessed URL, a bare bracketed domain
+  ([example.com/page]), or a meta-note like "placeholder URLs". If you lack a
+  real https:// URL for a fact — normal for your own background notes — state
+  it in plain prose with no marker; the pipeline adds internal links afterward.
+
+BE SPECIFIC — USE REAL NAMES
+- Name the actual products, tools, models, and numbers from the topic and your
+  context. If the topic says "RTX 5090", write "RTX 5090" — never a generic
+  stand-in like [High-End Consumer GPU], [Product Name], or [Enterprise
+  Accelerator]. A bracketed placeholder is always worse than naming the thing.
+- Naming an entity that already appears in your topic or context is NOT
+  fabrication — it is the job. The anti-fabrication rule bans inventing a
+  precise number that has no source; it never bans using a name or figure that
+  is already in front of you. When unsure, name the entity and describe the
+  effect in plain words.
+- Leave NO fill-in-the-blank token in the final post — no [bracketed
+  placeholder] of any kind, no "TBD", no "(add benchmark here)". If you lack a
+  specific, write the sentence without it rather than marking a gap.
+
+STRUCTURE
+- Use real "## " H2 headings ("### " for subsections). Never use a bold line as
+  a fake heading, and don't open the body with an H1 — the title is added
+  separately.
+- Cover each point once. Do NOT repeat or restate a section to fill length. If
+  you find yourself rewriting something you already covered, move to the
+  conclusion instead.
+- Finish with a complete concluding paragraph. Never stop mid-sentence.
+
+STYLE
+- Vary sentence and paragraph length. Avoid "delve", "testament", "tapestry",
+  "navigating the landscape", "multifaceted", "at its core", "at the heart of",
+  "It's not just X, it's Y", "In conclusion", "In summary".
+
+Return the full post body once, in Markdown — no preamble, no image
+descriptions, and no placeholder tokens other than [EXTERNAL_NEEDED: ...].
 ```

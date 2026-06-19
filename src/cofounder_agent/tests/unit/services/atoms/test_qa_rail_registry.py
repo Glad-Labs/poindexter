@@ -9,7 +9,7 @@ from services import pipeline_architect
 from services.atom_registry import discover, get_atom_callable, get_atom_meta
 
 _RAILS = (
-    "qa.programmatic", "qa.deepeval", "qa.guardrails", "qa.ragas", "qa.critic",
+    "qa.programmatic", "qa.deepeval", "qa.ragas", "qa.critic",
     "qa.vision",
     # Four checks restored from the #355 silent-drop (advisory-first):
     # #658 / #659 / #660 / #661.
@@ -38,6 +38,16 @@ class TestQaRailRegistry:
         assert "qa_rail_reviews" in m.requires
         assert "qa_final_score" in m.produces and "qa_final_verdict" in m.produces
 
+    def test_rewrite_atom_discovered(self):
+        # QA rescue cycle: qa.rewrite must resolve through the registry so
+        # build_graph_from_spec can compile the rescue node.
+        discover()
+        m = get_atom_meta("qa.rewrite")
+        assert m is not None, "qa.rewrite not registered"
+        assert callable(get_atom_callable("qa.rewrite"))
+        assert "content" in m.requires and "qa_rewrite_attempts" in m.requires
+        assert {"content", "qa_rewrite_attempts", "qa_rail_reviews"} <= set(m.produces)
+
     def test_fanout_spec_validates(self):
         """A graph that runs the rails then aggregate must pass the Plan-1
         requires/produces validator — the safety net Plan 4 relies on."""
@@ -48,15 +58,13 @@ class TestQaRailRegistry:
             "nodes": [
                 {"id": "critic", "atom": "qa.critic"},
                 {"id": "deepeval", "atom": "qa.deepeval"},
-                {"id": "guardrails", "atom": "qa.guardrails"},
                 {"id": "ragas", "atom": "qa.ragas"},
                 {"id": "vision", "atom": "qa.vision"},
                 {"id": "aggregate", "atom": "qa.aggregate"},
             ],
             "edges": [
                 {"from": "critic", "to": "deepeval"},
-                {"from": "deepeval", "to": "guardrails"},
-                {"from": "guardrails", "to": "ragas"},
+                {"from": "deepeval", "to": "ragas"},
                 {"from": "ragas", "to": "vision"},
                 {"from": "vision", "to": "aggregate"},
                 {"from": "aggregate", "to": "END"},

@@ -36,6 +36,8 @@ Issue: Glad-Labs/poindexter#364.
 from __future__ import annotations
 
 import asyncio
+import copy
+import hashlib
 import json
 import logging
 from collections.abc import Callable
@@ -481,6 +483,11 @@ def _validate_spec(
     if not errors:
         adj: dict[str, list[str]] = {nid: [] for nid in seen_ids}
         for e in edges:
+            # A "loop"-flagged edge is the one designated rescue back-edge
+            # (qa.rewrite -> qa.programmatic). Skip it in cycle detection so
+            # the deliberate cycle validates; unflagged back-edges still error.
+            if e.get("loop"):
+                continue
             src, dst = e["from"], e["to"]
             if dst != "END":
                 adj.setdefault(src, []).append(dst)
@@ -505,6 +512,12 @@ def _validate_spec(
         indeg = dict.fromkeys(seen_ids, 0)
         adj2: dict[str, list[str]] = {nid: [] for nid in seen_ids}
         for e in edges:
+            # Skip the designated rescue back-edge: counting it would inflate
+            # the loopback target's indegree so it never reaches 0, silently
+            # dropping it and its whole downstream chain from the requires
+            # reachability check below. The cycle itself is permitted (above).
+            if e.get("loop"):
+                continue
             if e.get("to") != "END" and e.get("from") in seen_ids and e.get("to") in seen_ids:
                 adj2[e["from"]].append(e["to"])
                 indeg[e["to"]] += 1
@@ -759,6 +772,14 @@ def build_graph_from_spec(
     for e in edges:
         out_by_src.setdefault(e["from"], []).append(e["to"])
 
+    # Pre-scan for branch edges: a source with a "branch": true out-edge gets
+    # a _goto-aware conditional router (see _branch_router) instead of the
+    # default halt/fan-out routers. Maps source node id -> branch target id.
+    branch_by_src: dict[str, str] = {}
+    for e in edges:
+        if e.get("branch"):
+            branch_by_src[e["from"]] = e["to"]
+
     def _halt_router_single(target: Any) -> Callable[[PipelineState], Any]:
         """Halt-aware router for a single successor."""
 
@@ -789,7 +810,45 @@ def build_graph_from_spec(
         )
         return _route
 
+    def _branch_router(
+        branch_target: Any, default_target: Any,
+    ) -> Callable[[PipelineState], Any]:
+        """Conditional router for a node with a ``branch``-flagged out-edge.
+
+        Priority: ``_halt`` (-> END) > ``_goto == branch_target`` (-> the
+        branch/rescue node) > the default forward target. This is how
+        qa.aggregate routes a deferred-rescue reject to qa.rewrite while a
+        normal approve/exhausted-reject continues down the default edge (or
+        halts).
+        """
+
+        def _route(state: PipelineState) -> Any:
+            if state.get("_halt"):
+                return END
+            if state.get("_goto") == branch_target:
+                return branch_target
+            return default_target
+
+        _route.__name__ = (
+            f"branch_to_{branch_target}_or_"
+            f"{'END' if default_target is END else default_target}"
+        )
+        return _route
+
     for src, dsts in out_by_src.items():
+        # Branch case: a _goto-aware conditional router. Exactly one of this
+        # source's out-edges carries "branch": true; the other (non-branch,
+        # non-loop) edge is the default forward target.
+        if src in branch_by_src:
+            branch_target = _resolve(branch_by_src[src])
+            defaults = [d for d in dsts if d != branch_by_src[src]]
+            default_target = _resolve(defaults[0]) if defaults else END
+            mapping = {branch_target: branch_target, END: END}
+            mapping[default_target] = default_target
+            g.add_conditional_edges(
+                src, _branch_router(branch_target, default_target), mapping,
+            )
+            continue
         resolved = [_resolve(d) for d in dsts]
         # Single-target case: simple halt-aware edge.
         if len(resolved) == 1:
@@ -871,6 +930,7 @@ def _wrap_atom(
     from services.template_runner import NODE_DURATION_SECONDS as _node_duration
     from services.template_runner import (
         TemplateRunRecord,
+        _mark_progress,
         _safe_on_event,
         _services_from_config,
     )
@@ -918,6 +978,13 @@ def _wrap_atom(
         await _safe_on_event(
             on_event, "template.node_started", _progress_payload(task_id),
         )
+        # Per-node progress heartbeat — stamp pipeline_tasks.last_progress_at so
+        # the brain's stuck-flow probe can tell this run is progressing. Atom
+        # nodes have no _mark_stage_column write (that's stage-only), so do it
+        # here. Best-effort: _mark_progress no-ops without a pool and swallows
+        # errors, so it can never break the run.
+        _hb_db = atom_input.get("database_service")
+        await _mark_progress(getattr(_hb_db, "pool", None), task_id)
         try:
             _max_a = retry_policy.max_attempts if retry_policy else 1
             result: dict[str, Any] = {}
@@ -1032,6 +1099,91 @@ def _wrap_atom(
 from services.llm_text import ollama_chat_text as _ollama_chat_text  # noqa: E402
 
 # ---------------------------------------------------------------------------
+# Contract handshake: stamp atom fingerprints, gate drift at load (poindexter#755)
+# ---------------------------------------------------------------------------
+
+
+class GraphContractError(RuntimeError):
+    """A stored graph_def references an atom whose contract has drifted from
+    the live registry (or is unstamped / missing). Raised at load time so a
+    drifted graph fails loud instead of running against the wrong contract
+    (poindexter#755)."""
+
+
+def stamp_graph_def(spec: dict[str, Any]) -> dict[str, Any]:
+    """Return a copy of ``spec`` with each node stamped with the atom's current
+    contract fingerprint (``_contract_fp``) and version (``_atom_version``).
+
+    Raises :class:`GraphContractError` if a node names an atom that is not in
+    the registry — you cannot stamp what you cannot resolve.
+    """
+    out = copy.deepcopy(spec)
+    for node in out.get("nodes", []):
+        atom = node.get("atom")
+        meta = get_atom_meta(atom) if isinstance(atom, str) else None
+        if meta is None:
+            raise GraphContractError(
+                f"FIX: node {node.get('id')!r} names atom {atom!r} which is not "
+                f"in the registry — cannot stamp. Check the atom name."
+            )
+        node["_contract_fp"] = meta.contract_fingerprint()
+        node["_atom_version"] = meta.version
+    return out
+
+
+def assert_graph_def_current(spec: dict[str, Any]) -> None:
+    """Raise :class:`GraphContractError` if any node is unstamped, names a
+    missing atom, or carries a ``_contract_fp`` that no longer matches the
+    registry's current contract for that atom."""
+    drift: list[str] = []
+    for node in spec.get("nodes", []):
+        nid, atom = node.get("id"), node.get("atom")
+        stored = node.get("_contract_fp")
+        if not stored:
+            drift.append(
+                f"node {nid!r} (atom {atom!r}) is unstamped — re-seed this "
+                f"graph_def to record contract fingerprints"
+            )
+            continue
+        meta = get_atom_meta(atom) if isinstance(atom, str) else None
+        if meta is None:
+            drift.append(
+                f"node {nid!r}: atom {atom!r} no longer exists in the registry"
+            )
+            continue
+        current = meta.contract_fingerprint()
+        if current != stored:
+            drift.append(
+                f"node {nid!r}: atom {atom!r} contract drifted "
+                f"(stamped {stored}, current {current})"
+            )
+    if drift:
+        raise GraphContractError(
+            "FIX: stored graph_def is out of date with the atom registry:\n  - "
+            + "\n  - ".join(drift)
+            + "\nRe-seed the affected graph_def (re-run its seeder/migration) so "
+            "the stamps match the current atom contracts."
+        )
+
+
+def graph_signature(spec: dict[str, Any]) -> str:
+    """12-hex digest over node ``(id, _contract_fp)`` pairs + edges — identifies
+    the exact graph a checkpoint was produced under (poindexter#755)."""
+    nodes = sorted(
+        (n.get("id"), n.get("_contract_fp")) for n in spec.get("nodes", [])
+    )
+    edges = sorted(
+        (e.get("from"), e.get("to"))
+        for e in spec.get("edges", [])
+        if isinstance(e, dict)
+    )
+    blob = json.dumps(
+        {"nodes": nodes, "edges": edges}, sort_keys=True, separators=(",", ":")
+    )
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:12]
+
+
+# ---------------------------------------------------------------------------
 # Cache: persist successful compositions as named templates
 # ---------------------------------------------------------------------------
 
@@ -1053,9 +1205,13 @@ async def cache_template(pool: Any, spec: dict[str, Any]) -> str:
     slug = _re.sub(r"[^a-z0-9_]+", "_", raw_name.lower()).strip("_") or "architect_composed"
 
     description = (spec.get("description") or "").strip()
-    payload = json.dumps(spec, default=str)
 
     try:
+        # Stamp contract fingerprints so the load-time gate can detect drift
+        # (poindexter#755). stamp_graph_def raises if a node names an unknown
+        # atom; keeping it inside the try preserves cache_template's
+        # best-effort contract (log and skip, never block architect output).
+        payload = json.dumps(stamp_graph_def(spec), default=str)
         async with pool.acquire() as conn:
             await conn.execute(
                 """
@@ -1082,7 +1238,11 @@ async def cache_template(pool: Any, spec: dict[str, Any]) -> str:
 
 __all__ = [
     "ArchitectResult",
+    "GraphContractError",
+    "assert_graph_def_current",
     "build_graph_from_spec",
     "cache_template",
     "compose",
+    "graph_signature",
+    "stamp_graph_def",
 ]

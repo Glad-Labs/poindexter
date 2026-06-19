@@ -2,6 +2,40 @@
 
 ## Unreleased
 
+## [0.81.0](https://github.com/Glad-Labs/poindexter/compare/v0.80.1...v0.81.0) (2026-06-18)
+
+
+### Features
+
+* **api:** declarative data-plane service + HTTP routes + CLI de-SQL ([#1522](https://github.com/Glad-Labs/poindexter/issues/1522)) ([#1651](https://github.com/Glad-Labs/poindexter/issues/1651))
+* **brand+site:** close type-scale gaps, promote nav/link patterns, wire expressive range ([#1659](https://github.com/Glad-Labs/poindexter/issues/1659))
+* **ci:** adapter-purity guard + bootstrap-allowlist docs ([#1344](https://github.com/Glad-Labs/poindexter/issues/1344), closes epic [#1340](https://github.com/Glad-Labs/poindexter/issues/1340)) ([#1655](https://github.com/Glad-Labs/poindexter/issues/1655))
+* **image:** make image gen prompts + Pexels fallbacks niche-configurable (closes [#219](https://github.com/Glad-Labs/poindexter/issues/219)) ([#1670](https://github.com/Glad-Labs/poindexter/issues/1670))
+* **qa:** bounded 1-shot rewrite/rescue cycle before a salvageable QA reject ([#1674](https://github.com/Glad-Labs/poindexter/issues/1674))
+* **settings:** add lifecycle metadata columns to app_settings (poindexter[#756](https://github.com/Glad-Labs/poindexter/issues/756)) ([#1678](https://github.com/Glad-Labs/poindexter/issues/1678))
+
+
+### Bug Fixes
+
+* **content:** re-point already-linked fabricated citations to corpus URLs (brand-domain subset) ([#1673](https://github.com/Glad-Labs/poindexter/issues/1673))
+* **content:** repair orphaned anchor text when scrubbing fabricated links ([#1671](https://github.com/Glad-Labs/poindexter/issues/1671))
+* **deploy:** deploy-sync waits for a flow gap instead of skipping forever ([#1665](https://github.com/Glad-Labs/poindexter/issues/1665))
+* **deps:** bump cryptography to 49 (Trivy HIGH GHSA-537c-gmf6-5ccf) by retiring atproto/Bluesky ([#1658](https://github.com/Glad-Labs/poindexter/issues/1658))
+* **mcp:** recreate agent_permissions/approval_queue tables; gate fails open on missing table ([#1669](https://github.com/Glad-Labs/poindexter/issues/1669))
+* **obs:** drop GPU SQL alert rules [#13](https://github.com/Glad-Labs/poindexter/issues/13)/[#14](https://github.com/Glad-Labs/poindexter/issues/14), single-source to Prometheus (poindexter[#653](https://github.com/Glad-Labs/poindexter/issues/653)) ([#1675](https://github.com/Glad-Labs/poindexter/issues/1675))
+* **publish:** [#729](https://github.com/Glad-Labs/poindexter/issues/729) gate allows known-but-inactive niches (unblocks dev_diary) ([#1648](https://github.com/Glad-Labs/poindexter/issues/1648))
+* **qa:** exclude advisory rails from gated score; soften validator warning penalty ([#1668](https://github.com/Glad-Labs/poindexter/issues/1668))
+* **research:** ground the writer on real page text, not 100-char snippets ([#1672](https://github.com/Glad-Labs/poindexter/issues/1672))
+* **retention:** consolidate dual retention systems into single source of truth (closes [#699](https://github.com/Glad-Labs/poindexter/issues/699)) ([#1667](https://github.com/Glad-Labs/poindexter/issues/1667))
+* **settings:** prune 10 dead model keys and fix qa vision ollama prefix ([#1666](https://github.com/Glad-Labs/poindexter/issues/1666))
+* **site-config:** share one SiteConfig in the worker so runtime settings reload reaches routes ([#1649](https://github.com/Glad-Labs/poindexter/issues/1649))
+* **types:** reduce mypy strict backlog 1278→282 errors ([#1550](https://github.com/Glad-Labs/poindexter/issues/1550)) ([#1660](https://github.com/Glad-Labs/poindexter/issues/1660))
+* **types:** resolve remaining 282→0 mypy strict errors ([#1550](https://github.com/Glad-Labs/poindexter/issues/1550) part 2) ([#1664](https://github.com/Glad-Labs/poindexter/issues/1664))
+* **voice:** patch module-level VALID_VOICES dict for Kokoro TTS voices ([#1679](https://github.com/Glad-Labs/poindexter/issues/1679))
+* **voice:** separate browser WSS URL from bot internal URL (mixed-content fix) ([#1677](https://github.com/Glad-Labs/poindexter/issues/1677))
+* **writer:** enrich bare canonical_blog prompt to clear assembly QA vetoes ([#1676](https://github.com/Glad-Labs/poindexter/issues/1676))
+* **writer:** stop canonical_blog writer fabricating stats + echoing snippet labels ([#1680](https://github.com/Glad-Labs/poindexter/issues/1680))
+
 ## [0.80.1](https://github.com/Glad-Labs/poindexter/compare/v0.80.0...v0.80.1) (2026-06-16)
 
 

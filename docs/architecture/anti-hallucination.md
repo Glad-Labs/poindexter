@@ -30,6 +30,59 @@ checks) and appends its `ReviewerResult` to the `qa_rail_reviews` state channel.
 on reject. `multi_model_qa.py` stays as the rail library the atoms
 delegate to.
 
+#### The scoring contract: advisory rails inform, they don't gate (2026-06)
+
+`aggregate_rail_reviews` (`modules/content/atoms/_qa_rail_common.py`) folds the
+rail reviews into one decision via two **independent** gates:
+
+1. **Veto** — any _non-advisory_ rail with `approved=False` rejects outright
+   (`vetoed_by`), regardless of score.
+2. **Threshold** — `qa_final_score` = the provider-weighted mean of the
+   _non-advisory_ rail scores; a pass also needs
+   `qa_final_score >= qa_final_score_threshold` (prod `80`).
+
+**Advisory rails (`qa_gates.<rail>.required_to_pass=false`) are excluded from
+both gates** — they cannot veto _and_ their scores no longer feed the weighted
+mean. Previously they were vetoless but still averaged in, so a cluster of
+low-scoring advisory rails (`deepeval_g_eval`, `ragas_eval`,
+`internal_consistency`, all ~65-70) silently dragged otherwise-clean posts under
+the 80 bar and rejected them — the 2026-06 "nothing passes QA" throughput
+incident. The required rails alone (`programmatic_validator`, `llm_critic`,
+`deepeval_brand_fabrication`, `deepeval_faithfulness`) average ~87, comfortably
+clear of 80, so dropping the advisory drag makes the gate reachable _without
+lowering the threshold_. A degenerate all-advisory review set falls back to
+scoring everything, so the score can't collapse to a spurious `0`. Pinned by
+`test_qa_rail_common.py::test_advisory_reviews_excluded_from_score`.
+
+The programmatic validator's warning penalty is gentler and DB-tunable too: each
+non-critical warning shaves `qa_validator_warning_penalty` points (default `5`,
+was a hard-coded `10`) so soft nits nudge the score instead of sinking a clean
+draft (7 warnings → 65, not 30). A _critical_ fabrication still zeroes the score
+and vetoes.
+
+#### The bounded rescue cycle: one rewrite pass before a salvageable reject
+
+Before hard-rejecting, `qa.aggregate` checks whether the reject is _rescuable_
+(`_qa_rail_common.is_rescuable_reject`): a soft LLM-critic veto (every vetoing
+reviewer's `provider ∈ {anthropic, google, ollama}`), or a below-threshold
+score with no hard veto at all (`vetoed_by == []`, `final_score < threshold` —
+exactly the scoring-contract reject described above). A `programmatic_validator`
+veto (fabrication), a gate-provider veto (consistency / vision / web_factcheck /
+url), or a synthetic `missing_required:*` veto is **never** rescuable. On a
+rescuable reject (and while the durable `qa_rewrite_attempts` counter is under
+`app_settings.qa_rewrite_max_attempts`, default 1), `qa.aggregate` defers — it
+emits `_goto="qa_rewrite"` instead of persisting the reject, and the compiler's
+branch router routes to the `qa.rewrite` atom for one targeted revision pass.
+`qa.rewrite` increments the counter and resets the `qa_rail_reviews` channel (a
+`{"__reset__": True}` sentinel honored by the `_merge_rail_reviews` reducer) so
+the re-run scores the revised draft cleanly; a `loop`-flagged back-edge re-runs
+the whole QA block. The counter lives in the LangGraph checkpoint, so the cycle
+is bounded even across a kill-and-resume. Like the `known_wrong_fact` rescue
+below, this only ever PREVENTS a salvageable hard-reject — a fabrication veto
+still halts immediately. Pinned by `test_qa_rail_common.py`
+(`is_rescuable_reject`), `test_qa_rewrite_atom.py`, and
+`test_qa_aggregate_atom.py::TestQaAggregateRescueDispatch`.
+
 The rails call the individual per-rail check methods, **not** the full
 `MultiModelQA.review()` — so the programmatic validator that `review()`
 ran as its first step (Layer 2, below) is no longer co-located in the QA
@@ -64,6 +117,96 @@ corpus"). The fix returns `research_context` in `context_updates`; the
 contract so this can't silently regress. (This is the same channel-dropping
 failure mode the `seo_keywords_list` channel hit — see the PipelineState
 comment in `template_runner.py`.)
+
+#### Grounding the writer: the corpus must carry real source text, not just links
+
+Threading the corpus into state (above) is necessary but not sufficient — the
+corpus also has to _contain_ something worth grounding on.
+`ResearchService.build_context` assembles three source kinds into
+`research_context`: verified reference links, internal post links, and **fresh
+web sources**. The web slice is where the writer gets current, citable
+facts/numbers, so two settings govern how much real text it carries:
+
+- **`research_extract_web_content`** (default `true`) — when on, `_web_search`
+  calls `WebResearcher.search()`, which fetches each DuckDuckGo result and
+  extracts up to `web_research_max_content_chars` (2000) of clean page text via
+  BeautifulSoup. When off, it falls back to `search_simple()` — titles, URLs,
+  and DDG snippets only, **no page text**. Snippet-only grounding starves the
+  writer: the prompt carries a title and a ~100-char teaser per source and zero
+  numbers, so the model fills the gap by inventing them — which `qa.critic` and
+  the `ragas` / `faithfulness` rails then (correctly) flag. This is the
+  fabrication-pressure sibling of the RAG-corpus-pollution failure
+  (`rag_source_filter`): one _starves_ the corpus, the other _poisons_ it; both
+  surface as "QA rejects everything."
+- **`research_web_content_chars_per_source`** (default `600`) — caps how much of
+  each source's extracted text is injected into the generation prompt (~one
+  substantial paragraph × up-to-5 sources ≈ 3 KB), keeping the prompt lean while
+  still handing the writer real sourced material. Tune up for denser grounding,
+  down for tighter token budgets.
+
+`build_context` keeps the one-line DDG snippet **and** appends a bounded
+`Source text:` excerpt per source, so the writer sees a titled, summarised, and
+substantiated source rather than a bare link.
+
+#### Assembling the draft: the canonical_blog writer prompt must carry structure
+
+Good grounding (above) is necessary but not sufficient: a local writer model
+also has to _assemble_ 1,000+ words cleanly. The `canonical_blog` niche writer
+is `atoms.two_pass_writer`, whose draft prompt is
+`atoms.two_pass_writer.generate_with_context`
+(`skills/content/two-pass-writer/SKILL.md`) — **not** the richer
+`blog-generation/SKILL.md` (that's the non-niche `generate_with_ai` path). When
+the niche prompt was bare (topic + angle + snippets, no structure/length/voice
+guidance), the local model rambled: it duplicated whole sections, left
+placeholder scaffolding unresolved, emitted prose citations instead of inline
+links, and overran into a mid-sentence truncation — the `ollama_critic` +
+`programmatic` hard-gate vetoes that reject a draft even when
+`deepeval_faithfulness` scores a perfect 100 (grounding fine, assembly broken;
+glad-labs-stack#1672 follow-up).
+
+The enriched prompt carries the discipline the rails grade against: real `##`
+H2 headings (not bold-text fakes), "cover each point once — no duplication or
+padding, finish on a complete sentence", positive citation ("use the numbers,
+link each inline to its source URL"), and **grounded first person** — "we"/"our"
+is welcome for work that appears in a source, never for invented work. The voice
+change ships with its scorer: `qa_allow_first_person_niches` gains `glad-labs`
+so `quality_scorers`' `first_person_claims` rail stops penalising the
+publisher's real first-hand voice. The `revise_prompt` carries the same
+"return the post exactly once, do not duplicate" guard, and its inline
+`_REVISE_PROMPT_FALLBACK` is pinned byte-for-byte to the skill default by
+`test_two_pass_writer_prompts.py`.
+
+Re-running the enriched prompt end-to-end (task `601283cc`) cleared all four
+assembly vetoes — the draft came back tight (5K chars, no duplication, no
+`[verbatim]` echoes, complete ending) and `ollama_critic` rose 35 → 92 — leaving
+two narrower residuals that the **citation-discipline** follow-up targets. (1)
+The writer invented a statistic ("~25% increase") with no source; the prompt now
+bans it outright — "never invent a statistic, percentage, benchmark, or version
+number; use a figure only when it appears verbatim in a source". (2) The writer
+echoed the internal `[source/ref]` labels its background snippets were _shown_
+in, inline, as pseudo-citations (`[token_efficiency.md feedback_token]`). The
+root cause is the snippet renderer itself, so the fix lives there
+(`ai_content_generator._format_snippet_block`): background notes are now rendered
+as plain `From <source>:` prose with **no inline-bracket template to copy** and
+the `ref` slug dropped (it was the most-echoed token), and the prompt reinforces
+that "the only square brackets in the post are real markdown links — never
+reproduce a background-note label". Both prompt directives are pinned by
+`test_two_pass_writer_skill.py::test_generate_prompt_carries_citation_and_antifabrication_directives`
+and the renderer by its `test_format_snippet_block_*` cases.
+
+The re-run of _that_ fix (task `2b0255ad`) cleared the fabrication veto and
+**passed the gate** (`awaiting_approval`, score 88 — the first canonical*blog
+post through QA in the thread), but the citation behaviour \_mutated* rather than
+resolved: denied the inline `[source/ref]` echo, the writer switched to academic
+footnotes (`[^1]`) plus a bottom reference block of guessed/placeholder URLs
+(`[markaicode.com/...]`, a literal "Placeholder URLs derived from text snippet
+domains" note). The fix is structural — the writer has internal facts with no
+URL and keeps trying to cite them — so the prompt now bans the leaky forms
+outright: no footnote markers, no "Sources/References/Footnotes/Further reading"
+section, no placeholder/guessed URLs. Un-URLed (internal) facts go in plain prose
+with no marker; the pipeline's `resolve_internal_link_placeholders` /
+`internal_link_coherence` stages add the real `/posts/<slug>` links afterward.
+Pinned by `test_generate_prompt_bans_footnotes_and_placeholder_urls`.
 
 #### The draft-presence gate: the writer must produce a non-empty draft
 
@@ -140,9 +283,10 @@ Four additional `MultiModelQA.review()` checks went cold the same way the
 vision gate did — they only ever lived inside the deleted `review()`, so the
 #355 cutover stopped running them on the live path. Each is restored as a thin
 rail atom (between `qa.vision` and `qa.aggregate`), mirroring `qa.vision`'s
-shape, and is **advisory-first**: it scores + feeds the weighted average but
-does not yet veto, to be graduated later via `qa_gates.<gate>.required_to_pass`
-(poindexter#454) once verified live.
+shape, and is **advisory-first**: it scores + surfaces feedback but neither
+vetoes nor feeds the gated score (advisory rails are excluded from the weighted
+mean — see the scoring contract above), to be graduated later via
+`qa_gates.<gate>.required_to_pass` (poindexter#454) once verified live.
 
 - **`qa.topic_delivery`** (`_check_topic_delivery` → reviewer `topic_delivery`,
   `consistency_gate` provider; Glad-Labs/poindexter#658) — the bait-and-switch
@@ -218,6 +362,27 @@ at draft time, the fix is a deterministic lookup, not a guess:
   link. High precision by construction; the inserted links then flow through
   `qa.citations`' dead-link check. Gated by `citation_reconcile_enabled` (default
   on). The pure matching core is `modules/content/atoms/_citation_match.py`.
+  - **Re-point pass (scan-3, same atom).** The writer also fabricates citations
+    the other way: it wraps a brand in a markdown link to that brand's _own_
+    domain but invents the **path** — a 404 the host-only `scrub_fabricated_links`
+    keeps (the host is trusted) and that `qa.citations` then counts dead.
+    `repoint_fabricated_citations` swaps the fabricated href for the corpus
+    source's real URL when, and only when: (1) the link URL's registrable domain
+    is **not** a multi-tenant platform, (2) exactly **one** corpus source sits on
+    that domain (unambiguous target), (3) the link text names that brand by
+    domain handle, and (4) the URL isn't already the corpus URL. The
+    multi-tenant denylist (`DEFAULT_MULTITENANT_HOSTS`, override
+    `citation_repoint_multitenant_hosts`) is load-bearing: on `github.com` /
+    `arxiv.org` / `dev.to` a _different path is different content_ (a different
+    repo/paper/article), so re-pointing there would silently mis-cite — the exact
+    "a wrong auto-link is worse than a missing one" regression this machinery
+    forbids. Gated by `citation_repoint_enabled` (default on). **Scope, measured:**
+    real dead trusted-domain citations are dominated by fabricated links on those
+    multi-tenant platforms _with no corpus source to re-point to_ (e.g. an
+    invented `dev.to/<handle>/<slug>` article); those are out of reach of any
+    deterministic same-domain repair and stay **advisory** under `qa.citations`.
+    The durable lever for them is writer-prompt discipline (cite only
+    corpus-provided URLs), not broader matching here.
 
 - **`qa.unlinked_attribution`** (advisory rail, after `qa.citations`): sees the
   RESIDUAL — attribution subjects that match no corpus source and aren't already
@@ -225,9 +390,9 @@ at draft time, the fix is a deterministic lookup, not a guess:
   repair). It scores that density (gentle penalty, floored) and lists the
   offenders in its feedback (→ `qa_feedback` + the QA Rails dashboard, which
   groups by reviewer dynamically). **Advisory** via
-  `qa_gates.unlinked_attribution.required_to_pass` (seeded `false`) — it nudges
-  the weighted QA mean but never vetoes; graduate it with the poindexter#454
-  lever. Returns nothing when there's no corpus (real-vs-fabricated is then the
+  `qa_gates.unlinked_attribution.required_to_pass` (seeded `false`) — it surfaces
+  feedback but neither vetoes nor feeds the gated score (advisory rails are
+  excluded from the weighted mean); graduate it with the poindexter#454 lever. Returns nothing when there's no corpus (real-vs-fabricated is then the
   deferred grounded-LLM pass's job).
 
 A grounded LLM citation pass is intentionally deferred — measure the

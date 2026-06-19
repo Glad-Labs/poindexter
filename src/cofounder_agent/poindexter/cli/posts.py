@@ -20,6 +20,7 @@ def _run(coro):
     return asyncio.run(coro)
 
 
+from poindexter.cli._aliases import deprecated_alias  # noqa: E402
 from poindexter.cli._bootstrap import resolve_dsn as _gate_dsn  # noqa: E402
 
 
@@ -43,13 +44,12 @@ def _split_csv(raw: str | None) -> list[str]:
 # Canonical media-flavor names that may legitimately appear in
 # ``posts.media_to_generate``. Distinct from the GATE namespace
 # (``MEDIUM_GATE_NAMES`` uses the bare word ``short``) — the generation
-# and backfill code keys off these exact strings:
-# ``services.media_approval_service._VALID_MEDIA``,
-# ``services.jobs.backfill_videos`` (``video``/``video_long``/``video_short``
-# array-overlap filter) and ``services.publish_service`` (``_wants_short``
-# checks ``"video_short"``).
+# and distribution code keys off these exact strings:
+# ``services.media_approval_service._VALID_MEDIA`` and
+# ``services.publish_service`` (``_wants_short`` checks ``"video_short"``).
+# (``video_long`` was collapsed into ``video`` in #1460.)
 CANONICAL_MEDIA_NAMES: tuple[str, ...] = (
-    "podcast", "video", "video_long", "video_short",
+    "podcast", "video", "video_short",
 )
 
 # Operator-friendly aliases → canonical flavor. The ``--media`` help text
@@ -317,8 +317,8 @@ async def _patch_post(post_id: str, updates: dict) -> dict:
         resp = await c.put(f"/api/posts/{post_id}", json=updates)
         # cms_routes uses PATCH but httpx doesn't expose it on our wrapper.
         # Try PATCH via the raw _client if we got method-not-allowed.
-        if resp.status_code == 405 and c._client is not None:
-            resp = await c._client.patch(f"/api/posts/{post_id}", json=updates)
+        if resp.status_code == 405 and c._http is not None:
+            resp = await c._http.patch(f"/api/posts/{post_id}", json=updates)
         return await c.json_or_raise(resp)
 
 
@@ -374,7 +374,11 @@ def posts_retitle(post_id: str, title: str) -> None:
 
 @click.group(
     name="post",
-    help="Per-medium approval-gate workflow (create / approve / reject).",
+    hidden=True,
+    help=(
+        "[DEPRECATED] merged into `poindexter posts` (#1652). Kept as a hidden "
+        "alias for backcompat; use `poindexter posts create`."
+    ),
 )
 def post_group() -> None:
     pass
@@ -402,13 +406,13 @@ def _compute_idempotency_key(
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
 
 
-@post_group.command("create")
+@click.command("create")
 @click.option("--topic", required=True, help="Topic / working title for the post.")
 @click.option(
     "--media",
     default=None,
     help="Comma-separated list of media to generate "
-    "(podcast, video, video_long, video_short; 'short' is accepted as an "
+    "(podcast, video, video_short; 'short' is accepted as an "
     "alias for video_short). Empty/omitted = use default_media_to_generate "
     "from app_settings.",
 )
@@ -589,3 +593,18 @@ def post_create(
         )
     click.echo(f"  slug              {result['slug']}")
     click.echo(f"  media_to_generate {result['media_to_generate'] or '(none)'}")
+
+
+# ---------------------------------------------------------------------------
+# Consolidation (#1652, sibling of epic #1340): merge the singular `post` group
+# into `posts`. `post create` becomes `posts create` (canonical); the `post`
+# group stays hidden with a deprecated `create` alias for backcompat.
+# ---------------------------------------------------------------------------
+
+posts_group.add_command(post_create, name="create")
+post_group.add_command(
+    deprecated_alias(post_create, name="create", new_path="posts create"),
+)
+
+
+__all__ = ["posts_group", "post_group", "post_create"]

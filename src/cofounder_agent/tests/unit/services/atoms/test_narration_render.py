@@ -54,7 +54,7 @@ async def test_appends_cta_and_synthesizes(monkeypatch):
 
     monkeypatch.setattr("services.podcast_service.PodcastService", _PS)
     out = await _narration_render.render_narration(
-        script="Body.", cta_key="media.cta.video",
+        script="Real narration content.", cta_key="media.cta.video",
         site_config=_SC({"media.cta.video": "Like and subscribe."}),
         task_id="t1", key="t1_long",
     )
@@ -99,3 +99,95 @@ async def test_tts_exception_is_failsoft(monkeypatch):
         site_config=_SC({}), task_id="t1", key="t1_long",
     )
     assert out == ""
+
+
+class TestStripScriptLabels:
+    """#media-render-fixes: structural section labels ('Hook', 'Outro',
+    'Segment 2:') are stage directions, not narration — they must never be
+    read aloud. The long video shipped with TTS speaking 'Hook' at the top.
+    """
+
+    def test_drops_label_only_line(self):
+        out = _narration_render._strip_script_labels("Hook\nVRAM is the bottleneck.")
+        assert out == "VRAM is the bottleneck."
+
+    def test_drops_bracketed_opening_hook_line(self):
+        # The real writer output that leaked "Hook" into the long video — a
+        # whole-line bracketed stage direction with a qualifier word.
+        out = _narration_render._strip_script_labels(
+            "[Opening Hook]\nIn today's GPU world, VRAM is everything.",
+        )
+        assert out == "In today's GPU world, VRAM is everything."
+
+    def test_strips_leading_bracket_annotation_prefix(self):
+        # Bracket annotation and prose on the SAME line — drop the bracket,
+        # keep the sentence.
+        out = _narration_render._strip_script_labels(
+            "[Opening Hook] In today's GPU world, VRAM is everything.",
+        )
+        assert out == "In today's GPU world, VRAM is everything."
+
+    def test_drops_qualifier_prefixed_label_line(self):
+        assert _narration_render._strip_script_labels("Opening Hook") == ""
+        assert _narration_render._strip_script_labels("Closing Outro") == ""
+
+    def test_strips_qualifier_prefixed_label_with_separator(self):
+        out = _narration_render._strip_script_labels("Final CTA: Subscribe now.")
+        assert out == "Subscribe now."
+
+    def test_drops_bracketed_non_label_direction(self):
+        # Square-bracket lines are stage directions regardless of content —
+        # "[pause]", "[music swells]" must never be spoken.
+        for raw in ("[pause]", "[music swells]", "[beat]"):
+            assert _narration_render._strip_script_labels(raw) == ""
+
+    def test_strips_label_prefix_keeps_sentence(self):
+        out = _narration_render._strip_script_labels("Hook: VRAM is the bottleneck.")
+        assert out == "VRAM is the bottleneck."
+
+    def test_strips_marked_up_label_line(self):
+        # Markdown emphasis / heading marks around a bare label still drop.
+        for raw in ("**Outro**", "## Intro", "> Narrator:", "[Segment 2]"):
+            assert _narration_render._strip_script_labels(raw) == ""
+
+    def test_strips_numbered_segment_prefix(self):
+        out = _narration_render._strip_script_labels(
+            "Segment 2: Quantization shrinks the weights.",
+        )
+        assert out == "Quantization shrinks the weights."
+
+    def test_preserves_prose_starting_with_label_word(self):
+        # 'Body cameras...' must NOT be mistaken for a 'Body' label — a
+        # label only matches when followed by a separator or alone.
+        text = "Body cameras changed policing forever."
+        assert _narration_render._strip_script_labels(text) == text
+
+    def test_preserves_multi_paragraph_body(self):
+        text = "First real sentence.\n\nSecond real sentence."
+        assert _narration_render._strip_script_labels(text) == text
+
+    @pytest.mark.asyncio
+    async def test_label_stripped_before_synthesis(self, monkeypatch):
+        """End-to-end: a script whose first line is a 'Hook' label gets the
+        label stripped before the text reaches TTS."""
+        seen = {}
+
+        class _PS:
+            def __init__(self, *, site_config):
+                pass
+
+            async def synthesize(self, text, *, key):
+                seen["text"] = text
+                return "/tmp/out.mp3", 5.0
+
+        monkeypatch.setattr("services.podcast_service.PodcastService", _PS)
+        out = await _narration_render.render_narration(
+            script="Hook\nLocal LLMs are eating the cloud's lunch.",
+            cta_key="media.cta.video",
+            site_config=_SC({}),
+            task_id="t1",
+            key="t1_long",
+        )
+        assert out == "/tmp/out.mp3"
+        assert "Hook" not in seen["text"]
+        assert seen["text"].startswith("Local LLMs")

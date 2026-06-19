@@ -146,37 +146,6 @@ _SPOKEN_REPLACEMENTS = [
     ("The following section", "The next section"),
     ("Scroll down", "Keep listening"),
     ("scroll down", "keep listening"),
-    # Words TTS mispronounces
-    ("GitFlow", "git flow"),
-    ("GitHub", "git hub"),
-    ("GitLab", "git lab"),
-    ("DevSecOps", "dev sec ops"),
-    ("DevOps", "dev ops"),
-    ("DevEx", "dev ex"),
-    ("FastAPI", "fast A P I"),
-    ("PostgreSQL", "postgres"),
-    ("MongoDB", "mongo D B"),
-    ("GraphQL", "graph Q L"),
-    ("WebSocket", "web socket"),
-    ("TypeScript", "type script"),
-    ("JavaScript", "java script"),
-    ("Next.js", "next J S"),
-    ("Node.js", "node J S"),
-    ("Vue.js", "view J S"),
-    # Technical abbreviations with punctuation
-    ("CI/CD", "CI CD"),
-    ("I/O", "I O"),
-    ("TCP/IP", "TCP IP"),
-    ("OS/2", "OS 2"),
-    # Common abbreviations
-    ("e.g.", "for example"),
-    ("i.e.", "that is"),
-    ("etc.", "and so on"),
-    ("vs.", "versus"),
-    ("approx.", "approximately"),
-    ("incl.", "including"),
-    ("w/", "with"),
-    ("w/o", "without"),
     # Symbols people don't say
     ("&", "and"),
     ("\u2014", "; "),  # em dash — as pause
@@ -210,72 +179,71 @@ _SPOKEN_REGEX_STATIC = [
     (re.compile(r"\s*\(([^)]{1,50})\)\s*"), r", \1, "),
 ]
 
-# Default acronym-to-plain-English mappings (overridden by DB key: tts_acronym_replacements)
-_DEFAULT_ACRONYM_REPLACEMENTS = {
-    "SOC": "security operations",
-    "CRM": "customer relationship management",
-    "SLA": "service level agreement",
-    "KPI": "key performance indicator",
-    "ROI": "return on investment",
-    "MVP": "minimum viable product",
-    "POC": "proof of concept",
-    "EOL": "end of life",
-}
-
-
 def _get_tts_replacements(*, site_config: "SiteConfig | None" = None) -> list:
-    """Load TTS pronunciation replacements, merging DB overrides with defaults."""
+    """Return structural transforms (always applied) plus DB pronunciation entries.
+
+    Pronunciation opinions (brand names, abbreviations, units) live entirely in the
+    DB under ``tts_pronunciations``.  If that key is empty, only the structural
+    transforms above are applied — no hardcoded pronunciation fallback.
+    Configure via ``poindexter settings set tts_pronunciations '{"GB": "gigabyte"}'``.
+    """
     import json as _json
 
     _sc = _resolve_site_config(site_config)
 
-    # Simple replacements: DB key tts_pronunciations (JSON object: {"written": "spoken"})
     db_pronunciations = _sc.get("tts_pronunciations", "")
-    if db_pronunciations:
-        try:
-            db_map = _json.loads(db_pronunciations)
-            # Merge: DB entries override defaults with same key
-            merged = dict(_SPOKEN_REPLACEMENTS)
-            merged.update(db_map.items())
-            simple = list(merged.items())
-        except (ValueError, TypeError):
-            simple = list(_SPOKEN_REPLACEMENTS)
-    else:
-        simple = list(_SPOKEN_REPLACEMENTS)
+    if not db_pronunciations:
+        return list(_SPOKEN_REPLACEMENTS)
 
-    return simple
+    try:
+        db_map = _json.loads(db_pronunciations)
+    except (ValueError, TypeError):
+        logger.warning("tts_pronunciations is not valid JSON — pronunciation table skipped")
+        return list(_SPOKEN_REPLACEMENTS)
+
+    return list(_SPOKEN_REPLACEMENTS) + list(db_map.items())
 
 
 def _get_acronym_regex(*, site_config: "SiteConfig | None" = None) -> list:
-    """Load acronym replacements from DB, compile to regex list."""
+    """Load acronym replacements from DB only — no hardcoded fallback.
+
+    Returns an empty list when ``tts_acronym_replacements`` is unset or invalid.
+    Configure via ``poindexter settings set tts_acronym_replacements '{"SOC": "security operations"}'``.
+    """
     import json as _json
 
     _sc = _resolve_site_config(site_config)
 
     db_acronyms = _sc.get("tts_acronym_replacements", "")
-    if db_acronyms:
-        try:
-            acronyms = _json.loads(db_acronyms)
-        except (ValueError, TypeError):
-            acronyms = _DEFAULT_ACRONYM_REPLACEMENTS
-    else:
-        acronyms = _DEFAULT_ACRONYM_REPLACEMENTS
+    if not db_acronyms:
+        return []
+
+    try:
+        acronyms = _json.loads(db_acronyms)
+    except (ValueError, TypeError):
+        logger.warning("tts_acronym_replacements is not valid JSON — acronym expansion skipped")
+        return []
 
     return [(re.compile(rf"\b{re.escape(k)}\b"), v) for k, v in acronyms.items()]
 
 
 def _normalize_for_speech(text: str, *, site_config: "SiteConfig | None" = None) -> str:
     """Convert written English conventions to natural spoken form."""
-    # Simple replacements (DB-configurable via tts_pronunciations)
+    # Simple replacements (DB-configurable via tts_pronunciations).
+    # Pure-letter tokens (e.g. "GB", "VRAM", "vs") get \b word boundaries so
+    # they don't fire inside longer words — "GB" must not match inside "RGB".
+    # Entries with punctuation (e.g. "vs.", "e.g.", "->") use plain re.escape.
     for written, spoken in _get_tts_replacements(site_config=site_config):
-        # Case-insensitive replace for pronunciation fixes
-        text = re.sub(re.escape(written), spoken, text, flags=re.IGNORECASE)
+        if re.fullmatch(r'\w+', written):
+            text = re.sub(r'\b' + re.escape(written) + r'\b', spoken, text, flags=re.IGNORECASE)
+        else:
+            text = re.sub(re.escape(written), spoken, text, flags=re.IGNORECASE)
     # Structural regex patterns (static)
     for pattern, replacement in _SPOKEN_REGEX_STATIC:
-        text = pattern.sub(replacement, text)
+        text = pattern.sub(replacement, text)  # type: ignore[call-overload]
     # Acronym replacements (DB-configurable via tts_acronym_replacements)
     for pattern, replacement in _get_acronym_regex(site_config=site_config):
-        text = pattern.sub(replacement, text)
+        text = pattern.sub(replacement, text)  # type: ignore[call-overload]
     # Smart quotes → straight quotes (TTS handles these better)
     text = text.replace("\u201c", '"').replace("\u201d", '"')
     text = text.replace("\u2018", "'").replace("\u2019", "'")
@@ -986,6 +954,15 @@ class PodcastService:
     ) -> EpisodeResult:
         """Generate audio via Speaches/Kokoro TTS with the given voice."""
         from services import tts_service
+
+        # Apply DB-configurable pronunciation fixes at the TTS render boundary
+        # (e.g. VRAM → "Vee RAM"). The structural normalization runs at script
+        # generation (generate_media_scripts); re-applying ONLY the simple
+        # pronunciation map here lets operator-tuned pronunciations reach the
+        # EXISTING script backlog on re-render without regeneration. Idempotent
+        # — the spoken forms never contain their written keys.
+        for written, spoken in _get_tts_replacements(site_config=self._site_config):
+            script = re.sub(re.escape(written), spoken, script, flags=re.IGNORECASE)
 
         audio_bytes = await tts_service.synthesize_speech(
             script,

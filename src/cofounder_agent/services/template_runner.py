@@ -197,6 +197,17 @@ _KNOWN_SERVICE_KEYS: frozenset[str] = frozenset({
     "settings_service",
     "image_style_tracker",
     "site_config",
+    # ``platform`` is content's capability-scoped kernel handle (Seam 1
+    # Wave 3c/3f, Glad-Labs/poindexter#667). It's a live service handle —
+    # never checkpointed data — so register it explicitly: the partition
+    # then threads it to EVERY node via __services__ regardless of whether
+    # the concrete handle (or a None placeholder) happens to round-trip
+    # through ormsgpack. Before this, a real handle reached services only by
+    # the msgpack heuristic while a ``None`` (or any future serializable
+    # handle) routed to the data state — where, being undeclared in
+    # PipelineState, LangGraph silently dropped it, so the image stages'
+    # LLM prompt build fell back to a generic style-only prompt (#667 3f).
+    "platform",
 })
 
 
@@ -355,6 +366,27 @@ async def _emit_progress(
 # ---------------------------------------------------------------------------
 
 
+def _merge_rail_reviews(existing: list, incoming: list) -> list:
+    """Reducer for the ``qa_rail_reviews`` channel.
+
+    Behaves like ``operator.add`` (list concat so parallel rail atoms can
+    each append) EXCEPT it honors a reset sentinel ``{"__reset__": True}``.
+    ``qa.rewrite`` emits the sentinel before the rescue cycle's second QA
+    pass so stale first-pass reviews (which carry the now-addressed veto)
+    don't accumulate and re-reject. When the sentinel is present in
+    ``incoming``, the prior reviews are dropped and only the non-sentinel
+    elements of ``incoming`` survive. Backward-compatible: nothing else
+    emits a dict element with ``__reset__``.
+    """
+    for item in incoming:
+        if isinstance(item, dict) and item.get("__reset__"):
+            return [
+                x for x in incoming
+                if not (isinstance(x, dict) and x.get("__reset__"))
+            ]
+    return list(existing) + list(incoming)
+
+
 class PipelineState(TypedDict, total=False):
     """Permissive state for v1 POC.
 
@@ -370,6 +402,13 @@ class PipelineState(TypedDict, total=False):
     # Always present at task entry:
     task_id: str
     topic: str
+
+    # Graph identity for checkpoint compatibility (poindexter#755). Seeded by
+    # TemplateRunner.run on the graph_def path so a checkpoint records which
+    # graph signature produced it; declared here or LangGraph would drop it on
+    # the graph_def path (undeclared-key lesson). A checkpoint whose stored
+    # value differs from the current graph's is discarded before resume.
+    __graph_signature__: str
 
     # Filled by various stages:
     content: str
@@ -415,11 +454,13 @@ class PipelineState(TypedDict, total=False):
     # state value.
     qa_reviews: Annotated[list, operator.add]
     # qa_rail_reviews (#355 Plan 3): the per-rail ReviewerResult dicts
-    # emitted by the qa.* rail atoms (qa.deepeval / qa.guardrails /
-    # qa.ragas / qa.critic). operator.add so a parallel fan-out of rails
-    # (Plan 4's graph_def) can each append concurrently without
-    # InvalidUpdateError. qa.aggregate reads the merged list.
-    qa_rail_reviews: Annotated[list, operator.add]
+    # emitted by the qa.* rail atoms (qa.deepeval / qa.ragas / qa.critic).
+    # Uses _merge_rail_reviews (not bare operator.add)
+    # so the QA rescue cycle's qa.rewrite atom can emit a {"__reset__": True}
+    # sentinel to clear stale first-pass reviews before the second QA pass.
+    # Parallel rail atoms still append concurrently (the reducer concats when
+    # no sentinel is present). qa.aggregate reads the merged list.
+    qa_rail_reviews: Annotated[list, _merge_rail_reviews]
     # qa_known_wrong_fact_only (#661): qa.programmatic sets this last-value flag
     # when EVERY critical it found is a known_wrong_fact (the stale-regex
     # false-positive on a real post-cutoff product). qa.aggregate reads it +
@@ -428,6 +469,17 @@ class PipelineState(TypedDict, total=False):
     # so it survives the graph_def adapter's last-value channel merge.
     qa_known_wrong_fact_only: bool
     qa_rewrite_attempts: int
+    # qa_best_content / qa_best_score (keep-best regression guard): the
+    # best-scoring draft body + its aggregate score seen so far across the QA
+    # rescue cycle. qa.aggregate updates these last-value channels on each
+    # rescuable-reject DEFER pass; on a terminal REJECT it restores the best
+    # body when the final rescue revision regressed below an earlier draft (a
+    # revision can amplify placeholders and drop the score 52 -> 35). Last-value
+    # channels so they survive qa.rewrite (which doesn't write them) and the
+    # graph_def adapter's state merge — undeclared keys are dropped on the
+    # graph_def path (same lesson as seo_keywords_list / research_context).
+    qa_best_content: str
+    qa_best_score: float
     # preview_token / preview_url (#563): the rendered-preview QA rail
     # (qa.vision) screenshots the post's /preview/{token} page, so it needs a
     # preview_url DURING the qa.* block — which runs BEFORE finalize_task. The
@@ -517,6 +569,12 @@ class PipelineState(TypedDict, total=False):
     # undeclared keys get dropped by LangGraph on the graph_def path).
     _halt: bool
     _halt_reason: str
+    # _goto (QA rescue cycle): qa.aggregate sets this to "qa_rewrite" on a
+    # rescuable reject so build_graph_from_spec's branch router routes to the
+    # qa.rewrite node instead of halting/continuing. Cleared to "" on approve
+    # and on hard reject. Declared as a last-value channel so it survives the
+    # graph_def adapter (undeclared keys are dropped on the graph_def path).
+    _goto: str
     gate_name: str
     awaiting_gate: str
     gate_artifact: dict
@@ -560,10 +618,9 @@ class PipelineState(TypedDict, total=False):
     post_slug: str                   # content.persist_task: URL slug of the published post
     task_metadata: dict              # content.persist_task: snapshot of pipeline_tasks metadata
 
-    # QA aggregate outputs (#753): qa.aggregate / atoms.aggregate_reviews writes these;
-    # qa_final_verdict is the string pass/fail summary read by downstream consumers.
-    qa_final_verdict: str            # qa.aggregate / aggregate_reviews: 'pass' | 'fail' | advisory summary
-    qa_aggregate_issues: list        # atoms.aggregate_reviews: aggregated issue list
+    # QA aggregate output (#753): qa.aggregate writes qa_final_verdict, the
+    # string pass/fail summary read by downstream consumers.
+    qa_final_verdict: str            # qa.aggregate: 'pass' | 'fail' | advisory summary
 
     # Auto-publish gate output (#753): content.evaluate_auto_publish writes this;
     # consumed downstream to decide whether to auto-publish or halt for approval.
@@ -571,13 +628,6 @@ class PipelineState(TypedDict, total=False):
 
     # Media-pipeline outputs (#753): media.persist writes this confirmation flag.
     media_assets_recorded: bool      # media.persist: True = media rows written to DB
-
-    # Programmatic validator outputs (#753): atoms.run_validators writes these;
-    # consumed by qa.aggregate for the hard-gate decision.
-    validator_passed: bool           # run_validators: True = all critical rules passed
-    validator_issues: list           # run_validators: list of ValidationIssue dicts
-    validator_critical_count: int    # run_validators: count of critical-severity issues
-    validator_warning_count: int     # run_validators: count of warning-severity issues
 
     # SEO Harvest Loop Phase 2 (#763): the seo_refresh graph hydrates these
     # from the source posts row + its seo_opportunities row at entry. Declared
@@ -905,12 +955,37 @@ async def _mark_stage_column(pool: Any, task_id: Any, stage_name: str) -> None:
     try:
         async with pool.acquire() as conn:
             await conn.execute(
-                "UPDATE pipeline_tasks SET stage = $1, updated_at = NOW() "
-                "WHERE task_id::text = $2",
+                "UPDATE pipeline_tasks SET stage = $1, updated_at = NOW(), "
+                "last_progress_at = NOW() WHERE task_id::text = $2",
                 stage_name, str(task_id),
             )
     except Exception as exc:  # noqa: BLE001
         logger.debug("template_runner: stage column UPDATE failed: %s", exc)
+
+
+async def _mark_progress(pool: Any, task_id: Any) -> None:
+    """Stamp ``pipeline_tasks.last_progress_at = now()`` for the in-flight task.
+
+    The per-node progress heartbeat the brain's prefect_stuck_flow_probe reads
+    to tell a progressing run from a wedged one. Called on every node start
+    (stage nodes fold this into ``_mark_stage_column``; atom nodes call this
+    directly). Best-effort: a no-op when ``pool``/``task_id`` is missing, and
+    any DB error is swallowed so a heartbeat write can never break the run.
+    """
+    if pool is None or not task_id:
+        return
+    try:
+        async with pool.acquire() as conn:
+            await conn.execute(
+                "UPDATE pipeline_tasks SET last_progress_at = NOW() "
+                "WHERE task_id::text = $1",
+                str(task_id),
+            )
+    except Exception as exc:  # noqa: BLE001
+        # silent-ok: heartbeat write is best-effort — the brain's probe falls
+        # back to the legacy duration threshold when last_progress_at is missing,
+        # and warning-level here would spam once per node on any DB hiccup.
+        logger.debug("template_runner: progress heartbeat UPDATE failed: %s", exc)
 
 
 # ---------------------------------------------------------------------------
@@ -978,6 +1053,43 @@ async def has_resumable_checkpoint(pool: Any, thread_id: str) -> bool:
             thread_id, exc,
         )
         return False
+
+
+async def _discard_thread_checkpoints(pool: Any, thread_id: str) -> int:
+    """Delete LangGraph checkpoint rows for ``thread_id`` (poindexter#755).
+
+    Mirrors ``TasksDatabase._clear_checkpoints_for_threads``: guarded by
+    ``to_regclass`` so it is a safe no-op when the Postgres checkpointer was
+    never initialised. ``thread_id`` is text — never cast to uuid. Returns the
+    number of rows deleted across the three checkpoint tables (0 when skipped).
+    Never raises — checkpoint discard is defense-in-depth, never blocks the run.
+    """
+    if not pool or not thread_id:
+        return 0
+    try:
+        async with pool.acquire() as conn:
+            present = await conn.fetchval(
+                "SELECT to_regclass('public.checkpoints') IS NOT NULL"
+            )
+            if not present:
+                return 0
+            total = 0
+            for tbl in ("checkpoint_writes", "checkpoint_blobs", "checkpoints"):
+                res = await conn.execute(
+                    f"DELETE FROM {tbl} WHERE thread_id = $1::text", str(thread_id)
+                )
+                # asyncpg returns a status tag like "DELETE 2"; take the count
+                # when present without a swallowing try/except.
+                tag = str(res).split()
+                if tag and tag[-1].isdigit():
+                    total += int(tag[-1])
+            return total
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(
+            "[template_runner] _discard_thread_checkpoints(%s) failed: %s",
+            thread_id, exc,
+        )
+        return 0
 
 
 # ---------------------------------------------------------------------------
@@ -1098,10 +1210,38 @@ class TemplateRunner:
         # downstream (partition / checkpointer / compile / ainvoke / outcome)
         # is identical for both paths.
         graph: StateGraph | None = None
+        # Graph signature for checkpoint compatibility (poindexter#755); stays
+        # None on the legacy-factory path (no spec → no signature → no discard).
+        current_graph_sig: str | None = None
         if self._site_config.get_bool("pipeline_use_graph_def", False):
             graph_def = await load_active_graph_def(self._pool, template_slug)
             if graph_def:
-                from services.pipeline_architect import build_graph_from_spec
+                from services.pipeline_architect import (
+                    GraphContractError,
+                    assert_graph_def_current,
+                    build_graph_from_spec,
+                    graph_signature,
+                )
+
+                # poindexter#755 — refuse to run a graph whose atoms have
+                # drifted from the registry it was seeded against. Fail loud +
+                # notify; do NOT degrade to the legacy factory (deleted for
+                # canonical_blog → KeyError would be a silent failure).
+                try:
+                    assert_graph_def_current(graph_def)
+                except GraphContractError as exc:
+                    await _emit_progress(
+                        self._pool,
+                        event_type="template.contract_drift",
+                        payload={"template_slug": template_slug, "error": str(exc)},
+                        notify_operator_message=(
+                            f"⛔ {template_slug}: graph_def contract drift — "
+                            f"refusing to run.\n{exc}"
+                        ),
+                        site_config=self._site_config,
+                        on_event=on_event,
+                    )
+                    raise
                 logger.info(
                     "[template_runner] graph_def path for slug=%r "
                     "(pipeline_use_graph_def on)", template_slug,
@@ -1110,6 +1250,7 @@ class TemplateRunner:
                     graph_def, pool=self._pool, record_sink=records,
                     on_event=on_event,
                 )
+                current_graph_sig = graph_signature(graph_def)
 
         if graph is None:
             factory = TEMPLATES.get(template_slug)
@@ -1189,6 +1330,39 @@ class TemplateRunner:
                         _CONFIG_SERVICES_KEY: services,
                     },
                 }
+                # poindexter#755 — if a durable checkpoint exists for this
+                # thread but was produced under a different graph signature,
+                # discard it so we never resume across a graph change (the
+                # checkpoint-poisoning class). Best-effort: never break the run.
+                if current_graph_sig is not None and checkpointer is not None:
+                    try:
+                        existing = await checkpointer.aget_tuple(config)
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning(
+                            "[template_runner] checkpoint introspection failed "
+                            "for thread %s (%s) — proceeding without the "
+                            "graph-signature check", thread_id, exc,
+                        )
+                        existing = None
+                    if existing is not None:
+                        prev_sig = (
+                            (existing.checkpoint or {})
+                            .get("channel_values", {})
+                            .get("__graph_signature__")
+                        )
+                        if prev_sig is not None and prev_sig != current_graph_sig:
+                            discarded = await _discard_thread_checkpoints(
+                                self._pool, thread_id
+                            )
+                            logger.warning(
+                                "[template_runner] graph signature changed for "
+                                "thread %s (checkpoint %s != current %s) — "
+                                "discarded %d checkpoint row(s), starting fresh "
+                                "(poindexter#755)",
+                                thread_id, prev_sig, current_graph_sig, discarded,
+                            )
+                            resume = False
+                    data_state["__graph_signature__"] = current_graph_sig
                 compiled = graph.compile(checkpointer=checkpointer)
                 # Resume seam (#363): on resume LangGraph loads the durable
                 # checkpoint for thread_id and continues from the paused
@@ -1201,7 +1375,7 @@ class TemplateRunner:
                     Command(resume=resume_value) if resume else data_state
                 )
                 try:
-                    final_state = await compiled.ainvoke(invoke_input, config)
+                    final_state = await compiled.ainvoke(invoke_input, config)  # type: ignore[call-overload]
                 except Exception as exc:
                     return await self._handle_run_exception(
                         exc, template_slug, initial_state, records,

@@ -138,17 +138,13 @@
           {
             "group": "Outbound",
             "pages": [
-              "docs/integrations/outbound_discord_post",
-              "docs/integrations/outbound_telegram_post",
+              "docs/integrations/outbound_apprise",
               "docs/integrations/outbound_vercel_isr"
             ]
           },
           {
             "group": "Publishing",
-            "pages": [
-              "docs/integrations/publishing_bluesky",
-              "docs/integrations/publishing_mastodon"
-            ]
+            "pages": ["docs/integrations/publishing_mastodon"]
           },
           {
             "group": "Taps",

@@ -94,7 +94,7 @@ try:
 
     DIFFUSERS_AVAILABLE = True
 except (ImportError, RuntimeError) as e:
-    StableDiffusionXLPipeline = None
+    StableDiffusionXLPipeline = None  # type: ignore[misc, assignment]
     _import_logger.warning("Diffusers library not available: %s", e)
 
 # Optional optimization packages. find_spec instead of try/import —
@@ -273,9 +273,9 @@ class ImageService:
                 Phase-2e). Resolves the Pexels API key (a secret) and other
                 image-pipeline settings. Callers thread the run-bound
                 instance via ``get_image_service(site_config=...)`` —
-                ``app.state.site_config`` (FastAPI), ``context["site_config"]``
-                (pipeline stages), or ``config["_site_config"]`` (jobs /
-                image-provider plugins).
+                ``app.state.container.site_config`` (FastAPI),
+                ``context["site_config"]`` (pipeline stages), or
+                ``config["_site_config"]`` (jobs / image-provider plugins).
         """
         self._site_config = site_config
 
@@ -286,7 +286,7 @@ class ImageService:
         self.pexels_base_url = self._site_config.get(
             "pexels_api_base", "https://api.pexels.com/v1"
         ).rstrip("/")
-        self.pexels_headers = {"Authorization": self.pexels_api_key} if self.pexels_api_key else {}
+        self.pexels_headers: dict[str, str] = {"Authorization": self.pexels_api_key} if self.pexels_api_key else {}
 
         # Image generation state (lazy-loaded on first generate_image call)
         self._gen_pipe = None  # Active generation pipeline
@@ -758,6 +758,13 @@ class ImageService:
             logger.warning("Pexels API key not configured (checked env + DB)")
             return None
 
+        # Respect image_aspect_ratio setting for niche-appropriate orientation.
+        # Only overrides the default "landscape"; explicit caller-supplied values
+        # are left alone so per-call overrides remain authoritative.
+        _cfg_aspect = self._site_config.get("image_aspect_ratio", "")
+        if _cfg_aspect and orientation == "landscape":
+            orientation = _cfg_aspect
+
         # Build search queries, prioritizing a concept-level query over
         # the raw topic. An LLM preprocessing step converts topics like
         # "DuckDB vs Postgres for analytics" into "data analytics
@@ -792,29 +799,30 @@ class ImageService:
         # alt-text), the raw topic might still hit something.
         search_queries.append(topic)
 
-        # Add concept-based fallbacks (no people)
-        concept_keywords = [
-            "technology",
-            "digital",
-            "abstract",
-            "modern",
-            "innovation",
-            "data",
-            "network",
-            "background",
-            "desktop",
-            "workspace",
-            "object",
-            "product",
-            "design",
-            "pattern",
-            "texture",
-            "nature",
-            "landscape",
-            "environment",
-            "system",
-            "interface",
-        ]
+        # Niche-specific fallback keywords: operator-configurable via
+        # image_pexels_fallback_keywords (comma-separated).  When unset the
+        # default list is used; it's intentionally generic so it doesn't skew
+        # non-tech niches the way the original tech-heavy list did (#219).
+        _fallback_kw_setting = self._site_config.get("image_pexels_fallback_keywords", "")
+        if _fallback_kw_setting:
+            concept_keywords = [
+                kw.strip() for kw in _fallback_kw_setting.split(",") if kw.strip()
+            ]
+        else:
+            concept_keywords = [
+                "abstract",
+                "modern",
+                "background",
+                "workspace",
+                "object",
+                "product",
+                "design",
+                "pattern",
+                "texture",
+                "nature",
+                "landscape",
+                "environment",
+            ]
 
         # Add user keywords but avoid person/people related terms
         if keywords:
@@ -934,7 +942,7 @@ class ImageService:
                 response = await http_client.get(
                     f"{self.pexels_base_url}/search",
                     headers=self.pexels_headers,
-                    params=params,
+                    params=params,  # type: ignore[arg-type]
                     timeout=10.0,
                 )
             else:
@@ -942,7 +950,7 @@ class ImageService:
                     response = await client.get(
                         f"{self.pexels_base_url}/search",
                         headers=self.pexels_headers,
-                        params=params,
+                        params=params,  # type: ignore[arg-type]
                     )
             response.raise_for_status()
             data = response.json()
@@ -1304,6 +1312,6 @@ def get_image_service(site_config: SiteConfig) -> ImageService:
             Phase-2e). Forwarded to ``ImageService.__init__``. Pipeline
             stages pull this from ``context['site_config']``; jobs /
             image-provider plugins from ``config['_site_config']``; routes
-            from ``app.state.site_config``.
+            from ``app.state.container.site_config``.
     """
     return ImageService(site_config=site_config)

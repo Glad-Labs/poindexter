@@ -105,10 +105,8 @@ DEFAULTS: dict[str, str] = {
     # ----- LLM model selection -----
     'default_ollama_model': 'auto',
     'embed_model': 'nomic-embed-text',
-    'embedding_model': '',
     'inline_image_prompt_model': 'llama3:latest',
     'local_llm_api_url': 'http://localhost:11434',
-    'local_llm_model_name': 'auto',
     'model_role_image_decision': 'qwen3:8b',
     'pipeline_architect_timeout_seconds': '120.0',
     # why: VRAM guard against the writer (~20GB) + SDXL (~12GB) overlap
@@ -117,18 +115,29 @@ DEFAULTS: dict[str, str] = {
     # ~3-5s reload tax (see services/llm_providers/ollama_unload.py).
     'pipeline_explicit_writer_unload_before_sdxl': 'true',
     'pipeline_fallback_model': 'ollama/gemma-4-31B-it-qat:latest',
-    'pipeline_writer_model': 'ollama/glm-4.7-5090:latest',
+    # Daily-driver content writer. gemma-4-31B won the 2026-06-18 writer bakeoff
+    # (98/100): it names grounded specifics without the glm writer's [placeholder]
+    # hedging or qwen2.5's stat fabrication, and rarely needs the rescue. The
+    # cross-model rescue reviser is glm (qa_rewrite_model). Operators tune live.
+    'pipeline_writer_model': 'ollama/gemma-4-31B-it-qat:latest',
     # why: asyncio.sleep() after issuing keep_alive=0 so Ollama actually
     # releases VRAM before the inline-image /generate lands. 2s is the
     # sweet spot — long enough for the kernel to free, short enough to
     # stay invisible in pipeline latency.
     'pipeline_writer_unload_grace_seconds': '2',
     'qa_fallback_writer_model': 'ollama/gemma-4-31B-it-qat:latest',
+    # Cross-model rescue reviser. The qa.rewrite step routes here instead of the
+    # writer (pipeline_writer_model). Default glm-4.7: cautious and never
+    # fabricates — the ideal final-pass reviser. Its [placeholder] weakness is a
+    # from-scratch-WRITER failure mode; when revising already-concrete text it
+    # just applies the targeted fix. Cross-model vs the gemma writer so their
+    # biases cancel (#1692 bakeoff). Empty = use the writer model.
+    'qa_rewrite_model': 'ollama/glm-4.7-5090:latest',
     # poindexter#716: vision QA model keys — seeded here so the DB always has
     # a value and code never falls back to a hardcoded literal.  Empty string =
     # operator deliberately cleared the key — the vision check is skipped.
-    'qa_preview_vision_model': 'qwen3-vl:30b',
-    'qa_vision_model': 'qwen3-vl:30b',
+    'qa_preview_vision_model': 'ollama/qwen3-vl:30b',
+    'qa_vision_model': 'ollama/qwen3-vl:30b',
     # why: structured-JSON extraction calls (topic discovery distill +
     # candidate ranking) need a JSON-reliable INSTRUCT model. The writer
     # model (pipeline_writer_model) may be a reasoning model that returns
@@ -188,7 +197,13 @@ DEFAULTS: dict[str, str] = {
     'rag_rerank_enabled': 'false',
     'rag_rerank_model': 'cross-encoder/ms-marco-MiniLM-L-6-v2',
     'rag_rrf_k': '60',
-    'rag_source_filter': '',
+    # CSV of embeddings.source_table values the writer's research RAG may draw
+    # from. MUST default to content-only ('posts'): an empty value means "all
+    # tables", which pulls claude_sessions / brain / audit ops-logs into the
+    # writer's grounding context and leaks meta-commentary + agent instructions
+    # into drafts (2026-06 contamination incident). Operators add more content-
+    # bearing tables (e.g. 'posts,samples') as their corpus grows.
+    'rag_source_filter': 'posts',
     # Minimum acceptable writer-draft length; below this the draft is treated
     # as a generation failure (empty/too-short → status='failed' + finding,
     # not a misleading reviewer_count:0 QA reject). A real canonical_blog post
@@ -199,6 +214,17 @@ DEFAULTS: dict[str, str] = {
     'writer_rag_research_topic_max_sources': '2',
     'writer_rag_two_pass_research_max_sources': '2',
     'writer_rag_two_pass_snippet_limit': '20',
+    # Web-research grounding. When true (default) the writer's research step
+    # FETCHES and extracts real page text from each web source (up to
+    # web_research_max_content_chars) via WebResearcher.search — instead of
+    # just a title + a 100-char DuckDuckGo snippet — so drafts cite sourced
+    # facts/numbers rather than inventing them. Flip false for the cheaper
+    # snippet-only path (search_simple) when fetch latency/bandwidth matters.
+    # research_web_content_chars_per_source caps how much of each source's
+    # extracted text is injected into the generation prompt (token budget;
+    # 600 ≈ one substantial paragraph × up-to-5 sources).
+    'research_extract_web_content': 'true',
+    'research_web_content_chars_per_source': '600',
 
     # ----- Quality assurance pipeline -----
     'qa_accuracy_bad_link_max_penalty': '2.0',
@@ -211,7 +237,7 @@ DEFAULTS: dict[str, str] = {
     'qa_accuracy_good_link_max_bonus': '1.0',
     'qa_accuracy_meta_commentary_max_penalty': '2.0',
     'qa_accuracy_meta_commentary_penalty': '0.5',
-    'qa_allow_first_person_niches': '',
+    'qa_allow_first_person_niches': 'dev_diary,glad-labs',
     'qa_artifact_penalty_max': '20.0',
     'qa_artifact_penalty_per': '5.0',
     'qa_clarity_good_max_wps': '25',
@@ -270,6 +296,10 @@ DEFAULTS: dict[str, str] = {
     'qa_seo_baseline': '6.0',
     'qa_title_originality_enabled': 'true',
     'qa_title_similarity_threshold': '0.6',
+    # Points the programmatic validator shaves per (non-critical) warning when
+    # scoring an otherwise-clean draft. Default 5 (was a hard-coded 10): soft
+    # nits should nudge the score, not sink a clean post under the QA gate.
+    'qa_validator_warning_penalty': '5.0',
     'title_max_length': '90',
     'qa_topic_dedup_hours': '48',
     # Web fact-check rail (qa.web_factcheck) claim-verification heuristics.
@@ -284,6 +314,14 @@ DEFAULTS: dict[str, str] = {
     'qa_web_factcheck_snippet_chars': '500',
     'qa_web_factcheck_min_term_len': '2',
     'qa_web_factcheck_max_claims': '3',
+    # QA rescue cycle: max bounded rewrite passes before a salvageable reject is
+    # hard-rejected. Default 2 = write -> qa -> revise -> qa -> revise (the
+    # one-shot default was 0-for-4 at saving a post). 0 disables; clamped [0,3].
+    # Fabrication/gate/missing_required vetoes are never rescued — only soft
+    # critic vetoes + below-threshold scores. The cycle keeps the best-scoring
+    # draft across passes (qa.aggregate keep-best guard), so a worse revision
+    # never replaces a better earlier draft.
+    'qa_rewrite_max_attempts': '2',
 
     # ----- Topic discovery / dedup / ranking -----
     'niche_batch_expires_days': '7',
@@ -318,7 +356,12 @@ DEFAULTS: dict[str, str] = {
     'content_router_contradiction_revise_max_tokens': '8000',
     'content_router_contradiction_timeout_seconds': '120',
     'content_router_qa_rewrite_max_tokens': '8000',
-    'content_router_qa_rewrite_timeout_seconds': '240',
+    # The qa.rewrite rescue pass is a writer-class full-revision LLM call, so it
+    # gets the same budget as the writer (niche_ollama_chat_timeout_seconds=600).
+    # The inherited 240s default (orphaned from the deleted cross_model_qa) was
+    # too low: under glm<->gemma single-GPU thrash the revise call always timed
+    # out and the rescue (#1674) was silently skipped on salvageable drafts.
+    'content_router_qa_rewrite_timeout_seconds': '600',
     'content_router_seo_title_max_tokens': '4000',
     # Content-validator per-category promotion thresholds. 0 = never promote
     # this warning category to a hard critical (Glad-Labs/poindexter#692):
@@ -345,6 +388,15 @@ DEFAULTS: dict[str, str] = {
     # the URL for, matched against the research corpus by domain handle — free,
     # high-precision, on by default.
     'citation_reconcile_enabled': 'true',
+    # why: re-point pass in the same atom — swaps a writer-fabricated path on a
+    # single-brand corpus domain for that source's real URL (a 404 the trusted-
+    # host scrub keeps) before qa.citations flags it dead. On by default.
+    'citation_repoint_enabled': 'true',
+    # Multi-tenant hosts where "same domain, different path" = DIFFERENT content
+    # (re-pointing would mis-cite), so the re-point pass skips them. Empty =
+    # use the built-in DEFAULT_MULTITENANT_HOSTS denylist; a non-empty CSV
+    # REPLACES it wholesale (mirrors trusted_source_domains' override semantics).
+    'citation_repoint_multitenant_hosts': '',
     # why: advisory rail scoring named-source attributions left unlinked +
     # unmatched against the corpus; on by default, feeds qa_feedback + Grafana.
     'unlinked_attribution_enabled': 'true',
@@ -355,9 +407,38 @@ DEFAULTS: dict[str, str] = {
 
     # ----- Image generation -----
     'enable_sdxl_warmup': '',
-    'image_model': 'sdxl_lightning',
+    # Worker in-process diffusers registry default (services/image_providers).
+    # The live render path is the SDXL HTTP server, which reads the separate
+    # 'image_generation_model' key (seeded in 0000_baseline.seeds.sql); both
+    # point at z_image_turbo as of the 2026-06-19 bake-off. #image-zimage-and-variety.
+    'image_model': 'z_image_turbo',
+    # Operator-supplied negative prompt overrides the built-in default.
+    # Leave empty to keep "text, words, letters, watermark, face, person, ..."
+    # (Ignored by guidance-distilled models like z_image_turbo, which run at
+    # CFG 0 and take no negative prompt.)
     'image_negative_prompt': '',
+    # Style suffix appended to every SDXL prompt — niche brand voice.
+    # Examples: "cyberpunk, neon accents" (tech), "natural light, botanical" (gardening)
+    'image_base_style_prompt': '',
+    # Pexels orientation default for featured + inline images.
+    # Options: landscape (default) | portrait | square
+    'image_aspect_ratio': 'landscape',
+    # Comma-separated fallback keywords for Pexels when the semantic query
+    # returns zero results.  Leave empty to use the built-in generic list.
+    # Example for gardening: "plants, garden, outdoor, nature, floral"
+    'image_pexels_fallback_keywords': '',
     'image_styles': '',
+    # Inline-illustration style pool (JSON array of style strings). Empty =>
+    # the stylized code fallback (modules/content/stages/replace_inline_images.py
+    # INLINE_STYLES). Parallels 'image_styles' for the featured image. Photoreal
+    # styles were dropped from the fallback — low-step SDXL butchers photoreal
+    # detail and the brand is stylized. #image-zimage-and-variety.
+    'inline_image_styles': '',
+    # Cross-post style-dedup window: how many recently-published posts' image
+    # styles to filter out when picking the next featured style
+    # (source_featured_image._load_recent_published_styles). 0 disables the
+    # cross-post filter (in-process per-worker dedup still applies).
+    'image_style_dedup_window': '5',
     # In-process featured-image style-rotation dedup window
     # (services/image_style_rotation.py). `size` caps how many recent picks
     # are remembered; `ttl_seconds` caps how long a pick blocks its own reuse.
@@ -366,10 +447,18 @@ DEFAULTS: dict[str, str] = {
     'image_style_history_size': '10',
     'image_style_history_ttl_seconds': '3600',
     # Per-call HTTP timeout (seconds) for a local image inference server
-    # (SDXL / FLUX `/generate`) to render one image. A render that exceeds
-    # this is abandoned so a hung GPU server can't wedge the pipeline. Was a
-    # hardcoded literal at each provider call site.
+    # (SDXL / FLUX / Z-Image `/generate`) to render one image. A render that
+    # exceeds this is abandoned so a hung GPU server can't wedge the pipeline.
+    # Wired into the featured + inline render calls (was hardcoded 60 there,
+    # which is tight for a cold Z-Image load). #image-zimage-and-variety.
     'image_render_timeout_seconds': '90',
+    # LLM params for the image-PROMPT generation step — the small model that
+    # writes the SDXL prompt from the topic + chosen style (NOT the image
+    # render itself). Externalised so prompt creativity / length / patience are
+    # tunable without a code edit. #image-zimage-and-variety.
+    'image_prompt_temperature': '0.8',
+    'image_prompt_max_tokens': '150',
+    'image_prompt_timeout_seconds': '90',
 
     # ----- Video / podcast / TTS -----
     'audio_gen_engine': '',
@@ -422,10 +511,43 @@ DEFAULTS: dict[str, str] = {
     'podcast_tts_base_url': 'http://speaches:8000/v1',
     'podcast_tts_voice': 'bf_emma',
     'podcast_tts_model': 'speaches-ai/Kokoro-82M-v1.0-ONNX',
-    'podcast_tts_format': 'wav',
+    'podcast_tts_format': 'mp3',
+    # Repair the duration header after Speaches byte-concatenates its internal
+    # segments (else players cut off mid-episode). Fail-soft; needs ffmpeg.
+    'podcast_tts_remux_enabled': 'true',
     'scheduled_publisher_poll_seconds': '60',
-    'tts_acronym_replacements': '',
-    'tts_pronunciations': '',
+    # TTS pronunciation defaults — JSON objects operators can tune via
+    # `poindexter settings set`. The code merges DB values on top of the
+    # hardcoded constants in podcast_service, so DB entries add-to / override
+    # defaults. See skills/content/tts/SKILL.md for format and examples.
+    # NOTE: settings seeding uses ON CONFLICT DO NOTHING, so changing these
+    # values here only affects new installs. Existing installs keep whatever
+    # was seeded first; update via `poindexter settings set` to override.
+    'tts_acronym_replacements': (
+        '{"SOC": "security operations", "CRM": "customer relationship management",'
+        ' "SLA": "service level agreement", "KPI": "key performance indicator",'
+        ' "ROI": "return on investment", "MVP": "minimum viable product",'
+        ' "POC": "proof of concept", "EOL": "end of life"}'
+    ),
+    'tts_pronunciations': (
+        '{"VRAM": "Vee RAM", "SRAM": "Ess RAM", "DRAM": "Dee RAM",'
+        ' "PB": "petabyte", "TB": "terabyte", "GB": "gigabyte",'
+        ' "MB": "megabyte", "KB": "kilobyte",'
+        ' "GHz": "gigahertz", "MHz": "megahertz", "kHz": "kilohertz",'
+        ' "Gbps": "gigabits per second", "Mbps": "megabits per second",'
+        ' "Kbps": "kilobits per second", "fps": "frames per second",'
+        ' "GitFlow": "git flow", "GitHub": "git hub", "GitLab": "git lab",'
+        ' "DevSecOps": "dev sec ops", "DevOps": "dev ops", "DevEx": "dev ex",'
+        ' "FastAPI": "fast A P I", "PostgreSQL": "postgres", "MongoDB": "mongo D B",'
+        ' "GraphQL": "graph Q L", "WebSocket": "web socket",'
+        ' "TypeScript": "type script", "JavaScript": "java script",'
+        ' "Next.js": "next J S", "Node.js": "node J S", "Vue.js": "view J S",'
+        ' "CI/CD": "CI CD", "I/O": "I O", "TCP/IP": "TCP IP", "OS/2": "OS 2",'
+        ' "e.g.": "for example", "i.e.": "that is", "etc.": "and so on",'
+        ' "vs": "versus", "vs.": "versus",'
+        ' "approx.": "approximately", "incl.": "including",'
+        ' "w/": "with", "w/o": "without"}'
+    ),
     # Voice-rotation pool (#689 Plan 7) — DB-configurable override of the
     # podcast_service VOICE_POOL constant. Default-off / empty falls back to
     # the constant (zero behavior change); an operator supplies engine-
@@ -447,6 +569,7 @@ DEFAULTS: dict[str, str] = {
     'voice_agent_llm_model': 'glm-4.7-5090:latest',
     'voice_agent_ollama_url': 'http://localhost:11434/v1',
     'voice_agent_public_join_url': '',
+    'voice_agent_public_livekit_url': '',
     'voice_agent_recall_k': '3',
     'voice_agent_recall_min_similarity': '0.5',
     'voice_agent_room_name': 'poindexter',
@@ -696,6 +819,17 @@ DEFAULTS: dict[str, str] = {
     # backlog symptom of a held concurrency=1 slot.
     'prefect_stuck_flow_queue_depth_threshold': '3',
 
+    # ----- Prefect stuck-flow progress-aware detection -----
+    # Minutes a RUNNING content_generation run may go with NO graph-node
+    # progress (pipeline_tasks.last_progress_at) before the probe treats it as
+    # stuck. Replaces the flat RUNNING-age threshold when a heartbeat exists:
+    # a legit media-heavy run that keeps advancing nodes is never crashed, and
+    # the same signal suppresses the queue-backlog page while the slot-holder
+    # is progressing. Default 20m sits above the longest observed single-node
+    # gap (~13m); tune DOWN as confidence builds. NULL heartbeat (pre-migration
+    # / write never landed) falls back to prefect_stuck_flow_threshold_minutes.
+    'prefect_stuck_flow_progress_stall_minutes': '20',
+
     # ----- Content-flow concurrency cap (Glad-Labs/poindexter#578) -----
     # The native Prefect work-pool concurrency limit caps how many
     # content_generation_flow runs execute simultaneously. Each run loads
@@ -729,9 +863,14 @@ DEFAULTS: dict[str, str] = {
     'dev_diary_auto_publish_min_clean_runs': '3',
     'dev_diary_auto_publish_threshold': '-1',
     # Niche allowlist publish gate (#729). When 'true', publish_service
-    # refuses to publish a task whose niche_slug is not an active niche
-    # (the manual-approve backstop; auto_publish_gate already blocks the
-    # auto path). Set 'false' to disable the gate.
+    # refuses to publish a task whose niche_slug is not a KNOWN niche
+    # (no matching ``niches`` row) or is missing -- the manual-approve
+    # backstop against orphan/garbage niches reaching readers
+    # (auto_publish_gate already blocks the auto path). A known but
+    # discovery-inactive niche (e.g. dev_diary -- website-post only, kept
+    # out of the topic sweep + media backfill) is still publishable;
+    # ``niches.active`` gates discovery/media, not publishability. Set
+    # 'false' to disable the gate entirely.
     'enforce_niche_allowlist': 'true',
 
     # ----- Gitea / external integrations -----
@@ -854,6 +993,99 @@ DEFAULTS: dict[str, str] = {
 }
 
 
+# Per-key lifecycle metadata for high-risk settings (poindexter#756).
+#
+# Keys NOT listed here get NULL for owner/value_type and deprecated=FALSE —
+# the schema defaults are safe.  Add entries incrementally as keys are
+# annotated; there is no requirement that every key in DEFAULTS has an entry.
+#
+# Fields:
+#   owner        (str)  Module/service that is the primary reader.
+#   value_type   (str)  One of: string boolean integer float url model csv
+#                       json duration.  Matches the CHECK constraint on the
+#                       value_type column.
+#   deprecated   (bool) True when the key has been renamed/superseded.
+#                       SiteConfig.get() emits a once-per-boot WARNING.
+#   superseded_by (str) The replacement key to migrate to (with deprecated).
+#
+# seed_all_defaults() applies these on every boot via UPDATE … WHERE … IS
+# DISTINCT FROM so the pass is a no-op on up-to-date deployments.
+METADATA: dict[str, dict[str, str | bool | None]] = {
+    # ----- Cost guard (incident: spend-limit rename fallthrough 2026-05-27) -----
+    'daily_spend_limit_usd': {'owner': 'cost_guard', 'value_type': 'float'},
+    'monthly_spend_limit_usd': {'owner': 'cost_guard', 'value_type': 'float'},
+
+    # ----- LLM model selection (writer-flip = canary per feedback_writer_model_canary) -----
+    'pipeline_writer_model': {'owner': 'content_router', 'value_type': 'model'},
+    'pipeline_fallback_model': {'owner': 'content_router', 'value_type': 'model'},
+    'qa_fallback_writer_model': {'owner': 'multi_model_qa', 'value_type': 'model'},
+    'structured_extraction_model': {'owner': 'content_router', 'value_type': 'model'},
+    'embed_model': {'owner': 'rag_engine', 'value_type': 'model'},
+    'niche_embedding_model': {'owner': 'topic_discovery', 'value_type': 'model'},
+    'qa_vision_model': {'owner': 'multi_model_qa', 'value_type': 'model'},
+    'qa_preview_vision_model': {'owner': 'multi_model_qa', 'value_type': 'model'},
+    'vision_alt_model': {'owner': 'image_service', 'value_type': 'model'},
+    'rag_rerank_model': {'owner': 'rag_engine', 'value_type': 'model'},
+
+    # ----- LLM provider gates (security — paid-API lock) -----
+    'plugin.llm_provider.litellm.allow_paid_base_url': {
+        'owner': 'litellm_provider', 'value_type': 'boolean',
+    },
+    'plugin.llm_provider.openai_compat.allow_paid_base_url': {
+        'owner': 'openai_compat', 'value_type': 'boolean',
+    },
+
+    # ----- QA thresholds -----
+    'qa_pass_threshold': {'owner': 'multi_model_qa', 'value_type': 'float'},
+    'qa_rewrite_max_attempts': {'owner': 'qa_aggregate', 'value_type': 'integer'},
+    'qa_critical_floor': {'owner': 'multi_model_qa', 'value_type': 'float'},
+    'deepeval_enabled': {'owner': 'multi_model_qa', 'value_type': 'boolean'},
+    'guardrails_enabled': {'owner': 'multi_model_qa', 'value_type': 'boolean'},
+    'ragas_enabled': {'owner': 'multi_model_qa', 'value_type': 'boolean'},
+
+    # ----- RAG / retrieval (incident: rag_source_filter empty = corpus pollution 2026-06) -----
+    'rag_source_filter': {'owner': 'rag_engine', 'value_type': 'csv'},
+    'rag_hybrid_enabled': {'owner': 'rag_engine', 'value_type': 'boolean'},
+    'rag_rerank_enabled': {'owner': 'rag_engine', 'value_type': 'boolean'},
+    'rag_engine_enabled': {'owner': 'rag_engine', 'value_type': 'boolean'},
+
+    # ----- Auto-publish gate (incident: niche-leak 2026-05-26) -----
+    'dev_diary_auto_publish_threshold': {'owner': 'auto_publish_gate', 'value_type': 'float'},
+    'dev_diary_auto_publish_dry_run': {'owner': 'auto_publish_gate', 'value_type': 'boolean'},
+    'dev_diary_auto_publish_max_edit_distance': {'owner': 'auto_publish_gate', 'value_type': 'integer'},
+    'dev_diary_auto_publish_min_clean_runs': {'owner': 'auto_publish_gate', 'value_type': 'integer'},
+    'enforce_niche_allowlist': {'owner': 'publish_service', 'value_type': 'boolean'},
+
+    # ----- Pipeline gates -----
+    'pipeline_gate_draft_gate': {'owner': 'template_runner', 'value_type': 'string'},
+    'pipeline_gate_seo_refresh_gate': {'owner': 'seo_refresh', 'value_type': 'boolean'},
+
+    # ----- Media pipeline master switches -----
+    'media_pipeline_trigger_enabled': {'owner': 'dispatch_media_pipeline', 'value_type': 'boolean'},
+    'podcast_pipeline_trigger_enabled': {'owner': 'dispatch_podcast_pipeline', 'value_type': 'boolean'},
+
+    # ----- Content pipeline behaviour -----
+    'content_flow_stale_inprogress_minutes': {'owner': 'content_generation_flow', 'value_type': 'integer'},
+    'template_runner_use_postgres_checkpointer': {'owner': 'template_runner', 'value_type': 'boolean'},
+
+    # ----- Observability -----
+    'enable_tracing': {'owner': 'otel', 'value_type': 'boolean'},
+    'enable_pyroscope': {'owner': 'pyroscope', 'value_type': 'boolean'},
+    'langfuse_tracing_enabled': {'owner': 'prompt_manager', 'value_type': 'boolean'},
+
+    # ----- Brain / migration drift -----
+    'migration_drift_auto_sync_enabled': {'owner': 'brain_migration_drift_probe', 'value_type': 'boolean'},
+    'migration_drift_defer_while_inflight': {'owner': 'brain_migration_drift_probe', 'value_type': 'boolean'},
+
+    # ----- Deprecated keys — emit warning on read (add new ones here) -----
+    # Example pattern (uncomment + fill in when retiring a key):
+    # 'old_key_name': {
+    #     'owner': 'cost_guard', 'value_type': 'float',
+    #     'deprecated': True, 'superseded_by': 'new_key_name',
+    # },
+}
+
+
 async def seed_all_defaults(pool: Any) -> int:
     """Insert every DEFAULTS entry into app_settings, skipping existing rows.
 
@@ -862,6 +1094,11 @@ async def seed_all_defaults(pool: Any) -> int:
 
     Operator-tuned values survive — the ``ON CONFLICT (key) DO NOTHING``
     clause means an existing row is never overwritten by this seeder.
+
+    A second pass writes lifecycle metadata (owner, value_type, deprecated,
+    superseded_by) for keys listed in ``METADATA``.  The UPDATE fires only
+    when at least one column differs from the stored value (``IS DISTINCT
+    FROM``), so it is a no-op on up-to-date deployments.
 
     Args:
         pool: An asyncpg pool. ``DatabaseService`` instances expose this
@@ -899,6 +1136,36 @@ async def seed_all_defaults(pool: Any) -> int:
                     inserted += 1
             except Exception:
                 pass
+
+        # Second pass: write lifecycle metadata where the columns differ.
+        # Skips silently if the lifecycle columns don't exist yet (migration
+        # hasn't run — e.g. fresh-clone worktree with an older schema).
+        try:
+            for key, meta in METADATA.items():
+                await conn.execute(
+                    """
+                    UPDATE app_settings SET
+                        owner       = $2,
+                        value_type  = $3,
+                        deprecated  = $4,
+                        superseded_by = $5
+                    WHERE key = $1
+                      AND (
+                          owner         IS DISTINCT FROM $2
+                       OR value_type    IS DISTINCT FROM $3
+                       OR deprecated    IS DISTINCT FROM $4
+                       OR superseded_by IS DISTINCT FROM $5
+                      )
+                    """,
+                    key,
+                    meta.get('owner'),
+                    meta.get('value_type'),
+                    meta.get('deprecated', False),
+                    meta.get('superseded_by'),
+                )
+        except Exception:  # noqa: silent-ok: lifecycle columns absent (pre-20260618 schema); INSERT pass ran, metadata deferred until migration runs
+            pass
+
     return inserted
 
 

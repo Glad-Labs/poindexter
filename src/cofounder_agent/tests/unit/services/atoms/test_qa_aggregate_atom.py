@@ -31,7 +31,8 @@ class TestQaAggregateAtom:
 
     async def test_reject_halts(self):
         state = {
-            "platform": FakePlatform(),
+            # rescue disabled (max_attempts=0) — this test pins the hard-reject/halt path
+            "platform": FakePlatform(config={"qa_rewrite_max_attempts": "0"}),
             "qa_rail_reviews": [
                 {"reviewer": "ollama_qa", "approved": False, "score": 95.0, "provider": "ollama", "advisory": False},
             ],
@@ -66,7 +67,10 @@ class TestQaAggregateAtom:
         assert out["qa_final_score"] == 90.0
 
     async def test_missing_reviews_key_rejects_at_zero(self):
-        out = await qa_aggregate.run({"platform": FakePlatform()})
+        # rescue disabled (max_attempts=0) — this test pins the hard-reject/halt path
+        out = await qa_aggregate.run(
+            {"platform": FakePlatform(config={"qa_rewrite_max_attempts": "0"})}
+        )
         assert out["qa_final_score"] == 0.0
         assert out["_halt"] is True
 
@@ -172,13 +176,14 @@ class TestQaAggregateParity:
 
     async def test_reject_does_db_writes_and_halts(self, monkeypatch):
         class _FakePipelineDB:
-            def __init__(self, pool): ...
-            async def upsert_version(self, task_id, fields): ...
+            def __init__(self, pool): pass
+            async def upsert_version(self, task_id, fields): pass
 
         monkeypatch.setattr("services.pipeline_db.PipelineDB", _FakePipelineDB)
         db = _DB2()
         state = {
-            "platform": FakePlatform(),
+            # rescue disabled (max_attempts=0) — this test pins the hard-reject/halt path
+            "platform": FakePlatform(config={"qa_rewrite_max_attempts": "0"}),
             "task_id": "task-9",
             "content": "the body",
             "title": "A Title",
@@ -198,7 +203,8 @@ class TestQaAggregateParity:
         assert any("pipeline_gate_history" in sql for sql, _ in db.pool.execs)
 
     async def test_reject_without_db_service_still_halts(self):
-        state = {"platform": FakePlatform(), "task_id": "t",
+        # rescue disabled (max_attempts=0) — this test pins the hard-reject/halt path
+        state = {"platform": FakePlatform(config={"qa_rewrite_max_attempts": "0"}), "task_id": "t",
                  "qa_rail_reviews": [{"reviewer": "x", "approved": False, "score": 10.0, "provider": "ollama", "advisory": False, "feedback": "no"}]}
         out = await qa_aggregate.run(state)  # no database_service
         assert out["_halt"] is True
@@ -284,8 +290,8 @@ class TestQaAggregateBumpsGateCounters:
 
     async def test_reject_also_bumps_counters(self, monkeypatch):
         class _FakePipelineDB:
-            def __init__(self, pool): ...
-            async def upsert_version(self, task_id, fields): ...
+            def __init__(self, pool): pass
+            async def upsert_version(self, task_id, fields): pass
 
         monkeypatch.setattr("services.pipeline_db.PipelineDB", _FakePipelineDB)
         db = _GateDB()
@@ -464,3 +470,378 @@ class TestQaAggregateVacuousPassGuard:
         out = await qa_aggregate.run(state)
         assert out["qa_final_verdict"] == "approve"
         assert "_halt" not in out
+
+
+@pytest.mark.unit
+class TestQaAggregateRescueDispatch:
+    """QA rescue cycle: a rescuable reject defers to qa.rewrite (emits _goto,
+    no _halt, no DB persist) while attempts remain; a non-rescuable or
+    exhausted reject hard-rejects as before."""
+
+    def _critic_reject_state(self, **extra):
+        # ollama_critic (provider ollama) fails non-advisory, score below 70.
+        state = {
+            "platform": FakePlatform(),  # default max_attempts -> 2 (rescue on)
+            "task_id": "task-r",
+            "content": "the body",
+            "title": "T",
+            "qa_rail_reviews": [
+                {"reviewer": "ollama_critic", "approved": False, "score": 55.0,
+                 "provider": "ollama", "advisory": False, "feedback": "weak intro"},
+            ],
+        }
+        state.update(extra)
+        return state
+
+    async def test_critic_veto_defers_to_rewrite(self):
+        out = await qa_aggregate.run(self._critic_reject_state())
+        assert out["_goto"] == "qa_rewrite"
+        assert "_halt" not in out
+        assert "status" not in out           # no reject persistence
+        # The attempt counter is passed through unchanged (qa.rewrite bumps it).
+        assert out["qa_rewrite_attempts"] == 0
+
+    async def test_rescue_dispatch_does_no_db_writes(self, monkeypatch):
+        # persist_qa_reject must NOT be called on a deferred rescue.
+        called = {"persist": False}
+
+        async def _spy_persist(*a, **kw):
+            called["persist"] = True
+
+        monkeypatch.setattr(
+            "modules.content.atoms._qa_persist.persist_qa_reject", _spy_persist,
+        )
+        out = await qa_aggregate.run(self._critic_reject_state())
+        assert out["_goto"] == "qa_rewrite"
+        assert called["persist"] is False
+
+    async def test_rescue_dispatch_omits_qa_reviews(self):
+        # qa_reviews uses operator.add; emitting it on the deferred pass would
+        # concat stale+fresh on the terminal pass. The rescue path must omit it.
+        out = await qa_aggregate.run(self._critic_reject_state())
+        assert "qa_reviews" not in out
+
+    async def test_rescue_emits_qa_rescue_scheduled_audit(self):
+        fake = FakePlatform()
+        state = self._critic_reject_state(platform=fake)
+        await qa_aggregate.run(state)
+        events = [w for w in fake.audit.writes_bg if w["event_type"] == "qa_rescue_scheduled"]
+        assert len(events) == 1
+        assert events[0]["details"]["attempt"] == 1
+        # The terminal qa_pass_completed is NOT emitted on a deferred rescue.
+        passes = [w for w in fake.audit.writes_bg if w["event_type"] == "qa_pass_completed"]
+        assert passes == []
+
+    async def test_score_threshold_reject_defers(self):
+        # Critic APPROVED, but the weighted score (62) is below the 70 floor.
+        state = {
+            "platform": FakePlatform(),
+            "task_id": "task-s",
+            "content": "body", "title": "T",
+            "qa_rail_reviews": [
+                {"reviewer": "ollama_critic", "approved": True, "score": 62.0,
+                 "provider": "ollama", "advisory": False, "feedback": "ok-ish"},
+            ],
+        }
+        out = await qa_aggregate.run(state)
+        assert out["qa_final_verdict"] == "reject"
+        assert out["_goto"] == "qa_rewrite"
+        assert "_halt" not in out
+
+    async def test_exhausted_attempts_hard_rejects(self, monkeypatch):
+        # attempts already == max: no more rescue → hard reject + halt + persist.
+        # Pin max_attempts=1 so attempts=1 is exhausted regardless of the global
+        # default (which is now 2, #1692 follow-up).
+        class _FakePipelineDB:
+            def __init__(self, pool): pass
+            async def upsert_version(self, task_id, fields): pass
+
+        monkeypatch.setattr("services.pipeline_db.PipelineDB", _FakePipelineDB)
+        db = _DB2()
+        state = self._critic_reject_state(
+            platform=FakePlatform(config={"qa_rewrite_max_attempts": "1"}),
+            qa_rewrite_attempts=1, database_service=db, models_used_by_phase={},
+        )
+        out = await qa_aggregate.run(state)
+        assert out["qa_final_verdict"] == "reject"
+        assert out["_halt"] is True
+        assert out["_goto"] == ""
+        assert out["status"] == "rejected"
+        assert db.update_task_calls[0][1]["status"] == "rejected"
+
+    async def test_fabrication_veto_never_rescues(self, monkeypatch):
+        # programmatic_validator veto (fabrication) is NON-rescuable even with
+        # attempts available → hard reject immediately, no _goto to rewrite.
+        class _FakePipelineDB:
+            def __init__(self, pool): pass
+            async def upsert_version(self, task_id, fields): pass
+
+        monkeypatch.setattr("services.pipeline_db.PipelineDB", _FakePipelineDB)
+        db = _DB2()
+        state = {
+            "platform": FakePlatform(),       # rescue ON (max 1)
+            "task_id": "task-fab",
+            "content": "body", "title": "T",
+            "models_used_by_phase": {},
+            "database_service": db,
+            "qa_rail_reviews": [
+                {"reviewer": "programmatic_validator", "approved": False, "score": 0.0,
+                 "provider": "programmatic", "advisory": False, "feedback": "fake_person"},
+            ],
+        }
+        out = await qa_aggregate.run(state)
+        assert out["qa_final_verdict"] == "reject"
+        assert out["_halt"] is True
+        assert out["_goto"] == ""
+        assert out.get("status") == "rejected"
+
+    async def test_approve_clears_goto(self):
+        state = {
+            "platform": FakePlatform(),
+            "qa_rail_reviews": [
+                {"reviewer": "ollama_critic", "approved": True, "score": 90.0,
+                 "provider": "ollama", "advisory": False, "feedback": "great"},
+            ],
+        }
+        out = await qa_aggregate.run(state)
+        assert out["qa_final_verdict"] == "approve"
+        assert out["_goto"] == ""
+        assert "_halt" not in out
+
+
+@pytest.mark.unit
+class TestQaAggregateMaxAttemptsDefault:
+    """#1692 follow-up: the default qa_rewrite_max_attempts is now 2, so the
+    rescue cycle can do write -> qa -> revise -> qa -> revise before hard-reject.
+    Pins the new default via the no-explicit-config FakePlatform path."""
+
+    def _critic_reject_state(self, **extra):
+        state = {
+            "platform": FakePlatform(),  # no qa_rewrite_max_attempts -> default
+            "task_id": "task-ma",
+            "content": "the body",
+            "title": "T",
+            "qa_rail_reviews": [
+                {"reviewer": "ollama_critic", "approved": False, "score": 55.0,
+                 "provider": "ollama", "advisory": False, "feedback": "weak"},
+            ],
+        }
+        state.update(extra)
+        return state
+
+    async def test_default_allows_second_revision_pass(self):
+        # attempts=1 would have hard-rejected under the old default of 1; under
+        # the new default of 2 it still DEFERS for a second revision.
+        out = await qa_aggregate.run(self._critic_reject_state(qa_rewrite_attempts=1))
+        assert out["_goto"] == "qa_rewrite"
+        assert "_halt" not in out
+
+    async def test_default_exhausts_at_two(self, monkeypatch):
+        # attempts=2 == default max -> terminal hard reject (no third pass).
+        class _FakePipelineDB:
+            def __init__(self, pool): pass
+            async def upsert_version(self, task_id, fields): pass
+
+        monkeypatch.setattr("services.pipeline_db.PipelineDB", _FakePipelineDB)
+        db = _DB2()
+        out = await qa_aggregate.run(self._critic_reject_state(
+            qa_rewrite_attempts=2, database_service=db, models_used_by_phase={},
+        ))
+        assert out["qa_final_verdict"] == "reject"
+        assert out["_halt"] is True
+        assert out["_goto"] == ""
+
+
+@pytest.mark.unit
+class TestQaAggregateKeepBest:
+    """Keep-best regression guard (#1692 follow-up): a rescue revision can score
+    LOWER than the draft it replaced (observed: placeholders amplified, critic
+    score 52 -> 35). qa.aggregate tracks the best-scoring body across the rescue
+    cycle in the qa_best_content / qa_best_score channels and, on a terminal
+    REJECT, retains the higher-scoring draft. On APPROVE the revision always
+    wins (it cleared the gate the earlier drafts failed)."""
+
+    async def test_defer_stashes_running_best_first_pass(self):
+        # First rescuable-reject defer: the current draft + its score become the
+        # running best carried forward for the next pass.
+        state = {
+            "platform": FakePlatform(),
+            "task_id": "task-kb1",
+            "content": "draft v0",
+            "title": "T",
+            "qa_rewrite_attempts": 0,
+            "qa_rail_reviews": [
+                {"reviewer": "ollama_critic", "approved": False, "score": 50.0,
+                 "provider": "ollama", "advisory": False, "feedback": "weak"},
+            ],
+        }
+        out = await qa_aggregate.run(state)
+        assert out["_goto"] == "qa_rewrite"
+        assert out["qa_best_content"] == "draft v0"
+        assert out["qa_best_score"] == 50.0
+
+    async def test_defer_keeps_prior_higher_stash(self):
+        # Second defer: the current revision (40) scored BELOW the stashed
+        # earlier draft (55) -> the running best stays the earlier, higher draft.
+        state = {
+            "platform": FakePlatform(),
+            "task_id": "task-kb2",
+            "content": "draft v1 (worse)",
+            "title": "T",
+            "qa_rewrite_attempts": 1,            # 1 < default max 2 -> still defers
+            "qa_best_content": "draft v0 (better)",
+            "qa_best_score": 55.0,
+            "qa_rail_reviews": [
+                {"reviewer": "ollama_critic", "approved": False, "score": 40.0,
+                 "provider": "ollama", "advisory": False, "feedback": "worse"},
+            ],
+        }
+        out = await qa_aggregate.run(state)
+        assert out["_goto"] == "qa_rewrite"
+        assert out["qa_best_content"] == "draft v0 (better)"
+        assert out["qa_best_score"] == 55.0
+
+    async def test_defer_adopts_improved_current_as_best(self):
+        # Second defer where the revision (60) IMPROVED over the stash (52) but is
+        # still a reject -> the running best advances to the current draft.
+        state = {
+            "platform": FakePlatform(),
+            "task_id": "task-kb3",
+            "content": "draft v1 (better)",
+            "title": "T",
+            "qa_rewrite_attempts": 1,
+            "qa_best_content": "draft v0",
+            "qa_best_score": 52.0,
+            "qa_rail_reviews": [
+                # critic approves but weighted score 60 < 70 threshold -> reject.
+                {"reviewer": "ollama_critic", "approved": True, "score": 60.0,
+                 "provider": "ollama", "advisory": False, "feedback": "closer"},
+            ],
+        }
+        out = await qa_aggregate.run(state)
+        assert out["_goto"] == "qa_rewrite"
+        assert out["qa_best_content"] == "draft v1 (better)"
+        assert out["qa_best_score"] == 60.0
+
+    async def test_terminal_reject_restores_higher_scoring_earlier_draft(self, monkeypatch):
+        # The exhausting revision (35) regressed below the stashed earlier draft
+        # (52) -> keep-best restores the earlier body + score for persistence.
+        captured = {}
+
+        class _FakePipelineDB:
+            def __init__(self, pool): pass
+            async def upsert_version(self, task_id, fields):
+                captured["version"] = fields
+
+        monkeypatch.setattr("services.pipeline_db.PipelineDB", _FakePipelineDB)
+        db = _DB2()
+        state = {
+            "platform": FakePlatform(config={"qa_rewrite_max_attempts": "1"}),
+            "task_id": "task-kb4",
+            "content": "regressed revision body",      # the worse final revision
+            "title": "T",
+            "models_used_by_phase": {},
+            "database_service": db,
+            "qa_rewrite_attempts": 1,                  # == max -> terminal
+            "qa_best_content": "original better body",
+            "qa_best_score": 52.0,
+            "qa_rail_reviews": [
+                {"reviewer": "ollama_critic", "approved": False, "score": 35.0,
+                 "provider": "ollama", "advisory": False, "feedback": "now worse"},
+            ],
+        }
+        out = await qa_aggregate.run(state)
+        assert out["qa_final_verdict"] == "reject"
+        assert out["_halt"] is True
+        # Higher-scoring earlier draft retained — not the regression.
+        assert out["content"] == "original better body"
+        assert out["qa_final_score"] == 52.0
+        assert out["quality_score"] == 52.0
+        # ...and that is what lands in pipeline_versions + pipeline_tasks.
+        assert captured["version"]["content"] == "original better body"
+        assert db.update_task_calls[0][1]["quality_score"] == 52.0
+
+    async def test_terminal_reject_keeps_improved_revision(self, monkeypatch):
+        # The final revision (60) beat the stash (52) but is still below the 70
+        # threshold -> reject, and the improved revision is kept (no restore).
+        captured = {}
+
+        class _FakePipelineDB:
+            def __init__(self, pool): pass
+            async def upsert_version(self, task_id, fields):
+                captured["version"] = fields
+
+        monkeypatch.setattr("services.pipeline_db.PipelineDB", _FakePipelineDB)
+        db = _DB2()
+        state = {
+            "platform": FakePlatform(config={"qa_rewrite_max_attempts": "1"}),
+            "task_id": "task-kb5",
+            "content": "improved revision body",
+            "title": "T",
+            "models_used_by_phase": {},
+            "database_service": db,
+            "qa_rewrite_attempts": 1,
+            "qa_best_content": "older worse body",
+            "qa_best_score": 52.0,
+            "qa_rail_reviews": [
+                {"reviewer": "ollama_critic", "approved": True, "score": 60.0,
+                 "provider": "ollama", "advisory": False, "feedback": "better but low"},
+            ],
+        }
+        out = await qa_aggregate.run(state)
+        assert out["qa_final_verdict"] == "reject"
+        assert out["_halt"] is True
+        # No restore: the higher-scoring current revision stays.
+        assert "content" not in out
+        assert out["qa_final_score"] == 60.0
+        assert captured["version"]["content"] == "improved revision body"
+
+    async def test_approve_never_restores_vetoed_higher_scoring_draft(self):
+        # The pre-rescue draft scored 90 but was critic-VETOED (rescuable). The
+        # revision scores 75 and the critic now approves -> APPROVE. The approved
+        # (lower-scoring) body must win; a vetoed draft is never published just
+        # because its weighted score was higher.
+        state = {
+            "platform": FakePlatform(),
+            "task_id": "task-kb6",
+            "content": "approved revision body",
+            "qa_rewrite_attempts": 1,
+            "qa_best_content": "vetoed original body",
+            "qa_best_score": 90.0,
+            "qa_rail_reviews": [
+                {"reviewer": "ollama_critic", "approved": True, "score": 75.0,
+                 "provider": "ollama", "advisory": False, "feedback": "good now"},
+            ],
+        }
+        out = await qa_aggregate.run(state)
+        assert out["qa_final_verdict"] == "approve"
+        assert "_halt" not in out
+        assert "content" not in out          # revision body left untouched in state
+        assert out["quality_score"] == 75.0  # not the vetoed draft's 90
+
+    async def test_first_pass_hard_reject_does_not_restore(self, monkeypatch):
+        # A non-rescuable first-pass reject (no prior stash) must behave exactly
+        # as before keep-best: persist the current body, no spurious content key.
+        class _FakePipelineDB:
+            def __init__(self, pool): pass
+            async def upsert_version(self, task_id, fields): pass
+
+        monkeypatch.setattr("services.pipeline_db.PipelineDB", _FakePipelineDB)
+        db = _DB2()
+        state = {
+            "platform": FakePlatform(config={"qa_rewrite_max_attempts": "0"}),
+            "task_id": "task-kb7",
+            "content": "the only body",
+            "title": "T",
+            "models_used_by_phase": {},
+            "database_service": db,
+            "qa_rail_reviews": [
+                {"reviewer": "programmatic_validator", "approved": False, "score": 0.0,
+                 "provider": "programmatic", "advisory": False, "feedback": "fake_person"},
+            ],
+        }
+        out = await qa_aggregate.run(state)
+        assert out["qa_final_verdict"] == "reject"
+        assert out["_halt"] is True
+        assert "content" not in out
+        assert db.update_task_calls[0][1]["status"] == "rejected"
