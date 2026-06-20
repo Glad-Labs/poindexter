@@ -38,10 +38,11 @@ class TestRenderOneShot:
 
     @pytest.mark.asyncio
     async def test_sdxl_kenburns_calls_sdxl_with_correct_body(self, tmp_path):
-        """The SDXL render must POST {'prompt': ..., 'negative_prompt': ...,
-        'steps': 4, 'guidance_scale': 1.0} to ``/generate`` — this is the
-        correct SDXL server shape (Wan21's wrong-body 422 issue should
-        never resurface here)."""
+        """The SDXL render must POST {'prompt': ..., 'negative_prompt': ...}
+        to ``/generate`` and OMIT steps / guidance_scale so the server's
+        per-model registry drives them (z_image_turbo wants 9 / CFG0;
+        hardcoding SDXL-Turbo's 4 / 1.0 blew the render past the timeout).
+        Wan21's wrong-body 422 issue should never resurface here."""
         shot = Shot(
             idx=0,
             duration_s=5.0,
@@ -89,6 +90,52 @@ class TestRenderOneShot:
         assert "image_paths" not in body
         assert "audio_path" not in body
         assert "ken_burns" not in body
+        # Params omitted — server's per-model registry drives them (z_image_turbo).
+        assert "steps" not in body
+        assert "guidance_scale" not in body
+
+    @pytest.mark.asyncio
+    async def test_sdxl_render_timeout_comes_from_site_config(self, tmp_path):
+        """The SDXL render timeout is read from image_render_timeout_seconds so a
+        cold Z-Image load (~133s) survives — not a hardcoded 60s cap."""
+        from services.site_config import SiteConfig
+
+        shot = Shot(
+            idx=0,
+            duration_s=5.0,
+            intent="opening shot",
+            source="sdxl_kenburns",
+            prompt="a clean modern desk",
+            kenburns_zoom=(1.0, 1.2),
+            narration_offset_s=0.0,
+        )
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_resp.headers = {"content-type": "image/png"}
+        mock_resp.content = b"fake-png-bytes"
+        mock_client = AsyncMock()
+        mock_client.__aenter__ = AsyncMock(return_value=mock_client)
+        mock_client.__aexit__ = AsyncMock(return_value=False)
+        mock_client.post = AsyncMock(return_value=mock_resp)
+
+        captured: dict = {}
+
+        def _factory(*args, **kwargs):
+            captured["timeout"] = kwargs.get("timeout")
+            return mock_client
+
+        sc = SiteConfig(initial_config={"image_render_timeout_seconds": "234"})
+        await _render_one_shot(
+            shot,
+            prior_clip=None,
+            work_dir=tmp_path,
+            sdxl_url="http://sdxl:9836",
+            site_config=sc,
+            http_client_factory=_factory,
+        )
+        # httpx.Timeout(read) reflects the configured value, not the 60s default.
+        assert captured["timeout"] is not None
+        assert captured["timeout"].read == 234.0
 
     @pytest.mark.asyncio
     async def test_wan21_calls_provider_with_prompt_only(self, tmp_path):
@@ -784,3 +831,250 @@ class TestPexelsSource:
         assert result.success is True
         assert captured["api_key"] == "SEKRIT"
         assert captured["orientation"] == "portrait"  # 9:16 → portrait
+
+
+class _QASC:
+    """site_config stub for the render-check loop tests.
+
+    Sync ``.get`` for the ``video_shot_qa_*`` tunables + ``qa_vision_model``,
+    async ``.get_secret`` for the pexels key ``render_shot_list`` fetches.
+    """
+
+    def __init__(self, **over):
+        self._cfg = {
+            "video_shot_qa_enabled": "true",
+            "video_shot_qa_threshold": "60",
+            "video_shot_qa_max_retries": "2",
+            "qa_vision_model": "qwen3-vl:30b",
+        }
+        self._cfg.update(over)
+
+    def get(self, k, d=None):
+        return self._cfg.get(k, d)
+
+    def get_int(self, k, d=0):
+        try:
+            return int(self._cfg.get(k, d))
+        except (TypeError, ValueError):
+            return d
+
+    async def get_secret(self, k, d=None):
+        return d
+
+
+class TestRenderCheckLoop:
+    """Per-shot vision-QA verify-and-repair loop (video-quality Piece 2, §3.2)."""
+
+    def _sdxl_factory(self):
+        resp = MagicMock()
+        resp.status_code = 200
+        resp.headers = {"content-type": "image/png"}
+        resp.content = b"fake-png-bytes"
+        client = AsyncMock()
+        client.__aenter__ = AsyncMock(return_value=client)
+        client.__aexit__ = AsyncMock(return_value=False)
+        client.post = AsyncMock(return_value=resp)
+        return lambda *a, **k: client
+
+    def _mock_compositor(self):
+        class _C:
+            def __init__(self, site_config=None):
+                pass
+
+            async def compose(self, request, **kw):
+                with open(request.output_path, "wb") as f:
+                    f.write(b"mp4")
+                return MagicMock(
+                    success=True, output_path=request.output_path,
+                    file_size_bytes=3, duration_s=request.scenes[0].duration_s,
+                )
+        return _C
+
+    @pytest.mark.asyncio
+    async def test_accept_above_threshold_no_regen(self, tmp_path):
+        import services.video_renderers.shot_list_renderer as mod
+        from services.video_renderers.shot_vision_qa import ShotQAResult
+        shots = [Shot(idx=0, duration_s=3.0, intent="open", source="sdxl",
+                      prompt="a cyan abstract circuit", narration_offset_s=0.0)]
+        scorer = AsyncMock(return_value=ShotQAResult(score=90.0, reason="great"))
+        with patch.object(mod, "score_shot_frame", scorer), \
+             patch("services.media_compositors.ffmpeg_local.FFmpegLocalCompositor",
+                   self._mock_compositor()):
+            result = await render_shot_list(
+                post_id="p", shot_list=_build_shot_list(shots),
+                audio_path=str(tmp_path / "a.mp3"), output_path=str(tmp_path / "o.mp4"),
+                sdxl_url="http://sdxl:9836", site_config=_QASC(),
+                http_client_factory=self._sdxl_factory())
+        assert result.success is True
+        assert scorer.await_count == 1  # scored once, accepted, no regen
+
+    @pytest.mark.asyncio
+    async def test_regenerate_then_fallback_emits_finding(self, tmp_path):
+        import services.video_renderers.shot_list_renderer as mod
+        from services.video_renderers.shot_vision_qa import ShotQAResult
+        shots = [Shot(idx=0, duration_s=3.0, intent="open", source="sdxl",
+                      prompt="cyan grid", narration_offset_s=0.0),
+                 Shot(idx=1, duration_s=3.0, intent="beat", source="sdxl",
+                      prompt="teal mesh", narration_offset_s=3.0)]
+        # shot 0 passes (90, gives a prior clip); shot 1 fails every attempt.
+        scorer = AsyncMock(side_effect=[ShotQAResult(90.0), ShotQAResult(20.0),
+                                        ShotQAResult(25.0), ShotQAResult(30.0)])
+        findings = []
+        with patch.object(mod, "score_shot_frame", scorer), \
+             patch.object(mod, "emit_finding", lambda **kw: findings.append(kw)), \
+             patch("services.media_compositors.ffmpeg_local.FFmpegLocalCompositor",
+                   self._mock_compositor()):
+            result = await render_shot_list(
+                post_id="p", shot_list=_build_shot_list(shots),
+                audio_path=str(tmp_path / "a.mp3"), output_path=str(tmp_path / "o.mp4"),
+                sdxl_url="http://sdxl:9836", site_config=_QASC(),
+                http_client_factory=self._sdxl_factory())
+        assert result.success is True
+        # shot 0: 1 score; shot 1: 1 initial + 2 regens = 3 → 4 total.
+        assert scorer.await_count == 4
+        assert any(f["kind"] == "shot_quality_fallback" for f in findings)
+
+    @pytest.mark.asyncio
+    async def test_qa_disabled_when_site_config_none(self, tmp_path):
+        """site_config=None ⇒ QA never runs (backcompat for the existing suite)."""
+        import services.video_renderers.shot_list_renderer as mod
+        shots = [Shot(idx=0, duration_s=3.0, intent="open", source="sdxl",
+                      prompt="cyan grid", narration_offset_s=0.0)]
+        scorer = AsyncMock()
+        with patch.object(mod, "score_shot_frame", scorer), \
+             patch("services.media_compositors.ffmpeg_local.FFmpegLocalCompositor",
+                   self._mock_compositor()):
+            result = await render_shot_list(
+                post_id="p", shot_list=_build_shot_list(shots),
+                audio_path=str(tmp_path / "a.mp3"), output_path=str(tmp_path / "o.mp4"),
+                sdxl_url="http://sdxl:9836", site_config=None,
+                http_client_factory=self._sdxl_factory())
+        assert result.success is True
+        scorer.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_disabled_via_flag(self, tmp_path):
+        import services.video_renderers.shot_list_renderer as mod
+        shots = [Shot(idx=0, duration_s=3.0, intent="open", source="sdxl",
+                      prompt="cyan grid", narration_offset_s=0.0)]
+        scorer = AsyncMock()
+        with patch.object(mod, "score_shot_frame", scorer), \
+             patch("services.media_compositors.ffmpeg_local.FFmpegLocalCompositor",
+                   self._mock_compositor()):
+            await render_shot_list(
+                post_id="p", shot_list=_build_shot_list(shots),
+                audio_path=str(tmp_path / "a.mp3"), output_path=str(tmp_path / "o.mp4"),
+                sdxl_url="http://sdxl:9836",
+                site_config=_QASC(video_shot_qa_enabled="false"),
+                http_client_factory=self._sdxl_factory())
+        scorer.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_pexels_not_regenerated(self, tmp_path):
+        """Pexels is deterministic — a low score falls back without re-fetching."""
+        import services.video_renderers.shot_list_renderer as mod
+        from services.video_renderers.shot_vision_qa import ShotQAResult
+        shots = [Shot(idx=0, duration_s=3.0, intent="open", source="sdxl",
+                      prompt="cyan grid", narration_offset_s=0.0),
+                 Shot(idx=1, duration_s=3.0, intent="person", source="pexels",
+                      query="developer at desk", narration_offset_s=3.0)]
+        scorer = AsyncMock(side_effect=[ShotQAResult(90.0), ShotQAResult(10.0)])
+        pexels = AsyncMock(return_value=True)
+        with patch.object(mod, "score_shot_frame", scorer), \
+             patch.object(mod, "_render_pexels_image", pexels), \
+             patch.object(mod, "emit_finding", lambda **kw: None), \
+             patch("services.media_compositors.ffmpeg_local.FFmpegLocalCompositor",
+                   self._mock_compositor()):
+            await render_shot_list(
+                post_id="p", shot_list=_build_shot_list(shots),
+                audio_path=str(tmp_path / "a.mp3"), output_path=str(tmp_path / "o.mp4"),
+                sdxl_url="http://sdxl:9836", site_config=_QASC(),
+                http_client_factory=self._sdxl_factory())
+        # pexels shot scored once (10 < 60) but NOT re-fetched (deterministic).
+        assert pexels.await_count == 1
+        assert scorer.await_count == 2  # sdxl(1) + pexels(1), no regen
+
+    @pytest.mark.asyncio
+    async def test_fallback_finding_shape_is_dashboard_ready(self, tmp_path):
+        import services.video_renderers.shot_list_renderer as mod
+        from services.video_renderers.shot_vision_qa import ShotQAResult
+        shots = [Shot(idx=0, duration_s=3.0, intent="open", source="sdxl",
+                      prompt="cyan grid", narration_offset_s=0.0),
+                 Shot(idx=1, duration_s=3.0, intent="beat", source="sdxl",
+                      prompt="teal mesh", narration_offset_s=3.0)]
+        scorer = AsyncMock(side_effect=[ShotQAResult(90.0)] + [ShotQAResult(15.0)] * 3)
+        captured = []
+        with patch.object(mod, "score_shot_frame", scorer), \
+             patch.object(mod, "emit_finding", lambda **kw: captured.append(kw)), \
+             patch("services.media_compositors.ffmpeg_local.FFmpegLocalCompositor",
+                   self._mock_compositor()):
+            await render_shot_list(
+                post_id="post-xyz", shot_list=_build_shot_list(shots),
+                audio_path=str(tmp_path / "a.mp3"), output_path=str(tmp_path / "o.mp4"),
+                sdxl_url="http://sdxl:9836", site_config=_QASC(),
+                http_client_factory=self._sdxl_factory())
+        f = next(f for f in captured if f["kind"] == "shot_quality_fallback")
+        assert f["source"] == "shot_list_renderer"
+        assert f["severity"] == "warn"
+        assert f["dedup_key"] == "shot_quality_fallback:post-xyz:1"
+        assert f["extra"]["score"] == 15.0
+
+    @pytest.mark.asyncio
+    async def test_all_renders_precede_any_vision_call(self, tmp_path):
+        """Anti-thrash invariant: with QA on, EVERY shot is rendered before
+        ANY vision score runs — so SDXL stays resident for the whole render
+        pass instead of being evicted by an interleaved Ollama call per shot.
+
+        On the old interleaved loop the timeline was
+        ``[render0, score0, render1, score1, ...]`` and this assert fails; the
+        two-pass renderer produces ``[render0, render1, ..., score0, score1]``.
+        """
+        import services.video_renderers.shot_list_renderer as mod
+        from services.video_renderers.shot_list_renderer import ShotRenderResult
+        from services.video_renderers.shot_vision_qa import ShotQAResult
+
+        # Distinct sources keep the ≤2-consecutive-same-source streak guard
+        # happy; all three are fresh-render sources, so each is scored once.
+        shots = [
+            Shot(idx=0, duration_s=3.0, intent="open", source="sdxl",
+                 prompt="cyan circuit", narration_offset_s=0.0),
+            Shot(idx=1, duration_s=3.0, intent="beat", source="wan21",
+                 prompt="teal mesh in motion", narration_offset_s=3.0),
+            Shot(idx=2, duration_s=3.0, intent="close", source="sdxl",
+                 prompt="gold grid", narration_offset_s=6.0),
+        ]
+        timeline: list[tuple[str, int]] = []
+
+        async def _fake_render(shot, *, prior_clip, **kwargs):
+            timeline.append(("render", shot.idx))
+            clip = str(tmp_path / f"shot_{shot.idx:02d}.png")
+            with open(clip, "wb") as fh:
+                fh.write(b"png")
+            return ShotRenderResult(
+                idx=shot.idx, source=shot.source, success=True,
+                clip_path=clip, duration_s=shot.duration_s,
+            )
+
+        async def _fake_score(*, frame_path, shot, **kwargs):
+            timeline.append(("score", shot.idx))
+            return ShotQAResult(score=90.0, reason="great")
+
+        with patch.object(mod, "_render_one_shot", _fake_render), \
+             patch.object(mod, "score_shot_frame", _fake_score), \
+             patch("services.media_compositors.ffmpeg_local.FFmpegLocalCompositor",
+                   self._mock_compositor()):
+            result = await render_shot_list(
+                post_id="p", shot_list=_build_shot_list(shots),
+                audio_path=str(tmp_path / "a.mp3"), output_path=str(tmp_path / "o.mp4"),
+                sdxl_url="http://sdxl:9836", site_config=_QASC(),
+                http_client_factory=self._sdxl_factory())
+
+        assert result.success is True
+        # All three passed (90 ≥ 60) → each scored exactly once, no repair.
+        assert [k for k, _ in timeline].count("render") == 3
+        assert [k for k, _ in timeline].count("score") == 3
+        render_positions = [i for i, (k, _) in enumerate(timeline) if k == "render"]
+        score_positions = [i for i, (k, _) in enumerate(timeline) if k == "score"]
+        assert max(render_positions) < min(score_positions), (
+            f"renders must all precede scores (anti-thrash); timeline={timeline}"
+        )

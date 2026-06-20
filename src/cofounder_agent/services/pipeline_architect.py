@@ -44,9 +44,11 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
+from langchain_core.runnables import RunnableConfig
 from langgraph.errors import GraphInterrupt
 from langgraph.graph import END, StateGraph
 
+from plugins.tracing import get_tracer
 from services.atom_registry import (
     get_atom_callable,
     get_atom_meta,
@@ -67,6 +69,58 @@ from services.template_runner import (
 
 logger = logging.getLogger(__name__)
 
+# Per-node tracer (poindexter#711 item 1). The Prefect subprocess wires the
+# tracer provider via ``setup_telemetry`` but no graph node created a span, so
+# Tempo only saw the FastAPI worker's HTTP spans. ``get_tracer`` returns an
+# OTel ProxyTracer when called before the provider is set at flow start, so a
+# module-level tracer still exports once ``setup_telemetry`` runs.
+_NODE_TRACER = get_tracer("poindexter.pipeline")
+
+
+def _span_wrap(
+    fn: Callable[..., Any], node_id: str, kind: str
+) -> Callable[..., Any]:
+    """Wrap a compiled graph node callable in an OTel span (poindexter#711
+    item 1), giving the pipeline subprocess a per-node trace tree in Tempo.
+
+    An EXTERNAL wrapper applied at the ``add_node`` seam, so the delicate
+    ``make_stage_node`` / ``_wrap_atom`` bodies (GraphInterrupt handling,
+    record_sink, progress events) stay untouched. ``config`` MUST stay
+    annotated as bare ``RunnableConfig`` so LangGraph's config-injection
+    allow-list (``KWARGS_CONFIG_KEYS``) still threads the services dict
+    through — the same constraint the wrapped nodes document.
+
+    ``GraphInterrupt`` (a langgraph interrupt()-based pause, e.g. an approval
+    gate) propagates untouched and is NOT recorded as a span error — it's
+    control flow, not a failure. Real exceptions are recorded then re-raised so
+    the graph still halts.
+    """
+    span_name = f"pipeline.{kind}.{node_id}"
+
+    span_attributes = {"pipeline.node_id": node_id, "pipeline.node_kind": kind}
+
+    async def _spanned(
+        state: PipelineState,
+        config: RunnableConfig = None,  # type: ignore[assignment]
+    ) -> Any:
+        # Attributes set at creation (start_as_current_span accepts them) so
+        # there's no separate guarded set_attribute call. Mirrors
+        # plugins.tracing.traced_span's exception shape: GraphInterrupt is
+        # control flow and re-raises unrecorded; a real error is recorded then
+        # re-raised so the graph still halts.
+        with _NODE_TRACER.start_as_current_span(
+            span_name, attributes=span_attributes
+        ) as span:
+            try:
+                return await fn(state, config)
+            except GraphInterrupt:
+                raise
+            except Exception as exc:
+                span.record_exception(exc)
+                raise
+
+    return _spanned
+
 
 # Prompt key in UnifiedPromptManager + prompt_templates table. The
 # default lives at skills/content/atoms/SKILL.md; runtime overrides come
@@ -81,7 +135,7 @@ def _resolve_system_prompt() -> str:
         from services.prompt_manager import get_prompt_manager
         return get_prompt_manager().get_prompt(_PROMPT_KEY)
     except Exception as exc:  # noqa: BLE001
-        logger.warning(
+        logger.error(
             "[pipeline_architect] prompt_manager lookup for %r failed (%s) — "
             "using inline fallback",
             _PROMPT_KEY, exc,
@@ -727,8 +781,12 @@ def build_graph_from_spec(
                 )
             g.add_node(
                 nid,
-                make_stage_node(
-                    stage, pool, record_sink=record_sink, on_event=on_event,
+                _span_wrap(
+                    make_stage_node(
+                        stage, pool, record_sink=record_sink, on_event=on_event,
+                    ),
+                    nid,
+                    "stage",
                 ),
             )
         else:
@@ -744,13 +802,17 @@ def build_graph_from_spec(
             node_config = n.get("config") if isinstance(n.get("config"), dict) else None
             g.add_node(
                 nid,
-                _wrap_atom(
-                    run_fn, atom_name, nid, record_sink,
-                    node_config=node_config,
-                    on_event=on_event,
-                    index=index,
-                    total=total_nodes,
-                    retry_policy=meta.retry if meta else None,
+                _span_wrap(
+                    _wrap_atom(
+                        run_fn, atom_name, nid, record_sink,
+                        node_config=node_config,
+                        on_event=on_event,
+                        index=index,
+                        total=total_nodes,
+                        retry_policy=meta.retry if meta else None,
+                    ),
+                    nid,
+                    "atom",
                 ),
             )
         node_ids.append(nid)
@@ -924,13 +986,11 @@ def _wrap_atom(
     failures are swallowed (``_safe_on_event``) — they never break the run.
     """
 
-    from langchain_core.runnables import RunnableConfig
-
     from services.atom_runs import digest_keys
     from services.template_runner import NODE_DURATION_SECONDS as _node_duration
     from services.template_runner import (
         TemplateRunRecord,
-        _mark_progress,
+        _mark_stage_column,
         _safe_on_event,
         _services_from_config,
     )
@@ -978,13 +1038,17 @@ def _wrap_atom(
         await _safe_on_event(
             on_event, "template.node_started", _progress_payload(task_id),
         )
-        # Per-node progress heartbeat — stamp pipeline_tasks.last_progress_at so
-        # the brain's stuck-flow probe can tell this run is progressing. Atom
-        # nodes have no _mark_stage_column write (that's stage-only), so do it
-        # here. Best-effort: _mark_progress no-ops without a pool and swallows
-        # errors, so it can never break the run.
+        # Per-node stage stamp + progress heartbeat. _mark_stage_column writes
+        # pipeline_tasks.stage = <atom node_id> AND last_progress_at = NOW(), so
+        # `tasks list` + the Grafana stage panels track the LIVE atom — validation
+        # finding 2: the stage column used to freeze at the last stage.* node
+        # (verify_task) while the fine-grained content.*/qa.* atoms ran, because
+        # atom nodes only stamped the heartbeat (_mark_progress). The brain's
+        # stuck-flow probe still gets its last_progress_at heartbeat (folded into
+        # the same UPDATE). Best-effort: no-ops without a pool + swallows errors,
+        # so it can never break the run.
         _hb_db = atom_input.get("database_service")
-        await _mark_progress(getattr(_hb_db, "pool", None), task_id)
+        await _mark_stage_column(getattr(_hb_db, "pool", None), task_id, node_id)
         try:
             _max_a = retry_policy.max_attempts if retry_policy else 1
             result: dict[str, Any] = {}

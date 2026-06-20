@@ -2,6 +2,44 @@
 
 ## Unreleased
 
+## [0.82.0](https://github.com/Glad-Labs/poindexter/compare/v0.81.0...v0.82.0) (2026-06-19)
+
+
+### Features
+
+* **integrations:** replace Discord/Telegram notify handlers with one generic Apprise handler ([#1711](https://github.com/Glad-Labs/poindexter/issues/1711))
+* **media:** Z-Image-Turbo default + fix dead image-style rotation (db/skill-configurable) ([#1700](https://github.com/Glad-Labs/poindexter/issues/1700))
+* **pipeline:** atom contract fingerprint handshake for graph_defs (poindexter[#755](https://github.com/Glad-Labs/poindexter/issues/755)) ([#1709](https://github.com/Glad-Labs/poindexter/issues/1709))
+* **qa:** cross-model rescue reviser + adopt gemma writer / glm reviser (bakeoff) ([#1692](https://github.com/Glad-Labs/poindexter/issues/1692))
+* **tts:** DB/skill-configurable pronunciation table + computing unit entries ([#1699](https://github.com/Glad-Labs/poindexter/issues/1699))
+
+
+### Bug Fixes
+
+* **brain:** await async notify_fn in health_probes (dropped probe pages) ([#1715](https://github.com/Glad-Labs/poindexter/issues/1715))
+* **brain:** progress-aware Prefect stuck-flow detection (no more false backlog pages) ([#1713](https://github.com/Glad-Labs/poindexter/issues/1713))
+* **media:** mount sdxl-server generated-images + HF cache under /home/appuser ([#1703](https://github.com/Glad-Labs/poindexter/issues/1703))
+* **media:** mount wan-server generated-videos + HF cache under /home/appuser ([#1704](https://github.com/Glad-Labs/poindexter/issues/1704))
+* **media:** narration spans whole video, real photos for humans, strip TTS labels ([#1694](https://github.com/Glad-Labs/poindexter/issues/1694))
+* **media:** route human video shots to pexels, kill human-token advisory warnings ([#1697](https://github.com/Glad-Labs/poindexter/issues/1697))
+* **media:** self-heal duplicate video renders (idempotent persist + orphan prune) ([#1701](https://github.com/Glad-Labs/poindexter/issues/1701))
+* **media:** strip bracketed/qualifier-prefixed section labels from TTS ([#1695](https://github.com/Glad-Labs/poindexter/issues/1695))
+* **media:** thread platform handle into featured-image stage for LLM SDXL prompts ([#1705](https://github.com/Glad-Labs/poindexter/issues/1705))
+* **qa:** raise qa_rewrite_max_attempts default 1-&gt;2 + keep-best rescue guard ([#1693](https://github.com/Glad-Labs/poindexter/issues/1693))
+* **qa:** raise qa.rewrite rescue timeout 240s-&gt;600s to match writer budget ([#1687](https://github.com/Glad-Labs/poindexter/issues/1687))
+* **security:** resolve telegram_ops chat_id from app_settings, not a seed literal ([#1714](https://github.com/Glad-Labs/poindexter/issues/1714))
+* **test:** use app.openapi() to enumerate finance routes (Starlette 0.45+ compat)
+* **tts:** add bare \"vs\" → \"versus\" pronunciation replacement ([#1698](https://github.com/Glad-Labs/poindexter/issues/1698))
+* **tts:** mp3 output (fixes ~24s cutoff) + spell out VRAM/SRAM/DRAM ([#1696](https://github.com/Glad-Labs/poindexter/issues/1696))
+* **tts:** remux Speaches output to repair concatenated duration header (podcast cutoff) ([#1706](https://github.com/Glad-Labs/poindexter/issues/1706))
+* **writer:** ban footnotes + placeholder URLs in canonical_blog writer prompt ([#1685](https://github.com/Glad-Labs/poindexter/issues/1685))
+* **writer:** stop placeholder/generic-entity substitution + feed reviser advisory feedback ([#1691](https://github.com/Glad-Labs/poindexter/issues/1691))
+
+
+### Reverts
+
+* undo accidental commit to main (finance-routes openapi fix) ([#1688](https://github.com/Glad-Labs/poindexter/issues/1688))
+
 ## [0.81.0](https://github.com/Glad-Labs/poindexter/compare/v0.80.1...v0.81.0) (2026-06-18)
 
 

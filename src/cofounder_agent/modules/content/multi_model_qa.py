@@ -1459,7 +1459,7 @@ class MultiModelQA:
             self._surface_reviewer_skip(
                 "deepeval_g_eval",
                 "judge_model unresolvable — fix deepeval_judge_model OR "
-                "cost_tier.standard.model OR pipeline_writer_model",
+                "cost_tier.budget.model OR pipeline_writer_model",
                 {"exception_message": str(e)[:200]},
             )
             return None
@@ -1579,7 +1579,7 @@ class MultiModelQA:
             self._surface_reviewer_skip(
                 "deepeval_faithfulness",
                 "judge_model unresolvable — fix deepeval_judge_model OR "
-                "cost_tier.standard.model OR pipeline_writer_model",
+                "cost_tier.budget.model OR pipeline_writer_model",
                 {"exception_message": str(e)[:200]},
             )
             return None
@@ -2146,6 +2146,10 @@ class MultiModelQA:
         payload = {
             "model": model,
             "stream": False,
+            # Thinking vision models (qwen3-vl) bury the answer in `thinking`
+            # and return an empty `content` — disable thinking so the verdict
+            # lands in `content` and the reviewer parses. #video-vision-qa.
+            "think": False,
             "messages": [
                 {
                     "role": "user",
@@ -2349,6 +2353,10 @@ class MultiModelQA:
         payload = {
             "model": model,
             "stream": False,
+            # Thinking vision models (qwen3-vl) bury the answer in `thinking`
+            # and return an empty `content` — disable thinking so the verdict
+            # lands in `content` and the reviewer parses. #video-vision-qa.
+            "think": False,
             "messages": [
                 {
                     "role": "user",

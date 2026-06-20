@@ -216,7 +216,7 @@ def _resolve_social_prompt(key: str, *, fallback: str, **kwargs: Any) -> str:
         from services.prompt_manager import get_prompt_manager
         return get_prompt_manager().get_prompt(key, **kwargs)
     except Exception as exc:  # noqa: BLE001
-        logger.warning(
+        logger.error(
             "[social_poster] prompt_manager lookup for %r failed (%s) — "
             "using inline fallback",
             key, exc,
@@ -343,7 +343,7 @@ async def _generate_social_text(
                 text = result.get("text", "").strip()
             finally:
                 if owns_client:
-                    with suppress(Exception):  # noqa: silent-ok best-effort client close in finally
+                    with suppress(Exception):  # silent-ok: best-effort client close in finally
                         await client.close()
 
         # Defense in depth: strip any residual <think>...</think> reasoning

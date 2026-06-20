@@ -120,6 +120,34 @@ DEFAULTS: dict[str, str] = {
     # hedging or qwen2.5's stat fabrication, and rarely needs the rescue. The
     # cross-model rescue reviser is glm (qa_rewrite_model). Operators tune live.
     'pipeline_writer_model': 'ollama/gemma-4-31B-it-qat:latest',
+    # Video director + self-critique run on the writer model — scene judgment is
+    # the top video-quality lever (video-quality spec §3.1). One shared key feeds
+    # both the generate_video_shot_list draft pass and the review_video_shot_list
+    # critique; kept equal to pipeline_writer_model (asserted in tests). Was unset
+    # before, falling through to default_ollama_model=auto → weak standard tier.
+    'video_director_model': 'ollama/gemma-4-31B-it-qat:latest',
+    # Per-call ceiling (seconds) for the director LLM dispatch — long + short
+    # shot lists. Writer-grade director models (gemma-4-31B) emit a full
+    # structured shot list (max_tokens 6144) and need well over the old
+    # hardcoded 120s, which was timing out and leaving an empty shot list so
+    # Stage-2 video never rendered. Read via cfg.get_int in
+    # modules/content/stages/generate_video_shot_list.py.
+    'video_director_timeout_seconds': '300',
+    # Per-shot vision-QA render-check loop (video-quality spec §3.2). The render
+    # loop in shot_list_renderer scores each rendered frame with qa_vision_model
+    # and regenerates (stochastic sources) or falls back to holdover on a miss.
+    # site_config=None (legacy/test path) disables it regardless of this default.
+    'video_shot_qa_enabled': 'true',
+    'video_shot_qa_threshold': '60',
+    'video_shot_qa_max_retries': '2',
+    # GPU scheduler — external (non-stack) workload detection. The stack is
+    # normally the only thing running models, so cross-process GPU contention is
+    # already serialized by the pg_advisory_lock + asyncio.Lock; treating a
+    # sibling stack process's legitimate GPU use as "gaming" only causes phantom
+    # pipeline pauses (validation finding 4a). Default OFF — set true only when
+    # sharing this GPU with a non-stack app (e.g. a game on the same box). Read
+    # via _cfg_bool in services/gpu_scheduler.py::_wait_for_gaming_clear.
+    'gpu_external_workload_wait_enabled': 'false',
     # why: asyncio.sleep() after issuing keep_alive=0 so Ollama actually
     # releases VRAM before the inline-image /generate lands. 2s is the
     # sweet spot — long enough for the kernel to free, short enough to
@@ -189,6 +217,8 @@ DEFAULTS: dict[str, str] = {
     # ----- RAG / retrieval -----
     'niche_internal_rag_per_kind_limit': '5',
     'niche_internal_rag_snippet_max_chars': '600',
+    # Cap internal_rag's discovery-batch share (finding #5); 1.0 disables.
+    'niche_internal_rag_batch_share_cap': '0.5',
     'rag_default_top_k': '5',
     'rag_embed_retry_attempts': '3',
     'rag_embed_retry_base_delay_seconds': '0.25',
@@ -447,11 +477,14 @@ DEFAULTS: dict[str, str] = {
     'image_style_history_size': '10',
     'image_style_history_ttl_seconds': '3600',
     # Per-call HTTP timeout (seconds) for a local image inference server
-    # (SDXL / FLUX / Z-Image `/generate`) to render one image. A render that
-    # exceeds this is abandoned so a hung GPU server can't wedge the pipeline.
-    # Wired into the featured + inline render calls (was hardcoded 60 there,
-    # which is tight for a cold Z-Image load). #image-zimage-and-variety.
-    'image_render_timeout_seconds': '90',
+    # (SDXL / FLUX / Z-Image `/generate`) to render one image. Must cover a
+    # COLD model load: the SDXL server unloads after 60s idle (so Ollama can
+    # use the GPU) and is re-evicted on every Ollama call, so most renders pay
+    # the reload. Measured cold-load for Z-Image-Turbo (6B) is ~133s + render;
+    # 90s was too tight and silently fell back to Pexels / failed the shot.
+    # 240 gives headroom while still bounding a genuinely hung GPU server.
+    # Wired into the featured + inline + video render calls. #image-zimage-and-variety.
+    'image_render_timeout_seconds': '240',
     # LLM params for the image-PROMPT generation step — the small model that
     # writes the SDXL prompt from the topic + chosen style (NOT the image
     # render itself). Externalised so prompt creativity / length / patience are
@@ -721,6 +754,16 @@ DEFAULTS: dict[str, str] = {
     # jobs). Master switch; default on so failures are never silently swallowed.
     'scheduler_alert_on_job_failure': 'true',
 
+    # ----- Findings daily digest (job findings_daily_digest, #549) -----
+    # Once-a-day Discord rollup of audit_log findings (by kind + delivery
+    # policy + pending-delivery backlog). Routine, so Discord, never Telegram.
+    # The schedule is tuned like every other job via the
+    # plugin.job.findings_daily_digest config.schedule override (default
+    # 0 9 * * * = 09:00 local).
+    'findings_daily_digest_enabled': 'true',
+    'findings_daily_digest_lookback_hours': '24',
+    'findings_daily_digest_top_n': '5',
+
     # ----- Findings per-kind delivery policy (#461) -----
     # Per-kind policy for findings.<kind>.{delivery,fallback,cooldown_minutes,
     # min_severity}. Intended to drive per-kind suppression on the EXISTING
@@ -898,6 +941,19 @@ DEFAULTS: dict[str, str] = {
     # Max characters per chunk when the tap runner splits a document before
     # embedding (services/taps/_chunking.py). Was a module-level constant.
     'tap_chunk_max_chars': '6000',
+    # Per-tap wall-clock budget (seconds) in services/taps/runner.py::run_all.
+    # The auto-embed sidecar loops with no outer deadline, so this bounds a
+    # tap wedged on a stalled Ollama embed / hung query to one tap instead of
+    # freezing the whole hourly run. Generous — catches an infinite hang, not a
+    # tight SLA (slowest real tap, claude_code_sessions, is ~50s and growing).
+    'tap_run_timeout_seconds': '300',
+
+    # Documents the tap runner buffers before a batched chunk-0 dedup pre-fetch
+    # (services/taps/runner.py). The dedup hash lookup runs one query per
+    # source_table per batch instead of one SELECT per document (#735), so this
+    # only bounds peak memory / round-trip granularity — it does not affect
+    # dedup output.
+    'tap_dedup_batch_size': '256',
 
     # ----- Misc -----
     'pexels_api_base': 'https://api.pexels.com/v1',
@@ -1017,6 +1073,11 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
 
     # ----- LLM model selection (writer-flip = canary per feedback_writer_model_canary) -----
     'pipeline_writer_model': {'owner': 'content_router', 'value_type': 'model'},
+    'video_director_model': {'owner': 'video_director', 'value_type': 'model'},
+    'video_director_timeout_seconds': {'owner': 'video_director', 'value_type': 'integer'},
+    'video_shot_qa_enabled': {'owner': 'video', 'value_type': 'boolean'},
+    'video_shot_qa_threshold': {'owner': 'video', 'value_type': 'integer'},
+    'video_shot_qa_max_retries': {'owner': 'video', 'value_type': 'integer'},
     'pipeline_fallback_model': {'owner': 'content_router', 'value_type': 'model'},
     'qa_fallback_writer_model': {'owner': 'multi_model_qa', 'value_type': 'model'},
     'structured_extraction_model': {'owner': 'content_router', 'value_type': 'model'},
@@ -1163,7 +1224,7 @@ async def seed_all_defaults(pool: Any) -> int:
                     meta.get('deprecated', False),
                     meta.get('superseded_by'),
                 )
-        except Exception:  # noqa: silent-ok: lifecycle columns absent (pre-20260618 schema); INSERT pass ran, metadata deferred until migration runs
+        except Exception:  # silent-ok: lifecycle columns absent (pre-20260618 schema); INSERT pass ran, metadata deferred until migration runs
             pass
 
     return inserted

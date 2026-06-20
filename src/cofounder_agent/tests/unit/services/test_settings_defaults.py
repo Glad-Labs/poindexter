@@ -44,6 +44,22 @@ class TestRegistryShape:
             assert k, "empty key in DEFAULTS"
             assert isinstance(v, str), f"value for {k!r} is not str: {type(v).__name__}"
 
+    def test_video_director_model_is_writer_grade(self):
+        # Director + self-critique run on the writer model, not the standard
+        # tier (video-quality spec §3.1) — shared video_director_model key.
+        from services.settings_defaults import DEFAULTS, METADATA
+        assert DEFAULTS["video_director_model"] == DEFAULTS["pipeline_writer_model"]
+        assert METADATA["video_director_model"]["value_type"] == "model"
+
+    def test_video_shot_qa_keys_seeded(self):
+        # Per-shot vision-QA render-check loop tunables (video-quality spec §3.2).
+        from services.settings_defaults import DEFAULTS, METADATA
+        assert DEFAULTS["video_shot_qa_enabled"] == "true"
+        assert DEFAULTS["video_shot_qa_threshold"] == "60"
+        assert DEFAULTS["video_shot_qa_max_retries"] == "2"
+        assert METADATA["video_shot_qa_enabled"]["value_type"] == "boolean"
+        assert METADATA["video_shot_qa_threshold"]["value_type"] == "integer"
+
     def test_no_duplicate_keys(self):
         # Python dicts can't actually contain duplicates — but verify that
         # the post-import iteration order is stable and matches the
@@ -406,7 +422,7 @@ class TestConfigExternalisationAuditKeys:
         "image_style_history_size": "10",
         "image_style_history_ttl_seconds": "3600",
         # Local GPU render timeouts (image / audio providers)
-        "image_render_timeout_seconds": "90",
+        "image_render_timeout_seconds": "240",
         "audio_render_timeout_seconds": "180",
         # Worker heartbeat cadence (services/worker_service.py)
         "worker_heartbeat_interval_seconds": "30",

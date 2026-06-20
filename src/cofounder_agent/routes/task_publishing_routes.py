@@ -40,7 +40,11 @@ LEGACY_APPROVAL_GATE = "final_approval"
 
 logger = get_logger(__name__)
 
-publishing_router = APIRouter(tags=["Task Publishing"])
+publishing_router = APIRouter(
+    tags=["Task Publishing"],
+    # Operator surface — auth enforced on every route (poindexter#752 item 2).
+    dependencies=[Depends(verify_api_token)],
+)
 
 
 def _check_task_ownership(task: Mapping[str, Any], current_user: Any) -> None:
@@ -217,7 +221,7 @@ async def approve_task(
 
     **Example cURL:**
     ```bash
-    curl -X POST http://localhost:8000/api/tasks/550e8400-e29b-41d4-a716-446655440000/approve \\
+    curl -X POST http://localhost:8002/api/tasks/550e8400-e29b-41d4-a716-446655440000/approve \\
       -H "Content-Type: application/json" \\
       -H "Authorization: Bearer YOUR_JWT_TOKEN" \\
       -d '{
@@ -651,7 +655,7 @@ async def publish_task(
 
     **Example cURL:**
     ```bash
-    curl -X POST http://localhost:8000/api/tasks/550e8400-e29b-41d4-a716-446655440000/publish \
+    curl -X POST http://localhost:8002/api/tasks/550e8400-e29b-41d4-a716-446655440000/publish \
       -H "Authorization: Bearer YOUR_JWT_TOKEN"
     ```
     """
@@ -958,7 +962,7 @@ async def generate_task_image(
 
     **Example cURL:**
     ```bash
-    curl -X POST http://localhost:8000/api/tasks/550e8400-e29b-41d4-a716-446655440000/generate-image \
+    curl -X POST http://localhost:8002/api/tasks/550e8400-e29b-41d4-a716-446655440000/generate-image \
       -H "Content-Type: application/json" \
       -H "Authorization: Bearer YOUR_JWT_TOKEN" \
       -d '{

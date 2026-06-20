@@ -31,12 +31,17 @@ from schemas.unified_task_response import UnifiedTaskResponse
 from services.database_service import DatabaseService
 from services.enhanced_status_change_service import EnhancedStatusChangeService
 from services.logger_config import get_logger
+from utils.deprecation import deprecation_headers
 from utils.route_utils import get_database_dependency
 from utils.task_status import TaskStatus, get_allowed_transitions, is_terminal, is_valid_transition
 
 logger = get_logger(__name__)
 
-status_router = APIRouter(tags=["Task Status Management"])
+status_router = APIRouter(
+    tags=["Task Status Management"],
+    # Operator surface — auth enforced on every route (poindexter#752 item 2).
+    dependencies=[Depends(verify_api_token)],
+)
 
 
 @status_router.put(
@@ -85,7 +90,7 @@ async def update_task_status_enterprise(
 
     **Example cURL:**
     ```bash
-    curl -X PUT "http://localhost:8000/api/tasks/{task_id}/status" \
+    curl -X PUT "http://localhost:8002/api/tasks/{task_id}/status" \
       -H "Authorization: Bearer TOKEN" \
       -H "Content-Type: application/json" \
       -d '{
@@ -97,8 +102,10 @@ async def update_task_status_enterprise(
 
     **Error Responses:**
     - 404: Task not found
-    - 422: Invalid status transition
-    - 400: Invalid input data
+    - 409: Invalid status transition (wrong-state — the body is valid but the
+      current→target transition isn't allowed)
+    - 422: Invalid status value (unknown status string)
+    - 400: Invalid input data (malformed task ID)
     """
     try:
         # Validate UUID format
@@ -201,6 +208,10 @@ async def update_task_status_enterprise(
     response_model=dict[str, Any],
     summary="[DEPRECATED] Update task status with enhanced validation and audit trail",
     tags=["Task Status Management"],
+    # Machine-readable deprecation (poindexter#752 item 4): sets OpenAPI
+    # `deprecated: true` so Swagger strikes it through and generated clients
+    # see it — not just humans reading the "[DEPRECATED]" summary text.
+    deprecated=True,
 )
 async def update_task_status_validated(
     task_id: str,
@@ -251,7 +262,7 @@ async def update_task_status_validated(
     }
     ```
     """
-    _DEPRECATION_HEADER = (
+    _DEPRECATION_MESSAGE = (
         "PUT /{task_id}/status/validated is deprecated; "
         "use PUT /{task_id}/status instead (poindexter#743)"
     )
@@ -300,11 +311,15 @@ async def update_task_status_validated(
             "timestamp": datetime.now(timezone.utc).isoformat(),
             "updated_by": user_id,
             "deprecated": True,
-            "deprecation_notice": _DEPRECATION_HEADER,
+            "deprecation_notice": _DEPRECATION_MESSAGE,
         }
         return JSONResponse(
             content=body,
-            headers={"Deprecation": _DEPRECATION_HEADER},
+            # RFC 8594 headers (poindexter#752 item 4): `Deprecation: true`
+            # plus the human message in `Warning: 299`, replacing the prior
+            # non-standard free-text `Deprecation` value. The body still
+            # carries `deprecation_notice` for back-compat with body-readers.
+            headers=deprecation_headers(message=_DEPRECATION_MESSAGE),
         )
 
     except HTTPException:
@@ -346,7 +361,7 @@ async def get_task_status_info(
 
     **Example cURL:**
     ```bash
-    curl -X GET "http://localhost:8000/api/tasks/{task_id}/status" \
+    curl -X GET "http://localhost:8002/api/tasks/{task_id}/status" \
       -H "Authorization: Bearer TOKEN"
     ```
     """
@@ -432,7 +447,7 @@ async def get_task_status_history(
 
     **Example cURL:**
     ```bash
-    curl -X GET "http://localhost:8000/api/tasks/{task_id}/status-history?limit=20" \
+    curl -X GET "http://localhost:8002/api/tasks/{task_id}/status-history?limit=20" \
       -H "Authorization: Bearer TOKEN"
     ```
 
@@ -584,7 +599,7 @@ async def update_task(
 
     **Example cURL:**
     ```bash
-    curl -X PATCH http://localhost:8000/api/tasks/550e8400-e29b-41d4-a716-446655440000 \
+    curl -X PATCH http://localhost:8002/api/tasks/550e8400-e29b-41d4-a716-446655440000 \
       -H "Authorization: Bearer YOUR_JWT_TOKEN" \
       -H "Content-Type: application/json" \
       -d '{

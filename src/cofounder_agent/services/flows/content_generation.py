@@ -30,7 +30,17 @@ from prefect import flow, task
 from prefect.cache_policies import NO_CACHE
 from prefect.context import get_run_context
 
+from plugins.tracing import get_tracer, traced_span
+
 logger = logging.getLogger(__name__)
+
+# Root span for the whole pipeline run (poindexter#711 item 1). The subprocess
+# wires the tracer provider via ``setup_telemetry`` above; this span wraps the
+# graph execution so every per-node span (``pipeline_architect._span_wrap``)
+# nests under ONE trace per run in Tempo, stitched to the Prefect run_id. Same
+# "poindexter.pipeline" scope as the node tracer so the whole pipeline reads as
+# one instrumentation scope.
+_FLOW_TRACER = get_tracer("poindexter.pipeline")
 
 
 @task(
@@ -231,14 +241,67 @@ async def content_generation_flow(
     triggered calls can inject their own pool to share connections
     with the calling context.
     """
+    # Ownership: when no caller injected a DatabaseService, the flow builds
+    # its own and is responsible for closing that pool when the run ends —
+    # otherwise every scheduled invocation churns a fresh
+    # min_size=5..max_size=50 pool (poindexter#702 item 1). An injected
+    # service shares connections with the caller's context; never close it.
+    own_database_service = database_service is None
+    if own_database_service:
+        database_service = await _build_default_database_service()
+    try:
+        return await _run_content_generation_flow(
+            task_id=task_id,
+            topic=topic,
+            style=style,
+            tone=tone,
+            target_length=target_length,
+            tags=tags,
+            generate_featured_image=generate_featured_image,
+            category=category,
+            target_audience=target_audience,
+            database_service=database_service,
+        )
+    finally:
+        if own_database_service and database_service is not None:
+            try:
+                await database_service.close()
+            except Exception:  # noqa: BLE001 — best-effort teardown
+                # The subprocess exit releases the connections regardless,
+                # so a close hiccup must not mask the flow's real result.
+                logger.warning(
+                    "[CONTENT_FLOW] closing the flow-owned DB pool raised",
+                    exc_info=True,
+                )
+
+
+async def _run_content_generation_flow(
+    *,
+    task_id: str | None,
+    topic: str | None,
+    style: str,
+    tone: str,
+    target_length: int,
+    tags: list[str] | None,
+    generate_featured_image: bool,
+    category: str | None,
+    target_audience: str | None,
+    database_service: Any,
+) -> dict[str, Any]:
+    """Body of :func:`content_generation_flow`.
+
+    Split out so the ``@flow`` wrapper can own + close a DatabaseService it
+    built (poindexter#702 item 1) via a try/finally around the whole run,
+    without indenting the entire body. ``database_service`` is always
+    non-None here — the wrapper builds one when the caller didn't inject it.
+    Deliberately NOT ``@flow``-decorated: it executes inside the wrapper's
+    flow context, so ``get_run_context`` and Prefect logging still resolve.
+    """
     # Lazy-import to keep flow-module import cheap (Prefect imports
     # the module to register flows during deployment-time discovery
     # but doesn't need the heavy database/services tree).
     from services.content_router_service import process_content_generation_task
     from services.di_wiring import build_and_wire_subprocess_with_container
-
-    if database_service is None:
-        database_service = await _build_default_database_service()
 
     # poindexter#477: Prefect spawns this flow inside a fresh Python
     # subprocess that never runs ``main.py``'s lifespan. Without the
@@ -401,27 +464,40 @@ async def content_generation_flow(
     #    so the brain daemon / approval queue / cost dashboards
     #    don't show it as still-running.
     try:
-        result = await process_content_generation_task(
-            topic=topic,
-            style=style,
-            tone=tone,
-            target_length=target_length,
-            tags=tags,
-            generate_featured_image=generate_featured_image,
-            database_service=database_service,
-            task_id=task_id,
-            category=category,
-            target_audience=target_audience,
-            # #272 Phase-2f: site_config is now a required kwarg. Thread
-            # the subprocess-wired instance from
-            # build_and_wire_subprocess_with_container above (None only in
-            # the degenerate no-pool branch, which already logged a
-            # warning and is a real misconfiguration we surface loudly).
-            site_config=_wired_site_config,
-            # Seam 1 Wave 3c: content's scoped handle for this run (None-tolerant
-            # — best-effort audit telemetry only).
-            platform=_platform,
-        )
+        # poindexter#711 item 1: root flow span. The graph's per-node spans
+        # (pipeline_architect._span_wrap) nest under this one because
+        # start_as_current_span reads the active context — so one run is ONE
+        # Tempo trace, stitched to the Prefect run_id. Lives inside the try so
+        # a pipeline crash is recorded on the span before the except marks the
+        # task failed and re-raises.
+        with traced_span(
+            _FLOW_TRACER,
+            "pipeline.content_generation",
+            task_id=str(task_id or ""),
+            topic=str(topic or "")[:200],
+            prefect_run_id=prefect_run_id or "",
+        ):
+            result = await process_content_generation_task(
+                topic=topic,
+                style=style,
+                tone=tone,
+                target_length=target_length,
+                tags=tags,
+                generate_featured_image=generate_featured_image,
+                database_service=database_service,
+                task_id=task_id,
+                category=category,
+                target_audience=target_audience,
+                # #272 Phase-2f: site_config is now a required kwarg. Thread
+                # the subprocess-wired instance from
+                # build_and_wire_subprocess_with_container above (None only in
+                # the degenerate no-pool branch, which already logged a
+                # warning and is a real misconfiguration we surface loudly).
+                site_config=_wired_site_config,
+                # Seam 1 Wave 3c: content's scoped handle for this run (None-tolerant
+                # — best-effort audit telemetry only).
+                platform=_platform,
+            )
     except Exception as exc:
         await _mark_task_failed_on_flow_crash(
             database_service=database_service,
