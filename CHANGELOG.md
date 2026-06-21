@@ -2,6 +2,58 @@
 
 ## Unreleased
 
+## [0.83.0](https://github.com/Glad-Labs/poindexter/compare/v0.82.0...v0.83.0) (2026-06-20)
+
+
+### Features
+
+* **api:** machine-readable deprecation mechanics ([#752](https://github.com/Glad-Labs/poindexter/issues/752) item 4) ([#1753](https://github.com/Glad-Labs/poindexter/issues/1753))
+* **api:** response-contract ADR + re-expose /api/openapi.json behind auth ([#745](https://github.com/Glad-Labs/poindexter/issues/745) step 1) ([#1767](https://github.com/Glad-Labs/poindexter/issues/1767))
+* **deploy:** make deploy-checkout-sync observable (log + status + -Status/-SelfTest) ([#1721](https://github.com/Glad-Labs/poindexter/issues/1721))
+* **findings:** once-a-day Discord digest of findings activity ([#549](https://github.com/Glad-Labs/poindexter/issues/549)) ([#1736](https://github.com/Glad-Labs/poindexter/issues/1736))
+* **gpu:** media render holds gpu.lock("video"); stop mislabeling the stack's own GPU use as gaming ([#1766](https://github.com/Glad-Labs/poindexter/issues/1766))
+* **observability:** Cloudflare Worker relay for frontend error capture ([#711](https://github.com/Glad-Labs/poindexter/issues/711) item 2) ([#1764](https://github.com/Glad-Labs/poindexter/issues/1764))
+* **observability:** per-node + root-flow OTel spans for the pipeline subprocess ([#711](https://github.com/Glad-Labs/poindexter/issues/711) item 1) ([#1760](https://github.com/Glad-Labs/poindexter/issues/1760))
+* **publish:** one-step takedown via `posts unpublish` ([#684](https://github.com/Glad-Labs/poindexter/issues/684)) ([#1735](https://github.com/Glad-Labs/poindexter/issues/1735))
+* **video:** per-shot vision-QA render-check loop (video-quality Piece 2) ([#1726](https://github.com/Glad-Labs/poindexter/issues/1726))
+* **video:** video quality layer — spec + Piece 1 (director self-critique) ([#1712](https://github.com/Glad-Labs/poindexter/issues/1712))
+* **voice:** extract voice personas to a skill pack with drift-guarded fallback ([#1757](https://github.com/Glad-Labs/poindexter/issues/1757))
+
+
+### Bug Fixes
+
+* **api:** enforce auth at the router for 17 operator surfaces ([#752](https://github.com/Glad-Labs/poindexter/issues/752) item 2) ([#1751](https://github.com/Glad-Labs/poindexter/issues/1751))
+* **api:** router-level auth on the 2 dashboard routers ([#752](https://github.com/Glad-Labs/poindexter/issues/752) item 2 follow-up) ([#1752](https://github.com/Glad-Labs/poindexter/issues/1752))
+* **auto-embed:** retire redundant scheduler job + bound tap runs ([#1739](https://github.com/Glad-Labs/poindexter/issues/1739))
+* **content:** catch bare "(source)" placeholder citations the writer drops ([#1769](https://github.com/Glad-Labs/poindexter/issues/1769))
+* **deploy:** robust two-trigger composition for deploy-checkout-sync task ([#1724](https://github.com/Glad-Labs/poindexter/issues/1724)), closes [#1723](https://github.com/Glad-Labs/poindexter/issues/1723)
+* **discovery:** cap internal_rag's share of a topic batch ([#1771](https://github.com/Glad-Labs/poindexter/issues/1771))
+* **flow:** close the DB pool the content flow builds itself ([#702](https://github.com/Glad-Labs/poindexter/issues/702) item 1) ([#1747](https://github.com/Glad-Labs/poindexter/issues/1747))
+* **lint:** convert noqa:silent-ok markers to bare # silent-ok: form ([#1748](https://github.com/Glad-Labs/poindexter/issues/1748))
+* **lint:** drop noqa: prefix from silent-ok ratchet marker ([#1741](https://github.com/Glad-Labs/poindexter/issues/1741))
+* **mcp:** add pyyaml dep + lazy-load prompt_manager so topic tools work ([#1738](https://github.com/Glad-Labs/poindexter/issues/1738))
+* **media:** correct z_image SDXL params + size render timeout for cold-load ([#1727](https://github.com/Glad-Labs/poindexter/issues/1727))
+* **media:** reuse Stage-3 podcast render in reconciliation instead of re-rendering ([#1770](https://github.com/Glad-Labs/poindexter/issues/1770))
+* **migrations:** make unfinished migration scaffolds fail loud, not cryptic ([#1722](https://github.com/Glad-Labs/poindexter/issues/1722))
+* **pipeline:** atom nodes stamp pipeline_tasks.stage on the graph_def path ([#1768](https://github.com/Glad-Labs/poindexter/issues/1768))
+* **prompts:** drift-guard inline fallbacks + log loud on fallback; migrate qa_rewrite to skill ([#1755](https://github.com/Glad-Labs/poindexter/issues/1755))
+* **prompts:** fold firefighter triage prompt into the shared drift-guard ([#1758](https://github.com/Glad-Labs/poindexter/issues/1758))
+* **qa:** disable thinking on qwen3-vl vision calls so verdicts parse ([#1732](https://github.com/Glad-Labs/poindexter/issues/1732))
+* **security:** ratchet against HTTPException detail leaks ([#724](https://github.com/Glad-Labs/poindexter/issues/724)) ([#1728](https://github.com/Glad-Labs/poindexter/issues/1728))
+* **skills:** unify SKILL.md parser + fail loud on import; fix install telemetry ([#1754](https://github.com/Glad-Labs/poindexter/issues/1754))
+* **video:** make the director LLM timeout a DB setting (was hardcoded 120s) ([#1750](https://github.com/Glad-Labs/poindexter/issues/1750))
+* **video:** review_video_shot_list timeout is DB-driven, not hardcoded 120s ([#1763](https://github.com/Glad-Labs/poindexter/issues/1763))
+* **video:** spell out per-source field rules in shot-list review prompts ([#1725](https://github.com/Glad-Labs/poindexter/issues/1725))
+* **voice:** align seeded voice_agent_system_prompt persona with the skill default ([#1759](https://github.com/Glad-Labs/poindexter/issues/1759))
+
+
+### Performance Improvements
+
+* **obs:** migrate brain-db-size alert + panel off SQL to Prometheus ([#735](https://github.com/Glad-Labs/poindexter/issues/735) item 2) ([#1756](https://github.com/Glad-Labs/poindexter/issues/1756))
+* **qa:** advisory deepeval judge defaults to budget tier, not a separate heavy model ([#1762](https://github.com/Glad-Labs/poindexter/issues/1762))
+* **taps:** batch chunk-0 dedup pre-fetch per source ([#735](https://github.com/Glad-Labs/poindexter/issues/735) item 1) ([#1740](https://github.com/Glad-Labs/poindexter/issues/1740))
+* **video:** two-pass shot render to stop SDXL/vision GPU thrash ([#1737](https://github.com/Glad-Labs/poindexter/issues/1737))
+
 ## [0.82.0](https://github.com/Glad-Labs/poindexter/compare/v0.81.0...v0.82.0) (2026-06-19)
 
 

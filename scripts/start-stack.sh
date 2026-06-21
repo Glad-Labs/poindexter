@@ -12,14 +12,21 @@
 set -euo pipefail
 
 BOOTSTRAP="${USERPROFILE:-$HOME}/.poindexter/bootstrap.toml"
-# Use the operator stack if available, otherwise the customer stack
-if [ -f "docker-compose.local.yml" ]; then
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+PROJECT_DIR="$(dirname "$SCRIPT_DIR")"
+# Use the operator stack if available, otherwise the customer stack. Anchor the
+# existence check to PROJECT_DIR (derived from $0), NOT the caller's CWD: this
+# script is invoked from arbitrary working directories — the deploy-checkout-sync
+# Scheduled Task's apply step runs it from C:\Windows\System32 — and a CWD-relative
+# check there silently falls back to the customer docker-compose.yml, then
+# reconciles the operator project against the wrong topology (tearing down
+# operator-only services). COMPOSE_FILE stays a basename; the `docker compose -f`
+# call runs after `cd "$PROJECT_DIR"` below, so the basename resolves correctly.
+if [ -f "$PROJECT_DIR/docker-compose.local.yml" ]; then
     COMPOSE_FILE="docker-compose.local.yml"
 else
     COMPOSE_FILE="docker-compose.yml"
 fi
-SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-PROJECT_DIR="$(dirname "$SCRIPT_DIR")"
 
 if [ ! -f "$BOOTSTRAP" ]; then
     echo "ERROR: $BOOTSTRAP not found."
@@ -46,6 +53,23 @@ while IFS= read -r line; do
     fi
 done < "$BOOTSTRAP"
 
+# CI-runner GitHub App private key — the multiline PEM can't live in
+# bootstrap.toml (the parser above is single-line, and a PEM spans many lines),
+# so source it from a file at launch time, the same shape as the grafana /
+# offsite secrets below. Opt-in and fail-soft: only an operator who enabled the
+# `ci-runner` compose profile drops this file at ~/.poindexter/ci-runner-app.pem;
+# everyone else skips it and the profiled github-runner-1 service never starts.
+# Without this, any launch where compose_profiles includes "ci-runner" brings the
+# runner up with an empty APP_PRIVATE_KEY and the myoung34 entrypoint crash-loops
+# ("All of APP_ID, APP_PRIVATE_KEY and APP_LOGIN must be specified"). An
+# already-exported value (e.g. the manual activation command in the runbook) is
+# respected, never clobbered.
+_CI_RUNNER_PEM="${USERPROFILE:-$HOME}/.poindexter/ci-runner-app.pem"
+if [ -z "${CI_RUNNER_APP_PRIVATE_KEY:-}" ] && [ -f "$_CI_RUNNER_PEM" ]; then
+    CI_RUNNER_APP_PRIVATE_KEY="$(cat "$_CI_RUNNER_PEM")"
+    export CI_RUNNER_APP_PRIVATE_KEY
+fi
+
 # Grafana webhook JWT — decrypt from app_settings.grafana_webhook_oauth_jwt
 # so contact-points.yml can substitute it into the Poindexter Webhook
 # receiver's Authorization header. Without this Grafana posts
@@ -66,34 +90,31 @@ fi
 if [ -n "$PYTHON_BIN" ] && [ -f "$SCRIPT_DIR/_grafana_webhook_token.py" ]; then
     # Capture stdout (the JWT) only; let stderr pass through to the
     # operator's terminal so missing-config warnings are visible.
-    GRAFANA_WEBHOOK_TOKEN="$("$PYTHON_BIN" "$SCRIPT_DIR/_grafana_webhook_token.py" || true)"
-    export GRAFANA_WEBHOOK_TOKEN
-    # Persist the decrypted token to a runtime env file so plain
-    # ``docker restart poindexter-grafana`` and ``docker compose up
-    # -d`` (run outside ``start-stack.sh``) still pick up the JWT.
-    # Without this, restarting Grafana directly leaves the
-    # contact-point's Bearer credential empty and the worker logs
-    # ~200 401s/day on the Alertmanager webhook (2026-05-27 audit
-    # finding). Glad-Labs/poindexter#231 — wire-it-once,
-    # survive-every-restart hardening.
-    #
-    # Writes to ``.poindexter-grafana.env`` next to docker-compose.local.yml;
-    # the grafana service is wired to load it via ``env_file:`` so the
-    # token lands in the container's env on every up/restart.
-    #
-    # ``.poindexter-grafana.env`` is git-ignored (operator-specific
-    # runtime secret). Empty-token writes are still safe — the file
-    # carries an explicit empty assignment which mirrors the
-    # docker-compose env-var default and keeps the loud-401 failure
-    # mode (per ``feedback_no_silent_defaults``).
     _RUNTIME_ENV="$PROJECT_DIR/.poindexter-grafana.env"
-    {
-        echo "# Auto-managed by scripts/start-stack.sh — DO NOT EDIT BY HAND."
-        echo "# Regenerated on every start-stack invocation from"
-        echo "# app_settings.grafana_webhook_oauth_jwt (encrypted at rest)."
-        echo "GRAFANA_WEBHOOK_TOKEN=$GRAFANA_WEBHOOK_TOKEN"
-    } > "$_RUNTIME_ENV"
-    chmod 600 "$_RUNTIME_ENV" 2>/dev/null || true
+    # Capture the JWT (stdout only; stderr passes through for operator visibility).
+    GRAFANA_WEBHOOK_TOKEN="$("$PYTHON_BIN" "$SCRIPT_DIR/_grafana_webhook_token.py" || true)"
+    # start-stack.sh is now the canonical every-launch path (the docker-watchdog
+    # routes recovery through it), so an empty result from a transient DB miss
+    # (e.g. postgres not yet publishing localhost:5433) must NOT clobber a working
+    # JWT and break grafana webhook auth. Preserve a previously-minted token; only
+    # (re)write the env_file when we actually got a token, or when none exists to
+    # keep. The grafana service loads this via env_file: so the token also survives
+    # a plain ``docker compose up`` / ``docker restart poindexter-grafana``
+    # (Glad-Labs/poindexter#231). git-ignored operator secret.
+    if [ -z "$GRAFANA_WEBHOOK_TOKEN" ] && [ -f "$_RUNTIME_ENV" ] \
+        && grep -qE '^GRAFANA_WEBHOOK_TOKEN=.+' "$_RUNTIME_ENV"; then
+        echo "WARNING: grafana token helper returned empty; preserving existing $_RUNTIME_ENV" >&2
+        GRAFANA_WEBHOOK_TOKEN="$(grep -E '^GRAFANA_WEBHOOK_TOKEN=' "$_RUNTIME_ENV" | head -1 | cut -d= -f2-)"
+    else
+        {
+            echo "# Auto-managed by scripts/start-stack.sh - DO NOT EDIT BY HAND."
+            echo "# Regenerated on every start-stack invocation from"
+            echo "# app_settings.grafana_webhook_oauth_jwt (encrypted at rest)."
+            echo "GRAFANA_WEBHOOK_TOKEN=$GRAFANA_WEBHOOK_TOKEN"
+        } > "$_RUNTIME_ENV"
+        chmod 600 "$_RUNTIME_ENV" 2>/dev/null || true
+    fi
+    export GRAFANA_WEBHOOK_TOKEN
 fi
 
 # Offsite-backup secrets (poindexter#386) — decrypt the three encrypted
@@ -107,12 +128,25 @@ fi
 # file is non-fatal too.
 if [ -n "$PYTHON_BIN" ] && [ -f "$SCRIPT_DIR/_backup_offsite_secrets.py" ]; then
     _OFFSITE_ENV="$PROJECT_DIR/.poindexter-backup-offsite.env"
-    # stdout (the env body) → the file; stderr (WARNINGs) → operator terminal.
-    if ! "$PYTHON_BIN" "$SCRIPT_DIR/_backup_offsite_secrets.py" > "$_OFFSITE_ENV"; then
-        # The helper is designed never to fail; this is belt-and-suspenders so
-        # a crash still leaves a valid (empty) env_file rather than a truncated one.
+    # Same preserve-don't-clobber posture as the grafana token above: capture to a
+    # temp first so an empty/failed regen on a watchdog launch (DB unreachable)
+    # can't overwrite working RESTIC/AWS secrets. The helper always emits the full
+    # body (empty assignments when unconfigured), so a clean exit alone isn't
+    # enough -- require at least one non-empty secret before adopting the new body.
+    _OFFSITE_TMP="$(mktemp 2>/dev/null || echo "${_OFFSITE_ENV}.tmp.$$")"
+    _offsite_has_secret='^(RESTIC_PASSWORD|AWS_ACCESS_KEY_ID|AWS_SECRET_ACCESS_KEY)=.+'
+    if "$PYTHON_BIN" "$SCRIPT_DIR/_backup_offsite_secrets.py" > "$_OFFSITE_TMP" \
+        && grep -qE "$_offsite_has_secret" "$_OFFSITE_TMP"; then
+        mv -f "$_OFFSITE_TMP" "$_OFFSITE_ENV"          # real secrets -> adopt
+    elif [ -f "$_OFFSITE_ENV" ] && grep -qE "$_offsite_has_secret" "$_OFFSITE_ENV"; then
+        echo "WARNING: offsite-secrets helper returned no secrets; preserving existing $_OFFSITE_ENV" >&2
+        rm -f "$_OFFSITE_TMP"
+    elif [ -s "$_OFFSITE_TMP" ]; then
+        mv -f "$_OFFSITE_TMP" "$_OFFSITE_ENV"          # valid empty body -> fail-soft default
+    else
+        rm -f "$_OFFSITE_TMP"
         printf '%s\n' \
-            "# Auto-managed — generation failed, see start-stack.sh output." \
+            "# Auto-managed - generation failed, see start-stack.sh output." \
             "RESTIC_PASSWORD=" "AWS_ACCESS_KEY_ID=" "AWS_SECRET_ACCESS_KEY=" \
             > "$_OFFSITE_ENV"
     fi
@@ -122,6 +156,19 @@ fi
 # Default docker compose action
 ACTION="${1:-up}"
 shift 2>/dev/null || true
+
+# Parallel-stack guard. docker compose infers the project name from the launch
+# directory's basename unless COMPOSE_PROJECT_NAME is set. Launching from a second
+# directory (e.g. a dedicated deploy checkout) whose basename differs from your
+# original checkout then forks a SECOND project that orphans the existing named
+# volumes. Pin it in ~/.poindexter/bootstrap.toml (compose_project_name =
+# "<your-project>", which the loop above exports as COMPOSE_PROJECT_NAME).
+if [ -z "${COMPOSE_PROJECT_NAME:-}" ]; then
+    echo "WARNING: COMPOSE_PROJECT_NAME is unset - docker compose will infer it from" >&2
+    echo "         '$(basename "$PROJECT_DIR")'. Launching from more than one directory" >&2
+    echo "         then forks a parallel stack and orphans your data volumes. Set" >&2
+    echo "         compose_project_name in ~/.poindexter/bootstrap.toml." >&2
+fi
 
 cd "$PROJECT_DIR"
 

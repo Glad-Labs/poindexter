@@ -459,13 +459,14 @@
 
     // ── approvals (Action Inbox · approve kind) ─────────────
     // Real endpoints live under /api/tasks — there is NO /api/approvals.
-    // pending-approval → {total, count, tasks:[…]}. approve / reject / publish
-    // are three distinct operator gates: approve only STAGES (auto_publish
-    // defaults false), publish ships. (See feedback_human_approval.)
+    // pending-approval → {items:[…], total, limit, offset} (canonical envelope,
+    // poindexter#745). approve / reject / publish are three distinct operator
+    // gates: approve only STAGES (auto_publish defaults false), publish ships.
+    // (See feedback_human_approval.)
     listApprovals() {
       return pick(
         () => http('GET', '/api/tasks/pending-approval?limit=50'),
-        () => ({ tasks: mock().inbox.filter((i) => i.kind === 'approve') })
+        () => ({ items: mock().inbox.filter((i) => i.kind === 'approve') })
       );
     },
     approve(id, opts = {}) {
@@ -531,7 +532,8 @@
     listTopicProposals() {
       return pick(
         () => http('GET', '/api/topics/proposals'),
-        () => pair(mock().topics, { count: 0, batches: [] })
+        // Canonical offset envelope (poindexter#745): {items, total, limit, offset}.
+        () => pair(mock().topics, { items: [], total: 0, limit: 0, offset: 0 })
       );
     },
     rankTopicBatch(batchId, orderedCandidateIds) {
@@ -693,15 +695,16 @@
     },
 
     // ── media Gate-2 (podcast / video approval, #1343) ──────
-    // GET /api/media-approval/pending → {media:[{post_id, medium, title, slug,
-    // quality_score, created_at}], total}. gate2Pending (= total) + the queue
-    // are real; render-rate KPIs (renderSuccess24h / dispatched / videosPersisted)
-    // have no read here → null, and the panel shows '—' (feedback_no_dummy_data).
+    // GET /api/media-approval/pending → {items:[{post_id, medium, title, slug,
+    // quality_score, created_at}], total, limit, offset} (canonical envelope,
+    // poindexter#745). gate2Pending (= total) + the queue are real; render-rate
+    // KPIs (renderSuccess24h / dispatched / videosPersisted) have no read here →
+    // null, and the panel shows '—' (feedback_no_dummy_data).
     mediaQueue() {
       return pick(
         async () => {
           const r = await http('GET', '/api/media-approval/pending');
-          const rows = (r && r.media) || [];
+          const rows = (r && r.items) || [];
           return {
             gate2Pending: r && r.total != null ? r.total : rows.length,
             renderSuccess24h: null,

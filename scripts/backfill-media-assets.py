@@ -44,7 +44,7 @@ from typing import Any
 import asyncpg
 
 DEFAULT_DB_URL = (
-    "postgresql://poindexter:REDACTED@localhost:15432/poindexter_brain"
+    "postgresql://poindexter:REDACTED@localhost:5433/poindexter_brain"
 )
 
 

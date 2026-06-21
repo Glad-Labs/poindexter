@@ -128,14 +128,19 @@ class TestGatesRoutes:
             resp = TestClient(app).get("/api/gates")
         assert resp.status_code == 200
         data = resp.json()
+        # Canonical offset envelope (poindexter#745): items, not the legacy gates key.
         assert data["total"] == 1
-        assert data["gates"][0]["gate_name"] == "draft"
+        assert data["limit"] == 1  # full unpaginated list → limit == len(items)
+        assert data["offset"] == 0
+        assert "gates" not in data
+        assert data["items"][0]["gate_name"] == "draft"
+        assert data["items"][0]["pending_count"] == 2
 
     def test_list_gates_empty(self):
         app, _ = _app_gates()
         with patch("services.approval_service.list_gates", new=AsyncMock(return_value=[])):
             resp = TestClient(app).get("/api/gates")
-        assert resp.json() == {"gates": [], "total": 0}
+        assert resp.json() == {"items": [], "total": 0, "limit": 0, "offset": 0}
 
     def test_set_gate_enabled_true(self):
         app, _ = _app_gates()
@@ -151,7 +156,13 @@ class TestGatesRoutes:
         with patch("services.approval_service.list_pending", new=AsyncMock(return_value=tasks)):
             resp = TestClient(app).get("/api/gates/pending")
         assert resp.status_code == 200
-        assert resp.json()["total"] == 1
+        data = resp.json()
+        # Canonical offset envelope (poindexter#745): items, not the legacy tasks key.
+        assert data["total"] == 1
+        assert data["limit"] == 100
+        assert data["offset"] == 0
+        assert "tasks" not in data
+        assert data["items"][0]["task_id"] == "t-1"
 
     def test_show_pending_found(self):
         app, _ = _app_gates()
@@ -197,7 +208,13 @@ class TestPostsApprovalRoutes:
         with patch("services.posts_approval_service.list_pending_publish", new=AsyncMock(return_value=posts)):
             resp = TestClient(app).get("/api/posts-approval/pending")
         assert resp.status_code == 200
-        assert resp.json()["total"] == 1
+        data = resp.json()
+        # Canonical offset envelope (poindexter#745): items, not the legacy posts key.
+        assert data["total"] == 1
+        assert data["limit"] == 100
+        assert data["offset"] == 0
+        assert "posts" not in data
+        assert data["items"][0]["post_id"] == "p-1"
 
     def test_approve_publish_success(self):
         app, _ = _app_posts_approval()
@@ -417,14 +434,18 @@ class TestMediaApprovalRoutes:
             resp = TestClient(app).get("/api/media-approval/pending")
         assert resp.status_code == 200
         data = resp.json()
+        # Canonical offset envelope (poindexter#745): items, not the legacy media key.
         assert data["total"] == 1
-        assert data["media"][0]["medium"] == "podcast"
+        assert data["limit"] == 50
+        assert data["offset"] == 0
+        assert "media" not in data
+        assert data["items"][0]["medium"] == "podcast"
 
     def test_list_pending_empty(self):
         app, _ = _app_media_approval()
         with patch("services.media_approval_service.list_pending", new=AsyncMock(return_value=[])):
             resp = TestClient(app).get("/api/media-approval/pending")
-        assert resp.json() == {"media": [], "total": 0}
+        assert resp.json() == {"items": [], "total": 0, "limit": 50, "offset": 0}
 
     def test_decide_approve_success(self):
         app, _ = _app_media_approval()

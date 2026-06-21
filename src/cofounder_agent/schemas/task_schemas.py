@@ -4,10 +4,12 @@ Task Management Schemas
 Consolidates all Pydantic models for task management endpoints
 """
 
+from datetime import datetime
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from schemas.database_response_models import ListResponse
 from schemas.unified_task_response import UnifiedTaskResponse
 
 
@@ -375,13 +377,157 @@ class TaskResponse(BaseModel):
     )
 
 
-class TaskListResponse(BaseModel):
-    """Schema for task list response with pagination"""
+class TaskListResponse(ListResponse[UnifiedTaskResponse]):
+    """Task list — canonical offset envelope (poindexter#745).
 
-    tasks: list[UnifiedTaskResponse]
-    total: int
-    offset: int
-    limit: int
+    ``{items, total, limit, offset}`` via ``ListResponse[UnifiedTaskResponse]``.
+    The list field renamed ``tasks`` → ``items``; the pagination fields were
+    already offset-based. The one in-repo consumer (the ``poindexter tasks
+    list`` CLI) is updated in lockstep — operator endpoint, no public-site
+    reader.
+    """
+
+
+class PendingApprovalItem(BaseModel):
+    """One row in the pending-approval (HITL) queue.
+
+    The light projection the approval inbox renders — a 200-char
+    ``content_preview`` rather than the full body (#619).
+    """
+
+    task_id: str | None = None
+    task_name: str | None = None
+    topic: str | None = None
+    task_type: str | None = None
+    status: str | None = None
+    created_at: datetime | None = None
+    quality_score: float | None = None
+    content_preview: str = ""
+    featured_image_url: str | None = None
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+class PendingApprovalListResponse(ListResponse[PendingApprovalItem]):
+    """Pending-approval queue — canonical offset envelope (poindexter#745).
+
+    ``{items, total, limit, offset}`` via ``ListResponse[PendingApprovalItem]``.
+    Replaces the prior untyped ``dict[str, Any]`` body that used a ``tasks`` key
+    plus a redundant ``count`` (= ``len(items)``). Operator HITL surface
+    (OAuth-JWT); the operator console is updated in lockstep.
+    """
+
+
+class MediaApprovalItem(BaseModel):
+    """One row in the Gate-2 media-approval queue (#1343).
+
+    The operator-facing projection joined with the post's title/slug. The
+    internal scoring columns (``quality_signals`` / ``quality_evaluated_at``)
+    are intentionally not surfaced over HTTP — the ``poindexter media pending``
+    CLI reads those straight from the service, not this endpoint.
+    """
+
+    post_id: str | None = None
+    medium: str | None = None
+    title: str | None = None
+    slug: str | None = None
+    quality_score: float | None = None
+    created_at: datetime | None = None
+
+
+class MediaApprovalListResponse(ListResponse[MediaApprovalItem]):
+    """Pending media queue — canonical offset envelope (poindexter#745).
+
+    ``{items, total, limit, offset}`` via ``ListResponse[MediaApprovalItem]``.
+    Replaces the prior untyped ``dict[str, Any]`` body that used a ``media`` key.
+    The list is capped at ``limit`` with no cursor, so ``offset`` is always 0.
+    Operator Gate-2 surface (OAuth-JWT); the operator console reads ``items`` in
+    lockstep.
+    """
+
+
+class GatePausedTaskItem(BaseModel):
+    """One task paused at an approval gate (#1343).
+
+    ``artifact`` is the gate's decision payload, always normalized to a dict by
+    ``gate_machinery.coerce_artifact`` (asyncpg yields the jsonb column as a
+    string absent a codec). ``gate_paused_at`` is an ISO timestamp.
+    """
+
+    task_id: str | None = None
+    gate_name: str | None = None
+    status: str | None = None
+    topic: str | None = None
+    title: str | None = None
+    artifact: dict[str, Any] = Field(default_factory=dict)
+    gate_paused_at: datetime | None = None
+
+
+class GatePausedListResponse(ListResponse[GatePausedTaskItem]):
+    """Gate-paused task queue — canonical offset envelope (poindexter#745).
+
+    ``{items, total, limit, offset}`` via ``ListResponse[GatePausedTaskItem]``.
+    Replaces the prior untyped ``dict[str, Any]`` body that used a ``tasks`` key.
+    The list is ``limit``-capped with no cursor, so ``offset`` is always 0.
+    Operator gate-admin surface (OAuth-JWT); no public-site consumer.
+    """
+
+
+class GateItem(BaseModel):
+    """One approval gate the system knows about (#1343).
+
+    Sourced from ``approval_service.list_gates`` — a union of every
+    ``pipeline_gate_*`` app_settings row and every distinct live
+    ``awaiting_gate`` on a ``pipeline_tasks`` row. All four fields are scalar
+    (no jsonb), so no coercion is needed. Fields default permissively so a
+    partial row never trips validation.
+    """
+
+    gate_name: str | None = None
+    enabled: bool | None = None
+    setting_key: str | None = None
+    pending_count: int | None = None
+
+
+class GateListResponse(ListResponse[GateItem]):
+    """Known-gates listing — canonical offset envelope (poindexter#745).
+
+    ``{items, total, limit, offset}`` via ``ListResponse[GateItem]``. Replaces
+    the prior untyped ``dict[str, Any]`` body that used a ``gates`` key. This is
+    a full unpaginated enumeration (no cursor), so ``offset`` is always 0 and
+    ``limit`` equals ``total`` (the whole set is returned). Operator gate-admin
+    surface (OAuth-JWT); no public-site consumer.
+    """
+
+
+class PostApprovalItem(BaseModel):
+    """One post paused at a publish gate (#1343).
+
+    Sourced from ``posts_approval_service.list_pending_publish``. ``artifact`` is
+    the gate's decision payload, always normalized to a dict by that service's
+    ``_coerce_artifact`` (asyncpg yields the ``gate_artifact`` jsonb column as a
+    string absent a codec). ``published_at`` / ``gate_paused_at`` are ISO
+    timestamps (``iso_or_none``). Fields default permissively so a partial row
+    never trips validation.
+    """
+
+    post_id: str | None = None
+    slug: str | None = None
+    title: str | None = None
+    status: str | None = None
+    published_at: datetime | None = None
+    gate_name: str | None = None
+    artifact: dict[str, Any] = Field(default_factory=dict)
+    gate_paused_at: datetime | None = None
+
+
+class PostApprovalListResponse(ListResponse[PostApprovalItem]):
+    """Posts paused at a publish gate — canonical offset envelope (poindexter#745).
+
+    ``{items, total, limit, offset}`` via ``ListResponse[PostApprovalItem]``.
+    Replaces the prior untyped ``dict[str, Any]`` body that used a ``posts`` key.
+    The list is ``limit``-capped with no cursor, so ``offset`` is always 0.
+    Operator publish-gate surface (OAuth-JWT); no public-site consumer.
+    """
 
 
 class MetricsResponse(BaseModel):

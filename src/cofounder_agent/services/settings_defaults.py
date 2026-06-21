@@ -98,6 +98,18 @@ DEFAULTS: dict[str, str] = {
     'offsite_backup_watch_max_retries': '2',
     'offsite_backup_watch_retry_delay_seconds': '120',
 
+    # Non-secret tunables for the brain auto_embed_watch probe — the
+    # self-heal-before-paging liveness watch for the auto-embed sidecar
+    # (sibling of offsite_backup_watch). Reads the auto_embed_succeeded
+    # audit_log heartbeat that scripts/auto-embed.py stamps each run; stale =>
+    # `docker restart poindexter-auto-embed`, then a warning-level
+    # auto_embed_stale alert on escalate. Seeded every boot. auto-embed runs
+    # hourly, so 6h ~= 6 missed cycles before paging.
+    'auto_embed_max_age_hours': '6',
+    'auto_embed_watch_enabled': 'true',
+    'auto_embed_watch_max_retries': '2',
+    'auto_embed_watch_retry_delay_seconds': '120',
+
     # ----- Cost / billing -----
     'daily_spend_limit_usd': '2.0',
     'monthly_spend_limit_usd': '100.0',
@@ -148,6 +160,13 @@ DEFAULTS: dict[str, str] = {
     # sharing this GPU with a non-stack app (e.g. a game on the same box). Read
     # via _cfg_bool in services/gpu_scheduler.py::_wait_for_gaming_clear.
     'gpu_external_workload_wait_enabled': 'false',
+    # GPU-serialize fix: hold gpu.lock("ollama") around every LOCAL LLM dispatch
+    # (services/llm_providers/dispatcher.py::dispatch_complete) so scheduled
+    # worker jobs (topic research, SEO, newsletter) can't load the ~19GB writer
+    # concurrently with a media render and blow past 32GB VRAM. Reentrant, so
+    # it's a no-op inside content stages that already hold the lock. Default ON;
+    # operators with abundant VRAM can flip to 'false' to skip the serialization.
+    'gpu_serialize_llm_dispatch': 'true',
     # why: asyncio.sleep() after issuing keep_alive=0 so Ollama actually
     # releases VRAM before the inline-image /generate lands. 2s is the
     # sweet spot — long enough for the kernel to free, short enough to
@@ -976,6 +995,21 @@ DEFAULTS: dict[str, str] = {
     # transient single-shot misses (fast restart, momentary load) while still
     # catching genuine sustained outages (#1301).
     'mcp_http_probe_min_consecutive_failures': '3',
+
+    # ----- Compose-drift host-routed recovery (brain/compose_drift_probe.py) -----
+    # On drift, a containerised brain can't `docker compose up` Windows binds
+    # itself, so it POSTs {"service":"compose-reapply"} to the host Recovery
+    # Agent (the same agent as mcp_http_probe_recovery_url above), which runs
+    # start-stack.sh on the host. Default ON — auto-heal — bounded by the cap
+    # below so a persistent (unfixable) drift escalates to a page instead of
+    # storm-reapplying. SEPARATE from compose_drift_auto_recover_enabled (the
+    # brain's own compose-up, which stays off on this Windows host because it
+    # mangles C:\ binds). On a fresh install with no agent configured this
+    # no-ops (falls through to notify-only).
+    'compose_drift_host_recover_enabled': 'true',
+    # Max start-stack reapplies per rolling window before escalating to a page.
+    'compose_drift_host_recover_cap_per_window': '3',
+    'compose_drift_host_recover_window_minutes': '60',
 
     # ----- API rate limits (slowapi — poindexter#748) -----
     # slowapi limit strings: "<count>/<period>" e.g. "5/minute", "100/hour".
