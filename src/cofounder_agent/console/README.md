@@ -92,6 +92,22 @@ method has a `live:` branch (real `fetch`) and a `mock:` branch via
 | service health    | Prometheus `GET /api/v1/query` — cAdvisor `container_last_seen` (`:9091`) + `/api/health`                    |
 | GPU               | Prometheus `GET /api/v1/query` — `nvidia_gpu_*` (`:9091`)                                                    |
 
+### Overview KPI strip (live)
+
+The headline KPI strip is live-wired through a pure mapper (`js/kpis.js` →
+`PX.kpisFromLive`, contract-tested by `js/__tests__/kpis.test.js` via
+`npm run test:console`): **spend** reuses the
+same `budget()` read the Cost panel renders (so the two can't disagree),
+**awaiting-approval** comes from the live inbox, **published (30d)** + **page
+views (24h)** from `GET /api/posts` + `GET /api/analytics/views`, and
+**avg-quality** / **failed** render an honest `—` (no backing read —
+`quality_score` isn't on `/api/posts` and there's no 24h-failed route). Mock
+mode keeps the static `PX.kpis`. The Revenue and QA panels are intentionally
+static (documented at their call sites in `app.jsx`): Revenue is
+pre-revenue/billing-gated with no `/api/revenue` read, and QA's rail list is the
+real config already (graduating a rail is a `qa_gates.<rail>.required_to_pass`
+change, not a console edit).
+
 ### One `TODO(live)` spot left
 
 - **Restart service** — there is no worker route yet; `restartService()` points
@@ -120,6 +136,12 @@ without a backend.
   production-fast, the future move is an esbuild/vite precompile of the `.jsx`
   into one bundle and dropping the Babel runtime — documented as a follow-up,
   not done here.
+- **One token mint per load.** Going live mounts ~11 panels that each hit the
+  API; `getToken()` coalesces their concurrent OAuth mints behind a single
+  in-flight `POST /token` (and backs off + retries once on a `429`), so a live
+  page load mints exactly one JWT instead of a thundering herd that trips the
+  worker's rate limiter. Contract-tested in `js/__tests__/api.token.test.js`
+  (`npm run test:console`; also gated by the `console-unit` CI workflow).
 - **Mobile.** At ≤920px the left rail collapses to a bottom tab bar and the
   masonry becomes a single column; verified down to a 390px phone viewport.
 - **Brand.** E3 tokens (cyan/amber, JetBrains Mono + Space Grotesk, square

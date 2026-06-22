@@ -86,16 +86,33 @@ def _run(coro):
     return asyncio.run(coro)
 
 
-class _PoolShim:
-    """Minimal ``database_service``-shaped object exposing only ``.pool``.
+async def _build_resume_handles(site_config: Any) -> tuple[Any, Any]:
+    """Build the full ``(database_service, platform)`` a mid-graph resume needs.
 
-    The gate atom + stage adapters read ``state['database_service'].pool``;
-    a full DatabaseService needs DSN resolution + an ``initialize()`` round
-    trip we don't want for a one-shot CLI resume.
+    ``preview_gate`` sits MID-GRAPH: resuming it (approve OR regen) re-runs the
+    image / QA / finalize atoms, which call full ``DatabaseService`` delegate
+    methods (``update_task``, ``create_quality_evaluation`` …) and dispatch
+    SDXL / LLM prompts through ``platform.dispatch.complete``. The earlier thin
+    pool shim exposed neither, so a real ``regen --images`` halted at
+    ``content.persist_task`` with ``'_PoolShim' object has no attribute
+    'update_task'`` and SDXL inline silently fell back to Pexels (``platform``
+    was ``None``).
+
+    Build the same handles the Prefect subprocess builds in
+    ``services.flows.content_generation``: a real ``DatabaseService`` — whose
+    ``initialize()`` also installs the global ``AuditLogger`` that
+    ``build_platform_for_subprocess`` reads — plus the capability-scoped
+    ``platform``. The worker container runs single-pool (no
+    ``LOCAL_DATABASE_URL``), so one pool over ``_dsn()`` backs every delegate.
+    The caller owns ``await database_service.close()``.
     """
+    from services.database_service import DatabaseService
+    from services.di_wiring import build_platform_for_subprocess
 
-    def __init__(self, pool: Any) -> None:
-        self.pool = pool
+    database_service = DatabaseService(database_url=_dsn(), site_config=site_config)
+    await database_service.initialize()
+    platform = build_platform_for_subprocess(database_service.pool, site_config)
+    return database_service, platform
 
 
 async def _make_pool():
@@ -330,6 +347,7 @@ def resume_command(task_id: str, feedback: str | None, json_output: bool) -> Non
 
     async def _impl():
         pool = await _make_pool()
+        db_service = None  # built mid-try; closed in finally (guard early returns)
         try:
             row = await _fetch_paused_row(pool, task_id)
             if row is None:
@@ -347,12 +365,13 @@ def resume_command(task_id: str, feedback: str | None, json_output: bool) -> Non
 
             site_config = await _make_site_config(pool)
 
-            # We need the live service handles re-threaded into the
-            # RunnableConfig, so build a minimal context with database_service +
-            # site_config. A full DatabaseService needs DSN + an initialize()
-            # round trip; the gate atom (and stage adapters) only read
-            # ``.pool``, so a tiny shim exposing the CLI pool is sufficient.
-            db_service = _PoolShim(pool)
+            # Re-thread the live service handles into the RunnableConfig.
+            # ``preview_gate`` resumes MID-GRAPH, re-running atoms that call full
+            # DatabaseService delegates + dispatch through ``platform`` — so a
+            # bare pool shim is not enough. Build the real handles the Prefect
+            # subprocess builds (see ``_build_resume_handles``); closed in the
+            # ``finally`` below.
+            db_service, platform = await _build_resume_handles(site_config)
 
             # Hand the runner an EXPLICIT checkpointer DSN. TemplateRunner's
             # own fallback resolver (``_resolve_dsn``) imports
@@ -385,6 +404,7 @@ def resume_command(task_id: str, feedback: str | None, json_output: bool) -> Non
                         "topic": row.get("topic") or "",
                         "database_service": db_service,
                         "site_config": site_config,
+                        "platform": platform,
                     },
                     thread_id=task_id_str,
                     resume=True,
@@ -476,6 +496,8 @@ def resume_command(task_id: str, feedback: str | None, json_output: bool) -> Non
                 "code": 1,
             }
         finally:
+            if db_service is not None:
+                await db_service.close()
             await pool.close()
 
     try:
@@ -508,9 +530,169 @@ def resume_command(task_id: str, feedback: str | None, json_output: bool) -> Non
         )
 
 
+# ---------------------------------------------------------------------------
+# regen — preview_gate component-scoped regeneration
+# ---------------------------------------------------------------------------
+
+
+@pipeline_group.command("regen")
+@click.argument("task_id")
+@click.option(
+    "--images", "regen_images", is_flag=True,
+    help="Regenerate only the images (keep the text).",
+)
+@click.option(
+    "--text", "regen_text", is_flag=True,
+    help="Regenerate the text (images refresh too — they are planned from it).",
+)
+@click.option(
+    "--steering", default=None,
+    help="Optional guidance recorded on the regen audit row.",
+)
+@click.option("--json", "json_output", is_flag=True)
+def regen_command(
+    task_id: str,
+    regen_images: bool,
+    regen_text: bool,
+    steering: str | None,
+    json_output: bool,
+) -> None:
+    """Regenerate one component of a post paused at ``preview_gate``, then resume.
+
+    ``--images`` keeps the text and re-runs the image block; ``--text`` re-runs
+    the writer block (images refresh too, since they are planned from the final
+    text). Exactly one of ``--images`` / ``--text`` is required. Delegates the
+    state change to ``approval_service.regen_at_gate`` (sets the one-shot pending
+    flag + bumps the attempt counter, refusing past the per-component cap), then
+    resumes the graph from its checkpoint — the gate atom consumes the flag and
+    routes the backward loop edge to the chosen block.
+    """
+    if regen_images == regen_text:  # both set, or neither
+        _exit_error("specify exactly one of --images or --text")
+        return
+    component = "images" if regen_images else "text"
+
+    async def _impl():
+        pool = await _make_pool()
+        db_service = None  # built mid-try; closed in finally (guard early returns)
+        try:
+            row = await _fetch_paused_row(pool, task_id)
+            if row is None:
+                return {"error": f"Task {task_id} not found", "code": 1}
+
+            task_id_str = str(row["task_id"])
+            template_slug = row.get("template_slug")
+            if not template_slug:
+                return {
+                    "error": f"Task {task_id} has no template_slug — cannot resume",
+                    "code": 1,
+                }
+
+            gate_name = row.get("awaiting_gate")
+            if not gate_name:
+                return {
+                    "error": (
+                        f"Task {task_id} is not paused at a gate "
+                        f"(status={row.get('status')!r}) — nothing to regen"
+                    ),
+                    "code": 1,
+                }
+
+            site_config = await _make_site_config(pool)
+            # Full handles — the regen loop re-runs image/QA/finalize atoms that
+            # need DatabaseService delegates + platform.dispatch (see
+            # ``_build_resume_handles``). Closed in the ``finally`` below.
+            db_service, platform = await _build_resume_handles(site_config)
+            checkpointer_dsn = _dsn()  # see resume_command for why this is explicit
+
+            from services.approval_service import (
+                RegenCapReachedError,
+                regen_at_gate,
+            )
+            from services.template_runner import TemplateRunner
+
+            # Set the pending flag + bump the counter BEFORE resuming. On cap,
+            # leave the task paused so the operator must approve or reject.
+            try:
+                regen = await regen_at_gate(
+                    task_id=task_id_str,
+                    component=component,
+                    steering=steering,
+                    gate_name=gate_name,
+                    actor="human",
+                    site_config=site_config,
+                    pool=pool,
+                )
+            except RegenCapReachedError as exc:
+                return {"error": str(exc), "code": 1}
+
+            runner = TemplateRunner(
+                pool, checkpointer_dsn=checkpointer_dsn, site_config=site_config,
+            )
+            summary = await runner.run(
+                template_slug,
+                {
+                    "task_id": task_id_str,
+                    "topic": row.get("topic") or "",
+                    "database_service": db_service,
+                    "site_config": site_config,
+                    "platform": platform,
+                },
+                thread_id=task_id_str,
+                resume=True,
+                resume_value={"regen": component, "gate_name": gate_name},
+            )
+
+            return {
+                "ok": summary.ok,
+                "task_id": task_id_str,
+                "gate_name": gate_name,
+                "component": component,
+                "attempts": regen.get("attempts"),
+                "max_attempts": regen.get("max_attempts"),
+                "template_slug": template_slug,
+                "halted_at": summary.halted_at,
+                "mode": "regen_resume",
+            }
+        finally:
+            if db_service is not None:
+                await db_service.close()
+            await pool.close()
+
+    try:
+        result = _run(_impl())
+    except Exception as e:
+        _exit_error(f"unexpected: {type(e).__name__}: {e}")
+        return
+
+    if "error" in result:
+        _exit_error(result["error"], code=result.get("code", 1))
+        return
+
+    if json_output:
+        click.echo(json.dumps(result, indent=2, default=str))
+        return
+
+    attempt_note = f"(attempt {result.get('attempts')}/{result.get('max_attempts')})"
+    if result.get("ok"):
+        click.secho(
+            f"Regenerated {result['component']} for task {result['task_id']} "
+            f"{attempt_note} — pipeline completed.",
+            fg="green",
+        )
+    else:
+        click.secho(
+            f"Regenerated {result['component']} for task {result['task_id']} "
+            f"{attempt_note}; pipeline paused again at "
+            f"{result.get('halted_at')!r} for review.",
+            fg="yellow",
+        )
+
+
 __all__ = [
     "pipeline_group",
     "list_paused_command",
     "status_command",
     "resume_command",
+    "regen_command",
 ]

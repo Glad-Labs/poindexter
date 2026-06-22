@@ -9,6 +9,12 @@ import pytest
 
 from services.gpu_scheduler import GPU_ADVISORY_LOCK_KEY, GPUScheduler
 
+# Network isolation for gpu.lock("sdxl"/"video") (which delegates to the
+# real unload_loaded_ollama_models + confirm poll) is provided globally by
+# the ``_isolate_gpu_ollama_unload`` autouse fixture in tests/unit/conftest.py.
+# The unload-assertion tests below re-patch the symbol within their own
+# ``with patch(...)`` block, which wins for that scope.
+
 
 class TestGPUScheduler:
     """Core GPU scheduler behavior."""
@@ -72,74 +78,60 @@ class TestGPUScheduler:
 
     @pytest.mark.asyncio
     async def test_sdxl_unloads_ollama_models(self):
-        """Acquiring for SDXL should attempt to unload Ollama models."""
-        mock_response = MagicMock()
-        mock_response.status_code = 200
-        mock_response.json.return_value = {"models": [{"name": "qwen3.5:latest"}]}
-
+        """Acquiring for SDXL delegates to the unified confirmed unloader, so
+        the writer is verified gone (re-polled out of /api/ps) before SDXL
+        loads — preventing the 18 GB-writer-over-SDXL VRAM overlap that
+        freezes the desktop (lever 3, 2026-06-21)."""
         with patch.object(self.gpu, "_wait_for_gaming_clear", new=AsyncMock()):
-            with patch("services.gpu_scheduler.httpx.AsyncClient") as mock_client_cls:
-                mock_client = AsyncMock()
-                mock_client.__aenter__ = AsyncMock(return_value=mock_client)
-                mock_client.__aexit__ = AsyncMock(return_value=False)
-                mock_client.get = AsyncMock(return_value=mock_response)
-                mock_client.post = AsyncMock(return_value=MagicMock(status_code=200))
-                mock_client_cls.return_value = mock_client
-
+            with patch(
+                "services.gpu_scheduler.unload_loaded_ollama_models",
+                new=AsyncMock(return_value=["gemma-4-31B-it-qat:latest"]),
+            ) as mock_unload:
                 async with self.gpu.lock("sdxl"):
                     pass
 
-                # Should have called GET /api/ps and POST /api/generate with keep_alive=0
-                mock_client.get.assert_called_once()
-                mock_client.post.assert_called_once()
-                call_args = mock_client.post.call_args
-                assert call_args[1]["json"]["keep_alive"] == 0
+        mock_unload.assert_awaited_once()
+        # Confirmation must be ON — the whole point is to verify the release,
+        # not to blind-sleep and hope.
+        assert mock_unload.await_args.kwargs.get("confirm") is True
 
     @pytest.mark.asyncio
     async def test_video_unloads_ollama_models(self):
         """Acquiring for the video render evicts Ollama, same as SDXL — the
         render is a wan+SDXL consumer with no Ollama of its own, so the resident
-        writer/director must be freed for it (validation findings 4b/7)."""
-        mock_response = MagicMock()
-        mock_response.status_code = 200
-        mock_response.json.return_value = {"models": [{"name": "gemma-4-31B-it-qat:latest"}]}
-
+        writer/director must be freed for it (validation findings 4b/7). It
+        routes through the same confirmed unloader as the SDXL owner."""
         with patch.object(self.gpu, "_wait_for_gaming_clear", new=AsyncMock()):
-            with patch("services.gpu_scheduler.httpx.AsyncClient") as mock_client_cls:
-                mock_client = AsyncMock()
-                mock_client.__aenter__ = AsyncMock(return_value=mock_client)
-                mock_client.__aexit__ = AsyncMock(return_value=False)
-                mock_client.get = AsyncMock(return_value=mock_response)
-                mock_client.post = AsyncMock(return_value=MagicMock(status_code=200))
-                mock_client_cls.return_value = mock_client
-
+            with patch(
+                "services.gpu_scheduler.unload_loaded_ollama_models",
+                new=AsyncMock(return_value=["gemma-4-31B-it-qat:latest"]),
+            ) as mock_unload:
                 async with self.gpu.lock("video"):
                     pass
 
-                # video owner evicts Ollama exactly like sdxl
-                mock_client.get.assert_called_once()
-                mock_client.post.assert_called_once()
-                assert mock_client.post.call_args[1]["json"]["keep_alive"] == 0
+        mock_unload.assert_awaited_once()
+        assert mock_unload.await_args.kwargs.get("confirm") is True
 
     @pytest.mark.asyncio
     async def test_ollama_does_not_unload(self):
-        """Acquiring for Ollama should NOT call httpx to unload models."""
+        """Acquiring for Ollama must NOT unload models — it IS the Ollama owner."""
         with patch.object(self.gpu, "_wait_for_gaming_clear", new=AsyncMock()):
-            with patch("services.gpu_scheduler.httpx.AsyncClient") as mock_client_cls:
+            with patch(
+                "services.gpu_scheduler.unload_loaded_ollama_models",
+                new=AsyncMock(),
+            ) as mock_unload:
                 async with self.gpu.lock("ollama"):
                     pass
-                mock_client_cls.assert_not_called()
+                mock_unload.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_unload_failure_does_not_block(self):
-        """If unloading Ollama fails, SDXL lock still works."""
-        with patch("services.gpu_scheduler.httpx.AsyncClient") as mock_client_cls:
-            mock_client = AsyncMock()
-            mock_client.__aenter__ = AsyncMock(return_value=mock_client)
-            mock_client.__aexit__ = AsyncMock(return_value=False)
-            mock_client.get = AsyncMock(side_effect=Exception("connection refused"))
-            mock_client_cls.return_value = mock_client
-
+        """If the delegated unload raises, the SDXL lock still acquires and
+        releases — eviction is best-effort and must never wedge the lock."""
+        with patch(
+            "services.gpu_scheduler.unload_loaded_ollama_models",
+            new=AsyncMock(side_effect=Exception("ollama unreachable")),
+        ):
             async with self.gpu.lock("sdxl"):
                 assert self.gpu.is_busy
             assert not self.gpu.is_busy
@@ -242,93 +234,117 @@ class TestGPUSchedulerSingleton:
 # ===========================================================================
 
 
-class TestGetGpuUtilization:
-    """Coverage for the nvidia-smi exporter parsing."""
+class TestGpuMetricsFromPrometheus:
+    """GPU power/util are sourced from Prometheus instant queries, not a
+    direct exporter scrape.
+
+    Prometheus already scrapes + caches the nvidia-smi exporter, so it serves
+    the last value instantly and never blocks on nvidia-smi under render load
+    (the 2026-06-21 RemoteDisconnected). Querying it over container-internal
+    DNS (``prometheus:9090``) also sidesteps the Windows Docker host-port
+    forward wedge that made the direct ``host.docker.internal:9835`` read flap.
+    """
+
+    @staticmethod
+    def _mock_client(*, status=200, value=None, raise_exc=None):
+        from unittest.mock import AsyncMock, MagicMock
+
+        mock_resp = MagicMock()
+        mock_resp.status_code = status
+        result = [] if value is None else [
+            {"metric": {}, "value": [1782092699.0, str(value)]}
+        ]
+        mock_resp.json = MagicMock(
+            return_value={"status": "success",
+                          "data": {"resultType": "vector", "result": result}}
+        )
+        mock_client = AsyncMock()
+        mock_client.__aenter__ = AsyncMock(return_value=mock_client)
+        mock_client.__aexit__ = AsyncMock(return_value=False)
+        if raise_exc is not None:
+            mock_client.get = AsyncMock(side_effect=raise_exc)
+        else:
+            mock_client.get = AsyncMock(return_value=mock_resp)
+        return mock_client
 
     @pytest.mark.asyncio
-    async def test_parses_utilization_from_prometheus_output(self):
-        """The function looks for a 'nvidia_gpu_utilization_percent{...}' line."""
-        from unittest.mock import AsyncMock, MagicMock, patch
+    async def test_utilization_parsed_from_prometheus_instant_vector(self):
+        from unittest.mock import patch
 
         from services.gpu_scheduler import GPUScheduler
 
         scheduler = GPUScheduler()
-
-        prometheus_text = (
-            "# HELP nvidia_gpu_utilization_percent GPU utilization\n"
-            "# TYPE nvidia_gpu_utilization_percent gauge\n"
-            "nvidia_gpu_utilization_percent{gpu=\"0\"} 75.0\n"
-            "nvidia_other_metric{x=\"y\"} 100\n"
-        )
-        mock_resp = MagicMock()
-        mock_resp.status_code = 200
-        mock_resp.text = prometheus_text
-
-        mock_client = AsyncMock()
-        mock_client.__aenter__ = AsyncMock(return_value=mock_client)
-        mock_client.__aexit__ = AsyncMock(return_value=False)
-        mock_client.get = AsyncMock(return_value=mock_resp)
-
-        with patch("httpx.AsyncClient", return_value=mock_client):
+        client = self._mock_client(value="75")
+        with patch("httpx.AsyncClient", return_value=client):
             result = await scheduler._get_gpu_utilization()
         assert result == 75.0
+        # Hit the Prometheus instant-query API for the util metric.
+        assert client.get.call_args.args[0].endswith("/api/v1/query")
+        assert (
+            client.get.call_args.kwargs["params"]["query"]
+            == "nvidia_gpu_utilization_percent"
+        )
 
     @pytest.mark.asyncio
-    async def test_non_200_returns_none(self):
-        from unittest.mock import AsyncMock, MagicMock, patch
+    async def test_power_draw_parsed_from_prometheus(self):
+        from unittest.mock import patch
 
         from services.gpu_scheduler import GPUScheduler
 
         scheduler = GPUScheduler()
-        mock_resp = MagicMock()
-        mock_resp.status_code = 503
-        mock_resp.text = ""
-
-        mock_client = AsyncMock()
-        mock_client.__aenter__ = AsyncMock(return_value=mock_client)
-        mock_client.__aexit__ = AsyncMock(return_value=False)
-        mock_client.get = AsyncMock(return_value=mock_resp)
-
-        with patch("httpx.AsyncClient", return_value=mock_client):
-            result = await scheduler._get_gpu_utilization()
-        assert result is None
+        client = self._mock_client(value="284.5")
+        with patch("httpx.AsyncClient", return_value=client):
+            result = await scheduler._get_gpu_power_watts()
+        assert result == 284.5
+        # Correct metric name (nvidia_gpu_power_draw_watts, NOT the old
+        # nvidia_gpu_power_usage_watts which never existed).
+        assert (
+            client.get.call_args.kwargs["params"]["query"]
+            == "nvidia_gpu_power_draw_watts"
+        )
 
     @pytest.mark.asyncio
-    async def test_network_error_returns_none(self):
+    async def test_empty_result_returns_none_without_finding(self):
+        """No recent scrape (empty vector) → None, NOT a paged finding."""
         from unittest.mock import AsyncMock, patch
 
         from services.gpu_scheduler import GPUScheduler
 
         scheduler = GPUScheduler()
-        mock_client = AsyncMock()
-        mock_client.__aenter__ = AsyncMock(return_value=mock_client)
-        mock_client.__aexit__ = AsyncMock(return_value=False)
-        mock_client.get = AsyncMock(side_effect=RuntimeError("connection refused"))
-
-        with patch("httpx.AsyncClient", return_value=mock_client):
+        scheduler._emit_exporter_finding = AsyncMock()
+        client = self._mock_client(value=None)  # empty result vector
+        with patch("httpx.AsyncClient", return_value=client):
             result = await scheduler._get_gpu_utilization()
         assert result is None
+        scheduler._emit_exporter_finding.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_no_matching_line_returns_none(self):
-        """If the metric isn't in the response, returns None."""
-        from unittest.mock import AsyncMock, MagicMock, patch
+    async def test_non_200_emits_finding_and_returns_none(self):
+        from unittest.mock import AsyncMock, patch
 
         from services.gpu_scheduler import GPUScheduler
 
         scheduler = GPUScheduler()
-        mock_resp = MagicMock()
-        mock_resp.status_code = 200
-        mock_resp.text = "some_other_metric{} 50\nyet_another{} 100\n"
-
-        mock_client = AsyncMock()
-        mock_client.__aenter__ = AsyncMock(return_value=mock_client)
-        mock_client.__aexit__ = AsyncMock(return_value=False)
-        mock_client.get = AsyncMock(return_value=mock_resp)
-
-        with patch("httpx.AsyncClient", return_value=mock_client):
+        scheduler._emit_exporter_finding = AsyncMock()
+        client = self._mock_client(status=503)
+        with patch("httpx.AsyncClient", return_value=client):
             result = await scheduler._get_gpu_utilization()
         assert result is None
+        scheduler._emit_exporter_finding.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_connection_error_emits_finding_and_returns_none(self):
+        from unittest.mock import AsyncMock, patch
+
+        from services.gpu_scheduler import GPUScheduler
+
+        scheduler = GPUScheduler()
+        scheduler._emit_exporter_finding = AsyncMock()
+        client = self._mock_client(raise_exc=RuntimeError("connection refused"))
+        with patch("httpx.AsyncClient", return_value=client):
+            result = await scheduler._get_gpu_utilization()
+        assert result is None
+        scheduler._emit_exporter_finding.assert_awaited_once()
 
 
 # ===========================================================================

@@ -2,6 +2,41 @@
 
 ## Unreleased
 
+## [0.84.0](https://github.com/Glad-Labs/poindexter/compare/v0.83.0...v0.84.0) (2026-06-21)
+
+
+### Features
+
+* **alerts:** add PyroscopeDown liveness alert ([#1784](https://github.com/Glad-Labs/poindexter/issues/1784))
+* **api:** canonical offset-based ListResponse[T] + conformance ratchet ([#745](https://github.com/Glad-Labs/poindexter/issues/745) step 2) ([#1776](https://github.com/Glad-Labs/poindexter/issues/1776))
+* **api:** paginate GET /api/video/episodes (apply [#746](https://github.com/Glad-Labs/poindexter/issues/746) to video) ([#1798](https://github.com/Glad-Labs/poindexter/issues/1798))
+* **api:** settings list endpoint returns canonical offset envelope ([#745](https://github.com/Glad-Labs/poindexter/issues/745) step 3) ([#1777](https://github.com/Glad-Labs/poindexter/issues/1777))
+* **api:** task list endpoint returns canonical offset envelope ([#745](https://github.com/Glad-Labs/poindexter/issues/745) step 4) ([#1778](https://github.com/Glad-Labs/poindexter/issues/1778))
+* **api:** type data-plane surface list as canonical ListResponse ([#745](https://github.com/Glad-Labs/poindexter/issues/745) step 12) ([#1795](https://github.com/Glad-Labs/poindexter/issues/1795))
+* **api:** type gates list as canonical ListResponse ([#745](https://github.com/Glad-Labs/poindexter/issues/745) step 8) ([#1787](https://github.com/Glad-Labs/poindexter/issues/1787))
+* **api:** type gates pending as canonical ListResponse ([#745](https://github.com/Glad-Labs/poindexter/issues/745) step 7) ([#1785](https://github.com/Glad-Labs/poindexter/issues/1785))
+* **api:** type media-approval pending as canonical ListResponse ([#745](https://github.com/Glad-Labs/poindexter/issues/745) step 6) ([#1782](https://github.com/Glad-Labs/poindexter/issues/1782))
+* **api:** type pending-approval as canonical ListResponse ([#745](https://github.com/Glad-Labs/poindexter/issues/745) step 5) ([#1781](https://github.com/Glad-Labs/poindexter/issues/1781))
+* **api:** type podcast episodes as canonical ListResponse + close path leak ([#745](https://github.com/Glad-Labs/poindexter/issues/745) step 10) ([#1789](https://github.com/Glad-Labs/poindexter/issues/1789))
+* **api:** type posts-approval pending as canonical ListResponse ([#745](https://github.com/Glad-Labs/poindexter/issues/745) step 9) ([#1788](https://github.com/Glad-Labs/poindexter/issues/1788))
+* **api:** type topics proposals as canonical ListResponse + console lockstep ([#745](https://github.com/Glad-Labs/poindexter/issues/745) step 13) ([#1797](https://github.com/Glad-Labs/poindexter/issues/1797))
+* **api:** type video episodes as canonical ListResponse ([#745](https://github.com/Glad-Labs/poindexter/issues/745) step 11) ([#1793](https://github.com/Glad-Labs/poindexter/issues/1793))
+* **brain:** auto-embed liveness watch (heartbeat + self-heal probe) ([#1786](https://github.com/Glad-Labs/poindexter/issues/1786))
+* **brain:** host-routed compose-drift self-heal via the Recovery Agent ([#1791](https://github.com/Glad-Labs/poindexter/issues/1791))
+
+
+### Bug Fixes
+
+* **ci:** export CI runner PEM in start-stack.sh so the self-hosted runner survives deploys ([#1790](https://github.com/Glad-Labs/poindexter/issues/1790))
+* **console:** read GET /api/tasks rows from items, not tasks ([#745](https://github.com/Glad-Labs/poindexter/issues/745) step 4 follow-up) ([#1779](https://github.com/Glad-Labs/poindexter/issues/1779))
+* **deploy:** anchor start-stack.sh compose-file check to PROJECT_DIR (not CWD) ([#1775](https://github.com/Glad-Labs/poindexter/issues/1775))
+* **deploy:** deploy-checkout-sync applies compose changes (close the launch-dir compose-spec gap) ([#1761](https://github.com/Glad-Labs/poindexter/issues/1761))
+* **deploy:** move postgres host publish off Windows-reserved 15432 (-&gt; POSTGRES_HOST_PORT, default 5433) ([#1783](https://github.com/Glad-Labs/poindexter/issues/1783))
+* **deploy:** route the docker watchdog through the bootstrap-only start-stack.sh ([#1780](https://github.com/Glad-Labs/poindexter/issues/1780))
+* **gpu:** serialize local LLM dispatch through reentrant gpu.lock ([#1794](https://github.com/Glad-Labs/poindexter/issues/1794))
+* **gpu:** source nvidia_gpu from host exporter; repair gpu-scraper endpoints ([#1796](https://github.com/Glad-Labs/poindexter/issues/1796))
+* **setup:** default local Postgres host port to 5433 (retire 15432) ([#1792](https://github.com/Glad-Labs/poindexter/issues/1792))
+
 ## [0.83.0](https://github.com/Glad-Labs/poindexter/compare/v0.82.0...v0.83.0) (2026-06-20)
 
 

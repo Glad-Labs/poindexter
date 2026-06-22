@@ -24,6 +24,18 @@ def _run(coro):
     return asyncio.run(coro)
 
 
+def test_ops_triage_defaults_to_small_model_not_heavy_writer():
+    """Alert triage is a one-paragraph ops task; it must NOT default to the
+    19 GB content writer. With no default the route fell through to
+    ``pipeline_writer_model``, so a triage reloaded the writer into VRAM
+    mid-media-render and CUDA-OOM'd the SDXL server (2026-06-21). A fresh
+    install now gets a small model (matching ``cost_tier.free.model``)."""
+    from services.settings_defaults import DEFAULTS
+
+    assert DEFAULTS["ops_triage_writer_model"] == "ollama/llama3.2:3b"
+    assert DEFAULTS["ops_triage_writer_model"] != DEFAULTS["pipeline_writer_model"]
+
+
 # ---------------------------------------------------------------------------
 # Registry shape
 # ---------------------------------------------------------------------------
@@ -59,6 +71,55 @@ class TestRegistryShape:
         assert DEFAULTS["video_shot_qa_max_retries"] == "2"
         assert METADATA["video_shot_qa_enabled"]["value_type"] == "boolean"
         assert METADATA["video_shot_qa_threshold"]["value_type"] == "integer"
+
+    def test_preview_gate_keys_seeded_off(self):
+        # preview_gate (component-scoped regen) ships DISABLED — develop behind
+        # the flag; the default flip to 'on' is gated on end-to-end verification
+        # (plan Task 12). The two caps bound the per-component regen loop (the
+        # HITL runaway guard; the surface refuses past them).
+        from services.settings_defaults import DEFAULTS, METADATA
+        assert DEFAULTS["pipeline_gate_preview_gate"] == "off"
+        assert DEFAULTS["regen_images_max_attempts"] == "3"
+        assert DEFAULTS["regen_text_max_attempts"] == "2"
+        assert METADATA["pipeline_gate_preview_gate"]["value_type"] == "string"
+        assert METADATA["regen_images_max_attempts"]["value_type"] == "integer"
+        assert METADATA["regen_text_max_attempts"]["value_type"] == "integer"
+
+    def test_caption_provider_keys_seeded(self):
+        # media.transcribe_narration selects its ASR provider via
+        # get_caption_provider → video_caption_engine (default 'speaches', the
+        # already-running faster-whisper sidecar). The prior hardcoded
+        # whisper_local default shelled a whisper-cli binary that was never
+        # installed in the worker image, so captions silently never burned in.
+        from services.settings_defaults import DEFAULTS, METADATA
+        assert DEFAULTS["video_caption_engine"] == "speaches"
+        assert DEFAULTS["plugin.caption_provider.speaches.enabled"] == "true"
+        assert (
+            DEFAULTS["plugin.caption_provider.speaches.base_url"]
+            == "http://speaches:8000/v1"
+        )
+        assert (
+            DEFAULTS["plugin.caption_provider.speaches.model"]
+            == "Systran/faster-whisper-medium"
+        )
+        assert METADATA["video_caption_engine"]["value_type"] == "string"
+        assert (
+            METADATA["plugin.caption_provider.speaches.enabled"]["value_type"]
+            == "boolean"
+        )
+        assert (
+            METADATA["plugin.caption_provider.speaches.base_url"]["value_type"]
+            == "url"
+        )
+        # initial_prompt biases the ASR toward proper nouns (brand-name fix).
+        # Defaults to '' (the NOT-NULL "unset" sentinel) so the public OSS
+        # default ships no operator vocabulary and behaves as before; the
+        # operator sets brand terms in their own DB.
+        assert DEFAULTS["plugin.caption_provider.speaches.initial_prompt"] == ""
+        assert (
+            METADATA["plugin.caption_provider.speaches.initial_prompt"]["value_type"]
+            == "string"
+        )
 
     def test_no_duplicate_keys(self):
         # Python dicts can't actually contain duplicates — but verify that
@@ -398,6 +459,77 @@ class TestRetiredSettings:
             "See glad-labs-stack#1471 and migration "
             "20260612_060000_drop_topic_gap_min_severity."
         )
+
+
+# ---------------------------------------------------------------------------
+# Deprecated settings (lifecycle columns, not hard-delete)
+# ---------------------------------------------------------------------------
+
+class TestDeprecatedSettings:
+    """Keys kept as tombstones via the lifecycle columns (deprecated +
+    superseded_by) instead of hard-deleted. ``seed_settings_metadata`` applies
+    the flag every boot (fresh + prod via ``UPDATE … IS DISTINCT FROM``) and
+    ``SiteConfig.get()`` warns once-per-boot on read, pointing callers at the
+    replacement key.
+    """
+
+    def test_nvidia_exporter_url_deprecated(self):
+        """nvidia_exporter_url went dead when PR #1827 moved gpu_scheduler onto
+        Prometheus (gpu_metrics_prometheus_url); nothing reads it anymore."""
+        from services.settings_defaults import DEFAULTS, METADATA
+
+        meta = METADATA.get("nvidia_exporter_url")
+        assert meta is not None, "nvidia_exporter_url must be marked in METADATA"
+        assert meta.get("deprecated") is True
+        assert meta.get("superseded_by") == "gpu_metrics_prometheus_url"
+        # The replacement must be a live, seeded key (breadcrumb can't dangle).
+        assert "gpu_metrics_prometheus_url" in DEFAULTS
+
+    def test_every_deprecated_key_supersedes_a_live_key(self):
+        """Invariant guarding all future deprecations: a deprecated key's
+        superseded_by must point at a key that still exists in DEFAULTS."""
+        from services.settings_defaults import DEFAULTS, METADATA
+
+        for key, meta in METADATA.items():
+            if not meta.get("deprecated"):
+                continue
+            target = meta.get("superseded_by")
+            assert target, f"{key} is deprecated but has no superseded_by"
+            assert target in DEFAULTS, (
+                f"{key} superseded_by={target!r}, which is not a live "
+                "DEFAULTS key"
+            )
+
+
+# ---------------------------------------------------------------------------
+# DataFabric URLs must seed internal DNS, never localhost
+# ---------------------------------------------------------------------------
+
+class TestDataFabricUrlsAreInternalDns:
+    """DataFabric clients run inside the worker/brain containers, so the
+    seeded ``data_fabric_*_url`` defaults must use compose-service DNS — a
+    ``localhost`` value resolves to the container itself (the in-container
+    footgun PR #1827 fixed for the GPU URL). Companion to the DEFAULT_URL
+    constant test in tests/unit/services/data_fabric/test_data_fabric.py;
+    this guards the *seed* surface that populates fresh installs.
+    """
+
+    EXPECTED = {
+        "data_fabric_prometheus_url": "http://prometheus:9090",
+        "data_fabric_loki_url": "http://loki:3100",
+        "data_fabric_tempo_url": "http://tempo:3200",
+        "data_fabric_pyroscope_url": "http://pyroscope:4040",
+    }
+
+    def test_data_fabric_defaults_use_internal_dns(self):
+        from services.settings_defaults import DEFAULTS
+
+        for key, expected in self.EXPECTED.items():
+            actual = DEFAULTS.get(key)
+            assert actual == expected, (
+                f"{key} default = {actual!r}; expected {expected!r}. A "
+                "localhost default resolves to the container itself."
+            )
 
 
 # ---------------------------------------------------------------------------

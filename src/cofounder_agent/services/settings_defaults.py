@@ -132,6 +132,13 @@ DEFAULTS: dict[str, str] = {
     # hedging or qwen2.5's stat fabrication, and rarely needs the rescue. The
     # cross-model rescue reviser is glm (qa_rewrite_model). Operators tune live.
     'pipeline_writer_model': 'ollama/gemma-4-31B-it-qat:latest',
+    # Ops alert-triage (firefighter /api/triage) is a one-paragraph diagnosis,
+    # NOT content — it defaults to the small free-tier model, never the 19 GB
+    # writer. Unset before, it fell through to pipeline_writer_model, so a triage
+    # reloaded the writer into VRAM mid-media-render and CUDA-OOM'd the SDXL
+    # server (2026-06-21). A 2 GB model coexists with wan + SDXL on a 32 GB card,
+    # so triage can't oversubscribe the GPU even when un-gated.
+    'ops_triage_writer_model': 'ollama/llama3.2:3b',
     # Video director + self-critique run on the writer model — scene judgment is
     # the top video-quality lever (video-quality spec §3.1). One shared key feeds
     # both the generate_video_shot_list draft pass and the review_video_shot_list
@@ -152,6 +159,31 @@ DEFAULTS: dict[str, str] = {
     'video_shot_qa_enabled': 'true',
     'video_shot_qa_threshold': '60',
     'video_shot_qa_max_retries': '2',
+    # Caption ASR engine for media.transcribe_narration. Default 'speaches'
+    # reuses the already-running Speaches faster-whisper sidecar (narration TTS /
+    # voice STT) instead of a second whisper.cpp install. The prior default,
+    # 'whisper_local', shelled a whisper-cli binary that was never baked into the
+    # worker image — so transcribe returned success=False and BOTH video lanes
+    # rendered with NO burned-in captions (2026-06-21 validation). Set
+    # 'whisper_local' to use a locally-installed whisper.cpp instead. Read via
+    # services/caption_providers/get_caption_provider.
+    'video_caption_engine': 'speaches',
+    # Speaches caption provider config (plugin.caption_provider.speaches.*). The
+    # base_url is the same OpenAI-compatible host the TTS path already uses; the
+    # model is the faster-whisper weight Speaches serves. enabled is a kill switch
+    # that fails loud (success=False) rather than silently producing no captions.
+    'plugin.caption_provider.speaches.enabled': 'true',
+    'plugin.caption_provider.speaches.base_url': 'http://speaches:8000/v1',
+    'plugin.caption_provider.speaches.model': 'Systran/faster-whisper-medium',
+    'plugin.caption_provider.speaches.timeout_seconds': '180',
+    # initial_prompt biases faster-whisper toward the supplied vocabulary (the
+    # OpenAI 'prompt' field → initial_prompt). A short comma-separated list of
+    # proper nouns nudges the decoder's spelling toward them, so a brand or
+    # product name isn't transcribed as an acoustically similar word. Soft bias,
+    # not find-replace. Default '' (the NOT-NULL unset sentinel) = no bias =
+    # unchanged behaviour; the empty OSS default keeps operator-specific brand
+    # vocabulary out of the public mirror — operators set their terms in the DB.
+    'plugin.caption_provider.speaches.initial_prompt': '',
     # GPU scheduler — external (non-stack) workload detection. The stack is
     # normally the only thing running models, so cross-process GPU contention is
     # already serialized by the pg_advisory_lock + asyncio.Lock; treating a
@@ -160,6 +192,14 @@ DEFAULTS: dict[str, str] = {
     # sharing this GPU with a non-stack app (e.g. a game on the same box). Read
     # via _cfg_bool in services/gpu_scheduler.py::_wait_for_gaming_clear.
     'gpu_external_workload_wait_enabled': 'false',
+    # GPU power/util are read from Prometheus (which scrapes + caches the
+    # nvidia-smi exporter), NOT from the exporter directly. Prometheus serves
+    # the last scrape instantly and never blocks on a slow nvidia-smi under
+    # render load, and container-internal DNS (prometheus:9090) sidesteps the
+    # Windows Docker host-port-forward wedge that made the direct
+    # host.docker.internal:9835 read flap with RemoteDisconnected (2026-06-21).
+    # Read via services/gpu_scheduler.py::_prometheus_query_url.
+    'gpu_metrics_prometheus_url': 'http://prometheus:9090',
     # GPU-serialize fix: hold gpu.lock("ollama") around every LOCAL LLM dispatch
     # (services/llm_providers/dispatcher.py::dispatch_complete) so scheduled
     # worker jobs (topic research, SEO, newsletter) can't load the ~19GB writer
@@ -167,11 +207,29 @@ DEFAULTS: dict[str, str] = {
     # it's a no-op inside content stages that already hold the lock. Default ON;
     # operators with abundant VRAM can flip to 'false' to skip the serialization.
     'gpu_serialize_llm_dispatch': 'true',
+    # why: when true, after issuing keep_alive=0 the unload helper re-polls
+    # Ollama /api/ps until the model is actually gone BEFORE the next
+    # (SDXL/video) model loads — instead of blind-sleeping and hoping. On a
+    # single 32GB GPU shared with the Windows desktop, returning while the
+    # 18GB writer is still resident overlaps it with the incoming diffusion
+    # model, exhausts VRAM, and freezes WDDM. See
+    # services/llm_providers/ollama_unload.py. Set false to fall back to the
+    # legacy blind pipeline_writer_unload_grace_seconds sleep.
+    'pipeline_writer_unload_confirm_enabled': 'true',
+    # Upper bound (seconds) on the confirm poll. If the model is still
+    # resident after this window the helper logs a WARNING and proceeds —
+    # it never hangs the pipeline. Generous default: an 18GB evict is
+    # typically 1-5s; 15s leaves headroom under render load.
+    'pipeline_writer_unload_confirm_timeout_seconds': '15',
     # why: asyncio.sleep() after issuing keep_alive=0 so Ollama actually
-    # releases VRAM before the inline-image /generate lands. 2s is the
-    # sweet spot — long enough for the kernel to free, short enough to
+    # releases VRAM before the inline-image /generate lands. Only used when
+    # pipeline_writer_unload_confirm_enabled=false (legacy fallback). 2s is
+    # the sweet spot — long enough for the kernel to free, short enough to
     # stay invisible in pipeline latency.
     'pipeline_writer_unload_grace_seconds': '2',
+    # Interval (seconds) between confirm-poll /api/ps checks. Smaller =
+    # tighter handoff (less wasted wait once the model frees), more polls.
+    'pipeline_writer_unload_poll_interval_seconds': '0.5',
     'qa_fallback_writer_model': 'ollama/gemma-4-31B-it-qat:latest',
     # Cross-model rescue reviser. The qa.rewrite step routes here instead of the
     # writer (pipeline_writer_model). Default glm-4.7: cautious and never
@@ -379,6 +437,12 @@ DEFAULTS: dict[str, str] = {
     'niche_goal_descriptions': '',
     'niche_ollama_chat_timeout_seconds': '300.0',
     'niche_top_n_per_pool': '5',
+    # Manual-injection dedup (create_post MCP tool / POST /api/tasks): cosine
+    # similarity at/above which a caller-supplied topic is refused (409) as a
+    # near-duplicate of an already-published post. Auto-discovered topics use
+    # the topic_dedup_* engine above; this guards the manual path. force=true
+    # overrides. See services/topic_dedup_guard.py.
+    'create_post_dedup_threshold': '0.75',
     'topic_dedup_engine': 'word_overlap',
     'topic_dedup_existing_threshold': '0.7',
     'topic_dedup_intra_batch_threshold': '0.65',
@@ -682,12 +746,16 @@ DEFAULTS: dict[str, str] = {
     'media.qa.av_sync_tolerance_s': '2.0',
 
     # ----- Observability / monitoring -----
-    # DataFabric store URLs (#429). Defaults match Docker-local ports from CLAUDE.md.
-    # Override to http://host.docker.internal:<port> when running inside a container.
-    'data_fabric_prometheus_url': 'http://localhost:9091',
-    'data_fabric_loki_url': 'http://localhost:3100',
-    'data_fabric_tempo_url': 'http://localhost:3200',
-    'data_fabric_pyroscope_url': 'http://localhost:4040',
+    # DataFabric store URLs (#429). DataFabric clients run inside the
+    # worker/brain containers, so the defaults use compose-service DNS — a
+    # 'localhost' default would resolve to the container itself (the
+    # in-container footgun PR #1827 fixed for the GPU-metrics URL). Internal
+    # DNS also avoids the host wslrelay port-forward that can wedge on Windows.
+    # prometheus listens on 9090 internally (host-published 9091).
+    'data_fabric_prometheus_url': 'http://prometheus:9090',
+    'data_fabric_loki_url': 'http://loki:3100',
+    'data_fabric_tempo_url': 'http://tempo:3200',
+    'data_fabric_pyroscope_url': 'http://pyroscope:4040',
     'enable_pyroscope': 'false',
     # Defaulted true 2026-05-17 (Glad-Labs/poindexter#409) — the
     # OTLP gRPC exporter + Tempo container + per-probe instrumentation
@@ -1010,6 +1078,27 @@ DEFAULTS: dict[str, str] = {
     # Max start-stack reapplies per rolling window before escalating to a page.
     'compose_drift_host_recover_cap_per_window': '3',
     'compose_drift_host_recover_window_minutes': '60',
+    # Compose `profiles:` the operator activates at `docker compose up` (CSV,
+    # e.g. "operator,ci-runner"). A service gated behind a profile NOT listed
+    # here is opt-in and legitimately not running, so the drift probe suppresses
+    # its container_missing (it still diffs the service if it IS running). Empty
+    # default = treat every profiled service as inactive — no false pages out of
+    # the box. Incident 2026-06-21: gpu-exporter profiles:[linux-gpu] false-paged
+    # CRITICAL every cycle on this Windows host, where the host nvidia-smi
+    # exporter (not the profile-gated container) serves GPU metrics. List your
+    # active profiles to restore crash-detection for their services.
+    'compose_drift_active_profiles': '',
+
+    # ----- Scheduled-tasks probe (brain/health_probes.py::probe_scheduled_tasks) -----
+    # The containerised brain can't enumerate the host Windows Task Scheduler, so
+    # it asks the host Recovery Agent (GET /tasks — shares mcp_http_probe_recovery_url
+    # + _token, same agent) for the status of the host Scheduled Tasks named here
+    # (CSV), then pages when one is DISABLED, missing, or its last run failed.
+    # Empty default = advisory no-op (fail-open) so an operator without the agent —
+    # or on a non-Windows host — never pages. Set it to the host's self-heal task
+    # names to enable, e.g.
+    # "Poindexter Recovery Agent,Poindexter MCP HTTP,Poindexter-DeployCheckoutSync".
+    'scheduled_tasks_probe_watch_tasks': '',
 
     # ----- API rate limits (slowapi — poindexter#748) -----
     # slowapi limit strings: "<count>/<period>" e.g. "5/minute", "100/hour".
@@ -1033,6 +1122,16 @@ DEFAULTS: dict[str, str] = {
     # draft_gate: pause after writer stage for operator review. Default off —
     # prod runs are unaffected until `poindexter gates set draft_gate on`.
     'pipeline_gate_draft_gate': 'off',
+    # preview_gate: component-scoped regen gate after the draft is persisted.
+    # Default OFF — develop behind the flag; flip to 'on' only after end-to-end
+    # verification (plan Task 12). When on it IS the review point (operator can
+    # approve / regen_images / regen_text / reject). The node is in the graph_def
+    # already (a passthrough no-op while off). regen_*_max_attempts bound the
+    # per-component loop; the surface (regen_at_gate) refuses past them.
+    # See docs/architecture/2026-06-21-component-scoped-regen-gate.md.
+    'pipeline_gate_preview_gate': 'off',
+    'regen_images_max_attempts': '3',
+    'regen_text_max_attempts': '2',
 
     # ----- SEO Harvest Loop (Phase 1) -----
     # The read-only analyzer is safe-on so the opportunity list populates day
@@ -1112,6 +1211,22 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'video_shot_qa_enabled': {'owner': 'video', 'value_type': 'boolean'},
     'video_shot_qa_threshold': {'owner': 'video', 'value_type': 'integer'},
     'video_shot_qa_max_retries': {'owner': 'video', 'value_type': 'integer'},
+    'video_caption_engine': {'owner': 'caption_providers', 'value_type': 'string'},
+    'plugin.caption_provider.speaches.enabled': {
+        'owner': 'caption_providers', 'value_type': 'boolean',
+    },
+    'plugin.caption_provider.speaches.base_url': {
+        'owner': 'caption_providers', 'value_type': 'url',
+    },
+    'plugin.caption_provider.speaches.model': {
+        'owner': 'caption_providers', 'value_type': 'model',
+    },
+    'plugin.caption_provider.speaches.timeout_seconds': {
+        'owner': 'caption_providers', 'value_type': 'integer',
+    },
+    'plugin.caption_provider.speaches.initial_prompt': {
+        'owner': 'caption_providers', 'value_type': 'string',
+    },
     'pipeline_fallback_model': {'owner': 'content_router', 'value_type': 'model'},
     'qa_fallback_writer_model': {'owner': 'multi_model_qa', 'value_type': 'model'},
     'structured_extraction_model': {'owner': 'content_router', 'value_type': 'model'},
@@ -1154,6 +1269,9 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     # ----- Pipeline gates -----
     'pipeline_gate_draft_gate': {'owner': 'template_runner', 'value_type': 'string'},
     'pipeline_gate_seo_refresh_gate': {'owner': 'seo_refresh', 'value_type': 'boolean'},
+    'pipeline_gate_preview_gate': {'owner': 'approval_gate', 'value_type': 'string'},
+    'regen_images_max_attempts': {'owner': 'regen_at_gate', 'value_type': 'integer'},
+    'regen_text_max_attempts': {'owner': 'regen_at_gate', 'value_type': 'integer'},
 
     # ----- Media pipeline master switches -----
     'media_pipeline_trigger_enabled': {'owner': 'dispatch_media_pipeline', 'value_type': 'boolean'},
@@ -1173,6 +1291,14 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'migration_drift_defer_while_inflight': {'owner': 'brain_migration_drift_probe', 'value_type': 'boolean'},
 
     # ----- Deprecated keys — emit warning on read (add new ones here) -----
+    # nvidia_exporter_url went dead when PR #1827 moved gpu_scheduler onto
+    # Prometheus (gpu_metrics_prometheus_url) for GPU metrics; nothing reads
+    # the direct-exporter URL anymore. Kept as a tombstone so SiteConfig.get()
+    # warns once-per-boot and points callers at the replacement key.
+    'nvidia_exporter_url': {
+        'owner': 'gpu_scheduler', 'value_type': 'url',
+        'deprecated': True, 'superseded_by': 'gpu_metrics_prometheus_url',
+    },
     # Example pattern (uncomment + fill in when retiring a key):
     # 'old_key_name': {
     #     'owner': 'cost_guard', 'value_type': 'float',

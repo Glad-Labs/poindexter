@@ -63,6 +63,10 @@ host-level recovery. It runs on the host (started windowless at logon by the
 - **`GET /healthz`** → `200` liveness.
 - **`POST /recover`** with `{"service": "<name>"}` → runs the action registered
   for that service.
+- **`GET /tasks?name=<TaskName>&name=…`** (authenticated) → read-only status of
+  the named host Scheduled Tasks: `{name, exists, enabled, state,
+last_run_result}` per task. Lets the containerised brain see the host Task
+  Scheduler it otherwise can't — see [Scheduled-tasks liveness](#scheduled-tasks-liveness).
 
 ### Action kinds
 
@@ -90,10 +94,12 @@ The brain runs these every 5-minute cycle. Two patterns:
 
 **HTTP/inspect probes** — actively check a surface, recover, cap, page:
 
-| Probe                          | Watches                   | Detect                   | Recover                                              | Escalate       |
-| ------------------------------ | ------------------------- | ------------------------ | ---------------------------------------------------- | -------------- |
-| `brain/mcp_http_probe.py`      | MCP HTTP server (`:8004`) | `GET` discovery endpoint | launcher (host process) or host-recover (`mcp-http`) | page after cap |
-| `brain/compose_drift_probe.py` | container vs compose spec | `docker inspect` vs YAML | host-recover (`compose-reapply`) — see below         | page after cap |
+| Probe                                        | Watches                                                                                       | Detect                                                                                                            | Recover                                              | Escalate            |
+| -------------------------------------------- | --------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------- | --------------------------------------------------- | ------------------- |
+| `brain/mcp_http_probe.py`                    | MCP HTTP server (`:8004`)                                                                     | `GET` discovery endpoint                                                                                         | launcher (host process) or host-recover (`mcp-http`) | page after cap      |
+| `brain/compose_drift_probe.py`               | container vs compose spec                                                                     | `docker inspect` vs YAML                                                                                         | host-recover (`compose-reapply`) — see below         | page after cap      |
+| `brain/health_probes.py` (`scheduled_tasks`) | host self-heal Scheduled Tasks                                                                | `GET /tasks` on the host agent                                                                                  | — (detect-only) — see below                          | page after 3 cycles |
+| `brain/docker_port_forward_probe.py`         | published host ports — 12 HTTP sidecars + Postgres `:5433` (`docker_port_forward_watch_list`) | internal-OK + external-FAIL: HTTP `GET`, or a credential-free libpq `SSLRequest` for `probe_type=postgres` entries | `docker restart <container>` → re-probe              | page after cap      |
 
 **Heartbeat/freshness probes** — read the newest success row a service stamps in
 `audit_log`; if it's too old, the service is wedged:
@@ -128,22 +134,75 @@ containerised brain it heals the drift through the host Recovery Agent:
 5. **POST failed** (agent down) → warning page: the recovery path itself is
    broken.
 
+**Opt-in services are exempt from the missing-container check.** Two classes of
+service are legitimately not running, so a missing container for them is never
+drift (drift in their _other_ fields — mounts/env/ports/image — is still flagged
+when they **are** up):
+
+- **On-demand** services listed in `compose_drift_on_demand_services` (CSV,
+  default `wan-server,sdxl-server`) — GPU-heavy backends the worker starts per
+  job and lets exit.
+- **Profile-gated** services whose compose `profiles:` are not in
+  `compose_drift_active_profiles` (CSV, default empty). A `profiles:`-gated
+  service only starts when the operator brings up its profile, so if that
+  profile isn't active the container is _supposed_ to be absent. Empty default =
+  every profiled service is treated as inactive (no false pages out of the box);
+  list the profiles you actually run to restore crash-detection for their
+  services. Incident 2026-06-21: `gpu-exporter` (`profiles: [linux-gpu]`)
+  false-paged CRITICAL every cycle on the Windows host, where the host
+  nvidia-smi exporter — not the profile-gated container — serves GPU metrics.
+
 This is separate from `compose_drift_auto_recover_enabled` — the brain's _own_
 `docker compose up` — which **stays off** on a Windows host because it mangles
 the `C:\` binds (see the detector/actor split above).
 
+## Scheduled-tasks liveness
+
+The brain can't enumerate the host's Windows Task Scheduler from inside its
+Linux container, so the host self-heal tasks themselves — the Recovery Agent,
+the MCP HTTP launcher, the deploy-checkout sync, the Docker Engine watchdog —
+were historically unwatched (the probe used to hard-fail with "needs
+migration"). The `scheduled_tasks` probe (`brain/health_probes.py`) closes that
+gap by asking the host Recovery Agent, which **can** see the scheduler:
+
+1. Read the watch list from `scheduled_tasks_probe_watch_tasks` (CSV of host
+   Scheduled Task names) plus the shared agent URL/token.
+2. `GET /tasks?name=…` on the agent → per-task `{exists, enabled, state,
+last_run_result}`.
+3. Page (warning) when any watched task is **disabled** (`Settings.Enabled=False`
+   or `State=Disabled` — the state `Set-ScheduledTask -Action` silently leaves a
+   task in, taking the agent down with no alert), **missing**, or its **last run
+   failed** (a result code outside the success set `{0, 1, 267009, 267011}`).
+4. **Fail-open:** when the agent URL/token are unset _or_ the watch list is
+   empty, the probe is advisory (`ok=true`) and never pages — an operator
+   without the agent, or on a non-Windows host, sees no false alarms (mirrors
+   compose-drift's host-recover fall-through).
+
+Detection-only by design: the agent stays a dumb reflector (returns raw status;
+the brain owns the page/no-page policy), and escalation is the brain's standard
+probe debounce — page once after `ALERT_AFTER_FAILURES` consecutive failures,
+then sit visibly-degraded. A human re-enables the task. (Auto-re-enable via a
+new agent action is a possible future step — the agent already restarts tasks
+for `mcp-http`.)
+
+Example watch list:
+`Poindexter Recovery Agent,Poindexter MCP HTTP,Poindexter-DeployCheckoutSync,Docker Engine Watchdog`.
+
 ## Settings reference
 
-| Setting                                     | Default | Meaning                                                                                                      |
-| ------------------------------------------- | ------- | ------------------------------------------------------------------------------------------------------------ |
-| `compose_drift_host_recover_enabled`        | `true`  | Auto-heal compose drift via the host agent.                                                                  |
-| `compose_drift_host_recover_cap_per_window` | `3`     | Max reapplies before escalating to a page.                                                                   |
-| `compose_drift_host_recover_window_minutes` | `60`    | The rolling window for the cap.                                                                              |
-| `compose_drift_auto_recover_enabled`        | `false` | Brain-side `docker compose up` — keep OFF on Windows hosts.                                                  |
-| `mcp_http_probe_recovery_url`               | (empty) | Recovery Agent endpoint, e.g. `http://host.docker.internal:9841/recover`. Shared by all host-recover probes. |
-| `mcp_http_probe_recovery_token`             | secret  | Bearer token matching the agent's `poindexter_recovery_token`.                                               |
-| `offsite_backup_watch_enabled`              | `true`  | Backup-freshness probe.                                                                                      |
-| `auto_embed_watch_enabled`                  | `true`  | Embedder-freshness probe.                                                                                    |
+| Setting                                     | Default                  | Meaning                                                                                                                   |
+| ------------------------------------------- | ------------------------ | ------------------------------------------------------------------------------------------------------------------------- |
+| `compose_drift_host_recover_enabled`        | `true`                   | Auto-heal compose drift via the host agent.                                                                               |
+| `compose_drift_host_recover_cap_per_window` | `3`                      | Max reapplies before escalating to a page.                                                                                |
+| `compose_drift_host_recover_window_minutes` | `60`                     | The rolling window for the cap.                                                                                           |
+| `compose_drift_on_demand_services`          | `wan-server,sdxl-server` | CSV of services started on demand — exempt from the missing-container check.                                              |
+| `compose_drift_active_profiles`             | (empty)                  | CSV of active compose `profiles:`. Services gated behind an unlisted profile are exempt from the missing-container check. |
+| `compose_drift_auto_recover_enabled`        | `false`                  | Brain-side `docker compose up` — keep OFF on Windows hosts.                                                               |
+| `mcp_http_probe_recovery_url`               | (empty)                  | Recovery Agent endpoint, e.g. `http://host.docker.internal:9841/recover`. Shared by all host-recover probes.              |
+| `mcp_http_probe_recovery_token`             | secret                   | Bearer token matching the agent's `poindexter_recovery_token`.                                                            |
+| `scheduled_tasks_probe_watch_tasks`         | (empty)                  | CSV of host Scheduled Task names the `scheduled_tasks` probe checks via `GET /tasks`. Empty = advisory no-op.             |
+| `offsite_backup_watch_enabled`              | `true`                   | Backup-freshness probe.                                                                                                   |
+| `auto_embed_watch_enabled`                  | `true`                   | Embedder-freshness probe.                                                                                                 |
 
 ## Deploying the Recovery Agent
 
@@ -154,6 +213,50 @@ The agent is host-local. After changing `scripts/recovery-agent.py` / `.cmd`:
 2. Restart the Task; confirm `GET http://localhost:9841/healthz` → `200`.
 3. Set `mcp_http_probe_recovery_url` +
    `mcp_http_probe_recovery_token` in `app_settings` if not already.
+4. To enable host scheduled-task liveness checks, set
+   `scheduled_tasks_probe_watch_tasks` to a CSV of the task names to watch (e.g.
+   `Poindexter Recovery Agent,Poindexter MCP HTTP,Poindexter-DeployCheckoutSync,Docker Engine Watchdog`).
+   Confirm with an authenticated `GET http://localhost:9841/tasks?name=Poindexter+MCP+HTTP`
+   → per-task JSON status.
 
 The brain probes are image-baked, so after changing a probe rebuild and recreate
 the brain: `docker compose build brain-daemon && docker compose up -d brain-daemon`.
+
+## Audit notes & known limitations
+
+A periodic audit confirms every probe and recovery action still targets a
+reachable endpoint — especially after infrastructure changes (a moved host
+port, a retired container). Three structural facts keep most targets correct;
+three known gaps are tracked here.
+
+### Why most probe targets survive host changes
+
+- **`localize_url()`** (`brain/docker_utils.py`) rewrites
+  `localhost`/`127.0.0.1` → `host.docker.internal` at runtime, so a probe
+  configured with a host-canonical URL reaches the host-published port from
+  inside the container with no per-environment config.
+- **Recovery actions key off container names** (`docker restart <name>`), not
+  host ports, so a changed host-port publish never breaks a restart.
+- **In-stack calls use compose service names** (`postgres:5432`,
+  `prefect:4200`), independent of host-side port publishing.
+
+The one place a stale host port can hide is the
+`docker_port_forward_watch_list` setting, which carries explicit `host_port`
+overrides — re-check that list after any host-port change.
+
+### Known limitations
+
+- **Operator-surface probing is host-routed and can false-positive on
+  dual-stack services.** `operator_url_probe` reaches operator surfaces via
+  `host.docker.internal`. A service published on both IPv4 (`0.0.0.0`) and IPv6
+  (`[::]`) can have its IPv6 Docker proxy accept the TCP connection then drop it
+  ("Server disconnected without sending a response") even when the service is
+  healthy and reachable by its real in-network consumer (e.g. the trace store,
+  Tempo, consumed through Grafana on the compose network). Treat a single such
+  surface failing while its consumer works as a probe-path artifact, not an
+  outage.
+- **Operator-surface URLs drift when a backing container is retired.** Retiring
+  or renaming a container leaves any operator-surface URL that named it stale,
+  and the brain then pages "Operator surface unreachable" every cycle. When you
+  retire a container, sweep the operator-surface URL settings in the same
+  change.
