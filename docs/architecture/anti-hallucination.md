@@ -83,6 +83,42 @@ still halts immediately. Pinned by `test_qa_rail_common.py`
 (`is_rescuable_reject`), `test_qa_rewrite_atom.py`, and
 `test_qa_aggregate_atom.py::TestQaAggregateRescueDispatch`.
 
+#### Self-heal before paging: flag-and-continue, never silent-discard (2026-06)
+
+Hard QA was throwing away finished drafts. A single rail veto — frequently a
+false positive — discarded an avg-79 draft outright, even though a human
+approval gate (`awaiting_approval`) already sits downstream. That is the content
+analogue of paging an operator instead of self-healing, except worse: it
+self-_destructs_. The redesign makes `qa.aggregate`'s terminal behavior a
+DB-master-switched choice (`app_settings.qa_flag_instead_of_reject`):
+
+- **`false` (legacy)** — a non-rescuable reject halts the graph and persists
+  `status=rejected` (`persist_qa_reject` → `_halt`). The draft is discarded.
+- **`true` (self-heal)** — `qa.aggregate` does **not** halt. It sets the
+  `qa_flagged` state channel `True`, emits a `qa_flagged_surfaced` audit row
+  (severity `warning`, with `final_score` / `threshold` / `vetoed_by` /
+  `attempts`), and rides the existing forward edge to `awaiting_approval` like
+  any other draft. `compile_meta` formats the rail breakdown into `qa_feedback`
+  and `persist_task` writes it; the flag rides `task_metadata->>'qa_flagged'`.
+  The bounded rewrite cycle above still runs first — flag-and-continue is only
+  what happens _after_ a rescue is exhausted or was never eligible.
+
+Under the self-heal switch the rescue eligibility also **broadens**
+(`is_rescuable_reject(..., broaden=True)`): every veto becomes regen-eligible
+except the two that text can't fix — `vision_gate` and `url_verifier`
+(`_NON_TEXT_FIXABLE_PROVIDERS`) — so even a programmatic/fabrication veto gets
+its one rewrite pass before being flagged rather than discarded.
+
+A flagged draft is never auto-published: `auto_publish_gate.evaluate(...,
+qa_flagged=True)` short-circuits to `gate_state="block_qa_flagged"`,
+`would_fire=False`. **`rejected_final` is now operator-only** — the pipeline
+flags and surfaces; the operator (CLI `poindexter pipeline qa <task>`, the `⚑`
+marker in `pipeline list-paused` / MCP `list_tasks`, the **Self-Heal Before
+Paging** row on the QA Rails dashboard) decides discard vs. approve vs. regen.
+The switch ships `false` (inert) and is flipped to `true` after the in-Docker
+e2e. Pinned by `test_qa_aggregate_atom.py` (flag-and-continue) +
+`test_qa_rail_common.py` (`broaden`).
+
 The rails call the individual per-rail check methods, **not** the full
 `MultiModelQA.review()` — so the programmatic validator that `review()`
 ran as its first step (Layer 2, below) is no longer co-located in the QA
@@ -271,11 +307,41 @@ and surfaces `preview_token` + `preview_url` in its `context_updates` (the
 same ride-`context_updates` requirement as `research_context` above);
 `finalize_task` reuses that token rather than minting a second one, keeping the
 dashboard link and the QA screenshot pointed at the same URL. `qa.vision`
-reads `preview_url` softly from state and, if `qa_preview_screenshot_enabled`
-is true but no `preview_url` arrives, **pages the operator** instead of
-silently skipping (`feedback_no_silent_defaults` — the silent skip is exactly
-how the gate stayed cold for ~3 weeks). `test_qa_vision_atom.py` +
+reads `preview_url` softly from state. `test_qa_vision_atom.py` +
 `test_verify_task_preview.py` pin the threading.
+
+##### Graduating `vision_gate` to `required_to_pass` (#563)
+
+Wiring the rail was necessary but not sufficient: when `vision_gate` was first
+flipped to `required_to_pass=true` it rejected **100%** of posts. Three
+independent defects stacked, each only fatal once the gate was load-bearing:
+
+1. **WebP is undecodable by the vision model.** SDXL inline images are stored
+   as WebP on R2 (`r2_upload_service` converts PNG/JPEG → WebP for the web), but
+   `qwen3-vl` (via Ollama) cannot decode WebP — it receives no image and returns
+   an empty / "no image" verdict. `_check_image_relevance` now normalizes every
+   downloaded image to JPEG in-memory (`_normalize_image_for_vision`; Pillow,
+   leaving the published WebP untouched). JPEG/PNG pass through unchanged.
+2. **The `<think>` trace truncated the JSON verdict.** `qwen3-vl` emits a long
+   reasoning trace even with `think=False`, and it shares the `num_predict`
+   budget with the answer — at 400 the JSON (`{"scores":…,"overall":…}`) got cut
+   off and the rail returned `None`. Budget is now the DB-tunable
+   `qa_vision_num_predict` (default 1024).
+3. **A vacuous run failed closed.** When neither leg produced a review,
+   `qa.vision` returned `{}` — which the `qa.aggregate` vacuous-pass guard
+   correctly reads as "required rail absent → reject". It now emits a
+   **deliberate, advisory, non-vetoing** review instead (`reviewer=image_relevance`,
+   which aliases to `vision_gate`): a _pass by vacuity_ when there are genuinely
+   no inline images, or a _fail-open pass + operator page_ when images were
+   present but the model couldn't assess them (operator policy:
+   keep the pipeline moving, alert to fix the model — vision is 1 of 12 rails).
+   Advisory means it satisfies the required-gate presence check without vetoing
+   or feeding a fabricated score into the weighted mean.
+
+A latent fourth bug: `rendered_preview` was missing from `_REVIEWER_TO_GATE`, so
+a preview-only review didn't satisfy `vision_gate`; it now aliases there too
+(both vision legs share the `vision_gate` row). `test_qa_vision_atom.py`,
+`test_vision_image_normalization.py`, and `test_qa_gates_db_writer.py` pin all four.
 
 #### Four more dropped checks: topic-delivery, citations, consistency, web-factcheck
 
@@ -692,12 +758,16 @@ artificially passing because all the critics returned 0.
 
 ### Rewrite loop (legacy — removed in atom-cutover #355)
 
-> **Not on the live path.** The rewrite loop described below was owned by
-> the `cross_model_qa` stage, which #355 deleted. On the live
-> `canonical_blog` graph_def path there is **no** automatic rewrite —
-> `qa.aggregate` halts the graph on reject (`qa_rewrite_attempts=0`,
-> `status="rejected"`) and the post lands rejected for operator review.
-> The description below is retained for historical context.
+> **Retired stage — live path has a bounded rescue cycle instead.** The
+> unbounded rewrite loop described below was owned by the `cross_model_qa`
+> stage, which #355 deleted. In its place the live `canonical_blog`
+> graph*def has a `qa.rewrite` rescue node: `qa.aggregate` branches to
+> `qa.rewrite` only for a \_rescuable* reject (soft critic veto or
+> below-threshold score — never fabrication/gate/`missing_required`), which
+> gets one targeted revision pass, then re-enters from `qa.programmatic`.
+> Hard rejects halt immediately. The rescue cycle is bounded by
+> `qa_rewrite_attempts` vs `qa_rewrite_max_attempts` (default 1). The
+> description below is retained as the historical cross_model_qa reference.
 
 Owned by the stage, not the orchestrator:
 `src/cofounder_agent/services/stages/cross_model_qa.py`. When

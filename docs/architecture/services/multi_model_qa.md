@@ -2,7 +2,7 @@
 
 **File:** `src/cofounder_agent/modules/content/multi_model_qa.py`
 **Tested by:** `src/cofounder_agent/tests/unit/services/test_multi_model_qa.py`
-**Last reviewed:** 2026-04-30
+**Last reviewed:** 2026-06-22
 
 ## What it does
 
@@ -33,7 +33,7 @@ nitpick approval status more than they nitpick the number.
 - `MultiModelResult.summary: str` — single-line human summary.
 - `MultiModelResult.format_feedback_text(max_chars=4000) -> str` —
   human-readable critique for the approval UI; lands in
-  `content_tasks.qa_feedback` and `pipeline_versions.qa_feedback`.
+  `pipeline_tasks.qa_feedback` and `pipeline_versions.qa_feedback`.
 - `format_qa_feedback_from_reviews(qa_reviews, final_score, approved, max_chars)` —
   module-level helper for callers that hold the serialized review
   dicts (e.g. finalize) without reconstructing the `MultiModelResult`.
@@ -155,7 +155,7 @@ ollama/glm-4.7` (or `anthropic/claude-haiku-4-5` for cloud — note
 - **Audit recent critic fallbacks:**
   `SELECT created_at, payload FROM audit_log WHERE event_type = 'critic_fallback' ORDER BY created_at DESC LIMIT 50;`
 - **Read the full feedback for a specific task:**
-  `SELECT qa_feedback FROM content_tasks WHERE task_id = '<uuid>';`
+  `SELECT qa_feedback FROM pipeline_tasks WHERE task_id = '<uuid>';`
 
 ## See also
 

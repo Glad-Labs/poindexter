@@ -324,6 +324,16 @@ class TasksDatabase(DatabaseServiceMixin):
 
             async with self.pool.acquire() as conn:
                 async with conn.transaction():
+                    # ``category`` is intentionally omitted from this column
+                    # list. It is a vestigial, base-table-only field (superseded
+                    # by ``niche_slug``, #796): the physical
+                    # ``pipeline_tasks.category`` column exists only so
+                    # ``claim_pending_task``'s SELECT resolves (it was dropped by
+                    # 20260622_032938 and re-added by 20260622_055500), but
+                    # nothing populates it and the ``content_tasks`` /
+                    # ``pipeline_tasks_view`` views project a NULL shim — so a
+                    # value written here would never surface through them anyway.
+                    # Do NOT re-add it; see TestAddTaskAgainstRealDb.
                     await conn.execute(
                         """
                         INSERT INTO pipeline_tasks (
@@ -497,6 +507,8 @@ class TasksDatabase(DatabaseServiceMixin):
                 )
             )
 
+        # ``category`` intentionally omitted — base-table-only vestige that
+        # nothing populates and the views don't surface; see add_task().
         pipeline_sql = """
             INSERT INTO pipeline_tasks (
                 task_id, task_type, topic, status, stage,
@@ -712,11 +724,12 @@ class TasksDatabase(DatabaseServiceMixin):
                 and "featured_image_url" in task_metadata
             ):
                 normalized_updates["featured_image_url"] = task_metadata.get("featured_image_url")
-            if (
-                "featured_image_data" not in normalized_updates
-                and "featured_image_data" in task_metadata
-            ):
-                normalized_updates["featured_image_data"] = task_metadata.get("featured_image_data")
+            # featured_image_data / actual_cost / cost_breakdown are
+            # deliberately NOT extracted to top-level: they have no dedicated
+            # content_tasks column (the view projects featured_image_url, never
+            # featured_image_data). They ride inside task_metadata (JSONB) and
+            # the INSTEAD OF UPDATE trigger maps them to
+            # stage_data -> 'task_metadata'. See _VIEW_COLUMNS below.
             if "qa_feedback" not in normalized_updates and "qa_feedback" in task_metadata:
                 qa_fb = task_metadata.get("qa_feedback")
                 if isinstance(qa_fb, list):
@@ -736,15 +749,6 @@ class TasksDatabase(DatabaseServiceMixin):
                 normalized_updates["percentage"] = task_metadata.get("percentage")
             if "message" not in normalized_updates and "message" in task_metadata:
                 normalized_updates["message"] = task_metadata.get("message")
-            if "actual_cost" not in normalized_updates and "actual_cost" in task_metadata:
-                normalized_updates["actual_cost"] = task_metadata.get("actual_cost")
-            if "cost_breakdown" not in normalized_updates and "cost_breakdown" in task_metadata:
-                cost_breakdown = task_metadata.get("cost_breakdown")
-                normalized_updates["cost_breakdown"] = (
-                    json.dumps(cost_breakdown)
-                    if isinstance(cost_breakdown, dict)
-                    else cost_breakdown
-                )
             if "published_at" not in normalized_updates and "published_at" in task_metadata:
                 normalized_updates["published_at"] = task_metadata.get("published_at")
 
@@ -757,18 +761,26 @@ class TasksDatabase(DatabaseServiceMixin):
         # halting the pipeline at finalize_task. Fold any non-column keys
         # into task_metadata (JSONB) instead so the data survives without
         # crashing the write.
+        #
+        # This set MUST mirror the real content_tasks view columns (verify
+        # against information_schema.columns, not intuition). featured_image_data
+        # / actual_cost / cost_breakdown are intentionally absent — they are
+        # task_metadata JSONB keys, never view columns. Listing them here made
+        # the filter wave them through to `SET <key> = …`, which raised
+        # UndefinedColumnError and failed the whole update (dropping its sibling
+        # column writes too). featured_image_data lands on posts.featured_image_data
+        # at publish via task_metadata; the cost blobs ride in task_metadata.
         _VIEW_COLUMNS = {
             "id", "task_id", "task_type", "content_type", "title", "topic",
             "status", "stage", "style", "tone", "target_length", "category",
             "primary_keyword", "target_audience", "content", "excerpt",
-            "featured_image_url", "featured_image_data", "quality_score",
+            "featured_image_url", "quality_score",
             "qa_feedback", "seo_title", "seo_description", "seo_keywords",
             "percentage", "message", "model_used", "error_message",
             "models_used_by_phase", "metadata", "result", "task_metadata",
             "site_id", "created_at", "updated_at", "started_at",
             "completed_at", "approval_status", "approved_by",
             "human_feedback", "post_id", "post_slug", "published_at",
-            "actual_cost", "cost_breakdown",
         }
         rerouted_to_metadata: dict[str, Any] = {}
         for stray_key in list(normalized_updates.keys()):
@@ -1132,162 +1144,6 @@ class TasksDatabase(DatabaseServiceMixin):
         except Exception as e:
             logger.error("Failed to get queued tasks: %s", e, exc_info=True)
             return []
-
-    # Columns needed for analytics KPI calculations — excludes large content/JSONB blobs
-    # (content, result, featured_image_data, qa_feedback, etc.)
-    ANALYTICS_COLUMNS = [
-        "id",
-        "task_id",
-        "status",
-        "created_at",
-        "updated_at",
-        "completed_at",
-        "quality_score",
-        "estimated_cost",
-        "actual_cost",
-        "category",
-        "content_type",
-        "task_type",
-        "stage",
-        "percentage",
-        "model_used",
-        "task_metadata",
-    ]
-
-    async def get_tasks_by_date_range(
-        self,
-        start_date: datetime | None = None,
-        end_date: datetime | None = None,
-        status: str | None = None,
-        limit: int = 500,
-    ) -> list[dict[str, Any]]:
-        """
-        Get tasks from content_tasks within date range for analytics.
-
-        Selects only lightweight columns needed for KPI calculations.
-        Defaults to the last 30 days if no date range is specified.
-
-        Args:
-            start_date: Start of date range (UTC) - defaults to 30 days ago
-            end_date: End of date range (UTC) - defaults to now
-            status: Filter by status (e.g., 'completed', 'failed') - optional
-            limit: Maximum results to return (capped at 500)
-
-        Returns:
-            List of task dicts with analytics-relevant fields only
-        """
-        # Default to last 30 days — callers wanting broader ranges must be explicit
-        if end_date is None:
-            end_date = datetime.now(timezone.utc)
-        if start_date is None:
-            start_date = datetime.now(timezone.utc) - timedelta(days=30)
-
-        # Cap limit to prevent unbounded result sets
-        if limit > 500:
-            logger.warning(
-                "[get_tasks_by_date_range] requested limit=%d capped at 500; "
-                "use pagination (offset loop) for larger result sets",
-                limit,
-            )
-        limit = min(limit, 500)
-
-        try:
-            builder = ParameterizedQueryBuilder()
-            where_clauses = [
-                ("created_at", SQLOperator.GE, start_date),
-                ("created_at", SQLOperator.LE, end_date),
-            ]
-
-            if status:
-                where_clauses.append(("status", SQLOperator.EQ, status))  # type: ignore[arg-type]
-
-            sql, params = builder.select(
-                columns=self.ANALYTICS_COLUMNS,
-                table="content_tasks",
-                where_clauses=where_clauses,
-                order_by=[("created_at", "DESC")],
-                limit=limit,
-            )
-
-            async with self.pool.acquire() as conn:
-                rows = await conn.fetch(sql, *params)
-                tasks = [dict(row) for row in rows]
-                logger.debug(
-                    "Retrieved %d tasks for analytics date range %s to %s",
-                    len(tasks), start_date, end_date,
-                )
-                return tasks
-        except Exception as e:
-            logger.error("Failed to get tasks by date range: %s", e, exc_info=True)
-            return []
-
-    async def get_kpi_aggregates(
-        self,
-        start_date: datetime | None = None,
-        end_date: datetime | None = None,
-    ) -> dict[str, Any]:
-        """
-        Compute KPI aggregates for the analytics dashboard using a single SQL query.
-
-        Replaces the previous approach of fetching up to 500 raw task rows and
-        aggregating them in Python loops (issue #696).
-
-        Args:
-            start_date: Start of date range (UTC); None means all-time
-            end_date: End of date range (UTC); defaults to now
-
-        Returns:
-            Dict with keys:
-                rows         — list of dicts: {status, model_used, task_type, day,
-                               count, total_cost, avg_duration_s, completed_count}
-                total_tasks  — int
-        """
-        if end_date is None:
-            end_date = datetime.now(timezone.utc)
-
-        params: list = [end_date]
-        if start_date is not None:
-            date_filter = "AND created_at >= $2"
-            params.append(start_date)
-        else:
-            date_filter = ""
-
-        sql = f"""
-            SELECT
-                status,
-                COALESCE(model_used, 'unknown')                                   AS model_used,
-                COALESCE(task_type,  'unknown')                                   AS task_type,
-                date_trunc('day', created_at AT TIME ZONE 'UTC')::date            AS day,
-                COUNT(*)                                                           AS count,
-                SUM(COALESCE(actual_cost, estimated_cost, 0.0))                   AS total_cost,
-                AVG(
-                    EXTRACT(EPOCH FROM (completed_at - created_at))
-                ) FILTER (WHERE completed_at IS NOT NULL AND completed_at > created_at)
-                                                                                  AS avg_duration_s,
-                COUNT(*) FILTER (WHERE status = 'completed')                      AS completed_count
-            FROM content_tasks
-            WHERE created_at <= $1
-            {date_filter}
-            GROUP BY status, model_used, task_type, day
-            ORDER BY day ASC
-        """  # nosec B608  # date_filter is one of two hardcoded literals ("AND created_at >= $2" or ""); values use $N params
-
-        try:
-            async with self.pool.acquire() as conn:
-                rows = await conn.fetch(sql, *params)
-                result_rows = [dict(r) for r in rows]
-                total = sum(int(r["count"]) for r in result_rows)
-                logger.debug(
-                    "[get_kpi_aggregates] %d aggregate rows, %d total tasks",
-                    len(result_rows), total,
-                )
-                return {"rows": result_rows, "total_tasks": total}
-        except Exception as e:
-            logger.error(
-                "[get_kpi_aggregates] Failed to compute KPI aggregates: %s",
-                e, exc_info=True,
-            )
-            return {"rows": [], "total_tasks": 0}
 
     async def delete_task(self, task_id: str) -> bool:
         """

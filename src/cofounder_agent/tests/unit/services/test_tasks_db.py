@@ -12,7 +12,6 @@ Tests cover:
 - TasksDatabase.get_tasks_paginated — success, status/category filters, empty result
 - TasksDatabase.get_task_counts — success, DB error fallback
 - TasksDatabase.get_queued_tasks — success, DB error fallback
-- TasksDatabase.get_tasks_by_date_range — date default, status filter, limit capped
 - TasksDatabase.delete_task — success, not found, DB error
 - TasksDatabase.get_drafts — success, empty, DB error
 - TasksDatabase.get_status_history — success, DB error fallback
@@ -426,9 +425,10 @@ class TestAddTaskTemplateSlug:
         })
 
         args = self._capture_pipeline_tasks_args(captured_args)
-        # template_slug is positional arg 16 in the INSERT (1-indexed in
-        # the SQL, so index 15 in the 0-indexed args tuple) after the
-        # vestigial `category` column was dropped (20260622_032938).
+        # template_slug is positional arg 16 in the INSERT (1-indexed in the
+        # SQL, so index 15 in the 0-indexed args tuple): add_task's INSERT
+        # column list omits `category` — it was removed here in 20260622_032938
+        # and 20260622_055500 only re-added the base column, not this write path.
         assert args[15] == "canonical_blog"
 
     @pytest.mark.asyncio
@@ -738,6 +738,76 @@ class TestUpdateTask:
 
         assert result == sentinel
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "field,value",
+        [
+            ("featured_image_data", {"sdxl_model": "z_image_turbo", "seed": 42}),
+            ("actual_cost", 1.23),
+            ("cost_breakdown", {"llm": 0.5, "image": 0.7}),
+        ],
+    )
+    async def test_jsonb_only_fields_not_emitted_as_phantom_columns(self, field, value):
+        """``featured_image_data`` / ``actual_cost`` / ``cost_breakdown`` are
+        ``task_metadata`` JSONB keys, NOT ``content_tasks`` columns.
+
+        Regression for the phantom-column write: ``update_task`` used to pull
+        these out of ``task_metadata`` and emit ``UPDATE content_tasks SET
+        <field> = …`` against a view that has no such column. Postgres raises
+        ``UndefinedColumnError``, which fails the *entire* update — silently
+        dropping the sibling status/stage/title writes batched in the same
+        call, not just spamming a log line. The canonical baseline never
+        defined these as columns on ``pipeline_tasks`` / ``pipeline_versions``
+        / the ``content_tasks`` view (``featured_image_data`` lives only on the
+        unrelated ``posts`` table). They must stay inside the ``task_metadata``
+        JSONB blob, which the INSTEAD OF UPDATE trigger maps to
+        ``pipeline_versions.stage_data -> 'task_metadata'`` and which
+        ``publish_service`` reads back from.
+        """
+        row = _make_row(task_id="t-1", status="pending")
+
+        conn = MagicMock()
+        conn.fetchrow = AsyncMock(return_value=row)
+
+        @asynccontextmanager
+        async def _acquire():
+            yield conn
+
+        pool = MagicMock()
+        pool.acquire = _acquire
+        db = TasksDatabase(pool=pool)
+
+        with (
+            patch(f"{_CONVERTER}.to_task_response", return_value=MagicMock()),
+            patch(f"{_CONVERTER}.to_dict", return_value={"ok": True}),
+        ):
+            await db.update_task(
+                "t-1",
+                {"status": "awaiting_approval", "task_metadata": {field: value}},
+            )
+
+        # The first fetchrow is the resolve SELECT; isolate the redirect UPDATE.
+        update_calls = [
+            c for c in conn.fetchrow.call_args_list if "UPDATE" in c.args[0].upper()
+        ]
+        assert update_calls, "update_task must emit an UPDATE against content_tasks"
+        update_sql = update_calls[0].args[0]
+        update_params = update_calls[0].args[1:]
+
+        # 1. The phantom column must never appear in the UPDATE column list.
+        assert field not in update_sql, (
+            f"{field} is a task_metadata JSONB key, not a content_tasks column — "
+            f"it must not be emitted as `SET {field} = …` (no such view column)"
+        )
+
+        # 2. The value must survive inside the serialized task_metadata JSONB param.
+        blob = next(
+            (p for p in update_params if isinstance(p, str) and field in p), None
+        )
+        assert blob is not None, (
+            f"{field} must be preserved inside the task_metadata JSONB param"
+        )
+
 
 # ---------------------------------------------------------------------------
 # get_tasks_paginated
@@ -882,59 +952,6 @@ class TestGetQueuedTasks:
         pool = _make_pool(fetch_side_effect=RuntimeError("DB down"))
         db = _make_db(pool)
         result = await db.get_queued_tasks()
-        assert result == []
-
-
-# ---------------------------------------------------------------------------
-# get_tasks_by_date_range
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.unit
-class TestGetTasksByDateRange:
-    @pytest.mark.asyncio
-    async def test_defaults_to_last_30_days(self):
-        pool = _make_pool(fetch_result=[])
-        db = _make_db(pool)
-        result = await db.get_tasks_by_date_range()
-        assert result == []
-
-    @pytest.mark.asyncio
-    async def test_limit_capped_at_500(self):
-        """Limit is capped at 500 even if caller passes 1000."""
-        pool = _make_pool(fetch_result=[])
-        db = _make_db(pool)
-        result = await db.get_tasks_by_date_range(limit=10000)
-        assert result == []
-
-    @pytest.mark.asyncio
-    async def test_success_returns_dicts(self):
-        # Data-flow test: production at tasks_db.py:1123 calls
-        # ``dict(row)`` — iterates ``keys()`` + ``__getitem__`` for every
-        # column. Whatever we seed flows verbatim into the result list,
-        # but the test asserts only on the row count, so an empty
-        # row-faker is enough to satisfy the iteration without
-        # accumulating stale columns (GH#337). The
-        # ``_convert_row_to_dict`` patch is unreachable here (production
-        # uses ``dict(row)`` not the mixin helper) and stays only to
-        # match the historical signature.
-        row = _make_row()
-        pool = _make_pool(fetch_result=[row])
-        db = _make_db(pool)
-
-        with patch.object(db, "_convert_row_to_dict", return_value={"task_id": "t-1"}):
-            result = await db.get_tasks_by_date_range(
-                start_date=datetime(2026, 3, 1),
-                end_date=datetime(2026, 3, 12),
-            )
-
-        assert len(result) == 1
-
-    @pytest.mark.asyncio
-    async def test_db_error_returns_empty(self):
-        pool = _make_pool(fetch_side_effect=RuntimeError("DB down"))
-        db = _make_db(pool)
-        result = await db.get_tasks_by_date_range()
         assert result == []
 
 
@@ -1747,9 +1764,12 @@ class TestAddTaskAgainstRealDb:
         assert row["task_type"] == "blog_post"
         assert row["content_type"] == "blog_post"  # view-derived from task_type
         assert row["status"] == "pending"
-        # category is a vestigial column dropped in 20260622_032938 — it is
-        # accepted-but-ignored on write, and the content_tasks view now
-        # projects it as a NULL shim for back-compat.
+        # category reads back NULL through the view. The base column was retired
+        # (Phase F: claim no longer reads it + …_drop_pipeline_tasks_category drops
+        # it); the content_tasks view keeps the 032938 literal ``NULL::varchar AS
+        # category`` shim. add_task still accepts the legacy ``category`` key
+        # (passed above) without error — it omits it from the INSERT — so this
+        # also guards that the dropped column doesn't break the writer.
         assert row["category"] is None
 
         meta = row["task_metadata"]
@@ -1814,13 +1834,30 @@ class TestAddTaskAgainstRealDb:
         async with db_pool.acquire() as conn:
             await conn.execute("DELETE FROM pipeline_tasks WHERE task_id = $1", task_id)
 
-    async def test_category_column_dropped_but_shimmed_in_view(self, db_pool):
-        """20260622_032938 shimmed drop: the physical ``category`` column is
-        gone from ``pipeline_tasks``, but the ``content_tasks`` /
-        ``pipeline_tasks_view`` views still project it as a NULL shim so
-        ``SELECT *`` / ``TaskRecord.category`` / the ``?category=`` filter keep
-        working. Guards against both re-adding the column and dropping the
-        back-compat shim.
+    async def test_category_column_dropped_from_base_table_views_retain_null_shim(self, db_pool):
+        """``pipeline_tasks.category`` is gone from the base table; the views keep
+        their literal-NULL ``category`` shim.
+
+        End of a long retirement:
+
+          * baseline added ``category`` → ``20260622_032938`` (#1843) dropped it
+            (shimmed via views) → ``20260622_055500`` (#1853) re-added the base
+            column because that drop missed ``claim_pending_task``'s SELECT →
+            #1867 reconciled it to base-table-only.
+          * The Phase F squash retires it for good: ``claim_pending_task`` no
+            longer reads it, and ``…_drop_pipeline_tasks_category`` drops the base
+            column (the Phase F baseline omits it; the migration converges
+            existing installs like prod).
+
+        Asserted against a fully-migrated DB:
+
+          * ``pipeline_tasks.category`` no longer exists — guards against a re-add
+            (the column is retired, superseded by ``niche_slug``, #796).
+          * The ``content_tasks`` / ``pipeline_tasks_view`` views STILL carry a
+            ``category`` column — the 032938 literal ``NULL::varchar`` shim, which
+            never depended on the base column — so the back-compat read surface
+            (``SELECT *`` / ``TaskRecord.category`` / the ``?category=`` filter)
+            keeps resolving to NULL.
         """
         async with db_pool.acquire() as conn:
             base_col = await conn.fetchval(
@@ -1836,119 +1873,13 @@ class TestAddTaskAgainstRealDb:
                 "WHERE table_name = 'pipeline_tasks_view' AND column_name = 'category'"
             )
 
-        assert base_col is None, "pipeline_tasks.category must be physically dropped"
-        assert view_col == 1, "content_tasks must keep a NULL category shim column"
-        assert ptv_col == 1, "pipeline_tasks_view must keep a NULL category shim column"
-
-
-# ---------------------------------------------------------------------------
-# get_kpi_aggregates
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.unit
-class TestGetKpiAggregates:
-    @pytest.mark.asyncio
-    async def test_empty_result_returns_zero_total(self):
-        pool = _make_pool(fetch_result=[])
-        db = _make_db(pool)
-
-        result = await db.get_kpi_aggregates()
-
-        assert result["rows"] == []
-        assert result["total_tasks"] == 0
-
-    @pytest.mark.asyncio
-    async def test_sums_counts_across_rows(self):
-        rows = [
-            {"status": "completed", "model_used": "qwen", "task_type": "blog",
-             "day": "2026-04-01", "count": 10, "total_cost": 0.50,
-             "avg_duration_s": 45.0, "completed_count": 10},
-            {"status": "failed", "model_used": "qwen", "task_type": "blog",
-             "day": "2026-04-01", "count": 2, "total_cost": 0.10,
-             "avg_duration_s": 20.0, "completed_count": 0},
-            {"status": "completed", "model_used": "qwen", "task_type": "blog",
-             "day": "2026-04-02", "count": 15, "total_cost": 0.75,
-             "avg_duration_s": 50.0, "completed_count": 15},
-        ]
-        pool = _make_pool(fetch_result=rows)
-        db = _make_db(pool)
-
-        result = await db.get_kpi_aggregates()
-
-        assert result["total_tasks"] == 27  # 10 + 2 + 15
-        assert len(result["rows"]) == 3
-
-    @pytest.mark.asyncio
-    async def test_custom_date_range(self):
-        """When start_date is provided, it's passed as $2 to the query."""
-        captured = {}
-
-        async def _capture_fetch(sql, *params):
-            captured["sql"] = sql
-            captured["params"] = params
-            return []
-
-        pool = _make_pool()
-        async with pool.acquire() as conn:
-            conn.fetch = AsyncMock(side_effect=_capture_fetch)
-        db = _make_db(pool)
-
-        start = datetime(2026, 4, 1)
-        end = datetime(2026, 4, 10)
-        await db.get_kpi_aggregates(start_date=start, end_date=end)
-
-        assert captured["params"][0] == end
-        assert captured["params"][1] == start
-        assert "created_at >= $2" in captured["sql"]
-
-    @pytest.mark.asyncio
-    async def test_no_start_date_omits_date_filter(self):
-        captured = {}
-
-        async def _capture_fetch(sql, *params):
-            captured["sql"] = sql
-            captured["params"] = params
-            return []
-
-        pool = _make_pool()
-        async with pool.acquire() as conn:
-            conn.fetch = AsyncMock(side_effect=_capture_fetch)
-        db = _make_db(pool)
-
-        await db.get_kpi_aggregates()
-
-        # Only end_date passed; no $2 date filter
-        assert len(captured["params"]) == 1
-        assert "created_at >= $2" not in captured["sql"]
-
-    @pytest.mark.asyncio
-    async def test_db_error_returns_empty(self):
-        pool = _make_pool(fetch_side_effect=RuntimeError("DB down"))
-        db = _make_db(pool)
-
-        result = await db.get_kpi_aggregates()
-
-        assert result == {"rows": [], "total_tasks": 0}
-
-    @pytest.mark.asyncio
-    async def test_query_uses_filter_completed_count(self):
-        """The SQL uses a FILTER clause to count only completed tasks."""
-        captured = {}
-
-        async def _capture_fetch(sql, *params):
-            captured["sql"] = sql
-            return []
-
-        pool = _make_pool()
-        async with pool.acquire() as conn:
-            conn.fetch = AsyncMock(side_effect=_capture_fetch)
-        db = _make_db(pool)
-
-        await db.get_kpi_aggregates()
-
-        assert "FILTER (WHERE status = 'completed')" in captured["sql"]
-        assert "completed_count" in captured["sql"]
+        assert base_col is None, (
+            "pipeline_tasks.category must be dropped — it is retired (superseded by "
+            "niche_slug, #796); claim_pending_task no longer reads it and "
+            "…_drop_pipeline_tasks_category removes it"
+        )
+        assert view_col == 1, "content_tasks must keep its literal-NULL category shim (back-compat)"
+        assert ptv_col == 1, "pipeline_tasks_view must keep its literal-NULL category shim (back-compat)"
 
 
 # ---------------------------------------------------------------------------

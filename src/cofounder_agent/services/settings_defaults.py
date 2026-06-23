@@ -113,6 +113,12 @@ DEFAULTS: dict[str, str] = {
     # ----- Cost / billing -----
     'daily_spend_limit_usd': '2.0',
     'monthly_spend_limit_usd': '100.0',
+    # Electricity ledger (cost_ledger.get_spend): prefer the brain's measured PSU
+    # rows; fall back to per-call kWh estimates for windows the measured feed
+    # didn't cover (HX1500i sampling has been flaky). A sample "covers" up to
+    # *_gap_minutes after it; below *_min_coverage_pct of the window => estimated.
+    'electricity_measured_min_coverage_pct': '80',
+    'electricity_source_gap_minutes': '15',
 
     # ----- LLM model selection -----
     'default_ollama_model': 'auto',
@@ -207,6 +213,17 @@ DEFAULTS: dict[str, str] = {
     # it's a no-op inside content stages that already hold the lock. Default ON;
     # operators with abundant VRAM can flip to 'false' to skip the serialization.
     'gpu_serialize_llm_dispatch': 'true',
+    # VRAM budget guard (services/vram_budget.py + dispatcher clamp). The guard
+    # estimates a model's footprint (weights + KV cache + overhead) and clamps
+    # num_ctx so the projected footprint stays within (total - desktop_reserve),
+    # keeping the NVIDIA driver from spilling VRAM into system RAM (a WDDM
+    # sysmem-fallback that freezes the desktop). total/reserve are GB; the KV
+    # dtype sets bytes/element for the cache math (mirror OLLAMA_KV_CACHE_TYPE
+    # on the host — see docs/operations/single-gpu-vram-tuning.md). Default ON.
+    'gpu_vram_total_gb': '32',
+    'gpu_desktop_reserve_gb': '3',
+    'ollama_kv_cache_type': 'q8_0',
+    'vram_budget_guard_enabled': 'true',
     # why: when true, after issuing keep_alive=0 the unload helper re-polls
     # Ollama /api/ps until the model is actually gone BEFORE the next
     # (SDXL/video) model loads — instead of blind-sleeping and hoping. On a
@@ -243,6 +260,7 @@ DEFAULTS: dict[str, str] = {
     # operator deliberately cleared the key — the vision check is skipped.
     'qa_preview_vision_model': 'ollama/qwen3-vl:30b',
     'qa_vision_model': 'ollama/qwen3-vl:30b',
+    'qa_vision_num_predict': '1024',  # #563: room for qwen3-vl <think> + JSON verdict
     # why: structured-JSON extraction calls (topic discovery distill +
     # candidate ranking) need a JSON-reliable INSTRUCT model. The writer
     # model (pipeline_writer_model) may be a reasoning model that returns
@@ -303,6 +321,7 @@ DEFAULTS: dict[str, str] = {
     'rag_min_similarity': '0.3',
     'rag_rerank_enabled': 'false',
     'rag_rerank_model': 'cross-encoder/ms-marco-MiniLM-L-6-v2',
+    'rag_rerank_device': 'cpu',
     'rag_rrf_k': '60',
     # CSV of embeddings.source_table values the writer's research RAG may draw
     # from. MUST default to content-only ('posts'): an empty value means "all
@@ -430,6 +449,16 @@ DEFAULTS: dict[str, str] = {
     # never replaces a better earlier draft.
     'qa_rewrite_max_attempts': '2',
 
+    # Self-heal before paging (#qa-self-heal): when true, qa.aggregate stops
+    # discarding a non-approvable draft — after the bounded regen cycle it FLAGS
+    # the draft (qa_flagged) and rides the forward edge to awaiting_approval with
+    # the per-rail findings attached, never writing rejected/rejected_final
+    # (operator-only). Default 'true' since 2026-06-22: shipped OFF behind this
+    # switch, e2e-verified live (task ce1f7499 — a 94-score no-veto draft flagged
+    # to awaiting_approval instead of discarded), then flipped on prod + here so
+    # fresh installs default to never-discard. 'false' restores legacy discard.
+    'qa_flag_instead_of_reject': 'true',
+
     # ----- Topic discovery / dedup / ranking -----
     'niche_batch_expires_days': '7',
     'niche_carry_forward_decay_factor': '0.7',
@@ -505,6 +534,21 @@ DEFAULTS: dict[str, str] = {
     # single-brand corpus domain for that source's real URL (a 404 the trusted-
     # host scrub keeps) before qa.citations flags it dead. On by default.
     'citation_repoint_enabled': 'true',
+    # why: scan-4 strip pass — deterministically REMOVE a dangling source
+    # attribution whose subject grounds to no corpus source (keeping the claim),
+    # rather than negatively prompting the writer. Runs after link/re-point, so
+    # only the truly ungroundable remain; the advisory qa.unlinked_attribution
+    # rail flags whatever the conservative strip frames leave behind. On by default.
+    'citation_strip_unlinked_enabled': 'true',
+    # why: YouTube attribution pass — turn a bare YouTube video URL (or a
+    # raw-text YouTube link) into a proper [Channel](url) attribution, resolving
+    # the channel via the authoritative oEmbed author_name. Corpus-independent
+    # (runs even without research). Fail-soft: a dead/private/unresolvable video
+    # is left untouched. On by default.
+    'youtube_attribution_enabled': 'true',
+    # Per-request timeout (s) for the YouTube oEmbed lookup. Kept tight so a slow
+    # YouTube doesn't stall the citation atom; a timeout just leaves the link as-is.
+    'youtube_oembed_timeout_seconds': '8',
     # Multi-tenant hosts where "same domain, different path" = DIFFERENT content
     # (re-pointing would mis-cite), so the re-point pass skips them. Empty =
     # use the built-in DEFAULT_MULTITENANT_HOSTS denylist; a non-empty CSV
@@ -628,9 +672,15 @@ DEFAULTS: dict[str, str] = {
     'podcast_tts_voice': 'bf_emma',
     'podcast_tts_model': 'speaches-ai/Kokoro-82M-v1.0-ONNX',
     'podcast_tts_format': 'mp3',
-    # Repair the duration header after Speaches byte-concatenates its internal
-    # segments (else players cut off mid-episode). Fail-soft; needs ffmpeg.
+    # Normalize the audio after Speaches byte-concatenates its internal segments
+    # (else players cut off mid-episode AND transcoders can mishandle the
+    # multi-header structure at the tail). Fail-soft; needs ffmpeg.
     'podcast_tts_remux_enabled': 'true',
+    # 'reencode' (default) collapses the per-segment Xing/LAME headers into one
+    # clean stream; 'copy' is the legacy lossless `-c copy` header-only repair.
+    'podcast_tts_remux_mode': 'reencode',
+    # Output bitrate for re-encode mode (mono spoken-word; 96k is ample).
+    'podcast_tts_remux_bitrate': '96k',
     'scheduled_publisher_poll_seconds': '60',
     # TTS pronunciation defaults — JSON objects operators can tune via
     # `poindexter settings set`. The code merges DB values on top of the
@@ -1203,6 +1253,8 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     # ----- Cost guard (incident: spend-limit rename fallthrough 2026-05-27) -----
     'daily_spend_limit_usd': {'owner': 'cost_guard', 'value_type': 'float'},
     'monthly_spend_limit_usd': {'owner': 'cost_guard', 'value_type': 'float'},
+    'electricity_measured_min_coverage_pct': {'owner': 'cost_ledger', 'value_type': 'float'},
+    'electricity_source_gap_minutes': {'owner': 'cost_ledger', 'value_type': 'integer'},
 
     # ----- LLM model selection (writer-flip = canary per feedback_writer_model_canary) -----
     'pipeline_writer_model': {'owner': 'content_router', 'value_type': 'model'},
@@ -1234,8 +1286,14 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'niche_embedding_model': {'owner': 'topic_discovery', 'value_type': 'model'},
     'qa_vision_model': {'owner': 'multi_model_qa', 'value_type': 'model'},
     'qa_preview_vision_model': {'owner': 'multi_model_qa', 'value_type': 'model'},
+    'qa_vision_num_predict': {'owner': 'multi_model_qa', 'value_type': 'int'},
     'vision_alt_model': {'owner': 'image_service', 'value_type': 'model'},
     'rag_rerank_model': {'owner': 'rag_engine', 'value_type': 'model'},
+    'rag_rerank_device': {'owner': 'rag_engine', 'value_type': 'string'},
+    'gpu_vram_total_gb': {'owner': 'gpu_scheduler', 'value_type': 'float'},
+    'gpu_desktop_reserve_gb': {'owner': 'gpu_scheduler', 'value_type': 'float'},
+    'ollama_kv_cache_type': {'owner': 'vram_budget', 'value_type': 'string'},
+    'vram_budget_guard_enabled': {'owner': 'vram_budget', 'value_type': 'boolean'},
 
     # ----- LLM provider gates (security — paid-API lock) -----
     'plugin.llm_provider.litellm.allow_paid_base_url': {
@@ -1248,6 +1306,7 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     # ----- QA thresholds -----
     'qa_pass_threshold': {'owner': 'multi_model_qa', 'value_type': 'float'},
     'qa_rewrite_max_attempts': {'owner': 'qa_aggregate', 'value_type': 'integer'},
+    'qa_flag_instead_of_reject': {'owner': 'qa_aggregate', 'value_type': 'boolean'},
     'qa_critical_floor': {'owner': 'multi_model_qa', 'value_type': 'float'},
     'deepeval_enabled': {'owner': 'multi_model_qa', 'value_type': 'boolean'},
     'guardrails_enabled': {'owner': 'multi_model_qa', 'value_type': 'boolean'},

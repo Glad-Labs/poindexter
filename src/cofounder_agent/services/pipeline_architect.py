@@ -1237,6 +1237,187 @@ def assert_graph_def_current(spec: dict[str, Any]) -> None:
         )
 
 
+def current_atom_fingerprints(specs_by_name: dict[str, Any]) -> dict[str, str]:
+    """Return ``{atom_name: contract_fingerprint}`` for every atom referenced by
+    any node across ``specs_by_name`` (name → graph_def spec), resolved against
+    the **live** atom registry, sorted by atom name.
+
+    Keyed by atom name (the fingerprint is a property of the atom, not the
+    node), so an atom shared by several specs appears once. Atoms a spec
+    references but that are absent from the registry are skipped here — the
+    drift gate (:func:`assert_specs_match_contract_fingerprints`) is what reports
+    those. This is the generator behind the committed fingerprint snapshot the
+    CI freshness gate compares against (poindexter#755 family)."""
+    fps: dict[str, str] = {}
+    for spec in specs_by_name.values():
+        for node in spec.get("nodes", []):
+            atom = node.get("atom")
+            if not isinstance(atom, str) or atom in fps:
+                continue
+            meta = get_atom_meta(atom)
+            if meta is not None:
+                fps[atom] = meta.contract_fingerprint()
+    return dict(sorted(fps.items()))
+
+
+def assert_specs_match_contract_fingerprints(
+    specs_by_name: dict[str, Any], expected: dict[str, str]
+) -> None:
+    """Raise :class:`GraphContractError` if any node in ``specs_by_name`` (name →
+    graph_def spec) references an atom whose **live** contract fingerprint no
+    longer matches ``expected`` (a committed snapshot keyed by atom name), or
+    whose atom is missing from the registry or absent from the snapshot.
+
+    This is the CI stand-in for the load-time gate
+    (:func:`assert_graph_def_current`) that runs against the stored
+    ``pipeline_templates`` rows in prod. CI has no prod DB, so the in-tree specs
+    plus the committed snapshot are the frozen reference: editing an atom's
+    contract drifts its fingerprint from ``expected`` and trips this gate at PR
+    time — before the stale stamp can reach a prod row and halt the pipeline (the
+    #1876 ``qa.audio`` outage). The error names every offending (graph_def, node,
+    atom) so the developer knows exactly what to re-seed."""
+    drift: list[str] = []
+    for name in sorted(specs_by_name):
+        for node in specs_by_name[name].get("nodes", []):
+            atom, nid = node.get("atom"), node.get("id")
+            if not isinstance(atom, str):
+                continue
+            meta = get_atom_meta(atom)
+            if meta is None:
+                drift.append(
+                    f"graph_def {name!r} node {nid!r}: atom {atom!r} no longer "
+                    f"exists in the registry"
+                )
+                continue
+            if atom not in expected:
+                drift.append(
+                    f"graph_def {name!r} node {nid!r}: atom {atom!r} is not in the "
+                    f"contract snapshot — add it (regenerate the snapshot) and "
+                    f"re-seed"
+                )
+                continue
+            current = meta.contract_fingerprint()
+            if current != expected[atom]:
+                drift.append(
+                    f"graph_def {name!r} node {nid!r}: atom {atom!r} contract "
+                    f"drifted (snapshot {expected[atom]}, current {current})"
+                )
+    if drift:
+        raise GraphContractError(
+            "FIX: an atom contract changed without a graph_def reseed - these "
+            "stored graph_defs would go stale and halt the pipeline at load "
+            "(assert_graph_def_current):\n  - "
+            + "\n  - ".join(drift)
+            + "\nRe-seed the affected graph_def(s) via a migration (or rely on "
+            "the boot-time stamp self-heal), then refresh the committed "
+            "fingerprint snapshot."
+        )
+
+
+def is_graph_def_fully_unstamped(spec: dict[str, Any]) -> bool:
+    """True iff ``spec`` has at least one node and **no** node carries a truthy
+    ``_contract_fp``.
+
+    A *partially*-stamped graph (some nodes stamped, some not) returns
+    ``False`` — only never-stamped graphs are eligible for a baseline stamp.
+    This is the safety pivot for the boot-time self-heal
+    (:func:`ensure_active_graph_defs_stamped`): re-stamping a row that already
+    carries fingerprints would silently overwrite — and thus mask — the
+    genuine atom-contract drift that :func:`assert_graph_def_current` exists to
+    catch. A deliberate graph_def reseed writes the raw spec with *every* node
+    unstamped, which is exactly the shape this predicate accepts.
+
+    Falsy fingerprints (``""``/``None``) count as unstamped, mirroring
+    :func:`assert_graph_def_current`, which rejects any falsy ``_contract_fp``.
+    """
+    nodes = spec.get("nodes") if isinstance(spec, dict) else None
+    if not isinstance(nodes, list) or not nodes:
+        return False
+    return all(isinstance(n, dict) and not n.get("_contract_fp") for n in nodes)
+
+
+async def ensure_active_graph_defs_stamped(pool: Any) -> int:
+    """Baseline-stamp every active ``pipeline_templates`` row that is *fully*
+    unstamped, leaving already-stamped rows untouched. Returns the number of
+    rows stamped (poindexter#755).
+
+    Boot-time self-heal: graph_def *reseed* migrations write the raw spec via
+    ``json.dumps(CANONICAL_BLOG_GRAPH_DEF)`` with no ``stamp_graph_def`` call —
+    deliberately, so they stay importable in the migrations-smoke env (no atom
+    registry). That un-stamps the active row, which then trips the load-time
+    drift gate (:func:`assert_graph_def_current` via ``TemplateRunner.run``) on
+    the next worker boot and halts every pipeline run. One-shot restamp
+    migrations only fix rows extant at their time; the next reseed
+    re-introduces the outage. Running this after migrations on every boot makes
+    the fix recurrence-proof.
+
+    Safe w.r.t. drift detection: a row that carries *any* fingerprint is left
+    alone (see :func:`is_graph_def_fully_unstamped`), so the gate still catches
+    real atom-contract drift. Only never-stamped rows — which the gate would
+    reject outright — get a baseline stamp from the live registry, exactly what
+    a deliberate reseed intends.
+
+    Import-guarded: discovery walks ``modules.content.atoms.*`` which pulls
+    runtime deps that may be absent (a minimal coordinator deploy, smoke). If
+    the registry is unavailable we log and no-op (returning 0) rather than
+    block startup.
+    """
+    try:
+        from services.atom_registry import discover  # noqa: PLC0415
+
+        discover()
+    except Exception as exc:  # noqa: BLE001 — no registry ⇒ nothing to stamp
+        logger.warning(
+            "ensure_active_graph_defs_stamped: atom registry unavailable, "
+            "skipping (%s)",
+            exc,
+        )
+        return 0
+
+    stamped = 0
+    async with pool.acquire() as conn:
+        rows = await conn.fetch(
+            "SELECT slug, graph_def FROM pipeline_templates WHERE active = true"
+        )
+        for row in rows:
+            raw = row["graph_def"]
+            spec = json.loads(raw) if isinstance(raw, str) else raw
+            if not is_graph_def_fully_unstamped(spec):
+                # Already stamped (or empty/malformed) — leave it so the
+                # drift gate stays meaningful for this row.
+                continue
+            try:
+                stamped_spec = stamp_graph_def(spec)
+            except Exception as exc:  # noqa: BLE001 — skip un-stampable row
+                logger.warning(
+                    "ensure_active_graph_defs_stamped: slug=%s could not be "
+                    "stamped (%s)",
+                    row["slug"],
+                    exc,
+                )
+                continue
+            await conn.execute(
+                "UPDATE pipeline_templates SET graph_def = $1::jsonb, "
+                "updated_at = NOW() WHERE slug = $2 AND active = true",
+                json.dumps(stamped_spec),
+                row["slug"],
+            )
+            stamped += 1
+
+    if stamped:
+        logger.info(
+            "ensure_active_graph_defs_stamped: baseline-stamped %d "
+            "fully-unstamped active graph_def(s)",
+            stamped,
+        )
+    else:
+        logger.debug(
+            "ensure_active_graph_defs_stamped: no fully-unstamped active "
+            "graph_def(s) to stamp"
+        )
+    return stamped
+
+
 def graph_signature(spec: dict[str, Any]) -> str:
     """12-hex digest over node ``(id, _contract_fp)`` pairs + edges — identifies
     the exact graph a checkpoint was produced under (poindexter#755)."""

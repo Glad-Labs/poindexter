@@ -86,12 +86,17 @@ python-multipart = ">=0.0.31"
 # aiofiles removed — never imported in production code (poindexter#714)
 
 # ML/AI - Image Generation (SDXL)
-# torch needs the CUDA build to drive SDXL on Matt's RTX 5090 (Blackwell,
-# sm_120) — without this source pin, poetry resolves the CPU wheel from
-# PyPI and SDXL crashes silently in the autocast path. See
-# glad-labs-stack#334 for the full bug. cu128 wheels run fine against
-# the 596.36 / CUDA 13.2 driver due to CUDA's forward-compat guarantee.
-torch = { version = ">=2.7", source = "pytorch-cu128", optional = true }
+# torch is the CPU build here: the two pipeline images (worker + OSS
+# standalone) install it only via the `rerank` extra to drive the
+# LlamaIndex cross-encoder reranker, which runs on CPU (#1882). Neither
+# image has GPU passthrough or `diffusers`, so the CUDA build was ~2 GB
+# of dead weight (the nvidia-*/cuda-* + triton transitive wheels). The cu128 build
+# that actually renders SDXL on Matt's RTX 5090 lives self-contained in
+# scripts/Dockerfile.sdxl (its own pytorch/pytorch:*-cuda12.8 base), not
+# in this lock. <2.12 bounds the pin so a re-lock can't silently jump to
+# a new CUDA-major torch (the 2.12/CUDA-13 split that bit #1891). See
+# docs/superpowers/specs/2026-06-23-worker-cpu-torch-design.md.
+torch = { version = ">=2.7,<2.12", source = "pytorch-cpu", optional = true }
 transformers = { version = ">=4.40.0", optional = true }
 # `accelerate` removed — zero imports in tracked code. Was optional ml extra.
 
@@ -132,7 +137,7 @@ prometheus-client = "^0.25.0"
 # sys_platform marker: pyroscope-io ships no Windows wheels (closes #224)
 # — required for Matt's Windows host `poetry install --extras profiling`
 # to skip cleanly instead of falling through to a Rust source build.
-pyroscope-io = { version = "^0.8.5", optional = true, markers = "sys_platform != 'win32'" }
+pyroscope-io = { version = "^1.0.12", optional = true, markers = "sys_platform != 'win32'" }
 # Bumped past 1.0.10 to clear GHSA — checkpoint loading had unsafe
 # msgpack deserialization in <1.0.10. langgraph 1.x is API-compatible
 # with the StateGraph + END + MemorySaver surface used in
@@ -164,7 +169,7 @@ psycopg = { version = ">=3.2.0,<4.0", extras = ["binary", "pool"] }
 # with `module 'pyarrow' has no attribute 'PyExtensionType'`.
 # datasets >=2.16 handles the new pyarrow API; 3.x is the current
 # stable line. Closes Glad-Labs/poindexter#308.
-datasets = ">=3,<5"
+datasets = ">=5.0.0,<6"
 # LiteLLM — backs services/cost_lookup.py (model_cost table — #199),
 # the LiteLLMProvider plugin (services/llm_providers/litellm_provider.py
 # — #372 cutover), and the Langfuse callback wiring used at lifespan
@@ -220,7 +225,14 @@ llama-index-embeddings-ollama = "^0.9.0"
 # API directly, so we do NOT pull in a separate
 # ``llama-index-postprocessor-sbert-rerank`` adapter — that would only
 # add version-skew tax.
-sentence-transformers = "^3.4"
+#
+# Made optional (rerank extra, 2026-06-23): sentence-transformers is the
+# only main-path puller of torch, which is pinned to the CUDA-only
+# pytorch-cu128 source. Gating it behind the `rerank` extra lets CI's
+# default install skip the ~2.5GB cu128 wheel on GPU-less runners. The
+# worker + OSS standalone images opt back in via --extras rerank; host
+# dev via bootstrap.sh. See docs/superpowers/specs/2026-06-23-ci-rerank-extra-design.md.
+sentence-transformers = { version = "^3.4", optional = true }
 # Pinned to match the server-side image (``prefecthq/prefect:3.6.29``)
 # below in docker-compose.local.yml. Client/server version drift kills
 # the work-pool poll path silently: the worker prints a "server is older
@@ -258,6 +270,15 @@ pyasn1 = { version = ">=0.6.3", optional = true }
 
 [project.optional-dependencies]
 ml = ["torch", "transformers", "diffusers"]
+# rerank — the LlamaIndex cross-encoder reranker stack (services/rag_engine.py).
+# Lists ONLY sentence-transformers: it pulls torch transitively, and torch keeps
+# its own `source = "pytorch-cu128"` pin. Listing torch *explicitly* here is a
+# footgun — it spawns a second resolution context where sentence-transformers'
+# generic `torch` requirement resolves from PyPI (a newer +cuXXX build) instead
+# of unifying onto the cu128-pinned torch already in the lock, producing a broken
+# two-torch lock. The two pipeline images (worker + OSS standalone) install this;
+# CI does not — that's the whole point.
+rerank = ["sentence-transformers"]
 profiling = ["pyroscope-io"]
 # YouTube publishing — the operator opts in once they've run the OAuth
 # consent flow (`poindexter integrations youtube setup`). See
@@ -266,7 +287,7 @@ youtube = ["google-auth", "google-auth-oauthlib", "google-api-python-client", "p
 
 [tool.poetry.group.dev.dependencies]
 # Testing
-pytest = "^9.0"
+pytest = "^9.1"
 pytest-asyncio = ">=1.0,<2.0"
 pytest-cov = ">=4,<8"
 pytest-timeout = "^2.0"
@@ -279,7 +300,7 @@ hypothesis = "^6.0"  # property-based tests for the deterministic quality scorer
 black = "^26.3.1"
 isort = "^5.0"
 pylint = ">=2,<5"
-ruff = "^0.15.0"
+ruff = "^0.15.18"
 mypy = ">=1,<3"
 bandit = "^1.7"
 
@@ -287,7 +308,7 @@ bandit = "^1.7"
 pre-commit = ">=3,<5"
 
 # Development Tools
-ipython = "^8.0"
+ipython = "^9.14"
 
 [project.scripts]
 api = "cofounder_agent.main:app"
@@ -338,7 +359,6 @@ run_niche_topic_sweep = "cofounder_agent.services.jobs.run_niche_topic_sweep:Run
 run_dev_diary_post = "cofounder_agent.services.jobs.run_dev_diary_post:RunDevDiaryPostJob"
 detect_anomalies = "cofounder_agent.services.jobs.detect_anomalies:DetectAnomaliesJob"
 check_memory_staleness = "cofounder_agent.services.jobs.check_memory_staleness:CheckMemoryStalenessJob"
-regenerate_stock_images = "cofounder_agent.services.jobs.regenerate_stock_images:RegenerateStockImagesJob"
 collapse_old_embeddings = "cofounder_agent.services.jobs.collapse_old_embeddings:CollapseOldEmbeddingsJob"
 morning_brief = "cofounder_agent.services.jobs.morning_brief:MorningBriefJob"
 run_taps = "cofounder_agent.services.jobs.run_taps:RunTapsJob"
@@ -403,14 +423,17 @@ requires = ["poetry-core>=2.0.0,<3.0.0"]
 build-backend = "poetry.core.masonry.api"
 
 # ===== POETRY SOURCES =====
-# Explicit-priority source for the CUDA-built torch wheels. Without
-# this, the resolver picks up the CPU build from PyPI and SDXL silently
-# breaks on hardware (glad-labs-stack#334). priority="explicit" means
-# poetry only consults this index for packages that pin source =
-# "pytorch-cu128"; everything else still resolves from PyPI.
+# Explicit-priority source for the CPU-only torch wheels. The pipeline
+# images install torch (via the `rerank` extra) purely for the CPU
+# cross-encoder reranker, so the CPU build is correct and ~2 GB smaller
+# than cu128. priority="explicit" means poetry only consults this index
+# for packages that pin source = "pytorch-cpu"; everything else still
+# resolves from PyPI. The CUDA (cu128) torch that drives SDXL lives in
+# scripts/Dockerfile.sdxl, not here. See glad-labs-stack#334 for the
+# original cu128 pin and the 2026-06-23 CPU-trim follow-up spec.
 [[tool.poetry.source]]
-name = "pytorch-cu128"
-url = "https://download.pytorch.org/whl/cu128"
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
 priority = "explicit"
 
 # ===== TOOL CONFIGURATION =====

@@ -36,6 +36,43 @@ def test_ops_triage_defaults_to_small_model_not_heavy_writer():
     assert DEFAULTS["ops_triage_writer_model"] != DEFAULTS["pipeline_writer_model"]
 
 
+def test_rag_rerank_device_default_is_cpu():
+    """The cross-encoder reranker must default to CPU so it stops stacking
+    on the resident ~18 GB writer in VRAM (single-GPU stability core). The
+    device is DB-tunable via rag_rerank_device."""
+    from services.settings_defaults import DEFAULTS, METADATA
+
+    assert DEFAULTS["rag_rerank_device"] == "cpu"
+    assert METADATA["rag_rerank_device"]["value_type"] == "string"
+
+
+def test_vram_budget_defaults_present():
+    """The VRAM budget guard reads four DB-tunable knobs: total VRAM, the
+    desktop reserve carved out so the WDDM compositor never starves, the KV
+    cache dtype that sets bytes/element, and the on/off switch."""
+    from services.settings_defaults import DEFAULTS, METADATA
+
+    assert DEFAULTS["gpu_vram_total_gb"] == "32"
+    assert DEFAULTS["gpu_desktop_reserve_gb"] == "3"
+    assert DEFAULTS["ollama_kv_cache_type"] == "q8_0"
+    assert DEFAULTS["vram_budget_guard_enabled"] == "true"
+    assert METADATA["gpu_vram_total_gb"]["value_type"] == "float"
+    assert METADATA["gpu_desktop_reserve_gb"]["value_type"] == "float"
+    assert METADATA["ollama_kv_cache_type"]["value_type"] == "string"
+    assert METADATA["vram_budget_guard_enabled"]["value_type"] == "boolean"
+
+
+def test_qa_vision_num_predict_has_headroom_for_thinking_plus_json():
+    """qwen3-vl's <think> trace shares the num_predict budget with the JSON
+    verdict; the old hardcoded 400 truncated the JSON and the vision rail
+    returned None on good images (#563). The default must leave real headroom
+    and be int-parseable + DB-tunable."""
+    from services.settings_defaults import DEFAULTS, METADATA
+
+    assert int(DEFAULTS["qa_vision_num_predict"]) >= 768  # > the broken 400
+    assert METADATA["qa_vision_num_predict"]["value_type"] == "int"
+
+
 # ---------------------------------------------------------------------------
 # Registry shape
 # ---------------------------------------------------------------------------
@@ -352,8 +389,13 @@ class TestGroupingMakesSense:
             return  # Nothing to check
         span = qa_lines[-1] - qa_lines[0]
         # All qa_ keys in DEFAULTS should fit inside a contiguous-ish block
-        # (some interleaving with comments is fine)
-        assert span < 200, (
+        # (some interleaving with comments is fine). Two legitimate clusters
+        # exist: the qa_*_model config keys that live with the other model keys
+        # (qa_fallback_writer_model / qa_rewrite_model / qa_*_vision_*), and the
+        # qa scoring + gate-behavior cluster (qa_accuracy_* … qa_rewrite_max_attempts
+        # / qa_flag_instead_of_reject). The slack accommodates that ~210-line gap;
+        # a genuinely new far-flung qa_ section would still overshoot it.
+        assert span < 230, (
             f"qa_ keys span {span} lines in DEFAULTS — likely split across "
             "non-adjacent sections (regression in GROUPS classifier)."
         )

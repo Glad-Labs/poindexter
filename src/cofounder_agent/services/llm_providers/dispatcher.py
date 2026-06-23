@@ -50,11 +50,14 @@ from __future__ import annotations
 
 import logging
 import time
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from plugins.config import PluginConfig
 from plugins.registry import get_all_llm_providers
 from services.gpu_scheduler import gpu
+
+if TYPE_CHECKING:
+    from services.vram_budget import ModelArch
 
 logger = logging.getLogger(__name__)
 
@@ -158,6 +161,111 @@ def _gpu_serialize_local_dispatch(
     except Exception:  # silent-ok: a config-read failure defaults to the SAFE
         # behavior (serialize) — raising would break every dispatch, and a
         # per-call warning/finding on this hot path would be log noise.
+        return True
+
+
+# ---------------------------------------------------------------------------
+# VRAM budget guard (Plan 2 Task 5)
+# ---------------------------------------------------------------------------
+# Before a LOCAL dispatch takes the GPU lock, project the model footprint at the
+# requested num_ctx and clamp it down if it would breach the dedicated-VRAM
+# budget (total - desktop_reserve). This stops the NVIDIA driver spilling VRAM
+# into system RAM — a WDDM sysmem-fallback that freezes the desktop. The pure
+# math lives in services/vram_budget.py; here is the wiring + config read.
+
+
+def _budget_inputs(provider_config: dict[str, Any]) -> tuple[float, float, float]:
+    """``(total_gb, desktop_reserve_gb, kv_bytes_per_elem)`` from app_settings.
+
+    Sync — reads the in-memory SiteConfig cache. Falls back to the seeded
+    defaults (32 / 3 / q8_0) when no container is bootstrapped (CLI, tests).
+    """
+    from services.container_registry import get_container
+    from services.vram_budget import kv_bytes_per_elem
+
+    container = get_container()
+    if container is None:
+        return 32.0, 3.0, kv_bytes_per_elem("q8_0")
+    sc = container.site_config
+    total = sc.get_float("gpu_vram_total_gb", 32.0)
+    reserve = sc.get_float("gpu_desktop_reserve_gb", 3.0)
+    kv = kv_bytes_per_elem(sc.get("ollama_kv_cache_type", "q8_0") or "q8_0")
+    return total, reserve, kv
+
+
+async def _read_arch_for_budget(model: str) -> ModelArch | None:
+    """Read the model arch off Ollama ``/api/show`` (cached per tag). Returns
+    None when unreachable so the clamp fails open."""
+    import httpx
+
+    from services.container_registry import get_container
+    from services.vram_budget import read_model_arch
+
+    base = "http://host.docker.internal:11434"
+    container = get_container()
+    if container is not None:
+        sc = container.site_config
+        base = sc.get("ollama_base_url", "") or sc.get("ollama_host", "") or base
+    async with httpx.AsyncClient() as client:
+        return await read_model_arch(model, base, client)
+
+
+async def _clamp_num_ctx_to_budget(
+    pool: Any, model: str, num_ctx: int, provider_config: dict[str, Any],
+) -> int:
+    """Clamp num_ctx to the largest context that fits the VRAM budget.
+
+    Fails OPEN — returns num_ctx unchanged when the model arch can't be read
+    (the no-sysmem-fallback driver setting is the backstop). Emits a ``warn``
+    finding when it actually clamps so the operator sees the budget pressure.
+    """
+    from services.vram_budget import (
+        estimate_kv_cache_gb,
+        estimate_model_vram_gb,
+        fits,
+        max_safe_num_ctx,
+    )
+
+    arch = await _read_arch_for_budget(model)
+    if arch is None:
+        return num_ctx
+    total, reserve, kv = _budget_inputs(provider_config)
+    footprint = estimate_model_vram_gb(arch, estimate_kv_cache_gb(arch, num_ctx, kv))
+    ok, _headroom = fits(footprint, total, reserve)
+    if ok:
+        return num_ctx
+    safe = max_safe_num_ctx(arch, total, reserve, kv)
+    from utils.findings import emit_finding
+
+    emit_finding(
+        source="vram_budget",
+        kind="num_ctx_clamped",
+        severity="warn",
+        title=f"num_ctx clamped {num_ctx}->{safe} for {model}",
+        body=(
+            f"Requested context {num_ctx} would put {model} at ~{footprint:.1f}GB, "
+            f"over the VRAM budget (total {total}GB - desktop reserve {reserve}GB). "
+            f"Clamped to {safe} to avoid a sysmem spill / desktop freeze."
+        ),
+        dedup_key=f"num_ctx_clamp_{model}",
+    )
+    return safe
+
+
+def _vram_guard_enabled() -> bool:
+    """Master switch for the clamp. Default ON; a config-read failure leaves the
+    guard ON (its clamp fails open anyway) rather than blocking the dispatch."""
+    try:
+        from services.container_registry import get_container
+
+        container = get_container()
+        if container is None:
+            return True
+        return container.site_config.get_bool("vram_budget_guard_enabled", True)
+    except Exception:  # silent-ok: a config-read failure on this hot dispatch
+        # path defaults to the guard's SAFE behavior (clamp stays ON; it fails
+        # open if arch is unreadable). Per-call logging would be noise here —
+        # mirrors _gpu_serialize_local_dispatch's silent-ok config read.
         return True
 
 
@@ -356,6 +464,20 @@ async def dispatch_complete(
                 pool=pool, provider=provider, model=model,
                 provider_config=provider_config,
             )
+            # VRAM budget guard: clamp num_ctx to the dedicated-VRAM budget
+            # before the GPU lock, so a context-hungry writer can't project a
+            # footprint that spills into system RAM (the WDDM freeze). Only
+            # fires when a caller actually threads num_ctx (the LiteLLM writer
+            # path); a guard error logs and falls through to the requested ctx
+            # rather than breaking the dispatch.
+            req_num_ctx = kwargs.get("num_ctx")
+            if req_num_ctx and _vram_guard_enabled():
+                try:
+                    kwargs["num_ctx"] = await _clamp_num_ctx_to_budget(
+                        pool, model, int(req_num_ctx), provider_config or {},
+                    )
+                except Exception as exc:  # guard must never break dispatch
+                    logger.warning("[vram_budget] clamp skipped (%s)", exc)
             # GPU-serialize fix: hold gpu.lock("ollama") around a LOCAL provider
             # call so it can't run concurrently with a media render (which
             # evicts Ollama on gpu.lock("video") and needs the freed VRAM). The
@@ -466,10 +588,11 @@ async def _record_dispatch_cost(
         if not _is_paid_llm_call(model, provider_config):
             cost_usd = 0.0
 
-        # Local calls then fall through to electricity: estimate GPU power ×
-        # wall-clock duration so cost_usd and electricity_kwh are meaningful in
-        # the dashboard instead of $0 / NULL. Paid/cloud calls keep their
-        # LiteLLM-reported price (cost_usd != 0.0 skips this branch).
+        # Local calls attribute electricity for the dashboard/savings view, but
+        # cost_usd STAYS 0 — the API axis is paid-cloud only, and the electricity
+        # BILL comes from the brain's measured power rows, not per-call estimates
+        # (cost-control attribution spec, P1 invariant). Paid/cloud calls keep
+        # their LiteLLM-reported price (cost_usd != 0.0 skips this branch).
         electricity_kwh: float | None = None
         if cost_usd == 0.0:
             try:
@@ -483,7 +606,9 @@ async def _record_dispatch_cost(
                     pass
                 guard = CostGuard(pool=pool, site_config=site_config)
                 electricity_kwh = guard.estimate_local_kwh(duration_ms=duration_ms)
-                cost_usd = guard.kwh_to_usd(electricity_kwh)
+                # NOTE: do NOT set cost_usd = kwh_to_usd(...) here — that conflated
+                # electricity onto the API axis and double-counted the brain's
+                # measured power. cost_usd stays 0 for local calls.
             except Exception:  # noqa: BLE001 — best-effort; $0 is still a valid fallback
                 pass
 

@@ -66,6 +66,110 @@ async def test_reconcile_noop_without_corpus():
     assert await run(state) == {}
 
 
+# --- content.reconcile_citations — strip pass (scan-4, Matt 2026-06-23) ------
+
+async def test_reconcile_strips_ungroundable_attribution():
+    """A source the writer named but can't ground (no corpus URL) is stripped,
+    keeping the claim — strip rather than negatively prompt the writer."""
+    from modules.content.atoms.content_reconcile_citations import run
+
+    state = {
+        "content": "According to Ai Insights, memory must be reinforced over time.",
+        "research_context": _CORPUS,
+        "site_config": SiteConfig(initial_config={}),
+    }
+    out = await run(state)
+    assert out["content"] == "Memory must be reinforced over time."
+
+
+async def test_reconcile_strip_noop_when_disabled():
+    """citation_strip_unlinked_enabled=false leaves the ungroundable attribution
+    for the advisory rail; with nothing to link/re-point the atom returns {}."""
+    from modules.content.atoms.content_reconcile_citations import run
+
+    state = {
+        "content": "According to Ai Insights, memory must be reinforced over time.",
+        "research_context": _CORPUS,
+        "site_config": SiteConfig(
+            initial_config={"citation_strip_unlinked_enabled": "false"},
+        ),
+    }
+    assert await run(state) == {}
+
+
+async def test_reconcile_links_matched_and_strips_unmatched_together():
+    """One pass: a corpus-matched subject is LINKED, an ungroundable one is
+    STRIPPED — never the reverse."""
+    from modules.content.atoms.content_reconcile_citations import run
+
+    state = {
+        "content": (
+            "GetMaxim points out that drift hurts coherence. "
+            "According to Ai Insights, memory must be reinforced."
+        ),
+        "research_context": _CORPUS,
+        "site_config": SiteConfig(initial_config={}),
+    }
+    out = await run(state)
+    assert "[GetMaxim](https://getmaxim.ai/blog/drift)" in out["content"]
+    assert "Ai Insights" not in out["content"]
+    assert "Memory must be reinforced." in out["content"]
+
+
+# --- content.reconcile_citations — YouTube attribution (scan-5) --------------
+
+async def test_reconcile_attributes_bare_youtube_url(monkeypatch):
+    """A bare YouTube URL becomes a proper [Channel](url) attribution — and it
+    runs with NO research corpus (oEmbed-driven, not corpus-driven)."""
+    from modules.content.atoms import content_reconcile_citations as mod
+
+    async def _stub(urls, site_config):
+        return {u: "ImWateringPSUs" for u in urls}
+
+    monkeypatch.setattr(mod, "_resolve_youtube_authors", _stub)
+    state = {
+        "content": "For the newest cards, see https://youtu.be/MhnVyMry9BU for the steps.",
+        "research_context": "",  # no corpus → proves YouTube is corpus-independent
+        "site_config": SiteConfig(initial_config={}),
+    }
+    out = await mod.run(state)
+    assert "[ImWateringPSUs](https://youtu.be/MhnVyMry9BU)" in out["content"]
+
+
+async def test_reconcile_youtube_noop_when_disabled(monkeypatch):
+    from modules.content.atoms import content_reconcile_citations as mod
+
+    async def _stub(urls, site_config):  # must not be called when disabled
+        raise AssertionError("oEmbed resolver called while disabled")
+
+    monkeypatch.setattr(mod, "_resolve_youtube_authors", _stub)
+    state = {
+        "content": "See https://youtu.be/MhnVyMry9BU now.",
+        "research_context": "",
+        "site_config": SiteConfig(
+            initial_config={"youtube_attribution_enabled": "false"},
+        ),
+    }
+    assert await mod.run(state) == {}
+
+
+async def test_reconcile_youtube_failsoft_when_unresolved(monkeypatch):
+    """A dead/private/unresolvable video (oEmbed yields nothing) leaves the link
+    untouched — never fabricates a channel."""
+    from modules.content.atoms import content_reconcile_citations as mod
+
+    async def _stub(urls, site_config):
+        return {}
+
+    monkeypatch.setattr(mod, "_resolve_youtube_authors", _stub)
+    state = {
+        "content": "See https://youtu.be/MhnVyMry9BU now.",
+        "research_context": "",
+        "site_config": SiteConfig(initial_config={}),
+    }
+    assert await mod.run(state) == {}
+
+
 # --- content.reconcile_citations — re-point pass (#765 follow-up) -----------
 
 _REPOINT_CORPUS = (

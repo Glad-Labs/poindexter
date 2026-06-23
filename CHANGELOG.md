@@ -2,6 +2,52 @@
 
 ## Unreleased
 
+## [0.85.0](https://github.com/Glad-Labs/poindexter/compare/v0.84.0...v0.85.0) (2026-06-22)
+
+
+### Features
+
+* **brain:** auto-recover the Postgres host-port-proxy wedge ([#1814](https://github.com/Glad-Labs/poindexter/issues/1814))
+* **cli:** repurpose `posts create` into a manual markdown write/upload ([#1842](https://github.com/Glad-Labs/poindexter/issues/1842))
+* **pipeline:** preview_gate — component-scoped regen gate ([#1851](https://github.com/Glad-Labs/poindexter/issues/1851))
+* **scheduler:** relocate run/status state from app_settings to job_run_state ([#1820](https://github.com/Glad-Labs/poindexter/issues/1820))
+* **self-healing:** liveness-check host scheduled tasks via Recovery Agent /tasks ([#1804](https://github.com/Glad-Labs/poindexter/issues/1804))
+
+
+### Bug Fixes
+
+* **brain:** gate writer-model probe behind GPU advisory lock; guard OllamaNoModelsLoaded ([#1812](https://github.com/Glad-Labs/poindexter/issues/1812))
+* **brain:** make compose-drift probe profile-aware ([#1809](https://github.com/Glad-Labs/poindexter/issues/1809))
+* **captions:** bias Speaches ASR toward brand vocab via initial_prompt ([#1817](https://github.com/Glad-Labs/poindexter/issues/1817))
+* **captions:** burn in video captions via Speaches sidecar, not an uninstalled whisper.cpp ([#1815](https://github.com/Glad-Labs/poindexter/issues/1815))
+* **ci:** pin test-exclude@7 so jest --coverage survives the minimatch&gt;=9 override ([#1850](https://github.com/Glad-Labs/poindexter/issues/1850))
+* **ci:** restore runner CMD cleared by the entrypoint override ([#1810](https://github.com/Glad-Labs/poindexter/issues/1810) follow-up) ([#1811](https://github.com/Glad-Labs/poindexter/issues/1811))
+* **ci:** self-recover the self-hosted runner from ungraceful restarts ([#1810](https://github.com/Glad-Labs/poindexter/issues/1810))
+* **citation:** link single-word brand parentheticals when corpus-grounded ([#1831](https://github.com/Glad-Labs/poindexter/issues/1831))
+* **citation:** link subject-first "describes" attributions in repair scan ([#1837](https://github.com/Glad-Labs/poindexter/issues/1837))
+* **cli:** apply the create_post dedup guard to posts create ([#1829](https://github.com/Glad-Labs/poindexter/issues/1829))
+* **cli:** resume/regen build full DB service + platform for mid-graph gates ([#1854](https://github.com/Glad-Labs/poindexter/issues/1854))
+* **console:** coalesce concurrent OAuth token mints to stop /token 429s ([#1806](https://github.com/Glad-Labs/poindexter/issues/1806))
+* **console:** live-wire the overview KPI strip (was mock in live mode) ([#1807](https://github.com/Glad-Labs/poindexter/issues/1807))
+* **content:** stop title-gen leaking model rationale as the post title ([#1822](https://github.com/Glad-Labs/poindexter/issues/1822))
+* **content:** structured-JSON title-gen retires the denylist whack-a-mole ([#1825](https://github.com/Glad-Labs/poindexter/issues/1825))
+* **gpu:** confirm Ollama VRAM release before SDXL/video load to stop desktop lockups ([#1839](https://github.com/Glad-Labs/poindexter/issues/1839))
+* **gpu:** size cost_tier.budget below the writer so background jobs stop pegging VRAM ([#1826](https://github.com/Glad-Labs/poindexter/issues/1826))
+* **image:** forbid all human depiction in image.decision prompt, not just faces ([#1830](https://github.com/Glad-Labs/poindexter/issues/1830))
+* **jobs:** wire checkpoint_prune retention handler + scrub dead-job seeds ([#1818](https://github.com/Glad-Labs/poindexter/issues/1818))
+* **monitoring:** drop stale port-forward watch list, retire dead nvidia_exporter_url, repoint data-fabric URLs to internal DNS ([#1832](https://github.com/Glad-Labs/poindexter/issues/1832))
+* **observability:** read langfuse_public_key via get_secret so DB-only installs keep tracing ([#1838](https://github.com/Glad-Labs/poindexter/issues/1838))
+* **observability:** register Langfuse OTEL logger in litellm.callbacks so async traces resume ([#1833](https://github.com/Glad-Labs/poindexter/issues/1833))
+* **ops:** auto-recover wedged WSL2 backend in docker-watchdog ([#1844](https://github.com/Glad-Labs/poindexter/issues/1844))
+* **pipeline:** block near-duplicate topics injected via create_post ([#1823](https://github.com/Glad-Labs/poindexter/issues/1823))
+* **pipeline:** QA-rejected posts no longer trigger the awaiting-approval ping ([#1834](https://github.com/Glad-Labs/poindexter/issues/1834))
+* **pipeline:** restore task claim + graph_def load after main deploy ([#1853](https://github.com/Glad-Labs/poindexter/issues/1853))
+* **qa:** whitelist numeric-precision + quantization vocab in content validator ([#1819](https://github.com/Glad-Labs/poindexter/issues/1819))
+* resolve cost + probe false-positives surfaced by alert investigation ([#1827](https://github.com/Glad-Labs/poindexter/issues/1827))
+* **scripts:** resolve DSN via bootstrap + force IPv4 in host one-offs ([#1803](https://github.com/Glad-Labs/poindexter/issues/1803))
+* **settings:** scrub resurrected dead model keys + guard seed/migration drift ([#1813](https://github.com/Glad-Labs/poindexter/issues/1813))
+* **triage:** route /api/triage LLM through the gpu.lock-gated dispatcher ([#1808](https://github.com/Glad-Labs/poindexter/issues/1808))
+
 ## [0.84.0](https://github.com/Glad-Labs/poindexter/compare/v0.83.0...v0.84.0) (2026-06-21)
 
 
