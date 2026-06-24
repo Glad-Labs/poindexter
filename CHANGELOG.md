@@ -2,6 +2,63 @@
 
 ## Unreleased
 
+## [0.87.0](https://github.com/Glad-Labs/poindexter/compare/v0.86.0...v0.87.0) (2026-06-24)
+
+
+### Features
+
+* **consumer:** add docker-compose.consumer.yml for 8-16GB VRAM / 32GB RAM installs ([#1924](https://github.com/Glad-Labs/poindexter/issues/1924))
+* **qa:** score the featured/hero image in the qa.vision relevance gate ([#1900](https://github.com/Glad-Labs/poindexter/issues/1900))
+* **retention:** fold embedding hygiene jobs into retention_policies declarative framework ([#1909](https://github.com/Glad-Labs/poindexter/issues/1909))
+* **retention:** retention config CLI subcommand + Grafana embedding hygiene panels ([#1911](https://github.com/Glad-Labs/poindexter/issues/1911))
+* **video:** Wan 2.2 TI2V-5B i2v hero renderer — infra half (Piece 4) ([#1902](https://github.com/Glad-Labs/poindexter/issues/1902))
+* **video:** Wan i2v hero renderer code-half — generative source + still fallback (Piece 4) ([#1895](https://github.com/Glad-Labs/poindexter/issues/1895))
+
+
+### Bug Fixes
+
+* **bugs:** narrate_bundle prompt kwargs + YouTube surface segregation ([#1908](https://github.com/Glad-Labs/poindexter/issues/1908))
+* **cli:** resolve task_metadata UndefinedColumnError in pipeline list-paused ([#1916](https://github.com/Glad-Labs/poindexter/issues/1916))
+* **docker:** repair cofounder Dockerfile — Poetry 2.2.1 + --no-root ([#1901](https://github.com/Glad-Labs/poindexter/issues/1901))
+* **media:** podcast watchdog detects + gated-re-dispatches, never authors ([#1905](https://github.com/Glad-Labs/poindexter/issues/1905))
+* **media:** reseed media_pipeline + podcast_pipeline graph_defs (qa.audio drift, [#1876](https://github.com/Glad-Labs/poindexter/issues/1876)) ([#1884](https://github.com/Glad-Labs/poindexter/issues/1884))
+* **mypy:** resolve 4 type errors surfaced by test run ([#1923](https://github.com/Glad-Labs/poindexter/issues/1923))
+* **pipeline:** remove overlooked pipeline_tasks.category reader causing 384 UndefinedColumnErrors ([#1903](https://github.com/Glad-Labs/poindexter/issues/1903))
+* **post-edit:** sync posts.featured_image_url + trigger rebuild on published-post image swap; fix Pexels key secret access ([#1918](https://github.com/Glad-Labs/poindexter/issues/1918))
+* **ragas:** add format=json to ChatOllama to prevent RagasOutputParserException ([#1914](https://github.com/Glad-Labs/poindexter/issues/1914))
+* **tasks:** wrap DeployCheckoutSync in run-hidden.vbs to stop console flash ([#1917](https://github.com/Glad-Labs/poindexter/issues/1917))
+
+## [0.86.0](https://github.com/Glad-Labs/poindexter/compare/v0.85.0...v0.86.0) (2026-06-23)
+
+
+### Features
+
+* **brain:** lead alert triage follow-up with the alert it diagnoses ([#1877](https://github.com/Glad-Labs/poindexter/issues/1877))
+* **cli:** graduate QA rails from the CLI (qa-gates require/advisory) ([#1858](https://github.com/Glad-Labs/poindexter/issues/1858))
+* **cost:** honest cost attribution — P1 (api/electricity ledger) ([#1852](https://github.com/Glad-Labs/poindexter/issues/1852))
+* **cost:** metrics budget route reads app_settings cap, not $150 ([#1862](https://github.com/Glad-Labs/poindexter/issues/1862))
+* **pipeline:** CI gate catches atom-contract drift in active graph_defs ([#1889](https://github.com/Glad-Labs/poindexter/issues/1889))
+* **qa:** self-heal before paging — QA gate flags-and-continues instead of discarding drafts ([#1868](https://github.com/Glad-Labs/poindexter/issues/1868))
+* **vram:** single-GPU budget machinery — calculator + dispatch clamp + headroom panel ([#1888](https://github.com/Glad-Labs/poindexter/issues/1888))
+
+
+### Bug Fixes
+
+* **citations:** YouTube channel attribution + persist research_context ([#1894](https://github.com/Glad-Labs/poindexter/issues/1894))
+* **content:** deterministically strip ungroundable source attributions ([#1892](https://github.com/Glad-Labs/poindexter/issues/1892))
+* **content:** finalize awaiting_approval at the canonical_blog terminal node ([#1861](https://github.com/Glad-Labs/poindexter/issues/1861))
+* **content:** render glued intro→list as a real list (normalize_draft) ([#1881](https://github.com/Glad-Labs/poindexter/issues/1881))
+* **deploy:** rebuild the image-baked brain-daemon instead of restarting it ([#1887](https://github.com/Glad-Labs/poindexter/issues/1887))
+* **llm:** writer honors per-phase num_ctx (close LiteLLM seam gap) ([#1885](https://github.com/Glad-Labs/poindexter/issues/1885))
+* **media:** long-video narration is standalone audio + podcast speaks the real title ([#1873](https://github.com/Glad-Labs/poindexter/issues/1873))
+* **media:** pad short-video visuals to narration so the voiceover isn't cut off ([#1874](https://github.com/Glad-Labs/poindexter/issues/1874))
+* **media:** QA podcast audio + re-encode TTS to one clean stream ([#1876](https://github.com/Glad-Labs/poindexter/issues/1876))
+* **observability:** probe Tempo/Loki via compose DNS, not the host port ([#1872](https://github.com/Glad-Labs/poindexter/issues/1872))
+* **pipeline:** self-heal unstamped graph_defs at boot ([#755](https://github.com/Glad-Labs/poindexter/issues/755)) ([#1864](https://github.com/Glad-Labs/poindexter/issues/1864))
+* **qa:** make vision_gate graduatable to required_to_pass ([#1863](https://github.com/Glad-Labs/poindexter/issues/1863))
+* **site:** update stale version/stack claims on about + storefront ([#1879](https://github.com/Glad-Labs/poindexter/issues/1879))
+* **tasks_db:** stop writing phantom featured_image_data column to content_tasks ([#1860](https://github.com/Glad-Labs/poindexter/issues/1860))
+
 ## [0.85.0](https://github.com/Glad-Labs/poindexter/compare/v0.84.0...v0.85.0) (2026-06-22)
 
 

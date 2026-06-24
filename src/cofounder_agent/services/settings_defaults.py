@@ -165,6 +165,14 @@ DEFAULTS: dict[str, str] = {
     'video_shot_qa_enabled': 'true',
     'video_shot_qa_threshold': '60',
     'video_shot_qa_max_retries': '2',
+    # Video-quality Piece 4 (spec §3.3) — Wan 2.2 TI2V-5B image-to-video hero
+    # renderer. ``generative_video_model`` is the swappable model seam (a HF
+    # repo id; point at a 14B / LTX checkpoint later with no code change) read
+    # by the Wan provider + the wan-server. ``video_hero_shots_max`` caps the
+    # per-video count of heavy generative i2v renders; the renderer downgrades
+    # excess hero shots to sdxl_kenburns (see shot_list_renderer._cap_hero_shots).
+    'generative_video_model': 'Wan-AI/Wan2.2-TI2V-5B',
+    'video_hero_shots_max': '3',
     # Caption ASR engine for media.transcribe_narration. Default 'speaches'
     # reuses the already-running Speaches faster-whisper sidecar (narration TTS /
     # voice STT) instead of a second whisper.cpp install. The prior default,
@@ -273,8 +281,19 @@ DEFAULTS: dict[str, str] = {
     # The baseline seeds this as 'qwen3-vl:30b'; seeded here too so fresh
     # installs without the baseline seeds can still get a sensible default.
     'vision_alt_model': 'qwen3-vl:30b',
+    # Per-step model pins for utility LLM calls that previously resolved through
+    # the (now-removed) cost_tier.* fallback. Each is read directly and fails
+    # loud when empty — no tier indirection. Seeded to the model the step used
+    # under the old standard/budget tiers so behaviour is unchanged; tune each
+    # step freely.
+    'image_search_query_model': 'ollama/gemma4:31b',  # image_service Pexels query-gen (was standard)
+    'sdxl_prompt_model': 'ollama/gemma4:31b',  # image_providers/ai_generation SDXL prompt-gen (was standard)
+    'writer_self_review_model': 'ollama/gemma4:31b',  # services/self_review writer self-review (was standard)
+    # NOTE: retention/collapse cold-data summaries keep their existing per-step
+    # keys (memory_compression_summary_model / embedding_collapse_summary_model,
+    # both seeded ollama/phi4:14b in 0000_baseline.seeds.sql) — no new key here.
     'use_ollama': 'false',
-    # Boot-time validation of *_model / cost_tier.*.model keys against
+    # Boot-time validation of *_model keys against
     # installed Ollama models (glad-labs-stack#1284). Flip to 'false' on
     # non-Ollama deployments or when Ollama is deliberately unreachable at
     # startup (e.g. remote-only LiteLLM routing).
@@ -643,6 +662,15 @@ DEFAULTS: dict[str, str] = {
     'podcast_pipeline_trigger_enabled': 'false',
     'podcast_pipeline_max_per_cycle': '2',
     'podcast_distribute_max_per_cycle': '20',
+    # media_reconciliation (the Stage-2 drift watchdog) re-dispatches the gated
+    # video / podcast pipelines on a genuine miss instead of authoring media
+    # directly. Each re-dispatch bumps pipeline_tasks.{media_pipeline,podcast}_
+    # redispatch_count; the watchdog refuses to clear the dispatch marker once
+    # the count reaches the matching cap below, so a permanently-failing render
+    # can't loop forever. Both previously relied on an inline .get(...,'3')
+    # fallback — seeded here so they're DB-tunable like every other knob.
+    'media_pipeline_redispatch_max': '3',
+    'podcast_redispatch_max': '3',
     # Per-medium call-to-action outros (DB-tunable; ML-optimizable later).
     # ``media.cta.podcast`` is LIVE — ``podcast.render`` appends it to the script
     # before TTS so the episode asks for ratings/reviews. The video CTAs are
@@ -1263,6 +1291,8 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'video_shot_qa_enabled': {'owner': 'video', 'value_type': 'boolean'},
     'video_shot_qa_threshold': {'owner': 'video', 'value_type': 'integer'},
     'video_shot_qa_max_retries': {'owner': 'video', 'value_type': 'integer'},
+    'generative_video_model': {'owner': 'video', 'value_type': 'model'},
+    'video_hero_shots_max': {'owner': 'video', 'value_type': 'integer'},
     'video_caption_engine': {'owner': 'caption_providers', 'value_type': 'string'},
     'plugin.caption_provider.speaches.enabled': {
         'owner': 'caption_providers', 'value_type': 'boolean',
