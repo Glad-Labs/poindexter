@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## [0.87.1](https://github.com/Glad-Labs/poindexter/compare/v0.87.0...v0.87.1) (2026-06-25)
+
+
+### Bug Fixes
+
+* **alerting:** correct datasource routing in brain/alert_sync — SQL→local-brain-db, PromQL→local-prometheus ([#1934](https://github.com/Glad-Labs/poindexter/issues/1934))
+* **frontend:** return HTTP 404 for missing posts and out-of-bounds archive pages ([#1925](https://github.com/Glad-Labs/poindexter/issues/1925))
+* **image:** use per-call httpx client for SDXL to avoid stale keep-alive 503s ([#1930](https://github.com/Glad-Labs/poindexter/issues/1930))
+* **qa:** prevent qa.critic pipeline halt when critic model settings are empty
+* **qa:** resolve critic model via SiteConfig when SettingsService is absent ([#1932](https://github.com/Glad-Labs/poindexter/issues/1932))
+* **retention:** register embeddings_collapse + embeddings_orphan_prune in load_all
+* **retention:** register embeddings_collapse + embeddings_orphan_prune in load_all ([#1933](https://github.com/Glad-Labs/poindexter/issues/1933))
+
 ## [0.87.0](https://github.com/Glad-Labs/poindexter/compare/v0.86.0...v0.87.0) (2026-06-24)
 
 
