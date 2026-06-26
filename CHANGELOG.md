@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+## [0.88.0](https://github.com/Glad-Labs/poindexter/compare/v0.87.1...v0.88.0) (2026-06-26)
+
+
+### Features
+
+* **console:** newsletter + brain daemon observability ([#1942](https://github.com/Glad-Labs/poindexter/issues/1942))
+* **console:** social/Postiz per-post visibility + action inbox integration ([#1941](https://github.com/Glad-Labs/poindexter/issues/1941))
+* **feedback:** brain_knowledge signals on operator approval + Grafana rejection-reason panel ([#149](https://github.com/Glad-Labs/poindexter/issues/149) PR1) ([#1944](https://github.com/Glad-Labs/poindexter/issues/1944))
+* **feedback:** inject operator regen --reason into the next writer pass ([#149](https://github.com/Glad-Labs/poindexter/issues/149) PR2) ([#1945](https://github.com/Glad-Labs/poindexter/issues/1945))
+* **observability:** Ollama embed-endpoint probe + host process auto-recovery ([#1935](https://github.com/Glad-Labs/poindexter/issues/1935))
+* **social:** Postiz social distribution system ([#1938](https://github.com/Glad-Labs/poindexter/issues/1938))
+* **voice:** track LLM token usage per turn in cost_logs
+
+
+### Bug Fixes
+
+* **cli:** media open looks up storage_path from DB ([#1940](https://github.com/Glad-Labs/poindexter/issues/1940))
+* **compose:** strengthen postgres readiness gate + add postgres-exporter dep ([#1939](https://github.com/Glad-Labs/poindexter/issues/1939))
+* **obs:** Loki log quality — JSON format, level labels, task_id structured metadata ([#1943](https://github.com/Glad-Labs/poindexter/issues/1943))
+
 ## [0.87.1](https://github.com/Glad-Labs/poindexter/compare/v0.87.0...v0.87.1) (2026-06-25)
 
 

@@ -344,6 +344,11 @@ DEFAULTS: dict[str, str] = {
     'rag_default_top_k': '5',
     'rag_embed_retry_attempts': '3',
     'rag_embed_retry_base_delay_seconds': '0.25',
+    # GPU layers to offload for the embedding model (nomic-embed-text).
+    # 0 = CPU-only. Keeps the 768-dim embedding model off the GPU so it
+    # doesn't evict the ~19 GB writer model from VRAM mid-pipeline.
+    # Set to -1 to restore Ollama's default (GPU if available).
+    'embed_num_gpu': '0',
     'rag_hybrid_enabled': 'false',
     'rag_min_similarity': '0.3',
     'rag_rerank_enabled': 'false',
@@ -1264,6 +1269,19 @@ DEFAULTS: dict[str, str] = {
     # The production beacon URL is also set in Vercel as NEXT_PUBLIC_BEACON_URL
     # for the browser-side beacon; set this app_setting to the same URL.
     'cloudflare_beacon_url': '',
+
+    # Social media distribution — Postiz integration
+    'social_drafts_enabled': 'false',
+    'social_draft_platforms': '',
+    'social_reddit_subreddits': '',
+    'social_draft_max_retries': '3',
+    'postiz_api_url': 'http://postiz:3000',
+    'postiz_integration_id_twitter': '',
+    'postiz_integration_id_linkedin': '',
+    'postiz_integration_id_mastodon': '',
+    'postiz_integration_id_reddit': '',
+    'postiz_integration_id_tiktok': '',
+    'postiz_integration_id_instagram': '',
 
 }
 
