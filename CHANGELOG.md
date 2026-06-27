@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+## [0.88.1](https://github.com/Glad-Labs/poindexter/compare/v0.88.0...v0.88.1) (2026-06-27)
+
+
+### Bug Fixes
+
+* **migrations:** drop orphaned SDXL-era app_settings keys ([#1951](https://github.com/Glad-Labs/poindexter/issues/1951))
+* **obs:** page on Prefect connect errors + add cAdvisor container alerts (poindexter[#710](https://github.com/Glad-Labs/poindexter/issues/710)) ([#1946](https://github.com/Glad-Labs/poindexter/issues/1946))
+* **obs:** remove stale "/" prefix from cAdvisor container_last_seen label matchers ([#1952](https://github.com/Glad-Labs/poindexter/issues/1952))
+
 ## [0.88.0](https://github.com/Glad-Labs/poindexter/compare/v0.87.1...v0.88.0) (2026-06-26)
 
 
@@ -241,7 +250,7 @@
 
 * **brain:** await async notify_fn in health_probes (dropped probe pages) ([#1715](https://github.com/Glad-Labs/poindexter/issues/1715))
 * **brain:** progress-aware Prefect stuck-flow detection (no more false backlog pages) ([#1713](https://github.com/Glad-Labs/poindexter/issues/1713))
-* **media:** mount sdxl-server generated-images + HF cache under /home/appuser ([#1703](https://github.com/Glad-Labs/poindexter/issues/1703))
+* **media:** mount image-gen-server generated-images + HF cache under /home/appuser ([#1703](https://github.com/Glad-Labs/poindexter/issues/1703))
 * **media:** mount wan-server generated-videos + HF cache under /home/appuser ([#1704](https://github.com/Glad-Labs/poindexter/issues/1704))
 * **media:** narration spans whole video, real photos for humans, strip TTS labels ([#1694](https://github.com/Glad-Labs/poindexter/issues/1694))
 * **media:** route human video shots to pexels, kill human-token advisory warnings ([#1697](https://github.com/Glad-Labs/poindexter/issues/1697))
@@ -659,7 +668,7 @@
 * **probe:** mcp_http_probe discovery path /healthz, re-enable (poindexter[#670](https://github.com/Glad-Labs/poindexter/issues/670))
 * **prometheus:** add self-scrape + Alertmanager scrape jobs (poindexter[#649](https://github.com/Glad-Labs/poindexter/issues/649)) ([#1168](https://github.com/Glad-Labs/poindexter/issues/1168))
 * refuse log_only fallback for critical findings (closes Glad-Labs/poindexter[#548](https://github.com/Glad-Labs/poindexter/issues/548)) ([#1163](https://github.com/Glad-Labs/poindexter/issues/1163))
-* **sdxl-server:** preserve pipeline on transient Postgres restart (stack[#1152](https://github.com/Glad-Labs/poindexter/issues/1152)) ([#1170](https://github.com/Glad-Labs/poindexter/issues/1170))
+* **image-gen-server:** preserve pipeline on transient Postgres restart (stack[#1152](https://github.com/Glad-Labs/poindexter/issues/1152)) ([#1170](https://github.com/Glad-Labs/poindexter/issues/1170))
 * **taps:** parallelize CodebaseSource embed queries to avoid 60s timeout
 * **tests:** re-point phase1 Grafana panel tests at experiments-dryrun.json (stack[#1082](https://github.com/Glad-Labs/poindexter/issues/1082))
 * **validator:** don't flag emphasis-wrapped final sentences as truncated
