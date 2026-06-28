@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+## [0.89.0](https://github.com/Glad-Labs/poindexter/compare/v0.88.1...v0.89.0) (2026-06-28)
+
+
+### Features
+
+* **console:** Telemetry surface — Loki logs, Langfuse traces, embedded Grafana ([#1959](https://github.com/Glad-Labs/poindexter/issues/1959))
+* **gpu:** auto-detect VRAM pool (gpu_vram_total_gb=auto) ([#1958](https://github.com/Glad-Labs/poindexter/issues/1958))
+
+
+### Bug Fixes
+
+* **obs:** make GPU telemetry multi-GPU aware (3090 added alongside 5090) ([#1956](https://github.com/Glad-Labs/poindexter/issues/1956))
+* **tts:** podcast outro says ".io" as "eye oh"; add "CI" = "See Eye" ([#1957](https://github.com/Glad-Labs/poindexter/issues/1957))
+
 ## [0.88.1](https://github.com/Glad-Labs/poindexter/compare/v0.88.0...v0.88.1) (2026-06-27)
 
 

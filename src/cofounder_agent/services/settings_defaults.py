@@ -235,8 +235,21 @@ DEFAULTS: dict[str, str] = {
     # sysmem-fallback that freezes the desktop). total/reserve are GB; the KV
     # dtype sets bytes/element for the cache math (mirror OLLAMA_KV_CACHE_TYPE
     # on the host — see docs/operations/single-gpu-vram-tuning.md). Default ON.
-    'gpu_vram_total_gb': '32',
+    # "auto" (default) → the dispatcher detects the total VRAM pool by summing
+    # every GPU's memory.total via Prometheus (GPURegistry). An explicit number
+    # overrides (e.g. a multi-tenant cap below physical VRAM). 2026-06-28.
+    'gpu_vram_total_gb': 'auto',
     'gpu_desktop_reserve_gb': '3',
+    # Conservative VRAM budget (GB) used ONLY when gpu_vram_total_gb="auto" but
+    # detection has never succeeded (Prometheus unreachable). Tunable so an
+    # operator on a smaller card can lower the floor instead of over-promising.
+    'gpu_vram_autodetect_fallback_gb': '32',
+    # Which GPU index the content pipeline runs on (the display + Ollama card).
+    # The scheduler reads this card's utilisation/power from the nvidia-smi
+    # exporter; with >1 GPU in the box an unlabelled query would resolve to a
+    # nondeterministic series. Default 0 (the 5090). Re-point only if the
+    # pipeline's primary inference GPU changes.
+    'pipeline_gpu_index': '0',
     'ollama_kv_cache_type': 'q8_0',
     'vram_budget_guard_enabled': 'true',
     # why: when true, after issuing keep_alive=0 the unload helper re-polls
@@ -750,12 +763,21 @@ DEFAULTS: dict[str, str] = {
         ' "GraphQL": "graph Q L", "WebSocket": "web socket",'
         ' "TypeScript": "type script", "JavaScript": "java script",'
         ' "Next.js": "next J S", "Node.js": "node J S", "Vue.js": "view J S",'
-        ' "CI/CD": "CI CD", "I/O": "I O", "TCP/IP": "TCP IP", "OS/2": "OS 2",'
+        ' "CI/CD": "See Eye See Dee", "I/O": "I O", "TCP/IP": "TCP IP", "OS/2": "OS 2",'
         ' "e.g.": "for example", "i.e.": "that is", "etc.": "and so on",'
         ' "vs": "versus", "vs.": "versus",'
         ' "approx.": "approximately", "incl.": "including",'
-        ' "w/": "with", "w/o": "without"}'
+        ' "w/": "with", "w/o": "without",'
+        # "CI" must come after "CI/CD" so the slash form matches first.
+        ' "CI": "See Eye"}'
     ),
+    # Domain TLD pronunciation for the spoken podcast outro. The outro speaks
+    # site_domain aloud ("Visit gladlabs dot io ..."); a bare two-letter TLD
+    # like "io" reads as "eoh" in TTS. This map rewrites ONLY the final domain
+    # segment, so — unlike tts_pronunciations, whose entries also run at the
+    # render boundary — it can't corrupt body words like "audio". Add niche
+    # TLDs as needed, e.g. '{"io": "eye oh", "ai": "A I", "gg": "G G"}'.
+    'tts_domain_tld_pronunciations': '{"io": "eye oh"}',
     # Voice-rotation pool (#689 Plan 7) — DB-configurable override of the
     # podcast_service VOICE_POOL constant. Default-off / empty falls back to
     # the constant (zero behavior change); an operator supplies engine-
@@ -1349,8 +1371,10 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'vision_alt_model': {'owner': 'image_service', 'value_type': 'model'},
     'rag_rerank_model': {'owner': 'rag_engine', 'value_type': 'model'},
     'rag_rerank_device': {'owner': 'rag_engine', 'value_type': 'string'},
-    'gpu_vram_total_gb': {'owner': 'gpu_scheduler', 'value_type': 'float'},
+    'gpu_vram_total_gb': {'owner': 'gpu_scheduler', 'value_type': 'string'},
     'gpu_desktop_reserve_gb': {'owner': 'gpu_scheduler', 'value_type': 'float'},
+    'gpu_vram_autodetect_fallback_gb': {'owner': 'gpu_scheduler', 'value_type': 'float'},
+    'pipeline_gpu_index': {'owner': 'gpu_scheduler', 'value_type': 'integer'},
     'ollama_kv_cache_type': {'owner': 'vram_budget', 'value_type': 'string'},
     'vram_budget_guard_enabled': {'owner': 'vram_budget', 'value_type': 'boolean'},
 
