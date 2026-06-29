@@ -136,7 +136,8 @@ DEFAULTS: dict[str, str] = {
     # Daily-driver content writer. gemma-4-31B won the 2026-06-18 writer bakeoff
     # (98/100): it names grounded specifics without the glm writer's [placeholder]
     # hedging or qwen2.5's stat fabrication, and rarely needs the rescue. The
-    # cross-model rescue reviser is glm (qa_rewrite_model). Operators tune live.
+    # rescue reviser (qa_rewrite_model) also defaults to this writer as of
+    # 2026-06-28 (was glm — reverted for VRAM thrash; see that key). Tune live.
     'pipeline_writer_model': 'ollama/gemma-4-31B-it-qat:latest',
     # Adversarial critic — must be a DIFFERENT model family from the writer and
     # reviser so biases don't cancel (cross-model QA principle). phi4:14b is fast,
@@ -277,13 +278,13 @@ DEFAULTS: dict[str, str] = {
     'pipeline_writer_unload_poll_interval_seconds': '0.5',
     'qa_fallback_critic_model': 'ollama/qwen2.5:32b',
     'qa_fallback_writer_model': 'ollama/gemma-4-31B-it-qat:latest',
-    # Cross-model rescue reviser. The qa.rewrite step routes here instead of the
-    # writer (pipeline_writer_model). Default glm-4.7: cautious and never
-    # fabricates — the ideal final-pass reviser. Its [placeholder] weakness is a
-    # from-scratch-WRITER failure mode; when revising already-concrete text it
-    # just applies the targeted fix. Cross-model vs the gemma writer so their
-    # biases cancel (#1692 bakeoff). Empty = use the writer model.
-    'qa_rewrite_model': 'ollama/glm-4.7-5090:latest',
+    # Cross-model rescue reviser for qa.rewrite. EMPTY = reuse the resident
+    # gemma writer (pipeline_writer_model) — the current default. The #1692
+    # bakeoff (2026-06-18) picked glm-4.7-5090 here, but on the 5090+3090 rig glm
+    # can't stay resident beside the 24GB writer, so each rescue cold-loaded a
+    # 19GB thinking model that returned EMPTY ~2x/day. Reverted 2026-06-28;
+    # restore only with GPU pinning that keeps glm warm on the 3090.
+    'qa_rewrite_model': '',
     # poindexter#716: vision QA model keys — seeded here so the DB always has
     # a value and code never falls back to a hardcoded literal.  Empty string =
     # operator deliberately cleared the key — the vision check is skipped.
@@ -307,9 +308,9 @@ DEFAULTS: dict[str, str] = {
     # loud when empty — no tier indirection. Seeded to the model the step used
     # under the old standard/budget tiers so behaviour is unchanged; tune each
     # step freely.
-    'image_search_query_model': 'ollama/gemma4:31b',  # image_service Pexels query-gen (was standard)
-    'image_prompt_model': 'ollama/gemma4:31b',  # image_providers/ai_generation image-gen prompt-gen (was standard)
-    'writer_self_review_model': 'ollama/gemma4:31b',  # services/self_review writer self-review (was standard)
+    'image_search_query_model': 'ollama/gemma-4-31B-it-qat:latest',  # image_service Pexels query-gen (was gemma4:31b)
+    'image_prompt_model': 'ollama/gemma-4-31B-it-qat:latest',  # image_providers/ai_generation image-gen prompt-gen (was gemma4:31b)
+    'writer_self_review_model': 'ollama/gemma-4-31B-it-qat:latest',  # services/self_review writer self-review (was gemma4:31b)
     # NOTE: retention/collapse cold-data summaries keep their existing per-step
     # keys (memory_compression_summary_model / embedding_collapse_summary_model,
     # both seeded ollama/phi4:14b in 0000_baseline.seeds.sql) — no new key here.
@@ -606,6 +607,14 @@ DEFAULTS: dict[str, str] = {
     # so a single missing link nudges the weighted QA mean without sinking a post.
     'unlinked_attribution_penalty_per': '8',
     'unlinked_attribution_score_floor': '60',
+    # check_published_links job: HTTP codes meaning "host is up but refuses our
+    # automated/anonymous probe" (bot-block / auth-gate / rate-limit) — counted
+    # as access-restricted, NOT broken (the link works for a human reader). CSV;
+    # empty falls back to the built-in {401,403,429}. Genuinely-dead links still
+    # surface as 404/410/5xx/unreachable. The job also sends the shared crawler
+    # User-Agent (utils.crawler_ua, +crawler_contact_url) so WAFs like Wikipedia
+    # don't 403 the default httpx UA into a false positive.
+    'link_check_skip_status_codes': '401,403,429',
 
     # ----- Image generation -----
     'image_gen_enabled': 'true',
@@ -631,6 +640,10 @@ DEFAULTS: dict[str, str] = {
     # Example for gardening: "plants, garden, outdoor, nature, floral"
     'image_pexels_fallback_keywords': '',
     'image_styles': '',
+    # Seconds the CLI waits for a POST /api/tasks/{id}/regen-image response.
+    # Image generation blocks the HTTP handler, so this must exceed SDXL inference
+    # time (~30-90s typical; longer after a post-crash boot window).
+    'post_edit_regen_image_timeout_s': '300',
     # Inline-illustration style pool (JSON array of style strings). Empty =>
     # the stylized code fallback (modules/content/stages/replace_inline_images.py
     # INLINE_STYLES). Parallels 'image_styles' for the featured image. Photoreal
@@ -736,6 +749,22 @@ DEFAULTS: dict[str, str] = {
     'podcast_tts_remux_mode': 'reencode',
     # Output bitrate for re-encode mode (mono spoken-word; 96k is ample).
     'podcast_tts_remux_bitrate': '96k',
+    # EBU R128 loudness normalization (audio_clipping fix). Kokoro hands the
+    # render full-scale audio (peak ~0.0 dBFS), which trips the qa.audio
+    # -0.1 dBFS clip gate and risks true-peak distortion after MP3 encode.
+    # ffmpeg loudnorm pulls the integrated loudness to the podcast target AND
+    # caps the true peak, restoring headroom. Rides the remux re-encode (one
+    # ffmpeg pass) and also runs when remux is disabled. Fail-soft; needs ffmpeg.
+    'podcast_tts_loudnorm_enabled': 'true',
+    # Integrated loudness target in LUFS — the Apple/Spotify podcast standard.
+    'podcast_tts_loudnorm_i': '-16',
+    # Max true peak in dBTP — the headroom that keeps max_volume under the gate.
+    'podcast_tts_loudnorm_tp': '-1.5',
+    # Loudness range (LRA) — EBU R128 dynamics target for spoken word.
+    'podcast_tts_loudnorm_lra': '11',
+    # Output sample rate — loudnorm upsamples to 192 kHz internally, so resample
+    # back to a distribution-standard rate (44.1 kHz).
+    'podcast_tts_loudnorm_ar': '44100',
     'scheduled_publisher_poll_seconds': '60',
     # TTS pronunciation defaults — JSON objects operators can tune via
     # `poindexter settings set`. The code merges DB values on top of the
@@ -1305,6 +1334,10 @@ DEFAULTS: dict[str, str] = {
     'postiz_integration_id_reddit': '',
     'postiz_integration_id_tiktok': '',
     'postiz_integration_id_instagram': '',
+    # X exposes a "made with AI" disclosure flag on each post. Glad Labs
+    # content is AI-authored, so this defaults true; a future operator can
+    # set it false per their content policy or jurisdiction.
+    'social_x_made_with_ai': 'true',
 
 }
 

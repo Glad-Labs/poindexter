@@ -421,12 +421,15 @@ class TestGroupingMakesSense:
 # No dangling (uninstalled) model defaults
 # ---------------------------------------------------------------------------
 
-# The local Ollama ``gemma3`` family (``gemma3:27b`` / ``gemma3:27b-it-qat``)
-# was upgraded to ``gemma4`` around 2026-06-08/09 and uninstalled. Any default
-# still pointing at it would fail or silently CPU-offload budget / fallback /
-# writer / structured-extraction calls on a FRESH install or a settings reset.
+# Uninstalled local Ollama models that must not back any seeded ``*_model``
+# default. ``gemma3`` family (gemma3:27b / gemma3:27b-it-qat): upgraded to gemma4
+# and uninstalled around 2026-06-08/09. ``gemma4:31b``: deleted 2026-06-28 — it
+# was redundant with the QAT writer tag ``gemma-4-31B-it-qat:latest`` (both
+# 18-19GB, so keeping both just thrashed VRAM on swaps). A default pointing at
+# either would fail or silently CPU-offload budget / fallback / writer /
+# structured-extraction calls on a FRESH install or a settings reset.
 # See the ops memory note ``ollama-model-settings-dangle-after-upgrade``.
-_UNINSTALLED_MODEL_SUBSTR = "gemma3"
+_UNINSTALLED_MODEL_SUBSTRS = ("gemma3", "gemma4:31b")
 
 
 class TestNoDanglingModelDefaults:
@@ -442,13 +445,12 @@ class TestNoDanglingModelDefaults:
 
         offenders = {
             k: v for k, v in DEFAULTS.items()
-            if _UNINSTALLED_MODEL_SUBSTR in v
+            if any(s in v for s in _UNINSTALLED_MODEL_SUBSTRS)
         }
         assert offenders == {}, (
-            "settings_defaults.DEFAULTS still seed the uninstalled "
-            f"'{_UNINSTALLED_MODEL_SUBSTR}' model family: {offenders}. Repoint "
-            "to an installed successor (gemma-4-31B-it-qat:latest / gemma4:31b "
-            "/ glm-4.7-5090:latest)."
+            "settings_defaults.DEFAULTS still seed an uninstalled model "
+            f"{_UNINSTALLED_MODEL_SUBSTRS}: {offenders}. Repoint to an installed "
+            "successor (gemma-4-31B-it-qat:latest / glm-4.7-5090:latest / qwen2.5:32b)."
         )
 
     def test_baseline_seed_values_have_no_uninstalled_model(self):
@@ -474,13 +476,76 @@ class TestNoDanglingModelDefaults:
         offenders = {
             key: value
             for key, value in row_re.findall(text)
-            if _UNINSTALLED_MODEL_SUBSTR in value
+            if any(s in value for s in _UNINSTALLED_MODEL_SUBSTRS)
         }
         assert offenders == {}, (
-            "0000_baseline.seeds.sql seeds the uninstalled "
-            f"'{_UNINSTALLED_MODEL_SUBSTR}' model family on fresh installs "
+            "0000_baseline.seeds.sql seeds an uninstalled model "
+            f"{_UNINSTALLED_MODEL_SUBSTRS} on fresh installs "
             f"(baseline wins over settings_defaults): {offenders}. Repoint "
             "each seeded value to an installed successor."
+        )
+
+
+# ---------------------------------------------------------------------------
+# qa.rewrite rescue reviser must not silently default back to glm-4.7-5090
+# ---------------------------------------------------------------------------
+
+class TestQaRewriteReviserDefault:
+    """``qa_rewrite_model`` (the qa.rewrite rescue reviser) must NOT default to
+    ``glm-4.7-5090`` on either seed surface.
+
+    The #1692 bakeoff (2026-06-18) chose ``glm-4.7-5090`` here as a cautious,
+    cross-model final-pass reviser. But on the 5090+3090 rig (3 hot models, 2
+    cards) glm cannot stay resident beside the 24GB gemma writer, so every
+    rescue cold-loaded a 19GB thinking model that timed out mid-``<think>`` and
+    returned empty ~2x/day (``qa_rewrite_empty_revision``) — turning a rescuable
+    post into a final reject. Reverted to the resident writer (empty default)
+    2026-06-28.
+
+    Empty = reuse ``pipeline_writer_model`` (gemma), already resident, so the
+    rescue never reloads. If you restore ``glm-4.7-5090`` here you MUST first
+    pin it warm on the 3090 (``project_multi_gpu_pool``) — then delete this
+    test and explain why in the PR. Mirrors the dual-surface guard in
+    ``TestNoDanglingModelDefaults`` (baseline wins on fresh install because
+    migrations run before ``seed_all_defaults`` and both use ON CONFLICT DO
+    NOTHING).
+    """
+
+    _THRASH_REVISER = "glm-4.7-5090"
+
+    def test_registry_default_not_thrash_reviser(self):
+        from services.settings_defaults import DEFAULTS
+
+        val = DEFAULTS.get("qa_rewrite_model", "")
+        assert self._THRASH_REVISER not in val, (
+            f"settings_defaults.DEFAULTS re-points qa_rewrite_model at "
+            f"{self._THRASH_REVISER!r} ({val!r}) — it cold-loads under 5090+3090 "
+            "VRAM thrash and returns empty. Keep it empty (reuse the resident "
+            "writer) unless glm is pinned warm on the 3090."
+        )
+
+    def test_baseline_seed_default_not_thrash_reviser(self):
+        import re
+        from pathlib import Path
+
+        from services import settings_defaults
+
+        seeds = (
+            Path(settings_defaults.__file__).parent
+            / "migrations"
+            / "0000_baseline.seeds.sql"
+        )
+        text = seeds.read_text(encoding="utf-8")
+        row_re = re.compile(
+            r"INSERT INTO app_settings \([^)]*\) VALUES \('([^']*)',\s*'([^']*)'"
+        )
+        seeded = dict(row_re.findall(text))
+        val = seeded.get("qa_rewrite_model", "")
+        assert self._THRASH_REVISER not in val, (
+            f"0000_baseline.seeds.sql seeds qa_rewrite_model={val!r} on fresh "
+            f"installs (baseline wins over settings_defaults) — re-points the "
+            f"rescue reviser at {self._THRASH_REVISER!r}, which thrashes VRAM and "
+            "returns empty. Seed it empty unless glm is pinned warm on the 3090."
         )
 
 

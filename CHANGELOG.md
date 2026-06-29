@@ -2,6 +2,29 @@
 
 ## Unreleased
 
+## [0.90.0](https://github.com/Glad-Labs/poindexter/compare/v0.89.0...v0.90.0) (2026-06-29)
+
+
+### Features
+
+* **deploy:** auto-rebuild brain-daemon when brain/ changes in deploy-checkout-sync ([#1967](https://github.com/Glad-Labs/poindexter/issues/1967))
+* **social:** set X made_with_ai disclosure flag (DB-tunable, default true) ([#1986](https://github.com/Glad-Labs/poindexter/issues/1986))
+
+
+### Bug Fixes
+
+* **cli:** make regen-image HTTP timeout DB-configurable ([#1962](https://github.com/Glad-Labs/poindexter/issues/1962))
+* **content:** strip + gate leaked writer planning scaffold ([#1963](https://github.com/Glad-Labs/poindexter/issues/1963)) ([#1964](https://github.com/Glad-Labs/poindexter/issues/1964))
+* **jobs:** check_published_links sends crawler UA, skips access-restricted codes ([#1969](https://github.com/Glad-Labs/poindexter/issues/1969))
+* **mirror-safety:** scrub operator email from public console + close front-end leak-guard blind spot ([#1982](https://github.com/Glad-Labs/poindexter/issues/1982))
+* **postiz:** fix local HTTP mode + healthcheck + wire X OAuth credentials ([#1974](https://github.com/Glad-Labs/poindexter/issues/1974))
+* **qa:** default qa.rewrite reviser to resident writer, not glm ([#1966](https://github.com/Glad-Labs/poindexter/issues/1966))
+* **social:** authenticate PostizClient with the org API key ([#1981](https://github.com/Glad-Labs/poindexter/issues/1981))
+* **social:** parse Postiz create-post list response (was assuming dict) ([#1984](https://github.com/Glad-Labs/poindexter/issues/1984))
+* **social:** send X's required who_can_reply_post in PostizClient payload ([#1983](https://github.com/Glad-Labs/poindexter/issues/1983))
+* **tts:** EBU R128 loudnorm at render seam to stop 0.0 dBFS narration clipping ([#1985](https://github.com/Glad-Labs/poindexter/issues/1985))
+* **video:** center-align burned-in captions (old-SSA convention mismatch) ([#1965](https://github.com/Glad-Labs/poindexter/issues/1965))
+
 ## [0.89.0](https://github.com/Glad-Labs/poindexter/compare/v0.88.1...v0.89.0) (2026-06-28)
 
 
