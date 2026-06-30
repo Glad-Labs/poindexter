@@ -276,6 +276,13 @@ DEFAULTS: dict[str, str] = {
     # Interval (seconds) between confirm-poll /api/ps checks. Smaller =
     # tighter handoff (less wasted wait once the model frees), more polls.
     'pipeline_writer_unload_poll_interval_seconds': '0.5',
+    # ----- Model-eval loop (champion–challenger; Plan 1 reranker slice) -----
+    # Relative improvement a challenger must beat the champion by to be a
+    # promotion candidate (0.02 = 2%), plus golden-set bootstrap sizing for
+    # the reranker scorer. See docs/architecture/2026-06-29-model-eval-loop-design.md.
+    'model_eval_promotion_margin': '0.02',
+    'model_eval_reranker_golden_size': '50',
+    'model_eval_reranker_candidates_per_case': '20',
     'qa_fallback_critic_model': 'ollama/qwen2.5:32b',
     'qa_fallback_writer_model': 'ollama/gemma-4-31B-it-qat:latest',
     # Cross-model rescue reviser for qa.rewrite. EMPTY = reuse the resident
@@ -382,6 +389,11 @@ DEFAULTS: dict[str, str] = {
     # is never this short — a sub-threshold draft means the reasoning writer
     # model returned (near-)empty content. poindexter#691.
     'writer_min_draft_chars': '200',
+    # Keep-best soft expansion (length enforcement): when a niche draft lands
+    # under target_length * writer_min_length_ratio, two_pass runs ONE expansion
+    # pass and keeps the longer of (original, expanded). Disable via the _enabled key.
+    'writer_length_expansion_enabled': 'true',
+    'writer_min_length_ratio': '0.7',
     'writer_rag_context_snippet_max_chars': '500',
     'writer_rag_research_topic_max_sources': '2',
     'writer_rag_two_pass_research_max_sources': '2',
@@ -843,7 +855,8 @@ DEFAULTS: dict[str, str] = {
 
     # ----- Devto / external publishing -----
     'devto_api_base': 'https://dev.to/api',
-    'mastodon_instance_url': '',
+    # (mastodon_instance_url removed 2026-06-29 — the legacy direct Mastodon
+    #  adapter is retired; Mastodon-via-Postiz uses postiz_integration_id_mastodon.)
 
     # ----- Newsletter / email -----
     'newsletter_batch_delay_seconds': '2',
@@ -945,6 +958,28 @@ DEFAULTS: dict[str, str] = {
     'brain_anomaly_baseline_window_days': '30',
     'brain_anomaly_current_window_hours': '24',
     'brain_digest_window_hours': '6',
+    # Cycle watchdog ceiling (seconds): a stuck `await` inside run_cycle (a DB
+    # query on a wedged Docker host-port proxy) once parked the daemon for ~37
+    # min (2026-06-29). run_cycle is now wrapped in asyncio.wait_for(this); a
+    # cycle that exceeds it is cancelled, counted as a failure, and retried next
+    # cycle so the daemon never silently hangs. Generously above the normal
+    # <2-min cycle, below the 300s cycle interval. (The per-query asyncpg
+    # command_timeout is a sibling guard set via the BRAIN_DB_COMMAND_TIMEOUT_SECONDS
+    # env var, NOT here — the pool is built before settings load.)
+    'brain_cycle_timeout_seconds': '240',
+    # Independent liveness-heartbeat cadence (seconds). A dedicated brain task
+    # refreshes the brain.cycle_heartbeat audit_log row (the Prometheus
+    # dead-man's-switch source) on this cadence, so a hung/cancelled cycle can't
+    # starve the switch while the loop is alive and recovering. Comfortably under
+    # the switch's 900s stale threshold. Read once at daemon startup. (2026-06-29)
+    'brain_heartbeat_interval_seconds': '60',
+    # Seconds the brain's event loop may stall before faulthandler dumps every
+    # thread's traceback to stderr (0 disables). Deepest hang backstop: a sync
+    # C-level freeze parks the single thread so the asyncio cycle-watchdog can't
+    # fire — only faulthandler's own thread can then dump the stuck frame.
+    # Re-armed each heartbeat tick, so only a genuine freeze trips it; set above
+    # brain_cycle_timeout_seconds. Mirrors worker_hang_dump_seconds. (2026-06-29)
+    'brain_hang_dump_seconds': '300',
 
     # ----- Migration-drift in-flight guard (brain/migration_drift_probe.py, #228) -----
     # When true, the migration-drift auto-recover path defers the worker
@@ -1076,6 +1111,34 @@ DEFAULTS: dict[str, str] = {
     'findings.seo_refresh_outcome.fallback': 'log_only',
     'findings.seo_refresh_outcome.cooldown_minutes': '1440',
     'findings.seo_refresh_outcome.min_severity': 'warn',
+    # Settings-lifecycle orphan candidates (#756). ProbeZeroReaderSettingsJob
+    # emits settings_zero_reader_keys at severity='warn' with a stable dedup_key;
+    # delivery='discord' pins the routine ops channel (feedback_telegram_vs_discord).
+    # NOTE: the kind MUST stay dot-free — findings_alert_router parses
+    # findings.<kind>.<field> as exactly 3 dot-segments, so a dotted kind would
+    # make the policy a 4-segment key the loader silently skips.
+    'findings.settings_zero_reader_keys.delivery': 'discord',
+    'findings.settings_zero_reader_keys.fallback': 'log_only',
+    'findings.settings_zero_reader_keys.cooldown_minutes': '1440',
+    'findings.settings_zero_reader_keys.min_severity': 'warn',
+
+    # ----- Settings read-telemetry + orphan probe (#756 items 2-3) -----
+    # SiteConfig.get records read keys in-memory; FlushSettingsReadTelemetryJob
+    # stamps app_settings.last_read_at each minute; ProbeZeroReaderSettingsJob
+    # surfaces keys never read past the grace window as orphan candidates.
+    'settings_read_telemetry_enabled': 'true',
+    # Re-stamp a hot key at most once per this many seconds (write-amp guard):
+    # the per-minute UPDATE only touches rows whose last_read_at is NULL or older
+    # than this, so a constantly-read key is written ~1×/hour, not 60×.
+    'settings_read_telemetry_min_restamp_seconds': '3600',
+    'settings_zero_reader_probe_enabled': 'true',
+    # A key is an orphan candidate only after it has existed (created_at) this
+    # many days with last_read_at still NULL — gives newly-seeded keys time to be
+    # read before they can be flagged, and self-suppresses on fresh installs.
+    'settings_zero_reader_grace_days': '30',
+    # Cap the per-finding key list so a big backlog doesn't blow up the Discord
+    # embed / audit_log row.
+    'settings_zero_reader_max_report': '50',
 
     # ----- Findings issue labels (content-derived from kind; cite-or-surface) -----
     # Comma-separated labels stamped on the GitHub issue a github_issue-delivery
@@ -1243,6 +1306,27 @@ DEFAULTS: dict[str, str] = {
     # "Poindexter Recovery Agent,Poindexter MCP HTTP,Poindexter-DeployCheckoutSync".
     'scheduled_tasks_probe_watch_tasks': '',
 
+    # ----- Docker port-forward adaptive recovery (brain/docker_port_forward_probe.py) -----
+    # The probe detects a stuck Docker Desktop / WSL2 NAT host-port forward
+    # (internal-OK + external-FAIL) and recovers it. A `docker restart` fixes a
+    # stuck PER-CONTAINER forward (the 2026-04-29 HTTP case) but CANNOT fix a
+    # wedge in Docker Desktop's HOST-SIDE port proxy, and restarting a DB severs
+    # every consumer's live connection (the 2026-06-29 incident that hung the
+    # brain + took the alert plane down ~45 min). So the recovery action is now
+    # per-situation:
+    #   - DB watch entries (probe_type=postgres) default to alert-only — set via
+    #     the `recovery_action` field on docker_port_forward_watch_list entries
+    #     ("restart" | "alert_only"; HTTP defaults restart, DB defaults alert_only).
+    #   - For ANY entry, after this many CONSECUTIVE failed recoveries the probe
+    #     stops restarting and switches to alert-only for the backoff window
+    #     below, rather than burning the restart cap on a proven-ineffective
+    #     remedy. Default 1 = give up after the very first failed recovery.
+    'docker_port_forward_max_failed_recoveries_before_alert_only': '1',
+    # How long (minutes) a container stays alert-only after the give-up trips,
+    # before the probe is willing to try one more restart. Bounds the churn
+    # without disabling recovery forever.
+    'docker_port_forward_alert_only_backoff_minutes': '60',
+
     # ----- API rate limits (slowapi — poindexter#748) -----
     # slowapi limit strings: "<count>/<period>" e.g. "5/minute", "100/hour".
     # Limits are read at request time so operators can tune via app_settings
@@ -1331,6 +1415,7 @@ DEFAULTS: dict[str, str] = {
     'postiz_integration_id_twitter': '',
     'postiz_integration_id_linkedin': '',
     'postiz_integration_id_mastodon': '',
+    'postiz_integration_id_bluesky': '',
     'postiz_integration_id_reddit': '',
     'postiz_integration_id_tiktok': '',
     'postiz_integration_id_instagram': '',
@@ -1404,6 +1489,9 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'vision_alt_model': {'owner': 'image_service', 'value_type': 'model'},
     'rag_rerank_model': {'owner': 'rag_engine', 'value_type': 'model'},
     'rag_rerank_device': {'owner': 'rag_engine', 'value_type': 'string'},
+    'model_eval_promotion_margin': {'owner': 'model_eval', 'value_type': 'float'},
+    'model_eval_reranker_golden_size': {'owner': 'model_eval', 'value_type': 'integer'},
+    'model_eval_reranker_candidates_per_case': {'owner': 'model_eval', 'value_type': 'integer'},
     'gpu_vram_total_gb': {'owner': 'gpu_scheduler', 'value_type': 'string'},
     'gpu_desktop_reserve_gb': {'owner': 'gpu_scheduler', 'value_type': 'float'},
     'gpu_vram_autodetect_fallback_gb': {'owner': 'gpu_scheduler', 'value_type': 'float'},
@@ -1464,6 +1552,11 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     # ----- Brain / migration drift -----
     'migration_drift_auto_sync_enabled': {'owner': 'brain_migration_drift_probe', 'value_type': 'boolean'},
     'migration_drift_defer_while_inflight': {'owner': 'brain_migration_drift_probe', 'value_type': 'boolean'},
+
+    # ----- Brain / cycle watchdog (2026-06-29 hang hardening) -----
+    'brain_cycle_timeout_seconds': {'owner': 'brain_daemon', 'value_type': 'integer'},
+    'brain_heartbeat_interval_seconds': {'owner': 'brain_daemon', 'value_type': 'integer'},
+    'brain_hang_dump_seconds': {'owner': 'brain_daemon', 'value_type': 'integer'},
 
     # ----- Deprecated keys — emit warning on read (add new ones here) -----
     # nvidia_exporter_url went dead when PR #1827 moved gpu_scheduler onto

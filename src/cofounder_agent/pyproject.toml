@@ -31,7 +31,7 @@ packages = [
 python = ">=3.13,<3.14"
 
 # Web Framework
-fastapi = ">=0.115.0"
+fastapi = ">=0.138.2"
 uvicorn = {version = ">=0.43,<0.49", extras = ["standard"]}
 pydantic = {extras = ["email"], version = "^2.12.5"}
 
@@ -79,6 +79,11 @@ sentry-sdk = { version = "^2.18.0", extras = ["fastapi"] }
 # worker reports tracing enabled. Closes Glad-Labs/poindexter#505.
 opentelemetry-exporter-otlp = "^1.41"
 opentelemetry-instrumentation-fastapi = "^0.62b0"
+# httpx egress instrumentation — client spans + W3C `traceparent` injection on
+# outbound calls (Ollama / LiteLLM / web research) so trace context survives
+# every HTTP hop and an adopter's own OTLP backend stitches the run into one
+# trace (Glad-Labs/poindexter#1997 Tier 1a).
+opentelemetry-instrumentation-httpx = "^0.62b0"
 
 # Storage & Files
 python-multipart = ">=0.0.31"
@@ -124,7 +129,7 @@ cloudinary = "^1.41"
 playwright = "^1.47"
 mcp = ">=1.23.0"
 pillow = ">=12.2.0"
-apscheduler = "^3.11.2"
+apscheduler = "^3.11.3"
 # Apprise — unified push-notification library backing the generic
 # services/integrations/handlers/outbound_apprise.py handler. Already
 # resolved in poetry.lock at 1.11.0 via Prefect's dependency tree;
@@ -191,13 +196,23 @@ litellm = ">=1.83.7,<2.0"
 #
 # Bumped 3.x → 4.x (2026-05-15). The shim's API surface (``observe`` /
 # ``get_client`` / ``update_current_generation`` / ``update_current_trace``)
-# is unchanged across the major; 3.x is EOL. Note: the
-# ``EventSerializer`` cycle-detection bug at ``_utils/serializer.py:134/137/145``
-# exists in EVERY published 3.x and 4.x version — we work around it in
-# ``services/langfuse_shim.py`` via ``_install_cycle_safe_serializer_patch``.
-# Remove that patch once upstream merges a fix.
-langfuse = "^4.6"
-deepeval = "^4.0.0"
+# is unchanged across the major; 3.x is EOL.
+#
+# Floor raised 4.6 → 4.12 (2026-06-29): the ``EventSerializer`` cycle bug
+# (``_utils/serializer.py``) that hung the asyncio loop on cyclic object
+# graphs is fixed upstream by langfuse/langfuse-python#1577 (first released
+# in v4.7.0 — depth limit + cycle detection). 4.6.1 was the last vulnerable
+# release; the deployed worker image stayed stuck on it even though the lock
+# had already advanced to 4.9.0 (fixed, but never rebuilt/deployed). This
+# raises the lock to 4.12.0 and the image rebuild finally ships it. The
+# ``_install_cycle_safe_serializer_patch`` in ``services/langfuse_shim.py``
+# is RETAINED as idempotent defense-in-depth across this 6-minor jump — it
+# no-ops harmlessly on the fixed serializer and self-disables if the import
+# path ever moves. Safe to retire in a fast-follow once re-enabled tracing
+# has soaked. See memory reference_langfuse_serializer_recursion_bug.md +
+# .shared-context/upstream-bug-reports/langfuse-event-serializer-cycle.md.
+langfuse = "^4.12"
+deepeval = "^4.0.7"
 # guardrails-ai dropped 2026-05-12 — PyPI quarantined the package after
 # a suspect 0.10.1 release published that day (CVE-2026-45758, malware /
 # supply-chain compromise). It is NOT installable. The two QA rails it
@@ -210,7 +225,7 @@ deepeval = "^4.0.0"
 # guardrails-ai.
 ragas = ">=0.2,<0.5"
 langchain-ollama = "^1.1.0"
-llama-index-core = "^0.14.21"
+llama-index-core = "^0.14.23"
 llama-index-embeddings-ollama = "^0.9.0"
 # Cross-encoder reranker for the LlamaIndex rag_engine Phase C wrapper
 # (services/rag_engine.py::_build_rerank_retriever_class). The warmup
@@ -252,7 +267,7 @@ prefect = ">=3.6.29,<3.8.0"
 # in units (10,000/day default), NOT dollars. videos.insert is ~1,600
 # units, so a single channel can ship ~6 uploads/day without paying
 # anything. This is NOT a `feedback_no_paid_apis` violation.
-google-auth = { version = "^2.36.0", optional = true }
+google-auth = { version = "^2.55.1", optional = true }
 google-auth-oauthlib = { version = "^1.2.1", optional = true }
 google-api-python-client = { version = "^2.151.0", optional = true }
 # pyasn1 is a transitive dep of google-auth but only needed for the YouTube
@@ -262,11 +277,6 @@ pyasn1 = { version = ">=0.6.3", optional = true }
 # atproto/Bluesky removed 2026-06-17 — its cryptography<47 cap blocked the
 # cryptography>=48.0.1 fix for GHSA-537c-gmf6-5ccf (Trivy HIGH). Bluesky
 # cross-posting (adapter + publishing.bluesky handler) was retired with it.
-# Mastodon/Fediverse cross-posting (poindexter#737). Mastodon.py was
-# present in the root-level dev-harness pyproject but missing here,
-# so the worker Docker image could not import it and every Mastodon
-# post silently failed with 'Mastodon.py package not installed'.
-"Mastodon.py" = ">=1.8.1"
 
 [project.optional-dependencies]
 ml = ["torch", "transformers", "diffusers"]
@@ -550,9 +560,6 @@ ignore = [
 "agents/content_agent/services/llm_client.py" = ["E402"]
 "agents/content_agent/services/pexels_client.py" = ["E402"]
 "agents/content_agent/config.py" = ["E402"]
-# Social adapters share a Protocol signature — not every adapter needs
-# every kwarg.
-"services/social_adapters/*" = ["ARG001", "ARG002"]
 # Quality scorers all share a (content, context, cfg) signature for
 # uniform dispatch, even when individual scorers don't read all three.
 "services/quality_scorers.py" = ["ARG001"]

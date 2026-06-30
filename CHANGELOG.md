@@ -2,6 +2,32 @@
 
 ## Unreleased
 
+## [0.91.0](https://github.com/Glad-Labs/poindexter/compare/v0.90.0...v0.91.0) (2026-06-30)
+
+
+### Features
+
+* **model-eval:** champion–challenger eval loop — Plan 1 (reranker vertical slice) ([#2002](https://github.com/Glad-Labs/poindexter/issues/2002))
+* **observability:** cross-link Tempo spans to Langfuse via shared trace_id ([#1997](https://github.com/Glad-Labs/poindexter/issues/1997) Tier 1c) ([#2006](https://github.com/Glad-Labs/poindexter/issues/2006))
+* **observability:** instrument httpx egress + pin W3C trace propagator ([#1997](https://github.com/Glad-Labs/poindexter/issues/1997)) ([#2000](https://github.com/Glad-Labs/poindexter/issues/2000))
+* **observability:** propagate W3C trace context across the pipeline_tasks DB queue ([#2005](https://github.com/Glad-Labs/poindexter/issues/2005))
+* **settings:** read-telemetry + zero-reader orphan probe (poindexter[#756](https://github.com/Glad-Labs/poindexter/issues/756) items 2-3)
+* **social:** add Bluesky as an auto-draft platform ([#1994](https://github.com/Glad-Labs/poindexter/issues/1994))
+
+
+### Bug Fixes
+
+* **brain:** cycle watchdog + asyncpg command_timeout so a stuck await can't flatline the daemon ([#1991](https://github.com/Glad-Labs/poindexter/issues/1991))
+* **brain:** don't docker-restart DB containers on a host-proxy port wedge ([#1990](https://github.com/Glad-Labs/poindexter/issues/1990))
+* **brain:** harden cycle watchdog — independent heartbeat, faulthandler/py-spy, server statement_timeout ([#1993](https://github.com/Glad-Labs/poindexter/issues/1993))
+* **content-qa:** gate prompt-scaffolding leaks on the canonical pipeline ([#2007](https://github.com/Glad-Labs/poindexter/issues/2007))
+* **content:** restore per-post length variety in the niche writer ([#2009](https://github.com/Glad-Labs/poindexter/issues/2009))
+* **dev_diary:** strip reasoning scratchpad leaked before the TITLE: marker ([#1998](https://github.com/Glad-Labs/poindexter/issues/1998))
+* **docs-gen:** harden app-settings.md redaction (drop private finance surface + operator value patterns) ([#2010](https://github.com/Glad-Labs/poindexter/issues/2010))
+* **langfuse:** bump SDK to 4.12.0 + re-enable [@observe](https://github.com/observe) tracing ([#1996](https://github.com/Glad-Labs/poindexter/issues/1996))
+* **observability:** stop two false-down monitoring signals ([#1992](https://github.com/Glad-Labs/poindexter/issues/1992))
+* **public-site:** serve markdown on a distinct URL so Cloudflare can't poison the HTML cache ([#1999](https://github.com/Glad-Labs/poindexter/issues/1999))
+
 ## [0.90.0](https://github.com/Glad-Labs/poindexter/compare/v0.89.0...v0.90.0) (2026-06-29)
 
 

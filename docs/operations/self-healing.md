@@ -94,12 +94,12 @@ The brain runs these every 5-minute cycle. Two patterns:
 
 **HTTP/inspect probes** — actively check a surface, recover, cap, page:
 
-| Probe                                        | Watches                                                                                       | Detect                                                                                                             | Recover                                              | Escalate            |
-| -------------------------------------------- | --------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------- | ------------------- |
-| `brain/mcp_http_probe.py`                    | MCP HTTP server (`:8004`)                                                                     | `GET` discovery endpoint                                                                                           | launcher (host process) or host-recover (`mcp-http`) | page after cap      |
-| `brain/compose_drift_probe.py`               | container vs compose spec                                                                     | `docker inspect` vs YAML                                                                                           | host-recover (`compose-reapply`) — see below         | page after cap      |
-| `brain/health_probes.py` (`scheduled_tasks`) | host self-heal Scheduled Tasks                                                                | `GET /tasks` on the host agent                                                                                     | — (detect-only) — see below                          | page after 3 cycles |
-| `brain/docker_port_forward_probe.py`         | published host ports — 12 HTTP sidecars + Postgres `:5433` (`docker_port_forward_watch_list`) | internal-OK + external-FAIL: HTTP `GET`, or a credential-free libpq `SSLRequest` for `probe_type=postgres` entries | `docker restart <container>` → re-probe              | page after cap      |
+| Probe                                        | Watches                                                                                       | Detect                                                                                                             | Recover                                                                                                                       | Escalate            |
+| -------------------------------------------- | --------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------- | ------------------- |
+| `brain/mcp_http_probe.py`                    | MCP HTTP server (`:8004`)                                                                     | `GET` discovery endpoint                                                                                           | launcher (host process) or host-recover (`mcp-http`)                                                                          | page after cap      |
+| `brain/compose_drift_probe.py`               | container vs compose spec                                                                     | `docker inspect` vs YAML                                                                                           | host-recover (`compose-reapply`) — see below                                                                                  | page after cap      |
+| `brain/health_probes.py` (`scheduled_tasks`) | host self-heal Scheduled Tasks                                                                | `GET /tasks` on the host agent                                                                                     | — (detect-only) — see below                                                                                                   | page after 3 cycles |
+| `brain/docker_port_forward_probe.py`         | published host ports — 12 HTTP sidecars + Postgres `:5433` (`docker_port_forward_watch_list`) | internal-OK + external-FAIL: HTTP `GET`, or a credential-free libpq `SSLRequest` for `probe_type=postgres` entries | HTTP entry: `docker restart` → re-probe. DB entry, or any restart proven ineffective: **alert-only** (no restart) — see below | page after cap      |
 
 **Heartbeat/freshness probes** — read the newest success row a service stamps in
 `audit_log`; if it's too old, the service is wedged:
@@ -113,6 +113,154 @@ Minimal sidecar images (promtail, pyroscope) ship no shell or HTTP client, so an
 in-container Docker `HEALTHCHECK` is impossible. Their liveness is an **external**
 Prometheus rule instead (`up{job="..."} == 0` in
 `infrastructure/prometheus/alerts/observability-sidecars.yml`).
+
+## Docker port-forward recovery — restart vs alert-only
+
+`docker_port_forward_probe` detects the Windows Docker Desktop / WSL2 NAT
+host-port wedge — `host.docker.internal:<port>` is dead while the container is
+healthy on the internal bridge — and recovers it. **The recovery action is not
+a constant.** A `docker restart` re-spawns a stuck _per-container_ wslrelay
+forward (the 2026-04-29 HTTP-sidecar incident), but it **cannot** fix a wedge
+that lives in Docker Desktop's _host-side_ port proxy, and restarting a database
+container severs every internal consumer's live connection.
+
+That distinction was learned the hard way on **2026-06-29**: the host
+port-publish subsystem broadly degraded (`:5433`, `:8002`, `:3000` all wedged);
+the probe restarted `poindexter-postgres-local` 4+ times, every post-restart
+re-probe still failed, and the connection churn hung the brain daemon and took
+the alert plane down for ~45 min. (This falsified the 2026-06-21 design's
+"restarting the shared DB is harmless" assumption.) So the probe now picks its
+remedy per situation:
+
+- **`recovery_action` per watch entry** (`"restart"` | `"alert_only"`). HTTP
+  entries default to `restart`; database entries (`probe_type=postgres`) default
+  to `alert_only` — the wedge is **detected but never restarted**. Instead the
+  probe writes a `docker_port_forward_restart_skipped` `alert_events` row
+  (`reason=db_recovery_policy`) and pages the operator with the only fix that
+  works: clear the host proxy (restart Docker Desktop, or `wsl --shutdown` then
+  relaunch). The default follows the structured `probe_type` field, not a
+  container name, and an operator can override it per entry in
+  `docker_port_forward_watch_list`.
+- **Adaptive give-up** for `restart` entries. If a restart is accepted but the
+  external re-probe still fails, the failure is counted; after
+  `docker_port_forward_max_failed_recoveries_before_alert_only` (default **1**)
+  consecutive failed recoveries the container switches to alert-only for
+  `docker_port_forward_alert_only_backoff_minutes` (default **60**) instead of
+  burning the restart cap on a remedy already proven ineffective. This is what
+  protects HTTP entries (`:8002`, `:3000`) from the same host-side wedge. A
+  healthy or successfully-recovered cycle resets the counter and clears the
+  backoff (`reason=restart_ineffective_backoff` while it holds).
+
+The rolling restart cap (3 per 60 min) still applies to the case it was built
+for: a **flapping** forward that a restart genuinely recovers each cycle but
+which keeps re-wedging.
+
+## The watchdog's own liveness — cycle timeout + DB command timeout
+
+The 2026-06-29 incident had a second half. The probe restarting the shared DB
+was one failure; the other was that **the brain daemon then hung**. `run_cycle`
+issued a query against the now-wedged Docker host-port proxy and the `await`
+never returned — the daemon's single asyncio thread parked in `epoll_wait` for
+~37 min. The main loop's `try/except` only catches **exceptions**; a hang raises
+nothing, so the cycle never failed, the `brain.cycle_heartbeat` went stale, and
+the only alert that fired was the out-of-band `BrainDeliveryDeadMansSwitch`
+(Alertmanager-native, independent of the brain's own — also dark — dispatch
+loop). A watchdog that can silently stop watching is the worst failure mode it
+has, so the cycle now has two guards that convert a hang into a fast, accounted
+failure:
+
+- **Per-query `command_timeout` on the asyncpg pool**
+  (`_create_brain_pool`). asyncpg's own **client-side** timer, so it fires even
+  when the wedged proxy means the server never even sees the query — the exact
+  2026-06-29 mechanism (a server-side Postgres `statement_timeout` would not,
+  because the statement never arrives). Set by the
+  `BRAIN_DB_COMMAND_TIMEOUT_SECONDS` env var (default **60s**). It is an
+  env/constant, **not** an `app_settings` row, because the pool is created
+  before settings can be read — same bootstrap tier as the database URL itself.
+- **Server-side `statement_timeout` on every connection** (`_create_brain_pool`,
+  `BRAIN_DB_STATEMENT_TIMEOUT_MS`, default **60000 ms**). The complement to
+  `command_timeout`: it does **not** help the 2026-06-29 wedged-proxy case (the
+  statement never reaches Postgres, exactly as noted above), but it bounds the
+  _orthogonal_ failure — a query that **does** reach Postgres and then runs long
+  (a lock wait, a runaway seq scan). Postgres cancels it server-side, freeing
+  the backend rather than leaving `command_timeout` to merely abandon the
+  client's wait. Same bootstrap tier (env/constant), set before settings load.
+- **Whole-cycle ceiling** (`_run_cycle_with_watchdog`). `run_cycle` is wrapped
+  in `asyncio.wait_for(..., timeout=cycle_timeout)`; a cycle that blows past the
+  ceiling is **cancelled** (freeing the thread) and raises `TimeoutError`. This
+  backstops any non-DB stuck `await` too. The ceiling is DB-tunable via
+  `app_settings.brain_cycle_timeout_seconds` (default **240s**) — read at the
+  top of each loop, so once settings are live an operator can retune it without
+  a restart; it falls back to the `BRAIN_CYCLE_TIMEOUT_DEFAULT_SECONDS` constant
+  if the read itself fails (and that read is, in turn, bounded by the pool's
+  `command_timeout`). Generously above the normal sub-2-minute cycle so it only
+  fires on a genuine hang, and below the 300s `CYCLE_SECONDS` interval so a hung
+  cycle is abandoned before the next one is due.
+
+A timed-out cycle is counted exactly like a raised one: the daemon stays
+responsive, loops back round, and **retries next cycle** — so it self-recovers
+the moment the wedge clears. If the hang is persistent, the same
+`CYCLE_FAILURE_ALERT_THRESHOLD` (3 in a row) escalation that covers a
+repeatedly-**raising** cycle pages the operator, and it pages through the
+**stdlib `operator_notifier` failsafe** (`_page_operator_failsafe`, env-token
+based) rather than the DB-backed `notify()` path — because a wedged DB is
+exactly when that path can reach no one. The dead-man's switch remains the
+ultimate backstop, but it should now never be the **only** thing that fires:
+the brain notices its own stuck cycle first.
+
+### The `brain.cycle_heartbeat` is independent of the cycle
+
+The cycle watchdog stops a hang from lasting forever, but a window remained:
+`brain.cycle_heartbeat` — the row whose freshness drives the
+`BrainDeliveryDeadMansSwitch` — was written only at the **end** of `run_cycle`. A
+cycle cancelled by the watchdog never reached that write, so a _repeatedly_
+hanging cycle could still let the row go stale and trip the switch even though
+the daemon's loop was alive and recovering each time.
+
+A dedicated **`heartbeat_loop`** task now refreshes that row (and the file
+heartbeat the Docker healthcheck reads) on its own cadence —
+`app_settings.brain_heartbeat_interval_seconds`, default **60s**, comfortably
+under the switch's 900s stale threshold — regardless of cycle progress. This
+re-points both the dead-man's switch and the container healthcheck at the right
+question: _is the daemon's event loop alive?_ rather than _did the last full
+cycle finish?_ A genuine total freeze stops `heartbeat_loop` too, so both
+signals still fire on a real outage; a recoverable cycle hang no longer
+masquerades as a dead brain. The loop runs alongside `alert_dispatch_loop` and
+is restarted by the same death-watch (`_alert_dispatch_died`) if it ever exits.
+Its cadence + hang-dump config are read **once at startup** — re-reading them on
+the one loop that must survive a wedged DB would re-introduce a DB dependency on
+the liveness path. The end-of-cycle write still happens too, carrying the full
+probe stats (`kind="cycle"` vs the loop's `kind="liveness"`).
+
+### Diagnosing a total freeze — faulthandler + py-spy
+
+The cycle watchdog can only fire while the event loop still runs:
+`asyncio.wait_for` delivers its `TimeoutError` _through_ the loop. A **sync
+C-level hang** (a blocking call in a C extension that ignores cancellation)
+freezes the single thread outright, so neither the watchdog nor `command_timeout`
+can fire. Two out-of-loop diagnostics cover that last tier:
+
+- **`faulthandler` (in-process).** `heartbeat_loop` re-arms
+  `faulthandler.dump_traceback_later(...)` each tick from a separate C thread
+  that fires even when the event loop is frozen. A normal tick re-arms (resets)
+  the timer before it expires; only a tick that stalls past
+  `app_settings.brain_hang_dump_seconds` (default **300s**, set _above_ the 240s
+  cycle ceiling so recoverable hangs never trip it) lets it fire — dumping every
+  thread's traceback to stderr → Loki, so the post-mortem shows the exact stuck
+  frame instead of a silent ~37-min gap. Mirrors the worker's
+  `worker_hang_dump_seconds` guard; `0` disables it.
+- **`py-spy` (live, external).** The brain image bakes the `py-spy` CLI and the
+  brain service is granted `CAP_SYS_PTRACE`, so a frozen-but-alive daemon can be
+  sampled on demand without restarting it:
+
+  ```bash
+  docker exec poindexter-brain-daemon py-spy dump --pid 1
+  ```
+
+  This prints the native + Python stack of the wedged thread immediately —
+  useful when the freeze is ongoing and you'd rather not wait for the
+  faulthandler ceiling. (Host `kernel.yama.ptrace_scope` can still gate
+  attachment; the capability is the in-container prerequisite.)
 
 ## Compose-drift host-recover
 
@@ -190,19 +338,21 @@ Example watch list:
 
 ## Settings reference
 
-| Setting                                     | Default                       | Meaning                                                                                                                   |
-| ------------------------------------------- | ----------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
-| `compose_drift_host_recover_enabled`        | `true`                        | Auto-heal compose drift via the host agent.                                                                               |
-| `compose_drift_host_recover_cap_per_window` | `3`                           | Max reapplies before escalating to a page.                                                                                |
-| `compose_drift_host_recover_window_minutes` | `60`                          | The rolling window for the cap.                                                                                           |
-| `compose_drift_on_demand_services`          | `wan-server,image-gen-server` | CSV of services started on demand — exempt from the missing-container check.                                              |
-| `compose_drift_active_profiles`             | (empty)                       | CSV of active compose `profiles:`. Services gated behind an unlisted profile are exempt from the missing-container check. |
-| `compose_drift_auto_recover_enabled`        | `false`                       | Brain-side `docker compose up` — keep OFF on Windows hosts.                                                               |
-| `mcp_http_probe_recovery_url`               | (empty)                       | Recovery Agent endpoint, e.g. `http://host.docker.internal:9841/recover`. Shared by all host-recover probes.              |
-| `mcp_http_probe_recovery_token`             | secret                        | Bearer token matching the agent's `poindexter_recovery_token`.                                                            |
-| `scheduled_tasks_probe_watch_tasks`         | (empty)                       | CSV of host Scheduled Task names the `scheduled_tasks` probe checks via `GET /tasks`. Empty = advisory no-op.             |
-| `offsite_backup_watch_enabled`              | `true`                        | Backup-freshness probe.                                                                                                   |
-| `auto_embed_watch_enabled`                  | `true`                        | Embedder-freshness probe.                                                                                                 |
+| Setting                                                       | Default                       | Meaning                                                                                                                   |
+| ------------------------------------------------------------- | ----------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
+| `compose_drift_host_recover_enabled`                          | `true`                        | Auto-heal compose drift via the host agent.                                                                               |
+| `compose_drift_host_recover_cap_per_window`                   | `3`                           | Max reapplies before escalating to a page.                                                                                |
+| `compose_drift_host_recover_window_minutes`                   | `60`                          | The rolling window for the cap.                                                                                           |
+| `compose_drift_on_demand_services`                            | `wan-server,image-gen-server` | CSV of services started on demand — exempt from the missing-container check.                                              |
+| `compose_drift_active_profiles`                               | (empty)                       | CSV of active compose `profiles:`. Services gated behind an unlisted profile are exempt from the missing-container check. |
+| `compose_drift_auto_recover_enabled`                          | `false`                       | Brain-side `docker compose up` — keep OFF on Windows hosts.                                                               |
+| `mcp_http_probe_recovery_url`                                 | (empty)                       | Recovery Agent endpoint, e.g. `http://host.docker.internal:9841/recover`. Shared by all host-recover probes.              |
+| `mcp_http_probe_recovery_token`                               | secret                        | Bearer token matching the agent's `poindexter_recovery_token`.                                                            |
+| `scheduled_tasks_probe_watch_tasks`                           | (empty)                       | CSV of host Scheduled Task names the `scheduled_tasks` probe checks via `GET /tasks`. Empty = advisory no-op.             |
+| `offsite_backup_watch_enabled`                                | `true`                        | Backup-freshness probe.                                                                                                   |
+| `auto_embed_watch_enabled`                                    | `true`                        | Embedder-freshness probe.                                                                                                 |
+| `docker_port_forward_max_failed_recoveries_before_alert_only` | `1`                           | Consecutive failed recoveries before a `restart` entry switches to alert-only (adaptive give-up).                         |
+| `docker_port_forward_alert_only_backoff_minutes`              | `60`                          | Minutes a container stays alert-only after the give-up trips, before one more restart is allowed.                         |
 
 ## Deploying the Recovery Agent
 

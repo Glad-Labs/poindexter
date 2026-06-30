@@ -21,6 +21,7 @@ Usage:
 """
 
 import asyncio
+import faulthandler
 import json
 import logging
 import os
@@ -569,6 +570,77 @@ def _page_operator_failsafe(
         return False
 
 
+async def _create_brain_pool(db_url: str):
+    """Create the brain's asyncpg pool with a per-query ``command_timeout``.
+
+    ``command_timeout`` bounds EVERY query client-side, so a wedged connection
+    (a Docker host-port proxy that drops the socket mid-query — the 2026-06-29
+    incident) raises ``asyncio.TimeoutError`` after
+    ``BRAIN_DB_COMMAND_TIMEOUT_SECONDS`` instead of parking the daemon's only
+    thread in ``epoll_wait`` forever. ``server_settings.statement_timeout`` adds
+    the complementary SERVER-side bound: a query that *does* reach Postgres but
+    runs long is cancelled by the server too, freeing the backend instead of
+    just abandoning the client wait. Both are env/constants, not app_settings
+    rows, because the pool must exist before settings can be read.
+    """
+    return await asyncpg.create_pool(
+        db_url,
+        min_size=1,
+        max_size=3,
+        command_timeout=BRAIN_DB_COMMAND_TIMEOUT_SECONDS,
+        server_settings={"statement_timeout": str(BRAIN_DB_STATEMENT_TIMEOUT_MS)},
+    )
+
+
+async def _run_cycle_with_watchdog(
+    pool, *, cycle_timeout: float, run_cycle_fn=None,
+) -> None:
+    """Run one brain cycle bounded by a watchdog ``cycle_timeout``.
+
+    The main loop's ``try/except`` only catches *exceptions*; a stuck ``await``
+    inside ``run_cycle`` raises nothing and would park the daemon's single
+    thread forever (2026-06-29). Wrapping the cycle in ``asyncio.wait_for``
+    converts a hang into a ``TimeoutError`` — ``wait_for`` cancels the stuck
+    cycle and the main loop accounts for it like any other cycle failure (retry
+    next cycle, page if persistent). Real exceptions propagate unchanged; this
+    only adds the timeout, it never swallows errors.
+    """
+    fn = run_cycle_fn or run_cycle
+    await asyncio.wait_for(fn(pool), timeout=cycle_timeout)
+
+
+def _arm_hang_watchdog(seconds: float) -> None:
+    """(Re)arm the faulthandler hang watchdog.
+
+    ``dump_traceback_later`` schedules a one-shot all-thread traceback dump from
+    a separate watchdog thread that fires EVEN WHEN the event loop is blocked —
+    the one diagnostic that survives a sync C-level freeze where the asyncio
+    cycle-watchdog's cancellation can never be delivered (the deepest 2026-06-29
+    failure tier). Re-armed each liveness-heartbeat tick, so it only dumps if a
+    tick stalls past ``seconds``; a normal recoverable hang keeps the heartbeat
+    ticking and re-arms (resets) the timer before it fires. ``seconds <= 0``
+    disables it. Best-effort — a faulthandler failure (e.g. no stderr fileno
+    under captured output) must never break the daemon. Mirrors
+    ``worker_service._arm_hang_watchdog``.
+    """
+    if seconds <= 0:
+        return
+    try:
+        if not faulthandler.is_enabled():
+            faulthandler.enable()
+        faulthandler.dump_traceback_later(seconds, repeat=False)
+    except Exception:  # noqa: BLE001  # silent-ok: diagnostics must never break the daemon
+        logger.debug("[BRAIN] hang watchdog arm failed", exc_info=True)
+
+
+def _disarm_hang_watchdog() -> None:
+    """Cancel any pending hang-watchdog dump (loop exit / shutdown)."""
+    try:
+        faulthandler.cancel_dump_traceback_later()
+    except Exception:  # noqa: BLE001  # silent-ok: best-effort teardown, never blocks shutdown
+        pass
+
+
 async def _init_sentry(pool) -> bool:
     """Initialise Sentry/GlitchTip error capture for the brain daemon (audit H5).
 
@@ -721,6 +793,27 @@ async def _setting_int(pool, key: str, default: int) -> int:
         return int(val)
     except (ValueError, TypeError, Exception):
         return default
+
+
+async def _hang_dump_seconds(pool) -> int:
+    """Seconds the event loop may stall before faulthandler dumps all thread
+    tracebacks (0 disables). DB-tunable via ``app_settings.brain_hang_dump_seconds``.
+    Read once at daemon startup — re-reading it on the liveness path would add a
+    DB round-trip to the one loop that must survive a wedged DB."""
+    return await _setting_int(
+        pool, "brain_hang_dump_seconds", BRAIN_HANG_DUMP_DEFAULT_SECONDS
+    )
+
+
+async def _heartbeat_interval_seconds(pool) -> int:
+    """Cadence (seconds) of the independent liveness heartbeat that keeps the
+    Prometheus dead-man's switch fresh while a cycle is hung. DB-tunable via
+    ``app_settings.brain_heartbeat_interval_seconds``; read once at startup."""
+    return await _setting_int(
+        pool,
+        "brain_heartbeat_interval_seconds",
+        BRAIN_HEARTBEAT_INTERVAL_DEFAULT_SECONDS,
+    )
 
 
 async def _hydrate_notify_env_from_settings(pool) -> None:
@@ -908,6 +1001,58 @@ EXTERNAL_SERVICES = {
 _prev_external_status = {}
 
 CYCLE_SECONDS = 300  # 5 minutes between full cycles
+
+# --- Cycle watchdog (2026-06-29 follow-up) -------------------------------
+# A stuck ``await`` inside run_cycle (a DB query on a wedged Docker host-port
+# proxy) parked the daemon's only thread in epoll_wait for ~37 min: the cycle's
+# try/except catches *exceptions*, but a hang raises nothing. Two guards make
+# the cycle hang-proof.
+#
+# 1) Per-query ``command_timeout`` on the asyncpg pool. Client-side (asyncpg's
+#    own timer), so it fires even when the wedged proxy means the server never
+#    sees the query — the exact 2026-06-29 mechanism. MUST be an env/constant,
+#    NOT app_settings: the pool is created before settings are loaded
+#    (chicken-and-egg), same bootstrap tier as the database URL itself.
+BRAIN_DB_COMMAND_TIMEOUT_SECONDS = float(
+    os.getenv("BRAIN_DB_COMMAND_TIMEOUT_SECONDS", "60")
+)
+# 2) Whole-cycle ceiling. Backstops any non-DB stuck await; bounds total cycle
+#    time so the daemon always loops back round. DB-tunable via
+#    app_settings.brain_cycle_timeout_seconds (read mid-loop, after settings
+#    load); this is the fallback default. Generously above the normal <2-min
+#    cycle so it only fires on a genuine hang, and below CYCLE_SECONDS so a
+#    hung cycle is abandoned before the next one is due.
+BRAIN_CYCLE_TIMEOUT_DEFAULT_SECONDS = 240
+# 3) Server-side ``statement_timeout`` on every brain DB connection. The
+#    ``command_timeout`` above is asyncpg's CLIENT-side timer — it covers the
+#    2026-06-29 wedged-proxy case (the query never reaches Postgres, so only a
+#    client timer can wake the loop). statement_timeout is the complementary
+#    SERVER-side bound: a query that DOES reach Postgres but runs long (a lock
+#    wait, a seq scan) is cancelled by the server too, freeing the backend
+#    rather than just abandoning the client wait. Same bootstrap tier as
+#    command_timeout (the pool predates settings), so it's an env/constant.
+#    Postgres expects MILLISECONDS; default 60s to match command_timeout.
+BRAIN_DB_STATEMENT_TIMEOUT_MS = int(
+    os.getenv("BRAIN_DB_STATEMENT_TIMEOUT_MS", "60000")
+)
+# 4) faulthandler hang-dump ceiling (seconds). Deepest backstop: if a sync
+#    C-level hang freezes the daemon's single thread, the asyncio cycle-watchdog
+#    can't fire (its TimeoutError can never be delivered to a parked loop). A
+#    separate faulthandler thread still dumps every thread's traceback to stderr
+#    after this many seconds — the smoking gun for an otherwise-silent freeze
+#    (mirrors the worker's worker_hang_dump_seconds guard). Re-armed each
+#    liveness-heartbeat tick, so a normal recoverable hang (which keeps the
+#    heartbeat ticking) never trips it; only a frozen loop does. Set ABOVE the
+#    cycle-watchdog ceiling. DB-tunable via app_settings.brain_hang_dump_seconds.
+BRAIN_HANG_DUMP_DEFAULT_SECONDS = 300
+# 5) Independent liveness-heartbeat cadence (seconds). The brain.cycle_heartbeat
+#    audit_log row (the Prometheus dead-man's-switch source) was written only at
+#    cycle END, so a hung or repeatedly-cancelled cycle starved it and the
+#    switch fired even though the loop was alive and recovering. A dedicated
+#    heartbeat task now refreshes that row on this cadence, decoupling "the loop
+#    is alive" from "the last cycle finished." Comfortably under the switch's
+#    900s stale threshold. DB-tunable via app_settings.brain_heartbeat_interval_seconds.
+BRAIN_HEARTBEAT_INTERVAL_DEFAULT_SECONDS = 60
 
 # Alert dispatch poll cadence — Grafana → webhook → alert_events rows are
 # time-sensitive (operator-facing pages), so we poll faster than the main
@@ -2329,6 +2474,105 @@ async def _record_operator_paged(pool, payload: dict, detail: str) -> None:
         )
 
 
+async def write_cycle_heartbeat(
+    pool,
+    *,
+    probes_run: int = 0,
+    probes_failed: int = 0,
+    internal_issues: int = 0,
+    external_issues: int = 0,
+    probe_status: dict | None = None,
+    kind: str = "liveness",
+) -> None:
+    """Write a ``brain.cycle_heartbeat`` audit_log row — the freshness source
+    for the Prometheus ``BrainDeliveryDeadMansSwitch``.
+
+    Defaults to ``kind="liveness"`` because a bare call carries no probe stats —
+    ``run_cycle`` passes ``kind="cycle"`` with the real counts.
+
+    Two callers keep that row fresh:
+      * ``run_cycle`` at cycle end, with full probe stats (``kind="cycle"``).
+      * ``heartbeat_loop`` on its own short cadence (``kind="liveness"``), so a
+        hung or repeatedly-cancelled cycle can't starve the switch while the
+        loop is alive and recovering. A genuine total freeze stops BOTH writers,
+        so the switch still fires correctly.
+
+    Best-effort: a failed write is logged and swallowed — the caller may be the
+    very loop responsible for keeping the switch fresh, so it must keep ticking.
+    """
+    try:
+        await pool.execute(
+            """
+            INSERT INTO audit_log (event_type, source, details, severity)
+            VALUES ($1, $2, $3::jsonb, $4)
+            """,
+            "brain.cycle_heartbeat",
+            "brain.brain_daemon",
+            json.dumps({
+                "probes_run": probes_run,
+                "probes_failed": probes_failed,
+                "internal_issues": internal_issues,
+                "external_issues": external_issues,
+                "probe_status": probe_status or {},
+                "heartbeat_kind": kind,
+                "cycle_completed_at": datetime.now(UTC).isoformat(),
+            }),
+            "info",
+        )
+    except Exception as heartbeat_exc:  # noqa: BLE001 — defensive
+        logger.warning(
+            "[BRAIN] cycle heartbeat audit_log write failed: %s -- "
+            "dead-probe detection relies on this row's freshness",
+            heartbeat_exc,
+        )
+
+
+async def heartbeat_loop(
+    pool,
+    shutdown_event,
+    *,
+    interval: float,
+    hang_dump_seconds: float,
+    touch_file=None,
+) -> None:
+    """Independent liveness heartbeat — the resilience half of the 2026-06-29
+    fix.
+
+    Writes a ``brain.cycle_heartbeat`` row (and touches the file heartbeat) every
+    ``interval`` seconds REGARDLESS of cycle progress, so a hung or repeatedly-
+    cancelled monitoring cycle can no longer starve the Prometheus dead-man's
+    switch (or the Docker healthcheck) into a false "brain is down." The switch
+    now measures the right thing — "is the daemon's event loop alive?" — not
+    "did the last full cycle finish?" A genuine total freeze stops this loop too,
+    so both signals still fire on a real outage.
+
+    Re-arms the faulthandler hang watchdog each tick BEFORE the DB write (so a
+    wedged-DB write is itself covered); a tick that stalls past
+    ``hang_dump_seconds`` means the loop itself froze, and faulthandler's
+    separate thread dumps the stuck frame.
+    """
+    logger.info(
+        "[BRAIN] Liveness heartbeat loop started (interval=%ds, hang_dump=%ds)",
+        interval, hang_dump_seconds,
+    )
+    while not shutdown_event.is_set():
+        # Arm FIRST — before the DB write — so even a wedged write is covered.
+        _arm_hang_watchdog(hang_dump_seconds)
+        if touch_file is not None:
+            try:
+                touch_file()
+            except Exception:  # noqa: BLE001  # silent-ok: file heartbeat is best-effort; the audit-log write below is the real liveness signal
+                logger.debug("[BRAIN] heartbeat file touch failed", exc_info=True)
+        await write_cycle_heartbeat(pool, kind="liveness")
+        try:
+            await asyncio.wait_for(shutdown_event.wait(), timeout=interval)
+        except TimeoutError:
+            # silent-ok: normal interval tick — loop round and refresh again.
+            pass
+    _disarm_hang_watchdog()
+    logger.info("[BRAIN] Liveness heartbeat loop stopping")
+
+
 async def alert_dispatch_loop(pool, shutdown_event):
     """Background task: poll alert_events for undispatched rows.
 
@@ -2726,35 +2970,23 @@ async def run_cycle(pool):
     # discord_bot, mcp_http, docker_port_forward, business_probes,
     # backup_watcher) only wrote audit_log rows on issue — 8 days
     # without a row looked identical to "all clean" and "probe dead."
-    # Now every cycle leaves a trace.
-    try:
-        probe_status_map = {
-            name: ("ok" if r.get("ok") else "issue")
-            for name, r in probe_results.items()
-        }
-        await pool.execute(
-            """
-            INSERT INTO audit_log (event_type, source, details, severity)
-            VALUES ($1, $2, $3::jsonb, $4)
-            """,
-            "brain.cycle_heartbeat",
-            "brain.brain_daemon",
-            json.dumps({
-                "probes_run": len(probe_results),
-                "probes_failed": len(probe_failures),
-                "internal_issues": len(issues),
-                "external_issues": len(ext_issues),
-                "probe_status": probe_status_map,
-                "cycle_completed_at": datetime.now(UTC).isoformat(),
-            }),
-            "info",
-        )
-    except Exception as heartbeat_exc:  # noqa: BLE001 — defensive
-        logger.warning(
-            "[BRAIN] cycle heartbeat audit_log write failed: %s -- "
-            "dead-probe detection relies on this row's freshness",
-            heartbeat_exc,
-        )
+    # Now every cycle leaves a trace. The independent heartbeat_loop also
+    # refreshes this row on its own cadence (kind="liveness") so a hung cycle
+    # — which never reaches this point — can't starve the dead-man's switch;
+    # this end-of-cycle write carries the full probe stats (kind="cycle").
+    probe_status_map = {
+        name: ("ok" if r.get("ok") else "issue")
+        for name, r in probe_results.items()
+    }
+    await write_cycle_heartbeat(
+        pool,
+        probes_run=len(probe_results),
+        probes_failed=len(probe_failures),
+        internal_issues=len(issues),
+        external_issues=len(ext_issues),
+        probe_status=probe_status_map,
+        kind="cycle",
+    )
 
     # Log cycle result
     await pool.execute("""
@@ -2779,7 +3011,9 @@ async def main():
         sys.exit(1)
 
     logger.info("[BRAIN] Connecting to local brain DB...")
-    pool = await asyncpg.create_pool(db_url, min_size=1, max_size=3)
+    # Pool carries a per-query command_timeout so a wedged connection can't hang
+    # the daemon's only thread forever (2026-06-29) — see _create_brain_pool.
+    pool = await _create_brain_pool(db_url)
     logger.info("[BRAIN] Connected. Starting brain daemon (once=%s)", one_shot)
 
     # Register the pool in the cross-instance registry so send_telegram /
@@ -3036,13 +3270,75 @@ async def main():
             name="alert_dispatch_loop",
         )
 
+    # Independent liveness heartbeat (2026-06-29). Refreshes the
+    # brain.cycle_heartbeat row + file heartbeat on its own cadence so a hung or
+    # repeatedly-cancelled cycle can't starve the Prometheus dead-man's switch
+    # or the Docker healthcheck while the loop is alive and recovering. Also
+    # owns the faulthandler hang watchdog (re-armed each tick). Config is read
+    # ONCE here — re-reading on the liveness path would add a DB round-trip to
+    # the one loop that must survive a wedged DB. Skipped in --once mode.
+    heartbeat_task = None
+    if not one_shot:
+        heartbeat_interval = await _heartbeat_interval_seconds(pool)
+        hang_dump_seconds = await _hang_dump_seconds(pool)
+        heartbeat_task = asyncio.create_task(
+            heartbeat_loop(
+                pool, shutdown,
+                interval=heartbeat_interval,
+                hang_dump_seconds=hang_dump_seconds,
+                touch_file=_touch_heartbeat,
+            ),
+            name="heartbeat_loop",
+        )
+
     consecutive_cycle_failures = 0
     while not shutdown.is_set():
+        # DB-tunable per-cycle ceiling (falls back to the constant if the read
+        # fails — itself now bounded by the pool's command_timeout).
+        cycle_timeout = await _setting_int(
+            pool, "brain_cycle_timeout_seconds",
+            BRAIN_CYCLE_TIMEOUT_DEFAULT_SECONDS,
+        )
+        cycle_started = time.monotonic()
         try:
-            await run_cycle(pool)
+            await _run_cycle_with_watchdog(pool, cycle_timeout=cycle_timeout)
             consecutive_cycle_failures = 0
             # Update heartbeat after successful cycle
             _touch_heartbeat()
+        except TimeoutError:
+            # The cycle blew past its watchdog ceiling — a stuck await was
+            # cancelled. This is the 2026-06-29 fix: the daemon STAYS RESPONSIVE
+            # (no more silent ~37-min epoll_wait hang), loops back round, and
+            # retries next cycle. Account for it like any cycle failure so a
+            # persistent hang still escalates.
+            consecutive_cycle_failures += 1
+            elapsed = time.monotonic() - cycle_started
+            logger.error(
+                "[BRAIN] Cycle aborted by timeout after %.0fs (watchdog "
+                "ceiling=%ds, command_timeout=%.0fs, %d in a row) — a stuck "
+                "await was cancelled; daemon stays responsive and retries "
+                "next cycle.",
+                elapsed, cycle_timeout, BRAIN_DB_COMMAND_TIMEOUT_SECONDS,
+                consecutive_cycle_failures,
+            )
+            if _should_page_cycle_failure(consecutive_cycle_failures):
+                _page_operator_failsafe(
+                    title="Brain monitoring cycle timing out",
+                    detail=(
+                        f"run_cycle() was aborted by its watchdog "
+                        f"{consecutive_cycle_failures} times in a row (last "
+                        f"after {elapsed:.0f}s; ceiling {cycle_timeout}s, "
+                        f"per-query command_timeout "
+                        f"{BRAIN_DB_COMMAND_TIMEOUT_SECONDS:.0f}s). A stuck "
+                        "await — likely a DB query on a wedged Docker host-port "
+                        "proxy — keeps hanging the cycle. The daemon is ALIVE "
+                        "and failing fast (no longer silently hung as on "
+                        "2026-06-29); detection is degraded. Check the brain DB "
+                        "connection / Docker Desktop port proxy."
+                    ),
+                    source="brain:cycle-watchdog",
+                    severity="critical",
+                )
         except Exception as e:
             consecutive_cycle_failures += 1
             logger.error(
@@ -3092,6 +3388,41 @@ async def main():
                     name="alert_dispatch_loop",
                 )
 
+        # The liveness heartbeat must run until shutdown. If it died, the
+        # dead-man's switch (and Docker healthcheck) lose their freshness source
+        # and would fire a false "brain is down" even though the loop is fine.
+        # (_alert_dispatch_died is generic done-and-raised detection.)
+        if not one_shot:
+            hb_died, hb_exc = _alert_dispatch_died(heartbeat_task)
+            if hb_died:
+                logger.error(
+                    "[BRAIN] heartbeat_loop died (exc=%r) — restarting",
+                    hb_exc, exc_info=hb_exc,
+                )
+                _page_operator_failsafe(
+                    title="Brain liveness-heartbeat loop died",
+                    detail=(
+                        "The brain's heartbeat_loop task exited while the daemon "
+                        "is still running. The brain.cycle_heartbeat row will go "
+                        "stale and the Prometheus dead-man's switch will fire a "
+                        "FALSE 'brain down'. Restarting it now. "
+                        f"Last error: {hb_exc!r}"
+                    ),
+                    source="brain:heartbeat-watchdog",
+                    severity="critical",
+                )
+                heartbeat_interval = await _heartbeat_interval_seconds(pool)
+                hang_dump_seconds = await _hang_dump_seconds(pool)
+                heartbeat_task = asyncio.create_task(
+                    heartbeat_loop(
+                        pool, shutdown,
+                        interval=heartbeat_interval,
+                        hang_dump_seconds=hang_dump_seconds,
+                        touch_file=_touch_heartbeat,
+                    ),
+                    name="heartbeat_loop",
+                )
+
         if one_shot:
             break
 
@@ -3112,6 +3443,17 @@ async def main():
             # silent-ok: best-effort cleanup during shutdown; the daemon is
             # exiting regardless of this task's close outcome.
             logger.debug("[BRAIN] alert_dispatch_task close failed: %s", e)
+    if heartbeat_task is not None:
+        try:
+            await asyncio.wait_for(heartbeat_task, timeout=5)
+        except (TimeoutError, asyncio.CancelledError):
+            heartbeat_task.cancel()
+        except Exception as e:  # noqa: BLE001
+            # silent-ok: best-effort cleanup during shutdown.
+            logger.debug("[BRAIN] heartbeat_task close failed: %s", e)
+    # Belt-and-suspenders: heartbeat_loop disarms on its own clean exit, but a
+    # cancelled task skips that, so clear any pending faulthandler dump here too.
+    _disarm_hang_watchdog()
     if _OAUTH_CLIENT is not None:
         try:
             await _OAUTH_CLIENT.aclose()
