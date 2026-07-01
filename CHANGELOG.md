@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## [0.91.1](https://github.com/Glad-Labs/poindexter/compare/v0.91.0...v0.91.1) (2026-07-01)
+
+
+### Bug Fixes
+
+* **cli:** expose brain to the editable install so pipeline resume/regen run outside the repo root ([#2011](https://github.com/Glad-Labs/poindexter/issues/2011))
+* **cli:** report DB-unreachable distinctly from missing OAuth creds ([#2017](https://github.com/Glad-Labs/poindexter/issues/2017))
+* **infra:** cap cadvisor memory so it can't starve the WSL2 VM ([#2019](https://github.com/Glad-Labs/poindexter/issues/2019))
+* **infra:** raise cadvisor cap 512m -&gt; 1g (512m too tight, live-measured) ([#2021](https://github.com/Glad-Labs/poindexter/issues/2021))
+* repair README quick-start drift + ship pullable OSS model defaults ([#2018](https://github.com/Glad-Labs/poindexter/issues/2018))
+* **topics:** degrade to embedding pre-rank on unparseable ranking-LLM JSON ([#2020](https://github.com/Glad-Labs/poindexter/issues/2020))
+* **writer:** scope two_pass snippets to content sources + strip prompt-echo preamble ([#2016](https://github.com/Glad-Labs/poindexter/issues/2016))
+
 ## [0.91.0](https://github.com/Glad-Labs/poindexter/compare/v0.90.0...v0.91.0) (2026-06-30)
 
 

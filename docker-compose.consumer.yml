@@ -549,6 +549,13 @@ services:
     image: gcr.io/cadvisor/cadvisor@sha256:3de2bd5203120b866d74a9b283b2ffb8ec382fbf9dc321814700c6ea6f44ec57
     container_name: poindexter-cadvisor
     restart: unless-stopped
+    # Hard memory cap — see docker-compose.local.yml for the incident that
+    # motivated this. cadvisor's working set scales with container count;
+    # the operator stack live-measured ~370MB steady / ~490MB at boot, so 1g
+    # is the floor that clears it. This consumer stack runs ~half the
+    # containers, so cadvisor will sit well under 1g — but keep the caps
+    # aligned so upgrading consumer -> operator needs no change here.
+    mem_limit: 1g
     privileged: true
     devices:
       - /dev/kmsg
