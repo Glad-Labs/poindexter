@@ -122,7 +122,7 @@ class TestCompanyFactValidation:
     def test_facts_are_configurable(self):
         """Company facts come from the site_config passed at call time (Wave 3f #667).
 
-        The module-level GLAD_LABS_FACTS is intentionally {} at import (no
+        The module-level COMPANY_FACTS is intentionally {} at import (no
         SiteConfig() fallback); _get_company_facts(site_config) populates per-call.
         """
         facts = _get_company_facts(_SC)
@@ -606,7 +606,7 @@ class TestTitleYearClaims:
             "AI", site_config=_SC)
         # Critical because company is < 1 year old
         assert any(
-            i.category == "glad_labs_claim" and "year" in i.description.lower()
+            i.category == "company_claim" and "year" in i.description.lower()
             for i in result.issues
         )
 
@@ -616,7 +616,7 @@ class TestTitleYearClaims:
             "Some content here.",
             "tech", site_config=_SC)
         assert any(
-            i.category == "glad_labs_claim" and "year" in i.description.lower()
+            i.category == "company_claim" and "year" in i.description.lower()
             for i in result.issues
         )
 
@@ -625,7 +625,7 @@ class TestTitleYearClaims:
         # Singular year is valid since company is ~1 year old
         year_claims = [
             i for i in result.issues
-            if i.category == "glad_labs_claim" and "year" in i.description.lower()
+            if i.category == "company_claim" and "year" in i.description.lower()
         ]
         assert len(year_claims) == 0
 
@@ -633,7 +633,7 @@ class TestTitleYearClaims:
         result = validate_content("10 Years of Wisdom", "content", "tech", site_config=_SC)
         year_issues = [
             i for i in result.issues
-            if i.category == "glad_labs_claim" and "year" in i.description.lower()
+            if i.category == "company_claim" and "year" in i.description.lower()
         ]
         assert all(i.severity == "critical" for i in year_issues)
 
@@ -2189,3 +2189,417 @@ class TestPromptLeakRule:
         )
         result = validate_content("Prompt Design", content, "AI", site_config=_SC)
         assert not any(i.category == "prompt_leak" for i in result.issues)
+
+
+class TestParaphrasedInstructionEchoRule:
+    """The exact-marker list misses PARAPHRASED instruction echo — the
+    2026-07-01 regression (tasks e46b449c + 9921678f): gemma restated the
+    expand-pass prompt in its own words ("Expand a draft from ~416 words ...
+    to closer to 651 words"), so no `_PROMPT_LEAK_MARKERS` substring hit and
+    the drafts sailed through qa.programmatic at 82-85. The paraphrase
+    detector matches instruction SHAPES (regex) and requires >=2 distinct
+    shapes before flagging, keeping single incidental matches in real prose
+    below the bar."""
+
+    def test_e46_paraphrased_expand_instructions_critical(self):
+        # Verbatim opening of task e46b449c (2026-07-01).
+        content = (
+            'Expand a draft from ~416 words (actually the provided "Draft" is '
+            "more like 250-300 words of content, though the prompt says it's "
+            "about 416) to closer to 651 words.\n"
+            "Genuine added substance, concrete details, worked examples, and "
+            "reasoning grounded in existing content.\n"
+            "Do NOT pad, repeat, restate points, or add filler. Preserve all "
+            "facts, links, headings, and original voice. No preamble/notes. "
+            "Markdown format.\n\n"
+            "An **ellipsis** (plural: ellipses) is a punctuation mark "
+            "consisting of three dots, used to indicate the omission of text "
+            "or a pause in speech across both formal and casual writing."
+        )
+        result = validate_content("Ellipsis", content, "AI", site_config=_SC)
+        leak = [i for i in result.issues if i.category == "prompt_leak"]
+        assert leak, "expected paraphrased instruction echo to be flagged"
+        assert all(i.severity == "critical" for i in leak)
+        assert result.passed is False
+
+    def test_9921_bullet_instruction_echo_critical(self):
+        # Verbatim shape of task 9921678f: instruction bullets mid-body
+        # (below a narration line the preamble-strip cannot cross).
+        content = (
+            "Expand a draft (the *actual* content is found in the "
+            '"Background Context") to approximately 1954 words.\n'
+            "System alerts regarding `operator_paged [warning]` errors.\n\n"
+            "    *   Preserve existing facts, links, headings, and voice.\n"
+            "    *   NO padding, repeating, or filler.\n"
+            "    *   No preamble/notes in the output.\n"
+            "    *   End on a complete sentence.\n\n"
+            "When a monitoring surface goes quiet, the silence itself is the "
+            "signal, and the diagnosis usually comes down to a handful of "
+            "failure classes worth walking through in detail."
+        )
+        result = validate_content("Alert Triage", content, "AI", site_config=_SC)
+        assert any(
+            i.category == "prompt_leak" and i.severity == "critical"
+            for i in result.issues
+        )
+        assert result.passed is False
+
+    def test_single_shape_in_real_prose_not_flagged(self):
+        # ONE incidental shape match must stay below the >=2 bar — articles
+        # on AI-writing topics can legitimately use one of these phrases.
+        content = (
+            "A common workflow is to ask the model to expand a draft into a "
+            "full post overnight. The trick is judging the output: length is "
+            "cheap, substance is not, and a reviewer who only counts words "
+            "will approve padding that says nothing new about the topic."
+        )
+        result = validate_content("AI Writing", content, "AI", site_config=_SC)
+        assert not any(i.category == "prompt_leak" for i in result.issues)
+
+    def test_two_shapes_inside_code_fence_not_flagged(self):
+        # Quoting the expansion prompt in a fenced block is legitimate
+        # prompt-engineering content; code spans are stripped first.
+        content = (
+            "Our expansion prompt looks like this:\n\n"
+            "```\n"
+            "Expand a draft from ~400 words to closer to 900 words.\n"
+            "Do NOT pad, repeat, or add filler. No preamble.\n"
+            "```\n\n"
+            "In practice the model honors the word budget more reliably when "
+            "the target appears in the first line of the instruction."
+        )
+        result = validate_content("Prompt Design", content, "AI", site_config=_SC)
+        assert not any(i.category == "prompt_leak" for i in result.issues)
+
+    def test_detector_reports_distinct_shape_names(self):
+        from modules.content.content_validator import (
+            detect_prompt_echo_paraphrase,
+        )
+        hits = detect_prompt_echo_paraphrase(
+            "Expand a draft to closer to 651 words. Do NOT pad. No preamble."
+        )
+        assert len(hits) >= 2
+        assert len(hits) == len(set(hits))  # names, deduped
+
+    def test_expand_shape_tolerates_adjectives(self):
+        # Task ecaf0c01 variant: adjective between article and "draft".
+        from modules.content.content_validator import (
+            detect_prompt_echo_paraphrase,
+        )
+        hits = detect_prompt_echo_paraphrase(
+            "Expand a 323-word draft to approximately 1057 words."
+        )
+        assert "expand-draft" in hits
+        assert "word-target" in hits
+
+
+# Verbatim-trimmed opening of task e46b449c (2026-07-01): a pure planning
+# dump — outline bullets inventorying topic/sources/facts, then the article
+# fused mid-line onto the last bullet — with ZERO instruction-echo lines.
+# detect_prompt_leak (exact markers), detect_prompt_echo_paraphrase (0
+# shapes), and the >=2-tell leaked_planning_scaffold rule (1 tell) all
+# stayed silent on it, so it reached awaiting_approval at quality 85.
+_E46_PLANNING_DUMP = """*   Topic: Ellipses and triple-dot punctuation marks.
+    *   Source Material provided:
+        *   Unicode categories ("Other Punctuation").
+        *   Wikipedia (Ellipsis).
+        *   Compart (Unicode characters).
+        *   Graphemica (Arabic triple dot).
+        *   (Irrelevant source: "Un doppio sospetto" book description).
+
+    *   Definition of an ellipsis.
+    *   Unicode characters associated with triple dots/ellipses.
+    *   Usage in writing (omissions, pauses, etc.).
+    *   Etymology and terminology.
+
+    *   Ensure inline links use `[Tool Name](url)`.
+    *   Attribute facts clearly (e.g., "According to...").
+    *   Discard irrelevant data (the crime novel).An **ellipsis** (plural: ellipses) is a punctuation mark consisting of three dots used primarily to indicate the omission of words, phrases, or paragraphs from a quoted passage.
+
+### Etymology and Terminology
+The term originates from the Ancient Greek word *elleipsis*, which literally means "leave out."
+"""
+
+
+class TestDetectPlanningDumpPreamble:
+    """Unit tests for the structural planning-dump detector.
+
+    Unlike the vocabulary-keyed scaffold/echo rules, this detector is
+    STRUCTURAL: a finished article never OPENS with a wall of outline
+    bullets, so bullet dominance of the pre-heading opening plus >=2
+    planning-vocabulary families is the signature. Closes the residual gap
+    from tasks e46b449c / 9921678f / ecaf0c01 (2026-06-30..07-01): a
+    planning/thinking dump WITHOUT instruction lines passed every rail.
+    """
+
+    def test_e46_planning_dump_detected(self):
+        from modules.content.content_validator import detect_planning_dump_preamble
+        evidence = detect_planning_dump_preamble(_E46_PLANNING_DUMP)
+        assert evidence, "e46b449c-shape planning dump must be detected"
+        assert any(e.startswith("opening_bullets:") for e in evidence)
+        assert sum(1 for e in evidence if e.startswith("vocab:")) >= 2
+
+    def test_ecaf_style_section_plan_outline_detected(self):
+        # Shape of task ecaf0c01's outline block: section-by-section plan
+        # labels + notes-to-self + word-count checklist, no expand/word-target
+        # instruction lines at all.
+        from modules.content.content_validator import detect_planning_dump_preamble
+        content = (
+            "*   *Introduction:* Define hallucination using Wikipedia/IBM.\n"
+            "    *   Connect to technical writing via the content problem.\n"
+            "    *   Establish the stakes: precision is non-negotiable.\n"
+            "*   *The Operational Bottleneck:* Discuss the current loop.\n"
+            "    *   I should provide specific before-and-after quote "
+            "examples to demonstrate the workflow.\n"
+            "*   *Conclusion:* Summarize the path to enterprise-readiness.\n"
+            "    *   Check word count (aiming for ~1057).\n"
+            "    *   Ensure all links are preserved.\n\n"
+            "# Addressing Hallucinations in Open-Source LLM Agents\n\n"
+            "An AI hallucination occurs when a large language model generates "
+            "fabricated information presented as fact.\n"
+        )
+        evidence = detect_planning_dump_preamble(content)
+        assert evidence, "section-plan outline must be detected"
+
+    def test_dump_below_leading_h1_detected(self):
+        # A dump placed right below the generated H1 title is still a dump —
+        # the detector skips one leading heading line before scanning.
+        from modules.content.content_validator import detect_planning_dump_preamble
+        content = "# Decoding the Dots\n\n" + _E46_PLANNING_DUMP
+        assert detect_planning_dump_preamble(content)
+
+    def test_task_receipt_inventory_dump_detected(self):
+        # Verbatim-trimmed opening of the e46b449c REGENERATION (2026-07-01,
+        # post-#2036): gemma switched planning dialects — bulleted task-receipt
+        # narration ("User wants...", "I have several provided sources") and
+        # "irrelevant snippets" instead of "Topic:" labels — leaving only ONE
+        # of the original vocabulary families matched, so the rule stayed
+        # silent on a 13-bullet dump with the article fused onto the last
+        # bullet. The task-receipt family + the snippet/material widening of
+        # source-triage close that dialect.
+        from modules.content.content_validator import detect_planning_dump_preamble
+        content = (
+            '*   User wants a comprehensive explanation of an "ellipsis."\n'
+            "    *   I have several provided sources: Wikipedia (Ellipsis and "
+            "Full stop), GrammarBook.com, The Editor's Manual, and some "
+            "irrelevant snippets (about a crime novel, description logic, "
+            "Salton Sea, etc.).\n\n"
+            "    *   Definition: A punctuation mark consisting of three dots (...).\n"
+            '    *   Origin: Ancient Greek *élleipsis*, meaning "leave out" '
+            "[Ellipsis - Wikipedia](https://en.wikipedia.org/wiki/Ellipsis).\n"
+            "    *   Usage in Quotations: Used to omit words, phrases, lines, "
+            "or paragraphs from a quoted passage.\n"
+            "    *   Usage in Dialogue/Narrative: Indicates faltering speech, "
+            "a pause, or an incomplete thought.\n"
+            "    *   Formatting: May be separated by spaces (. . .) or not "
+            "(...), depending on the style guide (e.g., AP, Chicago).\n"
+            "    *   Distinction: Different from a full stop (period).\n\n"
+            "    *   Introduction (Definition and Origin).\n"
+            "    *   Primary Uses (Quotations vs. Dialogue/Narrative).\n"
+            "    *   Formatting Styles.\n"
+            "    *   Distinction from other marks.An **ellipsis** (plural: "
+            "**ellipses**) is a punctuation mark consisting of three dots "
+            "(...).\n\n"
+            "### 1. Use in Quotations\n"
+            "In formal writing, an ellipsis indicates omitted words.\n"
+        )
+        evidence = detect_planning_dump_preamble(content)
+        assert evidence, "task-receipt inventory dump must be detected"
+        assert sum(1 for e in evidence if e.startswith("vocab:")) >= 2
+
+    def test_assignment_spec_dump_detected(self):
+        # Verbatim-trimmed opening of a 2026-07-02 bare-prompt gemma-4-31B
+        # capture (two runs, same dialect): a mangled-Harmony thought channel
+        # whose planning block restates the ASSIGNMENT as bullet labels
+        # ("Format:", "Length:", "Requirements:") plus concept notes ("Key
+        # concept:"), with none of the section-plan / instruction-echo
+        # vocabulary — only "Topic:" matched, ONE family, so the rule stayed
+        # silent. The assignment-spec family + the key-concept label widening
+        # close that dialect. (The <|channel>thought wrapper itself is
+        # stripped upstream by strip_reasoning_artifacts; this is the
+        # post-strip body the validator actually sees.)
+        from modules.content.content_validator import detect_planning_dump_preamble
+        content = (
+            "*   Topic: Why VRAM capacity > Raw Compute (TFLOPS/CUDA cores) "
+            "for local LLMs.\n"
+            "    *   Format: Blog post section.\n"
+            "    *   Length: Approximately 400 words.\n"
+            "    *   Requirements: Specific numbers, model examples.\n\n"
+            "    *   Compute = Speed of processing (how fast tokens are "
+            "generated).\n"
+            "    *   VRAM = Storage space for the model's weights and KV "
+            "cache (whether the model can even load/run).\n"
+            "    *   Key concept: Memory bandwidth vs. Compute throughput. "
+            "LLM inference is memory-bound.\n"
+            "    *   ~400 words? Yes.\n"
+            "    *   Specific numbers? (8B, 70B, 16GB, 40GB). Yes."
+            '### The "Hard Wall": Why VRAM Capacity Trumps Raw Compute\n\n'
+            "When shopping for a GPU to run Large Language Models (LLMs), "
+            "it's easy to get distracted by raw compute.\n"
+        )
+        evidence = detect_planning_dump_preamble(content)
+        assert evidence, "assignment-spec planning dump must be detected"
+        assert "vocab:assignment-spec" in evidence
+        assert sum(1 for e in evidence if e.startswith("vocab:")) >= 2
+
+    def test_hardware_spec_list_not_flagged(self):
+        # FP guard for the assignment-spec family: a hardware review can
+        # legitimately OPEN with a spec-sheet bullet list whose labels
+        # include "Length:" / "Format:". That matches assignment-spec — but
+        # only that one family, so the >=2-family bar holds it silent.
+        from modules.content.content_validator import detect_planning_dump_preamble
+        content = (
+            "*   Length: 304 mm (blocks the bottom drive cage in most "
+            "mid-towers).\n"
+            "*   Format: Triple-slot, 2.9 kg — bring a support bracket.\n"
+            "*   Memory: 24 GB GDDR6X on a 384-bit bus.\n"
+            "*   TDP: 350 W stock, 400 W with the OC BIOS.\n"
+            "*   Power connectors: 3x 8-pin.\n"
+            "*   Ports: 3x DisplayPort 1.4a, 1x HDMI 2.1.\n\n"
+            "## How it actually performs\n\n"
+            "On paper the card looks unbeatable for the price.\n"
+        )
+        assert detect_planning_dump_preamble(content) == []
+
+    def test_prose_about_irrelevant_snippets_not_flagged(self):
+        # FP guard for the source-triage widening: an article ABOUT RAG can
+        # discuss irrelevant snippets in prose — vocabulary never fires
+        # without the bullet-dominated opening structure.
+        from modules.content.content_validator import detect_planning_dump_preamble
+        content = (
+            "Retrieval quality decides everything downstream. When the "
+            "retriever returns irrelevant snippets, the writer grounds its "
+            "draft in noise, and no amount of prompt engineering recovers "
+            "the post. The user wants an article, not a lottery.\n\n"
+            "## Filtering the corpus\n\n"
+            "Start with a source_table allowlist.\n"
+        )
+        assert detect_planning_dump_preamble(content) == []
+
+    def test_clean_prose_intro_returns_empty(self):
+        from modules.content.content_validator import detect_planning_dump_preamble
+        content = (
+            "Local model routing sounds simple until you meet the failure "
+            "modes. Here is what actually breaks in production, and what we "
+            "changed after each incident.\n\n"
+            "## Cold-load timeouts\n\n"
+            "The first symptom is a request that hangs for thirty seconds.\n"
+        )
+        assert detect_planning_dump_preamble(content) == []
+
+    def test_bullet_list_after_heading_not_flagged(self):
+        # An article that opens with a heading then a legitimate bullet list
+        # has an empty pre-heading opening — never flagged.
+        from modules.content.content_validator import detect_planning_dump_preamble
+        content = (
+            "## What You Will Need\n\n"
+            "*   A GPU with at least 12 GB of VRAM.\n"
+            "*   Ollama 0.5 or newer.\n"
+            "*   A Postgres instance for the task queue.\n"
+            "*   Roughly 40 GB of free disk for model weights.\n"
+            "*   Patience for the first cold load.\n"
+            "*   A terminal you are comfortable in.\n"
+            "*   An afternoon to burn.\n\n"
+            "Start by pulling the base model.\n"
+        )
+        assert detect_planning_dump_preamble(content) == []
+
+    def test_leading_bullets_without_planning_vocab_not_flagged(self):
+        # Structure alone is not enough: a (rare) legitimate opening list
+        # without planning vocabulary stays below the bar.
+        from modules.content.content_validator import detect_planning_dump_preamble
+        content = (
+            "*   Timeouts on cold model loads.\n"
+            "*   VRAM fragmentation after repeated swaps.\n"
+            "*   Silent fallbacks that mask misconfigured pins.\n"
+            "*   Retry storms when the queue backs up.\n"
+            "*   Checkpoint corruption on mid-run kills.\n"
+            "*   Disk pressure from orphaned model blobs.\n\n"
+            "## The common thread\n\n"
+            "Every one of these traces back to treating the GPU as free.\n"
+        )
+        assert detect_planning_dump_preamble(content) == []
+
+    def test_planning_vocab_in_prose_without_bullets_not_flagged(self):
+        # Vocabulary alone is not enough either: an article ABOUT writing
+        # can discuss word count and markdown format in prose.
+        from modules.content.content_validator import detect_planning_dump_preamble
+        content = (
+            "Our style guide bans filler. We track word count per section, "
+            "require markdown format for every draft, and reject anything "
+            "written in first person that is not a founder diary.\n\n"
+            "## Why the rules exist\n\n"
+            "Readers notice padding faster than writers do.\n"
+        )
+        assert detect_planning_dump_preamble(content) == []
+
+    def test_short_bullet_opening_not_flagged(self):
+        # Below the minimum-bullet floor (a TL;DR list) — never flagged,
+        # even with planning-adjacent vocabulary nearby.
+        from modules.content.content_validator import detect_planning_dump_preamble
+        content = (
+            "*   Word count matters less than substance.\n"
+            "*   Markdown format is table stakes.\n"
+            "*   First person belongs in diaries.\n\n"
+            "That is the short version. The long version follows.\n\n"
+            "## The long version\n\n"
+            "Substance is the only metric a reader feels.\n"
+        )
+        assert detect_planning_dump_preamble(content) == []
+
+    def test_empty_returns_empty(self):
+        from modules.content.content_validator import detect_planning_dump_preamble
+        assert detect_planning_dump_preamble("") == []
+        assert detect_planning_dump_preamble("   \n\n  ") == []
+
+
+class TestPlanningDumpRule:
+    """validate_content flags an opening planning/outline dump as a CRITICAL
+    planning_dump issue. Residual-gap closer for the 2026-06-30..07-01
+    incidents: prompt_leak needs instruction lines (exact or paraphrased)
+    and leaked_planning_scaffold needs >=2 known tells — a pure outline dump
+    (task e46b449c) had neither and reached awaiting_approval at 85."""
+
+    def test_e46_planning_dump_body_critical(self):
+        result = validate_content(
+            "The Meta-Loop: Building Systems That Automate Your Content "
+            "Automation",
+            _E46_PLANNING_DUMP,
+            "Automating Content Automation",
+            site_config=_SC,
+        )
+        dump = [i for i in result.issues if i.category == "planning_dump"]
+        assert dump, "expected a planning_dump issue"
+        assert all(i.severity == "critical" for i in dump)
+        assert result.passed is False
+
+    def test_dump_inside_code_fence_not_flagged(self):
+        # An article that QUOTES a planning dump in a fenced block (e.g. a
+        # post about this very bug class) is legitimate; code spans are
+        # stripped before scanning.
+        content = (
+            "We caught our writer emitting its plan instead of the article. "
+            "The leaked scaffold looked like this:\n\n"
+            "```\n" + _E46_PLANNING_DUMP + "```\n\n"
+            "The fix was a structural detector on the opening bullet block, "
+            "wired into the programmatic validator as a hard gate.\n"
+        )
+        result = validate_content("Catching Planning Dumps", content, "AI", site_config=_SC)
+        assert not any(i.category == "planning_dump" for i in result.issues)
+
+    def test_article_with_midbody_bullets_not_flagged(self):
+        content = (
+            "Quantization decides whether a 30B model fits your GPU at all. "
+            "The trade-offs are not subtle, and picking wrong costs you "
+            "either quality or VRAM you do not have.\n\n"
+            "## The formats that matter\n\n"
+            "*   GGUF for llama.cpp and Ollama deployments.\n"
+            "*   AWQ when you want activation-aware accuracy.\n"
+            "*   GPTQ for the widest tooling support.\n"
+            "*   QAT checkpoints when the vendor ships them.\n"
+            "*   FP8 on hardware new enough to run it natively.\n"
+            "*   INT4 when VRAM is the only constraint you have.\n\n"
+            "Every format above trades precision for memory differently.\n"
+        )
+        result = validate_content("Quantization Guide", content, "hardware", site_config=_SC)
+        assert not any(i.category == "planning_dump" for i in result.issues)

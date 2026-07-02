@@ -962,7 +962,7 @@
         "type": "grafana-postgresql-datasource",
         "uid": "local-brain-db"
       },
-      "description": "Averaged Ragas score (mean of non-sentinel faithfulness + answer_relevancy + context_precision) over the dashboard time range. Each point is one ragas_eval call emitted from services/ragas_eval.py::evaluate_sample. Trend down = retrieval quality regressing; correlate with rag_engine_enabled / rag_hybrid_enabled / rag_rerank_enabled toggles in app_settings.",
+      "description": "Panel-level 7d window (dashboard default is 24h): Ragas runs only on posts with retrieval context, so 24h is often legitimately empty.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -1059,82 +1059,8 @@
         }
       ],
       "title": "Ragas Score Over Time",
-      "type": "timeseries"
-    },
-    {
-      "datasource": {
-        "type": "grafana-postgresql-datasource",
-        "uid": "local-brain-db"
-      },
-      "description": "Most recent Ragas score (averaged across the three component metrics). Green ≥ 0.8 — retrieval is feeding the writer well. Red < 0.5 — the RAG layer is hurting more than helping; investigate which component dropped via the per-row table below.",
-      "fieldConfig": {
-        "defaults": {
-          "color": {
-            "mode": "thresholds"
-          },
-          "mappings": [],
-          "max": 1,
-          "min": 0,
-          "thresholds": {
-            "mode": "absolute",
-            "steps": [
-              {
-                "color": "orange",
-                "value": null
-              },
-              {
-                "color": "orange",
-                "value": 0.5
-              },
-              {
-                "color": "yellow",
-                "value": 0.65
-              },
-              {
-                "color": "blue",
-                "value": 0.8
-              }
-            ]
-          },
-          "unit": "percentunit"
-        }
-      },
-      "gridPos": {
-        "h": 4,
-        "w": 8,
-        "x": 16,
-        "y": 34
-      },
-      "id": 15,
-      "options": {
-        "colorMode": "background",
-        "graphMode": "area",
-        "justifyMode": "center",
-        "orientation": "auto",
-        "reduceOptions": {
-          "calcs": ["lastNotNull"],
-          "fields": "",
-          "values": false
-        },
-        "textMode": "value_and_name",
-        "wideLayout": true
-      },
-      "pluginVersion": "11.0.0",
-      "targets": [
-        {
-          "datasource": {
-            "type": "grafana-postgresql-datasource",
-            "uid": "local-brain-db"
-          },
-          "format": "table",
-          "rawQuery": true,
-          "rawSql": "SELECT (details->>'score')::float AS \"Latest Ragas Score\"\nFROM audit_log\nWHERE event_type = 'ragas_score'\nORDER BY timestamp DESC\nLIMIT 1;",
-          "refId": "A",
-          "hide": false
-        }
-      ],
-      "title": "Latest Ragas Score",
-      "type": "stat"
+      "type": "timeseries",
+      "timeFrom": "7d"
     },
     {
       "datasource": {
@@ -1472,7 +1398,12 @@
     },
     {
       "collapsed": false,
-      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 61 },
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 61
+      },
       "id": 20,
       "panels": [],
       "title": "Operator Rejection Reasons",
@@ -1486,49 +1417,87 @@
       "description": "Top 10 reasons operators have rejected tasks at a gate in the selected time window. Helps identify recurring quality issues that prompt engineering or the QA rails should address. Powered by audit_log rows where event_type='approval_gate_rejected' (#149).",
       "fieldConfig": {
         "defaults": {
-          "color": { "mode": "thresholds" },
+          "color": {
+            "mode": "thresholds"
+          },
           "custom": {
             "align": "auto",
-            "cellOptions": { "type": "auto" },
+            "cellOptions": {
+              "type": "auto"
+            },
             "inspect": false
           },
           "mappings": [],
           "thresholds": {
             "mode": "absolute",
-            "steps": [{ "color": "blue", "value": null }]
+            "steps": [
+              {
+                "color": "blue",
+                "value": null
+              }
+            ]
           }
         },
         "overrides": [
           {
-            "matcher": { "id": "byName", "options": "Count" },
+            "matcher": {
+              "id": "byName",
+              "options": "Count"
+            },
             "properties": [
               {
                 "id": "custom.cellOptions",
-                "value": { "mode": "gradient", "type": "color-background" }
+                "value": {
+                  "mode": "gradient",
+                  "type": "color-background"
+                }
               },
               {
                 "id": "thresholds",
                 "value": {
                   "mode": "absolute",
                   "steps": [
-                    { "color": "blue", "value": null },
-                    { "color": "yellow", "value": 2 },
-                    { "color": "orange", "value": 4 }
+                    {
+                      "color": "blue",
+                      "value": null
+                    },
+                    {
+                      "color": "yellow",
+                      "value": 2
+                    },
+                    {
+                      "color": "orange",
+                      "value": 4
+                    }
                   ]
                 }
               }
             ]
           },
           {
-            "matcher": { "id": "byName", "options": "Last Seen" },
+            "matcher": {
+              "id": "byName",
+              "options": "Last Seen"
+            },
             "properties": [
-              { "id": "unit", "value": "dateTimeAsIso" },
-              { "id": "custom.width", "value": 200 }
+              {
+                "id": "unit",
+                "value": "dateTimeAsIso"
+              },
+              {
+                "id": "custom.width",
+                "value": 200
+              }
             ]
           }
         ]
       },
-      "gridPos": { "h": 8, "w": 24, "x": 0, "y": 62 },
+      "gridPos": {
+        "h": 8,
+        "w": 24,
+        "x": 0,
+        "y": 62
+      },
       "id": 21,
       "options": {
         "cellHeight": "sm",
@@ -1556,5 +1525,6 @@
       "title": "Top 10 Rejection Reasons (by count, current window)",
       "type": "table"
     }
-  ]
+  ],
+  "description": "CHARTER: per-reviewer QA behavior — pass rates, score distributions, and what the rails veto. Answers 'are the quality gates doing their job, and which rail is the outlier?'."
 }

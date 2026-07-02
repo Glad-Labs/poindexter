@@ -26,7 +26,7 @@
       "tags": [],
       "targetBlank": true,
       "title": "Langfuse UI",
-      "tooltip": "Open Langfuse 3 \u00e2\u20ac\u201d LLM traces, prompts, experiments (workstation tailscale IP, port 3010)",
+      "tooltip": "Open Langfuse 3 — LLM traces, prompts, experiments (workstation tailscale IP, port 3010)",
       "type": "link",
       "url": "http://localhost:3010"
     }
@@ -34,7 +34,7 @@
   "panels": [
     {
       "type": "row",
-      "title": "Approval Queue \u00e2\u20ac\u201d Human Oversight",
+      "title": "Approval Queue — Human Oversight",
       "collapsed": false,
       "gridPos": {
         "h": 1,
@@ -312,179 +312,6 @@
       ],
       "title": "Rejected",
       "type": "stat"
-    },
-    {
-      "datasource": {
-        "type": "grafana-postgresql-datasource",
-        "uid": "local-brain-db"
-      },
-      "description": "Quality score distribution of pending posts",
-      "fieldConfig": {
-        "defaults": {
-          "color": {
-            "mode": "palette-classic"
-          },
-          "custom": {
-            "axisCenteredZero": false,
-            "axisColorMode": "text",
-            "axisLabel": "",
-            "axisPlacement": "auto",
-            "fillOpacity": 80,
-            "gradientMode": "scheme",
-            "hideFrom": {
-              "legend": false,
-              "tooltip": false,
-              "viz": false
-            },
-            "lineWidth": 1,
-            "scaleDistribution": {
-              "type": "linear"
-            },
-            "thresholdsStyle": {
-              "mode": "off"
-            }
-          },
-          "mappings": [],
-          "thresholds": {
-            "mode": "absolute",
-            "steps": [
-              {
-                "color": "blue",
-                "value": null
-              }
-            ]
-          }
-        }
-      },
-      "gridPos": {
-        "h": 8,
-        "w": 12,
-        "x": 0,
-        "y": 5
-      },
-      "id": 6,
-      "options": {
-        "barRadius": 0,
-        "barWidth": 0.97,
-        "fullHighlight": false,
-        "groupWidth": 0.7,
-        "legend": {
-          "calcs": [],
-          "displayMode": "list",
-          "placement": "bottom",
-          "showLegend": false
-        },
-        "orientation": "auto",
-        "showValue": "auto",
-        "stacking": "none",
-        "tooltip": {
-          "mode": "single",
-          "sort": "none"
-        },
-        "xTickLabelRotation": 0,
-        "xTickLabelSpacing": 0
-      },
-      "pluginVersion": "11.0.0",
-      "targets": [
-        {
-          "datasource": {
-            "type": "grafana-postgresql-datasource",
-            "uid": "local-brain-db"
-          },
-          "format": "table",
-          "rawQuery": true,
-          "rawSql": "SELECT CASE WHEN quality_score < 70 THEN '<70' WHEN quality_score < 75 THEN '70-74' WHEN quality_score < 80 THEN '75-79' WHEN quality_score < 85 THEN '80-84' WHEN quality_score < 90 THEN '85-89' ELSE '90+' END AS \"Score Range\", COUNT(*) AS \"Posts\" FROM pipeline_tasks_view WHERE status = 'awaiting_approval' AND quality_score IS NOT NULL GROUP BY 1 ORDER BY 1;",
-          "refId": "A"
-        }
-      ],
-      "title": "Quality Distribution (Pending Approval)",
-      "type": "barchart"
-    },
-    {
-      "datasource": {
-        "type": "grafana-postgresql-datasource",
-        "uid": "local-brain-db"
-      },
-      "description": "Approval activity over the selected time range.",
-      "fieldConfig": {
-        "defaults": {
-          "color": {
-            "mode": "palette-classic"
-          },
-          "custom": {
-            "axisCenteredZero": false,
-            "axisColorMode": "text",
-            "axisLabel": "",
-            "axisPlacement": "auto",
-            "fillOpacity": 25,
-            "gradientMode": "opacity",
-            "hideFrom": {
-              "legend": false,
-              "tooltip": false,
-              "viz": false
-            },
-            "lineInterpolation": "smooth",
-            "lineWidth": 2,
-            "pointSize": 5,
-            "scaleDistribution": {
-              "type": "linear"
-            },
-            "showPoints": "auto",
-            "spanNulls": false,
-            "stacking": {
-              "group": "A",
-              "mode": "none"
-            },
-            "thresholdsStyle": {
-              "mode": "off"
-            }
-          },
-          "mappings": [],
-          "thresholds": {
-            "mode": "absolute",
-            "steps": [
-              {
-                "color": "blue",
-                "value": null
-              }
-            ]
-          }
-        }
-      },
-      "gridPos": {
-        "h": 8,
-        "w": 12,
-        "x": 12,
-        "y": 5
-      },
-      "id": 7,
-      "options": {
-        "legend": {
-          "calcs": ["sum"],
-          "displayMode": "table",
-          "placement": "right",
-          "showLegend": true
-        },
-        "tooltip": {
-          "mode": "multi",
-          "sort": "desc"
-        }
-      },
-      "pluginVersion": "11.0.0",
-      "targets": [
-        {
-          "datasource": {
-            "type": "grafana-postgresql-datasource",
-            "uid": "local-brain-db"
-          },
-          "format": "time_series",
-          "rawQuery": true,
-          "rawSql": "SELECT $__timeGroup(updated_at, '1d') AS time, status AS metric, COUNT(*) AS value FROM pipeline_tasks_view WHERE $__timeFilter(updated_at) AND status IN ('published', 'rejected', 'awaiting_approval') GROUP BY 1, 2 ORDER BY 1;",
-          "refId": "A"
-        }
-      ],
-      "title": "Approval Activity",
-      "type": "timeseries"
     },
     {
       "datasource": {
@@ -928,182 +755,6 @@
         "type": "grafana-postgresql-datasource",
         "uid": "local-brain-db"
       },
-      "description": "Throughput \u00e2\u20ac\u201d posts generated per hour",
-      "fieldConfig": {
-        "defaults": {
-          "color": {
-            "mode": "palette-classic"
-          },
-          "custom": {
-            "axisCenteredZero": false,
-            "axisColorMode": "text",
-            "axisLabel": "Posts/hour",
-            "axisPlacement": "auto",
-            "fillOpacity": 70,
-            "gradientMode": "scheme",
-            "hideFrom": {
-              "legend": false,
-              "tooltip": false,
-              "viz": false
-            },
-            "lineWidth": 1,
-            "scaleDistribution": {
-              "type": "linear"
-            },
-            "thresholdsStyle": {
-              "mode": "off"
-            }
-          },
-          "mappings": [],
-          "thresholds": {
-            "mode": "absolute",
-            "steps": [
-              {
-                "color": "blue",
-                "value": null
-              }
-            ]
-          }
-        }
-      },
-      "gridPos": {
-        "h": 8,
-        "w": 12,
-        "x": 0,
-        "y": 27
-      },
-      "id": 14,
-      "options": {
-        "barRadius": 0,
-        "barWidth": 0.97,
-        "fullHighlight": false,
-        "groupWidth": 0.7,
-        "legend": {
-          "calcs": [],
-          "displayMode": "list",
-          "placement": "bottom",
-          "showLegend": false
-        },
-        "orientation": "auto",
-        "showValue": "auto",
-        "stacking": "none",
-        "tooltip": {
-          "mode": "single",
-          "sort": "none"
-        },
-        "xTickLabelRotation": 0,
-        "xTickLabelSpacing": 0
-      },
-      "pluginVersion": "11.0.0",
-      "targets": [
-        {
-          "datasource": {
-            "type": "grafana-postgresql-datasource",
-            "uid": "local-brain-db"
-          },
-          "format": "time_series",
-          "rawQuery": true,
-          "rawSql": "SELECT $__timeGroup(created_at, $__interval) AS time, COUNT(*) AS value FROM pipeline_tasks_view WHERE $__timeFilter(created_at) GROUP BY 1 ORDER BY 1;",
-          "refId": "A"
-        }
-      ],
-      "title": "Generation Throughput",
-      "type": "barchart"
-    },
-    {
-      "datasource": {
-        "type": "grafana-postgresql-datasource",
-        "uid": "local-brain-db"
-      },
-      "description": "GPU activity during content generation",
-      "fieldConfig": {
-        "defaults": {
-          "color": {
-            "mode": "palette-classic"
-          },
-          "custom": {
-            "axisCenteredZero": false,
-            "axisColorMode": "text",
-            "axisLabel": "%",
-            "axisPlacement": "auto",
-            "fillOpacity": 25,
-            "gradientMode": "opacity",
-            "hideFrom": {
-              "legend": false,
-              "tooltip": false,
-              "viz": false
-            },
-            "lineInterpolation": "smooth",
-            "lineWidth": 2,
-            "pointSize": 5,
-            "scaleDistribution": {
-              "type": "linear"
-            },
-            "showPoints": "never",
-            "spanNulls": true,
-            "stacking": {
-              "group": "A",
-              "mode": "none"
-            },
-            "thresholdsStyle": {
-              "mode": "off"
-            }
-          },
-          "mappings": [],
-          "max": 100,
-          "min": 0,
-          "thresholds": {
-            "mode": "absolute",
-            "steps": [
-              {
-                "color": "blue",
-                "value": null
-              }
-            ]
-          },
-          "unit": "percent"
-        }
-      },
-      "gridPos": {
-        "h": 8,
-        "w": 12,
-        "x": 12,
-        "y": 27
-      },
-      "id": 15,
-      "options": {
-        "legend": {
-          "calcs": ["lastNotNull", "max"],
-          "displayMode": "table",
-          "placement": "right",
-          "showLegend": true
-        },
-        "tooltip": {
-          "mode": "multi",
-          "sort": "desc"
-        }
-      },
-      "pluginVersion": "11.0.0",
-      "targets": [
-        {
-          "datasource": {
-            "type": "grafana-postgresql-datasource",
-            "uid": "local-brain-db"
-          },
-          "format": "time_series",
-          "rawQuery": true,
-          "rawSql": "SELECT \"timestamp\" AS time, utilization AS \"GPU Utilization\" FROM gpu_metrics WHERE $__timeFilter(\"timestamp\") ORDER BY 1;",
-          "refId": "A"
-        }
-      ],
-      "title": "GPU Utilization",
-      "type": "timeseries"
-    },
-    {
-      "datasource": {
-        "type": "grafana-postgresql-datasource",
-        "uid": "local-brain-db"
-      },
       "description": "Real-time task status across the pipeline",
       "fieldConfig": {
         "defaults": {
@@ -1247,7 +898,7 @@
     },
     {
       "type": "row",
-      "title": "Quality \u00e2\u20ac\u201d scores & output",
+      "title": "Quality — scores & output",
       "collapsed": false,
       "gridPos": {
         "h": 1,
@@ -1257,340 +908,6 @@
       },
       "panels": [],
       "id": 17
-    },
-    {
-      "datasource": {
-        "type": "grafana-postgresql-datasource",
-        "uid": "local-brain-db"
-      },
-      "description": "Percentage of completed tasks that reached awaiting_approval or better.",
-      "fieldConfig": {
-        "defaults": {
-          "color": {
-            "mode": "thresholds"
-          },
-          "mappings": [],
-          "max": 100,
-          "min": 0,
-          "thresholds": {
-            "mode": "absolute",
-            "steps": [
-              {
-                "color": "orange",
-                "value": null
-              },
-              {
-                "color": "orange",
-                "value": 20
-              },
-              {
-                "color": "yellow",
-                "value": 40
-              },
-              {
-                "color": "blue",
-                "value": 60
-              }
-            ]
-          },
-          "unit": "percent"
-        }
-      },
-      "gridPos": {
-        "h": 4,
-        "w": 6,
-        "x": 0,
-        "y": 45
-      },
-      "id": 18,
-      "options": {
-        "colorMode": "background",
-        "graphMode": "area",
-        "justifyMode": "center",
-        "orientation": "auto",
-        "reduceOptions": {
-          "calcs": ["lastNotNull"],
-          "fields": "",
-          "values": false
-        },
-        "textMode": "value_and_name",
-        "wideLayout": true
-      },
-      "pluginVersion": "11.0.0",
-      "targets": [
-        {
-          "datasource": {
-            "type": "grafana-postgresql-datasource",
-            "uid": "local-brain-db"
-          },
-          "format": "table",
-          "rawQuery": true,
-          "rawSql": "SELECT ROUND(100.0 * COUNT(*) FILTER (WHERE status IN ('awaiting_approval', 'approved', 'published'))::numeric / NULLIF(COUNT(*) FILTER (WHERE status IN ('rejected', 'awaiting_approval', 'approved', 'published')), 0), 1) AS \"Approval %\" FROM pipeline_tasks_view WHERE $__timeFilter(created_at);",
-          "refId": "A"
-        }
-      ],
-      "title": "Approval Rate",
-      "type": "stat"
-    },
-    {
-      "datasource": {
-        "type": "grafana-postgresql-datasource",
-        "uid": "local-brain-db"
-      },
-      "description": "Mean quality_score across all tasks with a recorded score in the window.",
-      "fieldConfig": {
-        "defaults": {
-          "color": {
-            "mode": "thresholds"
-          },
-          "mappings": [],
-          "max": 100,
-          "min": 0,
-          "thresholds": {
-            "mode": "absolute",
-            "steps": [
-              {
-                "color": "orange",
-                "value": null
-              },
-              {
-                "color": "orange",
-                "value": 60
-              },
-              {
-                "color": "yellow",
-                "value": 75
-              },
-              {
-                "color": "blue",
-                "value": 85
-              }
-            ]
-          },
-          "unit": "none"
-        }
-      },
-      "gridPos": {
-        "h": 4,
-        "w": 6,
-        "x": 6,
-        "y": 45
-      },
-      "id": 19,
-      "options": {
-        "colorMode": "background",
-        "graphMode": "area",
-        "justifyMode": "center",
-        "orientation": "auto",
-        "reduceOptions": {
-          "calcs": ["lastNotNull"],
-          "fields": "",
-          "values": false
-        },
-        "textMode": "value_and_name",
-        "wideLayout": true
-      },
-      "pluginVersion": "11.0.0",
-      "targets": [
-        {
-          "datasource": {
-            "type": "grafana-postgresql-datasource",
-            "uid": "local-brain-db"
-          },
-          "format": "table",
-          "rawQuery": true,
-          "rawSql": "SELECT ROUND(AVG(quality_score)::numeric, 1) AS \"Avg Score\" FROM pipeline_tasks_view WHERE quality_score IS NOT NULL AND $__timeFilter(created_at);",
-          "refId": "A"
-        }
-      ],
-      "title": "Avg quality",
-      "type": "stat"
-    },
-    {
-      "datasource": {
-        "type": "grafana-postgresql-datasource",
-        "uid": "local-brain-db"
-      },
-      "description": "Total tasks created in the window (any status).",
-      "fieldConfig": {
-        "defaults": {
-          "color": {
-            "mode": "thresholds"
-          },
-          "mappings": [],
-          "thresholds": {
-            "mode": "absolute",
-            "steps": [
-              {
-                "color": "orange",
-                "value": null
-              },
-              {
-                "color": "blue",
-                "value": 1
-              }
-            ]
-          },
-          "unit": "short"
-        }
-      },
-      "gridPos": {
-        "h": 4,
-        "w": 6,
-        "x": 12,
-        "y": 45
-      },
-      "id": 20,
-      "options": {
-        "colorMode": "background",
-        "graphMode": "area",
-        "justifyMode": "center",
-        "orientation": "auto",
-        "reduceOptions": {
-          "calcs": ["lastNotNull"],
-          "fields": "",
-          "values": false
-        },
-        "textMode": "value_and_name",
-        "wideLayout": true
-      },
-      "pluginVersion": "11.0.0",
-      "targets": [
-        {
-          "datasource": {
-            "type": "grafana-postgresql-datasource",
-            "uid": "local-brain-db"
-          },
-          "format": "table",
-          "rawQuery": true,
-          "rawSql": "SELECT COUNT(*) AS \"Tasks\" FROM pipeline_tasks_view WHERE $__timeFilter(created_at);",
-          "refId": "A"
-        }
-      ],
-      "title": "Tasks (win)",
-      "type": "stat"
-    },
-    {
-      "datasource": {
-        "type": "grafana-postgresql-datasource",
-        "uid": "local-brain-db"
-      },
-      "description": "Total posts generated in the selected time range",
-      "fieldConfig": {
-        "defaults": {
-          "color": {
-            "mode": "fixed",
-            "fixedColor": "blue"
-          },
-          "mappings": [],
-          "thresholds": {
-            "mode": "absolute",
-            "steps": [
-              {
-                "color": "blue",
-                "value": null
-              }
-            ]
-          },
-          "unit": "none"
-        }
-      },
-      "gridPos": {
-        "h": 4,
-        "w": 6,
-        "x": 18,
-        "y": 45
-      },
-      "id": 21,
-      "options": {
-        "colorMode": "background",
-        "graphMode": "area",
-        "justifyMode": "center",
-        "orientation": "auto",
-        "reduceOptions": {
-          "calcs": ["lastNotNull"],
-          "fields": "",
-          "values": false
-        },
-        "textMode": "value_and_name",
-        "wideLayout": true
-      },
-      "pluginVersion": "11.0.0",
-      "targets": [
-        {
-          "datasource": {
-            "type": "grafana-postgresql-datasource",
-            "uid": "local-brain-db"
-          },
-          "format": "table",
-          "rawQuery": true,
-          "rawSql": "SELECT COUNT(*) AS \"Generated\" FROM pipeline_tasks_view WHERE $__timeFilter(created_at);",
-          "refId": "A"
-        }
-      ],
-      "title": "Posts gen",
-      "type": "stat"
-    },
-    {
-      "datasource": {
-        "type": "grafana-postgresql-datasource",
-        "uid": "local-brain-db"
-      },
-      "description": "Total published posts on your site",
-      "fieldConfig": {
-        "defaults": {
-          "color": {
-            "mode": "fixed",
-            "fixedColor": "purple"
-          },
-          "mappings": [],
-          "thresholds": {
-            "mode": "absolute",
-            "steps": [
-              {
-                "color": "purple",
-                "value": null
-              }
-            ]
-          },
-          "unit": "none"
-        }
-      },
-      "gridPos": {
-        "h": 4,
-        "w": 6,
-        "x": 0,
-        "y": 49
-      },
-      "id": 22,
-      "options": {
-        "colorMode": "background",
-        "graphMode": "area",
-        "justifyMode": "center",
-        "orientation": "auto",
-        "reduceOptions": {
-          "calcs": ["lastNotNull"],
-          "fields": "",
-          "values": false
-        },
-        "textMode": "value_and_name",
-        "wideLayout": true
-      },
-      "pluginVersion": "11.0.0",
-      "targets": [
-        {
-          "datasource": {
-            "type": "grafana-postgresql-datasource",
-            "uid": "local-brain-db"
-          },
-          "format": "table",
-          "rawQuery": true,
-          "rawSql": "SELECT COUNT(*) AS \"Published\" FROM posts WHERE status = 'published' AND $__timeFilter(published_at);",
-          "refId": "A"
-        }
-      ],
-      "title": "Published",
-      "type": "stat"
     },
     {
       "datasource": {
@@ -1650,105 +967,6 @@
       ],
       "title": "Score Distribution (approved positive / rejected negative)",
       "type": "histogram"
-    },
-    {
-      "datasource": {
-        "type": "grafana-postgresql-datasource",
-        "uid": "local-brain-db"
-      },
-      "description": "Distribution of quality scores in generated content",
-      "fieldConfig": {
-        "defaults": {
-          "color": {
-            "mode": "thresholds"
-          },
-          "custom": {
-            "axisCenteredZero": false,
-            "axisColorMode": "text",
-            "axisLabel": "",
-            "axisPlacement": "auto",
-            "fillOpacity": 80,
-            "gradientMode": "scheme",
-            "hideFrom": {
-              "legend": false,
-              "tooltip": false,
-              "viz": false
-            },
-            "lineWidth": 0,
-            "scaleDistribution": {
-              "type": "linear"
-            },
-            "thresholdsStyle": {
-              "mode": "off"
-            }
-          },
-          "mappings": [],
-          "thresholds": {
-            "mode": "absolute",
-            "steps": [
-              {
-                "color": "orange",
-                "value": null
-              },
-              {
-                "color": "orange",
-                "value": 5
-              },
-              {
-                "color": "yellow",
-                "value": 10
-              },
-              {
-                "color": "blue",
-                "value": 20
-              }
-            ]
-          }
-        }
-      },
-      "gridPos": {
-        "h": 8,
-        "w": 12,
-        "x": 12,
-        "y": 53
-      },
-      "id": 24,
-      "options": {
-        "barRadius": 0.1,
-        "barWidth": 0.85,
-        "fullHighlight": false,
-        "groupWidth": 0.7,
-        "legend": {
-          "calcs": [],
-          "displayMode": "list",
-          "placement": "bottom",
-          "showLegend": false
-        },
-        "orientation": "horizontal",
-        "showValue": "auto",
-        "stacking": "none",
-        "tooltip": {
-          "mode": "single",
-          "sort": "none"
-        },
-        "xTickLabelRotation": 0,
-        "xTickLabelSpacing": 0
-      },
-      "pluginVersion": "11.0.0",
-      "targets": [
-        {
-          "datasource": {
-            "type": "grafana-postgresql-datasource",
-            "uid": "local-brain-db"
-          },
-          "format": "table",
-          "rawQuery": true,
-          "rawSql": "SELECT CASE WHEN quality_score >= 90 THEN '90-100 Excellent' WHEN quality_score >= 80 THEN '80-89 Good' WHEN quality_score >= 70 THEN '70-79 Fair' WHEN quality_score >= 60 THEN '60-69 Weak' ELSE '<60 Poor' END AS \"Score\", COUNT(*) AS \"Posts\" FROM pipeline_tasks_view WHERE quality_score IS NOT NULL AND $__timeFilter(created_at) GROUP BY 1 ORDER BY 1 DESC;",
-          "refId": "A"
-        }
-      ],
-      "title": "Quality Distribution",
-      "type": "barchart"
     },
     {
       "datasource": {
@@ -1818,7 +1036,7 @@
         "type": "grafana-postgresql-datasource",
         "uid": "local-brain-db"
       },
-      "description": "Quality scores over time \u00e2\u20ac\u201d are we improving?",
+      "description": "Quality scores over time — are we improving?",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -2022,7 +1240,7 @@
     },
     {
       "type": "row",
-      "title": "QA \u00e2\u20ac\u201d rejections & validation",
+      "title": "QA — rejections & validation",
       "collapsed": false,
       "gridPos": {
         "h": 1,
@@ -2038,7 +1256,7 @@
         "type": "grafana-postgresql-datasource",
         "uid": "local-brain-db"
       },
-      "description": "Rejection rate over the selected time window. Lower is better \u00e2\u20ac\u201d but a 0% rate with low throughput often means content isn't being generated.",
+      "description": "Rejection rate over the selected time window. Lower is better — but a 0% rate with low throughput often means content isn't being generated.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -2271,7 +1489,7 @@
         "type": "grafana-postgresql-datasource",
         "uid": "local-brain-db"
       },
-      "description": "Approval vs rejection rates over time \u00e2\u20ac\u201d track human oversight effectiveness",
+      "description": "Approval vs rejection rates over time — track human oversight effectiveness",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -2468,7 +1686,7 @@
         "type": "grafana-postgresql-datasource",
         "uid": "local-brain-db"
       },
-      "description": "Per-writer-model approval rate \u00e2\u20ac\u201d reads models_used_by_phase JSON for writer model. Helps compare writer performance across batches.",
+      "description": "Per-writer-model approval rate — reads models_used_by_phase JSON for writer model. Helps compare writer performance across batches.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -2528,7 +1746,7 @@
     },
     {
       "type": "row",
-      "title": "Topic Discovery \u00e2\u20ac\u201d Niche Pivot",
+      "title": "Topic Discovery — Niche Pivot",
       "collapsed": false,
       "gridPos": {
         "h": 1,
@@ -2700,51 +1918,6 @@
       }
     },
     {
-      "type": "stat",
-      "id": 39,
-      "title": "Active niches",
-      "description": "Niches with active=true \u00e2\u20ac\u201d each has its own discovery sweep.",
-      "datasource": {
-        "type": "grafana-postgresql-datasource",
-        "uid": "local-brain-db"
-      },
-      "gridPos": {
-        "h": 4,
-        "w": 6,
-        "x": 18,
-        "y": 118
-      },
-      "targets": [
-        {
-          "format": "table",
-          "rawQuery": true,
-          "rawSql": "SELECT COUNT(*) AS \"Active niches\" FROM niches WHERE active = true",
-          "refId": "A"
-        }
-      ],
-      "fieldConfig": {
-        "defaults": {
-          "color": {
-            "mode": "thresholds"
-          },
-          "thresholds": {
-            "mode": "absolute",
-            "steps": [
-              {
-                "color": "blue",
-                "value": null
-              }
-            ]
-          }
-        }
-      },
-      "options": {
-        "colorMode": "value",
-        "graphMode": "none",
-        "textMode": "value"
-      }
-    },
-    {
       "type": "table",
       "id": 40,
       "title": "Open batches awaiting your decision",
@@ -2784,7 +1957,7 @@
       "type": "table",
       "id": 41,
       "title": "Recent batch decisions (7 days)",
-      "description": "Closed batches with the picked candidate \u00e2\u20ac\u201d retroactive review of what got shipped to research/draft.",
+      "description": "Closed batches with the picked candidate — retroactive review of what got shipped to research/draft.",
       "datasource": {
         "type": "grafana-postgresql-datasource",
         "uid": "local-brain-db"
@@ -2901,7 +2074,7 @@
       "type": "stat",
       "id": 44,
       "title": "Oldest pending",
-      "description": "Age of the oldest pending media \u00e2\u20ac\u201d surfaces stuck items (green <24h, yellow <7d, red \u00e2\u2030\u00a57d)",
+      "description": "Age of the oldest pending media — surfaces stuck items (green <24h, yellow <7d, red ≥7d)",
       "datasource": {
         "type": "grafana-postgresql-datasource",
         "uid": "local-brain-db"
@@ -2966,76 +2139,8 @@
       ]
     },
     {
-      "type": "stat",
-      "id": 45,
-      "title": "Page views (last 24h)",
-      "description": "Page views from CF Analytics Engine landed in page_views by sync_cloudflare_analytics. Red at 0 means the Worker beacon or the sync job is broken (silent-failure detector \u00e2\u20ac\u201d the same regression mode that ran 2026-04-09 \u00e2\u2020\u2019 2026-05-28).",
-      "datasource": {
-        "type": "grafana-postgresql-datasource",
-        "uid": "local-brain-db"
-      },
-      "gridPos": {
-        "h": 4,
-        "w": 6,
-        "x": 12,
-        "y": 141
-      },
-      "fieldConfig": {
-        "defaults": {
-          "color": {
-            "mode": "thresholds"
-          },
-          "mappings": [],
-          "thresholds": {
-            "mode": "absolute",
-            "steps": [
-              {
-                "color": "red",
-                "value": null
-              },
-              {
-                "color": "yellow",
-                "value": 1
-              },
-              {
-                "color": "green",
-                "value": 10
-              }
-            ]
-          },
-          "unit": "short"
-        }
-      },
-      "options": {
-        "colorMode": "background",
-        "graphMode": "area",
-        "justifyMode": "center",
-        "orientation": "auto",
-        "reduceOptions": {
-          "calcs": ["lastNotNull"],
-          "fields": "",
-          "values": false
-        },
-        "textMode": "value_and_name",
-        "wideLayout": true
-      },
-      "pluginVersion": "11.0.0",
-      "targets": [
-        {
-          "datasource": {
-            "type": "grafana-postgresql-datasource",
-            "uid": "local-brain-db"
-          },
-          "format": "table",
-          "rawQuery": true,
-          "rawSql": "SELECT COUNT(*) AS \"Page views\" FROM page_views WHERE created_at > NOW() - INTERVAL '24 hours';",
-          "refId": "A"
-        }
-      ]
-    },
-    {
       "id": 46,
-      "title": "media_approvals \u00e2\u20ac\u201d approved (window)",
+      "title": "media_approvals — approved (window)",
       "type": "stat",
       "description": "Approved media_approvals in the dashboard time window, filtered on decided_at.",
       "datasource": {
@@ -3087,64 +2192,6 @@
           "format": "table",
           "rawQuery": true,
           "rawSql": "SELECT COUNT(*) AS \"Approved\" FROM media_approvals WHERE status='approved' AND $__timeFilter(decided_at);",
-          "refId": "A"
-        }
-      ]
-    },
-    {
-      "id": 47,
-      "title": "Posts with shot list (window)",
-      "type": "stat",
-      "description": "Posts where the video director produced a non-null video_shot_list, filtered on posts.updated_at within the dashboard time window. PR #650.",
-      "datasource": {
-        "type": "grafana-postgresql-datasource",
-        "uid": "local-brain-db"
-      },
-      "gridPos": {
-        "h": 4,
-        "w": 6,
-        "x": 0,
-        "y": 145
-      },
-      "fieldConfig": {
-        "defaults": {
-          "color": {
-            "mode": "thresholds"
-          },
-          "mappings": [],
-          "thresholds": {
-            "mode": "absolute",
-            "steps": [
-              {
-                "color": "blue",
-                "value": null
-              }
-            ]
-          },
-          "unit": "short"
-        }
-      },
-      "options": {
-        "colorMode": "background",
-        "graphMode": "none",
-        "justifyMode": "center",
-        "orientation": "auto",
-        "reduceOptions": {
-          "calcs": ["lastNotNull"],
-          "fields": "",
-          "values": false
-        },
-        "textMode": "value_and_name"
-      },
-      "targets": [
-        {
-          "datasource": {
-            "type": "grafana-postgresql-datasource",
-            "uid": "local-brain-db"
-          },
-          "format": "table",
-          "rawQuery": true,
-          "rawSql": "SELECT COUNT(*) AS \"With shot list\" FROM posts WHERE video_shot_list IS NOT NULL AND $__timeFilter(updated_at);",
           "refId": "A"
         }
       ]
@@ -3396,7 +2443,7 @@
     },
     {
       "id": 52,
-      "title": "media_approvals \u00e2\u20ac\u201d rejected by medium",
+      "title": "media_approvals — rejected by medium",
       "type": "bargauge",
       "description": "Rejected media_approvals grouped by medium (podcast / video / video_short) in the dashboard time window. Filtered on decided_at.",
       "datasource": {
@@ -3454,74 +2501,6 @@
           "format": "table",
           "rawQuery": true,
           "rawSql": "SELECT medium AS metric, COUNT(*)::int AS value FROM media_approvals WHERE status='rejected' AND $__timeFilter(decided_at) GROUP BY medium ORDER BY value DESC;",
-          "refId": "A"
-        }
-      ]
-    },
-    {
-      "id": 53,
-      "title": "Quality eval score by medium",
-      "type": "timeseries",
-      "description": "Per-medium quality_score from media_approvals over time. quality_evaluated_at drives the x-axis; one series per medium (podcast / video / video_short). PR #648.",
-      "datasource": {
-        "type": "grafana-postgresql-datasource",
-        "uid": "local-brain-db"
-      },
-      "gridPos": {
-        "h": 8,
-        "w": 12,
-        "x": 0,
-        "y": 154
-      },
-      "fieldConfig": {
-        "defaults": {
-          "color": {
-            "mode": "palette-classic"
-          },
-          "custom": {
-            "drawStyle": "points",
-            "fillOpacity": 30,
-            "lineWidth": 1,
-            "axisPlacement": "auto",
-            "pointSize": 5,
-            "showPoints": "always",
-            "spanNulls": false
-          },
-          "mappings": [],
-          "thresholds": {
-            "mode": "absolute",
-            "steps": [
-              {
-                "color": "blue",
-                "value": null
-              }
-            ]
-          },
-          "unit": "short"
-        },
-        "overrides": []
-      },
-      "options": {
-        "legend": {
-          "calcs": [],
-          "displayMode": "list",
-          "placement": "bottom",
-          "showLegend": true
-        },
-        "tooltip": {
-          "mode": "multi",
-          "sort": "none"
-        }
-      },
-      "targets": [
-        {
-          "datasource": {
-            "type": "grafana-postgresql-datasource",
-            "uid": "local-brain-db"
-          },
-          "format": "time_series",
-          "rawQuery": true,
-          "rawSql": "SELECT quality_evaluated_at AS time, medium AS metric, quality_score::float AS value FROM media_approvals WHERE quality_score IS NOT NULL AND $__timeFilter(quality_evaluated_at) ORDER BY 1;",
           "refId": "A"
         }
       ]
@@ -3681,66 +2660,6 @@
       ]
     },
     {
-      "id": 66,
-      "title": "Videos persisted (total)",
-      "type": "stat",
-      "description": "Total durable task-keyed video assets on disk (all time). Written by the media.persist atom. Includes both long and short form.",
-      "datasource": {
-        "type": "grafana-postgresql-datasource",
-        "uid": "local-brain-db"
-      },
-      "gridPos": {
-        "h": 4,
-        "w": 4,
-        "x": 8,
-        "y": 163
-      },
-      "fieldConfig": {
-        "defaults": {
-          "color": {
-            "mode": "thresholds"
-          },
-          "thresholds": {
-            "mode": "absolute",
-            "steps": [
-              {
-                "color": "blue",
-                "value": null
-              }
-            ]
-          },
-          "unit": "short",
-          "mappings": []
-        },
-        "overrides": []
-      },
-      "options": {
-        "colorMode": "background",
-        "graphMode": "none",
-        "justifyMode": "auto",
-        "orientation": "auto",
-        "reduceOptions": {
-          "calcs": ["lastNotNull"],
-          "fields": "",
-          "values": false
-        },
-        "textMode": "auto"
-      },
-      "pluginVersion": "11.0.0",
-      "targets": [
-        {
-          "datasource": {
-            "type": "grafana-postgresql-datasource",
-            "uid": "local-brain-db"
-          },
-          "format": "table",
-          "rawQuery": true,
-          "rawSql": "SELECT COUNT(*) AS \"Assets\"\nFROM media_assets\nWHERE type IN ('video_long', 'video_short')\n  AND COALESCE(storage_path, '') != ''",
-          "refId": "A"
-        }
-      ]
-    },
-    {
       "id": 67,
       "title": "Gate-2 pending",
       "type": "stat",
@@ -3804,66 +2723,6 @@
           "format": "table",
           "rawQuery": true,
           "rawSql": "SELECT COUNT(*) AS \"Pending\"\nFROM media_approvals\nWHERE medium IN ('video', 'video_short')\n  AND status = 'pending'",
-          "refId": "A"
-        }
-      ]
-    },
-    {
-      "id": 68,
-      "title": "Gate-2 dispatched (total)",
-      "type": "stat",
-      "description": "Total video approval rows that have been dispatched to YouTube (all time). Covers both long form (shorts=False) and Shorts (shorts=True).",
-      "datasource": {
-        "type": "grafana-postgresql-datasource",
-        "uid": "local-brain-db"
-      },
-      "gridPos": {
-        "h": 4,
-        "w": 4,
-        "x": 16,
-        "y": 163
-      },
-      "fieldConfig": {
-        "defaults": {
-          "color": {
-            "mode": "thresholds"
-          },
-          "thresholds": {
-            "mode": "absolute",
-            "steps": [
-              {
-                "color": "blue",
-                "value": null
-              }
-            ]
-          },
-          "unit": "short",
-          "mappings": []
-        },
-        "overrides": []
-      },
-      "options": {
-        "colorMode": "background",
-        "graphMode": "none",
-        "justifyMode": "auto",
-        "orientation": "auto",
-        "reduceOptions": {
-          "calcs": ["lastNotNull"],
-          "fields": "",
-          "values": false
-        },
-        "textMode": "auto"
-      },
-      "pluginVersion": "11.0.0",
-      "targets": [
-        {
-          "datasource": {
-            "type": "grafana-postgresql-datasource",
-            "uid": "local-brain-db"
-          },
-          "format": "table",
-          "rawQuery": true,
-          "rawSql": "SELECT COUNT(*) AS \"Dispatched\"\nFROM media_approvals\nWHERE medium IN ('video', 'video_short')\n  AND dispatched_at IS NOT NULL",
           "refId": "A"
         }
       ]
@@ -4191,7 +3050,7 @@
     },
     {
       "type": "row",
-      "title": "Pipeline Throttle & Stale-Task Sweeper \u00c2\u00b7 Prometheus",
+      "title": "Pipeline Throttle & Stale-Task Sweeper · Prometheus",
       "collapsed": false,
       "gridPos": {
         "h": 1,
@@ -4207,7 +3066,7 @@
         "type": "prometheus",
         "uid": "local-prometheus"
       },
-      "description": "poindexter_pipeline_throttle_active \u00e2\u20ac\u201d 1 when the approval queue is full and the pipeline has stopped advancing. Exported by services/metrics_exporter.py but previously charted nowhere, so a stalled pipeline was invisible on Grafana.",
+      "description": "poindexter_pipeline_throttle_active — 1 when the approval queue is full and the pipeline has stopped advancing. Exported by services/metrics_exporter.py but previously charted nowhere, so a stalled pipeline was invisible on Grafana.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -4219,11 +3078,11 @@
               "options": {
                 "0": {
                   "color": "green",
-                  "text": "\u00e2\u0153\u201c flowing"
+                  "text": "✓ flowing"
                 },
                 "1": {
                   "color": "red",
-                  "text": "\u00e2\u0161\u00a0 THROTTLED"
+                  "text": "⚠ THROTTLED"
                 }
               }
             }
@@ -4284,7 +3143,7 @@
         "type": "prometheus",
         "uid": "local-prometheus"
       },
-      "description": "poindexter_pipeline_throttle_queue_size \u00e2\u20ac\u201d current awaiting_approval depth as last observed by the throttle check. Compare against the limit in the timeseries below.",
+      "description": "poindexter_pipeline_throttle_queue_size — current awaiting_approval depth as last observed by the throttle check. Compare against the limit in the timeseries below.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -4351,70 +3210,7 @@
         "type": "prometheus",
         "uid": "local-prometheus"
       },
-      "description": "poindexter_pipeline_throttle_seconds_total \u00e2\u20ac\u201d cumulative seconds the pipeline has spent throttled by the approval queue. Defined as a Gauge (survives worker restarts) so it is shown as a raw cumulative value, NOT a rate.",
-      "fieldConfig": {
-        "defaults": {
-          "color": {
-            "mode": "thresholds"
-          },
-          "mappings": [],
-          "thresholds": {
-            "mode": "absolute",
-            "steps": [
-              {
-                "color": "blue",
-                "value": null
-              },
-              {
-                "color": "orange",
-                "value": 1
-              }
-            ]
-          },
-          "unit": "s"
-        }
-      },
-      "gridPos": {
-        "h": 4,
-        "w": 6,
-        "x": 12,
-        "y": 182
-      },
-      "id": 57,
-      "options": {
-        "colorMode": "background",
-        "graphMode": "none",
-        "justifyMode": "center",
-        "orientation": "auto",
-        "reduceOptions": {
-          "calcs": ["lastNotNull"],
-          "fields": "",
-          "values": false
-        },
-        "textMode": "value_and_name",
-        "wideLayout": true
-      },
-      "pluginVersion": "11.0.0",
-      "targets": [
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "local-prometheus"
-          },
-          "expr": "poindexter_pipeline_throttle_seconds_total",
-          "legendFormat": "throttled",
-          "refId": "A"
-        }
-      ],
-      "title": "Throttled time (cumulative)",
-      "type": "stat"
-    },
-    {
-      "datasource": {
-        "type": "prometheus",
-        "uid": "local-prometheus"
-      },
-      "description": "poindexter_pipeline_auto_cancelled_total \u00e2\u20ac\u201d cumulative tasks auto-cancelled by the stale-task sweeper (read from pipeline_tasks.auto_cancelled_at). A climbing value means worker heartbeats are going missing or stale_task_timeout_minutes is too aggressive. Gauge-backed \u00e2\u2020\u2019 shown as a raw cumulative value.",
+      "description": "poindexter_pipeline_auto_cancelled_total — cumulative tasks auto-cancelled by the stale-task sweeper (read from pipeline_tasks.auto_cancelled_at). A climbing value means worker heartbeats are going missing or stale_task_timeout_minutes is too aggressive. Gauge-backed → shown as a raw cumulative value.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -4477,7 +3273,7 @@
         "type": "prometheus",
         "uid": "local-prometheus"
       },
-      "description": "Approval queue depth (poindexter_pipeline_throttle_queue_size) plotted against the configured limit (poindexter_pipeline_throttle_queue_limit). When the size line touches the limit line the pipeline throttles \u00e2\u20ac\u201d correlate with the 'Throttle state' tile above.",
+      "description": "Approval queue depth (poindexter_pipeline_throttle_queue_size) plotted against the configured limit (poindexter_pipeline_throttle_queue_limit). When the size line touches the limit line the pipeline throttles — correlate with the 'Throttle state' tile above.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -4571,7 +3367,7 @@
     },
     {
       "type": "row",
-      "title": "Per-Stage Latency \u00c2\u00b7 Prometheus (populates during active pipeline runs)",
+      "title": "Shot Vision-QA Outcomes",
       "collapsed": false,
       "gridPos": {
         "h": 1,
@@ -4580,189 +3376,14 @@
         "y": 194
       },
       "panels": [],
-      "id": 60
-    },
-    {
-      "datasource": {
-        "type": "prometheus",
-        "uid": "local-prometheus"
-      },
-      "description": "p95 execution latency per pipeline node, from the poindexter_pipeline_node_duration_seconds histogram (services/template_runner.py). Answers 'which of the canonical_blog stages is slow' \u00e2\u20ac\u201d the writer/QA nodes should dominate. NOTE: this metric was added 2026-06-02 and only appears after the worker image is rebuilt/restarted and at least one pipeline run has executed; until then this reads 'No data'.",
-      "fieldConfig": {
-        "defaults": {
-          "color": {
-            "mode": "palette-classic"
-          },
-          "custom": {
-            "axisCenteredZero": false,
-            "axisColorMode": "text",
-            "axisLabel": "",
-            "axisPlacement": "auto",
-            "barAlignment": 0,
-            "drawStyle": "line",
-            "fillOpacity": 10,
-            "gradientMode": "none",
-            "hideFrom": {
-              "legend": false,
-              "tooltip": false,
-              "viz": false
-            },
-            "lineInterpolation": "smooth",
-            "lineWidth": 2,
-            "pointSize": 5,
-            "scaleDistribution": {
-              "type": "linear"
-            },
-            "showPoints": "auto",
-            "spanNulls": false,
-            "stacking": {
-              "group": "A",
-              "mode": "none"
-            },
-            "thresholdsStyle": {
-              "mode": "off"
-            }
-          },
-          "mappings": [],
-          "thresholds": {
-            "mode": "absolute",
-            "steps": [
-              {
-                "color": "blue",
-                "value": null
-              }
-            ]
-          },
-          "unit": "s"
-        }
-      },
-      "gridPos": {
-        "h": 8,
-        "w": 12,
-        "x": 0,
-        "y": 195
-      },
-      "id": 61,
-      "options": {
-        "legend": {
-          "calcs": ["max", "mean"],
-          "displayMode": "table",
-          "placement": "right",
-          "showLegend": true
-        },
-        "tooltip": {
-          "mode": "multi",
-          "sort": "desc"
-        }
-      },
-      "pluginVersion": "11.0.0",
-      "targets": [
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "local-prometheus"
-          },
-          "expr": "histogram_quantile(0.95, sum by (node, le) (rate(poindexter_pipeline_node_duration_seconds_bucket[$__rate_interval])))",
-          "legendFormat": "{{node}}",
-          "refId": "A"
-        }
-      ],
-      "title": "Per-stage p95 latency",
-      "type": "timeseries"
-    },
-    {
-      "datasource": {
-        "type": "prometheus",
-        "uid": "local-prometheus"
-      },
-      "description": "Node completions per minute split by terminal outcome (ok / halted / timeout / error), from the _count series of the node-duration histogram. A rising 'timeout'/'error' line points at the failing stage; correlate with the p95 panel. Same worker-rebuild dependency as the p95 panel.",
-      "fieldConfig": {
-        "defaults": {
-          "color": {
-            "mode": "palette-classic"
-          },
-          "custom": {
-            "axisCenteredZero": false,
-            "axisColorMode": "text",
-            "axisLabel": "",
-            "axisPlacement": "auto",
-            "barAlignment": 0,
-            "drawStyle": "line",
-            "fillOpacity": 20,
-            "gradientMode": "none",
-            "hideFrom": {
-              "legend": false,
-              "tooltip": false,
-              "viz": false
-            },
-            "lineInterpolation": "smooth",
-            "lineWidth": 2,
-            "pointSize": 5,
-            "scaleDistribution": {
-              "type": "linear"
-            },
-            "showPoints": "auto",
-            "spanNulls": false,
-            "stacking": {
-              "group": "A",
-              "mode": "none"
-            },
-            "thresholdsStyle": {
-              "mode": "off"
-            }
-          },
-          "mappings": [],
-          "thresholds": {
-            "mode": "absolute",
-            "steps": [
-              {
-                "color": "blue",
-                "value": null
-              }
-            ]
-          },
-          "unit": "cpm"
-        }
-      },
-      "gridPos": {
-        "h": 8,
-        "w": 12,
-        "x": 12,
-        "y": 195
-      },
-      "id": 62,
-      "options": {
-        "legend": {
-          "calcs": ["lastNotNull"],
-          "displayMode": "list",
-          "placement": "bottom",
-          "showLegend": true
-        },
-        "tooltip": {
-          "mode": "multi",
-          "sort": "none"
-        }
-      },
-      "pluginVersion": "11.0.0",
-      "targets": [
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "local-prometheus"
-          },
-          "expr": "sum by (outcome) (rate(poindexter_pipeline_node_duration_seconds_count[$__rate_interval])) * 60",
-          "legendFormat": "{{outcome}}",
-          "refId": "A"
-        }
-      ],
-      "title": "Stage completions/min by outcome",
-      "type": "timeseries"
+      "id": 60,
+      "repeat": null
     },
     {
       "id": 74,
       "title": "Recent partial renders (findings)",
       "type": "table",
-      "description": "Most recent partial_render findings \u2014 emitted when some-but-not-all shots rendered successfully. Indicates mid-render failures that still produced an output file.",
+      "description": "Most recent partial_render findings — emitted when some-but-not-all shots rendered successfully. Indicates mid-render failures that still produced an output file.",
       "datasource": {
         "type": "grafana-postgresql-datasource",
         "uid": "local-brain-db"
@@ -4826,7 +3447,7 @@
       "id": 75,
       "title": "Render outcomes by atom (success vs failure)",
       "type": "table",
-      "description": "Per-atom success and failure counts from atom_runs for media.* and qa.audio atoms. Distinguishes which render step is failing most.",
+      "description": "atom_runs statuses are 'ok' / 'halted'. Fixed 2026-07-02: the query counted status='success' (never emitted) so every atom showed 0% success.",
       "datasource": {
         "type": "grafana-postgresql-datasource",
         "uid": "local-brain-db"
@@ -4916,7 +3537,7 @@
           },
           "format": "table",
           "rawQuery": true,
-          "rawSql": "SELECT\n  atom AS \"Atom\",\n  COUNT(*) FILTER (WHERE status = 'success') AS \"Success\",\n  COUNT(*) FILTER (WHERE status != 'success') AS \"Failures\",\n  COUNT(*) AS \"Total\",\n  ROUND(100.0 * COUNT(*) FILTER (WHERE status = 'success') / NULLIF(COUNT(*),0), 1) AS \"Success %\"\nFROM atom_runs\nWHERE atom LIKE 'media.%'\n   OR atom = 'qa.audio'\nGROUP BY atom\nORDER BY atom",
+          "rawSql": "SELECT\n  atom AS \"Atom\",\n  COUNT(*) FILTER (WHERE status = 'ok') AS \"Success\",\n  COUNT(*) FILTER (WHERE status <> 'ok') AS \"Failures\",\n  COUNT(*) AS \"Total\",\n  ROUND(100.0 * COUNT(*) FILTER (WHERE status = 'ok') / NULLIF(COUNT(*),0), 1) AS \"Success %\"\nFROM atom_runs\nWHERE atom LIKE 'media.%'\n   OR atom = 'qa.audio'\nGROUP BY atom ORDER BY atom",
           "refId": "A"
         }
       ]
@@ -4999,7 +3620,8 @@
         "w": 24,
         "x": 0,
         "y": 210
-      }
+      },
+      "panels": []
     },
     {
       "id": 78,
@@ -5066,67 +3688,6 @@
           "format": "table",
           "rawQuery": true,
           "rawSql": "SELECT COUNT(*) AS \"Pending\" FROM social_post_drafts WHERE status = 'pending';",
-          "refId": "A"
-        }
-      ]
-    },
-    {
-      "id": 79,
-      "type": "stat",
-      "title": "Drafts posted (total)",
-      "description": "Social post drafts successfully sent via Postiz",
-      "datasource": {
-        "type": "grafana-postgresql-datasource",
-        "uid": "local-brain-db"
-      },
-      "fieldConfig": {
-        "defaults": {
-          "color": {
-            "mode": "thresholds"
-          },
-          "mappings": [],
-          "thresholds": {
-            "mode": "absolute",
-            "steps": [
-              {
-                "color": "green",
-                "value": null
-              }
-            ]
-          },
-          "unit": "none"
-        },
-        "overrides": []
-      },
-      "gridPos": {
-        "h": 4,
-        "w": 8,
-        "x": 8,
-        "y": 211
-      },
-      "options": {
-        "colorMode": "background",
-        "graphMode": "area",
-        "justifyMode": "center",
-        "orientation": "auto",
-        "reduceOptions": {
-          "calcs": ["lastNotNull"],
-          "fields": "",
-          "values": false
-        },
-        "textMode": "value_and_name",
-        "wideLayout": true
-      },
-      "pluginVersion": "11.0.0",
-      "targets": [
-        {
-          "datasource": {
-            "type": "grafana-postgresql-datasource",
-            "uid": "local-brain-db"
-          },
-          "format": "table",
-          "rawQuery": true,
-          "rawSql": "SELECT COUNT(*) AS \"Posted\" FROM social_post_drafts WHERE status = 'posted';",
           "refId": "A"
         }
       ]
@@ -5201,114 +3762,6 @@
       ]
     },
     {
-      "id": 81,
-      "type": "timeseries",
-      "title": "Social draft activity (Prometheus)",
-      "description": "Draft created/posted/failed per 5m from Prometheus counters",
-      "datasource": {
-        "type": "prometheus",
-        "uid": "prometheus"
-      },
-      "fieldConfig": {
-        "defaults": {
-          "color": {
-            "mode": "palette-classic"
-          },
-          "custom": {
-            "drawStyle": "line",
-            "lineWidth": 1,
-            "fillOpacity": 10,
-            "gradientMode": "none",
-            "spanNulls": false,
-            "stacking": {
-              "mode": "none",
-              "group": "A"
-            },
-            "axisPlacement": "auto",
-            "barAlignment": 0,
-            "pointSize": 5,
-            "scaleDistribution": {
-              "type": "linear"
-            },
-            "showPoints": "auto",
-            "hideFrom": {
-              "legend": false,
-              "tooltip": false,
-              "viz": false
-            },
-            "lineInterpolation": "linear",
-            "thresholdsStyle": {
-              "mode": "off"
-            }
-          },
-          "mappings": [],
-          "thresholds": {
-            "mode": "absolute",
-            "steps": [
-              {
-                "color": "green",
-                "value": null
-              },
-              {
-                "color": "red",
-                "value": 80
-              }
-            ]
-          },
-          "unit": "ops"
-        },
-        "overrides": []
-      },
-      "gridPos": {
-        "h": 6,
-        "w": 24,
-        "x": 0,
-        "y": 215
-      },
-      "options": {
-        "legend": {
-          "calcs": ["last"],
-          "displayMode": "table",
-          "placement": "right",
-          "showLegend": true
-        },
-        "tooltip": {
-          "mode": "single",
-          "sort": "none"
-        }
-      },
-      "pluginVersion": "11.0.0",
-      "targets": [
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "prometheus"
-          },
-          "expr": "increase(poindexter_social_draft_created_total[5m])",
-          "legendFormat": "created ({{platform}})",
-          "refId": "A"
-        },
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "prometheus"
-          },
-          "expr": "increase(poindexter_social_draft_posted_total[5m])",
-          "legendFormat": "posted ({{platform}})",
-          "refId": "B"
-        },
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "prometheus"
-          },
-          "expr": "increase(poindexter_social_draft_failed_total[5m])",
-          "legendFormat": "failed ({{platform}})",
-          "refId": "C"
-        }
-      ]
-    },
-    {
       "id": 82,
       "type": "table",
       "title": "Social drafts — per-post breakdown",
@@ -5330,14 +3783,25 @@
           },
           "thresholds": {
             "mode": "absolute",
-            "steps": [{ "color": "green", "value": null }]
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
           }
         },
         "overrides": [
           {
-            "matcher": { "id": "byName", "options": "status" },
+            "matcher": {
+              "id": "byName",
+              "options": "status"
+            },
             "properties": [
-              { "id": "custom.displayMode", "value": "color-background" },
+              {
+                "id": "custom.displayMode",
+                "value": "color-background"
+              },
               {
                 "id": "mappings",
                 "value": [
@@ -5376,7 +3840,10 @@
             ]
           },
           {
-            "matcher": { "id": "byName", "options": "retry_count" },
+            "matcher": {
+              "id": "byName",
+              "options": "retry_count"
+            },
             "properties": [
               {
                 "id": "custom.displayMode",
@@ -5387,24 +3854,50 @@
                 "value": {
                   "mode": "absolute",
                   "steps": [
-                    { "color": "green", "value": null },
-                    { "color": "orange", "value": 1 },
-                    { "color": "red", "value": 3 }
+                    {
+                      "color": "green",
+                      "value": null
+                    },
+                    {
+                      "color": "orange",
+                      "value": 1
+                    },
+                    {
+                      "color": "red",
+                      "value": 3
+                    }
                   ]
                 }
               }
             ]
           },
           {
-            "matcher": { "id": "byName", "options": "error" },
+            "matcher": {
+              "id": "byName",
+              "options": "error"
+            },
             "properties": [
-              { "id": "custom.width", "value": 240 },
-              { "id": "custom.inspect", "value": true }
+              {
+                "id": "custom.width",
+                "value": 240
+              },
+              {
+                "id": "custom.inspect",
+                "value": true
+              }
             ]
           },
           {
-            "matcher": { "id": "byName", "options": "content" },
-            "properties": [{ "id": "custom.width", "value": 280 }]
+            "matcher": {
+              "id": "byName",
+              "options": "content"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 280
+              }
+            ]
           }
         ]
       },
@@ -5416,8 +3909,16 @@
       },
       "options": {
         "showHeader": true,
-        "sortBy": [{ "displayName": "created_at", "desc": true }],
-        "footer": { "show": false, "reducer": ["sum"] }
+        "sortBy": [
+          {
+            "displayName": "created_at",
+            "desc": true
+          }
+        ],
+        "footer": {
+          "show": false,
+          "reducer": ["sum"]
+        }
       },
       "pluginVersion": "11.0.0",
       "targets": [
@@ -5432,6 +3933,312 @@
           "refId": "A"
         }
       ]
+    },
+    {
+      "id": 100,
+      "type": "row",
+      "collapsed": false,
+      "panels": [],
+      "title": "Dispatch & Rework — is the queue draining?",
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 231
+      }
+    },
+    {
+      "id": 101,
+      "type": "stat",
+      "title": "In-progress stall (min)",
+      "description": "Max minutes since ANY graph-node progress across in_progress tasks (pipeline_tasks.last_progress_at heartbeat). The stuck-flow probe auto-crashes the run at 20m stall — orange here means a kill is imminent. 0 = nothing in progress. This is the signal that made the 2026-07-02 stall-crash-requeue loop (poindexter#807) invisible.",
+      "gridPos": {
+        "h": 4,
+        "w": 6,
+        "x": 0,
+        "y": 232
+      },
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "local-brain-db"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "local-brain-db"
+          },
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT COALESCE(MAX(EXTRACT(EPOCH FROM (now() - last_progress_at)) / 60.0), 0)::float AS \"Stall min\" FROM pipeline_tasks WHERE status = 'in_progress'",
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "orange",
+                "value": 15
+              },
+              {
+                "color": "red",
+                "value": 20
+              }
+            ]
+          },
+          "mappings": []
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "background",
+        "graphMode": "none",
+        "justifyMode": "center",
+        "orientation": "auto",
+        "reduceOptions": {
+          "calcs": ["lastNotNull"],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "value_and_name"
+      }
+    },
+    {
+      "id": 102,
+      "type": "stat",
+      "title": "Auto-crashed runs (24h)",
+      "description": "Flow runs force-CRASHED by brain.prefect_stuck_flow_probe in the last 24h. >0 repeatedly = something stalls mid-graph (GPU-contended vision call, wedged node); see poindexter#807.",
+      "gridPos": {
+        "h": 4,
+        "w": 6,
+        "x": 6,
+        "y": 232
+      },
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "local-brain-db"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "local-brain-db"
+          },
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT COUNT(*)::int AS \"Auto-crashed\" FROM audit_log WHERE event_type = 'probe.prefect_stuck_flow_auto_crashed' AND timestamp > NOW() - INTERVAL '24 hours'",
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "orange",
+                "value": 1
+              },
+              {
+                "color": "red",
+                "value": 3
+              }
+            ]
+          },
+          "mappings": []
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "background",
+        "graphMode": "none",
+        "justifyMode": "center",
+        "orientation": "auto",
+        "reduceOptions": {
+          "calcs": ["lastNotNull"],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "value_and_name"
+      }
+    },
+    {
+      "id": 103,
+      "type": "stat",
+      "title": "Queue-backlog detections (24h)",
+      "description": "probe.prefect_queue_backlog_detected events: >3 overdue SCHEDULED runs while the slot-holder is not progressing. Persistent non-zero = the queue is not draining.",
+      "gridPos": {
+        "h": 4,
+        "w": 6,
+        "x": 12,
+        "y": 232
+      },
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "local-brain-db"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "local-brain-db"
+          },
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT COUNT(*)::int AS \"Backlog hits\" FROM audit_log WHERE event_type = 'probe.prefect_queue_backlog_detected' AND timestamp > NOW() - INTERVAL '24 hours'",
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "yellow",
+                "value": 5
+              },
+              {
+                "color": "orange",
+                "value": 20
+              }
+            ]
+          },
+          "mappings": []
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "background",
+        "graphMode": "none",
+        "justifyMode": "center",
+        "orientation": "auto",
+        "reduceOptions": {
+          "calcs": ["lastNotNull"],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "value_and_name"
+      }
+    },
+    {
+      "id": 104,
+      "type": "stat",
+      "title": "Tasks re-run >1x (24h)",
+      "description": "Tasks whose graph executed under more than one pipeline run in 24h — rework burn (rejected-task regens, crash-requeue loops). Each extra run is a full writer+images+QA pass of GPU time.",
+      "gridPos": {
+        "h": 4,
+        "w": 6,
+        "x": 18,
+        "y": 232
+      },
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "local-brain-db"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "local-brain-db"
+          },
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT COUNT(*)::int AS \"Reworked tasks\" FROM (SELECT task_id FROM atom_runs WHERE created_at > NOW() - INTERVAL '24 hours' GROUP BY task_id HAVING COUNT(DISTINCT run_id) > 1) t",
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "orange",
+                "value": 1
+              },
+              {
+                "color": "red",
+                "value": 3
+              }
+            ]
+          },
+          "mappings": []
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "background",
+        "graphMode": "none",
+        "justifyMode": "center",
+        "orientation": "auto",
+        "reduceOptions": {
+          "calcs": ["lastNotNull"],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "value_and_name"
+      }
+    },
+    {
+      "id": 105,
+      "type": "table",
+      "title": "Rework — tasks with multiple pipeline runs (7d)",
+      "description": "Every extra run of the same task is a repeated full pipeline pass. Expected source: operator rejects that requeue for a QA-feedback regen (by design, bounded) — anything beyond 2-3 runs or without a reject is a crash-requeue loop (poindexter#807).",
+      "gridPos": {
+        "h": 8,
+        "w": 24,
+        "x": 0,
+        "y": 236
+      },
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "local-brain-db"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "local-brain-db"
+          },
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT ar.task_id::text AS task_id, LEFT(pt.topic, 60) AS topic, pt.status, COUNT(DISTINCT ar.run_id)::int AS runs, MIN(ar.created_at) AS first_run, MAX(ar.created_at) AS last_run FROM atom_runs ar LEFT JOIN pipeline_tasks pt ON pt.task_id = ar.task_id WHERE ar.created_at > NOW() - INTERVAL '7 days' GROUP BY 1, 2, 3 HAVING COUNT(DISTINCT ar.run_id) > 1 ORDER BY runs DESC, last_run DESC LIMIT 25",
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "filterable": true
+          }
+        },
+        "overrides": []
+      },
+      "options": {}
     }
   ],
   "refresh": "30s",
@@ -5450,5 +4257,5 @@
   "uid": "pipeline-merged",
   "version": 2,
   "weekStart": "",
-  "description": "Everything pipeline-shaped: approval queue, live operations, QA decisions, content quality. Replaces approval-queue / pipeline-operations / qa-observability / quality-content as separate dashboards."
+  "description": "CHARTER: diagnose the content pipeline — where tasks are, why they failed or were rejected, and what media/approvals are waiting. Answers 'why is nothing publishing?'. Everything pipeline-shaped: approval queue, live operations, QA decisions, content quality. Replaces approval-queue / pipeline-operations / qa-observability / quality-content as separate dashboards."
 }

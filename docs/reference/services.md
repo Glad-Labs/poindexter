@@ -185,11 +185,11 @@ A catalog of every service, atom, and stage in `src/cofounder_agent/services/` a
 | `topic_dedup.py` | Topic deduplication — detect duplicate candidates against the live corpus. |
 | `topic_dedup_guard.py` | Pre-enqueue semantic dedup guard for manually-injected topics. |
 | `topic_dedup_semantic.py` | Semantic topic deduplication using sentence embeddings (#201). |
-| `topic_discovery.py` | Topic Discovery — autonomous trend scraping and topic generation. |
 | `topic_length.py` | Shared target-length picker (#542). |
 | `topic_pool.py` | topic_pool — data access for the niche-tagged candidate pool. |
 | `topic_proposal_service.py` | Topic proposal service — manual topic injection + queue-cap helpers (#146). |
 | `topic_ranking.py` | Topic candidate ranking — goal vectors + hybrid embed/LLM scoring + decay rerank. |
+| `topic_sanity.py` | Deterministic topic-sanity gate — blocks contentless topics before they |
 | `traces_read.py` | Langfuse trace proxy read-service for the operator console. |
 | `tts_service.py` | Podcast TTS dispatcher — synthesizes speech via Speaches. |
 | `url_scraper.py` | URL scraper — extract title + content from any URL for topic seeding (#230). |

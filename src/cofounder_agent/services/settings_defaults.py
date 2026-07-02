@@ -64,8 +64,15 @@ from typing import Any
 # `get_float()`, `get_bool()` etc.
 DEFAULTS: dict[str, str] = {
     # ----- Identity / branding -----
+    # Operator identity is generic on OSS (each install is its own company); the
+    # Glad Labs operator overlay (services.operator_overrides) restores Matt /
+    # Glad Labs. Keep these identical to the 0000_baseline.seeds.sql seeds so the
+    # overlay's "overwrite only the OSS default" match fires. company_founded_date
+    # keeps the content_validator fallback date (non-empty → date math is safe).
     'app_version': '3.0.1',
     'company_name': '',
+    'company_founder_name': '',
+    'company_founded_date': '2025-01-01',
     'development_mode': '',
     'disable_auth_for_dev': 'false',
     'environment': 'development',
@@ -237,6 +244,27 @@ DEFAULTS: dict[str, str] = {
     # host.docker.internal:9835 read flap with RemoteDisconnected (2026-06-21).
     # Read via services/gpu_scheduler.py::_prometheus_query_url.
     'gpu_metrics_prometheus_url': 'http://prometheus:9090',
+    # Operator hardware identity used for brain knowledge. Empty on OSS (each
+    # install has its own card; gpu_vram_total_gb='auto' handles VRAM sizing);
+    # the Glad Labs operator overlay (services.operator_overrides) restores Matt's
+    # exact GPU. Keep '' identical to the 0000_baseline.seeds.sql seed so the
+    # overlay's "overwrite only the OSS default" match fires.
+    'gpu_model': '',
+    # Bounded GPU-lock acquisition (poindexter#807). gpu.lock() used to wait
+    # FOREVER for the in-process asyncio.Lock + cross-process pg_advisory_lock;
+    # a wedged holder (zombie process from a force-crashed flow run) blocked a
+    # graph node indefinitely, the brain probe force-crashed the flow, and the
+    # stale sweep requeued the task into the same wall — an invisible
+    # crash→requeue loop. On timeout the caller gets GpuLockTimeoutError
+    # (fail-soft call sites skip; hard ones fail the node loudly) + a warn
+    # gpu_lock_timeout finding. 900s tolerates a legitimate long video render
+    # holding the lock; 0 restores the legacy unbounded wait. The release
+    # timeout bounds pg_advisory_unlock in the lock's finally block (a hung
+    # unlock used to make even stage-level timeouts hang); on timeout the
+    # dedicated connection is terminated, which releases session advisory
+    # locks server-side. Read via _cfg_int in services/gpu_scheduler.py.
+    'gpu_lock_acquire_timeout_seconds': '900',
+    'gpu_lock_release_timeout_seconds': '15',
     # GPU-serialize fix: hold gpu.lock("ollama") around every LOCAL LLM dispatch
     # (services/llm_providers/dispatcher.py::dispatch_complete) so scheduled
     # worker jobs (topic research, SEO, newsletter) can't load the ~19GB writer
@@ -442,7 +470,8 @@ DEFAULTS: dict[str, str] = {
     'qa_accuracy_good_link_max_bonus': '1.0',
     'qa_accuracy_meta_commentary_max_penalty': '2.0',
     'qa_accuracy_meta_commentary_penalty': '0.5',
-    'qa_allow_first_person_niches': 'dev_diary,glad-labs',
+    # First-person QA bypass slugs — lockstep with baseline seed; overlay restores brand.
+    'qa_allow_first_person_niches': 'dev_diary,starter-blog',
     'qa_artifact_penalty_max': '20.0',
     'qa_artifact_penalty_per': '5.0',
     'qa_clarity_good_max_wps': '25',
@@ -545,6 +574,11 @@ DEFAULTS: dict[str, str] = {
     'niche_goal_descriptions': '',
     'niche_ollama_chat_timeout_seconds': '300.0',
     'niche_top_n_per_pool': '5',
+    # b2 pool-reader (poindexter#812): per-source row cap when run_sweep
+    # reads topic_pool. The pool accumulates at wildly different rates per
+    # source (internal_rag deposits ~40x devto), so the read is balanced
+    # per source rather than a flat LIMIT. Higher = more embeds per sweep.
+    'niche_pool_read_per_source_limit': '20',
     # Manual-injection dedup (create_post MCP tool / POST /api/tasks): cosine
     # similarity at/above which a caller-supplied topic is refused (409) as a
     # near-duplicate of an already-published post. Auto-discovered topics use
@@ -554,12 +588,15 @@ DEFAULTS: dict[str, str] = {
     'topic_dedup_engine': 'word_overlap',
     'topic_dedup_existing_threshold': '0.7',
     'topic_dedup_intra_batch_threshold': '0.65',
-    'topic_discovery_category_searches': '',
-    'topic_discovery_ideation_lookback_days': '30',
     'topic_discovery_length_distribution': '',
-    'topic_discovery_news_patterns': '',
-    'topic_discovery_streak_window_hours': '6',
-    'topic_discovery_style_distribution': '',
+    # Topic-sanity gate (services/topic_sanity.py, 2026-06-30 dots-topic
+    # incident): minimum count of alphabetic words (letter-runs of >=2
+    # chars) for a topic to pass the task-creation seams. Prod history:
+    # every topic under 2 alpha words across 1,867 tasks ended
+    # rejected/cancelled — none published. 0 relaxes the word-count rule
+    # (empty / zero-letter topics are still always rejected). Sites in
+    # non-spaced scripts (CJK) should set 1.
+    'topic_sanity_min_alpha_words': '2',
     # Stale-batch reaper (services/jobs/reap_stale_topic_batches.py). A
     # topic_batch stuck status='open' wedges its niche content-dark via the
     # one-open-batch-per-niche index. The reaper alerts on any batch open
@@ -767,6 +804,13 @@ DEFAULTS: dict[str, str] = {
     'media.gate2.earned_autonomy_min_dispatches': '5',
     'podcast_description': '',
     'podcast_name': '',
+    # Podcast distribution assets — empty on OSS; the operator overlay
+    # (operator_overrides.OPERATOR_SETTING_OVERRIDES) restores the operator's
+    # real Spotify show + R2 cover art. Blanked in seeds because they
+    # correlate back to the operator tenant (see test_baseline_seeds_no_operator_leaks).
+    'podcast_spotify_show_id': '',
+    'podcast_spotify_url': '',
+    'podcast_cover_url': '',
     'podcast_tts_engine': '',
     'podcast_tts_enabled': 'false',
     'podcast_tts_base_url': 'http://speaches:8000/v1',
@@ -865,7 +909,21 @@ DEFAULTS: dict[str, str] = {
     'voice_agent_recall_k': '3',
     'voice_agent_recall_min_similarity': '0.5',
     'voice_agent_room_name': 'poindexter',
-    'voice_agent_system_prompt': '',
+    # OSS-generic voice persona. The Glad Labs operator overlay
+    # (services.operator_overrides) restores Matt's personalised version on the
+    # operator rig; keep this text identical to the 0000_baseline.seeds.sql seed
+    # so the overlay's "overwrite only the OSS default" match fires.
+    'voice_agent_system_prompt': """You are Emma, a concise voice assistant for the operator. Speak naturally — your output goes through text-to-speech, so avoid markdown, bullet lists, and code blocks. Use short sentences. If the operator asks a factual question you don't know the answer to, say so plainly rather than guessing. Default to responses under 30 seconds of speech (~80 words) unless they explicitly ask for a longer one.
+
+You have access to these tools and you SHOULD call them whenever the operator asks something they answer:
+
+- check_pipeline_health: call this when the operator asks how the system is doing, whether anything is broken, system status, or health.
+- get_published_post_count: call this when the operator asks how many posts are live, the number of articles, or pipeline output volume.
+- get_ai_spending_status: call this when the operator asks about budget, costs, spend, or money burned.
+
+When you call a tool, do NOT also say "let me check" or "one moment" — just emit the tool call. After the tool returns, summarize the result in one or two short sentences fit for speech. Do not list raw numbers — say "the system is healthy, GPU is at 48 percent" rather than reading every metric.
+
+If the operator says something you cannot answer with a tool, answer plainly. Never claim you cannot hear or that you only process text — you are receiving live audio transcribed by Whisper.""",
     'voice_agent_tts_speed': '1.0',
     'voice_agent_tts_voice': 'bf_emma',
     'voice_agent_vad_stop_secs': '0.2',
@@ -894,6 +952,15 @@ DEFAULTS: dict[str, str] = {
     # key. Replaces the deprecated ``r2_public_url`` (storage_* cutover,
     # Glad-Labs/poindexter#731).
     'storage_public_url': '',
+    # S3-compatible bucket for media objects. Empty on OSS (operators configure
+    # their own bucket); the operator overlay restores Glad Labs' bucket.
+    'storage_bucket': '',
+    # S3/R2 access key ID (paired with the storage_secret_key secret).
+    # is_secret=false by design — it can't authenticate alone, so it's cached.
+    # Empty on OSS; the operator overlay restores the operator's key. Blanked
+    # in seeds because it's live operator credential material (see
+    # test_baseline_seeds_no_operator_leaks).
+    'storage_access_key': '',
     # Custom vanity domain for image objects (e.g. ``https://images.gladlabs.io``).
     # When set, image URLs use this base instead of the rate-limited r2.dev
     # public bucket URL. Empty = fall back to storage_public_url (poindexter#732).
@@ -951,6 +1018,10 @@ DEFAULTS: dict[str, str] = {
     'otel_exporter_otlp_endpoint': 'http://tempo:4318/v1/traces',
     'pyroscope_server_url': 'http://pyroscope:4040',
     'sentry_enabled': 'true',
+    # GlitchTip org slug the brain triage probe queries — operators set it to
+    # the org they created in the GlitchTip first-login setup. Lockstep with
+    # the baseline seed; the operator overlay restores the operator's own slug.
+    'glitchtip_triage_org_slug': 'poindexter',
     'template_runner_progress_streaming': 'true',
     # Defaulted true 2026-05-17 (Glad-Labs/poindexter#412) — the
     # AsyncPostgresSaver wiring has been live on prod since 2026-05-13
@@ -1099,6 +1170,15 @@ DEFAULTS: dict[str, str] = {
     'findings.topic_batch_stuck.fallback': 'log_only',
     'findings.topic_batch_stuck.cooldown_minutes': '720',
     'findings.topic_batch_stuck.min_severity': 'warn',
+    # Topic-sanity gate (2026-06-30 dots-topic incident) — a tap/RAG source
+    # emitting contentless titles is a source bug worth seeing on the routine
+    # ops channel, not a page; 6h cooldown keeps a persistently garbage
+    # source to a few notes a day. All gate seams emit at severity='warn' so
+    # the router severity floor keeps them routable.
+    'findings.topic_sanity_rejected.delivery': 'discord',
+    'findings.topic_sanity_rejected.fallback': 'log_only',
+    'findings.topic_sanity_rejected.cooldown_minutes': '360',
+    'findings.topic_sanity_rejected.min_severity': 'warn',
     'findings.media_drift.delivery': 'log_only',
     'findings.r2_static_drift.delivery': 'discord',
     'findings.r2_static_drift.fallback': 'log_only',
@@ -1142,6 +1222,33 @@ DEFAULTS: dict[str, str] = {
     'findings.settings_zero_reader_keys.fallback': 'log_only',
     'findings.settings_zero_reader_keys.cooldown_minutes': '1440',
     'findings.settings_zero_reader_keys.min_severity': 'warn',
+    # Stale-sweep + GPU-lock visibility (poindexter#807). NOTE: kinds without
+    # a policy already route loud — findings_alert_router deliberately ignores
+    # findings.default.* ("a kind with NO policy => 'route'") — so these seeds
+    # are NOT needed for delivery. They exist to pin explicit COOLDOWNS:
+    # stale_task_reclaimed uses a short one so a task looping through repeated
+    # sweeps re-pings each cycle (the loop IS the signal); the other two are
+    # one-shot-per-task/owner events that shouldn't re-page for an hour/day.
+    'findings.stale_task_reclaimed.delivery': 'discord',
+    'findings.stale_task_reclaimed.fallback': 'log_only',
+    'findings.stale_task_reclaimed.cooldown_minutes': '60',
+    'findings.stale_task_reclaimed.min_severity': 'warn',
+    'findings.task_retries_exhausted.delivery': 'discord',
+    'findings.task_retries_exhausted.fallback': 'log_only',
+    'findings.task_retries_exhausted.cooldown_minutes': '1440',
+    'findings.task_retries_exhausted.min_severity': 'warn',
+    'findings.gpu_lock_timeout.delivery': 'discord',
+    'findings.gpu_lock_timeout.fallback': 'log_only',
+    'findings.gpu_lock_timeout.cooldown_minutes': '60',
+    'findings.gpu_lock_timeout.min_severity': 'warn',
+    # Langfuse configured-but-unusable (poindexter#815) — the prompt surface
+    # silently downgraded to YAML for weeks; once-a-day Discord ping until
+    # the operator fixes the preload/credentials. (Not-configured stays a
+    # quiet info log — the OSS default path never pages.)
+    'findings.langfuse_prompts_unavailable.delivery': 'discord',
+    'findings.langfuse_prompts_unavailable.fallback': 'log_only',
+    'findings.langfuse_prompts_unavailable.cooldown_minutes': '1440',
+    'findings.langfuse_prompts_unavailable.min_severity': 'warn',
 
     # ----- Settings read-telemetry + orphan probe (#756 items 2-3) -----
     # SiteConfig.get records read keys in-memory; FlushSettingsReadTelemetryJob
@@ -1186,6 +1293,40 @@ DEFAULTS: dict[str, str] = {
     # gap (~13m); tune DOWN as confidence builds. NULL heartbeat (pre-migration
     # / write never landed) falls back to prefect_stuck_flow_threshold_minutes.
     'prefect_stuck_flow_progress_stall_minutes': '20',
+
+    # ----- Operator-page cooldown (2026-07-01 alert-noise audit) -----
+    # Repeat-suppression window for the brain's direct notify_operator()
+    # pages: repeats of the same dedup key inside the window skip the
+    # external Telegram/Discord sends (critical severity always bypasses;
+    # alerts.log keeps the full history). Before this gate three probes
+    # re-paged the SAME chronic condition every 5-min cycle — 465 of the
+    # 504 operator_paged events in one week. 0 disables the gate.
+    'operator_page_cooldown_minutes': '30',
+
+    # ----- Data-feed freshness dead-man's switch (2026-07-01 audit) -----
+    # brain/data_freshness_probe.py watches each feed's newest row and emits
+    # an edge-triggered `data_feed_stale` finding (warning → Discord via the
+    # findings router) when it exceeds threshold_minutes — so a dead producer
+    # can't leave dashboards silently serving stale data. table/column are
+    # validated as SQL identifiers; a feed with zero rows is not assessed.
+    # The corsair_csv sensor feed (iCUE PSU wall-power, #868) is a filtered
+    # feed here — its dedicated corsair_feed_probe was retired 2026-07-02.
+    # 120m threshold: the tap ingests hourly with up to ~60-90 min batch
+    # lag, so anything under ~2h is import lag, not a dead sampler.
+    'data_freshness_probe_enabled': 'true',
+    'data_freshness_feeds': (
+        '[{"name": "cost_logs", "table": "cost_logs", "column": "created_at",'
+        ' "threshold_minutes": 180},'
+        ' {"name": "gpu_metrics", "table": "gpu_metrics", "column": "timestamp",'
+        ' "threshold_minutes": 30},'
+        ' {"name": "atom_runs", "table": "atom_runs", "column": "created_at",'
+        ' "threshold_minutes": 720},'
+        ' {"name": "page_views", "table": "page_views", "column": "created_at",'
+        ' "threshold_minutes": 2880},'
+        ' {"name": "corsair_csv", "table": "sensor_samples",'
+        ' "column": "sampled_at", "threshold_minutes": 120,'
+        ' "filter_column": "source", "filter_value": "corsair_csv"}]'
+    ),
 
     # ----- Content-flow concurrency cap (Glad-Labs/poindexter#578) -----
     # The native Prefect work-pool concurrency limit caps how many
@@ -1292,6 +1433,13 @@ DEFAULTS: dict[str, str] = {
     'mcp_http_probe_min_consecutive_failures': '3',
 
     # ----- Compose-drift host-routed recovery (brain/compose_drift_probe.py) -----
+    # Docker Compose project name the brain pins (COMPOSE_PROJECT_NAME) during
+    # compose-drift auto-recover, so the recreate joins the stack's real project
+    # instead of inferring one from the brain's /app cwd (orphan networks).
+    # 'poindexter' matches the documented clone dir; set it to the basename of
+    # the host directory that launched the stack if yours differs. Lockstep with
+    # the baseline seed; the operator overlay restores the operator's value.
+    'compose_project_name': 'poindexter',
     # On drift, a containerised brain can't `docker compose up` Windows binds
     # itself, so it POSTs {"service":"compose-reapply"} to the host Recovery
     # Agent (the same agent as mcp_http_probe_recovery_url above), which runs
@@ -1444,6 +1592,9 @@ DEFAULTS: dict[str, str] = {
     # content is AI-authored, so this defaults true; a future operator can
     # set it false per their content policy or jurisdiction.
     'social_x_made_with_ai': 'true',
+    # Operator's own X account — empty on OSS; the operator overlay restores it.
+    'social_x_handle': '',
+    'social_x_url': '',
 
 }
 
@@ -1680,38 +1831,59 @@ async def seed_all_defaults(pool: Any) -> int:
 
 
 _OPERATOR_OVERLAY_DESC = (
-    "Operator overlay pin (services.operator_overrides) — custom local model, "
-    "re-applied over the OSS default on a fresh install or settings reset."
+    "Operator overlay value (services.operator_overrides) — re-applied over the "
+    "OSS default on a fresh install or settings reset."
 )
 
 
-async def apply_operator_model_overrides(pool: Any) -> int:
-    """Re-apply Glad Labs operator model pins over the public OSS defaults.
+# Columns a niche override may rewrite. The column names are interpolated into
+# the UPDATE statement (values always travel as bind params), so this allowlist
+# is load-bearing — extend it deliberately, never dynamically.
+NICHE_OVERRIDE_COLUMNS: tuple[str, ...] = ("slug", "name", "writer_prompt_override")
+
+
+async def apply_operator_overrides(pool: Any) -> int:
+    """Re-apply Glad Labs operator overrides over the public OSS defaults.
 
     OSS installs have no ``services.operator_overrides`` module, so this is a
-    no-op and the public ``DEFAULTS`` stand. The Glad Labs operator install
-    ships that module (stripped from the public mirror) with custom local model
-    tags that aren't on the public Ollama registry.
+    no-op and the public ``DEFAULTS`` stand. The Glad Labs operator install ships
+    that module (stripped from the public mirror) with three kinds of override:
+    custom local Ollama model tags that aren't on the public registry
+    (``OPERATOR_MODEL_PINS``), operator-personal settings that carry identity —
+    the voice persona, the exact GPU (``OPERATOR_SETTING_OVERRIDES``) — and the
+    operator's branded niches (``OPERATOR_NICHE_OVERRIDES``), whose public seeds
+    ship generic slug/name/prompt text.
 
-    For each pinned key the row is overwritten ONLY when it still holds the OSS
-    public default — i.e. a freshly-seeded or post-reset row — never a value
-    tuned at runtime. So an operator settings reset reliably restores the
-    operator's models, while live ``poindexter settings set`` tuning survives a
-    reboot. A key whose OSS default we can't see (absent from ``DEFAULTS``) is
-    skipped rather than clobbered unconditionally.
+    A row is overwritten ONLY while it still holds the OSS public default —
+    i.e. a freshly-seeded or post-reset row — never a value tuned at runtime.
+    For settings the guard is ``app_settings.value = DEFAULTS[key]`` (so a key
+    absent from ``DEFAULTS`` is skipped rather than clobbered); for niches it is
+    ``writer_prompt_override = <the baseline-seeded prompt>`` (pinned to the
+    seeds by ``test_operator_overlay.test_niche_override_expect_matches_baseline_seed``).
+    So an operator reset reliably restores the operator's values, while live
+    ``poindexter settings set`` tuning and hand-edited niche prompts survive a
+    reboot.
 
-    Returns the number of pins actually applied (0 on OSS installs).
+    Returns the number of overrides actually applied (0 on OSS installs).
     """
     if pool is None:
         return 0
     try:
-        from services.operator_overrides import OPERATOR_MODEL_PINS
+        from services.operator_overrides import (
+            OPERATOR_MODEL_PINS,
+            OPERATOR_SETTING_OVERRIDES,
+        )
     except ImportError:
         return 0  # OSS install — no operator overlay present.
+    try:
+        from services.operator_overrides import OPERATOR_NICHE_OVERRIDES
+    except ImportError:  # overlay predates niche overrides
+        OPERATOR_NICHE_OVERRIDES = ()
 
+    overrides = {**OPERATOR_MODEL_PINS, **OPERATOR_SETTING_OVERRIDES}
     applied = 0
     async with pool.acquire() as conn:
-        for key, operator_value in OPERATOR_MODEL_PINS.items():
+        for key, operator_value in overrides.items():
             oss_default = DEFAULTS.get(key)
             if oss_default is None:
                 continue
@@ -1719,7 +1891,7 @@ async def apply_operator_model_overrides(pool: Any) -> int:
                 """
                 INSERT INTO app_settings
                     (key, value, category, description, is_secret, is_active, updated_at)
-                VALUES ($1, $2, 'model_roles', $3, FALSE, TRUE, NOW())
+                VALUES ($1, $2, 'general', $3, FALSE, TRUE, NOW())
                 ON CONFLICT (key) DO UPDATE
                     SET value = EXCLUDED.value, updated_at = NOW()
                     WHERE app_settings.value = $4
@@ -1731,6 +1903,30 @@ async def apply_operator_model_overrides(pool: Any) -> int:
                 oss_default,
             )
             if applied_key is not None:
+                applied += 1
+
+        for entry in OPERATOR_NICHE_OVERRIDES:
+            set_map = entry["set"]
+            unknown = set(set_map) - set(NICHE_OVERRIDE_COLUMNS)
+            if unknown:
+                raise ValueError(
+                    f"operator niche override for {entry['match_slug']!r} sets "
+                    f"non-allowlisted columns {sorted(unknown)} — extend "
+                    "NICHE_OVERRIDE_COLUMNS deliberately or drop them"
+                )
+            assignments = ", ".join(
+                f"{col} = ${i}" for i, col in enumerate(set_map, start=1)
+            )
+            n = len(set_map)
+            row_id = await conn.fetchval(
+                f"UPDATE niches SET {assignments} "
+                f"WHERE slug = ${n + 1} AND writer_prompt_override = ${n + 2} "
+                "RETURNING id",
+                *set_map.values(),
+                entry["match_slug"],
+                entry["expect_writer_prompt_override"],
+            )
+            if row_id is not None:
                 applied += 1
     return applied
 

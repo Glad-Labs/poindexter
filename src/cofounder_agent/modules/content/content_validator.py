@@ -30,7 +30,7 @@ if TYPE_CHECKING:
 # setter are DELETED. injection is now mandatory — the public entry points
 # (``validate_content`` / ``_check_code_block_density`` / ``verify_content_urls``)
 # all accept a ``site_config`` param and callers thread the run-bound instance.
-# Seam 1 Wave 3f (#667): the import-time ``GLAD_LABS_FACTS = _get_company_facts()``
+# Seam 1 Wave 3f (#667): the import-time ``COMPANY_FACTS = _get_company_facts()``
 # call below now returns ``{}`` when no site_config is available (instead of
 # building a bare SiteConfig()); the pipeline always threads a real instance.
 # ``content_validator`` is therefore removed from ``di_wiring.WIRED_MODULES``.
@@ -106,7 +106,7 @@ def _get_company_facts(site_config: Any = None) -> dict:
     """Load company facts from DB (site_config) with env fallback.
 
     Seam 1 Wave 3f (#667): SiteConfig() fallback removed. When called at
-    import time (``GLAD_LABS_FACTS = _get_company_facts()`` below) without
+    import time (``COMPANY_FACTS = _get_company_facts()`` below) without
     a site_config, returns an empty dict — the facts will be populated when
     the pipeline calls validate_content with the run-bound instance.
     """
@@ -128,8 +128,10 @@ def _get_company_facts(site_config: Any = None) -> dict:
 
 # Loaded at module import time — returns {} when no site_config available;
 # real values are populated per-call via validate_content(site_config=...).
-GLAD_LABS_FACTS = _get_company_facts()
-_COMPANY_NAME = GLAD_LABS_FACTS.get("company_name", "My Company")
+COMPANY_FACTS = _get_company_facts()
+_COMPANY_NAME = COMPANY_FACTS.get("company_name", "My Company")
+# Back-compat alias for the pre-2026-07 operator-flavored name.
+GLAD_LABS_FACTS = COMPANY_FACTS
 
 # People names that should NEVER appear (fabricated by LLMs)
 FAKE_NAME_PATTERNS = [
@@ -148,13 +150,15 @@ FAKE_STAT_PATTERNS = [
 
 # Impossible claims about the company (uses configurable company name)
 _CN = re.escape(_COMPANY_NAME)
-GLAD_LABS_IMPOSSIBLE = [
+COMPANY_IMPOSSIBLE = [
     rf"(?:{_CN}|our|we)\s+(?:has|have)\s+(?:been|spent)\s+(?:\w+\s+)*(?:years?|decade)",
     rf"(?:{_CN}|our)\s+(?:team|staff|employees|engineers|developers)\s+of\s+\d{{2,}}",
     rf"(?:{_CN}|our)\s+(?:clients?|customers?|users?)\s+(?:include|such as|like)\s+[A-Z]",
     rf"(?:{_CN}|we)\s+(?:processed|handled|served|generated)\s+(?:\d+\s*(?:million|billion|thousand))",
     rf"(?:{_CN}|our)\s+(?:revenue|profit|valuation|funding)",
 ]
+# Back-compat alias for the pre-2026-07 operator-flavored name.
+GLAD_LABS_IMPOSSIBLE = COMPANY_IMPOSSIBLE
 
 # Fabricated quote patterns
 FAKE_QUOTE_PATTERNS = [
@@ -607,7 +611,7 @@ _LLM_TELL_RE = re.compile(
 class ValidationIssue:
     """A single quality issue found in the content."""
     severity: str  # "critical", "warning"
-    category: str  # "fake_person", "fake_stat", "glad_labs_claim", "fake_quote"
+    category: str  # "fake_person", "fake_stat", "company_claim", "fake_quote"
     description: str
     matched_text: str
     line_number: int = 0
@@ -717,6 +721,222 @@ def detect_prompt_leak(text: str) -> list[str]:
         return []
     low = text.lower()
     return [m for m in _PROMPT_LEAK_MARKERS if m in low]
+
+
+# Instruction SHAPES for paraphrased echo. The exact-marker list above misses
+# a producer that restates its instructions in its own words — the 2026-07-01
+# regression (tasks e46b449c / 9921678f): gemma opened the article with
+# "Expand a draft from ~416 words (actually the provided \"Draft\" is more
+# like 250-300 words...) to closer to 651 words. Genuine added substance...",
+# no exact marker matched, and the drafts sailed through qa.programmatic to
+# the approval queue at 82-85. These regexes match the STRUCTURE of the
+# expand/revise instructions rather than their wording. Each alone is weaker
+# than an exact marker (an AI-writing article could use one incidentally), so
+# the rule requires >=2 DISTINCT shapes before flagging — two prompt
+# imperatives co-occurring in finished prose is not a thing.
+_PROMPT_ECHO_PARAPHRASE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    # {0,3} adjective tolerance: task ecaf0c01 opened "Expand a 323-word
+    # draft to approximately 1057 words."
+    ("expand-draft", re.compile(
+        r"\bexpand (?:a|an|the|this) (?:[\w~-]+ ){0,3}draft\b", re.IGNORECASE,
+    )),
+    ("word-target", re.compile(
+        r"\bto (?:approximately|closer to|about|around) ~?\d[\d,]* words\b",
+        re.IGNORECASE,
+    )),
+    ("no-padding", re.compile(
+        r"\b(?:do not|don'?t) pad\b|\bno padding\b", re.IGNORECASE,
+    )),
+    ("no-preamble", re.compile(r"\bno preamble\b", re.IGNORECASE)),
+    ("preserve-facts", re.compile(
+        r"\bpreserve (?:all|every|existing) (?:facts|headings|links)\b",
+        re.IGNORECASE,
+    )),
+    ("genuine-substance", re.compile(
+        r"\bgenuine (?:added )?substance\b", re.IGNORECASE,
+    )),
+    ("end-complete-sentence", re.compile(
+        r"\bend(?:ing)? on a complete sentence\b", re.IGNORECASE,
+    )),
+    ("prompt-meta", re.compile(
+        r"\bthe prompt (?:asks|says|provided)\b", re.IGNORECASE,
+    )),
+    ("word-count-check", re.compile(r"\bcheck word count\b", re.IGNORECASE)),
+)
+
+
+def detect_prompt_echo_paraphrase(text: str) -> list[str]:
+    """Return the names of paraphrased instruction SHAPES present in ``text``.
+
+    Complements :func:`detect_prompt_leak` (exact phrases) with structural
+    matches that survive the model rewording its instructions. The caller
+    flags only at >=2 distinct shapes — a single hit can occur incidentally
+    in real prose about AI writing, two co-occurring cannot. Pair with
+    ``_strip_code_spans`` for the same code-fence exemption.
+    """
+    if not text:
+        return []
+    return [name for name, rx in _PROMPT_ECHO_PARAPHRASE_PATTERNS if rx.search(text)]
+
+
+# Planning-dump preamble detection. The residual gap after the exact markers
+# and the paraphrase shapes above: a draft that OPENS with the writer's
+# planning/outline dump but contains NO instruction lines at all. The
+# 2026-07-01 task e46b449c persisted exactly that — "*   Topic: Ellipses...",
+# "*   Source Material provided:", an inventory of source bullets, then the
+# article fused mid-line onto the last bullet — with 0 exact markers, 0
+# paraphrase shapes, and only 1 leaked_planning_scaffold tell (below its >=2
+# bar), so every leak rule stayed silent and it reached awaiting_approval at
+# quality 85 (the LLM critic anchored on the title and passed it too).
+#
+# Detection here is STRUCTURAL, not vocabulary-first: a finished article never
+# opens with a wall of outline bullets, so the signature is bullet dominance
+# of the pre-heading OPENING plus at least two planning-vocabulary families
+# inside that opening. Scoping the vocabulary to the opening bullet block is
+# what keeps prose mentions safe — an article ABOUT writing can discuss "word
+# count" mid-paragraph without ever matching, because vocabulary alone never
+# fires without the structure.
+_PLANNING_BULLET_LINE_RE = re.compile(r"^[ \t]*(?:[*+\-]|\d+[.)])[ \t]+\S")
+
+# First Markdown heading, whether line-anchored or glued mid-line onto the
+# preceding text ("...Plain language.# Addressing Hallucinations") — the
+# writer fuses the article start onto its last planning bullet. Mirror of
+# content_normalize_draft._FIRST_HEADING_RE (strip there, detect here — the
+# same duplication precedent as _CODE_SPAN_RE_FOR_VALIDATOR, because the
+# validator must stay light and not import from atoms).
+_FIRST_HEADING_RE_FOR_VALIDATOR = re.compile(
+    r"(?:^|(?<=[^\n#]))(#{1,6}[ \t]+\S)", re.MULTILINE,
+)
+
+# Vocabulary FAMILIES that mark an opening bullet block as writer planning.
+# Each family counts once; the detector needs >=2 distinct families so a
+# single incidental phrase can never fire the rule on its own.
+_PLANNING_DUMP_VOCAB: tuple[tuple[str, re.Pattern[str]], ...] = (
+    # "*   Topic: ..." / "* Outline:" — planning bullet labels. "Key
+    # concept:" joined 2026-07-02 (bare-prompt gemma-4-31B capture: concept
+    # notes bulleted under the assignment-spec block).
+    ("planning-bullet-label", re.compile(
+        r"^[ \t]*[*+\-][ \t]+\*{0,2}(?:topic|outline|audience|tone|voice"
+        r"|angle|structure|key\s+concepts?)\b[ \t]*:",
+        re.IGNORECASE | re.MULTILINE,
+    )),
+    # Assignment-spec receipt — the model restating the BRIEF as bullet
+    # labels ("*   Format: Blog post section.", "*   Length: Approximately
+    # 400 words.", "*   Requirements: Specific numbers, model examples.").
+    # Two same-dialect bare-prompt gemma-4-31B captures 2026-07-02, both
+    # opening a mangled-Harmony <|channel>thought block with this shape and
+    # only "Topic:" matching the families above — one family, silent. A
+    # SEPARATE family from planning-bullet-label on purpose: the two label
+    # blocks co-occurring is what crosses the >=2-family bar. Hardware
+    # spec-sheet openings ("*   Length: 304 mm") hit this family alone and
+    # stay below the bar (see test_hardware_spec_list_not_flagged).
+    ("assignment-spec", re.compile(
+        r"^[ \t]*[*+\-][ \t]+\*{0,2}(?:format|length|requirements?"
+        r"|constraints?|deliverables?)\b[ \t]*:",
+        re.IGNORECASE | re.MULTILINE,
+    )),
+    # "*   *Introduction:* ..." — section-by-section plan labels (the
+    # emphasised-label bullet shape task ecaf0c01 used for its outline).
+    ("section-plan-label", re.compile(
+        r"^[ \t]*[*+\-][ \t]+\*(?:intro(?:duction)?|conclusion|opening"
+        r"|closing|transition[^:*\n]{0,40})\s*:?\*",
+        re.IGNORECASE | re.MULTILINE,
+    )),
+    # Research-material inventory vocabulary.
+    ("source-inventory", re.compile(
+        r"\bsource\s+material\b|\bsources?\s+provided\b"
+        r"|\bprovided\s+sources?\b|\binternal\s+snippets?\b"
+        r"|\bexternal\s+sources?\b|\bbackground\s+context\b",
+        re.IGNORECASE,
+    )),
+    # Notes-to-self drafting voice ("I should provide worked examples...").
+    ("self-instruction", re.compile(
+        r"\bI\s+(?:can|should|need\s+to|must|will)\s+(?:add|provide|explain"
+        r"|expand|ensure|mention|discuss|include|elaborate)\b",
+        re.IGNORECASE,
+    )),
+    # Format/meta constraints echoed as checklist items.
+    ("format-meta", re.compile(
+        r"\bmarkdown\s+format\b|\bword\s+count\b|\bfirst\s+person\b"
+        r"|\bthird\s+person\b|\bshort\s+paragraphs\b|\bplain\s+language\b"
+        r"|\bcomplete\s+sentence\b|\bno\s+(?:preamble|padding|filler|footnotes)\b",
+        re.IGNORECASE,
+    )),
+    # Citation-mechanics instructions.
+    ("citation-meta", re.compile(
+        r"\bensure\s+(?:all\s+|inline\s+)?links?\b|\battribute\s+facts\b"
+        r"|\binline\s+links?\s+use\b|\bcite\s+if\s+relevant\b"
+        r"|\blinks?\s+(?:are\s+)?preserved\b",
+        re.IGNORECASE,
+    )),
+    # Source-triage notes ("(Irrelevant source: ...)", "Discard irrelevant",
+    # "some irrelevant snippets" — the e46b449c regeneration's phrasing).
+    ("source-triage", re.compile(
+        r"\bdiscard\s+irrelevant\b"
+        r"|\birrelevant\s+(?:sources?|data|snippets?|material)\b",
+        re.IGNORECASE,
+    )),
+    # Task-receipt narration — the model restating its assignment as bullets
+    # ("*   User wants a comprehensive explanation...", "*   I have several
+    # provided sources:"). Bullet-anchored: finished prose never opens a
+    # bullet this way, and the e46b449c regeneration (2026-07-01) used this
+    # dialect with none of the label/section vocabularies above.
+    ("task-receipt", re.compile(
+        r"^[ \t]*[*+\-][ \t]+\*{0,2}(?:(?:the\s+)?user\s+(?:wants|asked"
+        r"|is\s+asking)|i\s+have\s+(?:several\s+|multiple\s+)?"
+        r"(?:provided\s+)?sources?)\b",
+        re.IGNORECASE | re.MULTILINE,
+    )),
+)
+
+_PLANNING_DUMP_MIN_BULLETS = 6
+_PLANNING_DUMP_MIN_BULLET_SHARE = 0.6
+_PLANNING_DUMP_MAX_OPENING_LINES = 50
+_PLANNING_DUMP_MIN_VOCAB = 2
+
+
+def detect_planning_dump_preamble(text: str) -> list[str]:
+    """Return evidence that ``text`` OPENS with a planning/outline dump.
+
+    Empty list means clean. Evidence strings are ``opening_bullets:N/M``
+    (bullet lines over non-blank lines in the pre-heading opening) plus one
+    ``vocab:<family>`` per matched planning-vocabulary family. Fires only
+    when ALL of: >= 6 bullet lines, bullets >= 60% of the opening's non-blank
+    lines, and >= 2 distinct vocabulary families — structure without planning
+    vocabulary (a legitimate opening list) and vocabulary without structure
+    (an article about writing) both stay below the bar.
+
+    Pair with ``_strip_code_spans`` at the call site so a post that QUOTES a
+    planning dump inside a code fence is not flagged.
+    """
+    if not text or not text.strip():
+        return []
+    body = text
+    # Skip a single leading heading line (a generated H1 title) so a dump
+    # placed right below the title is still scanned. An article whose intro
+    # prose follows the title is untouched — prose fails the bullet bar.
+    stripped = body.lstrip()
+    if stripped.startswith("#"):
+        first_line, _, rest = stripped.partition("\n")
+        if re.match(r"#{1,6}[ \t]+\S", first_line):
+            body = rest
+    heading = _FIRST_HEADING_RE_FOR_VALIDATOR.search(body)
+    opening = body[: heading.start(1)] if heading else body
+    lines = [ln for ln in opening.split("\n") if ln.strip()]
+    if not lines:
+        return []
+    lines = lines[:_PLANNING_DUMP_MAX_OPENING_LINES]
+    bullets = sum(1 for ln in lines if _PLANNING_BULLET_LINE_RE.match(ln))
+    if bullets < _PLANNING_DUMP_MIN_BULLETS:
+        return []
+    if bullets / len(lines) < _PLANNING_DUMP_MIN_BULLET_SHARE:
+        return []
+    vocab = [name for name, rx in _PLANNING_DUMP_VOCAB if rx.search(opening)]
+    if len(vocab) < _PLANNING_DUMP_MIN_VOCAB:
+        return []
+    return [f"opening_bullets:{bullets}/{len(lines)}"] + [
+        f"vocab:{name}" for name in vocab
+    ]
 
 
 def _check_patterns(
@@ -1617,7 +1837,7 @@ def validate_content(
 
     _sc = site_config
     # Per-call company facts — populated from the live site_config for this
-    # pipeline run (Wave 3f #667: module-level GLAD_LABS_FACTS is {} at import).
+    # pipeline run (Wave 3f #667: module-level COMPANY_FACTS is {} at import).
     _facts = _get_company_facts(_sc)
 
     def _enabled(rule_name: str) -> bool:
@@ -1649,10 +1869,13 @@ def validate_content(
             "Fabricated statistic: '{matched}'"
         ))
 
-    # 3. Check for impossible company claims
-    if _enabled("glad_labs_claim"):
+    # 3. Check for impossible company claims. The rule row was renamed
+    # glad_labs_claim -> company_claim (migration 20260702) — the rename
+    # is deploy-skew-safe because is_validator_enabled fails open on a
+    # missing row, so the rule keeps running until the migration lands.
+    if _enabled("company_claim"):
         issues.extend(_check_patterns(
-            full_text, GLAD_LABS_IMPOSSIBLE, "critical", "glad_labs_claim",
+            full_text, COMPANY_IMPOSSIBLE, "critical", "company_claim",
             f"Impossible claim about {_COMPANY_NAME}: " + "'{matched}'"
         ))
 
@@ -1892,7 +2115,7 @@ def validate_content(
         for word, num in WRITTEN_YEARS.items():
             if re.search(rf"\b{word}\s+years?\b", title, re.IGNORECASE) and num > 1:
                 issues.append(ValidationIssue(
-                    severity="critical", category="glad_labs_claim",
+                    severity="critical", category="company_claim",
                     description=f"Title claims {word} years -- {_facts.get('company_name', _COMPANY_NAME)} is {_facts.get('age_months', 12)} months old",
                     matched_text=title,
                 ))
@@ -1902,7 +2125,7 @@ def validate_content(
             if years > 1:
                 issues.append(ValidationIssue(
                     severity="critical",
-                    category="glad_labs_claim",
+                    category="company_claim",
                     description=f"Title claims {years} years -- {_facts.get('company_name', _COMPANY_NAME)} is {_facts.get('age_months', 12)} months old",
                     matched_text=title,
                 ))
@@ -2091,27 +2314,60 @@ def validate_content(
     # 10b. Prompt-scaffolding leak — the writer or qa.rewrite reviser echoed its
     # instructions / persona / planning outline into the body instead of prose
     # (2026-06-29 canonical incident). Sibling to json_envelope_leak: the same
-    # "producer emitted non-prose" failure, so it is CRITICAL. Strip code spans
-    # first so a prompt-engineering article that quotes an instruction inside a
-    # fence is not a false positive. Runs on the canonical path via
+    # "producer emitted non-prose" failure, so it is CRITICAL. Two detectors:
+    # exact markers (verbatim template vocabulary; one hit flags) and
+    # paraphrased instruction SHAPES (2026-07-01 incident — gemma restated the
+    # expand prompt in its own words; >=2 distinct shapes flag). Strip code
+    # spans first so a prompt-engineering article that quotes an instruction
+    # inside a fence is not a false positive. Runs on the canonical path via
     # qa.programmatic (after both the writer and the qa.rewrite loop), so it
     # gates a leaked draft before it can reach awaiting_approval; dev_diary (no
     # QA rails) is guarded at the source in narrate_bundle.
     if _enabled("prompt_leak"):
-        leaked_markers = detect_prompt_leak(_strip_code_spans(content))
-        if leaked_markers:
+        content_for_leak = _strip_code_spans(content)
+        leaked_markers = detect_prompt_leak(content_for_leak)
+        echo_shapes = detect_prompt_echo_paraphrase(content_for_leak)
+        if leaked_markers or len(echo_shapes) >= 2:
+            evidence = leaked_markers + [f"shape:{s}" for s in echo_shapes]
             issues.append(ValidationIssue(
                 severity="critical",
                 category="prompt_leak",
                 description=(
                     "Body contains prompt scaffolding / instruction-echo "
-                    "(markers: " + ", ".join(leaked_markers[:5]) + ") — an LLM "
-                    "producer leaked its instructions, persona, or planning "
-                    "outline instead of emitting finished prose. Fix the "
-                    "producer (canonical writer or qa.rewrite reviser)."
+                    "(" + ", ".join(evidence[:5]) + ") — an LLM producer "
+                    "leaked its instructions, persona, or planning outline "
+                    "instead of emitting finished prose (verbatim or "
+                    "paraphrased). Fix the producer (canonical writer, "
+                    "expand pass, or qa.rewrite reviser)."
                 ),
                 matched_text=content.strip()[:160],
             ))
+
+    # 10c. Planning-dump preamble — the writer emitted its outline/planning
+    # bullets as the OPENING of the draft with NO instruction lines at all,
+    # so neither the exact markers nor the >=2 paraphrase shapes above fire
+    # (2026-07-01 task e46b449c: "*   Topic: Ellipses...", "*   Source
+    # Material provided:" — 0 markers, 0 shapes, 1 scaffold tell; reached
+    # awaiting_approval at quality 85). Structural rule: >=6 bullets
+    # dominating the pre-heading opening plus >=2 planning-vocabulary
+    # families. Same code-span strip as 10b so a post that quotes a dump in
+    # a fence is safe.
+    if _enabled("planning_dump"):
+        dump_evidence = detect_planning_dump_preamble(_strip_code_spans(content))
+        if dump_evidence:
+            issues.append(ValidationIssue(
+                severity="critical",
+                category="planning_dump",
+                description=(
+                    "Draft opens with a planning/outline dump ("
+                    + ", ".join(dump_evidence[:5]) + ") — the writer emitted "
+                    "its plan instead of (or before) the article. Fix the "
+                    "producer (canonical writer or expand pass); finished "
+                    "prose never opens with outline bullets."
+                ),
+                matched_text=content.strip()[:160],
+            ))
+            CONTENT_VALIDATOR_WARNINGS_TOTAL.labels(rule="planning_dump").inc()
 
     # 11. Title diversity — detect repetitive opener patterns
     if _enabled("title_diversity"):

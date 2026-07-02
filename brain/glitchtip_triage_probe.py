@@ -86,11 +86,13 @@ TOKEN_SETTING_KEY = "glitchtip_triage_api_token"
 BASE_URL_SETTING_KEY = "glitchtip_base_url"
 BASE_URL_DEFAULT = "http://glitchtip-web:8000"
 
-# Org slug to query. GlitchTip allows multi-org but the poindexter setup
-# only ever provisions one. Configurable so a tenant who renames the
-# org doesn't need a brain redeploy.
+# Org slug to query. GlitchTip allows multi-org but a poindexter install
+# only ever uses one. Configurable so a tenant who renames the
+# org doesn't need a brain redeploy. Default matches the baseline seed
+# ('poindexter'); operators set it to whatever org they created in the
+# GlitchTip first-login setup.
 ORG_SLUG_SETTING_KEY = "glitchtip_triage_org_slug"
-ORG_SLUG_DEFAULT = "glad-labs"
+ORG_SLUG_DEFAULT = "poindexter"
 
 # Issues with `count` above this get a notify_operator() alert when they
 # match no known-noise rule. Default 100 = "this happened a hundred
@@ -716,6 +718,12 @@ async def run_glitchtip_triage_probe(
                             detail=detail_msg,
                             source="brain.glitchtip_triage_probe",
                             severity="warning" if level != "fatal" else "critical",
+                            # Per-issue key. The in-memory _alerted_ids set
+                            # already dedupes within one daemon lifetime; the
+                            # page-cooldown gate adds restart-safety so a
+                            # brain bounce doesn't re-page every open issue
+                            # (78 pages/week in the 2026-07-01 audit).
+                            dedup_key=f"glitchtip:{issue_id}",
                         )
                         _alerted_ids.add(issue_id)
                         alerted.append({

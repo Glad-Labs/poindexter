@@ -88,7 +88,7 @@
         "type": "grafana-postgresql-datasource",
         "uid": "local-brain-db"
       },
-      "description": "Inbound rows \u2014 endpoints that receive webhooks from third-party services (Lemon Squeezy, Resend, Alertmanager, ...).",
+      "description": "Inbound rows — endpoints that receive webhooks from third-party services (Lemon Squeezy, Resend, Alertmanager, ...).",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -141,7 +141,7 @@
         "type": "grafana-postgresql-datasource",
         "uid": "local-brain-db"
       },
-      "description": "Outbound rows \u2014 destinations Poindexter pushes events to (Discord, Telegram, Vercel ISR, ...).",
+      "description": "Outbound rows — destinations Poindexter pushes events to (Discord, Telegram, Vercel ISR, ...).",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -422,7 +422,7 @@
                     "type": "value",
                     "options": {
                       "0": {
-                        "text": "\u2014",
+                        "text": "—",
                         "color": "text"
                       },
                       "1": {
@@ -541,60 +541,7 @@
         "type": "grafana-postgresql-datasource",
         "uid": "local-brain-db"
       },
-      "description": "Sum of total_deleted across all retention policies. Grows over time as enabled policies run and prune rows.",
-      "fieldConfig": {
-        "defaults": {
-          "color": {
-            "mode": "thresholds"
-          },
-          "thresholds": {
-            "mode": "absolute",
-            "steps": [
-              {
-                "color": "text",
-                "value": null
-              }
-            ]
-          }
-        }
-      },
-      "gridPos": {
-        "h": 4,
-        "w": 4,
-        "x": 4,
-        "y": 20
-      },
-      "id": 10,
-      "options": {
-        "colorMode": "value",
-        "graphMode": "none",
-        "justifyMode": "center",
-        "reduceOptions": {
-          "calcs": ["lastNotNull"]
-        },
-        "textMode": "value_and_name"
-      },
-      "targets": [
-        {
-          "datasource": {
-            "type": "grafana-postgresql-datasource",
-            "uid": "local-brain-db"
-          },
-          "format": "table",
-          "rawQuery": true,
-          "rawSql": "SELECT COALESCE(SUM(total_deleted), 0)::bigint AS \"Rows pruned (lifetime)\" FROM retention_policies;",
-          "refId": "A"
-        }
-      ],
-      "title": "Pruned total",
-      "type": "stat"
-    },
-    {
-      "datasource": {
-        "type": "grafana-postgresql-datasource",
-        "uid": "local-brain-db"
-      },
-      "description": "Policies whose most recent run recorded a non-null last_error. Orange/red here means a retention policy is failing \u2014 check `last_error`.",
+      "description": "Policies whose most recent run recorded a non-null last_error. Orange/red here means a retention policy is failing — check `last_error`.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -748,96 +695,6 @@
       "id": 26,
       "title": "Embedding Hygiene -- Orphan Prune & Collapse",
       "type": "row"
-    },
-    {
-      "datasource": {
-        "type": "grafana-postgresql-datasource",
-        "uid": "local-brain-db"
-      },
-      "fieldConfig": {
-        "defaults": {
-          "color": {
-            "mode": "thresholds"
-          },
-          "unit": "short"
-        },
-        "overrides": []
-      },
-      "gridPos": {
-        "h": 4,
-        "w": 6,
-        "x": 0,
-        "y": 37
-      },
-      "id": 27,
-      "options": {
-        "colorMode": "value",
-        "graphMode": "none",
-        "reduceOptions": {
-          "calcs": ["lastNotNull"],
-          "fields": "",
-          "values": false
-        }
-      },
-      "targets": [
-        {
-          "datasource": {
-            "type": "grafana-postgresql-datasource",
-            "uid": "local-brain-db"
-          },
-          "format": "table",
-          "rawQuery": true,
-          "refId": "A",
-          "rawSql": "SELECT COALESCE(SUM(total_deleted), 0)::bigint AS \"Orphans pruned (lifetime)\" FROM retention_policies WHERE handler_name = 'embeddings_orphan_prune';"
-        }
-      ],
-      "title": "Orphans pruned (lifetime)",
-      "type": "stat"
-    },
-    {
-      "datasource": {
-        "type": "grafana-postgresql-datasource",
-        "uid": "local-brain-db"
-      },
-      "fieldConfig": {
-        "defaults": {
-          "color": {
-            "mode": "thresholds"
-          },
-          "unit": "short"
-        },
-        "overrides": []
-      },
-      "gridPos": {
-        "h": 4,
-        "w": 6,
-        "x": 6,
-        "y": 37
-      },
-      "id": 28,
-      "options": {
-        "colorMode": "value",
-        "graphMode": "none",
-        "reduceOptions": {
-          "calcs": ["lastNotNull"],
-          "fields": "",
-          "values": false
-        }
-      },
-      "targets": [
-        {
-          "datasource": {
-            "type": "grafana-postgresql-datasource",
-            "uid": "local-brain-db"
-          },
-          "format": "table",
-          "rawQuery": true,
-          "refId": "A",
-          "rawSql": "SELECT COALESCE(SUM(last_run_summarized), 0)::bigint AS \"Summaries written (last run)\" FROM retention_policies WHERE handler_name = 'embeddings_collapse';"
-        }
-      ],
-      "title": "Summaries written (last run)",
-      "type": "stat"
     },
     {
       "datasource": {
@@ -1041,59 +898,6 @@
         }
       ],
       "title": "Enabled taps",
-      "type": "stat"
-    },
-    {
-      "datasource": {
-        "type": "grafana-postgresql-datasource",
-        "uid": "local-brain-db"
-      },
-      "description": "Sum of total_records across taps \u2014 lifetime count of records ingested.",
-      "fieldConfig": {
-        "defaults": {
-          "color": {
-            "mode": "thresholds"
-          },
-          "thresholds": {
-            "mode": "absolute",
-            "steps": [
-              {
-                "color": "text",
-                "value": null
-              }
-            ]
-          }
-        }
-      },
-      "gridPos": {
-        "h": 4,
-        "w": 4,
-        "x": 4,
-        "y": 51
-      },
-      "id": 14,
-      "options": {
-        "colorMode": "value",
-        "graphMode": "none",
-        "justifyMode": "center",
-        "reduceOptions": {
-          "calcs": ["lastNotNull"]
-        },
-        "textMode": "value_and_name"
-      },
-      "targets": [
-        {
-          "datasource": {
-            "type": "grafana-postgresql-datasource",
-            "uid": "local-brain-db"
-          },
-          "format": "table",
-          "rawQuery": true,
-          "rawSql": "SELECT COALESCE(SUM(total_records), 0)::bigint AS \"Records (lifetime)\" FROM external_taps;",
-          "refId": "A"
-        }
-      ],
-      "title": "Records total",
       "type": "stat"
     },
     {
@@ -1399,7 +1203,7 @@
           "language": "plaintext",
           "showLineNumbers": false
         },
-        "content": "| Service | URL | Purpose |\n|---|---|---|\n| Public Site | [gladlabs.io](https://www.gladlabs.io) | Production Next.js frontend |\n| Vercel Dashboard | [vercel.com/dashboard](https://vercel.com/dashboard) | Deployments, env vars, logs |\n| RSS Feed | [gladlabs.io/feed.xml](https://www.gladlabs.io/feed.xml) | JSON Feed 1.1 + feed.xml. Direct Mastodon adapter (GH-36). dlvr.it subscription is paused; X/Twitter is manual until it resumes. |\n| Static CDN | [R2 bucket](https://pub-1432fdefa18e47ad98f213a8a2bf14d5.r2.dev/static/manifest.json) | Static JSON export manifest |",
+        "content": "| Service | URL | Purpose |\n|---|---|---|\n| Public Site | your public site | Production frontend |\n| Vercel Dashboard | [vercel.com/dashboard](https://vercel.com/dashboard) | Deployments, env vars, logs |\n| RSS Feed | `<your site>/feed.xml` | JSON Feed 1.1 + feed.xml — consumed by the publishing/social adapters |\n| Static CDN | `<storage_public_url>/static/manifest.json` | Static JSON export manifest |",
         "mode": "markdown"
       },
       "type": "text",
@@ -1726,7 +1530,7 @@
       "id": 37,
       "type": "row",
       "collapsed": false,
-      "title": "Settings Lifecycle \u2014 Orphan Candidates (#756)",
+      "title": "Settings Lifecycle — Orphan Candidates (#756)",
       "gridPos": {
         "h": 1,
         "w": 24,
@@ -1740,7 +1544,7 @@
         "type": "grafana-postgresql-datasource",
         "uid": "local-brain-db"
       },
-      "description": "app_settings keys with a NULL last_read_at older than the default 30-day grace window \u2014 nothing reads them via SiteConfig.get. ADVISORY: a key read ONLY via direct SQL or SettingsService.get also appears here, so verify before retiring. Mirrors ProbeZeroReaderSettingsJob (poindexter#756); the footer shows the candidate count.",
+      "description": "app_settings keys with a NULL last_read_at older than the default 30-day grace window — nothing reads them via SiteConfig.get. ADVISORY: a key read ONLY via direct SQL or SettingsService.get also appears here, so verify before retiring. Mirrors ProbeZeroReaderSettingsJob (poindexter#756); the footer shows the candidate count.",
       "fieldConfig": {
         "defaults": {
           "custom": {
@@ -1781,7 +1585,7 @@
           "refId": "A"
         }
       ],
-      "title": "Orphan candidates \u2014 never read via SiteConfig (>=30d old)",
+      "title": "Orphan candidates — never read via SiteConfig (>=30d old)",
       "type": "table"
     }
   ],
@@ -1801,5 +1605,5 @@
   "uid": "integrations-admin",
   "version": 2,
   "weekStart": "",
-  "description": "Webhook framework health + admin reference (link registry). Replaces integration-health / link-registry as separate dashboards."
+  "description": "CHARTER: state of the declarative data plane — taps, retention, webhooks, publishing adapters, settings lifecycle. Answers 'what is wired up and is any of it drifting?'. Webhook framework health + admin reference (link registry). Replaces integration-health / link-registry as separate dashboards."
 }
