@@ -2,6 +2,66 @@
 
 ## Unreleased
 
+## [0.93.0](https://github.com/Glad-Labs/poindexter/compare/v0.92.0...v0.93.0) (2026-07-03)
+
+
+### Features
+
+* **alerts:** PoindexterContainerMemoryHigh — per-container RSS ceiling (DB-tunable) ([#2068](https://github.com/Glad-Labs/poindexter/issues/2068))
+* **brain:** Postiz queue-wedge watch — self-heal the Temporal-restart wedge ([#2067](https://github.com/Glad-Labs/poindexter/issues/2067))
+* **grafana:** publishing-funnel row on Pipeline (poindexter[#811](https://github.com/Glad-Labs/poindexter/issues/811) item 5) ([#2065](https://github.com/Glad-Labs/poindexter/issues/2065))
+* **grafana:** upgrade publishing funnel to cohort-based (replaces [#2065](https://github.com/Glad-Labs/poindexter/issues/2065)'s window-mixed stats) ([#2069](https://github.com/Glad-Labs/poindexter/issues/2069))
+* **llm:** per-model api_base overrides in LiteLLM provider ([#2074](https://github.com/Glad-Labs/poindexter/issues/2074))
+* **ops:** second Ollama instance pinned to GPU 1 for vision-rail warmth ([#2075](https://github.com/Glad-Labs/poindexter/issues/2075))
+
+
+### Bug Fixes
+
+* **backup:** offsite failure alert reported rc=0 and returned success (poindexter[#817](https://github.com/Glad-Labs/poindexter/issues/817)) ([#2079](https://github.com/Glad-Labs/poindexter/issues/2079))
+* **content:** catch the gemma meta-commentary title dialect — junk-guard vocab, fallback screening, reject/retry, validator families ([#2084](https://github.com/Glad-Labs/poindexter/issues/2084))
+* **db:** pre-read pool-size settings over a direct connection — the seeded keys were silently inert ([#2072](https://github.com/Glad-Labs/poindexter/issues/2072))
+* **deploy:** never skip the worker restart when compose-apply or the brain rebuild fails ([#2073](https://github.com/Glad-Labs/poindexter/issues/2073))
+* **llm:** stop setting litellm.api_base global — it defeats per-model overrides ([#2082](https://github.com/Glad-Labs/poindexter/issues/2082))
+* **media:** reattach Layer-1 quality eval + review ping at the seeding choke point (poindexter[#816](https://github.com/Glad-Labs/poindexter/issues/816)) ([#2070](https://github.com/Glad-Labs/poindexter/issues/2070))
+* **observability:** GlitchTip-triage fixes — clamp notify channels, drop GraphInterrupt noise, complete brain mirror ([#2071](https://github.com/Glad-Labs/poindexter/issues/2071))
+* **ops:** disable Vulkan backend on ollama-vision-gpu1 so the GPU pin holds ([#2078](https://github.com/Glad-Labs/poindexter/issues/2078))
+* **ops:** ollama-vision-gpu1 imports user-level OLLAMA_* env explicitly ([#2076](https://github.com/Glad-Labs/poindexter/issues/2076))
+* **ops:** pin ollama-vision-gpu1 by GPU UUID, not numeric index ([#2077](https://github.com/Glad-Labs/poindexter/issues/2077))
+* **topics:** topic-sanity gate at tap ingest + rag_source_filter seed drift ([#2081](https://github.com/Glad-Labs/poindexter/issues/2081))
+
+## [0.92.0](https://github.com/Glad-Labs/poindexter/compare/v0.91.1...v0.92.0) (2026-07-02)
+
+
+### Features
+
+* **brain:** data-freshness dead-man's switch for data feeds ([#2043](https://github.com/Glad-Labs/poindexter/issues/2043))
+* **cli:** persist minted JWT across invocations to dodge the host-port-proxy wedge ([#2026](https://github.com/Glad-Labs/poindexter/issues/2026))
+* **console:** live avg-quality + failed-24h KPIs (close the honest-empty gaps) ([#2044](https://github.com/Glad-Labs/poindexter/issues/2044))
+* **grafana:** gap fill — dispatch liveness, rework burn, paging noise meta, restore-test status ([#2053](https://github.com/Glad-Labs/poindexter/issues/2053))
+
+
+### Bug Fixes
+
+* **alerting:** page-cooldown gate + change-gated media_drift finding ([#2042](https://github.com/Glad-Labs/poindexter/issues/2042))
+* **brain:** add data_freshness_probe.py to the Dockerfile COPY list ([#2047](https://github.com/Glad-Labs/poindexter/issues/2047))
+* **content:** add assignment-spec planning-dump vocab family (gemma brief-receipt dialect) ([#2058](https://github.com/Glad-Labs/poindexter/issues/2058))
+* **deploy:** stop deploy-sync starving while the content pipeline is busy ([#2041](https://github.com/Glad-Labs/poindexter/issues/2041))
+* **gpu:** bounded gpu.lock acquire/release + stale-sweep findings (poindexter[#807](https://github.com/Glad-Labs/poindexter/issues/807)) ([#2054](https://github.com/Glad-Labs/poindexter/issues/2054))
+* **grafana:** repair 6 dead panels pointing at nonexistent datasource UIDs ([#2039](https://github.com/Glad-Labs/poindexter/issues/2039))
+* **grafana:** truth pass — lying panels, dead-metric panels, mojibake, units ([#2049](https://github.com/Glad-Labs/poindexter/issues/2049))
+* **mirror:** genericize the last operator-flavored identifiers (company_claim rename + infra-slug overlay) ([#2038](https://github.com/Glad-Labs/poindexter/issues/2038))
+* **mirror:** genericize the seeded niches + shipped dashboards; overlay-restore the brand ([#2030](https://github.com/Glad-Labs/poindexter/issues/2030))
+* **mirror:** scrub operator identity from public seeds into the operator overlay ([#2022](https://github.com/Glad-Labs/poindexter/issues/2022))
+* **mirror:** scrub operator R2/podcast credentials + assets from public seeds ([#2027](https://github.com/Glad-Labs/poindexter/issues/2027))
+* **prompts:** preload Langfuse secret in Prefect subprocess bootstrap (poindexter[#815](https://github.com/Glad-Labs/poindexter/issues/815)) ([#2056](https://github.com/Glad-Labs/poindexter/issues/2056))
+* **qa:** catch planning/outline dumps — validator planning_dump rule + critic finished-prose veto ([#2036](https://github.com/Glad-Labs/poindexter/issues/2036))
+* **security:** bump transformers&gt;=5.3.0 (+ sentence-transformers&gt;=5.6) to close CVE-2026-4372/1839 ([#2033](https://github.com/Glad-Labs/poindexter/issues/2033))
+* **security:** resolve CodeQL code-scanning alerts across worker/brain/scripts ([#2029](https://github.com/Glad-Labs/poindexter/issues/2029))
+* **topics:** deterministic topic-sanity gate before task creation ([#2037](https://github.com/Glad-Labs/poindexter/issues/2037))
+* **topics:** reject distiller failure sentinels + truncated titles at the sanity gate ([#2059](https://github.com/Glad-Labs/poindexter/issues/2059))
+* **writer:** catch PARAPHRASED instruction echo — gate + validator shapes ([#2028](https://github.com/Glad-Labs/poindexter/issues/2028))
+* **writer:** self-heal planning-bullet dumps at the writer — structural strip gated on the validator detector ([#2045](https://github.com/Glad-Labs/poindexter/issues/2045))
+
 ## [0.91.1](https://github.com/Glad-Labs/poindexter/compare/v0.91.0...v0.91.1) (2026-07-01)
 
 

@@ -117,6 +117,18 @@ DEFAULTS: dict[str, str] = {
     'auto_embed_watch_max_retries': '2',
     'auto_embed_watch_retry_delay_seconds': '120',
 
+    # Postiz queue-wedge watch (brain/postiz_queue_watch.py) — detects posts
+    # stuck in QUEUE/ERROR past their publishDate via the Postiz API (the
+    # Temporal-restart wedge: our social_post_drafts rows read 'posted' but
+    # nothing publishes) and `docker restart`s poindexter-postiz before
+    # paging. No-ops entirely while postiz_api_key is unset, so these are
+    # inert on installs without the opt-in Postiz stack. Retry delay is
+    # generous because Postiz + its Temporal worker boot slowly.
+    'postiz_queue_watch_enabled': 'true',
+    'postiz_queue_overdue_minutes': '30',
+    'postiz_queue_watch_max_retries': '2',
+    'postiz_queue_watch_retry_delay_seconds': '180',
+
     # ----- Cost / billing -----
     'daily_spend_limit_usd': '2.0',
     'monthly_spend_limit_usd': '100.0',
@@ -621,6 +633,11 @@ DEFAULTS: dict[str, str] = {
     # out and the rescue (#1674) was silently skipped on salvageable drafts.
     'content_router_qa_rewrite_timeout_seconds': '600',
     'content_router_seo_title_max_tokens': '4000',
+    # Extra title-generation attempts when the LLM answers with
+    # meta-commentary about the draft instead of a headline ("Focuses on
+    # specific metrics…"). 0 disables the retry — junk falls straight
+    # through to the H1/topic fallback in choose_canonical_title.
+    'title_junk_regen_max_retries': '1',
     # Content-validator per-category promotion thresholds. 0 = never promote
     # this warning category to a hard critical (Glad-Labs/poindexter#692):
     # both rules are pattern heuristics that can't tell a fabricated external

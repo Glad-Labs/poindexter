@@ -262,6 +262,21 @@ except ImportError:  # pragma: no cover — package-qualified path
         _HAS_AUTO_EMBED_WATCH = False
 
 try:
+    # Postiz queue-wedge watch. Queries the Postiz API for posts stuck in
+    # QUEUE/ERROR past their publishDate (the Temporal-restart wedge — DB
+    # rows read 'posted' so only Postiz can see it) and `docker restart`s
+    # poindexter-postiz before paging; emits postiz_queue_wedged on escalate.
+    # No-ops when postiz_api_key is unset (the stack is opt-in).
+    from postiz_queue_watch import run_postiz_queue_watch_probe
+    _HAS_POSTIZ_QUEUE_WATCH = True
+except ImportError:  # pragma: no cover — package-qualified path
+    try:
+        from brain.postiz_queue_watch import run_postiz_queue_watch_probe
+        _HAS_POSTIZ_QUEUE_WATCH = True
+    except ImportError:
+        _HAS_POSTIZ_QUEUE_WATCH = False
+
+try:
     # GH#222 — Docker port-forward stuck-state probe. Detects the
     # Windows wslrelay → com.docker.backend forwarding chain getting
     # stuck (TCP up, HTTP empty-reply via host.docker.internal, fine
@@ -415,6 +430,8 @@ _BRAIN_REQUIRED_MODULES: tuple[tuple[str, str, str], ...] = (
      "Off-machine backup auto-retry offline — a wedged offsite runner pages late, no self-heal (#386)"),
     ("_HAS_AUTO_EMBED_WATCH", "brain/auto_embed_watch.py",
      "Auto-embed liveness offline — a wedged/dead embedder stops embedding silently, RAG + memory go stale"),
+    ("_HAS_POSTIZ_QUEUE_WATCH", "brain/postiz_queue_watch.py",
+     "Postiz queue-wedge detection offline — Temporal wedge leaves 'posted' drafts unpublished silently"),
     ("_HAS_DOCKER_PORT_FORWARD_PROBE", "brain/docker_port_forward_probe.py",
      "Windows wslrelay stuck-state auto-recovery offline (#222)"),
     ("_HAS_DATA_FRESHNESS_PROBE", "brain/data_freshness_probe.py",
@@ -1278,9 +1295,17 @@ async def send_telegram(
         logger.warning("[BRAIN] No Telegram chat ID — can't send alert")
         return None
     try:
+        # Telegram hard-rejects sendMessage bodies over 4096 chars with
+        # HTTP 400 — the settings_zero_reader_keys finding (~3.9K chars)
+        # silently killed every page on this channel from 06-30 to 07-02
+        # (GlitchTip #561). Clamp with a marker; the full payload is
+        # always in alert_events / the Findings board.
+        text = f"🧠 Brain: {message}"
+        if len(text) > 4096:
+            text = text[:4076] + "\n… [truncated]"
         body: dict[str, object] = {
             "chat_id": chat_id,
-            "text": f"🧠 Brain: {message}",
+            "text": text,
         }
         if reply_to_message_id is not None:
             # Telegram Bot API: ``reply_to_message_id`` threads the new
@@ -1382,6 +1407,12 @@ async def send_discord(
         logger.debug("[BRAIN] No Discord webhook URL — skipping")
         return None
     try:
+        # Discord webhooks hard-reject content over 2000 chars with HTTP
+        # 400 — send_discord then returns None and the dispatcher blamed
+        # a missing webhook URL (GlitchTip #561 sibling failure). The
+        # docstring always promised a 1900-char soft cap; make it true.
+        if len(message) > 1900:
+            message = message[:1880] + "\n… [truncated]"
         body: dict[str, object] = {"content": message}
         post_url = webhook_url
         if message_reference_id is not None:
@@ -2814,6 +2845,21 @@ async def run_cycle(pool):
             }
         except Exception as e:
             logger.warning("[BRAIN] auto_embed_watch probe failed: %s", e)
+
+    # Postiz queue-wedge watch. Queries the Postiz API for posts stuck in
+    # QUEUE/ERROR past publishDate (the Temporal-restart wedge) and `docker
+    # restart`s poindexter-postiz before paging. No-ops when postiz_api_key
+    # is unset. Disabled via app_settings.postiz_queue_watch_enabled=false.
+    if _HAS_POSTIZ_QUEUE_WATCH:
+        try:
+            pz_summary = await run_postiz_queue_watch_probe(pool)
+            probe_results["postiz_queue_watch"] = {
+                "ok": bool(pz_summary.get("ok", False)),
+                "detail": pz_summary.get("detail", ""),
+                "summary": pz_summary,
+            }
+        except Exception as e:
+            logger.warning("[BRAIN] postiz_queue_watch probe failed: %s", e)
 
     # Docker port-forward stuck-state probe (#222). Detects the
     # Windows wslrelay → com.docker.backend forwarding chain getting
