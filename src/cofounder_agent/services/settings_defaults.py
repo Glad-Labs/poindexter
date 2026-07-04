@@ -95,6 +95,10 @@ DEFAULTS: dict[str, str] = {
     'offsite_backup_max_age_hours': '26',
     'offsite_backup_prune_enabled': 'false',
     'offsite_backup_repository': '',
+    # Stable `restic backup --host` value — the container hostname changes on
+    # every recreate, which would otherwise start a new snapshot lineage
+    # ("no parent snapshot found") and force a full source rescan.
+    'offsite_backup_restic_host': 'poindexter',
     'offsite_backup_restic_image': 'restic/restic:0.16.4',
     'offsite_backup_s3_region': '',
     'offsite_backup_source_tier': 'daily',
@@ -215,6 +219,14 @@ DEFAULTS: dict[str, str] = {
     # excess hero shots to image_kenburns (see shot_list_renderer._cap_hero_shots).
     'generative_video_model': 'Wan-AI/Wan2.2-TI2V-5B',
     'video_hero_shots_max': '3',
+    # Minimum fraction of shots that must render for a video to SHIP
+    # (modules/content/atoms/_media_render.py). Below this ratio the render is
+    # treated as failed — empty output key, render_failed-class finding — so
+    # the media_reconciliation watchdog retries it instead of a badly degraded
+    # video shipping (2026-07-03: task 9318d724 shipped 2/7 shots). Partials
+    # at-or-above the ratio still ship and still emit the partial_render
+    # finding. '0' disables the gate (every partial ships, prior behaviour).
+    'video_render_min_shot_ratio': '0.5',
     # Caption ASR engine for media.transcribe_narration. Default 'speaches'
     # reuses the already-running Speaches faster-whisper sidecar (narration TTS /
     # voice STT) instead of a second whisper.cpp install. The prior default,
@@ -417,6 +429,17 @@ DEFAULTS: dict[str, str] = {
     'niche_internal_rag_snippet_max_chars': '600',
     # Cap internal_rag's discovery-batch share (finding #5); 1.0 disables.
     'niche_internal_rag_batch_share_cap': '0.5',
+    # Storyworthy selection (poindexter#820): recency window for the
+    # goal-vector-ranked snippet query; snippets older than this never
+    # become topic candidates.
+    'niche_internal_rag_lookback_days': '30',
+    # source_kind → sampling-weight JSON: biases snippet sampling toward
+    # story-dense kinds (decisions, memory) over status-dense ops logs
+    # (audit, brain). Unlisted kinds weigh 1.0; 0 skips a kind entirely.
+    'niche_internal_rag_kind_weights': (
+        '{"decision_log": 1.5, "memory_file": 1.5, "claude_session": 1.0, '
+        '"post_history": 1.0, "audit_event": 0.5, "brain_knowledge": 0.5}'
+    ),
     'rag_default_top_k': '5',
     'rag_embed_retry_attempts': '3',
     'rag_embed_retry_base_delay_seconds': '0.25',
@@ -798,6 +821,26 @@ DEFAULTS: dict[str, str] = {
     # fallback — seeded here so they're DB-tunable like every other knob.
     'media_pipeline_redispatch_max': '3',
     'podcast_redispatch_max': '3',
+    # Render-infra health gate (2026-07-03): six posts wedged at
+    # media_pipeline_redispatch_max because dispatches fired during
+    # wan-server/image-gen/DNS outage windows and every fast-fail burned a
+    # bounded re-dispatch. dispatch_media_pipeline now probes wan + image-gen
+    # /health (plus a DNS canary) before dispatching and defers the cycle
+    # while unhealthy; an unhealthy-infra run failure un-claims the piece
+    # instead of consuming an attempt. media_reconciliation requires a
+    # healthy probe before its bounded cap reset (below). The canary host
+    # defaults to the storage_public_url host when unset.
+    'media_infra_healthcheck_enabled': 'true',
+    'media_infra_health_timeout_seconds': '5',
+    'media_infra_dns_canary_host': '',
+    # Bounded cap-reset self-heal (feedback_self_heal_not_suppress): when a
+    # missing-video post's task sits AT media_pipeline_redispatch_max but the
+    # render infra probes healthy again, media_reconciliation resets the
+    # counter and re-arms Stage-2 — at most once per cooldown per task
+    # (pipeline_tasks.media_pipeline_cap_reset_at) — instead of re-reporting
+    # the same media_drift forever with no recovery path.
+    'media_redispatch_cap_reset_enabled': 'true',
+    'media_redispatch_cap_reset_cooldown_hours': '24',
     # Per-medium call-to-action outros (DB-tunable; ML-optimizable later).
     # ``media.cta.podcast`` is LIVE — ``podcast.render`` appends it to the script
     # before TTS so the episode asks for ratings/reviews. The video CTAs are
@@ -1026,6 +1069,11 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     # (spans dropped, Tempo panels empty).
     'enable_tracing': 'true',
     'langfuse_host': '',
+    # Browser-facing Langfuse base for the console's trace "waterfall" deeplinks.
+    # Distinct from langfuse_host (http://langfuse-web:3000, a Docker-internal
+    # name the operator's browser can't resolve). Compose publishes the UI on
+    # :3010 (3010→3000). Empty falls back to langfuse_host in traces_routes.
+    'langfuse_public_url': 'http://localhost:3010',
     'langfuse_tracing_enabled': 'true',
     # Tempo's OTLP HTTP receiver on /v1/traces. Matches the exporter
     # we actually import (``opentelemetry.exporter.otlp.proto.http``).
@@ -1239,6 +1287,15 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     'findings.settings_zero_reader_keys.fallback': 'log_only',
     'findings.settings_zero_reader_keys.cooldown_minutes': '1440',
     'findings.settings_zero_reader_keys.min_severity': 'warn',
+    # Prompt-catalog drift. SyncPromptCatalogToLangfuseJob emits
+    # prompt_catalog_drift (dot-free kind — same 3-segment parser note as
+    # above) at severity='warn' for orphaned Langfuse names (key gone from the
+    # SKILL.md catalog) and for hand-edited mirror versions it replaced. The
+    # 1440-minute cooldown re-pages at most once per drift-day.
+    'findings.prompt_catalog_drift.delivery': 'discord',
+    'findings.prompt_catalog_drift.fallback': 'log_only',
+    'findings.prompt_catalog_drift.cooldown_minutes': '1440',
+    'findings.prompt_catalog_drift.min_severity': 'warn',
     # Stale-sweep + GPU-lock visibility (poindexter#807). NOTE: kinds without
     # a policy already route loud — findings_alert_router deliberately ignores
     # findings.default.* ("a kind with NO policy => 'route'") — so these seeds
@@ -1266,6 +1323,16 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     'findings.langfuse_prompts_unavailable.fallback': 'log_only',
     'findings.langfuse_prompts_unavailable.cooldown_minutes': '1440',
     'findings.langfuse_prompts_unavailable.min_severity': 'warn',
+    # Vision scorer no-op'd: qa.vision passed open ("could not assess N inline
+    # image(s)") or a shot-list render accepted shots it couldn't score. The
+    # gate stays fail-open by design — this finding makes the no-op VISIBLE
+    # (the image-relevance leg was silently dark for weeks at 100% pass-open).
+    # Discord with a cooldown: it's a "fix the vision infra" signal, not
+    # per-post noise.
+    'findings.vision_scorer_unavailable.delivery': 'discord',
+    'findings.vision_scorer_unavailable.fallback': 'log_only',
+    'findings.vision_scorer_unavailable.cooldown_minutes': '360',
+    'findings.vision_scorer_unavailable.min_severity': 'warn',
 
     # ----- Settings read-telemetry + orphan probe (#756 items 2-3) -----
     # SiteConfig.get records read keys in-memory; FlushSettingsReadTelemetryJob
@@ -1277,6 +1344,17 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     # than this, so a constantly-read key is written ~1×/hour, not 60×.
     'settings_read_telemetry_min_restamp_seconds': '3600',
     'settings_zero_reader_probe_enabled': 'true',
+    # Langfuse prompt mirror (SyncPromptCatalogToLangfuseJob): pushes SKILL.md
+    # catalog defaults into Langfuse every 6h so the UI shows all production
+    # prompts for review. No-ops quietly when Langfuse isn't configured, so
+    # 'true' is safe on OSS. (Replaces prompt_catalog_drift_probe_enabled —
+    # dropped by migration 20260704.)
+    'langfuse_prompt_mirror_enabled': 'true',
+    # Legacy Langfuse-first prompt override lookup in prompt_manager. OFF by
+    # default: SKILL.md packs are authoritative and Langfuse is a read-only
+    # mirror (a bulk import once shadowed every SKILL.md edit — the masking
+    # trap). Enable only for deliberate live prompt experiments.
+    'langfuse_prompt_overrides_enabled': 'false',
     # A key is an orphan candidate only after it has existed (created_at) this
     # many days with last_read_at still NULL — gives newly-seeded keys time to be
     # read before they can be flagged, and self-suppresses on fresh installs.
@@ -1650,6 +1728,7 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'video_shot_qa_max_retries': {'owner': 'video', 'value_type': 'integer'},
     'generative_video_model': {'owner': 'video', 'value_type': 'model'},
     'video_hero_shots_max': {'owner': 'video', 'value_type': 'integer'},
+    'video_render_min_shot_ratio': {'owner': 'media_render', 'value_type': 'float'},
     'video_caption_engine': {'owner': 'caption_providers', 'value_type': 'string'},
     'plugin.caption_provider.speaches.enabled': {
         'owner': 'caption_providers', 'value_type': 'boolean',
@@ -1674,7 +1753,7 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'niche_embedding_model': {'owner': 'topic_discovery', 'value_type': 'model'},
     'qa_vision_model': {'owner': 'multi_model_qa', 'value_type': 'model'},
     'qa_preview_vision_model': {'owner': 'multi_model_qa', 'value_type': 'model'},
-    'qa_vision_num_predict': {'owner': 'multi_model_qa', 'value_type': 'int'},
+    'qa_vision_num_predict': {'owner': 'multi_model_qa', 'value_type': 'integer'},
     'vision_alt_model': {'owner': 'image_service', 'value_type': 'model'},
     'rag_rerank_model': {'owner': 'rag_engine', 'value_type': 'model'},
     'rag_rerank_device': {'owner': 'rag_engine', 'value_type': 'string'},
@@ -1707,6 +1786,12 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
 
     # ----- RAG / retrieval (incident: rag_source_filter empty = corpus pollution 2026-06) -----
     'rag_source_filter': {'owner': 'rag_engine', 'value_type': 'csv'},
+    'niche_internal_rag_lookback_days': {
+        'owner': 'internal_rag_source', 'value_type': 'integer',
+    },
+    'niche_internal_rag_kind_weights': {
+        'owner': 'internal_rag_source', 'value_type': 'string',
+    },
     'rag_hybrid_enabled': {'owner': 'rag_engine', 'value_type': 'boolean'},
     'rag_rerank_enabled': {'owner': 'rag_engine', 'value_type': 'boolean'},
     'rag_engine_enabled': {'owner': 'rag_engine', 'value_type': 'boolean'},
@@ -1728,6 +1813,13 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     # ----- Media pipeline master switches -----
     'media_pipeline_trigger_enabled': {'owner': 'dispatch_media_pipeline', 'value_type': 'boolean'},
     'podcast_pipeline_trigger_enabled': {'owner': 'dispatch_podcast_pipeline', 'value_type': 'boolean'},
+
+    # ----- Render-infra health gate + bounded cap reset (2026-07-03) -----
+    'media_infra_healthcheck_enabled': {'owner': 'media_infra_health', 'value_type': 'boolean'},
+    'media_infra_health_timeout_seconds': {'owner': 'media_infra_health', 'value_type': 'float'},
+    'media_infra_dns_canary_host': {'owner': 'media_infra_health', 'value_type': 'string'},
+    'media_redispatch_cap_reset_enabled': {'owner': 'media_reconciliation', 'value_type': 'boolean'},
+    'media_redispatch_cap_reset_cooldown_hours': {'owner': 'media_reconciliation', 'value_type': 'integer'},
 
     # ----- Content pipeline behaviour -----
     'content_flow_stale_inprogress_minutes': {'owner': 'content_generation_flow', 'value_type': 'integer'},

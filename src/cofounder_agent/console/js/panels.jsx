@@ -84,6 +84,7 @@ function ActionInbox({
   onOpen,
   onApprove,
   onReject,
+  onRejectNotes,
   onRetry,
   onAck,
   onFix,
@@ -195,6 +196,18 @@ function ActionInbox({
               >
                 {it.kind === 'approve' && (
                   <>
+                    {it.detail && it.detail.preview_url ? (
+                      <a
+                        className="mbtn mbtn--ghost"
+                        href={it.detail.preview_url}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        title="Open the rendered draft in a new tab"
+                        style={{ textDecoration: 'none' }}
+                      >
+                        <Icon name="link" size={12} />
+                      </a>
+                    ) : null}
                     <button
                       className="mbtn mbtn--primary"
                       onClick={() => onApprove(it)}
@@ -204,8 +217,8 @@ function ActionInbox({
                     </button>
                     <button
                       className="mbtn mbtn--ghost"
-                      onClick={() => onReject(it)}
-                      title="Reject"
+                      onClick={() => (onRejectNotes || onReject)(it)}
+                      title="Reject — add a note before sending back"
                     >
                       <Icon name="x" size={12} />
                     </button>

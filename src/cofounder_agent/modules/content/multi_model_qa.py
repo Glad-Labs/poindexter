@@ -430,6 +430,14 @@ class MultiModelQA:
           legacy callers) see the post as passing this gate
         - prepend ``[advisory]`` to the feedback so operators see what
           actually happened in the audit log
+
+        A gate name absent from ``states`` leaves the review UNCHANGED —
+        i.e. required. That makes ``states={}`` mean "every rail is a hard
+        gate", which is only safe when there's genuinely no DB. The qa.*
+        atoms therefore obtain ``states`` via ``resolve_gate_states``,
+        which raises ``GateStatesUnavailable`` instead of returning ``{}``
+        when a live pool fails the qa_gates read (2026-07-02 latent-path
+        fix; feedback_no_silent_defaults).
         """
         if review is None:
             return None
@@ -1121,6 +1129,60 @@ class MultiModelQA:
         logger.info("[MULTI_QA] All QA models unavailable — skipping review")
         return None
 
+    async def _dispatch_llm(
+        self,
+        prompt: str,
+        model: str,
+        *,
+        temperature: float,
+        max_tokens: int,
+        timeout_s: float,
+        phase: str,
+    ):
+        """Route one text prompt through the LiteLLM dispatcher (fail-soft).
+
+        The single LLM-transport seam for the critic + the topic-delivery /
+        internal-consistency gates — the text twin of
+        ``_dispatch_vision_message`` (poindexter#828, retiring the last
+        concrete-OllamaClient bypass). Dispatching lands the call in
+        ``cost_logs`` (incl. ``electricity_kwh`` attribution for local
+        models), Langfuse, the per-model ``api_base`` overrides (GPU-pinned
+        instances), and the reentrant ``gpu.lock("ollama")`` serialisation.
+
+        Goes through the ``platform.dispatch`` capability handle (Seam 1,
+        poindexter#667) — NOT a direct ``services`` import — so content
+        stays on the right side of the module-purity boundary, matching
+        ``_dispatch_vision_message`` / ``media_qa`` / ``ai_content_generator``.
+        Every graph_def-path construction (the qa.* atoms) threads a
+        ``platform`` handle via ``state['platform']``; the only platform-less
+        construction is the substrate preview-QA path, which runs the vision
+        gate, not the critic/text gates.
+
+        Returns the provider ``Completion``, or ``None`` when the pool /
+        platform handle is missing or the dispatch failed — callers treat
+        ``None`` as "skip this reviewer" per the QA chain's fail-soft
+        contract.
+        """
+        if self.pool is None or self._platform is None:
+            logger.warning(
+                "[MULTI_QA] %s: no pool/platform handle — cannot dispatch "
+                "LLM call", phase,
+            )
+            return None
+        messages = [{"role": "user", "content": prompt}]
+        try:
+            return await self._platform.dispatch.complete(
+                pool=self.pool, messages=messages, model=model,
+                tier="standard", phase=phase,
+                temperature=temperature, max_tokens=max_tokens,
+                timeout_s=timeout_s,
+            )
+        except Exception as exc:  # noqa: BLE001 — QA rails are fail-soft
+            logger.warning(
+                "[MULTI_QA] %s dispatch failed (non-critical): %s", phase, exc,
+            )
+            return None
+
     async def _review_with_ollama(
         self,
         title: str,
@@ -1129,53 +1191,32 @@ class MultiModelQA:
         model_override: str | None = None,
         research_sources: str | None = None,
     ) -> tuple[ReviewerResult, dict] | None:
-        """Review content using local Ollama (zero cost).
+        """Review content with the local-default critic via the dispatcher.
 
         Model resolved via ``_resolve_critic_model`` —
         operators tune ``app_settings.pipeline_critic_model`` to
         switch the critic without code edits.
 
+        Routed through ``_dispatch_llm`` (poindexter#828). The prior "v2.3
+        deliberate non-migration" onto the concrete OllamaClient existed for
+        electricity attribution + the health short-circuit, both of which the
+        dispatcher now provides (``cost_logs.electricity_kwh`` via
+        ``cost_guard.estimate_local_kwh``; a downed Ollama fails fast with a
+        connection error instead of hanging).
+
         Returns a ``(review, cost_log)`` tuple on success, or ``None`` if
         the model was unreachable / returned unparseable output. The
         caller (``_review_with_cloud_model``) passes the tuple straight
         through and its outer caller unpacks to ``cross_review,
-        qa_cost_log = cross_result``.
+        qa_cost_log = cross_result``. The tuple's ``cost_log`` is advisory
+        caller metadata — the authoritative cost row is written by the
+        dispatcher itself.
         """
-        import asyncio
         import json
         import re
+        import time
 
         try:
-            # v2.3 deliberate non-migration: this path stays on the concrete
-            # OllamaClient because it uses Ollama-specific features that the
-            # Provider Protocol intentionally does not expose:
-            #   - configure_electricity() for local GPU cost attribution
-            #   - check_health() short-circuit
-            #   - raw result dict fields (cost, duration_seconds, tokens)
-            # These are the core of the critic-cost telemetry (see
-            # feedback_no_paid_apis + session_58 electricity tracking).
-            from services.ollama_client import OllamaClient
-
-            # Explicit 90s timeout on the main critic — thinking models (glm-4.7,
-            # qwen3:30b) can legitimately take ~60s for a 1500-token review, so
-            # 90s gives headroom without risking a multi-minute hang.
-            client = OllamaClient(timeout=90)
-            # Configure electricity rate from app_settings if available
-            if self.settings:
-                rate = await self.settings.get("electricity_rate_kwh")
-                if rate:
-                    client.configure_electricity(electricity_rate_kwh=float(rate))
-            try:
-                healthy = await asyncio.wait_for(client.check_health(), timeout=5)
-            except asyncio.TimeoutError:
-                logger.warning("[MULTI_QA] Ollama check_health timed out after 5s")
-                await client.close()
-                return None
-            if not healthy:
-                logger.debug("[MULTI_QA] Ollama not available, skipping local review")
-                await client.close()
-                return None
-
             # Build the sources block if the caller passed a research corpus.
             # Cap it at 4000 chars so it doesn't dwarf the content in the prompt.
             sources_block = ""
@@ -1226,28 +1267,29 @@ class MultiModelQA:
                 ollama_model, substrings=resolve_thinking_substrings(self._site_config)
             )
             max_tok = thinking_max if _is_thinking else standard_max
-            try:
-                result = await asyncio.wait_for(
-                    client.generate(
-                        prompt=prompt,
-                        model=ollama_model,
-                        temperature=temperature,
-                        max_tokens=max_tok,
-                    ),
-                    timeout=90,
-                )
-            except asyncio.TimeoutError:
-                logger.warning(
-                    "[MULTI_QA] Main critic %s timed out after 90s — skipping",
-                    ollama_model,
-                )
-                await client.close()
+            # Critic timeout — thinking models (glm-4.7, qwen3:30b) can
+            # legitimately take ~60s for a 1500-token review, so the 90s
+            # default gives headroom without risking a multi-minute hang.
+            # DB-tunable like the gate twin (qa_gate_timeout_seconds).
+            timeout_s = (
+                self._platform.config.get_int("qa_critic_timeout_seconds", 90)
+                if self._platform else 90
+            )
+            started = time.monotonic()
+            completion = await self._dispatch_llm(
+                prompt,
+                ollama_model,
+                temperature=temperature,
+                max_tokens=max_tok,
+                timeout_s=float(timeout_s),
+                phase="qa_review",
+            )
+            if completion is None:
                 return None
-            await client.close()
 
-            text = result.get("text", "")
+            text = getattr(completion, "text", "") or ""
             if not text:
-                logger.warning("[MULTI_QA] Ollama returned empty response")
+                logger.warning("[MULTI_QA] critic returned empty response")
                 return None
 
             # Parse JSON response
@@ -1267,19 +1309,21 @@ class MultiModelQA:
                     logger.warning("[MULTI_QA] Ollama response was not valid JSON: %s", text[:200])
                     return None
 
-            # Cost is calculated from GPU power draw * duration by the Ollama client
-            electricity_cost = result.get("cost", 0.0)
-            duration_s = result.get("duration_seconds", 0.0)
+            # Advisory caller metadata only — the authoritative cost_logs row
+            # (incl. electricity_kwh for local calls) is written by the
+            # dispatcher inside _dispatch_llm.
+            out_tokens = int(getattr(completion, "completion_tokens", 0) or 0)
+            duration_s = time.monotonic() - started
             cost_log = {
-                "provider": "ollama", "model": ollama_model,
-                "input_tokens": result.get("prompt_tokens", 0),
-                "output_tokens": result.get("tokens", 0),
-                "cost_usd": round(electricity_cost, 6), "phase": "qa_review",
+                "provider": "dispatcher", "model": ollama_model,
+                "input_tokens": int(getattr(completion, "prompt_tokens", 0) or 0),
+                "output_tokens": out_tokens,
+                "cost_usd": 0.0, "phase": "qa_review",
                 "duration_seconds": round(duration_s, 2),
             }
             logger.info(
-                "[MULTI_QA] Ollama QA: model=%s, tokens=%d, electricity=$%.6f",
-                ollama_model, result.get("tokens", 0), electricity_cost,
+                "[MULTI_QA] critic review: model=%s, tokens=%d, %.1fs",
+                ollama_model, out_tokens, duration_s,
             )
 
             score = float(data.get("quality_score", 0))
@@ -1296,7 +1340,7 @@ class MultiModelQA:
             return review, cost_log
 
         except Exception as e:
-            logger.warning("[MULTI_QA] Ollama review failed (non-critical): %s", e)
+            logger.warning("[MULTI_QA] critic review failed (non-critical): %s", e)
             return None
 
     async def _run_gate_prompt(
@@ -1307,41 +1351,17 @@ class MultiModelQA:
     ) -> ReviewerResult | None:
         """Shared plumbing for the topic-delivery and consistency gates.
 
-        Runs a JSON-returning Ollama prompt, parses the result, and turns it
-        into a ReviewerResult with provider='consistency_gate'. Returns None
-        if Ollama is unreachable or returns unparseable output — in that
-        case the gate is silently skipped and does not block approval.
+        Runs a JSON-returning gate prompt through ``_dispatch_llm``
+        (poindexter#828 — same dispatcher path as the main critic), parses
+        the result, and turns it into a ReviewerResult with
+        provider='consistency_gate'. Returns None if the model is
+        unreachable or returns unparseable output — in that case the gate
+        is silently skipped and does not block approval.
         """
-        import asyncio
         import json
         import re
 
         try:
-            # v2.3 deliberate non-migration: same rationale as the main
-            # critic call above — electricity tracking + health probe are
-            # OllamaClient-specific and essential for cost telemetry.
-            from services.ollama_client import OllamaClient
-
-            # 60s per gate — gates use shorter prompts (max_tokens=600) and
-            # should respond well under that even on the thinking critic.
-            client = OllamaClient(timeout=60)
-            if self.settings:
-                rate = await self.settings.get("electricity_rate_kwh")
-                if rate:
-                    client.configure_electricity(electricity_rate_kwh=float(rate))
-            try:
-                healthy = await asyncio.wait_for(client.check_health(), timeout=5)
-            except asyncio.TimeoutError:
-                logger.warning(
-                    "[MULTI_QA] %s: Ollama health check timed out after 5s", reviewer_name
-                )
-                await client.close()
-                return None
-            if not healthy:
-                logger.debug("[MULTI_QA] Ollama not available, skipping %s", reviewer_name)
-                await client.close()
-                return None
-
             # Cost-tier API (Lane B sweep). Gates use the standard tier
             # since they're fast/cheap critic prompts. The
             # qa_fallback_critic_model setting remains the operator's
@@ -1361,26 +1381,18 @@ class MultiModelQA:
 
             _gate_max = self._platform.config.get_int("qa_gate_max_tokens", 600) if self._platform else 600
             _gate_timeout = self._platform.config.get_int("qa_gate_timeout_seconds", 60) if self._platform else 60
-            try:
-                result = await asyncio.wait_for(
-                    client.generate(
-                        prompt=prompt,
-                        model=ollama_model,
-                        temperature=temperature,
-                        max_tokens=_gate_max,
-                    ),
-                    timeout=_gate_timeout,
-                )
-            except asyncio.TimeoutError:
-                logger.warning(
-                    "[MULTI_QA] %s timed out after %ds — gate skipped",
-                    reviewer_name, _gate_timeout,
-                )
-                await client.close()
+            completion = await self._dispatch_llm(
+                prompt,
+                ollama_model,
+                temperature=temperature,
+                max_tokens=_gate_max,
+                timeout_s=float(_gate_timeout),
+                phase=f"qa_gate_{reviewer_name}",
+            )
+            if completion is None:
                 return None
-            await client.close()
 
-            text = result.get("text", "")
+            text = getattr(completion, "text", "") or ""
             if not text:
                 return None
 
@@ -1497,14 +1509,16 @@ class MultiModelQA:
     ) -> ReviewerResult | None:
         """Run DeepEval's G-Eval (LLM-judge) and return a ReviewerResult.
 
-        Async because the judge model issues an LLM call. The underlying
-        ``deepeval_rails.evaluate_g_eval`` is sync (DeepEval's measure()
-        is sync) but we wrap it in ``asyncio.to_thread`` so the
-        FastAPI event loop isn't blocked while the judge runs.
+        Async because the judge model issues an LLM call. As of
+        poindexter#826 ``deepeval_rails.evaluate_g_eval`` is async
+        (``a_measure``) and the judge dispatches through the LiteLLM
+        dispatcher on this event loop via ``pool`` — no worker thread.
 
         Returns ``None`` if the rail is globally disabled. Threshold +
         criterion + judge model are pulled from app_settings so operators
-        can tune without a code change.
+        can tune without a code change; when the criterion setting is
+        unset, ``evaluate_g_eval`` resolves the default rubric from the
+        SKILL.md catalog (``qa.deepeval_g_eval_criterion``).
         """
         try:
             from services import deepeval_rails
@@ -1533,7 +1547,9 @@ class MultiModelQA:
             return None
 
         threshold = 0.7
-        criterion = deepeval_rails._DEFAULT_G_EVAL_CRITERION
+        # None → evaluate_g_eval resolves qa.deepeval_g_eval_criterion from
+        # the SKILL.md catalog; the app_settings override below still wins.
+        criterion: str | None = None
         try:
             judge_model = await deepeval_rails._resolve_judge_model(self._site_config)
         except ValueError as e:
@@ -1581,14 +1597,14 @@ class MultiModelQA:
                 )
 
         try:
-            passed, score_unit, reason = await asyncio.to_thread(
-                deepeval_rails.evaluate_g_eval,
+            passed, score_unit, reason = await deepeval_rails.evaluate_g_eval(
                 content,
                 topic,
                 criterion=criterion,
                 judge_model=judge_model,
                 threshold=threshold,
                 site_config=self.settings,
+                pool=self.pool,
             )
         except Exception as exc:
             self._surface_reviewer_failure("deepeval_g_eval", exc)
@@ -1704,13 +1720,13 @@ class MultiModelQA:
             return None
 
         try:
-            passed, score_unit, reason = await asyncio.to_thread(
-                deepeval_rails.evaluate_faithfulness,
+            passed, score_unit, reason = await deepeval_rails.evaluate_faithfulness(
                 content,
                 chunks,
                 judge_model=judge_model,
                 threshold=threshold,
                 site_config=self.settings,
+                pool=self.pool,
             )
         except Exception as exc:
             self._surface_reviewer_failure("deepeval_faithfulness", exc)
@@ -1849,6 +1865,7 @@ class MultiModelQA:
                 generated_content=content,
                 retrieved_contexts=chunks,
                 site_config=self._site_config,
+                pool=self.pool,
             )
         except Exception as exc:
             self._surface_reviewer_failure("ragas_eval", exc)
@@ -2097,6 +2114,63 @@ class MultiModelQA:
             prompt, reviewer_name="internal_consistency", pass_key="consistent"
         )
 
+    async def _vision_complete(
+        self,
+        *,
+        prompt: str,
+        images_b64: list[str],
+        model: str,
+        num_predict: int,
+        phase: str,
+        mime: str = "image/jpeg",
+        timeout_s: float = 150.0,
+    ) -> str | None:
+        """Run one multimodal vision call through the LiteLLM dispatcher.
+
+        Routes the vision rail through the SAME ``dispatch_complete`` path as
+        every other LLM call, so it lands in ``cost_logs`` + Langfuse and picks
+        up the per-model ``model_api_base_overrides`` (the GPU-pinned instance)
+        for free — no bespoke httpx/URL plumbing. Images are passed as
+        OpenAI-multimodal ``image_url`` data URIs; LiteLLM translates them to
+        Ollama's native ``images`` array. LiteLLM's ``ollama_chat`` path also
+        handles qwen3-vl's thinking channel (verified), so no explicit
+        ``think`` flag is needed. ``dispatch_complete`` additionally holds the
+        reentrant ``gpu.lock("ollama")``, serialising the call against writer /
+        media renders — the eviction the #2075 GPU pin was chasing.
+
+        Goes through the ``platform.dispatch`` capability seam (Seam 1, #667) —
+        NOT a direct ``services`` import — so content stays on the right side of
+        the module-purity boundary, matching ``media_qa`` / ``ai_content_generator``.
+
+        Returns the response text, or ``None`` on any failure (fail-soft — a
+        vision-QA infra miss must never block a pipeline run).
+        """
+        if self.pool is None or self._platform is None:
+            logger.debug(
+                "[VISION_QA] no pool/platform handle — cannot dispatch vision call",
+            )
+            return None
+
+        content: list[dict[str, Any]] = [{"type": "text", "text": prompt}]
+        for b64 in images_b64:
+            content.append({
+                "type": "image_url",
+                "image_url": {"url": f"data:{mime};base64,{b64}"},
+            })
+        messages = [{"role": "user", "content": content}]
+        try:
+            completion = await self._platform.dispatch.complete(
+                pool=self.pool, messages=messages, model=model,
+                tier="standard", phase=phase,
+                temperature=0.2, max_tokens=num_predict, timeout_s=timeout_s,
+            )
+        except Exception as exc:  # noqa: BLE001 — vision QA is fail-soft
+            logger.warning(
+                "[VISION_QA] dispatch vision call failed (non-critical): %s", exc,
+            )
+            return None
+        return (getattr(completion, "text", "") or "").strip()
+
     @observe(as_type="generation", name="multi_model_qa._check_image_relevance")
     async def _check_image_relevance(
         self, title: str, topic: str, content: str,
@@ -2120,7 +2194,6 @@ class MultiModelQA:
             qa_vision_pass_threshold   — default 60 (min per-image score
                                          the gate considers "relevant")
         """
-        import asyncio
         import base64
         import json
         import re
@@ -2246,53 +2319,18 @@ class MultiModelQA:
             content_snippet=content_snippet,
         )
 
-        # Ollama /api/chat with images — single message, images array.
-        payload = {
-            "model": model,
-            "stream": False,
-            # Thinking vision models (qwen3-vl) bury the answer in `thinking`
-            # and return an empty `content` — disable thinking so the verdict
-            # lands in `content` and the reviewer parses. #video-vision-qa.
-            "think": False,
-            "messages": [
-                {
-                    "role": "user",
-                    "content": prompt,
-                    "images": [b64 for _u, b64 in encoded_images],
-                }
-            ],
-            "options": {"temperature": 0.2, "num_predict": num_predict},
-        }
-        _ollama_url = (
-            self._platform.config.get("ollama_base_url", "http://host.docker.internal:11434")
-            if self._platform else "http://host.docker.internal:11434"
-        ) + "/api/chat"
-        _vision_timeout = httpx.Timeout(120.0, connect=5.0)
-
-        async def _call_ollama(client: "httpx.AsyncClient"):
-            return await asyncio.wait_for(
-                client.post(_ollama_url, json=payload, timeout=_vision_timeout),
-                timeout=150,
-            )
-
-        try:
-            if http_client is not None:
-                resp = await _call_ollama(http_client)
-            else:
-                async with httpx.AsyncClient(timeout=_vision_timeout) as client:
-                    resp = await _call_ollama(client)
-            if resp.status_code != 200:
-                logger.warning(
-                    "[VISION_QA] ollama returned HTTP %d: %s",
-                    resp.status_code, resp.text[:200],
-                )
-                return None
-            data = resp.json()
-            text = data.get("message", {}).get("content", "")
-        except Exception as e:
-            logger.warning("[VISION_QA] ollama call failed (non-critical): %s", e)
-            return None
-
+        # Vision call via the LiteLLM dispatcher (images are already
+        # normalized to JPEG above). One message carries the prompt + every
+        # image; dispatch_complete handles cost logging, Langfuse tracing, the
+        # GPU-pinned api_base override, and the gpu.lock serialisation.
+        text = await self._vision_complete(
+            prompt=prompt,
+            images_b64=[b64 for _u, b64 in encoded_images],
+            model=model,
+            num_predict=num_predict,
+            phase="qa_vision_image_relevance",
+            mime="image/jpeg",
+        )
         if not text:
             return None
 
@@ -2372,7 +2410,6 @@ class MultiModelQA:
             qa_preview_viewport_width      — default 1280
             qa_preview_viewport_height     — default 1024
         """
-        import asyncio
         import base64
         import json
         import re
@@ -2455,57 +2492,18 @@ class MultiModelQA:
             topic=topic,
         )
 
-        try:
-            import httpx
-        except Exception:
-            return None
-
-        payload = {
-            "model": model,
-            "stream": False,
-            # Thinking vision models (qwen3-vl) bury the answer in `thinking`
-            # and return an empty `content` — disable thinking so the verdict
-            # lands in `content` and the reviewer parses. #video-vision-qa.
-            "think": False,
-            "messages": [
-                {
-                    "role": "user",
-                    "content": prompt,
-                    "images": [b64],
-                }
-            ],
-            "options": {"temperature": 0.2, "num_predict": num_predict},
-        }
-        _ollama_url = (
-            self._platform.config.get("ollama_base_url", "http://host.docker.internal:11434")
-            if self._platform else "http://host.docker.internal:11434"
-        ) + "/api/chat"
-        _preview_timeout = httpx.Timeout(180.0, connect=5.0)
-
-        async def _call_preview(client: "httpx.AsyncClient"):
-            return await asyncio.wait_for(
-                client.post(_ollama_url, json=payload, timeout=_preview_timeout),
-                timeout=200,
-            )
-
-        try:
-            if http_client is not None:
-                resp = await _call_preview(http_client)
-            else:
-                async with httpx.AsyncClient(timeout=_preview_timeout) as client:
-                    resp = await _call_preview(client)
-            if resp.status_code != 200:
-                logger.warning(
-                    "[PREVIEW_QA] ollama returned HTTP %d: %s",
-                    resp.status_code, resp.text[:200],
-                )
-                return None
-            data = resp.json()
-            text = data.get("message", {}).get("content", "")
-        except Exception as e:
-            logger.warning("[PREVIEW_QA] ollama call failed (non-critical): %s", e)
-            return None
-
+        # Preview screenshot (PNG) scored via the LiteLLM dispatcher — same
+        # cost/trace/GPU-lock/api_base-override benefits as the image-relevance
+        # leg. Longer timeout: a full-page screenshot is a heavier prompt.
+        text = await self._vision_complete(
+            prompt=prompt,
+            images_b64=[b64],
+            model=model,
+            num_predict=num_predict,
+            phase="qa_vision_preview",
+            mime="image/png",
+            timeout_s=200.0,
+        )
         if not text:
             return None
 

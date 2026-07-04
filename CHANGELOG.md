@@ -2,6 +2,42 @@
 
 ## Unreleased
 
+## [0.94.0](https://github.com/Glad-Labs/poindexter/compare/v0.93.0...v0.94.0) (2026-07-04)
+
+
+### Features
+
+* **console:** inbox ✕ opens the reject panel so notes can be added ([#2115](https://github.com/Glad-Labs/poindexter/issues/2115))
+* **console:** link the rendered draft preview from the approval inbox ([#2104](https://github.com/Glad-Labs/poindexter/issues/2104))
+* **prompts:** migrate the last 3 inline-only prompts to the SKILL.md catalog (poindexter[#829](https://github.com/Glad-Labs/poindexter/issues/829)) ([#2112](https://github.com/Glad-Labs/poindexter/issues/2112))
+* **prompts:** SKILL.md packs authoritative; Langfuse becomes a read-only mirror (poindexter[#825](https://github.com/Glad-Labs/poindexter/issues/825)) ([#2100](https://github.com/Glad-Labs/poindexter/issues/2100))
+* **site:** flip Content-Signal to agents-welcome (ai-train=yes, ai-input=yes) ([#2105](https://github.com/Glad-Labs/poindexter/issues/2105))
+* **site:** RFC 9116 security.txt + defuse web/public-site gitignore trap ([#2102](https://github.com/Glad-Labs/poindexter/issues/2102))
+* **topics:** storyworthy internal_rag selection — amplify operator knowledge ([#2093](https://github.com/Glad-Labs/poindexter/issues/2093))
+
+
+### Bug Fixes
+
+* **alerts:** honor stored fingerprint for dedup + stop triaging suppressed repeats ([#2114](https://github.com/Glad-Labs/poindexter/issues/2114))
+* **backup:** give restic a writable cache dir — backup user has no home ([#2088](https://github.com/Glad-Labs/poindexter/issues/2088))
+* **backup:** pin restic snapshot host — container hostname churn breaks parent selection ([#2095](https://github.com/Glad-Labs/poindexter/issues/2095))
+* **console:** bound the Loki log feed height so "all" can't blow out the layout ([#2117](https://github.com/Glad-Labs/poindexter/issues/2117))
+* **console:** logs level filter sent lowercase; Loki labels are UPPERCASE ([#2118](https://github.com/Glad-Labs/poindexter/issues/2118))
+* **console:** reject sent the approve route's field — every reject 400'd ([#2108](https://github.com/Glad-Labs/poindexter/issues/2108))
+* **console:** Sparkline emitted invalid SVG path on empty data ([#2120](https://github.com/Glad-Labs/poindexter/issues/2120))
+* **console:** trace waterfall deeplink used the Docker-internal Langfuse host ([#2119](https://github.com/Glad-Labs/poindexter/issues/2119))
+* **media:** health-gate Stage-2 dispatch + bounded redispatch-cap self-heal ([#2092](https://github.com/Glad-Labs/poindexter/issues/2092))
+* **pipeline:** empty atom-registry cache no longer fatals tasks as fake graph_def drift ([#2106](https://github.com/Glad-Labs/poindexter/issues/2106))
+* **pipeline:** keep-best across re-runs — stale-sweep stops destroying QA-approved drafts ([#2101](https://github.com/Glad-Labs/poindexter/issues/2101))
+* **prompts:** retention summarizer must honor the langfuse-overrides gate ([#2103](https://github.com/Glad-Labs/poindexter/issues/2103))
+* **qa:** critic must not prescribe invented material — anecdotes/expert-quote demands invite fabrication ([#2096](https://github.com/Glad-Labs/poindexter/issues/2096))
+* **qa:** empty the deepeval_g_eval_criterion seed so the SKILL.md catalog is authoritative (poindexter[#830](https://github.com/Glad-Labs/poindexter/issues/830)) ([#2116](https://github.com/Glad-Labs/poindexter/issues/2116))
+* **qa:** fail loud when the qa_gates read fails — stop silently converting advisory rails into hard gates ([#2090](https://github.com/Glad-Labs/poindexter/issues/2090))
+* **qa:** vision rail never scored on the Prefect path — wire settings_service, route to pinned Ollama, surface pass-open ([#2094](https://github.com/Glad-Labs/poindexter/issues/2094))
+* **seo:** return 410 Gone for removed posts instead of a soft-404 200 ([#2107](https://github.com/Glad-Labs/poindexter/issues/2107))
+* **taps:** external_metrics writer upserts on natural key — kill ~370k duplicate GA4/GSC rows ([#2110](https://github.com/Glad-Labs/poindexter/issues/2110))
+* **video:** deterministically repair director shot lists — duration clamp, offset derivation, tolerant JSON ([#2089](https://github.com/Glad-Labs/poindexter/issues/2089))
+
 ## [0.93.0](https://github.com/Glad-Labs/poindexter/compare/v0.92.0...v0.93.0) (2026-07-03)
 
 

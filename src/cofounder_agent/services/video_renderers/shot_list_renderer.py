@@ -567,7 +567,7 @@ async def _score_pass(
     *,
     qa: _QAConfig,
     site_config: Any,
-    http_client_factory: Any,
+    pool: Any,
 ) -> None:
     """Score every fresh, non-reused clip — vision model resident across the pass.
 
@@ -583,7 +583,7 @@ async def _score_pass(
             continue
         st.qa = await score_shot_frame(
             frame_path=st.result.clip_path, shot=st.shot,
-            site_config=site_config, http_client_factory=http_client_factory,
+            site_config=site_config, pool=pool,
         )
 
 
@@ -609,7 +609,7 @@ async def _repair_pass(
     qa: _QAConfig,
     site_config: Any,
     render_kwargs: dict[str, Any],
-    http_client_factory: Any,
+    pool: Any,
 ) -> None:
     """Batched keep-best regeneration for the sub-threshold stochastic shots.
 
@@ -638,7 +638,7 @@ async def _repair_pass(
                 continue
             cand_qa = await score_shot_frame(
                 frame_path=cand.clip_path, shot=st.shot,
-                site_config=site_config, http_client_factory=http_client_factory,
+                site_config=site_config, pool=pool,
             )
             best = st.qa
             if (cand_qa.score is not None and best is not None
@@ -698,6 +698,7 @@ async def _finalize_pass(
     """
     final_prior: str | None = None
     out: list[ShotRenderResult] = []
+    unscored: list[_ShotState] = []
     for st in states:
         shot = st.shot
         result = st.result
@@ -712,10 +713,19 @@ async def _finalize_pass(
                     idx=shot.idx, source=shot.source, success=True,
                     clip_path=final_prior, duration_s=shot.duration_s,
                 )
+            if qa.enabled:
+                # Distinguish "reused a vetted prior clip, skipped by design"
+                # from "couldn't score" in the audit row — a NULL qa_score
+                # alone conflates the two and hid weeks of scorer no-ops.
+                qa_outcome = "skipped_reused"
         elif not qa.enabled or not result.success or not result.clip_path:
             pass  # accept the render verbatim — no QA verdict to apply
         elif st.qa is None or st.qa.score is None:
-            pass  # could not score → accept, don't penalise
+            # Could not score (no model / infra down / unparseable) → accept,
+            # don't penalise — but stamp the outcome + collect for the
+            # vision_scorer_unavailable finding so the fail-open is visible.
+            qa_outcome = "unscored"
+            unscored.append(st)
         elif st.qa.score < qa.threshold:
             qa_score = st.qa.score
             if final_prior:
@@ -754,6 +764,35 @@ async def _finalize_pass(
         out.append(result)
         if result.success and result.clip_path:
             final_prior = result.clip_path
+
+    if unscored:
+        # One finding per render, not per shot — this is a "fix the vision
+        # infra" signal (the shots ship regardless, fail-open by design).
+        # Routed per findings.vision_scorer_unavailable.delivery.
+        reasons = sorted({(st.qa.reason or "unknown") for st in unscored if st.qa})
+        emit_finding(
+            source="shot_list_renderer",
+            kind="vision_scorer_unavailable",
+            title=(
+                f"shot render-check could not score {len(unscored)} of "
+                f"{len(states)} shot(s) — accepted unscored"
+            ),
+            body=(
+                f"post {post_id}: {len(unscored)} rendered shot(s) were "
+                f"accepted without a vision QA score (fail-open). "
+                f"reasons: {'; '.join(reasons)}. Confirm the vision model "
+                f"(qa_vision_model) is loaded and reachable."
+            ),
+            severity="warn",
+            dedup_key=f"vision_scorer_unavailable:shot_list_renderer:{post_id}",
+            extra={
+                "surface": "shot_list_renderer",
+                "post_id": post_id,
+                "unscored": len(unscored),
+                "shots_total": len(states),
+                "reasons": reasons,
+            },
+        )
     return out
 
 
@@ -883,12 +922,11 @@ async def render_shot_list(
 
     states = await _render_pass(capped_shots, render_kwargs=render_kwargs)
     await _score_pass(
-        states, qa=qa, site_config=site_config,
-        http_client_factory=http_client_factory,
+        states, qa=qa, site_config=site_config, pool=pool,
     )
     await _repair_pass(
         states, qa=qa, site_config=site_config,
-        render_kwargs=render_kwargs, http_client_factory=http_client_factory,
+        render_kwargs=render_kwargs, pool=pool,
     )
     shot_results = await _finalize_pass(
         states, qa=qa, pool=pool, post_id=post_id,

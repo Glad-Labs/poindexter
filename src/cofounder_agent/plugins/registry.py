@@ -688,6 +688,14 @@ def get_core_samples() -> dict[str, list[Any]]:
         # window are emitted as an advisory settings_zero_reader_keys finding
         # (orphan candidates -> Discord ops). poindexter#756 item 3.
         ("jobs", "services.jobs.probe_zero_reader_settings", "ProbeZeroReaderSettingsJob"),
+        # SyncPromptCatalogToLangfuseJob — 6-hourly one-way mirror: pushes
+        # every SKILL.md prompt-catalog default into Langfuse (production
+        # label + skill_sync provenance marker) so the UI shows all live
+        # prompts for review. SKILL.md is authoritative; hand edits in the
+        # Langfuse UI get replaced + flagged, orphaned names get an advisory
+        # prompt_catalog_drift finding -> Discord ops. See
+        # docs/architecture/prompt-management.md.
+        ("jobs", "services.jobs.sync_prompt_catalog_to_langfuse", "SyncPromptCatalogToLangfuseJob"),
         ("jobs", "services.jobs.analyze_topic_gaps", "AnalyzeTopicGapsJob"),
         # SEO Harvest Loop Phase 1 — read-only analyzer that classifies
         # published posts into opportunity tiers from the latest GSC snapshot.

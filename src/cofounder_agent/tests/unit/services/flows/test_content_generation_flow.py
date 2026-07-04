@@ -35,6 +35,9 @@ def _make_pool(claim_row=None, settings_rows=None):
     conn.fetchrow = AsyncMock(return_value=claim_row)
     conn.execute = AsyncMock()
     conn.fetch = AsyncMock(return_value=settings_rows if settings_rows is not None else [])
+    # _mark_task_failed_on_flow_crash probes pipeline_versions for the
+    # qa_approved_snapshot marker; default False → the plain 'failed' path.
+    conn.fetchval = AsyncMock(return_value=False)
 
     @asynccontextmanager
     async def _tx():
@@ -439,6 +442,214 @@ class TestFlowCrashMarksTaskFailed:
             sql = update_calls[0].args[0]
             assert "WHERE task_id = $2 AND status = 'in_progress'" in sql
 
+    @pytest.mark.asyncio
+    async def test_helper_promotes_qa_approved_task_instead_of_failing(self):
+        """2026-07-03 last-run-wins fix: when the crash happened AFTER QA
+        approval (pipeline_versions carries qa_approved_snapshot), the helper
+        promotes the row to awaiting_approval — the approved draft is already
+        persisted, so failing the task (or letting the sweep re-run it) would
+        destroy a QA-approved post over a crash in the SEO/media tail."""
+        from services.flows.content_generation import _mark_task_failed_on_flow_crash
+
+        pool = _make_pool(claim_row=None)
+        async with pool.acquire() as conn:
+            conn.fetchval = AsyncMock(return_value=True)  # marker present
+        db = _make_db_service(pool)
+
+        await _mark_task_failed_on_flow_crash(
+            database_service=db,
+            task_id="t-approved",
+            error=RuntimeError("crashed in media block"),
+        )
+
+        async with pool.acquire() as conn:
+            promote_calls = [
+                c for c in conn.execute.call_args_list
+                if "SET status = 'awaiting_approval'" in c.args[0]
+            ]
+            assert promote_calls, "expected promote UPDATE for marker-bearing task"
+            sql = promote_calls[0].args[0]
+            assert "WHERE task_id = $2 AND status = 'in_progress'" in sql
+            failed_calls = [
+                c for c in conn.execute.call_args_list
+                if "SET status = 'failed'" in c.args[0]
+            ]
+            assert not failed_calls, "must not fail a task with an approved draft"
+
+    @pytest.mark.asyncio
+    async def test_helper_marker_probe_failure_falls_back_to_failed(self):
+        """If the marker probe itself errors, the helper must still mark the
+        task failed (the sweep's promote bucket remains the safety net)."""
+        from services.flows.content_generation import _mark_task_failed_on_flow_crash
+
+        pool = _make_pool(claim_row=None)
+        async with pool.acquire() as conn:
+            conn.fetchval = AsyncMock(side_effect=RuntimeError("probe blip"))
+        db = _make_db_service(pool)
+
+        await _mark_task_failed_on_flow_crash(
+            database_service=db,
+            task_id="t-probe-err",
+            error=RuntimeError("original crash"),
+        )
+
+        async with pool.acquire() as conn:
+            failed_calls = [
+                c for c in conn.execute.call_args_list
+                if "SET status = 'failed'" in c.args[0]
+            ]
+            assert failed_calls, "probe failure must degrade to the failed path"
+
+
+# ---------------------------------------------------------------------------
+# Atom-registry-unavailable release path (2026-07-03, task ba4d627a)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.unit
+class TestRegistryUnavailableReleasesTask:
+    """When the graph load fails because the atom registry came up EMPTY in
+    this subprocess (AtomRegistryUnavailableError — an infra fault, not
+    content failure), the task must be RELEASED back to pending (bounded by
+    retry_count) instead of permanently failed. ba4d627a was fataled with
+    'stored graph_def is out of date with the atom registry' listing every
+    node as missing — a one-shot discovery blip."""
+
+    @pytest.mark.asyncio
+    async def test_flow_releases_task_on_registry_unavailable(self):
+        from services.atom_registry import AtomRegistryUnavailableError
+        from services.flows.content_generation import content_generation_flow
+
+        pool = _make_pool(claim_row=None)
+        db = _make_db_service(pool)
+
+        boom = AtomRegistryUnavailableError("atom registry is empty")
+        pipeline_mock = AsyncMock(side_effect=boom)
+
+        with patch(
+            "services.flows.content_generation.reclaim_stale_inprogress_tasks",
+            new=AsyncMock(return_value={"reset": 0, "failed": 0}),
+        ), patch(
+            "services.content_router_service.process_content_generation_task",
+            new=pipeline_mock,
+        ):
+            with pytest.raises(AtomRegistryUnavailableError):
+                await content_generation_flow.fn(
+                    task_id="registry-blip-task",
+                    topic="A topic",
+                    database_service=db,
+                )
+
+        async with pool.acquire() as conn:
+            release_calls = [
+                c for c in conn.execute.call_args_list
+                if "retry_count = retry_count + 1" in c.args[0]
+                and "'pending'" in c.args[0]
+            ]
+            assert release_calls, "expected a release-to-pending UPDATE"
+            sql = release_calls[0].args[0]
+            assert "UPDATE pipeline_tasks" in sql
+            assert "status = 'in_progress'" in sql  # only touches claimed row
+            # No permanent unconditional fail write.
+            failed_calls = [
+                c for c in conn.execute.call_args_list
+                if c.args[0].strip().startswith("UPDATE pipeline_tasks")
+                and "SET status = 'failed'" in c.args[0]
+            ]
+            assert not failed_calls, (
+                "a transient registry fault must not permanently fail the task"
+            )
+
+    @pytest.mark.asyncio
+    async def test_other_errors_still_mark_failed(self):
+        """Non-registry errors keep the existing mark-failed behavior."""
+        from services.flows.content_generation import content_generation_flow
+
+        pool = _make_pool(claim_row=None)
+        db = _make_db_service(pool)
+
+        pipeline_mock = AsyncMock(side_effect=RuntimeError("real crash"))
+
+        with patch(
+            "services.flows.content_generation.reclaim_stale_inprogress_tasks",
+            new=AsyncMock(return_value={"reset": 0, "failed": 0}),
+        ), patch(
+            "services.content_router_service.process_content_generation_task",
+            new=pipeline_mock,
+        ):
+            with pytest.raises(RuntimeError, match="real crash"):
+                await content_generation_flow.fn(
+                    task_id="crash-task-2",
+                    topic="A topic",
+                    database_service=db,
+                )
+
+        async with pool.acquire() as conn:
+            failed_calls = [
+                c for c in conn.execute.call_args_list
+                if "SET status = 'failed'" in c.args[0]
+            ]
+            assert failed_calls
+
+    @pytest.mark.asyncio
+    async def test_release_helper_bounds_retries_in_sql(self):
+        """The release UPDATE must bound the pending reset with a retry_count
+        CASE so a persistently-broken registry can't ping-pong a task forever."""
+        from services.flows.content_generation import (
+            _release_task_on_registry_unavailable,
+        )
+
+        pool = _make_pool(claim_row=None)
+        db = _make_db_service(pool)
+
+        await _release_task_on_registry_unavailable(
+            database_service=db,
+            task_id="t-bound",
+            error=RuntimeError("registry empty"),
+        )
+
+        async with pool.acquire() as conn:
+            sql = conn.execute.call_args.args[0]
+            normalized = " ".join(sql.split())
+            assert "CASE WHEN retry_count <" in normalized
+            assert "'pending'" in sql and "'failed'" in sql
+            assert "retry_count = retry_count + 1" in sql
+
+    @pytest.mark.asyncio
+    async def test_release_helper_noop_when_task_id_none(self):
+        from services.flows.content_generation import (
+            _release_task_on_registry_unavailable,
+        )
+
+        pool = _make_pool(claim_row=None)
+        db = _make_db_service(pool)
+        await _release_task_on_registry_unavailable(
+            database_service=db, task_id=None, error=RuntimeError("x"),
+        )
+        async with pool.acquire() as conn:
+            conn.execute.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_release_helper_swallows_db_errors(self):
+        from services.flows.content_generation import (
+            _release_task_on_registry_unavailable,
+        )
+
+        db = MagicMock()
+        pool = MagicMock()
+
+        @asynccontextmanager
+        async def _acquire():
+            raise RuntimeError("conn lost")
+            yield  # pragma: no cover
+
+        pool.acquire = _acquire
+        db.pool = pool
+        # Must not raise — the caller's re-raise of the original error matters.
+        await _release_task_on_registry_unavailable(
+            database_service=db, task_id="t-db-err", error=RuntimeError("orig"),
+        )
+
 
 # ---------------------------------------------------------------------------
 # reclaim_stale_inprogress_tasks safety net
@@ -466,7 +677,7 @@ class TestReclaimStaleInprogress:
 
         result = await reclaim_stale_inprogress_tasks.fn(db, site_config)
 
-        assert result == {"reset": 0, "failed": 0}
+        assert result == {"reset": 0, "failed": 0, "promoted": 0}
         db.sweep_stale_tasks.assert_not_called()
 
     @pytest.mark.asyncio
@@ -539,6 +750,32 @@ class TestReclaimStaleInprogress:
         mock_notify.assert_called_once()
 
     @pytest.mark.asyncio
+    async def test_notifies_operator_when_tasks_promoted(self):
+        """A promoted (QA-approved, crash-recovered) task lands in the
+        operator's approval queue without ever completing a flow run —
+        notify so it isn't a silent surprise."""
+        from services.flows.content_generation import reclaim_stale_inprogress_tasks
+
+        pool = _make_pool()
+        db = _make_db_service(pool)
+        db.sweep_stale_tasks = AsyncMock(
+            return_value={"reset": 0, "failed": 0, "promoted": 1}
+        )
+
+        site_config = MagicMock()
+        site_config.get = MagicMock(return_value="30")
+
+        with patch(
+            "services.integrations.operator_notify.notify_operator",
+            new=AsyncMock(),
+        ) as mock_notify:
+            result = await reclaim_stale_inprogress_tasks.fn(db, site_config)
+
+        assert result == {"reset": 0, "failed": 0, "promoted": 1}
+        mock_notify.assert_called_once()
+        assert "promoted" in mock_notify.call_args.args[0]
+
+    @pytest.mark.asyncio
     async def test_no_notify_when_nothing_reclaimed(self):
         """When sweep returns zeros, notify_operator must NOT be called."""
         from services.flows.content_generation import reclaim_stale_inprogress_tasks
@@ -573,7 +810,7 @@ class TestReclaimStaleInprogress:
 
         result = await reclaim_stale_inprogress_tasks.fn(db, site_config)
 
-        assert result == {"reset": 0, "failed": 0}, (
+        assert result == {"reset": 0, "failed": 0, "promoted": 0}, (
             "sweep exception must not propagate — return zeros instead"
         )
 
