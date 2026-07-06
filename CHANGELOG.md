@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## [0.96.0](https://github.com/Glad-Labs/poindexter/compare/v0.95.0...v0.96.0) (2026-07-06)
+
+
+### Features
+
+* **console:** make operator console a Pro-tier overlay ([#2137](https://github.com/Glad-Labs/poindexter/issues/2137))
+* **console:** reliability & trust foundation (sub-project A, Tasks 1–8) ([#2141](https://github.com/Glad-Labs/poindexter/issues/2141))
+
+
+### Bug Fixes
+
+* **qa,publishing:** eliminate silent QA/publish failures + honest gate policy ([#2136](https://github.com/Glad-Labs/poindexter/issues/2136))
+
 ## [0.95.0](https://github.com/Glad-Labs/poindexter/compare/v0.94.0...v0.95.0) (2026-07-05)
 
 
