@@ -1,6 +1,6 @@
 # App settings reference
 
-> **Auto-generated from live `app_settings` table on 2026-07-05.**  
+> **Auto-generated from live `app_settings` table on 2026-07-07.**  
 > Every runtime-configurable knob in the Poindexter pipeline.
 > 720 active rows across 58 categories. 2 stored encrypted via pgcrypto (`is_secret=true`); 0 additional values redacted as secret-shaped (defense-in-depth); 14 values redacted as operator-specific (Tailnet IPs, financial reality, etc.) so this file is safe to ship to the public OSS mirror.
 
@@ -433,8 +433,8 @@ The worker re-reads on every poll; no restart needed.
 | `plugin.job.media_reconciliation` | `{"enabled": true, "interval_seconds":...` |  |  |
 | `plugin.job.verify_published_posts` | `{"enabled":true,"interval_seconds":0,...` |  |  |
 | `plugin.llm_provider.gemini.enabled` | `false` |  | Auto-seeded by services.settings_defaults (#379) |
-| `plugin.llm_provider.litellm.allow_paid_base_url` | `false` |  | Auto-seeded by services.settings_defaults (#379) |
-| `plugin.llm_provider.openai_compat.allow_paid_base_url` | `false` |  | Auto-seeded by services.settings_defaults (#379) |
+| `plugin.llm_provider.litellm.allow_paid_base_url` | `false` |  | Paid-endpoint opt-in gate per feedback_no_paid_apis; folded into provider config by get_provider_config. |
+| `plugin.llm_provider.openai_compat.allow_paid_base_url` | `false` |  | Paid-endpoint opt-in gate per feedback_no_paid_apis; folded into provider config by get_provider_config. |
 | `plugin.video_provider.wan2.1-1.3b.server_url` | `` |  | Auto-seeded by services.settings_defaults (#379) |
 | `podcast_description` | `` |  | Podcast RSS description |
 | `podcast_name` | `` |  | Podcast title for RSS feeds |

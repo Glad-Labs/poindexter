@@ -118,7 +118,7 @@ torch = { version = ">=2.7,<2.12", source = "pytorch-cpu", optional = true }
 # Floor at 5.3.0 closes CVE-2026-4372 (HIGH) + CVE-2026-1839 (RCE via
 # malicious checkpoint / Text2Text pipeline). The 5.x line requires the
 # sentence-transformers >=5.6 bump below (3.x hard-caps transformers <5).
-transformers = { version = ">=5.3.0", optional = true }
+transformers = { version = ">=5.13.0", optional = true }
 # `accelerate` removed — zero imports in tracked code. Was optional ml extra.
 
 # Additional Required Packages
@@ -142,7 +142,7 @@ ddgs = "^9.0"
 beautifulsoup4 = "^4.12"
 boto3 = "^1.42.84"
 cloudinary = "^1.41"
-playwright = "^1.47"
+playwright = "^1.61"
 mcp = ">=1.23.0"
 pillow = ">=12.2.0"
 apscheduler = "^3.11.3"
@@ -167,7 +167,7 @@ pyroscope-io = { version = "^1.0.12", optional = true, markers = "sys_platform !
 # and pipeline_templates/__init__.py all import it directly. It was riding in
 # transitively via langgraph; declaring it lets us own the floor (poindexter#739).
 langchain-core = ">=1.3.3,<2.0"
-langgraph = ">=1.0.10,<2.0"
+langgraph = ">=1.2.7,<2.0"
 # Explicit floor — langgraph 1.x's resolver allows <5.0.0 but Poetry
 # prefers the older 3.x without prodding. <4.0 has a BaseCache RCE
 # (Deserialization of Untrusted Data, GHSA-via-#17). Pin to 4.x+.
@@ -227,7 +227,7 @@ litellm = ">=1.83.7,<2.0"
 # path ever moves. Safe to retire in a fast-follow once re-enabled tracing
 # has soaked. See memory reference_langfuse_serializer_recursion_bug.md +
 # .shared-context/upstream-bug-reports/langfuse-event-serializer-cycle.md.
-langfuse = "^4.12"
+langfuse = "^4.13"
 deepeval = "^4.0.7"
 # guardrails-ai dropped 2026-05-12 — PyPI quarantined the package after
 # a suspect 0.10.1 release published that day (CVE-2026-45758, malware /
@@ -328,7 +328,7 @@ hypothesis = "^6.0"  # property-based tests for the deterministic quality scorer
 black = "^26.3.1"
 isort = "^5.0"
 pylint = ">=2,<5"
-ruff = "^0.15.18"
+ruff = "^0.15.20"
 mypy = ">=1,<3"
 bandit = "^1.7"
 

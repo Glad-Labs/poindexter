@@ -57,6 +57,7 @@ Auto-generated from:
 """
 from __future__ import annotations
 
+import json
 from typing import Any
 
 # Every value is stored as `str` because `app_settings.value` is a TEXT
@@ -78,6 +79,29 @@ DEFAULTS: dict[str, str] = {
     # CSV of enabled action_names; empty = all registered actions allowed.
     # Per-action-type kill switch (e.g. "restart_container" to allow only that).
     "ops_firefighter_action_allowlist": "",
+    # ----- LLM long-tail selector (Plan B) -----
+    # For an alert with NO deterministic rule, a small local model picks an action
+    # from the registry allowlist (or abstains). Runs on the worker via
+    # dispatch_complete (the brain image has no LLM libs), so the tag carries the
+    # ``ollama/`` litellm prefix like its sibling ops_triage_writer_model.
+    "ops_firefighter_model": "ollama/llama3.2:3b",
+    # Persistence gate: the LLM path engages only after an un-ruled alert has
+    # repeated this many times (a one-off blip pages as usual; only a persistent
+    # un-ruled alert is worth an inference call).
+    "ops_firefighter_min_repeats": "2",
+    # Confidence gate: an LLM selection below this score pages instead of acting.
+    "ops_firefighter_min_confidence": "0.6",
+    # Long-tail master switch — turn OFF to keep only the deterministic rule path
+    # (Plan A) even while ops_firefighter_enabled stays true.
+    "ops_firefighter_llm_longtail_enabled": "true",
+    # Persistence gate (alternative to min_repeats): an un-ruled alert also
+    # qualifies for the LLM path once it has been firing this many minutes.
+    "ops_firefighter_min_age_minutes": "10",
+    # Circular-dependency guard — the LLM path is SKIPPED for alerts whose name
+    # matches this regex, so the model is never asked to fix the substrate it
+    # runs on (Ollama / GPU / inference). Those stay deterministic-rule-only.
+    # Keep in sync with rules._DEFAULT_LLM_EXCLUDE_REGEX.
+    "ops_firefighter_llm_exclude_regex": "(?i)(ollama|gpu|vram|cuda|inference)",
     # ----- Identity / branding -----
     # Operator identity is generic on OSS (each install is its own company); the
     # Glad Labs operator overlay (services.operator_overrides) restores Matt /
@@ -493,6 +517,16 @@ DEFAULTS: dict[str, str] = {
     # pass and keeps the longer of (original, expanded). Disable via the _enabled key.
     'writer_length_expansion_enabled': 'true',
     'writer_min_length_ratio': '0.7',
+    # Disable the model's reasoning/thinking channel on the WRITER calls
+    # (draft / revise / expand). A thinking-capable writer (e.g. the
+    # gemma-4-31B-it-qat QAT default) otherwise spends its generation budget in
+    # a hidden reasoning channel and the VISIBLE draft truncates mid-sentence or
+    # at a bare heading (2026-07-06 investigation: seed-matched A/B — think on →
+    # 708w truncated @3072 tok w/ 1082 hidden think-words; think off → 985w
+    # complete @1360 tok). Passed through the dispatcher as ``think=False``;
+    # harmless no-op on a non-thinking writer model. Set false only to
+    # deliberately let a reasoning writer chain-of-think in the draft channel.
+    'writer_disable_thinking': 'true',
     'writer_rag_context_snippet_max_chars': '500',
     'writer_rag_research_topic_max_sources': '2',
     'writer_rag_two_pass_research_max_sources': '2',
@@ -1404,6 +1438,20 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     # / write never landed) falls back to prefect_stuck_flow_threshold_minutes.
     'prefect_stuck_flow_progress_stall_minutes': '20',
 
+    # ----- Prefect stuck-flow CANCELLING coverage (2026-07-07 concurrency wedge) -----
+    # Minutes a run may sit in CANCELLING before the probe force-CANCELLED it to
+    # free the concurrency slot. A run enters CANCELLING when a cancel is
+    # requested; the WORKER completes CANCELLING -> CANCELLED after killing the
+    # process. If the worker/process is already dead (host/WSL/power event) nobody
+    # completes it and the run hangs holding the content-pool concurrency=1 slot
+    # forever — the 2026-07-07 wedge (qualified-corgi 62m, inscrutable-gharial
+    # 28m; ~73 runs piled up SCHEDULED behind them). A genuine process-worker
+    # cancel completes in seconds; 10m of no-terminalize means the holder is dead
+    # and the cancel must be forced through. Gated by the same
+    # prefect_stuck_flow_auto_crash master switch as the RUNNING/PENDING crash
+    # path. Tune DOWN for tighter detection. See project_prefect_concurrency_zombie_stall.
+    'prefect_stuck_flow_cancelling_threshold_minutes': '10',
+
     # ----- Operator-page cooldown (2026-07-01 alert-noise audit) -----
     # Repeat-suppression window for the brain's direct notify_operator()
     # pages: repeats of the same dedup key inside the window skip the
@@ -1619,6 +1667,7 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     # without redeploying. All keys use per-IP keying (get_remote_address).
     'rate_limit_token_per_ip': '10/minute',         # POST /token — OAuth token mint
     'rate_limit_triage_per_ip': '20/minute',        # POST /api/triage — LLM per call
+    'rate_limit_remediation_select_per_ip': '30/minute',  # POST /api/remediation/select — firefighter LLM long-tail pick
     'rate_limit_topics_from_url_per_ip': '10/minute',  # POST /api/topics/from-url — outbound fetch
     'rate_limit_podcast_generate_per_ip': '5/minute',  # POST /api/podcast/generate/{id} — GPU
     'rate_limit_video_generate_per_ip': '5/minute',    # POST /api/video/generate/{id} — GPU
@@ -2010,6 +2059,10 @@ async def apply_operator_overrides(pool: Any) -> int:
         from services.operator_overrides import OPERATOR_NICHE_OVERRIDES
     except ImportError:  # overlay predates niche overrides
         OPERATOR_NICHE_OVERRIDES = ()
+    try:
+        from services.operator_overrides import OPERATOR_REMEDIATION_RULES
+    except ImportError:  # overlay predates firefighter rule overrides
+        OPERATOR_REMEDIATION_RULES = ()
 
     overrides = {**OPERATOR_MODEL_PINS, **OPERATOR_SETTING_OVERRIDES}
     applied = 0
@@ -2056,6 +2109,28 @@ async def apply_operator_overrides(pool: Any) -> int:
                 *set_map.values(),
                 entry["match_slug"],
                 entry["expect_writer_prompt_override"],
+            )
+            if row_id is not None:
+                applied += 1
+
+        for rule in OPERATOR_REMEDIATION_RULES:
+            # Seed-if-absent by alertname: a fresh install / reseed restores the
+            # operator's firefighter rules, but a rule tuned (or disabled) live at
+            # runtime is left untouched, and a re-run never duplicates.
+            row_id = await conn.fetchval(
+                """
+                INSERT INTO remediation_rules
+                    (alertname, action_name, params, enabled, description)
+                SELECT $1, $2, $3::jsonb, TRUE, $4
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM remediation_rules WHERE alertname = $1
+                )
+                RETURNING id
+                """,
+                rule["alertname"],
+                rule["action_name"],
+                json.dumps(rule["params"]),
+                rule.get("description", ""),
             )
             if row_id is not None:
                 applied += 1

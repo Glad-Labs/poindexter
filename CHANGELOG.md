@@ -2,6 +2,35 @@
 
 ## Unreleased
 
+## [0.97.0](https://github.com/Glad-Labs/poindexter/compare/v0.96.0...v0.97.0) (2026-07-07)
+
+
+### Features
+
+* **console:** Task 9 — per-panel freshness (usePolledResource migration) ([#2154](https://github.com/Glad-Labs/poindexter/issues/2154))
+* **firefighter:** Plan B live-action path — LLM long-tail engine + learning loop ([#2176](https://github.com/Glad-Labs/poindexter/issues/2176))
+* **firefighter:** Plan B selector service + worker /api/remediation/select route (dormant) ([#2166](https://github.com/Glad-Labs/poindexter/issues/2166))
+* **firefighter:** seed the 2 operator remediation rules via the boot overlay ([#2160](https://github.com/Glad-Labs/poindexter/issues/2160))
+* **llm:** cloud-writer enablement — DB→env API-key bridge + cloud max_tokens floor ([#2159](https://github.com/Glad-Labs/poindexter/issues/2159))
+
+
+### Bug Fixes
+
+* **brain:** reclaim CANCELLING zombies wedging the content-pool slot ([#2175](https://github.com/Glad-Labs/poindexter/issues/2175))
+* **console:** harden contract-drift nightly against unreachable worker ([#2171](https://github.com/Glad-Labs/poindexter/issues/2171))
+* **console:** narrow contract snapshot to 2xx responses (kill error-envelope drift) ([#2174](https://github.com/Glad-Labs/poindexter/issues/2174))
+* **cost:** key local-vs-paid on the write invariant, not provider='ollama' ([#2162](https://github.com/Glad-Labs/poindexter/issues/2162))
+* **cost:** route cost_guard onto the cost_ledger seam (P2) ([#2173](https://github.com/Glad-Labs/poindexter/issues/2173))
+* **cost:** split blended cost meter into api/electricity axes (P4) ([#2168](https://github.com/Glad-Labs/poindexter/issues/2168))
+* **deploy:** coalesce overlapping worker restarts + honest prod env defaults ([#2169](https://github.com/Glad-Labs/poindexter/issues/2169))
+* **experiments:** make A/B writer harness survive Sonnet 5 + flaky Ollama ([#2156](https://github.com/Glad-Labs/poindexter/issues/2156))
+* **grafana-alert:** Ollama Unresponsive should count local $0 inference, not provider='ollama' ([#2158](https://github.com/Glad-Labs/poindexter/issues/2158))
+* **llm-provider:** honor flat allow_paid_base_url row so the paid-gate opt-in isn't a dead key ([#2161](https://github.com/Glad-Labs/poindexter/issues/2161))
+* **llm:** default num_ctx for all local dispatches, not just the writer ([#2170](https://github.com/Glad-Labs/poindexter/issues/2170))
+* **llm:** drop Ollama-only params (num_ctx/think) from cloud calls ([#2177](https://github.com/Glad-Labs/poindexter/issues/2177))
+* **llm:** scope configured api_base to local model prefixes ([#2167](https://github.com/Glad-Labs/poindexter/issues/2167))
+* **writer:** disable gemma thinking channel + trim dangling headings ([#2163](https://github.com/Glad-Labs/poindexter/issues/2163))
+
 ## [0.96.0](https://github.com/Glad-Labs/poindexter/compare/v0.95.0...v0.96.0) (2026-07-06)
 
 

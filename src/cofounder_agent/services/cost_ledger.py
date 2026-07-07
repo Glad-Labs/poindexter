@@ -29,22 +29,44 @@ _WINDOW_SQL = {
 # electricity row every gap_minutes; turns a raw count into a coverage %.
 _WINDOW_MINUTES = {"day": 24 * 60, "month": 30 * 24 * 60}
 
-# All SQL below interpolates only a hardcoded window literal (keyed by the
-# Window enum), never user input — hence the uniform ``# nosec B608``.
+# The single definition of the "paid-API axis": a genuinely-billable row is a
+# non-electricity row. Local inference/media rows are $0 by the P1 write
+# invariant (``dispatcher.py::_record_dispatch_cost`` writes ``cost_usd=0`` for
+# any ``not _is_paid_llm_call``), so ``SUM(cost_usd)`` over this predicate is
+# real cloud spend without any in-SQL locality heuristic. Exported so every
+# spend consumer — notably the ``cost_guard`` cap — rents the SAME definition
+# rather than re-deriving a provider-name denylist that drifts. The pre-2026-07
+# ``NOT IN ('electricity','ollama','ollama_native')`` denylist did exactly that:
+# it omitted ``'litellm'`` (the post-2026-05-16 router tag for local inference)
+# and matched zero ``'ollama'`` rows. Keyed on ``cost_type`` it is router-
+# agnostic and survives another router swap.
+API_AXIS_PREDICATE = "COALESCE(cost_type, 'inference') NOT LIKE 'electricity%'"
+
+# The complementary electricity axis: the brain daemon's measured PSU rows
+# (``cost_type LIKE 'electricity%'``) are the real power bill. Exported as the
+# single owner of the electricity predicate — the mirror of
+# ``API_AXIS_PREDICATE`` — so per-axis consumers (anomaly detection, the metrics
+# exporter) split cost_logs on the same two definitions everything else uses.
+# Every row is on exactly one axis: api (non-electricity) or electricity.
+ELECTRICITY_AXIS_PREDICATE = "cost_type LIKE 'electricity%'"
+
+# All SQL below interpolates only hardcoded literals (the window literal keyed by
+# the Window enum + the axis predicates above), never user input — hence the
+# uniform ``# nosec B608``.
 _API_SQL = (
     "SELECT COALESCE(SUM(cost_usd), 0) FROM cost_logs "
-    "WHERE COALESCE(cost_type, 'inference') NOT LIKE 'electricity%' AND {w}"
+    f"WHERE {API_AXIS_PREDICATE} AND {{w}}"
 )
 _ELEC_SQL = (
     "SELECT COALESCE(SUM(cost_usd), 0) FROM cost_logs "
-    "WHERE cost_type LIKE 'electricity%' AND {w}"
+    f"WHERE {ELECTRICITY_AXIS_PREDICATE} AND {{w}}"
 )
 _MEASURED_COUNT_SQL = (
-    "SELECT COUNT(*) FROM cost_logs WHERE cost_type LIKE 'electricity%' AND {w}"
+    f"SELECT COUNT(*) FROM cost_logs WHERE {ELECTRICITY_AXIS_PREDICATE} AND {{w}}"
 )
 _EST_KWH_SQL = (
     "SELECT COALESCE(SUM(electricity_kwh), 0) FROM cost_logs "
-    "WHERE COALESCE(cost_type,'inference') NOT LIKE 'electricity%' AND {w}"
+    f"WHERE {API_AXIS_PREDICATE} AND {{w}}"
 )
 _BYTYPE_SQL = (
     "SELECT COALESCE(cost_type, 'inference') AS t, COALESCE(SUM(cost_usd), 0) AS v "

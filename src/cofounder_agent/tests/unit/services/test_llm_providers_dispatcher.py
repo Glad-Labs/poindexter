@@ -173,6 +173,80 @@ class TestGetProviderConfig:
         assert cfg == {}
 
 
+class _KeyedFakePool:
+    """asyncpg-pool stand-in that resolves ``fetchval`` by app_settings key.
+
+    Both ``PluginConfig.load`` (the nested ``plugin.llm_provider.<name>``
+    blob) and the flat-key paid-gate fallback
+    (``plugin.llm_provider.<name>.allow_paid_base_url``) read through
+    ``fetchval(query, key)`` — this fake lets a test seed each row
+    independently.
+    """
+
+    def __init__(self, rows: dict[str, str | None]):
+        self._rows = rows
+
+    async def fetchval(self, _query: str, key: str):
+        return self._rows.get(key)
+
+
+@pytest.mark.unit
+class TestGetProviderConfigPaidGateFallback:
+    """``get_provider_config`` folds the operator-facing FLAT
+    ``plugin.llm_provider.<name>.allow_paid_base_url`` row into the
+    returned config as a fallback, so the key the seed + refusal messages
+    + ``poindexter settings set`` all reference is actually honored
+    (glad-labs-stack dual-key trap). The nested JSON ``config`` value
+    wins when present (backcompat)."""
+
+    async def test_flat_row_folded_in_when_nested_config_omits_key(self):
+        pool = _KeyedFakePool({
+            "plugin.llm_provider.litellm": (
+                '{"enabled": true, "config": '
+                '{"api_base": "http://host.docker.internal:11434"}}'
+            ),
+            "plugin.llm_provider.litellm.allow_paid_base_url": "true",
+        })
+        cfg = await dispatcher.get_provider_config(pool, "litellm")
+        assert cfg["allow_paid_base_url"] == "true"
+        # The nested config keys still flow through untouched.
+        assert cfg["api_base"] == "http://host.docker.internal:11434"
+
+    async def test_nested_config_value_wins_over_flat_row(self):
+        # Backcompat: an operator who set the JSON shape keeps their exact
+        # behavior. Nested false must NOT be overridden by a stray flat true.
+        pool = _KeyedFakePool({
+            "plugin.llm_provider.litellm": (
+                '{"enabled": true, "config": {"allow_paid_base_url": false}}'
+            ),
+            "plugin.llm_provider.litellm.allow_paid_base_url": "true",
+        })
+        cfg = await dispatcher.get_provider_config(pool, "litellm")
+        assert cfg["allow_paid_base_url"] is False
+
+    async def test_no_key_when_neither_nested_nor_flat_present(self):
+        # Fresh install with the flat row absent (or truncated in tests):
+        # the key must not materialize out of nowhere.
+        pool = _KeyedFakePool({
+            "plugin.llm_provider.litellm": '{"enabled": true, "config": {}}',
+        })
+        cfg = await dispatcher.get_provider_config(pool, "litellm")
+        assert "allow_paid_base_url" not in cfg
+
+    async def test_flat_fallback_keys_off_provider_name(self):
+        # Same fold protects openai_compat — the flat key is derived from
+        # the provider name, so both providers are covered by one seam.
+        pool = _KeyedFakePool({
+            "plugin.llm_provider.openai_compat": (
+                '{"enabled": true, "config": {"base_url": '
+                '"https://api.groq.com/openai/v1"}}'
+            ),
+            "plugin.llm_provider.openai_compat.allow_paid_base_url": "true",
+        })
+        cfg = await dispatcher.get_provider_config(pool, "openai_compat")
+        assert cfg["allow_paid_base_url"] == "true"
+
+
 # ---------------------------------------------------------------------------
 # dispatch_complete
 # ---------------------------------------------------------------------------
@@ -240,6 +314,42 @@ class TestDispatchComplete:
                     messages=[{"role": "user", "content": "hi"}],
                     model="gemma3:27b",
                 )
+
+    async def test_threads_default_num_ctx_when_absent(self, monkeypatch):
+        """A caller that omits num_ctx gets the per-phase default forwarded to
+        the provider — so vision / media / research callers no longer load the
+        model at Ollama's Modelfile default (e.g. gemma-4-31B at 262144). The
+        clamp is disabled here to isolate the defaulting wiring."""
+        pool = _FakePool(setting_value="ollama_native")
+        provider = _FakeProvider(name="ollama_native")
+        provider.complete.return_value = _FakeCompletionResult()
+        monkeypatch.setattr(dispatcher, "_resolve_default_num_ctx", lambda _phase, _model, _pc: 9999)
+        monkeypatch.setattr(dispatcher, "_vram_guard_enabled", lambda: False)
+        with patch.object(dispatcher, "get_all_llm_providers", return_value=[provider]):
+            await dispatcher.dispatch_complete(
+                pool,
+                messages=[{"role": "user", "content": "hi"}],
+                model="gemma3:27b",
+            )
+        assert provider.complete.await_args.kwargs.get("num_ctx") == 9999
+
+    async def test_keeps_caller_supplied_num_ctx(self, monkeypatch):
+        """An explicit num_ctx is never overwritten by the default — the default
+        only fills a gap."""
+        pool = _FakePool(setting_value="ollama_native")
+        provider = _FakeProvider(name="ollama_native")
+        provider.complete.return_value = _FakeCompletionResult()
+        # If the default were wrongly applied it would clobber this to 9999.
+        monkeypatch.setattr(dispatcher, "_resolve_default_num_ctx", lambda *_a: 9999)
+        monkeypatch.setattr(dispatcher, "_vram_guard_enabled", lambda: False)
+        with patch.object(dispatcher, "get_all_llm_providers", return_value=[provider]):
+            await dispatcher.dispatch_complete(
+                pool,
+                messages=[{"role": "user", "content": "hi"}],
+                model="gemma3:27b",
+                num_ctx=16384,
+            )
+        assert provider.complete.await_args.kwargs.get("num_ctx") == 16384
 
 
 # ---------------------------------------------------------------------------
