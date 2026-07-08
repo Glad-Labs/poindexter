@@ -57,13 +57,21 @@ Auto-generated from:
 """
 from __future__ import annotations
 
-import json
 from typing import Any
 
 # Every value is stored as `str` because `app_settings.value` is a TEXT
 # column. Numeric / bool consumers parse via `site_config.get_int()`,
 # `get_float()`, `get_bool()` etc.
 DEFAULTS: dict[str, str] = {
+    # ----- Console task-trace (per-node capture) -----
+    # Max bytes of a node's changed-output snapshot stored in
+    # atom_runs.output_preview (the readable per-node preview the console
+    # trace deep-dive shows). Bounded so a full draft never lands in every
+    # row. Capture itself is gated by atom_runs_capture_enabled (baseline).
+    "atom_runs_output_preview_max_bytes": "2048",
+    # How many recently-finished tasks the trace board's "recent" rail shows
+    # (GET /api/trace/active). The running list is unbounded (few at a time).
+    "trace_recent_limit": "10",
     # ----- Self-healing firefighter (deterministic core, Plan A) -----
     # Master switch. Ships enabled; the remediation_rules table is empty so it's
     # a safe no-op until rules are seeded. Off = pages exactly as today.
@@ -182,6 +190,19 @@ DEFAULTS: dict[str, str] = {
     'electricity_measured_min_coverage_pct': '80',
     'electricity_source_gap_minutes': '15',
 
+    # ----- Spend throttle (P3) — defer NEW work when total_usd (paid API +
+    # measured electricity) crosses a soft budget. Consulted at the
+    # content_generation_flow new-work seam (NOT the per-call hot path); fails
+    # OPEN so a dead DB never becomes a content outage. The per-call HARD stop is
+    # cost_guard (daily/monthly_spend_limit_usd). A budget <= 0 disables that
+    # axis; daily is a rate limit (clears at midnight, hysteresis on release),
+    # monthly is a cumulative backstop (sticky until rollover). Defaults sit
+    # comfortably above real burn — see design §10, both "tweak later".
+    'cost_throttle_enabled': 'true',
+    'cost_throttle_daily_budget_usd': '3.00',
+    'cost_throttle_monthly_budget_usd': '60.00',
+    'cost_throttle_resume_buffer_pct': '10',
+
     # ----- LLM model selection -----
     # OSS defaults pin only publicly-pullable Ollama tags so a fresh
     # `poindexter setup` install runs (enforced by
@@ -243,6 +264,30 @@ DEFAULTS: dict[str, str] = {
     # Stage-2 video never rendered. Read via cfg.get_int in
     # modules/content/stages/generate_video_shot_list.py.
     'video_director_timeout_seconds': '300',
+    # Disable the director / reviewer model's reasoning channel (default). The
+    # thinking-capable director (gemma-4-31B-it-qat) otherwise spends the shared
+    # 6144-token output budget reasoning and starves the JSON shot list — the
+    # visible content comes back empty, so _extract_json_object fails and the
+    # shot list is lost, meaning Stage-2 video never renders (audit:
+    # shot_list_failed phase=json_extract; 2026-07-07 investigation reproduced
+    # the empty-content overflow in-container). Mirrors writer_disable_thinking
+    # (#2163). Harmless no-op on a non-thinking model, and dropped for cloud
+    # targets by the LiteLLM provider. Set false only to deliberately let a
+    # reasoning director chain-of-think. Read via _resolve_director_think in
+    # modules/content/stages/generate_video_shot_list.py.
+    'video_director_disable_thinking': 'true',
+    # Output-token ceiling for the director / reviewer JSON dispatch. With
+    # thinking disabled the whole budget is the shot list, but a verbose director
+    # occasionally serializes a long list past the old hardcoded 6144, truncating
+    # the JSON mid-object → no complete object → empty shot list → no video
+    # (2026-07-07: a real 300s post, d1979ebb, truncated even with think=False).
+    # 8192 gives headroom. Read via cfg.get_int in generate_video_shot_list.py.
+    'video_director_max_tokens': '8192',
+    # Retries when the director / reviewer emits no extractable JSON object (the
+    # truncation / empty-output symptom). A fresh generation almost always lands
+    # a complete list — cheaper than losing the post's video to one unlucky run.
+    # 0 disables retrying; dispatch *exceptions* (infra) never retry regardless.
+    'video_director_max_retries': '1',
     # Per-shot vision-QA render-check loop (video-quality spec §3.2). The render
     # loop in shot_list_renderer scores each rendered frame with qa_vision_model
     # and regenerates (stochastic sources) or falls back to holdover on a miss.
@@ -506,6 +551,17 @@ DEFAULTS: dict[str, str] = {
     # content allowlist there, because generated content must not be grounded
     # in operational telemetry.
     'rag_source_filter': 'posts',
+    # Writer-only snippet source allowlist, decoupled from rag_source_filter
+    # (which the general rag_engine retriever + internal-link discovery read).
+    # Empty = inherit rag_source_filter, then the built-in 'posts' allowlist.
+    # Set to e.g. 'claude_sessions,posts' to ground the writer on first-party
+    # sessions without leaking them into internal-link suggestions. Like
+    # rag_source_filter above, the writer NEVER queries unfiltered.
+    'writer_rag_source_filter': '',
+    # Per-source snippet caps for the writer, CSV 'source:N'; empty = no caps.
+    # Pair with writer_rag_source_filter, e.g. 'posts:2' so prior posts can't
+    # crowd out (or re-form the echo loop from) first-party session grounding.
+    'writer_rag_source_caps': '',
     # Minimum acceptable writer-draft length; below this the draft is treated
     # as a generation failure (empty/too-short → status='failed' + finding,
     # not a misleading reviewer_count:0 QA reject). A real canonical_blog post
@@ -531,6 +587,17 @@ DEFAULTS: dict[str, str] = {
     'writer_rag_research_topic_max_sources': '2',
     'writer_rag_two_pass_research_max_sources': '2',
     'writer_rag_two_pass_snippet_limit': '20',
+    # Retrieval de-echo (RAG self-echo root fix, 2026-07-07). The two_pass
+    # writer grounds on the nearest `posts`; in a dense topic cluster the top
+    # slots are the same echo restated, so the writer parrots it. Oversample
+    # the candidate pool by this multiplier, drop near-identical priors at/above
+    # the dedup ceiling (fail-open), then MMR-select for diversity so an echo
+    # cluster collapses to one representative. mmr_lambda=1.0 disables MMR
+    # (pure relevance). Ceiling 0.93 sits above the corpus p95 nearest-neighbour
+    # cosine (~0.89), so it only strikes the pathological near-republish tail.
+    'writer_rag_candidate_multiplier': '3',
+    'writer_rag_dedup_ceiling': '0.93',
+    'writer_rag_mmr_lambda': '0.5',
     # Web-research grounding. When true (default) the writer's research step
     # FETCHES and extracts real page text from each web source (up to
     # web_research_max_content_chars) via WebResearcher.search — instead of
@@ -730,6 +797,18 @@ DEFAULTS: dict[str, str] = {
     'self_consistency_enabled': 'false',
     'self_consistency_sample_count': '3',
     'self_consistency_threshold': '0.7',
+    # Opening-originality rail — flags a draft whose OPENING near-duplicates an
+    # existing published post (RAG self-echo). The two_pass writer grounds each
+    # draft in the nearest posts, so a dense topic cluster makes every new post
+    # paraphrase the sibling it retrieved (the 2026-06 "VRAM is the only currency
+    # that matters" cluster: 4 posts opened near-verbatim). Advisory-first via
+    # qa_gates.opening_originality — SCORES on every run (QA Rails dashboard) but
+    # does not veto until graduated. max_similarity is the cosine ceiling above
+    # which the opening counts as a near-copy of its nearest published neighbor.
+    # 0.83 calibrated 2026-07-07 against the published corpus (rail median 0.73,
+    # p95 0.83); the prior 0.90 sat near p99 and caught 1 of 4 exemplar echoes.
+    'opening_originality_enabled': 'true',
+    'opening_originality_max_similarity': '0.83',
     # Citation reconciliation + advisory unlinked-attribution rail (#765).
     # why: deterministic repair that re-links named sources the writer dropped
     # the URL for, matched against the research corpus by domain handle — free,
@@ -759,6 +838,18 @@ DEFAULTS: dict[str, str] = {
     # use the built-in DEFAULT_MULTITENANT_HOSTS denylist; a non-empty CSV
     # REPLACES it wholesale (mirrors trusted_source_domains' override semantics).
     'citation_repoint_multitenant_hosts': '',
+    # why: master switch for the grounded-LLM citation pass (content.
+    # llm_reconcile_citations, #765) — the tail-catcher for named-source mentions
+    # the deterministic repair can't frame-match. On by default; fail-open.
+    'citation_reconcile_llm_enabled': 'true',
+    # why: model pin for the pass; empty -> structured_extraction_model (a
+    # JSON-reliable instruct model, NOT the reasoning writer). Local by default.
+    'citation_reconcile_llm_model': '',
+    # why: per-call timeout for the pass (advisory enhancement — keep short).
+    'citation_reconcile_llm_timeout_seconds': '60',
+    # why: skip the LLM call when the draft exceeds this many chars (avoids a
+    # giant prompt on an outlier post; the deterministic pass already ran).
+    'citation_reconcile_llm_max_content_chars': '24000',
     # why: advisory rail scoring named-source attributions left unlinked +
     # unmatched against the corpus; on by default, feeds qa_feedback + Grafana.
     'unlinked_attribution_enabled': 'true',
@@ -861,6 +952,22 @@ DEFAULTS: dict[str, str] = {
     'podcast_pipeline_trigger_enabled': 'false',
     'podcast_pipeline_max_per_cycle': '2',
     'podcast_distribute_max_per_cycle': '20',
+    # Disable the podcast script model's reasoning channel (default). The
+    # thinking-capable gemma-class script model (podcast_script_model) otherwise
+    # writes its prompt-echo + planning outline + self-QA checklist into the
+    # reasoning channel on every run — and ~71% of the time that plan LEAKS into
+    # the visible content instead, so TTS reads the scaffold aloud (the
+    # podcast_scaffold_dump finding; 2026-07-07 reproduced in-container: think on
+    # → 4.7k-char plan that intermittently lands in content, think=False → empty
+    # reasoning, clean full-length script). Podcast output is prose not JSON, so
+    # the symptom is a spoken-aloud leak rather than the empty-JSON the video
+    # director hit — same root cause, mirrors video_director_disable_thinking
+    # (#2191) / writer_disable_thinking (#2163). Harmless no-op on a non-thinking
+    # model, dropped for cloud targets by the LiteLLM provider. The #2186 scaffold
+    # guard stays as the safety net. Read via _resolve_podcast_think in
+    # services/podcast_service.py. Set false only to deliberately let a reasoning
+    # script model chain-of-think.
+    'podcast_disable_thinking': 'true',
     # media_reconciliation (the Stage-2 drift watchdog) re-dispatches the gated
     # video / podcast pipelines on a genuine miss instead of authoring media
     # directly. Each re-dispatch bumps pipeline_tasks.{media_pipeline,podcast}_
@@ -1252,6 +1359,12 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     'findings.anomaly.fallback': 'discord',
     'findings.anomaly.cooldown_minutes': '60',
     'findings.anomaly.min_severity': 'critical',
+    # db_clock_skew: a wrong DB wall-clock corrupts every timestamp and all
+    # real-time correlation — page it like anomaly (telegram/critical).
+    'findings.db_clock_skew.delivery': 'telegram',
+    'findings.db_clock_skew.fallback': 'discord',
+    'findings.db_clock_skew.cooldown_minutes': '60',
+    'findings.db_clock_skew.min_severity': 'critical',
     'findings.quality_regression.delivery': 'github_issue',
     'findings.quality_regression.fallback': 'discord',
     'findings.quality_regression.cooldown_minutes': '1440',
@@ -1485,6 +1598,23 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
         ' "column": "sampled_at", "threshold_minutes": 120,'
         ' "filter_column": "source", "filter_value": "corsair_csv"}]'
     ),
+
+    # ----- DB wall-clock skew probe (2026-07-08 investigation) -----
+    # brain/clock_skew_probe.py compares postgres clock_timestamp() to an
+    # external UTC reference (the HTTP Date header from clock_skew_reference_url)
+    # and emits an edge-triggered db_clock_skew finding (critical -> Telegram)
+    # when |skew| exceeds the threshold. Catches transient WSL2 CLOCK_REALTIME
+    # excursions on host sleep/resume that silently poison every DB timestamp.
+    # External-absolute (NOT the probe's own clock — it shares the same VM clock
+    # and would be blind to a VM-wide jump); degrades to 'unknown' with no page
+    # when the reference is unreachable, so it never false-pages on a normal
+    # resume. See docs/operations/db-clock-skew.md.
+    'clock_skew_probe_enabled': 'true',
+    'clock_skew_reference_url': 'https://www.cloudflare.com',
+    'clock_skew_threshold_seconds': '120',
+    'clock_skew_severity': 'critical',
+    'clock_skew_renotify_minutes': '60',
+    'clock_skew_sample_retention_days': '30',
 
     # ----- Content-flow concurrency cap (Glad-Labs/poindexter#578) -----
     # The native Prefect work-pool concurrency limit caps how many
@@ -1788,12 +1918,21 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'monthly_spend_limit_usd': {'owner': 'cost_guard', 'value_type': 'float'},
     'electricity_measured_min_coverage_pct': {'owner': 'cost_ledger', 'value_type': 'float'},
     'electricity_source_gap_minutes': {'owner': 'cost_ledger', 'value_type': 'integer'},
+    'cost_throttle_enabled': {'owner': 'spend_throttle', 'value_type': 'boolean'},
+    'cost_throttle_daily_budget_usd': {'owner': 'spend_throttle', 'value_type': 'float'},
+    'cost_throttle_monthly_budget_usd': {'owner': 'spend_throttle', 'value_type': 'float'},
+    'cost_throttle_resume_buffer_pct': {'owner': 'spend_throttle', 'value_type': 'float'},
 
     # ----- LLM model selection (writer-flip = canary per feedback_writer_model_canary) -----
     'pipeline_writer_model': {'owner': 'content_router', 'value_type': 'model'},
     'pipeline_critic_model': {'owner': 'multi_model_qa', 'value_type': 'model'},
+    'opening_originality_enabled': {'owner': 'multi_model_qa', 'value_type': 'boolean'},
+    'opening_originality_max_similarity': {'owner': 'multi_model_qa', 'value_type': 'float'},
     'video_director_model': {'owner': 'video_director', 'value_type': 'model'},
     'video_director_timeout_seconds': {'owner': 'video_director', 'value_type': 'integer'},
+    'video_director_disable_thinking': {'owner': 'video_director', 'value_type': 'boolean'},
+    'video_director_max_tokens': {'owner': 'video_director', 'value_type': 'integer'},
+    'video_director_max_retries': {'owner': 'video_director', 'value_type': 'integer'},
     'video_shot_qa_enabled': {'owner': 'video', 'value_type': 'boolean'},
     'video_shot_qa_threshold': {'owner': 'video', 'value_type': 'integer'},
     'video_shot_qa_max_retries': {'owner': 'video', 'value_type': 'integer'},
@@ -1857,6 +1996,8 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
 
     # ----- RAG / retrieval (incident: rag_source_filter empty = corpus pollution 2026-06) -----
     'rag_source_filter': {'owner': 'rag_engine', 'value_type': 'csv'},
+    'writer_rag_source_filter': {'owner': 'two_pass_writer', 'value_type': 'csv'},
+    'writer_rag_source_caps': {'owner': 'two_pass_writer', 'value_type': 'string'},
     'niche_internal_rag_lookback_days': {
         'owner': 'internal_rag_source', 'value_type': 'integer',
     },
@@ -1866,6 +2007,10 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'rag_hybrid_enabled': {'owner': 'rag_engine', 'value_type': 'boolean'},
     'rag_rerank_enabled': {'owner': 'rag_engine', 'value_type': 'boolean'},
     'rag_engine_enabled': {'owner': 'rag_engine', 'value_type': 'boolean'},
+    # Retrieval de-echo (two_pass writer): oversample + near-dup ceiling + MMR.
+    'writer_rag_candidate_multiplier': {'owner': 'two_pass_writer', 'value_type': 'integer'},
+    'writer_rag_dedup_ceiling': {'owner': 'two_pass_writer', 'value_type': 'float'},
+    'writer_rag_mmr_lambda': {'owner': 'two_pass_writer', 'value_type': 'float'},
 
     # ----- Auto-publish gate (incident: niche-leak 2026-05-26) -----
     'dev_diary_auto_publish_threshold': {'owner': 'auto_publish_gate', 'value_type': 'float'},
@@ -2059,11 +2204,6 @@ async def apply_operator_overrides(pool: Any) -> int:
         from services.operator_overrides import OPERATOR_NICHE_OVERRIDES
     except ImportError:  # overlay predates niche overrides
         OPERATOR_NICHE_OVERRIDES = ()
-    try:
-        from services.operator_overrides import OPERATOR_REMEDIATION_RULES
-    except ImportError:  # overlay predates firefighter rule overrides
-        OPERATOR_REMEDIATION_RULES = ()
-
     overrides = {**OPERATOR_MODEL_PINS, **OPERATOR_SETTING_OVERRIDES}
     applied = 0
     async with pool.acquire() as conn:
@@ -2113,27 +2253,10 @@ async def apply_operator_overrides(pool: Any) -> int:
             if row_id is not None:
                 applied += 1
 
-        for rule in OPERATOR_REMEDIATION_RULES:
-            # Seed-if-absent by alertname: a fresh install / reseed restores the
-            # operator's firefighter rules, but a rule tuned (or disabled) live at
-            # runtime is left untouched, and a re-run never duplicates.
-            row_id = await conn.fetchval(
-                """
-                INSERT INTO remediation_rules
-                    (alertname, action_name, params, enabled, description)
-                SELECT $1, $2, $3::jsonb, TRUE, $4
-                WHERE NOT EXISTS (
-                    SELECT 1 FROM remediation_rules WHERE alertname = $1
-                )
-                RETURNING id
-                """,
-                rule["alertname"],
-                rule["action_name"],
-                json.dumps(rule["params"]),
-                rule.get("description", ""),
-            )
-            if row_id is not None:
-                applied += 1
+    # Firefighter remediation_rules are intentionally NOT overlay-seeded — they
+    # are operational CRUD state (added / tuned / retired live in the DB). A
+    # seed-if-absent re-assert on boot would resurrect a rule deleted at runtime,
+    # breaking DELETE. Guard: test_apply_does_not_seed_remediation_rules.
     return applied
 
 

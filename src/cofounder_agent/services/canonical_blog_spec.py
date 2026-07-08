@@ -89,6 +89,10 @@ CANONICAL_BLOG_GRAPH_DEF: dict[str, Any] = {
         # domain handle. Placed BEFORE quality_evaluation/url_validation/qa.* so
         # the inserted links flow through the dead-link check like any citation.
         {"id": "reconcile_citations", "atom": "content.reconcile_citations"},
+        # Grounded-LLM tail (#765): links corpus sources the deterministic pass
+        # couldn't frame-match; flags ungrounded named sources. Runs before the
+        # QA rails so inserted links flow through qa.citations' dead-link check.
+        {"id": "llm_reconcile_citations", "atom": "content.llm_reconcile_citations"},
         {"id": "quality_evaluation", "atom": "stage.quality_evaluation"},
         {"id": "url_validation", "atom": "stage.url_validation"},
         # content.replace_inline_images decomposition (#362):
@@ -112,6 +116,13 @@ CANONICAL_BLOG_GRAPH_DEF: dict[str, Any] = {
         {"id": "qa_unlinked_attribution", "atom": "qa.unlinked_attribution"},
         {"id": "qa_consistency", "atom": "qa.consistency"},
         {"id": "qa_self_consistency", "atom": "qa.self_consistency"},
+        # RAG self-echo net: flags a draft whose OPENING near-duplicates an
+        # existing published post. The two_pass writer grounds on prior posts,
+        # so a dense topic cluster makes each new post paraphrase the sibling it
+        # retrieved (the 2026-06 "VRAM is the only currency that matters"
+        # cluster). Advisory-first (DB-gated via qa_gates.opening_originality) —
+        # SCORES on every run, does not veto until graduated.
+        {"id": "qa_opening_originality", "atom": "qa.opening_originality"},
         {"id": "qa_web_factcheck", "atom": "qa.web_factcheck"},
         {"id": "qa_aggregate", "atom": "qa.aggregate"},
         # QA rescue cycle: qa.aggregate emits _goto="qa_rewrite" on a rescuable
@@ -161,7 +172,8 @@ CANONICAL_BLOG_GRAPH_DEF: dict[str, Any] = {
         {"from": "draft_gate", "to": "writer_self_review"},
         {"from": "writer_self_review", "to": "resolve_internal_link_placeholders"},
         {"from": "resolve_internal_link_placeholders", "to": "reconcile_citations"},
-        {"from": "reconcile_citations", "to": "quality_evaluation"},
+        {"from": "reconcile_citations", "to": "llm_reconcile_citations"},
+        {"from": "llm_reconcile_citations", "to": "quality_evaluation"},
         {"from": "quality_evaluation", "to": "url_validation"},
         # replace_inline_images atom chain
         {"from": "url_validation", "to": "plan_image_markers"},
@@ -180,7 +192,8 @@ CANONICAL_BLOG_GRAPH_DEF: dict[str, Any] = {
         {"from": "qa_citations", "to": "qa_unlinked_attribution"},
         {"from": "qa_unlinked_attribution", "to": "qa_consistency"},
         {"from": "qa_consistency", "to": "qa_self_consistency"},
-        {"from": "qa_self_consistency", "to": "qa_web_factcheck"},
+        {"from": "qa_self_consistency", "to": "qa_opening_originality"},
+        {"from": "qa_opening_originality", "to": "qa_web_factcheck"},
         {"from": "qa_web_factcheck", "to": "qa_aggregate"},
         # seo.* collapsed (#734) — single structured call
         {"from": "qa_aggregate", "to": "seo_all_metadata"},

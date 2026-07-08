@@ -20,6 +20,7 @@ from modules.content.stages.generate_video_shot_list import (
     _estimate_target_duration,
     _extract_json_object,
     _reconcile_shot_list,
+    _resolve_director_think,
     _tolerant_json_loads,
 )
 from schemas.video_shot_list import VideoShotList
@@ -172,8 +173,14 @@ def _platform_with_dispatch(
     p.dispatch.complete = AsyncMock(return_value=returns, side_effect=raises)
     p.config.get = MagicMock(return_value=model)
     # get_int returns the caller's default (realistic: the director-timeout
-    # setting is unset in these fixtures → cfg.get_int(key, default) → default).
-    p.config.get_int = MagicMock(side_effect=lambda key, default=0: default)
+    # setting is unset in these fixtures → cfg.get_int(key, default) → default),
+    # EXCEPT video_director_max_retries → 0 so these legacy fixtures stay
+    # single-dispatch and deterministic. Retry behavior has its own tests below.
+    p.config.get_int = MagicMock(
+        side_effect=lambda key, default=0: (
+            0 if key == "video_director_max_retries" else default
+        )
+    )
     return p
 
 
@@ -938,3 +945,251 @@ async def test_stage_recovers_arithmetic_slip_via_reconcile() -> None:
     # Success audit event, not failure.
     audit_events = [c.args[1] for c in db_service.pool.execute.call_args_list]
     assert any("video_director.shot_list_produced" in e for e in audit_events)
+
+
+# ---------------------------------------------------------------------------
+# think=False wiring (2026-07-07): the thinking-capable director model
+# (gemma-4-31B-it-qat) spends the shared 6144-token output budget in its
+# reasoning channel and STARVES the JSON shot list — content comes back empty,
+# _extract_json_object finds no object, and the shot list is lost so Stage-2
+# video never renders (audit: shot_list_failed phase=json_extract with a
+# reasoning-prose preview; the empty-content overflow was reproduced
+# in-container). Disabling the channel via video_director_disable_thinking
+# (default true) frees the whole budget for the structured output — mirrors the
+# writer path fix (writer_disable_thinking, #2163).
+# ---------------------------------------------------------------------------
+
+
+def _cfg_get(mapping: dict) -> MagicMock:
+    """A ``config.get`` stub backed by a dict (returns the caller default on miss)."""
+    return MagicMock(side_effect=lambda k, d=None: mapping.get(k, d))
+
+
+def test_resolve_director_think_defaults_to_disabled() -> None:
+    """Key unset → the seeded default 'true' → think=False (channel disabled)."""
+    cfg = MagicMock()
+    cfg.get = _cfg_get({})  # key absent → default "true" reached
+    assert _resolve_director_think(cfg) is False
+
+
+def test_resolve_director_think_true_disables() -> None:
+    cfg = MagicMock()
+    cfg.get = _cfg_get({"video_director_disable_thinking": "true"})
+    assert _resolve_director_think(cfg) is False
+
+
+def test_resolve_director_think_false_leaves_backend_default() -> None:
+    """Operator opt-out → None (don't pin ``think``; leave the backend default)."""
+    cfg = MagicMock()
+    cfg.get = _cfg_get({"video_director_disable_thinking": "false"})
+    assert _resolve_director_think(cfg) is None
+
+
+def test_resolve_director_think_none_cfg_disables() -> None:
+    """No config handle (test/bootstrap) → default to disabling thinking."""
+    assert _resolve_director_think(None) is False
+
+
+def test_resolve_director_think_swallows_cfg_error() -> None:
+    """A misbehaving config stub must not crash the director — default False."""
+    cfg = MagicMock()
+    cfg.get = MagicMock(side_effect=RuntimeError("boom"))
+    assert _resolve_director_think(cfg) is False
+
+
+def _platform_dict_cfg(*, cfg_map: dict, returns) -> MagicMock:
+    """Platform handle with a dict-backed ``config.get`` (so per-key values —
+    including video_director_disable_thinking — differ, unlike the return-model-
+    for-every-key ``_platform_with_dispatch``)."""
+    p = MagicMock()
+    p.dispatch.complete = AsyncMock(return_value=returns)
+    p.config.get = MagicMock(side_effect=lambda k, d=None: cfg_map.get(k, d))
+    p.config.get_int = MagicMock(side_effect=lambda k, d=0: d)
+    return p
+
+
+@pytest.mark.asyncio
+async def test_director_dispatch_disables_thinking_by_default() -> None:
+    """think=False reaches the LLM dispatch when the default-on flag is set —
+    the fix for the empty-{} shot list (thinking channel starving the JSON)."""
+    db_service = _make_db_service()
+    platform = _platform_dict_cfg(
+        cfg_map={"video_director_model": "ollama/gemma-4-31B-it-qat:latest"},
+        returns=MagicMock(text=_make_valid_director_output()),
+    )
+    context = {
+        "title": "Test Post", "content": "Some content " * 50,
+        "podcast_script": "script " * 40, "task_id": "task-think",
+        "database_service": db_service, "platform": platform,
+    }
+    with patch("services.prompt_manager.get_prompt_manager") as mock_pm, \
+         patch("services.gpu_scheduler.gpu") as mock_gpu:
+        mock_pm.return_value.get_prompt = MagicMock(return_value="rendered prompt")
+        mock_gpu.lock = MagicMock(return_value=AsyncMock(
+            __aenter__=AsyncMock(), __aexit__=AsyncMock(),
+        ))
+        result = await GenerateVideoShotListStage().execute(context, {})
+
+    assert result.ok
+    assert platform.dispatch.complete.call_args.kwargs["think"] is False
+
+
+@pytest.mark.asyncio
+async def test_director_dispatch_omits_think_when_flag_off() -> None:
+    """Operator opt-out (video_director_disable_thinking=false) → ``think`` is
+    NOT forwarded, leaving the backend default rather than pinning it off."""
+    db_service = _make_db_service()
+    platform = _platform_dict_cfg(
+        cfg_map={
+            "video_director_model": "ollama/gemma-4-31B-it-qat:latest",
+            "video_director_disable_thinking": "false",
+        },
+        returns=MagicMock(text=_make_valid_director_output()),
+    )
+    context = {
+        "title": "Test Post", "content": "Some content " * 50,
+        "podcast_script": "script " * 40, "task_id": "task-think-off",
+        "database_service": db_service, "platform": platform,
+    }
+    with patch("services.prompt_manager.get_prompt_manager") as mock_pm, \
+         patch("services.gpu_scheduler.gpu") as mock_gpu:
+        mock_pm.return_value.get_prompt = MagicMock(return_value="rendered prompt")
+        mock_gpu.lock = MagicMock(return_value=AsyncMock(
+            __aenter__=AsyncMock(), __aexit__=AsyncMock(),
+        ))
+        result = await GenerateVideoShotListStage().execute(context, {})
+
+    assert result.ok
+    assert "think" not in platform.dispatch.complete.call_args.kwargs
+
+
+# ---------------------------------------------------------------------------
+# Truncation hardening (2026-07-07 follow-up to #2191): with thinking disabled
+# the whole output budget is the JSON, but a verbose director can still
+# serialize a long list past the cap and truncate mid-object → no complete
+# object → empty shot list → no video (a real 300s post, d1979ebb, hit this).
+# max_tokens is DB-tunable with headroom (8192), and a no-JSON extract retries
+# a fresh generation before giving up.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_director_dispatch_uses_configured_max_tokens() -> None:
+    """max_tokens reaches the dispatch from video_director_max_tokens (default
+    8192, up from the old hardcoded 6144)."""
+    db_service = _make_db_service()
+    platform = _platform_dict_cfg(
+        cfg_map={"video_director_model": "ollama/gemma-4-31B-it-qat:latest"},
+        returns=MagicMock(text=_make_valid_director_output()),
+    )
+    context = {
+        "title": "Test Post", "content": "Some content " * 50,
+        "podcast_script": "script " * 40, "task_id": "task-maxtok",
+        "database_service": db_service, "platform": platform,
+    }
+    with patch("services.prompt_manager.get_prompt_manager") as mock_pm, \
+         patch("services.gpu_scheduler.gpu") as mock_gpu:
+        mock_pm.return_value.get_prompt = MagicMock(return_value="rendered prompt")
+        mock_gpu.lock = MagicMock(return_value=AsyncMock(
+            __aenter__=AsyncMock(), __aexit__=AsyncMock(),
+        ))
+        result = await GenerateVideoShotListStage().execute(context, {})
+
+    assert result.ok
+    assert platform.dispatch.complete.call_args.kwargs["max_tokens"] == 8192
+    platform.config.get_int.assert_any_call("video_director_max_tokens", 8192)
+
+
+@pytest.mark.asyncio
+async def test_director_retries_on_empty_extract_and_recovers() -> None:
+    """A first dispatch with no extractable JSON (the truncation symptom) is
+    retried; the fresh generation lands a valid list → shot list produced."""
+    db_service = _make_db_service()
+    platform = _platform_dict_cfg(
+        cfg_map={"video_director_model": "ollama/gemma-4-31B-it-qat:latest"},
+        returns=None,
+    )
+    # 1st: truncated JSON (open brace, never closes → no object). 2nd: valid.
+    platform.dispatch.complete = AsyncMock(side_effect=[
+        MagicMock(text='{ "version": 1, "shots": [ {"idx": 0, "duration'),
+        MagicMock(text=_make_valid_director_output()),
+    ])
+    context = {
+        "title": "Test Post", "content": "Some content " * 50,
+        "podcast_script": "script " * 40, "task_id": "task-retry",
+        "database_service": db_service, "platform": platform,
+    }
+    with patch("services.prompt_manager.get_prompt_manager") as mock_pm, \
+         patch("services.gpu_scheduler.gpu") as mock_gpu:
+        mock_pm.return_value.get_prompt = MagicMock(return_value="rendered prompt")
+        mock_gpu.lock = MagicMock(return_value=AsyncMock(
+            __aenter__=AsyncMock(), __aexit__=AsyncMock(),
+        ))
+        result = await GenerateVideoShotListStage().execute(context, {})
+
+    assert result.ok
+    assert platform.dispatch.complete.call_count == 2  # retried once
+    assert "video_shot_list" in result.context_updates
+    assert len(result.context_updates["video_shot_list"]["shots"]) == 3
+
+
+@pytest.mark.asyncio
+async def test_director_fails_after_retries_exhausted() -> None:
+    """No JSON on every attempt → failure recorded with the attempts count.
+    Default max_retries=1 → 2 dispatches, then give up (non-halting)."""
+    db_service = _make_db_service()
+    platform = _platform_dict_cfg(
+        cfg_map={"video_director_model": "ollama/gemma-4-31B-it-qat:latest"},
+        returns=MagicMock(text="{ truncated, never closes"),
+    )
+    context = {
+        "title": "Test Post", "content": "Some content " * 50,
+        "podcast_script": "script " * 40, "task_id": "task-exhaust",
+        "database_service": db_service, "platform": platform,
+    }
+    with patch("services.prompt_manager.get_prompt_manager") as mock_pm, \
+         patch("services.gpu_scheduler.gpu") as mock_gpu:
+        mock_pm.return_value.get_prompt = MagicMock(return_value="rendered prompt")
+        mock_gpu.lock = MagicMock(return_value=AsyncMock(
+            __aenter__=AsyncMock(), __aexit__=AsyncMock(),
+        ))
+        result = await GenerateVideoShotListStage().execute(context, {})
+
+    assert result.ok  # non-halting
+    assert result.metrics.get("failed") is True
+    assert platform.dispatch.complete.call_count == 2  # 1 + 1 retry
+    fail_rows = [
+        c for c in db_service.pool.execute.call_args_list
+        if "video_director.shot_list_failed" in c.args[1]
+    ]
+    assert fail_rows
+    details = json.loads(fail_rows[-1].args[3])
+    assert details["phase"] == "json_extract"
+    assert details["attempts"] == 2
+
+
+@pytest.mark.asyncio
+async def test_director_dispatch_exception_does_not_retry() -> None:
+    """A dispatch *exception* (infra) fails fast — it must NOT burn a retry."""
+    db_service = _make_db_service()
+    platform = _platform_dict_cfg(
+        cfg_map={"video_director_model": "ollama/gemma-4-31B-it-qat:latest"},
+        returns=None,
+    )
+    platform.dispatch.complete = AsyncMock(side_effect=RuntimeError("infra down"))
+    context = {
+        "title": "Test Post", "content": "Some content " * 50,
+        "podcast_script": "script " * 40, "task_id": "task-infra",
+        "database_service": db_service, "platform": platform,
+    }
+    with patch("services.prompt_manager.get_prompt_manager") as mock_pm, \
+         patch("services.gpu_scheduler.gpu") as mock_gpu:
+        mock_pm.return_value.get_prompt = MagicMock(return_value="rendered prompt")
+        mock_gpu.lock = MagicMock(return_value=AsyncMock(
+            __aenter__=AsyncMock(), __aexit__=AsyncMock(),
+        ))
+        result = await GenerateVideoShotListStage().execute(context, {})
+
+    assert result.ok
+    assert result.metrics.get("failed") is True
+    assert platform.dispatch.complete.call_count == 1  # fail fast, no retry

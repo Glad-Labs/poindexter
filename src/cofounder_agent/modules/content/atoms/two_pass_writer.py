@@ -51,7 +51,9 @@ Deviations from plan:
 
 from __future__ import annotations
 
+import math
 import re
+from collections.abc import Sequence
 from typing import Any, TypedDict
 from uuid import UUID
 
@@ -59,6 +61,7 @@ from langgraph.checkpoint.memory import MemorySaver
 from langgraph.graph import END, StateGraph
 
 from services.logger_config import get_logger
+from services.rag_scrub import scrub_private_repo_refs as _scrub_private_repo_refs
 
 # Module-level keyed-by-thread store for non-serializable state (the asyncpg
 # pool). The MemorySaver checkpointer serializes state via msgpack, and an
@@ -79,51 +82,6 @@ _SITE_CONFIG_REGISTRY: dict[str, Any] = {}
 _MODEL_OVERRIDE_REGISTRY: dict[str, str] = {}
 
 logger = get_logger(__name__)
-
-
-# Private repo URL scrub — defense in depth, mirrors the same set used
-# by ``atoms.narrate_bundle`` (PR #680). Glad-Labs/poindexter is
-# the private operator repo; only Glad-Labs/poindexter is public. The
-# two_pass writer is grounded by embedding snippets + external web
-# research — neither source feeds private-repo URLs into the prompt,
-# but the model can still echo a URL from training data. This scrub
-# runs on every returned draft before the caller persists it.
-_PRIVATE_REPO_PULL_INLINE = re.compile(
-    r"\[([^]]+)\]\(https?://github\.com/Glad-Labs/poindexter/pull/(\d+)\)"
-)
-_PRIVATE_REPO_COMMIT_INLINE = re.compile(
-    r"\[([^]]+)\]\(https?://github\.com/Glad-Labs/poindexter/commit/"
-    r"([0-9a-fA-F]{7})[0-9a-fA-F]*\)"
-)
-_PRIVATE_REPO_PULL_AUTOLINK = re.compile(
-    r"<https?://github\.com/Glad-Labs/poindexter/pull/(\d+)>"
-)
-_PRIVATE_REPO_COMMIT_AUTOLINK = re.compile(
-    r"<https?://github\.com/Glad-Labs/poindexter/commit/"
-    r"([0-9a-fA-F]{7})[0-9a-fA-F]*>"
-)
-_PRIVATE_REPO_PULL_BARE = re.compile(
-    r"https?://github\.com/Glad-Labs/poindexter/pull/(\d+)"
-)
-_PRIVATE_REPO_COMMIT_BARE = re.compile(
-    r"https?://github\.com/Glad-Labs/poindexter/commit/"
-    r"([0-9a-fA-F]{7})[0-9a-fA-F]*"
-)
-_PRIVATE_REPO_MENTION = re.compile(r"\bGlad-Labs/poindexter\b")
-
-
-def _scrub_private_repo_refs(text: str) -> str:
-    """Strip private-repo URLs from generated content (defense in depth)."""
-    if not text:
-        return text
-    text = _PRIVATE_REPO_PULL_INLINE.sub(r"\1 (PR #\2)", text)
-    text = _PRIVATE_REPO_COMMIT_INLINE.sub(r"\1 (`\2`)", text)
-    text = _PRIVATE_REPO_PULL_AUTOLINK.sub(r"(PR #\1)", text)
-    text = _PRIVATE_REPO_COMMIT_AUTOLINK.sub(r"(`\1`)", text)
-    text = _PRIVATE_REPO_PULL_BARE.sub(r"(PR #\1)", text)
-    text = _PRIVATE_REPO_COMMIT_BARE.sub(r"(`\1`)", text)
-    text = _PRIVATE_REPO_MENTION.sub("Glad-Labs/poindexter", text)
-    return text
 
 
 # Prompt key in UnifiedPromptManager + YAML registry. YAML default at
@@ -327,7 +285,13 @@ _DEFAULT_SNIPPET_SOURCE_FILTER = ("posts",)
 def _resolve_snippet_source_filter(site_config: Any = None) -> list[str]:
     """Resolve the ``source_table`` allowlist the writer may draw snippets from.
 
-    Reads the CSV ``rag_source_filter`` app_setting (default ``'posts'``).
+    Reads the writer-specific CSV ``writer_rag_source_filter`` first, falling
+    back to the general ``rag_source_filter`` app_setting, then the built-in
+    ``posts`` allowlist. ``writer_rag_source_filter`` is decoupled from
+    ``rag_source_filter`` (which other RAG consumers — internal-link discovery,
+    dedup — read) so the writer can ground on first-party ``claude_sessions``
+    without those sessions leaking into internal-link suggestions.
+
     Unlike the general ``rag_engine`` retriever — where an empty value means
     "all source_tables" — the writer NEVER queries the embeddings table
     unfiltered: an empty/unset value falls back to the built-in content
@@ -338,17 +302,155 @@ def _resolve_snippet_source_filter(site_config: Any = None) -> list[str]:
     near the topic vector would otherwise be handed to the writer as an
     "internal snippet" and reproduced wholesale into a draft (2026-06
     contamination incident; memory: ``project_rag_corpus_pollution``). Operators
-    broaden the corpus by adding content-bearing tables to ``rag_source_filter``
-    (e.g. ``'posts,samples'``).
+    broaden the corpus by adding content-bearing tables to
+    ``writer_rag_source_filter`` (e.g. ``'claude_sessions,posts'``).
     """
     if site_config is None:
         return list(_DEFAULT_SNIPPET_SOURCE_FILTER)
     try:
-        csv = (site_config.get("rag_source_filter", "") or "").strip()
+        csv = (site_config.get("writer_rag_source_filter", "") or "").strip()
+        if not csv:
+            csv = (site_config.get("rag_source_filter", "") or "").strip()
     except Exception:  # noqa: BLE001 — defensive against stubbed site_config
         return list(_DEFAULT_SNIPPET_SOURCE_FILTER)
     parsed = [s.strip() for s in csv.split(",") if s.strip()]
     return parsed or list(_DEFAULT_SNIPPET_SOURCE_FILTER)
+
+
+# -- retrieval de-echo (MMR + near-duplicate ceiling) --
+#
+# Grounding on the top-N nearest `posts` by raw cosine lets a dense topic
+# cluster saturate the writer's context with the same opening restated 3-4
+# ways, so it parrots it (the 2026-06 "VRAM is the only currency" 4-post echo;
+# memory: project_rag_corpus_pollution). These select a DIVERSE grounding set
+# from an oversampled candidate pool: drop near-identical priors (fail-open),
+# then MMR-rank so an echo cluster collapses to a single representative snippet
+# instead of dominating every slot.
+
+
+def _parse_vector(raw: Any) -> list[float]:
+    """Turn pgvector's string/list representation into ``list[float]``.
+
+    asyncpg has no built-in codec for the ``vector`` type, so a selected
+    ``embedding`` column comes back as its text form ``'[a,b,c]'``. Mirrors
+    ``services/integrations/handlers/retention_embeddings_collapse._parse_vector``.
+    """
+    if raw is None:
+        return []
+    if isinstance(raw, (list, tuple)):
+        return [float(v) for v in raw]
+    text = str(raw).strip()
+    if text.startswith("[") and text.endswith("]"):
+        text = text[1:-1]
+    if not text:
+        return []
+    return [float(v) for v in text.split(",") if v.strip()]
+
+
+def _cosine(a: Sequence[float], b: Sequence[float]) -> float:
+    """Cosine similarity of two vectors.
+
+    Returns ``0.0`` for a zero-magnitude vector (no direction → never NaN) and
+    for a dimension mismatch (a wrong-shape vector is treated as "not similar"
+    rather than crashing the whole draft).
+    """
+    if len(a) != len(b):
+        return 0.0
+    dot = sum(x * y for x, y in zip(a, b, strict=True))
+    na = math.sqrt(sum(x * x for x in a))
+    nb = math.sqrt(sum(y * y for y in b))
+    if na == 0.0 or nb == 0.0:
+        return 0.0
+    return dot / (na * nb)
+
+
+def _select_snippets(
+    candidates: list[dict],
+    *,
+    k: int,
+    dedup_ceiling: float,
+    mmr_lambda: float,
+    source_caps: dict[str, int] | None = None,
+) -> list[dict]:
+    """Pick up to ``k`` diverse grounding snippets from an oversampled pool.
+
+    Each candidate carries a precomputed query-similarity ``relevance`` (from the
+    pgvector ``1 - (embedding <=> query)`` at fetch time) and its parsed
+    ``vec`` (for inter-candidate similarity).
+
+    Three levers, all DB-tunable:
+
+    1. **Near-duplicate ceiling** — a candidate whose query-similarity is
+       ``>= dedup_ceiling`` is a near-republish of what we're writing; drop it
+       so it can't become snippet #1 and get parroted. **Fail-open**: if that
+       would empty the pool, keep the originals (thin grounding beats none).
+    2. **MMR** (Maximal Marginal Relevance) — greedily maximise
+       ``lambda * relevance - (1 - lambda) * max_sim_to_already_selected``, so an
+       echo cluster collapses to a single representative and the rest of the
+       slots go to diverse posts. ``mmr_lambda = 1.0`` disables the diversity
+       term (pure relevance ranking — the MMR escape hatch).
+    3. **Per-source caps** — ``source_caps`` (e.g. ``{"posts": 2}``) bounds how
+       many snippets any one ``source`` may contribute, so first-party (session)
+       grounding isn't crowded out by — or crowding out — a single source. A
+       capped-out source becomes ineligible for the rest of the MMR loop.
+    """
+    source_caps = source_caps or {}
+    if not candidates:
+        return []
+    pool = [c for c in candidates if c.get("relevance", 0.0) < dedup_ceiling]
+    if not pool:  # fail-open — the ceiling never zeroes grounding
+        pool = list(candidates)
+
+    selected: list[dict] = []
+    per_source: dict[str, int] = {}
+    remaining = list(pool)
+    while remaining and len(selected) < k:
+        best_i, best_score = None, None
+        for i, cand in enumerate(remaining):
+            src = cand.get("source")
+            cap = source_caps.get(src)
+            if cap is not None and per_source.get(src, 0) >= cap:
+                continue  # this source is at its cap — ineligible
+            diversity_penalty = (
+                max(_cosine(cand.get("vec", []), s.get("vec", [])) for s in selected)
+                if selected else 0.0
+            )
+            score = mmr_lambda * cand.get("relevance", 0.0) - (
+                1.0 - mmr_lambda
+            ) * diversity_penalty
+            if best_score is None or score > best_score:
+                best_score, best_i = score, i
+        if best_i is None:
+            break  # every remaining candidate is capped-out
+        chosen = remaining.pop(best_i)
+        selected.append(chosen)
+        per_source[chosen.get("source")] = per_source.get(chosen.get("source"), 0) + 1
+    return selected
+
+
+def _parse_source_caps(site_config: Any = None) -> dict[str, int]:
+    """Parse ``writer_rag_source_caps`` (CSV ``source:N``) → ``{source: cap}``.
+
+    Empty/malformed entries are skipped (no cap). Deterministic, DB-tunable.
+    """
+    if site_config is None:
+        return {}
+    try:
+        csv = (site_config.get("writer_rag_source_caps", "") or "").strip()
+    except Exception:  # noqa: BLE001  # silent-ok: optional cap read — stub/malformed config yields no caps
+        return {}
+    caps: dict[str, int] = {}
+    for part in csv.split(","):
+        part = part.strip()
+        if ":" not in part:
+            continue
+        src, _, num = part.partition(":")
+        src = src.strip()
+        try:
+            caps[src] = int(num.strip())
+        except ValueError:
+            continue
+    return caps
 
 
 # -- nodes --
@@ -357,11 +459,15 @@ async def _embed_and_fetch_snippets(state: _State) -> _State:
     from services.topic_ranking import embed_text
 
     site_config = _SITE_CONFIG_REGISTRY.get(state["pool_thread"])
-    snippet_limit = (
-        site_config.get_int("writer_rag_two_pass_snippet_limit", 20)
-        if site_config is not None else 20
-    )
+    if site_config is not None:
+        snippet_limit = site_config.get_int("writer_rag_two_pass_snippet_limit", 20)
+        multiplier = site_config.get_int("writer_rag_candidate_multiplier", 3)
+        dedup_ceiling = site_config.get_float("writer_rag_dedup_ceiling", 0.93)
+        mmr_lambda = site_config.get_float("writer_rag_mmr_lambda", 0.5)
+    else:
+        snippet_limit, multiplier, dedup_ceiling, mmr_lambda = 20, 3, 0.93, 0.5
     source_filter = _resolve_snippet_source_filter(site_config)
+    source_caps = _parse_source_caps(site_config)
     qvec = await embed_text(
         f"{state['topic']} — {state['angle']}", site_config=site_config,  # type: ignore[arg-type]
     )
@@ -371,25 +477,63 @@ async def _embed_and_fetch_snippets(state: _State) -> _State:
     # Pattern matches services/embeddings_db.py:151 (the established way
     # this codebase passes vectors to pgvector queries).
     qvec_str = "[" + ",".join(str(v) for v in qvec) + "]"
+    # Oversample the candidate pool so MMR + the near-duplicate ceiling have
+    # room to de-echo before selecting the final snippet_limit. See
+    # _select_snippets / project_rag_corpus_pollution (the INVERSE self-echo).
+    candidate_limit = snippet_limit * max(1, multiplier)
     pool = _POOL_REGISTRY[state["pool_thread"]]
     async with pool.acquire() as conn:
         # source_table filter (corpus-pollution guard): only ground drafts in
         # content-bearing tables, never the claude_sessions / brain / audit
         # ops-log bulk of the corpus. See _resolve_snippet_source_filter.
+        # `1 - (embedding <=> query)` is cosine SIMILARITY (pgvector `<=>` is
+        # cosine distance); it feeds the near-duplicate ceiling + MMR relevance.
         rows = await conn.fetch(
             """
-            SELECT source_table, source_id, text_preview
+            SELECT source_table, source_id, text_preview, embedding,
+                   1 - (embedding <=> $1::vector) AS relevance
               FROM embeddings
              WHERE source_table = ANY($3::text[])
              ORDER BY embedding <=> $1::vector
              LIMIT $2
             """,
             qvec_str,
-            snippet_limit,
+            candidate_limit,
             source_filter,
         )
-    snippets = [{"source": r["source_table"], "ref": str(r["source_id"]),
-                 "snippet": r["text_preview"]} for r in rows]
+    candidates = [
+        {
+            "source": r["source_table"],
+            "ref": str(r["source_id"]),
+            "snippet": r["text_preview"],
+            "relevance": float(r["relevance"]),
+            "vec": _parse_vector(r["embedding"]),
+        }
+        for r in rows
+    ]
+    selected = _select_snippets(
+        candidates,
+        k=snippet_limit,
+        dedup_ceiling=dedup_ceiling,
+        mmr_lambda=mmr_lambda,
+        source_caps=source_caps,
+    )
+    # Read backstop: scrub each snippet before it enters the writer prompt.
+    # FAIL CLOSED — a scrub error drops the snippet rather than passing
+    # unscrubbed operator text to a public writer (defense in depth over the
+    # tap's write-path scrub; catches any source the write path missed).
+    from services.rag_scrub import scrub_rag_text
+    snippets: list[dict[str, Any]] = []
+    for c in selected:
+        try:
+            clean = scrub_rag_text(c["snippet"] or "")
+        except Exception as exc:  # noqa: BLE001 — never ground on unscrubbed text
+            logger.warning(
+                "[two_pass] snippet scrub failed (%s) — dropping ref %s",
+                exc, c.get("ref"),
+            )
+            continue
+        snippets.append({"source": c["source"], "ref": c["ref"], "snippet": clean})
     return {**state, "snippets": snippets, "revision_loops": 0,
             "external_lookups": [], "loop_capped": False}
 

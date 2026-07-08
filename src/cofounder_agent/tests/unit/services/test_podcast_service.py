@@ -1018,3 +1018,183 @@ class TestResolveVoicePool:
 
     def test_none_site_config_falls_back_to_constant(self):
         assert _resolve_voice_pool(None) == list(VOICE_POOL)
+
+
+class TestScaffoldDumpGuard:
+    """The LLM podcast script must never narrate a leaked prompt/plan.
+
+    gemma-class models sometimes emit their prompt-echo + planning outline +
+    self-QA checklist ahead of the narration; a clean script is pure prose, so
+    ``_build_script_with_llm`` falls back to the deterministic regex script
+    when the output opens with a bullet dump (root cause of a podcast that read
+    its own checklist aloud, 2026-07-07).
+    """
+
+    # A representative slice of the real a5594ce1 leak: prompt-rule echo + an
+    # outline pass + a self-check checklist, then the narration finally begins.
+    _DUMP = (
+        "Blog article about Speculative Decoding, Draft Model.\n"
+        "Podcast script for a single narrator.\n\n"
+        " * Text-to-speech ready, exactly what should be spoken.\n"
+        " * Natural spoken English, no written/visual conventions.\n"
+        " * No URLs, links, image references, or attribution lines.\n"
+        " * No markdown formatting, asterisks, or brackets.\n"
+        " * NO first person; the narrator presents facts.\n"
+        " * *Intro:* Running models locally, the autoregressive pattern.\n"
+        " * *Concept:* Draft model proposes, target model verifies.\n"
+        " * *Quality/Safety:* Target model makes the decision.\n"
+        " * Check: Any markdown? Removed.\n"
+        " * Check: Acronyms spelled out? Yes.\n\n"
+        "Every token a model produces requires a full forward pass through "
+        "every layer of the network, and that is the bottleneck.\n"
+    )
+
+    def test_detects_leaked_scaffold_opening(self):
+        from services.podcast_service import _looks_like_scaffold_dump
+        assert _looks_like_scaffold_dump(self._DUMP) is True
+
+    def test_clean_prose_not_flagged(self):
+        from services.podcast_service import _looks_like_scaffold_dump
+        clean = (
+            "Every token a model produces requires a full forward pass through "
+            "every layer of the network. The model cannot guess ahead; it "
+            "computes one token, appends it, and starts over. This is the "
+            "autoregressive pattern, and it is why a large model feels sluggish."
+        )
+        assert _looks_like_scaffold_dump(clean) is False
+
+    def test_incidental_dash_not_flagged(self):
+        """A single hyphen aside in otherwise-prose output is not a dump."""
+        from services.podcast_service import _looks_like_scaffold_dump
+        mostly_prose = (
+            "Speculative decoding pairs two models instead of one.\n"
+            "The draft proposes tokens and the target verifies them.\n"
+            " - one incidental aside here\n"
+            "The verification step is what keeps the output identical.\n"
+            "That is the whole trick, and it is a clean engineering win.\n"
+        )
+        assert _looks_like_scaffold_dump(mostly_prose) is False
+
+    def test_empty_not_flagged(self):
+        from services.podcast_service import _looks_like_scaffold_dump
+        assert _looks_like_scaffold_dump("") is False
+
+    async def test_build_script_falls_back_on_dump(self):
+        """A scaffold-dump LLM response must be discarded in favour of the
+        deterministic fallback script — the scaffold never reaches TTS."""
+        from services.podcast_service import _build_script_with_llm
+
+        sc = SiteConfig(initial_config={
+            "podcast_script_model": "ollama/gemma-4-31B-it-qat",
+        })
+        sc._pool = MagicMock()  # non-None → the LLM path is taken
+
+        title = "Speculative Decoding for Local LLM Inference"
+        content = (
+            "# Speculative Decoding\n\n"
+            "Speculative decoding pairs a small draft model with a large target "
+            "model. The draft proposes several tokens and the target verifies "
+            "them in one parallel pass, so the output is identical to standard "
+            "decoding while latency drops. This is a rare pure engineering win."
+        )
+
+        dump_result = MagicMock()
+        dump_result.text = self._DUMP
+        mock_pm = MagicMock()
+        mock_pm.get_prompt.return_value = "rewrite prompt"
+
+        with patch(
+            "services.llm_providers.dispatcher.dispatch_complete",
+            new=AsyncMock(return_value=dump_result),
+        ), patch(
+            "services.prompt_manager.get_prompt_manager", return_value=mock_pm,
+        ), patch("utils.findings.emit_finding") as mock_finding:
+            script = await _build_script_with_llm(title, content, site_config=sc)
+
+        # Fell back to the exact deterministic helper the guard calls.
+        assert script == _build_script(title, content, site_config=sc)
+        # The scaffold never reaches TTS.
+        assert "Text-to-speech ready" not in script
+        assert "*Intro:*" not in script
+        assert "Check:" not in script
+        # The real article content IS spoken, and recovery is observable.
+        assert "Speculative decoding pairs" in script
+        assert mock_finding.called
+
+
+class TestResolvePodcastThink:
+    """think=False is threaded into the podcast script dispatch by default so the
+    gemma-class model's reasoning channel can't leak its planning outline +
+    self-QA checklist into the spoken narration (podcast_scaffold_dump root
+    cause; mirrors writer #2163 / video director #2191)."""
+
+    def test_default_disables_thinking(self):
+        # Unset → default 'true' → disable the reasoning channel.
+        from services.podcast_service import _resolve_podcast_think
+        assert _resolve_podcast_think(SiteConfig()) is False
+
+    def test_explicit_true_disables_thinking(self):
+        from services.podcast_service import _resolve_podcast_think
+        sc = SiteConfig(initial_config={"podcast_disable_thinking": "true"})
+        assert _resolve_podcast_think(sc) is False
+
+    def test_opt_out_leaves_backend_default(self):
+        # Operator opt-out → None → leave the backend default (thinking on);
+        # never pin think=True from here.
+        from services.podcast_service import _resolve_podcast_think
+        sc = SiteConfig(initial_config={"podcast_disable_thinking": "false"})
+        assert _resolve_podcast_think(sc) is None
+
+    def test_none_site_config_disables_thinking(self):
+        from services.podcast_service import _resolve_podcast_think
+        assert _resolve_podcast_think(None) is False
+
+
+class TestBuildScriptThreadsThink:
+    """_build_script_with_llm forwards the resolved think flag to the dispatcher —
+    the source fix for podcast_scaffold_dump (the #2186 guard stays the net)."""
+
+    _CLEAN = (
+        "Every token a model produces requires a full forward pass through every "
+        "layer of the network. The model cannot guess ahead; it computes one "
+        "token, appends it, and starts over. That is the autoregressive pattern, "
+        "and it is why a large model can feel sluggish even with headroom. "
+        "Speculative decoding pairs a small draft model with a large target model "
+        "to break that sequential bottleneck without changing the output."
+    )
+
+    async def _dispatch_kwargs(self, disable_value):
+        """Run _build_script_with_llm with a clean (non-dump) LLM response and
+        return the kwargs the dispatcher was called with."""
+        from services.podcast_service import _build_script_with_llm
+
+        cfg = {"podcast_script_model": "ollama/gemma-4-31B-it-qat"}
+        if disable_value is not None:
+            cfg["podcast_disable_thinking"] = disable_value
+        sc = SiteConfig(initial_config=cfg)
+        sc._pool = MagicMock()  # non-None → the LLM path is taken
+
+        clean_result = MagicMock()
+        clean_result.text = self._CLEAN
+        mock_pm = MagicMock()
+        mock_pm.get_prompt.return_value = "rewrite prompt"
+        dispatch = AsyncMock(return_value=clean_result)
+
+        with patch(
+            "services.llm_providers.dispatcher.dispatch_complete", new=dispatch,
+        ), patch(
+            "services.prompt_manager.get_prompt_manager", return_value=mock_pm,
+        ):
+            await _build_script_with_llm("Title", "# Body\n\nprose body", site_config=sc)
+
+        assert dispatch.await_count == 1
+        return dispatch.await_args.kwargs
+
+    async def test_default_forwards_think_false(self):
+        kwargs = await self._dispatch_kwargs(None)
+        assert kwargs.get("think") is False
+
+    async def test_opt_out_omits_think_kwarg(self):
+        # Operator opt-out resolves to None → no think kwarg, backend default kept.
+        kwargs = await self._dispatch_kwargs("false")
+        assert "think" not in kwargs
