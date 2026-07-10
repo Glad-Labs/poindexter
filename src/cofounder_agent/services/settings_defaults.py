@@ -502,10 +502,11 @@ DEFAULTS: dict[str, str] = {
     # call. Default-deny refuses both non-local api_base AND non-local
     # model prefixes; flip to 'true' to authorise any paid LiteLLM path.
     'plugin.llm_provider.litellm.allow_paid_base_url': 'false',
+    # httpx not aiohttp — see litellm_provider.__init__ (GlitchTip 736).
+    'plugin.llm_provider.litellm.disable_aiohttp_transport': 'true',
     'plugin.video_provider.wan2.1-1.3b.server_url': '',
-    'image_gen_server_url': 'http://host.docker.internal:9836',
+    'image_gen_server_url': 'http://image-gen-server:9836',
     'stable_audio_open_server_url': '',
-    'video_server_url': 'http://host.docker.internal:9837',
     'wan_server_url': '',
 
     # ----- RAG / retrieval -----
@@ -894,6 +895,10 @@ DEFAULTS: dict[str, str] = {
     # Image generation blocks the HTTP handler, so this must exceed SDXL inference
     # time (~30-90s typical; longer after a post-crash boot window).
     'post_edit_regen_image_timeout_s': '300',
+    # Seconds the CLI waits for POST /api/tasks/{id}/rebuild-images. Rebuilds
+    # every image (featured + all inline) sequentially, so it must exceed a
+    # single regen by the image count — generous default.
+    'post_edit_rebuild_images_timeout_s': '600',
     # Inline-illustration style pool (JSON array of style strings). Empty =>
     # the stylized code fallback (modules/content/stages/replace_inline_images.py
     # INLINE_STYLES). Parallels 'image_styles' for the featured image. Photoreal
@@ -1205,6 +1210,28 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     # advisory ``av_desync`` finding (Plan 6 #1193). Advisory only.
     'media.qa.av_sync_tolerance_s': '2.0',
 
+    # ----- Media Quality Layer 2 (semantic scoring) — spec 2026-07-09 -----
+    # Replaces the binary 0/1 media quality_score with a 0-100 semantic
+    # signal. Advisory-first: informs the score + emits advisory findings,
+    # never auto-rejects. Master switch off → Layer 2 skipped (bare-100 pass).
+    'media.layer2.enabled': 'true',
+    # Vision model for the video topic-match signal. Empty → resolved from
+    # qa_vision_model at read time (empty = "not separately configured"; a
+    # still-empty qa_vision_model then skips the signal, per no-silent-defaults).
+    'media.video.topic_match_model': '',
+    # Frames sampled from the composed video for the topic-match check.
+    'media.video.topic_match_frames': '3',
+    # Below this 0-100 topic-match score → advisory ``video_topic_mismatch``.
+    'media.video.topic_match_min': '50',
+    # Below this mean rendered-shot vision score → advisory
+    # ``video_shot_fidelity_low`` (matches video_shot_qa_threshold).
+    'media.video.shot_fidelity_min': '60',
+    # Judge model for the podcast faithfulness signal. Empty → resolved from
+    # ragas_judge_model at read time (already a faithfulness judge).
+    'media.podcast.faithfulness_model': '',
+    # Below this 0-100 faithfulness score → advisory ``podcast_faithfulness_low``.
+    'media.podcast.faithfulness_min': '60',
+
     # ----- Observability / monitoring -----
     # DataFabric store URLs (#429). DataFabric clients run inside the
     # worker/brain containers, so the defaults use compose-service DNS — a
@@ -1417,6 +1444,11 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     'findings.post_verification_failure.min_severity': 'warn',
     'findings.duplicate_post.delivery': 'log_only',
     'findings.stock_image_regenerated.delivery': 'log_only',
+    # image-gen server unreachable from the worker → the post fell back to a
+    # Pexels stock photo instead of a unique generated image. Routine infra
+    # degradation → Discord (per feedback_telegram_vs_discord); the emit site
+    # sets a static dedup_key so an outage window pages once, not per-post.
+    'findings.image_gen_unreachable.delivery': 'discord',
     'findings.uncategorized_post_autofixed.delivery': 'log_only',
     'findings.broken_external_link_autofixed.delivery': 'log_only',
     'findings.broken_internal_link_autofixed.delivery': 'log_only',
@@ -1871,6 +1903,24 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     # for the browser-side beacon; set this app_setting to the same URL.
     'cloudflare_beacon_url': '',
 
+    # ----- Beacon bot-flag (de-bot the first-party page_views KPI) -----
+    # Stealth scrapers present a browser User-Agent and slip the sync job's
+    # narrow UA drop-filter, inflating page_views ~10x. FlagBotPageViewsJob
+    # (services/jobs/flag_bot_page_views.py) sweeps accumulated rows and flags
+    # any (user_agent, path) pair that floods past the cap. Reader-facing
+    # surfaces read page_views_human (is_bot=false); liveness signals stay raw.
+    # Master switch; 'false' makes the sweep job a no-op.
+    'beacon_bot_flag_enabled': 'true',
+    # Rolling window (hours) the flood pass groups over.
+    'beacon_flood_window_hours': '24',
+    # Max hits one (user_agent, path) pair may have in the window before the
+    # WHOLE pair is flagged as bot. At current traffic no real pair reaches 20
+    # same-UA hits/day; the bot pairs are in the hundreds. Tune up as traffic grows.
+    'beacon_flood_cap_per_window': '20',
+    # All-history cap for the one-time backfill pass (catches bots that flooded
+    # historically but aren't active in the current window).
+    'beacon_flood_backfill_cap': '30',
+
     # Social media distribution — Postiz integration
     'social_drafts_enabled': 'false',
     'social_draft_platforms': '',
@@ -1979,6 +2029,9 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
 
     # ----- LLM provider gates (security — paid-API lock) -----
     'plugin.llm_provider.litellm.allow_paid_base_url': {
+        'owner': 'litellm_provider', 'value_type': 'boolean',
+    },
+    'plugin.llm_provider.litellm.disable_aiohttp_transport': {
         'owner': 'litellm_provider', 'value_type': 'boolean',
     },
     'plugin.llm_provider.openai_compat.allow_paid_base_url': {

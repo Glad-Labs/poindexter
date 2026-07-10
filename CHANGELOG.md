@@ -2,6 +2,84 @@
 
 ## Unreleased
 
+## [0.99.0](https://github.com/Glad-Labs/poindexter/compare/v0.98.0...v0.99.0) (2026-07-10)
+
+
+### Features
+
+* **cli:** poindexter tasks rebuild-images ([#2242](https://github.com/Glad-Labs/poindexter/issues/2242))
+* **console:** move task-trace board to a Trace tab + strip panel badges + tighten landing ([#2220](https://github.com/Glad-Labs/poindexter/issues/2220))
+* **console:** panel header identity icons in place of the removed A1/S1/… badges ([#2223](https://github.com/Glad-Labs/poindexter/issues/2223))
+* **gates:** wire final_publish_approval into scheduled_publisher + honest gates list ([#2240](https://github.com/Glad-Labs/poindexter/issues/2240))
+* **media-qa:** Layer 2 LLM signals — video topic-match + podcast faithfulness ([#2238](https://github.com/Glad-Labs/poindexter/issues/2238))
+* **media-qa:** Layer 2 semantic scoring (0-100) — video shot-fidelity + podcast rescale ([#2234](https://github.com/Glad-Labs/poindexter/issues/2234))
+* **ops:** rewire scheduled-agent fleet off Claude Code OAuth (deterministic + local-LLM) ([#2236](https://github.com/Glad-Labs/poindexter/issues/2236))
+* **power:** meter true wall power from a Shelly smart plug ([#2249](https://github.com/Glad-Labs/poindexter/issues/2249))
+
+
+### Bug Fixes
+
+* **analytics:** beacon bot-flag — de-bot the page_views KPI ([#2246](https://github.com/Glad-Labs/poindexter/issues/2246))
+* **audit:** stop findings lost on audit write — drain writes + widen source ([#2248](https://github.com/Glad-Labs/poindexter/issues/2248))
+* **cli:** retention run and taps run never registered handlers ([#2230](https://github.com/Glad-Labs/poindexter/issues/2230))
+* **console:** keep the content-pipeline table inside its masonry column ([#2226](https://github.com/Glad-Labs/poindexter/issues/2226))
+* **console:** make Launch tiles (and Grafana/Prometheus bases) real host-relative links ([#2227](https://github.com/Glad-Labs/poindexter/issues/2227))
+* **console:** point Loki/Tempo/Kuma launcher tiles at the Grafana Observability board ([#2231](https://github.com/Glad-Labs/poindexter/issues/2231))
+* **console:** replace colliding chart end-labels with a readable dash-swatch legend ([#2232](https://github.com/Glad-Labs/poindexter/issues/2232))
+* **console:** show service uptime on the card, drop ollama's stale model desc ([#2237](https://github.com/Glad-Labs/poindexter/issues/2237))
+* **db:** extend PostgresVacuumJob to cover crash-restart-blind tables ([#2239](https://github.com/Glad-Labs/poindexter/issues/2239))
+* **deploy:** resolve pwsh-&gt;powershell.exe fallback in deploy-worker.ps1 ([#2235](https://github.com/Glad-Labs/poindexter/issues/2235))
+* **image:** address image-gen by compose service DNS + alert on unreachable fallback ([#2244](https://github.com/Glad-Labs/poindexter/issues/2244))
+* **llm:** default litellm to httpx transport to kill Ollama stale-connection timeouts ([#2251](https://github.com/Glad-Labs/poindexter/issues/2251))
+* **media-qa:** caption_fidelity diffs ASR against voiced text (script + CTA) ([#2243](https://github.com/Glad-Labs/poindexter/issues/2243))
+* **retention:** embeddings_collapse cluster count was capped at cluster_size for any pool size ([#2228](https://github.com/Glad-Labs/poindexter/issues/2228))
+* **retention:** make baseline seed race-safe for embeddings collapse ([#2241](https://github.com/Glad-Labs/poindexter/issues/2241))
+* **social:** resolve DB pool from database_service in generate_drafts atom ([#2245](https://github.com/Glad-Labs/poindexter/issues/2245))
+* **video:** raise shot-vision-qa token budget, fix wan timeout override, surface hero-fallback reason ([#2224](https://github.com/Glad-Labs/poindexter/issues/2224))
+
+## [0.98.0](https://github.com/Glad-Labs/poindexter/compare/v0.97.0...v0.98.0) (2026-07-08)
+
+
+### Features
+
+* **atom_runs:** incremental per-node capture for the console task-trace (Phase 1) ([#2208](https://github.com/Glad-Labs/poindexter/issues/2208))
+* **brain:** DB clock-skew probe (WSL2 wall-clock excursion detection) ([#2212](https://github.com/Glad-Labs/poindexter/issues/2212))
+* **citation:** grounded-LLM citation reconciliation tail ([#765](https://github.com/Glad-Labs/poindexter/issues/765), part 2/2) ([#2211](https://github.com/Glad-Labs/poindexter/issues/2211))
+* **cli:** bulk pipeline resume + quiet its INFO log spam ([#2206](https://github.com/Glad-Labs/poindexter/issues/2206))
+* **console:** native GPU/hardware/power panels (sub-project D) ([#2196](https://github.com/Glad-Labs/poindexter/issues/2196))
+* **console:** native Postgres-internals panels — Telemetry tab now 100% iframe-free (sub-project E) ([#2198](https://github.com/Glad-Labs/poindexter/issues/2198))
+* **console:** native time-series history (sub-project C) ([#2192](https://github.com/Glad-Labs/poindexter/issues/2192))
+* **console:** Task Trace — read API + board + per-task deep-dive (P2+P3) ([#2213](https://github.com/Glad-Labs/poindexter/issues/2213))
+* **cost:** spend throttle defers new work at a soft budget (P3) ([#2184](https://github.com/Glad-Labs/poindexter/issues/2184))
+* **firefighter:** poindexter firefighter rule CRUD CLI + service seam ([#2190](https://github.com/Glad-Labs/poindexter/issues/2190))
+* **qa:** opening-originality rail — flag drafts that echo a prior post's opening ([#2182](https://github.com/Glad-Labs/poindexter/issues/2182))
+* **rag-scrub:** writer first-party grounding — shared scrub + claude_sessions re-enable path ([#2200](https://github.com/Glad-Labs/poindexter/issues/2200))
+
+
+### Bug Fixes
+
+* **brain:** bake clock_skew_probe.py into the brain image ([#2212](https://github.com/Glad-Labs/poindexter/issues/2212) follow-up) ([#2215](https://github.com/Glad-Labs/poindexter/issues/2215))
+* **brain:** monitor sitemap-ping / indexnow / R2 surfaces instead of muting them ([#2197](https://github.com/Glad-Labs/poindexter/issues/2197))
+* **brain:** monitor speaches podcast-TTS surface instead of muting it ([#2195](https://github.com/Glad-Labs/poindexter/issues/2195))
+* **brain:** stop content_gen probe 404-paging when the writer is a cloud model ([#2194](https://github.com/Glad-Labs/poindexter/issues/2194))
+* **brain:** stop operator-url probe false-paging on healthy speaches caption sidecar ([#2193](https://github.com/Glad-Labs/poindexter/issues/2193))
+* **citation:** relink multi-word + unusual-frame corpus sources ([#765](https://github.com/Glad-Labs/poindexter/issues/765), part 1/2) ([#2207](https://github.com/Glad-Labs/poindexter/issues/2207))
+* **content:** route self-review + image-query through the dispatcher so a cloud model doesn't 404 local Ollama ([#2202](https://github.com/Glad-Labs/poindexter/issues/2202))
+* **content:** route title generation through the dispatcher so a cloud writer doesn't 404 local Ollama ([#2199](https://github.com/Glad-Labs/poindexter/issues/2199))
+* **content:** stop featured-image R2 key collisions across pipeline retries ([#2210](https://github.com/Glad-Labs/poindexter/issues/2210))
+* **llm:** capture paid-call cost from litellm _hidden_params ([#2183](https://github.com/Glad-Labs/poindexter/issues/2183))
+* **podcast:** disable script model's reasoning channel so its plan can't leak into the narration ([#2186](https://github.com/Glad-Labs/poindexter/issues/2186) follow-up) ([#2205](https://github.com/Glad-Labs/poindexter/issues/2205))
+* **podcast:** drop LLM script when it dumps prompt/plan into the narration ([#2186](https://github.com/Glad-Labs/poindexter/issues/2186))
+* **qa:** calibrate opening-originality threshold + unblind image-first openings ([#2188](https://github.com/Glad-Labs/poindexter/issues/2188))
+* **rag:** de-echo two_pass writer retrieval — MMR + near-duplicate ceiling ([#2185](https://github.com/Glad-Labs/poindexter/issues/2185))
+* **research:** standardize web_research on ddgs, drop retired duckduckgo_search fallback ([#2204](https://github.com/Glad-Labs/poindexter/issues/2204))
+* **security:** strip operator-identity leak (operator_leak_patterns.py) from public mirror ([#2203](https://github.com/Glad-Labs/poindexter/issues/2203))
+* **settings:** stamp last_read_at for SettingsService.get reads ([#756](https://github.com/Glad-Labs/poindexter/issues/756) follow-up) ([#2189](https://github.com/Glad-Labs/poindexter/issues/2189))
+* **tests:** scope image-gen torch stub so it can't poison ragas' torch import ([#2214](https://github.com/Glad-Labs/poindexter/issues/2214))
+* **tests:** stop patch.dict(sys.modules) from poisoning ragas_eval tests ([#2209](https://github.com/Glad-Labs/poindexter/issues/2209))
+* **video:** disable director/reviewer thinking so it can't starve the shot-list JSON ([#2191](https://github.com/Glad-Labs/poindexter/issues/2191))
+* **video:** headroom + retry so a verbose director shot list can't truncate to empty ([#2201](https://github.com/Glad-Labs/poindexter/issues/2201))
+
 ## [0.97.0](https://github.com/Glad-Labs/poindexter/compare/v0.96.0...v0.97.0) (2026-07-07)
 
 

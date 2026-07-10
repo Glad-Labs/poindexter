@@ -58,8 +58,7 @@ logger = logging.getLogger(__name__)
 
 
 # Default inference-server URL. Lives at a different port from the
-# slideshow video server (9837) and from the image-gen/FLUX image servers
-# (9836/9838) so all four can run side-by-side during the A/B period.
+# image-gen/FLUX image servers (9836/9838) so they can run side-by-side.
 _DEFAULT_SERVER_URL = "http://host.docker.internal:9840"
 
 # Wan 2.1 1.3B defaults. The model is full-precision diffusion (not a
@@ -381,10 +380,12 @@ async def _generate_to_path(
         body["image_b64"] = image_b64
     try:
         async with httpx.AsyncClient(timeout=_HTTP_TIMEOUT) as client:
+            # No per-call timeout= override — this used to hardcode 300s,
+            # silently overriding the client's _HTTP_TIMEOUT (900s, sized
+            # for Wan's worst-case cold-load per its docstring above).
             resp = await client.post(
                 f"{server_url}/generate",
                 json=body,
-                timeout=300,
             )
     except Exception as e:
         # Server unreachable / connection refused / DNS / TLS — log a
