@@ -63,6 +63,11 @@ from typing import Any
 # column. Numeric / bool consumers parse via `site_config.get_int()`,
 # `get_float()`, `get_bool()` etc.
 DEFAULTS: dict[str, str] = {
+    # ----- Localization -----
+    # IANA timezone the system schedules cron jobs in and renders
+    # operator-facing timestamps in (store-UTC / present-local, services/clock.py).
+    # OSS default UTC — location-neutral; the operator overlay sets the real zone.
+    "operator_timezone": "UTC",
     # ----- Console task-trace (per-node capture) -----
     # Max bytes of a node's changed-output snapshot stored in
     # atom_runs.output_preview (the readable per-node preview the console
@@ -72,6 +77,23 @@ DEFAULTS: dict[str, str] = {
     # How many recently-finished tasks the trace board's "recent" rail shows
     # (GET /api/trace/active). The running list is unbounded (few at a time).
     "trace_recent_limit": "10",
+    # ----- Console live-activity pulse (what's the system doing now) -----
+    # A running live_activity row counts as "live" only if its heartbeat
+    # (updated_at) is within this window — filters out orphaned rows whose
+    # producer died mid-run before the reaper marks them stale.
+    "live_activity_freshness_seconds": "120",
+    # Sidecar-heartbeat cadence: long-running producers (jobs, and the content
+    # graph run) bump updated_at this often so a multi-minute run stays inside
+    # the freshness window above instead of being hidden as "idle". MUST be
+    # shorter than the freshness window (a live producer misses ~4 beats before
+    # it would be hidden).
+    "live_activity_heartbeat_seconds": "30",
+    # Running rows with no heartbeat past this get marked 'stale' by the reaper.
+    "live_activity_reaper_seconds": "300",
+    # Size of the "Just Happened" recent-trail rail on the console band. Kept
+    # compact so the SYSTEM PULSE band stays a glance, not a scrolling log — the
+    # trail is the band's height driver when the live columns are idle.
+    "live_activity_recent_limit": "8",
     # ----- Self-healing firefighter (deterministic core, Plan A) -----
     # Master switch. Ships enabled; the remediation_rules table is empty so it's
     # a safe no-op until rules are seeded. Off = pages exactly as today.
@@ -221,9 +243,16 @@ DEFAULTS: dict[str, str] = {
     'pipeline_architect_model': 'ollama/gemma3:27b',
     'podcast_script_model': 'ollama/gemma3:27b',
     'preferred_ollama_model': 'gemma3:27b',
-    'inline_image_prompt_model': 'llama3:latest',
+    'inline_image_prompt_model': 'ollama/gemma3:27b',  # inline-image prompt-builder (public default; operator overlay pins the custom fine-tune)
     'local_llm_api_url': 'http://localhost:11434',
-    'model_role_image_decision': 'qwen3:8b',
+    'model_role_image_decision': 'ollama/gemma3:27b',  # image-director reasoning (public default; operator overlay pins the custom fine-tune)
+    # Writer places [IMAGE:]/[HERO-IMAGE:] markers; this caps how many inline
+    # images survive normalization (feedback_no_hardcoded_lengths_in_prompts —
+    # the prompt states no number, the cap lives here).
+    'writer_max_inline_images': '3',
+    # Body chars per section fed to the image decision agent fallback so its
+    # picks are grounded in content, not just heading titles.
+    'image_decision_section_body_chars': '500',
     'pipeline_architect_timeout_seconds': '120.0',
     # why: VRAM guard against the writer (~20GB) + image-gen (~12GB) overlap
     # at the stage-5→stage-7 boundary. Default-on fixes the 24GB-card OOM;
@@ -504,6 +533,12 @@ DEFAULTS: dict[str, str] = {
     'plugin.llm_provider.litellm.allow_paid_base_url': 'false',
     # httpx not aiohttp — see litellm_provider.__init__ (GlitchTip 736).
     'plugin.llm_provider.litellm.disable_aiohttp_transport': 'true',
+    # Anthropic prompt caching on the litellm writer path: annotate the
+    # system prefix with an ephemeral cache breakpoint on the anthropic/
+    # target so a reused writer system prompt bills cached input at ~10%.
+    # ON by default; set 'false' to kill it. See
+    # litellm_provider._annotate_system_cache_control.
+    'plugin.llm_provider.litellm.anthropic_prompt_caching': 'true',
     'plugin.video_provider.wan2.1-1.3b.server_url': '',
     'image_gen_server_url': 'http://image-gen-server:9836',
     'stable_audio_open_server_url': '',
@@ -525,6 +560,21 @@ DEFAULTS: dict[str, str] = {
         '{"decision_log": 1.5, "memory_file": 1.5, "claude_session": 1.0, '
         '"post_history": 1.0, "audit_event": 0.5, "brain_knowledge": 0.5}'
     ),
+    # External-candidate internal grounding (poindexter#822): softly
+    # penalize a popular external topic that has no first-party material in
+    # our own corpus, so it can't win a batch slot on popularity alone.
+    'niche_external_grounding_enabled': 'true',
+    # Content-bearing corpus only — a status/ops row must never manufacture
+    # grounding. Kinds map to embeddings.source_table via topic_grounding.
+    'niche_external_grounding_source_kinds': (
+        'post_history,decision_log,memory_file,claude_session'
+    ),
+    # Cosine similarity >= this counts as grounded. PROVISIONAL — calibrate
+    # from a real sweep's logged _grounding distribution before trusting it.
+    'niche_external_grounding_threshold': '0.55',
+    # Soft-penalty multiplier applied to an ungrounded external candidate's
+    # pre-rank score (1.0 = no penalty).
+    'niche_external_grounding_penalty_factor': '0.6',
     'rag_default_top_k': '5',
     'rag_embed_retry_attempts': '3',
     'rag_embed_retry_base_delay_seconds': '0.25',
@@ -584,6 +634,11 @@ DEFAULTS: dict[str, str] = {
     # harmless no-op on a non-thinking writer model. Set false only to
     # deliberately let a reasoning writer chain-of-think in the draft channel.
     'writer_disable_thinking': 'true',
+    # Writer-side prior-work anchor (#822 consumer half): inject a grounded
+    # external topic's internal match into the draft prompt as a soft "PRIOR
+    # WORK" section. Independent of the discovery-side
+    # niche_external_grounding_enabled; eligibility rides writer_rag_source_filter.
+    'writer_internal_grounding_enabled': 'true',
     'writer_rag_context_snippet_max_chars': '500',
     'writer_rag_research_topic_max_sources': '2',
     'writer_rag_two_pass_research_max_sources': '2',
@@ -788,7 +843,6 @@ DEFAULTS: dict[str, str] = {
     'content_validator_unlinked_citation_warning_threshold': '0',
     # why: advisory rail, cheap to run, data flows to audit_log for tuning per 2026-05-10 Lane D close-out
     'deepeval_enabled': 'true',
-    'enable_training_capture': 'true',
     'enable_writer_self_review': 'false',
     # why: advisory rail, cheap to run, data flows to audit_log for tuning per 2026-05-10 Lane D close-out
     'guardrails_enabled': 'true',
@@ -1975,6 +2029,11 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
 
     # ----- LLM model selection (writer-flip = canary per feedback_writer_model_canary) -----
     'pipeline_writer_model': {'owner': 'content_router', 'value_type': 'model'},
+    # ----- Image direction (writer nominates; local model phrases) -----
+    'inline_image_prompt_model': {'owner': 'image_pipeline', 'value_type': 'model'},
+    'model_role_image_decision': {'owner': 'image_decision_agent', 'value_type': 'model'},
+    'writer_max_inline_images': {'owner': 'plan_image_markers', 'value_type': 'integer'},
+    'image_decision_section_body_chars': {'owner': 'image_decision_agent', 'value_type': 'integer'},
     'pipeline_critic_model': {'owner': 'multi_model_qa', 'value_type': 'model'},
     'opening_originality_enabled': {'owner': 'multi_model_qa', 'value_type': 'boolean'},
     'opening_originality_max_similarity': {'owner': 'multi_model_qa', 'value_type': 'float'},
@@ -2034,6 +2093,9 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'plugin.llm_provider.litellm.disable_aiohttp_transport': {
         'owner': 'litellm_provider', 'value_type': 'boolean',
     },
+    'plugin.llm_provider.litellm.anthropic_prompt_caching': {
+        'owner': 'litellm_provider', 'value_type': 'boolean',
+    },
     'plugin.llm_provider.openai_compat.allow_paid_base_url': {
         'owner': 'openai_compat', 'value_type': 'boolean',
     },
@@ -2056,6 +2118,21 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     },
     'niche_internal_rag_kind_weights': {
         'owner': 'internal_rag_source', 'value_type': 'string',
+    },
+    'niche_external_grounding_enabled': {
+        'owner': 'topic_grounding', 'value_type': 'boolean',
+    },
+    'niche_external_grounding_source_kinds': {
+        'owner': 'topic_grounding', 'value_type': 'csv',
+    },
+    'niche_external_grounding_threshold': {
+        'owner': 'topic_grounding', 'value_type': 'float',
+    },
+    'niche_external_grounding_penalty_factor': {
+        'owner': 'topic_grounding', 'value_type': 'float',
+    },
+    'writer_internal_grounding_enabled': {
+        'owner': 'two_pass_writer', 'value_type': 'boolean',
     },
     'rag_hybrid_enabled': {'owner': 'rag_engine', 'value_type': 'boolean'},
     'rag_rerank_enabled': {'owner': 'rag_engine', 'value_type': 'boolean'},

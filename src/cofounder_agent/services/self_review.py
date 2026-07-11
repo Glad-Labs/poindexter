@@ -54,15 +54,17 @@ _REVISE_PROMPT_FALLBACK = (
     "CONTRADICTIONS TO FIX:\n{review_text}\n\n"
     "ORIGINAL DRAFT:\n{draft}\n\n"
     "Output only the revised draft. Keep the structure, length, and tone "
-    "identical. Only change what's needed to resolve the contradictions."
+    "identical. Only change what's needed to resolve the contradictions. "
+    "Preserve any [IMAGE: ...], [IMAGE-N: ...], and [HERO-IMAGE: ...] markers "
+    "exactly as they appear — do not remove, renumber, reword, or relocate them."
 )
 
 
 def _resolve_prompt(key: str, *, fallback: str, **kwargs: Any) -> str:
     """Pull a prompt via UnifiedPromptManager; format the inline fallback
-    if the manager is unreachable. Mirrors the
-    ``atoms/review_with_critic._resolve_system_prompt`` pattern so
-    operator-edited prompts in Langfuse win without forcing a restart.
+    if the manager is unreachable. Mirrors the standard resolve-then-fallback
+    prompt pattern so operator-edited prompts in Langfuse win without forcing
+    a restart.
     """
     try:
         from services.prompt_manager import get_prompt_manager

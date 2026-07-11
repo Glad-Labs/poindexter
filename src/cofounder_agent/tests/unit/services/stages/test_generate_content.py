@@ -38,10 +38,13 @@ class TestStripLeakedImagePrompts:
         assert "Intro paragraph." in out
         assert "Outro." in out
 
-    def test_removes_image_placeholders(self):
+    def test_keeps_writer_markers_strips_figure(self):
+        # [IMAGE:] / [IMAGE-N:] / [HERO-IMAGE:] are intentional writer markers now
+        # (blog-generation SKILL.md) — they survive so plan_image_markers can
+        # process them. Only [FIGURE:] (never a writer marker) is stripped.
         body = "Before [IMAGE-1: cat on sofa] after [FIGURE: graph here] end."
         out = _strip_leaked_image_prompts(body)
-        assert "IMAGE" not in out
+        assert "[IMAGE-1: cat on sofa]" in out
         assert "FIGURE" not in out
         assert "Before" in out
         assert "end." in out
@@ -203,6 +206,92 @@ def _patch_everything():
         patch("services.research_service.ResearchService",
               return_value=SimpleNamespace(build_context=AsyncMock(return_value="auto research"))),
     ]
+
+
+@pytest.mark.asyncio
+class TestCollectResearchContextDedup:
+    """``_collect_research_context`` must not stack a fresh render on top of a
+    caller blob that is already a build_context render.
+
+    Regression for the task-re-run duplication: a stalled task persists its
+    ``research_context``; on the next attempt ``get_task`` surfaces it as
+    caller-attached research (Layer 1), and the old code appended a freshly
+    built ResearchService + RAG render on top — doubling the SOURCES block in
+    the writer prompt (task f7a9ce17: two ~4.2K-char renders => ~9K chars, half
+    redundant).
+    """
+
+    async def test_skips_rebuild_when_caller_research_is_already_a_render(self):
+        from services.research_service import RESEARCH_RENDER_SENTINEL
+
+        prior_render = (
+            "EXISTING POSTS ON OUR SITE (link to these where relevant):\n"
+            "- [Some Post](/posts/some-post)\n\n"
+            "RECENT WEB SOURCES (cite if relevant):\n"
+            "- [A Source](https://example.com): a snippet\n\n"
+            f"{RESEARCH_RENDER_SENTINEL}\n"
+            "- Link to the reference URLs above when discussing those tools"
+        )
+        db = _FakeDb(task_row={"research_context": prior_render})
+        with patch("services.research_service.ResearchService") as rs_ctor, \
+             patch(
+                 "services.research_context.build_rag_context",
+                 AsyncMock(return_value="rag context"),
+             ) as rag:
+            out = await GenerateContentStage()._collect_research_context(
+                db, "t1", "Some Topic", site_config=None,
+            )
+
+        # Caller render returned verbatim — no second render stacked on top.
+        assert out == prior_render
+        assert out.count(RESEARCH_RENDER_SENTINEL) == 1
+        # The duplicate-producing layers never ran.
+        rs_ctor.assert_not_called()
+        rag.assert_not_called()
+
+    async def test_builds_fresh_layers_when_caller_has_no_render(self):
+        # A genuine seed-URL "Source article:" attachment carries no render
+        # sentinel, so fresh ResearchService + RAG still layer on as intended.
+        db = _FakeDb(
+            task_row={"research_context": "Source article: [X](https://x.example)"}
+        )
+        research_svc = SimpleNamespace(
+            build_context=AsyncMock(return_value="auto research"),
+        )
+        with patch(
+            "services.research_service.ResearchService",
+            return_value=research_svc,
+        ), patch(
+            "services.research_context.build_rag_context",
+            AsyncMock(return_value="rag context"),
+        ):
+            out = await GenerateContentStage()._collect_research_context(
+                db, "t1", "Some Topic", site_config=None,
+            )
+
+        assert "Source article: [X](https://x.example)" in out
+        assert "auto research" in out
+        assert "rag context" in out
+        research_svc.build_context.assert_awaited_once()
+
+    async def test_first_run_empty_caller_builds_fresh(self):
+        db = _FakeDb(task_row={})  # niche first run — no caller research
+        research_svc = SimpleNamespace(
+            build_context=AsyncMock(return_value="auto research"),
+        )
+        with patch(
+            "services.research_service.ResearchService",
+            return_value=research_svc,
+        ), patch(
+            "services.research_context.build_rag_context",
+            AsyncMock(return_value="rag context"),
+        ):
+            out = await GenerateContentStage()._collect_research_context(
+                db, "t1", "Some Topic", site_config=None,
+            )
+
+        assert "auto research" in out
+        assert "rag context" in out
 
 
 @pytest.mark.asyncio
@@ -600,3 +689,62 @@ class TestRegenSteeringInExecute:
         assert captured_style, "generate_blog_post was never called"
         assert "IMPORTANT" not in captured_style[0]
         assert captured_style[0] == "casual"
+
+
+# ---------------------------------------------------------------------------
+# _read_internal_grounding — the #822 writer-consumer read helper
+# ---------------------------------------------------------------------------
+
+_RAISE = object()
+
+
+class _GroundingReadPoolConn:
+    def __init__(self, stage_data):
+        self._stage_data = stage_data
+
+    async def fetchrow(self, *_args):
+        if self._stage_data is _RAISE:
+            raise RuntimeError("db down")
+        return (
+            {"stage_data": self._stage_data}
+            if self._stage_data is not None else None
+        )
+
+
+class _GroundingReadPool:
+    def __init__(self, stage_data):
+        self._stage_data = stage_data
+
+    def acquire(self):
+        sd = self._stage_data
+
+        class _Ctx:
+            async def __aenter__(self):
+                return _GroundingReadPoolConn(sd)
+
+            async def __aexit__(self, *_exc):
+                return None
+
+        return _Ctx()
+
+
+class _GroundingReadDb:
+    def __init__(self, stage_data):
+        self.pool = _GroundingReadPool(stage_data)
+
+
+async def test_read_internal_grounding_returns_match():
+    match = {"source_table": "posts", "source_id": "42", "preview": "p", "similarity": 0.7}
+    db = _GroundingReadDb({"metadata": {"internal_grounding": match}})
+    got = await GenerateContentStage()._read_internal_grounding(db, "task-1")
+    assert got == match
+
+
+async def test_read_internal_grounding_none_when_absent():
+    db = _GroundingReadDb({"metadata": {"angle": "x"}})  # no internal_grounding key
+    assert await GenerateContentStage()._read_internal_grounding(db, "task-1") is None
+
+
+async def test_read_internal_grounding_none_on_error():
+    db = _GroundingReadDb(_RAISE)
+    assert await GenerateContentStage()._read_internal_grounding(db, "task-1") is None

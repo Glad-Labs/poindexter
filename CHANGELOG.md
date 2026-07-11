@@ -2,6 +2,37 @@
 
 ## Unreleased
 
+## [0.100.0](https://github.com/Glad-Labs/poindexter/compare/v0.99.0...v0.100.0) (2026-07-11)
+
+
+### Features
+
+* **activity:** media render producers — image/video/podcast in the console pulse ([#2272](https://github.com/Glad-Labs/poindexter/issues/2272))
+* **console:** add NOW RUNNING live-activity band to overview ([#2260](https://github.com/Glad-Labs/poindexter/issues/2260))
+* **console:** live-activity pulse Phase 1 — ledger + producers + /api/activity + SYSTEM PULSE band ([#2262](https://github.com/Glad-Labs/poindexter/issues/2262))
+* **images:** writer-nominated, content-grounded image direction ([#2250](https://github.com/Glad-Labs/poindexter/issues/2250))
+* **llm:** prompt-cache the litellm anthropic writer system prefix ([#2264](https://github.com/Glad-Labs/poindexter/issues/2264))
+* **observability:** consolidate hardware sensors onto AIDA64 + iCUE, drop HWiNFO ([#2290](https://github.com/Glad-Labs/poindexter/issues/2290))
+* **observability:** host-memory pressure alerts + Hardware & Power panels ([#2271](https://github.com/Glad-Labs/poindexter/issues/2271))
+* **ops:** system timezone awareness ([#2247](https://github.com/Glad-Labs/poindexter/issues/2247))
+* **pipeline:** image_rebuild graph template — rebuild-images enqueues instead of blocking ([#2287](https://github.com/Glad-Labs/poindexter/issues/2287))
+* **topics:** external candidates require internal grounding ([#822](https://github.com/Glad-Labs/poindexter/issues/822)) ([#2266](https://github.com/Glad-Labs/poindexter/issues/2266))
+* **tracing:** capture prompt + completion on every dispatcher LLM span ([#2267](https://github.com/Glad-Labs/poindexter/issues/2267))
+* writer opens on the internal thread an external topic connects to ([#822](https://github.com/Glad-Labs/poindexter/issues/822)) ([#2279](https://github.com/Glad-Labs/poindexter/issues/2279))
+
+
+### Bug Fixes
+
+* **activity:** heartbeat long-running jobs so the pulse doesn't hide them ([#2268](https://github.com/Glad-Labs/poindexter/issues/2268))
+* **activity:** heartbeat the content run so a slow node doesn't hide it ([#2270](https://github.com/Glad-Labs/poindexter/issues/2270))
+* **architect:** correct dead atom names in the composition-heuristics prompt ([#2284](https://github.com/Glad-Labs/poindexter/issues/2284))
+* **console:** compact the SYSTEM PULSE band ([#2273](https://github.com/Glad-Labs/poindexter/issues/2273))
+* **console:** stop SYSTEM PULSE cards jumping on hover (overflow-x quirk) ([#2285](https://github.com/Glad-Labs/poindexter/issues/2285))
+* **pipeline:** reseed canonical_blog graph_def for plan_image_markers contract ([#2261](https://github.com/Glad-Labs/poindexter/issues/2261))
+* **research:** skip duplicate research render on task re-run ([#2286](https://github.com/Glad-Labs/poindexter/issues/2286))
+* **social:** drafts link to the real post — predicted slug + approve-time gate (poindexter[#832](https://github.com/Glad-Labs/poindexter/issues/832)) ([#2282](https://github.com/Glad-Labs/poindexter/issues/2282))
+* **tracing:** stamp Langfuse session.id + phase on dispatcher LLM spans ([#2265](https://github.com/Glad-Labs/poindexter/issues/2265))
+
 ## [0.99.0](https://github.com/Glad-Labs/poindexter/compare/v0.98.0...v0.99.0) (2026-07-10)
 
 

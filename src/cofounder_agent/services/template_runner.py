@@ -57,6 +57,8 @@ from langgraph.graph import END, StateGraph
 from langgraph.types import Command
 from prometheus_client import Histogram
 
+from services import live_activity
+from services.live_activity_content import content_step_pct
 from services.site_config import SiteConfig
 
 # SiteConfig is now injected exclusively via constructor DI (#272
@@ -426,6 +428,9 @@ class PipelineState(TypedDict, total=False):
     seo_keywords_list: list[str]
     featured_image_url: str
     featured_image_data: dict
+    # Writer's [HERO-IMAGE:] subject, extracted by content.plan_image_markers;
+    # source_featured_image._resolve_featured_subject grounds the hero image on it.
+    featured_image_subject: str
     style: str
     tone: str
     target_length: int
@@ -652,6 +657,16 @@ class PipelineState(TypedDict, total=False):
     target_query: str            # the GSC query the refresh optimizes toward ('' = page-level only)
     seo_opportunity_id: str      # seo_opportunities.id (uuid) — stamped on republish for outcome tracking
     seo_refresh_scope: str       # 'meta_only' | 'meta_and_intro' | 'full' (default meta_only)
+
+    # image_rebuild graph: the entry atom hydrates these from the target
+    # awaiting_approval draft (target_task_id + allow_stock arrive via the
+    # rebuild task's metadata, flattened onto initial state by
+    # content_router_service — the same seam seo_refresh's post_id uses).
+    # Declared for the #753 schema gate, same as the seo_refresh block above.
+    target_task_id: str          # pipeline_tasks.task_id of the draft being rebuilt
+    target_version: int          # pipeline_versions.version the rebuild writes back to
+    allow_stock: bool            # operator opt-in to Pexels stock fallback slots
+    featured_source: str         # content.rebuild_featured_image: image_gen | pexels | none
 
 
 # ---------------------------------------------------------------------------
@@ -1132,6 +1147,59 @@ async def _discard_thread_checkpoints(pool: Any, thread_id: str) -> int:
         return 0
 
 
+def _content_heartbeat_interval_seconds(site_config: Any) -> float:
+    """Heartbeat cadence (seconds) for the content-run live_activity row.
+
+    From ``live_activity_heartbeat_seconds`` (default 30). MUST be shorter than
+    ``live_activity_freshness_seconds`` so a single node longer than the
+    freshness window (a full writer draft, an image-gen call) doesn't let the
+    row go stale mid-node and get hidden from the pulse.
+    """
+    default = 30.0
+    if site_config is None:
+        return default
+    try:
+        return float(site_config.get("live_activity_heartbeat_seconds", default))
+    except (TypeError, ValueError):
+        return default
+
+
+async def _ainvoke_with_content_heartbeat(
+    compiled: Any,
+    invoke_input: Any,
+    config: Any,
+    *,
+    pool: Any,
+    activity_id: int | None,
+    interval_seconds: float,
+) -> Any:
+    """Run the compiled graph, keeping the content live_activity row fresh with
+    a sidecar heartbeat for the whole ``ainvoke``.
+
+    The per-node ``_persist_record`` callback only bumps ``updated_at`` as each
+    node COMPLETES, so a single node longer than the freshness window would let
+    the row go stale mid-node and be hidden even though the run is still going.
+    The sidecar bumps it on an interval; the ``finally`` tears it down on every
+    exit path (success, exception, cancellation) so it never outlives the run.
+    """
+    hb = None
+    if activity_id is not None:
+        hb = asyncio.create_task(
+            live_activity.heartbeat(
+                pool, activity_id, interval_seconds=interval_seconds
+            )
+        )
+    try:
+        return await compiled.ainvoke(invoke_input, config)
+    finally:
+        if hb is not None:
+            hb.cancel()
+            try:
+                await hb
+            except asyncio.CancelledError:
+                pass  # silent-ok: expected — we cancelled the heartbeat ourselves
+
+
 # ---------------------------------------------------------------------------
 # Runner
 # ---------------------------------------------------------------------------
@@ -1329,6 +1397,23 @@ class TemplateRunner:
             or template_slug
         )
 
+        # ── live-activity: content-in-production row (best-effort) — one row
+        # per pipeline run, updated per node, closed on success/halt/error.
+        # graph.nodes is the LangGraph StateGraph's node dict, so its length is
+        # the honest denominator for node-position progress. ──
+        _content_total = len(getattr(graph, "nodes", {}) or {})
+        _content_aid = await live_activity.begin(
+            self._pool,
+            kind="content",
+            ref_id=str(initial_state.get("task_id") or thread_id),
+            title=str(
+                initial_state.get("topic")
+                or initial_state.get("task_name")
+                or f"task {initial_state.get('task_id')}"
+            ),
+            detail={"template": template_slug},
+        )
+
         # Now that run_id (== thread_id) is known, attach the incremental-persist
         # callback to the sink. It fires per node during ainvoke (below), writing
         # one atom_runs row as each node completes — so the console task-trace
@@ -1340,6 +1425,11 @@ class TemplateRunner:
             _trace_task_id = str(initial_state.get("task_id") or "") or None
 
             async def _persist_record(seq: int, rec: TemplateRunRecord) -> None:
+                # Live progress first (cheap heartbeat), then the durable capture.
+                _step, _pct = content_step_pct(rec, seq, _content_total)
+                await live_activity.update(
+                    self._pool, _content_aid, step=_step, pct=_pct
+                )
                 from services.atom_runs import persist_one_atom_run
 
                 await persist_one_atom_run(
@@ -1448,8 +1538,20 @@ class TemplateRunner:
                     Command(resume=resume_value) if resume else data_state
                 )
                 try:
-                    final_state = await compiled.ainvoke(invoke_input, config)  # type: ignore[call-overload]
+                    final_state = await _ainvoke_with_content_heartbeat(
+                        compiled,
+                        invoke_input,
+                        config,
+                        pool=self._pool,
+                        activity_id=_content_aid,
+                        interval_seconds=_content_heartbeat_interval_seconds(
+                            self._site_config
+                        ),
+                    )
                 except Exception as exc:
+                    await live_activity.finish(
+                        self._pool, _content_aid, status="fail"
+                    )
                     return await self._handle_run_exception(
                         exc, template_slug, initial_state, records,
                         on_event=on_event,
@@ -1459,10 +1561,17 @@ class TemplateRunner:
             # failure. This indicates a Postgres-was-reachable-but-failed-
             # to-setup case which we surface loudly per
             # feedback_no_silent_defaults.
+            await live_activity.finish(self._pool, _content_aid, status="fail")
             raise
 
         ok = not any(r.halted for r in records)
         halted_at = next((r.name for r in records if r.halted), None)
+        # Close the content-in-production row — a halt (QA reject) reads as
+        # 'fail' in the trail, an unhalted run as 'ok' (best-effort; the reaper
+        # backstops any terminal path that doesn't reach here).
+        await live_activity.finish(
+            self._pool, _content_aid, status="ok" if ok else "fail"
+        )
 
         await _emit_progress(
             self._pool,
