@@ -407,6 +407,103 @@ class TestRagExtrasFlagsRead:
         assert await client._rag_extras_flags() == (False, False)
 
 
+# ---------------------------------------------------------------------------
+# 2026-07-11 — embed base_url propagation
+#
+# Background: the 2026-05-27 fix (above) recovered hybrid+rerank from the
+# retriever's "no site_config" branch but missed `base_url`. That branch
+# hardcodes `http://localhost:11434`, which inside the worker container has
+# no Ollama (it runs on host.docker.internal:11434 — the `local_llm_api_url`
+# value). So every `_search_via_rag_engine` embed failed ("Failed to connect
+# to Ollama") and find_similar_posts returned zero hits — the internal-linking
+# RAG layer + the pre-generation semantic-dedup check were both silently dead
+# (~1 RAG injection in 27 runs). Same read-from-pool-and-pass fix as the flags.
+# ---------------------------------------------------------------------------
+
+
+class _FakePoolWithNamedSetting:
+    """Returns a single app_settings value when the SELECT names ``key``.
+
+    Used to exercise ``_rag_embed_base_url`` (reads ``local_llm_api_url``).
+    ``fetch`` returns [] so ``_rag_extras_flags`` co-reads degrade to False.
+    """
+
+    def __init__(self, key: str, value: str | None):
+        self._key = key
+        self._value = value
+
+    def acquire(self):
+        outer = self
+
+        class _Conn:
+            async def __aenter__(self_inner):
+                return self_inner
+
+            async def __aexit__(self_inner, *_a):
+                return False
+
+            async def fetchrow(self_inner, sql, *_args):
+                if outer._key in sql:
+                    return {"value": outer._value} if outer._value is not None else None
+                return None
+
+            async def fetch(self_inner, *_a, **_k):
+                return []
+
+        return _Conn()
+
+
+@pytest.mark.unit
+class TestRagEmbedBaseUrlRead:
+    """`_rag_embed_base_url` returns local_llm_api_url from app_settings, or
+    None when unset/blank so the retriever keeps its localhost default."""
+
+    @pytest.mark.asyncio
+    async def test_returns_configured_url(self):
+        client = _make_client_with_pool(
+            _FakePoolWithNamedSetting(
+                "local_llm_api_url", "http://host.docker.internal:11434"
+            )
+        )
+        assert (
+            await client._rag_embed_base_url() == "http://host.docker.internal:11434"
+        )
+
+    @pytest.mark.asyncio
+    async def test_none_when_unset(self):
+        client = _make_client_with_pool(
+            _FakePoolWithNamedSetting("local_llm_api_url", None)
+        )
+        assert await client._rag_embed_base_url() is None
+
+    @pytest.mark.asyncio
+    async def test_blank_value_returns_none(self):
+        client = _make_client_with_pool(
+            _FakePoolWithNamedSetting("local_llm_api_url", "   ")
+        )
+        assert await client._rag_embed_base_url() is None
+
+    @pytest.mark.asyncio
+    async def test_search_via_rag_engine_passes_embed_base_url(self):
+        """The resolved URL must reach get_rag_retriever as embed_base_url —
+        this is the actual wiring the dead-RAG bug was missing."""
+        client = _make_client_with_pool(
+            _FakePoolWithNamedSetting(
+                "local_llm_api_url", "http://host.docker.internal:11434"
+            )
+        )
+        retriever = SimpleNamespace(aretrieve=AsyncMock(return_value=[]))
+        get_mock = AsyncMock(return_value=retriever)
+        with patch("services.rag_engine.get_rag_retriever", new=get_mock):
+            await client._search_via_rag_engine(
+                "query", source_table="posts", min_similarity=0.3, limit=5,
+            )
+        assert (
+            get_mock.call_args.kwargs["embed_base_url"]
+            == "http://host.docker.internal:11434"
+        )
+
+
 @pytest.mark.unit
 class TestExtrasFlagsThreadedIntoRetriever:
     """End-to-end: when prod has all three RAG flags on, the retriever
@@ -452,3 +549,273 @@ class TestExtrasFlagsThreadedIntoRetriever:
         kwargs = get_mock.call_args.kwargs
         assert kwargs["hybrid"] is False
         assert kwargs["rerank"] is False
+
+
+# ---------------------------------------------------------------------------
+# 2026-07-11 — rerank score display normalization
+#
+# When the cross-encoder reranker is on, ``NodeWithScore.score`` is a raw
+# cross-encoder LOGIT (unbounded, routinely negative — live samples span
+# +6.22 … -10.21), not a 0-1 cosine. Surfacing it verbatim into the writer
+# prompt as "[similarity: -7.86]" is cosmetically wrong. ``_search_via_rag_engine``
+# now attaches a display-only ``MemoryHit.display_similarity`` = sigmoid(logit)
+# on the rerank path, leaving the authoritative ``.similarity`` untouched so
+# threshold consumers (e.g. ``topic_dedup_guard``'s ``>= 0.75`` re-check) keep
+# their current behavior.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.unit
+class TestRerankLogitToSimilarity:
+    """``_rerank_logit_to_similarity`` maps a cross-encoder logit → (0, 1)."""
+
+    def test_zero_logit_is_half(self):
+        from poindexter.memory.client import _rerank_logit_to_similarity
+
+        assert _rerank_logit_to_similarity(0.0) == pytest.approx(0.5)
+
+    def test_strong_positive_logit_near_one(self):
+        from poindexter.memory.client import _rerank_logit_to_similarity
+
+        # +6.22 was the top live match for "VRAM optimization for local LLM".
+        assert _rerank_logit_to_similarity(6.2212) == pytest.approx(0.998, abs=1e-3)
+
+    def test_deep_negative_logit_stays_small_positive(self):
+        from poindexter.memory.client import _rerank_logit_to_similarity
+
+        # -7.86 is a routine reranked score. It must map to a small positive
+        # in (0, 1) — never a negative "similarity" and never exactly 0.
+        v = _rerank_logit_to_similarity(-7.86)
+        assert 0.0 < v < 0.01
+
+    def test_monotonic_preserves_ordering(self):
+        from poindexter.memory.client import _rerank_logit_to_similarity
+
+        f = _rerank_logit_to_similarity
+        assert f(-4.39) < f(0.0) < f(2.45) < f(6.22)
+
+    def test_extreme_logits_do_not_overflow(self):
+        from poindexter.memory.client import _rerank_logit_to_similarity
+
+        # A naive 1/(1+exp(-x)) raises OverflowError at large negative x.
+        # The numerically-stable form must clamp to the (0, 1) bounds.
+        assert _rerank_logit_to_similarity(1000.0) == pytest.approx(1.0)
+        assert _rerank_logit_to_similarity(-1000.0) == pytest.approx(0.0)
+
+    def test_always_in_unit_interval(self):
+        from poindexter.memory.client import _rerank_logit_to_similarity
+
+        for x in (-12.5, -3.0, -0.1, 0.0, 0.1, 3.0, 12.5):
+            v = _rerank_logit_to_similarity(x)
+            assert 0.0 <= v <= 1.0
+
+
+@pytest.mark.unit
+class TestRerankDisplaySimilarity:
+    """``_search_via_rag_engine`` attaches a display-only normalized score on
+    the rerank path and leaves it ``None`` otherwise (cosine already 0-1)."""
+
+    @pytest.mark.asyncio
+    async def test_display_similarity_set_when_rerank_on(self):
+        from poindexter.memory.client import _rerank_logit_to_similarity
+
+        client = _make_client_with_pool(_FakePoolWithMultiSettings({
+            "rag_engine_enabled": "true",
+            "rag_rerank_enabled": "true",
+        }))
+        node = SimpleNamespace(
+            text="t", metadata={"source_table": "posts", "source_id": "p1"},
+        )
+        nws = SimpleNamespace(node=node, score=-7.86)
+        retriever = SimpleNamespace(aretrieve=AsyncMock(return_value=[nws]))
+        with patch(
+            "services.rag_engine.get_rag_retriever",
+            new=AsyncMock(return_value=retriever),
+        ):
+            hits = await client._search_via_rag_engine(
+                "query", source_table="posts", min_similarity=0.3, limit=5,
+            )
+
+        h = hits[0]
+        # Authoritative score is untouched — threshold consumers depend on it.
+        assert h.similarity == pytest.approx(-7.86)
+        # Display value is the sigmoid of the logit.
+        assert h.display_similarity == pytest.approx(
+            _rerank_logit_to_similarity(-7.86)
+        )
+
+    @pytest.mark.asyncio
+    async def test_display_similarity_none_when_rerank_off(self):
+        client = _make_client_with_pool(_FakePoolWithMultiSettings({
+            "rag_engine_enabled": "true",
+            "rag_rerank_enabled": "false",
+        }))
+        # rerank off → score is a real 0-1 cosine; no normalization needed.
+        node = SimpleNamespace(
+            text="t", metadata={"source_table": "posts", "source_id": "p1"},
+        )
+        nws = SimpleNamespace(node=node, score=0.87)
+        retriever = SimpleNamespace(aretrieve=AsyncMock(return_value=[nws]))
+        with patch(
+            "services.rag_engine.get_rag_retriever",
+            new=AsyncMock(return_value=retriever),
+        ):
+            hits = await client._search_via_rag_engine(
+                "query", source_table="posts", min_similarity=0.3, limit=5,
+            )
+
+        h = hits[0]
+        assert h.similarity == pytest.approx(0.87)
+        assert h.display_similarity is None
+
+
+# ---------------------------------------------------------------------------
+# 2026-07-11 — embed-FAILURE is loud, empty-corpus is quiet
+#
+# Background: the retriever used to swallow a failed query-embedding and
+# return [] (same as "no similar posts"). That made an unreachable embed
+# endpoint indistinguishable from an empty result, so ``search`` never
+# entered its except-branch — the three ``rag_engine_fallback`` surfaces
+# never fired and it never degraded to Path A. That is exactly how the
+# localhost-embed misconfig (#2303) hid in prod for weeks. The retriever
+# now RAISES on embed failure; these tests pin the resulting contract at
+# the ``MemoryClient.search`` seam: a connection failure is loud AND
+# recovers via Path A, while a genuinely empty corpus stays silent.
+# ---------------------------------------------------------------------------
+
+
+_PATH_A_ROW = {
+    "source_table": "posts",
+    "source_id": "recovered-1",
+    "text_preview": "Recovered via Path A",
+    "metadata": {},
+    "writer": "worker",
+    "origin_path": "/posts/recovered-1",
+    "similarity": 0.81,
+}
+
+
+class _FakePoolRagOnPathARow:
+    """rag_engine on; extras read → [] (both off); the Path-A embeddings
+    SELECT returns the configured rows so a test can prove the legacy
+    path recovered. ``local_llm_api_url`` is unset (fetchrow → None), so
+    ``_rag_embed_base_url`` returns None and the retriever keeps its
+    default — irrelevant here because the embed model is patched.
+    """
+
+    def __init__(self, path_a_rows: list[dict]):
+        self._path_a_rows = path_a_rows
+
+    def acquire(self):
+        outer = self
+
+        class _Conn:
+            async def __aenter__(self_inner):
+                return self_inner
+
+            async def __aexit__(self_inner, *_a):
+                return False
+
+            async def fetchrow(self_inner, sql, *_args):
+                if "rag_engine_enabled" in sql:
+                    return {"value": "true"}
+                return None  # local_llm_api_url unset
+
+            async def fetch(self_inner, sql, *_args):
+                # Path-A pgvector SELECT vs the extras-flags read.
+                if "FROM embeddings" in sql:
+                    return outer._path_a_rows
+                return []  # rag_hybrid_enabled / rag_rerank_enabled → off
+
+        return _Conn()
+
+
+@pytest.mark.unit
+class TestEmbedFailureTripsFallback:
+    """A retriever embed FAILURE trips the loud fallback + Path-A
+    recovery; a legitimately empty corpus does not. This is the whole
+    point of making the retriever raise instead of returning [] (#2303).
+    """
+
+    @pytest.mark.asyncio
+    async def test_retriever_connectionerror_trips_fallback_and_recovers_via_path_a(self):
+        """The #2303 failure mode: the retriever's query-embed endpoint is
+        unreachable (ConnectionError). ``search`` must fire the surfaces
+        AND still return results via Path A (which embeds through the
+        independent, correctly-configured dispatcher). Stubs the retriever
+        so this runs without llama-index in default CI."""
+        client = _make_client_with_pool(_FakePoolRagOnPathARow([_PATH_A_ROW]))
+        notify_mock = AsyncMock()
+        raising_retriever = SimpleNamespace(
+            aretrieve=AsyncMock(
+                side_effect=ConnectionError("Failed to connect to Ollama")
+            )
+        )
+        with patch(
+            "services.rag_engine.get_rag_retriever",
+            new=AsyncMock(return_value=raising_retriever),
+        ), patch.object(
+            client, "embed", new=AsyncMock(return_value=[0.1] * 768),
+        ), patch(
+            "services.audit_log.audit_log_bg",
+        ) as audit_mock, patch(
+            "services.integrations.operator_notify.notify_operator",
+            new=notify_mock,
+        ):
+            result = await client.search("query", source_table="posts", limit=5)
+
+        # Recovered via Path A — search still returns results.
+        assert [h.source_id for h in result] == ["recovered-1"]
+        # Surface 2: audit_log fired, connection failure classified.
+        audit_mock.assert_called_once()
+        args, kwargs = audit_mock.call_args
+        assert args[0] == "rag_engine_fallback"
+        assert args[2]["exception_type"] == "ConnectionError"
+        assert kwargs.get("severity") == "warning"
+        # Surface 3: operator notified (non-critical).
+        notify_mock.assert_called_once()
+        assert notify_mock.call_args.kwargs.get("critical") is False
+
+    @pytest.mark.asyncio
+    async def test_empty_corpus_does_not_trip_fallback(self):
+        """A genuinely empty result (embed succeeded, zero matching rows)
+        must NOT be treated as a failure: no surface fires, and search
+        returns [] without falling through to Path A."""
+        client = _make_client_with_pool(_FakePoolRagOnPathARow([]))
+        notify_mock = AsyncMock()
+        empty_retriever = SimpleNamespace(aretrieve=AsyncMock(return_value=[]))
+        with patch(
+            "services.rag_engine.get_rag_retriever",
+            new=AsyncMock(return_value=empty_retriever),
+        ), patch(
+            "services.audit_log.audit_log_bg",
+        ) as audit_mock, patch(
+            "services.integrations.operator_notify.notify_operator",
+            new=notify_mock,
+        ):
+            result = await client.search("query", source_table="posts", limit=5)
+
+        assert result == []
+        audit_mock.assert_not_called()
+        notify_mock.assert_not_called()
+
+    # NOTE: the *real*-retriever end-to-end (construct a live
+    # ``get_rag_retriever`` and watch a genuine embed failure propagate
+    # through LlamaIndex's ``aretrieve`` wrapper → fallback → Path A) is
+    # deliberately NOT a test in THIS file. This module stubs the retriever
+    # and does not import ``llama_index`` at module scope, so building the
+    # real retriever here happens as a fresh deep ``llama_index`` import
+    # inside a forked child under CI's ``pytest-forked`` runner — which
+    # trips a native (PyO3) "cannot load module more than once per process"
+    # error before the embed is even reached (and can't be reproduced on
+    # Windows, which has no ``os.fork``). The two halves are covered
+    # fork-safely instead:
+    #   * retriever raises through the public ``aretrieve`` wrapper —
+    #     tests/unit/services/test_rag_engine.py::
+    #     test_embedding_failure_propagates_through_public_aretrieve
+    #     (that file imports llama_index at module scope → parent-loaded).
+    #   * ``search`` turns that raise into fallback + Path-A recovery —
+    #     test_retriever_connectionerror_trips_fallback_and_recovers_via_path_a
+    #     above.
+    # The full real chain was also verified live against a dead embed port
+    # during the #2314 change.

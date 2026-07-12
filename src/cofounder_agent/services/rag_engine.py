@@ -242,11 +242,30 @@ def _build_retriever_class():
                     base_delay=self._retry_base_delay,
                 )
             except Exception as e:
+                # A failed query-embedding is a rail FAILURE, not an empty
+                # result — RE-RAISE instead of returning []. Returning []
+                # here made an unreachable/misconfigured embed endpoint
+                # (e.g. this retriever's base_url pinned to localhost while
+                # Path A embeds via the correctly-configured dispatcher,
+                # #2303) indistinguishable from "no similar posts", so
+                # MemoryClient.search never entered its except-branch: none
+                # of the three loud rag_engine_fallback surfaces (WARNING +
+                # audit_log + notify_operator) fired, and search never
+                # degraded to the legacy Path-A query. That let a fully-dead
+                # RAG layer hide in prod for weeks (~1 injection in 27 runs).
+                # Raising lets the caller surface the failure AND recover via
+                # Path A. A genuinely empty corpus never reaches here: the
+                # embed succeeds, the pgvector query runs, and zero matching
+                # rows return [] below. The retry budget (glad-labs-stack#876)
+                # is already spent by _aembed_query_with_retry, so this is a
+                # persistent failure, not a transient blip.
                 logger.warning(
-                    "[rag] embedding query failed after %d attempt(s): %s",
+                    "[rag] embedding query failed after %d attempt(s): %s — "
+                    "re-raising so MemoryClient.search fires its loud fallback "
+                    "and degrades to the legacy Path-A pgvector query",
                     self._retry_attempts, e,
                 )
-                return []
+                raise
 
             vec_str = "[" + ",".join(str(v) for v in vec) + "]"
 
@@ -325,11 +344,19 @@ async def get_rag_retriever(
     source_filter: list[str] | None = None,
     hybrid: bool | None = None,
     rerank: bool | None = None,
+    embed_base_url: str | None = None,
 ) -> Any:
     """Return a LlamaIndex retriever wired to our pgvector schema.
 
     All parameters fall back to ``app_settings`` when omitted. Callers
     pass site_config to enable runtime tuning without code changes.
+
+    ``embed_base_url`` is the Ollama HTTP endpoint for the query-embedding
+    model. When provided it wins over both the ``local_llm_api_url`` setting
+    and the localhost default — it's how a site_config-less caller (e.g.
+    ``MemoryClient._search_via_rag_engine``, which reads the URL from the pool)
+    points the embedder at ``host.docker.internal:11434`` instead of the
+    container-local ``localhost:11434`` where no Ollama is listening.
 
     Phase C extensions:
     - ``hybrid=True`` (or ``rag_hybrid_enabled`` setting) — wraps the
@@ -356,7 +383,7 @@ async def get_rag_retriever(
         # OLLAMA_BASE_URL directly was the legacy env-var bypass we're
         # retiring with this sweep — see `feedback_no_silent_defaults`
         # and `feedback_no_env_vars`.
-        base_url = (
+        base_url = embed_base_url or (
             site_config.get("local_llm_api_url", "") or "http://localhost:11434"
         )
         retry_attempts = int(
@@ -387,7 +414,11 @@ async def get_rag_retriever(
         top_k = top_k if top_k is not None else 5
         min_similarity = min_similarity if min_similarity is not None else 0.3
         model_name = "nomic-embed-text"
-        base_url = "http://localhost:11434"
+        # embed_base_url (when a site_config-less caller resolved it from the
+        # pool) wins over the localhost default — see the docstring. Without an
+        # override this stays localhost so tests/bootstrap don't reach a real
+        # Ollama on host.docker.internal.
+        base_url = embed_base_url or "http://localhost:11434"
         retry_attempts = _DEFAULT_EMBED_RETRY_ATTEMPTS
         retry_base_delay = _DEFAULT_EMBED_RETRY_BASE_DELAY
         if hybrid is None:

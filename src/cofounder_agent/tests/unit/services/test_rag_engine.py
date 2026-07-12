@@ -110,6 +110,31 @@ class TestFactoryDefaults:
         assert retriever._base_url == "http://localhost:11434"
 
     @pytest.mark.asyncio
+    async def test_embed_base_url_overrides_localhost_default(self):
+        """A site_config-less caller (MemoryClient._search_via_rag_engine)
+        resolves the Ollama endpoint from the pool and passes it as
+        `embed_base_url`. It must beat the localhost default — otherwise the
+        embed query hits container-local :11434 (no Ollama) and every RAG
+        lookup returns zero hits. Regression guard for the 2026-07-11 fix."""
+        retriever = await get_rag_retriever(
+            pool=MagicMock(),
+            embed_base_url="http://host.docker.internal:11434",
+        )
+        assert retriever._base_url == "http://host.docker.internal:11434"
+
+    @pytest.mark.asyncio
+    async def test_embed_base_url_wins_over_site_config(self):
+        """When both are present the explicit override wins — the caller has
+        the authoritative endpoint."""
+        sc = _site_config({"local_llm_api_url": "http://from-db:11434"})
+        retriever = await get_rag_retriever(
+            pool=MagicMock(),
+            site_config=sc,
+            embed_base_url="http://host.docker.internal:11434",
+        )
+        assert retriever._base_url == "http://host.docker.internal:11434"
+
+    @pytest.mark.asyncio
     async def test_base_url_passed_into_embed_model(self, monkeypatch):
         """Retriever's stored base_url flows through to `_get_embed_model`
         with no env-var read involved. Smoke-test the wiring."""
@@ -182,22 +207,56 @@ class TestRetrieverQuery:
         assert results == []
 
     @pytest.mark.asyncio
-    async def test_embedding_failure_returns_empty(self):
+    async def test_embedding_failure_raises_after_retry_budget(self):
+        """An embed FAILURE is a rail failure, not an empty corpus — the
+        retriever RAISES (after exhausting the retry budget) instead of
+        returning []. Returning [] made a dead/misconfigured embed
+        endpoint look identical to "no similar posts", so
+        ``MemoryClient.search`` never hit its loud fallback + Path-A
+        recovery — that's how the localhost-embed misconfig (#2303) hid
+        in prod for weeks (~1 RAG injection in 27 runs). The raise is
+        what trips the three observability surfaces upstream.
+        """
         from llama_index.core.schema import QueryBundle
 
         embed = MagicMock()
-        embed.aget_query_embedding = AsyncMock(side_effect=Exception("ollama down"))
+        embed.aget_query_embedding = AsyncMock(
+            side_effect=ConnectionError("Failed to connect to Ollama")
+        )
 
         pool = MagicMock()
+        pool.fetch = AsyncMock()  # must never be awaited — embed fails first
         retriever = await get_rag_retriever(pool=pool)
         # Patch sleep so the retry budget (glad-labs-stack#876) doesn't add
         # real backoff delay to the test.
         with patch("services.rag_engine._get_embed_model", return_value=embed), \
                 patch("asyncio.sleep", new_callable=AsyncMock):
-            results = await retriever._aretrieve(QueryBundle(query_str="x"))
-        assert results == []
-        # Degrades to [] only after exhausting the default retry budget (3).
+            with pytest.raises(ConnectionError, match="Failed to connect to Ollama"):
+                await retriever._aretrieve(QueryBundle(query_str="x"))
+        # Still exhausts the default retry budget (3) before giving up.
         assert embed.aget_query_embedding.await_count == 3
+        # The pgvector query is never attempted once embedding fails.
+        pool.fetch.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_embedding_failure_propagates_through_public_aretrieve(self):
+        """The raise must survive LlamaIndex's ``BaseRetriever.aretrieve``
+        wrapper (callback managers / tracing) — that public method is
+        what ``MemoryClient._search_via_rag_engine`` actually calls. If
+        the wrapper swallowed the exception, the loud fallback would
+        never fire and we'd be back to the silent-zero-hits bug.
+        """
+        embed = MagicMock()
+        embed.aget_query_embedding = AsyncMock(
+            side_effect=ConnectionError("Failed to connect to Ollama")
+        )
+
+        pool = MagicMock()
+        retriever = await get_rag_retriever(pool=pool)
+        with patch("services.rag_engine._get_embed_model", return_value=embed), \
+                patch("asyncio.sleep", new_callable=AsyncMock):
+            with pytest.raises(ConnectionError):
+                await retriever.aretrieve("x")
 
     @pytest.mark.asyncio
     async def test_embedding_transient_failure_is_retried(self):
@@ -557,7 +616,7 @@ def test_reranker_constructs_on_configured_device(monkeypatch):
             return [0.0 for _ in pairs]
 
     fake_st = types.ModuleType("sentence_transformers")
-    setattr(fake_st, "CrossEncoder", _FakeCrossEncoder)
+    fake_st.CrossEncoder = _FakeCrossEncoder
     monkeypatch.setitem(sys.modules, "sentence_transformers", fake_st)
 
     rag._RERANKER_CACHE.clear()

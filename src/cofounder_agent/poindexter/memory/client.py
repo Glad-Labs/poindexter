@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import os
 from collections.abc import Iterable
 from contextlib import suppress
@@ -66,6 +67,17 @@ class MemoryHit:
     writer: str | None
     origin_path: str | None
     metadata: dict[str, Any] = field(default_factory=dict)
+    # Display-only 0-1 score for surfaces that render a "similarity" to a
+    # human/LLM (e.g. the writer's internal-linking prompt). Set only on the
+    # rerank path — see `_search_via_rag_engine` — where `.similarity` is a raw
+    # cross-encoder logit (unbounded, routinely negative) rather than a cosine.
+    # `None` everywhere else; consumers fall back to `.similarity`. Kept
+    # deliberately separate so ordering + raw-score consumers see the
+    # unchanged rerank logit while human/LLM surfaces render the 0-1 form.
+    # Don't threshold `.similarity` against a cosine cutoff — it's a logit,
+    # not a cosine; `topic_dedup_guard` trusts the base pgvector cosine floor
+    # (`find_similar_posts(min_similarity=…)`) instead of re-checking here.
+    display_similarity: float | None = None
 
     def __str__(self) -> str:
         writer_str = f" ({self.writer})" if self.writer else ""
@@ -73,6 +85,29 @@ class MemoryHit:
             f"[{self.similarity:.3f}] {self.source_table}/{self.source_id}"
             f"{writer_str}: {self.text_preview[:80]}"
         )
+
+
+def _rerank_logit_to_similarity(logit: float) -> float:
+    """Map an unbounded cross-encoder rerank logit into a 0-1 display score.
+
+    The cross-encoder (`cross-encoder/ms-marco-MiniLM-L-6-v2`) emits raw
+    relevance logits, not cosines — live samples span roughly +6 … -10, so a
+    strong match reads "+6.22" and a weak one "-8.87". Rendering that verbatim
+    as a "similarity" is confusing (a negative similarity), so display surfaces
+    pass it through the logistic sigmoid, the standard logit→probability map.
+    It is monotonic (preserves rerank order) and bounded to (0, 1).
+
+    This is a **presentation transform only** — never re-threshold on the
+    result, because a fixed cutoff selects a different set in logit-space vs
+    probability-space (the reason `.similarity` stays the raw logit).
+
+    Written in the numerically-stable two-branch form so extreme logits clamp
+    to the bounds instead of raising `OverflowError` on `exp(-logit)`.
+    """
+    if logit >= 0.0:
+        return 1.0 / (1.0 + math.exp(-logit))
+    exp_logit = math.exp(logit)
+    return exp_logit / (1.0 + exp_logit)
 
 
 # ---------------------------------------------------------------------------
@@ -807,6 +842,43 @@ class MemoryClient:
             values.get("rag_rerank_enabled", "") in truthy,
         )
 
+    async def _rag_embed_base_url(self) -> str | None:
+        """Return the Ollama embed endpoint (``local_llm_api_url``) from
+        app_settings, or ``None`` when unset.
+
+        2026-07-11 — the companion to ``_rag_extras_flags``. Because
+        ``_search_via_rag_engine`` calls ``get_rag_retriever`` WITHOUT a
+        ``site_config`` (MemoryClient is standalone), the retriever fell into
+        its "no site_config" branch where the query-embedding ``base_url`` was
+        hardcoded to ``http://localhost:11434``. Inside the worker container
+        Ollama isn't on localhost — it's on ``host.docker.internal:11434`` (the
+        ``local_llm_api_url`` value) — so every embed failed ("Failed to
+        connect to Ollama") and ``find_similar_posts`` returned zero hits: the
+        internal-linking RAG layer AND the pre-generation semantic-dedup check
+        were both silently dead in prod (~1 injection in 27 runs). The
+        2026-05-27 fix recovered ``hybrid``/``rerank`` from the same branch this
+        way but missed ``base_url``.
+
+        Read directly through the pool (same shape as ``_rag_engine_enabled``)
+        so MemoryClient stays standalone. Returns ``None`` when unset/blank so
+        the retriever keeps its localhost default — the test/bootstrap-safe
+        behavior that avoids reaching a real host Ollama.
+        """
+        try:
+            pool = await self._require_pool()
+            async with pool.acquire() as conn:
+                row = await conn.fetchrow(
+                    "SELECT value FROM app_settings "
+                    "WHERE key = 'local_llm_api_url' AND is_active = true "
+                    "LIMIT 1"
+                )
+        except Exception:  # silent-ok: best-effort settings read; on failure fall back to the retriever's localhost default — a DB-read failure here coincides with broader DB unavailability where RAG is moot (mirrors _rag_engine_enabled / _rag_extras_flags)
+            return None
+        if not row:
+            return None
+        value = str(row["value"] or "").strip()
+        return value or None
+
     async def _search_via_rag_engine(
         self,
         query: str,
@@ -833,6 +905,12 @@ class MemoryClient:
         # instantiate. The wrappers themselves have been wired since
         # 2026-05-10; only this call site was missing the flag pass.
         hybrid, rerank = await self._rag_extras_flags()
+        # 2026-07-11: also resolve the Ollama embed endpoint from the pool and
+        # pass it explicitly. Without this the retriever's "no site_config"
+        # branch hardcodes localhost:11434, which has no Ollama inside the
+        # worker container — the embed fails and every RAG query returns zero
+        # hits. Same read-from-pool-and-pass pattern as hybrid/rerank above.
+        embed_base_url = await self._rag_embed_base_url()
         retriever = await get_rag_retriever(
             pool,
             top_k=limit,
@@ -840,17 +918,27 @@ class MemoryClient:
             source_filter=[source_table] if source_table else None,
             hybrid=hybrid,
             rerank=rerank,
+            embed_base_url=embed_base_url,
         )
         nodes = await retriever.aretrieve(query)
 
         hits: list[MemoryHit] = []
         for nws in nodes:
             md = dict(getattr(nws.node, "metadata", {}) or {})
+            score = float(getattr(nws, "score", 0.0) or 0.0)
+            # On the rerank path `score` is a raw cross-encoder logit, not a
+            # cosine — attach a display-only 0-1 normalization so writer-prompt
+            # surfaces don't render a negative "similarity". `.similarity` keeps
+            # the raw score for ordering + threshold consumers (see MemoryHit).
+            display_similarity = (
+                _rerank_logit_to_similarity(score) if rerank else None
+            )
             hits.append(
                 MemoryHit(
                     source_table=str(md.get("source_table", "")),
                     source_id=str(md.get("source_id", "")),
-                    similarity=float(getattr(nws, "score", 0.0) or 0.0),
+                    similarity=score,
+                    display_similarity=display_similarity,
                     text_preview=getattr(nws.node, "text", "") or "",
                     writer=md.get("writer"),
                     origin_path=md.get("origin_path"),

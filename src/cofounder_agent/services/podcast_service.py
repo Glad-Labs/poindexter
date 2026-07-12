@@ -27,6 +27,7 @@ Usage:
     # result = {"file_path": "~/.poindexter/podcast/abc123.mp3", "duration_seconds": 312}
 """
 
+import hashlib
 import os
 import re
 from dataclasses import dataclass
@@ -93,10 +94,11 @@ def _resolve_voice_pool(site_config: "SiteConfig | None") -> list[str]:
     - ``tts_voice_rotation_enabled`` (default ``false``) — master switch.
     - ``tts_voice_pool`` (default ``''``) — comma-separated voice names.
 
-    Behavior is UNCHANGED when unset: a disabled flag OR an empty
-    ``tts_voice_pool`` falls through to the module ``VOICE_POOL`` constant, so
-    existing installs rotate exactly as before. An operator supplies
-    engine-appropriate voice names via ``tts_voice_pool`` without touching code.
+    A disabled flag OR an empty ``tts_voice_pool`` falls through to the module
+    ``VOICE_POOL`` constant. This resolves *which* pool to use; whether to rotate
+    over it or pin the single ``podcast_tts_voice`` is decided by
+    ``_select_voice`` (rotation is opt-in). An operator supplies engine-
+    appropriate voice names via ``tts_voice_pool`` without touching code.
     """
     if site_config is None:
         return list(VOICE_POOL)
@@ -112,6 +114,46 @@ def _resolve_voice_pool(site_config: "SiteConfig | None") -> list[str]:
         raw = ""
     pool = [v.strip() for v in raw.split(",") if v.strip()]
     return pool or list(VOICE_POOL)
+
+
+def _select_voice(site_config: "SiteConfig | None", rotation_key: str) -> str:
+    """Pick the narration voice. **Rotation is opt-in.**
+
+    ``tts_voice_rotation_enabled`` (default ``false``) is the master switch:
+
+    - disabled (the default) → the single ``podcast_tts_voice`` (falling back to
+      the first pool entry when unset). No rotation — one stable brand voice.
+    - enabled → deterministically hash-rotate ``rotation_key`` over
+      ``_resolve_voice_pool`` for variety across episodes.
+
+    This is the seam that makes ``podcast_tts_voice`` actually take effect. The
+    callers pass the returned voice explicitly to ``_generate_with_voice``, so
+    before this helper a *disabled* flag still rotated — the flag only ever gated
+    the pool *source* (``_resolve_voice_pool``), never the rotation itself, and
+    ``podcast_tts_voice`` was dead config. The video narration reuses the podcast
+    voice, so honoring the flag here fixes both surfaces.
+    """
+    rotate = False
+    fixed = VOICE_POOL[0]
+    if site_config is not None:
+        try:
+            rotate = bool(site_config.get_bool("tts_voice_rotation_enabled", False))
+        except Exception:  # noqa: BLE001 — defensive; any read failure → no rotation
+            rotate = False
+        if not rotate:
+            try:
+                fixed = str(site_config.get("podcast_tts_voice", "") or "").strip() or VOICE_POOL[0]
+            except Exception:  # noqa: BLE001
+                fixed = VOICE_POOL[0]
+    if not rotate:
+        return fixed
+    pool = _resolve_voice_pool(site_config)
+    # usedforsecurity=False — MD5 here picks a stable index from rotation_key,
+    # not an integrity check; bandit B324 is a false positive on this path.
+    index = int(
+        hashlib.md5(rotation_key.encode(), usedforsecurity=False).hexdigest(), 16,
+    ) % len(pool)
+    return pool[index]
 
 
 # ---------------------------------------------------------------------------
@@ -775,7 +817,6 @@ class PodcastService:
         deterministically from ``key`` (e.g. ``task_id``) so a re-render of the
         same task is stable ("calculated, not generated", #689).
         """
-        import hashlib
         import tempfile
 
         if not script or not script.strip():
@@ -790,11 +831,7 @@ class PodcastService:
             out.parent.mkdir(parents=True, exist_ok=True)
 
         voice_pool = _resolve_voice_pool(self._site_config)
-        rotation_key = key or script
-        voice_index = int(
-            hashlib.md5(rotation_key.encode(), usedforsecurity=False).hexdigest(), 16,
-        ) % len(voice_pool)
-        selected = voice_pool[voice_index]
+        selected = _select_voice(self._site_config, key or script)
         voices_to_try = [
             selected,
             *[v for v in voice_pool if v != selected],
@@ -880,22 +917,18 @@ class PodcastService:
             len(script),
         )
 
-        # Rotate voice based on post_id hash for variety across episodes.
-        # usedforsecurity=False — MD5 here is "pick a stable index from this
-        # post_id", not an integrity check; bandit's B324 (weak-hash-for-
-        # security) is a false positive on this path.
-        import hashlib
+        # Voice selection honors tts_voice_rotation_enabled (opt-in): off (the
+        # default) pins the single podcast_tts_voice; on hash-rotates the pool by
+        # post_id for variety. The narration sibling below reuses selected_voice,
+        # so the video narration follows the same choice.
         voice_pool = _resolve_voice_pool(self._site_config)
-        voice_index = int(
-            hashlib.md5(post_id.encode(), usedforsecurity=False).hexdigest(), 16,
-        ) % len(voice_pool)
-        selected_voice = voice_pool[voice_index]
+        selected_voice = _select_voice(self._site_config, post_id)
         # Try selected voice first, then remaining pool voices, then fallbacks
         remaining_pool = [v for v in voice_pool if v != selected_voice]
         voices_to_try = [selected_voice, *remaining_pool, *VOICE_FALLBACKS]
         last_error = None
-        logger.info("[PODCAST] Voice rotation: selected '%s' (index %d) for post %s",
-                    selected_voice, voice_index, post_id[:12])
+        logger.info("[PODCAST] Voice selected '%s' for post %s",
+                    selected_voice, post_id[:12])
 
         for voice in voices_to_try:
             try:
@@ -1103,7 +1136,12 @@ class PodcastService:
     async def _generate_with_voice(
         self, script: str, voice: str, output_path: Path
     ) -> EpisodeResult:
-        """Generate audio via Speaches/Kokoro TTS with the given voice."""
+        """Generate audio via the configured ``podcast_tts_engine``.
+
+        Default (unset/``speaches``) uses Speaches/Kokoro. ``chatterbox``
+        delegates to :func:`_generate_with_chatterbox` (Phase 2 cutover —
+        the emotion-capable voice-clone engine).
+        """
         from services import tts_service
 
         # Apply DB-configurable pronunciation fixes at the TTS render boundary
@@ -1116,6 +1154,10 @@ class PodcastService:
         # MB) fire only as whole words — never inside "social" or "number".
         for written, spoken in _get_tts_replacements(site_config=self._site_config):
             script = _apply_spoken_replacement(script, written, spoken)
+
+        engine = str(self._site_config.get("podcast_tts_engine", "") or "").strip()
+        if engine == "chatterbox":
+            return await self._generate_with_chatterbox(script, voice, output_path)
 
         audio_bytes = await tts_service.synthesize_speech(
             script,
@@ -1143,6 +1185,53 @@ class PodcastService:
             file_path=str(output_path),
             duration_seconds=duration,
             file_size_bytes=size,
+        )
+
+    async def _generate_with_chatterbox(
+        self, script: str, voice: str, output_path: Path
+    ) -> EpisodeResult:
+        """Generate audio via the Chatterbox sidecar (Phase 2 engine cutover).
+
+        Config comes entirely from ``plugin.tts_provider.chatterbox.*``
+        app_settings — including ``audio_prompt_path``, the zero-shot voice
+        clone pinned by the operator (empty on OSS = the sidecar's own
+        built-in voice). Never raises: a provider failure (sidecar down, bad
+        config) becomes ``EpisodeResult(success=False)``, the same failure
+        contract the Speaches path uses, so ``generate_episode`` doesn't need
+        to know which engine ran.
+        """
+        from services.tts_providers.chatterbox import ChatterboxTTSProvider
+
+        sc = self._site_config
+        config = {
+            "base_url": sc.get(
+                "plugin.tts_provider.chatterbox.base_url",
+                "http://chatterbox:8000/v1",
+            ),
+            "model": sc.get("plugin.tts_provider.chatterbox.model", "chatterbox"),
+            "response_format": sc.get("podcast_tts_format", "mp3") or "mp3",
+            "exaggeration": sc.get("plugin.tts_provider.chatterbox.exaggeration", "0.5"),
+            "cfg_weight": sc.get("plugin.tts_provider.chatterbox.cfg_weight", "0.5"),
+            "timeout_s": sc.get("plugin.tts_provider.chatterbox.timeout_s", "600"),
+            "audio_prompt_path": sc.get(
+                "plugin.tts_provider.chatterbox.audio_prompt_path", "",
+            ),
+        }
+        try:
+            result = await ChatterboxTTSProvider().synthesize(
+                script, output_path, voice=voice, config=config,
+            )
+        except Exception as exc:  # noqa: BLE001 — mirrors the Speaches path's
+            # never-raise failure contract; generate_episode only branches on
+            # EpisodeResult.success, so a raised provider error must convert.
+            logger.warning("[PODCAST] Chatterbox TTS failed: %s", exc)
+            return EpisodeResult(success=False, error=f"Chatterbox TTS failed: {exc}")
+
+        return EpisodeResult(
+            success=True,
+            file_path=str(result.audio_path or output_path),
+            duration_seconds=result.duration_seconds,
+            file_size_bytes=result.file_size_bytes,
         )
 
 

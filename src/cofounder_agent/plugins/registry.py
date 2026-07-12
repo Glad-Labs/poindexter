@@ -597,6 +597,17 @@ def get_core_samples() -> dict[str, list[Any]]:
             "services.jobs.sync_cloudflare_analytics",
             "SyncCloudflareAnalyticsJob",
         ),
+        # Sibling CF Analytics Engine ingest — the affiliate-redirect Worker at
+        # infrastructure/cloudflare/affiliate-redirect/ writes one AE data point
+        # per /go click; this job pulls the affiliate_clicks dataset every 5 min
+        # into affiliate_link_clicks and rolls per-code totals into
+        # affiliate_links.clicks. Opt-in (affiliate_injection_enabled default
+        # false), so it skips quietly when CF isn't configured.
+        (
+            "jobs",
+            "services.jobs.sync_affiliate_clicks",
+            "SyncAffiliateClicksJob",
+        ),
         # Stealth-bot sweep for the ingested page_views (the sync job above drops
         # only DECLARED crawler UAs; browser-UA scrapers slip through and inflate
         # the beacon KPI ~10x). Windowed (user_agent, path) flood-cap flags them
@@ -670,8 +681,23 @@ def get_core_samples() -> dict[str, list[Any]]:
             "services.jobs.media_reconciliation",
             "MediaReconciliationJob",
         ),
+        # Media orphan sweep — reaps unreferenced images/video/podcast objects
+        # from R2 that pile up because image/video keys are UUID-per-regen and
+        # nothing else deletes them. Dry-run unless media_orphan_sweep_armed=true;
+        # keep-set = non-terminal posts + media_assets + feed XML. Design spec
+        # 2026-07-11-r2-media-reaper-design.md.
+        (
+            "jobs",
+            "services.jobs.media_orphan_sweep",
+            "MediaOrphanSweepJob",
+        ),
         ("jobs", "services.jobs.crosspost_to_devto", "CrosspostToDevtoJob"),
         ("jobs", "services.jobs.retry_failed_social_drafts", "RetryFailedSocialDraftsJob"),
+        (
+            "jobs",
+            "services.jobs.cancel_orphaned_social_drafts",
+            "CancelOrphanedSocialDraftsJob",
+        ),
         ("jobs", "services.jobs.update_utility_rates", "UpdateUtilityRatesJob"),
         ("jobs", "services.jobs.rollup_post_performance", "RollupPostPerformanceJob"),
         # One-shot backfill — patches google_* columns on existing
@@ -891,7 +917,6 @@ def get_core_samples() -> dict[str, list[Any]]:
         ),
         ("stages", "modules.content.stages.quality_evaluation", "QualityEvaluationStage"),
         ("stages", "modules.content.stages.url_validation", "UrlValidationStage"),
-        ("stages", "modules.content.stages.replace_inline_images", "ReplaceInlineImagesStage"),
         ("stages", "modules.content.stages.source_featured_image", "SourceFeaturedImageStage"),
         ("stages", "modules.content.stages.caption_images", "CaptionImagesStage"),
         ("stages", "modules.content.stages.generate_seo_metadata", "GenerateSeoMetadataStage"),

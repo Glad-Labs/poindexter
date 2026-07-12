@@ -498,6 +498,12 @@ services:
       # OpenTelemetry (Tempo) disabled.
       ENABLE_TRACING: "false"
       OLLAMA_BASE_URL: "http://host.docker.internal:11434"
+      # Post-publish distribution hooks (newsletter / sync / R2 / RSS)
+      # key off DEPLOYMENT_MODE == "worker". The auto-publish path can
+      # run publish_post_from_task INSIDE this container, and without
+      # this var those hooks silently no-op (2026-07-10 newsletter
+      # outage, third silent gap). Same value the legacy worker sets.
+      DEPLOYMENT_MODE: worker
     volumes:
       - ${USERPROFILE:-.}/.poindexter:/root/.poindexter
       - ${POINDEXTER_DEPLOY_ROOT:-.}/src/cofounder_agent:/app:ro
@@ -726,6 +732,59 @@ services:
         condition: service_healthy
     healthcheck:
       test: ["CMD-SHELL", "wget -qO /dev/null http://localhost:9836/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  # Chatterbox TTS bake-off sidecar (opt-in). MIT; emotion via `exaggeration`.
+  # Start: docker compose -f docker-compose.consumer.yml --profile tts-hq up -d chatterbox
+  chatterbox:
+    profiles: ["tts-hq"]
+    build:
+      context: ./scripts
+      dockerfile: Dockerfile.chatterbox
+    container_name: poindexter-chatterbox
+    restart: unless-stopped
+    ports:
+      - "8011:8000"
+    environment:
+      TTS_DEVICE: "cuda"
+      # Bounds torch's CPU thread pool if it ever falls back to TTS_DEVICE=cpu.
+      OMP_NUM_THREADS: "8"
+      # Belt-and-suspenders GPU pin alongside the device_ids reservation below:
+      # under Docker Desktop/WSL2 GPU passthrough, device_ids doesn't actually
+      # mask nvidia-smi visibility inside the container (both GPUs stay
+      # visible), so CUDA_VISIBLE_DEVICES is what actually restricts which
+      # GPU torch initializes on — the CUDA runtime itself honors it
+      # regardless of container-level device filtering.
+      CUDA_VISIBLE_DEVICES: "${CHATTERBOX_GPU_DEVICE_ID:-0}"
+    volumes:
+      - ${USERPROFILE:-.}/.cache/huggingface:/home/appuser/.cache/huggingface
+      # Optional voice-clone reference(s). Empty/absent dir = harmless no-op
+      # (chatterbox's own built-in voice). An operator's real clip goes here
+      # + plugin.tts_provider.chatterbox.audio_prompt_path — see
+      # scripts/tts_sidecars/assets/README.md. Never committed to git.
+      - ${USERPROFILE:-.}/.poindexter/tts-voices:/app/voices:ro
+    deploy:
+      resources:
+        limits:
+          # Hard cap so a CPU-only run (no spare VRAM) can't saturate the VM's
+          # vCPUs and starve the rest of the stack. Harmless on the GPU path;
+          # tune down on low-core hosts.
+          cpus: "8"
+        reservations:
+          devices:
+            - driver: nvidia
+              # Defaults to GPU 0 (fine for single-GPU hosts). On a multi-GPU
+              # host where GPU 0 is newer than the installed torch build
+              # supports kernels for, model load fails with "CUDA error: no
+              # kernel image is available for execution on the device" —
+              # override CHATTERBOX_GPU_DEVICE_ID in bootstrap.toml to pin a
+              # compatible GPU instead (see scripts/tts_sidecars/assets/README.md).
+              device_ids: ["${CHATTERBOX_GPU_DEVICE_ID:-0}"]
+              capabilities: [gpu]
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO /dev/null http://localhost:8000/health"]
       interval: 30s
       timeout: 10s
       retries: 3

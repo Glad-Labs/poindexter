@@ -74,6 +74,19 @@ _INTEGRATION_KEY: dict[str, str] = {
     "instagram_reels": "postiz_integration_id_instagram",
 }
 
+# Task statuses where the content will never go live, so its still-pending
+# social promos must be cancelled. Social drafts are generated speculatively at
+# pipeline finalize (BEFORE operator sign-off — a QA-flagged post rides through
+# to awaiting_approval), so a post rejected afterward strands its promos in
+# 'pending' (visible in the action inbox). EXCLUDED (not terminal-dead):
+# ``rejected_retry`` re-runs and refreshes its own drafts; ``approved`` /
+# ``awaiting_approval`` are valid and awaiting publish.
+_TERMINAL_REJECT_TASK_STATUSES: tuple[str, ...] = (
+    "rejected_final",
+    "rejected",
+    "dismissed",
+)
+
 
 @dataclass
 class SocialDraftRow:
@@ -102,22 +115,96 @@ class SocialDraftsService:
         platform_config: dict[str, Any],
         pool: Any,
     ) -> str:
-        """Insert a pending draft. Returns the new UUID string."""
+        """Insert a pending draft, idempotent per (task, platform, subreddit).
+
+        Finalize re-runs (preview_gate regen loops, checkpoint restore, task
+        retry) call this again for keys that already have a draft; a bare
+        INSERT stacked duplicates and the same promo got posted three times
+        (poindexter#833). The guarded insert skips when the key already has an
+        active (``pending``/``failed``) or ``posted`` draft — returning the
+        existing row's id — with the ``ux_social_post_drafts_active_key``
+        partial unique index as the ON CONFLICT race backstop. A ``rejected``-
+        only key inserts fresh: an operator reject followed by a regen loop
+        legitimately produces new copy to review.
+
+        Returns the new draft UUID, or the existing draft's UUID when deduped.
+        """
+        subreddit_key = str((platform_config or {}).get("subreddit") or "")
         async with pool.acquire() as conn:
-            new_id: str = await conn.fetchval(
+            new_id: str | None = await conn.fetchval(
                 """
                 INSERT INTO social_post_drafts
                     (pipeline_task_id, platform, content, platform_config)
-                VALUES ($1, $2, $3, $4)
+                SELECT $1::text, $2::text, $3::text, $4::jsonb
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM social_post_drafts
+                    WHERE pipeline_task_id = $1
+                      AND platform = $2
+                      AND COALESCE(platform_config->>'subreddit', '') = $5
+                      AND status IN ('pending', 'failed', 'posted')
+                )
+                ON CONFLICT (
+                    pipeline_task_id, platform,
+                    (COALESCE(platform_config->>'subreddit', ''))
+                ) WHERE status IN ('pending', 'failed')
+                DO NOTHING
                 RETURNING id::text
                 """,
                 pipeline_task_id,
                 platform,
                 content,
                 json.dumps(platform_config),
+                subreddit_key,
             )
+            if new_id is None:
+                existing_id: str | None = await conn.fetchval(
+                    """
+                    SELECT id::text FROM social_post_drafts
+                    WHERE pipeline_task_id = $1
+                      AND platform = $2
+                      AND COALESCE(platform_config->>'subreddit', '') = $3
+                      AND status IN ('pending', 'failed', 'posted')
+                    ORDER BY created_at DESC
+                    LIMIT 1
+                    """,
+                    pipeline_task_id,
+                    platform,
+                    subreddit_key,
+                )
+                logger.info(
+                    "[social_drafts] draft for task %s platform=%s%s already "
+                    "exists (%s) — skipping duplicate create",
+                    pipeline_task_id[:8],
+                    platform,
+                    f" subreddit={subreddit_key}" if subreddit_key else "",
+                    (existing_id or "?")[:8],
+                )
+                return existing_id or ""
         SOCIAL_DRAFT_CREATED_TOTAL.labels(platform=platform).inc()
         return new_id
+
+    async def existing_draft_keys(
+        self, pipeline_task_id: str, pool: Any
+    ) -> set[tuple[str, str]]:
+        """(platform, subreddit-or-'') keys that already carry a draft.
+
+        The generate atom consults this before spending LLM calls: keys with
+        an active (``pending``/``failed``) or ``posted`` draft are skipped on
+        re-runs. ``rejected`` drafts don't count — rejection is per-copy, and
+        a regen loop after a reject should offer fresh copy.
+        """
+        async with pool.acquire() as conn:
+            rows = await conn.fetch(
+                """
+                SELECT platform,
+                       COALESCE(platform_config->>'subreddit', '') AS subreddit
+                FROM social_post_drafts
+                WHERE pipeline_task_id = $1
+                  AND status IN ('pending', 'failed', 'posted')
+                """,
+                pipeline_task_id,
+            )
+        return {(r["platform"], r["subreddit"]) for r in rows}
 
     async def approve_draft(
         self,
@@ -325,6 +412,34 @@ class SocialDraftsService:
                 post_id,
             )
 
+    async def cancel_orphaned_for_rejected_tasks(self, pool: Any) -> int:
+        """Cancel pending/failed drafts whose content task was terminally rejected.
+
+        Path-independent reaper. Social drafts are generated speculatively at
+        pipeline finalize — before operator sign-off — so a post rejected
+        afterward via ANY path (operator gate reject, max-retry fail, QA
+        terminal) strands its promos in ``pending``. Keying off the task's
+        terminal-reject status (see ``_TERMINAL_REJECT_TASK_STATUSES``) rather
+        than hooking one reject entry point catches every path AND back-fills
+        historical orphans on first run. Already-``posted`` drafts are left
+        untouched — retracting a live social post is a separate concern.
+
+        Returns the number of drafts cancelled (``status`` → ``rejected``).
+        """
+        async with pool.acquire() as conn:
+            command_tag = await conn.execute(
+                """
+                UPDATE social_post_drafts d
+                SET status = 'rejected'
+                FROM pipeline_tasks t
+                WHERE d.pipeline_task_id = t.task_id
+                  AND d.status IN ('pending', 'failed')
+                  AND t.status = ANY($1::text[])
+                """,
+                list(_TERMINAL_REJECT_TASK_STATUSES),
+            )
+        return _pg_command_rowcount(command_tag)
+
 
 async def _resolve_post(draft_row: Any, pool: Any) -> Any:
     """Resolve the posts row a draft promotes.
@@ -396,6 +511,18 @@ async def _mark_failed(draft_id: str, error: str, pool: Any) -> None:
             draft_id,
             error,
         )
+
+
+def _pg_command_rowcount(command_tag: Any) -> int:
+    """Affected-row count from an asyncpg command tag like ``'UPDATE 3'``.
+
+    Returns 0 on any unexpected shape (empty tag, non-numeric suffix) rather
+    than raising — the caller only needs it for logging/telemetry.
+    """
+    try:
+        return int(str(command_tag).split()[-1])
+    except (ValueError, IndexError):
+        return 0
 
 
 def _parse_jsonb(value: Any) -> dict[str, Any]:

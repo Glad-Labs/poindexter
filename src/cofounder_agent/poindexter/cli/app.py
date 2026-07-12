@@ -7,6 +7,8 @@ import os
 
 import click
 
+from ._event_loop import ensure_selector_event_loop_on_windows
+from .affiliate import affiliate_group
 from .approval import APPROVAL_FLAT_ALIASES, gates_group
 from .auth import auth_group
 from .auto_publish import auto_publish_group
@@ -57,6 +59,12 @@ logging.basicConfig(level=logging.WARNING, format="%(message)s")
 @click.option("-v", "--verbose", is_flag=True, help="Enable verbose logging.")
 @click.pass_context
 def main(ctx: click.Context, verbose: bool) -> None:
+    # Force the Windows SelectorEventLoop for the WHOLE CLI before any
+    # subcommand's asyncio.run creates a loop — psycopg3 (the LangGraph
+    # checkpointer behind `pipeline resume`) raises InterfaceError on the
+    # default ProactorEventLoop, and asyncpg runs on either, so this is safe
+    # for every command. See poindexter/cli/_event_loop.py.
+    ensure_selector_event_loop_on_windows()
     ctx.ensure_object(dict)
     ctx.obj["verbose"] = verbose
     # Stamp LOG_LEVEL into the environment NOW, before any lazy `from
@@ -101,6 +109,7 @@ main.add_command(model_eval_group, name="model-eval")
 main.add_command(integrations_group, name="integrations")
 main.add_command(validators_group, name="validators")
 main.add_command(auto_publish_group, name="auto-publish")
+main.add_command(affiliate_group, name="affiliate")
 main.add_command(dev_diary_group, name="dev-diary")
 main.add_command(publishers_group, name="publishers")
 main.add_command(social_group, name="social")

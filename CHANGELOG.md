@@ -2,6 +2,70 @@
 
 ## Unreleased
 
+## [0.101.0](https://github.com/Glad-Labs/poindexter/compare/v0.100.0...v0.101.0) (2026-07-12)
+
+
+### Features
+
+* **affiliate:** curated link injection + /go click tracking ([#2324](https://github.com/Glad-Labs/poindexter/issues/2324))
+* **affiliate:** public /referrals page ([#2361](https://github.com/Glad-Labs/poindexter/issues/2361))
+* **alerts:** PrometheusConfigReloadFailed — page when /-/reload is broken ([#2342](https://github.com/Glad-Labs/poindexter/issues/2342))
+* **content:** wire writing_style_reference into the writer ([#2335](https://github.com/Glad-Labs/poindexter/issues/2335))
+* **finance:** self-diagnosing Mercury auth-lost alert (embed egress IP) ([#2328](https://github.com/Glad-Labs/poindexter/issues/2328))
+* **pipeline:** per-step model pins for SEO metadata + title generation (poindexter[#835](https://github.com/Glad-Labs/poindexter/issues/835)) ([#2306](https://github.com/Glad-Labs/poindexter/issues/2306))
+* **qa:** content_originality rail — whole-post RAG self-echo detection (WS2) ([#2375](https://github.com/Glad-Labs/poindexter/issues/2375))
+* **storage:** R2 media orphan-reaper ([#2337](https://github.com/Glad-Labs/poindexter/issues/2337))
+* **topic-dedup:** content-embedding dedup engine as default
+* **tts:** cut over podcast pipeline to Chatterbox voice cloning ([#2346](https://github.com/Glad-Labs/poindexter/issues/2346))
+
+
+### Bug Fixes
+
+* **affiliate:** make the disclosure banner Amazon Associates compliant ([#2347](https://github.com/Glad-Labs/poindexter/issues/2347))
+* **alerts:** restart-proof long-for worker-gauge rules via last_over_time ([#2339](https://github.com/Glad-Labs/poindexter/issues/2339))
+* **architect:** render {site_name} in the pipeline-architect prompt (serve SKILL.md, not the dead fallback) ([#2289](https://github.com/Glad-Labs/poindexter/issues/2289))
+* **auto-publish:** thread niche_slug into pipeline state + niche-only gate history (poindexter[#836](https://github.com/Glad-Labs/poindexter/issues/836)) ([#2308](https://github.com/Glad-Labs/poindexter/issues/2308))
+* **backups:** stream the offsite-setup wizard's acceptance gate so the runner dedupes against it ([#2317](https://github.com/Glad-Labs/poindexter/issues/2317) follow-up) ([#2321](https://github.com/Glad-Labs/poindexter/issues/2321))
+* **backups:** stream uncompressed pg_dump into restic so offsite dedup works ([#2317](https://github.com/Glad-Labs/poindexter/issues/2317))
+* **brain:** align newsletter + embeddings probe SQL with real schema (poindexter[#837](https://github.com/Glad-Labs/poindexter/issues/837)) ([#2311](https://github.com/Glad-Labs/poindexter/issues/2311))
+* **build:** de-mangle web/public-site/.vercelignore glob patterns ([#2341](https://github.com/Glad-Labs/poindexter/issues/2341))
+* **build:** stop .vercelignore deleting .git so the site-skip ignoreCommand works ([#2338](https://github.com/Glad-Labs/poindexter/issues/2338))
+* **cli:** point image-rebuild watch hint at `tasks get`, not nonexistent `tasks show` ([#2362](https://github.com/Glad-Labs/poindexter/issues/2362))
+* **console:** cap the LLM TRACES card height, scroll the trace list ([#2304](https://github.com/Glad-Labs/poindexter/issues/2304))
+* **console:** match LLM TRACES card height to LOGS so masonry columns balance ([#2307](https://github.com/Glad-Labs/poindexter/issues/2307))
+* **console:** preview social drafts in the action-inbox drawer ([#2363](https://github.com/Glad-Labs/poindexter/issues/2363))
+* **dedup:** trust the cosine floor in the create_post dedup guard ([#2318](https://github.com/Glad-Labs/poindexter/issues/2318))
+* **deps:** pin langchain-community &lt;0.4.2 so the Ragas rail imports again ([#2327](https://github.com/Glad-Labs/poindexter/issues/2327))
+* **newsletter:** announce at every go-live seam + parse the From mailbox (poindexter[#834](https://github.com/Glad-Labs/poindexter/issues/834)) ([#2305](https://github.com/Glad-Labs/poindexter/issues/2305))
+* **ops:** dedup alert-triage probe-bug issue filing ([#2358](https://github.com/Glad-Labs/poindexter/issues/2358))
+* **pipeline:** image_rebuild halted at entry — hydration seam dropped target_task_id ([#2357](https://github.com/Glad-Labs/poindexter/issues/2357))
+* **power:** don't let the nvidia-smi watchdog kill the exporter (regression from [#2371](https://github.com/Glad-Labs/poindexter/issues/2371)) ([#2374](https://github.com/Glad-Labs/poindexter/issues/2374))
+* **power:** stop false PSU-floor alert storm — constant-time exporter + watchdog debounce ([#2371](https://github.com/Glad-Labs/poindexter/issues/2371))
+* **publish:** drain publish-tail background tasks before pool teardown (poindexter[#838](https://github.com/Glad-Labs/poindexter/issues/838)) ([#2312](https://github.com/Glad-Labs/poindexter/issues/2312))
+* **publish:** record edit-distance metrics at the approve seam (unfreezes published_post_edit_metrics) ([#2309](https://github.com/Glad-Labs/poindexter/issues/2309))
+* **qa:** fail loud on broken ragas imports + restart-proof QaRailFullySkipped ([#2330](https://github.com/Glad-Labs/poindexter/issues/2330))
+* **qa:** qa.vision fail-open stops mispaging a healthy vision model as unavailable ([#2364](https://github.com/Glad-Labs/poindexter/issues/2364))
+* **qa:** sanitize non-finite floats so ragas_score audit rows land ([#2319](https://github.com/Glad-Labs/poindexter/issues/2319))
+* **qa:** vision false-page is a thinking-budget truncation, not a dead pool ([#2369](https://github.com/Glad-Labs/poindexter/issues/2369))
+* **rag:** normalize rerank cross-encoder logits for display (no more negative "similarity") ([#2313](https://github.com/Glad-Labs/poindexter/issues/2313))
+* **rag:** point MemoryClient's RAG embed at the configured Ollama, not localhost ([#2303](https://github.com/Glad-Labs/poindexter/issues/2303))
+* **rag:** raise on retriever embed failure so the loud fallback fires ([#2303](https://github.com/Glad-Labs/poindexter/issues/2303) follow-up)
+* **settings:** make the zero-reader probe honest + retire 6 more orphan keys ([#2332](https://github.com/Glad-Labs/poindexter/issues/2332))
+* **settings:** route affiliate_* keys to the cost category ([#2360](https://github.com/Glad-Labs/poindexter/issues/2360))
+* **social:** idempotent draft creation per (task, platform, subreddit) (poindexter[#833](https://github.com/Glad-Labs/poindexter/issues/833)) ([#2288](https://github.com/Glad-Labs/poindexter/issues/2288))
+* **social:** reap orphaned social drafts when content is rejected ([#2366](https://github.com/Glad-Labs/poindexter/issues/2366))
+* stop synchronous work from stalling async event loops (brain + CLI) ([#2336](https://github.com/Glad-Labs/poindexter/issues/2336))
+* **tts:** chatterbox sidecar crashes on first request (numba cache + GPU mismatch) ([#2348](https://github.com/Glad-Labs/poindexter/issues/2348))
+* **tts:** dangling stock_speaker_16k.wav reference in sidecar README ([#2356](https://github.com/Glad-Labs/poindexter/issues/2356))
+* **tts:** honor tts_voice_rotation_enabled — rotation is now opt-in ([#2333](https://github.com/Glad-Labs/poindexter/issues/2333))
+
+
+### Performance Improvements
+
+* **build:** skip site rebuilds when the frontend didn't change ([#2310](https://github.com/Glad-Labs/poindexter/issues/2310))
+* **build:** skip storefront rebuilds when the frontend didn't change ([#2315](https://github.com/Glad-Labs/poindexter/issues/2315))
+* **content:** re-apply [#733](https://github.com/Glad-Labs/poindexter/issues/733) two-phase GPU batching to content.generate_images ([#2345](https://github.com/Glad-Labs/poindexter/issues/2345))
+
 ## [0.100.0](https://github.com/Glad-Labs/poindexter/compare/v0.99.0...v0.100.0) (2026-07-11)
 
 

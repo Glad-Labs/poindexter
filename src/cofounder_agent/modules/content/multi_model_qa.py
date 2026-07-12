@@ -1829,7 +1829,10 @@ class MultiModelQA:
         Returns ``None`` when:
         - ragas_enabled=false
         - research_sources is empty (Ragas needs context to evaluate)
-        - Ragas itself errors (judge unreachable, ImportError, etc)
+        - the ragas import chain is broken (surfaced as a misconfig skip
+          naming the dependency incompat — poindexter#839)
+        - Ragas itself errors (judge unreachable, etc — surfaced as a
+          qa_reviewer_failure)
         """
         try:
             from services import ragas_eval
@@ -1886,6 +1889,18 @@ class MultiModelQA:
                 site_config=self._site_config,
                 pool=self.pool,
             )
+        except ImportError as exc:
+            # poindexter#839: ragas 0.4.3 + langchain-community 0.4.2 broke
+            # the ragas import chain for 12 days and the failure surfaced as
+            # the misleading all-sentinel "judge or embedding backend likely
+            # unreachable" skip. Name the true cause; the default misconfig
+            # skip_type keeps it counting toward the QaRailFullySkipped
+            # ratio so a dead import chain pages instead of idling as noise.
+            self._surface_reviewer_skip(
+                "ragas_eval",
+                f"ragas import broken (dependency incompat): {str(exc)[:200]}",
+            )
+            return None
         except Exception as exc:
             self._surface_reviewer_failure("ragas_eval", exc)
             return None
@@ -2133,6 +2148,44 @@ class MultiModelQA:
             prompt, reviewer_name="internal_consistency", pass_key="consistent"
         )
 
+    async def _maybe_bump_vision_thinking_budget(self, model: str, base: int) -> int:
+        """Raise the vision output-token budget for thinking vision models.
+
+        qwen3-vl (and kin) emit a long ``<think>`` trace that shares the
+        ``num_predict`` budget with the JSON scores. At the 1024 base the trace
+        exhausts the budget before the scores are emitted, so
+        ``_check_image_relevance`` / ``_check_rendered_preview`` return ``None``
+        and ``qa.vision`` falsely pages "vision model unavailable" — even though
+        the model ran fine (it acquired the GPU and spent thousands of tokens;
+        vision_scorer_unavailable RCA 2026-07-12). Mirror the text critic's
+        thinking-aware budget: a thinking vision model gets at least
+        ``qa_vision_thinking_num_predict`` (default 8000) output tokens.
+        Non-thinking vision models keep ``base``; an already-larger ``base`` is
+        never lowered (``max``).
+        """
+        from services.llm_providers.thinking_models import (
+            is_thinking_model,
+            resolve_thinking_substrings,
+        )
+
+        if not is_thinking_model(
+            model, substrings=resolve_thinking_substrings(self._site_config)
+        ):
+            return base
+        thinking = 8000
+        if self.settings:
+            try:
+                thinking = int(
+                    await self.settings.get("qa_vision_thinking_num_predict") or 8000
+                )
+            except Exception as exc:  # noqa: BLE001 — degrade to default, never raise
+                logger.warning(
+                    "[multi_model_qa] qa_vision_thinking_num_predict read failed "
+                    "(%s: %s) — using default %d",
+                    type(exc).__name__, exc, thinking,
+                )
+        return max(base, thinking)
+
     async def _vision_complete(
         self,
         *,
@@ -2165,8 +2218,18 @@ class MultiModelQA:
         vision-QA infra miss must never block a pipeline run).
         """
         if self.pool is None or self._platform is None:
-            logger.debug(
-                "[VISION_QA] no pool/platform handle — cannot dispatch vision call",
+            # Shippable (WARNING, not DEBUG): if we reached a vision dispatch the
+            # caller already decided to score real images, so a missing dispatch
+            # handle is operator-actionable — and the old DEBUG line never
+            # reached Loki, which made this exact failure invisible and let the
+            # atom mis-page it as "vision model unavailable"
+            # (vision_scorer_unavailable RCA 2026-07-12). Name the absent handle
+            # so the page's "check [VISION_QA] logs" lands on a specific cause.
+            missing = "pool" if self.pool is None else "platform"
+            logger.warning(
+                "[VISION_QA] cannot dispatch vision call for phase=%s: %s handle "
+                "is None (dispatch seam not threaded to this run)",
+                phase, missing,
             )
             return None
 
@@ -2323,10 +2386,14 @@ class MultiModelQA:
                 ) as client:
                     await _download_loop(client)
         except Exception as e:
-            logger.debug("[VISION_QA] httpx client error: %s", e)
+            logger.warning("[VISION_QA] image download client error: %s", e)
             return None
 
         if not encoded_images:
+            logger.warning(
+                "[VISION_QA] no images could be fetched/decoded from %d url(s) "
+                "— no image-relevance verdict", len(urls),
+            )
             return None
 
         # Build a context snippet from the content (first ~1500 chars + title).
@@ -2342,6 +2409,10 @@ class MultiModelQA:
         # normalized to JPEG above). One message carries the prompt + every
         # image; dispatch_complete handles cost logging, Langfuse tracing, the
         # GPU-pinned api_base override, and the gpu.lock serialisation.
+        # qwen3-vl's <think> trace shares num_predict with the JSON scores;
+        # give thinking vision models a larger budget so the scores survive
+        # instead of being truncated into a false "unavailable" (RCA 2026-07-12).
+        num_predict = await self._maybe_bump_vision_thinking_budget(model, num_predict)
         text = await self._vision_complete(
             prompt=prompt,
             images_b64=[b64 for _u, b64 in encoded_images],
@@ -2351,6 +2422,11 @@ class MultiModelQA:
             mime="image/jpeg",
         )
         if not text:
+            logger.warning(
+                "[VISION_QA] vision model returned empty text for "
+                "image-relevance — no verdict (see the dispatch warning above "
+                "for the underlying cause)",
+            )
             return None
 
         # Parse JSON response
@@ -2375,6 +2451,10 @@ class MultiModelQA:
         reasons_list = parsed.get("reasons") or []
         overall = parsed.get("overall")
         if not isinstance(scores_list, list) or not scores_list:
+            logger.warning(
+                "[VISION_QA] vision response parsed but had no usable 'scores' "
+                "array (keys=%s) — no verdict", sorted(parsed.keys()),
+            )
             return None
         try:
             score_values = [float(s) for s in scores_list if isinstance(s, (int, float))]
@@ -2382,6 +2462,10 @@ class MultiModelQA:
             logger.warning("[VISION_QA] score coercion failed; skipping vision verdict: %s", exc)
             return None
         if not score_values:
+            logger.warning(
+                "[VISION_QA] vision 'scores' array held no numeric values "
+                "(%r) — no verdict", scores_list,
+            )
             return None
         avg_score = sum(score_values) / len(score_values)
         if overall is None or not isinstance(overall, (int, float)):
@@ -2515,6 +2599,9 @@ class MultiModelQA:
         # Preview screenshot (PNG) scored via the LiteLLM dispatcher — same
         # cost/trace/GPU-lock/api_base-override benefits as the image-relevance
         # leg. Longer timeout: a full-page screenshot is a heavier prompt.
+        # Same thinking-budget headroom as the image-relevance leg — qwen3-vl's
+        # <think> trace would otherwise truncate the JSON verdict (RCA 2026-07-12).
+        num_predict = await self._maybe_bump_vision_thinking_budget(model, num_predict)
         text = await self._vision_complete(
             prompt=prompt,
             images_b64=[b64],

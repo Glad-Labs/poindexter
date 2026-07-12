@@ -41,6 +41,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from modules.content.atoms._pool import resolve_pool
 from modules.content.atoms._qa_rail_common import resolve_gate_states, reviewer_to_dict
 from plugins.atom import AtomMeta, FieldSpec
 from services.logger_config import get_logger
@@ -153,13 +154,22 @@ async def _emit_deliberate_pass(
     page_msg = ""
     if image_urls:
         reason = (
-            f"could not assess {len(image_urls)} inline image(s) — vision "
-            "model/infra unavailable; passing open"
+            f"could not assess {len(image_urls)} inline image(s) — no vision "
+            "verdict returned; passing open"
         )
+        # Honest page: do NOT assert the model is down as the sole cause — it is
+        # frequently healthy (it captions the same images seconds earlier) and
+        # the real reason was previously logged only at DEBUG, which the worker
+        # doesn't ship to Loki, so the operator was sent to check a model that
+        # was fine. Enumerate the causes and point at the shippable [VISION_QA]
+        # breadcrumb (now WARNING) that names the specific one
+        # (vision_scorer_unavailable RCA 2026-07-12).
         page_msg = (
-            f"qa.vision (task {task_id}): {reason}. The image-relevance check "
-            "returned no result — confirm the vision model (qa_vision_model) is "
-            "loaded and reachable on the worker."
+            f"qa.vision (task {task_id}): {reason}. The image-relevance vision "
+            "call returned no usable result. The cause is one of: the vision "
+            "model (qa_vision_model) is unreachable, a transient worker "
+            "dispatch/handle gap, or an unparseable model response — check the "
+            "worker logs for [VISION_QA] to see the specific reason."
         )
         # Typed finding so the pass-open is VISIBLE on the Findings surfaces
         # (dashboard panel + per-kind delivery policy) instead of living only
@@ -229,7 +239,16 @@ async def run(state: dict[str, Any]) -> dict[str, Any]:
 
     title = state.get("seo_title") or state.get("title") or state.get("topic") or ""
     topic = state.get("topic") or ""
-    pool = getattr(state.get("database_service"), "pool", None)
+    # Pool feeds cost-logging inside _vision_complete's dispatch. The shared
+    # resolver prefers database_service.pool and falls back to site_config._pool
+    # (the same live handle caption_images uses), logging a loud [POOL] warning if
+    # the fallback ever engages. NB: the false "vision unavailable" pages this
+    # rail emitted were NOT a dead pool — the model ran fine (GPU + thousands of
+    # tokens spent); the real cause was qwen3-vl's <think> trace truncating the
+    # JSON scores under a too-small num_predict, fixed in _maybe_bump_vision_
+    # thinking_budget. This resolver is defense-in-depth (vision_scorer_unavailable
+    # RCA + follow-up 2026-07-12).
+    pool = resolve_pool(state, atom="qa.vision")
     settings_service = state.get("settings_service")
 
     from modules.content.multi_model_qa import MultiModelQA

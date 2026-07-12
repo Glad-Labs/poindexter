@@ -186,6 +186,36 @@ def _spawn_background(coro, name: str | None = None) -> asyncio.Task:
     return task
 
 
+async def drain_background_tasks(timeout: float = 30.0) -> None:
+    """Flush in-flight fire-and-forget publish tasks before pool teardown.
+
+    The publish tail spawns its side effects fire-and-forget (newsletter,
+    R2 media upload, search-engine ping, cloud sync) — safe in the
+    long-lived worker, but a short-lived pool owner (the Prefect flow
+    subprocess that builds+closes its own ``DatabaseService`` per run on
+    the auto-publish path, or the CLI publish commands) reaches teardown
+    while they are still running. The newsletter task in particular only
+    *schedules* its ``newsletter_campaign_sent`` audit row (via
+    ``audit_log_bg``) after the send completes — close the pools first and
+    the send dies mid-flight on a closed pool and the row is never written
+    (GlitchTip #863's root cause B; root cause A — already-scheduled audit
+    writes — is ``audit_log.drain_pending_writes``).
+
+    ``DatabaseService.close`` calls this BEFORE ``drain_pending_writes``
+    so tasks finish → schedule their audit writes → the audit drain
+    flushes them, all while the pools are still open. Best-effort and
+    bounded: waits up to ``timeout`` seconds, then cancels stragglers so
+    teardown never hangs on a wedged send. Never raises — task exceptions
+    are retrieved by ``_spawn_background``'s done-callback.
+    """
+    pending = [t for t in _background_tasks if not t.done()]
+    if not pending:
+        return
+    _, still_pending = await asyncio.wait(pending, timeout=timeout)
+    for task in still_pending:
+        task.cancel()
+
+
 def _write_text_file(path: str, content: str) -> None:
     """Small sync file-write suitable for ``asyncio.to_thread``. Avoids
     blocking the event loop on RSS feed regeneration in publish hot
@@ -796,7 +826,7 @@ async def _promote_or_skip_existing(
     """
     _task_suffix = task_id[:8]
     existing = await pool.fetchrow(
-        "SELECT id, slug, title, status FROM posts WHERE slug LIKE '%' || $1",
+        "SELECT id, slug, title, status, excerpt FROM posts WHERE slug LIKE '%' || $1",
         _task_suffix,
     )
     if not existing:
@@ -874,6 +904,24 @@ async def _promote_or_skip_existing(
         promote_revalidation_success = await _revalidate_isr(
             existing["slug"], site_config,
         )
+        # Newsletter announce — the promote UPDATE above is the moment
+        # this post goes public, so the subscriber email fires HERE. The
+        # phase-11f hook on the immediate-publish tail is unreachable
+        # from this short-circuit, which is how the approve→stage→promote
+        # flow silently stopped announcing posts after ~2026-06-24.
+        # send_post_newsletter dedups per (slug, subscriber), so a
+        # re-promotion can't double-mail.
+        if _should_run_post_publish_hooks():
+            _spawn_background(
+                _send_post_newsletter_bg(
+                    pool,
+                    site_config,
+                    existing.get("title", topic),
+                    existing.get("excerpt") or "",
+                    existing["slug"],
+                ),
+                name=f"send_newsletter({existing['slug']})",
+            )
         return PublishResult(
             success=True,
             post_id=str(existing["id"]),
@@ -1126,16 +1174,35 @@ async def _upload_media_to_r2_bg(site_config: SiteConfig, post_id: str) -> None:
 
 
 async def _send_post_newsletter_bg(
-    db_service,
+    pool_or_db,
     site_config: SiteConfig,
     title: str,
     excerpt: str,
     slug: str,
 ) -> None:
-    """Phase 11f (fire-and-forget) — email the new post to subscribers."""
+    """Fire-and-forget — email the new post to subscribers.
+
+    Fires from every seam where a post actually goes public: the
+    immediate-publish tail (phase 11f), the promote-existing-approved
+    short-circuit, ``fire_post_distribution_hooks`` (gate-clear),
+    ``publish_now``, and the ``scheduled_publisher`` promote loop.
+    Until 2026-07-10 only the immediate tail fired it — the approve→
+    stage→promote flow that became the default around 06-24 never
+    announced anything, so subscribers silently stopped hearing about
+    posts. ``send_post_newsletter`` dedups per (slug, subscriber), so
+    overlapping seams can't double-mail.
+
+    ``pool_or_db`` accepts an asyncpg pool directly or anything carrying
+    ``.cloud_pool`` / ``.pool`` (db_service) — the promote seams only
+    have a pool in scope.
+    """
     try:
         from services.newsletter_service import send_post_newsletter
-        _pool = getattr(db_service, "cloud_pool", None) or db_service.pool
+        _pool = (
+            getattr(pool_or_db, "cloud_pool", None)
+            or getattr(pool_or_db, "pool", None)
+            or pool_or_db
+        )
         # #272 Phase-2b/2g: newsletter_service requires a site_config — pass the
         # run-bound instance threaded from publish_post_from_task.
         result = await send_post_newsletter(
@@ -1169,13 +1236,16 @@ async def _record_edit_distance_metrics(
     task_id: str,
     post_id: str,
     publisher: str,
+    approve_method: str = "publish_post_from_task",
 ) -> None:
     """Phase 13 — record the operator's edit distance as an auto-publish signal.
 
     Pre-approve content is what finalize_task snapshotted; post-approve is what
     shipped. The diff is the gate's primary trust signal per
     ``feedback_auto_publish_requires_edit_distance_track_record``. Best-effort —
-    a failure here must never fail a successful publish.
+    a failure here must never fail a successful publish, but it must be LOUD
+    (warning + finding, not the pre-2026-07-11 debug swallow): the gate's
+    training signal starving is invisible in the product itself.
     """
     try:
         from modules.content.api import record_post_approve_metrics
@@ -1202,13 +1272,36 @@ async def _record_edit_distance_metrics(
             niche_slug=task.get("niche_slug") or merged.get("niche_slug"),
             category=task.get("category") or merged.get("category"),
             approver=publisher,
-            approve_method="publish_post_from_task",
+            approve_method=approve_method,
             post_id=int(post_id) if str(post_id).isdigit() else None,
         )
-    except Exception:  # noqa: BLE001
-        logger.debug(
-            "[publish_service] edit-distance metrics failed (non-fatal)",
-            exc_info=True,
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(
+            "[publish_service] edit-distance metrics failed for task %s "
+            "(non-fatal): %s",
+            task_id, exc, exc_info=True,
+        )
+        # feedback_self_heal_not_suppress: the 2026-06-24→07-11 freeze
+        # showed this signal can starve invisibly — the publish succeeds,
+        # the site looks fine, and the auto-publish gate quietly loses its
+        # trailing-clean-runs training data. Surface repeat failures in
+        # the findings UI. emit_finding is fire-and-forget by contract
+        # (never raises), so no nested guard is needed.
+        from utils.findings import emit_finding
+        emit_finding(
+            source="publish_service.record_edit_distance_metrics",
+            kind="edit_metrics_record_failed",
+            severity="warning",
+            title=f"Edit-distance metrics not recorded for task {task_id}",
+            body=(
+                f"_record_edit_distance_metrics raised "
+                f"{type(exc).__name__}: {exc}. The publish itself "
+                "succeeded, but no row was written to "
+                "published_post_edit_metrics — the auto-publish gate's "
+                "edit-distance training signal is starving. See "
+                "feedback_auto_publish_requires_edit_distance_track_record."
+            ),
+            dedup_key=f"edit_metrics_record_failed_{type(exc).__name__}",
         )
 
 
@@ -1638,6 +1731,36 @@ async def publish_post_from_task(
         publish_meta["scheduled_publish_at"] = scheduled_at.isoformat()
     merged["publish_metadata"] = publish_meta
 
+    # ---------------------------------------------------------------
+    # 6b. Edit-distance metrics — auto_publish_gate training signal
+    #     (phase 13, relocated to the approve seam 2026-07-11)
+    # ---------------------------------------------------------------
+    # This records the operator's approve-time edit distance, so it must
+    # run BEFORE the stage_only short-circuit below. It sat on the
+    # immediate-publish tail until 2026-07-11, but the operator default
+    # became approve→stage→promote around 2026-06-24 — the stage call
+    # returned from the short-circuit below and the later promote call
+    # short-circuited in _promote_or_skip_existing, so the tail was
+    # unreachable and published_post_edit_metrics froze (last row
+    # 2026-06-23T18:16Z; same control-flow class as the poindexter#834
+    # newsletter gap). One row per approve: re-stage and promote both
+    # short-circuit in phase 2 and never reach this line again.
+    await _record_edit_distance_metrics(
+        db_service,
+        task=task,
+        task_metadata=task_metadata,
+        merged=merged,
+        draft_content=draft_content,
+        task_id=task_id,
+        post_id=post_id,
+        publisher=publisher,
+        approve_method=(
+            "publish_post_from_task:stage_only"
+            if stage_only
+            else "publish_post_from_task"
+        ),
+    )
+
     # stage_only short-circuit: the posts row exists at status='approved'
     # with published_at=NULL, the pipeline_task already sits at 'approved'
     # from the approve_task handler that called us. We leave it there
@@ -1781,19 +1904,8 @@ async def publish_post_from_task(
     except Exception:
         logger.warning("[publish_service] Notification failed (non-fatal)", exc_info=True)
 
-    # ---------------------------------------------------------------
-    # 13. Edit-distance metrics — auto_publish_gate training signal — phase 13
-    # ---------------------------------------------------------------
-    await _record_edit_distance_metrics(
-        db_service,
-        task=task,
-        task_metadata=task_metadata,
-        merged=merged,
-        draft_content=draft_content,
-        task_id=task_id,
-        post_id=post_id,
-        publisher=publisher,
-    )
+    # (Phase 13 — edit-distance metrics — moved to 6b above: it is an
+    # approve-time signal and must fire on the stage_only path too.)
 
     return PublishResult(
         success=True,
@@ -1963,6 +2075,25 @@ async def fire_post_distribution_hooks(
     except Exception as e:
         logger.warning("[SEO] Failed in re-trigger (non-fatal): %s", e)
 
+    # 3b. Newsletter — gate-clear is a go-live moment, so subscribers get
+    # the announce here too (2026-07-10: this seam previously skipped the
+    # newsletter entirely). Idempotent per (slug, subscriber) inside
+    # send_post_newsletter, so re-triggering hooks can't double-mail.
+    try:
+        _spawn_background(
+            _send_post_newsletter_bg(
+                db_service,
+                _sc,
+                post_row["title"] or slug,
+                post_row["excerpt"] or "",
+                slug,
+            ),
+            name=f"send_newsletter({slug})",
+        )
+        fired["hooks"].append("newsletter")
+    except Exception as e:
+        logger.warning("[NEWSLETTER] Failed in re-trigger (non-fatal): %s", e)
+
     # 4. Per-medium generation — REMOVED (Glad-Labs/poindexter#24).
     # Media is no longer generated on the publish path. It's produced by the
     # Stage-2 `media_pipeline` lane: dispatched once a task clears its approval
@@ -2103,6 +2234,25 @@ async def publish_now(
         fired["hooks"].append("search_engines")
     except Exception as e:
         logger.warning("[SEO] publish_now search ping failed (non-fatal): %s", e)
+
+    # Newsletter — publish_now takes the post live, so the subscriber
+    # announce fires here (2026-07-10: previously only the immediate-
+    # publish tail fired it, which `tasks publish` never reaches).
+    # Idempotent per (slug, subscriber) inside send_post_newsletter.
+    try:
+        _spawn_background(
+            _send_post_newsletter_bg(
+                pool,
+                _sc,
+                post_row["title"] or slug,
+                post_row["excerpt"] or "",
+                slug,
+            ),
+            name=f"send_newsletter({slug})",
+        )
+        fired["hooks"].append("newsletter")
+    except Exception as e:
+        logger.warning("[NEWSLETTER] publish_now newsletter failed (non-fatal): %s", e)
 
     logger.info(
         "[publish_service] publish_now fired %d distribution hook(s) for post %s: %s",

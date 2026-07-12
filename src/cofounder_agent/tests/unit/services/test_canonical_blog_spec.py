@@ -26,7 +26,7 @@ class TestCanonicalBlogSpec:
         # guardrails_enabled=false, and the atom was a dead no-op.
         assert {"qa.programmatic", "qa.critic", "qa.deepeval",
                 "qa.ragas", "qa.vision", "qa.topic_delivery", "qa.citations",
-                "qa.consistency", "qa.self_consistency", "qa.opening_originality",
+                "qa.consistency", "qa.self_consistency", "qa.content_originality",
                 "qa.web_factcheck", "qa.aggregate"} <= node_atoms
         assert "qa.guardrails" not in node_atoms
         # The three serial seo.* atoms were collapsed into one structured call
@@ -108,10 +108,10 @@ class TestCanonicalBlogSpec:
         assert ("qa_citations", "qa_consistency") not in edges
         # qa_self_consistency is inserted between consistency and web_factcheck
         assert ("qa_consistency", "qa_self_consistency") in edges
-        # qa_opening_originality (RAG self-echo net) is inserted between
+        # qa_content_originality (RAG self-echo net) is inserted between
         # qa_self_consistency and qa_web_factcheck.
-        assert ("qa_self_consistency", "qa_opening_originality") in edges
-        assert ("qa_opening_originality", "qa_web_factcheck") in edges
+        assert ("qa_self_consistency", "qa_content_originality") in edges
+        assert ("qa_content_originality", "qa_web_factcheck") in edges
         assert ("qa_self_consistency", "qa_web_factcheck") not in edges
         assert ("qa_web_factcheck", "qa_aggregate") in edges
         # The old direct qa_vision → qa_aggregate edge must be gone (re-routed).
@@ -129,9 +129,10 @@ class TestCanonicalBlogSpec:
         assert "qa.unlinked_attribution" in node_atoms
         edges = {(e["from"], e["to"]) for e in spec["edges"]}
         assert ("resolve_internal_link_placeholders", "reconcile_citations") in edges
-        # Deterministic pass -> grounded-LLM tail -> quality_evaluation.
+        # Deterministic pass -> grounded-LLM tail -> affiliate injection -> quality_evaluation.
         assert ("reconcile_citations", "llm_reconcile_citations") in edges
-        assert ("llm_reconcile_citations", "quality_evaluation") in edges
+        assert ("llm_reconcile_citations", "inject_affiliate_links") in edges
+        assert ("inject_affiliate_links", "quality_evaluation") in edges
         # The old direct edges must be re-routed through the citation atoms.
         assert ("reconcile_citations", "quality_evaluation") not in edges
         assert ("resolve_internal_link_placeholders", "quality_evaluation") not in edges
@@ -206,8 +207,9 @@ class TestCanonicalBlogSpec:
         )
         assert txt.get("branch") is True and txt.get("loop") is True
 
-    def test_node_count_is_42(self):
+    def test_node_count_is_43(self):
         # 38 + preview_gate (component-scoped regen gate, seeded disabled)
-        # + social.generate_drafts + qa.opening_originality (RAG self-echo net)
+        # + social.generate_drafts + qa.content_originality (RAG self-echo net)
         # + content.llm_reconcile_citations (grounded-LLM citation tail, #765)
-        assert len(CANONICAL_BLOG_GRAPH_DEF["nodes"]) == 42
+        # + content.inject_affiliate_links (curated affiliate-link injection)
+        assert len(CANONICAL_BLOG_GRAPH_DEF["nodes"]) == 43

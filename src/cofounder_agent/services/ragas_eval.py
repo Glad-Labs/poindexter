@@ -31,6 +31,7 @@ automatically. No new table.
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
 from services.logger_config import get_logger
@@ -281,6 +282,27 @@ async def _build_ragas_models(
 # ---------------------------------------------------------------------------
 
 
+def _coerce_metric(value: Any) -> float:
+    """Collapse a raw Ragas metric value onto the -1.0-sentinel contract.
+
+    Ragas under ``raise_exceptions=False`` reports a failed metric as
+    ``float('nan')`` — which is truthy, so the previous ``or -1.0`` guard
+    passed it straight through into the ragas_score audit details, where
+    ``json.dumps`` emitted the literal ``NaN`` that Postgres jsonb rejects
+    (the whole row was lost; Loki 'Failed to write audit log
+    event=ragas_score'). Missing / None / unparseable / non-finite values
+    all collapse to the documented -1.0 sentinel. A genuine 0.0 score is
+    preserved — the old falsy check silently replaced it with the sentinel.
+    """
+    if value is None:
+        return -1.0
+    try:
+        score = float(value)
+    except (TypeError, ValueError):
+        return -1.0
+    return score if math.isfinite(score) else -1.0
+
+
 def _emit_ragas_score_audit(
     scores: dict[str, float],
     topic: str,
@@ -342,8 +364,14 @@ async def evaluate_sample(
 
     Returns ``{"faithfulness": 0-1, "answer_relevancy": 0-1, "context_precision": 0-1}``.
 
-    Never raises — Ragas errors (Ollama down, judge model not pulled,
-    etc) are caught and surfaced as ``-1.0`` for the affected metric.
+    Never raises for eval failures — Ragas errors (Ollama down, judge
+    model not pulled, etc) are caught and surfaced as ``-1.0`` for the
+    affected metric. ``ImportError`` is the deliberate exception: a
+    missing/broken ragas dependency is a deployment regression, not a
+    transient eval failure, and it propagates so the caller can surface
+    the true cause (poindexter#839 — the ragas 0.4.x /
+    langchain-community 0.4.2 incompat read as "judge or embedding
+    backend likely unreachable" for 12 days).
     Caller correlates scores with audit_log for trend analysis.
 
     Side effect: on a successful run (>=1 non-sentinel metric) writes
@@ -387,12 +415,24 @@ async def evaluate_sample(
         )
         scores_raw = result.scores[0] if result.scores else {}  # type: ignore[union-attr]
         scores = {
-            "faithfulness": float(scores_raw.get("faithfulness", -1.0) or -1.0),
-            "answer_relevancy": float(scores_raw.get("answer_relevancy", -1.0) or -1.0),
-            "context_precision": float(scores_raw.get("context_precision", -1.0) or -1.0),
+            "faithfulness": _coerce_metric(scores_raw.get("faithfulness")),
+            "answer_relevancy": _coerce_metric(scores_raw.get("answer_relevancy")),
+            "context_precision": _coerce_metric(scores_raw.get("context_precision")),
         }
         _emit_ragas_score_audit(scores, topic, task_id)
         return scores
+    except ImportError:
+        # A broken ragas import chain (e.g. ragas 0.4.x importing
+        # langchain_community.chat_models.vertexai, removed in
+        # langchain-community 0.4.2 — poindexter#839) is a deployment
+        # regression. Swallowing it into sentinels made a 12-day outage
+        # read as a backend hiccup; log the truth, then fail loud so the
+        # caller surfaces an accurate misconfig skip.
+        logger.warning(
+            "[ragas] ragas import chain broken (dependency incompat?) — "
+            "failing loud", exc_info=True,
+        )
+        raise
     except Exception as e:
         logger.warning("[ragas] evaluate_sample failed: %s", e, exc_info=True)
         return {

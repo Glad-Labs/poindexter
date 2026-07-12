@@ -59,6 +59,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from services.settings_categories import resolve_category
+
 # Every value is stored as `str` because `app_settings.value` is a TEXT
 # column. Numeric / bool consumers parse via `site_config.get_int()`,
 # `get_float()`, `get_bool()` etc.
@@ -211,6 +213,15 @@ DEFAULTS: dict[str, str] = {
     # *_gap_minutes after it; below *_min_coverage_pct of the window => estimated.
     'electricity_measured_min_coverage_pct': '80',
     'electricity_source_gap_minutes': '15',
+    # PSU wall-power watchdog debounce: consecutive 5-min brain cycles the
+    # metered PSU feed (Shelly outlet meter → iCUE tap) must be unavailable —
+    # cost fallen back to the software estimate / static floor — before it pages
+    # Telegram. A single slow exporter scrape self-heals next cycle; only a
+    # sustained outage (default 3 cycles ≈ 15 min) is a critical page. See
+    # brain/psu_power.py::psu_watchdog_transition. (incident 2026-07-12:
+    # per-request exporter slowness blew the brain's 3s scrape and paged
+    # ~15×/day on 1-cycle blips.)
+    'psu_watchdog_degraded_cycles_before_page': '3',
 
     # ----- Spend throttle (P3) — defer NEW work when total_usd (paid API +
     # measured electricity) crosses a soft budget. Consulted at the
@@ -266,6 +277,16 @@ DEFAULTS: dict[str, str] = {
     # rescue reviser (qa_rewrite_model) also defaults to this writer as of
     # 2026-06-28 (was glm — reverted for VRAM thrash; see that key). Tune live.
     'pipeline_writer_model': 'ollama/gemma3:27b',
+    # Per-step pins for the writer-adjacent steps. EMPTY = follow the writer
+    # (pipeline_writer_model) — the historical behavior, kept as the default
+    # so existing installs see no change. Split out (2026-07-11) because a
+    # cloud writer canary billed every step riding the writer pin: SEO
+    # metadata is structured, formulaic copy a budget local model handles
+    # well (pin it local to keep a paid writer from billing it); a title is
+    # user-facing writer-grade copy that SHOULD track the writer — pin it
+    # only to decouple titles from a writer experiment.
+    'pipeline_seo_model': '',
+    'pipeline_title_model': '',
     # Adversarial critic — must be a DIFFERENT model family from the writer and
     # reviser so biases don't cancel (cross-model QA principle). phi4:14b is fast,
     # reliable at JSON output, and distinct from Gemma (writer) and GLM (reviser).
@@ -478,6 +499,11 @@ DEFAULTS: dict[str, str] = {
     'qa_preview_vision_model': 'ollama/qwen3-vl:30b',
     'qa_vision_model': 'ollama/qwen3-vl:30b',
     'qa_vision_num_predict': '1024',  # #563: room for qwen3-vl <think> + JSON verdict
+    # Thinking vision models (qwen3-vl) need a bigger budget than the 1024 base —
+    # the <think> trace shares num_predict with the JSON scores and truncates them
+    # at 1024, so the vision leg returns None and qa.vision false-pages the model
+    # as "unavailable" though it ran fine (vision_scorer_unavailable RCA 2026-07-12).
+    'qa_vision_thinking_num_predict': '8000',
     # why: structured-JSON extraction calls (topic discovery distill +
     # candidate ranking) need a JSON-reliable INSTRUCT model. The writer
     # model (pipeline_writer_model) may be a reasoning model that returns
@@ -792,9 +818,25 @@ DEFAULTS: dict[str, str] = {
     # the topic_dedup_* engine above; this guards the manual path. force=true
     # overrides. See services/topic_dedup_guard.py.
     'create_post_dedup_threshold': '0.75',
-    'topic_dedup_engine': 'word_overlap',
+    # Topic-dedup engine (auto-discovery path). 'content_embedding' (default) =
+    # compare the candidate against published-post CONTENT via find_similar_posts
+    # — catches re-treads whose TITLE differs (e.g. "GPU VRAM Budgeting…" scored
+    # only 0.55 title-similarity to "The VRAM Currency Problem" but 0.735 on
+    # content). 'semantic' = title-embedding cosine (all-MiniLM); 'word_overlap' =
+    # lexical baseline. Thresholds: *_content for content_embedding, *_semantic
+    # for semantic, bare *_threshold for word_overlap.
+    'topic_dedup_engine': 'content_embedding',
     'topic_dedup_existing_threshold': '0.7',
     'topic_dedup_intra_batch_threshold': '0.65',
+    # Content-embedding dedup threshold (topic_dedup_engine='content_embedding').
+    # Cosine at/above which a candidate topic duplicates a published post's
+    # content. Calibrated 2026-07-12 against the live corpus: the VRAM cluster
+    # scores 0.65-0.735, unrelated controls <=0.60.
+    'topic_dedup_existing_threshold_content': '0.70',
+    # Device for the semantic (title) topic-dedup model (all-MiniLM). Default
+    # 'cpu' so dedup never competes with the inference pipeline for VRAM
+    # (mirrors rag_rerank_device). Set 'cuda' only on a box with spare VRAM.
+    'topic_dedup_device': 'cpu',
     'topic_discovery_length_distribution': '',
     # Topic-sanity gate (services/topic_sanity.py, 2026-06-30 dots-topic
     # incident): minimum count of alphabetic words (letter-runs of >=2
@@ -852,18 +894,53 @@ DEFAULTS: dict[str, str] = {
     'self_consistency_enabled': 'false',
     'self_consistency_sample_count': '3',
     'self_consistency_threshold': '0.7',
-    # Opening-originality rail — flags a draft whose OPENING near-duplicates an
+    # Content-originality rail (renamed from opening_originality 2026-07-12) —
+    # flags a draft whose CONTENT near-duplicates an
     # existing published post (RAG self-echo). The two_pass writer grounds each
     # draft in the nearest posts, so a dense topic cluster makes every new post
     # paraphrase the sibling it retrieved (the 2026-06 "VRAM is the only currency
     # that matters" cluster: 4 posts opened near-verbatim). Advisory-first via
-    # qa_gates.opening_originality — SCORES on every run (QA Rails dashboard) but
+    # qa_gates.content_originality — SCORES on every run (QA Rails dashboard) but
     # does not veto until graduated. max_similarity is the cosine ceiling above
-    # which the opening counts as a near-copy of its nearest published neighbor.
+    # which a draft chunk counts as a near-copy of its nearest published neighbor.
     # 0.83 calibrated 2026-07-07 against the published corpus (rail median 0.73,
     # p95 0.83); the prior 0.90 sat near p99 and caught 1 of 4 exemplar echoes.
-    'opening_originality_enabled': 'true',
-    'opening_originality_max_similarity': '0.83',
+    'content_originality_enabled': 'true',
+    'content_originality_max_similarity': '0.83',
+    # Whole-post chunking floors for the max-over-chunks scan. min merges tiny
+    # paragraphs into a meaningful vector; max windows a long section so it stays
+    # focused (mirrors the granularity the embeddings table stores post chunks at).
+    'content_originality_chunk_min_chars': '200',
+    'content_originality_chunk_max_chars': '600',
+    # Templated recurring series exempt from the content_originality HARD veto
+    # (they still score/flag). dev_diary/narrate_bundle share a by-template
+    # opening cadence — graduating the rail without this would false-veto every
+    # shipping log. CSV of template_slug values. Future-defensive: dev_diary runs
+    # no qa.* atoms today, so this only bites after a graduation to a hard gate.
+    'content_originality_excluded_series': 'dev_diary,narrate_bundle',
+    # --- Affiliate-link injection (rebuild 2026-07-11) -----------------------
+    # Dark-launched: the content.inject_affiliate_links atom no-ops until this
+    # flips true. Real referral rows are added out-of-band via
+    # `poindexter affiliate add` (DB-only, never seeded in source).
+    'affiliate_injection_enabled': 'false',
+    # Max affiliate links injected per post (first-mention only, one per keyword).
+    'affiliate_max_links_per_post': '3',
+    # URL prefix the injected link points at: `{base}/{code}`. Default is the
+    # relative `/go` path (a CF Worker route on the site origin); set to an
+    # absolute origin (e.g. https://go.gladlabs.io) if hosting on a subdomain.
+    'affiliate_redirect_base_url': '/go',
+    # FTC disclosure banner copy, rendered near the top of any post containing an
+    # affiliate link. Empty string → frontend uses its built-in default. Generic
+    # (brand-free) per OSS-seed hygiene; the operator's branded wording is
+    # restored by operator_overrides.OPERATOR_SETTING_OVERRIDES.
+    'affiliate_disclosure_text': (
+        'Some links in this article are affiliate links — if you sign up '
+        'through them, we may earn a commission at no extra cost to you.'
+    ),
+    # Click-ingest job: pull the affiliate-click Analytics Engine dataset into
+    # affiliate_link_clicks every 5 min (mirrors sync_cloudflare_analytics).
+    'plugin.job.sync_affiliate_clicks.enabled': 'true',
+    'plugin.job.sync_affiliate_clicks.interval_seconds': '300',
     # Citation reconciliation + advisory unlinked-attribution rail (#765).
     # why: deterministic repair that re-links named sources the writer dropped
     # the URL for, matched against the research corpus by domain handle — free,
@@ -1117,6 +1194,29 @@ DEFAULTS: dict[str, str] = {
     # Output sample rate — loudnorm upsamples to 192 kHz internally, so resample
     # back to a distribution-standard rate (44.1 kHz).
     'podcast_tts_loudnorm_ar': '44100',
+    # --- Bake-off TTS engine (opt-in `tts-hq` compose profile) -----------------
+    # Emotion-capable challenger to the default Kokoro/Speaches narration,
+    # compared offline via `poindexter media tts-bakeoff`. Speaks the OpenAI
+    # /v1/audio/speech contract. Wired into the LIVE pipeline (Phase 2,
+    # podcast_service._generate_with_chatterbox) when podcast_tts_engine=
+    # 'chatterbox' — the bake-off winner over CosyVoice2 (rejected for
+    # artifacts, removed entirely — see
+    # docs/superpowers/plans/2026-07-10-tts-engine-bakeoff-phase1.md).
+    # Chatterbox (MIT) — emotion via the `exaggeration` dial (0.0-1.0).
+    'plugin.tts_provider.chatterbox.base_url': 'http://chatterbox:8000/v1',
+    'plugin.tts_provider.chatterbox.model': 'chatterbox',
+    # 0.5 is the upstream-recommended neutral default; raise for more emotion.
+    'plugin.tts_provider.chatterbox.exaggeration': '0.5',
+    # cfg_weight pacing knob; lower = slower/more deliberate delivery.
+    'plugin.tts_provider.chatterbox.cfg_weight': '0.5',
+    # Client read-timeout (s). Bake-off sidecars can run CPU-only (no spare
+    # VRAM), where a full paragraph takes minutes — well past the 120s default.
+    'plugin.tts_provider.chatterbox.timeout_s': '600',
+    # Zero-shot voice-clone reference — a path INSIDE the chatterbox container
+    # (see scripts/tts_sidecars/assets/README.md). Empty = the sidecar's own
+    # built-in voice (OSS default, zero setup). The operator overlay restores
+    # the real pinned voice on the Glad Labs rig.
+    'plugin.tts_provider.chatterbox.audio_prompt_path': '',
     'scheduled_publisher_poll_seconds': '60',
     # TTS pronunciation defaults — JSON objects operators can tune via
     # `poindexter settings set`. The code merges DB values on top of the
@@ -1159,10 +1259,12 @@ DEFAULTS: dict[str, str] = {
     # render boundary — it can't corrupt body words like "audio". Add niche
     # TLDs as needed, e.g. '{"io": "eye oh", "ai": "A I", "gg": "G G"}'.
     'tts_domain_tld_pronunciations': '{"io": "eye oh"}',
-    # Voice-rotation pool (#689 Plan 7) — DB-configurable override of the
-    # podcast_service VOICE_POOL constant. Default-off / empty falls back to
-    # the constant (zero behavior change); an operator supplies engine-
-    # appropriate, comma-separated voice names to customise rotation.
+    # Voice selection (#689 Plan 7). Rotation is OPT-IN: when
+    # tts_voice_rotation_enabled is false (the default), narration uses the
+    # single `podcast_tts_voice`; when true it hash-rotates the pool
+    # (`tts_voice_pool`, or the podcast_service VOICE_POOL constant when empty)
+    # by post_id for variety. Podcast and video (which reuses the podcast
+    # narration voice) both honor this via podcast_service._select_voice.
     'tts_voice_pool': '',
     'tts_voice_rotation_enabled': 'false',
     'video_compositor': '',
@@ -1945,6 +2047,16 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     # `schedule` class attribute (plugin.job.<name>), not seeded here.
     'seo.refresh.max_per_run': '3',
 
+    # ----- R2 media orphan-reaper (design 2026-07-11) -----
+    # Dry-run by default: computes + reports orphans but deletes NOTHING until an
+    # operator flips _armed=true after reviewing a dry-run cycle. Keep-set =
+    # non-terminal posts + media_assets + feed XML. Grace window protects
+    # just-uploaded, not-yet-linked objects; the cap bounds blast radius.
+    'media_orphan_sweep_armed': 'false',
+    'media_orphan_sweep_grace_days': '14',
+    'media_orphan_sweep_max_deletes_per_run': '500',
+    'media_orphan_sweep_prefixes': 'images/,video/,podcast/',
+
     # ----- Cloudflare page-views beacon outage probe -----
     # URL of the Cloudflare Worker that the public-site ViewTracker beacon
     # POSTs page-view pings to (infrastructure/cloudflare/page-views-beacon).
@@ -2022,6 +2134,7 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'monthly_spend_limit_usd': {'owner': 'cost_guard', 'value_type': 'float'},
     'electricity_measured_min_coverage_pct': {'owner': 'cost_ledger', 'value_type': 'float'},
     'electricity_source_gap_minutes': {'owner': 'cost_ledger', 'value_type': 'integer'},
+    'psu_watchdog_degraded_cycles_before_page': {'owner': 'brain_psu_watchdog', 'value_type': 'integer'},
     'cost_throttle_enabled': {'owner': 'spend_throttle', 'value_type': 'boolean'},
     'cost_throttle_daily_budget_usd': {'owner': 'spend_throttle', 'value_type': 'float'},
     'cost_throttle_monthly_budget_usd': {'owner': 'spend_throttle', 'value_type': 'float'},
@@ -2035,8 +2148,11 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'writer_max_inline_images': {'owner': 'plan_image_markers', 'value_type': 'integer'},
     'image_decision_section_body_chars': {'owner': 'image_decision_agent', 'value_type': 'integer'},
     'pipeline_critic_model': {'owner': 'multi_model_qa', 'value_type': 'model'},
-    'opening_originality_enabled': {'owner': 'multi_model_qa', 'value_type': 'boolean'},
-    'opening_originality_max_similarity': {'owner': 'multi_model_qa', 'value_type': 'float'},
+    'content_originality_enabled': {'owner': 'multi_model_qa', 'value_type': 'boolean'},
+    'content_originality_max_similarity': {'owner': 'multi_model_qa', 'value_type': 'float'},
+    'content_originality_chunk_min_chars': {'owner': 'multi_model_qa', 'value_type': 'integer'},
+    'content_originality_chunk_max_chars': {'owner': 'multi_model_qa', 'value_type': 'integer'},
+    'content_originality_excluded_series': {'owner': 'multi_model_qa', 'value_type': 'string'},
     'video_director_model': {'owner': 'video_director', 'value_type': 'model'},
     'video_director_timeout_seconds': {'owner': 'video_director', 'value_type': 'integer'},
     'video_director_disable_thinking': {'owner': 'video_director', 'value_type': 'boolean'},
@@ -2073,6 +2189,7 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'qa_vision_model': {'owner': 'multi_model_qa', 'value_type': 'model'},
     'qa_preview_vision_model': {'owner': 'multi_model_qa', 'value_type': 'model'},
     'qa_vision_num_predict': {'owner': 'multi_model_qa', 'value_type': 'integer'},
+    'qa_vision_thinking_num_predict': {'owner': 'multi_model_qa', 'value_type': 'integer'},
     'vision_alt_model': {'owner': 'image_service', 'value_type': 'model'},
     'rag_rerank_model': {'owner': 'rag_engine', 'value_type': 'model'},
     'rag_rerank_device': {'owner': 'rag_engine', 'value_type': 'string'},
@@ -2167,6 +2284,12 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'media_redispatch_cap_reset_enabled': {'owner': 'media_reconciliation', 'value_type': 'boolean'},
     'media_redispatch_cap_reset_cooldown_hours': {'owner': 'media_reconciliation', 'value_type': 'integer'},
 
+    # ----- R2 media orphan-reaper (design 2026-07-11) -----
+    'media_orphan_sweep_armed': {'owner': 'media_orphan_sweep', 'value_type': 'boolean'},
+    'media_orphan_sweep_grace_days': {'owner': 'media_orphan_sweep', 'value_type': 'integer'},
+    'media_orphan_sweep_max_deletes_per_run': {'owner': 'media_orphan_sweep', 'value_type': 'integer'},
+    'media_orphan_sweep_prefixes': {'owner': 'media_orphan_sweep', 'value_type': 'string'},
+
     # ----- Content pipeline behaviour -----
     'content_flow_stale_inprogress_minutes': {'owner': 'content_generation_flow', 'value_type': 'integer'},
     'template_runner_use_postgres_checkpointer': {'owner': 'template_runner', 'value_type': 'boolean'},
@@ -2238,13 +2361,14 @@ async def seed_all_defaults(pool: Any) -> int:
                 INSERT INTO app_settings
                     (key, value, category, description, is_secret, is_active, updated_at)
                 VALUES
-                    ($1, $2, 'general',
+                    ($1, $2, $3,
                      'Auto-seeded by services.settings_defaults (#379)',
                      FALSE, TRUE, NOW())
                 ON CONFLICT (key) DO NOTHING
                 """,
                 key,
                 value,
+                resolve_category(key),
             )
             try:
                 # Status looks like "INSERT 0 N"
@@ -2281,6 +2405,22 @@ async def seed_all_defaults(pool: Any) -> int:
                 )
         except Exception:  # silent-ok: lifecycle columns absent (pre-20260618 schema); INSERT pass ran, metadata deferred until migration runs
             pass
+
+        # Category reconcile: converge every row's category onto the resolver's
+        # canonical answer. Converges prod's 698-in-'general' pile on the first
+        # boot and self-heals any future drift (steady-state writes 0 rows).
+        # category is display-only, so overwriting is safe. Single source of
+        # truth: services.settings_categories.resolve_category.
+        cat_rows = await conn.fetch("SELECT key, category FROM app_settings")
+        cat_updates = [
+            (resolve_category(r["key"]), r["key"])
+            for r in cat_rows
+            if r["category"] != resolve_category(r["key"])
+        ]
+        if cat_updates:
+            await conn.executemany(
+                "UPDATE app_settings SET category = $1 WHERE key = $2", cat_updates
+            )
 
     return inserted
 
@@ -2345,7 +2485,7 @@ async def apply_operator_overrides(pool: Any) -> int:
                 """
                 INSERT INTO app_settings
                     (key, value, category, description, is_secret, is_active, updated_at)
-                VALUES ($1, $2, 'general', $3, FALSE, TRUE, NOW())
+                VALUES ($1, $2, $5, $3, FALSE, TRUE, NOW())
                 ON CONFLICT (key) DO UPDATE
                     SET value = EXCLUDED.value, updated_at = NOW()
                     WHERE app_settings.value = $4
@@ -2355,6 +2495,7 @@ async def apply_operator_overrides(pool: Any) -> int:
                 operator_value,
                 _OPERATOR_OVERLAY_DESC,
                 oss_default,
+                resolve_category(key),
             )
             if applied_key is not None:
                 applied += 1

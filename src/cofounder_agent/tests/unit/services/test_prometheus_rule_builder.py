@@ -453,6 +453,18 @@ class TestQaRailFullySkippedRule:
         assert "judge" in desc
         assert "/d/qa-rails" in rule["description"]
 
+    def test_expr_rides_through_worker_restart_gaps(self):
+        """poindexter#839 alert audit: the exporter lives in the worker, and
+        every deploy restart blanks the series for a scrape or two. With a
+        raw-gauge expr those gaps reset the `for:` clock, so on active days
+        (8-45 worker restarts/day observed 2026-06/07) the alert flapped
+        fire→resolve→fire, then sat in `pending` forever from 07-05 onward
+        and never paged while the ragas rail was 100%-skipped. max_over_time
+        holds the last observed ratio across the gap."""
+        rule = rb.DEFAULT_RULES["QaRailFullySkipped"]
+        assert rule["expr"].startswith("max_over_time(")
+        assert "[1h]" in rule["expr"]
+
     @pytest.mark.asyncio
     async def test_rule_renders_with_threshold_substituted(self):
         """build_current with no DB overrides must render the alert into the
@@ -462,7 +474,7 @@ class TestQaRailFullySkippedRule:
         out = await rb.build_current(pool)
         assert "alert: QaRailFullySkipped" in out
         # Threshold placeholder substituted to the default "1".
-        assert "poindexter_qa_rail_skip_ratio >= 1" in out
+        assert "max_over_time(poindexter_qa_rail_skip_ratio[1h]) >= 1" in out
         # No unsubstituted placeholder leaks into the rendered YAML.
         assert "{threshold." not in out.split("QaRailFullySkipped", 1)[1][:400]
 
@@ -474,7 +486,96 @@ class TestQaRailFullySkippedRule:
             {"key": "prometheus.threshold.qa_rail_skip_ratio", "value": "0.9"},
         ])
         out = await rb.build_current(pool)
-        assert "poindexter_qa_rail_skip_ratio >= 0.9" in out
+        assert "max_over_time(poindexter_qa_rail_skip_ratio[1h]) >= 0.9" in out
+
+
+# ---------------------------------------------------------------------------
+# Worker-restart gap bridging — the #2330 follow-up audit
+# ---------------------------------------------------------------------------
+
+
+class TestRestartGapBridging:
+    """Instant-vector rules over worker-exported gauges must bridge deploy-
+    restart scrape holes (glad-labs-stack#2330 follow-up audit).
+
+    Mechanism: every worker deploy restart fails 1-3 scrapes (15s interval),
+    and a failed scrape writes staleness markers for ALL ``worker:8002``
+    series — instant selectors go empty immediately (no 5m grace), resetting
+    any in-flight ``for:`` clock. Measured 2026-07-11: 46 restarts and 138
+    series holes in one day; ``NoPublishedPostsRecently`` logged 4,002
+    pending-minutes across 92 chopped episodes in 14d and never fired once
+    (a ``for: 48h`` rule can complete at most ~7 episodes in that span).
+
+    ``last_over_time`` (not ``max_over_time``) is deliberate for all four
+    rules here: it returns the newest sample in the window, so it bridges
+    *absence* without holding *stale highs* — a genuine recovery (migrations
+    applied on boot, month-rollover spend reset, backfilled embeddings, a
+    fresh publish) propagates with the first post-recovery sample instead of
+    false-firing for up to an hour like a held max would.
+    """
+
+    def test_no_published_posts_bridges_both_operands(self):
+        rule = rb.DEFAULT_RULES["NoPublishedPostsRecently"]
+        expr = rule["expr"]
+        # Both sides of the == carry the bridge: the current read AND the
+        # offset read (a restart hole 24h ago blanks the offset side today).
+        assert expr.count("last_over_time(") == 2
+        assert expr.count("[1h]") == 2
+        assert "offset 24h" in expr
+        # Intent unchanged: still the 24h-growth comparison held for 48h.
+        assert rule["for"] == "48h"
+
+    def test_unapplied_migrations_bridges_with_last_not_max(self):
+        rule = rb.DEFAULT_RULES["UnappliedMigrationsDrift"]
+        assert (
+            "last_over_time(poindexter_unapplied_migrations_count[1h])"
+            in rule["expr"]
+        )
+        # A worker restart re-runs migrations on boot, i.e. the restart IS
+        # the remediation — a held max would keep the alert firing for up
+        # to 1h after the drift was fixed.
+        assert "max_over_time" not in rule["expr"]
+
+    def test_monthly_spend_bridges_with_last_not_max(self):
+        rule = rb.DEFAULT_RULES["MonthlySpendHigh"]
+        assert "last_over_time(poindexter_monthly_spend_usd[1h])" in rule["expr"]
+        # Spend gauges legitimately drop to ~0 at month rollover; a held max
+        # would false-fire for up to 1h into the new month (for: 10m < 1h).
+        assert "max_over_time" not in rule["expr"]
+
+    @pytest.mark.asyncio
+    async def test_bridged_rules_render_with_thresholds_substituted(self):
+        pool = _FakePool([])
+        out = await rb.build_current(pool)
+        assert "last_over_time(poindexter_embeddings_missing_posts[1h]) > 3" in out
+        assert "last_over_time(poindexter_monthly_spend_usd[1h]) > 35.0" in out
+        assert (
+            'last_over_time(poindexter_posts_total{status=\\"published\\"}[1h]'
+            " offset 24h)" in out
+        )
+
+    def test_ratchet_long_for_rules_bridge_or_run_on_independent_exporters(self):
+        """Any rule holding a ``for:`` of 30m+ must either wrap its reads in a
+        ``*_over_time`` window (restart-proof) or source an exporter that does
+        not restart with worker deploys. A raw instant read cannot survive a
+        30m pending window on a box that restarts the worker 8-46x/day."""
+        import re
+
+        # cAdvisor / windows_exporter / nvidia-smi / postgres_exporter run as
+        # independent containers or host services — worker deploys don't
+        # blank their series.
+        independent = {"PoindexterContainerMemoryHigh"}
+        for name, rule in rb.DEFAULT_RULES.items():
+            m = re.fullmatch(r"(\d+)([mh])", str(rule["for"]))
+            assert m, f"{name}: unparseable for: {rule['for']!r}"
+            minutes = int(m.group(1)) * (60 if m.group(2) == "h" else 1)
+            if minutes < 30 or name in independent:
+                continue
+            assert "_over_time(" in rule["expr"], (
+                f"{name} holds for: {rule['for']} on a raw instant read — "
+                "a worker deploy restart resets its pending clock "
+                "(see QaRailFullySkipped / poindexter#839)"
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -525,6 +626,81 @@ class TestWindowsExporterDownStaticRule:
         m = re.match(r"(\d+)m", dur)
         assert m is not None, f"unexpected for duration: {dur!r}"
         assert int(m.group(1)) >= 2
+
+
+# ---------------------------------------------------------------------------
+# PrometheusConfigReloadFailed — static prometheus-alertmanager.yml
+# ---------------------------------------------------------------------------
+
+
+class TestPrometheusConfigReloadFailedStaticRule:
+    """A failing ``/-/reload`` must page. Observed 2026-07-11: the deploy sync
+    replaced ``prometheus.yml`` on the host, the container's single-file bind
+    mount went stale (ENOENT inside the container), and every reload 500'd for
+    ~100 minutes — freshly rendered rule changes sat on disk, unloaded, with
+    no alert anywhere. ``prometheus_config_last_reload_successful`` flips to 0
+    on the first failed attempt and holds until a reload succeeds, so a static
+    rule on it catches every future variant of this failure. Static file (not
+    DB-rendered) on purpose: the failure mode is "rendered rule changes don't
+    take effect", so the alert covering it must not depend on that pipeline."""
+
+    @pytest.fixture
+    def self_monitoring_rules(self) -> list[dict]:
+        import pathlib
+
+        import yaml
+
+        alerts_path = (
+            pathlib.Path(__file__).parents[5]
+            / "infrastructure"
+            / "prometheus"
+            / "alerts"
+            / "prometheus-alertmanager.yml"
+        )
+        doc = yaml.safe_load(alerts_path.read_text())
+        return [rule for group in doc["groups"] for rule in group.get("rules", [])]
+
+    def test_rule_is_present(self, self_monitoring_rules):
+        names = [r.get("alert") for r in self_monitoring_rules]
+        assert "PrometheusConfigReloadFailed" in names
+
+    def test_expr_targets_the_reload_gauge(self, self_monitoring_rules):
+        rule = next(
+            r
+            for r in self_monitoring_rules
+            if r.get("alert") == "PrometheusConfigReloadFailed"
+        )
+        assert rule["expr"].strip() == "prometheus_config_last_reload_successful == 0"
+
+    def test_warning_severity_with_sustained_for(self, self_monitoring_rules):
+        """Warning → Discord (self-healable via container restart, not a 2am
+        page), and a sustained ``for:`` so one transient flaky reload attempt
+        doesn't fire."""
+        import re
+
+        rule = next(
+            r
+            for r in self_monitoring_rules
+            if r.get("alert") == "PrometheusConfigReloadFailed"
+        )
+        assert rule["labels"]["severity"] == "warning"
+        m = re.match(r"(\d+)m", rule.get("for", "0m"))
+        assert m is not None and int(m.group(1)) >= 5
+
+    def test_description_names_the_stale_bind_mount_remediation(
+        self, self_monitoring_rules
+    ):
+        """Every alert carries its remediation path: the known cause is a stale
+        single-file bind mount after the host file is replaced, and the fix is
+        a container restart."""
+        rule = next(
+            r
+            for r in self_monitoring_rules
+            if r.get("alert") == "PrometheusConfigReloadFailed"
+        )
+        desc = rule["annotations"]["description"].lower()
+        assert "bind mount" in desc
+        assert "docker restart poindexter-prometheus" in desc
 
 
 # ---------------------------------------------------------------------------

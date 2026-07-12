@@ -6,12 +6,14 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from plugins.tts_provider import TTSResult
 from services.podcast_service import (
     VOICE_POOL,
     EpisodeResult,
     PodcastService,
     _estimate_duration_from_text,
     _resolve_voice_pool,
+    _select_voice,
     _strip_markdown,
 )
 from services.podcast_service import (
@@ -984,12 +986,12 @@ class TestNarrationSibling:
 
 
 class TestResolveVoicePool:
-    """DB-configurable voice-rotation pool (Plan 7, #689).
+    """DB-configurable voice pool (Plan 7, #689).
 
     Lifts the hardcoded ``VOICE_POOL`` to operator-tunable app_settings
-    (``tts_voice_rotation_enabled`` / ``tts_voice_pool``). Behavior MUST be
-    unchanged when unset — a disabled flag or an empty pool falls back to the
-    module constant, so existing installs rotate exactly as before.
+    (``tts_voice_rotation_enabled`` / ``tts_voice_pool``). This resolves the
+    *pool*; the rotate-vs-pin decision is ``_select_voice``'s job (see
+    ``TestSelectVoice``).
     """
 
     def test_disabled_falls_back_to_constant(self):
@@ -1018,6 +1020,125 @@ class TestResolveVoicePool:
 
     def test_none_site_config_falls_back_to_constant(self):
         assert _resolve_voice_pool(None) == list(VOICE_POOL)
+
+
+class TestSelectVoice:
+    """``_select_voice`` honors ``tts_voice_rotation_enabled`` — rotation is OPT-IN.
+
+    Regression for the flag-that-lied bug: the voice was hash-rotated for every
+    episode regardless of the flag, so ``podcast_tts_voice`` was dead and the
+    podcast (and the video narration that reuses it) rotated unconditionally.
+    """
+
+    def test_rotation_off_pins_the_fixed_voice_for_every_key(self):
+        # Flag false → the single ``podcast_tts_voice`` for every rotation key.
+        sc = SiteConfig(initial_config={
+            "tts_voice_rotation_enabled": "false",
+            "podcast_tts_voice": "bf_isabella",
+        })
+        picks = {_select_voice(sc, key) for key in ("post-1", "post-2", "post-3", "zzz")}
+        assert picks == {"bf_isabella"}  # no rotation — one voice, always
+
+    def test_rotation_is_off_by_default(self):
+        # No flag at all → rotation is opt-in, so still one fixed voice.
+        sc = SiteConfig(initial_config={"podcast_tts_voice": "am_michael"})
+        picks = {_select_voice(sc, k) for k in ("a", "b", "c", "d", "e")}
+        assert picks == {"am_michael"}
+
+    def test_rotation_off_defaults_to_pool_head_when_voice_unset(self):
+        sc = SiteConfig(initial_config={"tts_voice_rotation_enabled": "false"})
+        assert _select_voice(sc, "anything") == VOICE_POOL[0]
+
+    def test_rotation_on_actually_rotates_across_the_pool(self):
+        sc = SiteConfig(initial_config={"tts_voice_rotation_enabled": "true"})
+        picks = {_select_voice(sc, f"post-{i}") for i in range(50)}
+        assert len(picks) > 1              # it really rotates
+        assert picks <= set(VOICE_POOL)    # ...within the pool
+
+    def test_rotation_on_is_deterministic_per_key(self):
+        sc = SiteConfig(initial_config={"tts_voice_rotation_enabled": "true"})
+        assert _select_voice(sc, "post-1") == _select_voice(sc, "post-1")
+
+
+class TestGenerateWithVoiceEngineDispatch:
+    """``_generate_with_voice`` routes on ``podcast_tts_engine`` (Phase 2 cutover).
+
+    Default/empty stays on the existing Speaches path (regression guard);
+    ``chatterbox`` delegates to ``ChatterboxTTSProvider`` with settings pulled
+    from ``plugin.tts_provider.chatterbox.*``.
+    """
+
+    @pytest.mark.asyncio
+    async def test_default_engine_still_uses_speaches_path(self, tmp_path):
+        sc = SiteConfig(initial_config={})  # podcast_tts_engine unset
+
+        async def _fake_synthesize_speech(text, *, site_config, output_path, voice):
+            Path(output_path).write_bytes(b"KOKORO BYTES")
+            return b"KOKORO BYTES"
+
+        svc = PodcastService(output_dir=tmp_path, site_config=sc)
+        with patch(
+            "services.tts_service.synthesize_speech",
+            new=AsyncMock(side_effect=_fake_synthesize_speech),
+        ) as speaches_mock, patch(
+            "services.tts_providers.chatterbox.ChatterboxTTSProvider.synthesize",
+        ) as chatterbox_mock:
+            out = tmp_path / "ep.mp3"
+            result = await svc._generate_with_voice("hello world", "bf_emma", out)
+        speaches_mock.assert_awaited_once()
+        chatterbox_mock.assert_not_called()
+        assert result.success
+        assert out.read_bytes() == b"KOKORO BYTES"
+
+    @pytest.mark.asyncio
+    async def test_chatterbox_engine_delegates_to_chatterbox_provider(self, tmp_path):
+        sc = SiteConfig(initial_config={
+            "podcast_tts_engine": "chatterbox",
+            "plugin.tts_provider.chatterbox.base_url": "http://chatterbox:8000/v1",
+            "plugin.tts_provider.chatterbox.exaggeration": "0.6",
+            "plugin.tts_provider.chatterbox.cfg_weight": "0.4",
+            "plugin.tts_provider.chatterbox.audio_prompt_path": "/app/voices/podcast-voice.wav",
+        })
+        svc = PodcastService(output_dir=tmp_path, site_config=sc)
+        out = tmp_path / "ep.mp3"
+
+        async def _fake_synthesize(self, text, output_path, *, voice=None, config=None):
+            output_path.write_bytes(b"CHATTERBOX BYTES")
+            return TTSResult(
+                audio_path=output_path, duration_seconds=42,
+                voice=voice or "default", file_size_bytes=17,
+                metadata={"engine": "chatterbox"},
+            )
+
+        with patch(
+            "services.tts_providers.chatterbox.ChatterboxTTSProvider.synthesize",
+            new=_fake_synthesize,
+        ), patch(
+            "services.tts_service.synthesize_speech", new=AsyncMock()
+        ) as speaches_mock:
+            result = await svc._generate_with_voice("hello world", "bf_emma", out)
+
+        speaches_mock.assert_not_called()
+        assert result.success
+        assert result.file_path == str(out)
+        assert result.duration_seconds == 42
+        assert out.read_bytes() == b"CHATTERBOX BYTES"
+
+    @pytest.mark.asyncio
+    async def test_chatterbox_provider_failure_surfaces_as_error_result(self, tmp_path):
+        """A raised provider error becomes EpisodeResult(success=False), never
+        an unhandled exception — matches the Speaches path's failure contract."""
+        sc = SiteConfig(initial_config={"podcast_tts_engine": "chatterbox"})
+        svc = PodcastService(output_dir=tmp_path, site_config=sc)
+        with patch(
+            "services.tts_providers.chatterbox.ChatterboxTTSProvider.synthesize",
+            new=AsyncMock(side_effect=RuntimeError("sidecar down")),
+        ):
+            result = await svc._generate_with_voice(
+                "hello world", "bf_emma", tmp_path / "ep.mp3",
+            )
+        assert not result.success
+        assert "sidecar down" in (result.error or "")
 
 
 class TestScaffoldDumpGuard:

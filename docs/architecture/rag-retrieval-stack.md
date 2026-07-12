@@ -34,6 +34,30 @@ Routing into Path B happens transparently at
   has no writer-filter parameter today; writer-filtered queries
   always run Path A)
 
+**Embed endpoint (standalone caller).** `MemoryClient` has no `SiteConfig`,
+so `_search_via_rag_engine` reads `local_llm_api_url` from the pool
+(`_rag_embed_base_url`) and passes it to `get_rag_retriever` as
+`embed_base_url`. Without it the retriever's no-`site_config` branch defaults
+the query-embedder to `http://localhost:11434`, which inside the worker
+container has no Ollama (it runs on `host.docker.internal:11434`) — so every
+embed fails. That mis-pointed endpoint once stayed hidden (≈1 RAG injection in
+27 runs) because the retriever **swallowed** the embed `ConnectionError` and
+returned an _empty_ result — indistinguishable from "no similar posts", so it
+never tripped the loud Path-A fallback below.
+
+**As of 2026-07-11 the retriever RAISES on an embed failure instead** (after
+exhausting the retry budget). A failed query-embedding is a rail _failure_, not
+an empty corpus, so it propagates out of `_aretrieve` to `MemoryClient.search`,
+trips all three surfaces below, **and** degrades to Path A — whose embed runs
+through the independently-configured dispatcher and often still succeeds,
+recovering real hits even while Path B's endpoint is mis-pointed (exactly the
+#2303 shape). A genuinely empty corpus stays quiet: the embed succeeds, the
+pgvector query runs, and zero matching rows return an empty result without
+raising. (The retriever's _pgvector-query_ failure is a deliberately separate
+path that still returns empty rather than raising: Path A shares the same DB
+pool, so a raise there couldn't unlock any recovery the way a diverging embed
+endpoint can.)
+
 If `get_rag_retriever` raises for any reason — llama-index not
 installed, embedding model not pulled, query embedding fails —
 `MemoryClient.search` catches the exception and falls back to
@@ -78,6 +102,32 @@ All three wrappers come from `services/rag_engine.py` —
 lazy-build the relevant LlamaIndex `BaseRetriever` subclasses so
 the module imports cleanly without llama-index installed.
 
+#### Rerank scores are logits — normalized only for display
+
+The cross-encoder rerank wrapper re-scores candidates with raw relevance
+**logits** (`cross-encoder/ms-marco-MiniLM-L-6-v2`), not cosines. Live samples
+span roughly **+6 … −10**, so `NodeWithScore.score` — and therefore
+`MemoryHit.similarity` on the rerank path — is routinely negative. That is
+correct for _ordering_ (higher = more relevant) but wrong to render verbatim: a
+writer-prompt line reading `[similarity: -7.86]` is nonsense to a human or LLM.
+
+`MemoryClient._search_via_rag_engine` therefore attaches a **display-only**
+`MemoryHit.display_similarity` — the logistic sigmoid of the logit (0-1,
+monotonic, so it preserves rerank order) — but _only on the rerank path_. It
+stays `None` on the cosine + legacy paths, where `.similarity` is already a 0-1
+cosine. Surfaces that render a number to a human/LLM (today:
+`services/research_context.py::build_rag_context`'s internal-linking block) show
+`display_similarity` when present, else fall back to `.similarity`. The
+transform is `poindexter/memory/client.py::_rerank_logit_to_similarity`.
+
+Crucially, `.similarity` itself is **left as the raw logit**. Normalizing it at
+the source would silently change behavior for _threshold_ consumers, because a
+fixed cutoff selects a different set in logit-space vs probability-space — e.g.
+`services/topic_dedup_guard.py` re-checks `best.similarity >= 0.75`. (That
+re-check compares a rerank logit to a cosine threshold and is a separate
+pre-existing bug; the display normalization deliberately does not touch
+`.similarity`, so it neither fixes nor worsens that consumer.)
+
 ### Why this is wired through MemoryClient, not the writer stage
 
 #329 sub-issue 4's original framing pointed at
@@ -118,8 +168,9 @@ topic are the same _sibling_ posts restating the same opening, and the writer
 self-echo** failure — the 2026-06 "VRAM is the only currency" cluster where
 four published posts opened near-identically, each echoing the last. Every
 per-post QA rail scores a draft in isolation, so nothing catches it;
-`qa.opening_originality` flags it advisorily post-hoc, and this is the
-retrieval-side root fix.
+`qa.content_originality` flags it advisorily post-hoc (whole-post chunked scan,
+so a self-echo anywhere in the body — not just the opening — is caught), and
+this is the retrieval-side root fix.
 
 `_embed_and_fetch_snippets` now selects a **diverse** grounding set from an
 oversampled candidate pool rather than taking the raw top-N:
