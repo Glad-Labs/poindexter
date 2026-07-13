@@ -192,6 +192,17 @@ DEFAULTS: dict[str, str] = {
     'auto_embed_watch_max_retries': '2',
     'auto_embed_watch_retry_delay_seconds': '120',
 
+    # brain branch_drift_probe — minimum commits-behind before prod-is-behind
+    # PAGES. A continuously-deploying prod sits perpetually 1-2 commits behind
+    # origin/main (auto-deploy trails merges by minutes); that transient lag is
+    # healthy steady state, not drift, and each deploy churned the per-head
+    # fingerprint so it never deduped (#2295: 69 alerts/7d, 57 just "1 behind").
+    # Below this the probe logs the lag but never pages; a genuinely stuck prod
+    # accrues a bigger backlog fast (main advances several times/day). The other
+    # branch_drift_* keys seed via baseline.seeds.sql; this go-forward key seeds
+    # here (the code default in brain/branch_drift_probe.py is the backstop).
+    'branch_drift_min_commits_behind': '3',
+
     # Postiz queue-wedge watch (brain/postiz_queue_watch.py) — detects posts
     # stuck in QUEUE/ERROR past their publishDate via the Postiz API (the
     # Temporal-restart wedge: our social_post_drafts rows read 'posted' but
@@ -361,6 +372,37 @@ DEFAULTS: dict[str, str] = {
     # at-or-above the ratio still ship and still emit the partial_render
     # finding. '0' disables the gate (every partial ships, prior behaviour).
     'video_render_min_shot_ratio': '0.5',
+    # Render-GPU VRAM preflight (2026-07-12 desktop-lockup fix). The Wan render
+    # loads ~24 GB onto pipeline_gpu_index (the RTX 5090 that also drives the
+    # desktop). dispatch_media_pipeline defers the whole cycle unless the card
+    # has at least media_render_min_free_vram_gb free — so a render can never
+    # oversubscribe the 32 GB card and spill WDDM into system RAM (freezing the
+    # desktop). Fail-closed: an unreadable Prometheus VRAM reading defers too.
+    # Read in services/media_infra_health.py::check_media_infra_health via
+    # services/render_vram.py::render_gpu_free_vram_gb.
+    'media_render_vram_gate_enabled': 'true',
+    'media_render_min_free_vram_gb': '25',
+    # VRAM reclaim (PR 2, 2026-07-12): when the gate fails specifically on
+    # VRAM (not a wan/image-gen/DNS outage), dispatch_media_pipeline attempts
+    # ONE bounded reclaim — evict Ollama + hard-unload image-gen (exits its
+    # process so the CUDA context actually returns; empty_cache() alone
+    # doesn't under WSL2) — then re-probes once before deferring. Settle
+    # gives the freed VRAM time to actually show up in the next Prometheus
+    # scrape before the re-probe reads it.
+    'media_render_reclaim_enabled': 'true',
+    'media_render_reclaim_settle_seconds': '8',
+    # Idle-only host-side WSL/Docker GPU reset (PR 2, 2026-07-12). Read by
+    # scripts/idle_wsl_gpu_reset_check.py (invoked by the host-side
+    # scripts/idle-wsl-gpu-reset.ps1 Scheduled Task) to clear the ~8.6 GB of
+    # stale vmwp/vmmemWSL GPU retention that survives any container restart —
+    # only wsl --shutdown + a Docker Desktop restart returns it. Default OFF:
+    # this bounces the whole Docker stack, so it stays opt-in until a
+    # supervised live run confirms the stack self-heals cleanly.
+    'idle_wsl_reset_enabled': 'false',
+    'idle_wsl_reset_min_idle_minutes': '20',
+    'idle_wsl_reset_trigger_free_vram_gb': '22',
+    'idle_wsl_reset_cooldown_hours': '6',
+    'idle_wsl_reset_inflight_grace_minutes': '15',
     # Caption ASR engine for media.transcribe_narration. Default 'speaches'
     # reuses the already-running Speaches faster-whisper sidecar (narration TTS /
     # voice STT) instead of a second whisper.cpp install. The prior default,
@@ -941,6 +983,12 @@ DEFAULTS: dict[str, str] = {
     # affiliate_link_clicks every 5 min (mirrors sync_cloudflare_analytics).
     'plugin.job.sync_affiliate_clicks.enabled': 'true',
     'plugin.job.sync_affiliate_clicks.interval_seconds': '300',
+    # Model pin for the CSV-import keyword/display-text derivation
+    # (task.affiliate_derive_keywords). why: empty -> structured_extraction_model
+    # (a JSON-reliable instruct model). Local by default.
+    'affiliate_import_llm_model': '',
+    # why: per-row timeout for the derivation call (keep short — one row at a time).
+    'affiliate_import_llm_timeout_seconds': '60',
     # Citation reconciliation + advisory unlinked-attribution rail (#765).
     # why: deterministic repair that re-links named sources the writer dropped
     # the URL for, matched against the research corpus by domain handle — free,
@@ -1052,11 +1100,12 @@ DEFAULTS: dict[str, str] = {
     # (image-gen / FLUX / Z-Image `/generate`) to render one image. Must cover a
     # COLD model load: the image-gen server unloads after 60s idle (so Ollama can
     # use the GPU) and is re-evicted on every Ollama call, so most renders pay
-    # the reload. Measured cold-load for Z-Image-Turbo (6B) is ~133s + render;
-    # 90s was too tight and silently fell back to Pexels / failed the shot.
-    # 240 gives headroom while still bounding a genuinely hung GPU server.
-    # Wired into the featured + inline + video render calls. #image-zimage-and-variety.
-    'image_render_timeout_seconds': '240',
+    # the reload. Measured cold-load for Z-Image-Turbo (6B) is ~133s + render.
+    # 300 gives headroom for the OCR gate's worst case (cold load + up to
+    # image_ocr_gate_max_attempts renders, each a few seconds) while still
+    # bounding a genuinely hung GPU server. Wired into the featured + inline +
+    # video render calls. #image-zimage-and-variety.
+    'image_render_timeout_seconds': '300',
     # LLM params for the image-PROMPT generation step — the small model that
     # writes the image-gen prompt from the topic + chosen style (NOT the image
     # render itself). Externalised so prompt creativity / length / patience are
@@ -1064,6 +1113,21 @@ DEFAULTS: dict[str, str] = {
     'image_prompt_temperature': '0.8',
     'image_prompt_max_tokens': '150',
     'image_prompt_timeout_seconds': '90',
+    # OCR text-leakage gate (2026-07-13): scripts/image-gen-server.py OCR-scans
+    # every /generate render and retries with a fresh seed when leaked text
+    # exceeds max_chars, keeping the best-scoring attempt. Deterministic
+    # check-and-retry, not a model swap — guidance-distilled models (Z-Image)
+    # ignore negative_prompt entirely, and the 2026-07 bake-off
+    # (glad-labs-stack#2386) showed a positive-prompt "textless" clause alone
+    # doesn't fix it (z_image_turbo still averaged 25.33 leaked chars/image
+    # with that clause applied). max_chars=6 sits comfortably above the noise
+    # floor of a stray 1-2 char OCR misread on non-text imagery but well below
+    # a genuinely mangled label. Read directly by image-gen-server.py via
+    # asyncpg (it has no SiteConfig), refreshed every ~60s + on POST /reload.
+    'image_ocr_gate_enabled': 'true',
+    'image_ocr_gate_max_chars': '6',
+    'image_ocr_gate_max_attempts': '3',
+    'image_ocr_gate_min_confidence': '0.3',
 
     # ----- Video / podcast / TTS -----
     'audio_gen_engine': '',
@@ -1311,6 +1375,26 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
 
     # ----- Devto / external publishing -----
     'devto_api_base': 'https://dev.to/api',
+    # Selective syndication (spec 2026-07-12, repointed to content-type
+    # 2026-07-13): only posts whose CONTENT-TYPE is in this CSV allowlist AND
+    # whose quality_score >= the floor cross-post to Dev.to. Content-types come
+    # from post_content_types (ClassifyContentTypesJob). OSS default is empty =
+    # syndicate nothing (opt-in); operators set their allowlist via
+    # `poindexter settings set` / the operator overlay (e.g. ai-ml,founder-meta).
+    'devto_syndicate_content_types': '',
+    'devto_syndicate_min_quality': '80',
+    # ----- Content-type classification (spec 2026-07-13) -----
+    # An additive, multi-label content-type axis populated by
+    # ClassifyContentTypesJob into the post_content_types table. The classifier
+    # emits ONLY labels from this set (anything else the model returns is
+    # dropped). Every taxonomy is a DB setting (feedback_db_first_config).
+    'content_type_labels': 'ai-ml,pc-hardware,gaming,software-engineering,founder-meta',
+    # Model pin for the classifier. Empty → falls back to the shared
+    # structured_extraction_model (JSON output must not use a reasoner —
+    # feedback_reasoning_models_empty_json).
+    'content_type_classifier_model': '',
+    # Master switch for the classifier job.
+    'classify_content_types_enabled': 'true',
     # (mastodon_instance_url removed 2026-06-29 — the legacy direct Mastodon
     #  adapter is retired; Mastodon-via-Postiz uses postiz_integration_id_mastodon.)
 
@@ -1514,6 +1598,25 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     # finding (most jobs) or directly notifies the operator (alert-delivery
     # jobs). Master switch; default on so failures are never silently swallowed.
     'scheduler_alert_on_job_failure': 'true',
+    # Consecutive failed ticks before an alert-delivery ("circular-safe") job
+    # fires its direct critical page ("exhaust before paging", #831). A lone
+    # failure on these jobs is usually a transient deploy race that the next
+    # tick clears (e.g. render_alertmanager_config's single-file bind mount
+    # briefly orphaned by an inode-replacing `git reset`); the last-good config
+    # stays live meanwhile. 2 = ride out one transient tick, still page on a
+    # genuinely persistent failure ~one interval later. 1 restores immediate
+    # paging. Only affects the three jobs in scheduler._CIRCULAR_SAFE_JOBS.
+    'scheduler_circular_job_page_threshold': '2',
+
+    # ----- Scheduler job-metrics sink (Glad-Labs/poindexter#853) -----
+    # Persist every metrics-emitting job fire as an audit_log 'job_run' row
+    # (source=job_name, severity=info, details={ok, changes_made, duration_ms,
+    # metrics}) so a Grafana panel can read a job's custom JobResult.metrics via
+    # the Postgres datasource. Metric-less fires are skipped (job_run_state +
+    # failure escalation already cover them). Master switch; default on. Turn
+    # off to cut audit_log volume if the 'job_run' rows ever grow too large
+    # (they inherit audit_log's existing summarize_to_table retention).
+    'scheduler_job_metrics_capture_enabled': 'true',
 
     # ----- Findings daily digest (job findings_daily_digest, #549) -----
     # Once-a-day Discord rollup of audit_log findings (by kind + delivery
@@ -1770,8 +1873,10 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     # validated as SQL identifiers; a feed with zero rows is not assessed.
     # The corsair_csv sensor feed (iCUE PSU wall-power, #868) is a filtered
     # feed here — its dedicated corsair_feed_probe was retired 2026-07-02.
-    # 120m threshold: the tap ingests hourly with up to ~60-90 min batch
-    # lag, so anything under ~2h is import lag, not a dead sampler.
+    # 30m threshold: IngestCorsairCsvJob re-ingests this local feed every 5m
+    # (iCUE rewrites the CSV every 30s), so it stays ~5-10m fresh and 30m
+    # pages on a dead sampler while clearing a missed tick / short worker
+    # blip. Was 120m when corsair only rode the hourly RunTapsJob.
     'data_freshness_probe_enabled': 'true',
     'data_freshness_feeds': (
         '[{"name": "cost_logs", "table": "cost_logs", "column": "created_at",'
@@ -1783,7 +1888,7 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
         ' {"name": "page_views", "table": "page_views", "column": "created_at",'
         ' "threshold_minutes": 2880},'
         ' {"name": "corsair_csv", "table": "sensor_samples",'
-        ' "column": "sampled_at", "threshold_minutes": 120,'
+        ' "column": "sampled_at", "threshold_minutes": 30,'
         ' "filter_column": "source", "filter_value": "corsair_csv"}]'
     ),
 
@@ -1978,6 +2083,23 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     # before the probe is willing to try one more restart. Bounds the churn
     # without disabling recovery forever.
     'docker_port_forward_alert_only_backoff_minutes': '60',
+    # 2026-07-13 follow-up — SCRAM-corruption auth tier. The SSLRequest check
+    # above (probe_type=postgres) is a single round trip and cannot see a
+    # host-port proxy that passes short exchanges cleanly but corrupts the
+    # longer, multi-round-trip SCRAM auth handshake — a real client gets a
+    # genuine InvalidPasswordError even though the configured password is
+    # correct and unchanged. Confirmed live 2026-07-13: postgres-local/5433
+    # sat wedged with zero recovery rows while every HTTP-type watched port
+    # around it auto-recovered. Once the SSLRequest tier reports healthy for
+    # a postgres entry, this second tier attempts one real asyncpg.connect()
+    # against the external host-published port; only InvalidPasswordError
+    # escalates (alert-only, same as every other DB wedge signature — never
+    # restart). Independently toggleable from the base probe.
+    'docker_port_forward_pg_auth_check_enabled': 'true',
+    # Timeout (seconds) for the real-auth connection attempt. Slightly above
+    # docker_port_forward_probe_timeout_seconds because a real auth handshake
+    # is multiple round trips, not one.
+    'docker_port_forward_pg_auth_timeout_seconds': '5',
 
     # ----- API rate limits (slowapi — poindexter#748) -----
     # slowapi limit strings: "<count>/<period>" e.g. "5/minute", "100/hour".

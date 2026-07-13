@@ -535,6 +535,7 @@ def get_modules() -> list[Any]:
 # ---------------------------------------------------------------------------
 
 
+@cache
 def get_core_samples() -> dict[str, list[Any]]:
     """Discover sample plugins shipped under ``plugins.samples.*``.
 
@@ -545,6 +546,19 @@ def get_core_samples() -> dict[str, list[Any]]:
 
     Import failures are logged + skipped per the same policy as
     ``_load_group()``.
+
+    ``@cache`` (poindexter#851): this runs the full ~40-entry ``_SAMPLES``
+    list plus a directory walk (``_scan_intree_modules``) on every call,
+    regardless of which single ``group_key`` the caller wants. Every
+    embed goes through ``dispatch_embed`` → ``get_provider`` →
+    ``get_all_llm_providers`` → here, so an uncached version reran the
+    whole list once per *document* — on a large tap backlog that's
+    thousands of full rescans, each re-attempting (and re-failing, in
+    slimmer sidecar images) every entry, which CPU-storms the caller.
+    Callers only ever read the returned dict (``.get()`` / iteration /
+    ``list()``-copy), never mutate it in place, so sharing one cached
+    instance for the process lifetime is safe. Invalidated alongside
+    ``_cached`` by :func:`clear_registry_cache`.
     """
     samples: dict[str, list[Any]] = {k: [] for k in ENTRY_POINT_GROUPS}
 
@@ -692,6 +706,7 @@ def get_core_samples() -> dict[str, list[Any]]:
             "MediaOrphanSweepJob",
         ),
         ("jobs", "services.jobs.crosspost_to_devto", "CrosspostToDevtoJob"),
+        ("jobs", "services.jobs.classify_content_types", "ClassifyContentTypesJob"),
         ("jobs", "services.jobs.retry_failed_social_drafts", "RetryFailedSocialDraftsJob"),
         (
             "jobs",
@@ -799,6 +814,15 @@ def get_core_samples() -> dict[str, list[Any]]:
         # hackernews tap's "every 1 hour" floor); RunRetentionJob fires
         # every 6 hours (retention is a sweep-everything operation).
         ("jobs", "services.jobs.run_taps", "RunTapsJob"),
+        # The local iCUE sensor feed (corsair_csv) needs a faster cadence than
+        # the hourly RunTapsJob: iCUE rewrites the CSV every 30s, so hourly
+        # ingest leaves sensor_samples up to ~60m stale even when healthy —
+        # which forced the data_freshness_probe corsair threshold to 120m.
+        # This scoped job re-ingests corsair_csv every 5m (run_all(only_names))
+        # so the feed stays ~5-10m fresh and the threshold can drop to 30m.
+        # Other taps stay on the hourly walk; the corsair handler is idempotent
+        # so the two paths don't collide.
+        ("jobs", "services.jobs.ingest_corsair_csv", "IngestCorsairCsvJob"),
         ("jobs", "services.jobs.run_retention", "RunRetentionJob"),
         # Memory + embedding hygiene — registered 2026-05-09 after the
         # deletion-candidates audit found these had pyproject.toml
@@ -951,3 +975,4 @@ def clear_registry_cache() -> None:
     and container restarts pick up newly-installed plugins.
     """
     _cached.cache_clear()
+    get_core_samples.cache_clear()

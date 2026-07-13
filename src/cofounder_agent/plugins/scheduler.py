@@ -160,6 +160,11 @@ class PluginScheduler:
         # Per-job last-failure-notify timestamps for the direct-notify
         # (circular-safe) escalation path's cooldown. See _escalate_job_failure.
         self._last_failure_notify: dict[str, datetime] = {}
+        # Per-job consecutive-failure streak for the circular-safe direct-page
+        # path's "exhaust before paging" tolerance (#831). Reset to 0 on any
+        # successful tick (see _reset_circular_failure_streak); a page fires
+        # only once the streak reaches scheduler_circular_job_page_threshold.
+        self._consecutive_circular_failures: dict[str, int] = {}
 
     @staticmethod
     def _heartbeat_interval_seconds(cfg: dict) -> float:
@@ -254,19 +259,23 @@ class PluginScheduler:
             if self._site_config is not None and "_site_config" not in live_cfg.config:
                 live_cfg.config["_site_config"] = self._site_config
             try:
+                _started = _time.perf_counter()
                 result = await PluginScheduler._invoke_job_with_activity(
                     pool=self._pool, job=job, cfg=live_cfg.config,
                 )
+                _duration_ms = int((_time.perf_counter() - _started) * 1000)
                 logger.info(
                     "scheduler: job %r ran ok=%s detail=%r changes=%d",
                     job.name, result.ok, result.detail, result.changes_made,
                 )
                 if bool(result.ok):
                     self._jobs_succeeded += 1
+                    self._reset_circular_failure_streak(job.name)
                 else:
                     self._jobs_failed += 1
                     await self._escalate_job_failure(job.name, result.detail or "ok=False")
                 await self._record_last_run(job.name, ok=bool(result.ok))
+                await self._capture_job_metrics(job.name, result, _duration_ms)
             except Exception as e:
                 logger.exception("scheduler: job %r raised: %s", job.name, e)
                 self._jobs_failed += 1
@@ -397,6 +406,20 @@ class PluginScheduler:
             logger.debug(
                 "scheduler: last-run lookup failed for %r: %s", job_name, e
             )
+            from utils.findings import emit_finding
+
+            emit_finding(
+                source="scheduler",
+                kind="scheduler_last_run_lookup_failed",
+                title=f"Last-run lookup failed for job {job_name!r}",
+                body=(
+                    f"_persisted_last_run_epoch: {e}. Treated as 'never "
+                    "run' — this job's first-fire timing resets to the "
+                    "staggered startup delay instead of anchoring off its "
+                    "actual last run, even though it has run before."
+                ),
+                dedup_key="scheduler_last_run_lookup_failed",
+            )
             return None
 
     async def register_all(self, jobs: list[Any]) -> list[str]:
@@ -480,7 +503,11 @@ class PluginScheduler:
           cooldown needed here).
         - Jobs that ARE the alert-delivery path (``_CIRCULAR_SAFE_JOBS``) can't
           route their own failure through findings, so they escalate via a
-          direct ``notify_operator`` (critical) with a per-job cooldown.
+          direct ``notify_operator`` (critical) with a per-job cooldown — but
+          only after ``scheduler_circular_job_page_threshold`` (default 2)
+          *consecutive* failed ticks, so a transient deploy race self-heals
+          without paging ("exhaust before paging", #831). A successful tick
+          resets the streak (``_reset_circular_failure_streak``).
 
         DB-configurable master switch ``scheduler_alert_on_job_failure``
         (default on). Best-effort: never raises into the scheduler loop.
@@ -495,6 +522,35 @@ class PluginScheduler:
                 return
 
             if job_name in _CIRCULAR_SAFE_JOBS:
+                # "Exhaust before paging" (#831). A single failed tick on an
+                # alerting-infra job is usually a transient deploy race — e.g.
+                # render_alertmanager_config's single-file bind mount briefly
+                # orphaned by an inode-replacing `git reset --hard`, which the
+                # next tick (after the worker restart re-resolves the mount)
+                # clears on its own. Require the failure to persist across
+                # `threshold` consecutive ticks before the direct critical page
+                # fires. The last-good rendered config stays live throughout the
+                # window, so delaying detection by a tick is safe; a genuinely
+                # persistent failure still pages ~one interval later.
+                threshold = 2
+                if self._site_config is not None:
+                    threshold = max(
+                        1,
+                        self._site_config.get_int(
+                            "scheduler_circular_job_page_threshold", 2
+                        ),
+                    )
+                streak = self._consecutive_circular_failures.get(job_name, 0) + 1
+                self._consecutive_circular_failures[job_name] = streak
+                if streak < threshold:
+                    logger.warning(
+                        "scheduler: circular-safe job %r failed (%d/%d "
+                        "consecutive) — holding critical page, awaiting next "
+                        "tick: %s",
+                        job_name, streak, threshold, detail[:200],
+                    )
+                    return
+
                 now = datetime.now(timezone.utc)
                 last = self._last_failure_notify.get(job_name)
                 if last is not None and (
@@ -505,7 +561,8 @@ class PluginScheduler:
                 from services.integrations.operator_notify import notify_operator
                 await notify_operator(
                     f"🔴 Alerting-infra job '{job_name}' FAILED — the alert "
-                    f"delivery path itself is degraded: {detail[:300]}",
+                    f"delivery path itself is degraded ({streak} consecutive "
+                    f"failed ticks): {detail[:300]}",
                     critical=True,
                 )
             else:
@@ -523,6 +580,18 @@ class PluginScheduler:
                 "scheduler: failed to escalate job-failure for %r: %s",
                 job_name, e,
             )
+
+    def _reset_circular_failure_streak(self, job_name: str) -> None:
+        """Clear a circular-safe job's consecutive-failure streak after success.
+
+        The other half of the "exhaust before paging" tolerance (#831): a page
+        fires only after N *consecutive* failed ticks, so any successful tick
+        must reset the streak — otherwise lone transient failures spread across
+        unrelated deploys would eventually accumulate to the threshold and page
+        on a job that is actually healthy. Cheap no-op for non-circular jobs
+        (they never populate the dict).
+        """
+        self._consecutive_circular_failures.pop(job_name, None)
 
     async def _record_last_run(self, name: str, ok: bool) -> None:
         """Stamp ``job_run_state`` with this job's last-run time + status.
@@ -554,4 +623,56 @@ class PluginScheduler:
         except Exception as e:
             logger.warning(
                 "scheduler: last-run telemetry write failed for %r: %s", name, e
+            )
+
+    async def _capture_job_metrics(
+        self, job_name: str, result: Any, duration_ms: int
+    ) -> None:
+        """Persist a metrics-emitting job fire as an ``audit_log`` ``job_run``
+        row so a Grafana panel can read its custom ``JobResult.metrics`` via the
+        Postgres datasource (Glad-Labs/poindexter#853).
+
+        The scheduler consumes every job's ``JobResult`` but historically only
+        logged ``ok``/``detail``/``changes_made`` and UPSERTed ``job_run_state``;
+        ``result.metrics`` was discarded, so no job's custom metrics reached a
+        dashboard. This generic sink closes that gap for the whole job fleet.
+
+        Only *metrics-emitting* fires are recorded — a metric-less job already
+        has its last-run in ``job_run_state`` and its failures escalated by
+        ``_escalate_job_failure``, so writing those fires would only bloat the
+        canonical audit trail. The gate is on ``result.metrics`` alone, so an
+        ``ok=False`` fire that still produced telemetry is captured.
+
+        ``severity='info'`` keeps these rows below the ``findings_alert_router``
+        waterline (it consumes only warn/critical), so telemetry never pages —
+        job *failures* are escalated separately by ``_escalate_job_failure``.
+        Job-emitted keys are namespaced under ``details.metrics`` so they can't
+        shadow the ``ok``/``changes_made``/``duration_ms`` envelope fields.
+
+        Gated by ``scheduler_job_metrics_capture_enabled`` (default on),
+        mirroring ``atom_runs_capture_enabled``. Best-effort: never raises into
+        the scheduler loop (same discipline as ``_record_last_run``).
+        """
+        metrics = getattr(result, "metrics", None) or {}
+        if not metrics:
+            return
+        if self._site_config is not None and not self._site_config.get_bool(
+            "scheduler_job_metrics_capture_enabled", True
+        ):
+            return
+        try:
+            from services.audit_log import AuditLogger
+
+            details = {
+                "ok": bool(result.ok),
+                "changes_made": int(getattr(result, "changes_made", 0) or 0),
+                "duration_ms": int(duration_ms),
+                "metrics": dict(metrics),
+            }
+            await AuditLogger(self._pool).log(
+                "job_run", job_name, details, severity="info"
+            )
+        except Exception as e:  # noqa: BLE001 — telemetry must never crash the loop
+            logger.warning(
+                "scheduler: job-metrics capture failed for %r: %s", job_name, e
             )

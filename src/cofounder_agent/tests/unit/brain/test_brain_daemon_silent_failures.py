@@ -205,3 +205,57 @@ class TestSendDiscordFailureCapturesTraceback:
             "send_discord failure must log WITH exc_info so the traceback is "
             "captured (poindexter#711 item 3) — a bare message is undiagnosable"
         )
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+class TestNotifyEnvHydrationVisibility:
+    """A failed per-key secret read during notify-env hydration must be visible
+    at WARNING — the brain tree can't emit_finding, so warning is the bar."""
+
+    async def test_hydrate_skip_logs_warning_on_read_failure(self, caplog, monkeypatch):
+        async def _boom(pool, key, default=""):
+            raise RuntimeError("secret backend down")
+
+        # The function does `from brain.secret_reader import read_app_setting`
+        # at call time, so patching the module attribute intercepts it.
+        monkeypatch.setattr("brain.secret_reader.read_app_setting", _boom)
+
+        with caplog.at_level(logging.WARNING, logger=_LOGGER):
+            # object() is a truthy sentinel pool; read_app_setting is stubbed.
+            await bd._hydrate_notify_env_from_settings(pool=object())
+
+        skips = [
+            r for r in caplog.records
+            if r.levelno == logging.WARNING
+            and "notify-env hydrate skipped" in r.getMessage()
+        ]
+        assert skips, "a failed per-key secret read must be visible at WARNING"
+        assert "secret backend down" in " ".join(r.getMessage() for r in skips)
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+class TestPyroscopeSetupVisibility:
+    """Profiler setup reads app_settings best-effort. Its own docstring
+    already promised the read failure is "logged at WARNING and swallowed",
+    but the code logged at ``debug`` — so a silently un-profiled daemon was
+    invisible (gap-site burn-down batch 2). The read failure must WARN
+    while startup still proceeds (the daemon must never refuse to start
+    because the profiler couldn't decide whether to run)."""
+
+    async def test_setup_brain_pyroscope_logs_warning_on_settings_read_failure(
+        self, caplog,
+    ):
+        pool = MagicMock()
+        pool.fetch = AsyncMock(side_effect=RuntimeError("app_settings read exploded"))
+
+        with caplog.at_level(logging.WARNING, logger=_LOGGER):
+            # Returns (does not raise) — startup must proceed unprofiled.
+            await bd._setup_brain_pyroscope(pool)
+
+        warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+        assert warnings, "pyroscope settings-read failure must be visible at WARNING"
+        combined = " ".join(r.getMessage() for r in warnings)
+        assert "PYROSCOPE" in combined
+        assert "app_settings read exploded" in combined

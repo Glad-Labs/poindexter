@@ -680,6 +680,12 @@ class PipelineState(TypedDict, total=False):
     allow_stock: bool            # operator opt-in to Pexels stock fallback slots
     featured_source: str         # content.rebuild_featured_image: image_gen | pexels | none
 
+    # atoms.set_task_status config (generic status-mutation node; image_rebuild's
+    # `finalize` node seeds target_status='completed'). Declared for the #753
+    # schema gate — atoms.set_task_status.requires includes target_status, so an
+    # undeclared key would raise ValueError at seed time.
+    target_status: str           # atoms.set_task_status: status to transition the running task to
+
 
 # ---------------------------------------------------------------------------
 # Run record types — mirror StageRunRecord/StageRunSummary so callers that
@@ -1115,6 +1121,12 @@ async def has_resumable_checkpoint(pool: Any, thread_id: str) -> bool:
                 )
             )
     except Exception as exc:  # noqa: BLE001
+        # silent-ok: per this function's own docstring, this only gates an
+        # extra recovery convenience (resume vs restart-from-scratch) and
+        # must never break the at-gate resume path. Worst case on failure
+        # is a redundant from-scratch run, not lost data or a correctness
+        # issue — and if the checkpoints table itself is broken, that
+        # surfaces separately via the checkpointer's own write path.
         logger.debug(
             "[template_runner] has_resumable_checkpoint(%s) failed: %s",
             thread_id, exc,
@@ -1815,6 +1827,21 @@ class TemplateRunner:
             logger.debug(
                 "[template_runner] could not read flag, defaulting to "
                 "MemorySaver: %s", exc,
+            )
+            from utils.findings import emit_finding
+
+            emit_finding(
+                source="template_runner",
+                kind="postgres_checkpointer_flag_read_failed",
+                title="Could not read template_runner_use_postgres_checkpointer",
+                body=(
+                    f"_postgres_enabled: {exc}. Defaulted to MemorySaver "
+                    "for this run — if the operator actually enabled "
+                    "Postgres-backed checkpointing, this run silently "
+                    "used the non-persistent in-process saver instead, "
+                    "losing resume-across-restart capability."
+                ),
+                dedup_key="postgres_checkpointer_flag_read_failed",
             )
             return False
 

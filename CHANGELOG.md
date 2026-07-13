@@ -2,6 +2,64 @@
 
 ## Unreleased
 
+## [0.102.0](https://github.com/Glad-Labs/poindexter/compare/v0.101.0...v0.102.0) (2026-07-13)
+
+
+### Features
+
+* **affiliate:** multi-keyword matching, platform column, CSV bulk-import ([#2382](https://github.com/Glad-Labs/poindexter/issues/2382))
+* **brain:** finish GH-28 DB-driven Grafana alert sync — alert_rules table + poindexter alerts CLI ([#2413](https://github.com/Glad-Labs/poindexter/issues/2413))
+* **devto:** selective syndication + content-type classifier ([#2415](https://github.com/Glad-Labs/poindexter/issues/2415))
+* **footer:** add YouTube link to site footer ([#2434](https://github.com/Glad-Labs/poindexter/issues/2434))
+* **funding:** add GitHub Sponsors button + Buy Me a Coffee footer link ([#2427](https://github.com/Glad-Labs/poindexter/issues/2427))
+* **grafana:** fill metric-coverage gaps across 7 dashboards (13 panels) ([#2442](https://github.com/Glad-Labs/poindexter/issues/2442))
+* **grafana:** Job Fleet Metrics panels on Integrations & Admin ([#2436](https://github.com/Glad-Labs/poindexter/issues/2436))
+* make best-effort failures visible, never silent ([#2372](https://github.com/Glad-Labs/poindexter/issues/2372))
+* **media:** VRAM preflight gate — stop video renders from freezing the desktop ([#2394](https://github.com/Glad-Labs/poindexter/issues/2394))
+* **media:** VRAM reclaim + idle-only WSL/Docker GPU reset (PR 2) ([#2412](https://github.com/Glad-Labs/poindexter/issues/2412))
+* **observability:** render VRAM gate panel on Hardware & Power ([#2399](https://github.com/Glad-Labs/poindexter/issues/2399))
+* **scheduler:** surface JobResult.metrics to Grafana via audit_log job_run rows ([#2431](https://github.com/Glad-Labs/poindexter/issues/2431))
+
+
+### Bug Fixes
+
+* **affiliate:** repair referrals export after keyword column drop ([#2406](https://github.com/Glad-Labs/poindexter/issues/2406))
+* **auto-embed:** COPY modules/ + schemas/ into the sidecar image ([#2410](https://github.com/Glad-Labs/poindexter/issues/2410))
+* **auto-embed:** pip-install aiolimiter + tenacity — sidecar's only viable embed provider couldn't import ([#2418](https://github.com/Glad-Labs/poindexter/issues/2418))
+* **brain:** branch-drift probe pages only on a meaningful backlog, not deploy lag ([#2295](https://github.com/Glad-Labs/poindexter/issues/2295)) ([#2387](https://github.com/Glad-Labs/poindexter/issues/2387))
+* **brain:** glitchtip_triage_probe — stop the self-capture double-page loop + fix the silent CancelledError ceiling ([#2402](https://github.com/Glad-Labs/poindexter/issues/2402)) ([#2403](https://github.com/Glad-Labs/poindexter/issues/2403))
+* **brain:** operator_url_probe — compose-DNS health overrides for 4 mis-scoped surfaces ([#2395](https://github.com/Glad-Labs/poindexter/issues/2395)) ([#2397](https://github.com/Glad-Labs/poindexter/issues/2397))
+* **brain:** postgres port-forward probe now catches SCRAM-corrupted proxies ([#2425](https://github.com/Glad-Labs/poindexter/issues/2425))
+* **brain:** prefect_stuck_flow_probe title reflects the metric that actually triggered ([#2411](https://github.com/Glad-Labs/poindexter/issues/2411))
+* **brain:** surface swallowed dedup/config-read failures in probes + daemon ([#2392](https://github.com/Glad-Labs/poindexter/issues/2392))
+* **ci:** match call-form empty-collection sentinel returns in silent-except lint ([#2400](https://github.com/Glad-Labs/poindexter/issues/2400))
+* **cli:** guarantee UTF-8 stdout/stderr so success/failure glyphs can't crash the CLI ([#2385](https://github.com/Glad-Labs/poindexter/issues/2385))
+* **console:** clean social-draft drawer title instead of the clipped inbox label ([#2377](https://github.com/Glad-Labs/poindexter/issues/2377))
+* **console:** surface blocked social-draft approvals instead of a false success ([#2435](https://github.com/Glad-Labs/poindexter/issues/2435))
+* **content:** surface remaining swallowed best-effort failures as findings ([#2398](https://github.com/Glad-Labs/poindexter/issues/2398))
+* **content:** surface swallowed best-effort failures in content atoms as findings ([#2396](https://github.com/Glad-Labs/poindexter/issues/2396))
+* **dev-diary:** surface swallowed context-source failures as findings ([#2390](https://github.com/Glad-Labs/poindexter/issues/2390))
+* **llm:** OllamaNativeProvider.embed() missing **kwargs — TypeError on every dispatch_embed call once litellm is unavailable ([#2414](https://github.com/Glad-Labs/poindexter/issues/2414))
+* **observability:** retry failed Prometheus /-/reload instead of masking it green ([#842](https://github.com/Glad-Labs/poindexter/issues/842)) ([#2381](https://github.com/Glad-Labs/poindexter/issues/2381))
+* **observability:** stop operator_url_probe false-paging on wan_server_url ([#2409](https://github.com/Glad-Labs/poindexter/issues/2409))
+* **ops:** claude-md-sync surfaces DB-stats script failures instead of discarding them ([#2420](https://github.com/Glad-Labs/poindexter/issues/2420))
+* **pipeline:** image_rebuild strands job at in_progress — add atoms.set_task_status terminal node ([#2365](https://github.com/Glad-Labs/poindexter/issues/2365))
+* **power:** fast-ingest iCUE CSV feed so a drop surfaces in ~30m not ~120m ([#2383](https://github.com/Glad-Labs/poindexter/issues/2383))
+* **scheduler:** exhaust before paging for circular-safe jobs ([#831](https://github.com/Glad-Labs/poindexter/issues/831)) ([#2379](https://github.com/Glad-Labs/poindexter/issues/2379))
+* **self-heal:** dedup compose-drift host-recover pages on unchanged drift ([#2388](https://github.com/Glad-Labs/poindexter/issues/2388))
+* **self-healing:** recovery-agent request timeout + independent liveness watchdog ([#2419](https://github.com/Glad-Labs/poindexter/issues/2419))
+* **services:** close out remaining gap-silent-except sites (burn-down batch 6b) ([#2407](https://github.com/Glad-Labs/poindexter/issues/2407))
+* **services:** surface swallowed per-iteration failures via aggregate findings (burn-down batch 5) ([#2401](https://github.com/Glad-Labs/poindexter/issues/2401))
+* **services:** surface swallowed singleton failures via findings (burn-down batch 6a) ([#2405](https://github.com/Glad-Labs/poindexter/issues/2405))
+* **social:** strip ellipsis trail-off + guarantee post URL in generated copy ([#2380](https://github.com/Glad-Labs/poindexter/issues/2380))
+* **tests:** move private modules.finance import out of public-shipped test file ([#2423](https://github.com/Glad-Labs/poindexter/issues/2423))
+* **tts:** drop dead cosyvoice2 app_settings keys from existing installs ([#2393](https://github.com/Glad-Labs/poindexter/issues/2393))
+
+
+### Performance Improvements
+
+* **registry:** cache get_core_samples() — CPU storm on large embed backlogs ([#2416](https://github.com/Glad-Labs/poindexter/issues/2416))
+
 ## [0.101.0](https://github.com/Glad-Labs/poindexter/compare/v0.100.0...v0.101.0) (2026-07-12)
 
 

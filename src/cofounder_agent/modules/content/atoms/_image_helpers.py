@@ -45,6 +45,8 @@ from typing import Any
 
 import httpx
 
+from utils.findings import emit_finding
+
 logger = logging.getLogger(__name__)
 
 
@@ -299,7 +301,18 @@ async def _record_inline_image_asset(
     try:
         from services.media_asset_recorder import record_media_asset
     except Exception as exc:  # noqa: BLE001 — defensive import guard
-        logger.debug("[STAGE2C] media_asset_recorder unavailable: %s", exc)
+        emit_finding(
+            source="content.image_helpers",
+            kind="media_asset_recorder_unavailable",
+            title="media_asset_recorder import failed — inline image not recorded",
+            body=(
+                "Deferred import of services.media_asset_recorder failed: "
+                f"{exc}. The inline image is not tracked in media_assets "
+                "(cleanup / retention / cost-attribution can't see it); the "
+                "rendered-HTML backfill is the fallback."
+            ),
+            dedup_key="media_asset_recorder_unavailable",
+        )
         return
     pool = getattr(site_config, "_pool", None)
     storage_provider = (
@@ -402,6 +415,7 @@ async def _try_image_gen(
                         # steps / guidance_scale omitted — the image-gen server's
                         # per-model registry drives them (see featured-image
                         # stage). #image-zimage-and-variety.
+                        "task_id": str(task_id) if task_id else None,
                     },
                     timeout=render_timeout,
                 )
@@ -533,7 +547,11 @@ async def _batch_generate_inline_image_urls(
                     try:
                         img_resp = await client.post(
                             f"{image_gen_url}/generate",
-                            json={"prompt": img_gen_prompt, "negative_prompt": neg_prompt},
+                            json={
+                                "prompt": img_gen_prompt,
+                                "negative_prompt": neg_prompt,
+                                "task_id": str(task_id) if task_id else None,
+                            },
                             timeout=render_timeout,
                         )
                         if img_resp.status_code != 200:

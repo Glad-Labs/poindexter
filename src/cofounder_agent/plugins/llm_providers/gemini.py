@@ -208,6 +208,19 @@ class GeminiProvider:
             # Defensive — SiteConfig.get is sync and reads from cache.
             # DEBUG so a misbehaving cache surfaces in dev.
             logger.debug("[gemini] site_config.get(enabled) failed: %s", e)
+            from utils.findings import emit_finding
+
+            emit_finding(
+                source="llm_providers.gemini",
+                kind="gemini_enabled_flag_read_failed",
+                title="Could not read plugin.llm_provider.gemini.enabled",
+                body=(
+                    f"_is_enabled: {e}. Gemini reads as disabled for this "
+                    "call even if the operator actually enabled it — a "
+                    "SiteConfig cache read failure, not a real opt-out."
+                ),
+                dedup_key="gemini_enabled_flag_read_failed",
+            )
             return False
         return str(raw).strip().lower() in ("true", "1", "yes", "on")
 
@@ -707,6 +720,13 @@ class GeminiProvider:
                     if isinstance(result, dict):
                         return result
                 except Exception:
+                    # silent-ok: trying the next SDK-serialization shortcut.
+                    # Either dumper succeeding or both failing produces an
+                    # equally-good raw dict (the manual snapshot below covers
+                    # the same finish_reason/usage_metadata fields) — no
+                    # operational difference, so no signal is lost by staying
+                    # quiet here. Runs once per completion; a finding would
+                    # be pure noise for zero actionable delta.
                     continue
         return {
             "finish_reason": GeminiProvider._extract_finish_reason(response),
