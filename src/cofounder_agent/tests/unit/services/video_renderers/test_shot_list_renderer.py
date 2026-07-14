@@ -361,6 +361,13 @@ class TestRenderOneShot:
         import services.video_renderers.shot_list_renderer as mod
         assert "generative" in mod._REGENERABLE_SOURCES
 
+    def test_pexels_is_regenerable(self):
+        """Pexels gets a real second chance on a QA miss (next search
+        result), not an immediate holdover — see the fix rationale on
+        ``test_pexels_regenerated_with_different_candidate_on_miss``."""
+        import services.video_renderers.shot_list_renderer as mod
+        assert "pexels" in mod._REGENERABLE_SOURCES
+
     @pytest.mark.asyncio
     async def test_holdover_carries_prior_clip(self, tmp_path):
         """Holdover shots reuse the prior clip path — they're pure
@@ -783,9 +790,13 @@ class TestRenderShotListAspectAndAmbient:
 
 
 class TestPexelsSource:
-    """#media-render-fixes: pexels shots fetch a REAL stock photo and NEVER
-    fall back to image-gen — AI-generated humans (six-fingered hands) are a hard
-    brand no-no. On any Pexels miss the renderer holds over the prior clip.
+    """#media-render-fixes: pexels shots fetch REAL Pexels footage and NEVER
+    fall back to image-gen — AI-generated humans (six-fingered hands) are a
+    hard brand no-no. A genuine VIDEO clip is tried first (the director
+    prompt has always told the LLM "pexels" shots are real footage/video —
+    this closes the gap where the renderer only ever delivered a still); a
+    real STILL PHOTO is the fallback when no video matches; holding over the
+    prior clip is the last resort on a total miss.
     """
 
     def _pexels_shot(self, *, idx=0, offset=0.0):
@@ -798,10 +809,144 @@ class TestPexelsSource:
             narration_offset_s=offset,
         )
 
+    def _no_video_match(self):
+        """Patch context: the Pexels VIDEO search returns nothing, so the
+        pexels branch falls through to the photo path — isolates the
+        pre-existing photo-path tests from the new video-first step."""
+        from services.image_providers import pexels_video as pexels_video_mod
+        return patch.object(
+            pexels_video_mod.PexelsVideoProvider, "fetch",
+            AsyncMock(return_value=[]),
+        )
+
+    @pytest.mark.asyncio
+    async def test_pexels_video_used_when_available(self, tmp_path):
+        """A configured key + a Pexels VIDEO hit writes an .mp4 and never
+        touches the photo path or image-gen — real motion beats a static
+        photo when Pexels actually has footage for the query."""
+        mock_resp = MagicMock()
+        mock_resp.content = b"fake-mp4-bytes"
+        mock_resp.raise_for_status = MagicMock()
+        mock_client = AsyncMock()
+        mock_client.__aenter__ = AsyncMock(return_value=mock_client)
+        mock_client.__aexit__ = AsyncMock(return_value=False)
+        mock_client.get = AsyncMock(return_value=mock_resp)
+
+        def _factory(*args, **kwargs):
+            return mock_client
+
+        from services.image_providers import pexels_video as pexels_video_mod
+
+        async def _fake_video_fetch(self, query, config):
+            return [MagicMock(file_url="https://videos.pexels.com/x/hd.mp4")]
+
+        photo_spy = AsyncMock()
+        image_gen_spy = AsyncMock()
+        with patch.object(pexels_video_mod.PexelsVideoProvider, "fetch",
+                           _fake_video_fetch), \
+             patch(
+                "services.video_renderers.shot_list_renderer._render_pexels_image",
+                photo_spy,
+             ), \
+             patch(
+                "services.video_renderers.shot_list_renderer._render_image_gen_image",
+                image_gen_spy,
+             ):
+            result = await _render_one_shot(
+                self._pexels_shot(),
+                prior_clip=None,
+                work_dir=tmp_path,
+                image_gen_url="http://image-gen:9836",
+                site_config=None,
+                http_client_factory=_factory,
+                pexels_key="PEXELS-KEY",
+                orientation="landscape",
+            )
+
+        assert result.success is True
+        assert result.clip_path is not None
+        assert result.clip_path.endswith(".mp4")
+        photo_spy.assert_not_called()
+        image_gen_spy.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_pexels_video_disabled_via_flag_skips_straight_to_photo(self, tmp_path):
+        """video_pexels_video_enabled=false skips the video attempt entirely
+        — goes straight to the photo path. Deliberately does NOT patch the
+        video provider at all: if the gate ever regresses, this becomes a
+        slow/flaky real-network test instead of silently passing, which is
+        the point (photo_spy succeeding alone doesn't prove video was never
+        tried)."""
+        photo_spy = AsyncMock(return_value=True)
+
+        class _SC:
+            def get(self, k, d=None):
+                return "false" if k == "video_pexels_video_enabled" else d
+
+        with patch(
+            "services.video_renderers.shot_list_renderer._render_pexels_image",
+            photo_spy,
+        ):
+            result = await _render_one_shot(
+                self._pexels_shot(),
+                prior_clip=None,
+                work_dir=tmp_path,
+                image_gen_url="http://image-gen:9836",
+                site_config=_SC(),
+                http_client_factory=AsyncMock,
+                pexels_key="PEXELS-KEY",
+                orientation="landscape",
+            )
+
+        assert result.success is True
+        photo_spy.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_pexels_video_download_failure_falls_back_to_photo(self, tmp_path):
+        """The video SEARCH finds a candidate but the DOWNLOAD fails (dead
+        link, network blip) — falls through to the real-photo path rather
+        than holding over or image-gen-faking the subject."""
+        from services.image_providers import pexels_video as pexels_video_mod
+
+        async def _fake_video_fetch(self, query, config):
+            return [MagicMock(file_url="https://videos.pexels.com/x/hd.mp4")]
+
+        async def _failing_get(url, **kw):
+            raise ConnectionError("simulated download failure")
+
+        mock_client = AsyncMock()
+        mock_client.__aenter__ = AsyncMock(return_value=mock_client)
+        mock_client.__aexit__ = AsyncMock(return_value=False)
+        mock_client.get = _failing_get
+
+        def _factory(*args, **kwargs):
+            return mock_client
+
+        photo_spy = AsyncMock(return_value=True)
+        with patch.object(pexels_video_mod.PexelsVideoProvider, "fetch",
+                           _fake_video_fetch), \
+             patch(
+                "services.video_renderers.shot_list_renderer._render_pexels_image",
+                photo_spy,
+             ):
+            result = await _render_one_shot(
+                self._pexels_shot(),
+                prior_clip=None,
+                work_dir=tmp_path,
+                image_gen_url="http://image-gen:9836",
+                site_config=None,
+                http_client_factory=_factory,
+                pexels_key="PEXELS-KEY",
+                orientation="landscape",
+            )
+
+        assert result.success is True
+        photo_spy.assert_awaited_once()
+
     @pytest.mark.asyncio
     async def test_pexels_fetches_real_photo_not_image_gen(self, tmp_path):
-        """A configured key + a Pexels hit writes a .jpg and never touches
-        image-gen."""
+        """No video match (the common case for niche/abstract queries) →
+        a Pexels PHOTO hit writes a .jpg and never touches image-gen."""
         # Download client returns jpeg bytes.
         mock_resp = MagicMock()
         mock_resp.content = b"\xff\xd8\xff\xe0_fake_jpeg_bytes"
@@ -820,7 +965,8 @@ class TestPexelsSource:
             return [MagicMock(url="https://images.pexels.com/photos/x.jpg")]
 
         image_gen_spy = AsyncMock()
-        with patch.object(pexels_mod.PexelsProvider, "fetch", _fake_fetch), \
+        with self._no_video_match(), \
+             patch.object(pexels_mod.PexelsProvider, "fetch", _fake_fetch), \
              patch(
                 "services.video_renderers.shot_list_renderer._render_image_gen_image",
                 image_gen_spy,
@@ -917,6 +1063,7 @@ class TestPexelsSource:
 
         async def _fake_pexels(
             *, query, output_path, api_key, orientation, http_client_factory,
+            candidate_index=0,
         ):
             captured["api_key"] = api_key
             captured["orientation"] = orientation
@@ -948,7 +1095,7 @@ class TestPexelsSource:
                     duration_s=4.0,
                 )
 
-        with patch(
+        with self._no_video_match(), patch(
             "services.video_renderers.shot_list_renderer._render_pexels_image",
             _fake_pexels,
         ), patch(
@@ -969,6 +1116,137 @@ class TestPexelsSource:
         assert result.success is True
         assert captured["api_key"] == "SEKRIT"
         assert captured["orientation"] == "portrait"  # 9:16 → portrait
+
+    @pytest.mark.asyncio
+    async def test_pexels_first_attempt_fetches_single_candidate(self, tmp_path):
+        """The common case (no QA miss) must not over-fetch — attempt=0 (the
+        default) asks Pexels for exactly one result, same as before this
+        change. Regen diversity only costs extra API calls when actually
+        needed."""
+        mock_resp = MagicMock()
+        mock_resp.content = b"\xff\xd8\xff\xe0_fake_jpeg_bytes"
+        mock_resp.raise_for_status = MagicMock()
+        mock_client = AsyncMock()
+        mock_client.__aenter__ = AsyncMock(return_value=mock_client)
+        mock_client.__aexit__ = AsyncMock(return_value=False)
+        mock_client.get = AsyncMock(return_value=mock_resp)
+
+        def _factory(*args, **kwargs):
+            return mock_client
+
+        from services.image_providers import pexels as pexels_mod
+
+        captured_config: dict = {}
+
+        async def _fake_fetch(self, query, config):
+            captured_config.update(config)
+            return [MagicMock(url="https://images.pexels.com/photos/1.jpg")]
+
+        with self._no_video_match(), \
+             patch.object(pexels_mod.PexelsProvider, "fetch", _fake_fetch):
+            result = await _render_one_shot(
+                self._pexels_shot(),
+                prior_clip=None,
+                work_dir=tmp_path,
+                image_gen_url="http://image-gen:9836",
+                site_config=None,
+                http_client_factory=_factory,
+                pexels_key="PEXELS-KEY",
+                orientation="landscape",
+            )
+
+        assert result.success is True
+        assert captured_config["per_page"] == 1
+
+    @pytest.mark.asyncio
+    async def test_pexels_regen_attempt_fetches_next_ranked_result(self, tmp_path):
+        """A repair-pass regen (attempt=1) must fetch a candidate list long
+        enough to include a second photo, and pick THAT one — not the same
+        top result the first attempt already failed QA on."""
+        mock_resp = MagicMock()
+        mock_resp.content = b"\xff\xd8\xff\xe0_fake_jpeg_bytes"
+        mock_resp.raise_for_status = MagicMock()
+        mock_client = AsyncMock()
+        mock_client.__aenter__ = AsyncMock(return_value=mock_client)
+        mock_client.__aexit__ = AsyncMock(return_value=False)
+
+        downloaded_urls: list[str] = []
+
+        async def _tracking_get(url, **kw):
+            downloaded_urls.append(url)
+            return mock_resp
+        mock_client.get = _tracking_get
+
+        def _factory(*args, **kwargs):
+            return mock_client
+
+        from services.image_providers import pexels as pexels_mod
+
+        captured_config: dict = {}
+        fetched_urls = [
+            "https://images.pexels.com/photos/1.jpg",
+            "https://images.pexels.com/photos/2.jpg",
+        ]
+
+        async def _fake_fetch(self, query, config):
+            captured_config.update(config)
+            return [MagicMock(url=u) for u in fetched_urls[: config["per_page"]]]
+
+        with self._no_video_match(), \
+             patch.object(pexels_mod.PexelsProvider, "fetch", _fake_fetch):
+            result = await _render_one_shot(
+                self._pexels_shot(),
+                prior_clip=None,
+                work_dir=tmp_path,
+                image_gen_url="http://image-gen:9836",
+                site_config=None,
+                http_client_factory=_factory,
+                pexels_key="PEXELS-KEY",
+                orientation="landscape",
+                attempt=1,
+            )
+
+        assert result.success is True
+        assert captured_config["per_page"] == 2
+        assert downloaded_urls == [fetched_urls[1]]  # picked the SECOND result
+
+    @pytest.mark.asyncio
+    async def test_pexels_regen_clamps_to_available_results(self, tmp_path):
+        """If Pexels has fewer results than the attempt index wants (a niche
+        query), clamp to the last available result instead of an
+        IndexError — a thin result set must degrade, never crash."""
+        mock_resp = MagicMock()
+        mock_resp.content = b"\xff\xd8\xff\xe0_fake_jpeg_bytes"
+        mock_resp.raise_for_status = MagicMock()
+        mock_client = AsyncMock()
+        mock_client.__aenter__ = AsyncMock(return_value=mock_client)
+        mock_client.__aexit__ = AsyncMock(return_value=False)
+        mock_client.get = AsyncMock(return_value=mock_resp)
+
+        def _factory(*args, **kwargs):
+            return mock_client
+
+        from services.image_providers import pexels as pexels_mod
+
+        async def _fake_fetch(self, query, config):
+            # A niche query — only one result exists, regardless of per_page.
+            return [MagicMock(url="https://images.pexels.com/photos/only.jpg")]
+
+        with self._no_video_match(), \
+             patch.object(pexels_mod.PexelsProvider, "fetch", _fake_fetch):
+            result = await _render_one_shot(
+                self._pexels_shot(),
+                prior_clip=None,
+                work_dir=tmp_path,
+                image_gen_url="http://image-gen:9836",
+                site_config=None,
+                http_client_factory=_factory,
+                pexels_key="PEXELS-KEY",
+                orientation="landscape",
+                attempt=2,
+            )
+
+        assert result.success is True  # no IndexError — reuses the only result
 
 
 class _QASC:
@@ -1108,29 +1386,47 @@ class TestRenderCheckLoop:
         scorer.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_pexels_not_regenerated(self, tmp_path):
-        """Pexels is deterministic — a low score falls back without re-fetching."""
+    async def test_pexels_regenerated_with_different_candidate_on_miss(self, tmp_path):
+        """A pexels shot that misses vision-QA gets ONE more real chance — a
+        fresh fetch for the NEXT-ranked search result, not an immediate
+        holdover. Pexels can't reseed like a diffusion model, but it CAN ask
+        for the next result, which is a genuinely different photo (evidenced
+        fix: 8/8 shot_quality_fallback findings in 30 days of production were
+        pexels shots, 0 on regenerable sources — pexels had no retry path)."""
         import services.video_renderers.shot_list_renderer as mod
         from services.video_renderers.shot_vision_qa import ShotQAResult
         shots = [Shot(idx=0, duration_s=3.0, intent="open", source="image_gen",
                       prompt="cyan grid", narration_offset_s=0.0),
                  Shot(idx=1, duration_s=3.0, intent="person", source="pexels",
                       query="developer at desk", narration_offset_s=3.0)]
-        scorer = AsyncMock(side_effect=[ShotQAResult(90.0), ShotQAResult(10.0)])
-        pexels = AsyncMock(return_value=True)
+        # image_gen shot passes; pexels shot fails first, passes on the regen.
+        scorer = AsyncMock(side_effect=[
+            ShotQAResult(90.0), ShotQAResult(10.0), ShotQAResult(75.0),
+        ])
+        candidates_requested: list[int] = []
+
+        async def _fake_pexels(*, query, output_path, api_key, orientation,
+                                http_client_factory, candidate_index=0):
+            candidates_requested.append(candidate_index)
+            with open(output_path, "wb") as f:
+                f.write(f"candidate-{candidate_index}".encode())
+            return True
+
         with patch.object(mod, "score_shot_frame", scorer), \
-             patch.object(mod, "_render_pexels_image", pexels), \
+             patch.object(mod, "_render_pexels_image", _fake_pexels), \
              patch.object(mod, "emit_finding", lambda **kw: None), \
              patch("services.media_compositors.ffmpeg_local.FFmpegLocalCompositor",
                    self._mock_compositor()):
-            await render_shot_list(
+            result = await render_shot_list(
                 post_id="p", shot_list=_build_shot_list(shots),
                 audio_path=str(tmp_path / "a.mp3"), output_path=str(tmp_path / "o.mp4"),
                 image_gen_url="http://image-gen:9836", site_config=_QASC(),
                 http_client_factory=self._image_gen_factory())
-        # pexels shot scored once (10 < 60) but NOT re-fetched (deterministic).
-        assert pexels.await_count == 1
-        assert scorer.await_count == 2  # image_gen(1) + pexels(1), no regen
+        assert result.success is True
+        # pexels fetched TWICE — the initial candidate (index 0), then a
+        # genuinely different one (index 1) after the QA miss, not a repeat.
+        assert candidates_requested == [0, 1]
+        assert scorer.await_count == 3  # image_gen(1) + pexels initial(1) + pexels regen(1)
 
     @pytest.mark.asyncio
     async def test_fallback_finding_shape_is_dashboard_ready(self, tmp_path):

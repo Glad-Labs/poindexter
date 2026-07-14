@@ -158,7 +158,7 @@ resend = "^2.27.0"
 ddgs = "^9.0"
 beautifulsoup4 = "^4.12"
 boto3 = "^1.42.84"
-cloudinary = "^1.41"
+cloudinary = "^1.45"
 playwright = "^1.61"
 mcp = ">=1.23.0"
 pillow = ">=12.2.0"
@@ -168,7 +168,7 @@ apscheduler = "^3.11.3"
 # resolved in poetry.lock at 1.11.0 via Prefect's dependency tree;
 # declared directly here so the outbound notify path owns its floor
 # instead of riding a transitive pin. BSD-2-Clause (permissive).
-apprise = ">=1.11,<2.0"
+apprise = ">=1.12.0,<2.0"
 prometheus-client = "^0.25.0"
 # Continuous profiling — LGTM+P stack (GH #75). Opt-in via app_settings
 # enable_pyroscope; services/profiling.py configures the agent.
@@ -324,7 +324,7 @@ google-api-python-client = { version = "^2.151.0", optional = true }
 # pyasn1 is a transitive dep of google-auth but only needed for the YouTube
 # upload path — moved from unconditional main group to the youtube extra
 # so prod images without --extras youtube don't carry the extra wheel.
-pyasn1 = { version = ">=0.6.3", optional = true }
+pyasn1 = { version = ">=0.6.4", optional = true }
 # atproto/Bluesky removed 2026-06-17 — its cryptography<47 cap blocked the
 # cryptography>=48.0.1 fix for GHSA-537c-gmf6-5ccf (Trivy HIGH). Bluesky
 # cross-posting (adapter + publishing.bluesky handler) was retired with it.
@@ -360,14 +360,14 @@ hypothesis = "^6.0"  # property-based tests for the deterministic quality scorer
 # Code Quality — ruff is the single linter+formatter (supersedes black + isort
 # + pylint; the `I` rule replaces isort, `ruff format` replaces black).
 ruff = "^0.15.20"
-mypy = ">=1,<3"
+mypy = ">=2.3.0,<3"
 bandit = "^1.7"
 
 # Pre-commit
 pre-commit = ">=3,<5"
 
 # Development Tools
-ipython = "^9.14"
+ipython = "^9.15"
 
 [project.scripts]
 api = "cofounder_agent.main:app"
@@ -431,6 +431,7 @@ knowledge = "cofounder_agent.services.topic_sources.knowledge:KnowledgeSource"
 codebase = "cofounder_agent.services.topic_sources.codebase:CodebaseSource"
 dev_diary = "cofounder_agent.services.topic_sources.dev_diary_source:DevDiarySource"
 igdb = "cofounder_agent.services.topic_sources.igdb:IGDBSource"
+gsc_query_gap = "cofounder_agent.services.topic_sources.gsc_query_gap:GscQueryGapSource"
 
 [project.entry-points."poindexter.image_providers"]
 pexels = "cofounder_agent.services.image_providers.pexels:PexelsProvider"

@@ -15,8 +15,8 @@ import pytest
 
 from modules.content.content_validator import ValidationIssue, ValidationResult
 from modules.content.multi_model_qa import MultiModelQA, MultiModelResult, ReviewerResult
-from tests.unit._fake_platform import FakePlatform
 from services.site_config import SiteConfig
+from tests.unit._fake_platform import FakePlatform
 
 # ---------------------------------------------------------------------------
 # Fixtures
@@ -850,11 +850,35 @@ class TestGatePromptBranches:
         assert review.approved is False
         assert review.score == 30
 
-    async def test_empty_generate_response_returns_none(self, raw_qa):
-        with patch.object(MultiModelQA, "_dispatch_llm", _mock_dispatch_text("")):
+    async def test_empty_generate_response_returns_none(self, raw_qa, caplog):
+        """poindexter#2127: a completion that isn't None (dispatch itself
+        already logs on failure) but carries empty text used to vanish with
+        zero signal — a crashed-looking gate was indistinguishable from a
+        cleanly-skipped one. Must now log."""
+        with patch.object(MultiModelQA, "_dispatch_llm", _mock_dispatch_text("")), \
+             caplog.at_level("WARNING"):
             review = await raw_qa._check_topic_delivery(GOOD_TOPIC, GOOD_CONTENT)
 
         assert review is None
+        assert any(
+            "empty text" in r.message and "topic_delivery" in r.message
+            for r in caplog.records
+        )
+
+    async def test_unparseable_extracted_json_logs_warning(self, raw_qa, caplog):
+        """poindexter#2127: when the regex DOES extract a brace-delimited
+        candidate but it still isn't valid JSON (e.g. unquoted keys), the
+        second parse attempt used to fail completely silently."""
+        malformed = "The model said: {delivers: true, score: 85} — that's it."
+        with patch.object(MultiModelQA, "_dispatch_llm", _mock_dispatch_text(malformed)), \
+             caplog.at_level("WARNING"):
+            review = await raw_qa._check_topic_delivery(GOOD_TOPIC, GOOD_CONTENT)
+
+        assert review is None
+        assert any(
+            "still unparseable" in r.message and "topic_delivery" in r.message
+            for r in caplog.records
+        )
 
     async def test_generate_timeout_returns_none(self, raw_qa):
         """A timeout escaping the dispatch seam returns None (gate skipped)."""
@@ -2048,6 +2072,33 @@ class TestReviewerFailureWiredIntoRails:
 # ---------------------------------------------------------------------------
 # Wave 3e-4: config reads route through platform.config (Glad-Labs/poindexter#667)
 # ---------------------------------------------------------------------------
+
+
+class TestQaPassCompletedShapeValidation:
+    """poindexter#758 — multi_model_qa.py's inline qa_pass_completed write
+    (the dev_diary legacy-template producer) goes through the same
+    services.audit_event_schemas registry as qa.aggregate's."""
+
+    async def test_details_are_schema_version_stamped(self):
+        async def _skip_gate(*_args, **_kwargs):
+            return None
+
+        fake = FakePlatform()
+        qa = MultiModelQA(
+            pool=None,
+            settings_service=None,
+            site_config=SiteConfig(),
+            platform=fake,
+        )
+        qa._check_topic_delivery = _skip_gate  # type: ignore[method-assign]
+        qa._check_internal_consistency = _skip_gate  # type: ignore[method-assign]
+        with patch("modules.content.multi_model_qa.validate_content", return_value=_passing_validation()):
+            with patch.object(MultiModelQA, "_dispatch_llm", _mock_dispatch(approved=True, score=85.0)):
+                await qa.review(GOOD_TITLE, GOOD_CONTENT, GOOD_TOPIC)
+
+        passes = [w for w in fake.audit.writes_bg if w["event_type"] == "qa_pass_completed"]
+        assert len(passes) == 1
+        assert passes[0]["details"]["schema_version"] == 1
 
 
 class TestPlatformConfigSeam:

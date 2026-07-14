@@ -356,6 +356,12 @@ DEFAULTS: dict[str, str] = {
     'video_shot_qa_enabled': 'true',
     'video_shot_qa_threshold': '60',
     'video_shot_qa_max_retries': '2',
+    # A "pexels" shot tries a real Pexels VIDEO clip before the still-photo
+    # fallback (shot_list_renderer._render_pexels_video / _render_pexels_image)
+    # — the director prompt has always described this source as real footage.
+    # Kill switch: false skips straight to the photo path (e.g. no egress to
+    # videos.pexels.com, or an operator wants stills-only for brand reasons).
+    'video_pexels_video_enabled': 'true',
     # Video-quality Piece 4 (spec §3.3) — Wan 2.2 TI2V-5B image-to-video hero
     # renderer. ``generative_video_model`` is the swappable model seam (a HF
     # repo id; point at a 14B / LTX checkpoint later with no code change) read
@@ -651,7 +657,11 @@ DEFAULTS: dict[str, str] = {
     # doesn't evict the ~19 GB writer model from VRAM mid-pipeline.
     # Set to -1 to restore Ollama's default (GPU if available).
     'embed_num_gpu': '0',
-    'rag_hybrid_enabled': 'false',
+    # BM25 tsvector + pgvector RRF fusion — pure SQL, no extra dependency
+    # (unlike rag_rerank_enabled below). Default true: glad-labs-stack#2133
+    # closed the drift between this defaulting false and CLAUDE.md
+    # documenting the three-mode RAG stack as live/stable on prod.
+    'rag_hybrid_enabled': 'true',
     'rag_min_similarity': '0.3',
     'rag_rerank_enabled': 'false',
     'rag_rerank_model': 'cross-encoder/ms-marco-MiniLM-L-6-v2',
@@ -687,6 +697,10 @@ DEFAULTS: dict[str, str] = {
     # is never this short — a sub-threshold draft means the reasoning writer
     # model returned (near-)empty content. poindexter#691.
     'writer_min_draft_chars': '200',
+    # Min real-word count before draft/revise/expand-input counts as
+    # degenerate (e.g. '...') rather than genuine content. Gates
+    # atoms/two_pass_writer.py's "Degenerate-draft guard". #806.
+    'writer_min_substance_words': '2',
     # Keep-best soft expansion (length enforcement): when a niche draft lands
     # under target_length * writer_min_length_ratio, two_pass runs ONE expansion
     # pass and keeps the longer of (original, expanded). Disable via the _enabled key.
@@ -989,6 +1003,12 @@ DEFAULTS: dict[str, str] = {
     'affiliate_import_llm_model': '',
     # why: per-row timeout for the derivation call (keep short — one row at a time).
     'affiliate_import_llm_timeout_seconds': '60',
+    # Community draft assistant (WS2) — on-demand founder-voice drafts for
+    # Reddit / IndieHackers. why: empty model => the writer model
+    # (pipeline_writer_model); these are prose drafts, so writer-grade not
+    # structured-extraction. Timeout is DB-tunable rather than a hardcoded literal.
+    'community_draft_model': '',
+    'community_draft_timeout_seconds': '180',
     # Citation reconciliation + advisory unlinked-attribution rail (#765).
     # why: deterministic repair that re-links named sources the writer dropped
     # the URL for, matched against the research corpus by domain handle — free,
@@ -1240,8 +1260,11 @@ DEFAULTS: dict[str, str] = {
     # 'reencode' (default) collapses the per-segment Xing/LAME headers into one
     # clean stream; 'copy' is the legacy lossless `-c copy` header-only repair.
     'podcast_tts_remux_mode': 'reencode',
-    # Output bitrate for re-encode mode (mono spoken-word; 96k is ample).
-    'podcast_tts_remux_bitrate': '96k',
+    # Output bitrate for re-encode mode. 192k (not 96k) is the delivery
+    # bitrate for spoken word — effectively transparent; 96k was compounding
+    # with the TTS sidecar's own lossy encode into an audible double
+    # transcode (the audio-fidelity investigation).
+    'podcast_tts_remux_bitrate': '192k',
     # EBU R128 loudness normalization (audio_clipping fix). Kokoro hands the
     # render full-scale audio (peak ~0.0 dBFS), which trips the qa.audio
     # -0.1 dBFS clip gate and risks true-peak distortion after MP3 encode.
@@ -1831,6 +1854,17 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     # backlog symptom of a held concurrency=1 slot.
     'prefect_stuck_flow_queue_depth_threshold': '3',
 
+    # ----- Prefect stuck-flow stale-SCHEDULED reaping (2026-07-14) -----
+    # Nothing else ever clears a SCHEDULED run once its scheduled time
+    # passes, so overdue_scheduled_count only ratchets upward across
+    # incidents (574 backlog pages since 2026-05-31, a 3-day-stale entry
+    # still present at investigation time). Force-cancels SCHEDULED runs
+    # overdue past this many minutes each probe cycle — cleanup, not a
+    # page. Default comfortably exceeds every other threshold in this
+    # probe (longest is the 30m flat RUNNING-age check) and the observed
+    # healthy backlog self-drain time (~40m).
+    'prefect_stuck_flow_queue_reap_minutes': '60',
+
     # ----- Prefect stuck-flow progress-aware detection -----
     # Minutes a RUNNING content_generation run may go with NO graph-node
     # progress (pipeline_tasks.last_progress_at) before the probe treats it as
@@ -2079,6 +2113,11 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     #     below, rather than burning the restart cap on a proven-ineffective
     #     remedy. Default 1 = give up after the very first failed recovery.
     'docker_port_forward_max_failed_recoveries_before_alert_only': '1',
+    # 2026-07-14 follow-up — the post-restart recovery check polls at this
+    # interval (seconds) up to docker_port_forward_recovery_wait_seconds
+    # total, instead of one fixed sleep. Lets a fast recovery exit early
+    # rather than always waiting out the full window.
+    'docker_port_forward_recovery_poll_interval_seconds': '5',
     # How long (minutes) a container stays alert-only after the give-up trips,
     # before the probe is willing to try one more restart. Bounds the churn
     # without disabling recovery forever.
@@ -2283,6 +2322,7 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'video_shot_qa_enabled': {'owner': 'video', 'value_type': 'boolean'},
     'video_shot_qa_threshold': {'owner': 'video', 'value_type': 'integer'},
     'video_shot_qa_max_retries': {'owner': 'video', 'value_type': 'integer'},
+    'video_pexels_video_enabled': {'owner': 'video', 'value_type': 'boolean'},
     'generative_video_model': {'owner': 'video', 'value_type': 'model'},
     'video_hero_shots_max': {'owner': 'video', 'value_type': 'integer'},
     'video_render_min_shot_ratio': {'owner': 'media_render', 'value_type': 'float'},
@@ -2650,7 +2690,56 @@ async def apply_operator_overrides(pool: Any) -> int:
     # are operational CRUD state (added / tuned / retired live in the DB). A
     # seed-if-absent re-assert on boot would resurrect a rule deleted at runtime,
     # breaking DELETE. Guard: test_apply_does_not_seed_remediation_rules.
+    #
+    # subreddit_profiles are seeded by the SEPARATE seed_operator_subreddit_profiles
+    # below (seed-if-EMPTY, not the conditional-UPSERT used here) — kept out of
+    # this function so the per-call fetchval accounting the overlay tests assert
+    # on stays about settings + niches only.
     return applied
+
+
+async def seed_operator_subreddit_profiles(pool: Any) -> int:
+    """Bootstrap the operator's community-draft subreddit profiles on a FRESH
+    install / rebuild.
+
+    OSS installs have no ``services.operator_overrides`` module, so this is a
+    no-op. The Glad Labs overlay ships ``OPERATOR_SUBREDDIT_PROFILES`` — the
+    operator's curated ``subreddit_profiles`` rows (which communities to draft
+    for, plus each one's rules / tone / self-promo norms). The public
+    ``subreddit_profiles`` table ships EMPTY (migration ``20260713_010000``);
+    these restore the operator's targets after a rebuild.
+
+    **Seed-if-EMPTY, not seed-if-absent-per-row.** The profiles are operational
+    CRUD state — added / edited / *removed* live via ``poindexter community
+    profiles`` — so a per-row re-assert on every boot would resurrect a profile
+    the operator deleted at runtime (the same hazard that keeps remediation_rules
+    out of :func:`apply_operator_overrides`). Seeding only while the table is
+    empty gives rebuild-durability while leaving runtime CRUD authoritative the
+    moment any row exists.
+
+    Returns the number of profiles inserted (0 on OSS installs, on a non-empty
+    table, or when a concurrent boot already populated it).
+    """
+    if pool is None:
+        return 0
+    try:
+        from services.operator_overrides import OPERATOR_SUBREDDIT_PROFILES
+    except ImportError:
+        return 0  # OSS install (or an overlay predating this attribute).
+    if not OPERATOR_SUBREDDIT_PROFILES:
+        return 0
+
+    from services.community_drafts import SubredditProfile, add_profile
+
+    seeded = 0
+    async with pool.acquire() as conn:
+        existing = await conn.fetchval("SELECT COUNT(*) FROM subreddit_profiles")
+        if existing:
+            return 0  # runtime CRUD is authoritative once any profile exists.
+        for prof in OPERATOR_SUBREDDIT_PROFILES:
+            if await add_profile(conn, SubredditProfile(**prof)):
+                seeded += 1
+    return seeded
 
 
 def keys() -> list[str]:

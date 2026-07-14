@@ -893,9 +893,17 @@ def get_core_samples() -> dict[str, list[Any]]:
         # 20260512_182304 created the app_settings rows but the source
         # was never plugged into the imperative load path.
         ("topic_sources", "services.topic_sources.igdb", "IGDBSource"),
+        # GscQueryGapSource — surfaces high-impression/poor-position GSC
+        # queries as new topic candidates (poindexter#764). Ships inert:
+        # gated on app_settings.seo.query_ingestion.enabled (default false).
+        ("topic_sources", "services.topic_sources.gsc_query_gap", "GscQueryGapSource"),
         # Core ImageProviders — Phase G migration. Pexels first (search);
         # image-gen generation provider lands in a follow-up slice.
         ("image_providers", "services.image_providers.pexels", "PexelsProvider"),
+        # Pexels video search — sibling of the photo provider above, same
+        # kind="search" contract; gives video shot-list sources real
+        # stock-footage motion instead of a static photo (2026-07-14).
+        ("image_providers", "services.image_providers.pexels_video", "PexelsVideoProvider"),
         ("image_providers", "services.image_providers.image_gen", "ImageGenProvider"),
         ("image_providers", "services.image_providers.ai_generation", "AIGenerationProvider"),
         # FLUX.1-schnell — second-generation text-to-image alternative to

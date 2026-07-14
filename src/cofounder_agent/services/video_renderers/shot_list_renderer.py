@@ -64,10 +64,14 @@ ProgressCb = Callable[[str, "int | None"], Awaitable[None]]
 # something through.
 _WAN21_MAX_DURATION_S = 6
 
-# Stochastic sources worth re-rolling on a vision-QA miss — a fresh image-gen/Wan
-# seed yields a different image. Pexels is deterministic (same top result), so
-# it's excluded: a pexels miss falls straight through to the holdover fallback.
-_REGENERABLE_SOURCES = frozenset({"image_gen", "image_kenburns", "wan21", "generative"})
+# Sources worth a second try on a vision-QA miss. image_gen/wan21/generative
+# get a fresh random seed each call; pexels can't reseed a stock search, but
+# CAN ask for the next-ranked result (see ``candidate_index`` on
+# ``_render_pexels_image``) — production data showed 8/8 shot_quality_fallback
+# findings in 30 days were pexels shots with zero retry path, so it's included.
+_REGENERABLE_SOURCES = frozenset(
+    {"image_gen", "image_kenburns", "wan21", "generative", "pexels"},
+)
 
 # Hero sources — generative image-to-video clips. The most expensive +
 # failure-prone source, so the per-video count is capped (spec §3.3).
@@ -256,6 +260,7 @@ async def _render_pexels_image(
     api_key: str,
     orientation: str,
     http_client_factory: Any,
+    candidate_index: int = 0,
 ) -> bool:
     """Fetch a real stock photo from Pexels and write it to ``output_path``.
 
@@ -264,6 +269,16 @@ async def _render_pexels_image(
     "AI slop" tell). This wires the EXISTING ``PexelsProvider`` so those
     shots get actual footage instead of the old behaviour, which ignored the
     configured key and image-gen-generated the human query (six-fingered hands).
+
+    ``candidate_index`` picks WHICH ranked search result to use — 0 (default)
+    is the top result, the common case. A vision-QA regen attempt passes a
+    higher index so the retry is a genuinely different photo rather than
+    re-fetching the same top result (Pexels search is deterministic, so a
+    bare retry with ``candidate_index=0`` would just repeat the miss). Only
+    fetches as many results as needed (``per_page=candidate_index+1``) so the
+    common no-regen path stays a single-result query. Clamped to whatever
+    Pexels actually returns — a thin result set reuses the last candidate
+    rather than raising.
 
     Returns True only when a JPG is on disk. On any miss the caller holds
     over the prior clip rather than image-gen-faking the subject.
@@ -278,7 +293,11 @@ async def _render_pexels_image(
     try:
         results = await PexelsProvider().fetch(
             query,
-            {"api_key": api_key, "orientation": orientation, "per_page": 1},
+            {
+                "api_key": api_key,
+                "orientation": orientation,
+                "per_page": candidate_index + 1,
+            },
         )
     except Exception as exc:  # noqa: BLE001
         logger.warning("[SHOT_LIST] Pexels search failed for %r: %s", query, exc)
@@ -287,7 +306,8 @@ async def _render_pexels_image(
     if not results:
         return False
 
-    url = results[0].url
+    idx = min(candidate_index, len(results) - 1)
+    url = results[idx].url
     try:
         async with http_client_factory(
             timeout=httpx.Timeout(30.0, connect=5.0),
@@ -298,6 +318,75 @@ async def _render_pexels_image(
                 fh.write(resp.content)
     except Exception as exc:  # noqa: BLE001
         logger.warning("[SHOT_LIST] Pexels download failed for %s: %s", url, exc)
+        return False
+
+    return os.path.exists(output_path) and os.path.getsize(output_path) > 0
+
+
+async def _render_pexels_video(
+    *,
+    query: str,
+    output_path: str,
+    api_key: str,
+    orientation: str,
+    http_client_factory: Any,
+    candidate_index: int = 0,
+) -> bool:
+    """Fetch a real Pexels stock VIDEO clip and write it to ``output_path``.
+
+    Tried BEFORE the still-photo path in ``_render_one_shot`` — the director
+    prompt has always told the LLM that ``source="pexels"`` shots are "stock
+    video clips" / "real footage", but this renderer only ever wired up
+    still photos until now. Real motion beats a static hold when Pexels
+    actually has footage for the query; ``_render_pexels_image`` remains the
+    fallback for queries with no video match (niche/abstract subjects are
+    more likely to have a photo than a video).
+
+    Same ``candidate_index`` regen convention as the photo path — see
+    ``_render_pexels_image``. Returns True only when an MP4 is on disk;
+    the compositor's existing ``-stream_loop -1`` + ``-t`` handling trims
+    or loops whatever length Pexels returns to the shot's ``duration_s``,
+    so no special duration-matching is needed here.
+    """
+    if not api_key or not query.strip():
+        return False
+
+    import httpx
+
+    from services.image_providers.pexels_video import PexelsVideoProvider
+
+    try:
+        results = await PexelsVideoProvider().fetch(
+            query,
+            {
+                "api_key": api_key,
+                "orientation": orientation,
+                "per_page": candidate_index + 1,
+            },
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(
+            "[SHOT_LIST] Pexels video search failed for %r: %s", query, exc,
+        )
+        return False
+
+    if not results:
+        return False
+
+    idx = min(candidate_index, len(results) - 1)
+    url = results[idx].file_url
+    try:
+        async with http_client_factory(
+            timeout=httpx.Timeout(30.0, connect=5.0),
+        ) as client:
+            resp = await client.get(url, timeout=30)
+            resp.raise_for_status()
+            with open(output_path, "wb") as fh:
+                fh.write(resp.content)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(
+            "[SHOT_LIST] Pexels video download failed for %s: %s", url, exc,
+        )
         return False
 
     return os.path.exists(output_path) and os.path.getsize(output_path) > 0
@@ -361,12 +450,18 @@ async def _render_one_shot(
     pexels_key: str = "",
     orientation: str = "landscape",
     post_id: str = "",
+    attempt: int = 0,
 ) -> ShotRenderResult:
     """Produce a clip file for one shot.
 
     Returns a ``ShotRenderResult`` with ``clip_path`` set on success.
     Holdover shots reuse ``prior_clip`` (V1 simplification — a true
     cross-fade is a follow-up).
+
+    ``attempt`` is the regen-round counter from ``_repair_pass`` (0 on the
+    initial render). Only the ``pexels`` branch consumes it today (picks the
+    next-ranked search result — see ``_render_pexels_image``); other sources
+    already get natural diversity from a fresh random seed each call.
     """
     source = shot.source
 
@@ -389,8 +484,8 @@ async def _render_one_shot(
     if source == "pexels":
         # Human / real-world subjects route here on purpose (the director's
         # HUMAN-SUBJECT POLICY) — AI faces/hands are the strongest "AI slop"
-        # tell, so we fetch a REAL stock photo instead of image-gen-generating a
-        # person. On any Pexels miss we hold over the prior clip rather than
+        # tell, so we fetch REAL Pexels footage instead of image-gen-generating
+        # a person. On any Pexels miss we hold over the prior clip rather than
         # image-gen-faking the subject (#media-render-fixes: the short video shipped
         # a six-fingered AI human because this branch used to image-gen the query).
         query = (shot.query or shot.prompt or "").strip()
@@ -401,6 +496,38 @@ async def _render_one_shot(
                 success=False,
                 error="pexels shot missing query and prompt",
             )
+
+        # Try a real VIDEO clip first — genuine motion beats a static hold,
+        # and the director prompt already tells the LLM "pexels" IS real
+        # footage/video (see _render_pexels_video's docstring). Gated by
+        # video_pexels_video_enabled (default true) so an operator can drop
+        # straight to the photo path without a code change if needed.
+        video_enabled = True
+        if site_config is not None:
+            video_enabled = str(
+                site_config.get("video_pexels_video_enabled", "true") or "true",
+            ).strip().lower() in ("true", "1", "yes")
+        if video_enabled:
+            video_clip_path = str(work_dir / f"shot_{shot.idx:02d}_pexels.mp4")
+            video_ok = await _render_pexels_video(
+                query=query,
+                output_path=video_clip_path,
+                api_key=pexels_key,
+                orientation=orientation,
+                http_client_factory=http_client_factory,
+                candidate_index=attempt,
+            )
+            if video_ok:
+                return ShotRenderResult(
+                    idx=shot.idx,
+                    source=source,
+                    success=True,
+                    clip_path=video_clip_path,
+                    duration_s=shot.duration_s,
+                )
+
+        # No video match (or the download failed) — fall back to a real
+        # STILL PHOTO, same as before this fix.
         clip_path = str(work_dir / f"shot_{shot.idx:02d}.jpg")
         ok = await _render_pexels_image(
             query=query,
@@ -408,6 +535,7 @@ async def _render_one_shot(
             api_key=pexels_key,
             orientation=orientation,
             http_client_factory=http_client_factory,
+            candidate_index=attempt,
         )
         if ok:
             return ShotRenderResult(
@@ -417,9 +545,10 @@ async def _render_one_shot(
                 clip_path=clip_path,
                 duration_s=shot.duration_s,
             )
-        # Pexels miss (no key / no result / download fail) — NEVER image-gen a
-        # human. Hold over the prior clip if we have one; otherwise this
-        # shot drops out and the rest of the video still renders.
+        # Total Pexels miss — no video AND no photo (no key / no result /
+        # download fail on both) — NEVER image-gen a human. Hold over the
+        # prior clip if we have one; otherwise this shot drops out and the
+        # rest of the video still renders.
         if prior_clip:
             logger.info(
                 "[SHOT_LIST] pexels miss at idx=%d — holding over prior clip "
@@ -667,7 +796,9 @@ async def _repair_pass(
         cands: list[tuple[_ShotState, ShotRenderResult]] = []
         for st in pending:
             st.attempts += 1
-            cand = await _render_one_shot(st.shot, prior_clip=None, **render_kwargs)
+            cand = await _render_one_shot(
+                st.shot, prior_clip=None, attempt=st.attempts, **render_kwargs,
+            )
             cands.append((st, cand))
         # Re-score the batch (vision model resident), keep-best per shot.
         for st, cand in cands:

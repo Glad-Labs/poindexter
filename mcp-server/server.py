@@ -454,6 +454,25 @@ async def reject_post(task_id: str, reason: str = "Rejected by reviewer") -> str
 
 
 @mcp.tool()
+async def unapprove_post(
+    task_id: str, to: str = "awaiting_approval", feedback: str = "",
+) -> str:
+    """Revert an approved-but-not-yet-published task (undo an accidental approve).
+
+    ``to`` is "awaiting_approval" (default — puts it back in the review
+    queue, content unchanged), "rejected_retry", or "rejected_final".
+    Feedback is required by the worker API when rejecting outright.
+    """
+    full_id = await _resolve_task_id(task_id)
+    result = await _api("POST", f"/api/tasks/{full_id}/unapprove", data={
+        "to": to,
+        "feedback": feedback or None,
+    })
+    status = result.get("status", result.get("error", "?"))
+    return f"Reverted: {status}"
+
+
+@mcp.tool()
 async def publish_post(task_id: str) -> str:
     """Publish an approved content task to the configured site."""
     full_id = await _resolve_task_id(task_id)
@@ -518,6 +537,44 @@ async def regen_post_image(task_id: str, which: str, prompt: str) -> str:
     if result.get("error"):
         return f"Error: {result['error']}"
     return f"{result.get('detail', 'regenerated')} → {result.get('new_url')}"
+
+
+@mcp.tool()
+async def remove_post_image(task_id: str, which: str) -> str:
+    """Remove a draft image. Drafts only.
+
+    ``which`` = ``featured`` or ``inline:N`` (1-based). Removing the featured
+    image clears it to none (no auto-promote of an inline image); removing
+    an inline image renumbers the rest naturally.
+    """
+    full_id = await _resolve_task_id(task_id)
+    result = await _api("POST", f"/api/tasks/{full_id}/remove-image", {"which": which})
+    if result.get("error"):
+        return f"Error: {result['error']}"
+    return result.get("detail", "removed")
+
+
+@mcp.tool()
+async def add_post_image(
+    task_id: str, after: str = "", section: str = "", prompt: str = "",
+) -> str:
+    """Generate a new image and insert it into a draft. Drafts only.
+
+    Provide exactly one of ``after`` (``inline:N`` — insert right after that
+    existing image) or ``section`` (an H2-H4 heading, fuzzy match) to
+    position it. ``prompt`` is optional — without it, the prompt is derived
+    from the target section's own heading text.
+    """
+    if bool(after) == bool(section):
+        return "Error: provide exactly one of `after` (inline:N) or `section`."
+    full_id = await _resolve_task_id(task_id)
+    result = await _api(
+        "POST", f"/api/tasks/{full_id}/add-image",
+        {"after": after or None, "section": section or None, "prompt": prompt or None},
+    )
+    if result.get("error"):
+        return f"Error: {result['error']}"
+    return f"{result.get('detail', 'added')} → {result.get('new_url')}"
 
 
 @mcp.tool()
