@@ -2,6 +2,95 @@
 
 ## Unreleased
 
+## [0.104.0](https://github.com/Glad-Labs/poindexter/compare/v0.103.0...v0.104.0) (2026-07-15)
+
+
+### Features
+
+* **observability:** add ProbeDisabledCapabilitiesJob — surface silent opt-in features ([#2508](https://github.com/Glad-Labs/poindexter/issues/2508))
+* **storage:** downscale oversized images before WebP conversion ([#2516](https://github.com/Glad-Labs/poindexter/issues/2516))
+* **topics:** add per-niche cadence target + wire into the SLO probe ([#2515](https://github.com/Glad-Labs/poindexter/issues/2515))
+
+
+### Bug Fixes
+
+* **api:** add offset pagination to the validation-failures endpoint ([#2522](https://github.com/Glad-Labs/poindexter/issues/2522))
+* **brain:** dedup docker_port_forward_recovery_failed across retries ([#2518](https://github.com/Glad-Labs/poindexter/issues/2518)), closes [#2486](https://github.com/Glad-Labs/poindexter/issues/2486)
+* **cli:** scope the Windows SelectorEventLoop switch to pipeline commands only (poindexter[#857](https://github.com/Glad-Labs/poindexter/issues/857) follow-up) ([#2519](https://github.com/Glad-Labs/poindexter/issues/2519))
+* **cli:** thread SiteConfig into `poindexter taps run` (poindexter[#857](https://github.com/Glad-Labs/poindexter/issues/857)) ([#2514](https://github.com/Glad-Labs/poindexter/issues/2514))
+* **findings:** stop warn/warning severity fragmenting dashboard rollups ([#2526](https://github.com/Glad-Labs/poindexter/issues/2526))
+* **pipeline:** image_rebuild moved-on status set was missing rejected_final ([#2521](https://github.com/Glad-Labs/poindexter/issues/2521))
+* **pipeline:** re-wire the orphaned heartbeat_task lease refresh ([#757](https://github.com/Glad-Labs/poindexter/issues/757)) ([#2528](https://github.com/Glad-Labs/poindexter/issues/2528))
+* **social:** stop silently swallowing draft-generation failures ([#2532](https://github.com/Glad-Labs/poindexter/issues/2532))
+* **tests:** stop nest_asyncio.apply() leaking asyncio.run() across the suite ([#2529](https://github.com/Glad-Labs/poindexter/issues/2529))
+* **topics:** notify operator when a topic batch gate opens ([#2513](https://github.com/Glad-Labs/poindexter/issues/2513))
+* **types:** give get_logger() an explicit return type to stop Pyright false positives ([#2527](https://github.com/Glad-Labs/poindexter/issues/2527))
+
+## [0.103.0](https://github.com/Glad-Labs/poindexter/compare/v0.102.0...v0.103.0) (2026-07-14)
+
+
+### Features
+
+* **cli:** tasks add-image / remove-image — first-class image add/remove on drafts ([#2233](https://github.com/Glad-Labs/poindexter/issues/2233)) ([#2503](https://github.com/Glad-Labs/poindexter/issues/2503))
+* **community:** add pcgaming subreddit profile to the operator overlay ([#2478](https://github.com/Glad-Labs/poindexter/issues/2478))
+* **community:** overlay-persist subreddit profiles + pin draft model local ([#2471](https://github.com/Glad-Labs/poindexter/issues/2471))
+* **community:** Reddit draft assistant — WS2 PR1 ([#2449](https://github.com/Glad-Labs/poindexter/issues/2449))
+* **footer:** add Contact mailto link ([#2446](https://github.com/Glad-Labs/poindexter/issues/2446))
+* **footer:** add Startup Fame badge to gladlabs.io and gladlabs.ai ([#2460](https://github.com/Glad-Labs/poindexter/issues/2460))
+* **media:** give pexels video shots real motion, not just a static photo ([#2482](https://github.com/Glad-Labs/poindexter/issues/2482))
+* **seo:** GSC query-dimension tap infra (poindexter[#764](https://github.com/Glad-Labs/poindexter/issues/764), part 1/2) ([#2483](https://github.com/Glad-Labs/poindexter/issues/2483))
+* **seo:** GscQueryGapSource -- new-topic proposals from query gaps (poindexter[#764](https://github.com/Glad-Labs/poindexter/issues/764), part 2/2) ([#2485](https://github.com/Glad-Labs/poindexter/issues/2485))
+* **tasks:** add unapprove path (CLI + REST + MCP) ([#2475](https://github.com/Glad-Labs/poindexter/issues/2475))
+
+
+### Bug Fixes
+
+* **affiliate:** query posts.content not posts.body in load_link_last_used ([#2466](https://github.com/Glad-Labs/poindexter/issues/2466))
+* **api:** close the remaining [#746](https://github.com/Glad-Labs/poindexter/issues/746) pagination/deprecation gaps ([#2489](https://github.com/Glad-Labs/poindexter/issues/2489))
+* **brain:** compare rolling trailing-24h traffic, not partial calendar day (poindexter[#859](https://github.com/Glad-Labs/poindexter/issues/859)) ([#2498](https://github.com/Glad-Labs/poindexter/issues/2498))
+* **brain:** distinguish AI-summary dispatch_result + poll for port-forward recovery ([#2488](https://github.com/Glad-Labs/poindexter/issues/2488))
+* **brain:** gate the revenue-freshness alert until real revenue exists ([#2132](https://github.com/Glad-Labs/poindexter/issues/2132)) ([#2494](https://github.com/Glad-Labs/poindexter/issues/2494))
+* **brain:** reap stale SCHEDULED Prefect runs so queue-backlog count self-heals (poindexter[#858](https://github.com/Glad-Labs/poindexter/issues/858)) ([#2496](https://github.com/Glad-Labs/poindexter/issues/2496))
+* **brain:** stop force-crashed RUNNING flows from zombie-ing their subprocess ([#2477](https://github.com/Glad-Labs/poindexter/issues/2477))
+* **classifier:** disable the thinking channel on the classify call ([#2474](https://github.com/Glad-Labs/poindexter/issues/2474))
+* **classifier:** recover content-type labels from fenced/prefixed model JSON ([#2472](https://github.com/Glad-Labs/poindexter/issues/2472))
+* **community:** fail loud on settings-load failure ([#2465](https://github.com/Glad-Labs/poindexter/issues/2465))
+* **community:** lift the model's Title line into the draft's title field ([#2467](https://github.com/Glad-Labs/poindexter/issues/2467))
+* **community:** resolve `draft reddit` POST by id/prefix, not the "slug" fiction ([#2473](https://github.com/Glad-Labs/poindexter/issues/2473))
+* **console:** don't surface social drafts for approval before their post is live ([#2457](https://github.com/Glad-Labs/poindexter/issues/2457))
+* **content,rag:** fix writer self-review double-execution + reconcile RAG/pyroscope default drift ([#2507](https://github.com/Glad-Labs/poindexter/issues/2507))
+* **image-gen:** stop feeding the raw article topic into inline-image prompts ([#2470](https://github.com/Glad-Labs/poindexter/issues/2470))
+* **infra:** mount prometheus.yml as a directory, not a single file ([#2343](https://github.com/Glad-Labs/poindexter/issues/2343)) ([#2490](https://github.com/Glad-Labs/poindexter/issues/2490))
+* **jobs:** isolate per-row LLM failures in ClassifyContentTypesJob ([#2455](https://github.com/Glad-Labs/poindexter/issues/2455))
+* **llm:** recognize plural channel-label forms in reasoning-artifact stripper ([#2452](https://github.com/Glad-Labs/poindexter/issues/2452))
+* **media:** give pexels shots a real retry on a vision-QA miss ([#2479](https://github.com/Glad-Labs/poindexter/issues/2479))
+* **mirror-sync:** drop stale dashboard strip list gating nothing real ([#2459](https://github.com/Glad-Labs/poindexter/issues/2459))
+* **observability:** add a minimal event-shape registry for audit_log.details ([#2491](https://github.com/Glad-Labs/poindexter/issues/2491))
+* **observability:** disable cAdvisor's disk metric collector to stop host CPU contention ([#2450](https://github.com/Glad-Labs/poindexter/issues/2450))
+* **obs:** merge shredded Loki tracebacks into one entry per exception ([#2493](https://github.com/Glad-Labs/poindexter/issues/2493))
+* **ops:** alert-triage noise detection counts delivered pages, not raw rows ([#2481](https://github.com/Glad-Labs/poindexter/issues/2481))
+* **ops:** repeating trigger for background services so a clean-exit daemon isn't dead until next logon (poindexter[#860](https://github.com/Glad-Labs/poindexter/issues/860)) ([#2500](https://github.com/Glad-Labs/poindexter/issues/2500))
+* **pipeline:** dedup markdown-fence stripping onto one canonical helper (poindexter[#643](https://github.com/Glad-Labs/poindexter/issues/643)) ([#2499](https://github.com/Glad-Labs/poindexter/issues/2499))
+* **pipeline:** image_rebuild benign approve/reject race no longer reads as a failure (poindexter[#846](https://github.com/Glad-Labs/poindexter/issues/846)) ([#2426](https://github.com/Glad-Labs/poindexter/issues/2426))
+* **pipeline:** run bulk pipeline resume under one event loop ([#2476](https://github.com/Glad-Labs/poindexter/issues/2476))
+* **prompts:** drop "diagram"/"chart" from image-gen subject lists ([#2462](https://github.com/Glad-Labs/poindexter/issues/2462))
+* **qa,pipeline:** close the last two silent-failure sites from [#2127](https://github.com/Glad-Labs/poindexter/issues/2127) ([#2504](https://github.com/Glad-Labs/poindexter/issues/2504))
+* **qa:** bridge ragas answer_relevancy's sync embed calls onto the running loop (poindexter[#847](https://github.com/Glad-Labs/poindexter/issues/847)) ([#2497](https://github.com/Glad-Labs/poindexter/issues/2497))
+* **qa:** stop content validator from hanging on ambient DB connections ([#2464](https://github.com/Glad-Labs/poindexter/issues/2464))
+* **qa:** stop QA feedback truncation from dropping low-score reviewers ([#2448](https://github.com/Glad-Labs/poindexter/issues/2448))
+* **qa:** surface degraded Ragas metrics as a finding instead of silently dropping them (poindexter[#847](https://github.com/Glad-Labs/poindexter/issues/847)) ([#2424](https://github.com/Glad-Labs/poindexter/issues/2424))
+* **security:** close secret ciphertext-footgun + fail-open redaction ([#2131](https://github.com/Glad-Labs/poindexter/issues/2131)) ([#2487](https://github.com/Glad-Labs/poindexter/issues/2487))
+* **security:** resolve Singer-tap secrets via app_settings, not plaintext config ([#2502](https://github.com/Glad-Labs/poindexter/issues/2502))
+* **topics:** stop shared title cleanup from truncating real headlines ([#2458](https://github.com/Glad-Labs/poindexter/issues/2458))
+* **tts:** stop double lossy MP3 transcode on the Chatterbox narration path ([#2480](https://github.com/Glad-Labs/poindexter/issues/2480))
+* **validator-config:** cache failed DB loads even when a live pool exists ([#2468](https://github.com/Glad-Labs/poindexter/issues/2468))
+* **writer:** stop the keep-best expansion pass from adopting a degenerate draft as its topic ([#2484](https://github.com/Glad-Labs/poindexter/issues/2484))
+
+
+### Performance Improvements
+
+* **cms:** push categories/tags pagination into SQL (poindexter[#644](https://github.com/Glad-Labs/poindexter/issues/644)) ([#2501](https://github.com/Glad-Labs/poindexter/issues/2501))
+
 ## [0.102.0](https://github.com/Glad-Labs/poindexter/compare/v0.101.0...v0.102.0) (2026-07-13)
 
 

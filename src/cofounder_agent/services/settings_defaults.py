@@ -1450,6 +1450,14 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     # public bucket URL. Empty = fall back to storage_public_url (poindexter#732).
     # Configure via: poindexter settings set storage_image_custom_domain https://images.gladlabs.io
     'storage_image_custom_domain': '',
+    # Images wider/taller than this are downscaled (aspect-ratio preserved,
+    # never upscaled) before the WebP conversion above. 1920 matches the
+    # largest entry in the public site's Next.js Image `deviceSizes`
+    # (web/public-site/next.config.js) — the responsive <Image> pipeline
+    # never requests a wider variant, so storing anything larger than this
+    # is pure wasted bucket space with zero possible visual benefit.
+    'storage_image_max_width': '1920',
+    'storage_image_max_height': '1920',
     # Wait this many seconds after a post publishes before uploading
     # podcast/video/short to the object-store CDN — gives generation
     # time to finish. Storage-agnostic rename of the deprecated
@@ -1763,6 +1771,21 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     'findings.settings_zero_reader_keys.fallback': 'log_only',
     'findings.settings_zero_reader_keys.cooldown_minutes': '1440',
     'findings.settings_zero_reader_keys.min_severity': 'warn',
+    # Disabled-capabilities visibility (glad-labs-stack#2133). Emitted at
+    # severity='warn' — NOT 'info', even though "off" is often correct —
+    # because findings_alert_router's SQL layer only ever fetches
+    # severity IN ('warn','warning','critical') before min_severity is even
+    # consulted; an info-severity finding can never route regardless of this
+    # policy (findings-delivery-needs-warn-severity memory, glad-labs-stack#1471
+    # precedent: same mistake previously bit topic_gap). cooldown_minutes is
+    # a week (10080), longer than the zero-reader precedent's 24h: this
+    # reports slow-changing operator-toggle state, not an actionable list
+    # that shrinks as items get fixed, so a daily repeat would just be
+    # nagging about unchanged state.
+    'findings.disabled_capabilities.delivery': 'discord',
+    'findings.disabled_capabilities.fallback': 'log_only',
+    'findings.disabled_capabilities.cooldown_minutes': '10080',
+    'findings.disabled_capabilities.min_severity': 'warn',
     # Prompt-catalog drift. SyncPromptCatalogToLangfuseJob emits
     # prompt_catalog_drift (dot-free kind — same 3-segment parser note as
     # above) at severity='warn' for orphaned Langfuse names (key gone from the
@@ -1820,6 +1843,10 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     # than this, so a constantly-read key is written ~1×/hour, not 60×.
     'settings_read_telemetry_min_restamp_seconds': '3600',
     'settings_zero_reader_probe_enabled': 'true',
+    # ProbeDisabledCapabilitiesJob (#2133): daily check of a curated list of
+    # opt-in capability flags (writer self-review, self-consistency QA,
+    # video/podcast/newsletter/social) that ship disabled.
+    'disabled_capabilities_probe_enabled': 'true',
     # Langfuse prompt mirror (SyncPromptCatalogToLangfuseJob): pushes SKILL.md
     # catalog defaults into Langfuse every 6h so the UI shows all production
     # prompts for review. No-ops quietly when Langfuse isn't configured, so
@@ -2253,6 +2280,10 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     'social_draft_platforms': '',
     'social_reddit_subreddits': '',
     'social_draft_max_retries': '3',
+    # Reconciliation lookback for BackfillMissingSocialDraftsJob (poindexter#863)
+    # — how many days back to re-check published posts for incomplete draft
+    # coverage. Bounds the sweep so it doesn't re-scan the entire archive.
+    'social_draft_backfill_lookback_days': '14',
     'postiz_api_url': 'http://postiz:3000',
     'postiz_integration_id_twitter': '',
     'postiz_integration_id_linkedin': '',
