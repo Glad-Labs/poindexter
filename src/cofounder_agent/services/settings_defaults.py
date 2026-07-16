@@ -218,6 +218,14 @@ DEFAULTS: dict[str, str] = {
     # ----- Cost / billing -----
     'daily_spend_limit_usd': '2.0',
     'monthly_spend_limit_usd': '100.0',
+    # Electricity rate ($/kWh) used by brain_daemon.py::log_electricity_cost
+    # (every 5-min cost_logs write) and the console/Grafana cost surfaces.
+    # UpdateUtilityRatesJob refreshes this daily from the EIA API once it has
+    # run at least once; this bootstraps a real value from first boot on
+    # fresh installs instead of leaving the key unset. Approximate recent
+    # U.S. national-average residential rate — a bootstrap constant, not a
+    # live data point (glad-labs-stack#2626).
+    'electricity_rate_kwh': '0.16',
     # Electricity ledger (cost_ledger.get_spend): prefer the brain's measured PSU
     # rows; fall back to per-call kWh estimates for windows the measured feed
     # didn't cover (HX1500i sampling has been flaky). A sample "covers" up to
@@ -298,6 +306,17 @@ DEFAULTS: dict[str, str] = {
     # only to decouple titles from a writer experiment.
     'pipeline_seo_model': '',
     'pipeline_title_model': '',
+    # Guaranteed-LOCAL writer-grade model for SATELLITE phases — the
+    # self-consistency QA probe and dev-diary narration — that call
+    # resolve_local_writer_model(). These are NOT the blog draft (which has its
+    # own resolver in ai_content_generator); they only self-check or narrate,
+    # so they must never bill cloud writer prices when pipeline_writer_model is
+    # pinned to a paid model for a writer experiment (the 2026-07-07
+    # Sonnet-canary billed both via the writer pin). EMPTY = self-adjust:
+    # follow pipeline_writer_model when it is itself local, else fail loud
+    # asking for this pin. Set it to a local Ollama tag on any install that
+    # runs a PAID writer.
+    'pipeline_local_writer_model': '',
     # Adversarial critic — must be a DIFFERENT model family from the writer and
     # reviser so biases don't cancel (cross-model QA principle). phi4:14b is fast,
     # reliable at JSON output, and distinct from Gemma (writer) and GLM (reviser).
@@ -370,6 +389,20 @@ DEFAULTS: dict[str, str] = {
     # excess hero shots to image_kenburns (see shot_list_renderer._cap_hero_shots).
     'generative_video_model': 'Wan-AI/Wan2.2-TI2V-5B',
     'video_hero_shots_max': '3',
+    # Canonical short-form target length in seconds (issue #867): drives BOTH the
+    # short prompt's narration ask (generate_media_scripts._build_scene_prompt)
+    # AND the shot-list duration clamp (generate_video_shot_list.
+    # _estimate_short_duration), so they can't disagree — they used to (a 60s
+    # prompt vs a 45s clamp guaranteed a ~15s frozen tail on every compliant
+    # short). The word target is derived: round(target * 2.5 WPS).
+    'video_short_target_seconds': '45',
+    # Hard cap on the short narration length in seconds (issue #867). A runaway
+    # short script (the model ignoring the target) is trimmed to the last full
+    # sentence within this budget so a "short" can't balloon to 2-3 minutes. Set
+    # > video_short_target_seconds to leave headroom — the renderer's
+    # narration-fit stretches the gap between target and this cap. An advisory
+    # short_script_trimmed finding fires when a trim bites.
+    'video_short_max_seconds': '60',
     # Minimum fraction of shots that must render for a video to SHIP
     # (modules/content/atoms/_media_render.py). Below this ratio the render is
     # treated as failed — empty output key, render_failed-class finding — so
@@ -377,7 +410,34 @@ DEFAULTS: dict[str, str] = {
     # video shipping (2026-07-03: task 9318d724 shipped 2/7 shots). Partials
     # at-or-above the ratio still ship and still emit the partial_render
     # finding. '0' disables the gate (every partial ships, prior behaviour).
+    # DEPRECATED 2026-07-15: superseded by video_render_min_real_source_ratio.
+    # The "never drop a shot" ladder makes shots_rendered == shots_total on the
+    # happy path (failures become substitutes/cards), so a drop-count gate no
+    # longer sees an all-cards outage. Left seeded (inert) for backcompat.
     'video_render_min_shot_ratio': '0.5',
+    # Master switch for the guaranteed rung-3 branded card in the shot-list
+    # renderer's fallback ladder. true (default) ⇒ a shot that renders no clip
+    # from any real source is filled with a branded card so the timeline stays
+    # whole (never drop a shot). false ⇒ legacy behaviour (the shot drops).
+    'video_fallback_card_enabled': 'true',
+    # Real-source ratio ship gate (2026-07-15). The fraction of a video's shots
+    # that must come from a REAL source — primary/holdover render or a
+    # cross-family Pexels substitute — vs. rung-3 branded-card fill:
+    # (shots_rendered - shots_carded) / shots_total. Below this the render is
+    # treated as FAILED (empty output key → media_reconciliation re-dispatch)
+    # rather than shipping a mostly-card video during an image-gen/Pexels
+    # outage. At-or-above still ships and emits the partial_render finding. '0'
+    # disables the reject gate. Replaces video_render_min_shot_ratio.
+    'video_render_min_real_source_ratio': '0.5',
+    # Short-lane fit-to-narration (issue #867). Master switch: the short renderer
+    # rescales the director's shots to span the ACTUAL narration so the final
+    # frame is never frozen to cover an overhang (the frozen tail). false =>
+    # legacy behaviour (compositor clones the last frame over the overhang).
+    'video_narration_fit_enabled': 'true',
+    # Per-shot ceiling for the narration-fit rescale (issue #867) — no single
+    # image is held longer than this; beyond it the shot sequence cycles
+    # (repeating visuals at a steady cadence) instead of stretching one frame.
+    'video_short_max_shot_seconds': '9',
     # Render-GPU VRAM preflight (2026-07-12 desktop-lockup fix). The Wan render
     # loads ~24 GB onto pipeline_gpu_index (the RTX 5090 that also drives the
     # desktop). dispatch_media_pipeline defers the whole cycle unless the card
@@ -2356,7 +2416,13 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'video_pexels_video_enabled': {'owner': 'video', 'value_type': 'boolean'},
     'generative_video_model': {'owner': 'video', 'value_type': 'model'},
     'video_hero_shots_max': {'owner': 'video', 'value_type': 'integer'},
+    'video_short_target_seconds': {'owner': 'video', 'value_type': 'integer'},
+    'video_short_max_seconds': {'owner': 'video', 'value_type': 'integer'},
     'video_render_min_shot_ratio': {'owner': 'media_render', 'value_type': 'float'},
+    'video_fallback_card_enabled': {'owner': 'media_render', 'value_type': 'boolean'},
+    'video_render_min_real_source_ratio': {'owner': 'media_render', 'value_type': 'float'},
+    'video_narration_fit_enabled': {'owner': 'media_render', 'value_type': 'boolean'},
+    'video_short_max_shot_seconds': {'owner': 'media_render', 'value_type': 'float'},
     'video_caption_engine': {'owner': 'caption_providers', 'value_type': 'string'},
     'plugin.caption_provider.speaches.enabled': {
         'owner': 'caption_providers', 'value_type': 'boolean',

@@ -29,7 +29,9 @@ from services.llm_text import (
     maybe_unwrap_json,
     ollama_chat_text,
     resolve_local_model,
+    resolve_local_writer_model,
     resolve_structured_model,
+    resolve_writer_model,
 )
 
 # No module-level asyncio mark: ``asyncio_mode = "auto"`` (pyproject.toml)
@@ -79,17 +81,17 @@ def _fake_completion(text: str = "dispatched output", prompt_tokens: int = 7, co
 
 
 # ---------------------------------------------------------------------------
-# resolve_local_model
+# resolve_writer_model
 # ---------------------------------------------------------------------------
 
 
-class TestResolveLocalModel:
+class TestResolveWriterModel:
     def test_explicit_model_wins_and_strips_ollama_prefix(self):
-        assert resolve_local_model("ollama/gemma3:27b") == "gemma3:27b"
+        assert resolve_writer_model("ollama/gemma3:27b") == "gemma3:27b"
 
     def test_pipeline_writer_model_is_preferred(self):
         sc = _StubSiteConfig(model="ollama/glm-4.7:latest")
-        assert resolve_local_model(site_config=sc) == "glm-4.7:latest"
+        assert resolve_writer_model(site_config=sc) == "glm-4.7:latest"
 
     def test_cost_tier_standard_is_ignored(self):
         """pipeline_writer_model is the only source; a stale cost_tier.standard.model
@@ -103,7 +105,7 @@ class TestResolveLocalModel:
             "pipeline_writer_model": "my-pinned-writer",
             "cost_tier.standard.model": "cost-tier-model",
         }.get(k, d or ""))
-        result = resolve_local_model(site_config=sc)
+        result = resolve_writer_model(site_config=sc)
         assert result == "my-pinned-writer", (
             f"only pipeline_writer_model is read; got {result!r}"
         )
@@ -117,18 +119,115 @@ class TestResolveLocalModel:
             "cost_tier.standard.model": "cost-tier-model",
         }.get(k, d or ""))
         with pytest.raises(ValueError, match="no writer model resolvable"):
-            resolve_local_model(site_config=sc)
+            resolve_writer_model(site_config=sc)
 
     def test_raises_when_nothing_resolves(self):
         """Per ``feedback_no_silent_defaults``: missing config fails loud."""
         sc = MagicMock()
         sc.get = MagicMock(return_value="")
         with pytest.raises(ValueError, match="no writer model resolvable"):
-            resolve_local_model(site_config=sc)
+            resolve_writer_model(site_config=sc)
 
     def test_raises_when_no_site_config_and_no_model(self):
         with pytest.raises(ValueError, match="site_config is required"):
-            resolve_local_model()
+            resolve_writer_model()
+
+
+# ---------------------------------------------------------------------------
+# resolve_local_model — back-compat alias (Glad-Labs/poindexter#866)
+# ---------------------------------------------------------------------------
+
+
+class TestResolveLocalModelBackcompatAlias:
+    """``resolve_local_model`` returns ``pipeline_writer_model`` verbatim, which
+    may be a paid/cloud model — "local" was a misnomer. Renamed to
+    ``resolve_writer_model``; this name is kept as a thin pass-through alias
+    so existing callers and third-party code keep working.
+    """
+
+    def test_explicit_model_still_works_through_alias(self):
+        assert resolve_local_model("ollama/gemma3:27b") == "gemma3:27b"
+
+    def test_alias_matches_resolve_writer_model_for_same_inputs(self):
+        """Regression guard: the alias and the canonical function must always
+        agree — reverting the alias to a stale copy instead of a pass-through
+        would silently diverge behavior between the two names."""
+        sc = _StubSiteConfig(model="ollama/glm-4.7:latest")
+        assert resolve_local_model(site_config=sc) == resolve_writer_model(site_config=sc)
+
+    def test_alias_still_raises_when_unset(self):
+        sc = MagicMock()
+        sc.get = MagicMock(return_value="")
+        with pytest.raises(ValueError, match="no writer model resolvable"):
+            resolve_local_model(site_config=sc)
+
+
+# ---------------------------------------------------------------------------
+# resolve_local_writer_model
+# ---------------------------------------------------------------------------
+
+
+class TestResolveLocalWriterModel:
+    """Satellite phases (self-consistency probe, dev-diary narration) must
+    resolve a LOCAL writer-grade model even when ``pipeline_writer_model`` is
+    pinned to a paid/cloud model for a writer experiment.
+
+    Regression guard for the 2026-07-07 Sonnet-canary leak: with
+    ``pipeline_writer_model='anthropic/claude-sonnet-5'`` the
+    ``self_consistency`` and ``narrate_bundle`` phases billed cloud prices
+    because they resolved the writer via :func:`resolve_local_model` (which
+    returns ``pipeline_writer_model`` verbatim). This resolver never returns a
+    paid model — it falls back to the local pin, self-adjusts to the writer
+    only when the writer is itself local, and fails loud otherwise.
+    """
+
+    @staticmethod
+    def _sc(**rows: str) -> Any:
+        sc = MagicMock()
+        sc.get = MagicMock(side_effect=lambda k, d=None: rows.get(k, d or ""))
+        return sc
+
+    def test_paid_writer_never_leaks_uses_local_pin(self):
+        sc = self._sc(
+            pipeline_writer_model="anthropic/claude-sonnet-5",
+            pipeline_local_writer_model="ollama/gemma3:27b",
+        )
+        assert resolve_local_writer_model(site_config=sc) == "gemma3:27b"
+
+    def test_explicit_override_wins_and_strips_prefix(self):
+        # An experiment-assigned writer_model is honored verbatim (the
+        # override is the whole point of the model-axis lab variant).
+        sc = self._sc(pipeline_local_writer_model="ollama/gemma3:27b")
+        assert (
+            resolve_local_writer_model("ollama/glm-4.7:latest", site_config=sc)
+            == "glm-4.7:latest"
+        )
+
+    def test_self_adjusts_to_local_writer_when_pin_empty(self):
+        # All-local install (no paid writer, no explicit local pin): follow the
+        # writer so satellites track a local writer upgrade with zero config.
+        sc = self._sc(
+            pipeline_writer_model="ollama/gemma-4-31B-it-qat:latest",
+            pipeline_local_writer_model="",
+        )
+        assert (
+            resolve_local_writer_model(site_config=sc)
+            == "gemma-4-31B-it-qat:latest"
+        )
+
+    def test_paid_writer_and_empty_pin_fails_loud(self):
+        # Paid writer + no local pin: no silent default — guide the operator to
+        # set the local pin (feedback_no_silent_defaults).
+        sc = self._sc(
+            pipeline_writer_model="anthropic/claude-sonnet-5",
+            pipeline_local_writer_model="",
+        )
+        with pytest.raises(ValueError, match="pipeline_local_writer_model"):
+            resolve_local_writer_model(site_config=sc)
+
+    def test_requires_site_config_when_no_model(self):
+        with pytest.raises(ValueError, match="site_config is required"):
+            resolve_local_writer_model()
 
 
 # ---------------------------------------------------------------------------
