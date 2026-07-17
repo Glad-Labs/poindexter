@@ -2,6 +2,47 @@
 
 ## Unreleased
 
+## [0.106.0](https://github.com/Glad-Labs/poindexter/compare/v0.105.0...v0.106.0) (2026-07-17)
+
+
+### Features
+
+* **ci:** make bandit a ratchet instead of a GitHub-issue firehose ([#2650](https://github.com/Glad-Labs/poindexter/issues/2650))
+
+
+### Bug Fixes
+
+* **gpu:** exempt GPU-pinned models from the shared GPU lock ([#2646](https://github.com/Glad-Labs/poindexter/issues/2646))
+* **llm:** litellm_provider.embed() never passed api_base — all embeds failed ([#2657](https://github.com/Glad-Labs/poindexter/issues/2657))
+* **obs:** atom_runs.metrics never receives StageResult.metrics — lab + writer observability dead since [#355](https://github.com/Glad-Labs/poindexter/issues/355) ([#2649](https://github.com/Glad-Labs/poindexter/issues/2649))
+* **ops:** dedup bandit findings before filing security issues ([#2645](https://github.com/Glad-Labs/poindexter/issues/2645))
+* **podcast:** emit a finding when rendered audio can't reach durable storage ([#2656](https://github.com/Glad-Labs/poindexter/issues/2656))
+* **qa:** stop the self_consistency rail scoring a skipped check 100 ([#2655](https://github.com/Glad-Labs/poindexter/issues/2655))
+* **security:** pin HF model revisions across the image + video servers (B615) ([#2658](https://github.com/Glad-Labs/poindexter/issues/2658))
+* **security:** silence 30 bandit B608 false positives with nosec annotations ([#2644](https://github.com/Glad-Labs/poindexter/issues/2644))
+* **security:** triage 23 bandit B608 findings in brain/ and scripts/ ([#2647](https://github.com/Glad-Labs/poindexter/issues/2647))
+* **video:** shim retired sdxl* shot sources + surface frozen-shot-list validation failures ([#2652](https://github.com/Glad-Labs/poindexter/issues/2652))
+
+## [0.105.0](https://github.com/Glad-Labs/poindexter/compare/v0.104.0...v0.105.0) (2026-07-16)
+
+
+### Features
+
+* **video:** never-drop-a-shot fallback ladder for the renderer ([#2633](https://github.com/Glad-Labs/poindexter/issues/2633))
+
+
+### Bug Fixes
+
+* **backups:** close out the 07-16 B2 storage-cap incident's follow-ups ([#2635](https://github.com/Glad-Labs/poindexter/issues/2635))
+* **brain:** operator digest views_today reads page_views_human ([#2629](https://github.com/Glad-Labs/poindexter/issues/2629))
+* **console:** surface Gate-2 media in NEEDS YOU + add asset preview ([#2630](https://github.com/Glad-Labs/poindexter/issues/2630))
+* **grafana:** make Page-views panel's raw/bot-inclusive nature visible without hovering ([#2631](https://github.com/Glad-Labs/poindexter/issues/2631))
+* **llm:** route 3 more satellite phases off the cloud writer pin ([#2636](https://github.com/Glad-Labs/poindexter/issues/2636))
+* **llm:** route satellite phases off the cloud writer pin (Sonnet-canary leak) ([#2634](https://github.com/Glad-Labs/poindexter/issues/2634))
+* **tests:** rename unused _run_turn stub arg to satisfy ruff ARG005 ([#2632](https://github.com/Glad-Labs/poindexter/issues/2632))
+* **video:** short-form fit-to-narration + script cap (no more frozen tail) ([#2637](https://github.com/Glad-Labs/poindexter/issues/2637))
+* **voice-brain-host:** logger.setLevel(INFO) so basicConfig no-op can't silence it ([#2628](https://github.com/Glad-Labs/poindexter/issues/2628))
+
 ## [0.104.0](https://github.com/Glad-Labs/poindexter/compare/v0.103.0...v0.104.0) (2026-07-15)
 
 
