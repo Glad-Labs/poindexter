@@ -36,6 +36,52 @@ Two scripts, split by what each is actually good at:
   source of truth for every condition except idle time. Reuses the same
   DSN-resolution pattern as `scripts/image-gen-server.py` / `scripts/gpu-scraper.py`.
 
+### Where the checker runs (it is a container-side tool)
+
+**The checker runs INSIDE the worker container, not on the host.** Both of its
+runtime dependencies resolve only on the Docker network:
+
+- `app_settings.gpu_metrics_prometheus_url` is `http://prometheus:9090` — a
+  compose hostname the Windows host **cannot resolve at all**. The checker reads
+  free-VRAM and GPU utilization from Prometheus, so invoked from the host it can
+  only ever report _"Prometheus VRAM/utilization unreadable — failing closed"_.
+- the DB is reached in-container at `postgres-local:5432`. From the host it needs
+  the published `:5433`, which is itself prone to Docker Desktop port-forward
+  wedges (observed hanging on **both** IPv4 and IPv6 and surviving a full
+  `wsl --shutdown` + Docker Desktop restart).
+
+So a host-invoked checker could never produce a real decision, independent of the
+interpreter bug (#883) and the registrar bug (#882) — this was the root cause
+under both. The host script therefore shells out with:
+
+```
+docker exec <container> python /opt/scripts/idle_wsl_gpu_reset_check.py …
+```
+
+where repo-root `scripts/` is already bind-mounted at `/opt/scripts` and the
+image carries py3.13 + asyncpg + httpx. Container name defaults to
+`poindexter-worker`, overridable via `$env:POINDEXTER_IDLE_RESET_CONTAINER`. The
+Availability is probed **per call** (not cached), because the post-reset
+`--stamp-cooldown` / `--notify` calls happen after `wsl --shutdown` tore the
+container down and the stack came back. The probe **retries** (3 attempts, 2 s
+apart) so a container that bounces for a second — a deploy, a healthcheck flap —
+doesn't lose the run.
+
+There is deliberately **no host-python fallback**. This script is Docker-dependent
+by definition: its whole job is `wsl --shutdown` plus restarting Docker Desktop,
+so if Docker is unavailable there is nothing to reset. A fallback also could not
+work on a normal install (the Prometheus hostname above), and it actively masked
+failures — it once logged `docker exec` and then silently ran `poetry run python`
+because the container restarted in the one second between two probes
+(poindexter#887). If the container is unavailable the checker returns a plain
+JSON error and the script logs one clear reason and exits 2 **without
+resetting**:
+
+```
+Checker output: {"should_reset": false, "error": "checker container 'X' is not running - cannot evaluate, no reset"}
+Checker reported an error (failing closed): ...
+```
+
 All conditions must hold for a reset to fire:
 
 | #   | Condition                                                       | Setting                                     | Default |
@@ -44,12 +90,19 @@ All conditions must hold for a reset to fire:
 | 2   | User idle at least this long                                    | `idle_wsl_reset_min_idle_minutes`           | `20`    |
 | 3   | No `pipeline_tasks` in `in_progress`                            | (query, not a setting)                      | -       |
 | 4   | No media dispatch in the last N minutes                         | `idle_wsl_reset_inflight_grace_minutes`     | `15`    |
-| 5   | Render-GPU free VRAM below this (retention actually a problem)  | `idle_wsl_reset_trigger_free_vram_gb`       | `22`    |
+| 5   | Render-GPU free VRAM below this (retention actually a problem)  | `idle_wsl_reset_trigger_free_vram_gb`       | `28`    |
 | 6   | GPU utilization below `gpu_busy_threshold_percent` (not gaming) | `gpu_busy_threshold_percent` (existing key) | `30`    |
 | 7   | Last reset at least this long ago                               | `idle_wsl_reset_cooldown_hours`             | `6`     |
 
 Unreadable Prometheus telemetry fails **closed** (no reset) — same
 fail-closed posture as the VRAM gate itself.
+
+Condition 5's trigger is **clamped up to the render floor**
+(`media_render_min_free_vram_gb`, default `25`) whenever it is configured
+lower. A trigger below the floor is a dead zone: renders defer for lack of
+VRAM (free < floor) while the idle reset that would reclaim it never fires
+(free never drops under the lower trigger). The default is `28` — comfortably
+above the `25` floor (poindexter#881).
 
 ## Logs and notifications
 

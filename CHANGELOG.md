@@ -2,6 +2,49 @@
 
 ## Unreleased
 
+## [0.106.1](https://github.com/Glad-Labs/poindexter/compare/v0.106.0...v0.106.1) (2026-07-18)
+
+
+### Bug Fixes
+
+* **brain:** finish the brain/ silent-except tail (silent-excepts batch 24) ([#2704](https://github.com/Glad-Labs/poindexter/issues/2704))
+* **brain:** surface swallowed audit-mirror writes on 5 probes (silent-excepts batch 23) ([#2703](https://github.com/Glad-Labs/poindexter/issues/2703))
+* **cli:** surface silent config/DB degradation in the CLI (silent-excepts batch 25) ([#2705](https://github.com/Glad-Labs/poindexter/issues/2705))
+* **gpu:** keep the idle-reset trigger above the render floor, not below it ([#2666](https://github.com/Glad-Labs/poindexter/issues/2666))
+* **gpu:** register-idle-wsl-reset -Install fails on [TimeSpan]::MaxValue duration ([#2667](https://github.com/Glad-Labs/poindexter/issues/2667))
+* **image:** consolidate duplicate ImageModel registry onto _image_models ([#2671](https://github.com/Glad-Labs/poindexter/issues/2671))
+* **integrations:** de-silence the retention setting reader (silent-excepts batch 27) ([#2709](https://github.com/Glad-Labs/poindexter/issues/2709))
+* **mcp:** surface a failed SiteConfig load in the MCP server (silent-excepts batch 26) ([#2707](https://github.com/Glad-Labs/poindexter/issues/2707))
+* **media:** compare feeds newline-insensitively; correct the drift measurement ([#2700](https://github.com/Glad-Labs/poindexter/issues/2700))
+* **media:** converge published RSS feeds on DB state instead of events ([#2698](https://github.com/Glad-Labs/poindexter/issues/2698))
+* **media:** narrate the full title, not the SEO-truncated one ([#2665](https://github.com/Glad-Labs/poindexter/issues/2665))
+* **observability:** de-silence 10 swallowed failures in modules/content (batch 28) ([#2710](https://github.com/Glad-Labs/poindexter/issues/2710))
+* **observability:** make gpu_scheduler task-session write failure visible (silent-excepts batch 2) ([#2672](https://github.com/Glad-Labs/poindexter/issues/2672))
+* **observability:** make writer_core best-effort failures visible (silent-excepts batch 1) ([#2668](https://github.com/Glad-Labs/poindexter/issues/2668))
+* **observability:** surface 3 non-audit_log write failures (silent-excepts batch 20) ([#2699](https://github.com/Glad-Labs/poindexter/issues/2699))
+* **observability:** surface admin_db router-learning write failures (silent-excepts batch 10) ([#2685](https://github.com/Glad-Labs/poindexter/issues/2685))
+* **observability:** surface auto_publish_gate atom_runs-backfill failure (silent-excepts batch 11) ([#2686](https://github.com/Glad-Labs/poindexter/issues/2686))
+* **observability:** surface content_router experiment-outcome failure (silent-excepts batch 13) ([#2689](https://github.com/Glad-Labs/poindexter/issues/2689))
+* **observability:** surface dispatcher cost_logs write failures (silent-excepts batch 16) ([#2692](https://github.com/Glad-Labs/poindexter/issues/2692))
+* **observability:** surface finalize_task content-integrity write failures (silent-excepts batch 12) ([#2687](https://github.com/Glad-Labs/poindexter/issues/2687))
+* **observability:** surface memory-staleness alert + persist failures (silent-excepts batch 5) ([#2677](https://github.com/Glad-Labs/poindexter/issues/2677))
+* **observability:** surface newsletter send-log write failures (silent-excepts batch 21) ([#2701](https://github.com/Glad-Labs/poindexter/issues/2701))
+* **observability:** surface shot-render audit failures, document quality-audit marker (silent-excepts batch 19) ([#2696](https://github.com/Glad-Labs/poindexter/issues/2696))
+* **observability:** surface source_featured_image style-load failures (silent-excepts batch 3) ([#2674](https://github.com/Glad-Labs/poindexter/issues/2674))
+* **observability:** surface template_runner outcome-telemetry write failures (silent-excepts batch 6) ([#2678](https://github.com/Glad-Labs/poindexter/issues/2678))
+* **observability:** surface update_utility_rates audit breadcrumb failures (silent-excepts batch 18) ([#2695](https://github.com/Glad-Labs/poindexter/issues/2695))
+* **observability:** surface verify_published_posts audit mirror-write failures (silent-excepts batch 17) ([#2693](https://github.com/Glad-Labs/poindexter/issues/2693))
+* **ops:** drop the incoherent host fallback from idle-reset, fail closed instead ([#2697](https://github.com/Glad-Labs/poindexter/issues/2697))
+* **ops:** resolve idle-reset checker python directly, not via poetry run ([#2675](https://github.com/Glad-Labs/poindexter/issues/2675))
+* **ops:** run the idle-reset checker in-container, not on the host ([#2694](https://github.com/Glad-Labs/poindexter/issues/2694))
+* **podcast:** dedup podcast media_assets + guard delivery against stale renders ([#2683](https://github.com/Glad-Labs/poindexter/issues/2683))
+* **podcast:** restore review CTA on regen + repair the pronunciation map ([#2684](https://github.com/Glad-Labs/poindexter/issues/2684))
+* **podcast:** speak model names cleanly, dropping quant/config tails ([#2688](https://github.com/Glad-Labs/poindexter/issues/2688))
+* **qa:** stop the deepeval rails scoring a skipped/failed check 100 ([#2664](https://github.com/Glad-Labs/poindexter/issues/2664))
+* **security:** stop seeding the operator GlitchTip DSN into the public baseline ([#2662](https://github.com/Glad-Labs/poindexter/issues/2662))
+* **seed:** repair double-encoded em-dash mojibake in 5 seed descriptions ([#2669](https://github.com/Glad-Labs/poindexter/issues/2669))
+* **settings:** reconcile the three app_settings seed sources + add a value-drift ratchet ([#2663](https://github.com/Glad-Labs/poindexter/issues/2663))
+
 ## [0.106.0](https://github.com/Glad-Labs/poindexter/compare/v0.105.0...v0.106.0) (2026-07-17)
 
 
