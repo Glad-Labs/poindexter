@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+## [0.107.0](https://github.com/Glad-Labs/poindexter/compare/v0.106.2...v0.107.0) (2026-07-20)
+
+
+### Features
+
+* **backup:** commit the DR backup scripts — they existed only on one machine ([#2725](https://github.com/Glad-Labs/poindexter/issues/2725))
+* **migration:** add the Task 5.4 DR-backup systemd units
+* **migration:** add the Task 5.4 DR-backup systemd units
+
+
+### Bug Fixes
+
+* **backup:** the volume size assertion was a no-op — assert on file count ([#2723](https://github.com/Glad-Labs/poindexter/issues/2723))
+* **migration:** backup-precious.sh silently backed up zero volumes on Git Bash ([#2719](https://github.com/Glad-Labs/poindexter/issues/2719))
+
 ## [0.106.2](https://github.com/Glad-Labs/poindexter/compare/v0.106.1...v0.106.2) (2026-07-19)
 
 
