@@ -2,6 +2,33 @@
 
 ## Unreleased
 
+## [0.108.0](https://github.com/Glad-Labs/poindexter/compare/v0.107.1...v0.108.0) (2026-07-24)
+
+
+### Features
+
+* **migration:** port deploy-checkout-sync to Linux — restore pull+bounce(+rebuild) deploys ([#2759](https://github.com/Glad-Labs/poindexter/issues/2759))
+* **migration:** re-source Hardware & Power to Linux sensors + fix the voice-agent build ([#2756](https://github.com/Glad-Labs/poindexter/issues/2756))
+* **migration:** swap host metrics to node_exporter (Task 5.2) ([#2749](https://github.com/Glad-Labs/poindexter/issues/2749))
+* **migration:** wire the Linux docker watchdog + profile-gate the broken voice-agent build (Task 5.3) ([#2750](https://github.com/Glad-Labs/poindexter/issues/2750))
+
+
+### Bug Fixes
+
+* **console:** live by default when served from the worker — never silently mock ([#2760](https://github.com/Glad-Labs/poindexter/issues/2760))
+* **content:** strip the qa.rewrite briefing echo — the rescue path skipped normalize_draft ([#2761](https://github.com/Glad-Labs/poindexter/issues/2761))
+* **migration:** exclude brain-regenerated prometheus secrets from the DR backup ([#2751](https://github.com/Glad-Labs/poindexter/issues/2751))
+* **migration:** post-cutover functional-audit fixes — singer taps, MCP HTTP re-home ([#2758](https://github.com/Glad-Labs/poindexter/issues/2758))
+* **migration:** resolve host bind-mounts to $HOME on Linux, not the repo dir ([#2747](https://github.com/Glad-Labs/poindexter/issues/2747))
+* **migration:** restore Shelly true wall power on the containerized exporter path ([#2757](https://github.com/Glad-Labs/poindexter/issues/2757))
+
+## [0.107.1](https://github.com/Glad-Labs/poindexter/compare/v0.107.0...v0.107.1) (2026-07-23)
+
+
+### Bug Fixes
+
+* **migration:** finish Windows-side DB handoff (Task 4.4) + backup-precious docker cp fix ([#2744](https://github.com/Glad-Labs/poindexter/issues/2744))
+
 ## [0.107.0](https://github.com/Glad-Labs/poindexter/compare/v0.106.2...v0.107.0) (2026-07-20)
 
 
