@@ -1933,6 +1933,24 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     'findings.seo_refresh_outcome.fallback': 'log_only',
     'findings.seo_refresh_outcome.cooldown_minutes': '1440',
     'findings.seo_refresh_outcome.min_severity': 'warn',
+    # expire_stale_seo_refresh_gates emits seo_refresh_gate_expired when
+    # unreviewed gate-parked runs age out (seo.refresh.gate_max_parked_days)
+    # and are dismissed with their opportunities reopened. Routine hygiene →
+    # Discord, same posture as the two kinds above.
+    'findings.seo_refresh_gate_expired.delivery': 'discord',
+    'findings.seo_refresh_gate_expired.fallback': 'log_only',
+    'findings.seo_refresh_gate_expired.cooldown_minutes': '1440',
+    'findings.seo_refresh_gate_expired.min_severity': 'warn',
+    # atoms.approval_gate emits approval_gate_graduated when a gate's Lock-2
+    # graduation fires (trailing clean human approvals >= the gate's
+    # graduation_setting) and a run auto-approves instead of pausing. A
+    # trust-posture change Matt should see, but routine-severity → Discord;
+    # dedup_key is per-gate so steady-state graduated passes ping at most
+    # once per cooldown window.
+    'findings.approval_gate_graduated.delivery': 'discord',
+    'findings.approval_gate_graduated.fallback': 'log_only',
+    'findings.approval_gate_graduated.cooldown_minutes': '1440',
+    'findings.approval_gate_graduated.min_severity': 'warn',
     # Settings-lifecycle orphan candidates (#756). ProbeZeroReaderSettingsJob
     # emits settings_zero_reader_keys at severity='warn' with a stable dedup_key;
     # delivery='discord' pins the routine ops channel (feedback_telegram_vs_discord).
@@ -2373,6 +2391,16 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     'regen_images_max_attempts': '3',
     'regen_text_max_attempts': '2',
 
+    # ----- Pipeline event stream (console EVENT STREAM + /pipeline dashboard) -----
+    # CSV of audit_log event_types the live-events surfaces show
+    # (GET /api/pipeline/events). Empty = the built-in default list in
+    # routes/pipeline_events_routes.py::_PIPELINE_EVENT_TYPES — deliberately an
+    # empty sentinel, NOT a frozen copy of that list: seeding today's CSV would
+    # recreate the exact starvation this key was added to fix (the seeded row
+    # wins forever, so event types added in code later would never appear).
+    # Set a CSV only to deliberately narrow/widen the feed on this install.
+    'pipeline_event_stream_types': '',
+
     # ----- SEO Harvest Loop (Phase 1) -----
     # The read-only analyzer is safe-on so the opportunity list populates day
     # one. Content-mutating refresh (Phase 2) gates separately on
@@ -2382,6 +2410,12 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     'seo.refresh.enabled': 'false',
     'seo.striking_distance.position_min': '5',
     'seo.striking_distance.position_max': '20',
+    # Demand floor for the striking tier — the loop harvests impressions
+    # ALREADY earned, so a page-2 post with near-zero impressions is not an
+    # opportunity (matches push/low_ctr, which always had a floor). Added after
+    # a 2026-07 audit: 105/109 refreshed striking posts had <100 impressions
+    # and the corpus earned ~28 clicks total, so meta refreshes had no signal.
+    'seo.striking_distance.min_impressions': '100',
     'seo.push_candidate.position_min': '3',
     'seo.push_candidate.position_max': '10',
     'seo.push_candidate.min_impressions': '100',
@@ -2394,9 +2428,16 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     # Approval-FIRST: the refresh_gate ships ENABLED, so re-publishing a live
     # post pauses for operator sign-off (unlike draft_gate, which ships off).
     # is_gate_enabled reads pipeline_gate_<gate_name>; gate_name='seo_refresh_gate'.
-    # Lock-2 graduation flips this to auto-publish once the trailing clean-run
-    # count below is met.
     'pipeline_gate_seo_refresh_gate': 'true',
+    # Lock-2 graduation (wired 2026-07-25 — atoms.approval_gate reads this via
+    # the seo_refresh spec's graduation_setting config): once the gate's
+    # trailing streak of clean HUMAN approvals (pipeline_gate_history,
+    # event_kind='approved', actor='human'; any rejected/dismissed row —
+    # operator veto or staleness sweep — resets it) reaches this count, the
+    # gate auto-approves (auto_approved history row, actor='graduation') and
+    # the refresh republishes without sign-off. 0 disables graduation — the
+    # gate always pauses. Revoke earned autonomy: set 0, reject a proposal to
+    # reset the streak, then restore.
     'seo.refresh.auto_publish_after_clean_runs': '5',
     # Phase-2 / Task-8 forward-decls (seeded for completeness):
     'seo.query_ingestion.enabled': 'false',
@@ -2406,6 +2447,21 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     # schedules themselves are auto-persisted by PluginScheduler from each job's
     # `schedule` class attribute (plugin.job.<name>), not seeded here.
     'seo.refresh.max_per_run': '3',
+    # Spend floor — minimum current impressions for an opportunity to be worth
+    # a refresh + operator gate review NOW. Distinct from
+    # seo.striking_distance.min_impressions (which governs classification): this
+    # governs enqueue, and also screens legacy 'open' rows classified before a
+    # floor existed. Raise it to make refreshes more selective without touching
+    # what the analyzer classifies or the SEO dashboard shows.
+    'seo.refresh.min_impressions': '100',
+    # Gate hygiene — seo_refresh runs parked at seo_refresh_gate longer than
+    # this are dismissed by ExpireStaleSeoRefreshGatesJob and their
+    # opportunity rows reopened for a fresh future proposal. 0 disables.
+    'seo.refresh.gate_max_parked_days': '14',
+    # Ceiling on one background gate resume (POST /api/gates/pending/…/approve
+    # → services.gate_resume). On timeout the graph run is cancelled and the
+    # approval rolled back — the task re-parks for review.
+    'gate_resume_timeout_seconds': '900',
 
     # ----- R2 media orphan-reaper (design 2026-07-11) -----
     # Dry-run by default: computes + reports orphans but deletes NOTHING until an
@@ -2648,6 +2704,7 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     # ----- Pipeline gates -----
     'pipeline_gate_draft_gate': {'owner': 'template_runner', 'value_type': 'string'},
     'pipeline_gate_seo_refresh_gate': {'owner': 'seo_refresh', 'value_type': 'boolean'},
+    'seo.refresh.auto_publish_after_clean_runs': {'owner': 'approval_gate', 'value_type': 'integer'},
     'pipeline_gate_preview_gate': {'owner': 'approval_gate', 'value_type': 'string'},
     'regen_images_max_attempts': {'owner': 'regen_at_gate', 'value_type': 'integer'},
     'regen_text_max_attempts': {'owner': 'regen_at_gate', 'value_type': 'integer'},

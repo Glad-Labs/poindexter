@@ -671,6 +671,62 @@ async def latest_approved_gate(pool: Any, task_id: str) -> str | None:
     return row["gate_name"] if row else None
 
 
+async def count_trailing_clean_approvals(
+    pool: Any,
+    *,
+    gate_name: str,
+    trusted_actor: str = "human",
+    scan_limit: int = 50,
+) -> int:
+    """Count the gate's trailing streak of clean operator approvals.
+
+    The Lock-2 graduation signal (``atoms.approval_gate``): how many of the
+    most-recent operator *decisions* at ``gate_name`` — across ALL tasks —
+    were approvals by ``trusted_actor``, scanning newest-first and stopping
+    at the first ``rejected``/``dismissed`` row. Semantics:
+
+    - ``approved`` by ``trusted_actor`` → counts toward the streak (distinct
+      tasks, so a crash-and-reapprove double row for one task counts once).
+    - ``approved`` by any OTHER actor (``auto_publish`` etc.) → trust-neutral:
+      skipped, neither counts nor breaks. Only operator sign-offs earn trust.
+    - ``rejected`` / ``dismissed`` by ANY actor (including the staleness
+      sweep) → breaks the streak. Conservative by design: an expired or
+      vetoed proposal means the trust clock restarts.
+    - ``auto_approved`` rows (graduated passes) are excluded from the scan
+      entirely, so graduation does not un-graduate itself.
+
+    Failed resumes never inflate the count — ``rollback_resume_approval``
+    deletes the dangling ``approved`` row.
+
+    ``scan_limit`` bounds the scan window; callers only need to know whether
+    the streak reached a small threshold, so a window of a few multiples of
+    that threshold is plenty. No index covers (gate_name, created_at) alone,
+    but the table is small (typed gate events) and the LIMIT is tiny.
+    """
+    async with pool.acquire() as conn:
+        rows = await conn.fetch(
+            """
+            SELECT task_id, event_kind, actor
+              FROM pipeline_gate_history
+             WHERE gate_name = $1
+               AND event_kind IN ('approved', 'rejected', 'dismissed')
+             ORDER BY created_at DESC
+             LIMIT $2
+            """,
+            gate_name,
+            int(scan_limit),
+        )
+    clean_tasks: set[str] = set()
+    for row in rows:
+        if row["event_kind"] != "approved":
+            break
+        actor = str(row["actor"] or "").strip().lower()
+        if actor != trusted_actor.strip().lower():
+            continue
+        clean_tasks.add(str(row["task_id"]))
+    return len(clean_tasks)
+
+
 # ---------------------------------------------------------------------------
 # Reject — operator vetoes the artifact
 # ---------------------------------------------------------------------------
@@ -684,6 +740,8 @@ async def reject(
     actor: str = "human",
     site_config: Any,
     pool: Any,
+    status_override: str | None = None,
+    record_outcome: bool = True,
 ) -> dict[str, Any]:
     """Reject the artifact at the named gate.
 
@@ -698,9 +756,18 @@ async def reject(
         task_id: UUID of the content_tasks row.
         gate_name: Optional name to assert.
         reason: Optional operator-supplied veto reason.
-        actor: Who triggered the rejection — 'human' for CLI/MCP/REST.
+        actor: Who triggered the rejection — 'human' for CLI/MCP/REST,
+            'staleness_sweep' for the gate-expiry job.
         site_config: SiteConfig (DI).
         pool: asyncpg pool.
+        status_override: Explicit terminal status for THIS rejection,
+            bypassing the per-gate ``approval_gate_<gate>_reject_status``
+            setting. Used by automated callers (the gate-expiry sweep sets
+            ``dismissed``) so their semantics don't hinge on a setting that
+            also governs manual rejects.
+        record_outcome: When False, skip the outcome→variant-weight feedback
+            loop. An automated expiry is queue hygiene, not a human quality
+            judgment — it must not count as negative training signal.
 
     Returns:
         ``{"ok": True, "task_id": ..., "gate_name": ...,
@@ -727,8 +794,11 @@ async def reject(
     # value via app_settings (``approval_gate_<gate>_reject_status``).
     # Fallback is the global ``rejected``. This lets a topic_decision
     # gate dismiss-not-reject (so the task is closed cleanly) while a
-    # final_media gate fully rejects (so retry logic kicks in).
-    new_status = resolve_reject_status(site_config, rejected_gate, DEFAULT_REJECT_STATUS)
+    # final_media gate fully rejects (so retry logic kicks in). An explicit
+    # ``status_override`` (automated callers) outranks both.
+    new_status = status_override or resolve_reject_status(
+        site_config, rejected_gate, DEFAULT_REJECT_STATUS
+    )
 
     async with pool.acquire() as conn:
         await conn.execute(
@@ -776,11 +846,14 @@ async def reject(
     # Outcome → variant-weight feedback loop (#361 part 1). Gate-based
     # rejection surface. Backfills atom_runs.decision (the reject path's
     # historic gap) + nudges the task's variant weight(s) down.
-    # Best-effort — never breaks the rejection.
-    await _record_router_outcome(
-        pool=pool, task_id=str(task_id), decision="rejected",
-        site_config=site_config,
-    )
+    # Best-effort — never breaks the rejection. Skipped when the caller is
+    # automated (record_outcome=False): a staleness expiry says nothing
+    # about the content's quality.
+    if record_outcome:
+        await _record_router_outcome(
+            pool=pool, task_id=str(task_id), decision="rejected",
+            site_config=site_config,
+        )
 
     # Per-gate rejection handler — turns the rejection into a learning
     # signal (#148). Topic decisions weight-down the brain; preview
@@ -801,6 +874,7 @@ async def reject(
             artifact=_coerce_artifact(row.get("gate_artifact")),
             pool=pool,
             site_config=site_config,
+            actor=actor,
         )
         await dispatch_rejection(ctx)
     except Exception as exc:  # pragma: no cover — defensive
@@ -1360,6 +1434,7 @@ __all__ = [
     "approve",
     "rollback_resume_approval",
     "latest_approved_gate",
+    "count_trailing_clean_approvals",
     "reject",
     "list_pending",
     "show_pending",

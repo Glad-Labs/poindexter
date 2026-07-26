@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+## [0.109.0](https://github.com/Glad-Labs/poindexter/compare/v0.108.1...v0.109.0) (2026-07-26)
+
+
+### Features
+
+* **rig:** snapshot operator PC sensor-strip + thermal lighting stack ([#2767](https://github.com/Glad-Labs/poindexter/issues/2767))
+
+
+### Bug Fixes
+
+* **alerts:** PSI thrash rule, bot-immune traffic anomaly, out-of-band webhook-failure page ([#2775](https://github.com/Glad-Labs/poindexter/issues/2775))
+* **api:** apply the declared search/environment/tags filters in GET /api/settings ([#2777](https://github.com/Glad-Labs/poindexter/issues/2777))
+* **console:** brain panel decisions no longer clobbered by memoryStats stub fields ([#2779](https://github.com/Glad-Labs/poindexter/issues/2779))
+* **console:** heal version/QA-rails/README drift + un-wedge release-please extra-files ([#2781](https://github.com/Glad-Labs/poindexter/issues/2781))
+* **content:** catch the label-free qa.rewrite briefing-echo dialect in the scaffold strip ([#2773](https://github.com/Glad-Labs/poindexter/issues/2773))
+* **rig:** execgraph accepts only 0-100 — graph caches emit percentages ([#2772](https://github.com/Glad-Labs/poindexter/issues/2772))
+* **scripts:** track shell scripts and git hooks as executable ([#2780](https://github.com/Glad-Labs/poindexter/issues/2780))
+* **video:** motion-directed i2v prompts, TI2V-5B native geometry, real negative prompt ([#2774](https://github.com/Glad-Labs/poindexter/issues/2774))
+
 ## [0.108.1](https://github.com/Glad-Labs/poindexter/compare/v0.108.0...v0.108.1) (2026-07-25)
 
 
