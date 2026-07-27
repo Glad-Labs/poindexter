@@ -95,6 +95,16 @@ _GPU_METRIC_SPECS = [
 ]
 _GPU_ROW_FIELDS = len(_GPU_METRIC_SPECS) + 1  # + leading index
 
+# Cardinality canary. NVIDIA device nodes are injected into a container at
+# CREATE time, so a card added (or re-enumerated) after `docker create` is
+# invisible until the container is recreated — the per-GPU series simply stop
+# at gpu="0" with no error anywhere. That failure hid an entire RTX 3090 for
+# 7+ days (2026-07-26). Exporting the count makes the absence assertable.
+_COUNT_HEADER = (
+    "# HELP nvidia_gpu_count Number of GPUs nvidia-smi enumerated this scrape\n"
+    "# TYPE nvidia_gpu_count gauge\n"
+)
+
 
 def _format_gpu_rows(stdout: str) -> str:
     """Turn nvidia-smi CSV (one row per GPU) into Prometheus exposition text.
@@ -124,9 +134,12 @@ def _format_gpu_rows(stdout: str) -> str:
         rows.append(values)
 
     if not rows:
-        return "# nvidia-smi returned no parseable GPU rows\n"
+        # Still emit the count so a total enumeration failure is a VISIBLE 0
+        # rather than an absent series (absent = "no data", which alerts on
+        # `< expected` cannot see — the 2026-07-26 silent-missing-GPU case).
+        return _COUNT_HEADER + "nvidia_gpu_count 0\n"
 
-    lines = []
+    lines = [_COUNT_HEADER.rstrip("\n"), f"nvidia_gpu_count {len(rows)}"]
     for field_idx, (metric, help_text) in enumerate(_GPU_METRIC_SPECS):
         lines.append(f"# HELP {metric} {help_text}")
         lines.append(f"# TYPE {metric} gauge")
@@ -164,6 +177,105 @@ def get_gpu_metrics():
         return "# nvidia-smi timeout\n"
     except Exception as e:
         return f"# error: {e}\n"
+
+
+_PROCESS_METRIC_HEADER = (
+    "# HELP nvidia_gpu_process_memory_mib Per-process GPU memory (compute apps)\n"
+    "# TYPE nvidia_gpu_process_memory_mib gauge\n"
+)
+
+
+def _format_process_rows(uuid_map_stdout: str, apps_stdout: str) -> str:
+    """Join --query-compute-apps rows to gpu indices → per-process series.
+
+    ``--query-compute-apps`` labels rows by GPU **UUID** (it has no index
+    field), so a uuid→index map from ``--query-gpu=index,uuid`` joins them
+    back onto the ``gpu="N"`` label convention every other nvidia series uses.
+    Pure function (no subprocess) so it's directly unit-testable, mirroring
+    ``_format_gpu_rows``. A malformed or unmappable row is logged and skipped
+    rather than blanking the block.
+
+    The ``process`` label is the executable basename (full paths differ
+    between host and container views of the same process and would fragment
+    the series). Consumed by ``services/gpu_registry.evictable_ollama_gb`` —
+    the admission fit gate's per-card eviction credit (poindexter#914 P1),
+    which this per-card metric feeds precisely BECAUSE Ollama's own ``/api/ps``
+    size is a cross-card total.
+    """
+    uuid_to_index = {}
+    for line in uuid_map_stdout.strip().splitlines():
+        parts = [p.strip() for p in line.split(",")]
+        if len(parts) == 2 and parts[1]:
+            uuid_to_index[parts[1]] = parts[0]
+
+    lines = [_PROCESS_METRIC_HEADER.rstrip("\n")]
+    for line in apps_stdout.strip().splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        parts = [p.strip() for p in line.split(",")]
+        if len(parts) != 4:
+            logger.warning(
+                "compute-apps row has %d fields, expected 4 — skipping: %r",
+                len(parts), line,
+            )
+            continue
+        gpu_uuid, pid, name, mem = parts
+        gpu_index = uuid_to_index.get(gpu_uuid)
+        if gpu_index is None:
+            logger.warning("compute-apps row has unknown GPU uuid %r — skipping", gpu_uuid)
+            continue
+        try:
+            mem_val = float(mem)
+        except ValueError:
+            continue
+        # process_name is the FULL COMMAND LINE on current Linux drivers
+        # ("/usr/lib/claude-desktop/claude-desktop --type=gpu-process
+        # --gpu-preferences=<base64> …"), not just an executable path. Naive
+        # basename-of-last-slash over that produced garbage labels ('Claude
+        # --gpu-preferences=UAAA…', hundreds of chars, unbounded cardinality —
+        # verified live 2026-07-26). Strip the flag tail, basename the
+        # executable, then drop any subcommand token ("ollama runner" →
+        # "ollama").
+        head = name.split(" --", 1)[0]
+        base = head.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1]
+        tokens = base.split()
+        process = (tokens[0] if tokens else "unknown") or "unknown"
+        process = process.replace('"', "_")
+        lines.append(
+            f'nvidia_gpu_process_memory_mib{{gpu="{gpu_index}",pid="{pid}",'
+            f'process="{process}"}} {mem_val}'
+        )
+
+    return "\n".join(lines) + "\n"
+
+
+def get_gpu_process_metrics():
+    """Per-process GPU memory series via nvidia-smi --query-compute-apps.
+
+    Secondary telemetry: failures return a comment line and never trip the
+    #319 watchdog (that guards the primary gauge query — a broken compute-apps
+    read shouldn't restart the whole exporter while gauges still work).
+    """
+    try:
+        uuid_map = subprocess.run(
+            ["nvidia-smi", "--query-gpu=index,uuid", "--format=csv,noheader,nounits"],
+            capture_output=True, text=True, timeout=_NVIDIA_SMI_TIMEOUT_SEC,
+            **_SUBPROCESS_KWARGS,
+        )
+        apps = subprocess.run(
+            ["nvidia-smi", "--query-compute-apps=gpu_uuid,pid,process_name,used_memory",
+             "--format=csv,noheader,nounits"],
+            capture_output=True, text=True, timeout=_NVIDIA_SMI_TIMEOUT_SEC,
+            **_SUBPROCESS_KWARGS,
+        )
+        if uuid_map.returncode != 0 or apps.returncode != 0:
+            return "# nvidia-smi compute-apps query failed\n"
+        return _format_process_rows(uuid_map.stdout, apps.stdout)
+    except subprocess.TimeoutExpired:
+        return "# nvidia-smi compute-apps timeout\n"
+    except Exception as e:
+        return f"# compute-apps error: {e}\n"
 
 
 def get_cpu_power_metrics():
@@ -832,13 +944,14 @@ def _collect_all_metrics() -> bytes:
     Runs in the background collector thread, never on the request path.
     """
     gpu = get_gpu_metrics()
+    procs = get_gpu_process_metrics()
     cpu = get_cpu_power_metrics()
     shelly = get_shelly_psu_metrics()
     aida = get_aida64_metrics()
     hwinfo = get_hwinfo_metrics()
     lm = get_lm_sensors_metrics()
     total = get_total_power_metrics(gpu, cpu)
-    combined = gpu + cpu + shelly + aida + hwinfo + lm + total
+    combined = gpu + procs + cpu + shelly + aida + hwinfo + lm + total
     return _dedupe_psu_metric(combined).encode()
 
 

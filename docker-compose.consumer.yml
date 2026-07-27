@@ -117,8 +117,8 @@ services:
       # Directory mount (poindexter#2343), NOT a single-file mount — see
       # docker-compose.local.yml's prometheus service for the full staleness
       # explanation. config/ holds only prometheus.yml.
-      - ./infrastructure/prometheus/config:/etc/prometheus/config:ro
-      - ./infrastructure/prometheus/alerts:/etc/prometheus/alerts:ro
+      - ${POINDEXTER_DEPLOY_ROOT:-.}/infrastructure/prometheus/config:/etc/prometheus/config:ro
+      - ${POINDEXTER_DEPLOY_ROOT:-.}/infrastructure/prometheus/alerts:/etc/prometheus/alerts:ro
       - prometheus-rules:/etc/prometheus/rules
       - prometheus-data:/prometheus
       # Brain writes Prometheus scrape secrets here (uptime_kuma_api_key
@@ -205,7 +205,7 @@ services:
     volumes:
       - grafana-data:/var/lib/grafana
       - ./infrastructure/grafana/provisioning:/etc/grafana/provisioning
-      - ./infrastructure/grafana/dashboards:/etc/grafana/dashboards
+      - ${POINDEXTER_DEPLOY_ROOT:-.}/infrastructure/grafana/dashboards:/etc/grafana/dashboards
     healthcheck:
       test: ["CMD", "wget", "--spider", "-q", "http://localhost:3000/api/health"]
       interval: 30s
@@ -349,12 +349,12 @@ services:
       # Source code — read-only bind mount; restart picks up changes without rebuild.
       - ${POINDEXTER_DEPLOY_ROOT:-.}/src/cofounder_agent:/app:ro
       - ${POINDEXTER_DEPLOY_ROOT:-.}/brain:/opt/poindexter/brain:ro
-      - ./scripts:/opt/scripts:ro
+      - ${POINDEXTER_DEPLOY_ROOT:-.}/scripts:/opt/scripts:ro
       # Shared volumes for dynamic Prometheus rules and AlertManager config
       # (written by the worker, read by prometheus/alertmanager).
       - prometheus-rules:/etc/prometheus/rules
       - alertmanager-config:/etc/alertmanager/config
-      - ./infrastructure/prometheus/alertmanager.yml.tmpl:/etc/alertmanager/alertmanager.yml.tmpl:ro
+      - ${POINDEXTER_DEPLOY_ROOT:-.}/infrastructure/prometheus/alertmanager.yml.tmpl:/etc/alertmanager/alertmanager.yml.tmpl:ro
       - ./infrastructure/grafana/provisioning/alerting:/etc/grafana-alerting:rw
     extra_hosts:
       - "host.docker.internal:host-gateway"
@@ -392,7 +392,7 @@ services:
       - ${USERPROFILE:-.}/.poindexter:/root/.poindexter
       - ${POINDEXTER_DEPLOY_ROOT:-.}/src/cofounder_agent:/app:ro
       - ${POINDEXTER_DEPLOY_ROOT:-.}/brain:/opt/poindexter/brain:ro
-      - ./scripts:/opt/scripts:ro
+      - ${POINDEXTER_DEPLOY_ROOT:-.}/scripts:/opt/scripts:ro
     extra_hosts:
       - "host.docker.internal:host-gateway"
     depends_on:
@@ -511,7 +511,7 @@ services:
       - ${USERPROFILE:-.}/.poindexter:/root/.poindexter
       - ${POINDEXTER_DEPLOY_ROOT:-.}/src/cofounder_agent:/app:ro
       - ${POINDEXTER_DEPLOY_ROOT:-.}/brain:/opt/poindexter/brain:ro
-      - ./scripts:/opt/scripts:ro
+      - ${POINDEXTER_DEPLOY_ROOT:-.}/scripts:/opt/scripts:ro
       # Runs as `appuser` (UID 1001): Stage-2 media flows resolve
       # ``~/.poindexter`` to /home/appuser/.poindexter, so media output
       # needs these pinpoint-subdir mounts (mirrors the worker service —
@@ -554,7 +554,7 @@ services:
       OPENCLAW_MEMORY_DIR: __skip__
       POINDEXTER_SECRET_KEY: ${POINDEXTER_SECRET_KEY:?Set POINDEXTER_SECRET_KEY in .env}
     volumes:
-      - ./scripts/auto-embed.py:/app/auto-embed.py:ro
+      - ${POINDEXTER_DEPLOY_ROOT:-.}/scripts/auto-embed.py:/app/auto-embed.py:ro
       - ${POINDEXTER_DEPLOY_ROOT:-.}/brain:/brain:ro
       - ${USERPROFILE:-.}/.claude/projects:/home/embedder/.claude/projects:ro
       - ${USERPROFILE:-.}/.openclaw/workspace/memory:/memory/openclaw:ro
@@ -766,9 +766,19 @@ services:
     ports:
       - "8011:8000"
     environment:
-      TTS_DEVICE: "cuda"
-      # Bounds torch's CPU thread pool if it ever falls back to TTS_DEVICE=cpu.
-      OMP_NUM_THREADS: "8"
+      # GPU. A brief 2026-07-26 experiment defaulted this to CPU on low-VRAM
+      # hosts; REVERTED because CPU cannot finish a real episode within the
+      # client timeout. Measured end-to-end: a full ~5,680-char script takes
+      # ~40 min on CPU, but plugin.tts_provider.chatterbox.timeout_s (600s)
+      # abandons it first and the voice-pool loop retries forever. CPU is
+      # only viable with timeout_s >= 3600 AND tolerance for ~40 min per
+      # episode. Set CHATTERBOX_TTS_DEVICE=cpu (plus that timeout) if you
+      # genuinely have no VRAM to spare and can wait.
+      TTS_DEVICE: "${CHATTERBOX_TTS_DEVICE:-cuda}"
+      # Torch CPU thread pool — only load-bearing on a TTS_DEVICE=cpu run.
+      # Conservative default for consumer core counts; raise it (and `cpus`
+      # below, in step) on a bigger box.
+      OMP_NUM_THREADS: "${CHATTERBOX_CPU_THREADS:-8}"
       # No CUDA_VISIBLE_DEVICES here on purpose — do NOT re-add a "belt and
       # suspenders" pin. The device_ids reservation below is the single
       # source of GPU selection. On the nvidia-container-toolkit runtime
@@ -793,10 +803,11 @@ services:
     deploy:
       resources:
         limits:
-          # Hard cap so a CPU-only run (no spare VRAM) can't saturate the VM's
-          # vCPUs and starve the rest of the stack. Harmless on the GPU path;
-          # tune down on low-core hosts.
-          cpus: "8"
+          # Hard cap so a CPU fallback run can't saturate every core and
+          # starve the rest of the stack. Harmless on the GPU path, which is
+          # the default. Keep in agreement with OMP_NUM_THREADS; tune down on
+          # low-core hosts.
+          cpus: "${CHATTERBOX_CPU_LIMIT:-8}"
         reservations:
           devices:
             - driver: nvidia

@@ -2,6 +2,28 @@
 
 ## Unreleased
 
+## [0.110.0](https://github.com/Glad-Labs/poindexter/compare/v0.109.0...v0.110.0) (2026-07-26)
+
+
+### Features
+
+* **console:** wire the Restart button + list the full container roster ([#2797](https://github.com/Glad-Labs/poindexter/issues/2797))
+* **observability:** stamp model + task_id onto Langfuse TRACE metadata ([#2788](https://github.com/Glad-Labs/poindexter/issues/2788))
+* **seo:** surface gate-parked seo_refresh runs — console lane, HTTP approve/resume, staleness sweep ([#2785](https://github.com/Glad-Labs/poindexter/issues/2785))
+* **seo:** wire Lock-2 auto-publish graduation for seo_refresh_gate ([#2789](https://github.com/Glad-Labs/poindexter/issues/2789))
+
+
+### Bug Fixes
+
+* **chatterbox:** move TTS sidecar to a Blackwell-compatible torch build, fix double GPU-visibility pin ([#2798](https://github.com/Glad-Labs/poindexter/issues/2798))
+* **compose:** expandable_segments on wan-server — reclaim VAE-decode fragmentation headroom ([#2792](https://github.com/Glad-Labs/poindexter/issues/2792))
+* **compose:** give prefect-worker the appuser media mounts (Linux media-output stranding) ([#2787](https://github.com/Glad-Labs/poindexter/issues/2787))
+* **qa:** flag citation_verifier dead-link vetoes directly (no futile rewrite) ([#2790](https://github.com/Glad-Labs/poindexter/issues/2790))
+* **qa:** stop the pre-QA heuristic from outranking the real judge-rail score ([#2795](https://github.com/Glad-Labs/poindexter/issues/2795))
+* **rig:** graph band clearance — full-height traces overlapped footer text ([#2778](https://github.com/Glad-Labs/poindexter/issues/2778))
+* **seo:** add demand floor to seo_refresh targeting ([#2793](https://github.com/Glad-Labs/poindexter/issues/2793))
+* **topics:** stop throttling auto-resolve on a phantom max_approval_queue=3 ([#2786](https://github.com/Glad-Labs/poindexter/issues/2786))
+
 ## [0.109.0](https://github.com/Glad-Labs/poindexter/compare/v0.108.1...v0.109.0) (2026-07-26)
 
 

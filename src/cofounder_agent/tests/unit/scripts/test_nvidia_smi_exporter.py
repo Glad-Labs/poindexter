@@ -104,10 +104,37 @@ def test_malformed_row_skipped_good_row_survives():
     assert 'nvidia_gpu_temperature_celsius{gpu="0"}' not in series
 
 
-def test_no_parseable_rows_returns_comment_not_crash():
+def test_no_parseable_rows_reports_zero_count_not_silence():
+    # An absent series is invisible to a `< expected` alert, so a total
+    # enumeration failure must be an assertable 0 rather than no output.
     out = EXPORTER._format_gpu_rows("garbage,row\n\n   ")
-    assert out.startswith("# ")
-    assert "nvidia_gpu_" not in out
+    series = _series(out)
+    assert series["nvidia_gpu_count"] == "0"
+    # No per-GPU telemetry is invented alongside that 0.
+    assert not [k for k in series if k.startswith("nvidia_gpu_") and "{" in k]
+
+
+# ---------------------------------------------------------------------------
+# Cardinality canary — nvidia_gpu_count. NVIDIA device nodes bind at container
+# CREATE time, so a card the exporter container was created without vanishes
+# from monitoring with no error (an RTX 3090 was missing 7+ days, 2026-07-26).
+# ---------------------------------------------------------------------------
+def test_gpu_count_tracks_enumerated_cards():
+    assert _series(EXPORTER._format_gpu_rows(f"{GPU0}\n{GPU1}"))["nvidia_gpu_count"] == "2"
+    assert _series(EXPORTER._format_gpu_rows(GPU0))["nvidia_gpu_count"] == "1"
+
+
+def test_gpu_count_counts_parsed_rows_only():
+    # A skipped malformed row must not be counted as a present GPU — the
+    # count has to agree with the per-GPU series actually emitted.
+    series = _series(EXPORTER._format_gpu_rows(f"garbage,row\n{GPU1}"))
+    assert series["nvidia_gpu_count"] == "1"
+
+
+def test_gpu_count_declares_help_and_type_once():
+    text = EXPORTER._format_gpu_rows(f"{GPU0}\n{GPU1}")
+    assert text.count("# TYPE nvidia_gpu_count gauge") == 1
+    assert text.count("# HELP nvidia_gpu_count") == 1
 
 
 # ---------------------------------------------------------------------------
@@ -305,3 +332,130 @@ def test_collector_loop_continues_to_next_cycle_after_watchdog_systemexit():
         0.0, _refresh=fake_refresh, _sleep=lambda _: None, _stop=stop
     )
     assert len(calls) == 2
+
+
+# ---------------------------------------------------------------------------
+# Compose contract: the exporter must be RESERVED every GPU, not just one.
+#
+# Parsing one series per card (above) is necessary but not sufficient — the
+# container also has to *see* every card. The gpu-exporter service was
+# copy-pasted from the single-GPU workload services (image-gen-server /
+# wan-server / speaches / voice-agent-*), which pin `count: 1` on purpose to
+# keep one job on one card. That reservation was harmless while the service sat
+# profile-gated OFF for a "future Linux host", but the Pop!_OS migration (#295)
+# started it for real — and nvidia-smi inside the container then enumerated only
+# GPU 0. The exporter dutifully emitted one series per metric, `up` stayed 1,
+# and nothing alerted, so the RTX 3090 holding the pinned qwen3-vl vision rail
+# (~20GB, KEEP_ALIVE=-1) was invisible in Prometheus/Grafana.
+#
+# This is the layer the #1956 parser tests could never catch: they proved the
+# code handles a second row, not that a second row is ever produced.
+# ---------------------------------------------------------------------------
+
+
+def _gpu_exporter_service() -> dict:
+    import yaml
+
+    compose = _repo_root() / "docker-compose.local.yml"
+    return yaml.safe_load(compose.read_text(encoding="utf-8"))["services"]["gpu-exporter"]
+
+
+def test_gpu_exporter_reserves_all_gpus_not_a_fixed_count():
+    """Monitoring must see every card. `count: 1` here silently halves telemetry
+    on a multi-GPU rig — the failure mode is a *missing* series, which looks
+    identical to a healthy single-GPU host, so only this assertion catches it."""
+    devices = _gpu_exporter_service()["deploy"]["resources"]["reservations"]["devices"]
+    nvidia = [d for d in devices if d.get("driver") == "nvidia"]
+    assert nvidia, "gpu-exporter must reserve an nvidia device"
+    for dev in nvidia:
+        assert dev.get("count") == "all", (
+            "gpu-exporter must reserve count: all — it is the MONITORING "
+            f"container, not a workload pinned to one card (got {dev.get('count')!r}). "
+            "See the RTX 3090 blind-spot regression after the Pop!_OS migration."
+        )
+
+
+def test_gpu_exporter_still_scraped_under_the_nvidia_smi_job():
+    """The dashboards' bare nvidia_gpu_* queries and the GpuTemperatureHigh /
+    GpuVramHigh rules all match on job="nvidia-smi"; keep the target wired so a
+    compose rename can't orphan every GPU consumer at once."""
+    import yaml
+
+    prom = _repo_root() / "infrastructure" / "prometheus" / "config" / "prometheus.yml"
+    jobs = yaml.safe_load(prom.read_text(encoding="utf-8"))["scrape_configs"]
+    nvidia_job = next(j for j in jobs if j["job_name"] == "nvidia-smi")
+    targets = [t for sc in nvidia_job["static_configs"] for t in sc["targets"]]
+    assert any("gpu-exporter" in t for t in targets), targets
+
+
+# ---------------------------------------------------------------------------
+# Per-process memory series (poindexter#914 P1, Task B2) — the admission fit
+# gate's per-card eviction credit. compute-apps rows carry a GPU UUID, not an
+# index, so _format_process_rows joins them through a uuid→index map.
+# ---------------------------------------------------------------------------
+UUID_MAP = "0, GPU-aaaa\n1, GPU-bbbb"
+
+
+def test_process_rows_join_uuid_to_index_and_basename_process():
+    apps = (
+        "GPU-aaaa, 4242, /usr/local/bin/ollama, 18432\n"
+        "GPU-bbbb, 4242, /usr/local/bin/ollama, 8192\n"
+        "GPU-aaaa, 900, /opt/imagegen/server.py, 6144"
+    )
+    series = _series(EXPORTER._format_process_rows(UUID_MAP, apps))
+    # Spilled model: one row PER CARD, each with its own share — the property
+    # gpu_registry.evictable_ollama_gb depends on (never a cross-card total).
+    assert series['nvidia_gpu_process_memory_mib{gpu="0",pid="4242",process="ollama"}'] == "18432.0"
+    assert series['nvidia_gpu_process_memory_mib{gpu="1",pid="4242",process="ollama"}'] == "8192.0"
+    assert series['nvidia_gpu_process_memory_mib{gpu="0",pid="900",process="server.py"}'] == "6144.0"
+
+
+def test_process_rows_windows_path_becomes_basename():
+    apps = r"GPU-aaaa, 77, C:\Program Files\Ollama\ollama.exe, 1024"
+    series = _series(EXPORTER._format_process_rows(UUID_MAP, apps))
+    assert series['nvidia_gpu_process_memory_mib{gpu="0",pid="77",process="ollama.exe"}'] == "1024.0"
+
+
+def test_process_rows_skip_malformed_and_unknown_uuid():
+    apps = (
+        "GPU-cccc, 1, /bin/mystery, 512\n"  # uuid not in map → skipped
+        "not,enough,fields\n"               # malformed → skipped
+        "GPU-aaaa, 2, /bin/ok, notanumber\n"  # bad memory value → skipped
+        "GPU-aaaa, 3, /bin/kept, 256"
+    )
+    series = _series(EXPORTER._format_process_rows(UUID_MAP, apps))
+    assert list(series) == ['nvidia_gpu_process_memory_mib{gpu="0",pid="3",process="kept"}']
+
+
+def test_process_rows_no_compute_apps_emits_header_only():
+    """Idle GPU (no compute apps) → header-only block, no series — absence of
+    the series is the honest signal, distinct from an exporter that predates
+    the metric entirely (no header)."""
+    text = EXPORTER._format_process_rows(UUID_MAP, "")
+    assert "# TYPE nvidia_gpu_process_memory_mib gauge" in text
+    assert _series(text) == {}
+
+
+def test_process_rows_full_cmdline_becomes_executable_basename():
+    """Current Linux drivers report the FULL command line as process_name
+    (flags, base64 blobs and all — commas inside it arrive pre-replaced with
+    '?'). The label must collapse to the executable basename, or every
+    Chromium-style process mints a giant unbounded-cardinality label
+    (observed live 2026-07-26)."""
+    apps = (
+        "GPU-aaaa, 50032, /usr/lib/claude-desktop/claude-desktop"
+        " --type=gpu-process --user-data-dir=/home/mattm/.config/Claude"
+        " --gpu-preferences=UAAAAAAAAAAgAQAEAAAAAAAAAAAAAGAA --shared-files, 171\n"
+        "GPU-aaaa, 7, /usr/local/bin/ollama runner --model /models/gemma, 18432"
+    )
+    series = _series(EXPORTER._format_process_rows(UUID_MAP, apps))
+    assert (
+        series['nvidia_gpu_process_memory_mib{gpu="0",pid="50032",process="claude-desktop"}']
+        == "171.0"
+    )
+    # Subcommand token dropped: "ollama runner" → "ollama" (what the registry's
+    # gpu_evictable_process_pattern default matches).
+    assert (
+        series['nvidia_gpu_process_memory_mib{gpu="0",pid="7",process="ollama"}']
+        == "18432.0"
+    )
