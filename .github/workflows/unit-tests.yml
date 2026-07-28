@@ -224,7 +224,7 @@ jobs:
 
       - name: Setup Python
         if: steps.changes.outputs.needs_tests == 'true'
-        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1  # v5.6.0 as of 2026-05-12
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v5.6.0 as of 2026-05-12
         with:
           python-version: "3.13"
           cache: "pip"
@@ -305,9 +305,12 @@ jobs:
         run: python scripts/ci/module_purity_lint.py
 
       # Seam 2 (#666): kernel-purity guard — services/ + plugins/ must not
-      # import modules.* at top level. Exits 0 if no new violations; baselined
-      # lazy imports are allowed while the module public-service interface is
-      # built out. Pure-Python AST scan, no deps beyond stdlib.
+      # import modules.*. Exits 0 if no new violations; the lazy imports listed
+      # in KERNEL_PURITY_BASELINE are allowed while the module public-service
+      # interface is built out. That baseline is keyed on
+      # "path::imported.module.target" -> count, NOT on line number
+      # (poindexter#929), so adding lines above a baselined import does not
+      # fail your PR. Pure-Python AST scan, no deps beyond stdlib.
       - name: Kernel purity lint (Seam 2 #666)
         if: steps.changes.outputs.needs_tests == 'true'
         run: python scripts/ci/kernel_purity_lint.py
@@ -638,7 +641,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v4.3.1 as of 2026-05-12
       - name: Setup Python
-        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1  # v5.6.0 as of 2026-05-12
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v5.6.0 as of 2026-05-12
         with:
           python-version: "3.13"
       - name: Module purity lint (Seam 1 Wave 4)

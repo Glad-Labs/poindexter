@@ -1077,6 +1077,12 @@ DEFAULTS: dict[str, str] = {
     # (empty / zero-letter topics are still always rejected). Sites in
     # non-spaced scripts (CJK) should set 1.
     'topic_sanity_min_alpha_words': '2',
+    # Self-reference gate (services/topic_self_reference.py). Extra hosts the
+    # operator owns, comma-separated, beyond the site_url / public_site_url
+    # hosts that are always excluded automatically. Matching is
+    # subdomain-aware and www-insensitive, so list apex domains
+    # ('example.com', not 'www.example.com'). Empty = derived hosts only.
+    'topic_source_excluded_domains': '',
     # Stale-batch reaper (services/jobs/reap_stale_topic_batches.py). A
     # topic_batch stuck status='open' wedges its niche content-dark via the
     # one-open-batch-per-niche index. The reaper alerts on any batch open
@@ -1172,6 +1178,18 @@ DEFAULTS: dict[str, str] = {
     # affiliate_link_clicks every 5 min (mirrors sync_cloudflare_analytics).
     'plugin.job.sync_affiliate_clicks.enabled': 'true',
     'plugin.job.sync_affiliate_clicks.interval_seconds': '300',
+    # Case-insensitive regex marking a /go click as bot traffic at ingest, so
+    # affiliate_links.clicks and the Grafana panels count humans only
+    # (poindexter#930 — crawlers were 52% of rows). Raw rows are still stored;
+    # reader surfaces select from the affiliate_link_clicks_human view. Widen
+    # this to exclude a newly-spotted crawler without a release. An invalid
+    # regex logs loud and falls back to the built-in pattern rather than
+    # letting bots through as human.
+    'affiliate_click_bot_ua_pattern': (
+        r'(bot|crawler|spider|slurp|bingpreview|facebookexternalhit|headless|'
+        r'python-requests|python-urllib|curl|wget|scrapy|monitor|uptime|'
+        r'preview|fetch|axios|okhttp|go-http-client|java/|libwww)'
+    ),
     # Model pin for the CSV-import keyword/display-text derivation
     # (task.affiliate_derive_keywords). why: empty -> structured_extraction_model
     # (a JSON-reliable instruct model). Local by default.
@@ -1934,6 +1952,23 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     'findings.topic_sanity_rejected.fallback': 'log_only',
     'findings.topic_sanity_rejected.cooldown_minutes': '360',
     'findings.topic_sanity_rejected.min_severity': 'warn',
+    # Self-reference gate (2026-07-27 batch 6322bd8b) — a source returning the
+    # operator's own site means its queries are pointed at the brand rather
+    # than at subject matter. Same routing rationale as topic_sanity_rejected:
+    # a source-config bug worth seeing on the routine ops channel, not a page.
+    'findings.topic_self_referential.delivery': 'discord',
+    'findings.topic_self_referential.fallback': 'log_only',
+    'findings.topic_self_referential.cooldown_minutes': '360',
+    'findings.topic_self_referential.min_severity': 'warn',
+    # Ranking degrade (#926) — when the LLM final-score response is unusable,
+    # the batch is ranked by raw embedding cosine instead of by judgement. The
+    # batch still forms and looks normal, so this needs a channel or it stays
+    # invisible (it ran at ~50% undetected for weeks). 6h cooldown matches the
+    # other topic findings: a persistently-degrading model is a few notes a day.
+    'findings.topic_rank_degraded.delivery': 'discord',
+    'findings.topic_rank_degraded.fallback': 'log_only',
+    'findings.topic_rank_degraded.cooldown_minutes': '360',
+    'findings.topic_rank_degraded.min_severity': 'warn',
     'findings.media_drift.delivery': 'log_only',
     'findings.r2_static_drift.delivery': 'discord',
     'findings.r2_static_drift.fallback': 'log_only',
@@ -2161,12 +2196,13 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     # findings router) when it exceeds threshold_minutes — so a dead producer
     # can't leave dashboards silently serving stale data. table/column are
     # validated as SQL identifiers; a feed with zero rows is not assessed.
-    # The corsair_csv sensor feed (iCUE PSU wall-power, #868) is a filtered
-    # feed here — its dedicated corsair_feed_probe was retired 2026-07-02.
-    # 30m threshold: IngestCorsairCsvJob re-ingests this local feed every 5m
-    # (iCUE rewrites the CSV every 30s), so it stays ~5-10m fresh and 30m
-    # pages on a dead sampler while clearing a missed tick / short worker
-    # blip. Was 120m when corsair only rode the hourly RunTapsJob.
+    # The corsair_csv sensor feed (iCUE PSU wall-power, #868) was watched here
+    # as a filtered feed until 2026-07-28. The iCUE CSV sampler no longer
+    # exists — it was the Windows-era path, and on Linux the same HX1500i is
+    # read natively by node_exporter's corsairpsu hwmon, so PSU wall-power is
+    # still covered via Prometheus (node_hwmon_power_watt{chip=~".*1b1c.*"} +
+    # the Shelly psu_total_power_watts) rather than by this probe. Keep the
+    # entry out: a feed whose producer is retired can only ever report stale.
     'data_freshness_probe_enabled': 'true',
     'data_freshness_feeds': (
         '[{"name": "cost_logs", "table": "cost_logs", "column": "created_at",'
@@ -2176,10 +2212,7 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
         ' {"name": "atom_runs", "table": "atom_runs", "column": "created_at",'
         ' "threshold_minutes": 720},'
         ' {"name": "page_views", "table": "page_views", "column": "created_at",'
-        ' "threshold_minutes": 2880},'
-        ' {"name": "corsair_csv", "table": "sensor_samples",'
-        ' "column": "sampled_at", "threshold_minutes": 30,'
-        ' "filter_column": "source", "filter_value": "corsair_csv"}]'
+        ' "threshold_minutes": 2880}]'
     ),
 
     # ----- DB wall-clock skew probe (2026-07-08 investigation) -----

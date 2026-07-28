@@ -2,6 +2,42 @@
 
 ## Unreleased
 
+## [0.111.0](https://github.com/Glad-Labs/poindexter/compare/v0.110.0...v0.111.0) (2026-07-27)
+
+
+### Features
+
+* **backup:** add `verify-recovery` — prove the offsite repo opens without this machine ([#2823](https://github.com/Glad-Labs/poindexter/issues/2823))
+* **gpu:** P0 observe layer — lease stats, queue mirror, /api/gpu/queue, console strip, Grafana ([#2836](https://github.com/Glad-Labs/poindexter/issues/2836))
+* **gpu:** P1 queue admission + wait contracts — inert behind gpu_sched_enabled (poindexter[#914](https://github.com/Glad-Labs/poindexter/issues/914)) ([#2837](https://github.com/Glad-Labs/poindexter/issues/2837))
+
+
+### Bug Fixes
+
+* **alerts:** threshold-axis sweep — measure what the threshold actually names ([#2833](https://github.com/Glad-Labs/poindexter/issues/2833))
+* **chatterbox:** run TTS on CPU — narration was losing the VRAM fight on both cards ([#2804](https://github.com/Glad-Labs/poindexter/issues/2804))
+* **claude-md-sync:** stamp the freshness date, and stop anchors failing silently ([#2819](https://github.com/Glad-Labs/poindexter/issues/2819))
+* **compose:** anchor repo-shipped bind mounts to POINDEXTER_DEPLOY_ROOT ([#2834](https://github.com/Glad-Labs/poindexter/issues/2834))
+* **compose:** anchor the gpu-exporter script mount to POINDEXTER_DEPLOY_ROOT ([#2827](https://github.com/Glad-Labs/poindexter/issues/2827))
+* **compose:** gpu-exporter needs pid:host for per-process VRAM rows (poindexter[#914](https://github.com/Glad-Labs/poindexter/issues/914)) ([#2838](https://github.com/Glad-Labs/poindexter/issues/2838))
+* **console:** build the GPU tile per-card so both cards show and VRAM can't mix ([#2828](https://github.com/Glad-Labs/poindexter/issues/2828))
+* **console:** split the spend chart into API vs electricity axes — 'LLM spend' was plotting the blended total ([#2811](https://github.com/Glad-Labs/poindexter/issues/2811))
+* **cost_guard:** measure the soft alert's total axis against the throttle budget, not the API cap ([#2806](https://github.com/Glad-Labs/poindexter/issues/2806))
+* **exporter:** collapse full-cmdline process names to executable basename (poindexter[#914](https://github.com/Glad-Labs/poindexter/issues/914)) ([#2839](https://github.com/Glad-Labs/poindexter/issues/2839))
+* **gpu-exporter:** reserve all GPUs so the 2nd card publishes telemetry ([#2816](https://github.com/Glad-Labs/poindexter/issues/2816))
+* **lint:** clear the F401/F841 backlog + repair a script broken since May ([#2835](https://github.com/Glad-Labs/poindexter/issues/2835))
+* **media:** surface narration synthesis failures as a finding ([#2821](https://github.com/Glad-Labs/poindexter/issues/2821))
+* **monitoring:** make a missing GPU assertable — nvidia_gpu_count + GpuCountBelowExpected ([#2826](https://github.com/Glad-Labs/poindexter/issues/2826))
+* **ops:** open session PRs from the worktree, and stop logging success when they fail ([#2809](https://github.com/Glad-Labs/poindexter/issues/2809))
+* **restart:** refuse self-defeating restarts + sweep orphaned claims ([#2815](https://github.com/Glad-Labs/poindexter/issues/2815))
+* **sentry:** wire the sample-rate + SDK-debug knobs that were seeded but never read ([#2829](https://github.com/Glad-Labs/poindexter/issues/2829))
+* **tts:** pin an explicit encode bitrate in the chatterbox sidecar (was defaulting to 32 kbps) ([#2803](https://github.com/Glad-Labs/poindexter/issues/2803))
+
+
+### Performance
+
+* **speaches:** restore whisper idle-offload (TTL 300) now the voice room is off ([#2817](https://github.com/Glad-Labs/poindexter/issues/2817))
+
 ## [0.110.0](https://github.com/Glad-Labs/poindexter/compare/v0.109.0...v0.110.0) (2026-07-26)
 
 
