@@ -2,6 +2,36 @@
 
 ## Unreleased
 
+## [0.113.0](https://github.com/Glad-Labs/poindexter/compare/v0.112.0...v0.113.0) (2026-07-29)
+
+
+### Features
+
+* **cli:** add `poindexter logs` and process-footage demo tapes ([#2901](https://github.com/Glad-Labs/poindexter/issues/2901))
+* **gpu:** P2 group 1 — bounded GPU waits for fail-soft QA rails ([#2908](https://github.com/Glad-Labs/poindexter/issues/2908))
+* **tts:** add pitch-preserving atempo so cloned-voice pace is tunable ([#2896](https://github.com/Glad-Labs/poindexter/issues/2896))
+* **video:** record real CLI footage as demo clips with VHS ([#2897](https://github.com/Glad-Labs/poindexter/issues/2897))
+* **video:** wire cli_demo into the shot list as a first-class source ([#2909](https://github.com/Glad-Labs/poindexter/issues/2909))
+
+
+### Bug Fixes
+
+* **cli:** replace traffic-light status colors with a colorblind-safe palette ([#2892](https://github.com/Glad-Labs/poindexter/issues/2892))
+* **content:** route task length through the weighted picker, not a flat 1500 ([#2889](https://github.com/Glad-Labs/poindexter/issues/2889))
+* **deps:** hoist react + tailwindcss at root so their bumps stop breaking CI ([#2886](https://github.com/Glad-Labs/poindexter/issues/2886))
+* **gpu:** eviction credit never matched the real Ollama runner name ([#2905](https://github.com/Glad-Labs/poindexter/issues/2905))
+* **images:** gate the third stock-fallback site (image_rebuild hero) ([#2894](https://github.com/Glad-Labs/poindexter/issues/2894))
+* **images:** stop the silent stock downgrade caused by video VRAM reclaim ([#2890](https://github.com/Glad-Labs/poindexter/issues/2890))
+* **llm:** name the phase on three dispatch_complete call sites ([#2910](https://github.com/Glad-Labs/poindexter/issues/2910))
+* **media:** name chatterbox in the VRAM-reclaim log line ([#2907](https://github.com/Glad-Labs/poindexter/issues/2907))
+* **mirror:** strip the sentry-dsn leak-guard test, red on the public mirror ([#2906](https://github.com/Glad-Labs/poindexter/issues/2906))
+* **obs:** hold MainsVoltageLow 30m so our own GPU load doesn't page ([#2883](https://github.com/Glad-Labs/poindexter/issues/2883))
+* **sentry:** drop the lazy-import workaround, its premise is gone ([#2893](https://github.com/Glad-Labs/poindexter/issues/2893))
+* **startup:** stop the model validator crying wolf on non-Ollama models ([#2911](https://github.com/Glad-Labs/poindexter/issues/2911))
+* **tts:** forward atempo to the tts-bakeoff preview ([#2899](https://github.com/Glad-Labs/poindexter/issues/2899))
+* **tts:** release chatterbox VRAM when idle instead of squatting the render ([#2904](https://github.com/Glad-Labs/poindexter/issues/2904))
+* **video:** mount the demo-clip dir on worker AND prefect-worker ([#2912](https://github.com/Glad-Labs/poindexter/issues/2912))
+
 ## [0.112.0](https://github.com/Glad-Labs/poindexter/compare/v0.111.0...v0.112.0) (2026-07-28)
 
 
