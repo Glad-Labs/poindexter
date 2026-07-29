@@ -59,6 +59,7 @@ async def run(state: dict[str, Any]) -> dict[str, Any]:
     from modules.content.atoms._image_helpers import (
         batch_generate_inline_image_urls,
         record_inline_image_asset,
+        stock_fallback_enabled,
         try_pexels,
     )
     from services.image_service import get_image_service
@@ -69,6 +70,9 @@ async def run(state: dict[str, Any]) -> dict[str, Any]:
     site_config = state.get("site_config")
     platform = state.get("platform")
     image_service = state.get("image_service") or get_image_service(site_config=site_config)  # type: ignore[arg-type]
+    # Per-run override from `rebuild-images --allow-stock`; absent (False) on
+    # the ordinary canonical_blog path, where the global setting governs.
+    allow_stock = bool(state.get("allow_stock", False))
 
     # poindexter#733 / poindexter#841 — one Ollama lock + one image-gen lock
     # for ALL plans in this call, instead of 2N per-plan lock acquisitions.
@@ -113,8 +117,10 @@ async def run(state: dict[str, Any]) -> dict[str, Any]:
                 },
             )
 
-        if img_url is None:
-            # Strategy 2: Pexels.
+        if img_url is None and stock_fallback_enabled(
+            site_config, allow_stock=allow_stock,
+        ):
+            # Strategy 2: Pexels — only when the operator has opted in.
             pexels = await try_pexels(search_query, topic, image_service)
             if pexels is not None:
                 pexels_url, photographer = pexels
@@ -137,6 +143,12 @@ async def run(state: dict[str, Any]) -> dict[str, Any]:
                         },
                     )
 
+        if source != "image_gen":
+            _emit_downgrade_finding(
+                num=num, source=source, task_id=task_id,
+                topic=topic, search_query=search_query,
+            )
+
         image_results.append({
             "num": num,
             "url": img_url,
@@ -145,6 +157,43 @@ async def run(state: dict[str, Any]) -> dict[str, Any]:
         })
 
     return {"image_results": image_results}
+
+
+def _emit_downgrade_finding(
+    *, num: str, source: str, task_id: Any, topic: str, search_query: str,
+) -> None:
+    """Surface an inline image that did not come from image-gen.
+
+    The whole reason this went unnoticed for weeks: the fallback logged at
+    warning level per-image and then reported success, so nothing aggregated
+    and nothing paged. Per the QA-rail convention, a degraded path announces
+    itself rather than passing as a clean run.
+    """
+    from utils.findings import emit_finding
+
+    if source == "pexels":
+        title = "Inline image fell back to stock — image-gen failed"
+        body = (
+            f"Inline image {num} on task {task_id} was rendered from Pexels "
+            f"because image-gen produced nothing for {search_query!r}. The post "
+            "ships with stock art where owned art was intended."
+        )
+    else:
+        title = "Inline image missing — image-gen failed, stock fallback off"
+        body = (
+            f"Inline image {num} on task {task_id} has no image: image-gen "
+            f"produced nothing for {search_query!r} and image_stock_fallback_"
+            "enabled is false, so no stock substitute was used."
+        )
+    emit_finding(
+        source="content.generate_images",
+        kind="image_gen_downgrade",
+        title=title,
+        body=f"{body}\n\nTopic: {topic}",
+        severity="warn",
+        dedup_key=f"image-gen-downgrade:{task_id}:{num}",
+        extra={"task_id": str(task_id or ""), "placeholder_num": num, "source": source},
+    )
 
 
 def _build_alt_text(desc: str, topic: str, site_config: Any) -> str:

@@ -44,6 +44,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from typing import Any
 
 from plugins.job import JobResult
@@ -128,17 +129,80 @@ async def _attempt_vram_reclaim(site_config: Any) -> None:
     2026-07-12 desktop-lockup fix): evict Ollama (~0.3 GB) + hard-unload
     image-gen (~7 GB — exits its process so the CUDA context actually
     returns to the host; ``torch.cuda.empty_cache()`` alone doesn't under
-    WSL2). Docker's ``restart: unless-stopped`` brings image-gen back; it
-    lazy-loads on the next ``/generate``.
+    WSL2) + unload the chatterbox TTS model. Docker's
+    ``restart: unless-stopped`` brings the hard-unloaded servers back; both
+    lazy-load on their next request.
 
-    Both callees already catch their own exceptions (best-effort by design),
-    so this never raises and never blocks the cycle — a reclaim that does
-    nothing just means the re-probe still fails and the cycle defers as normal.
+    Chatterbox was added 2026-07-29 (Glad-Labs/poindexter#940): it caches its
+    model after narrating an episode and is not a GPU-lock owner, so it sat
+    outside every reclaim lever and squatted through the following video
+    render — observed deferring on "free VRAM 24.0 GB < 25 GB required". A
+    soft unload suffices; its VRAM is the model, not a wedged CUDA context.
+
+    Each lever is isolated: the callees are best-effort and catch internally,
+    but that made "never raises" an incidental property of their current
+    implementations rather than a guarantee of this one. Levers run in
+    ascending order of cost-to-restore, so an exception escaping an early one
+    must not skip the later ones — with chatterbox appended last, a stray
+    error in the Ollama evict would otherwise silently cost us the very lever
+    this reclaim was extended to gain. Isolating here keeps that contract
+    true no matter how the callees evolve.
     """
     from services.gpu_scheduler import gpu
 
-    await gpu._unload_ollama_models()
-    await gpu._unload_image_gen(hard=True)
+    # Callables, NOT pre-built coroutines: building all three up front would
+    # leave the un-awaited ones raising "coroutine was never awaited" the
+    # moment anyone adds a break/continue to this loop.
+    levers: tuple[tuple[str, Any], ...] = (
+        ("ollama", gpu._unload_ollama_models),
+        ("image-gen", lambda: gpu._unload_image_gen(hard=True)),
+        ("chatterbox", gpu._unload_chatterbox),
+    )
+    for name, call in levers:
+        try:
+            await call()
+        except Exception as exc:  # noqa: BLE001 — best-effort by contract
+            logger.warning(
+                "[DISPATCH_MEDIA] VRAM reclaim lever %r failed (continuing "
+                "with the rest): %s: %s",
+                name, type(exc).__name__, exc,
+            )
+
+
+# Wall-clock of the last reclaim that ran and left the gate still unhealthy.
+# Process-local on purpose: this is cooldown STATE, not config (the duration
+# itself is an app_settings key), and the job is a single non-overlapping
+# instance in one worker process, so a module global is the whole scope.
+_last_ineffective_reclaim: float | None = None
+
+
+def _reclaim_on_cooldown(site_config: Any, *, now: float) -> float:
+    """Seconds left before another reclaim is worth attempting (0 = go ahead).
+
+    "a reclaim that does nothing just means the cycle defers as normal" was
+    true per-cycle and false in aggregate: on a 5-minute cron a reclaim that
+    cannot help simply runs again forever. Observed 2026-07-27 — reclaim
+    fired every cycle for 2+ hours, freed nothing each time, and each one
+    killed the image-gen process, opening a cold-start window that downgraded
+    article images to stock. The render never happened either way, so every
+    one of those exits was pure loss.
+
+    So: once a reclaim fails to make the gate healthy, sit out
+    ``media_render_reclaim_cooldown_minutes`` before trying again. A reclaim
+    that DOES work clears the marker, keeping the fast path fast.
+    """
+    if _last_ineffective_reclaim is None:
+        return 0.0
+    try:
+        cooldown_min = float(
+            site_config.get("media_render_reclaim_cooldown_minutes", "30") or "30"
+        )
+    except (TypeError, ValueError):
+        cooldown_min = 30.0
+    if cooldown_min <= 0:
+        return 0.0
+    elapsed = now - _last_ineffective_reclaim
+    return max(0.0, cooldown_min * 60.0 - elapsed)
 
 
 def _max_per_cycle(site_config: Any) -> int:
@@ -205,20 +269,52 @@ class DispatchMediaPipelineJob:
                 and health.vram_insufficient
                 and sc.get_bool("media_render_reclaim_enabled", True)
             ):
-                logger.info(
-                    "[DISPATCH_MEDIA] render-GPU VRAM insufficient — "
-                    "attempting a bounded reclaim (evict Ollama + hard-"
-                    "unload image-gen) before deferring: %s", health.detail,
-                )
-                await _attempt_vram_reclaim(sc)
-                settle = sc.get_float("media_render_reclaim_settle_seconds", 8.0) or 8.0
-                await asyncio.sleep(settle)
-                health = await check_media_infra_health(sc)
-                if health.healthy:
+                global _last_ineffective_reclaim
+                now = time.monotonic()
+                cooling = _reclaim_on_cooldown(sc, now=now)
+                if cooling > 0:
                     logger.info(
-                        "[DISPATCH_MEDIA] reclaim freed enough VRAM — "
-                        "proceeding with dispatch this cycle"
+                        "[DISPATCH_MEDIA] render-GPU VRAM insufficient, but the "
+                        "last reclaim did not help — skipping for another %.0f "
+                        "min rather than restarting image-gen again: %s",
+                        cooling / 60.0, health.detail,
                     )
+                else:
+                    logger.info(
+                        "[DISPATCH_MEDIA] render-GPU VRAM insufficient — "
+                        "attempting a bounded reclaim (evict Ollama + hard-"
+                        "unload image-gen + unload chatterbox) before "
+                        "deferring: %s", health.detail,
+                    )
+                    await _attempt_vram_reclaim(sc)
+                    settle = sc.get_float("media_render_reclaim_settle_seconds", 8.0) or 8.0
+                    await asyncio.sleep(settle)
+                    health = await check_media_infra_health(sc)
+                    if health.healthy:
+                        _last_ineffective_reclaim = None
+                        logger.info(
+                            "[DISPATCH_MEDIA] reclaim freed enough VRAM — "
+                            "proceeding with dispatch this cycle"
+                        )
+                    else:
+                        # Start the cooldown. Retrying this every 5 min costs an
+                        # image-gen restart per cycle and buys nothing.
+                        _last_ineffective_reclaim = now
+                        emit_finding(
+                            source="dispatch_media_pipeline",
+                            kind="vram_reclaim_ineffective",
+                            title="VRAM reclaim freed nothing — media render still blocked",
+                            body=(
+                                "Hard-unloaded image-gen to make room for a media "
+                                "render and the VRAM gate still failed afterwards: "
+                                f"{health.detail}. Further reclaims are on cooldown "
+                                "for media_render_reclaim_cooldown_minutes. If this "
+                                "repeats, something outside the pipeline is holding "
+                                "render-GPU VRAM."
+                            ),
+                            severity="warn",
+                            dedup_key="vram-reclaim-ineffective",
+                        )
             if not health.healthy:
                 logger.warning(
                     "[DISPATCH_MEDIA] render infra unhealthy — deferring %d "

@@ -302,12 +302,15 @@ class TestRegistryShape:
     def test_registry_size_in_expected_range(self):
         """Sanity floor/ceiling — caught accidental wholesale deletes."""
         from services.settings_defaults import DEFAULTS
-        # ~601 today; allow a generous range so adding new keys doesn't
-        # break the test on every PR (the floor still catches a wholesale
-        # delete, the ceiling a runaway/double-counting extractor bug).
-        assert 150 <= len(DEFAULTS) <= 800, (
+        # ~812 today (was ~601 when this was written). The range is meant to
+        # be generous — the floor catches a wholesale delete, the ceiling a
+        # runaway/double-counting extractor bug — but organic growth had
+        # crept to 797 against an 800 ceiling, so the next handful of keys
+        # tripped it. Headroom restored rather than nudged, since a
+        # ceiling that needs raising every PR is measuring the wrong thing.
+        assert 150 <= len(DEFAULTS) <= 1200, (
             f"Registry size {len(DEFAULTS)} outside expected range "
-            f"(150-800). Did the AST extractor regression?"
+            f"(150-1200). Did the AST extractor regression?"
         )
 
 
@@ -536,8 +539,13 @@ class TestGroupingMakesSense:
         # already-tolerated RAG-section interleave. Bumped 323→345 for the
         # qa.title_coherence rail block (2026-07-24): three qa_title_coherence_*
         # keys with their comments plus the title_content_excerpt_chars sibling,
-        # all inside the existing qa cluster's tolerated interleave.
-        assert span < 345, (
+        # all inside the existing qa cluster's tolerated interleave. Bumped
+        # 345→349 for ollama_model_validation_skip_keys (poindexter#941), a
+        # 4-line sibling of ollama_model_validation_enabled in the same
+        # already-tolerated interleave — it belongs beside use_ollama, and the
+        # only way to keep it out of this span would be to exile it ~300 lines
+        # from the setting it extends.
+        assert span < 349, (
             f"qa_ keys span {span} lines in DEFAULTS — likely split across "
             "non-adjacent sections (regression in GROUPS classifier)."
         )

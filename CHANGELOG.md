@@ -2,6 +2,36 @@
 
 ## Unreleased
 
+## [0.112.0](https://github.com/Glad-Labs/poindexter/compare/v0.111.0...v0.112.0) (2026-07-28)
+
+
+### Features
+
+* **affiliate:** add `affiliate keyword` CLI and seed prose-shaped aliases ([#2874](https://github.com/Glad-Labs/poindexter/issues/2874))
+* **obs:** alert on mains undervoltage before it hard-crashes the host ([#2855](https://github.com/Glad-Labs/poindexter/issues/2855))
+* **retention:** prune rejected social drafts, never posted ones ([#2867](https://github.com/Glad-Labs/poindexter/issues/2867))
+
+
+### Bug Fixes
+
+* **affiliate:** exclude bot clicks and attribute by source page ([#2868](https://github.com/Glad-Labs/poindexter/issues/2868))
+* **ci:** key kernel-purity baseline on import target, not line number ([#2865](https://github.com/Glad-Labs/poindexter/issues/2865))
+* **console:** cap SOCIAL DISTRIBUTION height + add status filter ([#2856](https://github.com/Glad-Labs/poindexter/issues/2856))
+* **grafana:** match default time windows to actual data cadence ([#2863](https://github.com/Glad-Labs/poindexter/issues/2863))
+* **grafana:** repack hardware-power after concurrent Mains Voltage merge ([#2858](https://github.com/Glad-Labs/poindexter/issues/2858))
+* **grafana:** repair 11 non-displaying panels and repack all 12 dashboards ([#2857](https://github.com/Glad-Labs/poindexter/issues/2857))
+* **media:** stop the TTS filename rule deleting numbers; accept H2 headlines ([#2876](https://github.com/Glad-Labs/poindexter/issues/2876))
+* **retention:** prune checkpoints for rejected runs, not just completed ones ([#2871](https://github.com/Glad-Labs/poindexter/issues/2871))
+* **rig:** deadband ARGB temp-sync so sensor noise stops repainting the Aura ([#2861](https://github.com/Glad-Labs/poindexter/issues/2861)), closes [#2860](https://github.com/Glad-Labs/poindexter/issues/2860)
+* **rig:** launch strip from app menu, and settle RandR before anchoring ([#2854](https://github.com/Glad-Labs/poindexter/issues/2854))
+* **security:** bump next 16.2.10 -&gt; 16.2.12 on the production site ([#2866](https://github.com/Glad-Labs/poindexter/issues/2866))
+* **security:** clear 40 of 42 HIGH Trivy findings across four lockfiles ([#2870](https://github.com/Glad-Labs/poindexter/issues/2870))
+* **security:** override sharp to ^0.35.0 to clear the last Trivy HIGH ([#2873](https://github.com/Glad-Labs/poindexter/issues/2873))
+* **social:** page GET /api/social/drafts without stranding approvals ([#2859](https://github.com/Glad-Labs/poindexter/issues/2859))
+* **starter:** patch 4 HIGH npm CVEs in the starter template lockfile ([#2864](https://github.com/Glad-Labs/poindexter/issues/2864))
+* **topics:** stop LLM ranking silently degrading to raw embedding cosine ([#2872](https://github.com/Glad-Labs/poindexter/issues/2872))
+* **topics:** stop web_search searching its own brand + add self-reference gate ([#2862](https://github.com/Glad-Labs/poindexter/issues/2862))
+
 ## [0.111.0](https://github.com/Glad-Labs/poindexter/compare/v0.110.0...v0.111.0) (2026-07-27)
 
 

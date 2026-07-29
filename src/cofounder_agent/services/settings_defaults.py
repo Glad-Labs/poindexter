@@ -473,6 +473,14 @@ DEFAULTS: dict[str, str] = {
     # scrape before the re-probe reads it.
     'media_render_reclaim_enabled': 'true',
     'media_render_reclaim_settle_seconds': '8',
+    # Cooldown after a reclaim that ran and left the gate still unhealthy
+    # (2026-07-28). The per-cycle logic was already correct — reclaim only with
+    # eligible work AND a specifically-VRAM failure — but on a 5-minute cron a
+    # reclaim that CANNOT help just repeats forever. Observed 2026-07-27:
+    # fired every cycle for 2+ hours, freed nothing each time, and every one
+    # restarted image-gen and opened a window that downgraded article images.
+    # The render never happened either way, so each exit was pure loss.
+    'media_render_reclaim_cooldown_minutes': '30',
     # Idle-only host-side WSL/Docker GPU reset (PR 2, 2026-07-12). Read by
     # scripts/idle_wsl_gpu_reset_check.py (invoked by the host-side
     # scripts/idle-wsl-gpu-reset.ps1 Scheduled Task) to clear the ~8.6 GB of
@@ -499,6 +507,44 @@ DEFAULTS: dict[str, str] = {
     # rendered with NO burned-in captions (2026-06-21 validation). Set
     # 'whisper_local' to use a locally-installed whisper.cpp instead. Read via
     # services/caption_providers/get_caption_provider.
+    # --- demo clips (VHS-recorded CLI footage; Glad-Labs/poindexter#937) ---
+    # Real terminal recordings of the `poindexter` CLI, used as video shot
+    # sources instead of stock footage. Tapes live in `demo_tapes/` (code, not
+    # DB — a tape is a shell script). These keys are the BRAND surface: an
+    # operator restyles their clips here without touching a tape.
+    #
+    # Font size drives terminal COLUMNS (see COLUMNS_AT_FONT_SIZE in
+    # services/demo_clips.py) — dropping it too low shrinks text below video
+    # legibility; raising it wraps wide tables mid-word. 34 fits ~88 columns
+    # at 1920px, which suits most single-command output.
+    # Where `poindexter media demos bake` writes clips and the shot-list
+    # renderer reads them (cli_demo source). Must be a path BOTH the bake job
+    # and the render lane can see — they run in the same worker container
+    # today, so a plain host-mounted dir is enough; an object-store URL is a
+    # later step (poindexter#937).
+    'demo_clip_dir': '/home/appuser/.poindexter/demo-clips',
+    'demo_clip_font_family': 'JetBrains Mono',
+    'demo_clip_font_size': '34',
+    'demo_clip_width': '1920',
+    'demo_clip_height': '1080',
+    'demo_clip_padding': '60',
+    'demo_clip_framerate': '30',
+    'demo_clip_typing_speed': '45ms',
+    # Palette mirrors the CLI's colourblind-safe status roles
+    # (poindexter/cli/_status_style.py) so a recording reads the same way the
+    # live terminal does. ANSI green is deliberately mapped onto the amber
+    # 'active' colour: nothing in the CLI's semantic maps emits green any
+    # more, and any third-party green that slips through should not land on
+    # the red-green confusion pair on camera.
+    'demo_clip_theme_background': '#18181B',
+    'demo_clip_theme_foreground': '#E4E4E7',
+    'demo_clip_theme_accent': '#22D3EE',
+    'demo_clip_theme_accent_bright': '#67E8F9',
+    'demo_clip_theme_active': '#FBBF24',
+    'demo_clip_theme_attention': '#C084FC',
+    'demo_clip_theme_failure': '#F87171',
+    'demo_clip_theme_dim': '#8B8B93',
+
     'video_caption_engine': 'speaches',
     # Speaches caption provider config (plugin.caption_provider.speaches.*). The
     # base_url is the same OpenAI-compatible host the TTS path already uses; the
@@ -576,6 +622,21 @@ DEFAULTS: dict[str, str] = {
     # delay but never starve a background job. 0 disables aging (strict class
     # ordering). Read lazily at each wake, so changes apply without restart.
     'gpu_sched_aging_seconds': '300',
+    # Wait budget (seconds) for fail-soft QA rails — poindexter#914 P2, the
+    # first caller group migrated onto admission. Rails are the cheapest work
+    # to skip and the most expensive to block: the 07-26..29 soak measured
+    # image_gen holds at ~229s p90 (featured_image) / ~223s (inline_image_batch)
+    # while the qa_ragas_judge rail's OWN p90 is 18.4s over 336 samples. Without
+    # a budget a rail queued behind a render can burn the full 900s lock
+    # ceiling; with one, admission rejects the hopeless wait up front and the
+    # rail takes its existing degraded path (no review + a finding — never a
+    # fabricated pass, per the QA-rail fail-open contract).
+    #
+    # 45s is deliberately above ordinary LLM holds (writer_self_review p90 35s,
+    # title_generation 34.5s) and well below a render hold, so a rail waits
+    # behind normal traffic and skips behind an image/video render. Set to 0 to
+    # restore the unbounded legacy contract if skipping proves too aggressive.
+    'gpu_sched_qa_rail_max_wait_s': '45',
     # VRAM (GB) the admission fit-check holds back on the pipeline GPU for
     # mid-hold invisible claims Prometheus can't see at decision time: desktop
     # compositor transients plus an idle-unloaded resident (e.g. whisper ~3GB)
@@ -588,10 +649,18 @@ DEFAULTS: dict[str, str] = {
     # the per-process VRAM series (nvidia_gpu_process_memory_mib{process=...})
     # when computing the admission eviction credit — the per-card share the
     # scheduler could reclaim via unload_loaded_ollama_models. The exporter
-    # labels processes by executable basename ("ollama" covers the stock
-    # server; set to e.g. "llama-server" for a bare llama.cpp install). Read
-    # by services/gpu_registry.py::evictable_ollama_gb.
-    'gpu_evictable_process_pattern': 'ollama',
+    # labels processes by executable basename, and a match is ANY entry of this
+    # comma-separated list (case-insensitive substring).
+    #
+    # Corrected 2026-07-29: this shipped as the single value 'ollama', which
+    # matches NOTHING on a stock Linux Ollama install — the runner is
+    # /usr/local/lib/ollama/llama-server, so the label is 'llama-server' and
+    # 'ollama' is not a substring of it. The credit was therefore 0.0 on every
+    # card for the whole P1 soak, and the miss is invisible: 0.0 is also the
+    # legitimate "no telemetry" value and the fit gate fails open, so it never
+    # errored — it just never granted eviction credit. Read by
+    # services/gpu_registry.py::evictable_ollama_gb.
+    'gpu_evictable_process_pattern': 'llama-server,ollama',
     # GPU-serialize fix: hold gpu.lock("ollama") around every LOCAL LLM dispatch
     # (services/llm_providers/dispatcher.py::dispatch_complete) so scheduled
     # worker jobs (topic research, SEO, newsletter) can't load the ~19GB writer
@@ -718,6 +787,10 @@ DEFAULTS: dict[str, str] = {
     # non-Ollama deployments or when Ollama is deliberately unreachable at
     # startup (e.g. remote-only LiteLLM routing).
     'ollama_model_validation_enabled': 'true',
+    # Extra `*_model` keys whose value is NOT an Ollama model (CSV), added to
+    # the built-in list in utils/startup_manager.py — see there for the rules.
+    # Only needed for BARE values; namespaced ones self-classify (#941).
+    'ollama_model_validation_skip_keys': '',
 
     # ----- LLM providers / endpoints -----
     'flux_schnell_server_url': '',
@@ -1326,6 +1399,33 @@ DEFAULTS: dict[str, str] = {
     'image_prompt_temperature': '0.8',
     'image_prompt_max_tokens': '150',
     'image_prompt_timeout_seconds': '90',
+    # Render retry (2026-07-28). The dominant inline/featured render failure is
+    # a WINDOW, not a verdict — image-gen restarting for a VRAM reclaim (cold
+    # start + lazy model reload) or a GPU lock timeout under contention. Both
+    # clear in seconds, so one retry recovers most renders that previously
+    # became a silent stock substitution. 2 = one initial attempt + one retry.
+    'image_gen_render_attempts': '2',
+    'image_gen_retry_backoff_seconds': '3',
+    # Stock-photo FALLBACK for a failed image-gen render. Default OFF: owned
+    # imagery is the brand asset, and an undisclosed stock swap ran unnoticed
+    # for weeks because the fallback logged per-image and still reported
+    # success. Off means a failed render yields no image plus a warn-severity
+    # `image_gen_downgrade` finding, rather than quietly shipping stock.
+    #
+    # This gates the FALLBACK only — stock chosen DELIBERATELY (the video
+    # director picking Pexels for a shot that needs real photography, per the
+    # image-media policy) is a separate path and is unaffected.
+    #
+    # Kept as a setting rather than deleted so a fork that wants stock
+    # fallback can turn it back on.
+    'image_stock_fallback_enabled': 'false',
+    # Reserved-VRAM floor (MB) below which scripts/image-gen-server.py refuses
+    # a hard unload. Exiting costs a cold start, and any /generate landing in
+    # that window downgrades an article image — so it must actually reclaim
+    # something. Measured on RESERVED, not allocated: after unload_pipeline()
+    # drops the tensors, allocated is 0 by construction and cannot detect the
+    # multi-GB caching-allocator pool an exit would return.
+    'image_gen_hard_unload_min_reserved_mb': '512',
     # OCR text-leakage gate (2026-07-13): scripts/image-gen-server.py OCR-scans
     # every /generate render and retries with a fresh seed when leaked text
     # exceeds max_chars, keeping the best-scoring attempt. Deterministic
@@ -1501,8 +1601,17 @@ DEFAULTS: dict[str, str] = {
     'plugin.tts_provider.chatterbox.model': 'chatterbox',
     # 0.5 is the upstream-recommended neutral default; raise for more emotion.
     'plugin.tts_provider.chatterbox.exaggeration': '0.5',
-    # cfg_weight pacing knob; lower = slower/more deliberate delivery.
+    # cfg_weight pacing knob; lower = slower/more deliberate delivery. Bottoms
+    # out around 0.30 — below that it lengthens PAUSES instead of slowing
+    # articulation, which reads as hesitant rather than measured.
     'plugin.tts_provider.chatterbox.cfg_weight': '0.5',
+    # Pitch-preserving pace multiplier applied after synthesis (<1 = slower).
+    # 1.0 = off, and OSS default, since the right value depends on the pinned
+    # voice. This is the effective pace control: a clone inherits timbre from
+    # audio_prompt_path but not its speaking rate, so re-recording a slower
+    # reference moves output pace only marginally (measured: a -19% reference
+    # bought -7% output). Rides the existing loudnorm pass — no extra encode.
+    'plugin.tts_provider.chatterbox.atempo': '1.0',
     # Client read-timeout (s). Bake-off sidecars can run CPU-only (no spare
     # VRAM), where a full paragraph takes minutes — well past the 120s default.
     'plugin.tts_provider.chatterbox.timeout_s': '600',
@@ -1943,6 +2052,36 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     'findings.media_feed_render_collapse.fallback': 'discord',
     'findings.media_feed_render_collapse.cooldown_minutes': '120',
     'findings.media_feed_render_collapse.min_severity': 'error',
+    # An image did not come from image-gen: it fell back to stock, or the post
+    # shipped without that image. Routed (not log_only) ON PURPOSE — this ran
+    # silently for weeks precisely because the fallback logged per-image and
+    # still reported success, so a downgraded run was indistinguishable from a
+    # clean one. Discord, not Telegram: it degrades a post, it does not break
+    # the pipeline (feedback_telegram_vs_discord). 60m cooldown because a
+    # single image-gen outage downgrades every image in the batch, and the
+    # outage is the signal, not each image.
+    'findings.image_gen_downgrade.delivery': 'discord',
+    'findings.image_gen_downgrade.fallback': 'log_only',
+    'findings.image_gen_downgrade.cooldown_minutes': '60',
+    'findings.image_gen_downgrade.min_severity': 'warn',
+    # A VRAM reclaim ran, freed nothing, and the media render stayed blocked.
+    # Routed because the reclaim is not free — it restarts image-gen, and each
+    # restart opens a window where article images downgrade. Repeats mean
+    # something outside the pipeline is holding render-GPU VRAM. The cooldown
+    # setting bounds the retries; this bounds the noise.
+    # A QA rail skipped because GPU admission refused its wait (#914 P2). This
+    # is the design working, not a fault, so it stays log_only — routing it
+    # would page on ordinary load. It is a SEPARATE kind from qa_rail_degraded
+    # on purpose: both produce sentinel scores, so without the split a burst of
+    # render pressure reads as the QA stack breaking. Query it to decide
+    # whether gpu_sched_qa_rail_max_wait_s is too tight.
+    'findings.qa_rail_gpu_busy_skip.delivery': 'log_only',
+    'findings.qa_rail_gpu_busy_skip.cooldown_minutes': '60',
+    'findings.qa_rail_gpu_busy_skip.min_severity': 'info',
+    'findings.vram_reclaim_ineffective.delivery': 'discord',
+    'findings.vram_reclaim_ineffective.fallback': 'log_only',
+    'findings.vram_reclaim_ineffective.cooldown_minutes': '180',
+    'findings.vram_reclaim_ineffective.min_severity': 'warn',
     # Topic-sanity gate (2026-06-30 dots-topic incident) — a tap/RAG source
     # emitting contentless titles is a source bug worth seeing on the routine
     # ops channel, not a page; 6h cooldown keeps a persistently garbage
@@ -2671,6 +2810,22 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'video_render_min_real_source_ratio': {'owner': 'media_render', 'value_type': 'float'},
     'video_narration_fit_enabled': {'owner': 'media_render', 'value_type': 'boolean'},
     'video_short_max_shot_seconds': {'owner': 'media_render', 'value_type': 'float'},
+    'demo_clip_dir': {'owner': 'demo_clips', 'value_type': 'string'},
+    'demo_clip_font_family': {'owner': 'demo_clips', 'value_type': 'string'},
+    'demo_clip_font_size': {'owner': 'demo_clips', 'value_type': 'integer'},
+    'demo_clip_width': {'owner': 'demo_clips', 'value_type': 'integer'},
+    'demo_clip_height': {'owner': 'demo_clips', 'value_type': 'integer'},
+    'demo_clip_padding': {'owner': 'demo_clips', 'value_type': 'integer'},
+    'demo_clip_framerate': {'owner': 'demo_clips', 'value_type': 'integer'},
+    'demo_clip_typing_speed': {'owner': 'demo_clips', 'value_type': 'string'},
+    'demo_clip_theme_background': {'owner': 'demo_clips', 'value_type': 'string'},
+    'demo_clip_theme_foreground': {'owner': 'demo_clips', 'value_type': 'string'},
+    'demo_clip_theme_accent': {'owner': 'demo_clips', 'value_type': 'string'},
+    'demo_clip_theme_accent_bright': {'owner': 'demo_clips', 'value_type': 'string'},
+    'demo_clip_theme_active': {'owner': 'demo_clips', 'value_type': 'string'},
+    'demo_clip_theme_attention': {'owner': 'demo_clips', 'value_type': 'string'},
+    'demo_clip_theme_failure': {'owner': 'demo_clips', 'value_type': 'string'},
+    'demo_clip_theme_dim': {'owner': 'demo_clips', 'value_type': 'string'},
     'video_caption_engine': {'owner': 'caption_providers', 'value_type': 'string'},
     'plugin.caption_provider.speaches.enabled': {
         'owner': 'caption_providers', 'value_type': 'boolean',

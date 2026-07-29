@@ -196,6 +196,26 @@ def _cfg_float(key: str, default: float) -> float:
         return default
 
 
+def qa_rail_wait_budget_s() -> float | None:
+    """Wait budget (s) for fail-soft QA rails, or ``None`` to stay legacy.
+
+    poindexter#914 P2 caller migration. QA rails are the first group to opt
+    into admission because they are the cheapest to skip and the most
+    expensive to block: a rail queued behind an image render waits on a
+    ~230s p90 hold (``gpu_lease_stats``, 07-26..29 soak) and may burn the
+    full 900s lock ceiling, while the rail's own work is seconds — the
+    ``qa_ragas_judge`` p90 over 336 samples is 18.4s.
+
+    ``0`` disables the budget (back to the unbounded legacy contract), which
+    is also the escape hatch if skipping proves too aggressive in practice.
+    The default is deliberately larger than a typical writer hold but smaller
+    than an image-render hold, so a rail waits behind ordinary LLM traffic and
+    skips behind a render.
+    """
+    budget = _cfg_float("gpu_sched_qa_rail_max_wait_s", 45.0)
+    return budget if budget > 0 else None
+
+
 def _cfg_bool(key: str, default: bool) -> bool:
     """Read a bool from site_config (DB) with fallback.
 
@@ -1404,6 +1424,63 @@ class GPUScheduler:
                 "[GPU] image-gen /unload call failed (%s): %s: %s",
                 "expected — hard unload exits before responding" if hard
                 else "server likely offline",
+                type(exc).__name__, exc,
+            )
+
+    async def _unload_chatterbox(self, hard: bool = False):
+        """Tell the chatterbox TTS sidecar to release its model's VRAM.
+
+        Chatterbox holds VRAM outside this scheduler entirely — it isn't a
+        lock owner, it just caches its model after narrating. Before the
+        idle-unload existed it squatted through the whole subsequent video
+        render (Glad-Labs/poindexter#940: dispatch_media_pipeline deferring on
+        "free VRAM 24.0 GB < 25 GB required"). The sidecar unloads itself on
+        an idle timer; this is the on-demand lever for the reclaim path, for
+        when the render can't wait out the timeout.
+
+        Unlike image-gen, a hard unload here DOES answer before exiting (the
+        sidecar defers its ``os._exit`` briefly), so a reset connection is a
+        real failure rather than the expected path.
+
+        Best-effort: the `tts-hq` profile is opt-in, so the sidecar being
+        absent is the common case, not a bug.
+        """
+        from services.bootstrap_defaults import DEFAULT_CHATTERBOX_URL
+
+        # One source of truth for where chatterbox lives: the provider's
+        # base_url, minus the OpenAI-shaped `/v1` suffix that /unload isn't
+        # under. `or` (not a get-default) because the app_settings unset
+        # sentinel is '', which would otherwise yield a bare "/unload".
+        base = _sc_get(
+            "plugin.tts_provider.chatterbox.base_url", DEFAULT_CHATTERBOX_URL,
+        ) or DEFAULT_CHATTERBOX_URL
+        root = base.rstrip("/").removesuffix("/v1")
+        try:
+            client = self._get_http_client()
+            resp = await client.post(
+                f"{root}/unload", timeout=15, json={"hard": hard},
+            )
+            if resp.status_code == 200:
+                logger.info(
+                    "[GPU] chatterbox model unloaded via /unload%s (%s)",
+                    " (hard)" if hard else "", resp.text[:120],
+                )
+            else:
+                logger.warning(
+                    "[GPU] chatterbox /unload returned %d: %s",
+                    resp.status_code, (getattr(resp, "text", "") or "")[:200],
+                )
+        except Exception as exc:
+            # silent-ok: a transport failure here means the sidecar isn't
+            # listening, and `tts-hq` is an opt-in compose profile — on most
+            # installs it is never running, so warning would be pure noise on
+            # every reclaim. A chatterbox that IS up but failing to unload
+            # answers with a non-200 and takes the warning branch above, and
+            # a persistent leak shows up as VRAM on the Hardware & Power
+            # dashboard. Same posture as _unload_image_gen (poindexter#455).
+            logger.debug(
+                "[GPU] chatterbox /unload call failed (sidecar likely not "
+                "running — tts-hq is opt-in): %s: %s",
                 type(exc).__name__, exc,
             )
 
