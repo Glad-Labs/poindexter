@@ -49,6 +49,7 @@ from typing import Any
 
 from plugins.media_compositor import CompositionRequest, CompositionScene
 from schemas.video_shot_list import _DEMO_ID_RE, Shot, VideoShotList
+from services.settings_defaults import default_int
 from services.video_renderers.shot_vision_qa import ShotQAResult, score_shot_frame
 from utils.findings import emit_finding
 
@@ -492,6 +493,100 @@ def _compose_hero_wan_prompt(
     return f"{base}. Camera and motion: {direction}"
 
 
+async def _clear_image_gen_for_hero(site_config: Any) -> None:
+    """Hard-unload image-gen so the wan hero load has the card (poindexter#907).
+
+    Best-effort by design: the caller is about to attempt a render either way,
+    and a reclaim that fails should not convert a possible render into a
+    certain skip. A failure here just means wan may OOM and fall back to a
+    still — the pre-existing behaviour — so this can only improve the odds.
+
+    Gated on ``video_hero_unload_image_gen`` (default on) so an operator whose
+    card comfortably fits both can avoid paying image-gen's cold reload.
+    """
+    try:
+        enabled = (
+            site_config.get_bool("video_hero_unload_image_gen", True)
+            if site_config is not None else True
+        )
+    except Exception:  # noqa: BLE001  # silent-ok: a settings read must not
+        # decide whether a render is attempted; default to the safer behaviour.
+        enabled = True
+    if not enabled:
+        return
+    try:
+        from services.gpu_scheduler import gpu
+
+        await gpu._unload_image_gen(hard=True)
+        settle = (
+            site_config.get_float("video_hero_unload_settle_seconds", 3.0)
+            if site_config is not None else 3.0
+        ) or 3.0
+        # Let the CUDA context actually return to the host before wan asks for
+        # it — the exit is asynchronous from this process's point of view.
+        await asyncio.sleep(settle)
+        logger.info(
+            "[SHOT_LIST] hard-unloaded image-gen before hero clip "
+            "(settle %.1fs) — poindexter#907", settle,
+        )
+    except Exception as exc:  # noqa: BLE001  # silent-ok: reclaim is an
+        # optimisation, not a precondition. Logged so a persistently failing
+        # unload is visible, but never allowed to block the render attempt.
+        logger.warning(
+            "[SHOT_LIST] image-gen pre-hero unload failed (%s) — attempting "
+            "the hero render anyway", exc,
+        )
+
+
+async def _clear_wan_for_stills(shots: list[Shot], site_config: Any) -> None:
+    """Hard-unload wan before the still phase when this render has image-gen
+    work (the between-lanes half of poindexter#966).
+
+    The two-phase order fixed hero poisoning WITHIN a render, but the media
+    graph runs the LONG lane's render before the SHORT lane's — and the
+    long's hero phase leaves ~24 GB of wan resident (its idle unload is
+    minutes away), so the short's still phase can't load image-gen and every
+    image-gen-family shot substitutes (2026-08-01: 1d10e119's long rendered
+    clean while its short substituted 5/8). Symmetric to
+    ``_clear_image_gen_for_hero``: best-effort, and cheap when wan holds
+    nothing — the wan-server declines the exit (``nothing_to_reclaim``,
+    stack#2984) below its reserved floor, so the common wan-cold case costs
+    one HTTP round-trip.
+
+    Skipped entirely when the list has no image-gen-family work (an
+    all-pexels/holdover list doesn't need image-gen at all), and gated by the
+    same ``video_hero_unload_image_gen`` switch — an operator whose card
+    fits both models has opted out of this whole choreography.
+    """
+    needs_image_gen = any(
+        s.source in ("image_gen", "image_kenburns") or s.source in _HERO_SOURCES
+        for s in shots
+    )
+    if not needs_image_gen:
+        return
+    try:
+        enabled = (
+            site_config.get_bool("video_hero_unload_image_gen", True)
+            if site_config is not None else True
+        )
+    except Exception:  # noqa: BLE001  # silent-ok: a settings read must not
+        # decide whether a render is attempted; default to the safer behaviour.
+        enabled = True
+    if not enabled:
+        return
+    try:
+        from services.gpu_scheduler import gpu
+
+        await gpu._unload_wan(hard=True)
+    except Exception as exc:  # noqa: BLE001  # silent-ok: reclaim is an
+        # optimisation, not a precondition — a failure here reverts to the
+        # pre-fix odds, never blocks the render.
+        logger.warning(
+            "[SHOT_LIST] wan pre-still unload failed (%s) — rendering anyway",
+            exc,
+        )
+
+
 async def _render_generative_clip(
     *,
     prompt: str,
@@ -517,6 +612,23 @@ async def _render_generative_clip(
     produced the miss may already be gone by the time anyone looks).
     """
     from services.video_providers.wan2_1 import Wan21Provider
+
+    # poindexter#907 defect 2 — clear the render card before wan loads.
+    #
+    # The dispatch-time VRAM gate checks free VRAM ONCE, before the flow
+    # starts, and nothing holds that reservation for the ~3.5 minutes the
+    # render takes. Measured 2026-07-29: the gate passed with 29.4 GB free at
+    # 05:03:45, image-gen then loaded 25.1 GB mid-flow to illustrate the NEXT
+    # article, and wan OOM'd at 05:06:36 with 98 MB free — its own process
+    # holding just 1.82 GB. It was crowded out, not too big. 18
+    # hero_render_fallback findings trace to this.
+    #
+    # A soft /unload does not return the VRAM (the process keeps its CUDA
+    # reserved pool), so this is the HARD unload — process exit + Docker
+    # restart, image-gen lazy-reloads on its next /generate. Cheap to repeat:
+    # once image-gen holds nothing the server declines the exit
+    # (`nothing_to_reclaim`), so the per-clip call is a no-op after the first.
+    await _clear_image_gen_for_hero(site_config)
 
     provider = Wan21Provider()
     config: dict[str, Any] = {
@@ -1009,9 +1121,10 @@ async def _render_one_shot(
                 error=f"{source} shot missing prompt and query",
             )
         clip_path = str(work_dir / f"shot_{shot.idx:02d}.png")
+        _render_default = default_int("image_render_timeout_seconds")
         render_timeout = (
-            site_config.get_int("image_render_timeout_seconds", 240)
-            if site_config is not None else 240
+            site_config.get_int("image_render_timeout_seconds", _render_default)
+            if site_config is not None else _render_default
         )
         ok = await _render_image_gen_image(
             prompt=image_gen_prompt,
@@ -1036,71 +1149,22 @@ async def _render_one_shot(
         )
 
     if source in ("generative", "wan21"):
-        if not shot.prompt:
-            return ShotRenderResult(
-                idx=shot.idx,
-                source=source,
-                success=False,
-                error=f"{source} shot missing prompt",
-            )
-        # Render the stylized image-gen still FIRST — it's both the image-to-video
-        # init frame and the Ken-Burns fallback if the clip render misses
-        # (spec §3.3). If even the still fails there's nothing to animate or
-        # fall back to, so the shot hard-fails. The still is requested at the
-        # lane's hero geometry so the i2v init frame needs no crop/stretch and
-        # the Ken-Burns fallback fills the frame.
-        hero_w, hero_h, hero_fps = _hero_render_dims(orientation, site_config)
-        still_path = str(work_dir / f"shot_{shot.idx:02d}.png")
-        render_timeout = (
-            site_config.get_int("image_render_timeout_seconds", 240)
-            if site_config is not None else 240
-        )
-        still_ok = await _render_image_gen_image(
-            prompt=shot.prompt,
-            output_path=still_path,
+        still_result = await _render_hero_still(
+            shot,
+            work_dir=work_dir,
             image_gen_url=image_gen_url,
-            http_client_factory=http_client_factory,
-            render_timeout=render_timeout,
-            width=hero_w,
-            height=hero_h,
-        )
-        if not still_ok:
-            return ShotRenderResult(
-                idx=shot.idx,
-                source=source,
-                success=False,
-                error="generative shot: image-gen still render failed",
-            )
-        clip_path = str(work_dir / f"shot_{shot.idx:02d}.mp4")
-        clip_ok, clip_error = await _render_generative_clip(
-            prompt=_compose_hero_wan_prompt(shot.prompt, shot.motion, site_config),
-            output_path=clip_path,
-            image_path=still_path,
-            duration_s=int(shot.duration_s),
             site_config=site_config,
-            width=hero_w,
-            height=hero_h,
-            fps=hero_fps,
+            http_client_factory=http_client_factory,
+            orientation=orientation,
         )
-        if clip_ok:
-            return ShotRenderResult(
-                idx=shot.idx,
-                source=source,
-                success=True,
-                clip_path=clip_path,
-                duration_s=shot.duration_s,
-            )
-        # i2v miss → fall back to the still. The compositor applies Ken Burns
-        # to a PNG scene automatically, so returning the still path is all it
-        # takes; emit a finding so the operator sees the degrade. NOT a
-        # holdover of the prior clip (spec §3.3).
-        _emit_hero_fallback_finding(shot=shot, post_id=post_id, reason=clip_error)
-        return ShotRenderResult(
-            idx=shot.idx,
-            source=source,
-            success=True,
-            clip_path=still_path,
-            duration_s=shot.duration_s,
+        if not still_result.success or not still_result.clip_path:
+            return still_result
+        return await _animate_hero(
+            shot,
+            still_path=still_result.clip_path,
+            site_config=site_config,
+            orientation=orientation,
+            post_id=post_id,
         )
 
     return ShotRenderResult(
@@ -1108,6 +1172,118 @@ async def _render_one_shot(
         source=source,
         success=False,
         error=f"unknown source {source!r}",
+    )
+
+
+async def _render_hero_still(
+    shot: Shot,
+    *,
+    work_dir: Path,
+    image_gen_url: str,
+    site_config: Any,
+    http_client_factory: Any,
+    orientation: str,
+) -> ShotRenderResult:
+    """Render a hero shot's stylized image-gen INIT still (poindexter#966).
+
+    Split out of the generative branch so ``_render_pass`` can produce every
+    hero's still during the still phase — while image-gen is resident — and
+    defer the wan animation to the hero phase. The still is both the
+    image-to-video init frame and the Ken-Burns fallback if the clip render
+    misses (spec §3.3); if even the still fails there's nothing to animate or
+    fall back to, so the shot hard-fails into the backfill ladder. Requested
+    at the lane's hero geometry so the i2v init frame needs no crop/stretch
+    and the Ken-Burns fallback fills the frame.
+    """
+    if not shot.prompt:
+        return ShotRenderResult(
+            idx=shot.idx,
+            source=shot.source,
+            success=False,
+            error=f"{shot.source} shot missing prompt",
+        )
+    hero_w, hero_h, _hero_fps = _hero_render_dims(orientation, site_config)
+    still_path = str(work_dir / f"shot_{shot.idx:02d}.png")
+    _render_default = default_int("image_render_timeout_seconds")
+    render_timeout = (
+        site_config.get_int("image_render_timeout_seconds", _render_default)
+        if site_config is not None else _render_default
+    )
+    still_ok = await _render_image_gen_image(
+        prompt=shot.prompt,
+        output_path=still_path,
+        image_gen_url=image_gen_url,
+        http_client_factory=http_client_factory,
+        render_timeout=render_timeout,
+        width=hero_w,
+        height=hero_h,
+    )
+    if not still_ok:
+        return ShotRenderResult(
+            idx=shot.idx,
+            source=shot.source,
+            success=False,
+            error="generative shot: image-gen still render failed",
+        )
+    return ShotRenderResult(
+        idx=shot.idx,
+        source=shot.source,
+        success=True,
+        clip_path=still_path,
+        duration_s=shot.duration_s,
+    )
+
+
+async def _animate_hero(
+    shot: Shot,
+    *,
+    still_path: str,
+    site_config: Any,
+    orientation: str,
+    post_id: str,
+) -> ShotRenderResult:
+    """Animate a hero shot's pre-rendered still via wan (poindexter#966).
+
+    The wan-side half of the generative branch. ``_render_generative_clip``
+    hard-unloads image-gen before the wan load (#907 defect 2) — running the
+    animations only AFTER every still has rendered means that unload fires
+    when image-gen has no work left this pass, so it can no longer poison
+    the remaining image-gen-family shots (the 2026-08-01 e68e renders
+    substituted the identical 4 shots twice because the first mid-list hero
+    evicted image-gen while ~24 GB of wan crowded the card).
+
+    On an i2v miss the shot falls back to its own still (the compositor
+    applies Ken Burns to a PNG scene automatically) with a
+    ``hero_render_fallback`` finding — NOT a holdover of the prior clip
+    (spec §3.3).
+    """
+    hero_w, hero_h, hero_fps = _hero_render_dims(orientation, site_config)
+    clip_path = str(Path(still_path).with_suffix(".mp4"))
+    clip_ok, clip_error = await _render_generative_clip(
+        prompt=_compose_hero_wan_prompt(shot.prompt, shot.motion, site_config),
+        output_path=clip_path,
+        image_path=still_path,
+        duration_s=int(shot.duration_s),
+        site_config=site_config,
+        width=hero_w,
+        height=hero_h,
+        fps=hero_fps,
+    )
+    if clip_ok:
+        return ShotRenderResult(
+            idx=shot.idx,
+            source=shot.source,
+            success=True,
+            clip_path=clip_path,
+            duration_s=shot.duration_s,
+        )
+    _emit_hero_fallback_finding(shot=shot, post_id=post_id, reason=clip_error)
+    return ShotRenderResult(
+        idx=shot.idx,
+        source=shot.source,
+        success=True,
+        clip_path=still_path,
+        duration_s=shot.duration_s,
     )
 
 
@@ -1134,36 +1310,104 @@ async def _render_pass(
     render_kwargs: dict[str, Any],
     progress_cb: ProgressCb | None = None,
 ) -> list[_ShotState]:
-    """Render every shot once, with the image model resident across the pass.
+    """Render every shot once, in two VRAM-coherent phases (poindexter#966).
+
+    **Still phase** — every shot in list order, with image-gen resident for
+    the whole phase: non-hero shots render fully via ``_render_one_shot``;
+    hero shots render ONLY their image-gen init still
+    (``_render_hero_still``). **Hero phase** — each pending hero's still is
+    animated via wan (``_animate_hero``). The first animation hard-unloads
+    image-gen for the wan load (#907 defect 2, via
+    ``_render_generative_clip``); ordering the phases this way means that
+    unload fires when image-gen has NO work left this pass. Before the split,
+    a mid-list hero evicted image-gen while ~24 GB of wan crowded the card,
+    so every later image-gen-family shot — and every later hero's own init
+    still — failed deterministically into a Pexels substitute (2026-08-01:
+    task e68e4fe8 rendered twice and substituted the identical 4 shots both
+    times).
 
     Threads ``render_prior`` (the last successful fresh clip) so holdover and
     pexels-miss shots resolve against the prior clip exactly as the old
-    sequential loop did. The key property: only ``image_gen`` / ``wan21`` shots
-    touch the GPU here, and nothing scores, so image-gen loads once and stays warm
-    for the whole pass instead of being evicted by a per-shot vision call.
+    sequential loop did. During the still phase a hero's ``render_prior``
+    contribution is its still; after the hero phase, any reused result that
+    held a hero's still is re-pointed to the finished clip so a
+    holdover-after-hero carries the animated clip exactly as before the
+    split.
 
     ``is_reused`` flags a shot whose result reused the prior clip (a holdover,
     or a pexels miss that held over) — those are never scored (the prior clip
     was already vetted) and get re-pointed to the post-QA prior in finalize.
 
-    ``progress_cb`` (best-effort) fires ``("shot i/N", pct)`` at the top of each
-    shot, where ``pct`` is honest shot POSITION (``i/total``), capped 1..99 —
+    ``progress_cb`` (best-effort) fires ``("shot i/N", pct)`` at the top of
+    each still-phase shot and ``("hero clip j/M", pct)`` per animation —
     the media pulse row's real per-shot progress.
     """
+    # Between-lanes choreography: a PREVIOUS render's hero phase (e.g. the
+    # long lane's, when this is the short's) may still have ~24 GB of wan
+    # resident — evict it before this pass's image-gen work, mirroring the
+    # pre-hero image-gen unload. Declined server-side when wan holds nothing.
+    await _clear_wan_for_stills(shots, render_kwargs.get("site_config"))
+
     states: list[_ShotState] = []
     render_prior: str | None = None
     total = len(shots)
+    pending_heroes: list[_ShotState] = []
     for i, shot in enumerate(shots, start=1):
         pct = min(99, max(1, round(100 * i / total))) if total else None
         await _safe_progress(progress_cb, f"shot {i}/{total}", pct)
-        result = await _render_one_shot(shot, prior_clip=render_prior, **render_kwargs)
-        is_reused = bool(
-            result.success and result.clip_path
-            and result.clip_path == render_prior,
-        )
-        states.append(_ShotState(shot=shot, result=result, is_reused=is_reused))
+        if shot.source in _HERO_SOURCES:
+            result = await _render_hero_still(
+                shot,
+                work_dir=render_kwargs["work_dir"],
+                image_gen_url=render_kwargs["image_gen_url"],
+                site_config=render_kwargs["site_config"],
+                http_client_factory=render_kwargs["http_client_factory"],
+                orientation=render_kwargs["orientation"],
+            )
+            state = _ShotState(shot=shot, result=result, is_reused=False)
+            if result.success and result.clip_path:
+                pending_heroes.append(state)
+        else:
+            result = await _render_one_shot(
+                shot, prior_clip=render_prior, **render_kwargs,
+            )
+            state = _ShotState(
+                shot=shot,
+                result=result,
+                is_reused=bool(
+                    result.success and result.clip_path
+                    and result.clip_path == render_prior,
+                ),
+            )
+        states.append(state)
         if result.success and result.clip_path:
             render_prior = result.clip_path
+
+    # Hero phase: animate every pre-rendered still. The first
+    # _render_generative_clip call hard-unloads image-gen (once — later calls
+    # find nothing_to_reclaim); by now image-gen's work this pass is done.
+    hero_total = len(pending_heroes)
+    for j, state in enumerate(pending_heroes, start=1):
+        await _safe_progress(progress_cb, f"hero clip {j}/{hero_total}", None)
+        still_path = state.result.clip_path or ""
+        state.result = await _animate_hero(
+            state.shot,
+            still_path=still_path,
+            site_config=render_kwargs["site_config"],
+            orientation=render_kwargs["orientation"],
+            post_id=render_kwargs.get("post_id", ""),
+        )
+        # A holdover/pexels-miss that reused this hero's STILL during the
+        # still phase now points at the finished clip — the pre-split
+        # semantics, where a post-hero holdover carried the animated clip.
+        if (
+            state.result.success
+            and state.result.clip_path
+            and state.result.clip_path != still_path
+        ):
+            for other in states:
+                if other.is_reused and other.result.clip_path == still_path:
+                    other.result.clip_path = state.result.clip_path
     return states
 
 
@@ -1476,17 +1720,23 @@ def _fit_scene_durations(
     narration_dur_s: float,
     *,
     max_shot_s: float,
+    min_shot_s: float = 0.0,
+    shortfall_hold_s: float | None = None,
     max_scenes: int = 200,
     tail_pad_s: float = 0.0,
     overhang_tolerance_s: float = 1.0,
 ) -> list[tuple[int, float]]:
     """Lay out ``(shot_index, duration_s)`` pairs so the concat spans the
-    narration — the short-lane fix for the frozen tail (issue #867).
+    narration — the fit for the frozen tail (issue #867) and, with
+    ``shortfall_hold_s`` set, for the silent tail (2026-07-31 long-lane fix).
 
     No-op (returns the director's durations, one pair per shot in order) when the
-    narration already fits: the video is longer than the narration, or the
-    overhang is within ``overhang_tolerance_s`` (the compositor's tail-pad
-    absorbs it).
+    narration already fits: the overhang in either direction is within its
+    tolerance (``overhang_tolerance_s`` when the narration runs longer — the
+    compositor's tail-pad absorbs it; ``shortfall_hold_s`` when the visuals run
+    longer — a short outro hold after the voice is deliberate).
+
+    NARRATION LONGER THAN VISUALS (stretch):
 
     Gentle regime (``scale <= max_shot_s / avg_shot``): pure proportional
     rescale — every shot ×``narration/total`` — which spans the narration in one
@@ -1500,36 +1750,62 @@ def _fit_scene_durations(
     ``max_shot_s`` and CYCLE the sequence (repeating visuals at a steady cadence)
     until the narration is filled, so no single image is held absurdly long.
     ``max_scenes`` bounds a pathological fill.
+
+    VISUALS LONGER THAN NARRATION (compress — only when ``shortfall_hold_s`` is
+    not None): proportional scale-down aimed at ``narration + shortfall_hold_s``
+    (the visuals hold one deliberate beat after the voice stops instead of a
+    hard cut), flooring every shot at ``min_shot_s`` so a deep over-plan can't
+    compress the hook into a flicker. Floor collisions may leave the total
+    modestly over the target — bounded by ``n × min_shot_s``, and strictly
+    better than the minutes-long silent tail it replaces (a 300s director plan
+    over a ~175s narration was the shape that got the 2026-07 long videos
+    rejected). ``None`` (the default) disables compression entirely — the
+    pre-fix contract, which every legacy caller keeps.
     """
     n = len(shot_durations)
     total = sum(shot_durations)
     originals = list(enumerate(shot_durations))
     if n == 0 or total <= 0 or narration_dur_s <= 0:
         return originals
-    if narration_dur_s - total <= overhang_tolerance_s:
-        return originals
-    scale = narration_dur_s / total
-    target = narration_dur_s + max(0.0, tail_pad_s)
-    avg = total / n
-    if scale <= max_shot_s / avg:
-        # Gentle: pure proportional rescale, one pass, exact span, pacing kept.
-        return [(i, round(d * scale, 3)) for i, d in enumerate(shot_durations)]
-    # Pathological: cap each shot at the ceiling and cycle to fill the narration.
-    capped = [min(d * scale, max_shot_s) for d in shot_durations]
-    layout: list[tuple[int, float]] = []
-    acc = 0.0
-    i = 0
-    while acc < target - 1e-6 and len(layout) < max_scenes:
-        idx = i % n
-        dur = capped[idx]
-        remaining = target - acc
-        if dur >= remaining:
-            layout.append((idx, round(remaining, 3)))
-            break
-        layout.append((idx, round(dur, 3)))
-        acc += dur
-        i += 1
-    return layout
+    overhang = narration_dur_s - total
+    if overhang > overhang_tolerance_s:
+        # Stretch: the narration outruns the visuals (the #867 frozen tail).
+        scale = narration_dur_s / total
+        target = narration_dur_s + max(0.0, tail_pad_s)
+        avg = total / n
+        if scale <= max_shot_s / avg:
+            # Gentle: pure proportional rescale, one pass, exact span, pacing kept.
+            return [(i, round(d * scale, 3)) for i, d in enumerate(shot_durations)]
+        # Pathological: cap each shot at the ceiling and cycle to fill the narration.
+        capped = [min(d * scale, max_shot_s) for d in shot_durations]
+        layout: list[tuple[int, float]] = []
+        acc = 0.0
+        i = 0
+        while acc < target - 1e-6 and len(layout) < max_scenes:
+            idx = i % n
+            dur = capped[idx]
+            remaining = target - acc
+            if dur >= remaining:
+                layout.append((idx, round(remaining, 3)))
+                break
+            layout.append((idx, round(dur, 3)))
+            acc += dur
+            i += 1
+        return layout
+    if shortfall_hold_s is not None:
+        # Compress: the visuals outrun the voice (the long-lane silent tail).
+        # Trigger only past hold+tolerance so a deliberate outro beat (or a
+        # sub-second rounding gap) never churns a re-layout.
+        shortfall = -overhang
+        if shortfall > shortfall_hold_s + overhang_tolerance_s:
+            target = narration_dur_s + max(0.0, shortfall_hold_s)
+            scale = target / total
+            floor = max(0.0, min_shot_s)
+            return [
+                (i, round(max(d * scale, floor), 3))
+                for i, d in enumerate(shot_durations)
+            ]
+    return originals
 
 
 async def render_shot_list(
@@ -1549,6 +1825,8 @@ async def render_shot_list(
     progress_cb: ProgressCb | None = None,
     narration_fit: bool = False,
     narration_fit_max_shot_s: float = 9.0,
+    narration_fit_min_shot_s: float = 0.0,
+    narration_fit_hold_s: float | None = None,
 ) -> ShotListRenderResult:
     """Render a full video from a shot list.
 
@@ -1589,15 +1867,26 @@ async def render_shot_list(
             the render. The Plan-4 media atom wires this to a live_activity
             ``media`` row so the console pulse shows real per-shot progress;
             ``None`` (the default, and the legacy caller) renders silently.
-        narration_fit: Short-lane fit-to-narration (issue #867). When True and
-            an ``audio_path`` exists, ffprobe the narration and lay out the
-            scenes (via ``_fit_scene_durations``) to span its ACTUAL duration —
-            so the compositor never clones the final frame to cover an overhang
-            (the frozen tail). Default False (the long lane keeps the director's
-            durations and deliberate pacing untouched); the short atom opts in.
+        narration_fit: Fit-to-narration (issue #867 + the 2026-07-31 long-lane
+            silent-tail fix). When True and an ``audio_path`` exists, ffprobe
+            the narration and lay out the scenes (via ``_fit_scene_durations``)
+            to span its ACTUAL duration — so the compositor never clones the
+            final frame to cover an overhang (the frozen tail), and — when
+            ``narration_fit_hold_s`` is set — the visuals never outlive the
+            voice by minutes (the silent tail). Both render atoms opt in;
+            default False for the legacy ``video_service`` caller.
         narration_fit_max_shot_s: Per-shot ceiling for the fit rescale — no
             single image is held longer than this; beyond it the shot sequence
-            cycles instead of stretching. Only consulted when ``narration_fit``.
+            cycles instead of stretching. Lane-appropriate: the short atom
+            passes ``video_short_max_shot_seconds`` (9), the long atom
+            ``video_long_max_shot_seconds`` (30 — long-form pacing legitimately
+            holds a shot 15-30s, so the short ceiling would shred it). Only
+            consulted when ``narration_fit``.
+        narration_fit_min_shot_s: Per-shot floor for the compression direction —
+            no shot is scaled below this when the visuals outrun the voice.
+        narration_fit_hold_s: How long the visuals may outlive the voice before
+            the fit compresses them (and the outro beat it compresses TO).
+            ``None`` disables compression (stretch-only, the pre-fix contract).
 
     Returns:
         ``ShotListRenderResult`` with file path on success.
@@ -1695,11 +1984,12 @@ async def render_shot_list(
     # at the first transition (#media-render-fixes: audio cut off after
     # scene 2). Per-shot narration slicing is a follow-up — the schema's
     # ``narration_offset_s`` field is the seam.
-    # Narration-fit (short lane, issue #867): lay out the scenes to span the
-    # ACTUAL narration so the compositor never clones the final frame to cover
-    # an overhang (the frozen tail). No-op when the narration already fits;
-    # scoped by the caller to the short lane so the long lane's pacing is
-    # untouched. Cycling repeats a clip_path — free, no re-render.
+    # Narration-fit (issue #867 + the long-lane silent-tail fix): lay out the
+    # scenes to span the ACTUAL narration so the compositor never clones the
+    # final frame to cover an overhang (the frozen tail) and the visuals never
+    # outlive the voice by minutes (the silent tail — a 300s director plan over
+    # a ~175s narration got the 2026-07 long videos rejected). No-op when the
+    # narration already fits. Cycling repeats a clip_path — free, no re-render.
     shot_durs = [float(r.duration_s) for r in rendered]
     scene_plan: list[tuple[int, float]] = list(enumerate(shot_durs))
     if narration_fit and audio_path:
@@ -1709,6 +1999,8 @@ async def render_shot_list(
                 shot_durs,
                 narration_dur,
                 max_shot_s=narration_fit_max_shot_s,
+                min_shot_s=narration_fit_min_shot_s,
+                shortfall_hold_s=narration_fit_hold_s,
             )
             logger.info(
                 "[SHOT_LIST] narration-fit: %d shots (%.1fs) -> %d scenes "

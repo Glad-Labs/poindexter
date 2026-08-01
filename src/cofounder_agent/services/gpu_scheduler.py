@@ -216,6 +216,30 @@ def qa_rail_wait_budget_s() -> float | None:
     return budget if budget > 0 else None
 
 
+def media_wait_budget_s() -> float | None:
+    """Wait budget (s) for the fail-soft media stages, or ``None`` for legacy.
+
+    poindexter#914 P2 caller migration, group 2. Same contract as
+    :func:`qa_rail_wait_budget_s`, different number: these stages hold the
+    GPU far longer than a QA rail, so the budget sits higher.
+
+    All three media stages degrade without failing the post — the scripts
+    stage logs "non-fatal" and continues, both video stages return ``None``
+    and ship the post without a shot list — so skipping one under contention
+    costs a nice-to-have, while blocking burns the 900s lock ceiling on an
+    article that is otherwise finished.
+
+    The default sits in the measured gap (``gpu_lease_stats``, 07-26..30):
+    ABOVE ordinary LLM traffic they should queue behind (``generate_content``
+    p90 105.3s) and BELOW every long holder they should skip behind —
+    ``qa_rewrite`` 210.5s, ``featured_image`` 228.7s, ``inline_image_batch``
+    240.0s, ``media_render`` 383.5s. ``0`` restores the unbounded legacy
+    contract.
+    """
+    budget = _cfg_float("gpu_sched_media_max_wait_s", 120.0)
+    return budget if budget > 0 else None
+
+
 def _cfg_bool(key: str, default: bool) -> bool:
     """Read a bool from site_config (DB) with fallback.
 
@@ -1008,7 +1032,9 @@ class GPUScheduler:
                 holder_stats = None
 
         free_gb: float | None = None
-        evictable_gb = 0.0
+        # None = unknown; decide() fails open on it. Do NOT default this to 0.0
+        # — that reads as "nothing evictable" and rejects (poindexter#914).
+        evictable_gb: float | None = None
         try:
             registry = self._get_registry()
             gpu_index = _cfg_int("pipeline_gpu_index", 0)
@@ -1017,7 +1043,7 @@ class GPUScheduler:
         except Exception:
             # silent-ok: missing VRAM telemetry skips the fit gate (fail-open);
             # a persistent outage already pages via nvidia_exporter_unreachable.
-            free_gb, evictable_gb = None, 0.0
+            free_gb, evictable_gb = None, None
 
         estimate_gb: float | None = None
         if model:
@@ -1481,6 +1507,53 @@ class GPUScheduler:
             logger.debug(
                 "[GPU] chatterbox /unload call failed (sidecar likely not "
                 "running — tts-hq is opt-in): %s: %s",
+                type(exc).__name__, exc,
+            )
+
+    async def _unload_wan(self, hard: bool = False):
+        """Tell the wan-server to release its VRAM (poindexter#962).
+
+        The wan idle unloader drops the pipeline OBJECTS on its own timer,
+        but torch's caching allocator keeps the multi-GB reserved pool + CUDA
+        context until the process exits — observed 10,240 MiB still held
+        ~6.5h after the last render, pinning the render GPU under the
+        dispatch free-VRAM gate all night with nothing on the reclaim ladder
+        able to touch it. ``hard=True`` asks the server to exit after
+        unloading (mirroring image-gen's contract, including its
+        ``nothing_to_reclaim`` decline when the reserved pool is below the
+        ``WAN_HARD_UNLOAD_MIN_RESERVED_MB`` floor); Docker's
+        ``restart: unless-stopped`` brings it back and it lazy-loads on the
+        next ``/generate``.
+
+        URL resolution reuses the provider's own chain
+        (``wan_server_url`` → plugin namespace → default ``:9840``) so the
+        reclaim hits the exact server the render will.
+        """
+        from services.video_providers.wan2_1 import _resolve_server_url
+
+        base = _resolve_server_url({}, _sc()).rstrip("/")
+        try:
+            client = self._get_http_client()
+            kwargs: dict = {"timeout": 10}
+            if hard:
+                kwargs["json"] = {"hard": True}
+            resp = await client.post(f"{base}/unload", **kwargs)
+            if resp.status_code == 200:
+                logger.info(
+                    "[GPU] wan model unloaded via /unload endpoint%s (%s)",
+                    " (hard)" if hard else "",
+                    (getattr(resp, "text", "") or "")[:120],
+                )
+        except Exception as exc:
+            # silent-ok: same posture as _unload_image_gen — for hard=True a
+            # reset connection IS the reclaim working (os._exit(0) fires
+            # before uvicorn flushes the response when the floor is met), and
+            # for soft the server being down between renders is the common
+            # case, not a bug.
+            logger.debug(
+                "[GPU] wan /unload call failed (%s): %s: %s",
+                "expected — hard unload may exit before responding" if hard
+                else "server likely offline",
                 type(exc).__name__, exc,
             )
 

@@ -119,12 +119,51 @@ class SettingResponse(SettingBase):
     # legacy rows may carry a NULL category before the boot reconcile stamps them.
     category: str | None = Field(None, description="Setting category for organization")  # type: ignore[assignment]
     id: int = Field(..., description="Setting database ID")
-    created_at: datetime = Field(..., description="Creation timestamp")
-    updated_at: datetime = Field(..., description="Last update timestamp")
-    created_by_id: int = Field(..., description="User ID who created this setting")
-    updated_by_id: int | None = Field(None, description="User ID who last updated this setting")
+    # Nullable by contract (poindexter#954). `app_settings.created_at` /
+    # `updated_at` are `timestamptz DEFAULT now()` with no NOT NULL, so the
+    # value can genuinely be absent. These fields are how an operator tells a
+    # deliberate override from stale seed drift, so an absent timestamp is
+    # reported as `null` — never backfilled with `now()`, which reads as "just
+    # changed" and misleads exactly when the field matters most.
+    created_at: datetime | None = Field(None, description="Creation timestamp")
+    updated_at: datetime | None = Field(None, description="Last update timestamp")
+    # No `created_by_id` / `updated_by_id` — do NOT reintroduce them
+    # (poindexter#955). Fossils of the abandoned `settings` schema, same
+    # generation as `modified_at` / `display_name`, they reported a hardcoded
+    # user ID 1 as the author of every row: `app_settings` has no such column,
+    # `admin_db._APP_SETTINGS_COLUMNS` does not select one, and the DB-layer
+    # model does not declare one, so the route's default fired on 100% of
+    # responses.
+    #
+    # Removed rather than nulled (how #954 handled an absent timestamp) because
+    # the cases differ: the timestamps are real columns that are genuinely
+    # sometimes NULL, so `null` honestly reports a real unknown. These had no
+    # column and no possible source — `null` forever would advertise an
+    # authorship field the system does not have and cannot add as typed
+    # (`users.id` is a uuid; these were `int`).
     value_preview: str | None = Field(
         None, description="Preview of value (for encrypted values)"
+    )
+    # Lifecycle metadata (#756), surfaced by poindexter#956. Real `app_settings`
+    # columns, sparsely populated (160 of ~1,345 rows carry owner/value_type),
+    # so `null` here is the honest report of a column that is genuinely unset —
+    # the #954 treatment, and the opposite of the #955 fields above, which had
+    # no column at all and so were removed rather than nulled.
+    #
+    # `owner` answers "which module READS this key" (`cost_guard`,
+    # `multi_model_qa`), not "who set it". It is deliberately not a
+    # replacement for the authorship fields #955 deleted.
+    owner: str | None = Field(
+        None, description="Module/service that is the primary reader of this key"
+    )
+    value_type: str | None = Field(
+        None, description="Declared value type (string/boolean/integer/float/url/model/csv/json/duration)"
+    )
+    deprecated: bool = Field(
+        default=False, description="Whether this key has been renamed or superseded"
+    )
+    superseded_by: str | None = Field(
+        None, description="Replacement key to migrate to, when deprecated"
     )
 
     model_config = ConfigDict(from_attributes=True)
@@ -140,17 +179,15 @@ class SettingListResponse(ListResponse[SettingResponse]):
     """
 
 
-class SettingHistoryResponse(BaseModel):
-    """Model for audit log entry"""
-
-    id: int
-    setting_id: int
-    changed_by_id: int
-    changed_by_email: str
-    change_description: str
-    old_value: str | None
-    new_value: str | None
-    timestamp: datetime
+# `SettingHistoryResponse` was deleted here (poindexter#956). It modelled a
+# per-setting audit trail (`setting_id` / `changed_by_id` / `changed_by_email`)
+# for the abandoned `settings` table — no endpoint ever returned it, nothing
+# imported it, and `app_settings` has none of those columns. It was left as a
+# worked example of the exact `changed_by_id: int` shape #955 had to remove
+# from the live response, which is precisely the kind of fossil that teaches
+# the next author (or model) to write the bug again. Setting changes are
+# already audited in `audit_log`; if a settings-history endpoint is ever
+# wanted, model it on the real table rather than reviving this.
 
 
 class SettingBulkUpdateRequest(BaseModel):

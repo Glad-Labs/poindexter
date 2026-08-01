@@ -96,6 +96,51 @@ DEFAULTS: dict[str, str] = {
     # compact so the SYSTEM PULSE band stays a glance, not a scrolling log — the
     # trail is the band's height driver when the live columns are idle.
     "live_activity_recent_limit": "8",
+    # ----- Cofounder console chat (poindexter#947 P1) -----
+    # Master switch for the /api/chat conversation surface. Ships off; the
+    # operator flips it once a tool-capable provider is configured for the
+    # chat tier (litellm / openai_compat — ollama_native fails loud on tools).
+    "console_chat_enabled": "false",
+    # Which brain answers: 'local' (tool loop over the routed LLM seam — the
+    # OSS default) or 'claude_code' (operator Deep mode, P6 — the store +
+    # protocol accept it now so P6 is a brain swap, not a schema change).
+    "console_chat_brain": "local",
+    # Chat model: small + resident so an interactive turn coexists with
+    # render lanes instead of evicting them. Same pick as the voice agent
+    # (benchmarked 2026-07-31: right tool 4/4, 0.22s, 4.7 GB).
+    "console_chat_model": "qwen2.5:7b",
+    # Whole-turn deadline (LLM calls + tool executions). On expiry the turn
+    # persists as 'interrupted' and the stream says so — never a silent hang.
+    "console_chat_turn_timeout_s": "120",
+    # Loop guard: max tool executions per turn before the turn aborts loud.
+    "console_chat_max_tool_calls": "8",
+    # Daily token budget for the chat surface, independent of the global
+    # cost_guard caps — a runaway conversation can't eat the day's budget.
+    "console_chat_daily_token_budget": "200000",
+    # Context tail: how many recent messages ride into the model context.
+    # Older turns are dropped (rolling summary + embedding recall are the
+    # documented follow-ups; small local models need the hard cap first).
+    "console_chat_context_recent_turns": "12",
+    # Tool results enter model context as digests capped at this many chars
+    # (cards reference DB rows for the full payload) — a 3k-word draft in a
+    # 7B context is how small models die (num_ctx is a shared ceiling).
+    "console_chat_tool_result_max_chars": "2000",
+    # Persona name rendered into the chat system prompt. A setting, not a
+    # constant: one identity across chat + voice surfaces, and a SaaS
+    # customer names their own cofounder.
+    "agent_persona_name": "Poindexter",
+    # Rail poll cadence for watched pipeline runs (seconds). Served to the
+    # console via GET /api/chat/tools so the client never hardcodes it.
+    "console_chat_watch_poll_seconds": "5",
+    # Completion-ping channel for chat-linked runs reaching a terminal
+    # status: discord (routine, default) | telegram (pushes to phone —
+    # reserve for operators who want draft-ready pings loud) | none.
+    # The system message in the thread lands regardless.
+    "console_chat_watch_notify": "discord",
+    # Browser-facing console base URL for deeplinks in completion pings
+    # (e.g. your tailnet URL http://100.x.y.z:8002). Empty = no link,
+    # text-only pings.
+    "console_public_url": "",
     # ----- Self-healing firefighter (deterministic core, Plan A) -----
     # Master switch. Ships enabled; the remediation_rules table is empty so it's
     # a safe no-op until rules are seeded. Off = pages exactly as today.
@@ -254,6 +299,17 @@ DEFAULTS: dict[str, str] = {
     'cost_throttle_daily_budget_usd': '3.00',
     'cost_throttle_monthly_budget_usd': '60.00',
     'cost_throttle_resume_buffer_pct': '10',
+    # Count IDLE electricity toward the throttle ceilings. Default false: the
+    # throttle gates work, and idle draw happens whether or not work runs, so
+    # counting it makes the cap measure "was the machine on" instead of "did we
+    # spend money" — and deferring work cannot bring it back down, so once idle
+    # alone crosses the ceiling the pipeline stays throttled until rollover.
+    # 2026-07-31: $61.06 monthly vs a $60 cap, of which $41.73 was idle
+    # electricity and $11.37 real cloud spend; content generation stopped for
+    # the rest of the month over power drawn while sitting idle. Active
+    # electricity stays counted — that IS caused by running work. Set true to
+    # restore the pre-2026-07-31 sum.
+    'cost_throttle_count_idle_electricity': 'false',
 
     # ----- LLM model selection -----
     # OSS defaults pin only publicly-pullable Ollama tags so a fresh
@@ -397,6 +453,24 @@ DEFAULTS: dict[str, str] = {
     'video_hero_width': '1280',
     'video_hero_height': '704',
     'video_hero_fps': '24',
+    # Hard-unload image-gen immediately before each wan hero load
+    # (poindexter#907 defect 2). The dispatch-time VRAM gate checks free VRAM
+    # once, before the flow starts, and holds no reservation for the minutes
+    # the render takes — so image-gen can (and did) load mid-flow and crowd wan
+    # out. Measured 2026-07-29: gate passed at 29.4 GB free, image-gen took
+    # 25.1 GB illustrating the next article, wan OOM'd with 98 MB free while
+    # holding just 1.82 GB itself. 18 hero_render_fallback findings trace here.
+    #
+    # A soft /unload doesn't return the VRAM (the process keeps its CUDA
+    # reserved pool), so this is the hard unload; image-gen lazy-reloads on its
+    # next /generate. Repeats are cheap — once it holds nothing the server
+    # declines the exit (nothing_to_reclaim), so only the first call pays.
+    # Turn OFF on a card that comfortably fits both, to skip the cold reload.
+    'video_hero_unload_image_gen': 'true',
+    # Pause after the unload so the CUDA context actually returns to the host
+    # before wan asks for it — the process exit is asynchronous from the
+    # renderer's point of view.
+    'video_hero_unload_settle_seconds': '3',
     # Motion direction appended to the i2v prompt when a shot list predates
     # the Shot.motion field (frozen Stage-1 lists are re-read weeks later).
     # The i2v model needs motion language — the still's own description
@@ -454,6 +528,37 @@ DEFAULTS: dict[str, str] = {
     # image is held longer than this; beyond it the shot sequence cycles
     # (repeating visuals at a steady cadence) instead of stretching one frame.
     'video_short_max_shot_seconds': '9',
+    # Canonical LONG-form video narration target in seconds (silent-tail fix,
+    # 2026-07-31): drives the video.long_form_narration prompt's ask — the word
+    # target is derived (round(target * 2.5 WPS)) — the same one-canonical-target
+    # pattern as video_short_target_seconds. Before this the long prompt had NO
+    # length ask at all, so narration length was whatever the model felt like
+    # (358-592 words observed) while the director planned visuals from the much
+    # longer PODCAST script — every long video ran 1-2 minutes past the voice.
+    'video_long_target_seconds': '180',
+    # Hard cap on the long narration length in seconds. A runaway long script is
+    # trimmed to the last full sentence within this budget (advisory
+    # long_script_trimmed finding), and the director's target-duration estimate
+    # clamps here too — one ceiling for both, so they can't disagree.
+    'video_long_max_seconds': '300',
+    # Per-shot ceiling for the LONG-lane narration-fit rescale — the long-form
+    # sibling of video_short_max_shot_seconds. Long-form pacing legitimately
+    # holds a shot 15-30s (the director's own per-shot rule caps at 30), so the
+    # short lane's 9s ceiling would shred it into cycled fragments on a modest
+    # stretch. Beyond this the shot sequence cycles instead of stretching.
+    'video_long_max_shot_seconds': '30',
+    # Per-shot FLOOR for the narration-fit compression direction (both lanes).
+    # When the visuals outrun the narration the fit scales every shot down
+    # proportionally; no shot is compressed below this, so a deep over-plan
+    # can't turn the hook into a subliminal flicker.
+    'video_fit_min_shot_seconds': '2',
+    # How long the visuals may outlive the voice, in seconds (both lanes). The
+    # narration-fit compression triggers only beyond this and then aims the
+    # visual track at narration + this hold — a short outro beat after the voice
+    # stops reads better than a hard cut, while minutes of silent footage (the
+    # 2026-07 long-video rejections: a 300s plan over a ~175s narration) never
+    # ship. media.qa's silent-tail check allows the same hold before flagging.
+    'video_fit_trailing_hold_seconds': '3',
     # Render-GPU VRAM preflight (2026-07-12 desktop-lockup fix). The Wan render
     # loads ~24 GB onto pipeline_gpu_index (the RTX 5090 that also drives the
     # desktop). dispatch_media_pipeline defers the whole cycle unless the card
@@ -637,6 +742,24 @@ DEFAULTS: dict[str, str] = {
     # behind normal traffic and skips behind an image/video render. Set to 0 to
     # restore the unbounded legacy contract if skipping proves too aggressive.
     'gpu_sched_qa_rail_max_wait_s': '45',
+    # Wait budget (seconds) for the media stages — poindexter#914 P2 group 2
+    # (media_scripts / video_director / video_review). Same contract as the QA
+    # rails above, sized higher because these stages do real work rather than
+    # a judge call: their own p90 holds are 33.6s / 134.0s / 65.5s.
+    #
+    # All three already degrade without failing the post (the scripts stage
+    # logs "non-fatal" and continues; both video stages return None and ship
+    # the post without a shot list), so a contention skip costs a nice-to-have.
+    # Blocking instead costs the whole article: an unbudgeted media stage
+    # queued behind a render is what stranded a finished post past the 30-min
+    # stale-reclaim, which then re-ran the pipeline from the draft.
+    #
+    # 120s sits in the measured gap (gpu_lease_stats, 07-26..30): above the
+    # ordinary LLM traffic these should queue behind (generate_content p90
+    # 105.3s) and below every long holder they should skip behind (qa_rewrite
+    # 210.5s, featured_image 228.7s, inline_image_batch 240.0s, media_render
+    # 383.5s). 0 restores the unbounded legacy contract.
+    'gpu_sched_media_max_wait_s': '120',
     # VRAM (GB) the admission fit-check holds back on the pipeline GPU for
     # mid-hold invisible claims Prometheus can't see at decision time: desktop
     # compositor transients plus an idle-unloaded resident (e.g. whisper ~3GB)
@@ -1364,6 +1487,14 @@ DEFAULTS: dict[str, str] = {
     # every image (featured + all inline) sequentially, so it must exceed a
     # single regen by the image count — generous default.
     'post_edit_rebuild_images_timeout_s': '600',
+    # Seconds the CLI waits for POST /api/tasks/{id}/{replace,remove}-image.
+    # No image generation here, but --which featured on a PUBLISHED post runs
+    # export_full_rebuild inline, which re-uploads EVERY published post's JSON
+    # to R2 sequentially — so this scales with corpus size, not with the edit.
+    # Measured 2026-07-31: 43.4s end-to-end at 164 published posts (~265ms per
+    # post). 300 leaves ~7x headroom (~1,100 posts) before the client gives up
+    # on a rebuild that is still succeeding server-side.
+    'post_edit_image_timeout_s': '300',
     # Inline-illustration style pool (JSON array of style strings). Empty =>
     # the stylized code fallback (modules/content/stages/replace_inline_images.py
     # INLINE_STYLES). Parallels 'image_styles' for the featured image. Photoreal
@@ -1391,6 +1522,17 @@ DEFAULTS: dict[str, str] = {
     # image_ocr_gate_max_attempts renders, each a few seconds) while still
     # bounding a genuinely hung GPU server. Wired into the featured + inline +
     # video render calls. #image-zimage-and-variety.
+    #
+    # THIS IS THE ONLY PLACE THE NUMBER LIVES (2026-07-31 reconciliation). All
+    # seven read sites take their fallback from `default_int(...)` instead of
+    # repeating a literal. They had drifted to four values — 90 at four sites
+    # (the #1566 default), 240 at three (the #1727 default), 300 declared here
+    # (raised by #2386 when the OCR gate gained up-to-3 attempts), and 240 live
+    # on prod. Prod's copy was not an operator override: it was written the same
+    # day #1727 made 240 the default, then froze, because seeding is
+    # `ON CONFLICT DO NOTHING`. So prod ran a render timeout that predated the
+    # retry loop it had to accommodate. If you change this number, prod does NOT
+    # follow — an existing row must be updated deliberately.
     'image_render_timeout_seconds': '300',
     # LLM params for the image-PROMPT generation step — the small model that
     # writes the image-gen prompt from the topic + chosen style (NOT the image
@@ -1406,6 +1548,16 @@ DEFAULTS: dict[str, str] = {
     # became a silent stock substitution. 2 = one initial attempt + one retry.
     'image_gen_render_attempts': '2',
     'image_gen_retry_backoff_seconds': '3',
+    # Headroom added on top of the render budget when source_featured_image
+    # computes the node timeout it needs (attempts x render_timeout +
+    # backoff + THIS). Covers the work that sits inside the node timeout but
+    # outside the per-request render timeout: the prompt-build LLM call, the
+    # R2 upload, and above all the GPU-lock wait, which is unbounded under
+    # video/VRAM contention. RCA 2026-07-31: with a hardcoded 300s node
+    # timeout against a 483s configured budget, a hero image that had already
+    # rendered AND uploaded was discarded two seconds before the stage
+    # returned it, and the run recorded itself clean.
+    'image_featured_stage_overhead_seconds': '120',
     # Stock-photo FALLBACK for a failed image-gen render. Default OFF: owned
     # imagery is the brand asset, and an undisclosed stock swap ran unnoticed
     # for weeks because the fallback logged per-image and still reported
@@ -1685,7 +1837,14 @@ DEFAULTS: dict[str, str] = {
     'voice_agent_identity': 'poindexter-bot',
     'voice_agent_livekit_enabled': 'true',
     'voice_agent_livekit_url': 'ws://livekit:7880',
-    'voice_agent_llm_model': 'gemma3:27b',
+    # Bare Ollama tag — NO `ollama/` prefix. Unlike the LiteLLM-routed
+    # *_model keys, this one reaches Ollama's own API, which 404s on the
+    # prefixed form. Benchmarked 2026-07-31 on the real system prompt + the
+    # three voice tools: qwen2.5:7b answers in 0.22s (inside the natural
+    # conversational gap), picks the right tool 4/4, and fits in 4.7 GB.
+    # llama3.2:3b is faster but got a basic cron question wrong; qwen2.5:32b
+    # matches accuracy at 19 GB; glm-4.7-5090 takes 6.81s because it thinks.
+    'voice_agent_llm_model': 'qwen2.5:7b',
     'voice_agent_ollama_url': 'http://host.docker.internal:11434/v1',
     'voice_agent_public_join_url': '',
     'voice_agent_public_livekit_url': '',
@@ -2078,6 +2237,16 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     'findings.qa_rail_gpu_busy_skip.delivery': 'log_only',
     'findings.qa_rail_gpu_busy_skip.cooldown_minutes': '60',
     'findings.qa_rail_gpu_busy_skip.min_severity': 'info',
+    # A media stage skipped because GPU admission refused its wait (#914 P2
+    # group 2). Same reasoning as the QA-rail kind above — the design working,
+    # not a fault — so log_only. Kept separate from qa_rail_gpu_busy_skip
+    # because the remedies differ: a QA skip means render pressure is crowding
+    # out review, while a media skip means the post shipped without a podcast
+    # script or shot list. Query it to decide whether gpu_sched_media_max_wait_s
+    # is too tight, or whether media is simply scheduled against renders.
+    'findings.media_gpu_busy_skip.delivery': 'log_only',
+    'findings.media_gpu_busy_skip.cooldown_minutes': '60',
+    'findings.media_gpu_busy_skip.min_severity': 'info',
     'findings.vram_reclaim_ineffective.delivery': 'discord',
     'findings.vram_reclaim_ineffective.fallback': 'log_only',
     'findings.vram_reclaim_ineffective.cooldown_minutes': '180',
@@ -2217,6 +2386,20 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     'findings.gpu_lock_timeout.fallback': 'log_only',
     'findings.gpu_lock_timeout.cooldown_minutes': '60',
     'findings.gpu_lock_timeout.min_severity': 'warn',
+    # A stage with halts_on_failure=False that timed out or raised — the graph
+    # continued and silently discarded everything that stage produced. Routed
+    # explicitly because findings.default.delivery is log_only, and log_only is
+    # exactly how this class of failure stayed invisible: the pre-existing
+    # signal was one routine progress ping in the Discord spam stream while
+    # atom_runs recorded the node as clean (RCA 2026-07-31, a hero image that
+    # had already rendered AND uploaded was dropped 2s before it was returned).
+    # Discord, not Telegram: it degrades a post, it does not break the pipeline.
+    # 60m cooldown because the cause is usually one contention window that hits
+    # a whole batch — the window is the signal, not each post.
+    'findings.stage_failure_swallowed.delivery': 'discord',
+    'findings.stage_failure_swallowed.fallback': 'log_only',
+    'findings.stage_failure_swallowed.cooldown_minutes': '60',
+    'findings.stage_failure_swallowed.min_severity': 'warn',
     # Langfuse configured-but-unusable (poindexter#815) — the prompt surface
     # silently downgraded to YAML for weeks; once-a-day Discord ping until
     # the operator fixes the preload/credentials. (Not-configured stays a
@@ -2236,6 +2419,38 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     'findings.vision_scorer_unavailable.cooldown_minutes': '360',
     'findings.vision_scorer_unavailable.min_severity': 'warn',
 
+    # ----- GPU eviction-credit staleness tolerance (poindexter#914) -----
+    # Per-card VRAM that nvidia_gpu_process_memory_mib may leave unattributed
+    # before GPURegistry.evictable_ollama_gb treats its process list as stale
+    # and returns None (unknown) instead of 0.0 (nothing evictable). Driver /
+    # context overhead is never charged to a PID so a small gap is normal
+    # (~0.3GB observed); a multi-GB gap means a loaded model has not been
+    # scraped yet — the exporter lags ~40s (10s refresh + 30s scrape) and a
+    # false 0.0 there rejects admission, degrading a QA rail that then passes
+    # OPEN. Sized under the smallest fleet model (~3.5GB), above real overhead.
+    'gpu_evictable_unattributed_tolerance_gb': '2.0',
+    # ----- Cost-guard local downgrade (instead of hard-failing) -----
+    # When the paid daily/monthly cap is reached, dispatch_complete swaps the
+    # PAID model for a local one and warns, rather than propagating
+    # CostGuardExhausted. Without this a spend ceiling becomes a content outage:
+    # the prod writer is pinned to a cloud model, so an exhausted budget failed
+    # the whole pipeline instead of producing a cheaper article. Set false to
+    # restore hard-fail (surface the error to the operator).
+    'cost_guard_local_fallback_enabled': 'true',
+    # Model used for that downgrade. Empty -> pipeline_local_writer_model (the
+    # existing "guaranteed local, writer-grade" pin). A value here MUST be local;
+    # a paid one is refused at dispatch and the original error propagates,
+    # because silently retrying against a second paid provider is exactly what
+    # CostGuardExhausted's contract forbids.
+    'cost_guard_local_fallback_model': '',
+    # ----- Pinned-endpoint warm-up (stack#2051 / #2938) -----
+    # WarmPinnedLlmEndpointsJob loads each model that
+    # plugin.llm_provider.litellm.config.model_api_base_overrides pins to its own
+    # GPU-bound Ollama. OLLAMA_KEEP_ALIVE=-1 never evicts but also never LOADS,
+    # so without this a restart leaves the pinned GPU empty until the first rail
+    # call cold-loads mid-pipeline and the rail passes open. No-ops on installs
+    # with no override map configured (the OSS single-endpoint path).
+    'warm_pinned_llm_endpoints_enabled': 'true',
     # ----- Settings read-telemetry + orphan probe (#756 items 2-3) -----
     # SiteConfig.get records read keys in-memory; FlushSettingsReadTelemetryJob
     # stamps app_settings.last_read_at each minute; ProbeZeroReaderSettingsJob
@@ -2410,6 +2625,35 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     'dev_diary_auto_publish_max_edit_distance': '50',
     'dev_diary_auto_publish_min_clean_runs': '3',
     'dev_diary_auto_publish_threshold': '70',
+
+    # ----- Dev-diary substance bar ("is today worth a diary?") -----
+    # The daily job used to skip only when the day was LITERALLY empty, which
+    # never fired: release-please, dependabot, and the nightly docs sweep all
+    # merge PRs on an otherwise dead day. Measured over 2026-07-08..07-31,
+    # four days (07-21/22/25/27) were 100% bot + bookkeeping churn and each
+    # still produced a diary about nothing.
+    #
+    # The gate now scores SUBSTANCE: bot-authored PRs and bookkeeping
+    # conventional-commit types don't count, untyped titles DO (real work
+    # routinely ships untyped -- see services/topic_sources/dev_diary_source.py
+    # SubstancePolicy for the sample that settled that). min_score=1 means
+    # "at least one substantive human PR"; on the measured window that skipped
+    # exactly the four dead days and wrote on all twenty real ones.
+    'dev_diary_min_substance_score': '1',
+    'dev_diary_substance_weight_pr': '1.0',
+    'dev_diary_substance_weight_commit': '1.0',
+    # Posts/audit score 0 by design: the pipeline publishing a post is the
+    # machine's routine output, not the operator shipping -- and 2 of the 4
+    # thin days DID publish one, so counting them would leave half the problem
+    # in place. Both stay in the writer's context bundle regardless. Raise
+    # above 0 only if a publish-only day should earn its own diary entry.
+    'dev_diary_substance_weight_post': '0',
+    'dev_diary_substance_weight_audit': '0',
+    # CSV. Blank falls back to the code defaults (app_settings.value is NOT
+    # NULL with '' as the unset sentinel), so blanking these RESTORES the
+    # filter rather than disabling it.
+    'dev_diary_bookkeeping_types': 'chore,docs,ci,test,style,build,deps,revert',
+    'dev_diary_bot_author_patterns': 'app/*,*[bot],dependabot*,*-bot',
     # Niche allowlist publish gate (#729). When 'true', publish_service
     # refuses to publish a task whose niche_slug is not a KNOWN niche
     # (no matching ``niches`` row) or is missing -- the manual-approve
@@ -2767,6 +3011,7 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'electricity_source_gap_minutes': {'owner': 'cost_ledger', 'value_type': 'integer'},
     'psu_watchdog_degraded_cycles_before_page': {'owner': 'brain_psu_watchdog', 'value_type': 'integer'},
     'cost_throttle_enabled': {'owner': 'spend_throttle', 'value_type': 'boolean'},
+    'cost_throttle_count_idle_electricity': {'owner': 'spend_throttle', 'value_type': 'boolean'},
     'cost_throttle_daily_budget_usd': {'owner': 'spend_throttle', 'value_type': 'float'},
     'cost_throttle_monthly_budget_usd': {'owner': 'spend_throttle', 'value_type': 'float'},
     'cost_throttle_resume_buffer_pct': {'owner': 'spend_throttle', 'value_type': 'float'},
@@ -2810,6 +3055,11 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'video_render_min_real_source_ratio': {'owner': 'media_render', 'value_type': 'float'},
     'video_narration_fit_enabled': {'owner': 'media_render', 'value_type': 'boolean'},
     'video_short_max_shot_seconds': {'owner': 'media_render', 'value_type': 'float'},
+    'video_long_target_seconds': {'owner': 'video', 'value_type': 'integer'},
+    'video_long_max_seconds': {'owner': 'video', 'value_type': 'integer'},
+    'video_long_max_shot_seconds': {'owner': 'media_render', 'value_type': 'float'},
+    'video_fit_min_shot_seconds': {'owner': 'media_render', 'value_type': 'float'},
+    'video_fit_trailing_hold_seconds': {'owner': 'media_render', 'value_type': 'float'},
     'demo_clip_dir': {'owner': 'demo_clips', 'value_type': 'string'},
     'demo_clip_font_family': {'owner': 'demo_clips', 'value_type': 'string'},
     'demo_clip_font_size': {'owner': 'demo_clips', 'value_type': 'integer'},
@@ -2928,6 +3178,15 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'dev_diary_auto_publish_min_clean_runs': {'owner': 'auto_publish_gate', 'value_type': 'integer'},
     'enforce_niche_allowlist': {'owner': 'publish_service', 'value_type': 'boolean'},
 
+    # ----- Dev-diary substance bar (thin-day skip) -----
+    'dev_diary_min_substance_score': {'owner': 'dev_diary_source', 'value_type': 'float'},
+    'dev_diary_substance_weight_pr': {'owner': 'dev_diary_source', 'value_type': 'float'},
+    'dev_diary_substance_weight_commit': {'owner': 'dev_diary_source', 'value_type': 'float'},
+    'dev_diary_substance_weight_post': {'owner': 'dev_diary_source', 'value_type': 'float'},
+    'dev_diary_substance_weight_audit': {'owner': 'dev_diary_source', 'value_type': 'float'},
+    'dev_diary_bookkeeping_types': {'owner': 'dev_diary_source', 'value_type': 'string'},
+    'dev_diary_bot_author_patterns': {'owner': 'dev_diary_source', 'value_type': 'string'},
+
     # ----- Pipeline gates -----
     'pipeline_gate_draft_gate': {'owner': 'template_runner', 'value_type': 'string'},
     'pipeline_gate_seo_refresh_gate': {'owner': 'seo_refresh', 'value_type': 'boolean'},
@@ -2985,6 +3244,702 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     #     'owner': 'cost_guard', 'value_type': 'float',
     #     'deprecated': True, 'superseded_by': 'new_key_name',
     # },
+    # ----- Derived annotations (poindexter#956 follow-up) -----
+    #
+    # The block above is hand-curated per subsystem; everything below was
+    # DERIVED from the tree and mechanically verified, then appended in one
+    # pass. Regenerate/extend with `python scripts/suggest_settings_metadata.py`,
+    # which documents the rules and re-runs the same checks.
+    #
+    # owner      = the single module whose source references the key. Emitted
+    #              only where exactly ONE non-excluded file does, so an
+    #              ambiguous key gets no owner rather than a guessed one.
+    #              Seeders and appliers (settings_defaults, operator_overrides,
+    #              migrations, seeds) and tests are excluded — they MENTION
+    #              every key without reading any. All 430 were verified to
+    #              contain the key literal in the named module.
+    # value_type = inferred from the key's real default value, never from its
+    #              name — the name is not reliable: `allow_paid_base_url` is a
+    #              boolean, `affiliate_redirect_base_url` is '/go', several
+    #              `*_seconds` are floats, and `nomic-embed-text` is a model
+    #              with no ':' or '/'. The ONE proven name signal is `*_enabled`
+    #              -> boolean (83/83 of non-empty ones), used to type the
+    #              empty-valued ones.
+    #
+    # Deliberately absent: a key whose default is '' and whose name carries no
+    # proven signal gets NO value_type. '' is the unset sentinel across every
+    # type, so a guess there would be fabricated data. `csv` appears only for
+    # keys whose consumer was individually confirmed to split on ',' — prose
+    # that merely contains a comma is a `string`.
+    'affiliate_click_bot_ua_pattern': {'owner': 'sync_affiliate_clicks', 'value_type': 'string'},
+    'affiliate_disclosure_text': {'owner': 'static_export_service', 'value_type': 'string'},
+    'affiliate_import_llm_model': {'owner': 'affiliate_import'},
+    'affiliate_import_llm_timeout_seconds': {'owner': 'affiliate_import', 'value_type': 'integer'},
+    'affiliate_injection_enabled': {'owner': 'content_inject_affiliate_links', 'value_type': 'boolean'},
+    'affiliate_max_links_per_post': {'owner': 'content_inject_affiliate_links', 'value_type': 'integer'},
+    'affiliate_redirect_base_url': {'value_type': 'string'},
+    'agent_persona_name': {'value_type': 'string'},
+    'app_version': {'owner': 'sentry_integration', 'value_type': 'string'},
+    'atom_runs_output_preview_max_bytes': {'owner': 'pipeline_architect', 'value_type': 'integer'},
+    'audio_gen_engine': {'owner': 'audio_gen_service'},
+    'audio_render_timeout_seconds': {'owner': 'stable_audio_open', 'value_type': 'integer'},
+    'auto_embed_max_age_hours': {'owner': 'auto_embed_watch', 'value_type': 'integer'},
+    'auto_embed_watch_enabled': {'owner': 'auto_embed_watch', 'value_type': 'boolean'},
+    'auto_embed_watch_max_retries': {'owner': 'auto_embed_watch', 'value_type': 'integer'},
+    'auto_embed_watch_retry_delay_seconds': {'owner': 'auto_embed_watch', 'value_type': 'integer'},
+    'beacon_bot_flag_enabled': {'owner': 'flag_bot_page_views', 'value_type': 'boolean'},
+    'beacon_flood_backfill_cap': {'owner': 'flag_bot_page_views', 'value_type': 'integer'},
+    'beacon_flood_cap_per_window': {'owner': 'flag_bot_page_views', 'value_type': 'integer'},
+    'beacon_flood_window_hours': {'owner': 'flag_bot_page_views', 'value_type': 'integer'},
+    'brain_anomaly_baseline_window_days': {'owner': 'detect_anomalies', 'value_type': 'integer'},
+    'brain_anomaly_current_window_hours': {'owner': 'detect_anomalies', 'value_type': 'integer'},
+    'brain_digest_window_hours': {'owner': 'brain_daemon', 'value_type': 'integer'},
+    'branch_drift_min_commits_behind': {'owner': 'branch_drift_probe', 'value_type': 'integer'},
+    'cadence_slo_enabled': {'owner': 'health_probes', 'value_type': 'boolean'},
+    'cadence_slo_expected_posts_per_day': {'owner': 'health_probes', 'value_type': 'integer'},
+    'cadence_slo_shortfall_ratio': {'owner': 'health_probes', 'value_type': 'float'},
+    'cadence_slo_window_hours': {'owner': 'health_probes', 'value_type': 'integer'},
+    'citation_reconcile_enabled': {'owner': 'content_reconcile_citations', 'value_type': 'boolean'},
+    'citation_reconcile_llm_enabled': {'owner': 'content_llm_reconcile_citations', 'value_type': 'boolean'},
+    'citation_reconcile_llm_max_content_chars': {'owner': 'content_llm_reconcile_citations', 'value_type': 'integer'},
+    'citation_reconcile_llm_model': {'owner': 'content_llm_reconcile_citations'},
+    'citation_reconcile_llm_timeout_seconds': {'owner': 'content_llm_reconcile_citations', 'value_type': 'integer'},
+    'citation_repoint_enabled': {'owner': 'content_reconcile_citations', 'value_type': 'boolean'},
+    'citation_repoint_multitenant_hosts': {'owner': 'content_reconcile_citations'},
+    'citation_strip_unlinked_enabled': {'owner': 'content_reconcile_citations', 'value_type': 'boolean'},
+    'classify_content_types_enabled': {'owner': 'classify_content_types', 'value_type': 'boolean'},
+    'clock_skew_probe_enabled': {'owner': 'clock_skew_probe', 'value_type': 'boolean'},
+    'clock_skew_reference_url': {'owner': 'clock_skew_probe', 'value_type': 'url'},
+    'clock_skew_renotify_minutes': {'owner': 'clock_skew_probe', 'value_type': 'integer'},
+    'clock_skew_sample_retention_days': {'owner': 'clock_skew_probe', 'value_type': 'integer'},
+    'clock_skew_severity': {'owner': 'clock_skew_probe', 'value_type': 'string'},
+    'clock_skew_threshold_seconds': {'owner': 'clock_skew_probe', 'value_type': 'integer'},
+    'cloudflare_beacon_url': {'owner': 'probe_cloudflare_beacon'},
+    'community_draft_model': {'owner': 'community_drafts'},
+    'community_draft_timeout_seconds': {'owner': 'community_drafts', 'value_type': 'integer'},
+    'company_founded_date': {'owner': 'content_validator', 'value_type': 'string'},
+    'company_founder_name': {'owner': 'content_validator'},
+    'compose_drift_active_profiles': {'owner': 'compose_drift_probe'},
+    'compose_drift_host_recover_cap_per_window': {'owner': 'compose_drift_probe', 'value_type': 'integer'},
+    'compose_drift_host_recover_enabled': {'owner': 'compose_drift_probe', 'value_type': 'boolean'},
+    'compose_drift_host_recover_window_minutes': {'owner': 'compose_drift_probe', 'value_type': 'integer'},
+    'compose_project_name': {'owner': 'compose_drift_probe', 'value_type': 'string'},
+    'console_chat_brain': {'value_type': 'string'},
+    'console_chat_context_recent_turns': {'owner': 'chat_agent', 'value_type': 'integer'},
+    'console_chat_daily_token_budget': {'owner': 'chat_agent', 'value_type': 'integer'},
+    'console_chat_enabled': {'owner': 'chat_routes', 'value_type': 'boolean'},
+    'console_chat_max_tool_calls': {'owner': 'chat_agent', 'value_type': 'integer'},
+    'console_chat_model': {'owner': 'chat_agent', 'value_type': 'model'},
+    'console_chat_tool_result_max_chars': {'owner': 'chat_agent', 'value_type': 'integer'},
+    'console_chat_turn_timeout_s': {'value_type': 'integer'},
+    'content_flow_max_concurrency': {'owner': 'deploy_content_flow', 'value_type': 'integer'},
+    'content_router_contradiction_review_max_tokens': {'owner': 'self_review', 'value_type': 'integer'},
+    'content_router_contradiction_revise_max_tokens': {'owner': 'self_review', 'value_type': 'integer'},
+    'content_router_contradiction_timeout_seconds': {'owner': 'self_review', 'value_type': 'integer'},
+    'content_router_qa_rewrite_max_tokens': {'value_type': 'integer'},
+    'content_router_qa_rewrite_timeout_seconds': {'owner': 'qa_rewrite', 'value_type': 'integer'},
+    'content_router_seo_title_max_tokens': {'owner': 'title_generation', 'value_type': 'integer'},
+    'content_type_classifier_model': {'owner': 'classify_content_types'},
+    'content_type_labels': {'owner': 'classify_content_types', 'value_type': 'string'},
+    'content_validator_hallucinated_reference_warning_threshold': {'owner': 'content_validator', 'value_type': 'integer'},
+    'content_validator_unlinked_citation_warning_threshold': {'owner': 'content_validator', 'value_type': 'integer'},
+    'cost_guard_local_fallback_enabled': {'owner': 'dispatcher', 'value_type': 'boolean'},
+    'cost_guard_local_fallback_model': {'owner': 'dispatcher'},
+    'create_post_dedup_threshold': {'owner': 'topic_dedup_guard', 'value_type': 'float'},
+    'data_fabric_loki_url': {'value_type': 'url'},
+    'data_fabric_prometheus_url': {'owner': 'prometheus', 'value_type': 'url'},
+    'data_fabric_pyroscope_url': {'owner': 'pyroscope', 'value_type': 'url'},
+    'data_fabric_tempo_url': {'owner': 'tempo', 'value_type': 'url'},
+    'data_freshness_feeds': {'owner': 'data_freshness_probe', 'value_type': 'json'},
+    'data_freshness_probe_enabled': {'owner': 'data_freshness_probe', 'value_type': 'boolean'},
+    'default_ollama_model': {'value_type': 'model'},
+    'development_mode': {'value_type': 'boolean'},
+    'devto_api_base': {'owner': 'devto_service', 'value_type': 'url'},
+    'devto_syndicate_content_types': {'owner': 'crosspost_to_devto'},
+    'devto_syndicate_min_quality': {'owner': 'crosspost_to_devto', 'value_type': 'integer'},
+    'disable_auth_for_dev': {'owner': 'token_validation', 'value_type': 'boolean'},
+    'disabled_capabilities_probe_enabled': {'owner': 'probe_disabled_capabilities', 'value_type': 'boolean'},
+    'docker_port_forward_alert_only_backoff_minutes': {'owner': 'docker_port_forward_probe', 'value_type': 'integer'},
+    'docker_port_forward_max_failed_recoveries_before_alert_only': {'owner': 'docker_port_forward_probe', 'value_type': 'integer'},
+    'docker_port_forward_pg_auth_check_enabled': {'owner': 'docker_port_forward_probe', 'value_type': 'boolean'},
+    'docker_port_forward_pg_auth_timeout_seconds': {'owner': 'docker_port_forward_probe', 'value_type': 'integer'},
+    'docker_port_forward_recovery_poll_interval_seconds': {'owner': 'docker_port_forward_probe', 'value_type': 'integer'},
+    'electricity_rate_kwh': {'value_type': 'float'},
+    'embed_num_gpu': {'value_type': 'integer'},
+    'enable_image_gen_warmup': {'owner': 'startup_manager'},
+    'enable_writer_self_review': {'value_type': 'boolean'},
+    'environment': {'value_type': 'string'},
+    'experiment_weighted_selection_enabled': {'owner': 'experiment_runner', 'value_type': 'boolean'},
+    'findings.anomaly.cooldown_minutes': {'value_type': 'integer'},
+    'findings.anomaly.delivery': {'value_type': 'string'},
+    'findings.anomaly.fallback': {'value_type': 'string'},
+    'findings.anomaly.min_severity': {'value_type': 'string'},
+    'findings.approval_gate_graduated.cooldown_minutes': {'value_type': 'integer'},
+    'findings.approval_gate_graduated.delivery': {'value_type': 'string'},
+    'findings.approval_gate_graduated.fallback': {'value_type': 'string'},
+    'findings.approval_gate_graduated.min_severity': {'value_type': 'string'},
+    'findings.broken_external_link.cooldown_minutes': {'value_type': 'integer'},
+    'findings.broken_external_link.delivery': {'value_type': 'string'},
+    'findings.broken_external_link.fallback': {'value_type': 'string'},
+    'findings.broken_external_link.min_severity': {'value_type': 'string'},
+    'findings.broken_external_link_autofixed.delivery': {'value_type': 'string'},
+    'findings.broken_internal_link.cooldown_minutes': {'value_type': 'integer'},
+    'findings.broken_internal_link.delivery': {'value_type': 'string'},
+    'findings.broken_internal_link.fallback': {'value_type': 'string'},
+    'findings.broken_internal_link.min_severity': {'value_type': 'string'},
+    'findings.broken_internal_link_autofixed.delivery': {'value_type': 'string'},
+    'findings.broken_link.cooldown_minutes': {'value_type': 'integer'},
+    'findings.broken_link.delivery': {'value_type': 'string'},
+    'findings.broken_link.fallback': {'value_type': 'string'},
+    'findings.broken_link.min_severity': {'value_type': 'string'},
+    'findings.cloud_sync_returned_false.cooldown_minutes': {'value_type': 'integer'},
+    'findings.cloud_sync_returned_false.delivery': {'value_type': 'string'},
+    'findings.cloud_sync_returned_false.fallback': {'value_type': 'string'},
+    'findings.cloud_sync_returned_false.min_severity': {'value_type': 'string'},
+    'findings.db_clock_skew.cooldown_minutes': {'value_type': 'integer'},
+    'findings.db_clock_skew.delivery': {'value_type': 'string'},
+    'findings.db_clock_skew.fallback': {'value_type': 'string'},
+    'findings.db_clock_skew.min_severity': {'value_type': 'string'},
+    'findings.default.cooldown_minutes': {'value_type': 'integer'},
+    'findings.default.delivery': {'value_type': 'string'},
+    'findings.default.fallback': {'value_type': 'string'},
+    'findings.default.min_severity': {'value_type': 'string'},
+    'findings.disabled_capabilities.cooldown_minutes': {'value_type': 'integer'},
+    'findings.disabled_capabilities.delivery': {'value_type': 'string'},
+    'findings.disabled_capabilities.fallback': {'value_type': 'string'},
+    'findings.disabled_capabilities.min_severity': {'value_type': 'string'},
+    'findings.duplicate_post.delivery': {'value_type': 'string'},
+    'findings.gpu_lock_timeout.cooldown_minutes': {'value_type': 'integer'},
+    'findings.gpu_lock_timeout.delivery': {'value_type': 'string'},
+    'findings.gpu_lock_timeout.fallback': {'value_type': 'string'},
+    'findings.gpu_lock_timeout.min_severity': {'value_type': 'string'},
+    'findings.image_gen_downgrade.cooldown_minutes': {'value_type': 'integer'},
+    'findings.image_gen_downgrade.delivery': {'value_type': 'string'},
+    'findings.image_gen_downgrade.fallback': {'value_type': 'string'},
+    'findings.image_gen_downgrade.min_severity': {'value_type': 'string'},
+    'findings.image_gen_unreachable.delivery': {'value_type': 'string'},
+    'findings.langfuse_prompts_unavailable.cooldown_minutes': {'value_type': 'integer'},
+    'findings.langfuse_prompts_unavailable.delivery': {'value_type': 'string'},
+    'findings.langfuse_prompts_unavailable.fallback': {'value_type': 'string'},
+    'findings.langfuse_prompts_unavailable.min_severity': {'value_type': 'string'},
+    'findings.media_drift.delivery': {'value_type': 'string'},
+    'findings.media_feed_drift.cooldown_minutes': {'value_type': 'integer'},
+    'findings.media_feed_drift.delivery': {'value_type': 'string'},
+    'findings.media_feed_drift.fallback': {'value_type': 'string'},
+    'findings.media_feed_drift.min_severity': {'value_type': 'string'},
+    'findings.media_feed_render_collapse.cooldown_minutes': {'value_type': 'integer'},
+    'findings.media_feed_render_collapse.delivery': {'value_type': 'string'},
+    'findings.media_feed_render_collapse.fallback': {'value_type': 'string'},
+    'findings.media_feed_render_collapse.min_severity': {'value_type': 'string'},
+    'findings.media_gpu_busy_skip.cooldown_minutes': {'value_type': 'integer'},
+    'findings.media_gpu_busy_skip.delivery': {'value_type': 'string'},
+    'findings.media_gpu_busy_skip.min_severity': {'value_type': 'string'},
+    'findings.missing_seo.cooldown_minutes': {'value_type': 'integer'},
+    'findings.missing_seo.delivery': {'value_type': 'string'},
+    'findings.missing_seo.fallback': {'value_type': 'string'},
+    'findings.missing_seo.labels': {'value_type': 'string'},
+    'findings.missing_seo.min_severity': {'value_type': 'string'},
+    'findings.post_verification_failure.cooldown_minutes': {'value_type': 'integer'},
+    'findings.post_verification_failure.delivery': {'value_type': 'string'},
+    'findings.post_verification_failure.fallback': {'value_type': 'string'},
+    'findings.post_verification_failure.min_severity': {'value_type': 'string'},
+    'findings.prompt_catalog_drift.cooldown_minutes': {'value_type': 'integer'},
+    'findings.prompt_catalog_drift.delivery': {'value_type': 'string'},
+    'findings.prompt_catalog_drift.fallback': {'value_type': 'string'},
+    'findings.prompt_catalog_drift.min_severity': {'value_type': 'string'},
+    'findings.qa_rail_gpu_busy_skip.cooldown_minutes': {'value_type': 'integer'},
+    'findings.qa_rail_gpu_busy_skip.delivery': {'value_type': 'string'},
+    'findings.qa_rail_gpu_busy_skip.min_severity': {'value_type': 'string'},
+    'findings.quality_regression.cooldown_minutes': {'value_type': 'integer'},
+    'findings.quality_regression.delivery': {'value_type': 'string'},
+    'findings.quality_regression.fallback': {'value_type': 'string'},
+    'findings.quality_regression.labels': {'value_type': 'string'},
+    'findings.quality_regression.min_severity': {'value_type': 'string'},
+    'findings.r2_static_drift.cooldown_minutes': {'value_type': 'integer'},
+    'findings.r2_static_drift.delivery': {'value_type': 'string'},
+    'findings.r2_static_drift.fallback': {'value_type': 'string'},
+    'findings.r2_static_drift.min_severity': {'value_type': 'string'},
+    'findings.seo_refresh_gate_expired.cooldown_minutes': {'value_type': 'integer'},
+    'findings.seo_refresh_gate_expired.delivery': {'value_type': 'string'},
+    'findings.seo_refresh_gate_expired.fallback': {'value_type': 'string'},
+    'findings.seo_refresh_gate_expired.min_severity': {'value_type': 'string'},
+    'findings.seo_refresh_outcome.cooldown_minutes': {'value_type': 'integer'},
+    'findings.seo_refresh_outcome.delivery': {'value_type': 'string'},
+    'findings.seo_refresh_outcome.fallback': {'value_type': 'string'},
+    'findings.seo_refresh_outcome.min_severity': {'value_type': 'string'},
+    'findings.seo_refresh_queued.cooldown_minutes': {'value_type': 'integer'},
+    'findings.seo_refresh_queued.delivery': {'value_type': 'string'},
+    'findings.seo_refresh_queued.fallback': {'value_type': 'string'},
+    'findings.seo_refresh_queued.min_severity': {'value_type': 'string'},
+    'findings.settings_zero_reader_keys.cooldown_minutes': {'value_type': 'integer'},
+    'findings.settings_zero_reader_keys.delivery': {'value_type': 'string'},
+    'findings.settings_zero_reader_keys.fallback': {'value_type': 'string'},
+    'findings.settings_zero_reader_keys.min_severity': {'value_type': 'string'},
+    'findings.stage_failure_swallowed.cooldown_minutes': {'value_type': 'integer'},
+    'findings.stage_failure_swallowed.delivery': {'value_type': 'string'},
+    'findings.stage_failure_swallowed.fallback': {'value_type': 'string'},
+    'findings.stage_failure_swallowed.min_severity': {'value_type': 'string'},
+    'findings.stale_task_reclaimed.cooldown_minutes': {'value_type': 'integer'},
+    'findings.stale_task_reclaimed.delivery': {'value_type': 'string'},
+    'findings.stale_task_reclaimed.fallback': {'value_type': 'string'},
+    'findings.stale_task_reclaimed.min_severity': {'value_type': 'string'},
+    'findings.stock_image_regenerated.delivery': {'value_type': 'string'},
+    'findings.task_retries_exhausted.cooldown_minutes': {'value_type': 'integer'},
+    'findings.task_retries_exhausted.delivery': {'value_type': 'string'},
+    'findings.task_retries_exhausted.fallback': {'value_type': 'string'},
+    'findings.task_retries_exhausted.min_severity': {'value_type': 'string'},
+    'findings.topic_batch_stuck.cooldown_minutes': {'value_type': 'integer'},
+    'findings.topic_batch_stuck.delivery': {'value_type': 'string'},
+    'findings.topic_batch_stuck.fallback': {'value_type': 'string'},
+    'findings.topic_batch_stuck.min_severity': {'value_type': 'string'},
+    'findings.topic_gap.cooldown_minutes': {'value_type': 'integer'},
+    'findings.topic_gap.delivery': {'value_type': 'string'},
+    'findings.topic_gap.fallback': {'value_type': 'string'},
+    'findings.topic_rank_degraded.cooldown_minutes': {'value_type': 'integer'},
+    'findings.topic_rank_degraded.delivery': {'value_type': 'string'},
+    'findings.topic_rank_degraded.fallback': {'value_type': 'string'},
+    'findings.topic_rank_degraded.min_severity': {'value_type': 'string'},
+    'findings.topic_sanity_rejected.cooldown_minutes': {'value_type': 'integer'},
+    'findings.topic_sanity_rejected.delivery': {'value_type': 'string'},
+    'findings.topic_sanity_rejected.fallback': {'value_type': 'string'},
+    'findings.topic_sanity_rejected.min_severity': {'value_type': 'string'},
+    'findings.topic_self_referential.cooldown_minutes': {'value_type': 'integer'},
+    'findings.topic_self_referential.delivery': {'value_type': 'string'},
+    'findings.topic_self_referential.fallback': {'value_type': 'string'},
+    'findings.topic_self_referential.min_severity': {'value_type': 'string'},
+    'findings.uncategorized_post_autofixed.delivery': {'value_type': 'string'},
+    'findings.vision_scorer_unavailable.cooldown_minutes': {'value_type': 'integer'},
+    'findings.vision_scorer_unavailable.delivery': {'value_type': 'string'},
+    'findings.vision_scorer_unavailable.fallback': {'value_type': 'string'},
+    'findings.vision_scorer_unavailable.min_severity': {'value_type': 'string'},
+    'findings.vram_reclaim_ineffective.cooldown_minutes': {'value_type': 'integer'},
+    'findings.vram_reclaim_ineffective.delivery': {'value_type': 'string'},
+    'findings.vram_reclaim_ineffective.fallback': {'value_type': 'string'},
+    'findings.vram_reclaim_ineffective.min_severity': {'value_type': 'string'},
+    'findings_daily_digest_enabled': {'owner': 'findings_daily_digest', 'value_type': 'boolean'},
+    'findings_daily_digest_lookback_hours': {'owner': 'findings_daily_digest', 'value_type': 'integer'},
+    'findings_daily_digest_top_n': {'owner': 'findings_daily_digest', 'value_type': 'integer'},
+    'flux_schnell_server_url': {'owner': 'flux_schnell'},
+    'gate_resume_timeout_seconds': {'owner': 'gate_resume', 'value_type': 'integer'},
+    'glitchtip_triage_org_slug': {'owner': 'glitchtip_triage_probe', 'value_type': 'string'},
+    'google_sitemap_ping_url': {'owner': 'publish_service', 'value_type': 'url'},
+    'gpu0_headroom_gb': {'owner': 'gpu_scheduler', 'value_type': 'integer'},
+    'gpu_evictable_process_pattern': {'owner': 'gpu_registry', 'value_type': 'csv'},
+    'gpu_evictable_unattributed_tolerance_gb': {'owner': 'gpu_registry', 'value_type': 'float'},
+    'gpu_external_workload_wait_enabled': {'owner': 'gpu_scheduler', 'value_type': 'boolean'},
+    'gpu_lock_acquire_timeout_seconds': {'owner': 'gpu_scheduler', 'value_type': 'integer'},
+    'gpu_lock_release_timeout_seconds': {'owner': 'gpu_scheduler', 'value_type': 'integer'},
+    'gpu_metrics_prometheus_url': {'value_type': 'url'},
+    'gpu_model': {'owner': 'startup_manager'},
+    'gpu_pinned_endpoint_skips_lock': {'owner': 'dispatcher', 'value_type': 'boolean'},
+    'gpu_sched_aging_seconds': {'owner': 'gpu_scheduler', 'value_type': 'integer'},
+    'gpu_sched_enabled': {'owner': 'gpu_scheduler', 'value_type': 'boolean'},
+    'gpu_sched_eta_fallback_seconds': {'owner': 'gpu_scheduler', 'value_type': 'integer'},
+    'gpu_sched_media_max_wait_s': {'owner': 'gpu_scheduler', 'value_type': 'integer'},
+    'gpu_sched_qa_rail_max_wait_s': {'owner': 'gpu_scheduler', 'value_type': 'integer'},
+    'gpu_serialize_llm_dispatch': {'owner': 'dispatcher', 'value_type': 'boolean'},
+    'idle_wsl_reset_cooldown_hours': {'value_type': 'integer'},
+    'idle_wsl_reset_enabled': {'value_type': 'boolean'},
+    'idle_wsl_reset_inflight_grace_minutes': {'value_type': 'integer'},
+    'idle_wsl_reset_min_idle_minutes': {'value_type': 'integer'},
+    'idle_wsl_reset_trigger_free_vram_gb': {'value_type': 'integer'},
+    'image_aspect_ratio': {'owner': 'image_service', 'value_type': 'string'},
+    'image_base_style_prompt': {'owner': '_image_helpers'},
+    'image_featured_stage_overhead_seconds': {'owner': 'source_featured_image', 'value_type': 'integer'},
+    'image_gen_enabled': {'owner': 'source_featured_image', 'value_type': 'boolean'},
+    'image_gen_hard_unload_min_reserved_mb': {'value_type': 'integer'},
+    'image_gen_render_attempts': {'value_type': 'integer'},
+    'image_gen_retry_backoff_seconds': {'value_type': 'integer'},
+    'image_gen_server_url': {'value_type': 'url'},
+    'image_model': {'value_type': 'model'},
+    'image_negative_prompt': {'value_type': 'string'},
+    'image_ocr_gate_enabled': {'value_type': 'boolean'},
+    'image_ocr_gate_max_attempts': {'value_type': 'integer'},
+    'image_ocr_gate_max_chars': {'value_type': 'integer'},
+    'image_ocr_gate_min_confidence': {'value_type': 'float'},
+    'image_pexels_fallback_keywords': {'owner': 'image_service'},
+    'image_prompt_max_tokens': {'value_type': 'integer'},
+    'image_prompt_model': {'owner': 'ai_generation', 'value_type': 'model'},
+    'image_prompt_temperature': {'value_type': 'float'},
+    'image_prompt_timeout_seconds': {'value_type': 'integer'},
+    'image_render_timeout_seconds': {'value_type': 'integer'},
+    'image_search_query_model': {'owner': 'pexels', 'value_type': 'model'},
+    'image_stock_fallback_enabled': {'value_type': 'boolean'},
+    'image_style_dedup_window': {'owner': 'source_featured_image', 'value_type': 'integer'},
+    'image_style_history_size': {'value_type': 'integer'},
+    'image_style_history_ttl_seconds': {'value_type': 'integer'},
+    'image_styles': {'owner': 'source_featured_image', 'value_type': 'json'},
+    'indexnow_key': {'owner': 'publish_service'},
+    'indexnow_ping_url': {'owner': 'publish_service', 'value_type': 'url'},
+    'inline_image_styles': {'owner': '_image_helpers'},
+    'langfuse_host': {'value_type': 'url'},
+    'langfuse_prompt_mirror_enabled': {'owner': 'sync_prompt_catalog_to_langfuse', 'value_type': 'boolean'},
+    'langfuse_prompt_overrides_enabled': {'owner': 'prompt_manager', 'value_type': 'boolean'},
+    'langfuse_public_url': {'owner': 'traces_routes', 'value_type': 'url'},
+    'link_check_skip_status_codes': {'owner': 'check_published_links', 'value_type': 'string'},
+    'live_activity_freshness_seconds': {'owner': 'activity_routes', 'value_type': 'integer'},
+    'live_activity_heartbeat_seconds': {'value_type': 'integer'},
+    'live_activity_reaper_seconds': {'owner': 'reap_stale_activity', 'value_type': 'integer'},
+    'live_activity_recent_limit': {'owner': 'activity_routes', 'value_type': 'integer'},
+    'local_llm_api_url': {'value_type': 'url'},
+    'max_approval_queue': {'owner': 'pipeline_throttle', 'value_type': 'integer'},
+    'max_log_backup_count': {'value_type': 'integer'},
+    'max_log_size_mb': {'value_type': 'integer'},
+    'mcp_http_probe_min_consecutive_failures': {'owner': 'mcp_http_probe', 'value_type': 'integer'},
+    'media.caption.fidelity_min_ratio': {'owner': 'media_transcribe_narration', 'value_type': 'float'},
+    'media.cta.podcast': {'value_type': 'string'},
+    'media.cta.video': {'value_type': 'string'},
+    'media.cta.video_short': {'value_type': 'string'},
+    'media.gate2.earned_autonomy_enabled': {'owner': 'media_approval_service', 'value_type': 'boolean'},
+    'media.gate2.earned_autonomy_min_dispatches': {'owner': 'media_approval_service', 'value_type': 'integer'},
+    'media.layer2.enabled': {'owner': 'media_quality_service', 'value_type': 'boolean'},
+    'media.podcast.faithfulness_min': {'owner': 'media_quality_service', 'value_type': 'integer'},
+    'media.podcast.faithfulness_model': {'owner': 'media_quality_service'},
+    'media.qa.av_sync_tolerance_s': {'owner': 'media_qa', 'value_type': 'float'},
+    'media.video.shot_fidelity_min': {'owner': 'media_quality_service', 'value_type': 'integer'},
+    'media.video.topic_match_frames': {'owner': 'media_quality_service', 'value_type': 'integer'},
+    'media.video.topic_match_min': {'owner': 'media_quality_service', 'value_type': 'integer'},
+    'media.video.topic_match_model': {'owner': 'media_quality_service'},
+    'media_distribute_max_per_cycle': {'owner': 'media_distribute', 'value_type': 'integer'},
+    'media_feed_reconcile_max_shrink': {'owner': 'media_feed_rebuild', 'value_type': 'integer'},
+    'media_feed_reconciliation_enabled': {'owner': 'media_feed_reconciliation', 'value_type': 'boolean'},
+    'media_pipeline_max_per_cycle': {'owner': 'dispatch_media_pipeline', 'value_type': 'integer'},
+    'media_pipeline_redispatch_max': {'owner': 'media_reconciliation', 'value_type': 'integer'},
+    'media_qa_frame_detection_enabled': {'owner': 'media_qa', 'value_type': 'boolean'},
+    'media_render_min_free_vram_gb': {'owner': 'media_infra_health', 'value_type': 'integer'},
+    'media_render_reclaim_cooldown_minutes': {'owner': 'dispatch_media_pipeline', 'value_type': 'integer'},
+    'media_render_reclaim_enabled': {'owner': 'dispatch_media_pipeline', 'value_type': 'boolean'},
+    'media_render_reclaim_settle_seconds': {'owner': 'dispatch_media_pipeline', 'value_type': 'integer'},
+    'media_render_vram_gate_enabled': {'owner': 'media_infra_health', 'value_type': 'boolean'},
+    'media_upload_delay_seconds': {'owner': 'publish_service', 'value_type': 'integer'},
+    'migration_drift_deploy_checkout_path': {'owner': 'migration_drift_probe', 'value_type': 'string'},
+    'migration_drift_max_inflight_defers': {'owner': 'migration_drift_probe', 'value_type': 'integer'},
+    'migration_drift_recover_max_attempts': {'owner': 'migration_drift_probe', 'value_type': 'integer'},
+    'newsletter_batch_delay_seconds': {'owner': 'newsletter_service', 'value_type': 'integer'},
+    'newsletter_batch_size': {'owner': 'newsletter_service', 'value_type': 'integer'},
+    'newsletter_enabled': {'value_type': 'boolean'},
+    'newsletter_from_name': {'owner': 'newsletter_service'},
+    'newsletter_provider': {'owner': 'newsletter_service', 'value_type': 'string'},
+    'niche_batch_expires_days': {'owner': 'topic_batch_service', 'value_type': 'integer'},
+    'niche_carry_forward_decay_factor': {'owner': 'topic_batch_service', 'value_type': 'float'},
+    'niche_goal_descriptions': {'owner': 'topic_ranking', 'value_type': 'json'},
+    'niche_internal_rag_batch_share_cap': {'owner': 'topic_batch_service', 'value_type': 'float'},
+    'niche_internal_rag_per_kind_limit': {'owner': 'internal_rag_source', 'value_type': 'integer'},
+    'niche_internal_rag_snippet_max_chars': {'owner': 'internal_rag_source', 'value_type': 'integer'},
+    'niche_ollama_chat_timeout_seconds': {'value_type': 'float'},
+    'niche_pool_read_per_source_limit': {'owner': 'topic_batch_service', 'value_type': 'integer'},
+    'niche_top_n_per_pool': {'owner': 'topic_batch_service', 'value_type': 'integer'},
+    'oauth_issuer_url': {'owner': 'oauth_routes'},
+    'offsite_backup_enabled': {'value_type': 'boolean'},
+    'offsite_backup_interval': {'value_type': 'string'},
+    'offsite_backup_keep_daily': {'value_type': 'integer'},
+    'offsite_backup_keep_monthly': {'value_type': 'integer'},
+    'offsite_backup_keep_weekly': {'value_type': 'integer'},
+    'offsite_backup_max_age_hours': {'owner': 'offsite_backup_watch', 'value_type': 'integer'},
+    'offsite_backup_prune_enabled': {'value_type': 'boolean'},
+    'offsite_backup_repository': {'owner': 'backup'},
+    'offsite_backup_restic_host': {'value_type': 'string'},
+    'offsite_backup_restic_image': {'owner': 'backup', 'value_type': 'string'},
+    'offsite_backup_s3_region': {'owner': 'backup'},
+    'offsite_backup_source_tier': {'owner': 'backup', 'value_type': 'string'},
+    'offsite_backup_verify_enabled': {'value_type': 'boolean'},
+    'offsite_backup_verify_interval_hours': {'value_type': 'integer'},
+    'offsite_backup_verify_read_data_subset_percent': {'owner': 'backup', 'value_type': 'integer'},
+    'offsite_backup_watch_enabled': {'owner': 'offsite_backup_watch', 'value_type': 'boolean'},
+    'offsite_backup_watch_max_retries': {'owner': 'offsite_backup_watch', 'value_type': 'integer'},
+    'offsite_backup_watch_retry_delay_seconds': {'owner': 'offsite_backup_watch', 'value_type': 'integer'},
+    'ollama_base_url': {'value_type': 'url'},
+    'ollama_model_validation_enabled': {'owner': 'startup_manager', 'value_type': 'boolean'},
+    'ollama_model_validation_skip_keys': {'owner': 'startup_manager'},
+    'operator_page_cooldown_minutes': {'owner': 'brain_daemon', 'value_type': 'integer'},
+    'operator_timezone': {'value_type': 'string'},
+    'ops_firefighter_action_allowlist': {'owner': 'rules'},
+    'ops_firefighter_enabled': {'value_type': 'boolean'},
+    'ops_firefighter_llm_exclude_regex': {'owner': 'rules', 'value_type': 'string'},
+    'ops_firefighter_llm_longtail_enabled': {'owner': 'rules', 'value_type': 'boolean'},
+    'ops_firefighter_max_actions_per_hour': {'owner': 'rules', 'value_type': 'integer'},
+    'ops_firefighter_max_attempts_per_window': {'owner': 'rules', 'value_type': 'integer'},
+    'ops_firefighter_min_age_minutes': {'owner': 'rules', 'value_type': 'integer'},
+    'ops_firefighter_min_confidence': {'owner': 'rules', 'value_type': 'float'},
+    'ops_firefighter_min_repeats': {'owner': 'rules', 'value_type': 'integer'},
+    'ops_firefighter_model': {'value_type': 'model'},
+    'ops_firefighter_verify_after_seconds': {'owner': 'rules', 'value_type': 'integer'},
+    'ops_firefighter_window_minutes': {'owner': 'rules', 'value_type': 'integer'},
+    'ops_triage_writer_model': {'owner': 'triage_routes', 'value_type': 'model'},
+    'otel_exporter_otlp_endpoint': {'owner': 'telemetry', 'value_type': 'url'},
+    'owner_name': {'owner': 'podcast_routes'},
+    'pexels_api_base': {'value_type': 'url'},
+    'pipeline_architect_model': {'owner': 'pipeline_architect', 'value_type': 'model'},
+    'pipeline_architect_timeout_seconds': {'owner': 'pipeline_architect', 'value_type': 'float'},
+    'pipeline_event_stream_types': {'owner': 'pipeline_events_routes'},
+    'pipeline_streaming_channel': {'owner': 'pipeline_streaming', 'value_type': 'string'},
+    'pipeline_streaming_min_edit_interval_s': {'owner': 'pipeline_streaming', 'value_type': 'integer'},
+    'pipeline_title_model': {'owner': 'title_generation'},
+    'pipeline_writer_unload_before_image_gen': {'owner': 'ollama_unload', 'value_type': 'boolean'},
+    'pipeline_writer_unload_confirm_enabled': {'value_type': 'boolean'},
+    'pipeline_writer_unload_confirm_timeout_seconds': {'value_type': 'integer'},
+    'pipeline_writer_unload_grace_seconds': {'owner': 'ollama_unload', 'value_type': 'integer'},
+    'pipeline_writer_unload_poll_interval_seconds': {'value_type': 'float'},
+    'plugin.image_provider.flux_schnell.server_url': {'owner': 'flux_schnell'},
+    'plugin.job.sync_affiliate_clicks.enabled': {'value_type': 'boolean'},
+    'plugin.job.sync_affiliate_clicks.interval_seconds': {'value_type': 'integer'},
+    'plugin.llm_provider.gemini.enabled': {'owner': 'gemini', 'value_type': 'boolean'},
+    'plugin.tts_provider.chatterbox.atempo': {'owner': 'podcast_service', 'value_type': 'float'},
+    'plugin.tts_provider.chatterbox.audio_prompt_path': {'owner': 'podcast_service'},
+    'plugin.tts_provider.chatterbox.base_url': {'value_type': 'url'},
+    'plugin.tts_provider.chatterbox.cfg_weight': {'owner': 'podcast_service', 'value_type': 'float'},
+    'plugin.tts_provider.chatterbox.exaggeration': {'owner': 'podcast_service', 'value_type': 'float'},
+    'plugin.tts_provider.chatterbox.model': {'owner': 'podcast_service', 'value_type': 'string'},
+    'plugin.tts_provider.chatterbox.timeout_s': {'owner': 'podcast_service', 'value_type': 'integer'},
+    'podcast_cover_url': {'owner': 'podcast_routes'},
+    'podcast_description': {'owner': 'podcast_routes'},
+    'podcast_disable_thinking': {'owner': 'podcast_service', 'value_type': 'boolean'},
+    'podcast_distribute_max_per_cycle': {'owner': 'podcast_distribute', 'value_type': 'integer'},
+    'podcast_pipeline_max_per_cycle': {'owner': 'dispatch_podcast_pipeline', 'value_type': 'integer'},
+    'podcast_redispatch_max': {'owner': 'media_reconciliation', 'value_type': 'integer'},
+    'podcast_script_model': {'owner': 'podcast_service', 'value_type': 'model'},
+    'podcast_tts_base_url': {'owner': 'tts_service', 'value_type': 'url'},
+    'podcast_tts_enabled': {'value_type': 'boolean'},
+    'podcast_tts_engine': {'owner': 'podcast_service'},
+    'podcast_tts_format': {'value_type': 'string'},
+    'podcast_tts_loudnorm_ar': {'value_type': 'integer'},
+    'podcast_tts_loudnorm_enabled': {'value_type': 'boolean'},
+    'podcast_tts_loudnorm_i': {'value_type': 'integer'},
+    'podcast_tts_loudnorm_lra': {'value_type': 'integer'},
+    'podcast_tts_loudnorm_tp': {'value_type': 'float'},
+    'podcast_tts_model': {'value_type': 'model'},
+    'podcast_tts_remux_bitrate': {'value_type': 'string'},
+    'podcast_tts_remux_enabled': {'owner': 'tts_service', 'value_type': 'boolean'},
+    'podcast_tts_remux_mode': {'owner': 'tts_service', 'value_type': 'string'},
+    'podcast_tts_voice': {'value_type': 'string'},
+    'post_edit_image_timeout_s': {'owner': 'tasks', 'value_type': 'integer'},
+    'post_edit_rebuild_images_timeout_s': {'owner': 'tasks', 'value_type': 'integer'},
+    'post_edit_regen_image_timeout_s': {'owner': 'tasks', 'value_type': 'integer'},
+    'postiz_api_url': {'value_type': 'url'},
+    'postiz_integration_id_bluesky': {'owner': 'social_drafts'},
+    'postiz_integration_id_linkedin': {'owner': 'social_drafts'},
+    'postiz_integration_id_mastodon': {'owner': 'social_drafts'},
+    'postiz_integration_id_reddit': {'owner': 'social_drafts'},
+    'postiz_queue_overdue_minutes': {'owner': 'postiz_queue_watch', 'value_type': 'integer'},
+    'postiz_queue_watch_enabled': {'owner': 'postiz_queue_watch', 'value_type': 'boolean'},
+    'postiz_queue_watch_max_retries': {'owner': 'postiz_queue_watch', 'value_type': 'integer'},
+    'postiz_queue_watch_retry_delay_seconds': {'owner': 'postiz_queue_watch', 'value_type': 'integer'},
+    'prefect_content_flow_concurrency': {'owner': 'deploy_content_flow', 'value_type': 'integer'},
+    'prefect_stuck_flow_cancelling_threshold_minutes': {'owner': 'prefect_stuck_flow_probe', 'value_type': 'integer'},
+    'prefect_stuck_flow_progress_stall_minutes': {'owner': 'prefect_stuck_flow_probe', 'value_type': 'integer'},
+    'prefect_stuck_flow_queue_depth_threshold': {'owner': 'prefect_stuck_flow_probe', 'value_type': 'integer'},
+    'prefect_stuck_flow_queue_reap_minutes': {'owner': 'prefect_stuck_flow_probe', 'value_type': 'integer'},
+    'preferred_ollama_model': {'value_type': 'model'},
+    'publish_quiet_hours': {'owner': 'scheduling_service'},
+    'pyroscope_server_url': {'value_type': 'url'},
+    'qa_accuracy_bad_link_max_penalty': {'owner': 'quality_scorers', 'value_type': 'float'},
+    'qa_accuracy_bad_link_penalty': {'owner': 'quality_scorers', 'value_type': 'float'},
+    'qa_accuracy_baseline': {'owner': 'quality_scorers', 'value_type': 'float'},
+    'qa_accuracy_citation_bonus': {'owner': 'quality_scorers', 'value_type': 'float'},
+    'qa_accuracy_first_person_max_penalty': {'owner': 'quality_scorers', 'value_type': 'float'},
+    'qa_accuracy_first_person_penalty': {'owner': 'quality_scorers', 'value_type': 'float'},
+    'qa_accuracy_good_link_bonus': {'owner': 'quality_scorers', 'value_type': 'float'},
+    'qa_accuracy_good_link_max_bonus': {'owner': 'quality_scorers', 'value_type': 'float'},
+    'qa_accuracy_meta_commentary_max_penalty': {'owner': 'quality_scorers', 'value_type': 'float'},
+    'qa_accuracy_meta_commentary_penalty': {'owner': 'quality_scorers', 'value_type': 'float'},
+    'qa_allow_first_person_niches': {'owner': 'validator_config', 'value_type': 'csv'},
+    'qa_artifact_penalty_max': {'owner': 'quality_scorers', 'value_type': 'float'},
+    'qa_artifact_penalty_per': {'owner': 'quality_scorers', 'value_type': 'float'},
+    'qa_clarity_good_max_wps': {'owner': 'quality_scorers', 'value_type': 'integer'},
+    'qa_clarity_good_min_wps': {'owner': 'quality_scorers', 'value_type': 'integer'},
+    'qa_clarity_ideal_max_wps': {'owner': 'quality_scorers', 'value_type': 'integer'},
+    'qa_clarity_ideal_min_wps': {'owner': 'quality_scorers', 'value_type': 'integer'},
+    'qa_clarity_ok_max_wps': {'owner': 'quality_scorers', 'value_type': 'integer'},
+    'qa_clarity_ok_min_wps': {'owner': 'quality_scorers', 'value_type': 'integer'},
+    'qa_completeness_heading_bonus': {'owner': 'quality_scorers', 'value_type': 'float'},
+    'qa_completeness_heading_max_bonus': {'owner': 'quality_scorers', 'value_type': 'float'},
+    'qa_completeness_truncation_penalty': {'owner': 'quality_scorers', 'value_type': 'float'},
+    'qa_completeness_word_1000_score': {'owner': 'quality_scorers', 'value_type': 'float'},
+    'qa_completeness_word_1500_score': {'owner': 'quality_scorers', 'value_type': 'float'},
+    'qa_completeness_word_2000_score': {'owner': 'quality_scorers', 'value_type': 'float'},
+    'qa_completeness_word_500_score': {'owner': 'quality_scorers', 'value_type': 'float'},
+    'qa_completeness_word_min_score': {'owner': 'quality_scorers', 'value_type': 'float'},
+    'qa_engagement_baseline': {'owner': 'quality_scorers', 'value_type': 'float'},
+    'qa_fk_target_max': {'owner': 'quality_scorers', 'value_type': 'float'},
+    'qa_fk_target_min': {'owner': 'quality_scorers', 'value_type': 'float'},
+    'qa_llm_buzzword_fail_threshold': {'owner': 'quality_service', 'value_type': 'integer'},
+    'qa_llm_buzzword_max_penalty': {'owner': 'quality_service', 'value_type': 'float'},
+    'qa_llm_buzzword_penalty_per': {'owner': 'quality_service', 'value_type': 'float'},
+    'qa_llm_buzzword_warn_max_penalty': {'owner': 'quality_service', 'value_type': 'float'},
+    'qa_llm_buzzword_warn_penalty_per': {'owner': 'quality_service', 'value_type': 'float'},
+    'qa_llm_buzzword_warn_threshold': {'owner': 'quality_service', 'value_type': 'integer'},
+    'qa_llm_exclamation_max_penalty': {'owner': 'quality_service', 'value_type': 'float'},
+    'qa_llm_exclamation_penalty_per': {'owner': 'quality_service', 'value_type': 'float'},
+    'qa_llm_exclamation_threshold': {'owner': 'quality_service', 'value_type': 'integer'},
+    'qa_llm_filler_fail_threshold': {'owner': 'quality_service', 'value_type': 'integer'},
+    'qa_llm_filler_max_penalty': {'owner': 'quality_service', 'value_type': 'float'},
+    'qa_llm_filler_penalty_per': {'owner': 'quality_service', 'value_type': 'float'},
+    'qa_llm_filler_warn_penalty_per': {'owner': 'quality_service', 'value_type': 'float'},
+    'qa_llm_filler_warn_threshold': {'owner': 'quality_service', 'value_type': 'integer'},
+    'qa_llm_formulaic_min_avg_words': {'owner': 'quality_service', 'value_type': 'integer'},
+    'qa_llm_formulaic_structure_penalty': {'owner': 'quality_service', 'value_type': 'float'},
+    'qa_llm_formulaic_variance': {'owner': 'quality_service', 'value_type': 'float'},
+    'qa_llm_hedge_penalty': {'owner': 'quality_service', 'value_type': 'float'},
+    'qa_llm_hedge_ratio_threshold': {'owner': 'quality_service', 'value_type': 'float'},
+    'qa_llm_listicle_title_penalty': {'owner': 'quality_service', 'value_type': 'float'},
+    'qa_llm_opener_penalty': {'owner': 'quality_service', 'value_type': 'float'},
+    'qa_llm_patterns_enabled': {'owner': 'quality_service', 'value_type': 'boolean'},
+    'qa_llm_repetitive_min_count': {'owner': 'quality_service', 'value_type': 'integer'},
+    'qa_llm_repetitive_starter_max_penalty': {'owner': 'quality_service', 'value_type': 'float'},
+    'qa_llm_repetitive_starter_penalty_per': {'owner': 'quality_service', 'value_type': 'float'},
+    'qa_llm_transition_min_count': {'owner': 'quality_service', 'value_type': 'integer'},
+    'qa_llm_transition_penalty_per': {'owner': 'quality_service', 'value_type': 'float'},
+    'qa_relevance_high_coverage_score': {'owner': 'quality_scorers', 'value_type': 'float'},
+    'qa_relevance_low_coverage_score': {'owner': 'quality_scorers', 'value_type': 'float'},
+    'qa_relevance_med_coverage_score': {'owner': 'quality_scorers', 'value_type': 'float'},
+    'qa_relevance_no_topic_default': {'owner': 'quality_scorers', 'value_type': 'float'},
+    'qa_relevance_none_coverage_score': {'owner': 'quality_scorers', 'value_type': 'float'},
+    'qa_relevance_stuffing_hard_density': {'owner': 'quality_scorers', 'value_type': 'float'},
+    'qa_relevance_stuffing_soft_density': {'owner': 'quality_scorers', 'value_type': 'float'},
+    'qa_rewrite_model': {'owner': 'qa_rewrite'},
+    'qa_seo_baseline': {'owner': 'quality_scorers', 'value_type': 'float'},
+    'qa_title_originality_enabled': {'owner': 'title_generation', 'value_type': 'boolean'},
+    'qa_title_similarity_threshold': {'owner': 'title_generation', 'value_type': 'float'},
+    'qa_topic_dedup_hours': {'value_type': 'integer'},
+    'qa_validator_warning_penalty': {'owner': 'qa_programmatic', 'value_type': 'float'},
+    'qa_web_factcheck_match_ratio': {'owner': 'multi_model_qa', 'value_type': 'float'},
+    'qa_web_factcheck_max_claims': {'owner': 'multi_model_qa', 'value_type': 'integer'},
+    'qa_web_factcheck_min_term_len': {'owner': 'multi_model_qa', 'value_type': 'integer'},
+    'qa_web_factcheck_num_results': {'owner': 'multi_model_qa', 'value_type': 'integer'},
+    'qa_web_factcheck_snippet_chars': {'owner': 'multi_model_qa', 'value_type': 'integer'},
+    'rag_default_top_k': {'owner': 'rag_engine', 'value_type': 'integer'},
+    'rag_embed_retry_attempts': {'owner': 'rag_engine', 'value_type': 'integer'},
+    'rag_embed_retry_base_delay_seconds': {'owner': 'rag_engine', 'value_type': 'float'},
+    'rag_min_similarity': {'owner': 'rag_engine', 'value_type': 'float'},
+    'rag_rrf_k': {'owner': 'rag_engine', 'value_type': 'integer'},
+    'ragas_judge_model': {'value_type': 'model'},
+    'rate_limit_podcast_generate_per_ip': {'owner': 'podcast_routes', 'value_type': 'string'},
+    'rate_limit_remediation_select_per_ip': {'owner': 'remediation_routes', 'value_type': 'string'},
+    'rate_limit_token_per_ip': {'value_type': 'string'},
+    'rate_limit_topics_from_url_per_ip': {'owner': 'topics_routes', 'value_type': 'string'},
+    'rate_limit_triage_per_ip': {'owner': 'triage_routes', 'value_type': 'string'},
+    'rate_limit_video_generate_per_ip': {'value_type': 'string'},
+    'research_extract_web_content': {'owner': 'research_service', 'value_type': 'boolean'},
+    'research_web_content_chars_per_source': {'owner': 'research_service', 'value_type': 'integer'},
+    'router_feedback_alpha': {'owner': 'router_outcome_feedback', 'value_type': 'float'},
+    'scheduled_publisher_poll_seconds': {'owner': 'scheduled_publisher', 'value_type': 'integer'},
+    'scheduled_tasks_probe_watch_tasks': {'owner': 'health_probes'},
+    'scheduler_alert_on_job_failure': {'owner': 'scheduler', 'value_type': 'boolean'},
+    'scheduler_circular_job_page_threshold': {'owner': 'scheduler', 'value_type': 'integer'},
+    'scheduler_job_metrics_capture_enabled': {'owner': 'scheduler', 'value_type': 'boolean'},
+    'self_consistency_enabled': {'value_type': 'boolean'},
+    'self_consistency_sample_count': {'owner': 'self_consistency_rail', 'value_type': 'integer'},
+    'self_consistency_threshold': {'owner': 'self_consistency_rail', 'value_type': 'float'},
+    'sentry_enabled': {'owner': 'sentry_integration', 'value_type': 'boolean'},
+    'seo.harvest.analyzer_enabled': {'owner': 'run_seo_opportunity_analyzer', 'value_type': 'boolean'},
+    'seo.low_ctr.max_ctr': {'owner': 'run_seo_opportunity_analyzer', 'value_type': 'float'},
+    'seo.low_ctr.min_impressions': {'owner': 'run_seo_opportunity_analyzer', 'value_type': 'integer'},
+    'seo.opportunity.target_ctr': {'owner': 'run_seo_opportunity_analyzer', 'value_type': 'float'},
+    'seo.push_candidate.min_impressions': {'owner': 'run_seo_opportunity_analyzer', 'value_type': 'integer'},
+    'seo.push_candidate.position_max': {'owner': 'run_seo_opportunity_analyzer', 'value_type': 'integer'},
+    'seo.push_candidate.position_min': {'owner': 'run_seo_opportunity_analyzer', 'value_type': 'integer'},
+    'seo.query_ingestion.enabled': {'owner': 'gsc_query_gap', 'value_type': 'boolean'},
+    'seo.refresh.enabled': {'owner': 'enqueue_seo_refreshes', 'value_type': 'boolean'},
+    'seo.refresh.gate_max_parked_days': {'owner': 'expire_stale_seo_refresh_gates', 'value_type': 'integer'},
+    'seo.refresh.max_per_run': {'owner': 'enqueue_seo_refreshes', 'value_type': 'integer'},
+    'seo.refresh.min_impressions': {'owner': 'enqueue_seo_refreshes', 'value_type': 'integer'},
+    'seo.refresh.outcome_measure_after_days': {'owner': 'measure_seo_refresh_outcomes', 'value_type': 'integer'},
+    'seo.refresh.scope': {'value_type': 'string'},
+    'seo.striking_distance.min_impressions': {'owner': 'run_seo_opportunity_analyzer', 'value_type': 'integer'},
+    'seo.striking_distance.position_max': {'owner': 'run_seo_opportunity_analyzer', 'value_type': 'integer'},
+    'seo.striking_distance.position_min': {'owner': 'run_seo_opportunity_analyzer', 'value_type': 'integer'},
+    'settings_read_telemetry_enabled': {'owner': 'flush_settings_read_telemetry', 'value_type': 'boolean'},
+    'settings_read_telemetry_min_restamp_seconds': {'owner': 'flush_settings_read_telemetry', 'value_type': 'integer'},
+    'settings_zero_reader_grace_days': {'owner': 'probe_zero_reader_settings', 'value_type': 'integer'},
+    'settings_zero_reader_max_report': {'owner': 'probe_zero_reader_settings', 'value_type': 'integer'},
+    'settings_zero_reader_probe_enabled': {'owner': 'probe_zero_reader_settings', 'value_type': 'boolean'},
+    'shared_http_client_max_connections': {'value_type': 'integer'},
+    'shared_http_client_max_keepalive': {'value_type': 'integer'},
+    'shared_http_client_timeout_seconds': {'value_type': 'float'},
+    'smtp_host': {'owner': 'newsletter_service'},
+    'smtp_port': {'owner': 'newsletter_service', 'value_type': 'integer'},
+    'smtp_use_tls': {'owner': 'newsletter_service', 'value_type': 'boolean'},
+    'social_draft_backfill_lookback_days': {'owner': 'backfill_missing_social_drafts', 'value_type': 'integer'},
+    'social_draft_max_retries': {'owner': 'retry_failed_social_drafts', 'value_type': 'integer'},
+    'social_draft_platforms': {'owner': 'social_generate_drafts'},
+    'social_drafts_enabled': {'value_type': 'boolean'},
+    'social_reddit_subreddits': {'owner': 'social_generate_drafts'},
+    'social_x_made_with_ai': {'owner': 'social_drafts', 'value_type': 'boolean'},
+    'stable_audio_open_server_url': {'owner': 'stable_audio_open'},
+    'storage_image_custom_domain': {'owner': 'r2_upload_service'},
+    'storage_image_max_height': {'owner': 'r2_upload_service', 'value_type': 'integer'},
+    'storage_image_max_width': {'owner': 'r2_upload_service', 'value_type': 'integer'},
+    'tap_chunk_max_chars': {'owner': 'runner', 'value_type': 'integer'},
+    'tap_dedup_batch_size': {'owner': 'runner', 'value_type': 'integer'},
+    'tap_run_timeout_seconds': {'owner': 'runner', 'value_type': 'integer'},
+    'template_runner_progress_streaming': {'owner': 'template_runner', 'value_type': 'boolean'},
+    'title_junk_regen_max_retries': {'owner': 'title_generation', 'value_type': 'integer'},
+    'title_max_length': {'owner': 'title_generation', 'value_type': 'integer'},
+    'title_originality_cache_ttl_hours': {'owner': 'title_originality_external', 'value_type': 'integer'},
+    'title_originality_external_check_enabled': {'owner': 'title_originality_external', 'value_type': 'boolean'},
+    'title_originality_external_penalty': {'owner': 'title_originality_external', 'value_type': 'integer'},
+    'topic_batch_reaper_enabled': {'owner': 'reap_stale_topic_batches', 'value_type': 'boolean'},
+    'topic_batch_stuck_hours': {'owner': 'reap_stale_topic_batches', 'value_type': 'integer'},
+    'topic_dedup_device': {'owner': 'topic_dedup_semantic', 'value_type': 'string'},
+    'topic_dedup_engine': {'owner': 'topic_dedup_semantic', 'value_type': 'string'},
+    'topic_dedup_existing_threshold': {'owner': 'topic_dedup', 'value_type': 'float'},
+    'topic_dedup_existing_threshold_content': {'owner': 'topic_dedup_content', 'value_type': 'float'},
+    'topic_dedup_intra_batch_threshold': {'owner': 'topic_dedup', 'value_type': 'float'},
+    'topic_discovery_length_distribution': {'owner': 'topic_length'},
+    'topic_recent_coverage_enabled': {'owner': 'topic_recent_coverage', 'value_type': 'boolean'},
+    'topic_recent_coverage_lookback_days': {'owner': 'topic_recent_coverage', 'value_type': 'integer'},
+    'topic_recent_coverage_threshold': {'owner': 'topic_recent_coverage', 'value_type': 'float'},
+    'topic_sanity_min_alpha_words': {'owner': 'topic_sanity', 'value_type': 'integer'},
+    'topic_source_excluded_domains': {'owner': 'topic_self_reference'},
+    'trace_recent_limit': {'owner': 'trace_routes', 'value_type': 'integer'},
+    'tts_acronym_replacements': {'owner': 'podcast_service', 'value_type': 'json'},
+    'tts_domain_tld_pronunciations': {'owner': 'podcast_service', 'value_type': 'json'},
+    'tts_model_name_families': {'owner': 'podcast_service', 'value_type': 'csv'},
+    'tts_pronunciations': {'owner': 'podcast_service', 'value_type': 'json'},
+    'tts_voice_pool': {'owner': 'podcast_service'},
+    'tts_voice_rotation_enabled': {'owner': 'podcast_service', 'value_type': 'boolean'},
+    'unlinked_attribution_enabled': {'owner': 'qa_unlinked_attribution', 'value_type': 'boolean'},
+    'unlinked_attribution_penalty_per': {'owner': 'qa_unlinked_attribution', 'value_type': 'integer'},
+    'unlinked_attribution_score_floor': {'owner': 'qa_unlinked_attribution', 'value_type': 'integer'},
+    'url_scraper_max_content_chars': {'owner': 'url_scraper', 'value_type': 'integer'},
+    'url_scraper_timeout_seconds': {'owner': 'url_scraper', 'value_type': 'integer'},
+    'use_ollama': {'owner': 'ai_content_generator', 'value_type': 'boolean'},
+    'video_feed_name': {'owner': 'video_routes'},
+    'video_hero_unload_image_gen': {'owner': 'shot_list_renderer', 'value_type': 'boolean'},
+    'video_hero_unload_settle_seconds': {'owner': 'shot_list_renderer', 'value_type': 'integer'},
+    'video_negative_prompt': {'owner': 'wan2_1', 'value_type': 'string'},
+    'voice_agent_brain': {'value_type': 'string'},
+    'voice_agent_brain_mode': {'owner': 'voice_agent_livekit', 'value_type': 'string'},
+    'voice_agent_default_identity': {'owner': 'voice_routes', 'value_type': 'string'},
+    'voice_agent_identity': {'owner': 'voice_agent_livekit', 'value_type': 'string'},
+    'voice_agent_livekit_enabled': {'owner': 'voice_agent_livekit', 'value_type': 'boolean'},
+    'voice_agent_livekit_url': {'owner': 'voice_pipecat', 'value_type': 'url'},
+    'voice_agent_llm_model': {'owner': 'voice_agent', 'value_type': 'model'},
+    'voice_agent_ollama_url': {'owner': 'voice_agent', 'value_type': 'url'},
+    'voice_agent_public_livekit_url': {'owner': 'voice_routes'},
+    'voice_agent_recall_k': {'value_type': 'integer'},
+    'voice_agent_recall_min_similarity': {'value_type': 'float'},
+    'voice_agent_room_name': {'value_type': 'string'},
+    'voice_agent_system_prompt': {'owner': 'voice_agent', 'value_type': 'string'},
+    'voice_agent_tts_speed': {'owner': 'voice_agent', 'value_type': 'float'},
+    'voice_agent_tts_voice': {'owner': 'voice_agent', 'value_type': 'string'},
+    'voice_agent_vad_stop_secs': {'owner': 'voice_agent', 'value_type': 'float'},
+    'voice_agent_whisper_model': {'value_type': 'model'},
+    'wan_server_url': {'owner': 'wan2_1'},
+    'warm_pinned_llm_endpoints_enabled': {'owner': 'warm_pinned_llm_endpoints', 'value_type': 'boolean'},
+    'worker_heartbeat_interval_seconds': {'owner': 'worker_service', 'value_type': 'integer'},
+    'writer_disable_thinking': {'owner': 'two_pass_writer', 'value_type': 'boolean'},
+    'writer_length_expansion_enabled': {'owner': 'two_pass_writer', 'value_type': 'boolean'},
+    'writer_min_draft_chars': {'owner': 'writer_core', 'value_type': 'integer'},
+    'writer_min_length_ratio': {'owner': 'two_pass_writer', 'value_type': 'float'},
+    'writer_min_substance_words': {'owner': 'two_pass_writer', 'value_type': 'integer'},
+    'writer_rag_context_snippet_max_chars': {'owner': 'ai_content_generator', 'value_type': 'integer'},
+    'writer_rag_research_topic_max_sources': {'owner': 'research_service', 'value_type': 'integer'},
+    'writer_rag_two_pass_research_max_sources': {'owner': 'two_pass_writer', 'value_type': 'integer'},
+    'writer_rag_two_pass_snippet_limit': {'owner': 'two_pass_writer', 'value_type': 'integer'},
+    'writer_self_review_model': {'owner': 'self_review', 'value_type': 'model'},
+    'youtube_attribution_enabled': {'owner': 'content_reconcile_citations', 'value_type': 'boolean'},
+    'youtube_oembed_timeout_seconds': {'owner': 'content_reconcile_citations', 'value_type': 'integer'},
 }
 
 
@@ -3250,3 +4205,33 @@ def keys() -> list[str]:
     DEFAULTS.keys() against the live DB to flag drift).
     """
     return sorted(DEFAULTS.keys())
+
+
+def default_int(key: str) -> int:
+    """The declared default for an int-valued key, for use as a code fallback.
+
+    Pass this to ``site_config.get_int(key, default_int(key))`` instead of
+    repeating a literal. A repeated literal is a snapshot of whatever the
+    default happened to be the day that call site was written, and it goes
+    stale silently — ``image_render_timeout_seconds`` accumulated FOUR values
+    that way (90 at four call sites, 240 at three, 300 declared here, 240 live
+    on prod), each one a fossil of a different month's default.
+
+    Deliberately NOT a blanket rule: a code fallback that differs from the
+    declared default is often correct (a fail-safe ``False``, an ``""``
+    presence-probe, a ``-1`` sentinel), and ~74 keys diverge on purpose. Use
+    this where the call site genuinely means "the normal default", not where it
+    means something else.
+
+    Raises ``KeyError`` with a pointed message when the key isn't declared —
+    that's a rename that lost its default, and it should fail loudly at import
+    of the first call rather than silently supply a zero.
+    """
+    try:
+        raw = DEFAULTS[key]
+    except KeyError:
+        raise KeyError(
+            f"{key!r} has no entry in settings_defaults.DEFAULTS — a call site "
+            "asked for its declared default. Add the key or fix the name."
+        ) from None
+    return int(raw)

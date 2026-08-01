@@ -34,10 +34,58 @@ logger = get_logger(__name__)
 
 
 def _setting_attr(setting: Any, attr: str, default: Any = None) -> Any:
-    """Safely get attribute from a setting (Pydantic model or dict)."""
+    """Safely get attribute from a setting (Pydantic model or dict).
+
+    Timestamps read through here (`created_at` / `updated_at`) are passed to
+    `SettingResponse` as-is, including `None`. Do NOT reintroduce an
+    `or datetime.now(timezone.utc)` fallback: those fields are how an operator
+    distinguishes a deliberate override from stale seed drift, and stamping the
+    current time makes every row read as "just changed".
+
+    That fallback used to fire on every single call, because the DB-layer model
+    this receives was missing the `updated_at` field entirely and Pydantic
+    dropped the real value (poindexter#954). The field is declared now, so a
+    `None` here means the column really is NULL — report it as `null`.
+
+    More generally: `default` is a fallback for a column that exists and is
+    NULL, never a stand-in for a column that does not exist. When the attribute
+    is absent from the model entirely, `default` doesn't fall back to anything —
+    it manufactures the value on 100% of responses, and nothing distinguishes
+    that from real data downstream. `created_by_id=_setting_attr(setting,
+    "created_by_id", 1)` reported a hardcoded user ID 1 as the author of every
+    setting for exactly this reason (poindexter#955). Before passing a non-None
+    `default`, confirm the attribute is one `admin_db._APP_SETTINGS_COLUMNS`
+    actually selects and the DB-layer model actually declares.
+    """
     if isinstance(setting, dict):
         return setting.get(attr, default)
     return getattr(setting, attr, default)
+
+
+def _lifecycle_metadata(setting: Any) -> dict[str, Any]:
+    """The #756 lifecycle columns, as SettingResponse kwargs (poindexter#956).
+
+    One helper rather than four kwargs repeated across the four construction
+    sites — the fabricated-authorship bug (#955) survived as long as it did
+    partly because the same wrong kwarg was copy-pasted into all four, so
+    fixing three of them would have looked done.
+
+    `owner` names the module that READS the key (`cost_guard`,
+    `multi_model_qa`), not whoever set it — it is not the authorship field
+    `created_by_id` pretended to be.
+
+    Only `deprecated` takes a non-None default, and legitimately: it is
+    `NOT NULL DEFAULT false` in the DDL, so `False` is the column's real value
+    rather than an invention. The other three are nullable columns, sparsely
+    populated, and report `null` when unset — see `_setting_attr`'s docstring
+    for why that distinction is the whole ballgame.
+    """
+    return {
+        "owner": _setting_attr(setting, "owner"),
+        "value_type": _setting_attr(setting, "value_type"),
+        "deprecated": bool(_setting_attr(setting, "deprecated", False)),
+        "superseded_by": _setting_attr(setting, "superseded_by"),
+    }
 
 
 def _effective_environment(setting: Any) -> str:
@@ -209,11 +257,10 @@ async def list_settings(
                     is_encrypted=_setting_attr(setting, "is_encrypted", False),
                     is_read_only=_setting_attr(setting, "is_read_only", False),
                     tags=_setting_attr(setting, "tags", []),
-                    created_at=_setting_attr(setting, "created_at") or datetime.now(timezone.utc),
-                    updated_at=_setting_attr(setting, "updated_at") or datetime.now(timezone.utc),
-                    created_by_id=_setting_attr(setting, "created_by_id", 1),
-                    updated_by_id=_setting_attr(setting, "updated_by_id"),
+                    created_at=_setting_attr(setting, "created_at"),
+                    updated_at=_setting_attr(setting, "updated_at"),
                     value_preview=value_preview,
+                    **_lifecycle_metadata(setting),
                 )
             )
 
@@ -260,11 +307,10 @@ async def get_setting(
             is_encrypted=_setting_attr(setting, "is_encrypted", False),
             is_read_only=_setting_attr(setting, "is_read_only", False),
             tags=_setting_attr(setting, "tags", []),
-            created_at=_setting_attr(setting, "created_at") or datetime.now(timezone.utc),
-            updated_at=_setting_attr(setting, "updated_at") or datetime.now(timezone.utc),
-            created_by_id=_setting_attr(setting, "created_by_id", 1),
-            updated_by_id=_setting_attr(setting, "updated_by_id"),
+            created_at=_setting_attr(setting, "created_at"),
+            updated_at=_setting_attr(setting, "updated_at"),
             value_preview=(_setting_attr(setting, "value", "") or "")[:50],
+            **_lifecycle_metadata(setting),
         )
     except HTTPException:
         raise
@@ -346,11 +392,10 @@ async def create_setting(
             is_encrypted=False,
             is_read_only=False,
             tags=setting_data.tags or [],
-            created_at=_setting_attr(created_setting, "created_at") or datetime.now(timezone.utc),
-            updated_at=_setting_attr(created_setting, "updated_at") or datetime.now(timezone.utc),
-            created_by_id=1,
-            updated_by_id=None,
+            created_at=_setting_attr(created_setting, "created_at"),
+            updated_at=_setting_attr(created_setting, "updated_at"),
             value_preview=(_setting_attr(created_setting, "value", "") or "")[:50],
+            **_lifecycle_metadata(created_setting),
         )
     except HTTPException:
         raise
@@ -436,11 +481,10 @@ async def update_setting(
             is_encrypted=_setting_attr(updated, "is_encrypted", False),
             is_read_only=_setting_attr(updated, "is_read_only", False),
             tags=_setting_attr(updated, "tags", []),
-            created_at=_setting_attr(updated, "created_at") or datetime.now(timezone.utc),
-            updated_at=_setting_attr(updated, "updated_at") or datetime.now(timezone.utc),
-            created_by_id=_setting_attr(updated, "created_by_id", 1),
-            updated_by_id=1,
+            created_at=_setting_attr(updated, "created_at"),
+            updated_at=_setting_attr(updated, "updated_at"),
             value_preview=(_setting_attr(updated, "value", "") or "")[:50],
+            **_lifecycle_metadata(updated),
         )
     except HTTPException:
         raise

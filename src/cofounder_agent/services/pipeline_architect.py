@@ -373,6 +373,11 @@ async def compose(
             site_config=_sc,
             pool=pool,
             timeout_setting="pipeline_architect_timeout_seconds",
+            # Structured JSON output: the reasoning channel off keeps a
+            # thinking model (glm-4.7, qwen3) from burning its budget on
+            # <think> prose that poisons the {…} extraction below — the
+            # first live chat plan turn failed exactly this way.
+            think=False,
         )
         last_raw = raw
         spec, parse_errors = _parse_json_spec(raw)
@@ -418,6 +423,16 @@ def _parse_json_spec(raw: str) -> tuple[dict[str, Any], list[str]]:
     if not raw:
         return {}, ["empty response from model"]
 
+    # Reasoning models (glm-4.7, qwen3, deepseek-r1) wrap deliberation in
+    # <think> blocks whose prose can contain stray braces — a `{` inside
+    # the think block anchors the outermost-{...} scan below on garbage
+    # (live failure: `invalid JSON … char 1` on the first chat plan turn).
+    # compose() requests think=False, but the strip stays as defense in
+    # depth for providers that ignore the field.
+    from services.llm_providers.thinking_models import strip_think_blocks
+
+    raw = strip_think_blocks(raw)
+
     # Strip markdown fences if present (poindexter#643 — canonical shared
     # helper; the outermost-{...} scan below is robust to a fence tagged
     # something other than json/jsonc/json5 that the helper declines to
@@ -436,11 +451,67 @@ def _parse_json_spec(raw: str) -> tuple[dict[str, Any], list[str]]:
     try:
         spec = json.loads(payload)
     except json.JSONDecodeError as exc:
-        return {}, [f"invalid JSON: {exc}"]
+        # The outermost slice can still be poisoned by prose braces around
+        # the real object (an unclosed think block, chatter before the
+        # spec). Fall back to the balanced {...} candidates; the largest
+        # one that parses to a dict wins (the spec dwarfs any prose-borne
+        # fragment like a sketched node).
+        spec = _largest_balanced_json_object(raw)
+        if spec is None:
+            return {}, [f"invalid JSON: {exc}"]
 
     if not isinstance(spec, dict):
         return {}, [f"top-level value is not an object (got {type(spec).__name__})"]
     return spec, []
+
+
+def _largest_balanced_json_object(raw: str) -> dict[str, Any] | None:
+    """Scan for the largest balanced ``{...}`` span that parses to a dict.
+
+    Depth-counts braces outside string literals from each opening ``{``.
+    Largest-wins because prose can carry small valid fragments (a model
+    sketching one node mid-deliberation) while the real spec spans KBs.
+    Bounded by the response length, so the worst case stays trivial.
+    """
+    best: dict[str, Any] | None = None
+    best_len = 0
+    i, n = 0, len(raw)
+    while i < n:
+        if raw[i] != "{":
+            i += 1
+            continue
+        depth, j, in_str, esc = 0, i, False, False
+        while j < n:
+            ch = raw[j]
+            if in_str:
+                if esc:
+                    esc = False
+                elif ch == "\\":
+                    esc = True
+                elif ch == '"':
+                    in_str = False
+            elif ch == '"':
+                in_str = True
+            elif ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    break
+            j += 1
+        if depth == 0 and j > i:
+            span = raw[i : j + 1]
+            if len(span) > best_len:
+                try:
+                    candidate = json.loads(span)
+                except json.JSONDecodeError:
+                    candidate = None
+                if isinstance(candidate, dict):
+                    best, best_len = candidate, len(span)
+            i = j + 1
+        else:
+            i += 1
+    return best
 
 
 def _validate_spec(
@@ -1222,19 +1293,43 @@ def _wrap_atom(
             atom_metrics: dict[str, Any] = (
                 dict(_raw_metrics) if isinstance(_raw_metrics, dict) else {}
             )
+            # Reserved ``_atom_outcome`` (RCA 2026-07-31) — a stage.* virtual
+            # atom whose wrapped stage failed non-fatally returns {} without
+            # raising, which is byte-identical to a clean no-op. When the
+            # runner sets this key we honour its verdict instead of assuming
+            # success, so atom_runs stops recording swallowed failures as ok.
+            # Popped alongside _atom_metrics and BEFORE output_keys so the
+            # digests stay identical for atoms that never set it.
+            _raw_outcome = out.pop("_atom_outcome", None)
+            outcome = _raw_outcome if isinstance(_raw_outcome, dict) else {}
+            node_ok = bool(outcome.get("ok", True))
             halted = bool(out.get("_halt"))
             _node_duration.labels(
-                node=atom_name, outcome="halted" if halted else "ok",
+                node=atom_name,
+                outcome=(
+                    "halted" if halted else ("ok" if node_ok else "error")
+                ),
             ).observe(elapsed_ms / 1000.0)
             output_keys = sorted(str(k) for k in out.keys())
+            if halted:
+                _event_name = "template.node_halted"
+            elif node_ok:
+                _event_name = "template.node_completed"
+            else:
+                _event_name = "template.node_failed"
             await _safe_on_event(
                 on_event,
-                "template.node_halted" if halted else "template.node_completed",
+                _event_name,
                 _progress_payload(
                     task_id,
                     extra={
                         "elapsed_ms": elapsed_ms,
                         **({"reason": str(out.get("_halt_reason") or "")} if halted else {}),
+                        **(
+                            {"reason": str(outcome.get("detail") or "stage failed")}
+                            if not (halted or node_ok)
+                            else {}
+                        ),
                     },
                 ),
             )
@@ -1242,8 +1337,12 @@ def _wrap_atom(
                 await _emit_record(
                     record_sink,
                     TemplateRunRecord(
-                        name=atom_name, ok=True,
-                        detail=f"{len(str(out.get('content','') or ''))} chars",
+                        name=atom_name, ok=node_ok,
+                        detail=(
+                            f"{len(str(out.get('content','') or ''))} chars"
+                            if node_ok
+                            else str(outcome.get("detail") or "stage failed")
+                        ),
                         elapsed_ms=elapsed_ms,
                         node_id=node_id,
                         metrics={

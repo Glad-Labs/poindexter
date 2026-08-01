@@ -203,3 +203,101 @@ def test_edit_body_editor_mode_no_change_skips_post(runner):
     assert result.exit_code == 0, result.output
     assert "(no changes)" in result.output
     client.post.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# help-text accuracy — the image commands used to claim "drafts only", which is
+# wrong for --which featured: PostEditService syncs posts.featured_image_url and
+# rebuilds the static export for published tasks, and no route or service gates
+# on pipeline_tasks.status. Operators read --help to decide whether a command is
+# safe to point at a live post, so these facts are part of the contract.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("command", ["replace-image", "regen-image", "remove-image"])
+def test_image_command_help_documents_published_featured_support(runner, command):
+    """--help must say featured reaches published posts, and not claim drafts-only."""
+    result = runner.invoke(tasks_group, [command, "--help"])
+    assert result.exit_code == 0, result.output
+    help_text = result.output.lower()
+    assert "published" in help_text, f"{command} --help hides published-post support"
+    assert "drafts only" not in help_text, (
+        f"{command} --help still claims 'drafts only' — untrue for --which featured"
+    )
+
+
+@pytest.mark.parametrize("command", ["replace-image", "regen-image", "remove-image"])
+def test_image_command_help_documents_isr_and_timeout_caveats(runner, command):
+    """The two ways the published path surprises an operator must be in --help.
+
+    The rebuild does not call trigger_isr_revalidate and posts/[slug] has no
+    time-based revalidate, so the live page serves the old image until the cache
+    tag is busted; and the rebuild can outlast the client timeout after the DB
+    writes have already committed, so a ReadTimeout is a slow success.
+    """
+    result = runner.invoke(tasks_group, [command, "--help"])
+    assert result.exit_code == 0, result.output
+    help_text = result.output.lower()
+    assert "isr" in help_text, f"{command} --help omits the ISR cache caveat"
+    assert "timeout" in help_text, f"{command} --help omits the slow-rebuild timeout caveat"
+
+
+# ---------------------------------------------------------------------------
+# client-timeout wiring — _post_edit falls back to a hardcoded 30s unless the
+# call site names a timeout_key. replace-image / remove-image named none, but
+# --which featured on a published post runs export_full_rebuild inline, which
+# re-uploads every published post's JSON (measured 43.4s at 164 posts). So a
+# committed edit surfaced to the operator as a ReadTimeout. The key each
+# command reads is part of the operator contract — app_settings can only tune
+# a wait that the command actually looks up.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("argv", "expected_key"),
+    [
+        (["replace-image", "abc123", "--which", "featured", "--url", "https://cdn/x.png"],
+         "post_edit_image_timeout_s"),
+        (["remove-image", "abc123", "--which", "featured"],
+         "post_edit_image_timeout_s"),
+        (["regen-image", "abc123", "--which", "featured", "--prompt", "p"],
+         "post_edit_regen_image_timeout_s"),
+        (["add-image", "abc123", "--section", "Intro"],
+         "post_edit_regen_image_timeout_s"),
+        (["rebuild-images", "abc123"],
+         "post_edit_rebuild_images_timeout_s"),
+        # edit-body writes pipeline_versions.content only — it never triggers a
+        # static rebuild, so the default wait is correct and needs no setting.
+        (["edit-body", "abc123", "--find", "x", "--replace", "y"], None),
+    ],
+    ids=["replace", "remove", "regen", "add", "rebuild", "edit-body"],
+)
+def test_edit_commands_read_their_timeout_from_app_settings(runner, argv, expected_key):
+    seen: dict = {}
+
+    def _capture(path, payload, timeout_key=None):
+        seen["timeout_key"] = timeout_key
+        return {"ok": True, "detail": "d", "task_id": "t1"}
+
+    with patch("poindexter.cli.tasks._post_edit", _capture):
+        result = runner.invoke(tasks_group, argv)
+    assert result.exit_code == 0, result.output
+    assert seen["timeout_key"] == expected_key, (
+        f"{argv[0]} reads {seen['timeout_key']!r}; expected {expected_key!r} "
+        "— a missing key silently pins the CLI to the hardcoded 30s fallback"
+    )
+
+
+@pytest.mark.parametrize("command", ["edit-body", "add-image"])
+def test_body_command_help_explains_drafts_only_is_unguarded(runner, command):
+    """Body/inline edits really are draft-scoped — but by write target, not by a
+    status check, so --help must say they silently no-op on a published post."""
+    result = runner.invoke(tasks_group, [command, "--help"])
+    assert result.exit_code == 0, result.output
+    help_text = result.output.lower()
+    assert "pipeline_versions.content" in help_text, (
+        f"{command} --help should name the write target that makes it draft-scoped"
+    )
+    assert "published" in help_text, (
+        f"{command} --help should say what happens against a published post"
+    )

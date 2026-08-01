@@ -82,8 +82,18 @@ class TestFindingDetails:
 
 
 class TestEventSchemasRegistry:
-    def test_registers_exactly_the_two_load_bearing_types(self):
-        assert set(EVENT_SCHEMAS.keys()) == {"qa_pass_completed", "finding"}
+    def test_registers_exactly_the_load_bearing_types(self):
+        # Opportunistic additions only (poindexter#758): each entry here is a
+        # dashboard-load-bearing shape. The chat_* types power the Cofounder
+        # panels (poindexter#947 tool calls; #949 turns + approval denies).
+        assert set(EVENT_SCHEMAS.keys()) == {
+            "qa_pass_completed",
+            "finding",
+            "chat_tool_call",
+            "chat_turn_completed",
+            "chat_approval_resolved",
+            "chat_plan_run",
+        }
 
 
 class TestValidateEventDetails:

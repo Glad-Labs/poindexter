@@ -76,9 +76,87 @@ class FindingDetails(BaseModel):
     extra: dict[str, Any] | None = None
 
 
+class ChatToolCallDetails(BaseModel):
+    """Powers the Cofounder chat panels (``chat_tool_call`` rows).
+
+    Single producer: ``services/chat_agent.py`` — one row per tool
+    execution in a chat turn, the reviewable trail of what the agent
+    DID (poindexter#947). ``args_digest`` is a truncated JSON preview,
+    never the full arguments (they may embed operator text).
+    """
+
+    model_config = ConfigDict(extra="allow")
+
+    schema_version: int = 1
+    conversation_id: str
+    message_id: str | None = None
+    tool: str
+    tier: str
+    ok: bool
+    duration_ms: int = 0
+    args_digest: str = ""
+    error: str | None = None
+
+
+class ChatTurnCompletedDetails(BaseModel):
+    """Turn-level outcome rows (Cofounder chat panels — poindexter#949).
+
+    Single producer: ``services/chat_agent.py`` (one row per finalized
+    turn, written in the loop's ``finally``).
+    """
+
+    model_config = ConfigDict(extra="allow")
+
+    schema_version: int = 1
+    conversation_id: str
+    message_id: str | None = None
+    turn_status: str
+    model: str = ""
+    tool_calls: int = 0
+    tool_errors: int = 0
+    approvals_queued: int = 0
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    cost_usd: float = 0.0
+    duration_ms: int = 0
+
+
+class ChatApprovalResolvedDetails(BaseModel):
+    """Approval-card resolutions (poindexter#949 — the deny count feeds the
+    Cofounder Grafana row). Single producer: ``services/chat_approvals.py``.
+    """
+
+    model_config = ConfigDict(extra="allow")
+
+    schema_version: int = 1
+    approval_id: str
+    conversation_id: str
+    tool: str
+    approved: bool
+    executed_ok: bool | None = None
+
+
+class ChatPlanRunDetails(BaseModel):
+    """Architect plan-card runs (poindexter#950 — the Cofounder panel's
+    plans-run count). Single producer: ``services/chat_plans.py``.
+    """
+
+    model_config = ConfigDict(extra="allow")
+
+    schema_version: int = 1
+    plan_id: str
+    conversation_id: str
+    template_slug: str
+    task_id: str
+
+
 EVENT_SCHEMAS: dict[str, type[BaseModel]] = {
     "qa_pass_completed": QaPassCompletedDetails,
     "finding": FindingDetails,
+    "chat_tool_call": ChatToolCallDetails,
+    "chat_turn_completed": ChatTurnCompletedDetails,
+    "chat_approval_resolved": ChatApprovalResolvedDetails,
+    "chat_plan_run": ChatPlanRunDetails,
 }
 
 

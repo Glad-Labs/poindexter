@@ -20,6 +20,21 @@ from services.video_renderers.shot_list_renderer import (
 )
 
 
+@pytest.fixture(autouse=True)
+def _neutralize_wan_unload():
+    """Every _render_pass now fires a best-effort wan hard-unload before its
+    still phase (`_clear_wan_for_stills`, poindexter#966 between-lanes half).
+    Left unpatched, each render-path test would attempt a REAL HTTP POST to
+    the wan-server URL — absorbed by the best-effort except, so tests stay
+    green but non-hermetic (the known silent-test-network-hazard shape, and
+    non-deterministic on the real-network CI runner). Tests asserting the
+    unload re-patch locally; the innermost patch wins."""
+    from unittest.mock import AsyncMock as _AsyncMock
+
+    with patch("services.gpu_scheduler.gpu._unload_wan", _AsyncMock()):
+        yield
+
+
 def _build_shot_list(shots: list[Shot]) -> VideoShotList:
     """Convenience: wrap shots in a valid VideoShotList."""
     total = sum(s.duration_s for s in shots)
@@ -1574,7 +1589,33 @@ class TestRenderCheckLoop:
             timeline.append(("score", shot.idx))
             return ShotQAResult(score=90.0, reason="great")
 
+        # poindexter#966: heroes route through the split still/animate helpers,
+        # not _render_one_shot — record both halves as "render" so the
+        # anti-thrash invariant (every render precedes every score) keeps
+        # covering the whole two-phase pass.
+        async def _fake_hero_still(shot, **kwargs):
+            timeline.append(("render", shot.idx))
+            still = str(tmp_path / f"shot_{shot.idx:02d}.png")
+            with open(still, "wb") as fh:
+                fh.write(b"png")
+            return ShotRenderResult(
+                idx=shot.idx, source=shot.source, success=True,
+                clip_path=still, duration_s=shot.duration_s,
+            )
+
+        async def _fake_animate(shot, *, still_path, **kwargs):
+            timeline.append(("render", shot.idx))
+            clip = str(tmp_path / f"shot_{shot.idx:02d}.mp4")
+            with open(clip, "wb") as fh:
+                fh.write(b"mp4")
+            return ShotRenderResult(
+                idx=shot.idx, source=shot.source, success=True,
+                clip_path=clip, duration_s=shot.duration_s,
+            )
+
         with patch.object(mod, "_render_one_shot", _fake_render), \
+             patch.object(mod, "_render_hero_still", _fake_hero_still), \
+             patch.object(mod, "_animate_hero", _fake_animate), \
              patch.object(mod, "score_shot_frame", _fake_score), \
              patch("services.media_compositors.ffmpeg_local.FFmpegLocalCompositor",
                    self._mock_compositor()):
@@ -1586,7 +1627,8 @@ class TestRenderCheckLoop:
 
         assert result.success is True
         # All three passed (90 ≥ 60) → each scored exactly once, no repair.
-        assert [k for k, _ in timeline].count("render") == 3
+        # 4 render events: idx0 + idx2 stills, and the hero's still + animate.
+        assert [k for k, _ in timeline].count("render") == 4
         assert [k for k, _ in timeline].count("score") == 3
         render_positions = [i for i, (k, _) in enumerate(timeline) if k == "render"]
         score_positions = [i for i, (k, _) in enumerate(timeline) if k == "score"]
@@ -1731,6 +1773,188 @@ class TestRenderBrandCard:
         # above the ~11px bitmap floor that would prove the size was ignored.
         assert large_h > small_h * 2
         assert large_h > 40
+
+
+class TestRenderPassHeroOrdering:
+    """poindexter#966: the render pass is two VRAM-coherent phases — every
+    image-gen call (non-hero shots AND hero init stills) completes before ANY
+    wan animation, so the hero path's image-gen hard-unload can no longer
+    poison the rest of the pass (e68e4fe8 substituted the identical 4 shots
+    on two consecutive renders because a mid-list hero evicted image-gen)."""
+
+    def _mixed_shots(self):
+        return [
+            Shot(idx=0, duration_s=5.0, intent="open", source="image_gen",
+                 prompt="abstract gradient one", narration_offset_s=0.0),
+            Shot(idx=1, duration_s=5.0, intent="hero a", source="generative",
+                 prompt="hero subject one", motion="slow push-in",
+                 narration_offset_s=5.0),
+            Shot(idx=2, duration_s=5.0, intent="mid", source="image_kenburns",
+                 prompt="abstract gradient two", kenburns_zoom=(1.0, 1.1),
+                 narration_offset_s=10.0),
+            Shot(idx=3, duration_s=5.0, intent="hero b", source="generative",
+                 prompt="hero subject two", motion="gentle parallax",
+                 narration_offset_s=15.0),
+            Shot(idx=4, duration_s=5.0, intent="close", source="holdover",
+                 narration_offset_s=20.0),
+        ]
+
+    @pytest.mark.asyncio
+    async def test_all_stills_render_before_any_wan_animation(self, tmp_path):
+        from services.video_renderers import shot_list_renderer as slr
+
+        calls: list[str] = []
+
+        async def fake_still(*, prompt, output_path, **kwargs):
+            calls.append(f"image_gen:{prompt}")
+            with open(output_path, "wb") as fh:
+                fh.write(b"png")
+            return True
+
+        async def fake_clip(*, prompt, output_path, image_path, **kwargs):
+            calls.append(f"wan:{image_path}")
+            with open(output_path, "wb") as fh:
+                fh.write(b"mp4")
+            return True, ""
+
+        render_kwargs = dict(
+            work_dir=tmp_path, image_gen_url="http://image-gen:9836",
+            site_config=None, http_client_factory=None, pexels_key="",
+            orientation="landscape", post_id="p-order",
+        )
+        with patch.object(slr, "_render_image_gen_image", fake_still), \
+             patch.object(slr, "_render_generative_clip", fake_clip):
+            states = await slr._render_pass(
+                self._mixed_shots(), render_kwargs=render_kwargs,
+            )
+
+        # Phase property: every image-gen call precedes every wan call.
+        first_wan = next(i for i, c in enumerate(calls) if c.startswith("wan:"))
+        assert all(not c.startswith("image_gen:") for c in calls[first_wan:]), calls
+        # 4 image-gen renders (idx 0 + idx 2 stills, idx 1 + idx 3 hero
+        # init stills — idx 4 is a holdover) then 2 wan animations.
+        assert sum(c.startswith("image_gen:") for c in calls) == 4
+        assert sum(c.startswith("wan:") for c in calls) == 2
+
+        # Results keyed to the right shots: heroes end as .mp4 clips.
+        by_idx = {st.shot.idx: st for st in states}
+        assert by_idx[1].result.success and by_idx[1].result.clip_path.endswith(".mp4")
+        assert by_idx[3].result.success and by_idx[3].result.clip_path.endswith(".mp4")
+        # The trailing holdover re-pointed from the hero's interim still to
+        # the finished clip (pre-split semantics preserved).
+        assert by_idx[4].is_reused
+        assert by_idx[4].result.clip_path == by_idx[3].result.clip_path
+
+    @pytest.mark.asyncio
+    async def test_failed_hero_animation_falls_back_to_its_still(self, tmp_path):
+        from services.video_renderers import shot_list_renderer as slr
+
+        async def fake_still(*, prompt, output_path, **kwargs):
+            with open(output_path, "wb") as fh:
+                fh.write(b"png")
+            return True
+
+        async def fake_clip(*, prompt, output_path, image_path, **kwargs):
+            return False, "wan OOM"
+
+        render_kwargs = dict(
+            work_dir=tmp_path, image_gen_url="http://image-gen:9836",
+            site_config=None, http_client_factory=None, pexels_key="",
+            orientation="landscape", post_id="p-fb",
+        )
+        shots = [s for s in self._mixed_shots() if s.idx in (0, 1)]
+        with patch.object(slr, "_render_image_gen_image", fake_still), \
+             patch.object(slr, "_render_generative_clip", fake_clip), \
+             patch.object(slr, "_emit_hero_fallback_finding") as fb:
+            states = await slr._render_pass(shots, render_kwargs=render_kwargs)
+
+        hero = next(st for st in states if st.shot.idx == 1)
+        assert hero.result.success
+        assert hero.result.clip_path.endswith(".png")  # Ken-Burns still fallback
+        fb.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_render_pass_clears_wan_before_stills(self, tmp_path):
+        """Between-lanes half of poindexter#966: the prior lane's hero phase
+        leaves wan resident, so the pass hard-unloads wan before its still
+        phase whenever the list has image-gen-family work (1d10e119's long
+        rendered clean while its short substituted 5/8 against resident wan)."""
+        from services.gpu_scheduler import gpu as real_gpu
+        from services.video_renderers import shot_list_renderer as slr
+
+        async def fake_still(*, prompt, output_path, **kwargs):
+            with open(output_path, "wb") as fh:
+                fh.write(b"png")
+            return True
+
+        wan_unload = AsyncMock()
+        render_kwargs = dict(
+            work_dir=tmp_path, image_gen_url="http://image-gen:9836",
+            site_config=None, http_client_factory=None, pexels_key="",
+            orientation="landscape", post_id="p-wanclear",
+        )
+        shots = [s for s in self._mixed_shots() if s.idx == 0]  # image_gen only
+        with patch.object(slr, "_render_image_gen_image", fake_still), \
+             patch.object(real_gpu, "_unload_wan", wan_unload):
+            await slr._render_pass(shots, render_kwargs=render_kwargs)
+
+        wan_unload.assert_awaited_once_with(hard=True)
+
+    @pytest.mark.asyncio
+    async def test_render_pass_skips_wan_clear_without_image_gen_work(self, tmp_path):
+        """An all-pexels/holdover list needs no image-gen, so evicting wan
+        would be a pointless cold-reload tax on the next hero."""
+        from services.gpu_scheduler import gpu as real_gpu
+        from services.video_renderers import shot_list_renderer as slr
+
+        wan_unload = AsyncMock()
+        render_kwargs = dict(
+            work_dir=tmp_path, image_gen_url="http://image-gen:9836",
+            site_config=None, http_client_factory=None, pexels_key="",
+            orientation="landscape", post_id="p-nowan",
+        )
+        shots = [
+            Shot(idx=0, duration_s=5.0, intent="open", source="pexels",
+                 query="server room", narration_offset_s=0.0),
+        ]
+
+        async def fake_pexels_video(**kwargs):
+            return False
+
+        async def fake_pexels_image(*, output_path, **kwargs):
+            with open(output_path, "wb") as fh:
+                fh.write(b"jpg")
+            return True
+
+        with patch.object(slr, "_render_pexels_video", fake_pexels_video), \
+             patch.object(slr, "_render_pexels_image", fake_pexels_image), \
+             patch.object(real_gpu, "_unload_wan", wan_unload):
+            await slr._render_pass(shots, render_kwargs=render_kwargs)
+
+        wan_unload.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_failed_hero_still_reaches_backfill_ladder(self, tmp_path):
+        from services.video_renderers import shot_list_renderer as slr
+
+        async def fake_still(*, prompt, output_path, **kwargs):
+            return False
+
+        async def fake_clip(*args, **kwargs):
+            raise AssertionError("wan must not be called when the still failed")
+
+        render_kwargs = dict(
+            work_dir=tmp_path, image_gen_url="http://image-gen:9836",
+            site_config=None, http_client_factory=None, pexels_key="",
+            orientation="landscape", post_id="p-nostill",
+        )
+        shots = [s for s in self._mixed_shots() if s.idx == 1]
+        with patch.object(slr, "_render_image_gen_image", fake_still), \
+             patch.object(slr, "_render_generative_clip", fake_clip):
+            states = await slr._render_pass(shots, render_kwargs=render_kwargs)
+
+        assert states[0].result.success is False
+        assert "still render failed" in (states[0].result.error or "")
 
 
 class TestBackfillPass:
@@ -1941,10 +2165,52 @@ class TestFitSceneDurations:
         assert out == [(0, 2.0), (1, 5.0), (2, 6.0), (3, 5.0)]
 
     def test_video_longer_than_narration_is_noop(self):
+        # Without shortfall_hold_s (the pre-compression contract every legacy
+        # caller keeps) a shorter narration never triggers a re-layout.
         from services.video_renderers.shot_list_renderer import _fit_scene_durations
         durs = [5.0, 5.0, 5.0]
         out = _fit_scene_durations(durs, 8.0, max_shot_s=9.0)  # narration shorter
         assert out == [(0, 5.0), (1, 5.0), (2, 5.0)]
+
+    def test_compression_scales_down_to_narration_plus_hold(self):
+        # The 2026-07 silent-tail shape: a ~300s director plan (estimated off
+        # the podcast script) over a ~175s narration shipped ~2 minutes of
+        # silent footage. With the hold set, the fit compresses proportionally
+        # to narration + hold and preserves the director's pacing ratios.
+        from services.video_renderers.shot_list_renderer import _fit_scene_durations
+        durs = [15.0, 25.0, 30.0, 30.0, 30.0, 30.0, 30.0, 30.0, 30.0, 30.0, 20.0]  # 300s
+        out = _fit_scene_durations(
+            durs, 175.0, max_shot_s=30.0, min_shot_s=2.0, shortfall_hold_s=3.0,
+        )
+        total = sum(d for _, d in out)
+        assert abs(total - 178.0) < 0.05          # narration + hold
+        assert len(out) == len(durs)              # no shot dropped, no cycling
+        # Pacing preserved: the 15s hook stays exactly half a 30s hold.
+        assert abs(out[0][1] * 2 - out[2][1]) < 0.01
+        assert all(d >= 2.0 for _, d in out)      # floor holds
+
+    def test_compression_noop_within_hold(self):
+        # A deliberate outro beat (shortfall ≤ hold + tolerance) never churns
+        # a re-layout — the video may outlive the voice by the hold.
+        from services.video_renderers.shot_list_renderer import _fit_scene_durations
+        durs = [5.0, 5.0, 5.0]  # 15s
+        out = _fit_scene_durations(
+            durs, 12.0, max_shot_s=9.0, min_shot_s=2.0, shortfall_hold_s=3.0,
+        )  # shortfall 3.0 ≤ hold(3) + tolerance(1)
+        assert out == [(0, 5.0), (1, 5.0), (2, 5.0)]
+
+    def test_compression_respects_min_shot_floor(self):
+        # A pathological over-plan can't compress a shot into a subliminal
+        # flicker: every shot floors at min_shot_s (the total then runs
+        # modestly over the target — bounded, and strictly better than the
+        # minutes-long silent tail it replaces).
+        from services.video_renderers.shot_list_renderer import _fit_scene_durations
+        durs = [2.0, 30.0]
+        out = _fit_scene_durations(
+            durs, 3.0, max_shot_s=30.0, min_shot_s=2.0, shortfall_hold_s=0.0,
+        )
+        assert out[0][1] == 2.0                   # floored, not 0.19
+        assert all(d >= 2.0 for _, d in out)
 
     def test_proportional_rescale_spans_narration_and_preserves_pacing(self):
         from services.video_renderers.shot_list_renderer import _fit_scene_durations
@@ -1981,10 +2247,13 @@ class TestFitSceneDurations:
 
 
 class TestRenderShotListNarrationFit:
-    """Part 1 (#867): ``render_shot_list(narration_fit=True)`` lays out the
-    scenes to span the ACTUAL narration (probed via ffprobe) so the compositor
-    never clones the final frame to cover an overhang (the frozen tail). Off by
-    default, so the long lane keeps the director's durations untouched."""
+    """Part 1 (#867 + the 2026-07-31 silent-tail fix):
+    ``render_shot_list(narration_fit=True)`` lays out the scenes to span the
+    ACTUAL narration (probed via ffprobe) — stretching so the compositor never
+    clones the final frame over an overhang (the frozen tail), and, with
+    ``narration_fit_hold_s`` set, compressing so the visuals never outlive the
+    voice by minutes (the silent tail). Off by default for the legacy
+    ``video_service`` caller."""
 
     def _image_gen_shots(self, durations: list[float]) -> VideoShotList:
         # Alternate image_kenburns/image_gen (both render via the mocked
@@ -2086,8 +2355,30 @@ class TestRenderShotListNarrationFit:
         assert abs(sum(scene_durs) - 54.0) < 0.1
 
     @pytest.mark.asyncio
+    async def test_narration_fit_compresses_over_planned_scenes(self, tmp_path, monkeypatch):
+        """45s of shots over a 30s narration + 3s hold → scenes span ~33s
+        (the silent-tail fix: the visuals no longer outlive the voice)."""
+        result, scene_durs, probe_calls = await self._render_capture(
+            tmp_path,
+            monkeypatch,
+            durations=[15.0, 15.0, 15.0],
+            probe_s=30.0,
+            fit_kwargs={
+                "narration_fit": True,
+                "narration_fit_max_shot_s": 30.0,
+                "narration_fit_min_shot_s": 2.0,
+                "narration_fit_hold_s": 3.0,
+            },
+        )
+        assert result.success is True
+        assert probe_calls == 1
+        assert abs(sum(scene_durs) - 33.0) < 0.1
+
+    @pytest.mark.asyncio
     async def test_narration_fit_off_keeps_director_durations(self, tmp_path, monkeypatch):
-        """Default (long lane): scenes keep the director's 45s total; no probe."""
+        """Default (legacy video_service caller): scenes keep the director's
+        45s total; no probe. (Both media atoms opt IN since the silent-tail
+        fix — this pins the renderer's own default, not the atom wiring.)"""
         result, scene_durs, probe_calls = await self._render_capture(
             tmp_path,
             monkeypatch,

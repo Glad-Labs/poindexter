@@ -44,7 +44,13 @@ The gate alone only _prevents_ the lockup — it doesn't free anything, so with 
 
 1. **Hard image-gen unload** — `POST /unload {"hard": true}` (`scripts/image-gen-server.py`) now unloads the pipeline _and exits the process_. `torch.cuda.empty_cache()` alone does **not** return the CUDA context/reserved pool to the host under WSL2 (confirmed 2026-07-12: soft `/unload` freed 0 GB; a container restart freed ~7 GB) — only a process exit does. Docker's `restart: unless-stopped` on `poindexter-image-gen-server` brings it back; it lazy-loads on the next `/generate`. The pre-existing soft `/unload` (no body) is unchanged — the GPU scheduler's `prepare_mode('ollama'/'idle')` callers still get the old behavior.
 2. **`gpu_scheduler._unload_image_gen(hard: bool = False)`** — the scheduler's existing eviction helper gained the `hard` param; it POSTs `{"hard": true}` when set. A hard call's HTTP response commonly reads as a connection error (the process exits before uvicorn can flush the response) — that's the reclaim _working_, not a failure; logged at debug, distinct from the "server likely offline" case.
-3. **`services/jobs/dispatch_media_pipeline.py::_attempt_vram_reclaim`** — when the gate's pre-dispatch probe is unhealthy **specifically because `vram_insufficient=True`** (never for a wan/image-gen/DNS outage — restarting image-gen mid-outage is pointless), the job: evicts Ollama (`gpu._unload_ollama_models()`, ~0.3 GB) → hard-unloads image-gen (~7 GB) → sleeps `media_render_reclaim_settle_seconds` (default `8`, lets the freed VRAM show up in the next Prometheus scrape) → re-probes the gate **once**. A healthy re-probe lets the cycle dispatch immediately; still-unhealthy falls through to the pre-existing defer path unchanged. Bounded to one reclaim attempt per cycle — never a retry loop.
+3. **`services/jobs/dispatch_media_pipeline.py::_attempt_vram_reclaim`** — when the gate's pre-dispatch probe is unhealthy **specifically because `vram_insufficient=True`** (never for a wan/image-gen/DNS outage — restarting image-gen mid-outage is pointless), the job: evicts Ollama (`gpu._unload_ollama_models()`, ~0.3 GB) → hard-unloads image-gen (~7 GB) → soft-unloads chatterbox → hard-unloads wan → sleeps `media_render_reclaim_settle_seconds` (default `8`, lets the freed VRAM show up in the next Prometheus scrape) → re-probes the gate **once**. A healthy re-probe lets the cycle dispatch immediately; still-unhealthy falls through to the pre-existing defer path unchanged. Bounded to one reclaim attempt per cycle — never a retry loop.
+
+   The **wan rung** (poindexter#962, 2026-08-01) exists because wan's own idle unloader frees only the pipeline _objects_: the process keeps its multi-GB CUDA reserved pool until exit — observed **10,240 MiB still held ~6.5 h after the last render**, pinning the gate under its floor all night with no lever able to touch it. `POST /unload {"hard": true}` mirrors image-gen's contract exactly: measures `memory_reserved` (allocated is ~0 by construction after the object drop), declines with `nothing_to_reclaim` below the `WAN_HARD_UNLOAD_MIN_RESERVED_MB` floor (default 512, env — the wan-server is deliberately DB-free), else exits so Docker's `restart: unless-stopped` revives it cold. `scripts/wan-server.py` is **baked into its image** — activating a change there needs `start-stack.sh build wan-server`, not a restart.
+
+### Two-phase render order (poindexter#966, 2026-08-01)
+
+The per-clip pre-hero unload above turned out to need the render order #907 originally proposed. The render pass was sequential, so a **mid-list** hero evicted image-gen while ~24 GB of wan crowded the card — every later image-gen-family shot, and every later hero's own init still, failed deterministically into a Pexels substitute (task e68e4fe8 rendered twice, substituting the identical 4 shots both times; QA can't see it because substitutes are real footage). `_render_pass` (`shot_list_renderer.py`) now runs two VRAM-coherent phases: **still phase** — every non-hero shot plus every hero's image-gen init still, in list order, with image-gen resident throughout; **hero phase** — each pre-rendered still animated via wan (`_render_hero_still` / `_animate_hero`). The first animation's hard-unload now fires when image-gen has no work left in the pass; later heroes' unload calls no-op via the `nothing_to_reclaim` decline.
 
 This closes the ~7 GB image-gen slice of the deficit. The remaining ~8.6 GB stuck in WSL2's `vmwp`/`vmmemWSL` (stale Docker GPU retention that outlives any container restart) needs a host-side `wsl --shutdown` + Docker Desktop restart — that's the idle-only WSL reset below.
 
@@ -57,14 +63,36 @@ A hard unload costs image-gen a cold start plus a lazy model reload, and **any `
 
 **Observed 2026-07-27** (the regression these guards close): image-gen hard-unloaded every 5 minutes for 2+ hours, each exit logging `vram_used=0 MB`, each freeing nothing, each opening a cold-start window — while the re-probe kept failing and the render never ran. Every one of those exits was pure loss, paid for in downgraded article images.
 
+### The gate holds no reservation — mid-flow choreography (2026-07-29, poindexter#907)
+
+The preflight checks free VRAM **once**, before the flow starts, and nothing keeps that VRAM reserved for the minutes a render takes. So the gate can pass honestly and the render still lose the card to a concurrent consumer.
+
+Measured on the operator box, 2026-07-29:
+
+| time        | event                                                               |
+| ----------- | ------------------------------------------------------------------- |
+| 05:03:45    | gate passes — **29.4 GB free** on GPU0, render dispatches           |
+| 05:03–05:07 | **image-gen loads 25.1 GB** to illustrate the _next_ article        |
+| 05:06:36    | wan OOMs — **98 MB free**, its own process holding just **1.82 GB** |
+|             | → `hero_render_fallback`; the clip ships as a Ken-Burns still       |
+
+wan was **crowded out, not too big** — note it held only 1.82 GB of its own at the moment it failed. This is why no `media_render_min_free_vram_gb` value fixes it: the crowding happens _after_ the check, so raising the bar just admits fewer renders that fail the same way. 18 `hero_render_fallback` findings trace to this.
+
+Two fixes, matching the two defects in the issue:
+
+1. **Clear the card at the point of use.** `shot_list_renderer._clear_image_gen_for_hero` hard-unloads image-gen immediately before each wan load (`video_hero_unload_image_gen`, default on). Best-effort — a failed reclaim must not turn a _possible_ render into a _certain_ skip. Cheap to repeat: once image-gen holds nothing the server declines the exit (`nothing_to_reclaim`), so only the first call of a run actually pays.
+2. **Stop a failed load from latching.** `wan-server._ensure_pipeline_loaded` now releases the partial load (`_release_partial_load` — an OOM part-way through `.to("cuda")` used to strand ~14.9 GB with no handle) and only latches `degraded` for _persistent_ causes. An OOM is a statement about the card at that moment, not about the model, so it stays retryable instead of 503-ing every later request until a container restart.
+
 ### Settings (`settings_defaults.py`)
 
-| Key                                     | Default | Meaning                                                                                         |
-| --------------------------------------- | ------- | ----------------------------------------------------------------------------------------------- |
-| `media_render_reclaim_enabled`          | `true`  | Master switch for the reclaim-then-reprobe attempt.                                             |
-| `media_render_reclaim_settle_seconds`   | `8`     | Delay between the reclaim and the re-probe, so Prometheus has re-scraped.                       |
-| `media_render_reclaim_cooldown_minutes` | `30`    | Pause after a reclaim that left the gate unhealthy. `0` restores the old every-cycle behaviour. |
-| `image_gen_hard_unload_min_reserved_mb` | `512`   | Reserved-VRAM floor below which image-gen refuses a hard unload (nothing worth the exit).       |
+| Key                                     | Default | Meaning                                                                                                                  |
+| --------------------------------------- | ------- | ------------------------------------------------------------------------------------------------------------------------ |
+| `media_render_reclaim_enabled`          | `true`  | Master switch for the reclaim-then-reprobe attempt.                                                                      |
+| `media_render_reclaim_settle_seconds`   | `8`     | Delay between the reclaim and the re-probe, so Prometheus has re-scraped.                                                |
+| `media_render_reclaim_cooldown_minutes` | `30`    | Pause after a reclaim that left the gate unhealthy. `0` restores the old every-cycle behaviour.                          |
+| `image_gen_hard_unload_min_reserved_mb` | `512`   | Reserved-VRAM floor below which image-gen refuses a hard unload (nothing worth the exit).                                |
+| `video_hero_unload_image_gen`           | `true`  | Hard-unload image-gen immediately before each wan hero load (#907). Off = skip the cold reload on a card that fits both. |
+| `video_hero_unload_settle_seconds`      | `3`     | Pause after that unload so the CUDA context returns to the host before wan asks for it.                                  |
 
 ## Idle-only WSL/Docker reset (PR 2, host-side — build shipped, registration deferred)
 

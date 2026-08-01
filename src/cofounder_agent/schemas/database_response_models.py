@@ -455,7 +455,20 @@ class OrchestratorTrainingDataResponse(BaseModel):
 
 
 class SettingResponse(BaseModel):
-    """Application setting response model."""
+    """Application setting response model (DB layer).
+
+    NOTE: this is NOT the API-layer `schemas.settings_schemas.SettingResponse`
+    — two different models share the name. This one mirrors an `app_settings`
+    row; that one is the HTTP response body. `ModelConverter.
+    to_setting_response` builds THIS one.
+
+    `updated_at` is the live column name and must stay declared here: the model
+    defaults to Pydantic's `extra="ignore"`, so a column the model omits is
+    silently dropped rather than rejected. Omitting it is exactly how the real
+    `updated_at` used to disappear between the SELECT and the route, leaving
+    `routes/settings_routes.py` to substitute `now()` and report a fabricated
+    timestamp on every call (poindexter#954).
+    """
 
     model_config = ConfigDict(from_attributes=True)
 
@@ -466,8 +479,32 @@ class SettingResponse(BaseModel):
     display_name: str | None = Field(None, description="Display name for UI")
     description: str | None = Field(None, description="Setting description")
     is_active: bool = Field(default=True, description="Whether setting is active")
-    created_at: datetime = Field(..., description="Creation timestamp")
-    modified_at: datetime = Field(..., description="Last modification timestamp")
+    # Nullable to match the DDL: `app_settings.created_at` / `updated_at` are
+    # `timestamptz DEFAULT now()` with no NOT NULL, so a NULL row is legal.
+    # Declaring them required made such a row raise ValidationError inside
+    # `admin_db.get_setting`, which swallows it and returns None — a 404 on a
+    # setting that exists.
+    created_at: datetime | None = Field(None, description="Creation timestamp")
+    updated_at: datetime | None = Field(
+        None, description="Last update timestamp (the `app_settings.updated_at` column)"
+    )
+    # Legacy alias for `updated_at`, kept populated for back-compat: the
+    # abandoned `settings` table called the same concept `modified_at`.
+    modified_at: datetime | None = Field(
+        None, description="Legacy alias for `updated_at` (old `settings` schema)"
+    )
+    # Lifecycle metadata (#756), selected by `admin_db._APP_SETTINGS_COLUMNS`
+    # and surfaced through the API by poindexter#956. Declared here because a
+    # column this model omits is dropped silently by `extra="ignore"` — the
+    # mechanic that hid #954. `owner` names the module that READS the key
+    # (`cost_guard`, `multi_model_qa`), not whoever set it; it is NOT the
+    # authorship field the fabricated `created_by_id` pretended to be (#955).
+    owner: str | None = Field(None, description="Module/service that is the primary reader")
+    value_type: str | None = Field(None, description="Declared value type (string/boolean/…)")
+    # NOT NULL DEFAULT false in the DDL, so unlike the rest of this block a
+    # non-None default is the column's real value, never a fabrication.
+    deprecated: bool = Field(default=False, description="Key has been renamed/superseded")
+    superseded_by: str | None = Field(None, description="Replacement key, when deprecated")
 
 
 # ============================================================================

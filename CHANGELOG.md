@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+## [0.114.0](https://github.com/Glad-Labs/poindexter/compare/v0.113.0...v0.114.0) (2026-07-31)
+
+
+### Features
+
+* **gpu:** P2 group 2 — bounded GPU waits for the fail-soft media stages ([#2921](https://github.com/Glad-Labs/poindexter/issues/2921))
+* **video:** bake demo clips in a throwaway sidecar on a host timer ([#2924](https://github.com/Glad-Labs/poindexter/issues/2924))
+
+
+### Bug Fixes
+
+* **console:** stop loadAllSettings aliasing the response array ([#2919](https://github.com/Glad-Labs/poindexter/issues/2919))
+* **dependabot:** the typescript hold does not work — switch to version ranges ([#2925](https://github.com/Glad-Labs/poindexter/issues/2925))
+* **video:** bake to demo_clip_dir, and diagnose the Chromium sandbox abort ([#2922](https://github.com/Glad-Labs/poindexter/issues/2922))
+
 ## [0.113.0](https://github.com/Glad-Labs/poindexter/compare/v0.112.0...v0.113.0) (2026-07-29)
 
 
