@@ -2,6 +2,65 @@
 
 ## Unreleased
 
+## [0.115.0](https://github.com/Glad-Labs/poindexter/compare/v0.114.0...v0.115.0) (2026-08-01)
+
+
+### Features
+
+* **chat:** Cofounder P1 — agent service, tool seam, conversation store ([#2944](https://github.com/Glad-Labs/poindexter/issues/2944))
+* **chat:** Cofounder P3 — approval cards, live run watch, completion messages, Stop ([#2965](https://github.com/Glad-Labs/poindexter/issues/2965))
+* **chat:** P4 architect plan cards — design, review, and run pipelines from the thread ([#2981](https://github.com/Glad-Labs/poindexter/issues/2981))
+* **console:** Cofounder P2 — chat tab with thread, activity rail, mock brain ([#2957](https://github.com/Glad-Labs/poindexter/issues/2957))
+* **console:** terminal reject — close a draft out instead of always regenerating ([#2934](https://github.com/Glad-Labs/poindexter/issues/2934))
+* **cost:** downgrade to a local model when the paid cap is hit ([#2949](https://github.com/Glad-Labs/poindexter/issues/2949))
+* **dev-diary:** gate on substance so thin days skip ([#2947](https://github.com/Glad-Labs/poindexter/issues/2947))
+* **ops:** UPS monitoring — NUT exporter, Hardware & Power row, Ups* alerts ([#2958](https://github.com/Glad-Labs/poindexter/issues/2958))
+* **rig:** headset battery readout on the sensor strip ([#2975](https://github.com/Glad-Labs/poindexter/issues/2975))
+* **settings:** derive METADATA annotations for 669 more keys ([#2967](https://github.com/Glad-Labs/poindexter/issues/2967))
+* **settings:** surface the [#756](https://github.com/Glad-Labs/poindexter/issues/756) lifecycle metadata through the API ([#2956](https://github.com/Glad-Labs/poindexter/issues/2956))
+
+
+### Bug Fixes
+
+* **architect:** survive thinking-model &lt;think&gt; leaks in compose ([#2985](https://github.com/Glad-Labs/poindexter/issues/2985))
+* **chat:** list_tasks read the (rows, total) tuple as an object — reported 0 tasks ([#2970](https://github.com/Glad-Labs/poindexter/issues/2970))
+* **chat:** quality_score lives on pipeline_versions, not pipeline_tasks ([#2973](https://github.com/Glad-Labs/poindexter/issues/2973))
+* **chat:** recover text-encoded tool calls instead of printing raw JSON ([#2969](https://github.com/Glad-Labs/poindexter/issues/2969))
+* **chat:** tool execution shares the turn deadline ([#2989](https://github.com/Glad-Labs/poindexter/issues/2989))
+* **chat:** tune system prompt + tool descriptions from live golden evals ([#2951](https://github.com/Glad-Labs/poindexter/issues/2951))
+* **ci:** make contract-drift refresh PRs actually mergeable ([#2953](https://github.com/Glad-Labs/poindexter/issues/2953)), closes [#2952](https://github.com/Glad-Labs/poindexter/issues/2952)
+* **ci:** move docker-build's build-worker off the socketless self-hosted runners ([#2964](https://github.com/Glad-Labs/poindexter/issues/2964)), closes [#2963](https://github.com/Glad-Labs/poindexter/issues/2963)
+* **cli:** make the replace-image / remove-image client timeout tunable ([#2943](https://github.com/Glad-Labs/poindexter/issues/2943))
+* **console:** auto-refresh the open chat thread (watcher messages piled up) ([#2971](https://github.com/Glad-Labs/poindexter/issues/2971))
+* **console:** Chat in the topbar modeswitch + parse the [#745](https://github.com/Glad-Labs/poindexter/issues/745) error envelope ([#2968](https://github.com/Glad-Labs/poindexter/issues/2968))
+* **console:** pin chat-mode layout + expand slash commands on Enter ([#2974](https://github.com/Glad-Labs/poindexter/issues/2974))
+* **console:** pin the chart readout to a fixed line — hover no longer reflows the cards ([#2976](https://github.com/Glad-Labs/poindexter/issues/2976))
+* **console:** serve console assets no-cache so a deploy invalidates atomically ([#2983](https://github.com/Glad-Labs/poindexter/issues/2983)), closes [#2982](https://github.com/Glad-Labs/poindexter/issues/2982)
+* **cost:** throttle on controllable spend, not idle electricity ([#2942](https://github.com/Glad-Labs/poindexter/issues/2942))
+* **gitignore:** match node_modules symlinks, not just directories ([#2948](https://github.com/Glad-Labs/poindexter/issues/2948))
+* **gpu:** correct the VRAM estimator's weights and sliding-window KV ([#2937](https://github.com/Glad-Labs/poindexter/issues/2937))
+* **gpu:** distinguish unknown eviction credit from zero, and fail open ([#2966](https://github.com/Glad-Labs/poindexter/issues/2966))
+* **gpu:** warm the GPU-pinned Ollama endpoints instead of assuming they stay hot ([#2939](https://github.com/Glad-Labs/poindexter/issues/2939))
+* **images:** never inject an inline illustration above the article's lede ([#2936](https://github.com/Glad-Labs/poindexter/issues/2936))
+* **lint:** ruff --fix F401/F841 (ops codebase-audit) ([#2913](https://github.com/Glad-Labs/poindexter/issues/2913))
+* **ops:** correct the UPS overload-trip incident math in alert/panel prose ([#2960](https://github.com/Glad-Labs/poindexter/issues/2960))
+* **pipeline:** stop non-halting stage timeouts from silently discarding work ([#2932](https://github.com/Glad-Labs/poindexter/issues/2932))
+* **prompts:** video.long_form_narration section was unparseable — prose sat between heading and fence ([#2980](https://github.com/Glad-Labs/poindexter/issues/2980))
+* **release:** manage the web/public-site version in package-lock.json ([#2962](https://github.com/Glad-Labs/poindexter/issues/2962)), closes [#2961](https://github.com/Glad-Labs/poindexter/issues/2961)
+* **settings:** drop fabricated created_by_id/updated_by_id from the API ([#2950](https://github.com/Glad-Labs/poindexter/issues/2950))
+* **settings:** report the stored updated_at instead of fabricating now() ([#2945](https://github.com/Glad-Labs/poindexter/issues/2945))
+* **video:** clear resident wan before a render's still phase — the between-lanes half of the hero poisoning ([#2990](https://github.com/Glad-Labs/poindexter/issues/2990))
+* **video:** one duration contract per lane — long videos no longer outlive their narration ([#2972](https://github.com/Glad-Labs/poindexter/issues/2972))
+* **video:** render-lane VRAM choreography — clear the card before wan loads ([#2930](https://github.com/Glad-Labs/poindexter/issues/2930))
+* **video:** two-phase render order — hero VRAM choreography no longer poisons post-hero shots ([#2987](https://github.com/Glad-Labs/poindexter/issues/2987))
+* **video:** wan hard-unload + reclaim rung — the render gate can now claw back wan's idle reserved pool ([#2984](https://github.com/Glad-Labs/poindexter/issues/2984))
+* **voice:** default voice_agent_llm_model to qwen2.5:7b and tolerate the ollama/ prefix ([#2929](https://github.com/Glad-Labs/poindexter/issues/2929))
+
+
+### Code Refactoring
+
+* **config:** give image_render_timeout_seconds exactly one value ([#2941](https://github.com/Glad-Labs/poindexter/issues/2941))
+
 ## [0.114.0](https://github.com/Glad-Labs/poindexter/compare/v0.113.0...v0.114.0) (2026-07-31)
 
 

@@ -541,6 +541,13 @@ DEFAULTS: dict[str, str] = {
     # long_script_trimmed finding), and the director's target-duration estimate
     # clamps here too — one ceiling for both, so they can't disagree.
     'video_long_max_seconds': '300',
+    # Minimum word count for a usable short-form script (2026-08-01). Below
+    # this after meta-commentary sanitization the scene call retries ONCE;
+    # still under → the task ships with NO short + a short_script_invalid
+    # finding, instead of freezing garbage into task_metadata forever (a
+    # frozen 1-word "**END**" short TTS'd into a 12s-visuals / 3.8s-voice
+    # render that no re-render could fix).
+    'video_short_min_words': '25',
     # Per-shot ceiling for the LONG-lane narration-fit rescale — the long-form
     # sibling of video_short_max_shot_seconds. Long-form pacing legitimately
     # holds a shot 15-30s (the director's own per-shot rule caps at 30), so the
@@ -2957,6 +2964,12 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     # All-history cap for the one-time backfill pass (catches bots that flooded
     # historically but aren't active in the current window).
     'beacon_flood_backfill_cap': '30',
+    # Max DISTINCT paths one user_agent may hit in the window before its window
+    # rows are flagged (sweep:ua_distinct_paths). Catches full-site crawlers
+    # that visit each page once — invisible to the pair cap by construction
+    # (147 hits / 145 paths, 2026-07-26, poindexter#973). Window-scoped and
+    # backfill-less on purpose: bare UA strings are shared across real humans.
+    'beacon_sweep_max_distinct_paths': '25',
 
     # Social media distribution — Postiz integration
     'social_drafts_enabled': 'false',
@@ -3057,6 +3070,7 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'video_short_max_shot_seconds': {'owner': 'media_render', 'value_type': 'float'},
     'video_long_target_seconds': {'owner': 'video', 'value_type': 'integer'},
     'video_long_max_seconds': {'owner': 'video', 'value_type': 'integer'},
+    'video_short_min_words': {'owner': 'video', 'value_type': 'integer'},
     'video_long_max_shot_seconds': {'owner': 'media_render', 'value_type': 'float'},
     'video_fit_min_shot_seconds': {'owner': 'media_render', 'value_type': 'float'},
     'video_fit_trailing_hold_seconds': {'owner': 'media_render', 'value_type': 'float'},
@@ -3291,6 +3305,7 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'beacon_flood_backfill_cap': {'owner': 'flag_bot_page_views', 'value_type': 'integer'},
     'beacon_flood_cap_per_window': {'owner': 'flag_bot_page_views', 'value_type': 'integer'},
     'beacon_flood_window_hours': {'owner': 'flag_bot_page_views', 'value_type': 'integer'},
+    'beacon_sweep_max_distinct_paths': {'owner': 'flag_bot_page_views', 'value_type': 'integer'},
     'brain_anomaly_baseline_window_days': {'owner': 'detect_anomalies', 'value_type': 'integer'},
     'brain_anomaly_current_window_hours': {'owner': 'detect_anomalies', 'value_type': 'integer'},
     'brain_digest_window_hours': {'owner': 'brain_daemon', 'value_type': 'integer'},
