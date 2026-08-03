@@ -2,6 +2,27 @@
 
 ## Unreleased
 
+## [0.116.0](https://github.com/Glad-Labs/poindexter/compare/v0.115.0...v0.116.0) (2026-08-02)
+
+
+### Features
+
+* **analytics:** bot flagger catches path-sweeping crawlers (distinct-paths-per-UA signature) ([#2998](https://github.com/Glad-Labs/poindexter/issues/2998))
+
+
+### Bug Fixes
+
+* **alerts:** Traffic Anomaly gets a volume floor — sub-30/day baselines report neutral ([#2996](https://github.com/Glad-Labs/poindexter/issues/2996))
+* **api:** invert cache policy to deny-by-default, add Vary: Authorization ([#3000](https://github.com/Glad-Labs/poindexter/issues/3000)), closes [#2999](https://github.com/Glad-Labs/poindexter/issues/2999)
+* **api:** move CacheControlMiddleware outermost-but-one so short-circuits are stamped ([#3005](https://github.com/Glad-Labs/poindexter/issues/3005)), closes [#3004](https://github.com/Glad-Labs/poindexter/issues/3004)
+* **architect:** grammar-constrained JSON output — think-spiral can't reach the wire ([#2997](https://github.com/Glad-Labs/poindexter/issues/2997))
+* **chat:** plan runs always terminate + watch read matches the real schema ([#3007](https://github.com/Glad-Labs/poindexter/issues/3007))
+* **console:** monotonic thread reads — Run button no longer freezes on a busy worker ([#3002](https://github.com/Glad-Labs/poindexter/issues/3002))
+* **media:** idle unload actually returns VRAM — wan floor-exits on idle, hygiene loops survive exceptions ([#2995](https://github.com/Glad-Labs/poindexter/issues/2995))
+* **media:** regen one-off builds a real DatabaseService so the Platform handle exists ([#3003](https://github.com/Glad-Labs/poindexter/issues/3003))
+* **media:** script quality — clean stored scripts, hardened short parser, voice-ruled prompts ([#3001](https://github.com/Glad-Labs/poindexter/issues/3001))
+* **telemetry:** shim OTel span-namer crash that 500'd every CORS preflight ([#3006](https://github.com/Glad-Labs/poindexter/issues/3006))
+
 ## [0.115.0](https://github.com/Glad-Labs/poindexter/compare/v0.114.0...v0.115.0) (2026-08-01)
 
 
