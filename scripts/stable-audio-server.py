@@ -92,6 +92,7 @@ class _State:
         self.model: Any = None
         self._generate_fn: Any = None
         self.sample_rate: int = 44100
+        self.native_sample_size: int = 0
         self.last_used: float = 0.0
         self.degraded: bool = False
         self.degraded_reason: str | None = None
@@ -118,13 +119,34 @@ _state = _State()
 # ---------------------------------------------------------------------------
 
 async def _read_setting(key: str, default: str = "") -> str:
-    """Read a single value from app_settings."""
+    """Read a single value from app_settings, decrypting ``enc:v1:`` secrets.
+
+    Secrets are pgcrypto-encrypted at rest (plugins/secrets.py contract):
+    the ciphertext is base64 in the row and Postgres itself decrypts via
+    ``pgp_sym_decrypt`` with the symmetric key from POINDEXTER_SECRET_KEY —
+    so this standalone sidecar needs no Python crypto, just the same env
+    the worker already receives. A missing key on an encrypted row raises,
+    which reload_config converts into a DEGRADED reason (loud, not silent).
+    """
     try:
         conn = await asyncpg.connect(HOST_DB_URL, timeout=5)
         try:
             row = await conn.fetchrow(
                 "SELECT value FROM app_settings WHERE key = $1", key
             )
+            if row and row["value"] and row["value"].startswith("enc:v1:"):
+                secret_key = os.getenv("POINDEXTER_SECRET_KEY", "")
+                if not secret_key:
+                    raise RuntimeError(
+                        f"app_settings.{key} is encrypted but "
+                        "POINDEXTER_SECRET_KEY is not set in this container"
+                    )
+                plaintext = await conn.fetchval(
+                    "SELECT pgp_sym_decrypt(decode($1, 'base64'), $2)::text",
+                    row["value"][len("enc:v1:"):],
+                    secret_key,
+                )
+                return (plaintext or "").strip() or default
         finally:
             await conn.close()
         if row and row["value"]:
@@ -148,6 +170,15 @@ async def reload_config() -> None:
         )
         _unload_model()
         return
+
+    # DB-first HF auth (#198): the gated-model token lives in app_settings as
+    # the ``huggingface_token`` secret. Stashed on _state here (async, DB in
+    # reach) so the sync _load_model can use it without an event loop; env
+    # HF_TOKEN / a mounted cache token remain fallbacks.
+    try:
+        _state.hf_token = await _read_setting("huggingface_token", "")
+    except Exception:
+        _state.hf_token = ""
 
     _state.mark_healthy()
     logger.info("[CONFIG] audio_gen_engine=%r — ready", engine)
@@ -174,16 +205,31 @@ def _load_model() -> bool:
         return True
 
     logger.info("[MODEL] Loading Stable Audio Open 1.0 — this takes ~20s on first run")
+    token = getattr(_state, "hf_token", "") or os.getenv("HF_TOKEN", "")
+    if token:
+        os.environ["HF_TOKEN"] = token
+    else:
+        logger.warning(
+            "[MODEL] no huggingface_token in app_settings and no HF_TOKEN env "
+            "— the gated model download will 401 until one is set "
+            "(poindexter settings set huggingface_token <hf_...>)"
+        )
     try:
         from stable_audio_tools import get_pretrained_model
         from stable_audio_tools.inference.generation import generate_diffusion_cond
 
-        model, sample_rate = get_pretrained_model("stabilityai/stable-audio-open-1.0")
+        # get_pretrained_model returns (model, model_config) — the second
+        # element is the CONFIG DICT, not the sample rate.
+        model, model_config = get_pretrained_model("stabilityai/stable-audio-open-1.0")
         model = model.eval().cuda()
         _state.model = model
-        _state.sample_rate = sample_rate
+        _state.sample_rate = int(model_config["sample_rate"])
+        _state.native_sample_size = int(model_config["sample_size"])
         _state._generate_fn = generate_diffusion_cond   # cache the fn ref
-        logger.info("[MODEL] Loaded. sample_rate=%dHz", sample_rate)
+        logger.info(
+            "[MODEL] Loaded. sample_rate=%dHz native_window=%d samples",
+            _state.sample_rate, _state.native_sample_size,
+        )
         return True
     except Exception as e:
         _state.mark_degraded(f"Model load failed: {e}")
@@ -217,12 +263,15 @@ def _generate_sync(
             "seconds_total": duration_s,
         }]
 
+        # The DiT generates its full native window (~47.5s); seconds_total
+        # conditioning places the content in the head, and we trim to the
+        # requested duration afterwards (official stable-audio-tools usage).
         with torch.no_grad():
             output = generate_fn(
                 model,
                 conditioning=conditioning,
                 batch_size=1,
-                sample_size=int(sample_rate * duration_s),
+                sample_size=_state.native_sample_size,
                 sample_rate=sample_rate,
                 device="cuda",
                 init_audio=None,
@@ -230,9 +279,24 @@ def _generate_sync(
             )
 
         audio = rearrange(output, "b d n -> d (b n)")
-        audio = audio.cpu().clamp(-1, 1).numpy()
+        audio = audio.to(torch.float32).cpu().numpy()
+        want = int(sample_rate * duration_s)
+        if audio.shape[-1] > want:
+            audio = audio[:, :want]
 
-        sf.write(output_path, audio.T, sample_rate, format=output_format.upper())
+        # Raw diffusion output is NOT full-scale — official stable-audio-tools
+        # usage peak-normalizes before writing; without this the WAV is
+        # near-silent (measured max -54 dBFS). Normalize to -1 dBFS headroom
+        # so the compositor's dBFS mix targeting sees real signal.
+        peak = float(abs(audio).max())
+        if peak > 0:
+            audio = audio * (0.891 / peak)
+        audio = audio.clip(-1, 1)
+
+        sf.write(
+            output_path, audio.T, sample_rate,
+            format=output_format.upper(), subtype="PCM_16",
+        )
         rendered = audio.shape[-1] / sample_rate
         logger.info(
             "[GENERATE] wrote %s (%.2fs, %d samples)",

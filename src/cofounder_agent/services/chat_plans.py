@@ -27,6 +27,7 @@ run is an explicit, hand-designed operator action, not a bulk create path.
 from __future__ import annotations
 
 import json
+import re
 import uuid as uuid_lib
 from datetime import datetime, timezone
 from typing import Any
@@ -48,28 +49,46 @@ def namespace_spec(spec: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
-# Atoms that transition the task off ``in_progress``. A graph containing
-# none of these can NEVER complete: the run finishes its nodes, the task
-# row stays in_progress, the 30-min stale sweep re-queues it, and the
-# pipeline re-runs until the retry cap (first live plan batch: 2 of 3
-# architect graphs looped exactly this way).
-_TERMINAL_ATOMS = ("atoms.set_task_status", "stage.finalize_task")
+# A graph that never transitions the task off ``in_progress`` can NEVER
+# complete: the run finishes its nodes, the task row stays in_progress,
+# the 30-min stale sweep re-queues it, and the pipeline re-runs until the
+# retry cap (first live plan batch: 2 of 3 architect graphs looped this
+# way). Statuses the sweep leaves alone — a set_task_status node only
+# counts as terminal when it TARGETS one of these (the first live media
+# plan carried a mid-graph ``target_status='in_progress'`` marker that
+# satisfied a name-only check while terminating nothing).
+_TERMINAL_STATUSES = frozenset({
+    "awaiting_approval", "completed", "approved", "published",
+    "failed", "rejected", "rejected_final", "cancelled", "dismissed",
+})
+
+
+def _has_terminal_node(nodes: list[dict[str, Any]]) -> bool:
+    for n in nodes:
+        atom = n.get("atom") or ""
+        if atom == "stage.finalize_task":
+            return True
+        if atom == "atoms.set_task_status":
+            target = str((n.get("config") or {}).get("target_status") or "")
+            if target in _TERMINAL_STATUSES:
+                return True
+    return False
 
 
 def ensure_terminal(spec: dict[str, Any]) -> dict[str, Any]:
     """Return a copy guaranteed to end in a status-setting node.
 
-    When the composed spec lacks a terminal atom, append
-    ``atoms.set_task_status`` (``target_status='awaiting_approval'`` — the
-    reviewable landing state; approve≠publish still applies) wired from
-    every sink node. Deterministic code, not LLM trust: the architect is
-    free to design any pipeline shape, but a plan run must always land
+    When the composed spec lacks a node that sets a TERMINAL status,
+    append ``atoms.set_task_status`` (``target_status='awaiting_approval'``
+    — the reviewable landing state; approve≠publish still applies) wired
+    from every sink node. Deterministic code, not LLM trust: the architect
+    is free to design any pipeline shape, but a plan run must always land
     somewhere the operator can see.
     """
     nodes = list(spec.get("nodes") or [])
     if not nodes:
         return spec
-    if any((n.get("atom") or "") in _TERMINAL_ATOMS for n in nodes):
+    if _has_terminal_node(nodes):
         return spec
     out = dict(spec)
     edges = [dict(e) for e in (spec.get("edges") or [])]
@@ -148,25 +167,98 @@ async def get_plan(pool: Any, plan_id: str) -> dict[str, Any] | None:
     return d
 
 
+# Per-run parameter hygiene. Params ride task metadata, which
+# content_router_service flattens onto the initial pipeline state (the
+# seo_refresh post_id seam) — so a plan whose entry atom requires e.g.
+# ``post_id`` receives it without the architect having to know a concrete
+# id at design time. Reserved keys guard the task's own envelope.
+_PARAM_KEY_RE = re.compile(r"^[a-z][a-z0-9_]{0,39}$")
+_RESERVED_PARAM_KEYS = frozenset({
+    "created_via", "chat_plan_id", "plan_intent", "conversation_id",
+    "task_id", "template_slug", "topic", "status", "id", "user_id",
+})
+_MAX_PARAMS = 10
+_MAX_PARAM_VALUE_CHARS = 500
+
+
+def infer_task_type(spec: dict[str, Any] | None) -> str:
+    """Derive the honest ``pipeline_tasks.task_type`` from a plan's atoms.
+
+    P4 hardcoded ``blog_post`` for every plan run; the first podcast plan
+    then rendered in the console as an empty blog draft with no way to
+    reach the audio (live operator report). The composition already says
+    what the run produces — read it. Precedence: video beats podcast
+    (a video plan usually also narrates), podcast beats blog.
+    """
+    atoms = [
+        str(n.get("atom") or "")
+        for n in (spec or {}).get("nodes") or []
+    ]
+    if any(a in ("media.render_long_video", "media.render_short_video")
+           for a in atoms):
+        return "video"
+    if any(a.startswith("podcast.") for a in atoms):
+        return "podcast"
+    return "blog_post"
+
+
+def validate_run_params(params: dict[str, Any] | None) -> dict[str, Any]:
+    """Return sanitized per-run params or raise ``ValueError`` (fail loud)."""
+    if not params:
+        return {}
+    if len(params) > _MAX_PARAMS:
+        raise ValueError(f"too many params (max {_MAX_PARAMS})")
+    out: dict[str, Any] = {}
+    for key, value in params.items():
+        if not _PARAM_KEY_RE.match(str(key)):
+            raise ValueError(f"invalid param key {key!r} (want [a-z][a-z0-9_]*)")
+        if str(key) in _RESERVED_PARAM_KEYS:
+            raise ValueError(f"param key {key!r} is reserved")
+        if isinstance(value, bool) or isinstance(value, int):
+            out[key] = value
+        elif isinstance(value, str):
+            if len(value) > _MAX_PARAM_VALUE_CHARS:
+                raise ValueError(
+                    f"param {key!r} too long (max {_MAX_PARAM_VALUE_CHARS} chars)"
+                )
+            out[key] = value
+        else:
+            raise ValueError(
+                f"param {key!r} must be a string, int, or bool "
+                f"(got {type(value).__name__})"
+            )
+    return out
+
+
 async def run_plan(
     *,
     pool: Any,
     db_service: Any,
     plan_id: str,
     topic_override: str | None = None,
+    params: dict[str, Any] | None = None,
     user_id: str = "operator",
 ) -> dict[str, Any]:
     """One-shot: draft → ran, create the task, link + stamp + report.
 
+    ``params`` are operator-supplied per-run values (e.g. ``post_id`` for a
+    plan built on ``content.load_existing_post``) merged into task metadata
+    — the router flattens metadata onto the initial state, which is where
+    entry atoms read run-time identifiers from. Validated BEFORE the
+    one-shot resolve so a bad call never consumes the draft.
+
     Returns the resolved plan (with ``task_id``); ``already_resolved: True``
-    when this call lost the race. Raises ``KeyError`` for an unknown id.
+    when this call lost the race. Raises ``KeyError`` for an unknown id and
+    ``ValueError`` for bad params.
     """
+    clean_params = validate_run_params(params)
     row = await pool.fetchrow(
         """
         UPDATE chat_plans
            SET status = 'ran', resolved_at = now()
          WHERE id = $1::uuid AND status = 'draft'
-        RETURNING id, conversation_id, message_id, intent, topic, template_slug
+        RETURNING id, conversation_id, message_id, intent, topic,
+                  template_slug, spec
         """,
         plan_id,
     )
@@ -181,17 +273,25 @@ async def run_plan(
     message_id = str(row["message_id"])
     slug = row["template_slug"]
     topic = (topic_override or row["topic"] or row["intent"])[:200]
+    spec = row["spec"]
+    if isinstance(spec, str):
+        try:
+            spec = json.loads(spec)
+        except json.JSONDecodeError:
+            spec = None
+    task_type = infer_task_type(spec)
 
     task_id = str(uuid_lib.uuid4())
     task_data = {
         "id": task_id,
         "task_name": f"Plan run: {topic}",
-        "task_type": "blog_post",
+        "task_type": task_type,
         "topic": topic,
         "template_slug": slug,
         "status": "pending",
         "user_id": user_id,
         "metadata": {
+            **clean_params,
             "created_via": "chat_plan",
             "chat_plan_id": plan_id,
             "plan_intent": row["intent"][:500],

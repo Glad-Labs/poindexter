@@ -25,8 +25,8 @@ code generation because:
 
 1. Local LLMs follow JSON schemas more reliably than emit Python.
 2. JSON is trivial to validate (every node atom must exist in the
-   catalog, every edge must reference a declared node, the graph
-   must be a DAG).
+   catalog, every edge must reference a declared node, and the graph
+   must be acyclic apart from explicitly ``"loop": true`` back-edges).
 3. JSON serializes cleanly into ``pipeline_templates.graph_def`` for
    caching.
 
@@ -225,6 +225,10 @@ COMPOSITION HEURISTICS (use the catalog REQUIRES/PRODUCES blocks):
 
 - An atom whose REQUIRES lists key K must be downstream of an atom
   whose PRODUCES lists K (or of an upstream stage that seeds K).
+- config values are LITERALS only — there is NO template substitution.
+  Never write placeholders like ${{task_id}}. Run-time identifiers
+  (task_id, post_id, the operator's target) arrive on the pipeline
+  state automatically; leave them OUT of config.
 - Multiple edges from the same source create a parallel fan-out —
   every successor runs concurrently. Use this for parallel critic
   reviews or independent media generation.
@@ -519,6 +523,23 @@ def _largest_balanced_json_object(raw: str) -> dict[str, Any] | None:
     return best
 
 
+def _find_config_placeholder(config: Any) -> str | None:
+    """Return the first ``${...}``-style string in a node config, if any."""
+    if isinstance(config, dict):
+        for v in config.values():
+            hit = _find_config_placeholder(v)
+            if hit is not None:
+                return hit
+    elif isinstance(config, list):
+        for v in config:
+            hit = _find_config_placeholder(v)
+            if hit is not None:
+                return hit
+    elif isinstance(config, str) and "${" in config:
+        return config
+    return None
+
+
 def _validate_spec(
     spec: dict[str, Any], *, seed_keys: set[str] | None = None
 ) -> tuple[bool, list[str]]:
@@ -571,6 +592,20 @@ def _validate_spec(
             errors.append(
                 f"FIX node {nid!r}: add 'atom' field naming an atom "
                 "from the catalog (e.g. 'atoms.narrate_bundle')"
+            )
+            continue
+        # Config values are literals seeded onto state — there is no
+        # template engine. A hallucinated ${...} placeholder would land
+        # verbatim on state and shadow the REAL value (first live media
+        # plan wrote config task_id="${task_id}").
+        placeholder = _find_config_placeholder(n.get("config"))
+        if placeholder is not None:
+            errors.append(
+                f"FIX node {nid!r}: config value {placeholder!r} uses "
+                "template syntax — there is no substitution. Use a "
+                "concrete literal, or OMIT the key: run-time identifiers "
+                "(task_id, post_id) arrive on the pipeline state "
+                "automatically."
             )
             continue
         # Tolerant lookup: LLMs sometimes drop the namespace prefix.
@@ -643,9 +678,13 @@ def _validate_spec(
     if not errors:
         adj: dict[str, list[str]] = {nid: [] for nid in seen_ids}
         for e in edges:
-            # A "loop"-flagged edge is the one designated rescue back-edge
-            # (qa.rewrite -> qa.programmatic). Skip it in cycle detection so
-            # the deliberate cycle validates; unflagged back-edges still error.
+            # A "loop"-flagged edge is a sanctioned bounded back-edge. Skip it
+            # in cycle detection so the deliberate cycle validates; unflagged
+            # back-edges still error. canonical_blog has three today:
+            # qa.rewrite -> qa.programmatic, and preview_gate -> {
+            # plan_image_markers, generate_draft} (component-scoped regen,
+            # #1851). Each bounds itself with an app_settings attempt cap;
+            # the compiler does NOT verify that bound.
             if e.get("loop"):
                 continue
             src, dst = e["from"], e["to"]
@@ -653,9 +692,10 @@ def _validate_spec(
                 adj.setdefault(src, []).append(dst)
         if _has_cycle(adj):
             errors.append(
-                "FIX: the graph contains a cycle. Every edge must move "
-                "the pipeline forward; remove edges that loop back to "
-                "an earlier node. Pipelines must be DAGs."
+                "FIX: the graph contains an unflagged cycle. Either remove "
+                "the edge that loops back to an earlier node, or — if the "
+                "back-edge is deliberate — mark it '\"loop\": true' and bound "
+                "it with an attempt cap, as qa.rewrite and preview_gate do."
             )
 
     # I/O contract check (#355): every node's atom.requires must be
@@ -672,10 +712,11 @@ def _validate_spec(
         indeg = dict.fromkeys(seen_ids, 0)
         adj2: dict[str, list[str]] = {nid: [] for nid in seen_ids}
         for e in edges:
-            # Skip the designated rescue back-edge: counting it would inflate
-            # the loopback target's indegree so it never reaches 0, silently
+            # Skip loop-flagged back-edges: counting one would inflate the
+            # loopback target's indegree so it never reaches 0, silently
             # dropping it and its whole downstream chain from the requires
-            # reachability check below. The cycle itself is permitted (above).
+            # reachability check below. The cycles themselves are permitted
+            # (above).
             if e.get("loop"):
                 continue
             if e.get("to") != "END" and e.get("from") in seen_ids and e.get("to") in seen_ids:

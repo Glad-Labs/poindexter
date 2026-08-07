@@ -2,6 +2,34 @@
 
 ## Unreleased
 
+## [0.117.0](https://github.com/Glad-Labs/poindexter/compare/v0.116.0...v0.117.0) (2026-08-06)
+
+
+### Features
+
+* **architect:** stage/renderer I/O contracts — the architect composes with eyes ([#3042](https://github.com/Glad-Labs/poindexter/issues/3042))
+* **chat:** per-run plan params + no-template-placeholder validation ([#3035](https://github.com/Glad-Labs/poindexter/issues/3035))
+* **console:** plan-card absence chips — what a plan WON'T do, visible before Run ([#3032](https://github.com/Glad-Labs/poindexter/issues/3032))
+* **taps:** detect dark taps and export corpus staleness (poindexter[#989](https://github.com/Glad-Labs/poindexter/issues/989)) ([#3065](https://github.com/Glad-Labs/poindexter/issues/3065))
+* **video:** hero ready-wait + motion gate, smooth rate-based Ken Burns, stable-audio sidecar ([#3043](https://github.com/Glad-Labs/poindexter/issues/3043))
+
+
+### Bug Fixes
+
+* **audio-gen:** complete stable-audio-tools' transitive deps in the sidecar image ([#3055](https://github.com/Glad-Labs/poindexter/issues/3055))
+* **audio-gen:** stable-audio sidecar reads the gated-model HF token from app_settings ([#3048](https://github.com/Glad-Labs/poindexter/issues/3048))
+* **audio:** stable-audio sidecar — unpack (model, model_config) correctly ([#3057](https://github.com/Glad-Labs/poindexter/issues/3057))
+* **captions:** burned captions read the script — forced alignment onto ASR timings ([#3034](https://github.com/Glad-Labs/poindexter/issues/3034))
+* **chat:** media loaders fail loud on missing scripts + terminal check is target-aware ([#3036](https://github.com/Glad-Labs/poindexter/issues/3036))
+* **content:** stop truncated drafts/rewrites at every seam (poindexter[#984](https://github.com/Glad-Labs/poindexter/issues/984)) ([#3046](https://github.com/Glad-Labs/poindexter/issues/3046))
+* **deploy:** defer deploy-sync when a flow outlives the gap window instead of killing it ([#3068](https://github.com/Glad-Labs/poindexter/issues/3068))
+* **public-site:** drop deprecated tsconfig baseUrl — unblocks next 16.3.0 ([#3060](https://github.com/Glad-Labs/poindexter/issues/3060))
+* **public-site:** exclude test globs from tsconfig — unblocks next 16.3.0 ([#3061](https://github.com/Glad-Labs/poindexter/issues/3061))
+* **qa:** critic review window + judge calibration harness (poindexter[#985](https://github.com/Glad-Labs/poindexter/issues/985)) ([#3056](https://github.com/Glad-Labs/poindexter/issues/3056))
+* **rig:** keep the sensor strip anchored — watch RandR after launch ([#3037](https://github.com/Glad-Labs/poindexter/issues/3037))
+* **taps:** deliver zero-yield findings from the auto-embed sidecar ([#3066](https://github.com/Glad-Labs/poindexter/issues/3066))
+* **taps:** memory + session taps ingested nothing for 17 days (poindexter[#988](https://github.com/Glad-Labs/poindexter/issues/988)) ([#3064](https://github.com/Glad-Labs/poindexter/issues/3064))
+
 ## [0.116.0](https://github.com/Glad-Labs/poindexter/compare/v0.115.0...v0.116.0) (2026-08-02)
 
 

@@ -566,6 +566,28 @@ DEFAULTS: dict[str, str] = {
     # 2026-07 long-video rejections: a 300s plan over a ~175s narration) never
     # ship. media.qa's silent-tail check allows the same hold before flagging.
     'video_fit_trailing_hold_seconds': '3',
+    # Hero-phase wan ready-wait (poindexter#899 reliability half, 2026-08-06):
+    # before animating, poll the wan-server /health up to this many seconds —
+    # animate calls racing a cold-booting wan (its own idle exit, or the
+    # reclaim rung) were the dominant cause of 44 still-fallbacks in one week.
+    # 0 disables; timeout proceeds into the normal still-fallback.
+    'video_hero_wan_ready_wait_s': '90',
+    # Ambient music-bed prompt for generate_audio("ambient") — {mood} is
+    # replaced with cleaned first-scene text. Music-directed on purpose:
+    # verbatim visual scene prompts make Stable Audio render literal room
+    # tone (engine-room hum) instead of a music bed.
+    'audio_gen_ambient_prompt_template': (
+        'Lo-fi chillhop instrumental background music for a technology explainer '
+        'video: mellow electric piano chords, warm bass, soft drum loop, 80 BPM, '
+        'relaxed and focused. No vocals, no sound effects, no foley. '
+        'Mood cues: {mood}'
+    ),
+    # Frame-delta motion gate on rendered hero clips (poindexter#899): frames
+    # at 25%/75% compared on a small grayscale plate; below the delta the clip
+    # is treated as motion-dead and the shot uses its Ken-Burns still + a
+    # hero_motion_dead finding. Single-frame vision QA cannot see dead motion.
+    'video_hero_motion_check_enabled': 'true',
+    'video_hero_min_motion_delta': '2.0',
     # Render-GPU VRAM preflight (2026-07-12 desktop-lockup fix). The Wan render
     # loads ~24 GB onto pipeline_gpu_index (the RTX 5090 that also drives the
     # desktop). dispatch_media_pipeline defers the whole cycle unless the card
@@ -868,6 +890,29 @@ DEFAULTS: dict[str, str] = {
     'model_eval_promotion_margin': '0.02',
     'model_eval_reranker_golden_size': '50',
     'model_eval_reranker_candidates_per_case': '20',
+    # Critic-judge calibration slot (poindexter#985): N published posts as
+    # known-good cases (each also yields 2 deterministic corruptions as
+    # known-bad), and the good-approve floor a judge must clear before a
+    # pipeline_critic_model swap is trusted.
+    'model_eval_critic_good_posts': '8',
+    'model_eval_critic_min_good_approve': '0.7',
+    # Critic review window (poindexter#985). The judge previously saw a bare
+    # content[:8000] slice — a complete >8K-char draft presented as prose cut
+    # mid-word, tripping the rubric's unfinished-content auto-reject on
+    # perfectly good articles (the 2026-06-29 approval collapse coincided
+    # with average draft length crossing 8K chars). 24000 chars ≈ 6.5K
+    # tokens fits the 16384-token qa_review context alongside prompt +
+    # sources + output; longer content is cut at a paragraph boundary with
+    # an explicit excerpt marker the qa.review prompt explains.
+    'qa_review_content_max_chars': '24000',
+    # Quality-critical model pins watched by reload_site_config — a change
+    # to any of these emits a quality_model_changed finding within one
+    # reload cycle, whatever surface wrote it (poindexter#985: the Jun 29
+    # critic swap ran 5+ weeks unannounced).
+    'quality_model_watch_keys': (
+        'pipeline_critic_model,qa_fallback_critic_model,'
+        'pipeline_writer_model,pipeline_local_writer_model,qa_rewrite_model'
+    ),
     'qa_fallback_critic_model': 'ollama/qwen2.5:32b',
     'qa_fallback_writer_model': 'ollama/gemma3:27b',
     # Cross-model rescue reviser for qa.rewrite. EMPTY = reuse the resident
@@ -1202,8 +1247,17 @@ DEFAULTS: dict[str, str] = {
     # Fabrication/gate/missing_required vetoes are never rescued — only soft
     # critic vetoes + below-threshold scores. The cycle keeps the best-scoring
     # draft across passes (qa.aggregate keep-best guard), so a worse revision
-    # never replaces a better earlier draft.
+    # never replaces a better earlier draft. A draft the #984 truncation
+    # detector flags is never rescued in either mode (poindexter#986) — the
+    # severed tail is gone, so a revision can only invent an ending.
     'qa_rewrite_max_attempts': '2',
+    # Rescue-yield watchdog (poindexter#986): daily probe over qa_pass_completed
+    # rows — when >= min_attempts rescues were scheduled in the window and ZERO
+    # converted to a terminal approve, emit an advisory qa_rescue_yield_zero
+    # finding (the 2026-07 loop ran 0-for-116 with nothing watching).
+    'qa_rescue_yield_probe_enabled': 'true',
+    'qa_rescue_yield_window_days': '14',
+    'qa_rescue_yield_min_attempts': '8',
 
     # Self-heal before paging (#qa-self-heal): when true, qa.aggregate stops
     # discarding a non-approvable draft — after the bounded regen cycle it FLAGS
@@ -1302,7 +1356,25 @@ DEFAULTS: dict[str, str] = {
     'content_router_contradiction_review_max_tokens': '1500',
     'content_router_contradiction_revise_max_tokens': '8000',
     'content_router_contradiction_timeout_seconds': '120',
-    'content_router_qa_rewrite_max_tokens': '8000',
+    # Output-token cap for the qa.rewrite full-article revision call. Raised
+    # 8000 → 16384 when the key was re-wired to the atom (poindexter#984): the
+    # key had gone zero-reader with the deleted chunked content_router path,
+    # so cloud revisions fell to LiteLLM's 8192 default and came back severed
+    # mid-word — a full revised article plus markdown needs writer-class
+    # headroom, and the cap only bounds runaway cost (it buys no tokens).
+    'content_router_qa_rewrite_max_tokens': '16384',
+    # Writer max_tokens = target_length × these multipliers (main generation
+    # AND the refinement pass — ai_content_generator). Raised 4.5/7.0 →
+    # 8.0/12.0 (poindexter#984): observed sonnet-5 drafts stopped exactly AT
+    # the old 4× cap mid-word (4,138 avg / 5,287 max output tokens against
+    # ~1,000–1,300-word targets) — the writer overshoots the word target with
+    # markdown structure, and thinking models spend reasoning tokens from the
+    # same budget. On a still-truncated completion the writer retries once at
+    # the retry multiple, then fails the attempt instead of shipping a
+    # severed draft.
+    'content_gen_token_mult_standard': '8.0',
+    'content_gen_token_mult_thinking': '12.0',
+    'content_gen_truncation_retry_mult': '2.0',
     # The qa.rewrite rescue pass is a writer-class full-revision LLM call, so it
     # gets the same budget as the writer (niche_ollama_chat_timeout_seconds=600).
     # The inherited 240s default (orphaned from the deleted cross_model_qa) was
@@ -1955,6 +2027,17 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     # ``caption_fidelity`` finding fires (likely a TTS dropout / truncation).
     # Advisory only — never fails the render.
     'media.caption.fidelity_min_ratio': '0.80',
+    # Script-alignment for burned captions (2026-08-03): rebuild the SRT text
+    # from the KNOWN narration script mapped onto Whisper's segment timings —
+    # ASR contributes timings only. Kills the homophone/phonetic caption class
+    # ("gait" for gate, "PHY 4" for Phi-4) at the source. false ⇒ legacy
+    # behaviour (captions are the raw ASR transcript).
+    'media.caption.script_alignment_enabled': 'true',
+    # Minimum ASR↔script token-match fraction for the alignment to rewrite the
+    # captions. Below this (heavy TTS dropout / wrong audio) the ASR text is
+    # kept — a bad alignment smears script text across wrong timings, which is
+    # worse than a homophone.
+    'media.caption.alignment_min_ratio': '0.5',
     # Gate for the Stage-2 media QA frame human-detection check
     # (media.qa, Plan 6 #1193). When 'true', a midpoint frame of each
     # rendered video is vision-checked for a photorealistic human (policy
@@ -2190,6 +2273,15 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     'findings.topic_gap.delivery': 'discord',
     'findings.topic_gap.fallback': 'log_only',
     'findings.topic_gap.cooldown_minutes': '1440',
+    # A tap producing nothing means part of the RAG / semantic-recall corpus
+    # is going stale. Discord, not Telegram: it degrades recall but blocks
+    # neither the pipeline nor publishing (feedback_telegram_vs_discord). The
+    # 12h cooldown keeps a persistently dark tap to twice-daily rather than
+    # hourly, while still re-surfacing until an operator acts.
+    'findings.tap_zero_yield.delivery': 'discord',
+    'findings.tap_zero_yield.fallback': 'log_only',
+    'findings.tap_zero_yield.cooldown_minutes': '720',
+    'findings.tap_zero_yield.min_severity': 'warn',
     # Stale-batch reaper (reap_stale_topic_batches). A wedged open batch =
     # niche content-dark, so route the alert to the ops channel. severity is
     # 'warn' when the batch still wedges the niche (pages) and 'info' when the
@@ -2711,6 +2803,35 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     # dedup output.
     'tap_dedup_batch_size': '256',
 
+    # Emit a `tap_zero_yield` finding when an enabled tap's extract() yields
+    # no documents at all. Distinct from a healthy no-op: an unchanged source
+    # still yields its documents and reports them skipped, so zero *yield*
+    # means the source was unreachable, empty, or filtered out. This is the
+    # signal that was missing when the memory + claude_code_sessions taps ran
+    # dark for 17 days after the Pop!_OS migration (poindexter#988) — the
+    # auto-embed watchdog measures run completion, not coverage, so it stayed
+    # green the whole time.
+    'tap_zero_yield_finding_enabled': 'true',
+
+    # GitHub issues tap (poindexter#991). Issues are where design decisions,
+    # post-mortems and rejected approaches get written down, so embedding them
+    # makes that history reachable from semantic recall. 6h interval: issue
+    # text is not fast-moving and this stays well inside the authenticated API
+    # budget. Auth comes from the `gh_token` SECRET row — a private repo 404s
+    # without it.
+    #
+    # `repos` ships EMPTY: which repos to ingest is per-install, and a default
+    # pointing at anyone's repos would make a fresh install scrape a stranger's
+    # issue tracker. The tap warns and ingests nothing until an operator sets
+    # it (`poindexter settings set` or the console). The Glad Labs pair lives
+    # in services/operator_overrides.py, which is stripped from the public
+    # mirror — enforced by tests/unit/services/test_oss_seed_model_hygiene.py.
+    'plugin.tap.github_issues': (
+        '{"enabled": true, "interval_seconds": 21600, '
+        '"config": {"repos": "", '
+        '"state": "all", "max_issues_per_repo": 0, "max_body_chars": 20000}}'
+    ),
+
     # ----- Misc -----
     'pexels_api_base': 'https://api.pexels.com/v1',
 
@@ -3074,6 +3195,10 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'video_long_max_shot_seconds': {'owner': 'media_render', 'value_type': 'float'},
     'video_fit_min_shot_seconds': {'owner': 'media_render', 'value_type': 'float'},
     'video_fit_trailing_hold_seconds': {'owner': 'media_render', 'value_type': 'float'},
+    'video_hero_wan_ready_wait_s': {'owner': 'media_render', 'value_type': 'float'},
+    'audio_gen_ambient_prompt_template': {'owner': 'media_scripts', 'value_type': 'string'},
+    'video_hero_motion_check_enabled': {'owner': 'media_render', 'value_type': 'boolean'},
+    'video_hero_min_motion_delta': {'owner': 'media_render', 'value_type': 'float'},
     'demo_clip_dir': {'owner': 'demo_clips', 'value_type': 'string'},
     'demo_clip_font_family': {'owner': 'demo_clips', 'value_type': 'string'},
     'demo_clip_font_size': {'owner': 'demo_clips', 'value_type': 'integer'},
@@ -3121,6 +3246,10 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'rag_rerank_device': {'owner': 'rag_engine', 'value_type': 'string'},
     'model_eval_promotion_margin': {'owner': 'model_eval', 'value_type': 'float'},
     'model_eval_reranker_golden_size': {'owner': 'model_eval', 'value_type': 'integer'},
+    'model_eval_critic_good_posts': {'owner': 'model_eval', 'value_type': 'integer'},
+    'model_eval_critic_min_good_approve': {'owner': 'model_eval', 'value_type': 'float'},
+    'qa_review_content_max_chars': {'owner': 'multi_model_qa', 'value_type': 'integer'},
+    'quality_model_watch_keys': {'owner': 'reload_site_config', 'value_type': 'string'},
     'model_eval_reranker_candidates_per_case': {'owner': 'model_eval', 'value_type': 'integer'},
     'gpu_vram_total_gb': {'owner': 'gpu_scheduler', 'value_type': 'string'},
     'gpu_desktop_reserve_gb': {'owner': 'gpu_scheduler', 'value_type': 'float'},
@@ -3146,6 +3275,9 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     # ----- QA thresholds -----
     'qa_pass_threshold': {'owner': 'multi_model_qa', 'value_type': 'float'},
     'qa_rewrite_max_attempts': {'owner': 'qa_aggregate', 'value_type': 'integer'},
+    'qa_rescue_yield_probe_enabled': {'owner': 'probe_rescue_yield', 'value_type': 'boolean'},
+    'qa_rescue_yield_window_days': {'owner': 'probe_rescue_yield', 'value_type': 'integer'},
+    'qa_rescue_yield_min_attempts': {'owner': 'probe_rescue_yield', 'value_type': 'integer'},
     'qa_flag_instead_of_reject': {'owner': 'qa_aggregate', 'value_type': 'boolean'},
     'qa_critical_floor': {'owner': 'multi_model_qa', 'value_type': 'float'},
     'deepeval_enabled': {'owner': 'multi_model_qa', 'value_type': 'boolean'},
@@ -3351,8 +3483,11 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'content_router_contradiction_review_max_tokens': {'owner': 'self_review', 'value_type': 'integer'},
     'content_router_contradiction_revise_max_tokens': {'owner': 'self_review', 'value_type': 'integer'},
     'content_router_contradiction_timeout_seconds': {'owner': 'self_review', 'value_type': 'integer'},
-    'content_router_qa_rewrite_max_tokens': {'value_type': 'integer'},
+    'content_router_qa_rewrite_max_tokens': {'owner': 'qa_rewrite', 'value_type': 'integer'},
     'content_router_qa_rewrite_timeout_seconds': {'owner': 'qa_rewrite', 'value_type': 'integer'},
+    'content_gen_token_mult_standard': {'owner': 'ai_content_generator', 'value_type': 'float'},
+    'content_gen_token_mult_thinking': {'owner': 'ai_content_generator', 'value_type': 'float'},
+    'content_gen_truncation_retry_mult': {'owner': 'ai_content_generator', 'value_type': 'float'},
     'content_router_seo_title_max_tokens': {'owner': 'title_generation', 'value_type': 'integer'},
     'content_type_classifier_model': {'owner': 'classify_content_types'},
     'content_type_labels': {'owner': 'classify_content_types', 'value_type': 'string'},
@@ -3602,6 +3737,8 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'max_log_size_mb': {'value_type': 'integer'},
     'mcp_http_probe_min_consecutive_failures': {'owner': 'mcp_http_probe', 'value_type': 'integer'},
     'media.caption.fidelity_min_ratio': {'owner': 'media_transcribe_narration', 'value_type': 'float'},
+    'media.caption.script_alignment_enabled': {'owner': 'media_transcribe_narration', 'value_type': 'boolean'},
+    'media.caption.alignment_min_ratio': {'owner': 'media_transcribe_narration', 'value_type': 'float'},
     'media.cta.podcast': {'value_type': 'string'},
     'media.cta.video': {'value_type': 'string'},
     'media.cta.video_short': {'value_type': 'string'},
@@ -3887,6 +4024,7 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'tap_chunk_max_chars': {'owner': 'runner', 'value_type': 'integer'},
     'tap_dedup_batch_size': {'owner': 'runner', 'value_type': 'integer'},
     'tap_run_timeout_seconds': {'owner': 'runner', 'value_type': 'integer'},
+    'tap_zero_yield_finding_enabled': {'owner': 'runner', 'value_type': 'boolean'},
     'template_runner_progress_streaming': {'owner': 'template_runner', 'value_type': 'boolean'},
     'title_junk_regen_max_retries': {'owner': 'title_generation', 'value_type': 'integer'},
     'title_max_length': {'owner': 'title_generation', 'value_type': 'integer'},

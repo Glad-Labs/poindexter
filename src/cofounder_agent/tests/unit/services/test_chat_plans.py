@@ -74,7 +74,7 @@ class FakePlanPool:
             row["resolved_at"] = dt.datetime.now(dt.timezone.utc)
             return {k: row[k] for k in
                     ("id", "conversation_id", "message_id", "intent",
-                     "topic", "template_slug")}
+                     "topic", "template_slug", "spec")}
         if s.startswith("SELECT parts FROM chat_messages"):
             parts = self.messages.get(args[0])
             return None if parts is None else {"parts": json.dumps(parts)}
@@ -399,3 +399,173 @@ class TestEnsureTerminal:
         ))
         atoms = [n["atom"] for n in cached["spec"]["nodes"]]
         assert atoms[-1] == "atoms.set_task_status"
+
+
+@pytest.mark.unit
+class TestRunParams:
+    """Per-run params (poindexter#950 shakedown): a plan built on
+    content.load_existing_post cannot know a concrete post_id at design
+    time — the operator supplies it at Run; it rides task metadata onto
+    the initial pipeline state."""
+
+    def test_valid_params_pass_through(self):
+        out = chat_plans.validate_run_params(
+            {"post_id": "abc-123", "max_shots": 4, "dry_run": True})
+        assert out == {"post_id": "abc-123", "max_shots": 4, "dry_run": True}
+
+    def test_empty_and_none_are_empty(self):
+        assert chat_plans.validate_run_params(None) == {}
+        assert chat_plans.validate_run_params({}) == {}
+
+    def test_reserved_key_refused(self):
+        with pytest.raises(ValueError, match="reserved"):
+            chat_plans.validate_run_params({"task_id": "x"})
+
+    def test_bad_key_shape_refused(self):
+        with pytest.raises(ValueError, match="invalid param key"):
+            chat_plans.validate_run_params({"Post-ID": "x"})
+
+    def test_too_many_refused(self):
+        with pytest.raises(ValueError, match="too many"):
+            chat_plans.validate_run_params(
+                {f"k{i}": "v" for i in range(11)})
+
+    def test_oversize_value_refused(self):
+        with pytest.raises(ValueError, match="too long"):
+            chat_plans.validate_run_params({"post_id": "x" * 501})
+
+    def test_non_scalar_refused(self):
+        with pytest.raises(ValueError, match="must be a string"):
+            chat_plans.validate_run_params({"nested": {"a": 1}})
+
+    def test_run_plan_merges_params_into_metadata(self, plan_env):
+        pool, _, _, _ = plan_env
+        plan = asyncio.run(chat_plans.create_plan(
+            pool, conversation_id="c1", message_id="m1",
+            intent="podcast from post", topic="t", spec=_spec(),
+        ))
+        pool.messages["m1"] = [{
+            "type": "card",
+            "card": {"kind": "plan", "plan_id": plan["plan_id"],
+                     "state": "draft"},
+        }]
+        db = FakeDb()
+        asyncio.run(chat_plans.run_plan(
+            pool=pool, db_service=db, plan_id=plan["plan_id"],
+            params={"post_id": "78f8a6cc"},
+        ))
+        assert db.added["metadata"]["post_id"] == "78f8a6cc"
+        assert db.added["metadata"]["created_via"] == "chat_plan"
+
+    def test_bad_params_fail_before_consuming_the_draft(self, plan_env):
+        pool, _, _, _ = plan_env
+        plan = asyncio.run(chat_plans.create_plan(
+            pool, conversation_id="c1", message_id="m1",
+            intent="i", topic="t", spec=_spec(),
+        ))
+        with pytest.raises(ValueError):
+            asyncio.run(chat_plans.run_plan(
+                pool=pool, db_service=FakeDb(), plan_id=plan["plan_id"],
+                params={"task_id": "hijack"},
+            ))
+        assert pool.plans[plan["plan_id"]]["status"] == "draft"
+
+
+@pytest.mark.unit
+class TestEnsureTerminalTargetAware:
+    """A set_task_status node only counts as terminal when it TARGETS a
+    terminal status — the first live media plan carried a mid-graph
+    target_status='in_progress' marker that satisfied a name-only check
+    while terminating nothing (task looped through the stale sweep)."""
+
+    def _spec_with_status(self, target):
+        return {
+            "name": "plan_x",
+            "nodes": [
+                {"id": "load", "atom": "content.load_existing_post"},
+                {"id": "mark", "atom": "atoms.set_task_status",
+                 "config": {"target_status": target}},
+                {"id": "work", "atom": "media.render_narration"},
+            ],
+            "edges": [
+                {"from": "load", "to": "mark"},
+                {"from": "mark", "to": "work"},
+            ],
+        }
+
+    def test_in_progress_marker_still_gets_terminal_appended(self):
+        out = chat_plans.ensure_terminal(self._spec_with_status("in_progress"))
+        assert out["nodes"][-1]["id"] == "ensure_terminal_status"
+        assert out["nodes"][-1]["config"]["target_status"] == "awaiting_approval"
+        term = out["nodes"][-1]["id"]
+        assert {e["from"] for e in out["edges"] if e["to"] == term} == {"work"}
+
+    def test_awaiting_approval_target_counts_as_terminal(self):
+        spec = self._spec_with_status("awaiting_approval")
+        assert chat_plans.ensure_terminal(spec) is spec
+
+    def test_completed_target_counts_as_terminal(self):
+        spec = self._spec_with_status("completed")
+        assert chat_plans.ensure_terminal(spec) is spec
+
+    def test_missing_config_still_gets_terminal(self):
+        spec = {"name": "p", "nodes": [
+            {"id": "s", "atom": "atoms.set_task_status"},
+        ], "edges": []}
+        out = chat_plans.ensure_terminal(spec)
+        assert out["nodes"][-1]["id"] == "ensure_terminal_status"
+
+
+@pytest.mark.unit
+class TestInferTaskType:
+    """Plan runs carry the honest task_type derived from the composition —
+    the first podcast run shipped as blog_post and rendered in the console
+    as an empty draft with no path to the audio (live operator report)."""
+
+    def test_podcast_atoms_give_podcast(self):
+        spec = {"nodes": [
+            {"id": "a", "atom": "content.load_existing_post"},
+            {"id": "b", "atom": "podcast.render"},
+        ]}
+        assert chat_plans.infer_task_type(spec) == "podcast"
+
+    def test_video_render_beats_podcast(self):
+        spec = {"nodes": [
+            {"id": "a", "atom": "podcast.render"},
+            {"id": "b", "atom": "media.render_long_video"},
+        ]}
+        assert chat_plans.infer_task_type(spec) == "video"
+
+    def test_content_only_stays_blog_post(self):
+        spec = {"nodes": [
+            {"id": "a", "atom": "content.generate_draft"},
+            {"id": "b", "atom": "qa.web_factcheck"},
+        ]}
+        assert chat_plans.infer_task_type(spec) == "blog_post"
+
+    def test_empty_or_missing_spec_defaults_blog(self):
+        assert chat_plans.infer_task_type(None) == "blog_post"
+        assert chat_plans.infer_task_type({}) == "blog_post"
+
+    def test_run_plan_sets_type_from_cached_spec(self, plan_env):
+        pool, _, _, _ = plan_env
+        spec = {"name": "pod", "nodes": [
+            {"id": "load", "atom": "content.load_existing_post"},
+            {"id": "r", "atom": "podcast.render"},
+            {"id": "t", "atom": "atoms.set_task_status",
+             "config": {"target_status": "awaiting_approval"}},
+        ], "edges": [{"from": "load", "to": "r"}, {"from": "r", "to": "t"}]}
+        plan = asyncio.run(chat_plans.create_plan(
+            pool, conversation_id="c1", message_id="m1",
+            intent="podcast it", topic="t", spec=spec,
+        ))
+        pool.messages["m1"] = [{
+            "type": "card",
+            "card": {"kind": "plan", "plan_id": plan["plan_id"],
+                     "state": "draft"},
+        }]
+        db = FakeDb()
+        asyncio.run(chat_plans.run_plan(
+            pool=pool, db_service=db, plan_id=plan["plan_id"],
+        ))
+        assert db.added["task_type"] == "podcast"
