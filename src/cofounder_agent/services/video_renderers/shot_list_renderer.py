@@ -76,8 +76,16 @@ _WAN21_MAX_DURATION_S = 5
 # swap width/height. The prior defaults (832×480@16fps) were the Wan 2.1
 # 1.3B native profile left behind by the Piece-4 model swap — off the 5B's
 # training distribution, so clips came out soft.
-_HERO_DEFAULT_WIDTH = 1280
-_HERO_DEFAULT_HEIGHT = 704
+# Wan 2.2 TI2V-5B's documented 480P working range. NOT the 720P range it also
+# supports: i2v activation memory scales ~quadratically with the plate, and at
+# 1152x640 the model peaked ~25-26 GB — enough that a single co-resident (the
+# writer LLM, the vision model, image-gen) OOM'd it by as little as 320 MiB on
+# a 32 GB card, and it cannot fit an 8-16 GB consumer card at all. At 832x480
+# it peaks ~19-20 GB and generated 4-for-4 on the 2026-08-07 validation runs.
+# The compositor upscales the clip to the canvas, so the visible cost is
+# nil at feed scale. Operators with headroom raise video_hero_width/height.
+_HERO_DEFAULT_WIDTH = 832
+_HERO_DEFAULT_HEIGHT = 480
 _HERO_DEFAULT_FPS = 24
 
 # Motion direction appended to the wan prompt when a (pre-motion-field,
@@ -443,13 +451,86 @@ async def _render_pexels_video(
     return os.path.exists(output_path) and os.path.getsize(output_path) > 0
 
 
+# Free-VRAM ladder for the hero plate, widest first. i2v activation memory
+# scales ~quadratically with the plate, so a step down buys real headroom.
+# The gap this closes (2026-08-08): the dispatcher pre-gates on
+# media_render_min_free_vram_gb, but the DESKTOP keeps allocating after that
+# check — Chrome, the Electron apps and the COSMIC shell held ~3 GB on GPU0
+# while wan wanted 26.7 GB of a 32.6 GB card, and the hero OOM'd on its last
+# 320 MiB. Same code went 4-for-4 hours earlier on a quieter desktop; the
+# operator should not have to close their browser to get motion.
+_HERO_PLATE_LADDER: tuple[tuple[int, int, float], ...] = (
+    (832, 480, 27.0),   # validated default — needs ~26.7GB peak
+    (704, 400, 22.0),
+    (640, 384, 19.0),
+    (512, 320, 15.0),
+)
+
+
+async def _fit_hero_dims_to_free_vram(
+    width: int, height: int, site_config: Any,
+) -> tuple[int, int]:
+    """Step the hero plate down to what the card can actually spare right now.
+
+    Returns the requested dims unchanged when free VRAM is unknown or ample —
+    an unreadable probe must never shrink a render that would have succeeded.
+    Only steps DOWN, and never below the ladder's floor: a smaller hero clip
+    upscaled by the compositor still reads as motion, while an OOM reads as a
+    still.
+    """
+    try:
+        if site_config is not None and not site_config.get_bool(
+            "video_hero_adaptive_plate_enabled", True,
+        ):
+            return width, height
+    except Exception:  # noqa: BLE001
+        # silent-ok: a settings read must not decide the geometry; the
+        # documented default (adaptive on) applies.
+        pass
+    try:
+        from services.gpu_registry import GPURegistry
+
+        free_gb = await GPURegistry(site_config=site_config).free_gb(0)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(
+            "[SHOT_LIST] free-VRAM probe failed (%s) — keeping %dx%d",
+            exc, width, height,
+        )
+        return width, height
+    if free_gb is None:
+        return width, height
+
+    landscape = width >= height
+    for lw, lh, needs_gb in _HERO_PLATE_LADDER:
+        if free_gb >= needs_gb:
+            new_w, new_h = (lw, lh) if landscape else (lh, lw)
+            # Never step UP past what the operator configured.
+            if new_w * new_h >= width * height:
+                return width, height
+            logger.info(
+                "[SHOT_LIST] hero plate %dx%d -> %dx%d (%.1fGB free, needs "
+                "%.0fGB) — stepping down rather than OOMing into a still",
+                width, height, new_w, new_h, free_gb, needs_gb,
+            )
+            return new_w, new_h
+
+    floor_w, floor_h, _ = _HERO_PLATE_LADDER[-1]
+    new_w, new_h = (floor_w, floor_h) if landscape else (floor_h, floor_w)
+    if new_w * new_h >= width * height:
+        return width, height
+    logger.warning(
+        "[SHOT_LIST] only %.1fGB free — hero plate at ladder floor %dx%d; "
+        "expect a still fallback if even that OOMs", free_gb, new_w, new_h,
+    )
+    return new_w, new_h
+
 def _hero_render_dims(
     orientation: str, site_config: Any,
 ) -> tuple[int, int, int]:
     """Resolve the hero (i2v) render geometry as ``(width, height, fps)``.
 
     Reads ``video_hero_width`` / ``video_hero_height`` / ``video_hero_fps``
-    (defaults = Wan 2.2 TI2V-5B's documented 720P@24fps working range) and
+    (defaults = Wan 2.2 TI2V-5B's documented 480P@24fps working range) and
     swaps width/height for the portrait (9:16) lane — the settings are
     authored landscape-first. Before this, portrait shorts got landscape
     832×480 hero clips letterboxed into a 1080×1920 canvas.
@@ -495,7 +576,16 @@ def _compose_hero_wan_prompt(
 
 
 async def _clear_image_gen_for_hero(site_config: Any) -> None:
-    """Hard-unload image-gen so the wan hero load has the card (poindexter#907).
+    """Hard-unload image-gen AND evict Ollama so the wan hero load has the card.
+
+    Two co-residents, not one (poindexter#907, then #992 on 2026-08-07): the
+    media pipeline runs its own LLM work — vision QA, caption re-scoring,
+    self-consistency — on this same GPU, and Ollama keeps the ~21 GB writer
+    resident on its keep_alive timer well past the last call. So the hero
+    phase would begin with image-gen cleared but Ollama still squatting, and
+    wan (~25.3 GB at 832x480) OOM'd by as little as 320 MiB. Evicting Ollama
+    is confirmed, not fire-and-forget: ``_unload_ollama_models`` re-polls
+    /api/ps until the model is actually gone.
 
     Best-effort by design: the caller is about to attempt a render either way,
     and a reclaim that fails should not convert a possible render into a
@@ -519,6 +609,14 @@ async def _clear_image_gen_for_hero(site_config: Any) -> None:
         from services.gpu_scheduler import gpu
 
         await gpu._unload_image_gen(hard=True)
+        # The pipeline's own QA/vision calls leave the writer resident on
+        # Ollama's keep_alive timer; it reloads on demand in ~20-30s, which is
+        # cheap against a 147s hero that would otherwise fail outright.
+        if (
+            site_config.get_bool("video_hero_evict_ollama", True)
+            if site_config is not None else True
+        ):
+            await gpu._unload_ollama_models()
         settle = (
             site_config.get_float("video_hero_unload_settle_seconds", 3.0)
             if site_config is not None else 3.0
@@ -527,17 +625,64 @@ async def _clear_image_gen_for_hero(site_config: Any) -> None:
         # it — the exit is asynchronous from this process's point of view.
         await asyncio.sleep(settle)
         logger.info(
-            "[SHOT_LIST] hard-unloaded image-gen before hero clip "
-            "(settle %.1fs) — poindexter#907", settle,
+            "[SHOT_LIST] cleared co-residents before hero clip (image-gen "
+            "hard-unload + Ollama evict, settle %.1fs) — poindexter#907/#992",
+            settle,
         )
     except Exception as exc:  # noqa: BLE001  # silent-ok: reclaim is an
         # optimisation, not a precondition. Logged so a persistently failing
         # unload is visible, but never allowed to block the render attempt.
         logger.warning(
-            "[SHOT_LIST] image-gen pre-hero unload failed (%s) — attempting "
+            "[SHOT_LIST] pre-hero co-resident clear failed (%s) — attempting "
             "the hero render anyway", exc,
         )
 
+
+async def _wait_image_gen_ready(
+    image_gen_url: str, site_config: Any, *, budget_s: float,
+) -> bool:
+    """Poll the image-gen /health until it answers, up to ``budget_s``.
+
+    The mirror of ``_wait_wan_ready``, and for the same reason one rung
+    earlier in the pipeline (poindexter#992, 2026-08-07). The hero phase
+    hard-EXITS image-gen to free the card for wan, so the NEXT render's still
+    phase races a container that is cold-booting and lazy-loading a 6B
+    checkpoint (~45-60s). Its /generate answers 503 while loading, the
+    renderer scores that as an un-renderable shot, and the backfill
+    substitutes a recycled image. Measured on the 2026-08-07 takes: **7 of 11
+    shots substituted** — not just the heroes; the whole video degrades to
+    reused art. Waiting costs seconds against a render that is minutes long.
+
+    Any HTTP 200 counts (the pipeline itself lazy-loads on the first
+    generate). Timeout returns False and the caller proceeds — the shots then
+    fail into the same substitute ladder as before, never worse.
+    """
+    import httpx
+
+    if not image_gen_url:
+        return False
+    url = image_gen_url.rstrip("/") + "/health"
+    deadline = time.monotonic() + max(0.0, budget_s)
+    while True:
+        try:
+            async with httpx.AsyncClient(timeout=httpx.Timeout(5.0)) as client:
+                resp = await client.get(url)
+            if resp.status_code == 200:
+                return True
+        except Exception:  # noqa: BLE001
+            # silent-ok: an unreachable server IS the condition being polled
+            # for — "not ready yet" is the expected state during a cold boot,
+            # not a failure. The timeout branch below logs at warning when the
+            # wait genuinely gives up.
+            pass
+        if time.monotonic() >= deadline:
+            logger.warning(
+                "[SHOT_LIST] image-gen not ready after %.0fs at %s — "
+                "rendering anyway; failed stills fall to the substitute "
+                "ladder (poindexter#992)", budget_s, url,
+            )
+            return False
+        await asyncio.sleep(2.0)
 
 async def _wait_wan_ready(site_config: Any, *, budget_s: float) -> bool:
     """Poll the wan-server /health until it answers, up to ``budget_s``.
@@ -1337,6 +1482,13 @@ async def _animate_hero(
     (spec §3.3).
     """
     hero_w, hero_h, hero_fps = _hero_render_dims(orientation, site_config)
+    # Right-size the plate to what the card can spare RIGHT NOW — the
+    # dispatcher's pre-flight VRAM gate can't see the desktop allocating
+    # afterwards (2026-08-08: wan OOM'd on its last 320 MiB against Chrome
+    # and the COSMIC shell).
+    hero_w, hero_h = await _fit_hero_dims_to_free_vram(
+        hero_w, hero_h, site_config,
+    )
     clip_path = str(Path(still_path).with_suffix(".mp4"))
     clip_ok, clip_error = await _render_generative_clip(
         prompt=_compose_hero_wan_prompt(shot.prompt, shot.motion, site_config),
@@ -1474,6 +1626,26 @@ async def _render_pass(
     render_prior: str | None = None
     total = len(shots)
     pending_heroes: list[_ShotState] = []
+
+    # The previous render's hero phase exits image-gen to free the card, so
+    # this still phase can arrive while it is still cold-booting. Wait for
+    # /health rather than substituting recycled art for every shot.
+    _sc_local = render_kwargs.get("site_config")
+    try:
+        _img_budget = (
+            _sc_local.get_float("video_image_gen_ready_wait_s", 90.0)
+            if _sc_local is not None else 90.0
+        )
+    except Exception:  # noqa: BLE001
+        # silent-ok: a settings read must never decide whether the wait runs;
+        # fall through to the documented default rather than skipping it.
+        _img_budget = 90.0
+    if _img_budget > 0:
+        await _wait_image_gen_ready(
+            render_kwargs.get("image_gen_url", ""), _sc_local,
+            budget_s=_img_budget,
+        )
+
     for i, shot in enumerate(shots, start=1):
         pct = min(99, max(1, round(100 * i / total))) if total else None
         await _safe_progress(progress_cb, f"shot {i}/{total}", pct)

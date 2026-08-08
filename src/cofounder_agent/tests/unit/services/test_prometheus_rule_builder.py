@@ -9,6 +9,7 @@ without spinning up Postgres.
 from __future__ import annotations
 
 import json
+import re
 from typing import Any
 
 import pytest
@@ -494,6 +495,148 @@ _UPS_RULES = (
     "UpsLoadHigh",
     "UpsLoadCritical",
 )
+
+
+class TestPsuInternalsRules:
+    """HX1500i internals via the corsair-psu kernel hwmon driver →
+    node_exporter (``node_hwmon_*``, job="node").
+
+    Discovered 2026-08-07: the driver had been auto-binding and exporting
+    since at least Jul 23 with nothing alerting on it. These rules watch the
+    two failure modes the sensors actually predict — a cooking VRM and DC
+    rails drifting out of ATX tolerance.
+    """
+
+    def test_rules_and_thresholds_registered(self):
+        assert "PsuVrmTempHigh" in rb.DEFAULT_RULES
+        assert "PsuRailVoltageOutOfBand" in rb.DEFAULT_RULES
+        assert rb.DEFAULT_THRESHOLDS["psu_vrm_temp_warning_celsius"] == "85"
+        assert rb.DEFAULT_THRESHOLDS["psu_rail_voltage_tolerance_percent"] == "5"
+
+    def test_ships_armed_because_atx_rails_are_not_regional(self):
+        """Contrast with the mains pair above: AC nominal is regional (120V vs
+        230V) so those ship inert, but DC rails are ATX physical constants
+        (12/5/3.3V) and VRM temperature is absolute — shipping these disarmed
+        would just be shipping them broken."""
+        assert float(rb.DEFAULT_THRESHOLDS["psu_vrm_temp_warning_celsius"]) > 0
+        assert float(rb.DEFAULT_THRESHOLDS["psu_rail_voltage_tolerance_percent"]) > 0
+
+    def test_chip_label_is_regex_never_pinned(self):
+        """The hwmon chip label embeds the USB path + HID instance and rotates
+        every boot (``…_0005`` → ``_0006`` → ``_000c`` observed on the operator
+        rig). A pinned label goes permanently silent at the next reboot."""
+        for name in ("PsuVrmTempHigh", "PsuRailVoltageOutOfBand"):
+            expr = rb.DEFAULT_RULES[name]["expr"]
+            assert 'chip=~".*1b1c:1c1f.*"' in expr
+            # No literal HID-instance suffix anywhere in the matcher.
+            assert not re.search(r'chip="[^"]*_[0-9a-f]{4}"', expr), name
+
+    def test_severities_route_to_discord_not_telegram(self):
+        # Both are act-this-week signals, not act-this-minute — routine tier.
+        assert rb.DEFAULT_RULES["PsuVrmTempHigh"]["severity"] == "warning"
+        assert rb.DEFAULT_RULES["PsuRailVoltageOutOfBand"]["severity"] == "warning"
+
+    @pytest.mark.asyncio
+    async def test_default_render_is_armed_and_fully_substituted(self):
+        out = await rb.build_current(_FakePool([]))
+        vrm = out.split("alert: PsuVrmTempHigh")[1].split("alert:", 1)[0]
+        rail = out.split("alert: PsuRailVoltageOutOfBand")[1].split("alert:", 1)[0]
+        assert "{threshold." not in vrm
+        assert "{threshold." not in rail
+        assert "> 85" in vrm
+        # Each ATX rail is present with the tolerance substituted in. The
+        # renderer backslash-escapes embedded quotes in the YAML, so match
+        # the escaped form.
+        for sensor, nominal in (("in1", "12"), ("in2", "5"), ("in3", "3.3")):
+            assert f'sensor=\\"{sensor}\\"' in rail
+            assert f"({nominal} * 5 / 100)" in rail
+
+    @pytest.mark.asyncio
+    async def test_thresholds_operator_tunable(self):
+        pool = _FakePool([
+            {"key": "prometheus.threshold.psu_vrm_temp_warning_celsius",
+             "value": "70"},
+            {"key": "prometheus.threshold.psu_rail_voltage_tolerance_percent",
+             "value": "3"},
+        ])
+        out = await rb.build_current(pool)
+        vrm = out.split("alert: PsuVrmTempHigh")[1].split("alert:", 1)[0]
+        rail = out.split("alert: PsuRailVoltageOutOfBand")[1].split("alert:", 1)[0]
+        assert "> 70" in vrm
+        assert "(12 * 3 / 100)" in rail
+
+
+class TestGpuPowerPinRules:
+    """Per-pin 12V-2x6 current alerting on the ASUS Astral IT8915FN data
+    (``gpu_12vhpwr_pin_*`` from the gpu-exporter).
+
+    The connector-melt failure mode is current concentrating on a few pins
+    while total board power looks fine — so the rules watch per-pin absolutes
+    (disjoint warning/critical bands) plus the pin-to-pin spread precursor.
+    """
+
+    def test_rules_and_thresholds_registered(self):
+        for name in (
+            "GpuPowerPinCurrentHigh",
+            "GpuPowerPinCurrentCritical",
+            "GpuPowerPinImbalance",
+        ):
+            assert name in rb.DEFAULT_RULES
+        assert rb.DEFAULT_THRESHOLDS["gpu_pin_current_warning_amps"] == "8.0"
+        # 9.2 = the community vhpwr-guard shutdown line, just under the
+        # Micro-Fit+ 9.5A pin rating.
+        assert rb.DEFAULT_THRESHOLDS["gpu_pin_current_critical_amps"] == "9.2"
+        assert rb.DEFAULT_THRESHOLDS["gpu_pin_imbalance_spread_amps"] == "3"
+        assert rb.DEFAULT_THRESHOLDS["gpu_pin_imbalance_min_load_amps"] == "2"
+
+    def test_bands_are_disjoint_so_one_hot_pin_pages_once(self):
+        """Same rationale as the MainsVoltage pair: nested bands with
+        different alertnames would page twice for one event."""
+        warn = rb.DEFAULT_RULES["GpuPowerPinCurrentHigh"]["expr"]
+        crit = rb.DEFAULT_RULES["GpuPowerPinCurrentCritical"]["expr"]
+        assert "< {threshold.gpu_pin_current_critical_amps}" in warn
+        assert ">= {threshold.gpu_pin_current_critical_amps}" in crit
+
+    def test_severities_escalate_discord_to_telegram(self):
+        assert rb.DEFAULT_RULES["GpuPowerPinCurrentHigh"]["severity"] == "warning"
+        assert (
+            rb.DEFAULT_RULES["GpuPowerPinCurrentCritical"]["severity"] == "critical"
+        )
+        assert rb.DEFAULT_RULES["GpuPowerPinImbalance"]["severity"] == "warning"
+
+    def test_imbalance_is_load_gated(self):
+        """At idle the pins carry a few hundred mA and spread math would be
+        noise — the rule must only judge balance under real load."""
+        expr = rb.DEFAULT_RULES["GpuPowerPinImbalance"]["expr"]
+        assert "avg(gpu_12vhpwr_pin_current_amps)" in expr
+        assert "{threshold.gpu_pin_imbalance_min_load_amps}" in expr
+
+    @pytest.mark.asyncio
+    async def test_default_render_is_armed_and_fully_substituted(self):
+        out = await rb.build_current(_FakePool([]))
+        for name in (
+            "GpuPowerPinCurrentHigh",
+            "GpuPowerPinCurrentCritical",
+            "GpuPowerPinImbalance",
+        ):
+            section = out.split(f"alert: {name}")[1].split("alert:", 1)[0]
+            assert "{threshold." not in section
+        warn = out.split("alert: GpuPowerPinCurrentHigh")[1].split("alert:", 1)[0]
+        crit = out.split("alert: GpuPowerPinCurrentCritical")[1].split("alert:", 1)[0]
+        imb = out.split("alert: GpuPowerPinImbalance")[1].split("alert:", 1)[0]
+        assert ">= 8.0" in warn and "< 9.2" in warn
+        assert ">= 9.2" in crit
+        assert "> 3" in imb and "> 2" in imb
+
+    @pytest.mark.asyncio
+    async def test_thresholds_operator_tunable(self):
+        pool = _FakePool([
+            {"key": "prometheus.threshold.gpu_pin_current_critical_amps",
+             "value": "8.8"},
+        ])
+        out = await rb.build_current(pool)
+        crit = out.split("alert: GpuPowerPinCurrentCritical")[1].split("alert:", 1)[0]
+        assert ">= 8.8" in crit
 
 
 class TestUpsRules:

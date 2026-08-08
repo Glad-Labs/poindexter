@@ -48,6 +48,24 @@ The gate alone only _prevents_ the lockup — it doesn't free anything, so with 
 
    The **wan rung** (poindexter#962, 2026-08-01) exists because wan's own idle unloader frees only the pipeline _objects_: the process keeps its multi-GB CUDA reserved pool until exit — observed **10,240 MiB still held ~6.5 h after the last render**, pinning the gate under its floor all night with no lever able to touch it. `POST /unload {"hard": true}` mirrors image-gen's contract exactly: measures `memory_reserved` (allocated is ~0 by construction after the object drop), declines with `nothing_to_reclaim` below the `WAN_HARD_UNLOAD_MIN_RESERVED_MB` floor (default 512, env — the wan-server is deliberately DB-free), else exits so Docker's `restart: unless-stopped` revives it cold. `scripts/wan-server.py` is **baked into its image** — activating a change there needs `start-stack.sh build wan-server`, not a restart.
 
+### The ghost on the ladder (poindexter#999, 2026-08-07)
+
+`stable-audio` — the SFX server — was squatting **~11 GiB on the render GPU** with `"model_loaded": false`, and no lever in the system could touch it: its `/unload` was soft-only, and it had never been added to `_attempt_vram_reclaim`.
+
+| step                      | GPU0                           |
+| ------------------------- | ------------------------------ |
+| before                    | 13071 MiB                      |
+| after soft `POST /unload` | 13068 MiB — **freed 3 MiB**    |
+| after process restart     | 2107 MiB — **freed 10.96 GiB** |
+
+This is the same defect as wan (#962) and image-gen before it — dropping the model objects returns nothing, because what squats is torch's caching-allocator pool plus the CUDA context, and only a process exit returns those. It is the third instance, so **treat it as a class, not an incident**: any GPU sidecar that lazy-loads a model needs the hard-unload contract _and_ a seat on the ladder, or it becomes invisible dead weight.
+
+It also explains the `vram_reclaim_ineffective` findings. wan peaks at **25.4 GiB** (measured, production geometry 480x832 x117f x50steps — 144.1s, matching the live server's logged 147.3s / 147.8s renders) on a 31.8 GiB card. With an 11 GiB ghost the arithmetic was 36.4 GiB on a 31.8 GiB card: **impossible**, and the reclaim reported "freed nothing" because it was dutifully evicting four services that between them held almost nothing.
+
+Fixed by mirroring wan's contract exactly — floor-gated `os._exit(0)` behind `{"hard": true}` (`STABLE_AUDIO_HARD_UNLOAD_MIN_RESERVED_MB`, default 512), the in-flight decline from #992 so the reclaim can never kill a render it is trying to make room for, a self-driven hard exit on the idle path, and `vram_reserved_mb` + `inflight` on `/health` so the next squat is one curl away instead of an nvidia-smi PID hunt.
+
+> **Measured, not computed.** CPU offload was evaluated as an alternative (`enable_model_cpu_offload`): it does work now that the old ~23 GB WSL RAM ceiling is gone, cutting wan's peak to **15.5 GiB** — but at **324.8s vs 144.1s**, a 2.25× penalty. Reclaiming the ghost buys more headroom for free, so offload stays unused. Keep it in mind only for a card that genuinely cannot be cleared.
+
 ### Two-phase render order (poindexter#966, 2026-08-01)
 
 The per-clip pre-hero unload above turned out to need the render order #907 originally proposed. The render pass was sequential, so a **mid-list** hero evicted image-gen while ~24 GB of wan crowded the card — every later image-gen-family shot, and every later hero's own init still, failed deterministically into a Pexels substitute (task e68e4fe8 rendered twice, substituting the identical 4 shots both times; QA can't see it because substitutes are real footage). `_render_pass` (`shot_list_renderer.py`) now runs two VRAM-coherent phases: **still phase** — every non-hero shot plus every hero's image-gen init still, in list order, with image-gen resident throughout; **hero phase** — each pre-rendered still animated via wan (`_render_hero_still` / `_animate_hero`). The first animation's hard-unload now fires when image-gen has no work left in the pass; later heroes' unload calls no-op via the `nothing_to_reclaim` decline.
@@ -83,6 +101,24 @@ Two fixes, matching the two defects in the issue:
 1. **Clear the card at the point of use.** `shot_list_renderer._clear_image_gen_for_hero` hard-unloads image-gen immediately before each wan load (`video_hero_unload_image_gen`, default on). Best-effort — a failed reclaim must not turn a _possible_ render into a _certain_ skip. Cheap to repeat: once image-gen holds nothing the server declines the exit (`nothing_to_reclaim`), so only the first call of a run actually pays.
 2. **Stop a failed load from latching.** `wan-server._ensure_pipeline_loaded` now releases the partial load (`_release_partial_load` — an OOM part-way through `.to("cuda")` used to strand ~14.9 GB with no handle) and only latches `degraded` for _persistent_ causes. An OOM is a statement about the card at that moment, not about the model, so it stays retryable instead of 503-ing every later request until a container restart.
 
+### The finding carries the server's own reason (poindexter#996, 2026-08-07)
+
+Every failure above surfaces as a `hero_render_fallback` finding — and until this fix all of them said the same thing:
+
+> `wan provider returned no result — check wan-server logs/health`
+
+That is the least useful true statement available. It points at a server that had usually answered, and answered precisely: `500 OutOfMemoryError: CUDA out of memory. Tried to allocate 1.48 GiB. GPU 0 has a total capacity of 31.34 GiB of which 1.47 GiB is free.` And because wan hard-exits after an OOM (and after a reclaim), the container that produced the miss is normally gone by the time anyone reads the finding — the logs it directs you to no longer exist.
+
+The plumbing for this was already correct end to end: `_emit_hero_fallback_finding` takes a `reason` and puts it in `extra.reason`, and `_render_generative_clip` returns `(ok, reason)`. The break was one layer down — `wan2_1._generate_to_path` returned a bare `bool`, logging the status and body at ERROR level and discarding both.
+
+Now:
+
+- `_generate_to_path` returns `(ok, reason)`, unwrapping FastAPI's `{"detail": …}` so the reason reads as the exception the server actually hit.
+- `Wan21Provider.last_error` carries it out of `fetch()`. The `VideoProvider` contract is unchanged — `fetch` still returns `[]` — so no other consumer is affected. It is reset at the top of every `fetch`, so a reused instance can never report a stale reason.
+- `_render_generative_clip` prefers it; the old generic string survives only as the last resort for a provider that somehow reported nothing (an unlabelled miss being worse than a vague one).
+
+The reason is capped at `_MAX_REASON_CHARS` (400) — deliberately more generous than the 200-char log clip, because the _tail_ of a CUDA OOM message ("Tried to allocate 1.48 GiB … 1.47 GiB is free") is its diagnostic half.
+
 ### Settings (`settings_defaults.py`)
 
 | Key                                     | Default | Meaning                                                                                                                  |
@@ -94,6 +130,26 @@ Two fixes, matching the two defects in the issue:
 | `video_hero_unload_image_gen`           | `true`  | Hard-unload image-gen immediately before each wan hero load (#907). Off = skip the cold reload on a card that fits both. |
 | `video_hero_unload_settle_seconds`      | `3`     | Pause after that unload so the CUDA context returns to the host before wan asks for it.                                  |
 
+### The un-claim is bounded (poindexter#995, 2026-08-07)
+
+When a `media_pipeline` run raises **and** the post-failure probe is unhealthy, `dispatch_media_pipeline` un-claims the piece (`media_pipeline_dispatched_at` back to `NULL`) instead of leaving it for the watchdog. That is deliberate: an outage fast-fail must never consume one of the task's bounded `media_pipeline_redispatch_count` attempts — six posts wedged permanently at that cap before the health gate existed.
+
+The gap that made it a **loop**: the post-failure probe cannot distinguish _"infra died independently"_ from _"this render's own VRAM footprint is why the probe fails."_ wan holds 23–27 GB mid-render, so any failure leaves the card under `media_render_min_free_vram_gb` and reads as an outage. A piece that fails **because of itself** was therefore re-claimed for free, forever, on a 5-minute cron. Task `8faf3617` (published 2026-07-17, no `video_url`) rode that loop for weeks — three full ~15-minute GPU renders a day, **40 of 147 findings in one 24h window (27%)**, with `media_pipeline_redispatch_count` still reading `0` because no capped path ever ran.
+
+So the un-claim now carries its own budget, `media_pipeline_unclaim_max`, tracked on `pipeline_tasks.media_pipeline_unclaim_count`:
+
+- The un-claim UPDATE is guarded (`AND media_pipeline_unclaim_count < $2`) and bumps the counter atomically. A 0-row result means the budget is spent.
+- **Spent → the marker stays set.** The piece stops re-rendering and a `media_unclaim_budget_exhausted` finding fires, because "stopped looping" must not be indistinguishable from "silently wedged".
+- The counter **resets on any successful dispatch**, and on either `media_reconciliation` re-arm path (`_CLEAR_MARKER_SQL` / `_CAP_RESET_SQL`) — those are deliberately-authorised fresh attempts and should start with a full budget. So the ceiling caps _consecutive self-inflicted_ retries; it is not a lifetime quota, and a task that fails once a month never accumulates its way to it.
+
+It is a **separate** budget from `media_pipeline_redispatch_max` on purpose. Sharing one would re-create the 2026-07-03 wedge, where a genuine multi-hour outage burns every in-flight piece's cap in minutes.
+
+The full escalation ladder is now finite at every rung: **N free outage retries → the bounded watchdog re-dispatches → the 24h cap-reset self-heal.**
+
+| Key                          | Default | Meaning                                                                                                             |
+| ---------------------------- | ------- | ------------------------------------------------------------------------------------------------------------------- |
+| `media_pipeline_unclaim_max` | `3`     | Free outage retries per task before the dispatch marker is left set. `0` disables the un-claim (watchdog owns all). |
+
 ## Idle-only WSL/Docker reset (PR 2, host-side — build shipped, registration deferred)
 
 The ~8.6 GB `vmwp`/`vmmemWSL` retention only returns to the host on `wsl --shutdown` + a Docker Desktop restart — a container restart doesn't touch it, and `wsl --shutdown` alone breaks GPU passthrough until Docker restarts too. The containerized worker runs _inside_ WSL and cannot reset it; this has to be a Windows host task.
@@ -104,5 +160,5 @@ The ~8.6 GB `vmwp`/`vmmemWSL` retention only returns to the host on `wsl --shutd
 
 ## What this does and doesn't do
 
-- **Does:** guarantee a video render never oversubscribes the display GPU → **no more desktop freezes.** Actively reclaims the ~7 GB image-gen slice before giving up on a cycle.
+- **Does:** guarantee a video render never oversubscribes the display GPU → **no more desktop freezes.** Actively reclaims the ~7 GB image-gen slice before giving up on a cycle. Bounds the outage un-claim so a piece that fails on its own footprint stops re-rendering instead of looping on the 5-minute cron.
 - **Doesn't (yet):** touch the ~8.6 GB WSL2 retention — that needs the idle-only host reset, which is built but not yet enabled on this machine (supervised activation pending).

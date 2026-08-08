@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+## [0.118.0](https://github.com/Glad-Labs/poindexter/compare/v0.117.0...v0.118.0) (2026-08-07)
+
+
+### Features
+
+* **taps:** ingest GitHub issues from both repos (poindexter[#991](https://github.com/Glad-Labs/poindexter/issues/991)) ([#3076](https://github.com/Glad-Labs/poindexter/issues/3076))
+
+
+### Bug Fixes
+
+* **chat:** plan runs carry their real task_type + the console plays podcast artifacts ([#3080](https://github.com/Glad-Labs/poindexter/issues/3080))
+* **deploy:** flow-gap guard also checks GPU advisory locks — media renders aren't Prefect flows ([#3079](https://github.com/Glad-Labs/poindexter/issues/3079))
+* **llm:** skip LiteLLMProvider registration when the SDK is absent ([#3074](https://github.com/Glad-Labs/poindexter/issues/3074))
+* **media:** don't loop the narration overlay (bed-only -stream_loop) ([#3081](https://github.com/Glad-Labs/poindexter/issues/3081))
+* **media:** music-directed ambient-bed prompt (stop literal scene-to-sound renders) ([#3078](https://github.com/Glad-Labs/poindexter/issues/3078))
+* **media:** plan renders join the post-keyed approval surface + artifacts are host-readable ([#3083](https://github.com/Glad-Labs/poindexter/issues/3083))
+* **public-site:** classify build-only deps as devDependencies ([#3075](https://github.com/Glad-Labs/poindexter/issues/3075))
+* **qa:** rescue-loop economics — truncation never rescued + yield watchdog (poindexter[#986](https://github.com/Glad-Labs/poindexter/issues/986)) ([#3077](https://github.com/Glad-Labs/poindexter/issues/3077))
+* **rig:** find the strip by its mode, not its connector name ([#3073](https://github.com/Glad-Labs/poindexter/issues/3073))
+
 ## [0.117.0](https://github.com/Glad-Labs/poindexter/compare/v0.116.0...v0.117.0) (2026-08-06)
 
 

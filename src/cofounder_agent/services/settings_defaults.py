@@ -450,8 +450,11 @@ DEFAULTS: dict[str, str] = {
     # width/height for the portrait (9:16) short lane
     # (shot_list_renderer._hero_render_dims). Drop back to 832x480@16 to
     # trade quality for VRAM headroom / render time on smaller cards.
-    'video_hero_width': '1280',
-    'video_hero_height': '704',
+    # Wan 2.2 TI2V-5B's 480P working range — see _HERO_DEFAULT_WIDTH in
+    # shot_list_renderer.py. 720P (1280x704) peaks ~25-26GB and OOMs against
+    # a single co-resident on 32GB, and cannot fit consumer 8-16GB cards.
+    'video_hero_width': '832',
+    'video_hero_height': '480',
     'video_hero_fps': '24',
     # Hard-unload image-gen immediately before each wan hero load
     # (poindexter#907 defect 2). The dispatch-time VRAM gate checks free VRAM
@@ -572,6 +575,29 @@ DEFAULTS: dict[str, str] = {
     # reclaim rung) were the dominant cause of 44 still-fallbacks in one week.
     # 0 disables; timeout proceeds into the normal still-fallback.
     'video_hero_wan_ready_wait_s': '90',
+    # Step the hero i2v plate down the _HERO_PLATE_LADDER when the card is
+    # short on free VRAM. The dispatcher's pre-flight gate can't see the
+    # DESKTOP allocating afterwards — Chrome + the COSMIC shell held ~3GB
+    # while wan wanted 26.7GB of 32.6GB and the hero OOM'd on its last
+    # 320 MiB. A smaller clip upscaled still reads as motion; an OOM reads
+    # as a still. false = always use video_hero_width/height.
+    'video_hero_adaptive_plate_enabled': 'true',
+    # ProbeHeroFallbackJob — the aggregate watchdog over the per-shot
+    # hero_render_fallback findings. Those are info-level by design (a still
+    # beats a hole), which made a four-day total hero outage invisible until
+    # a human noticed the missing motion (poindexter#992).
+    'hero_fallback_probe_enabled': 'true',
+    'hero_fallback_window_hours': '24',
+    'hero_fallback_min_count': '3',
+    # Wait for image-gen /health before the still phase. The hero phase exits
+    # image-gen to free the card for wan, so the NEXT render raced a cold
+    # container lazy-loading a 6B checkpoint: /generate 503'd and 7 of 11
+    # shots substituted recycled art. 0 disables.
+    'video_image_gen_ready_wait_s': '90',
+    # Evict Ollama models before a wan hero render. The media pipeline's own
+    # QA/vision calls leave the ~21GB writer resident on keep_alive, which
+    # OOM'd wan (~25.3GB at 832x480) on a 32GB card. Reload costs ~20-30s.
+    'video_hero_evict_ollama': 'true',
     # Ambient music-bed prompt for generate_audio("ambient") — {mood} is
     # replaced with cleaned first-scene text. Music-directed on purpose:
     # verbatim visual scene prompts make Stable Audio render literal room
@@ -975,6 +1001,13 @@ DEFAULTS: dict[str, str] = {
     'plugin.audio_gen_provider.stable-audio-open-1.0.sample_rate': '',
     'plugin.audio_gen_provider.stable-audio-open-1.0.server_url': '',
     'plugin.image_provider.flux_schnell.server_url': '',
+    # Screenshot capture allowlist (JSON; shape in image_providers/screenshot.py).
+    # Ships EMPTY on purpose — the URLs are per-install, and an empty allowlist
+    # means a [SCREENSHOT:] marker resolves to nothing rather than to somebody
+    # else's dashboard.
+    'plugin.image_provider.screenshot.targets': '',
+    'plugin.image_provider.screenshot.timeout_ms': '60000',
+    'plugin.image_provider.screenshot.upload_to': 'r2',
     'plugin.llm_provider.gemini.enabled': 'false',
     # Refuse paid base_url targets unless explicitly opted in. The default
     # base_url is host.docker.internal:11434/v1 (Ollama) so most installs
@@ -1356,6 +1389,15 @@ DEFAULTS: dict[str, str] = {
     'content_router_contradiction_review_max_tokens': '1500',
     'content_router_contradiction_revise_max_tokens': '8000',
     'content_router_contradiction_timeout_seconds': '120',
+    # writer_self_review minimal-edit contract (poindexter#1000). A
+    # contradiction fix edits sentences; it never restructures or multiplies
+    # the article. The guard was floor-only, so a 3x deliberation dump
+    # (13,567 chars out of a ~4,400-char draft) passed and rode to
+    # awaiting_approval at quality 94. Out-of-band ratios — and any revision
+    # that reads as a planning/deliberation dump — are discarded in favour of
+    # the original draft, with a self_review_revision_rejected finding.
+    'writer_self_review_min_length_ratio': '0.7',
+    'writer_self_review_max_length_ratio': '1.3',
     # Output-token cap for the qa.rewrite full-article revision call. Raised
     # 8000 → 16384 when the key was re-wired to the atom (poindexter#984): the
     # key had gone zero-reader with the deleted chunked content_router path,
@@ -1730,6 +1772,22 @@ DEFAULTS: dict[str, str] = {
     # instead of consuming an attempt. media_reconciliation requires a
     # healthy probe before its bounded cap reset (below). The canary host
     # defaults to the storage_public_url host when unset.
+    # A second Ollama instance can be pinned to a non-render GPU with
+    # OLLAMA_KEEP_ALIVE=-1 (the operator box does this for qwen3-vl on :11435,
+    # UUID-pinned to GPU 1) so vision QA is never evicted. The render-GPU
+    # reclaim used to sweep it anyway, which frees nothing where the reclaim
+    # needs room — measured: loading that model puts 22.7 GB on GPU 1 and moves
+    # GPU 0 not at all — while defeating the pin and forcing an ~18-20 GB reload
+    # across a x4 slot before the next vision call (poindexter#997). Ollama
+    # advertises such a pin as an absurdly far-future expires_at, so the sweep
+    # honours the operator's declared intent with no extra config. Set false to
+    # restore the old sweep-everything behaviour.
+    'ollama_unload_respect_keep_alive_pin': 'true',
+    # How far out expires_at must sit to count as a permanent pin. Ordinary
+    # keep-alives land minutes away and a -1 pin lands centuries away, so this
+    # is nowhere near a knife edge — it exists so the heuristic is tunable
+    # rather than baked.
+    'ollama_unload_pin_horizon_days': '365',
     'media_infra_healthcheck_enabled': 'true',
     'media_infra_health_timeout_seconds': '5',
     'media_infra_dns_canary_host': '',
@@ -1787,6 +1845,27 @@ DEFAULTS: dict[str, str] = {
     'podcast_cover_url': '',
     'podcast_tts_engine': '',
     'podcast_tts_enabled': 'false',
+    # Intro/outro sting mix (poindexter#690 finish): when
+    # generate_media_scripts synthesized a sting, podcast.render wraps the
+    # narration in it — sting solo, fade under the first words, mirrored
+    # outro after the last. Edges-only by design; no continuous bed.
+    'podcast_sting_mix_enabled': 'true',
+    'podcast_sting_solo_seconds': '2.5',
+    'podcast_sting_fade_seconds': '3.0',
+    'podcast_sting_outro_seconds': '6.0',
+    'podcast_sting_gain_db': '-7',
+    'podcast_sting_mix_timeout_seconds': '120',
+    # Curated show theme: when set (path readable by the worker), this
+    # file IS the sting — one sonic identity across episodes, generation
+    # skipped. Empty = generate per-episode via the template below.
+    'podcast_sting_file_path': '',
+    'audio_gen_intro_prompt_template': (
+        'Podcast intro theme: warm analog synth ident, clean electric piano '
+        'arpeggio rising into a soft pad chord, confident and modern, 100 BPM, '
+        'studio quality, tight clean ending. No vocals, no sound effects, no '
+        'foley, no noise.'
+    ),
+    'audio_gen_intro_duration_s': '9',
     'podcast_tts_base_url': 'http://speaches:8000/v1',
     'podcast_tts_voice': 'bf_emma',
     'podcast_tts_model': 'speaches-ai/Kokoro-82M-v1.0-ONNX',
@@ -2832,6 +2911,46 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
         '"state": "all", "max_issues_per_repo": 0, "max_body_chars": 20000}}'
     ),
 
+    # HelloTap (plugins/samples/hello_tap.py) is a reference implementation for
+    # third-party Tap authors — the smallest possible Tap. It yields one static
+    # Document ("hello from the HelloTap sample plugin"), which lands in
+    # `embeddings` as source_table='samples' and then never changes again.
+    #
+    # Off by default: fabricated content does not belong in a real corpus
+    # (feedback_no_dummy_data). On Matt's install that row sat untouched from
+    # 2026-06-05, permanently reading as the stalest source on the
+    # corpus-freshness panel added in poindexter#989 — a fake red that trains
+    # you to ignore the panel.
+    #
+    # The tap stays REGISTERED so authors can still read it and flip this to
+    # true to watch a Tap work end-to-end. Note the class declares
+    # `interval_seconds = 0` ("on-demand only; don't auto-schedule") — the
+    # runner does not honour per-tap intervals yet (see
+    # services/jobs/run_taps.py), so `enabled` is the only real switch today.
+    'plugin.tap.hello': '{"enabled": false}',
+
+    # Per-tap interval enforcement (poindexter#998). Every Tap declares
+    # `interval_seconds` and PluginConfig parses an operator override, but for
+    # a long time nothing read either: the runner walked every enabled tap on
+    # every invocation, so a 6-hourly tap ran hourly. Worse, the runner has
+    # TWO hourly callers (RunTapsJob in the worker + the auto-embed sidecar),
+    # so each tap actually ran twice an hour from two processes. Shared state
+    # in `tap_run_state` is what lets them agree.
+    #
+    # Kill switch: set false to restore run-everything-every-cycle. Left as a
+    # switch rather than a code constant because it changes WHEN every tap
+    # fires — the kind of thing an operator wants to flip without a deploy if
+    # ingestion ever looks starved.
+    'tap_interval_enforcement_enabled': 'true',
+
+    # Slack when deciding whether a tap's interval has elapsed. The callers
+    # fire hourly, so a tap declaring exactly 3600s would measure 3599s about
+    # half the time, skip, and quietly become 2-hourly. 300s makes "every
+    # hour" mean every hour. Running slightly EARLY is harmless — handlers are
+    # idempotent and the runner dedups on content hash — whereas running
+    # late-by-a-whole-cycle is the surprising failure.
+    'tap_interval_grace_seconds': '300',
+
     # ----- Misc -----
     'pexels_api_base': 'https://api.pexels.com/v1',
 
@@ -3117,6 +3236,42 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     'social_x_handle': '',
     'social_x_url': '',
 
+    # --- Social scheduling (the local queue that replaces the Postiz UI) ---
+    # A draft carries a fire time in social_post_drafts.scheduled_at;
+    # ScheduleSocialDraftsJob approves it when that time arrives, re-running
+    # approve_draft's publish gate at the moment of posting.
+    #
+    # Auto-drip: when enabled, a draft whose blog post has gone live is
+    # assigned a slot automatically instead of waiting on a per-draft
+    # decision. OFF by default, and deliberately so — enabling it means
+    # LLM-written social copy ships on the strength of the POST's approval
+    # rather than its own. Operators who want to read every promo first
+    # leave this false and schedule by hand.
+    'social_schedule_enabled': 'false',
+    # Per-platform delay from the post going live, as
+    # `platform=duration` pairs (durations in the 30m/2h/1d form
+    # services.scheduling_service.parse_duration accepts). A platform absent
+    # from this map is never auto-slotted — that is the opt-in seam, so the
+    # default of empty auto-slots nothing even when the switch above is on.
+    # Staggering matters: the same link on five platforms in the same minute
+    # reads as a bot to both humans and the platforms' own spam heuristics.
+    # Example: 'twitter=0m,bluesky=15m,linkedin=3h,reddit=1d'
+    'social_schedule_offsets': '',
+    # Quiet window (HH:MM-HH:MM, operator-local) in which no promo fires; a
+    # slot landing inside it moves to the window's end. Empty = no
+    # restriction. Separate from publish_quiet_hours because the blog and
+    # the social feeds have different good hours.
+    'social_schedule_quiet_hours': '',
+    # Grace period for a due draft whose worker was down at fire time. Within
+    # it the promo still goes out (late); past it the draft is left scheduled
+    # and surfaced as overdue rather than firing a post about something that
+    # is no longer news. Empty-string would be ambiguous here, so this is a
+    # plain integer.
+    'social_schedule_max_lateness_minutes': '180',
+    # Max drafts one due-sweep fires. Bounds the Postiz call burst when a
+    # backlog drains (e.g. after the worker was down through several slots).
+    'social_schedule_fire_batch_size': '10',
+
 }
 
 
@@ -3196,6 +3351,12 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'video_fit_min_shot_seconds': {'owner': 'media_render', 'value_type': 'float'},
     'video_fit_trailing_hold_seconds': {'owner': 'media_render', 'value_type': 'float'},
     'video_hero_wan_ready_wait_s': {'owner': 'media_render', 'value_type': 'float'},
+    'video_hero_adaptive_plate_enabled': {'owner': 'media_render', 'value_type': 'boolean'},
+    'hero_fallback_probe_enabled': {'owner': 'probe_hero_fallback', 'value_type': 'boolean'},
+    'hero_fallback_window_hours': {'owner': 'probe_hero_fallback', 'value_type': 'integer'},
+    'hero_fallback_min_count': {'owner': 'probe_hero_fallback', 'value_type': 'integer'},
+    'video_image_gen_ready_wait_s': {'owner': 'media_render', 'value_type': 'float'},
+    'video_hero_evict_ollama': {'owner': 'media_render', 'value_type': 'boolean'},
     'audio_gen_ambient_prompt_template': {'owner': 'media_scripts', 'value_type': 'string'},
     'video_hero_motion_check_enabled': {'owner': 'media_render', 'value_type': 'boolean'},
     'video_hero_min_motion_delta': {'owner': 'media_render', 'value_type': 'float'},
@@ -3483,6 +3644,8 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'content_router_contradiction_review_max_tokens': {'owner': 'self_review', 'value_type': 'integer'},
     'content_router_contradiction_revise_max_tokens': {'owner': 'self_review', 'value_type': 'integer'},
     'content_router_contradiction_timeout_seconds': {'owner': 'self_review', 'value_type': 'integer'},
+    'writer_self_review_min_length_ratio': {'owner': 'self_review', 'value_type': 'float'},
+    'writer_self_review_max_length_ratio': {'owner': 'self_review', 'value_type': 'float'},
     'content_router_qa_rewrite_max_tokens': {'owner': 'qa_rewrite', 'value_type': 'integer'},
     'content_router_qa_rewrite_timeout_seconds': {'owner': 'qa_rewrite', 'value_type': 'integer'},
     'content_gen_token_mult_standard': {'owner': 'ai_content_generator', 'value_type': 'float'},
@@ -3757,6 +3920,8 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'media_feed_reconciliation_enabled': {'owner': 'media_feed_reconciliation', 'value_type': 'boolean'},
     'media_pipeline_max_per_cycle': {'owner': 'dispatch_media_pipeline', 'value_type': 'integer'},
     'media_pipeline_redispatch_max': {'owner': 'media_reconciliation', 'value_type': 'integer'},
+    'ollama_unload_respect_keep_alive_pin': {'owner': 'ollama_unload', 'value_type': 'boolean'},
+    'ollama_unload_pin_horizon_days': {'owner': 'ollama_unload', 'value_type': 'number'},
     'media_qa_frame_detection_enabled': {'owner': 'media_qa', 'value_type': 'boolean'},
     'media_render_min_free_vram_gb': {'owner': 'media_infra_health', 'value_type': 'integer'},
     'media_render_reclaim_cooldown_minutes': {'owner': 'dispatch_media_pipeline', 'value_type': 'integer'},
@@ -3833,6 +3998,9 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'pipeline_writer_unload_grace_seconds': {'owner': 'ollama_unload', 'value_type': 'integer'},
     'pipeline_writer_unload_poll_interval_seconds': {'value_type': 'float'},
     'plugin.image_provider.flux_schnell.server_url': {'owner': 'flux_schnell'},
+    'plugin.image_provider.screenshot.targets': {'owner': 'screenshot'},
+    'plugin.image_provider.screenshot.timeout_ms': {'owner': 'screenshot', 'value_type': 'integer'},
+    'plugin.image_provider.screenshot.upload_to': {'owner': 'screenshot'},
     'plugin.job.sync_affiliate_clicks.enabled': {'value_type': 'boolean'},
     'plugin.job.sync_affiliate_clicks.interval_seconds': {'value_type': 'integer'},
     'plugin.llm_provider.gemini.enabled': {'owner': 'gemini', 'value_type': 'boolean'},
@@ -3852,6 +4020,15 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'podcast_script_model': {'owner': 'podcast_service', 'value_type': 'model'},
     'podcast_tts_base_url': {'owner': 'tts_service', 'value_type': 'url'},
     'podcast_tts_enabled': {'value_type': 'boolean'},
+    'podcast_sting_mix_enabled': {'value_type': 'boolean'},
+    'podcast_sting_solo_seconds': {'value_type': 'number'},
+    'podcast_sting_fade_seconds': {'value_type': 'number'},
+    'podcast_sting_outro_seconds': {'value_type': 'number'},
+    'podcast_sting_gain_db': {'value_type': 'number'},
+    'podcast_sting_mix_timeout_seconds': {'value_type': 'number'},
+    'podcast_sting_file_path': {'value_type': 'string'},
+    'audio_gen_intro_prompt_template': {'value_type': 'string'},
+    'audio_gen_intro_duration_s': {'value_type': 'number'},
     'podcast_tts_engine': {'owner': 'podcast_service'},
     'podcast_tts_format': {'value_type': 'string'},
     'podcast_tts_loudnorm_ar': {'value_type': 'integer'},
@@ -4016,6 +4193,11 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'social_draft_platforms': {'owner': 'social_generate_drafts'},
     'social_drafts_enabled': {'value_type': 'boolean'},
     'social_reddit_subreddits': {'owner': 'social_generate_drafts'},
+    'social_schedule_enabled': {'owner': 'schedule_social_drafts', 'value_type': 'boolean'},
+    'social_schedule_fire_batch_size': {'owner': 'schedule_social_drafts', 'value_type': 'integer'},
+    'social_schedule_max_lateness_minutes': {'owner': 'schedule_social_drafts', 'value_type': 'integer'},
+    'social_schedule_offsets': {'owner': 'schedule_social_drafts'},
+    'social_schedule_quiet_hours': {'owner': 'schedule_social_drafts'},
     'social_x_made_with_ai': {'owner': 'social_drafts', 'value_type': 'boolean'},
     'stable_audio_open_server_url': {'owner': 'stable_audio_open'},
     'storage_image_custom_domain': {'owner': 'r2_upload_service'},
@@ -4024,6 +4206,8 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'tap_chunk_max_chars': {'owner': 'runner', 'value_type': 'integer'},
     'tap_dedup_batch_size': {'owner': 'runner', 'value_type': 'integer'},
     'tap_run_timeout_seconds': {'owner': 'runner', 'value_type': 'integer'},
+    'tap_interval_enforcement_enabled': {'owner': 'runner', 'value_type': 'boolean'},
+    'tap_interval_grace_seconds': {'owner': 'runner', 'value_type': 'integer'},
     'tap_zero_yield_finding_enabled': {'owner': 'runner', 'value_type': 'boolean'},
     'template_runner_progress_streaming': {'owner': 'template_runner', 'value_type': 'boolean'},
     'title_junk_regen_max_retries': {'owner': 'title_generation', 'value_type': 'integer'},

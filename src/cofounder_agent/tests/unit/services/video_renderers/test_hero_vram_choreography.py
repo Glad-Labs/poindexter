@@ -121,3 +121,219 @@ async def test_settings_read_failure_defaults_to_unloading():
         await slr._clear_image_gen_for_hero(broken)
 
     unload.assert_awaited_once_with(hard=True)
+
+
+# ---------------------------------------------------------------------------
+# Second co-resident: Ollama (poindexter#992, 2026-08-07)
+#
+# Clearing image-gen alone was not enough on the operator box. The media
+# pipeline runs its OWN LLM work on this GPU — vision QA, caption re-scoring,
+# self-consistency — and Ollama keeps the ~21 GB writer resident on its
+# keep_alive timer long after the last call. Measured during take 10:
+#
+#     wan needs ~25.3 GB at 832x480
+#     ollama still holds  21.4 GB
+#     -> CUDA OOM "Tried to allocate 320.00 MiB" — missed by a rounding error
+#
+# So the pre-hero clear evicts Ollama too. Reload costs ~20-30s on the next
+# QA call, against a 147s hero that would otherwise fail outright.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_ollama_is_evicted_before_the_hero_load():
+    from services.video_renderers import shot_list_renderer as slr
+
+    unload_img = AsyncMock()
+    unload_ollama = AsyncMock()
+    with patch("services.gpu_scheduler.gpu._unload_image_gen", unload_img), \
+         patch("services.gpu_scheduler.gpu._unload_ollama_models", unload_ollama), \
+         patch.object(slr.asyncio, "sleep", AsyncMock()):
+        await slr._clear_image_gen_for_hero(_sc())
+
+    unload_ollama.assert_awaited_once()
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_ollama_evict_is_operator_disableable():
+    """An operator whose card fits both should not pay the writer's reload."""
+    from services.video_renderers import shot_list_renderer as slr
+
+    unload_img = AsyncMock()
+    unload_ollama = AsyncMock()
+    with patch("services.gpu_scheduler.gpu._unload_image_gen", unload_img), \
+         patch("services.gpu_scheduler.gpu._unload_ollama_models", unload_ollama), \
+         patch.object(slr.asyncio, "sleep", AsyncMock()):
+        await slr._clear_image_gen_for_hero(_sc(video_hero_evict_ollama="false"))
+
+    unload_ollama.assert_not_awaited()
+    unload_img.assert_awaited_once_with(hard=True)  # image-gen still cleared
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_ollama_evict_failure_still_attempts_the_render():
+    """Same best-effort contract as the image-gen lever: a failed reclaim must
+    never convert a possible render into a certain skip."""
+    from services.video_renderers import shot_list_renderer as slr
+
+    with patch("services.gpu_scheduler.gpu._unload_image_gen", AsyncMock()), \
+         patch(
+             "services.gpu_scheduler.gpu._unload_ollama_models",
+             AsyncMock(side_effect=RuntimeError("ollama unreachable")),
+         ), \
+         patch.object(slr.asyncio, "sleep", AsyncMock()):
+        await slr._clear_image_gen_for_hero(_sc())  # must not raise
+
+
+# ---------------------------------------------------------------------------
+# The hero fix's cost to the NEXT render (poindexter#992, 2026-08-07)
+#
+# _clear_image_gen_for_hero EXITS image-gen to free the card for wan. The next
+# render's still phase then races a container cold-booting a 6B checkpoint
+# (~45-60s): /generate answers 503, the renderer scores the shot un-renderable,
+# and the backfill substitutes recycled art. Measured live: 7 of 11 shots
+# substituted — the whole video degrades, not just the heroes.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_image_gen_ready_wait_returns_true_on_health_200():
+    from services.video_renderers import shot_list_renderer as slr
+
+    class _Resp:
+        status_code = 200
+
+    class _Client:
+        async def __aenter__(self): return self
+        async def __aexit__(self, *a): return False
+        async def get(self, url): return _Resp()
+
+    with patch("httpx.AsyncClient", lambda **kw: _Client()):
+        assert await slr._wait_image_gen_ready(
+            "http://image-gen:9836", None, budget_s=5,
+        ) is True
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_image_gen_ready_wait_times_out_without_raising():
+    """Timeout must return False and let the render proceed — the shots then
+    fall into the same substitute ladder as before, never worse."""
+    from services.video_renderers import shot_list_renderer as slr
+
+    class _Client:
+        async def __aenter__(self): return self
+        async def __aexit__(self, *a): return False
+        async def get(self, url): raise ConnectionError("cold booting")
+
+    with patch("httpx.AsyncClient", lambda **kw: _Client()), \
+         patch.object(slr.asyncio, "sleep", AsyncMock()):
+        assert await slr._wait_image_gen_ready(
+            "http://image-gen:9836", None, budget_s=0,
+        ) is False
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_image_gen_ready_wait_skips_when_url_missing():
+    """No URL configured must not hang or raise."""
+    from services.video_renderers import shot_list_renderer as slr
+
+    assert await slr._wait_image_gen_ready("", None, budget_s=5) is False
+
+
+# ---------------------------------------------------------------------------
+# Adaptive hero plate (2026-08-08)
+#
+# The dispatcher pre-gates on media_render_min_free_vram_gb, but the DESKTOP
+# keeps allocating after that check: Chrome + Electron apps + the COSMIC shell
+# held ~3GB on GPU0 while wan wanted 26.7GB of a 32.6GB card, and the hero
+# OOM'd on its last 320 MiB. The same code went 4-for-4 hours earlier on a
+# quieter desktop — the operator should not have to close their browser.
+# ---------------------------------------------------------------------------
+
+
+def _registry(free_gb):
+    reg = MagicMock()
+    reg.free_gb = AsyncMock(return_value=free_gb)
+    return reg
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_plate_steps_down_when_vram_is_tight():
+    from services.video_renderers import shot_list_renderer as slr
+
+    with patch("services.gpu_registry.GPURegistry", lambda **kw: _registry(20.0)):
+        w, h = await slr._fit_hero_dims_to_free_vram(832, 480, _sc())
+
+    assert (w, h) == (640, 384)  # first rung that fits 20GB
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_plate_is_unchanged_when_vram_is_ample():
+    from services.video_renderers import shot_list_renderer as slr
+
+    with patch("services.gpu_registry.GPURegistry", lambda **kw: _registry(30.0)):
+        w, h = await slr._fit_hero_dims_to_free_vram(832, 480, _sc())
+
+    assert (w, h) == (832, 480)
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_portrait_orientation_is_preserved():
+    """The 9:16 lane must stay vertical after a step-down."""
+    from services.video_renderers import shot_list_renderer as slr
+
+    with patch("services.gpu_registry.GPURegistry", lambda **kw: _registry(20.0)):
+        w, h = await slr._fit_hero_dims_to_free_vram(480, 832, _sc())
+
+    assert (w, h) == (384, 640)
+    assert h > w
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_never_steps_up_past_operator_config():
+    """An operator who pinned a small plate keeps it even on an empty card."""
+    from services.video_renderers import shot_list_renderer as slr
+
+    with patch("services.gpu_registry.GPURegistry", lambda **kw: _registry(31.0)):
+        w, h = await slr._fit_hero_dims_to_free_vram(512, 320, _sc())
+
+    assert (w, h) == (512, 320)
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_unreadable_probe_keeps_requested_dims():
+    """An unreadable probe must never shrink a render that would have worked."""
+    from services.video_renderers import shot_list_renderer as slr
+
+    with patch("services.gpu_registry.GPURegistry", lambda **kw: _registry(None)):
+        assert await slr._fit_hero_dims_to_free_vram(832, 480, _sc()) == (832, 480)
+
+    def _boom(**kw):
+        raise RuntimeError("prometheus down")
+
+    with patch("services.gpu_registry.GPURegistry", _boom):
+        assert await slr._fit_hero_dims_to_free_vram(832, 480, _sc()) == (832, 480)
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_operator_can_disable_adaptation():
+    from services.video_renderers import shot_list_renderer as slr
+
+    with patch("services.gpu_registry.GPURegistry", lambda **kw: _registry(5.0)):
+        w, h = await slr._fit_hero_dims_to_free_vram(
+            832, 480, _sc(video_hero_adaptive_plate_enabled="false"),
+        )
+
+    assert (w, h) == (832, 480)

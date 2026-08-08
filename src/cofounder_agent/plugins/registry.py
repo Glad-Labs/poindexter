@@ -779,6 +779,11 @@ def get_core_samples() -> dict[str, list[Any]]:
             "services.jobs.backfill_missing_social_drafts",
             "BackfillMissingSocialDraftsJob",
         ),
+        (
+            "jobs",
+            "services.jobs.schedule_social_drafts",
+            "ScheduleSocialDraftsJob",
+        ),
         ("jobs", "services.jobs.update_utility_rates", "UpdateUtilityRatesJob"),
         ("jobs", "services.jobs.rollup_post_performance", "RollupPostPerformanceJob"),
         # One-shot backfill — patches google_* columns on existing
@@ -821,6 +826,12 @@ def get_core_samples() -> dict[str, list[Any]]:
         # 0-for-N rewrite streak so rescue burn is never silent again (the
         # 2026-07 collapse ran 0-for-116 unnoticed; poindexter#986).
         ("jobs", "services.jobs.probe_rescue_yield", "ProbeRescueYieldJob"),
+        # ProbeHeroFallbackJob — 6-hourly watchdog for hero (i2v) animation:
+        # per-shot hero_render_fallback findings are info-level and invisible
+        # in aggregate, so a four-day outage shipped stills as "video" while
+        # the operator, not the system, noticed the missing motion
+        # (poindexter#992). Pages once per window on a fallback cluster.
+        ("jobs", "services.jobs.probe_hero_fallback", "ProbeHeroFallbackJob"),
         # SyncPromptCatalogToLangfuseJob — 6-hourly one-way mirror: pushes
         # every SKILL.md prompt-catalog default into Langfuse (production
         # label + skill_sync provenance marker) so the UI shows all live
@@ -998,6 +1009,12 @@ def get_core_samples() -> dict[str, list[Any]]:
         # image-gen Lightning. Apache-2.0 licensed (the non-commercial flux_dev
         # variant is intentionally NOT registered). GH#123.
         ("image_providers", "services.image_providers.flux_schnell", "FluxSchnellProvider"),
+        # Screenshot capture — kind="screenshot", the third ImageProvider
+        # style. Renders an ALLOW-LISTED operator surface with the same
+        # headless chromium the vision QA rail drives, for posts about
+        # Poindexter itself. Diffusion cannot draw a real dashboard, so a
+        # [SCREENSHOT: target] marker routes here instead. poindexter#1002.
+        ("image_providers", "services.image_providers.screenshot", "ScreenshotProvider"),
         # Core VideoProviders. Imperative load until the packaging issue
         # (entry_points discovery in Docker) is resolved — same pattern
         # as the image_providers above.
