@@ -2,6 +2,45 @@
 
 ## Unreleased
 
+## [0.119.0](https://github.com/Glad-Labs/poindexter/compare/v0.118.0...v0.119.0) (2026-08-08)
+
+
+### Features
+
+* **images:** capture real screens for posts about Poindexter (poindexter[#1002](https://github.com/Glad-Labs/poindexter/issues/1002)) ([#3115](https://github.com/Glad-Labs/poindexter/issues/3115))
+* **media:** 832x480 hero default + aggregate hero-fallback watchdog ([#3106](https://github.com/Glad-Labs/poindexter/issues/3106))
+* **media:** size the hero i2v plate to free VRAM instead of OOMing into a still ([#3125](https://github.com/Glad-Labs/poindexter/issues/3125))
+* **ops:** Hardware & Power provenance + HX1500i PSU-internals alerting ([#3103](https://github.com/Glad-Labs/poindexter/issues/3103))
+* **ops:** per-pin 12V-2x6 current monitoring for ASUS Astral GPUs ([#3107](https://github.com/Glad-Labs/poindexter/issues/3107))
+* **podcast:** curated show theme + music-directed sting generation ([#3101](https://github.com/Glad-Labs/poindexter/issues/3101))
+* **podcast:** intro/outro sting mix — finish the orphaned half of [#690](https://github.com/Glad-Labs/poindexter/issues/690) ([#3096](https://github.com/Glad-Labs/poindexter/issues/3096))
+* **social:** schedule promos from Poindexter instead of the Postiz UI ([#3120](https://github.com/Glad-Labs/poindexter/issues/3120))
+* **taps:** enforce per-tap intervals so declared cadences are real (poindexter[#998](https://github.com/Glad-Labs/poindexter/issues/998)) ([#3111](https://github.com/Glad-Labs/poindexter/issues/3111))
+
+
+### Bug Fixes
+
+* **console:** make the Schedule button actually schedule, with a slot picker ([#3121](https://github.com/Glad-Labs/poindexter/issues/3121))
+* **deploy:** defer while a media render is claimed, not just on flow/GPU signals ([#3122](https://github.com/Glad-Labs/poindexter/issues/3122))
+* **deps:** bump nanoid to 3.3.18 in web/starter — CVE-2026-67213 (HIGH) ([#3117](https://github.com/Glad-Labs/poindexter/issues/3117))
+* **gpu:** reclaim stable-audio's squatted VRAM — the ghost the ladder never saw ([#3113](https://github.com/Glad-Labs/poindexter/issues/3113))
+* **gpu:** VRAM reclaim honours never-unload Ollama pins ([#3116](https://github.com/Glad-Labs/poindexter/issues/3116))
+* **gpu:** VRAM reclaim sweeps every configured Ollama host, not just the primary ([#3097](https://github.com/Glad-Labs/poindexter/issues/3097))
+* **grafana:** repoint operator links at MagicDNS after the tailnet re-addressed ([#3114](https://github.com/Glad-Labs/poindexter/issues/3114))
+* **images:** make the screenshot path actually work end-to-end (poindexter[#1002](https://github.com/Glad-Labs/poindexter/issues/1002) follow-up) ([#3119](https://github.com/Glad-Labs/poindexter/issues/3119))
+* **media:** bound the Stage-2 outage un-claim so a self-failing render stops looping ([#3099](https://github.com/Glad-Labs/poindexter/issues/3099))
+* **media:** evict Ollama before a hero render — the second co-resident ([#3095](https://github.com/Glad-Labs/poindexter/issues/3095))
+* **media:** wait for image-gen readiness before the still phase ([#3102](https://github.com/Glad-Labs/poindexter/issues/3102))
+* **ops:** admit gpu_12vhpwr_* through the nvidia-smi scrape keep-list ([#3110](https://github.com/Glad-Labs/poindexter/issues/3110))
+* **ops:** gpu-exporter needs the host i2c group for per-pin GPU telemetry ([#3108](https://github.com/Glad-Labs/poindexter/issues/3108))
+* **ops:** recognise Gemma 4's &lt;|turn&gt; delimiter — kill a boot false positive ([#3098](https://github.com/Glad-Labs/poindexter/issues/3098))
+* **qa:** stop writer_self_review shipping its deliberation as the draft (poindexter[#1000](https://github.com/Glad-Labs/poindexter/issues/1000)) ([#3118](https://github.com/Glad-Labs/poindexter/issues/3118))
+* **taps:** show "not-due" in the sidecar summary, not a bare "ok" ([#3112](https://github.com/Glad-Labs/poindexter/issues/3112))
+* **voice:** unpin voice_agent_llm_model — the pinned quant is gone ([#3105](https://github.com/Glad-Labs/poindexter/issues/3105))
+* **wan:** /unload refuses while a generation is in flight ([#3094](https://github.com/Glad-Labs/poindexter/issues/3094))
+* **wan:** carry the server's real error into hero_render_fallback ([#3100](https://github.com/Glad-Labs/poindexter/issues/3100))
+* **wan:** idle unloader hard-exited mid-request, discarding every hero clip ([#3092](https://github.com/Glad-Labs/poindexter/issues/3092))
+
 ## [0.118.0](https://github.com/Glad-Labs/poindexter/compare/v0.117.0...v0.118.0) (2026-08-07)
 
 

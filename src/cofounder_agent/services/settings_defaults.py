@@ -586,6 +586,12 @@ DEFAULTS: dict[str, str] = {
     # hero_render_fallback findings. Those are info-level by design (a still
     # beats a hole), which made a four-day total hero outage invisible until
     # a human noticed the missing motion (poindexter#992).
+    # BackfillVideoShotListsJob — regenerates shot lists for pieces the
+    # Stage-1 director skipped on a busy GPU (poindexter#1001). Small batch:
+    # the director is a real LLM call on the shared GPU, and a big sweep
+    # would starve the live pipeline — the condition that caused the backlog.
+    'backfill_video_shot_lists_enabled': 'true',
+    'backfill_video_shot_lists_batch': '2',
     'hero_fallback_probe_enabled': 'true',
     'hero_fallback_window_hours': '24',
     'hero_fallback_min_count': '3',
@@ -815,6 +821,25 @@ DEFAULTS: dict[str, str] = {
     # 210.5s, featured_image 228.7s, inline_image_batch 240.0s, media_render
     # 383.5s). 0 restores the unbounded legacy contract.
     'gpu_sched_media_max_wait_s': '120',
+    # Wait budget (seconds) for operator single-image renders — poindexter#914
+    # P2 group 3 (services/image_service.py, behind `poindexter tasks
+    # regen-image` / `add-image` and POST /api/tasks/{id}/generate-image).
+    #
+    # Unlike groups 1-2 this caller is not fail-soft in itself: a human asked
+    # for the image and is holding an open HTTP request. What bounds it is the
+    # CLIENT — post_edit_regen_image_timeout_s is 300s and the render alone can
+    # take most of image_render_timeout_seconds (300s), so any wait past ~150s
+    # is not patience, it is a guaranteed client timeout that throws the render
+    # away at the end. On reject the operator gets an immediate 503 naming the
+    # holder ETA (retryable, actionable) instead of a 300s hang.
+    #
+    # 150s sits one notch above the media budget in the same measured gap
+    # (gpu_lease_stats, 07-26..30): above ordinary LLM traffic an operator
+    # should just wait behind (generate_content p90 105.3s), below every long
+    # holder where waiting cannot finish in the client budget anyway
+    # (qa_rewrite 210.5s, featured_image 228.7s, inline_image_batch 240.0s,
+    # media_render 383.5s). 0 restores the unbounded legacy contract.
+    'gpu_sched_operator_image_max_wait_s': '150',
     # VRAM (GB) the admission fit-check holds back on the pipeline GPU for
     # mid-hold invisible claims Prometheus can't see at decision time: desktop
     # compositor transients plus an idle-unloaded resident (e.g. whisper ~3GB)
@@ -1714,6 +1739,31 @@ DEFAULTS: dict[str, str] = {
     'image_ocr_gate_max_chars': '6',
     'image_ocr_gate_max_attempts': '3',
     'image_ocr_gate_min_confidence': '0.3',
+    # Whether a failing verdict BLOCKS the render (HTTP 422) or merely
+    # annotates it. Default on, because "annotates it" is what shipped: from
+    # 2026-07-13 to 2026-08-08, 67 of 693 renders (9.7%) failed the gate and
+    # were returned anyway — up to 704 legible characters — since no caller
+    # ever read the `ocr_gate_passed` field the server was setting. One of
+    # them put "Poindexter Philosophy" across the top of a published-bound
+    # hero image, which both the blog-generation SKILL.md and the operator
+    # image policy forbid outright.
+    #
+    # Expect ~10% of renders to be rejected at max_chars=6. A rejection takes
+    # the SAME path a failed render already takes: Pexels when
+    # image_stock_fallback_enabled is on, otherwise no image plus a warn
+    # `image_gen_downgrade` finding. That is the intended trade — a missing
+    # hero is an operator ping, a text-branded hero is a policy breach on a
+    # public page. Turn this off to go back to annotate-only.
+    'image_ocr_gate_enforce': 'true',
+    # Whether "OCR could not scan this image" also blocks. Default OFF, and
+    # deliberately separate from `enforce`: a missing/broken easyocr would
+    # otherwise convert into a total image-generation outage. Off is still
+    # honest rather than fail-open — the response reports
+    # ocr_gate_status='unavailable' with ocr_gate_passed=false and
+    # ocr_text_chars=null, the audit row lands at warning severity, and the
+    # server logs at ERROR. Turn it on when no image at all is preferable to
+    # an unverified one.
+    'image_ocr_gate_fail_closed_when_unavailable': 'false',
 
     # ----- Video / podcast / TTS -----
     'audio_gen_engine': '',
@@ -2184,6 +2234,24 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     'otel_exporter_otlp_endpoint': 'http://tempo:4318/v1/traces',
     'pyroscope_server_url': 'http://pyroscope:4040',
     'sentry_enabled': 'true',
+    # Exception class names dropped in SentryIntegration._before_send —
+    # expected control flow the SDK reports as an unhandled error. Matched
+    # by name across the MRO (no import of the raising package needed,
+    # subclasses covered). GraphInterrupt = LangGraph approval-gate pause;
+    # GpuBusyError = GPU admission skip, already recorded as an info-level
+    # gpu_admission_rejected finding. Empty string restores nothing — set
+    # it to a single bogus name to disable dropping entirely.
+    'sentry_drop_exception_types': 'GraphInterrupt,GpuBusyError',
+    # JSON array of [regex, replacement] pairs applied to an event's
+    # GROUPING FINGERPRINT only (never the message the operator reads).
+    # Volatile tokens otherwise mint a new GlitchTip issue per event: the
+    # 2026-08-08 triage found 206 of 364 open issues were three incidents
+    # fragmented by a temp filename, a UUID and a full-precision float.
+    'sentry_fingerprint_scrub_patterns': (
+        '[["/tmp/tmp[A-Za-z0-9_]+", "/tmp/tmp<TMP>"], '
+        '["[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}", "<UUID>"], '
+        '["\\\\d+\\\\.\\\\d+s\\\\b", "<DURATION>s"]]'
+    ),
     # GlitchTip org slug the brain triage probe queries — operators set it to
     # the org they created in the GlitchTip first-login setup. Lockstep with
     # the baseline seed; the operator overlay restores the operator's own slug.
@@ -3005,17 +3073,6 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     # active profiles to restore crash-detection for their services.
     'compose_drift_active_profiles': '',
 
-    # ----- Scheduled-tasks probe (brain/health_probes.py::probe_scheduled_tasks) -----
-    # The containerised brain can't enumerate the host Windows Task Scheduler, so
-    # it asks the host Recovery Agent (GET /tasks — shares mcp_http_probe_recovery_url
-    # + _token, same agent) for the status of the host Scheduled Tasks named here
-    # (CSV), then pages when one is DISABLED, missing, or its last run failed.
-    # Empty default = advisory no-op (fail-open) so an operator without the agent —
-    # or on a non-Windows host — never pages. Set it to the host's self-heal task
-    # names to enable, e.g.
-    # "Poindexter Recovery Agent,Poindexter MCP HTTP,Poindexter-DeployCheckoutSync".
-    'scheduled_tasks_probe_watch_tasks': '',
-
     # ----- Docker port-forward adaptive recovery (brain/docker_port_forward_probe.py) -----
     # The probe detects a stuck Docker Desktop / WSL2 NAT host-port forward
     # (internal-OK + external-FAIL) and recovers it. A `docker restart` fixes a
@@ -3257,6 +3314,18 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     # reads as a bot to both humans and the platforms' own spam heuristics.
     # Example: 'twitter=0m,bluesky=15m,linkedin=3h,reddit=1d'
     'social_schedule_offsets': '',
+    # The hours each channel is actually worth posting to, operator-local, as
+    # `platform=HH:MM,HH:MM` groups separated by `;`. A promo fires at the
+    # next listed time at or after its floor (publish time + any offset), so
+    # a post that goes live at 11pm promotes at 09:00 rather than at midnight
+    # — which is the whole reason this exists. Several posts published
+    # overnight spread across the listed hours instead of stacking on one.
+    #
+    # Prefer this over social_schedule_quiet_hours for auto-drip: a quiet
+    # window only says where NOT to post, so it clamps every displaced promo
+    # onto the window's edge and collapses the per-platform stagger.
+    # Example: 'twitter=09:00,12:30,17:00; linkedin=08:00,12:00; reddit=09:00'
+    'social_schedule_prime_times': '',
     # Quiet window (HH:MM-HH:MM, operator-local) in which no promo fires; a
     # slot landing inside it moves to the window's end. Empty = no
     # restriction. Separate from publish_quiet_hours because the blog and
@@ -3352,6 +3421,8 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'video_fit_trailing_hold_seconds': {'owner': 'media_render', 'value_type': 'float'},
     'video_hero_wan_ready_wait_s': {'owner': 'media_render', 'value_type': 'float'},
     'video_hero_adaptive_plate_enabled': {'owner': 'media_render', 'value_type': 'boolean'},
+    'backfill_video_shot_lists_enabled': {'owner': 'backfill_video_shot_lists', 'value_type': 'boolean'},
+    'backfill_video_shot_lists_batch': {'owner': 'backfill_video_shot_lists', 'value_type': 'integer'},
     'hero_fallback_probe_enabled': {'owner': 'probe_hero_fallback', 'value_type': 'boolean'},
     'hero_fallback_window_hours': {'owner': 'probe_hero_fallback', 'value_type': 'integer'},
     'hero_fallback_min_count': {'owner': 'probe_hero_fallback', 'value_type': 'integer'},
@@ -3849,6 +3920,7 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'gpu_sched_enabled': {'owner': 'gpu_scheduler', 'value_type': 'boolean'},
     'gpu_sched_eta_fallback_seconds': {'owner': 'gpu_scheduler', 'value_type': 'integer'},
     'gpu_sched_media_max_wait_s': {'owner': 'gpu_scheduler', 'value_type': 'integer'},
+    'gpu_sched_operator_image_max_wait_s': {'owner': 'gpu_scheduler', 'value_type': 'integer'},
     'gpu_sched_qa_rail_max_wait_s': {'owner': 'gpu_scheduler', 'value_type': 'integer'},
     'gpu_serialize_llm_dispatch': {'owner': 'dispatcher', 'value_type': 'boolean'},
     'idle_wsl_reset_cooldown_hours': {'value_type': 'integer'},
@@ -3867,6 +3939,8 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'image_model': {'value_type': 'model'},
     'image_negative_prompt': {'value_type': 'string'},
     'image_ocr_gate_enabled': {'value_type': 'boolean'},
+    'image_ocr_gate_enforce': {'value_type': 'boolean'},
+    'image_ocr_gate_fail_closed_when_unavailable': {'value_type': 'boolean'},
     'image_ocr_gate_max_attempts': {'value_type': 'integer'},
     'image_ocr_gate_max_chars': {'value_type': 'integer'},
     'image_ocr_gate_min_confidence': {'value_type': 'float'},
@@ -4152,14 +4226,15 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'research_web_content_chars_per_source': {'owner': 'research_service', 'value_type': 'integer'},
     'router_feedback_alpha': {'owner': 'router_outcome_feedback', 'value_type': 'float'},
     'scheduled_publisher_poll_seconds': {'owner': 'scheduled_publisher', 'value_type': 'integer'},
-    'scheduled_tasks_probe_watch_tasks': {'owner': 'health_probes'},
     'scheduler_alert_on_job_failure': {'owner': 'scheduler', 'value_type': 'boolean'},
     'scheduler_circular_job_page_threshold': {'owner': 'scheduler', 'value_type': 'integer'},
     'scheduler_job_metrics_capture_enabled': {'owner': 'scheduler', 'value_type': 'boolean'},
     'self_consistency_enabled': {'value_type': 'boolean'},
     'self_consistency_sample_count': {'owner': 'self_consistency_rail', 'value_type': 'integer'},
     'self_consistency_threshold': {'owner': 'self_consistency_rail', 'value_type': 'float'},
+    'sentry_drop_exception_types': {'owner': 'sentry_integration', 'value_type': 'string'},
     'sentry_enabled': {'owner': 'sentry_integration', 'value_type': 'boolean'},
+    'sentry_fingerprint_scrub_patterns': {'owner': 'sentry_integration', 'value_type': 'string'},
     'seo.harvest.analyzer_enabled': {'owner': 'run_seo_opportunity_analyzer', 'value_type': 'boolean'},
     'seo.low_ctr.max_ctr': {'owner': 'run_seo_opportunity_analyzer', 'value_type': 'float'},
     'seo.low_ctr.min_impressions': {'owner': 'run_seo_opportunity_analyzer', 'value_type': 'integer'},
@@ -4197,6 +4272,7 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'social_schedule_fire_batch_size': {'owner': 'schedule_social_drafts', 'value_type': 'integer'},
     'social_schedule_max_lateness_minutes': {'owner': 'schedule_social_drafts', 'value_type': 'integer'},
     'social_schedule_offsets': {'owner': 'schedule_social_drafts'},
+    'social_schedule_prime_times': {'owner': 'schedule_social_drafts'},
     'social_schedule_quiet_hours': {'owner': 'schedule_social_drafts'},
     'social_x_made_with_ai': {'owner': 'social_drafts', 'value_type': 'boolean'},
     'stable_audio_open_server_url': {'owner': 'stable_audio_open'},
