@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+## [0.120.0](https://github.com/Glad-Labs/poindexter/compare/v0.119.0...v0.120.0) (2026-08-09)
+
+
+### Features
+
+* **mcp:** add schedule_post — approve + publish slot in one call ([#3134](https://github.com/Glad-Labs/poindexter/issues/3134))
+* **social:** prime-time slots so a night publish promotes in the morning ([#3139](https://github.com/Glad-Labs/poindexter/issues/3139))
+
+
+### Bug Fixes
+
+* **ci:** report the weekly security baseline instead of failing in silence ([#3135](https://github.com/Glad-Labs/poindexter/issues/3135))
+* **glitchtip:** stop capturing expected control flow + fragmenting one outage into 164 issues ([#3133](https://github.com/Glad-Labs/poindexter/issues/3133))
+* **image-gen:** make the OCR text-leakage gate actually block ([#3131](https://github.com/Glad-Labs/poindexter/issues/3131))
+* **images:** operator image renders take the GPU lock instead of racing it ([#3136](https://github.com/Glad-Labs/poindexter/issues/3136))
+* **media:** stop stranding pieces without a shot list, and recover the 27 ([#3138](https://github.com/Glad-Labs/poindexter/issues/3138))
+* **media:** thread the short script into the shot-list backfill ([#3141](https://github.com/Glad-Labs/poindexter/issues/3141))
+* **ops:** claude-md-sync resolves its own conflicts and merges itself ([#3132](https://github.com/Glad-Labs/poindexter/issues/3132))
+
 ## [0.119.0](https://github.com/Glad-Labs/poindexter/compare/v0.118.0...v0.119.0) (2026-08-08)
 
 

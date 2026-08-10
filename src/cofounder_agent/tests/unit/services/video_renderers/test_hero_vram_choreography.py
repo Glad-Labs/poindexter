@@ -265,13 +265,36 @@ def _registry(free_gb):
 
 @pytest.mark.unit
 @pytest.mark.asyncio
-async def test_plate_steps_down_when_vram_is_tight():
+async def test_plate_steps_down_to_the_quality_floor():
     from services.video_renderers import shot_list_renderer as slr
 
-    with patch("services.gpu_registry.GPURegistry", lambda **kw: _registry(20.0)):
+    with patch("services.gpu_registry.GPURegistry", lambda **kw: _registry(23.0)):
         w, h = await slr._fit_hero_dims_to_free_vram(832, 480, _sc())
 
-    assert (w, h) == (640, 384)  # first rung that fits 20GB
+    assert (w, h) == (704, 400)  # the floor rung, not below it
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_below_the_floor_declines_to_animate():
+    """The 2026-08-08 ladder went to 512x320 on the theory that a small clip
+    upscaled still reads as motion. It does not — every hero rendered there
+    came back as neon morphing garbage. Below the floor we ship the still.
+    """
+    from services.video_renderers import shot_list_renderer as slr
+
+    with patch("services.gpu_registry.GPURegistry", lambda **kw: _registry(16.0)):
+        assert await slr._fit_hero_dims_to_free_vram(832, 480, _sc()) is None
+
+
+@pytest.mark.unit
+def test_no_ladder_rung_below_the_quality_floor():
+    """Guard the floor itself: a future 'just one more rung' re-creates the
+    slop. 704x400 is the smallest plate that renders coherently."""
+    from services.video_renderers import shot_list_renderer as slr
+
+    assert min(w for w, _h, _g in slr._HERO_PLATE_LADDER) >= 704
+    assert min(h for _w, h, _g in slr._HERO_PLATE_LADDER) >= 400
 
 
 @pytest.mark.unit
@@ -291,10 +314,10 @@ async def test_portrait_orientation_is_preserved():
     """The 9:16 lane must stay vertical after a step-down."""
     from services.video_renderers import shot_list_renderer as slr
 
-    with patch("services.gpu_registry.GPURegistry", lambda **kw: _registry(20.0)):
+    with patch("services.gpu_registry.GPURegistry", lambda **kw: _registry(23.0)):
         w, h = await slr._fit_hero_dims_to_free_vram(480, 832, _sc())
 
-    assert (w, h) == (384, 640)
+    assert (w, h) == (400, 704)
     assert h > w
 
 
@@ -305,9 +328,9 @@ async def test_never_steps_up_past_operator_config():
     from services.video_renderers import shot_list_renderer as slr
 
     with patch("services.gpu_registry.GPURegistry", lambda **kw: _registry(31.0)):
-        w, h = await slr._fit_hero_dims_to_free_vram(512, 320, _sc())
+        out = await slr._fit_hero_dims_to_free_vram(512, 320, _sc())
 
-    assert (w, h) == (512, 320)
+    assert out == (512, 320)
 
 
 @pytest.mark.unit
@@ -332,8 +355,168 @@ async def test_operator_can_disable_adaptation():
     from services.video_renderers import shot_list_renderer as slr
 
     with patch("services.gpu_registry.GPURegistry", lambda **kw: _registry(5.0)):
-        w, h = await slr._fit_hero_dims_to_free_vram(
+        out = await slr._fit_hero_dims_to_free_vram(
             832, 480, _sc(video_hero_adaptive_plate_enabled="false"),
         )
 
-    assert (w, h) == (832, 480)
+    assert out == (832, 480)  # opted out: no step-down AND no skip
+
+
+# ---------------------------------------------------------------------------
+# wan's own resident pool counts as available TO WAN (2026-08-09)
+#
+# The plate gate ran with wan already loaded from the previous hero, so raw
+# free VRAM read ~1GB and it concluded there was no room for the model that
+# was already resident — skipping every hero after the first. Logged "only
+# 1.0GB free (quality floor needs 22GB)" while nvidia-smi showed 19GB free
+# and wan held 23GB. The gate must ask "free + what wan already holds".
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_wan_resident_pool_is_counted_as_available():
+    from services.video_renderers import shot_list_renderer as slr
+
+    with patch("services.gpu_registry.GPURegistry", lambda **kw: _registry(1.0)), \
+         patch.object(slr, "_wan_resident_gb", AsyncMock(return_value=26.0)):
+        # 1GB raw free + 26GB wan already holds = 27GB → full plate
+        assert await slr._fit_hero_dims_to_free_vram(832, 480, _sc()) == (832, 480)
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_unreadable_wan_health_falls_back_to_raw_free():
+    """Under-counting only makes the check more conservative — never wrong in
+    the direction that ships slop."""
+    from services.video_renderers import shot_list_renderer as slr
+
+    with patch("services.gpu_registry.GPURegistry", lambda **kw: _registry(30.0)), \
+         patch.object(slr, "_wan_resident_gb", AsyncMock(return_value=0.0)):
+        assert await slr._fit_hero_dims_to_free_vram(832, 480, _sc()) == (832, 480)
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_genuinely_full_card_still_declines():
+    """The skip must survive the refinement: a card full of OTHER tenants
+    (wan not loaded) still declines rather than rendering sub-floor."""
+    from services.video_renderers import shot_list_renderer as slr
+
+    with patch("services.gpu_registry.GPURegistry", lambda **kw: _registry(8.0)), \
+         patch.object(slr, "_wan_resident_gb", AsyncMock(return_value=0.0)):
+        assert await slr._fit_hero_dims_to_free_vram(832, 480, _sc()) is None
+
+
+# ---------------------------------------------------------------------------
+# Probe ordering + Prometheus scrape lag (2026-08-09)
+#
+# Two compounding mistakes, both mine:
+#   1. The plate probe ran BEFORE the co-resident reclaim (which lives inside
+#      _render_generative_clip), so it measured the card with image-gen still
+#      holding ~25GB and skipped every hero: "only 3.1GB free" while the
+#      reclaim was about to free 25GB.
+#   2. The worker is GPU-less, so free VRAM comes from Prometheus on a ~10s
+#      scrape. A single sample taken 3s after the reclaim still reports the
+#      pre-reclaim figure.
+# Net effect: the quality floor silently disabled the feature it protects.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_stale_first_sample_does_not_decide():
+    """A low sample followed by the post-reclaim truth must use the truth."""
+    from services.video_renderers import shot_list_renderer as slr
+
+    reg = MagicMock()
+    reg.free_gb = AsyncMock(side_effect=[3.1, 3.1, 28.0])  # scrape catches up
+    with patch("services.gpu_registry.GPURegistry", lambda **kw: reg), \
+         patch.object(slr, "_wan_resident_gb", AsyncMock(return_value=0.0)), \
+         patch.object(slr.asyncio, "sleep", AsyncMock()):
+        out = await slr._fit_hero_dims_to_free_vram(832, 480, _sc())
+
+    assert out == (832, 480)
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_ample_first_sample_short_circuits():
+    """No reason to wait out a scrape interval when the card is already free."""
+    from services.video_renderers import shot_list_renderer as slr
+
+    reg = MagicMock()
+    reg.free_gb = AsyncMock(return_value=30.0)
+    with patch("services.gpu_registry.GPURegistry", lambda **kw: reg), \
+         patch.object(slr, "_wan_resident_gb", AsyncMock(return_value=0.0)), \
+         patch.object(slr.asyncio, "sleep", AsyncMock()):
+        out = await slr._fit_hero_dims_to_free_vram(832, 480, _sc())
+
+    assert out == (832, 480)
+    assert reg.free_gb.await_count == 1
+
+
+@pytest.mark.unit
+def test_reclaim_precedes_the_plate_probe_in_animate_hero():
+    """Guard the ORDER — the whole defect was probing before reclaiming."""
+    import inspect
+
+    from services.video_renderers import shot_list_renderer as slr
+
+    src = inspect.getsource(slr._animate_hero)
+    assert src.index("_clear_image_gen_for_hero") < src.index(
+        "_fit_hero_dims_to_free_vram",
+    )
+
+
+# ---------------------------------------------------------------------------
+# Live device VRAM beats a lagging scrape (2026-08-09)
+#
+# Prometheus lags ~40s worst case (10s exporter + 30s scrape). This decision
+# happens milliseconds after a reclaim frees ~25GB, so the scrape reported
+# 29342 MiB used on a card nvidia-smi showed at 16955 — and every hero was
+# skipped as "no room" on a card that had just been cleared for it. wan runs
+# ON the card and answers from torch.cuda.mem_get_info.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_live_reading_is_preferred_over_stale_prometheus():
+    from services.video_renderers import shot_list_renderer as slr
+
+    reg = MagicMock()
+    reg.free_gb = AsyncMock(return_value=1.0)  # stale scrape says "no room"
+    with patch("services.gpu_registry.GPURegistry", lambda **kw: reg), \
+         patch.object(slr, "_live_free_vram_gb", AsyncMock(return_value=28.0)):
+        assert await slr._fit_hero_dims_to_free_vram(832, 480, _sc()) == (832, 480)
+
+    reg.free_gb.assert_not_awaited()  # never consulted when live works
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_falls_back_to_prometheus_when_live_is_unavailable():
+    """An older wan build (no device_free_mb) or an unreachable server must
+    not disable the gate — the scrape path still applies."""
+    from services.video_renderers import shot_list_renderer as slr
+
+    reg = MagicMock()
+    reg.free_gb = AsyncMock(return_value=30.0)
+    with patch("services.gpu_registry.GPURegistry", lambda **kw: reg), \
+         patch.object(slr, "_live_free_vram_gb", AsyncMock(return_value=None)), \
+         patch.object(slr, "_wan_resident_gb", AsyncMock(return_value=0.0)), \
+         patch.object(slr.asyncio, "sleep", AsyncMock()):
+        assert await slr._fit_hero_dims_to_free_vram(832, 480, _sc()) == (832, 480)
+
+    reg.free_gb.assert_awaited()
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_live_reading_still_declines_a_genuinely_full_card():
+    from services.video_renderers import shot_list_renderer as slr
+
+    with patch("services.gpu_registry.GPURegistry", lambda **kw: MagicMock()), \
+         patch.object(slr, "_live_free_vram_gb", AsyncMock(return_value=9.0)):
+        assert await slr._fit_hero_dims_to_free_vram(832, 480, _sc()) is None

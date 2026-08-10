@@ -1909,6 +1909,14 @@ DEFAULTS: dict[str, str] = {
     # file IS the sting — one sonic identity across episodes, generation
     # skipped. Empty = generate per-episode via the template below.
     'podcast_sting_file_path': '',
+    # Duplicate-title guard: greeting openers that mark a leading line as the
+    # script model's OWN episode intro, which the canonical "Today's episode:"
+    # line then repeated. Comma-separated; matched case/punctuation-insensitively
+    # and only against the opening sentence.
+    'podcast_intro_echo_phrases': (
+        "welcome to,today's episode,in this episode,in today's episode,"
+        "hello and welcome,you're listening to,this episode,on this episode"
+    ),
     'audio_gen_intro_prompt_template': (
         'Podcast intro theme: warm analog synth ident, clean electric piano '
         'arpeggio rising into a soft pad chord, confident and modern, 100 BPM, '
@@ -3200,6 +3208,18 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     'seo.refresh.auto_publish_after_clean_runs': '5',
     # Phase-2 / Task-8 forward-decls (seeded for completeness):
     'seo.query_ingestion.enabled': 'false',
+    # SearchAutocompleteSource — the only topic source that measures search
+    # DEMAND rather than what's being published or discussed. Seeded here with
+    # enabled=false because that is the ONLY way to ship a topic source inert:
+    # topic_sources/runner.py defaults a MISSING plugin row to enabled=True, so
+    # a Python-side default would silently switch it on. It calls a third-party
+    # autocomplete endpoint unauthenticated, so an install should opt in.
+    # `seeds` is intentionally empty — guessing an operator's niche would be
+    # worse than doing nothing, and seed_from_gsc_clicks grows the list from
+    # queries that already earn clicks once the GSC tap has data.
+    'plugin.topic_source.search_autocomplete': (
+        '{"enabled": false, "config": {"seeds": [], "seed_from_gsc_clicks": true}}'
+    ),
     'seo.refresh.outcome_measure_after_days': '14',
     # Phase 2b (#763) — cap on refresh tasks auto-enqueued per run. Conservative:
     # each refresh still needs operator sign-off at seo_refresh_gate. The job
@@ -4101,6 +4121,7 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'podcast_sting_gain_db': {'value_type': 'number'},
     'podcast_sting_mix_timeout_seconds': {'value_type': 'number'},
     'podcast_sting_file_path': {'value_type': 'string'},
+    'podcast_intro_echo_phrases': {'owner': 'podcast_service', 'value_type': 'string'},
     'audio_gen_intro_prompt_template': {'value_type': 'string'},
     'audio_gen_intro_duration_s': {'value_type': 'number'},
     'podcast_tts_engine': {'owner': 'podcast_service'},

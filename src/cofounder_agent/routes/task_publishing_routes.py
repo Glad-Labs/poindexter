@@ -27,6 +27,7 @@ from modules.content.api import EditResult, PostEditService, enqueue_image_rebui
 from schemas.model_converter import ModelConverter
 from schemas.unified_task_response import UnifiedTaskResponse
 from services.database_service import DatabaseService
+from services.image_markers import strip_unresolved_image_markers
 from services.logger_config import get_logger
 from utils.json_encoder import convert_decimals, safe_json_dumps
 from utils.route_utils import get_database_dependency, get_site_config_dependency
@@ -119,8 +120,12 @@ def clean_generated_content(content: str, title: str = "") -> str:
     content = re.sub(r"^\s*Introduction:\s*\n?", "", content, flags=re.MULTILINE)
     content = re.sub(r"^\s*Conclusion:\s*\n?", "", content, flags=re.MULTILINE)
 
-    # Remove leftover [IMAGE-N] placeholders that weren't replaced with actual images
-    content = re.sub(r"\[IMAGE-\d+\]", "", content)
+    # Remove leftover image markers that were never replaced with real
+    # images. Covers [IMAGE:], [IMAGE-N], [IMAGE-N: desc], [HERO-IMAGE:]
+    # and [SCREENSHOT:] — the previous \[IMAGE-\d+\] matched only the
+    # bare numbered form, so the described form the pipeline actually
+    # emits reached the live site.
+    content = strip_unresolved_image_markers(content)
 
     # Strip AI-generated "Recommended External Resources" sections (and variants)
     # These are generic "go read the docs" links that signal AI generation
@@ -253,6 +258,14 @@ async def approve_task(
     # (feedback_no_silent_defaults). ``parse_when`` is the same parser the
     # `poindexter schedule` CLI uses, so "tomorrow 9am" and "next monday
     # 14:00" work here too, not just ISO 8601.
+    #
+    # Clock words resolve in `operator_timezone`: "tomorrow 9am" means 9am
+    # where the operator is. This route read them as UTC until 2026-08-09,
+    # which the console never noticed (its picker sends an absolute ISO
+    # instant) but which shifted every typed time by the UTC offset — 9am
+    # asked for from a phone in America/New_York committed 05:00 local. An
+    # ISO string carrying an explicit offset still wins over the zone, so
+    # absolute callers are unaffected.
     publish_at_dt = None
     if publish_at:
         if auto_publish:
@@ -272,7 +285,7 @@ async def approve_task(
         from services.scheduling_service import parse_when
 
         try:
-            publish_at_dt = parse_when(publish_at)
+            publish_at_dt = parse_when(publish_at, tz=site_config_dep.timezone)
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e)) from e
 
@@ -1427,6 +1440,13 @@ class RegenImageRequest(BaseModel):
     prompt: str
 
 
+class BrandHeroRequest(BaseModel):
+    """Optional overrides for the composed hero. All fields default in HeroSpec."""
+
+    tagline: str | None = None
+    title: str | None = None
+
+
 class RemoveImageRequest(BaseModel):
     which: str  # "featured" | "inline:N"
 
@@ -1571,6 +1591,35 @@ async def regen_task_image(
         raise HTTPException(status_code=400, detail=str(e)) from e
     except RuntimeError as e:
         raise HTTPException(status_code=503, detail=str(e)) from e
+    return _edit_result_json(res)
+
+
+@publishing_router.post("/{task_id}/brand-hero", summary="Compose an on-brand hero")
+async def brand_hero_image(
+    task_id: str,
+    body: BrandHeroRequest,
+    request: Request,
+    token: str = Depends(verify_api_token),
+    db_service: DatabaseService = Depends(get_database_dependency),
+    site_config_dep=Depends(get_site_config_dependency),
+):
+    """Render a hero from the brand tokens and set it as the featured image.
+
+    Deterministic counterpart to ``regen-image`` for posts about the system
+    itself: no GPU, no VRAM contention, and type that renders as type. Reaches
+    PUBLISHED posts on the same terms as ``replace-image --which featured``.
+    """
+    full_id = await _resolve_full_task_id(db_service, task_id)
+    svc = _build_edit_service(
+        db_service, site_config_dep,
+        platform=getattr(request.app.state, "kernel_platform", None),
+    )
+    try:
+        res = await svc.brand_hero(full_id, tagline=body.tagline, title=body.title)
+    except RuntimeError as e:
+        raise HTTPException(status_code=503, detail=str(e)) from e
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
     return _edit_result_json(res)
 
 

@@ -1069,6 +1069,14 @@ class TestRestartGapBridging:
             # "nvidia-smi") — named in the comment above as one of the
             # exporters that survives a worker deploy.
             "MainsVoltageLow",
+            # node_systemd_timer_last_trigger_seconds comes from node_exporter
+            # on the HOST (job="node", host.docker.internal:9100) — the third
+            # exporter named above. It has no relationship to the worker
+            # container, so a deploy restart cannot blank the series and the
+            # 30m pending clock is safe. Bridging with last_over_time here
+            # would be cargo-cult: it would imply a restart hazard that does
+            # not exist for host-side series.
+            "PoindexterSystemdTimerStale",
         }
         for name, rule in rb.DEFAULT_RULES.items():
             m = re.fullmatch(r"(\d+)([mh])", str(rule["for"]))
@@ -1348,3 +1356,211 @@ class TestThresholdAxisCoherence:
         desc = rb.DEFAULT_RULES["DailySpendOverBudget"]["description"]
         assert "should have stopped itself" not in desc
         assert "cost_throttle_daily_budget_usd" in desc
+
+
+# ---------------------------------------------------------------------------
+# Host systemd units — the probe_scheduled_tasks replacement
+# ---------------------------------------------------------------------------
+
+
+_SYSTEMD_RULES = ("PoindexterSystemdUnitFailed", "PoindexterSystemdTimerStale")
+
+
+class TestSystemdUnitRules:
+    """Alerting on node_exporter's systemd collector (``job="node"``).
+
+    These replace the retired ``probe_scheduled_tasks``, which asked the host
+    Recovery Agent to enumerate WINDOWS Task Scheduler entries — a surface that
+    stopped existing at the Pop!_OS migration. The replacement is deliberately
+    NOT another probe: node_exporter's systemd collector was already enabled and
+    scraping, so the old design's premise (the brain must ask something else to
+    see the host scheduler) was already obsolete.
+    """
+
+    def test_rules_and_threshold_registered(self):
+        for name in _SYSTEMD_RULES:
+            assert name in rb.DEFAULT_RULES, name
+        # 10 days — must clear the SLOWEST declared cadence (triage-sweep is
+        # weekly, Mon 07:00) or the weekly timers page every single week.
+        assert rb.DEFAULT_THRESHOLDS["systemd_timer_stale_seconds"] == "864000"
+        assert int(rb.DEFAULT_THRESHOLDS["systemd_timer_stale_seconds"]) > 7 * 86400
+
+    def test_rules_scope_to_poindexter_units(self):
+        """Both must match `poindexter.*` and nothing wider. An unscoped match
+        would page on every failed unit on the host — a user's own systemd
+        services are not this system's business, and the noise would bury the
+        signal these exist for."""
+        for name in _SYSTEMD_RULES:
+            expr = rb.DEFAULT_RULES[name]["expr"]
+            assert 'name=~"poindexter.*"' in expr, name
+
+    def test_no_expected_count_threshold_needed(self):
+        """A host without these units has no matching series, so both rules are
+        naturally inert — unlike the count-vs-expected rules (GPU, UPS) which
+        need a "0" default to stay quiet. Encoded as: neither expr uses count().
+        """
+        for name in _SYSTEMD_RULES:
+            assert "count(" not in rb.DEFAULT_RULES[name]["expr"], name
+
+    def test_failed_rule_reads_state_exactly(self):
+        """node_exporter emits one series per (unit, state) with 1 on the state
+        the unit is currently in, so this is an exact read, not a threshold."""
+        expr = rb.DEFAULT_RULES["PoindexterSystemdUnitFailed"]["expr"]
+        assert 'state="failed"' in expr
+        assert "== 1" in expr
+        assert "{threshold." not in expr
+
+    def test_timer_rule_guards_against_never_fired(self):
+        """node_exporter reports 0 for a timer that has not fired since boot.
+        Without the `> 0` guard, `time() - 0` is a ~57-year age that fires
+        instantly on every reboot — a self-inflicted page storm."""
+        expr = rb.DEFAULT_RULES["PoindexterSystemdTimerStale"]["expr"]
+        assert "> 0" in expr
+        assert "time() -" in expr
+
+    def test_severity_is_warning_not_critical(self):
+        """No user-facing surface is down when a host unit fails — the content
+        pipeline runs in Docker, independent of these. Paging critical for a
+        failed weekly lint session is how an alert channel gets muted."""
+        for name in _SYSTEMD_RULES:
+            assert rb.DEFAULT_RULES[name]["severity"] == "warning", name
+
+    def test_stale_rule_admits_it_cannot_do_per_cadence(self):
+        """The single threshold cannot express per-cadence freshness — the
+        timers span every-10-minutes to weekly and node_exporter exposes no
+        next-elapse series. The description must SAY a daily timer going quiet
+        is not caught, so nobody reads this as coverage it does not provide."""
+        desc = rb.DEFAULT_RULES["PoindexterSystemdTimerStale"]["description"]
+        assert "DAILY" in desc or "daily" in desc
+        assert "next-elapse" in desc
+
+    def test_descriptions_route_triage_to_the_host(self):
+        """These units live on the host, not in a container — triage commands
+        must be host-side or the operator starts in the wrong place."""
+        failed = rb.DEFAULT_RULES["PoindexterSystemdUnitFailed"]["description"]
+        assert "systemctl status" in failed
+        assert "journalctl" in failed
+        stale = rb.DEFAULT_RULES["PoindexterSystemdTimerStale"]["description"]
+        assert "systemctl list-timers" in stale
+
+    @pytest.mark.asyncio
+    async def test_default_render_substitutes_the_threshold(self):
+        out = await rb.build_current(_FakePool([]))
+        block = out.split("alert: PoindexterSystemdTimerStale")[1].split("alert:", 1)[0]
+        assert "{threshold." not in block
+        assert "864000" in block
+
+    @pytest.mark.asyncio
+    async def test_operator_can_tighten_the_stale_window(self):
+        pool = _FakePool([
+            {"key": "prometheus.threshold.systemd_timer_stale_seconds", "value": "172800"},
+        ])
+        out = await rb.build_current(pool)
+        block = out.split("alert: PoindexterSystemdTimerStale")[1].split("alert:", 1)[0]
+        assert "> 172800" in block
+
+
+class TestCpuTemperatureRules:
+    """CPU package thermal alerting (node_exporter hwmon).
+
+    Until these landed, GPU temperature paged but CPU temperature had no
+    alert path on EITHER source — a dead pump or a dust-blocked tower was a
+    silent failure. The pair is deliberately split by what each can detect:
+    ``CpuTemperatureHigh`` is acute (cooling stopped working *now*),
+    ``CpuTemperatureBaselineDrift`` is chronic (cooling is degrading).
+    """
+
+    def test_rules_and_thresholds_registered(self):
+        for name in ("CpuTemperatureHigh", "CpuTemperatureBaselineDrift"):
+            assert name in rb.DEFAULT_RULES
+        assert rb.DEFAULT_THRESHOLDS["cpu_temperature_celsius"] == "88"
+        assert rb.DEFAULT_THRESHOLDS["cpu_temperature_baseline_celsius"] == "72"
+
+    def test_baseline_threshold_sits_below_the_acute_one(self):
+        """The drift rule is an EARLY signal — a baseline at or above the
+        acute line would mean the chronic alert never fires first, defeating
+        the point of having two."""
+        acute = float(rb.DEFAULT_THRESHOLDS["cpu_temperature_celsius"])
+        baseline = float(rb.DEFAULT_THRESHOLDS["cpu_temperature_baseline_celsius"])
+        assert baseline < acute
+
+    @pytest.mark.parametrize(
+        "name", ["CpuTemperatureHigh", "CpuTemperatureBaselineDrift"]
+    )
+    def test_sensor_selected_by_label_never_by_chip(self, name):
+        """THE load-bearing invariant. node_exporter's ``chip`` label is an
+        enumeration path that can rotate across boots (the corsair-psu
+        precedent), so pinning a literal chip is a reboot away from silently
+        matching nothing — a monitoring rule that cannot fire. Selection must
+        go through node_hwmon_sensor_label and filter on the LABEL.
+        """
+        expr = rb.DEFAULT_RULES[name]["expr"]
+        assert "node_hwmon_sensor_label" in expr
+        assert "on(chip,sensor) group_left(label)" in expr
+        assert 'label=~"Tctl|Package id 0"' in expr
+        # No hardcoded chip path (the enumerated form always contains "0000:").
+        assert 'chip="' not in expr
+
+    @pytest.mark.parametrize(
+        "name", ["CpuTemperatureHigh", "CpuTemperatureBaselineDrift"]
+    )
+    def test_covers_amd_and_intel_package_sensors(self, name):
+        """Tctl is k10temp (AMD), "Package id 0" is coretemp (Intel). One rule
+        covers either host; a host with neither yields no series and the rule
+        is naturally inert rather than firing on no-data."""
+        expr = rb.DEFAULT_RULES[name]["expr"]
+        assert "Tctl" in expr
+        assert "Package id 0" in expr
+
+    def test_acute_rule_rides_out_boost_spikes(self):
+        """Brief excursions to Tjmax are how modern boost works — measured at
+        0.19% of the time (~2.7 min/day) on the operator rig. A short `for:`
+        would page on every CI burst, so the long window IS the signal."""
+        rule = rb.DEFAULT_RULES["CpuTemperatureHigh"]
+        assert rule["for"] == "10m"
+        assert rule["severity"] == "critical"
+
+    def test_drift_rule_watches_the_median_not_the_peak(self):
+        """Peaks are clamped by the CPU itself and carry almost no information
+        about cooler health; the FLOOR is what rises as cooling degrades. Using
+        max_over_time/avg_over_time here would silently measure the wrong thing.
+        """
+        expr = rb.DEFAULT_RULES["CpuTemperatureBaselineDrift"]["expr"]
+        assert "quantile_over_time(0.5," in expr
+        assert "[24h:5m]" in expr
+        assert "max_over_time" not in expr
+        assert "avg_over_time" not in expr
+
+    def test_severities_route_acute_to_telegram_chronic_to_discord(self):
+        assert rb.DEFAULT_RULES["CpuTemperatureHigh"]["severity"] == "critical"
+        assert (
+            rb.DEFAULT_RULES["CpuTemperatureBaselineDrift"]["severity"] == "warning"
+        )
+
+    def test_drift_rule_is_evaluated_slowly(self):
+        """A 24h-windowed statistic cannot move meaningfully in 30s; evaluating
+        the subquery that often is pure waste."""
+        assert rb.DEFAULT_RULES["CpuTemperatureBaselineDrift"]["interval"] == "5m"
+
+    @pytest.mark.asyncio
+    async def test_default_render_is_armed_and_fully_substituted(self):
+        out = await rb.build_current(_FakePool([]))
+        for name, expected in (
+            ("CpuTemperatureHigh", "> 88"),
+            ("CpuTemperatureBaselineDrift", "> 72"),
+        ):
+            section = out.split(f"alert: {name}")[1].split("alert:", 1)[0]
+            assert "{threshold." not in section
+            assert expected in section
+
+    @pytest.mark.asyncio
+    async def test_intel_operator_can_raise_the_acute_line(self):
+        """Intel desktop parts run to a ~100C Tjmax and can legitimately sit
+        near 90 under sustained all-core load, so 88 must be tunable rather
+        than baked in."""
+        pool = _FakePool([
+            {"key": "prometheus.threshold.cpu_temperature_celsius", "value": "95"},
+        ])
+        out = await rb.build_current(pool)
+        block = out.split("alert: CpuTemperatureHigh")[1].split("alert:", 1)[0]
+        assert "> 95" in block
