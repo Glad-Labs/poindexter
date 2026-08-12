@@ -2,6 +2,43 @@
 
 ## Unreleased
 
+## [0.121.0](https://github.com/Glad-Labs/poindexter/compare/v0.120.0...v0.121.0) (2026-08-12)
+
+
+### Features
+
+* **alerts:** CPU temperature had no alert path — add acute + drift rules ([#3170](https://github.com/Glad-Labs/poindexter/issues/3170))
+* **alerts:** watch host systemd units, closing the probe_scheduled_tasks gap ([#3150](https://github.com/Glad-Labs/poindexter/issues/3150))
+* **findings:** honor per-kind cooldown_minutes — 37 seeded keys, zero readers ([#3169](https://github.com/Glad-Labs/poindexter/issues/3169))
+* **images:** compose on-brand heroes from the brand tokens, not diffusion ([#3151](https://github.com/Glad-Labs/poindexter/issues/3151))
+* **ops:** game mode — park the GPU for the operator, and make it stick ([#3190](https://github.com/Glad-Labs/poindexter/issues/3190))
+* **qa:** surface what the advisory rails said and the gate ignored ([#3189](https://github.com/Glad-Labs/poindexter/issues/3189))
+* **seo:** a topic source that measures search demand, not chatter ([#3159](https://github.com/Glad-Labs/poindexter/issues/3159))
+
+
+### Bug Fixes
+
+* **ci-runner:** default CI_RUNNER_CPUS to 4 — the cap is per runner, and there are two ([#3195](https://github.com/Glad-Labs/poindexter/issues/3195))
+* **ci:** stop the ratchet lints scanning mcp-server/.venv ([#3153](https://github.com/Glad-Labs/poindexter/issues/3153))
+* **content:** strip every unresolved image marker, not just the bare form ([#3149](https://github.com/Glad-Labs/poindexter/issues/3149))
+* **docs:** refuse to render the public app-settings doc from an operator DB ([#3147](https://github.com/Glad-Labs/poindexter/issues/3147))
+* **game-mode:** host CLI could not reach Ollama, and reported it as success ([#3198](https://github.com/Glad-Labs/poindexter/issues/3198))
+* **media:** count wan's own resident pool when sizing the hero plate ([#3181](https://github.com/Glad-Labs/poindexter/issues/3181))
+* **media:** quality floor for hero plates, and no short lane from a junk script ([#3165](https://github.com/Glad-Labs/poindexter/issues/3165))
+* **media:** reclaim before measuring, and ride out the Prometheus scrape ([#3182](https://github.com/Glad-Labs/poindexter/issues/3182))
+* **media:** size the hero plate from LIVE device VRAM, not a lagging scrape ([#3183](https://github.com/Glad-Labs/poindexter/issues/3183))
+* **ops:** stop test-health dying silently, and stop it from "fixing" pollution ([#3154](https://github.com/Glad-Labs/poindexter/issues/3154))
+* **pipeline:** dev_diary composes canonical's atoms; cadence to weekly ([#3156](https://github.com/Glad-Labs/poindexter/issues/3156))
+* **podcast:** the dead air between sentences was the chunk seam, not the script ([#3199](https://github.com/Glad-Labs/poindexter/issues/3199))
+* **podcast:** the intro sting the snapshot forgot, and the title said twice ([#3171](https://github.com/Glad-Labs/poindexter/issues/3171))
+* **podcast:** the regenerate button was shipping episodes without music ([#3192](https://github.com/Glad-Labs/poindexter/issues/3192))
+* **release:** bump mcp-server uv.lock versions with their pyproject ([#3152](https://github.com/Glad-Labs/poindexter/issues/3152))
+* **scheduling:** read operator-typed publish times in operator_timezone ([#3148](https://github.com/Glad-Labs/poindexter/issues/3148))
+* **seo:** stop the topic source mining scraper queries as reader demand ([#3157](https://github.com/Glad-Labs/poindexter/issues/3157))
+* **seo:** the missing-SEO sweepers skipped the only posts that needed them ([#3162](https://github.com/Glad-Labs/poindexter/issues/3162))
+* **tests:** restore the provider module after reload — suite is green again ([#3155](https://github.com/Glad-Labs/poindexter/issues/3155))
+* **tests:** unpin expired date fixtures and stop unit tests reading the live GPU ([#3193](https://github.com/Glad-Labs/poindexter/issues/3193))
+
 ## [0.120.0](https://github.com/Glad-Labs/poindexter/compare/v0.119.0...v0.120.0) (2026-08-09)
 
 
