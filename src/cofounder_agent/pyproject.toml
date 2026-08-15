@@ -1,6 +1,6 @@
 [project]
 name = "poindexter-backend"
-version = "0.121.0"
+version = "0.122.0"
 description = "Poindexter backend — FastAPI + specialized AI agents. Built by Glad Labs LLC."
 authors = [{ name = "Glad Labs LLC", email = "hello@gladlabs.io" }]
 # SPDX license — Apache-2.0, matching LICENSE / src/LICENSE.md (poindexter#645).
@@ -321,7 +321,7 @@ prefect = ">=3.6.29,<3.8.0"
 # anything. This is NOT a `feedback_no_paid_apis` violation.
 google-auth = { version = "^2.56.2", optional = true }
 google-auth-oauthlib = { version = "^1.2.1", optional = true }
-google-api-python-client = { version = "^2.151.0", optional = true }
+google-api-python-client = { version = "^2.198.0", optional = true }
 # pyasn1 is a transitive dep of google-auth but only needed for the YouTube
 # upload path — moved from unconditional main group to the youtube extra
 # so prod images without --extras youtube don't carry the extra wheel.
@@ -356,11 +356,11 @@ pytest-timeout = "^2.0"
 pytest-xdist = "^3.0"
 pytest-forked = "^1.6"
 pytest-benchmark = "^5.2"
-hypothesis = "^6.0"  # property-based tests for the deterministic quality scorers (#337c)
+hypothesis = "^6.165"  # property-based tests for the deterministic quality scorers (#337c)
 
 # Code Quality — ruff is the single linter+formatter (supersedes black + isort
 # + pylint; the `I` rule replaces isort, `ruff format` replaces black).
-ruff = "^0.15.20"
+ruff = "^0.16.2"
 mypy = ">=2.3.0,<3"
 bandit = "^1.7"
 
@@ -625,6 +625,7 @@ markers = [
     # runs + fails loud where it is (host dev, worker image, the
     # rerank-import-guard workflow).
     "rerank: real cross-encoder / sentence-transformers import guard (opt-in `rerank` extra)",
+    "allow_network: test deliberately opens a socket (poindexter#1011 egress guard escape hatch)",
 ]
 filterwarnings = [
     "ignore::DeprecationWarning",

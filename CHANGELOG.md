@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## [0.122.0](https://github.com/Glad-Labs/poindexter/compare/v0.121.0...v0.122.0) (2026-08-14)
+
+
+### Features
+
+* **content:** profile title habits instead of dumping recent titles ([#3209](https://github.com/Glad-Labs/poindexter/issues/3209))
+
 ## [0.121.0](https://github.com/Glad-Labs/poindexter/compare/v0.120.0...v0.121.0) (2026-08-12)
 
 

@@ -20,17 +20,18 @@ the Max subscription. Seven run as plain Python scripts under
 [`scripts/ops_sessions/`](../../scripts/ops_sessions/); two that need a frontier
 cloud model are kept **disabled** pending a metered-API decision.
 
-| Session             | Tier                    | Schedule    | What it does                                  | Output                         |
-| ------------------- | ----------------------- | ----------- | --------------------------------------------- | ------------------------------ |
-| `dependency-review` | deterministic           | daily 06:30 | merge green patch-bump dependabot PRs         | `gh pr merge`                  |
-| `codebase-audit`    | deterministic           | Wed 02:00   | `ruff --fix` F401/F841                        | lint PR                        |
-| `doc-sync`          | deterministic           | Fri 05:00   | verify/repair CLAUDE.md path references       | PR (or flag)                   |
-| `claude-md-sync`    | deterministic           | daily 02:30 | DB-count sync + migration-drift surface       | self-merging PR / Discord note |
-| `triage-sweep`      | deterministic           | Mon 07:00   | weekly sweep + keyword area-labels            | label edits + Discord digest   |
-| `alert-triage`      | local LLM               | daily 01:00 | classify noisy `alert_events` (bug vs real)   | probe-bug issues               |
-| `test-health`       | local LLM               | daily 03:00 | fix simple test failures behind a re-run gate | PR                             |
-| `issue-resolver`    | **disabled** (frontier) | daily 05:00 | fix one scoped open issue                     | —                              |
-| `test-expansion`    | **disabled** (drop)     | daily 04:00 | add tests to low-coverage files               | —                              |
+| Session             | Tier                    | Schedule    | What it does                                                                                                                                                                                           | Output                                            |
+| ------------------- | ----------------------- | ----------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------- |
+| `dependency-review` | deterministic           | daily 06:30 | merge green patch-bump dependabot PRs                                                                                                                                                                  | `gh pr merge`                                     |
+| `codebase-audit`    | deterministic           | Wed 02:00   | `ruff --fix` F401/F841                                                                                                                                                                                 | lint PR                                           |
+| `doc-sync`          | deterministic           | Fri 05:00   | verify/repair CLAUDE.md path references                                                                                                                                                                | PR (or flag)                                      |
+| `claude-md-sync`    | deterministic           | daily 02:30 | DB-count sync + migration-drift surface                                                                                                                                                                | self-merging PR / Discord note                    |
+| `triage-sweep`      | deterministic           | Mon 07:00   | weekly sweep + keyword area-labels                                                                                                                                                                     | label edits + Discord digest                      |
+| `alert-triage`      | local LLM               | daily 01:00 | classify noisy `alert_events` (bug vs real)                                                                                                                                                            | probe-bug issues                                  |
+| `test-health`       | local LLM               | daily 03:00 | fix simple test failures behind a re-run gate                                                                                                                                                          | PR                                                |
+| `pro-freshness`     | deterministic           | Sun 04:30   | rebuild the Pro deliverable from the live system (seed from prod app_settings, prompts from SKILL.md packs, premium dashboards; book drift reported not edited; PII/secret scrub gate before any push) | push to `Glad-Labs/poindexter-pro` + Discord note |
+| `issue-resolver`    | **disabled** (frontier) | daily 05:00 | fix one scoped open issue                                                                                                                                                                              | —                                                 |
+| `test-expansion`    | **disabled** (drop)     | daily 04:00 | add tests to low-coverage files                                                                                                                                                                        | —                                                 |
 
 The deterministic five make **zero model calls**. The two local-LLM sessions
 make one structured [Ollama](http://localhost:11434) call per unit of work.
@@ -107,6 +108,13 @@ which:
   falling back to the shared checkout. The other three (`dependency-review`,
   `triage-sweep`, `alert-triage`) merge PRs, file issues, or edit labels via the
   API and never mutate the local checkout.
+- **Retries the one setup step that touches the network.** The
+  `git fetch origin` feeding that worktree gets `OPS_GIT_FETCH_ATTEMPTS` tries
+  with a linear backoff before the run aborts. Without it a transient GitHub 5xx
+  took a session out for a full day: on 2026-08-14 `test-health` died two
+  seconds in on a 500 from github.com, and since **a systemd unit's state is a
+  latch, not an event**, the unit stayed `failed` — and the Grafana panel red —
+  until the next night's timer fire, long after GitHub had recovered.
 - **Disabled sessions simply have no timer.** There is no `Enabled` flag on
   Linux — `issue-resolver` and `test-expansion` are absent from the installer's
   `SCHED` list, so nothing is generated for them.
@@ -211,7 +219,10 @@ manages.
 
 - **Logs:** `~/.poindexter/logs/claude-sessions/<session>-<timestamp>.log` — one
   file per run, stdout and stderr interleaved (there is no separate `.err` on
-  Linux). `journalctl` carries the unit-level view.
+  Linux). `journalctl` carries the unit-level view. The log is opened **before
+  the first git call**, so a setup failure still leaves a file; it used to start
+  at `worktree add`, which meant a failed `fetch` produced no log at all and the
+  only trace of the 2026-08-14 outage was journald.
 - **Graceful failure:** DB- or Ollama-dependent sessions treat a connection
   failure (e.g. the stack is down after a reboot) as a `notify_operator` warning
   (→ Discord) plus a clean non-zero exit — never a crash, never a false success.
@@ -247,6 +258,19 @@ The merge wait defaults to an hour because what it survives is GitHub Actions
 cron drift, not a race in seconds — see [the adjacent-bullet
 conflict](#the-adjacent-bullet-conflict-pr-3126). The process just sleeps
 between `gh pr view` polls, so a long budget costs nothing at 02:30.
+
+Two more knobs are read by [`run-session.sh`](../../scripts/linux/run-session.sh)
+itself, before any Python starts:
+
+| Var                           | Default | Purpose                                        |
+| ----------------------------- | ------- | ---------------------------------------------- |
+| `OPS_GIT_FETCH_ATTEMPTS`      | `3`     | tries for the setup `git fetch origin`         |
+| `OPS_GIT_FETCH_RETRY_SECONDS` | `15`    | backoff base — waits 15s, 30s, … between tries |
+
+Three attempts is sized for a transient provider 5xx, not for an outage. A real
+GitHub incident should still fail the run and page, which is why the retry is
+bounded rather than infinite; the session is idempotent and the next timer fire
+picks it up.
 
 DB URL and the Discord webhook resolve through the existing
 `~/.poindexter/bootstrap.toml` chain — no new secrets on disk.

@@ -93,6 +93,9 @@ class GenerateContentStage:
         from services.title_generation import (
             generate_canonical_title as _generate_canonical_title,
         )
+        from services.title_generation import (
+            originality_rank as _originality_rank,
+        )
         from services.writing_style_context import (
             build_writing_style_context as _build_writing_style_context,
         )
@@ -295,13 +298,23 @@ class GenerateContentStage:
         content_digest = build_title_grounding_digest(
             content_text, max_chars=excerpt_chars
         )
-        existing_titles = await self._fetch_existing_titles(database_service)
         # Thread the DB pool so generate_canonical_title routes through the
         # dispatcher — a cloud pipeline_writer_model then reaches LiteLLM
         # instead of 404-ing against local Ollama (glad-labs-stack#2194).
         pool = getattr(database_service, "pool", None)
+        # Variety guidance = the recent corpus's HABITS, not its titles. The
+        # atom-path twin lives in content.generate_title; see
+        # services.title_avoidance for why the old dump primed the pattern.
+        from services.title_avoidance import build_avoidance_block_for_pool
+
+        avoidance_block = await build_avoidance_block_for_pool(
+            pool,
+            site_config=context.get("site_config"),
+            source="modules.content.writer_core",
+        )
         llm_title = await _generate_canonical_title(
-            topic, primary_keyword, content_digest, existing_titles=existing_titles,
+            topic, primary_keyword, content_digest,
+            avoidance_block=avoidance_block,
             site_config=context.get("site_config"),  # type: ignore[arg-type]
             pool=pool,
         )
@@ -318,39 +331,43 @@ class GenerateContentStage:
         # regenerated version if it's actually more original.
         originality = await _check_title_originality(
             title, site_config=context.get("site_config"),  # type: ignore[arg-type]
+            pool=pool, exclude_task_id=str(task_id) if task_id else None,
         )
         if not originality["is_original"]:
             logger.warning(
                 "[TITLE] Title too similar to existing content — regenerating with stronger uniqueness prompt"
             )
-            avoid_list = existing_titles
-            for dup_title in originality["similar_titles"][:5]:
-                avoid_list += f"\n- {dup_title}"
+            # Confirmed collisions DO get named verbatim — those are specific
+            # titles to dodge, not a corpus to imitate.
+            retry_block = await build_avoidance_block_for_pool(
+                pool,
+                site_config=context.get("site_config"),
+                near_duplicates=originality["similar_titles"][:5],
+                source="modules.content.writer_core",
+            )
             title_v2 = await _generate_canonical_title(
                 topic, primary_keyword, content_digest,
-                existing_titles=avoid_list,
+                avoidance_block=retry_block,
                 site_config=context.get("site_config"),  # type: ignore[arg-type]
                 pool=pool,
             )
             if title_v2:
                 originality_v2 = await _check_title_originality(
                     title_v2, site_config=context.get("site_config"),  # type: ignore[arg-type]
+                    pool=pool, exclude_task_id=str(task_id) if task_id else None,
                 )
-                # GH-87: prefer the regenerated title if it drops below
-                # either the internal-corpus similarity threshold OR the
-                # external-duplicate flag. Previously we only looked at
-                # max_similarity, which ignored verbatim external matches.
-                v1_ext_dup = bool(originality.get("external_verbatim_match"))
-                v2_ext_dup = bool(originality_v2.get("external_verbatim_match"))
-                more_original = (
-                    originality_v2["max_similarity"] < originality["max_similarity"]
-                    or (v1_ext_dup and not v2_ext_dup)
-                )
-                if more_original:
+                # Rank on BOTH axes (stack#3213). The old comparison read
+                # max_similarity — an EXTERNAL-only field — so a v2 that fixed
+                # an internal duplicate but scored the same against the web was
+                # discarded as "not more unique".
+                if _originality_rank(originality_v2) < _originality_rank(originality):
                     logger.info(
-                        "[TITLE] Regenerated title is more original (%.0f%% → %.0f%%): %s",
+                        "[TITLE] Regenerated title is more original "
+                        "(external %.0f%%→%.0f%%, internal %.0f%%→%.0f%%): %s",
                         originality["max_similarity"] * 100,
                         originality_v2["max_similarity"] * 100,
+                        originality.get("internal_similarity", 0.0) * 100,
+                        originality_v2.get("internal_similarity", 0.0) * 100,
                         title_v2,
                     )
                     title = title_v2
@@ -1107,39 +1124,6 @@ class GenerateContentStage:
                 f"{variant.experiment_key}/{variant.variant_label}"
             )
         return draft, model_used, metrics
-
-    async def _fetch_existing_titles(self, database_service: Any) -> str:
-        """Return newline-separated recent published titles for avoidance prompt."""
-        try:
-            pool = getattr(database_service, "pool", None)
-            if not pool:
-                return ""
-            async with pool.acquire() as conn:
-                rows = await conn.fetch(
-                    "SELECT title FROM content_tasks WHERE status = 'published' "
-                    "ORDER BY created_at DESC LIMIT 20"
-                )
-            return "\n".join(f"- {r['title']}" for r in rows if r["title"])
-        except Exception as exc:
-            # Non-blocking, but "proceed without diversity check" means the
-            # writer can now re-use a title it already published and nothing
-            # says so — the check is skipped, not merely degraded.
-            from utils.findings import emit_finding
-            emit_finding(
-                source="modules.content.writer_core",
-                kind="existing_titles_fetch_failed",
-                title="Existing-title fetch failed — title diversity check skipped",
-                body=(
-                    f"Reading recent published titles raised {type(exc).__name__}: "
-                    f"{exc}. The writer prompt carries no avoid-list, so a "
-                    "duplicate title can ship unnoticed."
-                ),
-                severity="info",
-                dedup_key="existing_titles_fetch_failed",
-                extra={"error_type": type(exc).__name__},
-            )
-            return ""
-
 
 # ---------------------------------------------------------------------------
 # Module-level helpers (lifted out for readability + testability)

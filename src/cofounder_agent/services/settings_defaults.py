@@ -482,6 +482,66 @@ DEFAULTS: dict[str, str] = {
         'slow cinematic push-in with gentle parallax; ambient particles and '
         'light drift softly; smooth continuous motion, stable composition'
     ),
+    # ------------------------------------------------------------------
+    # Generative hero provider seam (2026-08-15 ComfyUI spike). 'wan21' =
+    # the deployed 5B diffusers sidecar; 'comfyui' = Wan 2.2 14B via the
+    # profile-gated ComfyUI sidecar (docker compose --profile comfyui).
+    # The spike verdict: the 5B model + repo-default sampler config are the
+    # hero-slop root cause; 14B + the lightx2v 4-step LoRAs render a
+    # different quality class in ~123s — faster than the 5B sidecar.
+    # Default stays wan21 so a fresh install works without the extra
+    # sidecar + ~38GB of weights; flipping is a settings change, no deploy.
+    'video_generative_provider': 'wan21',
+    # Compose-network service DNS, NOT host.docker.internal: the sidecar
+    # publishes on 127.0.0.1 only (unauthenticated API stays off the LAN),
+    # and a loopback publish is unreachable via the host-gateway route —
+    # the worker reaches it through the shared compose network instead.
+    'video_comfyui_server_url': 'http://comfyui:8188',
+    # Sampler regime. Defaults = the lightx2v 4-step distill configuration
+    # (steps 4 / cfg 1.0, requires the two LoRA files). Full-quality tier:
+    # steps 20 / cfg 3.5 / video_comfyui_use_lightning_lora=false — ~4x the
+    # render time for a modest fidelity gain (spike: 468s vs 123s at 480p).
+    'video_comfyui_steps': '4',
+    'video_comfyui_cfg': '1.0',
+    # ModelSamplingSD3 shift for the 14B i2v pair (official template value).
+    'video_comfyui_shift': '5.0',
+    'video_comfyui_use_lightning_lora': 'true',
+    # 14B-native output profile: 81 frames @ 16fps ≈ 5s. The compositor
+    # conforms + loops clips to the shot length, so framerate is a model
+    # property here, not a lane property (the caller's fps is ignored).
+    'video_comfyui_length_frames': '81',
+    'video_comfyui_fps': '16',
+    # Canonical Wan negative prompt (Chinese — the model is trained against
+    # it; an English negative is measurably weaker).
+    'video_comfyui_negative_prompt': (
+        '色调艳丽，过曝，静态，细节模糊不清，字幕，风格，作品，画作，画面，静止，整体发灰，最差质量，'
+        '低质量，JPEG压缩残留，丑陋的，残缺的，多余的手指，画得不好的手部，画得不好的脸部，畸形的，'
+        '毁容的，形态畸形的肢体，手指融合，静止不动的画面，杂乱的背景，三条腿，背景人很多，倒着走'
+    ),
+    # Model filenames as ComfyUI sees them under its models dirs — weight
+    # swaps (fp16, GGUF, a newer distill LoRA) are settings-only.
+    'video_comfyui_high_model': 'wan2.2_i2v_high_noise_14B_fp8_scaled.safetensors',
+    'video_comfyui_low_model': 'wan2.2_i2v_low_noise_14B_fp8_scaled.safetensors',
+    'video_comfyui_text_encoder': 'umt5_xxl_fp8_e4m3fn_scaled.safetensors',
+    'video_comfyui_vae': 'wan_2.1_vae.safetensors',
+    'video_comfyui_lora_high': (
+        'wan2.2_i2v_lightx2v_4steps_lora_v1_high_noise.safetensors'
+    ),
+    'video_comfyui_lora_low': (
+        'wan2.2_i2v_lightx2v_4steps_lora_v1_low_noise.safetensors'
+    ),
+    # End-to-end render budget per clip (submit → mp4 on disk). The 20-step
+    # 960x544 spike render took 644s; leave headroom above the slowest
+    # intended regime, because a timeout here falls the hero back to a still.
+    'video_comfyui_timeout_s': '900',
+    # Cold-boot ready-wait before the first submit (#3102 shape: a booting
+    # sidecar must delay the render, not silently degrade it).
+    'video_comfyui_ready_wait_s': '90',
+    # Full workflow swap without code: an API-format ComfyUI graph whose
+    # placeholder leaves (__PROMPT__, __INIT_IMAGE__, __WIDTH__, ...) are
+    # substituted typed before submission. Empty = the code-built 14B
+    # two-expert graph. See services/video_providers/comfyui.py docstring.
+    'video_comfyui_workflow_override_json': '',
     # Canonical short-form target length in seconds (issue #867): drives BOTH the
     # short prompt's narration ask (generate_media_scripts._build_scene_prompt)
     # AND the shot-list duration clamp (generate_video_shot_list.
@@ -592,9 +652,24 @@ DEFAULTS: dict[str, str] = {
     # would starve the live pipeline — the condition that caused the backlog.
     'backfill_video_shot_lists_enabled': 'true',
     'backfill_video_shot_lists_batch': '2',
+    # Scripts-side sibling of the shot-list backfill (2026-08-15): a
+    # GPU-skipped media_scripts leaves video_long_script empty forever, and
+    # the narration fallback then voices the PODCAST script over the video.
+    # Batch 1 — each piece costs 2 LLM script calls + director + review.
+    'backfill_media_scripts_enabled': 'true',
+    'backfill_media_scripts_batch': '1',
     'hero_fallback_probe_enabled': 'true',
     'hero_fallback_window_hours': '24',
     'hero_fallback_min_count': '3',
+    # Narration-lane escalation (2026-08-15): per-render TTS failures are
+    # Discord-routine and scrolled past for two days while silent videos
+    # shipped; this pages critical → Telegram on a cluster, or on the live
+    # TTS probe staying down min_consecutive hourly runs (the dispatch gate
+    # makes an outage silent, so failure counts alone go quiet exactly then).
+    'narration_failure_probe_enabled': 'true',
+    'narration_failure_window_hours': '6',
+    'narration_failure_min_count': '3',
+    'narration_failure_min_consecutive_probes': '3',
     # Wait for image-gen /health before the still phase. The hero phase exits
     # image-gen to free the card for wan, so the NEXT render raced a cold
     # container lazy-loading a 6B checkpoint: /generate 503'd and 7 of 11
@@ -976,6 +1051,15 @@ DEFAULTS: dict[str, str] = {
     # sources + output; longer content is cut at a paragraph boundary with
     # an explicit excerpt marker the qa.review prompt explains.
     'qa_review_content_max_chars': '24000',
+    # Judge-call timeouts (poindexter#985 follow-ups). A 31B judge under GPU
+    # contention needs wall-clock headroom to wait out the gpu.lock queue — a
+    # too-short timeout turns an infra wait into an ABSENT rail, and
+    # required_to_pass turns each absence into a missing_required reject at
+    # scores of 90+. The critic was raised 90 -> 240 live on 2026-08-07; the
+    # gate twin (topic_delivery / internal_consistency) sat on its 60s code
+    # default until 2026-08-14, absent on 16/19 terminal rejects since 08-01.
+    'qa_critic_timeout_seconds': '240',
+    'qa_gate_timeout_seconds': '240',
     # Quality-critical model pins watched by reload_site_config — a change
     # to any of these emits a quality_model_changed finding within one
     # reload cycle, whatever surface wrote it (poindexter#985: the Jun 29
@@ -1346,6 +1430,44 @@ DEFAULTS: dict[str, str] = {
     # to awaiting_approval instead of discarded), then flipped on prod + here so
     # fresh installs default to never-discard. 'false' restores legacy discard.
     'qa_flag_instead_of_reject': 'true',
+
+    # --- Title variety / avoidance (stack#3209) -------------------------
+    # Strategy for steering the title model away from the recent corpus:
+    #   patterns — describe the corpus's structural + lexical HABITS (default)
+    #   titles   — legacy raw dump of the recent titles (pre-2026-08 behaviour)
+    #   both     — habits AND the dump
+    #   off      — no guidance (confirmed near-duplicates still render)
+    # The dump is not the default because it PRIMES the pattern it is trying
+    # to suppress: handing the model 20 titles that are themselves ~50%
+    # "The …" teaches the habit harder than one sentence suppresses it.
+    'title_avoidance_mode': 'patterns',
+    # Size of the recent-published-title window profiled for habits. Was a
+    # hardcoded LIMIT 20 duplicated across three call sites.
+    'title_avoidance_recent_count': '20',
+    # Share of the window (0.0-1.0) a structural pattern must cover before it
+    # is named as a habit. 0.20 is calibrated against the live corpus — it
+    # catches the leading "The", the "and" compound, and the gerund opener
+    # without firing on incidental shapes.
+    'title_avoidance_pattern_threshold': '0.20',
+    # Times a content word must recur in the window to be called out as
+    # over-used vocabulary.
+    'title_avoidance_lexical_min_count': '3',
+    # --- Internal-corpus duplicate check (stack#3213) -------------------
+    # qa_title_similarity_threshold compares against DuckDuckGo results ONLY —
+    # it is an external-plagiarism check. These govern the separate question
+    # "did we already write this?", comparing the candidate against titles we
+    # have published or queued. Kept as distinct keys because conflating them
+    # is exactly what let two of our own 0.755-similar titles both ship.
+    'title_internal_similarity_enabled': 'true',
+    # Calibrated 2026-08-14 on 179 published titles / 9,870 pairs (legacy
+    # "What we shipped on <date>" cluster excluded): mean 0.271, p90 0.368,
+    # p99 0.471, max 0.755. 0.58 admits the 12 genuine near-duplicate pairs
+    # (0.12%) including "Silent Failures and Crying Wolf" vs "Where the Silent
+    # Failures Were Hiding" (0.588); 0.60 would miss those.
+    'title_internal_similarity_threshold': '0.58',
+    # Titles compared against, newest first. Bounded so a corpus in the
+    # thousands can never turn one title call into a visible stall.
+    'title_internal_corpus_limit': '500',
 
     # ----- Topic discovery / dedup / ranking -----
     'niche_batch_expires_days': '7',
@@ -1861,6 +1983,13 @@ DEFAULTS: dict[str, str] = {
     'media_infra_healthcheck_enabled': 'true',
     'media_infra_health_timeout_seconds': '5',
     'media_infra_dns_canary_host': '',
+    # TTS-engine probe in the Stage-2 dispatch preflight (2026-08-15): the
+    # narration atom is fail-soft, so a down TTS sidecar used to ship silent,
+    # caption-less videos instead of deferring the render (the 08-13
+    # chatterbox two-day outage — every render in the window was rejected).
+    # Only consulted while podcast_tts_enabled=true; a no-TTS install is
+    # never gated.
+    'media_tts_gate_enabled': 'true',
     # Bounded cap-reset self-heal (feedback_self_heal_not_suppress): when a
     # missing-video post's task sits AT media_pipeline_redispatch_max but the
     # render infra probes healthy again, media_reconciliation resets the
@@ -2340,6 +2469,19 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     # Re-armed each heartbeat tick, so only a genuine freeze trips it; set above
     # brain_cycle_timeout_seconds. Mirrors worker_hang_dump_seconds. (2026-06-29)
     'brain_hang_dump_seconds': '300',
+    # Consecutive failed monitor cycles (5 min apart) before the brain
+    # auto-restarts a hard-down local service. 2 means one slow/timed-out
+    # probe under load never bounces a busy worker — the restart itself
+    # costs 40-90 s of downtime and cancels in-flight pipeline work.
+    # Degraded (503 + {"status": "degraded"}) never restarts regardless.
+    # (2026-08-15 api-down investigation)
+    'brain_restart_consecutive_failures': '2',
+    # Subprocess timeout (seconds) for the brain's `docker restart` heal.
+    # The worker needs ~30-45 s for a graceful stop + start; the old
+    # hardcoded 30 s expired on every worker restart and paged a
+    # misleading "Restart failed" while dockerd completed the restart
+    # anyway. (2026-08-15)
+    'brain_docker_restart_timeout_seconds': '90',
 
     # ----- Migration-drift in-flight guard (brain/migration_drift_probe.py, #228) -----
     # When true, the migration-drift auto-recover path defers the worker
@@ -2387,6 +2529,14 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     # genuinely persistent failure ~one interval later. 1 restores immediate
     # paging. Only affects the three jobs in scheduler._CIRCULAR_SAFE_JOBS.
     'scheduler_circular_job_page_threshold': '2',
+    # When a due fire is SKIPPED because the previous run is still in flight
+    # (max_instances=1 — jobs declaring idempotent=False, e.g. run_taps), emit
+    # a deduped `job_overlap_skipped` finding. A skip means the job is running
+    # longer than its interval — usually wedged on a hung downstream call
+    # (2026-08-15: two tap walks overlapped for 80 min with only apscheduler's
+    # quiet internal warning). The scheduler's own WARNING log fires
+    # regardless; this switch only gates the findings-pipeline escalation.
+    'scheduler_alert_on_job_overlap': 'true',
 
     # ----- Scheduler job-metrics sink (Glad-Labs/poindexter#853) -----
     # Persist every metrics-emitting job fire as an audit_log 'job_run' row
@@ -2451,6 +2601,18 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     'findings.missing_seo.fallback': 'github_issue',
     'findings.missing_seo.cooldown_minutes': '1440',
     'findings.missing_seo.min_severity': 'warn',
+    # Pro delivery (glad-labs-stack#3216): action_needed = a paying
+    # subscriber is waiting on the operator (missing GitHub username) —
+    # that's revenue-blocking, so it goes to Telegram like other
+    # operator-action pings. error = config/API failures on the sync.
+    'findings.pro_delivery_action_needed.delivery': 'telegram',
+    'findings.pro_delivery_action_needed.fallback': 'discord',
+    'findings.pro_delivery_action_needed.cooldown_minutes': '360',
+    'findings.pro_delivery_action_needed.min_severity': 'warn',
+    'findings.pro_delivery_error.delivery': 'telegram',
+    'findings.pro_delivery_error.fallback': 'discord',
+    'findings.pro_delivery_error.cooldown_minutes': '120',
+    'findings.pro_delivery_error.min_severity': 'warn',
     'findings.topic_gap.delivery': 'discord',
     'findings.topic_gap.fallback': 'log_only',
     'findings.topic_gap.cooldown_minutes': '1440',
@@ -2463,6 +2625,17 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     'findings.tap_zero_yield.fallback': 'log_only',
     'findings.tap_zero_yield.cooldown_minutes': '720',
     'findings.tap_zero_yield.min_severity': 'warn',
+    # An external_taps row failing (poindexter#1015). Discord, not Telegram:
+    # a dead tap starves topic discovery but blocks neither the pipeline nor
+    # publishing (feedback_telegram_vs_discord). The 12h cooldown is SAFE to
+    # set here only because the finding's `source` is per-tap (`tap.<name>`)
+    # and the router keys cooldowns on (kind, source) since poindexter#1010 —
+    # a kind-only cooldown would let one tap's window mute another tap's
+    # outage, which is the masking bug this whole change exists to fix.
+    'findings.tap_failure.delivery': 'discord',
+    'findings.tap_failure.fallback': 'log_only',
+    'findings.tap_failure.cooldown_minutes': '720',
+    'findings.tap_failure.min_severity': 'warn',
     # Stale-batch reaper (reap_stale_topic_batches). A wedged open batch =
     # niche content-dark, so route the alert to the ops channel. severity is
     # 'warn' when the batch still wedges the niche (pages) and 'info' when the
@@ -2945,6 +3118,16 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     # 'false' to disable the gate entirely.
     'enforce_niche_allowlist': 'true',
 
+    # Which title actually ships. 'canonical' (default) honours the pipeline's
+    # own decision — the title content.generate_title persists to
+    # pipeline_versions.title after the variety block + internal-duplicate
+    # check. 'body_heading' restores the pre-2026-08-15 behaviour where the
+    # draft's leading markdown heading won instead, which silently discarded
+    # that decision for 71.3% of canonical_blog posts and left the title
+    # machinery governing a string that never reached a reader.
+    # Escape hatch only — flipping this back re-opens that gap.
+    'publish_title_source': 'canonical',
+
     # ----- Gitea / external integrations -----
     'publish_quiet_hours': '',
 
@@ -2977,6 +3160,17 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     # tight SLA (slowest real tap, claude_code_sessions, is ~50s and growing).
     'tap_run_timeout_seconds': '300',
 
+    # Per-HANDLER wall-clock budget (seconds) for the OTHER tap runner —
+    # services/integrations/tap_runner.py::run_all, which walks external_taps
+    # rows (RunTapsJob, hourly). Same idea as tap_run_timeout_seconds above,
+    # different subsystem. A handler that exceeds it is cancelled and recorded
+    # as that tap's failure; the walk continues (per-row isolation). 2026-08-15
+    # incident: two internal_rag handlers wedged on LiteLLM→Ollama embedding
+    # calls (CUDA OOM) held the hourly run for 80 minutes. A full walk of ALL
+    # taps is normally 3–9 min, so 600s for one handler is hang-detection
+    # headroom, not a tight SLA. 0 disables the bound.
+    'tap_handler_timeout_seconds': '600',
+
     # Documents the tap runner buffers before a batched chunk-0 dedup pre-fetch
     # (services/taps/runner.py). The dedup hash lookup runs one query per
     # source_table per batch instead of one SELECT per document (#735), so this
@@ -2993,6 +3187,29 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     # auto-embed watchdog measures run completion, not coverage, so it stayed
     # green the whole time.
     'tap_zero_yield_finding_enabled': 'true',
+
+    # Per-tap failure findings for the external_taps walker (#1015). Distinct
+    # subsystem from tap_zero_yield above, which covers the *embedding* taps:
+    # this one is services/integrations/tap_runner.py, the declarative
+    # data-plane rows (devto, hackernews, ga4, gsc, ...).
+    'tap_failure_finding_enabled': 'true',
+
+    # Consecutive genuine failures before a tap's finding escalates from
+    # `info` (recorded on the Findings board, structurally never routed) to
+    # `warn` (routed per findings.tap_failure.*). 2 means "one blip is free":
+    # the 2026-08-15 dev.to failure was a container-DNS ConnectError that
+    # healed on the very next run and needed no operator, while a genuinely
+    # dead tap still pages an hour later. Set to 1 to page on contact.
+    'tap_failure_alert_after_consecutive': '2',
+
+    # Exception class names recorded as `deferred` rather than `failed`.
+    # These are the GPU scheduler declining work — admission refusing while
+    # the operator is gaming, or a budgeted lock wait expiring behind the
+    # video pipeline — not the tap breaking, so they must not burn the
+    # failure streak or page. 16 of 43 internal_rag "failures" in the 30
+    # days to 2026-08-15 were exactly these. Mirrors the line
+    # sentry_integration.DEFAULT_DROP_EXCEPTION_TYPES already draws.
+    'tap_deferral_exception_types': 'GpuBusyError,GpuLockTimeoutError',
 
     # GitHub issues tap (poindexter#991). Issues are where design decisions,
     # post-mortems and rejected approaches get written down, so embedding them
@@ -3331,6 +3548,23 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     'postiz_integration_id_reddit': '',
     'postiz_integration_id_tiktok': '',
     'postiz_integration_id_instagram': '',
+
+    # --- Poindexter Pro pay→deliver chain (glad-labs-stack#3216) ---
+    # SyncProSubscriptionsJob polls the Lemon Squeezy API (a local-first
+    # install has no public webhook ingress) and reconciles GitHub
+    # collaborator access on the Pro repo: invite on purchase, revoke on
+    # expiry. Off by default — a fresh install has nothing to deliver.
+    # The two secrets the sync needs (lemon_squeezy_api_key,
+    # pro_delivery_github_token) are deliberately NOT seeded here (see
+    # "What this module is NOT" above).
+    'pro_delivery_enabled': 'false',
+    # "owner/name" of the private deliverable repo buyers are invited to.
+    'pro_delivery_github_repo': '',
+    'pro_delivery_github_permission': 'pull',
+    # Optional Lemon Squeezy filters; empty = every subscription the API
+    # key can see counts as Pro.
+    'pro_delivery_ls_store_id': '',
+    'pro_delivery_ls_product_id': '',
     # X exposes a "made with AI" disclosure flag on each post. Glad Labs
     # content is AI-authored, so this defaults true; a future operator can
     # set it false per their content policy or jurisdiction.
@@ -3452,6 +3686,24 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'video_hero_height': {'owner': 'video', 'value_type': 'integer'},
     'video_hero_fps': {'owner': 'video', 'value_type': 'integer'},
     'video_hero_motion_default': {'owner': 'video', 'value_type': 'string'},
+    'video_generative_provider': {'owner': 'video', 'value_type': 'string'},
+    'video_comfyui_server_url': {'owner': 'video', 'value_type': 'string'},
+    'video_comfyui_steps': {'owner': 'video', 'value_type': 'integer'},
+    'video_comfyui_cfg': {'owner': 'video', 'value_type': 'float'},
+    'video_comfyui_shift': {'owner': 'video', 'value_type': 'float'},
+    'video_comfyui_use_lightning_lora': {'owner': 'video', 'value_type': 'boolean'},
+    'video_comfyui_length_frames': {'owner': 'video', 'value_type': 'integer'},
+    'video_comfyui_fps': {'owner': 'video', 'value_type': 'integer'},
+    'video_comfyui_negative_prompt': {'owner': 'video', 'value_type': 'string'},
+    'video_comfyui_high_model': {'owner': 'video', 'value_type': 'string'},
+    'video_comfyui_low_model': {'owner': 'video', 'value_type': 'string'},
+    'video_comfyui_text_encoder': {'owner': 'video', 'value_type': 'string'},
+    'video_comfyui_vae': {'owner': 'video', 'value_type': 'string'},
+    'video_comfyui_lora_high': {'owner': 'video', 'value_type': 'string'},
+    'video_comfyui_lora_low': {'owner': 'video', 'value_type': 'string'},
+    'video_comfyui_timeout_s': {'owner': 'video', 'value_type': 'integer'},
+    'video_comfyui_ready_wait_s': {'owner': 'video', 'value_type': 'integer'},
+    'video_comfyui_workflow_override_json': {'owner': 'video', 'value_type': 'string'},
     'video_short_target_seconds': {'owner': 'video', 'value_type': 'integer'},
     'video_short_max_seconds': {'owner': 'video', 'value_type': 'integer'},
     'video_render_min_shot_ratio': {'owner': 'media_render', 'value_type': 'float'},
@@ -3469,6 +3721,12 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'video_hero_adaptive_plate_enabled': {'owner': 'media_render', 'value_type': 'boolean'},
     'backfill_video_shot_lists_enabled': {'owner': 'backfill_video_shot_lists', 'value_type': 'boolean'},
     'backfill_video_shot_lists_batch': {'owner': 'backfill_video_shot_lists', 'value_type': 'integer'},
+    'backfill_media_scripts_enabled': {'owner': 'backfill_media_scripts', 'value_type': 'boolean'},
+    'backfill_media_scripts_batch': {'owner': 'backfill_media_scripts', 'value_type': 'integer'},
+    'narration_failure_probe_enabled': {'owner': 'probe_narration_failure', 'value_type': 'boolean'},
+    'narration_failure_window_hours': {'owner': 'probe_narration_failure', 'value_type': 'integer'},
+    'narration_failure_min_count': {'owner': 'probe_narration_failure', 'value_type': 'integer'},
+    'narration_failure_min_consecutive_probes': {'owner': 'probe_narration_failure', 'value_type': 'integer'},
     'hero_fallback_probe_enabled': {'owner': 'probe_hero_fallback', 'value_type': 'boolean'},
     'hero_fallback_window_hours': {'owner': 'probe_hero_fallback', 'value_type': 'integer'},
     'hero_fallback_min_count': {'owner': 'probe_hero_fallback', 'value_type': 'integer'},
@@ -3558,6 +3816,8 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'qa_rescue_yield_min_attempts': {'owner': 'probe_rescue_yield', 'value_type': 'integer'},
     'qa_flag_instead_of_reject': {'owner': 'qa_aggregate', 'value_type': 'boolean'},
     'qa_critical_floor': {'owner': 'multi_model_qa', 'value_type': 'float'},
+    'qa_critic_timeout_seconds': {'owner': 'multi_model_qa', 'value_type': 'integer'},
+    'qa_gate_timeout_seconds': {'owner': 'multi_model_qa', 'value_type': 'integer'},
     'deepeval_enabled': {'owner': 'multi_model_qa', 'value_type': 'boolean'},
     'guardrails_enabled': {'owner': 'multi_model_qa', 'value_type': 'boolean'},
     'ragas_enabled': {'owner': 'multi_model_qa', 'value_type': 'boolean'},
@@ -3601,6 +3861,7 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'dev_diary_auto_publish_max_edit_distance': {'owner': 'auto_publish_gate', 'value_type': 'integer'},
     'dev_diary_auto_publish_min_clean_runs': {'owner': 'auto_publish_gate', 'value_type': 'integer'},
     'enforce_niche_allowlist': {'owner': 'publish_service', 'value_type': 'boolean'},
+    'publish_title_source': {'owner': 'publish_service', 'value_type': 'enum'},
 
     # ----- Dev-diary substance bar (thin-day skip) -----
     'dev_diary_min_substance_score': {'owner': 'dev_diary_source', 'value_type': 'float'},
@@ -3627,6 +3888,7 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'media_infra_healthcheck_enabled': {'owner': 'media_infra_health', 'value_type': 'boolean'},
     'media_infra_health_timeout_seconds': {'owner': 'media_infra_health', 'value_type': 'float'},
     'media_infra_dns_canary_host': {'owner': 'media_infra_health', 'value_type': 'string'},
+    'media_tts_gate_enabled': {'owner': 'media_infra_health', 'value_type': 'boolean'},
     'media_redispatch_cap_reset_enabled': {'owner': 'media_reconciliation', 'value_type': 'boolean'},
     'media_redispatch_cap_reset_cooldown_hours': {'owner': 'media_reconciliation', 'value_type': 'integer'},
 
@@ -3653,6 +3915,10 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'brain_cycle_timeout_seconds': {'owner': 'brain_daemon', 'value_type': 'integer'},
     'brain_heartbeat_interval_seconds': {'owner': 'brain_daemon', 'value_type': 'integer'},
     'brain_hang_dump_seconds': {'owner': 'brain_daemon', 'value_type': 'integer'},
+
+    # ----- Brain / service-monitor restart discipline (2026-08-15) -----
+    'brain_restart_consecutive_failures': {'owner': 'brain_daemon', 'value_type': 'integer'},
+    'brain_docker_restart_timeout_seconds': {'owner': 'brain_daemon', 'value_type': 'integer'},
 
     # ----- Deprecated keys — emit warning on read (add new ones here) -----
     # nvidia_exporter_url went dead when PR #1827 moved gpu_scheduler onto
@@ -4181,6 +4447,11 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'prefect_stuck_flow_queue_depth_threshold': {'owner': 'prefect_stuck_flow_probe', 'value_type': 'integer'},
     'prefect_stuck_flow_queue_reap_minutes': {'owner': 'prefect_stuck_flow_probe', 'value_type': 'integer'},
     'preferred_ollama_model': {'value_type': 'model'},
+    'pro_delivery_enabled': {'owner': 'sync_pro_subscriptions', 'value_type': 'boolean'},
+    'pro_delivery_github_permission': {'owner': 'sync_pro_subscriptions'},
+    'pro_delivery_github_repo': {'owner': 'sync_pro_subscriptions'},
+    'pro_delivery_ls_product_id': {'owner': 'sync_pro_subscriptions'},
+    'pro_delivery_ls_store_id': {'owner': 'sync_pro_subscriptions'},
     'publish_quiet_hours': {'owner': 'scheduling_service'},
     'pyroscope_server_url': {'value_type': 'url'},
     'qa_accuracy_bad_link_max_penalty': {'owner': 'quality_scorers', 'value_type': 'float'},
@@ -4275,6 +4546,7 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'router_feedback_alpha': {'owner': 'router_outcome_feedback', 'value_type': 'float'},
     'scheduled_publisher_poll_seconds': {'owner': 'scheduled_publisher', 'value_type': 'integer'},
     'scheduler_alert_on_job_failure': {'owner': 'scheduler', 'value_type': 'boolean'},
+    'scheduler_alert_on_job_overlap': {'owner': 'scheduler', 'value_type': 'boolean'},
     'scheduler_circular_job_page_threshold': {'owner': 'scheduler', 'value_type': 'integer'},
     'scheduler_job_metrics_capture_enabled': {'owner': 'scheduler', 'value_type': 'boolean'},
     'self_consistency_enabled': {'value_type': 'boolean'},
@@ -4329,11 +4601,24 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'storage_image_max_width': {'owner': 'r2_upload_service', 'value_type': 'integer'},
     'tap_chunk_max_chars': {'owner': 'runner', 'value_type': 'integer'},
     'tap_dedup_batch_size': {'owner': 'runner', 'value_type': 'integer'},
+    'tap_handler_timeout_seconds': {'owner': 'tap_runner', 'value_type': 'integer'},
     'tap_run_timeout_seconds': {'owner': 'runner', 'value_type': 'integer'},
     'tap_interval_enforcement_enabled': {'owner': 'runner', 'value_type': 'boolean'},
     'tap_interval_grace_seconds': {'owner': 'runner', 'value_type': 'integer'},
     'tap_zero_yield_finding_enabled': {'owner': 'runner', 'value_type': 'boolean'},
+    'tap_failure_finding_enabled': {'owner': 'tap_runner', 'value_type': 'boolean'},
+    'tap_failure_alert_after_consecutive': {
+        'owner': 'tap_runner', 'value_type': 'integer',
+    },
+    'tap_deferral_exception_types': {'owner': 'tap_runner', 'value_type': 'string'},
     'template_runner_progress_streaming': {'owner': 'template_runner', 'value_type': 'boolean'},
+    'title_avoidance_lexical_min_count': {'owner': 'title_avoidance', 'value_type': 'integer'},
+    'title_avoidance_mode': {'owner': 'title_avoidance', 'value_type': 'string'},
+    'title_avoidance_pattern_threshold': {'owner': 'title_avoidance', 'value_type': 'float'},
+    'title_avoidance_recent_count': {'owner': 'title_avoidance', 'value_type': 'integer'},
+    'title_internal_corpus_limit': {'owner': 'title_avoidance', 'value_type': 'integer'},
+    'title_internal_similarity_enabled': {'owner': 'title_avoidance', 'value_type': 'boolean'},
+    'title_internal_similarity_threshold': {'owner': 'title_avoidance', 'value_type': 'float'},
     'title_junk_regen_max_retries': {'owner': 'title_generation', 'value_type': 'integer'},
     'title_max_length': {'owner': 'title_generation', 'value_type': 'integer'},
     'title_originality_cache_ttl_hours': {'owner': 'title_originality_external', 'value_type': 'integer'},

@@ -31,7 +31,7 @@ Four `app_settings` keys shape each kind, all optional:
 | `findings.<kind>.delivery`         | `route` / `telegram` / `discord` / `log_only` / `auto_fix` / `github_issue` | `route`       |
 | `findings.<kind>.fallback`         | channel used when `auto_fix` / `github_issue` couldn't act                  | `route`       |
 | `findings.<kind>.min_severity`     | floor below which the kind doesn't page                                     | `warning`     |
-| `findings.<kind>.cooldown_minutes` | minimum gap between pages **for this kind**                                 | `0` (off)     |
+| `findings.<kind>.cooldown_minutes` | minimum gap between pages **per (kind, source)**                            | `0` (off)     |
 
 **`findings.default.*` is deliberately inert.** `_load_policies` skips every `default` key.
 An unlisted kind must stay loud — a default that quiets kinds nobody opted in for is exactly
@@ -51,8 +51,8 @@ finding:{source}:{dedup_key}      # or finding:{source}:{kind} when no dedup_key
 It collapses _the same finding repeating_. Perfect for `media_drift` firing every 15 minutes
 about the same drift.
 
-**Per-kind cooldown** (this router) is keyed by **kind**. It exists because fingerprint dedup
-is structurally blind to a kind whose subject changes on every fire:
+**Per-kind cooldown** (this router) is keyed by **(kind, source)**. It exists because
+fingerprint dedup is structurally blind to a kind whose subject changes on every fire:
 
 ```
 stale_task_reclaimed   -> a different task_id every fire   -> new fingerprint every time
@@ -67,6 +67,81 @@ That volume had a second-order cost. The `alert-triage` ops session reads alert 
 files GitHub issues, so the noise became **18 of 36 open issues** on the private repo —
 which then collapsed to ~5 real causes under manual review. A throttle here is cheaper than
 the triage it prevents.
+
+### Why the key includes `source` (poindexter#1010)
+
+Two kinds are **umbrellas over unrelated producers**, and they are the two loudest in the
+system:
+
+| kind               | fires/30d | spans                                                                         |
+| ------------------ | --------: | ----------------------------------------------------------------------------- |
+| `job_failure`      |       307 | `sync_cloudflare_analytics`, `run_taps`, `poll_mercury`, `chat_task_watch`, … |
+| `qa_rail_degraded` |       203 | `ragas_eval`, `deepeval_g_eval`, `deepeval_faithfulness`, …                   |
+
+Keyed on kind alone, cooling `job_failure` would let `run_taps` failing **mute an unrelated
+`poll_mercury` failure** eleven minutes later — silencing a fault nobody ever saw. That is
+worse than the noise it fixes, so both kinds were deliberately left uncooled when the
+cooldown shipped, which left the loudest kinds in the system unthrottled.
+
+**The policy surface is unchanged.** One `findings.<kind>.cooldown_minutes` still configures
+the kind; it now means _one page per source per window_. There is deliberately no
+`findings.<kind>.<source>.cooldown_minutes` — it would break `_load_policies` (which splits
+on `.` and requires exactly three segments) and sources contain dots anyway
+(`scheduler.run_taps`).
+
+`source` was already on every row — the router writes it into `labels`, and `alertname` is
+literally `f"{source}:{kind}"` — so this is a grouping change, not a data-model one.
+
+### The producer side: pick both keys per subject (poindexter#1015)
+
+#1010 fixed the router. It cannot fix a producer that emits everything under one identity —
+and `job_failure` is exactly that, which is how a tap outage stayed invisible for a year.
+
+`external_taps` failures reached the operator only through the scheduler's generic
+`job_failure` escalation, whose `dedup_key` is `job-fail:run_taps` for all nine taps and
+every failure mode. Over the 30 days to 2026-08-15 that key fired 53 times, **43 of them
+`internal_rag`**. A chronically failing tap owned the fingerprint, so any other tap breaking
+arrived behind it and the dispatcher collapsed it as a repeat.
+
+The fix is a per-subject producer, `tap_failure`, which sets **both** identities per tap:
+
+| key         | value             | throttle it governs                     |
+| ----------- | ----------------- | --------------------------------------- |
+| `dedup_key` | `tap-fail:<name>` | dispatcher fingerprint dedup            |
+| `source`    | `tap.<name>`      | router cooldown, keyed `(kind, source)` |
+
+Setting only one is a trap. A per-tap `dedup_key` under a shared `source` still lets
+`findings.tap_failure.cooldown_minutes` mute one tap for another — rebuilding the masking
+bug one level up, which is why the 12h cooldown on this kind is only safe alongside the
+per-tap `source`.
+
+**Rule for new producers: if a kind can describe more than one subject, the subject belongs
+in both `dedup_key` and `source`.** A kind that names exactly one thing (`gpu_lock_timeout`
+is always the GPU lock) needs neither.
+
+#### Severity as a streak gate
+
+`tap_failure` also shows the cheap way to keep a transient blip off the ops channel without
+suppressing anything. `info` is **structurally** unroutable — the router's fetch floor
+(`_ROUTABLE_SEVERITIES`) selects `warn`/`critical` only — so a producer can record at `info`
+and escalate to `warn` once the fault proves itself:
+
+- 1st consecutive failure → `info`: on the Findings board, never paged.
+- Nth (`tap_failure_alert_after_consecutive`, default 2) → `warn`: routed.
+
+That is what makes a one-off container-DNS `ConnectError` (2026-08-15, healed on the next
+run) free while a genuinely dead tap still pages an hour later. It needs a real counter —
+`external_taps.consecutive_failures` — not `last_run_status`, which is one bit.
+
+#### Declined is not failed
+
+The same change stopped counting `GpuBusyError` / `GpuLockTimeoutError` as tap failures
+(`tap_deferral_exception_types`). Those are the GPU scheduler correctly declining while the
+operator is gaming or the video pipeline holds the lock — 16 of the 43 `internal_rag`
+"failures" above. They record `last_run_status='deferred'`, never advance the streak, never
+emit a finding, and no longer flip `RunTapsJob` to `ok=False`. `sentry_integration.py`
+already draws this line the other way round (`DEFAULT_DROP_EXCEPTION_TYPES`); a finding
+producer that pages on backpressure is reporting an outage that isn't one.
 
 ### Cooldown rules
 

@@ -65,6 +65,9 @@ async def run(state: dict[str, Any]) -> dict[str, Any]:
     from services.title_generation import (
         generate_canonical_title as _generate_canonical_title,
     )
+    from services.title_generation import (
+        originality_rank as _originality_rank,
+    )
 
     content_text = (state.get("content") or "").strip()
     if not content_text:
@@ -98,12 +101,18 @@ async def run(state: dict[str, Any]) -> dict[str, Any]:
             excerpt_chars = DEFAULT_TITLE_EXCERPT_CHARS
     content_digest = build_title_grounding_digest(content_text, max_chars=excerpt_chars)
 
-    # Fetch recent titles for avoidance prompt.
-    existing_titles = await _fetch_existing_titles(database_service)
+    # Variety guidance for the title prompt: the recent corpus's structural
+    # and lexical HABITS, not a dump of its titles. See
+    # services.title_avoidance for why the dump made repetition worse.
+    from services.title_avoidance import build_avoidance_block_for_pool
+
+    avoidance_block = await build_avoidance_block_for_pool(
+        pool, site_config=site_config, source="content.generate_title",
+    )
 
     llm_title = await _generate_canonical_title(
         topic, primary_keyword, content_digest,
-        existing_titles=existing_titles,
+        avoidance_block=avoidance_block,
         site_config=site_config,  # type: ignore[arg-type]
         pool=pool,
     )
@@ -112,38 +121,77 @@ async def run(state: dict[str, Any]) -> dict[str, Any]:
     )
     logger.info("Title generated: %s", title)
 
-    # Title originality check + optional regeneration.
-    originality = await _check_title_originality(title, site_config=site_config)  # type: ignore[arg-type]
+    # Originality: the web AND our own corpus (stack#3213). ``pool``
+    # enables the internal check; ``exclude_task_id`` stops a re-run matching
+    # the title it wrote last time.
+    originality = await _check_title_originality(
+        title, site_config=site_config,  # type: ignore[arg-type]
+        pool=pool, exclude_task_id=str(task_id) if task_id else None,
+    )
     if not originality["is_original"]:
         logger.warning("[TITLE] Title too similar to existing content — regenerating")
-        avoid_list = existing_titles
-        for dup in originality["similar_titles"][:5]:
-            avoid_list += f"\n- {dup}"
+        # Confirmed collisions DO get named verbatim — those are specific
+        # titles to dodge, not a corpus to imitate.
+        retry_block = await build_avoidance_block_for_pool(
+            pool,
+            site_config=site_config,
+            near_duplicates=originality["similar_titles"][:5],
+            source="content.generate_title",
+        )
         title_v2 = await _generate_canonical_title(
             topic, primary_keyword, content_digest,
-            existing_titles=avoid_list,
+            avoidance_block=retry_block,
             site_config=site_config,  # type: ignore[arg-type]
             pool=pool,
         )
         if title_v2:
-            originality_v2 = await _check_title_originality(title_v2, site_config=site_config)  # type: ignore[arg-type]
-            v1_ext_dup = bool(originality.get("external_verbatim_match"))
-            v2_ext_dup = bool(originality_v2.get("external_verbatim_match"))
-            more_original = (
-                originality_v2["max_similarity"] < originality["max_similarity"]
-                or (v1_ext_dup and not v2_ext_dup)
+            originality_v2 = await _check_title_originality(
+                title_v2, site_config=site_config,  # type: ignore[arg-type]
+                pool=pool, exclude_task_id=str(task_id) if task_id else None,
             )
-            if more_original:
+            if _originality_rank(originality_v2) < _originality_rank(originality):
                 logger.info(
-                    "[TITLE] Regenerated title is more original (%.0f%% → %.0f%%): %s",
+                    "[TITLE] Regenerated title is more original "
+                    "(external %.0f%%→%.0f%%, internal %.0f%%→%.0f%%): %s",
                     originality["max_similarity"] * 100,
                     originality_v2["max_similarity"] * 100,
+                    originality.get("internal_similarity", 0.0) * 100,
+                    originality_v2.get("internal_similarity", 0.0) * 100,
                     title_v2,
                 )
                 title = title_v2
                 originality = originality_v2
             else:
                 logger.info("[TITLE] Keeping original title — regeneration wasn't more unique")
+
+    # A duplicate that SURVIVED regeneration ships anyway (a near-duplicate
+    # title beats no post), but it must not ship silently — this is the signal
+    # that the threshold or the avoidance prompt needs attention.
+    if originality.get("internal_duplicate"):
+        from utils.findings import emit_finding
+
+        matches = originality.get("internal_matches") or []
+        emit_finding(
+            source="content.generate_title",
+            kind="title_internal_duplicate",
+            title=f"Title near-duplicates an existing post: {title!r}",
+            body=(
+                f"{title!r} scored {originality.get('internal_similarity', 0.0):.0%} "
+                f"against our own corpus (threshold "
+                f"{originality.get('internal_threshold', '?')}), and regeneration "
+                f"did not clear it. Closest existing title: "
+                f"{matches[0]!r}. The post still ships — review whether the "
+                f"title should be edited before publish."
+            ),
+            severity="info",
+            dedup_key=f"title_internal_duplicate:{task_id}",
+            extra={
+                "task_id": str(task_id) if task_id else None,
+                "title": title,
+                "internal_similarity": originality.get("internal_similarity"),
+                "matches": matches[:3],
+            },
+        )
 
     # Persist title to content_tasks.
     if task_id and database_service is not None:
@@ -159,45 +207,6 @@ async def run(state: dict[str, Any]) -> dict[str, Any]:
         "title": title,
         "title_originality": originality,
     }
-
-
-async def _fetch_existing_titles(database_service: Any) -> str:
-    """Return newline-separated recent published titles for avoidance prompt."""
-    try:
-        pool = getattr(database_service, "pool", None)
-        if not pool:
-            return ""
-        async with pool.acquire() as conn:
-            rows = await conn.fetch(
-                "SELECT title FROM content_tasks WHERE status = 'published' "
-                "ORDER BY created_at DESC LIMIT 20"
-            )
-        return "\n".join(f"- {r['title']}" for r in rows if r["title"])
-    except Exception as exc:
-        # Returning "" removes the avoidance list from the title prompt, which
-        # skips the title-diversity check entirely — a near-duplicate title
-        # ships with nothing to explain why. Non-paging info finding; the
-        # title step still proceeds. Same fix as writer_core's
-        # _fetch_existing_titles (OLD-debt batch 1); this is the atom-side twin.
-        from utils.findings import emit_finding
-
-        logger.warning(
-            "[content.generate_title] recent-title lookup failed (%s: %s) — "
-            "the title prompt gets no avoidance list this run",
-            type(exc).__name__, exc,
-        )
-        emit_finding(
-            source="content.generate_title",
-            kind="title_history_lookup_failed",
-            title="generate_title could not load recent published titles",
-            body=(
-                f"The recent-titles query raised {type(exc).__name__}: {exc}. "
-                f"The avoidance list is empty, so this post's title was chosen "
-                f"without the diversity check and may duplicate an existing one."
-            ),
-            dedup_key="generate_title_history_lookup_failed",
-        )
-        return ""
 
 
 __all__ = ["ATOM_META", "run"]
