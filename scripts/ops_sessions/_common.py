@@ -23,6 +23,15 @@ OPS_OLLAMA_URL = os.environ.get("OPS_OLLAMA_URL", "http://localhost:11434")
 MODEL_TRIAGE = os.environ.get("OPS_OLLAMA_MODEL_TRIAGE", "llama3.2:3b")
 MODEL_TESTFIX = os.environ.get("OPS_OLLAMA_MODEL_TESTFIX", "qwen2.5-coder:7b")
 
+# Every model pin the session fleet uses, keyed by its env knob. The single
+# source the pin-check session and any future preflight consume — a pin added
+# above but not here is invisible to both, so add them as a pair (pinned by
+# test_ops_common.py::test_model_pins_registry_covers_every_pin).
+MODEL_PINS: dict[str, str] = {
+    "OPS_OLLAMA_MODEL_TRIAGE": MODEL_TRIAGE,
+    "OPS_OLLAMA_MODEL_TESTFIX": MODEL_TESTFIX,
+}
+
 _LOG_DIR = Path.home() / ".poindexter" / "logs" / "claude-sessions"
 
 
@@ -116,6 +125,50 @@ def ollama_chat(
             )
         raise OllamaUnavailable(f"{OPS_OLLAMA_URL}: {detail}") from exc
     return parse_ollama_content(resp.json())
+
+
+def preflight_model_pins(*models: str, timeout: float = 10.0) -> None:
+    """Verify every model pin exists on ``OPS_OLLAMA_URL`` before doing work.
+
+    One ``GET /api/tags`` + a set difference (stack#3163). The alternative
+    detector is the session 404ing minutes into its 03:00 run — a full day
+    per iteration — and before #3154 that failure was silent too: the
+    testfix pin sat missing for over two weeks after the Pop!_OS fleet
+    re-pull skipped the one model no interactive workflow uses.
+
+    Raises :class:`OllamaUnavailable` naming every missing pin and its
+    ``ollama pull`` remedy. Connect/HTTP failures classify the same way —
+    sessions catch exactly this type, and catching it is what fires
+    ``notify_fail``. Checks the endpoint the session will actually call
+    (there are two Ollama instances on the operator box; presence on the
+    *other* one doesn't help).
+    """
+    try:
+        resp = httpx.get(f"{OPS_OLLAMA_URL}/api/tags", timeout=timeout)
+        resp.raise_for_status()
+        payload = resp.json()
+    except (httpx.ConnectError, httpx.ConnectTimeout, httpx.ReadTimeout) as exc:
+        raise OllamaUnavailable(f"{OPS_OLLAMA_URL}: {exc}") from exc
+    except httpx.HTTPStatusError as exc:
+        raise OllamaUnavailable(
+            f"{OPS_OLLAMA_URL}: /api/tags answered HTTP {exc.response.status_code}"
+        ) from exc
+
+    present = {str(m.get("name", "")) for m in payload.get("models", [])}
+
+    def _norm(pin: str) -> str:
+        # Ollama registers an untagged pull as ``<name>:latest``.
+        return pin if ":" in pin else f"{pin}:latest"
+
+    missing = [m for m in models if _norm(m) not in present]
+    if missing:
+        pulls = "; ".join(f"`ollama pull {m}`" for m in missing)
+        raise OllamaUnavailable(
+            f"model pin(s) not present on {OPS_OLLAMA_URL}: "
+            f"{', '.join(repr(m) for m in missing)}. Pull with {pulls}, or "
+            "repoint the matching OPS_OLLAMA_MODEL_* env var at a model you "
+            "already have."
+        )
 
 
 def run(cmd: list[str], *, cwd: str | None = None) -> subprocess.CompletedProcess:
@@ -359,15 +412,46 @@ def notify_fail(title: str, detail: str, source: str) -> None:
         logging.getLogger("ops").warning("notify_operator failed: %s | %s", title, detail)
 
 
+def _resolve_log_dir() -> Path:
+    """Directory session logs land in. ``OPS_LOG_DIR`` overrides the default.
+
+    Read per call — unlike the import-time ``OPS_*`` model knobs — so the unit
+    tests' autouse fixture (tests/unit/scripts/conftest.py) can redirect
+    modules that were already imported, however they bound ``get_logger``.
+    That redirect is load-bearing: a file in the real dir reads as "a session
+    ran" (run-session.sh writes the same ``<name>-<stamp>.log`` shape), and a
+    pytest-written test-health log was mistaken for a real session fire during
+    an unrelated investigation on 2026-08-15.
+    """
+    override = os.environ.get("OPS_LOG_DIR", "").strip()
+    return Path(override) if override else _LOG_DIR
+
+
+# Handlers get_logger attached per logger name, so a repeat call replaces its
+# own handlers instead of stacking a second file+stream pair (and leaves any
+# externally-attached handler — pytest's caplog etc. — alone).
+_SESSION_HANDLERS: dict[str, list[logging.Handler]] = {}
+
+
 def get_logger(name: str) -> logging.Logger:
-    _LOG_DIR.mkdir(parents=True, exist_ok=True)
+    log_dir = _resolve_log_dir()
+    log_dir.mkdir(parents=True, exist_ok=True)
     ts = _dt.datetime.now().strftime("%Y-%m-%d-%H%M")
-    handler = logging.FileHandler(_LOG_DIR / f"{name}-{ts}.log", encoding="utf-8")
-    handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
     logger = logging.getLogger(name)
     logger.setLevel(logging.INFO)
+    # logging.getLogger(name) is process-global: without this sweep, a second
+    # get_logger(name) in one process duplicates every record into every
+    # earlier call's file. Prod fires one session per process so never saw it;
+    # pytest drives several main()s per process and did.
+    for stale in _SESSION_HANDLERS.pop(name, []):
+        logger.removeHandler(stale)
+        stale.close()
+    handler = logging.FileHandler(log_dir / f"{name}-{ts}.log", encoding="utf-8")
+    handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+    stream = logging.StreamHandler()
     logger.addHandler(handler)
-    logger.addHandler(logging.StreamHandler())
+    logger.addHandler(stream)
+    _SESSION_HANDLERS[name] = [handler, stream]
     return logger
 
 

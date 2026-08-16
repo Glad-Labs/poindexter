@@ -2,6 +2,33 @@
 
 ## Unreleased
 
+## [0.123.0](https://github.com/Glad-Labs/poindexter/compare/v0.122.0...v0.123.0) (2026-08-15)
+
+
+### Features
+
+* **auto-publish:** veto-window fire mode — stage + schedule + ping, veto-to-stop ([#3215](https://github.com/Glad-Labs/poindexter/issues/3215))
+* **content:** compare titles against our own corpus, not just the web ([#3213](https://github.com/Glad-Labs/poindexter/issues/3213))
+* **pro:** pay→deliver chain — LS subscription poll → GitHub collaborator sync ([#3216](https://github.com/Glad-Labs/poindexter/issues/3216)) ([#3218](https://github.com/Glad-Labs/poindexter/issues/3218))
+* **pro:** pro-freshness ops session — weekly deliverable rebuild from the live system ([#3221](https://github.com/Glad-Labs/poindexter/issues/3221))
+* **video:** comfyui provider — Wan 2.2 14B heroes behind the generative seam ([#3226](https://github.com/Glad-Labs/poindexter/issues/3226))
+
+
+### Bug Fixes
+
+* **brain:** degraded ≠ down — stop restarting a busy worker; gate heals on consecutive failures ([#3219](https://github.com/Glad-Labs/poindexter/issues/3219))
+* **console:** dress the pulse band stale when its activity poll dies ([#3222](https://github.com/Glad-Labs/poindexter/issues/3222))
+* **findings:** key the cooldown on (kind, source) — one job must not mute another ([#3208](https://github.com/Glad-Labs/poindexter/issues/3208))
+* **image:** retry the featured render that could never retry; stop feeding SDXL its own brief ([#3227](https://github.com/Glad-Labs/poindexter/issues/3227))
+* **media:** defer on TTS outage, page on narration streaks, backfill empty video scripts ([#3224](https://github.com/Glad-Labs/poindexter/issues/3224))
+* **ops:** retry transient git fetch in run-session.sh + log setup failures ([#3228](https://github.com/Glad-Labs/poindexter/issues/3228))
+* **publish:** ship the title the pipeline chose, not the draft's heading ([#3217](https://github.com/Glad-Labs/poindexter/issues/3217))
+* **qa:** seed judge-call timeout defaults — gate rails were rejecting at 60s ([#3214](https://github.com/Glad-Labs/poindexter/issues/3214))
+* **security:** bump nanoid 3.3.17 → 3.3.18 for CVE-2026-67213 ([#3225](https://github.com/Glad-Labs/poindexter/issues/3225))
+* **taps:** bound hung tap handlers + forbid RunTapsJob overlap ([#3223](https://github.com/Glad-Labs/poindexter/issues/3223))
+* **taps:** per-tap failure findings + stop counting GPU deferrals as failures ([#3229](https://github.com/Glad-Labs/poindexter/issues/3229))
+* **video:** comfyui default URL — compose service DNS, not host.docker.internal ([#3233](https://github.com/Glad-Labs/poindexter/issues/3233))
+
 ## [0.122.0](https://github.com/Glad-Labs/poindexter/compare/v0.121.0...v0.122.0) (2026-08-14)
 
 

@@ -943,6 +943,22 @@ DEFAULTS: dict[str, str] = {
     # larger rejects (no_fit). Sized for Matt's 32GB RTX 5090 + desktop; a
     # dedicated headless card can drop this toward 2.
     'gpu0_headroom_gb': '6',
+    # Multi-card admission (poindexter#1016). ollama_gpu_indexes names every
+    # card ollama-primary can place models on (CSV, e.g. '0,1'); unset keeps
+    # the single-card pipeline_gpu_index behaviour, which is right for a
+    # one-GPU install. The fit gate then admits against the honest pool:
+    # any single card, or a split across them — the single-card gate granted
+    # loads Ollama then split-OOM'd (18 CUDA OOMs in 30 days of internal_rag
+    # runs). gpu1_headroom_gb is the second card's reserve — the operator box
+    # deliberately keeps ~4.5 GB free on the compute-only 3090 as eviction
+    # insurance, which is a different kind of reserve than GPU 0's desktop
+    # headroom. gpu_admission_assumed_num_ctx feeds the KV term the old
+    # estimate dropped entirely (kv_cache_gb=0): the runner allocates KV at
+    # its configured context, not the caller's request, so admission must
+    # charge for it — several GB on a 31B model at 8192.
+    'ollama_gpu_indexes': '',
+    'gpu1_headroom_gb': '4.5',
+    'gpu_admission_assumed_num_ctx': '8192',
     # Case-insensitive substring that identifies the primary Ollama runner in
     # the per-process VRAM series (nvidia_gpu_process_memory_mib{process=...})
     # when computing the admission eviction credit — the per-card share the
@@ -1060,6 +1076,12 @@ DEFAULTS: dict[str, str] = {
     # default until 2026-08-14, absent on 16/19 terminal rejects since 08-01.
     'qa_critic_timeout_seconds': '240',
     'qa_gate_timeout_seconds': '240',
+    # Backoff before a gate rail's single retry (poindexter#1012): a gate
+    # returning None was fail-open at the rail but became a missing_required
+    # TERMINAL reject at qa.aggregate when the gate is required — a one-shot
+    # Ollama flake burning a full pipeline re-run. Short on purpose: the
+    # retry absorbs momentary contention, not an outage.
+    'qa_gate_retry_backoff_seconds': '2',
     # Quality-critical model pins watched by reload_site_config — a change
     # to any of these emits a quality_model_changed finding within one
     # reload cycle, whatever surface wrote it (poindexter#985: the Jun 29
@@ -1391,6 +1413,17 @@ DEFAULTS: dict[str, str] = {
     # headings). 3000 was the calibrated setup (2026-07-24) that separated
     # the known-bad titles from the legit corpus 10/10.
     'qa_title_coherence_digest_chars': '3000',
+    # Self-claim rail (qa.self_claim, poindexter#1007): deterministic
+    # verification of the draft's claims about OUR OWN system — version
+    # strings vs pyproject, quality-score claims vs pipeline_tasks,
+    # backticked settings keys vs app_settings, package file paths vs the
+    # tree. Runs only on self-referential drafts; advisory via
+    # qa_gates.self_claim. product_names (CSV, + site_name at runtime) are
+    # the markers that make a draft "about our system" — the precision gate
+    # that keeps another product's version numbers out of scope.
+    'qa_self_claim_enabled': 'true',
+    'qa_self_claim_product_names': 'poindexter',
+    'qa_self_claim_offender_penalty': '25',
     # Web fact-check rail (qa.web_factcheck) claim-verification heuristics.
     # A claim is treated as VERIFIED when at least `match_ratio` of its key
     # terms (tokens longer than `min_term_len` chars) appear in the first
@@ -1801,6 +1834,41 @@ DEFAULTS: dict[str, str] = {
     # is tunable (a small style pool wants a shorter window to avoid starving).
     'image_style_history_size': '10',
     'image_style_history_ttl_seconds': '3600',
+    # ------------------------------------------------------------------
+    # Featured-image fan-out (Phase 1, 2026-08-15 bake-off follow-up).
+    # Render the featured brief on several models, vision-judge, ship the
+    # best; every judged render writes an image_fanout_judged audit row —
+    # the Phase-2 class→provider router is seeded from those win rates.
+    # Dark-launched: everything below is inert until image_fanout_enabled.
+    # Candidates: 'zimage' (production image-gen server, OCR-gated),
+    # 'schnell' + 'qwen' (ComfyUI sidecar — needs --profile comfyui up and
+    # the image weights in ~/.poindexter/comfyui/models; see
+    # docs/architecture/image-fanout.md).
+    'image_fanout_enabled': 'false',
+    'image_fanout_candidates': 'zimage,schnell,qwen',
+    # Tie-break AND judge-down order — first listed wins when scores tie or
+    # the judge is unavailable. zimage-first means a downed judge reproduces
+    # today's single-model behaviour exactly.
+    'image_fanout_priority': 'zimage,schnell,qwen',
+    'image_fanout_judge_enabled': 'true',
+    'image_fanout_comfyui_url': 'http://comfyui:8188',
+    # Per-candidate render budget. Warm renders are seconds (schnell ~3s,
+    # qwen ~24s); the FIRST qwen render after an unload loads ~28GB and can
+    # take minutes — this budget must cover it or the candidate is skipped
+    # for that post (the fan-out degrades gracefully, never blocks).
+    'image_fanout_render_timeout_s': '600',
+    'image_fanout_width': '1024',
+    'image_fanout_height': '1024',
+    'image_fanout_schnell_checkpoint': 'flux1-schnell-fp8.safetensors',
+    'image_fanout_schnell_steps': '4',
+    'image_fanout_schnell_cfg': '1.0',
+    'image_fanout_qwen_model': 'qwen_image_2512_fp8_e4m3fn.safetensors',
+    'image_fanout_qwen_text_encoder': 'qwen_2.5_vl_7b_fp8_scaled.safetensors',
+    'image_fanout_qwen_vae': 'qwen_image_vae.safetensors',
+    'image_fanout_qwen_steps': '20',
+    'image_fanout_qwen_cfg': '2.5',
+    # ModelSamplingAuraFlow shift — official Qwen-Image template value.
+    'image_fanout_qwen_shift': '3.1',
     # Per-call HTTP timeout (seconds) for a local image inference server
     # (image-gen / FLUX / Z-Image `/generate`) to render one image. Must cover a
     # COLD model load: the image-gen server unloads after 60s idle (so Ollama can
@@ -1827,8 +1895,20 @@ DEFAULTS: dict[str, str] = {
     # render itself). Externalised so prompt creativity / length / patience are
     # tunable without a code edit. #image-zimage-and-variety.
     'image_prompt_temperature': '0.8',
-    'image_prompt_max_tokens': '150',
-    'image_prompt_timeout_seconds': '90',
+    # 768, not 150 (poindexter#3229 follow-up). Instruct models work through a
+    # planning preamble before answering; measured against the real
+    # image.featured_image brief on gemma-4-31B-it-qat, the reply is still
+    # mid-plan at 150 / 320 / 512 tokens and only reaches a finished prompt at
+    # ~768. Every value below that guaranteed a truncated scratchpad, which is
+    # what the sanitiser was left cleaning up. Above ~1024 buys nothing.
+    'image_prompt_max_tokens': '768',
+    # 240, not 90. The old value was below the step's OWN measured latency:
+    # production trace 2026-08-15 shows 197s from "STAGE 3: Sourcing featured
+    # image" to the built prompt, because this call waits on gpu.lock and a
+    # model load before generating a token. A 90s cap therefore expired on
+    # healthy runs and dropped them onto the fallback prompt. Shared with the
+    # inline-image atom, which builds one prompt per marker.
+    'image_prompt_timeout_seconds': '240',
     # Render retry (2026-07-28). The dominant inline/featured render failure is
     # a WINDOW, not a verdict — image-gen restarting for a VRAM reclaim (cold
     # start + lazy model reload) or a GPU lock timeout under contention. Both
@@ -1845,7 +1925,11 @@ DEFAULTS: dict[str, str] = {
     # timeout against a 483s configured budget, a hero image that had already
     # rendered AND uploaded was discarded two seconds before the stage
     # returned it, and the run recorded itself clean.
-    'image_featured_stage_overhead_seconds': '120',
+    # 360, not 120: the prompt-build call alone is budgeted at
+    # image_prompt_timeout_seconds (240) and measured at ~197s in production,
+    # so a 120s overhead could not contain even the step it is named for —
+    # re-opening the exact RCA above from the other end.
+    'image_featured_stage_overhead_seconds': '360',
     # Stock-photo FALLBACK for a failed image-gen render. Default OFF: owned
     # imagery is the brand asset, and an undisclosed stock swap ran unnoticed
     # for weeks because the fallback logged per-image and still reported
@@ -1930,6 +2014,16 @@ DEFAULTS: dict[str, str] = {
     'podcast_pipeline_trigger_enabled': 'false',
     'podcast_pipeline_max_per_cycle': '2',
     'podcast_distribute_max_per_cycle': '20',
+    # How old the newest podcast media_asset may get before
+    # brain/health_probes.py::probe_podcast_health reports STALE. Podcasts are
+    # a side-effect of the canonical_blog graph, so arrival is bursty: over the
+    # 90 days to 2026-08-15 the median gap between production days was 2d, p95
+    # was 8.75d, and the largest NORMAL gap was 9d — which is why the probe's
+    # previous hardcoded 7d fired on healthy cadence. 14d clears that band and
+    # still catches a real stall (the one 15d gap in the window published 15
+    # posts with zero podcasts). Raise it only alongside a re-derivation from
+    # media_assets, not to quiet an alert.
+    'podcast_staleness_max_age_days': '14',
     # Disable the podcast script model's reasoning channel (default). The
     # thinking-capable gemma-class script model (podcast_script_model) otherwise
     # writes its prompt-echo + planning outline + self-QA checklist into the
@@ -1998,6 +2092,16 @@ DEFAULTS: dict[str, str] = {
     # the same media_drift forever with no recovery path.
     'media_redispatch_cap_reset_enabled': 'true',
     'media_redispatch_cap_reset_cooldown_hours': '24',
+    # In-flight grace (poindexter#971): a dispatch marker stamped within this
+    # many minutes means the render is (likely) STILL RUNNING — the watchdog's
+    # ~15-min cycle is shorter than a hero render (20-30 min), so
+    # "video_missing" is routinely true mid-flight. Clearing the marker then
+    # re-armed the dispatcher against an already-landing render: one full
+    # wasted duplicate render (~25 min GPU) per completed video. A genuinely
+    # dead flow ages past the grace and re-dispatches exactly as before. Size
+    # comfortably above the slowest expected render, below the point where a
+    # dead flow's recovery lag hurts.
+    'media_redispatch_inflight_grace_minutes': '45',
     # media_feed_reconciliation — converges the published podcast/video RSS
     # feeds on R2 onto the DB's eligible-episode set. ON by default: unlike the
     # Stage-2 media jobs it needs no GPU and no dormant master switch, and its
@@ -2690,6 +2794,25 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     'findings.qa_rail_gpu_busy_skip.delivery': 'log_only',
     'findings.qa_rail_gpu_busy_skip.cooldown_minutes': '60',
     'findings.qa_rail_gpu_busy_skip.min_severity': 'info',
+    # A transient network fault (resolver EAI_AGAIN, connect timeout) that
+    # survived the connect-retry budget (stack#3161). ONE kind + one dedup key
+    # shared across every consumer the fault hits, so a resolver outage pages
+    # once — not once per Cloudflare job (the 08-07 pattern: two job_failure
+    # pages per blip, filed as three separate issues by alert-triage). The
+    # jobs defer (ok=True) rather than fail, so this finding is the ONLY
+    # signal — cooldown bounds a sustained outage to ~1 page/hour.
+    'findings.network_unreachable.delivery': 'discord',
+    'findings.network_unreachable.cooldown_minutes': '60',
+    'findings.network_unreachable.min_severity': 'warning',
+    # A required QA rail produced no review even after the aggregate-level
+    # re-invoke, so the draft was rejected on AVAILABILITY, not content
+    # (poindexter#1012). Routed (not log_only) because each one is a burned
+    # pipeline re-run + a polluted approval-rate signal for the auto-publish
+    # ramp — the operator should see infra-rejects the day they happen.
+    # Cooldown bounds a bad night to one page per hour, not one per task.
+    'findings.qa_required_rail_unavailable.delivery': 'discord',
+    'findings.qa_required_rail_unavailable.cooldown_minutes': '60',
+    'findings.qa_required_rail_unavailable.min_severity': 'warning',
     # A media stage skipped because GPU admission refused its wait (#914 P2
     # group 2). Same reasoning as the QA-rail kind above — the design working,
     # not a fault — so log_only. Kept separate from qa_rail_gpu_busy_skip
@@ -3668,6 +3791,9 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'content_originality_chunk_max_chars': {'owner': 'multi_model_qa', 'value_type': 'integer'},
     'content_originality_excluded_series': {'owner': 'multi_model_qa', 'value_type': 'string'},
     'qa_title_coherence_enabled': {'owner': 'multi_model_qa', 'value_type': 'boolean'},
+    'qa_self_claim_enabled': {'owner': 'multi_model_qa', 'value_type': 'boolean'},
+    'qa_self_claim_product_names': {'owner': 'multi_model_qa', 'value_type': 'string'},
+    'qa_self_claim_offender_penalty': {'owner': 'multi_model_qa', 'value_type': 'float'},
     'qa_title_coherence_model': {'owner': 'multi_model_qa', 'value_type': 'model'},
     'qa_title_coherence_digest_chars': {'owner': 'multi_model_qa', 'value_type': 'integer'},
     'title_content_excerpt_chars': {'owner': 'title_generation', 'value_type': 'integer'},
@@ -3818,6 +3944,7 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'qa_critical_floor': {'owner': 'multi_model_qa', 'value_type': 'float'},
     'qa_critic_timeout_seconds': {'owner': 'multi_model_qa', 'value_type': 'integer'},
     'qa_gate_timeout_seconds': {'owner': 'multi_model_qa', 'value_type': 'integer'},
+    'qa_gate_retry_backoff_seconds': {'owner': 'multi_model_qa', 'value_type': 'integer'},
     'deepeval_enabled': {'owner': 'multi_model_qa', 'value_type': 'boolean'},
     'guardrails_enabled': {'owner': 'multi_model_qa', 'value_type': 'boolean'},
     'ragas_enabled': {'owner': 'multi_model_qa', 'value_type': 'boolean'},
@@ -3891,6 +4018,7 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'media_tts_gate_enabled': {'owner': 'media_infra_health', 'value_type': 'boolean'},
     'media_redispatch_cap_reset_enabled': {'owner': 'media_reconciliation', 'value_type': 'boolean'},
     'media_redispatch_cap_reset_cooldown_hours': {'owner': 'media_reconciliation', 'value_type': 'integer'},
+    'media_redispatch_inflight_grace_minutes': {'owner': 'media_reconciliation', 'value_type': 'integer'},
 
     # ----- R2 media orphan-reaper (design 2026-07-11) -----
     'media_orphan_sweep_armed': {'owner': 'media_orphan_sweep', 'value_type': 'boolean'},
@@ -4146,6 +4274,12 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'findings.qa_rail_gpu_busy_skip.cooldown_minutes': {'value_type': 'integer'},
     'findings.qa_rail_gpu_busy_skip.delivery': {'value_type': 'string'},
     'findings.qa_rail_gpu_busy_skip.min_severity': {'value_type': 'string'},
+    'findings.network_unreachable.delivery': {'value_type': 'string'},
+    'findings.network_unreachable.cooldown_minutes': {'value_type': 'integer'},
+    'findings.network_unreachable.min_severity': {'value_type': 'string'},
+    'findings.qa_required_rail_unavailable.delivery': {'value_type': 'string'},
+    'findings.qa_required_rail_unavailable.cooldown_minutes': {'value_type': 'integer'},
+    'findings.qa_required_rail_unavailable.min_severity': {'value_type': 'string'},
     'findings.quality_regression.cooldown_minutes': {'value_type': 'integer'},
     'findings.quality_regression.delivery': {'value_type': 'string'},
     'findings.quality_regression.fallback': {'value_type': 'string'},
@@ -4220,6 +4354,9 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'glitchtip_triage_org_slug': {'owner': 'glitchtip_triage_probe', 'value_type': 'string'},
     'google_sitemap_ping_url': {'owner': 'publish_service', 'value_type': 'url'},
     'gpu0_headroom_gb': {'owner': 'gpu_scheduler', 'value_type': 'integer'},
+    'ollama_gpu_indexes': {'owner': 'gpu_scheduler', 'value_type': 'string'},
+    'gpu1_headroom_gb': {'owner': 'gpu_scheduler', 'value_type': 'float'},
+    'gpu_admission_assumed_num_ctx': {'owner': 'gpu_scheduler', 'value_type': 'integer'},
     'gpu_evictable_process_pattern': {'owner': 'gpu_registry', 'value_type': 'csv'},
     'gpu_evictable_unattributed_tolerance_gb': {'owner': 'gpu_registry', 'value_type': 'float'},
     'gpu_external_workload_wait_enabled': {'owner': 'gpu_scheduler', 'value_type': 'boolean'},
@@ -4250,6 +4387,23 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'image_gen_server_url': {'value_type': 'url'},
     'image_model': {'value_type': 'model'},
     'image_negative_prompt': {'value_type': 'string'},
+    'image_fanout_enabled': {'value_type': 'boolean'},
+    'image_fanout_candidates': {'value_type': 'string'},
+    'image_fanout_priority': {'value_type': 'string'},
+    'image_fanout_judge_enabled': {'value_type': 'boolean'},
+    'image_fanout_comfyui_url': {'value_type': 'url'},
+    'image_fanout_render_timeout_s': {'value_type': 'integer'},
+    'image_fanout_width': {'value_type': 'integer'},
+    'image_fanout_height': {'value_type': 'integer'},
+    'image_fanout_schnell_checkpoint': {'value_type': 'string'},
+    'image_fanout_schnell_steps': {'value_type': 'integer'},
+    'image_fanout_schnell_cfg': {'value_type': 'float'},
+    'image_fanout_qwen_model': {'value_type': 'string'},
+    'image_fanout_qwen_text_encoder': {'value_type': 'string'},
+    'image_fanout_qwen_vae': {'value_type': 'string'},
+    'image_fanout_qwen_steps': {'value_type': 'integer'},
+    'image_fanout_qwen_cfg': {'value_type': 'float'},
+    'image_fanout_qwen_shift': {'value_type': 'float'},
     'image_ocr_gate_enabled': {'value_type': 'boolean'},
     'image_ocr_gate_enforce': {'value_type': 'boolean'},
     'image_ocr_gate_fail_closed_when_unavailable': {'value_type': 'boolean'},

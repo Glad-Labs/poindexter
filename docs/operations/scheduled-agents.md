@@ -20,20 +20,22 @@ the Max subscription. Seven run as plain Python scripts under
 [`scripts/ops_sessions/`](../../scripts/ops_sessions/); two that need a frontier
 cloud model are kept **disabled** pending a metered-API decision.
 
-| Session             | Tier                    | Schedule    | What it does                                                                                                                                                                                           | Output                                            |
-| ------------------- | ----------------------- | ----------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------- |
-| `dependency-review` | deterministic           | daily 06:30 | merge green patch-bump dependabot PRs                                                                                                                                                                  | `gh pr merge`                                     |
-| `codebase-audit`    | deterministic           | Wed 02:00   | `ruff --fix` F401/F841                                                                                                                                                                                 | lint PR                                           |
-| `doc-sync`          | deterministic           | Fri 05:00   | verify/repair CLAUDE.md path references                                                                                                                                                                | PR (or flag)                                      |
-| `claude-md-sync`    | deterministic           | daily 02:30 | DB-count sync + migration-drift surface                                                                                                                                                                | self-merging PR / Discord note                    |
-| `triage-sweep`      | deterministic           | Mon 07:00   | weekly sweep + keyword area-labels                                                                                                                                                                     | label edits + Discord digest                      |
-| `alert-triage`      | local LLM               | daily 01:00 | classify noisy `alert_events` (bug vs real)                                                                                                                                                            | probe-bug issues                                  |
-| `test-health`       | local LLM               | daily 03:00 | fix simple test failures behind a re-run gate                                                                                                                                                          | PR                                                |
-| `pro-freshness`     | deterministic           | Sun 04:30   | rebuild the Pro deliverable from the live system (seed from prod app_settings, prompts from SKILL.md packs, premium dashboards; book drift reported not edited; PII/secret scrub gate before any push) | push to `Glad-Labs/poindexter-pro` + Discord note |
-| `issue-resolver`    | **disabled** (frontier) | daily 05:00 | fix one scoped open issue                                                                                                                                                                              | —                                                 |
-| `test-expansion`    | **disabled** (drop)     | daily 04:00 | add tests to low-coverage files                                                                                                                                                                        | —                                                 |
+| Session             | Tier                    | Schedule    | What it does                                                                                                                                                                                               | Output                                            |
+| ------------------- | ----------------------- | ----------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------- |
+| `dependency-review` | deterministic           | daily 06:30 | merge green patch-bump dependabot PRs                                                                                                                                                                      | `gh pr merge`                                     |
+| `codebase-audit`    | deterministic           | Wed 02:00   | `ruff --fix` F401/F841                                                                                                                                                                                     | lint PR                                           |
+| `doc-sync`          | deterministic           | Fri 05:00   | verify/repair CLAUDE.md path references                                                                                                                                                                    | PR (or flag)                                      |
+| `claude-md-sync`    | deterministic           | daily 02:30 | DB-count sync + migration-drift surface                                                                                                                                                                    | self-merging PR / Discord note                    |
+| `triage-sweep`      | deterministic           | Mon 07:00   | weekly sweep + keyword area-labels                                                                                                                                                                         | label edits + Discord digest                      |
+| `alert-triage`      | local LLM               | daily 01:00 | classify noisy `alert_events` (bug vs real)                                                                                                                                                                | probe-bug issues                                  |
+| `test-health`       | local LLM               | daily 03:00 | fix simple test failures behind a re-run gate                                                                                                                                                              | PR                                                |
+| `pro-freshness`     | deterministic           | Sun 04:30   | rebuild the Pro deliverable from the live system (seed from prod app_settings, prompts from SKILL.md packs, premium dashboards; book drift reported not edited; PII/secret scrub gate before any push)     | push to `Glad-Labs/poindexter-pro` + Discord note |
+| `pin-check`         | deterministic           | daily 12:30 | verify every `OPS_OLLAMA_MODEL_*` pin exists on `OPS_OLLAMA_URL` (`GET /api/tags`) — daytime on purpose, so a broken pin pages while the operator is awake instead of failing a 03:00 session (stack#3163) | operator notify on missing pin                    |
+| `issue-resolver`    | **disabled** (frontier) | daily 05:00 | fix one scoped open issue                                                                                                                                                                                  | —                                                 |
+| `test-expansion`    | **disabled** (drop)     | daily 04:00 | add tests to low-coverage files                                                                                                                                                                            | —                                                 |
 
-The deterministic five make **zero model calls**. The two local-LLM sessions
+The deterministic sessions make **zero model calls** (`pin-check` GETs
+`/api/tags` — daemon metadata, no inference). The two local-LLM sessions
 make one structured [Ollama](http://localhost:11434) call per unit of work.
 
 ### What `test-health` will and won't fix
@@ -91,6 +93,23 @@ The unit's only job is to run
 [`scripts/linux/run-session.sh`](../../scripts/linux/run-session.sh) `<name>`,
 which:
 
+- **Self-updates the shared checkout first.** The wrapper (and the shared
+  checkout the non-worktree sessions run their payload from) lives in the
+  operator's working checkout, which nothing else deploys —
+  `poindexter-deploy-sync` serves the dedicated deploy clone and must **never**
+  point at a working checkout (its sync is `reset --hard` + `clean -fd`, and
+  this tree holds stashes and agent worktrees). Before the 2026-08-15 fix that
+  meant merged wrapper changes sat stale until a human pulled: PR #3228's fetch
+  retry shipped while the deployed script ran the old code, 3 commits behind.
+  The pre-flight now runs `git merge --ff-only origin/main` — guarded to
+  **skip, never abort**, when the checkout is not on `main`, has uncommitted
+  _tracked_ changes (untracked scratch files don't block it), or has diverged
+  (that logs a loud `STALE` warning instead). ff-only is the invariant: the
+  sync can only ever advance the checkout, never discard anything. A merged
+  change to `run-session.sh` itself takes effect on the **next** fire (git
+  replaces files rather than truncating, so the running bash keeps its old
+  fd); the shared-checkout session payloads load after the sync, so they run
+  current in the **same** run. `OPS_CHECKOUT_SYNC=0` opts out.
 - **Resolves the payload by convention** — `<name>` maps to
   `scripts/ops_sessions/<name_with_underscores>.py` (`claude-md-sync` →
   `claude_md_sync.py`). There is no per-session command field to edit; adding a
@@ -199,7 +218,7 @@ branch scheme, that test is the thing that notices.
 # what's scheduled, when each last ran, when each fires next
 systemctl list-timers 'poindexter-session@*'
 
-# (re)generate + enable all seven timers — idempotent
+# (re)generate + enable the unit template + all timers — idempotent
 sudo bash scripts/linux/install-session-timers.sh
 
 # run one session now, out of band
@@ -217,12 +236,26 @@ session takes both steps: `disable --now` the timer **and** drop its `SCHED`
 row. Re-running the installer alone will not remove a timer it no longer
 manages.
 
+The installer is also the deploy path for the **unit template**: it renders
+`infrastructure/systemd/poindexter-session@.service` onto the host
+(substituting `User=` and the `ExecStart` checkout path — the repo copy ships
+a generic `poindexter` / `/home/poindexter` placeholder) and installs it next
+to the timers. The wrapper script self-updates via its ff-only pre-flight, but
+the installed unit render **cannot** (writing `/etc/systemd/system` needs
+sudo) — so after merging any change to the `.service` template, re-run the
+installer. Timer-schedule (`SCHED`) changes need the same re-run, as always.
+
 - **Logs:** `~/.poindexter/logs/claude-sessions/<session>-<timestamp>.log` — one
   file per run, stdout and stderr interleaved (there is no separate `.err` on
   Linux). `journalctl` carries the unit-level view. The log is opened **before
   the first git call**, so a setup failure still leaves a file; it used to start
   at `worktree add`, which meant a failed `fetch` produced no log at all and the
-  only trace of the 2026-08-14 outage was journald.
+  only trace of the 2026-08-14 outage was journald. The dir is overridable via
+  `OPS_LOG_DIR` (wrapper and Python `get_logger` both honor it), and the backend
+  unit tests set that knob to a pytest tmp dir — so a file here always means a
+  real session fire. Before that isolation (2026-08-15), pytest runs deposited
+  synthetic `test-health-*.log` / `pin-check-*.log` files here that were
+  mistaken for real session runs.
 - **Graceful failure:** DB- or Ollama-dependent sessions treat a connection
   failure (e.g. the stack is down after a reboot) as a `notify_operator` warning
   (→ Discord) plus a clean non-zero exit — never a crash, never a false success.
@@ -235,37 +268,66 @@ manages.
 Host-side env knobs read by [`scripts/ops_sessions/_common.py`](../../scripts/ops_sessions/_common.py)
 (resolved before any DB is reachable, so not `app_settings`):
 
-| Var                                | Default                  | Purpose                                         |
-| ---------------------------------- | ------------------------ | ----------------------------------------------- |
-| `OPS_OLLAMA_URL`                   | `http://localhost:11434` | local Ollama endpoint                           |
-| `OPS_OLLAMA_MODEL_TRIAGE`          | `llama3.2:3b`            | `alert-triage` classifier model                 |
-| `OPS_OLLAMA_MODEL_TESTFIX`         | `qwen2.5-coder:7b`       | `test-health` fix-proposer model                |
-| `OPS_CLAUDE_MD_MAX_ATTEMPTS`       | `3`                      | `claude-md-sync` regenerate-on-conflict retries |
-| `OPS_CLAUDE_MD_MERGE_WAIT_SECONDS` | `3600`                   | how long it waits for its own PR to merge       |
-| `OPS_CLAUDE_MD_POLL_SECONDS`       | `60`                     | PR-state poll interval within that budget       |
+| Var                                | Default                              | Purpose                                            |
+| ---------------------------------- | ------------------------------------ | -------------------------------------------------- |
+| `OPS_OLLAMA_URL`                   | `http://localhost:11434`             | local Ollama endpoint                              |
+| `OPS_OLLAMA_MODEL_TRIAGE`          | `llama3.2:3b`                        | `alert-triage` classifier model                    |
+| `OPS_OLLAMA_MODEL_TESTFIX`         | `qwen2.5-coder:7b`                   | `test-health` fix-proposer model                   |
+| `OPS_CLAUDE_MD_MAX_ATTEMPTS`       | `3`                                  | `claude-md-sync` regenerate-on-conflict retries    |
+| `OPS_CLAUDE_MD_MERGE_WAIT_SECONDS` | `3600`                               | how long it waits for its own PR to merge          |
+| `OPS_CLAUDE_MD_POLL_SECONDS`       | `60`                                 | PR-state poll interval within that budget          |
+| `OPS_LOG_DIR`                      | `~/.poindexter/logs/claude-sessions` | session-log dir (also honored by `run-session.sh`) |
 
 **The default models must actually be pulled.** These are plain code defaults,
-not app_settings, and nothing verifies them at install time — `ollama list`
-must show every model in the table above. A missing one 404s at the moment of
-first use, which is not the moment the session starts: `test-health` only calls
-its model when the suite has failures, so `qwen2.5-coder:7b` being absent sat
-latent for weeks and surfaced only on 2026-08-07 when a test first went red.
-The session now reports that as `test-health: Ollama unusable` with the exact
-`ollama pull` command, instead of dying on an uncaught `HTTPStatusError` with
-nobody notified — which is how it stayed broken for three days.
+not app_settings — `ollama list` must show every model in the table above. A
+missing one used to 404 at the moment of first use, which is not the moment
+the session starts: `test-health` only calls its model when the suite has
+failures, so `qwen2.5-coder:7b` being absent sat latent for weeks and surfaced
+only on 2026-08-07 when a test first went red. Three detectors now close that
+gap (stack#3163): the LLM sessions **preflight** every pin they use against
+`GET /api/tags` at startup (seconds-fast failure with the exact `ollama pull`
+command), the daily `pin-check` session runs the same check at 12:30 so a
+broken pin pages the **same day** it breaks, and a 404 mid-run still surfaces
+as `Ollama unusable` with the remedy rather than an uncaught
+`HTTPStatusError` with nobody notified.
+
+**Host-rebuild checklist item:** after any OS migration or Ollama fleet
+rebuild, re-pull every `OPS_OLLAMA_MODEL_*` pin (the table above) — the
+2026-07-23 Pop!_OS re-pull worked from a mental list and missed the one model
+no interactive workflow uses. `pin-check` catches the miss the next day; the
+checklist avoids it entirely.
 
 The merge wait defaults to an hour because what it survives is GitHub Actions
 cron drift, not a race in seconds — see [the adjacent-bullet
 conflict](#the-adjacent-bullet-conflict-pr-3126). The process just sleeps
 between `gh pr view` polls, so a long budget costs nothing at 02:30.
 
-Two more knobs are read by [`run-session.sh`](../../scripts/linux/run-session.sh)
-itself, before any Python starts:
+Three more knobs are read by [`run-session.sh`](../../scripts/linux/run-session.sh)
+itself, before any Python starts (it also honors `OPS_LOG_DIR` from the table
+above, so both log producers follow one knob):
 
-| Var                           | Default | Purpose                                        |
-| ----------------------------- | ------- | ---------------------------------------------- |
-| `OPS_GIT_FETCH_ATTEMPTS`      | `3`     | tries for the setup `git fetch origin`         |
-| `OPS_GIT_FETCH_RETRY_SECONDS` | `15`    | backoff base — waits 15s, 30s, … between tries |
+| Var                           | Default | Purpose                                                         |
+| ----------------------------- | ------- | --------------------------------------------------------------- |
+| `OPS_GIT_FETCH_ATTEMPTS`      | `3`     | tries for the setup `git fetch origin`                          |
+| `OPS_GIT_FETCH_RETRY_SECONDS` | `15`    | backoff base — waits 15s, 30s, … between tries                  |
+| `OPS_CHECKOUT_SYNC`           | `1`     | pre-flight ff-only self-update of the shared checkout (0=off)   |
+| `OPS_READY_GATE`              | `1`     | boot readiness gate (0=off — the test-harness seam)             |
+| `OPS_READY_WAIT_SECONDS`      | `300`   | how long the gate waits for Postgres + gh auth before deferring |
+| `OPS_READY_PG_PORT`           | `5433`  | local Postgres port the gate probes                             |
+
+**Boot readiness gate (stack#3033).** `Persistent=true` replays missed fires at
+boot, seconds into a half-ready environment: Postgres still starting, and gh's
+token lives in the desktop keyring, which isn't available pre-login. After the
+2026-08-04→05 downtime both catch-up runs failed exactly that way
+(dependency-review 401'd GitHub, alert-triage got connection-refused on
+`:5433`) — failure pages for runs that would have succeeded minutes later.
+`run-session.sh` now waits up to `OPS_READY_WAIT_SECONDS` for both halves and
+then **defers** (exit 0): every session self-heals at its next scheduled fire,
+so a skipped catch-up costs at most a day, while a mis-fired one costs a page
+and the same day. Normal fires on an up box pass the gate on the first check.
+The timers also carry `RandomizedDelaySec=120` so nine boot catch-ups don't
+stampede the same second (re-run the installer to pick that up on an existing
+host).
 
 Three attempts is sized for a transient provider 5xx, not for an outage. A real
 GitHub incident should still fail the run and page, which is why the retry is

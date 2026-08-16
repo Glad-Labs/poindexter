@@ -22,7 +22,7 @@ to the LLM and HTTP reviewers.
 `qa.deepeval` → `qa.ragas` → `qa.vision` →
 `qa.topic_delivery` → `qa.citations` → `qa.unlinked_attribution` →
 `qa.consistency` → `qa.self_consistency` → `qa.content_originality` →
-`qa.title_coherence` → `qa.web_factcheck` → `qa.aggregate`.
+`qa.title_coherence` → `qa.self_claim` → `qa.web_factcheck` → `qa.aggregate`.
 Each rail atom delegates to the matching `MultiModelQA` rail methods (the
 `_review_with_cloud_model` critic plus the per-rail DeepEval, Ragas, vision,
 topic-delivery, citation, consistency, self-consistency, and web-factcheck
@@ -66,6 +66,25 @@ draft digest (opening excerpt + section headings,
 `qa_gates.title_coherence`; sits inside the QA loop so a `qa.rewrite` rescue
 re-judges the title against the revised body. Fail-open per the
 `qa_rail_degraded` convention below.
+`qa.self_claim` (2026-08-16, poindexter#1007) is the third self-contained
+rail, and it is fully deterministic — no LLM call. When a draft is about our
+OWN system (product-name markers from `qa_self_claim_product_names` +
+`site_name`, or first-person-plural system prose — the precision gate that
+keeps another product's version numbers out of scope), it verifies the
+claims the truth-oriented rails structurally cannot: the corpus for these is
+the repo and the live database, not the research bundle. Four layers:
+version strings claimed for our release vs the running `pyproject.toml`
+version; quality-score claims ("a Q of 85") vs the real `pipeline_tasks`
+distribution (±1); backticked settings-shaped keys vs `app_settings`;
+package-relative file paths vs the tree on disk. Three fabricated/stale
+self-claims reached `awaiting_approval` at Q94–95 on 2026-08-09 — the
+deterministic layers catch two of the three outright (invented scores, a
+stale version); the invented-mechanism class needs the grounded-LLM
+treatment and is deliberately deferred. A draft with no falsifiable
+self-claims appends no review at all (dev-diary prose must not fire, and a
+vacuous 100 would skew the all-rail average). DB layers skip silently
+without a pool — reduced coverage, never a fake verdict. Advisory-first via
+`qa_gates.self_claim`.
 `qa.aggregate` combines them into the gate decision and halts the graph
 on reject. `multi_model_qa.py` stays as the rail library the (other) atoms
 delegate to.
@@ -244,6 +263,37 @@ below, this only ever PREVENTS a salvageable hard-reject — a fabrication veto
 still halts immediately. Pinned by `test_qa_rail_common.py`
 (`is_rescuable_reject`), `test_qa_rewrite_atom.py`, and
 `test_qa_aggregate_atom.py::TestQaAggregateRescueDispatch`.
+
+#### Availability is not a content verdict (poindexter#1012)
+
+A required rail returning `None` (timeout, empty completion, unparseable JSON)
+used to become a `missing_required` **terminal** reject at `qa.aggregate` — a
+one-shot infra flake burning a full pipeline re-run and landing a 90+ draft in
+the manual queue. 16 of 19 terminal rejects in the 2026-08-01→08-14 window were
+that shape (score 83–98, zero vetoes, one rail absent). Three layers now stand
+between a flake and a terminal reject:
+
+1. **Gate-level retry** — `_run_gate_prompt` (topic-delivery + consistency
+   plumbing) retries once after `qa_gate_retry_backoff_seconds` (default 2s)
+   before returning `None`, turning transient contention into latency instead
+   of absence. The critic path already retried.
+2. **Aggregate-level re-invoke** — when the ONLY reject reason is absence
+   (zero vetoes, score ≥ threshold), `qa.aggregate` re-invokes just the absent
+   rail(s) once against the unchanged content
+   (`_qa_rail_common.rerun_missing_rails`; `RERUNNABLE_GATES` maps `llm_critic`
+   / `topic_delivery` / `consistency` — deterministic and HTTP rails are a
+   different failure class and stay out). The retry recovers the rail's
+   **verdict**, whatever it is: a late review may legitimately veto, and that
+   reject then stands on the merits. No rewrite, no regen — content unchanged.
+3. **Distinguishable infra-reject** — if the rail is still absent, the
+   fail-closed reject stands (poindexter#680 is not weakened) but emits a
+   `qa_required_rail_unavailable` finding (warning, routed to Discord, 60-min
+   cooldown) so availability artifacts stop polluting the approval-rate signal
+   the auto-publish ramp reads.
+
+Pinned by `test_qa_rail_common.py` (rerun dispatch table),
+`test_qa_aggregate_atom.py::TestQaAggregateRailReinvoke`, and the retry tests
+in `test_multi_model_qa.py::TestGatePromptBranches`.
 
 #### Self-heal before paging: flag-and-continue, never silent-discard (2026-06)
 
