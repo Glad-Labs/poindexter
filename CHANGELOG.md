@@ -2,6 +2,36 @@
 
 ## Unreleased
 
+## [0.124.0](https://github.com/Glad-Labs/poindexter/compare/v0.123.0...v0.124.0) (2026-08-16)
+
+
+### Features
+
+* **console:** image rebuild/regen actions on the approve drawer ([#3240](https://github.com/Glad-Labs/poindexter/issues/3240))
+* **image:** featured-image fan-out — render N models, judge, ship the best ([#3250](https://github.com/Glad-Labs/poindexter/issues/3250))
+* **mcp:** rebuild_images tool — queue the all-images rebuild from the phone surface ([#3247](https://github.com/Glad-Labs/poindexter/issues/3247))
+* **prompts:** positive directive on when naming a person is appropriate ([#3256](https://github.com/Glad-Labs/poindexter/issues/3256))
+* **qa:** qa.self_claim rail — verify the draft's claims about our own system ([#3255](https://github.com/Glad-Labs/poindexter/issues/3255))
+* **taps:** generic RSS/Atom topic source — one plugin, N feeds as external_taps rows ([#3236](https://github.com/Glad-Labs/poindexter/issues/3236))
+
+
+### Bug Fixes
+
+* **brain:** re-point podcast health probe at media_assets production signal ([#3237](https://github.com/Glad-Labs/poindexter/issues/3237))
+* **content:** consume marker whitespace when injecting inline images ([#3243](https://github.com/Glad-Labs/poindexter/issues/3243))
+* **gpu:** multi-card admission fit gate + KV term in the model estimate ([#3253](https://github.com/Glad-Labs/poindexter/issues/3253))
+* **image:** raise the prompt token + timeout budget to what the step measures ([#3239](https://github.com/Glad-Labs/poindexter/issues/3239))
+* **media:** treat a recently-stamped dispatch marker as in-flight, not missing ([#3244](https://github.com/Glad-Labs/poindexter/issues/3244))
+* **net:** stop resolver blips failing every Cloudflare job as separate pages ([#3251](https://github.com/Glad-Labs/poindexter/issues/3251)), closes [#3161](https://github.com/Glad-Labs/poindexter/issues/3161)
+* **ops-sessions:** close the wrapper deploy gap — ff-only checkout self-update ([#3238](https://github.com/Glad-Labs/poindexter/issues/3238))
+* **ops-sessions:** OPS_LOG_DIR seam keeps pytest out of the real session-log dir ([#3258](https://github.com/Glad-Labs/poindexter/issues/3258))
+* **ops-sessions:** render session unit for SUDO_USER, not root ([#3242](https://github.com/Glad-Labs/poindexter/issues/3242))
+* **ops:** auto-deploy mcp-server merges to the phone connector via deploy-sync ([#3249](https://github.com/Glad-Labs/poindexter/issues/3249))
+* **ops:** boot readiness gate for Persistent=true session catch-ups ([#3252](https://github.com/Glad-Labs/poindexter/issues/3252))
+* **ops:** preflight OPS_OLLAMA_MODEL_* pins + daily pin-check session ([#3246](https://github.com/Glad-Labs/poindexter/issues/3246)), closes [#3163](https://github.com/Glad-Labs/poindexter/issues/3163)
+* **pipeline:** allow 'expired' + 'dismissed' in pipeline_tasks status constraint ([#3241](https://github.com/Glad-Labs/poindexter/issues/3241))
+* **qa:** re-run absent required rails before terminal-rejecting ([#3248](https://github.com/Glad-Labs/poindexter/issues/3248))
+
 ## [0.123.0](https://github.com/Glad-Labs/poindexter/compare/v0.122.0...v0.123.0) (2026-08-15)
 
 
