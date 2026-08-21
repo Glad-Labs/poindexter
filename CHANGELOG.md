@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+## [0.124.1](https://github.com/Glad-Labs/poindexter/compare/v0.124.0...v0.124.1) (2026-08-20)
+
+
+### Bug Fixes
+
+* **brain:** probe stable-audio at /health, not the bare service root ([#3277](https://github.com/Glad-Labs/poindexter/issues/3277))
+* **public-site:** build with webpack on Vercel — Turbopack trace manifest never lands ([#3281](https://github.com/Glad-Labs/poindexter/issues/3281))
+* **public-site:** wipe .next when its cache came from a different Next version ([#3280](https://github.com/Glad-Labs/poindexter/issues/3280))
+* **settings:** redact env-fallback secret values from logs; make secrets-sync persist-once reachable ([#3279](https://github.com/Glad-Labs/poindexter/issues/3279))
+* **startup:** stop flagging ComfyUI checkpoint files as missing Ollama models ([#3278](https://github.com/Glad-Labs/poindexter/issues/3278))
+
 ## [0.124.0](https://github.com/Glad-Labs/poindexter/compare/v0.123.0...v0.124.0) (2026-08-16)
 
 
