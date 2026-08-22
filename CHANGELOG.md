@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+## [0.125.0](https://github.com/Glad-Labs/poindexter/compare/v0.124.1...v0.125.0) (2026-08-21)
+
+
+### Features
+
+* **console:** QA REVIEW section on the approval card — why a draft is flagged, rail by rail ([#3292](https://github.com/Glad-Labs/poindexter/issues/3292))
+
+
+### Bug Fixes
+
+* **cloudflare:** bump wrangler to 4.124 — pulls undici 7.29.0 security release ([#3285](https://github.com/Glad-Labs/poindexter/issues/3285))
+* **console:** browsers always boot LIVE — mock data can no longer render silently ([#3286](https://github.com/Glad-Labs/poindexter/issues/3286))
+* **qa:** a vetoing rail drags the score, and the QA flag + veto reasons are surfaced in the queue ([#3291](https://github.com/Glad-Labs/poindexter/issues/3291))
+* **social:** protect the post URL when the model emits it inline — trailing hashtags were deleting it ([#3288](https://github.com/Glad-Labs/poindexter/issues/3288))
+* **social:** reap promos of max-retry 'failed' tasks — the orphan reaper never covered them ([#3287](https://github.com/Glad-Labs/poindexter/issues/3287))
+* **validator:** truncation detector looks past an appended Sources block ([#3290](https://github.com/Glad-Labs/poindexter/issues/3290))
+* **validator:** word-bound 'our'/'we' in company-claim patterns — 'your revenue' was a critical veto ([#3289](https://github.com/Glad-Labs/poindexter/issues/3289))
+
 ## [0.124.1](https://github.com/Glad-Labs/poindexter/compare/v0.124.0...v0.124.1) (2026-08-20)
 
 
