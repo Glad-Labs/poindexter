@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+## [0.126.0](https://github.com/Glad-Labs/poindexter/compare/v0.125.0...v0.126.0) (2026-08-23)
+
+
+### Features
+
+* **recovery-agent:** Linux port — systemd actions + a systemd unit for the agent itself ([#3301](https://github.com/Glad-Labs/poindexter/issues/3301))
+
+
+### Bug Fixes
+
+* **brain:** ollama_embedding probe defers while the GPU is held — busy is not down ([#3300](https://github.com/Glad-Labs/poindexter/issues/3300))
+
 ## [0.125.0](https://github.com/Glad-Labs/poindexter/compare/v0.124.1...v0.125.0) (2026-08-21)
 
 
