@@ -24,9 +24,13 @@ Consequently the Docker stack (vmmem / com.docker), anything with a live parent,
 anything outside the allowlist, and your live Claude Code sessions are never
 touched.
 
-Cadence is owned by Windows Task Scheduler (see prune-mcp-orphans.ps1) — this
-script is a one-shot: it sweeps once and exits. Default is ENFORCE; pass
---dry-run to log would-be kills without killing anything.
+Cadence: on Windows installs, prune-mcp-orphans.ps1 registers this as a Task
+Scheduler job (the .ps1 fleet is kept deliberately for Windows users —
+glad-labs-stack#3324). On this Linux host it is UNSCHEDULED since the Pop!_OS
+migration; the script is cross-platform psutil and works as a manual one-shot
+(add a user systemd timer if regular sweeps are wanted). It sweeps once and
+exits. Default is ENFORCE; pass --dry-run to log would-be kills without
+killing anything.
 
 Usage:
     python  scripts/prune_mcp_orphans.py --dry-run   # log only, kill nothing

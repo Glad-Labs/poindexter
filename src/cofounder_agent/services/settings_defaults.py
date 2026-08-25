@@ -661,6 +661,14 @@ DEFAULTS: dict[str, str] = {
     'hero_fallback_probe_enabled': 'true',
     'hero_fallback_window_hours': '24',
     'hero_fallback_min_count': '3',
+    # Render-loop escalation (poindexter#1021): per-attempt render_failed
+    # warns are Discord-routine; the SAME task failing repeatedly means a
+    # broken frozen input on a daily cap-reset re-arm loop — that churn
+    # helped OOM the host 2026-08-24, so it pages critical → Telegram.
+    # Window spans two cap-reset days; 6 ≈ 1.5 wedge cycles × both lanes.
+    'media_render_loop_probe_enabled': 'true',
+    'media_render_loop_window_hours': '48',
+    'media_render_loop_min_failures': '6',
     # Narration-lane escalation (2026-08-15): per-render TTS failures are
     # Discord-routine and scrolled past for two days while silent videos
     # shipped; this pages critical → Telegram on a cluster, or on the live
@@ -1869,6 +1877,10 @@ DEFAULTS: dict[str, str] = {
     'image_fanout_qwen_cfg': '2.5',
     # ModelSamplingAuraFlow shift — official Qwen-Image template value.
     'image_fanout_qwen_shift': '3.1',
+    # Judge output budget. qwen3-vl's <think> trace shares it with the
+    # JSON answer; 1024 starved the answer out of ~30% of live calls in
+    # the first 8 days (unparseable-response fail-softs).
+    'image_fanout_judge_max_tokens': '2048',
     # Per-call HTTP timeout (seconds) for a local image inference server
     # (image-gen / FLUX / Z-Image `/generate`) to render one image. Must cover a
     # COLD model load: the image-gen server unloads after 60s idle (so Ollama can
@@ -2092,6 +2104,12 @@ DEFAULTS: dict[str, str] = {
     # the same media_drift forever with no recovery path.
     'media_redispatch_cap_reset_enabled': 'true',
     'media_redispatch_cap_reset_cooldown_hours': '24',
+    # Lifetime bound on the cap-reset self-heal (poindexter#1021): the daily
+    # re-arm turned one permanently-failing render into five days of
+    # model-load churn. After N lifetime resets the task wedges permanently
+    # with a media_redispatch_cap_exhausted finding; the operator re-arms by
+    # zeroing media_pipeline_cap_reset_count after fixing the input.
+    'media_redispatch_cap_reset_max_resets': '5',
     # In-flight grace (poindexter#971): a dispatch marker stamped within this
     # many minutes means the render is (likely) STILL RUNNING — the watchdog's
     # ~15-min cycle is shorter than a hero render (20-30 min), so
@@ -2276,6 +2294,20 @@ DEFAULTS: dict[str, str] = {
     # render boundary — it can't corrupt body words like "audio". Add niche
     # TLDs as needed, e.g. '{"io": "eye oh", "ai": "A I", "gg": "G G"}'.
     'tts_domain_tld_pronunciations': '{"io": "eye oh"}',
+    # Contextual digit-dash handling at the TTS render boundary
+    # (podcast_service._normalize_dashes). Chatterbox has no text-norm front
+    # end: measured 2026-08-24 via TTS→STT round-trip, it silently DROPPED
+    # the minus in "-5"/"-500" and MERGED digit ranges into one wrong number
+    # ("9-5 job" → "ninety-five job", "8-16 GB" → "816 GB"); ISO dates came
+    # out garbled. The pass rewrites digit-dash-digit → "9 to 5", a dash
+    # glued to a leading digit → "negative 5", and YYYY-MM-DD → "May 4,
+    # 2026". Word-word compounds ("state-of-the-art") are untouched.
+    'tts_dash_normalization_enabled': 'true',
+    # Spoken word for a glued leading minus: "negative 5". Operators who
+    # prefer broadcast/weather style can set "minus".
+    'tts_negative_number_word': 'negative',
+    # Spoken word for a digit range: "9 to 5". Alternative: "through".
+    'tts_number_range_word': 'to',
     # Voice selection (#689 Plan 7). Rotation is OPT-IN: when
     # tts_voice_rotation_enabled is false (the default), narration uses the
     # single `podcast_tts_voice`; when true it hash-rotates the pool
@@ -2434,6 +2466,40 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     # kept — a bad alignment smears script text across wrong timings, which is
     # worse than a homophone.
     'media.caption.alignment_min_ratio': '0.5',
+    # Display-cue word budgets (2026-08-24): whisper segments are
+    # sentence-sized (10-15 words is routine); burned whole into a 9:16 frame
+    # they wrapped into a frame-filling text wall. Segments over the budget are
+    # re-cut into short cues with timings interpolated inside the parent
+    # segment (caption_align.split_segments_for_display). Short-form
+    # convention is 3-8 words on screen at once; the 16:9 long lane wears
+    # conventional ~two-line subtitles, hence the larger budget. 0 disables
+    # splitting for that lane.
+    'media.caption.short_max_cue_words': '5',
+    'media.caption.long_max_cue_words': '14',
+    # Floor for one display cue's on-screen window: the splitter reduces a
+    # segment's chunk count rather than emit a cue shorter than this
+    # (sub-second flashing text is worse than an over-full cue).
+    'media.caption.min_cue_seconds': '0.6',
+    # Caption burn styling (FFmpegLocalCompositor). Glyph height as a PERCENT
+    # of frame height — resolution-independent: 4.5 ⇒ ≈86px lines on a
+    # 1080×1920 short, ≈49px on 16:9 1080p. (ffmpeg's subtitles filter
+    # interprets ASS FontSize in the 288-line PlayRes space, so the old raw
+    # FontSize=28 default rendered ~10% of frame height per line — the
+    # 2026-08-24 giant-caption report; the legacy
+    # plugin.media_compositor.ffmpeg_local.caption_font_size key still wins
+    # when explicitly set.)
+    'plugin.media_compositor.ffmpeg_local.caption_font_height_pct': '4.5',
+    # Per-orientation caption placement (top | middle | bottom): portrait
+    # shorts wear feed-native centered captions; 16:9 long-form wears a
+    # conventional bottom subtitle band. The legacy single
+    # plugin.media_compositor.ffmpeg_local.caption_position key, when
+    # explicitly set, overrides BOTH orientations.
+    'plugin.media_compositor.ffmpeg_local.caption_position_portrait': 'middle',
+    'plugin.media_compositor.ffmpeg_local.caption_position_landscape': 'bottom',
+    # Raw ASS Key=Value overrides appended AFTER the built force_style —
+    # libass applies assignments in order, so anything here wins (e.g.
+    # 'Bold=0,PrimaryColour=&H0000FFFF'). '' = no extra overrides.
+    'plugin.media_compositor.ffmpeg_local.caption_force_style_extra': '',
     # Gate for the Stage-2 media QA frame human-detection check
     # (media.qa, Plan 6 #1193). When 'true', a midpoint frame of each
     # rendered video is vision-checked for a photorealistic human (policy
@@ -3408,7 +3474,8 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
 
     # ----- MCP HTTP probe recovery (brain/mcp_http_probe.py) -----
     # Empty = HTTP recovery disabled. Set to http://host.docker.internal:9841/recover
-    # once the Recovery Agent Task Scheduler task is running on the host.
+    # once the host Recovery Agent is running (systemd
+    # poindexter-recovery-agent.service since the Pop!_OS migration).
     'mcp_http_probe_recovery_url': '',
     # Consecutive probe failures required before paging. Default 3 suppresses
     # transient single-shot misses (fast restart, momentary load) while still
@@ -3856,6 +3923,9 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'hero_fallback_probe_enabled': {'owner': 'probe_hero_fallback', 'value_type': 'boolean'},
     'hero_fallback_window_hours': {'owner': 'probe_hero_fallback', 'value_type': 'integer'},
     'hero_fallback_min_count': {'owner': 'probe_hero_fallback', 'value_type': 'integer'},
+    'media_render_loop_probe_enabled': {'owner': 'probe_media_render_loop', 'value_type': 'boolean'},
+    'media_render_loop_window_hours': {'owner': 'probe_media_render_loop', 'value_type': 'integer'},
+    'media_render_loop_min_failures': {'owner': 'probe_media_render_loop', 'value_type': 'integer'},
     'video_image_gen_ready_wait_s': {'owner': 'media_render', 'value_type': 'float'},
     'video_hero_evict_ollama': {'owner': 'media_render', 'value_type': 'boolean'},
     'audio_gen_ambient_prompt_template': {'owner': 'media_scripts', 'value_type': 'string'},
@@ -4018,6 +4088,7 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'media_tts_gate_enabled': {'owner': 'media_infra_health', 'value_type': 'boolean'},
     'media_redispatch_cap_reset_enabled': {'owner': 'media_reconciliation', 'value_type': 'boolean'},
     'media_redispatch_cap_reset_cooldown_hours': {'owner': 'media_reconciliation', 'value_type': 'integer'},
+    'media_redispatch_cap_reset_max_resets': {'owner': 'media_reconciliation', 'value_type': 'integer'},
     'media_redispatch_inflight_grace_minutes': {'owner': 'media_reconciliation', 'value_type': 'integer'},
 
     # ----- R2 media orphan-reaper (design 2026-07-11) -----
@@ -4404,6 +4475,7 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'image_fanout_qwen_steps': {'value_type': 'integer'},
     'image_fanout_qwen_cfg': {'value_type': 'float'},
     'image_fanout_qwen_shift': {'value_type': 'float'},
+    'image_fanout_judge_max_tokens': {'value_type': 'integer'},
     'image_ocr_gate_enabled': {'value_type': 'boolean'},
     'image_ocr_gate_enforce': {'value_type': 'boolean'},
     'image_ocr_gate_fail_closed_when_unavailable': {'value_type': 'boolean'},
@@ -4442,6 +4514,21 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'media.caption.fidelity_min_ratio': {'owner': 'media_transcribe_narration', 'value_type': 'float'},
     'media.caption.script_alignment_enabled': {'owner': 'media_transcribe_narration', 'value_type': 'boolean'},
     'media.caption.alignment_min_ratio': {'owner': 'media_transcribe_narration', 'value_type': 'float'},
+    'media.caption.short_max_cue_words': {'owner': 'media_transcribe_narration', 'value_type': 'integer'},
+    'media.caption.long_max_cue_words': {'owner': 'media_transcribe_narration', 'value_type': 'integer'},
+    'media.caption.min_cue_seconds': {'owner': 'media_transcribe_narration', 'value_type': 'float'},
+    'plugin.media_compositor.ffmpeg_local.caption_font_height_pct': {
+        'owner': 'media_compositors', 'value_type': 'float',
+    },
+    'plugin.media_compositor.ffmpeg_local.caption_position_portrait': {
+        'owner': 'media_compositors', 'value_type': 'string',
+    },
+    'plugin.media_compositor.ffmpeg_local.caption_position_landscape': {
+        'owner': 'media_compositors', 'value_type': 'string',
+    },
+    'plugin.media_compositor.ffmpeg_local.caption_force_style_extra': {
+        'owner': 'media_compositors', 'value_type': 'string',
+    },
     'media.cta.podcast': {'value_type': 'string'},
     'media.cta.video': {'value_type': 'string'},
     'media.cta.video_short': {'value_type': 'string'},

@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+## [0.126.1](https://github.com/Glad-Labs/poindexter/compare/v0.126.0...v0.126.1) (2026-08-24)
+
+
+### Bug Fixes
+
+* **images:** inline images vanished — decision agent timed out every run, silently ([#3305](https://github.com/Glad-Labs/poindexter/issues/3305))
+* **qa:** citation verifier — GET-fallback for HEAD-hostile servers; bot walls are unverifiable, not dead ([#3306](https://github.com/Glad-Labs/poindexter/issues/3306))
+
 ## [0.126.0](https://github.com/Glad-Labs/poindexter/compare/v0.125.0...v0.126.0) (2026-08-23)
 
 
