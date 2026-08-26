@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+## [0.127.0](https://github.com/Glad-Labs/poindexter/compare/v0.126.1...v0.127.0) (2026-08-25)
+
+
+### Features
+
+* **cli:** retire `poindexter premium` — license activation never gated anything ([#3321](https://github.com/Glad-Labs/poindexter/issues/3321))
+* **infra:** swap-exhaustion alert + OOM-kill priorities (2026-08-24 incident hardening) ([#3319](https://github.com/Glad-Labs/poindexter/issues/3319))
+* **pro:** poindexter pro apply — one-command, safe-by-default seed adoption ([#3322](https://github.com/Glad-Labs/poindexter/issues/3322))
+
+
+### Bug Fixes
+
+* **image:** free ComfyUI after fan-out + judge budget — the 8-day silent-503 window ([#3320](https://github.com/Glad-Labs/poindexter/issues/3320))
+* **media:** durable audio paths, missing-bed soft-degrade, bounded cap-reset, render-loop probe (poindexter[#1021](https://github.com/Glad-Labs/poindexter/issues/1021)) ([#3318](https://github.com/Glad-Labs/poindexter/issues/3318))
+* **media:** resolution-normalized caption sizing + short display cues — end the 9:16 text wall ([#3326](https://github.com/Glad-Labs/poindexter/issues/3326))
+* **qa:** re-wire the placeholder-poisoning scrub into qa.rewrite (poindexter[#1023](https://github.com/Glad-Labs/poindexter/issues/1023)) ([#3327](https://github.com/Glad-Labs/poindexter/issues/3327))
+* **tts:** give digit-adjacent dashes their spoken meaning at the render boundary ([#3329](https://github.com/Glad-Labs/poindexter/issues/3329))
+
 ## [0.126.1](https://github.com/Glad-Labs/poindexter/compare/v0.126.0...v0.126.1) (2026-08-24)
 
 

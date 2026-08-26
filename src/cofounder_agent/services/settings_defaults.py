@@ -96,6 +96,11 @@ DEFAULTS: dict[str, str] = {
     # compact so the SYSTEM PULSE band stays a glance, not a scrolling log — the
     # trail is the band's height driver when the live columns are idle.
     "live_activity_recent_limit": "8",
+    # Series cap for the console's Model-throughput History cards
+    # (GET /api/metrics/llm-throughput/trend): only the top-N models by
+    # output-token volume in the window get a line, keeping the chart a
+    # glance. The Grafana Model Throughput row carries the uncapped table.
+    "llm_throughput_trend_max_models": "6",
     # ----- Cofounder console chat (poindexter#947 P1) -----
     # Master switch for the /api/chat conversation surface. Ships off; the
     # operator flips it once a tool-capable provider is configured for the
@@ -573,6 +578,22 @@ DEFAULTS: dict[str, str] = {
     # from any real source is filled with a branded card so the timeline stays
     # whole (never drop a shot). false ⇒ legacy behaviour (the shot drops).
     'video_fallback_card_enabled': 'true',
+    # Branded CTA end-card (2026-08-25): the narration always ends on the
+    # per-lane CTA outro, but the shot list only plans the CONTENT — the
+    # spoken CTA played over whatever stock clip sat last. When enabled, the
+    # renderer carves the CTA window out of the narration-fit target and
+    # renders it over the pure-PIL branded card (wordmark + tagline), so
+    # every video ends on brand. Window detected from the aligned caption
+    # SRT (speech-rate estimate as fallback), clamped to [min, max] below
+    # and never more than a third of the video.
+    'video_endcard_enabled': 'true',
+    'video_endcard_min_seconds': '2.5',
+    'video_endcard_max_seconds': '8',
+    # Text under the wordmark on the end-card. '' (unset) derives from
+    # site_domain — the card's job is sending viewers somewhere, and the
+    # domain is the somewhere. Set explicitly to override or to ' ' (a
+    # single space trims to empty per-render) for a wordmark-only card.
+    'video_endcard_tagline': '',
     # Real-source ratio ship gate (2026-07-15). The fraction of a video's shots
     # that must come from a REAL source — primary/holdover render or a
     # cross-family Pexels substitute — vs. rung-3 branded-card fill:
@@ -3419,6 +3440,19 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
         '"state": "all", "max_issues_per_repo": 0, "max_body_chars": 20000}}'
     ),
 
+    # CI benchmark ingest (glad-labs-stack#3337 follow-up). The nightly
+    # `benchmarks` GitHub Actions workflow measures endpoint latency on a
+    # HOSTED runner (no Tailnet), so IngestBenchmarkResultsJob pulls its
+    # benchmark_results.json artifacts down via the GitHub API into the
+    # benchmark_results table for the Observability board's "CI Endpoint
+    # Benchmarks" panel. Ships EMPTY for the same reason the github_issues
+    # `repos` does: whose CI to ingest is per-install, and a default naming
+    # anyone's repo would point fresh installs at a stranger's Actions
+    # history. Empty = the job skips quietly. Pair with the `gh_token`
+    # secret (actions:read) once set — repo-set + token-empty fails loud.
+    # The Glad Labs value lives in services/operator_overrides.py.
+    'benchmark_ingest_repo': '',
+
     # HelloTap (plugins/samples/hello_tap.py) is a reference implementation for
     # third-party Tap authors — the smallest possible Tap. It yields one static
     # Document ("hello from the HelloTap sample plugin"), which lands in
@@ -3901,6 +3935,10 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'video_short_max_seconds': {'owner': 'video', 'value_type': 'integer'},
     'video_render_min_shot_ratio': {'owner': 'media_render', 'value_type': 'float'},
     'video_fallback_card_enabled': {'owner': 'media_render', 'value_type': 'boolean'},
+    'video_endcard_enabled': {'owner': 'media_render', 'value_type': 'boolean'},
+    'video_endcard_min_seconds': {'owner': 'media_render', 'value_type': 'float'},
+    'video_endcard_max_seconds': {'owner': 'media_render', 'value_type': 'float'},
+    'video_endcard_tagline': {'owner': 'media_render', 'value_type': 'string'},
     'video_render_min_real_source_ratio': {'owner': 'media_render', 'value_type': 'float'},
     'video_narration_fit_enabled': {'owner': 'media_render', 'value_type': 'boolean'},
     'video_short_max_shot_seconds': {'owner': 'media_render', 'value_type': 'float'},
@@ -4506,6 +4544,7 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'live_activity_heartbeat_seconds': {'value_type': 'integer'},
     'live_activity_reaper_seconds': {'owner': 'reap_stale_activity', 'value_type': 'integer'},
     'live_activity_recent_limit': {'owner': 'activity_routes', 'value_type': 'integer'},
+    'llm_throughput_trend_max_models': {'owner': 'metrics_routes', 'value_type': 'integer'},
     'local_llm_api_url': {'value_type': 'url'},
     'max_approval_queue': {'owner': 'pipeline_throttle', 'value_type': 'integer'},
     'max_log_backup_count': {'value_type': 'integer'},
