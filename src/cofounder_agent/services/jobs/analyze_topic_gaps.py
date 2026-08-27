@@ -30,6 +30,7 @@ import logging
 from typing import Any
 
 from plugins.job import JobResult
+from utils.exception_format import describe_exception
 from utils.findings import emit_finding
 
 logger = logging.getLogger(__name__)
@@ -70,8 +71,8 @@ class AnalyzeTopicGapsJob:
                     stale_days,
                 )
         except Exception as e:
-            logger.exception("AnalyzeTopicGapsJob: query failed: %s", e)
-            return JobResult(ok=False, detail=f"query failed: {e}", changes_made=0)
+            logger.exception("AnalyzeTopicGapsJob: query failed: %s", describe_exception(e))
+            return JobResult(ok=False, detail=f"query failed: {describe_exception(e)}", changes_made=0)
 
         empty = [r["name"] for r in categories if r["posts"] == 0]
         low = [
@@ -236,10 +237,10 @@ async def _upsert_topic_gap_rows(
                 except Exception as e:  # noqa: BLE001 — best-effort per-row
                     logger.warning(
                         "AnalyzeTopicGapsJob: brain_knowledge upsert "
-                        "failed for entity=%s: %s", entity, e,
+                        "failed for entity=%s: %s", entity, describe_exception(e),
                     )
     except Exception as e:  # noqa: BLE001 — connection-level failure
         logger.warning(
-            "AnalyzeTopicGapsJob: brain_knowledge upsert pool failure: %s", e,
+            "AnalyzeTopicGapsJob: brain_knowledge upsert pool failure: %s", describe_exception(e),
         )
     return written

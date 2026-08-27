@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+## [0.128.0](https://github.com/Glad-Labs/poindexter/compare/v0.127.0...v0.128.0) (2026-08-26)
+
+
+### Features
+
+* **media:** branded CTA end-card — every video ends on brand, not on a leftover stock clip ([#3342](https://github.com/Glad-Labs/poindexter/issues/3342))
+* **observability:** ingest nightly CI benchmark artifacts into Grafana ([#3341](https://github.com/Glad-Labs/poindexter/issues/3341))
+* **observability:** per-model LLM throughput — console cards + Grafana row ([#3340](https://github.com/Glad-Labs/poindexter/issues/3340))
+* **observability:** true decode speed — recover Ollama eval_duration through LiteLLM ([#3345](https://github.com/Glad-Labs/poindexter/issues/3345))
+
+
+### Bug Fixes
+
+* **benchmarks:** benchmark worker mode + live endpoints — 0 green runs in 71 ([#3337](https://github.com/Glad-Labs/poindexter/issues/3337))
+* **e2e:** SKIP_SERVER_START must omit webServer, not blank its command ([#3338](https://github.com/Glad-Labs/poindexter/issues/3338))
+* **mirror:** strip test_regen_app_settings_doc_guard.py — red mirror since [#3147](https://github.com/Glad-Labs/poindexter/issues/3147) ([#3336](https://github.com/Glad-Labs/poindexter/issues/3336))
+* **observability:** merge ollama_chat/ model-name spelling in throughput views ([#3343](https://github.com/Glad-Labs/poindexter/issues/3343))
+
 ## [0.127.0](https://github.com/Glad-Labs/poindexter/compare/v0.126.1...v0.127.0) (2026-08-25)
 
 

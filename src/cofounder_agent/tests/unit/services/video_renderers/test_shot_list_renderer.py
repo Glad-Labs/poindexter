@@ -3140,3 +3140,451 @@ class TestRenderShotListEndcard:
         assert len(scenes) == 4
         assert scenes[-1][0].endswith("endcard.png")
         assert abs(sum(d for _, d in scenes) - 57.0) < 0.1
+
+
+class TestTopicEscalationHelpers:
+    """Off-topic stock escalation (2026-08-27 operator report: "footage
+    generally not related to the topic"). Vision QA already flagged these —
+    52 pexels shots over 14 days averaged 29.9/100 — but the only repair was
+    the next-ranked result of the same bad query."""
+
+    def test_human_nouns_veto_escalation(self):
+        from services.video_renderers.shot_list_renderer import (
+            _names_human_subject,
+        )
+
+        assert _names_human_subject("a developer at a laptop", "")
+        assert _names_human_subject("", "show the team celebrating")
+        assert _names_human_subject("close up of hands typing", "")
+        assert not _names_human_subject("circuit board macro", "abstract data")
+        assert not _names_human_subject("", "")
+        # Substring-only matches must NOT trip it ("human" inside "humanity"
+        # is a word; "manual" contains "man" but is not a person).
+        assert not _names_human_subject("manual override switch", "")
+
+    def test_ai_prompt_leads_with_intent(self):
+        from services.video_renderers.shot_list_renderer import (
+            _ai_prompt_from_stock_shot,
+        )
+
+        shot = Shot(
+            idx=2, duration_s=4.0,
+            intent="error rates climb on multi-speaker audio",
+            source="pexels", query="busy city street",
+            narration_offset_s=0.0,
+        )
+        out = _ai_prompt_from_stock_shot(shot, style="cyberpunk neon")
+        assert out.startswith("cyberpunk neon,")
+        # Intent (the topic) leads; the stock query is only trailing detail.
+        assert out.index("error rates climb") < out.index("busy city street")
+        assert "empty unpopulated scene" in out  # human-free by construction
+
+    def test_ai_prompt_survives_missing_fields(self):
+        from services.video_renderers.shot_list_renderer import (
+            _ai_prompt_from_stock_shot,
+        )
+
+        shot = Shot(
+            idx=0, duration_s=2.0, intent="hook", source="pexels",
+            query="anything", narration_offset_s=0.0,
+        )
+        assert "hook" in _ai_prompt_from_stock_shot(shot, style="line art")
+
+    def test_style_rotation_and_operator_override(self):
+        from services.video_renderers.shot_list_renderer import (
+            _STYLE_MODIFIERS,
+            _select_ai_style,
+        )
+
+        class _SC:
+            def __init__(self, v=""):
+                self._v = v
+
+            def get(self, key, default=None):
+                return self._v if key == "video_shot_escalation_styles" else default
+
+        # Rotation by index so sibling escalations differ.
+        assert _select_ai_style(None, 0) == _STYLE_MODIFIERS[0]
+        assert _select_ai_style(None, 1) == _STYLE_MODIFIERS[1]
+        assert _select_ai_style(None, 0) != _select_ai_style(None, 1)
+        # Operator pool wins.
+        sc = _SC("low poly, line art")
+        assert _select_ai_style(sc, 0) == "low poly"
+        assert _select_ai_style(sc, 1) == "line art"
+        # Blank falls back to the built-in rotation.
+        assert _select_ai_style(_SC(""), 0) == _STYLE_MODIFIERS[0]
+
+
+class TestEscalateOfftopicStock:
+    """The escalation pass itself: cross-family retry, keep-best, and the
+    human-subject veto that must never regress."""
+
+    def _state(self, *, source="pexels", score=30.0, query="busy city street",
+               intent="benchmark scores collapse in production"):
+        from services.video_renderers.shot_list_renderer import (
+            ShotRenderResult,
+            _ShotState,
+        )
+        from services.video_renderers.shot_vision_qa import ShotQAResult
+
+        shot = Shot(
+            idx=1, duration_s=4.0, intent=intent, source=source,
+            query=query if source == "pexels" else None,
+            prompt=None if source == "pexels" else "a stylized abstract render",
+            narration_offset_s=0.0,
+        )
+        st = _ShotState(
+            shot=shot,
+            result=ShotRenderResult(
+                idx=1, source=source, success=True,
+                clip_path="/tmp/stock.mp4", duration_s=4.0,
+            ),
+            is_reused=False,
+            qa=ShotQAResult(score=score, reason="off topic"),
+        )
+        return st
+
+    async def _run(self, states, monkeypatch, *, cand_score=85.0,
+                   cand_ok=True, site_config=None):
+        from services.video_renderers import shot_list_renderer as slr
+        from services.video_renderers.shot_vision_qa import ShotQAResult
+
+        rendered: list = []
+
+        async def _fake_render(shot, **kwargs):
+            rendered.append(shot)
+            return slr.ShotRenderResult(
+                idx=shot.idx, source=shot.source, success=cand_ok,
+                clip_path="/tmp/ai.png" if cand_ok else None,
+                duration_s=shot.duration_s,
+            )
+
+        async def _fake_score(*, frame_path, shot, site_config, pool):
+            return ShotQAResult(score=cand_score, reason="on topic")
+
+        monkeypatch.setattr(slr, "_render_one_shot", _fake_render)
+        monkeypatch.setattr(slr, "score_shot_frame", _fake_score)
+        # Rung 1 (LLM re-query) off unless a test opts in — these cases pin
+        # rung 2 (cross-family) behaviour.
+        if not hasattr(self, "_restock"):
+            async def _no_restock(shot, **kwargs):
+                return ""
+            monkeypatch.setattr(slr, "_llm_restock_query", _no_restock)
+        qa = slr._QAConfig(enabled=True, threshold=60.0, max_retries=2)
+        n = await slr._escalate_offtopic_stock(
+            states, qa=qa, site_config=site_config, render_kwargs={},
+            pool=object(), post_id="p1",
+        )
+        return n, rendered
+
+    @pytest.mark.asyncio
+    async def test_offtopic_stock_escalates_to_ai_still(self, monkeypatch):
+        st = self._state()
+        n, rendered = await self._run([st], monkeypatch)
+        assert n == 1
+        assert rendered[0].source == "image_kenburns"
+        assert rendered[0].query is None      # stock query dropped
+        assert rendered[0].prompt            # AI prompt built from intent
+        assert "benchmark scores collapse" in rendered[0].prompt
+        assert st.qa.score == 85.0           # state swapped to the better shot
+        assert st.shot.source == "image_kenburns"
+
+    @pytest.mark.asyncio
+    async def test_human_subject_escalates_by_default(self, monkeypatch):
+        """2026-08-27: the blanket AI-human ban retired after the current
+        image model rendered clean faces/hands in the house stylized styles.
+        A human-subject shot now escalates like any other."""
+        st = self._state(query="developer typing at a laptop")
+        n, rendered = await self._run([st], monkeypatch)
+        assert n == 1
+        assert rendered[0].source == "image_kenburns"
+
+    @pytest.mark.asyncio
+    async def test_human_subject_veto_restorable_by_setting(self, monkeypatch):
+        """The old behaviour is one switch away."""
+        class _SC:
+            def get(self, key, default=None):
+                if key == "video_ai_human_subjects_enabled":
+                    return "false"
+                return default
+
+        st = self._state(query="developer typing at a laptop")
+        n, rendered = await self._run([st], monkeypatch, site_config=_SC())
+        assert n == 0
+        assert rendered == []                 # no AI render attempted
+        assert st.shot.source == "pexels"     # real footage kept
+
+    @pytest.mark.asyncio
+    async def test_passing_shot_untouched(self, monkeypatch):
+        st = self._state(score=75.0)
+        n, rendered = await self._run([st], monkeypatch)
+        assert n == 0 and rendered == []
+
+    @pytest.mark.asyncio
+    async def test_non_stock_shot_untouched(self, monkeypatch):
+        st = self._state(source="image_kenburns", score=30.0)
+        n, rendered = await self._run([st], monkeypatch)
+        assert n == 0 and rendered == []
+
+    @pytest.mark.asyncio
+    async def test_keep_best_rejects_worse_candidate(self, monkeypatch):
+        st = self._state(score=45.0)
+        n, _ = await self._run([st], monkeypatch, cand_score=20.0)
+        assert n == 0
+        assert st.qa.score == 45.0            # incumbent kept
+        assert st.shot.source == "pexels"
+
+    @pytest.mark.asyncio
+    async def test_failed_candidate_render_keeps_incumbent(self, monkeypatch):
+        st = self._state()
+        n, _ = await self._run([st], monkeypatch, cand_ok=False)
+        assert n == 0
+        assert st.result.clip_path == "/tmp/stock.mp4"
+
+    @pytest.mark.asyncio
+    async def test_disabled_via_setting(self, monkeypatch):
+        class _SC:
+            def get(self, key, default=None):
+                if key == "video_shot_topic_escalation_enabled":
+                    return "false"
+                return default
+
+        st = self._state()
+        n, rendered = await self._run([st], monkeypatch, site_config=_SC())
+        assert n == 0 and rendered == []
+
+
+class TestRestockQuery:
+    """Rung 1 — rewrite the stock query rather than abandoning stock footage.
+
+    The 2026-08-27 operator call: the AI-human ban was only ever about
+    hallucinated faces, so stock footage of people is fine when it
+    illustrates the shot. An off-topic HUMAN shot must therefore be
+    repairable by re-querying, not just vetoed.
+    """
+
+    def test_clean_stock_query_strips_model_chatter(self):
+        from services.video_renderers.shot_list_renderer import (
+            _clean_stock_query,
+        )
+
+        assert _clean_stock_query('"headset microphone closeup"') == (
+            "headset microphone closeup"
+        )
+        assert _clean_stock_query("Query: server rack lights\n") == (
+            "server rack lights"
+        )
+        assert _clean_stock_query(
+            "\n\nspeech recognition waveform screen\nextra chatter",
+        ) == "speech recognition waveform screen"
+        assert _clean_stock_query("") == ""
+        assert _clean_stock_query("   ") == ""
+        # Punctuation poisons a literal stock search — dropped.
+        assert _clean_stock_query("call-center, headset!") == "call center headset"
+
+    @pytest.mark.asyncio
+    async def test_requery_fixes_human_subject_shot(self, monkeypatch):
+        """The case that motivated this: a person shot that's off-topic gets a
+        better query and STAYS real footage (never AI-rendered)."""
+        from services.video_renderers import shot_list_renderer as slr
+        from services.video_renderers.shot_vision_qa import ShotQAResult
+
+        shot = Shot(
+            idx=0, duration_s=4.0,
+            intent="contrast benchmark success with real-world speech chaos",
+            source="pexels",
+            query="person talking on phone stressed city background noise",
+            narration_offset_s=0.0,
+        )
+        st = slr._ShotState(
+            shot=shot,
+            result=slr.ShotRenderResult(
+                idx=0, source="pexels", success=True,
+                clip_path="/tmp/bad.mp4", duration_s=4.0,
+            ),
+            is_reused=False,
+            qa=ShotQAResult(score=25.0, reason="unrelated b-roll"),
+        )
+
+        async def _fake_restock(shot, **kwargs):
+            return "person speaking into headset microphone"
+
+        rendered: list = []
+
+        async def _fake_render(shot, **kwargs):
+            rendered.append(shot)
+            return slr.ShotRenderResult(
+                idx=shot.idx, source=shot.source, success=True,
+                clip_path="/tmp/good.mp4", duration_s=shot.duration_s,
+            )
+
+        async def _fake_score(*, frame_path, shot, site_config, pool):
+            return ShotQAResult(score=82.0, reason="on topic")
+
+        monkeypatch.setattr(slr, "_llm_restock_query", _fake_restock)
+        monkeypatch.setattr(slr, "_render_one_shot", _fake_render)
+        monkeypatch.setattr(slr, "score_shot_frame", _fake_score)
+
+        n = await slr._escalate_offtopic_stock(
+            [st], qa=slr._QAConfig(enabled=True, threshold=60.0, max_retries=2),
+            site_config=None, render_kwargs={}, pool=object(), post_id="p1",
+        )
+        assert n == 1
+        # Repaired by re-query: still pexels, new query, human intact.
+        assert st.shot.source == "pexels"
+        assert st.shot.query == "person speaking into headset microphone"
+        assert st.qa.score == 82.0
+        # Rung 2 never ran — only the one re-query render.
+        assert len(rendered) == 1
+        assert rendered[0].source == "pexels"
+
+    @pytest.mark.asyncio
+    async def test_requery_keep_best_rejects_worse(self, monkeypatch):
+        from services.video_renderers import shot_list_renderer as slr
+        from services.video_renderers.shot_vision_qa import ShotQAResult
+
+        shot = Shot(
+            idx=0, duration_s=4.0, intent="a human moment", source="pexels",
+            query="people laughing", narration_offset_s=0.0,
+        )
+        st = slr._ShotState(
+            shot=shot,
+            result=slr.ShotRenderResult(
+                idx=0, source="pexels", success=True,
+                clip_path="/tmp/incumbent.mp4", duration_s=4.0,
+            ),
+            is_reused=False,
+            qa=ShotQAResult(score=40.0, reason="meh"),
+        )
+
+        async def _fake_restock(shot, **kwargs):
+            return "totally different query"
+
+        async def _fake_render(shot, **kwargs):
+            return slr.ShotRenderResult(
+                idx=shot.idx, source=shot.source, success=True,
+                clip_path="/tmp/worse.mp4", duration_s=shot.duration_s,
+            )
+
+        async def _fake_score(*, frame_path, shot, site_config, pool):
+            return ShotQAResult(score=15.0, reason="worse")
+
+        monkeypatch.setattr(slr, "_llm_restock_query", _fake_restock)
+        monkeypatch.setattr(slr, "_render_one_shot", _fake_render)
+        monkeypatch.setattr(slr, "score_shot_frame", _fake_score)
+
+        n = await slr._escalate_offtopic_stock(
+            [st], qa=slr._QAConfig(enabled=True, threshold=60.0, max_retries=2),
+            site_config=None, render_kwargs={}, pool=object(), post_id="p1",
+        )
+        # Worse candidate rejected on both rungs; incumbent kept.
+        assert n == 0
+        assert st.qa.score == 40.0
+        assert st.result.clip_path == "/tmp/incumbent.mp4"
+        assert st.shot.query == "people laughing"
+
+    @pytest.mark.asyncio
+    async def test_empty_restock_falls_through_to_rung_two(self, monkeypatch):
+        """No usable re-query + non-human subject ⇒ the AI still rung runs."""
+        from services.video_renderers import shot_list_renderer as slr
+        from services.video_renderers.shot_vision_qa import ShotQAResult
+
+        shot = Shot(
+            idx=1, duration_s=4.0, intent="abstract data drift",
+            source="pexels", query="busy street", narration_offset_s=0.0,
+        )
+        st = slr._ShotState(
+            shot=shot,
+            result=slr.ShotRenderResult(
+                idx=1, source="pexels", success=True,
+                clip_path="/tmp/bad.mp4", duration_s=4.0,
+            ),
+            is_reused=False,
+            qa=ShotQAResult(score=30.0, reason="off topic"),
+        )
+
+        async def _no_restock(shot, **kwargs):
+            return ""
+
+        rendered: list = []
+
+        async def _fake_render(shot, **kwargs):
+            rendered.append(shot)
+            return slr.ShotRenderResult(
+                idx=shot.idx, source=shot.source, success=True,
+                clip_path="/tmp/ai.png", duration_s=shot.duration_s,
+            )
+
+        async def _fake_score(*, frame_path, shot, site_config, pool):
+            return ShotQAResult(score=78.0, reason="on theme")
+
+        monkeypatch.setattr(slr, "_llm_restock_query", _no_restock)
+        monkeypatch.setattr(slr, "_render_one_shot", _fake_render)
+        monkeypatch.setattr(slr, "score_shot_frame", _fake_score)
+
+        n = await slr._escalate_offtopic_stock(
+            [st], qa=slr._QAConfig(enabled=True, threshold=60.0, max_retries=2),
+            site_config=None, render_kwargs={}, pool=object(), post_id="p1",
+        )
+        assert n == 1
+        assert rendered[0].source == "image_kenburns"
+        assert st.shot.source == "image_kenburns"
+
+
+class TestRestockQueryEchoRejection:
+    """Instruction-echo rejection (2026-08-27 production finding).
+
+    The director model answered "Write a better search query for a stock
+    footage clip" — the task restated. Un-caught, that string became a literal
+    Pexels search and keep-best then discarded the result SILENTLY, so the
+    whole repair looked like it never ran.
+    """
+
+    def test_rejects_the_observed_production_echo(self):
+        from services.video_renderers.shot_list_renderer import (
+            _clean_stock_query,
+        )
+
+        assert _clean_stock_query(
+            "Write a better search query for a stock footage clip",
+        ) == ""
+
+    def test_rejects_meta_words_and_preambles(self):
+        from services.video_renderers.shot_list_renderer import (
+            _clean_stock_query,
+        )
+
+        for echo in (
+            "a better query for this shot",
+            "search for server racks",
+            "Sure! server room cooling fans",
+            "Here is the query",
+            "stock footage of a datacenter",
+            "the clip should show a microphone",
+        ):
+            assert _clean_stock_query(echo) == "", echo
+
+    def test_rejects_degenerate_lengths(self):
+        from services.video_renderers.shot_list_renderer import (
+            _clean_stock_query,
+        )
+
+        assert _clean_stock_query("microphone") == ""          # 1 word
+        assert _clean_stock_query(" ".join(["word"] * 15)) == ""  # runaway
+
+    def test_accepts_real_queries(self):
+        from services.video_renderers.shot_list_renderer import (
+            _clean_stock_query,
+        )
+
+        for good in (
+            "speaking into headset microphone",
+            "server room cooling fans",
+            "analyst reading dashboard screen",
+            "circuit board macro closeup",
+        ):
+            assert _clean_stock_query(good) == good, good
+        # Still strips punctuation + labels around a genuine answer.
+        assert _clean_stock_query('Query: "server room cooling fans"') == (
+            "server room cooling fans"
+        )

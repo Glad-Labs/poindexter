@@ -33,6 +33,7 @@ import logging
 from typing import Any
 
 from plugins.job import JobResult
+from utils.exception_format import describe_exception
 from utils.findings import emit_finding
 
 logger = logging.getLogger(__name__)
@@ -69,8 +70,8 @@ class FlagMissingSeoJob:
                     excluded_templates,
                 )
         except Exception as e:
-            logger.exception("FlagMissingSeoJob: query failed: %s", e)
-            return JobResult(ok=False, detail=f"query failed: {e}", changes_made=0)
+            logger.exception("FlagMissingSeoJob: query failed: %s", describe_exception(e))
+            return JobResult(ok=False, detail=f"query failed: {describe_exception(e)}", changes_made=0)
 
         if not rows:
             return JobResult(

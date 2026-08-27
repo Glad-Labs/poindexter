@@ -18,6 +18,7 @@ from services.seo.striking_distance import (
     analyze,
     upsert_opportunities,
 )
+from utils.exception_format import describe_exception
 from utils.findings import emit_finding
 
 logger = logging.getLogger(__name__)
@@ -108,9 +109,9 @@ class RunSeoOpportunityAnalyzerJob:
         except Exception as e:  # noqa: BLE001
             logger.warning(
                 "[run_seo_opportunity_analyzer] failed (non-fatal): %s",
-                e,
+                describe_exception(e),
                 exc_info=True,
             )
             return JobResult(
-                ok=False, detail=f"analyzer failed: {type(e).__name__}: {e}"
+                ok=False, detail=f"analyzer failed: {describe_exception(e)}"
             )

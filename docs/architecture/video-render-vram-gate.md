@@ -64,7 +64,7 @@ The **Hardware & Power** dashboard carries a dedicated **"Render VRAM gate — f
 
 The gate alone only _prevents_ the lockup — it doesn't free anything, so with the WSL GPU baseline high, renders would mostly just **defer forever**. PR 2 adds an active, bounded reclaim before giving up:
 
-1. **Hard image-gen unload** — `POST /unload {"hard": true}` (`scripts/image-gen-server.py`) now unloads the pipeline _and exits the process_. `torch.cuda.empty_cache()` alone does **not** return the CUDA context/reserved pool to the host under WSL2 (confirmed 2026-07-12: soft `/unload` freed 0 GB; a container restart freed ~7 GB) — only a process exit does. Docker's `restart: unless-stopped` on `poindexter-image-gen-server` brings it back; it lazy-loads on the next `/generate`. The pre-existing soft `/unload` (no body) is unchanged — the GPU scheduler's `prepare_mode('ollama'/'idle')` callers still get the old behavior.
+1. **Hard image-gen unload** — `POST /unload {"hard": true}` (`scripts/image-gen-server.py`) now unloads the pipeline _and exits the process_. `torch.cuda.empty_cache()` alone does **not** return the CUDA context/reserved pool to the host under WSL2 (confirmed 2026-07-12: soft `/unload` freed 0 GB; a container restart freed ~7 GB) — only a process exit does. Docker's `restart: unless-stopped` on `poindexter-image-gen-server` brings it back; it lazy-loads on the next `/generate`. The pre-existing soft `/unload` (no body) remains the default for direct `_unload_image_gen()` calls; since 2026-08-25, `prepare_mode('ollama'/'idle')` ride the shared hard ladder instead (see below).
 2. **`gpu_scheduler._unload_image_gen(hard: bool = False)`** — the scheduler's existing eviction helper gained the `hard` param; it POSTs `{"hard": true}` when set. A hard call's HTTP response commonly reads as a connection error (the process exits before uvicorn can flush the response) — that's the reclaim _working_, not a failure; logged at debug, distinct from the "server likely offline" case.
 3. **`services/jobs/dispatch_media_pipeline.py::_attempt_vram_reclaim`** — when the gate's pre-dispatch probe is unhealthy **specifically because `vram_insufficient=True`** (never for a wan/image-gen/DNS outage — restarting image-gen mid-outage is pointless), the job: evicts Ollama (`gpu._unload_ollama_models()`, ~0.3 GB) → hard-unloads image-gen (~7 GB) → soft-unloads chatterbox → hard-unloads wan → sleeps `media_render_reclaim_settle_seconds` (default `8`, lets the freed VRAM show up in the next Prometheus scrape) → re-probes the gate **once**. A healthy re-probe lets the cycle dispatch immediately; still-unhealthy falls through to the pre-existing defer path unchanged. Bounded to one reclaim attempt per cycle — never a retry loop.
 
@@ -86,7 +86,34 @@ It also explains the `vram_reclaim_ineffective` findings. wan peaks at **25.4 Gi
 
 Fixed by mirroring wan's contract exactly — floor-gated `os._exit(0)` behind `{"hard": true}` (`STABLE_AUDIO_HARD_UNLOAD_MIN_RESERVED_MB`, default 512), the in-flight decline from #992 so the reclaim can never kill a render it is trying to make room for, a self-driven hard exit on the idle path, and `vram_reserved_mb` + `inflight` on `/health` so the next squat is one curl away instead of an nvidia-smi PID hunt.
 
+### One ladder, and the other direction (2026-08-25)
+
+The #999 lesson generalized: a rung missing from "the ladder" is invisible precisely when it matters, and by 2026-08 there were about to be **two** hand-maintained lever lists (`_attempt_vram_reclaim` plus a new LLM-side caller). The lever list therefore moved to **`GPUScheduler.reclaim_render_vram(include_ollama=...)`** — ollama → image-gen(hard) → chatterbox → wan(hard) → stable-audio(hard) → comfyui(hard) — and every caller (`_attempt_vram_reclaim`, `prepare_mode('ollama'/'idle')`, the cold-load guard below) runs that one method. New GPU sidecars get their rung there, once.
+
+The same day supplied the reverse-direction incident the ladder had never covered: the hourly topic harvest requested `structured_extraction_model` (`gemma-4-31B-it-qat:latest`, ~18 GB) from the primary Ollama, which cold-loaded it onto the render GPU while **ComfyUI idle-squatted 7.4 GB** between renders. The fit failed — `CUDA error: out of memory`, a llama-server segfault, a CPU-projector retry — and the OOM storm took down Chrome and Claude Desktop, whose GPU processes render on the same card. Media renders had always evicted Ollama first (`ollama_unload`); nothing evicted media before a big Ollama load.
+
+**The cold-load guard** (`services/llm_providers/coldload_guard.py`) closes that: before `LiteLLMProvider.complete()`/`stream()` dispatches to a local Ollama-prefixed model, it checks `/api/ps` (resident → no-op, the steady-state cost is one ~2 ms local GET) and `/api/tags` (below `coldload_reclaim_min_gb`, default 8 → no-op), and only for a big non-resident model runs `reclaim_render_vram(include_ollama=False)`. Every rung declines mid-render and no-ops when its sidecar is absent, so the guard is safe on every install; it never raises and never blocks the LLM call. Tunables live on the `plugin.llm_provider.litellm` config row: `coldload_reclaim_enabled` / `coldload_reclaim_min_gb`.
+
 > **Measured, not computed.** CPU offload was evaluated as an alternative (`enable_model_cpu_offload`): it does work now that the old ~23 GB WSL RAM ceiling is gone, cutting wan's peak to **15.5 GiB** — but at **324.8s vs 144.1s**, a 2.25× penalty. Reclaiming the ghost buys more headroom for free, so offload stays unused. Keep it in mind only for a card that genuinely cannot be cleared.
+
+### The ghost's host-RAM twin (2026-08-26, `brain/comfyui_ram_watch.py`)
+
+The #999 lesson has a second axis. On 2026-08-26 the ComfyUI sidecar's main python had accumulated a **28.6 GB host-memory footprint (13.9 GB RSS + 14.8 GB swap)** across renders, filling the box's 47 GB swap. Every lever on the ladder was useless against it by construction: `_unload_comfyui`'s `POST /free` drops the model objects and empties the CUDA allocator — that returns **VRAM** — but the process's own heap and its swapped-out pages belong to the same "only a process exit returns it" class as the VRAM ghost. A queue-idle `docker restart poindexter-comfyui` returned ~30 GB instantly, and the sidecar lazy-reloads weights on the next render, so an idle recycle costs one cold load and nothing else.
+
+The automated lever is a **brain-daemon probe**, not a worker job, because the worker container has no docker API access — the brain runs with the docker socket for exactly this class of self-heal (same home as the Postiz queue-wedge restart, whose shape it mirrors). Each 5-minute cycle, `run_comfyui_ram_watch_probe`:
+
+1. no-ops when `GET {video_comfyui_server_url}/queue` is unreachable — the profile-gated sidecar simply isn't up on most installs, and a hung-but-running sidecar is deliberately out of scope (a queue you cannot read is a queue you cannot prove idle);
+2. no-ops when anything is in `queue_running`/`queue_pending` (the poindexter#3094 posture, same as the `/free` rung: a running renderer must never be bounced by a reclaim lever);
+3. reads PID 1's `VmRSS` + `VmSwap` via `docker exec … cat /proc/1/status` — PID 1 **is** the accumulator, since the compose service runs an exec-form `command: ["python", "main.py", …]`;
+4. above the watermark, **re-checks `/queue` immediately before acting** (a render enqueued between qualify and restart defers the recycle — an unknown queue counts as busy), then `docker restart`s the container.
+
+Every recycle emits a `comfyui_ram_recycled` finding (`info` — Findings-board visibility, never pages); a failed restart emits `comfyui_ram_recycle_failed` at `warn` so a broken lever routes per the `findings.<kind>` policy instead of failing silent. The cooldown exists for one reason: a watermark set below the sidecar's healthy working set must degrade into an hourly bounce, not a bounce per 5-minute brain cycle.
+
+| Key                                    | Default | Meaning                                                                                                                    |
+| -------------------------------------- | ------- | -------------------------------------------------------------------------------------------------------------------------- |
+| `comfyui_ram_recycle_enabled`          | `true`  | Master switch for the brain-side recycle probe.                                                                            |
+| `comfyui_ram_recycle_watermark_gb`     | `20`    | PID-1 RSS+swap (GB) above which a verified-idle sidecar is restarted. Generous: only cross-render accumulation crosses it. |
+| `comfyui_ram_recycle_cooldown_minutes` | `60`    | Minimum gap between recycles (restart-loop protection). `0` disables the cooldown.                                         |
 
 ### Two-phase render order (poindexter#966, 2026-08-01)
 
@@ -182,5 +209,5 @@ The ~8.6 GB `vmwp`/`vmmemWSL` retention only returns to the host on `wsl --shutd
 
 ## What this does and doesn't do
 
-- **Does:** guarantee a video render never oversubscribes the display GPU → **no more desktop freezes.** Actively reclaims the ~7 GB image-gen slice before giving up on a cycle. Bounds the outage un-claim so a piece that fails on its own footprint stops re-rendering instead of looping on the 5-minute cron.
+- **Does:** guarantee a video render never oversubscribes the display GPU → **no more desktop freezes.** Actively reclaims the ~7 GB image-gen slice before giving up on a cycle. Bounds the outage un-claim so a piece that fails on its own footprint stops re-rendering instead of looping on the 5-minute cron. Recycles the ComfyUI sidecar's **host-RAM** footprint too (PID-1 RSS+swap watermark, queue-idle verified twice) via the brain-side `comfyui_ram_watch` probe — the #999 class's second axis.
 - **Doesn't (yet):** touch the ~8.6 GB WSL2 retention — that needs the idle-only host reset, which is built but not yet enabled on this machine (supervised activation pending).

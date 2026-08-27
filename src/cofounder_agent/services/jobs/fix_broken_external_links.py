@@ -31,6 +31,7 @@ import httpx
 
 from plugins.job import JobResult
 from utils.crawler_ua import build_crawler_ua
+from utils.exception_format import describe_exception
 from utils.findings import emit_finding
 
 logger = logging.getLogger(__name__)
@@ -100,8 +101,8 @@ class FixBrokenExternalLinksJob:
                     sample_size,
                 )
         except Exception as e:
-            logger.exception("FixBrokenExternalLinksJob: fetch failed: %s", e)
-            return JobResult(ok=False, detail=f"fetch failed: {e}", changes_made=0)
+            logger.exception("FixBrokenExternalLinksJob: fetch failed: %s", describe_exception(e))
+            return JobResult(ok=False, detail=f"fetch failed: {describe_exception(e)}", changes_made=0)
 
         if not rows:
             return JobResult(
@@ -158,7 +159,7 @@ class FixBrokenExternalLinksJob:
                     except Exception as e:
                         logger.warning(
                             "FixBrokenExternalLinksJob: update failed for %s: %s",
-                            row.get("id"), e,
+                            row.get("id"), describe_exception(e),
                         )
 
         if posts_fixed and file_issue:

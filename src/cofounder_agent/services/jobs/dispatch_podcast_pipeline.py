@@ -22,6 +22,7 @@ import logging
 from typing import Any
 
 from plugins.job import JobResult
+from utils.exception_format import describe_exception
 from utils.findings import emit_finding
 
 logger = logging.getLogger(__name__)
@@ -117,8 +118,8 @@ class DispatchPodcastPipelineJob:
         try:
             rows = await pool.fetch(_ELIGIBLE_SQL, limit)
         except Exception as exc:  # noqa: BLE001 — a query failure must not crash the scheduler
-            logger.warning("[DISPATCH_PODCAST] eligible-task query failed: %s", exc)
-            return JobResult(ok=False, detail=f"query failed: {exc}", changes_made=0)
+            logger.warning("[DISPATCH_PODCAST] eligible-task query failed: %s", describe_exception(exc))
+            return JobResult(ok=False, detail=f"query failed: {describe_exception(exc)}", changes_made=0)
 
         dispatched = 0
         for row in rows or []:
@@ -126,7 +127,7 @@ class DispatchPodcastPipelineJob:
             try:
                 claim = await pool.execute(_CLAIM_SQL, task_id)
             except Exception as exc:  # noqa: BLE001
-                logger.warning("[DISPATCH_PODCAST] claim failed for %s: %s", task_id, exc)
+                logger.warning("[DISPATCH_PODCAST] claim failed for %s: %s", task_id, describe_exception(exc))
                 continue
             if not str(claim).strip().endswith(" 1"):
                 continue
@@ -136,14 +137,14 @@ class DispatchPodcastPipelineJob:
                 dispatched += 1
                 logger.info("[DISPATCH_PODCAST] podcast_pipeline dispatched for task %s", task_id)
             except Exception as exc:  # noqa: BLE001 — one failure must not halt the job
-                logger.warning("[DISPATCH_PODCAST] podcast_pipeline run failed for %s: %s", task_id, exc)
+                logger.warning("[DISPATCH_PODCAST] podcast_pipeline run failed for %s: %s", task_id, describe_exception(exc))
                 emit_finding(
                     source="dispatch_podcast_pipeline",
                     kind="podcast_dispatch_failed",
                     title=f"podcast_pipeline run failed for task {task_id}",
                     body=(
                         f"The Stage-3 podcast_pipeline run raised for task {task_id}: "
-                        f"{exc}. The piece is marked dispatched; the "
+                        f"{describe_exception(exc)}. The piece is marked dispatched; the "
                         "media_reconciliation watchdog re-dispatches."
                     ),
                     severity="warn",

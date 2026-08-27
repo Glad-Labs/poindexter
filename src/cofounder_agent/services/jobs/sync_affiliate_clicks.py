@@ -31,6 +31,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from plugins.job import JobResult
+from utils.exception_format import describe_exception
 from utils.findings import emit_finding
 
 logger = logging.getLogger(__name__)
@@ -175,8 +176,8 @@ class SyncAffiliateClicksJob:
         try:
             api_token = (await sc.get_secret("cloudflare_analytics_api_token", "")).strip()
         except Exception as e:
-            logger.warning("[SYNC_AFFILIATE] get_secret failed: %s", e)
-            return JobResult(ok=False, detail=f"get_secret failed: {e}", changes_made=0)
+            logger.warning("[SYNC_AFFILIATE] get_secret failed: %s", describe_exception(e))
+            return JobResult(ok=False, detail=f"get_secret failed: {describe_exception(e)}", changes_made=0)
         if not api_token:
             # Opt-in feature: a missing token on a fresh install is benign (no
             # /go links exist → no clicks). Skip quietly — do NOT fail loud or
@@ -204,8 +205,8 @@ class SyncAffiliateClicksJob:
                     "SELECT value FROM app_settings WHERE key = $1", _WATERMARK_KEY
                 )
         except Exception as e:
-            logger.warning("[SYNC_AFFILIATE] watermark read failed: %s", e)
-            return JobResult(ok=False, detail=f"watermark read failed: {e}", changes_made=0)
+            logger.warning("[SYNC_AFFILIATE] watermark read failed: %s", describe_exception(e))
+            return JobResult(ok=False, detail=f"watermark read failed: {describe_exception(e)}", changes_made=0)
 
         last = (row["value"] if row and row["value"] else "").strip()
         since: datetime | None = None
@@ -257,7 +258,7 @@ class SyncAffiliateClicksJob:
                 logger.warning(
                     "[SYNC_AFFILIATE] transient network failure after %d "
                     "connect retries — deferring to next cycle: %s",
-                    transient_retries, e,
+                    transient_retries, describe_exception(e),
                 )
                 emit_finding(
                     source="sync_affiliate_clicks",
@@ -266,7 +267,7 @@ class SyncAffiliateClicksJob:
                     title="Cloudflare API unreachable (transient network fault)",
                     body=(
                         f"Connect still failing after {transient_retries} "
-                        f"retries: {e}. Deferred to the next cycle — the "
+                        f"retries: {describe_exception(e)}. Deferred to the next cycle — the "
                         "click high-water mark is untouched, so no data is "
                         "skipped."
                     ),
@@ -274,11 +275,11 @@ class SyncAffiliateClicksJob:
                 )
                 return JobResult(
                     ok=True,
-                    detail=f"deferred: transient network failure ({e})",
+                    detail=f"deferred: transient network failure ({describe_exception(e)})",
                     changes_made=0,
                 )
-            logger.warning("[SYNC_AFFILIATE] CF SQL API request failed: %s", e)
-            return JobResult(ok=False, detail=f"cf api request failed: {e}", changes_made=0)
+            logger.warning("[SYNC_AFFILIATE] CF SQL API request failed: %s", describe_exception(e))
+            return JobResult(ok=False, detail=f"cf api request failed: {describe_exception(e)}", changes_made=0)
 
         if resp.status_code != 200:
             logger.warning(
@@ -293,8 +294,8 @@ class SyncAffiliateClicksJob:
         try:
             payload = resp.json()
         except Exception as e:
-            logger.warning("[SYNC_AFFILIATE] CF SQL API JSON decode failed: %s", e)
-            return JobResult(ok=False, detail=f"cf api json failed: {e}", changes_made=0)
+            logger.warning("[SYNC_AFFILIATE] CF SQL API JSON decode failed: %s", describe_exception(e))
+            return JobResult(ok=False, detail=f"cf api json failed: {describe_exception(e)}", changes_made=0)
 
         rows = payload.get("data") or []
         if not rows:
@@ -401,8 +402,8 @@ class SyncAffiliateClicksJob:
                 },
             )
         except Exception as e:
-            logger.exception("[SYNC_AFFILIATE] insert pass failed: %s", e)
-            return JobResult(ok=False, detail=str(e), changes_made=0)
+            logger.exception("[SYNC_AFFILIATE] insert pass failed: %s", describe_exception(e))
+            return JobResult(ok=False, detail=describe_exception(e), changes_made=0)
 
     async def _rollup_clicks(self, pool: Any) -> None:
         """Recompute affiliate_links.clicks from affiliate_link_clicks.
@@ -430,7 +431,7 @@ class SyncAffiliateClicksJob:
                     "SELECT 1 FROM affiliate_link_clicks_human h WHERE h.code = a.code)"
                 )
         except Exception as e:  # noqa: BLE001 — rollup is best-effort
-            logger.warning("[SYNC_AFFILIATE] click rollup failed: %s", e)
+            logger.warning("[SYNC_AFFILIATE] click rollup failed: %s", describe_exception(e))
 
     async def _update_high_water_mark(self, pool: Any, value: str) -> None:
         """Persist the new high-water mark. Wrapped so a write hiccup doesn't
@@ -455,7 +456,7 @@ class SyncAffiliateClicksJob:
                 )
         except Exception as e:
             logger.warning(
-                "[SYNC_AFFILIATE] failed to update high-water mark (%s): %s", value, e
+                "[SYNC_AFFILIATE] failed to update high-water mark (%s): %s", value, describe_exception(e)
             )
 
 

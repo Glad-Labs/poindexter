@@ -41,6 +41,7 @@ import logging
 from typing import Any
 
 from plugins.job import JobResult
+from utils.exception_format import describe_exception
 
 logger = logging.getLogger(__name__)
 
@@ -84,10 +85,10 @@ class StaticExportOrphanSweepJob:
                 )
         except Exception as e:  # noqa: BLE001
             logger.exception(
-                "static_export_orphan_sweep: published-slug query failed: %s", e,
+                "static_export_orphan_sweep: published-slug query failed: %s", describe_exception(e),
             )
             return JobResult(
-                ok=False, detail=f"DB query failed: {e}", changes_made=0,
+                ok=False, detail=f"DB query failed: {describe_exception(e)}", changes_made=0,
             )
 
         published = {r["slug"] for r in rows if r["slug"]}
@@ -125,7 +126,7 @@ class StaticExportOrphanSweepJob:
             except Exception as e:  # noqa: BLE001
                 logger.warning(
                     "static_export_orphan_sweep: retire failed for %s: %s",
-                    slug, e,
+                    slug, describe_exception(e),
                 )
 
         detail = f"retired {retired} orphaned post JSON(s)"

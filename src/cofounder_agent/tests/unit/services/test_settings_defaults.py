@@ -563,8 +563,11 @@ class TestGroupingMakesSense:
         # qa_gate_retry_backoff_seconds (poindexter#1012), which sits directly
         # under the qa_gate_timeout_seconds key it complements; 387→397 for
         # the qa_self_claim_* trio (poindexter#1007), seated directly under
-        # the qa_title_coherence_* rail block they mirror.
-        assert span < 397, (
+        # the qa_title_coherence_* rail block they mirror. Bumped 397→406 for
+        # research_require_fetched_source_for_citation, seated directly beside
+        # research_extract_web_content — the setting it gates — inside the
+        # web-research interleave this span already tolerates.
+        assert span < 406, (
             f"qa_ keys span {span} lines in DEFAULTS — likely split across "
             "non-adjacent sections (regression in GROUPS classifier)."
         )
@@ -988,6 +991,7 @@ def test_caption_display_defaults_seeded():
     assert DEFAULTS["media.caption.short_max_cue_words"] == "5"
     assert DEFAULTS["media.caption.long_max_cue_words"] == "14"
     assert DEFAULTS["media.caption.min_cue_seconds"] == "0.6"
+    assert DEFAULTS["media.caption.cue_lead_ms"] == "120"
     assert DEFAULTS[
         "plugin.media_compositor.ffmpeg_local.caption_font_height_pct"
     ] == "4.5"
@@ -1003,6 +1007,7 @@ def test_caption_display_defaults_seeded():
 
     assert METADATA["media.caption.short_max_cue_words"]["value_type"] == "integer"
     assert METADATA["media.caption.min_cue_seconds"]["value_type"] == "float"
+    assert METADATA["media.caption.cue_lead_ms"]["value_type"] == "integer"
     assert METADATA[
         "plugin.media_compositor.ffmpeg_local.caption_font_height_pct"
     ]["value_type"] == "float"
@@ -1011,6 +1016,18 @@ def test_caption_display_defaults_seeded():
     # operator explicitly set them pre-2026-08.
     assert "plugin.media_compositor.ffmpeg_local.caption_font_size" not in DEFAULTS
     assert "plugin.media_compositor.ffmpeg_local.caption_position" not in DEFAULTS
+
+
+def test_video_topic_escalation_defaults_seeded():
+    """Off-topic stock escalation (2026-08-27): a stock shot the vision QA
+    keeps scoring below threshold is re-rendered as an on-theme AI still
+    rather than shipped as unrelated B-roll."""
+    from services.settings_defaults import DEFAULTS, METADATA
+
+    assert DEFAULTS["video_shot_topic_escalation_enabled"] == "true"
+    assert DEFAULTS["video_shot_escalation_styles"] == ""
+    assert METADATA["video_shot_topic_escalation_enabled"]["value_type"] == "boolean"
+    assert METADATA["video_shot_escalation_styles"]["value_type"] == "string"
 
 
 def test_video_endcard_defaults_seeded():
@@ -1027,3 +1044,8 @@ def test_video_endcard_defaults_seeded():
     assert METADATA["video_endcard_max_seconds"]["value_type"] == "float"
     assert METADATA["video_endcard_tagline"]["value_type"] == "string"
     assert METADATA["video_endcard_enabled"]["owner"] == "media_render"
+    # On-theme card (2026-08-26): operator logo path — a worker-container
+    # FILE path (never a repo asset; branding must not reach the public
+    # mirror). '' = no logo.
+    assert DEFAULTS["video_endcard_logo_path"] == ""
+    assert METADATA["video_endcard_logo_path"]["value_type"] == "string"

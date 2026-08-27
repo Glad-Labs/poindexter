@@ -1,6 +1,6 @@
 [project]
 name = "poindexter-backend"
-version = "0.127.0"
+version = "0.128.0"
 description = "Poindexter backend — FastAPI + specialized AI agents. Built by Glad Labs LLC."
 authors = [{ name = "Glad Labs LLC", email = "hello@gladlabs.io" }]
 # SPDX license — Apache-2.0, matching LICENSE / src/LICENSE.md (poindexter#645).
@@ -51,7 +51,7 @@ tzdata = "*"
 
 # Web Framework
 fastapi = ">=0.138.2"
-uvicorn = {version = ">=0.43,<0.49", extras = ["standard"]}
+uvicorn = {version = ">=0.52.4,<0.53", extras = ["standard"]}
 pydantic = {extras = ["email"], version = "^2.12.5"}
 
 # CLI — the `poindexter` operator CLI (poindexter/cli/) is built on click.
@@ -139,7 +139,7 @@ transformers = { version = ">=5.13.0", optional = true }
 # `accelerate` removed — zero imports in tracked code. Was optional ml extra.
 
 # Additional Required Packages
-structlog = "^25"
+structlog = "^26"
 pyjwt = ">=2.12.0,<3.0.0"  # CVE GHSA-752w-5fwx-jx9f fix — pin to safe 2.x series
 # redis removed — redis_enabled=false, in-memory TTL cache is sufficient
 diffusers = { version = ">=0.39.0,<0.40", optional = true }
@@ -163,7 +163,7 @@ feedparser = "^6.0"
 boto3 = "^1.42.84"
 cloudinary = "^1.45"
 playwright = "^1.61"
-mcp = ">=1.28.1"
+mcp = ">=2.0.0,<3"
 pillow = ">=12.2.0"
 apscheduler = "^3.11.3"
 # Apprise — unified push-notification library backing the generic
@@ -302,7 +302,7 @@ llama-index-embeddings-ollama = "^0.9.0"
 # (the real `from sentence_transformers import CrossEncoder` that rag_engine uses),
 # so a version-skew re-lock fails loud at PR time instead of silently degrading
 # rerank -> passthrough at the next worker-image rebuild.
-sentence-transformers = { version = "^5.6", optional = true }
+sentence-transformers = { version = "^6.0", optional = true }
 # Pinned to match the server-side image (``prefecthq/prefect:3.6.29``)
 # below in docker-compose.local.yml. Client/server version drift kills
 # the work-pool poll path silently: the worker prints a "server is older

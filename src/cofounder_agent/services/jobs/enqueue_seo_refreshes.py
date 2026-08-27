@@ -21,6 +21,7 @@ from typing import Any
 
 from plugins.job import JobResult
 from services.tasks_db import TasksDatabase
+from utils.exception_format import describe_exception
 from utils.findings import emit_finding
 
 logger = logging.getLogger(__name__)
@@ -79,10 +80,10 @@ class EnqueueSeoRefreshesJob:
                 )
         except Exception as e:  # noqa: BLE001
             logger.warning(
-                "[enqueue_seo_refreshes] candidate query failed: %s", e, exc_info=True
+                "[enqueue_seo_refreshes] candidate query failed: %s", describe_exception(e), exc_info=True
             )
             return JobResult(
-                ok=False, detail=f"candidate query failed: {type(e).__name__}: {e}"
+                ok=False, detail=f"candidate query failed: {describe_exception(e)}"
             )
 
         tasks_db = TasksDatabase(pool)
@@ -113,7 +114,7 @@ class EnqueueSeoRefreshesJob:
                 )
             except Exception as e:  # noqa: BLE001 — one bad candidate never aborts the run
                 logger.warning(
-                    "[enqueue_seo_refreshes] enqueue failed for %s: %s", r["slug"], e
+                    "[enqueue_seo_refreshes] enqueue failed for %s: %s", r["slug"], describe_exception(e)
                 )
 
         if queued:

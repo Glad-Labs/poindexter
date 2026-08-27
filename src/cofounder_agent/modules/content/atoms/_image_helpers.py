@@ -47,6 +47,7 @@ from typing import Any
 import httpx
 
 from services.image_prompt_sanitizer import clean_image_prompt
+from utils.exception_format import describe_exception
 from utils.findings import emit_finding
 
 logger = logging.getLogger(__name__)
@@ -195,7 +196,8 @@ def _build_inline_prompt_instruction(
             f"Write a Stable Diffusion XL image prompt for a {style} blog "
             f"illustration depicting a concrete, specific scene about: "
             f"{search_query}. Commit to the named art "
-            "style; no people, no faces, no hands, no text. 1 sentence. "
+            "style. People are fine when the subject involves them — "
+            "stylized, never photoreal. No text or lettering. 1 sentence. "
             "Output ONLY the prompt."
         )
 
@@ -363,7 +365,7 @@ async def _record_inline_image_asset(
             title="media_asset_recorder import failed — inline image not recorded",
             body=(
                 "Deferred import of services.media_asset_recorder failed: "
-                f"{exc}. The inline image is not tracked in media_assets "
+                f"{describe_exception(exc)}. The inline image is not tracked in media_assets "
                 "(cleanup / retention / cost-attribution can't see it); the "
                 "rendered-HTML backfill is the fallback."
             ),

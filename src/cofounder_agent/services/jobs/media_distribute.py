@@ -48,9 +48,11 @@ from typing import Any
 from plugins.job import JobResult
 from services.jobs.dispatch_handles import (
     PlatformDispatchResult,
+    claim_media_dispatch,
     persist_platform_handles,
 )
 from services.media_approval_service import record_dispatched, record_pending
+from utils.exception_format import describe_exception
 from utils.findings import emit_finding
 
 logger = logging.getLogger(__name__)
@@ -199,13 +201,13 @@ async def _dispatch_asset(
     try:
         load_all()  # idempotent — ensures publishing_youtube is registered
     except Exception as exc:  # noqa: BLE001
-        logger.warning("[MEDIA_DISTRIBUTE] handler load failed: %s", exc)
+        logger.warning("[MEDIA_DISTRIBUTE] handler load failed: %s", describe_exception(exc))
         return []
 
     try:
         adapters = await pool.fetch(_ADAPTERS_SQL, list(_VIDEO_PLATFORMS))
     except Exception as exc:  # noqa: BLE001
-        logger.warning("[MEDIA_DISTRIBUTE] adapter lookup failed: %s", exc)
+        logger.warning("[MEDIA_DISTRIBUTE] adapter lookup failed: %s", describe_exception(exc))
         return []
     if not adapters:
         logger.debug("[MEDIA_DISTRIBUTE] no enabled video adapters — skipping")
@@ -271,7 +273,7 @@ async def _dispatch_asset(
             )
             logger.warning(
                 "[MEDIA_DISTRIBUTE] %s upload raised for post %s: %s",
-                platform, row["post_id"], exc,
+                platform, row["post_id"], describe_exception(exc),
             )
     return results
 
@@ -346,8 +348,8 @@ class MediaDistributeJob:
         try:
             rows = await pool.fetch(_UNLINKED_SQL, list(_TYPE_TO_MEDIUM.keys()), limit)
         except Exception as exc:  # noqa: BLE001 — a query failure must not crash the scheduler
-            logger.warning("[MEDIA_DISTRIBUTE] unlinked-asset query failed: %s", exc)
-            return JobResult(ok=False, detail=f"query failed: {exc}", changes_made=0)
+            logger.warning("[MEDIA_DISTRIBUTE] unlinked-asset query failed: %s", describe_exception(exc))
+            return JobResult(ok=False, detail=f"query failed: {describe_exception(exc)}", changes_made=0)
 
         linked = 0
         for row in rows or []:
@@ -362,7 +364,7 @@ class MediaDistributeJob:
             except Exception as exc:  # noqa: BLE001
                 logger.warning(
                     "[MEDIA_DISTRIBUTE] post resolve failed for task %s: %s",
-                    task_id, exc,
+                    task_id, describe_exception(exc),
                 )
                 continue
             if not post_id:
@@ -375,7 +377,7 @@ class MediaDistributeJob:
             except Exception as exc:  # noqa: BLE001
                 logger.warning(
                     "[MEDIA_DISTRIBUTE] existing-asset check failed for post %s: %s",
-                    post_id, exc,
+                    post_id, describe_exception(exc),
                 )
                 already = None
             if already:
@@ -392,7 +394,7 @@ class MediaDistributeJob:
                 except Exception as exc:  # noqa: BLE001
                     logger.warning(
                         "[MEDIA_DISTRIBUTE] orphan prune failed for asset %s: %s",
-                        asset_id, exc,
+                        asset_id, describe_exception(exc),
                     )
                 emit_finding(
                     source="media_distribute",
@@ -425,7 +427,7 @@ class MediaDistributeJob:
             except Exception as exc:  # noqa: BLE001 — one asset must not halt the pass
                 logger.warning(
                     "[MEDIA_DISTRIBUTE] link/seed failed for asset %s → post %s: %s",
-                    asset_id, post_id, exc,
+                    asset_id, post_id, describe_exception(exc),
                 )
 
         # --- Dispatch pass: deliver approved, undispatched assets ------------
@@ -442,7 +444,7 @@ class MediaDistributeJob:
                 limit,
             )
         except Exception as exc:  # noqa: BLE001
-            logger.warning("[MEDIA_DISTRIBUTE] approved-undispatched query failed: %s", exc)
+            logger.warning("[MEDIA_DISTRIBUTE] approved-undispatched query failed: %s", describe_exception(exc))
             drows = []
 
         for row in drows or []:
@@ -459,37 +461,51 @@ class MediaDistributeJob:
                 continue
 
             shorts = medium == "video_short"
-            try:
-                results = await _dispatch_asset(pool, sc, dict(row), shorts=shorts)
-            except Exception as exc:  # noqa: BLE001 — one asset must not halt the pass
-                logger.warning(
-                    "[MEDIA_DISTRIBUTE] dispatch raised for post %s (%s): %s",
-                    row["post_id"], medium, exc,
-                )
-                results = []
-            ok = any(r.success for r in results)
+            # Single-flight per (post, medium): claim the row under a cluster-wide
+            # advisory lock + re-check it's still undispatched BEFORE the
+            # irreversible YouTube upload, so two overlapping dispatch passes
+            # (idempotent jobs run max_instances=3, plus the multi-worker future)
+            # can never both upload the same asset → duplicate video (#3370 twin).
+            async with claim_media_dispatch(
+                pool, post_id=row["post_id"], medium=medium,
+            ) as proceed:
+                if not proceed:
+                    # Contended, or already dispatched by a concurrent pass. The
+                    # row stays approved+undispatched (unless the other pass
+                    # stamped it) so a later cycle re-attempts if needed.
+                    continue
 
-            # Stamp the dispatch + capture each platform's external id/url in one
-            # transaction (the id/url used to be discarded — the bug). asset_id /
-            # task_id come off the approved-undispatched row.
-            try:
-                await _persist_dispatch_result(
-                    pool,
-                    post_id=row["post_id"],
-                    medium=medium,
-                    asset_id=row.get("asset_id"),
-                    task_id=row.get("task_id"),
-                    results=results,
-                )
-            except Exception as exc:  # noqa: BLE001
-                logger.warning(
-                    "[MEDIA_DISTRIBUTE] record dispatch outcome failed for post %s (%s): %s",
-                    row["post_id"], medium, exc,
-                )
-            if ok:
-                dispatched += 1
-                if medium == "video":
-                    rss_dispatched += 1
+                try:
+                    results = await _dispatch_asset(pool, sc, dict(row), shorts=shorts)
+                except Exception as exc:  # noqa: BLE001 — one asset must not halt the pass
+                    logger.warning(
+                        "[MEDIA_DISTRIBUTE] dispatch raised for post %s (%s): %s",
+                        row["post_id"], medium, describe_exception(exc),
+                    )
+                    results = []
+                ok = any(r.success for r in results)
+
+                # Stamp the dispatch + capture each platform's external id/url in
+                # one transaction (the id/url used to be discarded — the bug).
+                # asset_id / task_id come off the approved-undispatched row.
+                try:
+                    await _persist_dispatch_result(
+                        pool,
+                        post_id=row["post_id"],
+                        medium=medium,
+                        asset_id=row.get("asset_id"),
+                        task_id=row.get("task_id"),
+                        results=results,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(
+                        "[MEDIA_DISTRIBUTE] record dispatch outcome failed for post %s (%s): %s",
+                        row["post_id"], medium, describe_exception(exc),
+                    )
+                if ok:
+                    dispatched += 1
+                    if medium == "video":
+                        rss_dispatched += 1
 
         # Refresh the public video RSS feed once per cycle when this pass put a
         # new long-form episode behind it. Podcast's twin lane has always done

@@ -55,6 +55,7 @@ import logging
 from typing import Any
 
 from plugins.job import JobResult
+from utils.exception_format import describe_exception
 from utils.findings import emit_finding
 
 logger = logging.getLogger(__name__)
@@ -162,9 +163,9 @@ class CrosspostToDevtoJob:
         try:
             api_key = await svc._get_api_key()
         except Exception as e:
-            logger.exception("CrosspostToDevtoJob: api key lookup failed: %s", e)
+            logger.exception("CrosspostToDevtoJob: api key lookup failed: %s", describe_exception(e))
             return JobResult(
-                ok=False, detail=f"api key lookup failed: {e}", changes_made=0,
+                ok=False, detail=f"api key lookup failed: {describe_exception(e)}", changes_made=0,
             )
 
         if not api_key:
@@ -201,13 +202,13 @@ class CrosspostToDevtoJob:
                 title="devto_syndicate_min_quality is not a number — syndication paused",
                 body=(
                     f"Value {(sc.get('devto_syndicate_min_quality') if sc else None)!r} "
-                    f"is unparseable ({e}); no posts syndicated this tick. Fix the "
+                    f"is unparseable ({describe_exception(e)}); no posts syndicated this tick. Fix the "
                     "app_settings value to resume Dev.to syndication."
                 ),
                 dedup_key="devto_min_quality_unparseable",
             )
             return JobResult(
-                ok=True, detail=f"min_quality unparseable: {e}", changes_made=0,
+                ok=True, detail=f"min_quality unparseable: {describe_exception(e)}", changes_made=0,
             )
 
         try:
@@ -224,8 +225,8 @@ class CrosspostToDevtoJob:
                     ) or 0
                 )
         except Exception as e:
-            logger.exception("CrosspostToDevtoJob: candidate fetch failed: %s", e)
-            return JobResult(ok=False, detail=f"fetch failed: {e}", changes_made=0)
+            logger.exception("CrosspostToDevtoJob: candidate fetch failed: %s", describe_exception(e))
+            return JobResult(ok=False, detail=f"fetch failed: {describe_exception(e)}", changes_made=0)
 
         skipped = max(0, gate_universe - gate_eligible)
         gate_metrics = {

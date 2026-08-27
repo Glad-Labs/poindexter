@@ -265,6 +265,22 @@ DEFAULTS: dict[str, str] = {
     'postiz_queue_watch_max_retries': '2',
     'postiz_queue_watch_retry_delay_seconds': '180',
 
+    # ComfyUI host-RAM recycle watch (brain/comfyui_ram_watch.py) — the render
+    # sidecar's main python accumulates RSS+swap across renders (28.6 GB
+    # observed 2026-08-26, filling the box's swap; the host-RAM twin of the
+    # #999 VRAM ghost — POST /free returns VRAM, only a process exit returns
+    # the RAM). The brain `docker restart`s poindexter-comfyui when PID 1's
+    # RSS+swap crosses the watermark AND /queue is verifiably idle,
+    # re-checked immediately before the restart (poindexter#3094 posture:
+    # never while a render is running or pending). Weights lazy-reload on
+    # the next render, so a queue-idle recycle costs one cold load. The
+    # cooldown bounds restart frequency if the watermark is set below the
+    # sidecar's healthy working set. Inert while the opt-in
+    # `--profile comfyui` sidecar isn't running.
+    'comfyui_ram_recycle_enabled': 'true',
+    'comfyui_ram_recycle_watermark_gb': '20',
+    'comfyui_ram_recycle_cooldown_minutes': '60',
+
     # ----- Cost / billing -----
     'daily_spend_limit_usd': '2.0',
     'monthly_spend_limit_usd': '100.0',
@@ -436,6 +452,28 @@ DEFAULTS: dict[str, str] = {
     'video_shot_qa_enabled': 'true',
     'video_shot_qa_threshold': '60',
     'video_shot_qa_max_retries': '2',
+    # Topic escalation (2026-08-27): a STOCK shot still below
+    # video_shot_qa_threshold after its in-family retries is re-rendered as a
+    # stylized AI still built from the shot's INTENT — the stock query is what
+    # matched unrelated footage, so re-querying it ranks differently but stays
+    # off-topic. Keep-best (the AI candidate must score higher) and never for
+    # human-subject shots (real footage is the only sanctioned home for
+    # people). 'false' restores the pre-fix behaviour: ship the off-topic
+    # stock frame with a shot_quality_fallback finding.
+    'video_shot_topic_escalation_enabled': 'true',
+    # May a human-subject shot be AI-rendered? Was a hard no — the ban dates
+    # to an era when diffusion models produced melted faces and six-fingered
+    # hands, making AI people the loudest slop tell. Re-tested 2026-08-27
+    # against the current image model (Z-Image-Turbo) in the house STYLIZED
+    # styles: clean faces, correct hands, on-palette. The constraint that
+    # still earns its keep is STYLE (never photoreal humans), enforced in the
+    # prompt packs. 'false' restores real-footage-only for people.
+    'video_ai_human_subjects_enabled': 'true',
+    # Style-modifier pool for escalated shots (CSV). '' = the full built-in
+    # rotation (flat vector illustration / cinematic illustration / isometric
+    # 3d / line art / cyberpunk neon / glassmorphism / low poly / …), rotated
+    # by shot index so multiple escalations in one video don't all match.
+    'video_shot_escalation_styles': '',
     # A "pexels" shot tries a real Pexels VIDEO clip before the still-photo
     # fallback (shot_list_renderer._render_pexels_video / _render_pexels_image)
     # — the director prompt has always described this source as real footage.
@@ -594,6 +632,15 @@ DEFAULTS: dict[str, str] = {
     # domain is the somewhere. Set explicitly to override or to ' ' (a
     # single space trims to empty per-render) for a wordmark-only card.
     'video_endcard_tagline': '',
+    # Operator logo image composited above the wordmark on the on-theme
+    # end-card (brand_endcard.py). A WORKER-container path — the durable
+    # media dir is the natural home (e.g.
+    # /home/appuser/.poindexter/branding/logo.png). Deliberately a file
+    # path, not a repo asset: operator branding must never reach the public
+    # mirror. RGB logos on a white background are auto-keyed (corner
+    # flood-fill — interior white details survive). '' = no logo; the card
+    # renders its typographic lockup alone.
+    'video_endcard_logo_path': '',
     # Real-source ratio ship gate (2026-07-15). The fraction of a video's shots
     # that must come from a REAL source — primary/holdover render or a
     # cross-family Pexels substitute — vs. rung-3 branded-card fill:
@@ -1343,7 +1390,16 @@ DEFAULTS: dict[str, str] = {
     # research_web_content_chars_per_source caps how much of each source's
     # extracted text is injected into the generation prompt (token budget;
     # 600 ≈ one substantial paragraph × up-to-5 sources).
+    # research_require_fetched_source_for_citation drops web results whose page
+    # could NOT be fetched (content="") from the "cite if relevant" corpus. A
+    # search hit we could not read is a source we cannot ground against, and
+    # offering it to the writer anyway is how a stale index becomes a dead
+    # citation: DuckDuckGo returned a deleted GitHub repo on 2026-08-27, the
+    # writer cited it, and qa.citations hard-vetoed the draft at 50% dead. Only
+    # consulted when research_extract_web_content is true — the snippet-only
+    # search_simple path has no content for ANY result by design.
     'research_extract_web_content': 'true',
+    'research_require_fetched_source_for_citation': 'true',
     'research_web_content_chars_per_source': '600',
 
     # ----- Quality assurance pipeline -----
@@ -2501,6 +2557,11 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     # segment's chunk count rather than emit a cue shorter than this
     # (sub-second flashing text is worse than an over-full cue).
     'media.caption.min_cue_seconds': '0.6',
+    # How far a cue's on-screen start LEADS its first word's speech onset
+    # (word-timestamp retiming path, 2026-08-26 — interpolated cue windows
+    # lagged the voice). Conventional subtitling leads by ~100-200ms; text
+    # appearing exactly at word onset still reads late. 0 disables the lead.
+    'media.caption.cue_lead_ms': '120',
     # Caption burn styling (FFmpegLocalCompositor). Glyph height as a PERCENT
     # of frame height — resolution-independent: 4.5 ⇒ ≈86px lines on a
     # 1080×1920 short, ≈49px on 16:9 1080p. (ffmpeg's subtitles filter
@@ -2804,6 +2865,14 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     'findings.pro_delivery_error.fallback': 'discord',
     'findings.pro_delivery_error.cooldown_minutes': '120',
     'findings.pro_delivery_error.min_severity': 'warn',
+    # A social promo whose Postiz enqueue was accepted but whose platform
+    # publish failed (SyncPostizDeliveryStateJob demotion). Routine-ops →
+    # Discord per feedback_telegram_vs_discord; cooldown 6h since a broken
+    # platform (e.g. X credits depleted) fails every fire until fixed.
+    'findings.social_post_delivery_failed.delivery': 'discord',
+    'findings.social_post_delivery_failed.fallback': 'log_only',
+    'findings.social_post_delivery_failed.cooldown_minutes': '360',
+    'findings.social_post_delivery_failed.min_severity': 'warn',
     'findings.topic_gap.delivery': 'discord',
     'findings.topic_gap.fallback': 'log_only',
     'findings.topic_gap.cooldown_minutes': '1440',
@@ -3789,6 +3858,17 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     # key can see counts as Pro.
     'pro_delivery_ls_store_id': '',
     'pro_delivery_ls_product_id': '',
+    # Webhook-relay lookup (optional — infrastructure/cloudflare/
+    # ls-webhook-relay). Lemon Squeezy only exposes checkout custom_data
+    # (the buyer's GitHub username) in webhook payloads, never via its REST
+    # API, so FULL-auto delivery needs the relay Worker parked in front of
+    # the webhooks. This URL — recorded automatically by `pro relay
+    # register` — is the relay's ONLY setting and its enable switch: the
+    # sync reads mappings back through the Worker's /lookup endpoint,
+    # authenticated with the shared lemon_squeezy_webhook_secret, so no
+    # extra credential exists. Unset = relay off, delivery degrades to the
+    # manual `pro link` finding (a designed state, fine at founding scale).
+    'pro_delivery_relay_url': '',
     # X exposes a "made with AI" disclosure flag on each post. Glad Labs
     # content is AI-authored, so this defaults true; a future operator can
     # set it false per their content policy or jurisdiction.
@@ -3844,6 +3924,57 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     # Max drafts one due-sweep fires. Bounds the Postiz call burst when a
     # backlog drains (e.g. after the worker was down through several slots).
     'social_schedule_fire_batch_size': '10',
+
+    # ----- Seed-gap audit, 2026-08-26 -----
+    # These keys were read in code (so tunable in principle) but seeded
+    # NOWHERE — the `_sc = site_config` local-alias convention was invisible
+    # to scripts/extract_settings_defaults.py, so their reads never reached
+    # this registry, the DB never got a row, and no operator surface (CLI
+    # settings list, console, zero-reader probe) could show they exist.
+    # Every value below is the exact inline code default at its read site,
+    # so seeding is behavior-neutral by construction; the row's existence is
+    # what changes (discoverable + tunable without reading source).
+    # Platform prose limits _polish_social_copy trims to (social_poster.py).
+    'social_twitter_char_limit': '280',
+    'social_linkedin_char_limit': '700',
+    # LLM token budget for one social-promo generation call.
+    'social_poster_max_tokens': '300',
+    # Consecutive self-inflicted un-claims before a media piece stops getting
+    # free retries (dispatch_media_pipeline.py, poindexter#995).
+    'media_pipeline_unclaim_max': '3',
+    # Podcast assembly toggles + CDN cache-buster version segment.
+    'podcast_include_intro': 'true',
+    'podcast_include_outro': 'true',
+    'podcast_video_narration_sibling_enabled': 'true',
+    'podcast_cdn_version': 'v2',
+    # Pexels search-query build (image_service/pexels provider).
+    'image_search_query_max_tokens': '30',
+    'image_search_query_temperature': '0.4',
+    'image_search_query_timeout_seconds': '20',
+    'image_ollama_client_timeout_seconds': '30',
+    # GPU-registry label for the image-gen slot (NOT an LLM model name).
+    'image_generation_model': 'image_gen',
+    # Writer length window + retry budget (ai_content_generator.py).
+    'content_gen_min_word_ratio': '0.9',
+    'content_gen_max_word_ratio': '1.1',
+    'content_gen_max_refinement_attempts': '3',
+    # content_validator thresholds (warnings per rule group).
+    'banned_transition_opener_threshold': '2',
+    'buzzword_density_threshold': '2',
+    'content_validator_named_source_promote_enabled': 'false',
+    # url_scraper / crawler identity + SSRF posture.
+    'scraper_bot_name': 'PoindexterBot/1.0',
+    'arxiv_base_url': 'https://arxiv.org',
+    'url_scraper_allow_internal_ips': 'false',
+    # DB query-monitoring decorators (decorators.py).
+    'enable_query_monitoring': 'true',
+    'log_all_queries': 'false',
+    'slow_query_threshold_ms': '100',
+    # Misc operational windows/toggles.
+    'operational_metrics_window_hours': '24',
+    'worker_hang_dump_seconds': '300',
+    'sentry_debug_logging': 'false',
+    'oauth_dcr_enabled': 'false',
 
 }
 
@@ -3906,6 +4037,9 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'video_shot_qa_enabled': {'owner': 'video', 'value_type': 'boolean'},
     'video_shot_qa_threshold': {'owner': 'video', 'value_type': 'integer'},
     'video_shot_qa_max_retries': {'owner': 'video', 'value_type': 'integer'},
+    'video_shot_topic_escalation_enabled': {'owner': 'video', 'value_type': 'boolean'},
+    'video_ai_human_subjects_enabled': {'owner': 'video', 'value_type': 'boolean'},
+    'video_shot_escalation_styles': {'owner': 'video', 'value_type': 'string'},
     'video_pexels_video_enabled': {'owner': 'video', 'value_type': 'boolean'},
     'generative_video_model': {'owner': 'video', 'value_type': 'model'},
     'video_hero_shots_max': {'owner': 'video', 'value_type': 'integer'},
@@ -3939,6 +4073,7 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'video_endcard_min_seconds': {'owner': 'media_render', 'value_type': 'float'},
     'video_endcard_max_seconds': {'owner': 'media_render', 'value_type': 'float'},
     'video_endcard_tagline': {'owner': 'media_render', 'value_type': 'string'},
+    'video_endcard_logo_path': {'owner': 'media_render', 'value_type': 'string'},
     'video_render_min_real_source_ratio': {'owner': 'media_render', 'value_type': 'float'},
     'video_narration_fit_enabled': {'owner': 'media_render', 'value_type': 'boolean'},
     'video_short_max_shot_seconds': {'owner': 'media_render', 'value_type': 'float'},
@@ -4556,6 +4691,7 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'media.caption.short_max_cue_words': {'owner': 'media_transcribe_narration', 'value_type': 'integer'},
     'media.caption.long_max_cue_words': {'owner': 'media_transcribe_narration', 'value_type': 'integer'},
     'media.caption.min_cue_seconds': {'owner': 'media_transcribe_narration', 'value_type': 'float'},
+    'media.caption.cue_lead_ms': {'owner': 'media_transcribe_narration', 'value_type': 'integer'},
     'plugin.media_compositor.ffmpeg_local.caption_font_height_pct': {
         'owner': 'media_compositors', 'value_type': 'float',
     },
@@ -4732,6 +4868,7 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'pro_delivery_github_repo': {'owner': 'sync_pro_subscriptions'},
     'pro_delivery_ls_product_id': {'owner': 'sync_pro_subscriptions'},
     'pro_delivery_ls_store_id': {'owner': 'sync_pro_subscriptions'},
+    'pro_delivery_relay_url': {'owner': 'sync_pro_subscriptions'},
     'publish_quiet_hours': {'owner': 'scheduling_service'},
     'pyroscope_server_url': {'value_type': 'url'},
     'qa_accuracy_bad_link_max_penalty': {'owner': 'quality_scorers', 'value_type': 'float'},
@@ -4822,6 +4959,7 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'rate_limit_triage_per_ip': {'owner': 'triage_routes', 'value_type': 'string'},
     'rate_limit_video_generate_per_ip': {'value_type': 'string'},
     'research_extract_web_content': {'owner': 'research_service', 'value_type': 'boolean'},
+    'research_require_fetched_source_for_citation': {'owner': 'research_service', 'value_type': 'boolean'},
     'research_web_content_chars_per_source': {'owner': 'research_service', 'value_type': 'integer'},
     'router_feedback_alpha': {'owner': 'router_outcome_feedback', 'value_type': 'float'},
     'scheduled_publisher_poll_seconds': {'owner': 'scheduled_publisher', 'value_type': 'integer'},
@@ -4966,6 +5104,37 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'writer_self_review_model': {'owner': 'self_review', 'value_type': 'model'},
     'youtube_attribution_enabled': {'owner': 'content_reconcile_citations', 'value_type': 'boolean'},
     'youtube_oembed_timeout_seconds': {'owner': 'content_reconcile_citations', 'value_type': 'integer'},
+
+    # ----- Seed-gap audit, 2026-08-26 (see the matching DEFAULTS section) -----
+    'social_twitter_char_limit': {'owner': 'social_poster', 'value_type': 'integer'},
+    'social_linkedin_char_limit': {'owner': 'social_poster', 'value_type': 'integer'},
+    'social_poster_max_tokens': {'owner': 'social_poster', 'value_type': 'integer'},
+    'media_pipeline_unclaim_max': {'owner': 'dispatch_media_pipeline', 'value_type': 'integer'},
+    'podcast_include_intro': {'owner': 'podcast_service', 'value_type': 'boolean'},
+    'podcast_include_outro': {'owner': 'podcast_service', 'value_type': 'boolean'},
+    'podcast_video_narration_sibling_enabled': {'owner': 'podcast_service', 'value_type': 'boolean'},
+    'podcast_cdn_version': {'owner': 'podcast_distribute', 'value_type': 'string'},
+    'image_search_query_max_tokens': {'owner': 'image_service', 'value_type': 'integer'},
+    'image_search_query_temperature': {'owner': 'image_service', 'value_type': 'float'},
+    'image_search_query_timeout_seconds': {'owner': 'image_service', 'value_type': 'integer'},
+    'image_ollama_client_timeout_seconds': {'owner': 'image_service', 'value_type': 'integer'},
+    'image_generation_model': {'owner': 'image_service', 'value_type': 'string'},
+    'content_gen_min_word_ratio': {'owner': 'ai_content_generator', 'value_type': 'float'},
+    'content_gen_max_word_ratio': {'owner': 'ai_content_generator', 'value_type': 'float'},
+    'content_gen_max_refinement_attempts': {'owner': 'ai_content_generator', 'value_type': 'integer'},
+    'banned_transition_opener_threshold': {'owner': 'content_validator', 'value_type': 'integer'},
+    'buzzword_density_threshold': {'owner': 'content_validator', 'value_type': 'integer'},
+    'content_validator_named_source_promote_enabled': {'owner': 'content_validator', 'value_type': 'boolean'},
+    'scraper_bot_name': {'owner': 'url_scraper', 'value_type': 'string'},
+    'arxiv_base_url': {'owner': 'url_scraper', 'value_type': 'url'},
+    'url_scraper_allow_internal_ips': {'owner': 'url_scraper', 'value_type': 'boolean'},
+    'enable_query_monitoring': {'owner': 'query_decorators', 'value_type': 'boolean'},
+    'log_all_queries': {'owner': 'query_decorators', 'value_type': 'boolean'},
+    'slow_query_threshold_ms': {'owner': 'query_decorators', 'value_type': 'integer'},
+    'operational_metrics_window_hours': {'owner': 'metrics_routes', 'value_type': 'integer'},
+    'worker_hang_dump_seconds': {'owner': 'worker_service', 'value_type': 'integer'},
+    'sentry_debug_logging': {'owner': 'sentry_integration', 'value_type': 'boolean'},
+    'oauth_dcr_enabled': {'owner': 'oauth_routes', 'value_type': 'boolean'},
 }
 
 

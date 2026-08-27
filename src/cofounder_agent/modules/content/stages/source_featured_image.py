@@ -72,6 +72,7 @@ from services.image_prompt_sanitizer import (
     clean_image_prompt,
     subject_fallback_prompt,
 )
+from utils.exception_format import describe_exception
 
 logger = logging.getLogger(__name__)
 
@@ -96,6 +97,13 @@ DEFAULT_NEGATIVE = (
     "text, words, letters, watermark, face, person, hands, blurry, "
     "low quality, distorted, ugly, deformed"
 )
+
+
+# Strong references to in-flight style-audit tasks. asyncio holds tasks only
+# weakly; without this set a pending fire-and-forget audit write can be
+# garbage-collected before it runs (RUF006 /
+# https://docs.python.org/3/library/asyncio-task.html#asyncio.create_task).
+_AUDIT_TASKS: set[asyncio.Task] = set()
 
 
 # ---------------------------------------------------------------------------
@@ -138,19 +146,10 @@ DEFAULT_RETRY_BACKOFF_SECONDS = 3.0
 DEFAULT_STAGE_OVERHEAD_SECONDS = 360
 
 
-def describe_exception(exc: BaseException) -> str:
-    """Render an exception as something an operator can act on.
-
-    ``str()`` on the exceptions this stage actually hits is the EMPTY STRING —
-    ``httpx.ReadTimeout``, ``asyncio.TimeoutError`` and friends carry their
-    meaning in the type, not the message. So the long-standing
-    ``"image-gen featured render failed (%s)"`` log rendered as ``failed ()``
-    and the routed finding said the same: a warn-level alert that named no
-    cause, fired for weeks, and told nobody the renders were timing out
-    (poindexter#3229). Always prefer the type name over an empty message.
-    """
-    message = str(exc).strip()
-    return f"{type(exc).__name__}: {message}" if message else type(exc).__name__
+# describe_exception moved to utils.exception_format (2026-08-26 audit): the
+# empty-str(exc) trap it fixes (poindexter#3229) kept recurring outside this
+# stage, so the helper is shared now. Imported above; re-exported here for the
+# existing importers of this module.
 
 
 def _render_timeout_seconds(site_config: Any) -> int:
@@ -444,10 +443,14 @@ class SourceFeaturedImageStage:
                 # The downstream API expects a sync callable. Schedule the
                 # audit_log emit as a fire-and-forget asyncio task so the
                 # render path stays non-blocking.
-                import asyncio
                 updates["image_style"] = s
                 try:
-                    asyncio.create_task(_on_style(s))
+                    task = asyncio.create_task(_on_style(s))
+                    # Strong ref until done: the stage frame may return
+                    # before the audit write lands, and a bare create_task
+                    # is only weakly referenced by the loop (RUF006).
+                    _AUDIT_TASKS.add(task)
+                    task.add_done_callback(_AUDIT_TASKS.discard)
                 except RuntimeError:
                     # silent-ok: no running event loop (tests / bootstrap) — the
                     # style is already recorded in updates[]; only the async
@@ -720,7 +723,7 @@ async def _record_featured_image_asset(
             title="media_asset_recorder import failed — featured image not recorded",
             body=(
                 "Deferred import of services.media_asset_recorder failed: "
-                f"{exc}. The featured image is not tracked in media_assets "
+                f"{describe_exception(exc)}. The featured image is not tracked in media_assets "
                 "(cleanup / retention / cost-attribution can't see it)."
             ),
             dedup_key="media_asset_recorder_unavailable",
@@ -976,7 +979,9 @@ def _resolve_image_prompt(key: str, **kwargs: Any) -> str:
         return (
             f"Write a Stable Diffusion XL image prompt for a {style} illustration "
             f"depicting a concrete, specific scene about: {subject}. {style_tags}. "
-            "Commit to the named art style; no people, no faces, no hands, no text. "
+            "Commit to the named art style. People are fine when the subject "
+            "involves them — stylized, never photoreal, doing something "
+            "concrete. No text or lettering. "
             "1-2 sentences. Output ONLY the prompt."
         )
 
@@ -1148,7 +1153,7 @@ def _load_styles_from_settings(site_config: Any = None) -> list[tuple[str, str]]
             kind="image_styles_setting_malformed",
             title="image_styles setting is not valid JSON — custom styles ignored",
             body=(
-                f"json.loads(image_styles) raised {type(exc).__name__}: {exc}. "
+                f"json.loads(image_styles) raised {describe_exception(exc)}. "
                 "The featured-image rotation falls back to the built-in styles; "
                 "the operator's configured styles are not in effect until the "
                 "app_settings.image_styles JSON is fixed."
@@ -1246,7 +1251,7 @@ async def _load_recent_published_styles(site_config: Any = None) -> list[str]:
             title="Recent-styles read failed — cross-post image-style rotation disabled",
             body=(
                 f"Both the pooled and raw-connect reads of recent published "
-                f"image styles failed ({type(exc).__name__}: {exc}). Rotation "
+                f"image styles failed ({describe_exception(exc)}). Rotation "
                 "falls back to no history, so it cannot avoid repeating a style "
                 "already used on a recent post."
             ),

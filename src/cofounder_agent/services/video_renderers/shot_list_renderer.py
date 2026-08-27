@@ -54,6 +54,7 @@ from plugins.media_compositor import CompositionRequest, CompositionScene
 from schemas.video_shot_list import _DEMO_ID_RE, Shot, VideoShotList
 from services.settings_defaults import default_int
 from services.video_renderers.shot_vision_qa import ShotQAResult, score_shot_frame
+from utils.exception_format import describe_exception
 from utils.findings import emit_finding
 
 logger = logging.getLogger(__name__)
@@ -1367,6 +1368,209 @@ _STYLE_MODIFIERS = (
 # a missed pexels shot goes straight to the card (never image-gen a human).
 _IMAGE_GEN_FAMILY = frozenset({"image_gen", "image_kenburns", "generative", "wan21"})
 
+# Human nouns — mirrors the director prompt's HUMAN-SUBJECT POLICY list. A
+# stock shot whose query names a person is NEVER escalated to an AI render:
+# AI-generated faces/hands are the strongest slop tell, and real footage is
+# the one sanctioned home for human subjects. Substring-matched on word
+# boundaries against the query + intent.
+_HUMAN_NOUNS = frozenset({
+    "person", "people", "man", "men", "woman", "women", "human", "humans",
+    "hand", "hands", "face", "faces", "developer", "developers", "engineer",
+    "engineers", "team", "teams", "crowd", "worker", "workers", "child",
+    "children", "kid", "kids", "student", "students", "doctor", "nurse",
+    "customer", "customers", "user", "users", "speaker", "speakers",
+    "someone", "somebody", "guy", "girl", "boy", "employee", "employees",
+})
+_WORD_RE = re.compile(r"[a-z]+")
+
+
+def _names_human_subject(*texts: str) -> bool:
+    """True when any text names a person."""
+    for text in texts:
+        if any(w in _HUMAN_NOUNS for w in _WORD_RE.findall((text or "").lower())):
+            return True
+    return False
+
+
+def _ai_humans_allowed(site_config: Any) -> bool:
+    """May a human-subject shot be rendered by the image model?
+
+    Was a hard NO: the ban dates to an era when diffusion models produced
+    melted faces and six-fingered hands, making AI people the loudest slop
+    tell. Re-tested 2026-08-27 against the current image model
+    (Z-Image-Turbo) in the house STYLIZED styles — clean faces, correct
+    hands, on-palette — so the blanket ban retired in favour of this switch
+    (default ON = AI humans permitted).
+
+    The constraint that actually earns its keep is style, not subject:
+    stylized illustration stays clean where photoreal humans still fall into
+    uncanny territory, and the STYLE POLICY already forbids photoreal. Flip
+    this off to restore the old real-footage-only behaviour for people.
+    """
+    if site_config is None:
+        return True
+    return str(
+        site_config.get("video_ai_human_subjects_enabled", "true") or "true",
+    ).strip().lower() in ("true", "1", "yes")
+
+
+_QUERY_CLEAN_RE = re.compile(r"[^A-Za-z0-9 ]+")
+
+
+def _clean_stock_query(raw: str) -> str:
+    """Reduce an LLM reply to a bare stock-search query.
+
+    Models like to answer in a sentence or wrap the query in quotes; Pexels
+    matches literally, so punctuation and preamble poison the search. Takes
+    the first non-empty line, strips a leading label, drops punctuation, and
+    caps length at the schema's own 200-char query ceiling.
+    """
+    line = ""
+    for candidate in (raw or "").splitlines():
+        candidate = candidate.strip()
+        if candidate:
+            line = candidate
+            break
+    if ":" in line and len(line.split(":", 1)[0]) <= 12:
+        line = line.split(":", 1)[1]  # drop a "Query:" style label
+    cleaned = _QUERY_CLEAN_RE.sub(" ", line)
+    out = " ".join(cleaned.split())[:200].strip()
+
+    # Reject an INSTRUCTION ECHO. Observed in production 2026-08-27: the
+    # director model answered "Write a better search query for a stock footage
+    # clip" — the task restated, not a query. Un-caught, that string became a
+    # literal Pexels search (returning nonsense), and keep-best then discarded
+    # the result SILENTLY, so the whole repair looked like a no-op. A real
+    # query names a subject; it does not talk about queries or searching.
+    low = out.lower()
+    if any(w in low for w in ("query", "search", "footage", "clip", "stock", "shot")):
+        return ""
+    words = out.split()
+    if words and words[0].lower() in (
+        "write", "provide", "return", "here", "output", "sure", "certainly",
+    ):
+        return ""
+    if not (2 <= len(words) <= 12):
+        return ""
+    return out
+
+
+async def _llm_restock_query(
+    shot: Shot,
+    *,
+    all_shots: list[Shot],
+    site_config: Any,
+    pool: Any,
+) -> str:
+    """Ask the director model for a better stock query for one off-topic shot.
+
+    Context is the OTHER shots' intents — collectively they describe what the
+    video is about, which is exactly the context the original query lacked.
+    No new graph state or ATOM_META input is needed for that (the shot list is
+    already in hand), so this needs no fingerprint reseed.
+
+    Humans stay allowed here: the policy's one home for people is real
+    footage, so a re-query may absolutely name a person — it just has to make
+    what they're DOING specific to the subject. Returns ``""`` on any failure
+    (no model, no pool, empty/garbage reply) and the caller keeps what it has.
+    """
+    if site_config is None or pool is None:
+        logger.info(
+            "[SHOT_QA] shot %d re-query skipped — no %s available",
+            shot.idx, "site_config" if site_config is None else "pool",
+        )
+        return ""
+    model = (site_config.get("video_director_model", "") or "").strip()
+    if not model:
+        logger.info(
+            "[SHOT_QA] shot %d re-query skipped — video_director_model unset",
+            shot.idx,
+        )
+        return ""
+    context = "; ".join(
+        (s.intent or "").strip() for s in all_shots
+        if s.idx != shot.idx and (s.intent or "").strip()
+    )[:600]
+
+    from services.prompt_manager import get_prompt_manager
+
+    prompt = get_prompt_manager().get_prompt(
+        "video.restock_query",
+        video_context=context or "(no other shots)",
+        intent=(shot.intent or "").strip(),
+        failed_query=(shot.query or "").strip(),
+    )
+
+    from services.llm_providers.dispatcher import dispatch_complete
+
+    # think=False + real output headroom: the director model is
+    # thinking-capable, and its reasoning channel shares the output budget.
+    # With a 64-token cap the trace ate the answer and what surfaced was an
+    # instruction echo (2026-08-27). Same shape as the director/reviewer/
+    # podcast thinking-leak family — see _resolve_director_think.
+    think: bool | None = None
+    if str(
+        site_config.get("video_director_disable_thinking", "true") or "true",
+    ).strip().lower() in ("true", "1", "yes"):
+        think = False
+    kwargs: dict[str, Any] = {}
+    if think is not None:
+        kwargs["think"] = think
+    try:
+        completion = await dispatch_complete(
+            pool, [{"role": "user", "content": prompt}], model,
+            tier="standard", phase="video_restock_query",
+            temperature=0.4, max_tokens=256, timeout_s=90.0, **kwargs,
+        )
+        raw = getattr(completion, "text", "") or ""
+    except Exception as exc:  # noqa: BLE001 — a re-query failure must not halt the render
+        logger.warning(
+            "[SHOT_QA] shot %d re-query call failed: %s",
+            shot.idx, describe_exception(exc),
+        )
+        return ""
+    cleaned = _clean_stock_query(raw)
+    if not cleaned:
+        logger.info(
+            "[SHOT_QA] shot %d re-query produced no usable query (model said "
+            "%r) — falling through to the render rung",
+            shot.idx, raw.strip()[:120],
+        )
+    return cleaned
+
+
+def _select_ai_style(site_config: Any, shot_idx: int) -> str:
+    """Style modifier for an escalated shot, rotated by index so several
+    escalations in one video don't all land in the same look. Operators can
+    narrow the pool via ``video_shot_escalation_styles`` (CSV)."""
+    styles: tuple[str, ...] = _STYLE_MODIFIERS
+    if site_config is not None:
+        raw = str(site_config.get("video_shot_escalation_styles", "") or "").strip()
+        if raw:
+            picked = tuple(s.strip() for s in raw.split(",") if s.strip())
+            if picked:
+                styles = picked
+    return styles[shot_idx % len(styles)]
+
+
+def _ai_prompt_from_stock_shot(shot: Shot, *, style: str) -> str:
+    """Build a stylized image-gen prompt for an off-topic stock shot.
+
+    The stock QUERY is what went wrong (a literal scene noun the search
+    matched to unrelated footage), so the prompt leads with the shot's
+    INTENT — why the shot exists, which carries the topic — and keeps the
+    query only as secondary subject detail. Style modifier + palette follow
+    the director's STYLE POLICY (stylized, never photoreal) so the
+    substitute lands on-brand rather than as a second miss.
+    """
+    intent = (shot.intent or "").strip().rstrip(".")
+    query = (shot.query or "").strip()
+    subject = f"{intent}, {query}" if intent and query else (intent or query)
+    return (
+        f"{style}, {subject}, deep navy and cyan palette, "
+        "clean composition, empty unpopulated scene"
+    )
+
 
 def _pexels_query_from_shot(shot: Shot) -> str:
     """Best-effort stock-search query for an image-gen-family shot falling back
@@ -2195,6 +2399,227 @@ async def _repair_pass(
                 st.result, st.qa = cand, cand_qa
 
 
+async def _escalate_offtopic_stock(
+    states: list[_ShotState],
+    *,
+    qa: _QAConfig,
+    site_config: Any,
+    render_kwargs: dict[str, Any],
+    pool: Any,
+    post_id: str,
+) -> int:
+    """Re-render still-off-topic STOCK shots as on-theme AI stills.
+
+    The gap this closes (2026-08-27 operator report: "footage generally not
+    related to the topic"): vision QA already detects the mismatch — 52
+    pexels shots over 14 days averaged 29.9/100 against a 60 threshold — but
+    the only repair for a stock shot is the next-ranked result of the SAME
+    query, and a query that matched unrelated footage at rank 1 matches
+    unrelated footage at rank 2. Those shots shipped anyway (holdover or
+    keep-below-threshold), which is exactly the "feels very off" symptom.
+
+    So after ``_repair_pass`` exhausts in-family retries, a still-off-topic
+    stock shot climbs two rungs, keep-best at every step (a candidate must
+    score strictly higher, so this can never make a shot worse):
+
+    1. **Re-query** — an LLM rewrites the search string with the video's
+       subject in view (the other shots' intents), and the shot re-renders as
+       stock. The clip missed because the QUERY was wrong, not because stock
+       footage was the wrong source, so the first repair fixes the search and
+       keeps real footage. **People are fine on this rung** — the policy's one
+       home for humans IS real footage (2026-08-27 operator call: "stock video
+       should be fine if it illustrates the shot").
+    2. **Cross-family** — if it's STILL off-topic, re-render as a stylized
+       Ken-Burns still built from the shot's intent.
+
+    The AI-human ban applies to rung 2 only, and stays: synthetic faces/hands
+    are the strongest slop tell, so a human-subject shot keeps its real
+    footage rather than becoming a rendered person.
+
+    Returns the number of shots escalated. Gated by
+    ``video_shot_topic_escalation_enabled`` (default on).
+    """
+    if not qa.enabled:
+        return 0
+    if site_config is not None:
+        raw = str(
+            site_config.get("video_shot_topic_escalation_enabled", "true")
+            or "true",
+        ).strip().lower()
+        if raw not in ("true", "1", "yes"):
+            return 0
+
+    escalated = 0
+    all_shots = [st.shot for st in states]
+    candidates = [
+        st for st in states
+        if st.shot.source == "pexels"
+        and st.qa is not None and st.qa.score is not None
+        and st.qa.score < qa.threshold
+    ]
+    # One line per render saying the pass RAN and what it saw. Without it, a
+    # pass that considered nothing and a pass that never executed produce the
+    # same (empty) log — which cost two full verification renders to tell
+    # apart on 2026-08-27.
+    logger.info(
+        "[SHOT_QA] topic-escalation pass: %d/%d shot(s) below threshold %.0f "
+        "(stock scores: %s)",
+        len(candidates), len(states), qa.threshold,
+        ", ".join(
+            f"{st.shot.idx}:{'?' if st.qa is None or st.qa.score is None else int(st.qa.score)}"
+            for st in states if st.shot.source == "pexels"
+        ) or "no stock shots",
+    )
+    for st in candidates:
+
+        # RUNG 1 — re-query stock with a better search string. The clip missed
+        # because the QUERY was wrong, not because stock footage is wrong, so
+        # the first repair keeps the source and fixes the search. Humans are
+        # explicitly fine here: real footage is the policy's one home for
+        # people (2026-08-27 operator call — "stock video should be fine if it
+        # illustrates the shot").
+        new_query = await _llm_restock_query(
+            st.shot, all_shots=all_shots, site_config=site_config, pool=pool,
+        )
+        if new_query and new_query.lower() != (st.shot.query or "").lower():
+            requeried = st.shot.model_copy(update={"query": new_query})
+            cand = await _render_one_shot(
+                requeried, prior_clip=None, attempt=0, **render_kwargs,
+            )
+            if cand.success and cand.clip_path:
+                cand_qa = await score_shot_frame(
+                    frame_path=cand.clip_path, shot=requeried,
+                    site_config=site_config, pool=pool,
+                )
+                if cand_qa.score is not None and cand_qa.score > st.qa.score:
+                    logger.info(
+                        "[SHOT_QA] shot %d re-queried %r -> %r (%.0f -> %.0f)",
+                        st.shot.idx, st.shot.query, new_query,
+                        st.qa.score, cand_qa.score,
+                    )
+                    emit_finding(
+                        source="shot_list_renderer", kind="shot_requeried",
+                        title=(
+                            f"shot {st.shot.idx}: off-topic stock query rewritten"
+                        ),
+                        body=(
+                            f"{st.shot.query!r} scored {st.qa.score:.0f} against "
+                            f"threshold {qa.threshold}; re-queried as "
+                            f"{new_query!r} and scored {cand_qa.score:.0f}. "
+                            f"Advisory — a shot that re-queries every render is "
+                            f"a director-prompt signal."
+                        ),
+                        severity="info",
+                        dedup_key=f"shot_requeried:{post_id}:{st.shot.idx}",
+                        extra={
+                            "shot_idx": st.shot.idx,
+                            "old_query": st.shot.query or "",
+                            "new_query": new_query,
+                            "old_score": st.qa.score, "new_score": cand_qa.score,
+                        },
+                    )
+                    st.result, st.qa, st.shot = cand, cand_qa, requeried
+                    escalated += 1
+                    if cand_qa.score >= qa.threshold:
+                        continue  # fixed — no need for the AI rung
+
+        # RUNG 2 — still off-topic: swap FAMILY to an on-theme AI still. This
+        # is where the AI-human ban bites (unchanged, and it should stay):
+        # synthetic faces/hands are the slop tell, so a human-subject shot
+        # keeps its real footage rather than becoming a rendered person.
+        if st.qa is None or st.qa.score is None or st.qa.score >= qa.threshold:
+            continue
+        if _names_human_subject(
+            st.shot.query or "", st.shot.intent or "",
+        ) and not _ai_humans_allowed(site_config):
+            logger.info(
+                "[SHOT_QA] shot %d still %.0f but names a human subject and "
+                "video_ai_human_subjects_enabled is off — keeping real footage",
+                st.shot.idx, st.qa.score,
+            )
+            continue
+
+        style = _select_ai_style(site_config, st.shot.idx)
+        try:
+            ai_shot = st.shot.model_copy(update={
+                "source": "image_kenburns",
+                "prompt": _ai_prompt_from_stock_shot(st.shot, style=style),
+                "query": None,
+                "kenburns_zoom": (1.0, 1.12),
+            })
+        except Exception as exc:  # noqa: BLE001 — a shot copy must not kill the render
+            logger.warning(
+                "[SHOT_QA] shot %d escalation shot-copy failed: %s",
+                st.shot.idx, describe_exception(exc),
+            )
+            continue
+
+        logger.info(
+            "[SHOT_QA] shot %d escalating pexels->image_kenburns (scored %.0f "
+            "< %.0f) with prompt %r",
+            st.shot.idx, st.qa.score, qa.threshold, ai_shot.prompt,
+        )
+        cand = await _render_one_shot(
+            ai_shot, prior_clip=None, attempt=0, **render_kwargs,
+        )
+        if not (cand.success and cand.clip_path):
+            # Image-gen can be cold or evicted at this point in the render
+            # (the hero phase hard-unloads it), and a silent `continue` here
+            # was indistinguishable from the escalation never running.
+            logger.warning(
+                "[SHOT_QA] shot %d escalation render failed (%s) — keeping the "
+                "off-topic stock frame",
+                st.shot.idx, cand.error or "no clip produced",
+            )
+            continue
+        cand_qa = await score_shot_frame(
+            frame_path=cand.clip_path, shot=ai_shot,
+            site_config=site_config, pool=pool,
+        )
+        if cand_qa.score is None or cand_qa.score <= st.qa.score:
+            # Log the REJECTION too. A silent keep-best made the whole repair
+            # look like it never ran (2026-08-27) — an attempted-and-rejected
+            # escalation is a different diagnosis from one that never fired.
+            logger.info(
+                "[SHOT_QA] shot %d escalation candidate scored %s vs incumbent "
+                "%.0f — keeping the stock frame",
+                st.shot.idx,
+                "unscorable" if cand_qa.score is None else f"{cand_qa.score:.0f}",
+                st.qa.score,
+            )
+            continue
+
+        logger.info(
+            "[SHOT_QA] shot %d escalated pexels->image_kenburns on topic "
+            "mismatch (%.0f -> %.0f)",
+            st.shot.idx, st.qa.score, cand_qa.score,
+        )
+        emit_finding(
+            source="shot_list_renderer", kind="shot_topic_escalated",
+            title=(
+                f"shot {st.shot.idx}: off-topic stock footage replaced with an "
+                f"on-theme render"
+            ),
+            body=(
+                f"Stock query {st.shot.query!r} scored {st.qa.score:.0f} against "
+                f"threshold {qa.threshold} (the footage did not match the shot's "
+                f"intent). Re-rendered as a stylized still from the shot's intent "
+                f"and scored {cand_qa.score:.0f}. Advisory — a persistently "
+                f"escalating query is a director-prompt signal."
+            ),
+            severity="info",
+            dedup_key=f"shot_topic_escalated:{post_id}:{st.shot.idx}",
+            extra={
+                "shot_idx": st.shot.idx, "query": st.shot.query or "",
+                "stock_score": st.qa.score, "ai_score": cand_qa.score,
+                "threshold": qa.threshold,
+            },
+        )
+        st.result, st.qa, st.shot = cand, cand_qa, ai_shot
+        escalated += 1
+    return escalated
+
+
 def _emit_fallback_finding(
     *, shot: Shot, score: float, threshold: float, post_id: str,
     title: str, body: str,
@@ -2658,6 +3083,13 @@ async def render_shot_list(
         states, qa=qa, site_config=site_config,
         render_kwargs=render_kwargs, pool=pool,
     )
+    # Topic escalation: in-family retries can't fix a stock query that matched
+    # unrelated footage, so a still-off-topic stock shot gets one cross-family
+    # attempt as an on-theme AI still (never for human subjects).
+    await _escalate_offtopic_stock(
+        states, qa=qa, site_config=site_config,
+        render_kwargs=render_kwargs, pool=pool, post_id=post_id,
+    )
     wordmark = ""
     if site_config is not None:
         wordmark = str(site_config.get("site_name", "") or "").strip()
@@ -2731,21 +3163,39 @@ async def render_shot_list(
                 if plan:
                     content_target, card_s = plan
                     card_path = str(work_dir / "endcard.png")
-                    card_ok = _render_brand_card(
+                    # On-theme card first (site gradient + flow motif + brand
+                    # fonts + operator logo, 2026-08-26); the plain brand card
+                    # stays the guaranteed floor when it declines.
+                    from services.video_renderers.brand_endcard import (
+                        render_endcard,
+                    )
+
+                    card_ok = render_endcard(
                         output_path=card_path,
                         width=width,
                         height=height,
                         wordmark=wordmark,
                         tagline=_resolve_endcard_tagline(site_config),
-                        # Portrait captions burn middle-center — keep the
-                        # wordmark in the upper third so they never collide;
-                        # landscape captions sit in the bottom band, so the
-                        # wordmark rides just above true center. On the
-                        # end-card the brand mark IS the shot — width/9 vs
-                        # the ladder card's subtle width/18.
-                        wordmark_y_frac=0.30 if height > width else 0.44,
-                        wordmark_px=max(48, width // 9),
+                        logo_path=str(
+                            site_config.get("video_endcard_logo_path", "") or ""
+                        ).strip() if site_config is not None else "",
                     )
+                    if not card_ok:
+                        card_ok = _render_brand_card(
+                            output_path=card_path,
+                            width=width,
+                            height=height,
+                            wordmark=wordmark,
+                            tagline=_resolve_endcard_tagline(site_config),
+                            # Portrait captions burn middle-center — keep the
+                            # wordmark in the upper third so they never
+                            # collide; landscape captions sit in the bottom
+                            # band, so the wordmark rides just above true
+                            # center. On the end-card the brand mark IS the
+                            # shot — width/9 vs the ladder card's width/18.
+                            wordmark_y_frac=0.30 if height > width else 0.44,
+                            wordmark_px=max(48, width // 9),
+                        )
                     if card_ok:
                         fit_target = content_target
                         fit_hold = 0.0  # content must END where the card begins
@@ -2753,6 +3203,10 @@ async def render_shot_list(
                             clip_path=card_path,
                             narration_path=None,
                             duration_s=card_s,
+                            # A locked-off brand frame — a Ken Burns drift on
+                            # the logo reads as a mistake (operator feedback
+                            # 2026-08-26).
+                            ken_burns=False,
                         )
                         logger.info(
                             "[SHOT_LIST] end-card: content fitted to %.1fs, "

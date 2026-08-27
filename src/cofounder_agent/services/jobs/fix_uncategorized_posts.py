@@ -31,6 +31,7 @@ import logging
 from typing import Any
 
 from plugins.job import JobResult
+from utils.exception_format import describe_exception
 from utils.findings import emit_finding
 
 logger = logging.getLogger(__name__)
@@ -88,11 +89,11 @@ class FixUncategorizedPostsJob:
                     except Exception as e:
                         logger.warning(
                             "FixUncategorizedPostsJob: update failed for %s: %s",
-                            post.get("id"), e,
+                            post.get("id"), describe_exception(e),
                         )
         except Exception as e:
-            logger.exception("FixUncategorizedPostsJob: query failed: %s", e)
-            return JobResult(ok=False, detail=f"query failed: {e}", changes_made=0)
+            logger.exception("FixUncategorizedPostsJob: query failed: %s", describe_exception(e))
+            return JobResult(ok=False, detail=f"query failed: {describe_exception(e)}", changes_made=0)
 
         if fixed and file_issue:
             emit_finding(

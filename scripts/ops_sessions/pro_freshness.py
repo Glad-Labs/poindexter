@@ -41,6 +41,7 @@ import datetime as _dt
 import json
 import os
 import re
+import shutil
 import sys
 from pathlib import Path
 
@@ -109,15 +110,36 @@ _UUID_VALUE_RE = re.compile(
 )
 
 # Operator-specific VALUES that are wrong as a buyer's starting config even
-# though they aren't PII (our URLs, our org's repos, our brand).
+# though they aren't PII (our URLs, our org's repos, our brand). Account-scoped
+# platform hostnames belong here too: a *.workers.dev worker or *.r2.dev
+# public-bucket URL is inherently some specific account's, so as a shipped
+# default it can only point the buyer's stack at OUR infrastructure (beacon
+# data pollution both ways, assets served off our bucket). Same for a Spotify
+# /show/<id> URL — the operator's own show; the word "Spotify" in CTA prose
+# stays shippable, which is why the pattern matches the URL shape.
 _OPERATOR_VALUE_RES = [
     re.compile(p, re.IGNORECASE)
-    for p in (r"gladlabs\.(io|ai)", r"\bGlad[- ]Labs\b", r"\bpoindexter-pro\b")
+    for p in (
+        r"gladlabs\.(io|ai)",
+        r"\bGlad[- ]Labs\b",
+        r"\bpoindexter-pro\b",
+        r"\.workers\.dev",
+        r"\.r2\.dev",
+        r"open\.spotify\.com/show/",
+    )
 ]
 
 # Keys that are per-operator by nature, harmless but useless to a buyer.
+# offsite_backup_repository is key-listed rather than value-matched because
+# ANY value — bucket URL today, local path tomorrow — is the operator's own
+# backup target; the key is the durable seam, not the value's hostname.
 _OPERATOR_ONLY_KEYS = frozenset(
-    {"operator_timezone", "social_x_handle", "social_x_url"}
+    {
+        "offsite_backup_repository",
+        "operator_timezone",
+        "social_x_handle",
+        "social_x_url",
+    }
 )
 # ...and per-operator key FAMILIES: Postiz integration ids are cuid row ids
 # of the operator's own connected social accounts (not UUIDs, so the value
@@ -244,6 +266,65 @@ def refresh_dashboards(stack_root: Path, out_dir: Path) -> tuple[list[str], list
         (out_dir / f"{name}.json").write_text(src.read_text(encoding="utf-8"), encoding="utf-8")
         copied.append(name)
     return copied, missing
+
+
+# Console export excludes dev-only clutter; everything else rides. The console
+# is a Pro-tier overlay by design (stripped from the OSS mirror; the engine's
+# presence-based mount serves it wherever the directory exists), so shipping it
+# in the PRIVATE deliverable repo is how it finally reaches buyers.
+_CONSOLE_EXCLUDE_DIRS = frozenset({"__tests__", "__pycache__", "node_modules"})
+
+_CONSOLE_INSTALL_MD = """# Installing the operator console
+
+The console is a static SPA the engine serves **presence-based**: if
+`src/cofounder_agent/console/` exists in your checkout, the worker mounts it
+at `/console`; if not, the route simply doesn't exist. Install is a copy:
+
+```bash
+cp -r ~/poindexter-pro/console <your-checkout>/src/cofounder_agent/console
+docker restart poindexter-worker
+```
+
+Then open `http://localhost:8002/console/`. First visit: open Settings inside
+the console and paste an OAuth client id/secret (`poindexter auth
+register-client --name console --scopes "api:read api:write"`).
+
+The console tracks the seller's live engine and updates with every weekly
+rebuild — pair it with a current engine release. Panels error loudly rather
+than showing fake data if an endpoint is missing (that's by design).
+"""
+
+
+def build_console(stack_root: Path, out_dir: Path) -> tuple[int, list[Path]]:
+    """Export the operator-console SPA into the deliverable.
+
+    Clears the target first (same stale-file hygiene as the prompt export),
+    copies everything except dev clutter, and writes an INSTALL.md for the
+    presence-based mount. Returns ``(files_copied, text_paths_for_scrub)`` —
+    every exported file is text, so all of them ride the verify gate.
+    """
+    src_root = stack_root / "src" / "cofounder_agent" / "console"
+    if out_dir.exists():
+        shutil.rmtree(out_dir)
+    copied = 0
+    scan_paths: list[Path] = []
+    for src in sorted(src_root.rglob("*")):
+        if not src.is_file():
+            continue
+        rel = src.relative_to(src_root)
+        if any(part in _CONSOLE_EXCLUDE_DIRS for part in rel.parts):
+            continue
+        if ".test." in src.name:
+            continue
+        dest = out_dir / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(src.read_text(encoding="utf-8"), encoding="utf-8")
+        scan_paths.append(dest)
+        copied += 1
+    install = out_dir / "INSTALL.md"
+    install.write_text(_CONSOLE_INSTALL_MD, encoding="utf-8")
+    scan_paths.append(install)
+    return copied, scan_paths
 
 
 def scan_book(book_dir: Path) -> list[str]:
@@ -429,11 +510,15 @@ def main() -> int:
     copied, missing_boards = refresh_dashboards(stack, CLONE_DIR / "dashboards")
     log.info("dashboards: copied=%s missing=%s", copied, missing_boards)
 
+    console_files, console_paths = build_console(stack, CLONE_DIR / "console")
+    log.info("console: %d files exported", console_files)
+
     book_drift = scan_book(CLONE_DIR / "book") if (CLONE_DIR / "book").exists() else []
 
     outputs = [seed_path, readme_path, CLONE_DIR / "prompts" / "manifest.json"]
     outputs += sorted((CLONE_DIR / "prompts").glob("*.prompt.md"))
     outputs += [CLONE_DIR / "dashboards" / f"{n}.json" for n in copied]
+    outputs += console_paths
     violations = verify_outputs(outputs, CLONE_DIR)
     if violations:
         detail = "PII/secret patterns matched in generated output:\n" + "\n".join(
@@ -468,7 +553,8 @@ def main() -> int:
     today = _dt.date.today().isoformat()
     summary = (
         f"seed {len(seed)} keys (dropped: {sum(drops.values())} — {drops}), "
-        f"{len(prompt_entries)} prompt packs, dashboards {', '.join(copied) or 'none'}"
+        f"{len(prompt_entries)} prompt packs, console {console_files} files, "
+        f"dashboards {', '.join(copied) or 'none'}"
         + (f"; MISSING boards: {', '.join(missing_boards)}" if missing_boards else "")
     )
     entry = (
@@ -485,7 +571,7 @@ def main() -> int:
     prepend_changelog(CLONE_DIR / "CHANGELOG.md", entry)
 
     for step in (
-        ["git", "add", "-A", "config", "prompts", "dashboards", "CHANGELOG.md"],
+        ["git", "add", "-A", "config", "prompts", "dashboards", "console", "CHANGELOG.md"],
         ["git", "commit", "-m", f"chore(freshness): rebuild from live system {today} — {summary}",
          "-m", "Automated by the pro-freshness ops session (glad-labs-stack#3216)."],
         ["git", "push", "origin", "main"],
