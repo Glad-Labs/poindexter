@@ -325,7 +325,7 @@
         }
       },
       "options": {
-        "displayMode": "gradient",
+        "displayMode": "basic",
         "orientation": "horizontal",
         "showUnfilled": true,
         "reduceOptions": {
@@ -502,10 +502,6 @@
               {
                 "color": "blue",
                 "value": null
-              },
-              {
-                "color": "blue",
-                "value": 1
               }
             ]
           },

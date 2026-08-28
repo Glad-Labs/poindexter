@@ -169,7 +169,7 @@
       "targets": [
         {
           "format": "table",
-          "rawSql": "SELECT model, COUNT(*) as calls, ROUND(SUM(cost_usd)::numeric,6) as cost, SUM(input_tokens) as in_tok, SUM(output_tokens) as out_tok FROM cost_logs WHERE $__timeFilter(created_at) GROUP BY 1 ORDER BY 3 DESC",
+          "rawSql": "SELECT regexp_replace(model, '^ollama(_chat)?/', '') as model, COUNT(*) as calls, ROUND(SUM(cost_usd)::numeric,6) as cost, SUM(input_tokens) as in_tok, SUM(output_tokens) as out_tok FROM cost_logs WHERE $__timeFilter(created_at) GROUP BY 1 ORDER BY 3 DESC",
           "refId": "A"
         }
       ],
@@ -433,7 +433,7 @@
           },
           "format": "table",
           "rawQuery": true,
-          "rawSql": "SELECT model as metric, COUNT(*) as value FROM cost_logs WHERE model != 'system' AND $__timeFilter(created_at) GROUP BY 1 ORDER BY 2 DESC",
+          "rawSql": "SELECT regexp_replace(model, '^ollama(_chat)?/', '') as metric, COUNT(*) as value FROM cost_logs WHERE model != 'system' AND $__timeFilter(created_at) GROUP BY 1 ORDER BY 2 DESC",
           "refId": "A"
         }
       ]
@@ -496,7 +496,7 @@
           },
           "format": "table",
           "rawQuery": true,
-          "rawSql": "SELECT model as metric, SUM(input_tokens+output_tokens) as value FROM cost_logs WHERE model != 'system' AND $__timeFilter(created_at) GROUP BY 1 ORDER BY 2 DESC",
+          "rawSql": "SELECT regexp_replace(model, '^ollama(_chat)?/', '') as metric, SUM(input_tokens+output_tokens) as value FROM cost_logs WHERE model != 'system' AND $__timeFilter(created_at) GROUP BY 1 ORDER BY 2 DESC",
           "refId": "A"
         }
       ]
@@ -519,7 +519,9 @@
         "defaults": {
           "custom": {
             "align": "auto",
-            "displayMode": "auto"
+            "cellOptions": {
+              "type": "auto"
+            }
           }
         },
         "overrides": []
@@ -536,7 +538,7 @@
           },
           "format": "table",
           "rawQuery": true,
-          "rawSql": "SELECT date_trunc('day',created_at)::date as day, provider, model, COUNT(*) as calls, SUM(input_tokens) as in_tok, SUM(output_tokens) as out_tok, SUM(input_tokens+output_tokens) as total_tok, ROUND(SUM(cost_usd)::numeric,6) as cost FROM cost_logs WHERE $__timeFilter(created_at) GROUP BY 1,2,3 ORDER BY 1 DESC, 7 DESC LIMIT 20",
+          "rawSql": "SELECT date_trunc('day',created_at)::date as day, provider, regexp_replace(model, '^ollama(_chat)?/', '') as model, COUNT(*) as calls, SUM(input_tokens) as in_tok, SUM(output_tokens) as out_tok, SUM(input_tokens+output_tokens) as total_tok, ROUND(SUM(cost_usd)::numeric,6) as cost FROM cost_logs WHERE $__timeFilter(created_at) GROUP BY 1,2,3 ORDER BY 1 DESC, 7 DESC LIMIT 20",
           "refId": "A"
         }
       ]
@@ -550,7 +552,7 @@
         "uid": "local-brain-db"
       },
       "gridPos": {
-        "h": 5,
+        "h": 10,
         "w": 24,
         "x": 0,
         "y": 49
@@ -559,7 +561,9 @@
         "defaults": {
           "custom": {
             "align": "auto",
-            "displayMode": "auto"
+            "cellOptions": {
+              "type": "auto"
+            }
           }
         },
         "overrides": []
@@ -576,7 +580,7 @@
           },
           "format": "table",
           "rawQuery": true,
-          "rawSql": "SELECT cl.model, COUNT(*) as tasks, ROUND(AVG(ct.quality_score)::numeric,1) as avg_q, MIN(ct.quality_score) as min_q, MAX(ct.quality_score) as max_q FROM cost_logs cl JOIN pipeline_tasks_view ct ON cl.task_id=ct.task_id::text WHERE ct.quality_score IS NOT NULL AND $__timeFilter(cl.created_at) GROUP BY 1 ORDER BY 3 DESC",
+          "rawSql": "SELECT regexp_replace(cl.model, '^ollama(_chat)?/', '') as model, COUNT(*) as tasks, ROUND(AVG(ct.quality_score)::numeric,1) as avg_q, MIN(ct.quality_score) as min_q, MAX(ct.quality_score) as max_q FROM cost_logs cl JOIN pipeline_tasks_view ct ON cl.task_id=ct.task_id::text WHERE ct.quality_score IS NOT NULL AND $__timeFilter(cl.created_at) GROUP BY 1 ORDER BY 3 DESC",
           "refId": "A"
         }
       ]
@@ -590,16 +594,18 @@
         "uid": "local-brain-db"
       },
       "gridPos": {
-        "h": 5,
+        "h": 10,
         "w": 24,
         "x": 0,
-        "y": 54
+        "y": 59
       },
       "fieldConfig": {
         "defaults": {
           "custom": {
             "align": "auto",
-            "displayMode": "auto"
+            "cellOptions": {
+              "type": "auto"
+            }
           }
         },
         "overrides": []
@@ -629,7 +635,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 59
+        "y": 69
       },
       "collapsed": false,
       "panels": []
@@ -646,7 +652,7 @@
         "h": 9,
         "w": 24,
         "x": 0,
-        "y": 60
+        "y": 70
       },
       "options": {
         "showHeader": true,
@@ -750,7 +756,7 @@
         "h": 9,
         "w": 12,
         "x": 0,
-        "y": 69
+        "y": 79
       },
       "fieldConfig": {
         "defaults": {
@@ -790,7 +796,7 @@
         "h": 9,
         "w": 12,
         "x": 12,
-        "y": 69
+        "y": 79
       },
       "fieldConfig": {
         "defaults": {
@@ -820,25 +826,12 @@
     },
     {
       "type": "row",
-      "id": 200,
-      "title": "Cost-Tier Benchmark (#530)",
-      "gridPos": {
-        "h": 1,
-        "w": 24,
-        "x": 0,
-        "y": 78
-      },
-      "collapsed": false,
-      "panels": []
-    },
-    {
-      "type": "row",
       "id": 201,
       "gridPos": {
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 79
+        "y": 88
       },
       "title": "Affiliate Links — /go clicks",
       "collapsed": false,
@@ -869,7 +862,7 @@
         "h": 8,
         "w": 24,
         "x": 0,
-        "y": 80
+        "y": 89
       },
       "id": 202,
       "options": {
@@ -904,7 +897,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 88
+        "y": 97
       },
       "id": 203,
       "targets": [
@@ -931,7 +924,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 88
+        "y": 97
       },
       "id": 204,
       "targets": [
@@ -957,7 +950,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 96
+        "y": 105
       },
       "panels": [],
       "id": 205
@@ -982,7 +975,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 97
+        "y": 106
       },
       "id": 206,
       "options": {
@@ -1040,7 +1033,7 @@
         "h": 8,
         "w": 6,
         "x": 12,
-        "y": 97
+        "y": 106
       },
       "id": 207,
       "options": {
@@ -1101,7 +1094,7 @@
         "h": 8,
         "w": 6,
         "x": 18,
-        "y": 97
+        "y": 106
       },
       "id": 208,
       "options": {
@@ -1137,7 +1130,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 105
+        "y": 114
       },
       "panels": []
     },
@@ -1154,7 +1147,7 @@
         "h": 6,
         "w": 6,
         "x": 0,
-        "y": 106
+        "y": 115
       },
       "fieldConfig": {
         "defaults": {
@@ -1230,7 +1223,7 @@
         "h": 6,
         "w": 9,
         "x": 6,
-        "y": 106
+        "y": 115
       },
       "fieldConfig": {
         "defaults": {
@@ -1320,7 +1313,7 @@
         "h": 6,
         "w": 9,
         "x": 15,
-        "y": 106
+        "y": 115
       },
       "fieldConfig": {
         "defaults": {
@@ -1410,7 +1403,7 @@
         "h": 8,
         "w": 24,
         "x": 0,
-        "y": 112
+        "y": 121
       },
       "fieldConfig": {
         "defaults": {
@@ -1469,7 +1462,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 120
+        "y": 129
       },
       "panels": []
     },
@@ -1486,7 +1479,7 @@
         "h": 9,
         "w": 12,
         "x": 0,
-        "y": 121
+        "y": 130
       },
       "fieldConfig": {
         "defaults": {
@@ -1531,7 +1524,7 @@
         "h": 9,
         "w": 12,
         "x": 12,
-        "y": 121
+        "y": 130
       },
       "fieldConfig": {
         "defaults": {
@@ -1576,7 +1569,7 @@
         "h": 9,
         "w": 12,
         "x": 0,
-        "y": 130
+        "y": 139
       },
       "fieldConfig": {
         "defaults": {
@@ -1621,7 +1614,7 @@
         "h": 9,
         "w": 12,
         "x": 12,
-        "y": 130
+        "y": 139
       },
       "fieldConfig": {
         "defaults": {},
@@ -1655,7 +1648,7 @@
         "h": 6,
         "w": 4,
         "x": 0,
-        "y": 139
+        "y": 148
       },
       "fieldConfig": {
         "defaults": {
@@ -1710,7 +1703,7 @@
         "h": 6,
         "w": 4,
         "x": 4,
-        "y": 139
+        "y": 148
       },
       "fieldConfig": {
         "defaults": {
@@ -1765,7 +1758,7 @@
         "h": 6,
         "w": 4,
         "x": 8,
-        "y": 139
+        "y": 148
       },
       "fieldConfig": {
         "defaults": {
@@ -1819,7 +1812,7 @@
         "h": 6,
         "w": 4,
         "x": 12,
-        "y": 139
+        "y": 148
       },
       "fieldConfig": {
         "defaults": {

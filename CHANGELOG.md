@@ -2,6 +2,53 @@
 
 ## Unreleased
 
+## [0.129.0](https://github.com/Glad-Labs/poindexter/compare/v0.128.0...v0.129.0) (2026-08-27)
+
+
+### Features
+
+* **brain:** ComfyUI host-RAM recycle watch — queue-idle restart above watermark ([#3360](https://github.com/Glad-Labs/poindexter/issues/3360))
+* **ci:** exception-cause lint — failure strings must name their cause ([#3357](https://github.com/Glad-Labs/poindexter/issues/3357))
+* **media:** on-theme end-card — site design system, brand fonts, operator logo ([#3353](https://github.com/Glad-Labs/poindexter/issues/3353))
+* **media:** retire the AI-human ban; prefer generated visuals over stock ([#3379](https://github.com/Glad-Labs/poindexter/issues/3379))
+* **pro:** full-auto delivery — LS custom_data webhook relay (CF Worker → KV → poll) ([#3367](https://github.com/Glad-Labs/poindexter/issues/3367))
+* **pro:** relay reads via the Worker's own /lookup — no CF API token needed ([#3375](https://github.com/Glad-Labs/poindexter/issues/3375))
+* **pro:** ship the operator console in the Pro deliverable ([#3216](https://github.com/Glad-Labs/poindexter/issues/3216)) ([#3361](https://github.com/Glad-Labs/poindexter/issues/3361))
+* **rig:** put live temps on the XC7 LCD, and fix the strobing GIF core ([#3387](https://github.com/Glad-Labs/poindexter/issues/3387))
+* **rig:** put the Glad Labs wordmark on the XC7 LCD animation ([#3389](https://github.com/Glad-Labs/poindexter/issues/3389))
+* **rig:** upgrade OpenLinkHub to 0.9.1, run a coolant-loop GIF on the XC7 LCD ([#3383](https://github.com/Glad-Labs/poindexter/issues/3383))
+* **storefront:** CHECKOUT_LIVE=true + honest offer copy — gladlabs.ai starts selling ([#3216](https://github.com/Glad-Labs/poindexter/issues/3216)) ([#3363](https://github.com/Glad-Labs/poindexter/issues/3363))
+
+
+### Bug Fixes
+
+* **async:** hold strong refs to fire-and-forget tasks (RUF006 audit) ([#3355](https://github.com/Glad-Labs/poindexter/issues/3355))
+* **cli:** stop dropping findings emitted from poindexter CLI commands ([#3368](https://github.com/Glad-Labs/poindexter/issues/3368))
+* **gpu:** cold-load VRAM guard — evict idle media sidecars before big Ollama loads ([#3344](https://github.com/Glad-Labs/poindexter/issues/3344))
+* **jobs:** failure details always name the cause — shared describe_exception ([#3354](https://github.com/Glad-Labs/poindexter/issues/3354))
+* **jobs:** log lines name the cause too — describe_exception across services/jobs ([#3356](https://github.com/Glad-Labs/poindexter/issues/3356))
+* **media:** make every topic-escalation exit path observable ([#3384](https://github.com/Glad-Labs/poindexter/issues/3384))
+* **media:** off-topic stock footage escalates to on-theme renders ([#3373](https://github.com/Glad-Labs/poindexter/issues/3373))
+* **media:** re-query returned an instruction echo — think=False, validation, logging ([#3381](https://github.com/Glad-Labs/poindexter/issues/3381))
+* **media:** single-flight media/podcast dispatch — stop concurrent double-upload ([#3374](https://github.com/Glad-Labs/poindexter/issues/3374))
+* **media:** static end-card + word-timestamp caption retiming ([#3358](https://github.com/Glad-Labs/poindexter/issues/3358))
+* **ops:** pro-freshness seed drops account-scoped platform URLs ([#3359](https://github.com/Glad-Labs/poindexter/issues/3359))
+* **pipeline:** declare vetoed_by + featured_image_* as PipelineState channels ([#3376](https://github.com/Glad-Labs/poindexter/issues/3376))
+* **research:** stop citing web sources we failed to fetch ([#3378](https://github.com/Glad-Labs/poindexter/issues/3378))
+* **rig:** exclude the HX1500i from OpenLinkHub — it was logging 4.9M lines/day ([#3386](https://github.com/Glad-Labs/poindexter/issues/3386))
+* **rig:** LCD GIF must be full-frame — partial frames are what strobes ([#3388](https://github.com/Glad-Labs/poindexter/issues/3388))
+* **settings:** seed 29 tunables the extractor's receiver blind spot orphaned ([#3366](https://github.com/Glad-Labs/poindexter/issues/3366))
+* **social:** close the Postiz delivery-state loop; ERROR is not a queue wedge ([#3352](https://github.com/Glad-Labs/poindexter/issues/3352))
+* **social:** cut over-limit promo copy at sentences, state prose budget in prompts ([#3351](https://github.com/Glad-Labs/poindexter/issues/3351))
+* **social:** single-flight approve_draft — stop concurrent double-posting ([#3370](https://github.com/Glad-Labs/poindexter/issues/3370))
+* **storefront:** replace dead founding-members Discord invite ([#3362](https://github.com/Glad-Labs/poindexter/issues/3362))
+* **tests:** un-rot two integration tests that had no working coverage ([#3380](https://github.com/Glad-Labs/poindexter/issues/3380))
+
+
+### Code Refactoring
+
+* **cli:** dedup auth.py onto the shared _bootstrap helpers ([#3377](https://github.com/Glad-Labs/poindexter/issues/3377))
+
 ## [0.128.0](https://github.com/Glad-Labs/poindexter/compare/v0.127.0...v0.128.0) (2026-08-26)
 
 

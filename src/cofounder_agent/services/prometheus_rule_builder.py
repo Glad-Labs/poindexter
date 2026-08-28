@@ -66,6 +66,10 @@ DEFAULT_THRESHOLDS: dict[str, str] = {
     # Infrastructure (Gitea #238 recovery)
     "postgres_p99_latency_seconds": "0.1",  # alert when SELECT 1 > 100ms p99
     "embeddings_missing_posts": "3",  # alert when >3 published posts lack embeddings
+    # Publishing-drought window for NoPublishedPostsRecently, in HOURS. This
+    # is the alert's whole duration and it lives in the QUERY, not in `for:`
+    # — see the rule's comment for why that distinction is load-bearing.
+    "no_published_posts_hours": "48",
     # Business / cost guards
     "daily_spend_warning_usd": "4.0",
     "daily_spend_critical_usd": "5.0",
@@ -165,6 +169,14 @@ DEFAULT_THRESHOLDS: dict[str, str] = {
     # host-memory rule fired early: MemAvailable stayed above its floor
     # while dormant model servers quietly consumed the whole swap file).
     "host_memory_swap_free_warning_percent": "5",
+    # Fast-tier (highest swap priority — zram here) fullness ceiling for
+    # PoindexterHostSwapFastTierFull (2026-08-28). Deliberately NOT the same
+    # number as the swap-free floor above: that one asks "is the whole pool
+    # gone?", this one asks "has the CHEAP tier gone, so every new page now
+    # costs a dm-crypt write?". 90% leaves room for the tier to breathe while
+    # still firing well before the aggregate rule can (measured 2026-08-28:
+    # zram 99.7% full at 61% total swap — a ~14 GiB blind band).
+    "host_swap_fast_tier_used_warning_percent": "90",
     # Mains supply quality (Glad-Labs/poindexter#924). Watches
     # psu_line_voltage_volts — true outlet voltage from the Shelly wall-plug
     # meter (see docs/operations/wall-power-metering.md), NOT a PSU-internal
@@ -296,6 +308,35 @@ DEFAULT_RULES: dict[str, dict[str, Any]] = {
     #   - Independent exporters (node_exporter, nvidia-smi,
     #     postgres_exporter, cadvisor) don't restart with worker deploys —
     #     raw instant reads are fine there.
+    #
+    # SECOND, INDEPENDENT FAILURE MODE (2026-08-27 audit) — read this before
+    # trusting the bullet directly above. Everything up to here is about
+    # SCRAPE HOLES: the metric blanks, so the expression stops matching.
+    # There is a separate one that no choice of exporter protects against:
+    #
+    #   **A Prometheus restart discards every pending `for:` clock.**
+    #
+    # `for:` state is in-memory. When Prometheus restarts, an alert whose
+    # condition is still true re-enters `pending` and must serve the whole
+    # duration again — no matter which exporter the metric came from. The
+    # "independent exporters are fine" bullet is true for holes and FALSE
+    # for this; two rules were written against that mistaken comfort:
+    #   - PoindexterHostSwapExhausted (node_exporter, `for: 2h`) sat pending
+    #     8h15m through the 2026-08-27 hard-reboot freeze and never fired.
+    #   - NoPublishedPostsRecently (`for: 48h`) missed a 61h outage.
+    #
+    # Measured 2026-08-27: 28 Prometheus restarts in 14 days, MEDIAN uptime
+    # 1.28h. Only ~59% of uptime windows reach 30m and ~11% reach 48h. The
+    # driver is poindexter-docker-watchdog recreating the observability tier,
+    # so this is normal operation, not an incident.
+    #
+    # Rules of thumb:
+    #   - Express a duration in the QUERY (`offset`, range vector,
+    #     `avg_over_time`) whenever you can. Those read persisted TSDB and
+    #     are exact the moment Prometheus is back.
+    #   - Keep `for:` for debouncing (minutes), not for defining the window.
+    #   - A long `for:` is not "more conservative", it is less likely to ever
+    #     fire. Enforced by _FOR_CLAUSE_CEILING_SECONDS below.
 
     # --- Content ---
     "EmbeddingsStale": {
@@ -326,25 +367,53 @@ DEFAULT_RULES: dict[str, dict[str, Any]] = {
         "enabled": True,
         "group": "poindexter-content",
         "interval": "1m",
-        # last_over_time bridges deploy-restart scrape holes on BOTH operands
-        # — the current read and the offset read (a hole 24h ago blanks the
-        # offset side today). With raw instant reads the `for: 48h` clock
-        # reset on every restart: 4,002 pending-minutes across 92 chopped
-        # episodes and ZERO fires in the 14d before 2026-07-11 (a 48h rule
-        # can complete at most ~7 episodes in 14d). A fresh publish still
-        # resolves immediately — last_over_time returns the newest sample.
+        # THE WHOLE DURATION LIVES IN THE QUERY. `for:` is deliberately tiny.
+        #
+        # `last_over_time` bridges scrape holes on both operands (a hole 48h
+        # ago blanks the offset side today). That was added 2026-07-11 against
+        # the same symptom this comment now finishes fixing — but holes were
+        # only half of it, and the half that survived is the one that matters:
+        #
+        # **A Prometheus restart discards every pending `for:` clock.** It is
+        # in-memory state, so the countdown starts over. Measured 2026-08-27:
+        # 28 restarts in 14 days, MEDIAN uptime 1.28h, and only 11% of uptime
+        # windows were even 48h long. The old `for: 48h` therefore needed a
+        # drought to coincide with a rare long window — it caught 1 of the 2
+        # qualifying droughts in the trailing 14d and stayed silent through a
+        # 61-hour publishing outage (08-18 09:18 -> 08-20 22:28).
+        #
+        # Fix: express the window as an `offset` and keep `for:` short. A
+        # range/offset query is evaluated from PERSISTED TSDB, so it is exact
+        # the instant Prometheus comes back, while a `for:` clock is not. Any
+        # rule whose condition is "X hasn't happened for N hours" belongs in
+        # this shape; `_FOR_CLAUSE_CEILING_SECONDS` enforces it for new rules.
+        # Replayed against the real series, this fires 48h into BOTH droughts,
+        # including the one the old rule missed.
+        #
+        # A fresh publish still resolves immediately — last_over_time returns
+        # the newest sample, so the offset operand stops matching at once.
         "expr": (
-            'last_over_time(poindexter_posts_total{status="published"}[1h] offset 24h)'
+            'last_over_time(poindexter_posts_total{status="published"}[1h] '
+            "offset {threshold.no_published_posts_hours}h)"
             ' == last_over_time(poindexter_posts_total{status="published"}[1h])'
         ),
-        "for": "48h",
+        # Only long enough to shrug off a single-scrape wobble. Total
+        # detection latency is the offset (48h) + this, NOT this alone.
+        "for": "15m",
         "severity": "info",
         "category": "content",
-        "summary": "No new posts published in 48h",
+        "summary": (
+            "No new posts published in "
+            "prometheus.threshold.no_published_posts_hours h"
+        ),
         "description": (
-            "Published post count hasn't grown in 48h. Either content "
-            "generation is stalled, QA is rejecting everything, or the "
-            "approval queue is backed up awaiting human review."
+            "Published post count hasn't grown in "
+            "prometheus.threshold.no_published_posts_hours hours. Either "
+            "content generation is stalled, QA is rejecting everything, or "
+            "the approval queue is backed up awaiting human review. The "
+            "window is the query's `offset`, so this is exact across a "
+            "Prometheus restart — do NOT 'fix' a perceived delay by raising "
+            "`for:`, which is what made this rule miss a 61h outage."
         ),
     },
     # poindexter#553 — a QA rail that's skipping 100% of recent passes is
@@ -1397,30 +1466,107 @@ DEFAULT_RULES: dict[str, dict[str, Any]] = {
         # A host with no swap configured never fires: SwapTotal=0 makes the
         # division NaN (dropped by the comparison); the explicit
         # `SwapTotal > 0` conjunct documents that intent.
+        #
+        # The average is NOT decoration — the raw gauge could not fire.
+        # On 2026-08-27 this rule sat `pending` for 8h15m and never tripped
+        # while the box thrashed itself into a hard reboot: a thrashing host
+        # reclaims in bursts, so swap-free rattles (0% → 7% → 0% → 12%) and
+        # every blip above the threshold restarted the `for:` clock. Measured
+        # against that incident's own series at native 1m resolution, the
+        # longest unbroken sub-5% run was 71 MINUTES — a `for: 2h` on a raw
+        # read is unreachable by construction during the exact event it
+        # exists to catch. Averaging first turns the blips into what they
+        # are (noise on a pinned-full level) rather than an all-clear; the
+        # same series fires at avg-2h + for:30m ~10h before the freeze.
+        # This is the `*_over_time` smoothing the worker-gauge rules already
+        # use, applied for value blips instead of scrape holes.
         "expr": (
-            "(100 * node_memory_SwapFree_bytes / node_memory_SwapTotal_bytes "
+            "(100 * avg_over_time(node_memory_SwapFree_bytes[2h]) "
+            "/ node_memory_SwapTotal_bytes "
             "< {threshold.host_memory_swap_free_warning_percent}) "
             "and (node_memory_SwapTotal_bytes > 0)"
         ),
-        # 2h: swap legitimately fills during a heavy render window; only a
-        # SUSTAINED hold means the resident set has outgrown RAM+swap.
-        # node_exporter is host-side, so the long pending clock is safe on a
-        # raw read (restart-gap policy: worker deploys can't blank it).
-        "for": "2h",
+        # Detection latency is the WINDOW plus this clock, not this clock
+        # alone: swap dropping to 0% takes ~1.9h to drag the 2h average
+        # under the threshold, so 30m here still means ~2.4h end-to-end —
+        # the original "sustained, not a render window" intent, now actually
+        # reachable. Keep `for:` well under the window; a second 2h here
+        # would push detection past 4h and back into uselessness.
+        "for": "30m",
         "severity": "warning",
         "category": "infrastructure",
         "summary": "Host swap has been effectively full for hours",
         "description": (
-            "Swap free has been under "
+            "Swap free has averaged under "
             "prometheus.threshold.host_memory_swap_free_warning_percent% "
-            "for 2h ({{ $value | humanize }}% free). The host is living "
-            "beyond RAM+swap — dormant model servers (TTS/audio sidecars) "
-            "park themselves in swap, and any model-load burst can tip the "
-            "box into global-OOM thrash before the acute rules can page "
-            "(2026-08-24 incident, poindexter#1021). Check "
+            "over 2h ({{ $value | humanize }}% free, 2h mean). The host is "
+            "living beyond RAM+swap — dormant model servers (TTS/audio "
+            "sidecars) park themselves in swap, and any model-load burst "
+            "can tip the box into global-OOM thrash before the acute rules "
+            "can page (2026-08-24 and 2026-08-27 incidents, "
+            "poindexter#1021). Brief recoveries are expected while this "
+            "fires and do NOT mean it cleared — the value is a mean. Check "
             "container_memory_swap by container on the Hardware & Power "
             "board; unload or restart the biggest dormant model sidecars, "
             "and consider whether the resident fleet has outgrown the box."
+        ),
+    },
+    "PoindexterHostSwapFastTierFull": {
+        "enabled": True,
+        "group": "poindexter-infrastructure",
+        "interval": "1m",
+        # The TIER leg of the host-memory family (2026-08-28). Its three
+        # siblings all measure the swap pool as one number, and on a
+        # priority-tiered host that number hides the cliff that actually
+        # hurts: zram (prio 1000) takes every page first and, once full,
+        # each new page falls to dm-crypt (prio -1) — compressed RAM to
+        # encrypted NVMe, silently.
+        #
+        # Measured on the day this rule was written: zram 99.7% full while
+        # total swap read 61%, io PSI ~10%, and BOTH existing guards
+        # (PoindexterHostSwapExhausted at 5% free, systemd-oomd at
+        # SwapUsedLimit=90%) were ~14 GiB of further growth away from
+        # reacting. Same failure shape as the 2026-08-27 freeze, one layer
+        # up: the guard was keyed on the wrong quantity.
+        #
+        # Matches on tier="fast", NOT device=~"zram.*" — the exporter derives
+        # that label from whichever device currently holds the top swap
+        # priority, so resizing or replacing the fast device keeps the rule
+        # correct instead of silently matching nothing.
+        #
+        # Window-in-the-query per the restart-gap policy atop DEFAULT_RULES:
+        # a saturated tier rattles as reclaim bursts free a few hundred MB,
+        # and every blip under the threshold would restart a raw `for:`.
+        "expr": (
+            "(100 * avg_over_time(host_swap_device_used_bytes{tier=\"fast\"}[1h]) "
+            "/ host_swap_device_size_bytes{tier=\"fast\"} "
+            "> {threshold.host_swap_fast_tier_used_warning_percent}) "
+            "and (host_swap_device_size_bytes{tier=\"fast\"} > 0)"
+        ),
+        # 1h window + 15m debounce ~= 1.2h end-to-end. Shorter than the
+        # aggregate rule's 2.4h on purpose: this one exists to fire FIRST,
+        # while the slow tier still has room to absorb the overflow.
+        "for": "15m",
+        "severity": "warning",
+        "category": "infrastructure",
+        "summary": "Fast swap tier (zram) is saturated — new pages are going to disk",
+        "description": (
+            "The highest-priority swap device has averaged over "
+            "prometheus.threshold.host_swap_fast_tier_used_warning_percent% "
+            "full for an hour ({{ $value | humanize }}%, 1h mean). Total swap "
+            "may still look healthy — it is not the same question. Every page "
+            "swapped from here on lands on the slow tier (dm-crypt NVMe), "
+            "which is what turns memory pressure into io stall. Usual cause "
+            "is a tenant parking GB it never reads: check "
+            "host_swap_device_used_bytes and container_memory_swap on the "
+            "Hardware & Power board, and `systemctl show <unit> -p "
+            "MemorySwapCurrent` for host units, which no container metric "
+            "covers. The known one is ollama-vision, whose runner leaks ~6.9 "
+            "MiB per request and reaches ~9 GiB in a few hours (measured "
+            "2026-08-28) — read total anonymous as RssAnon+VmSwap, since "
+            "RssAnon alone falls to ~10 MiB and hides it. Recycling the "
+            "process is what returns the memory; a mem_limit only pins it "
+            "into RAM instead."
         ),
     },
     # Postgres connection-pool saturation. Previously static in
@@ -1570,6 +1716,26 @@ DEFAULT_RULES: dict[str, dict[str, Any]] = {
         ),
     },
 }
+
+
+#: Upper bound on any rule's ``for:``, enforced by
+#: ``test_no_rule_exceeds_the_for_clause_ceiling``.
+#:
+#: A Prometheus restart discards pending ``for:`` state (see the restart-gap
+#: policy atop DEFAULT_RULES). Measured 2026-08-27 across 14 days: 28 restarts,
+#: median uptime 1.28h, and the fraction of uptime windows long enough to
+#: serve a given ``for:`` falls off fast —
+#:
+#:     for=  5m -> 82% of windows      for= 30m -> 59%
+#:     for= 10m -> 74%                 for=  1h -> 56%
+#:     for=  2h -> 41%                 for= 48h -> 11%
+#:
+#: 2h is the point where a rule is likelier to be interrupted than to complete,
+#: so it is the ceiling rather than a target. If a condition genuinely needs a
+#: longer window, put the window in the QUERY (``offset``, range vector,
+#: ``avg_over_time``) where it is computed from persisted TSDB and survives a
+#: restart — NoPublishedPostsRecently is the worked example.
+_FOR_CLAUSE_CEILING_SECONDS = 7200
 
 
 # ---------------------------------------------------------------------------

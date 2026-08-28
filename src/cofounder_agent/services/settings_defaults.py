@@ -161,12 +161,41 @@ DEFAULTS: dict[str, str] = {
     # CSV of enabled action_names; empty = all registered actions allowed.
     # Per-action-type kill switch (e.g. "restart_container" to allow only that).
     "ops_firefighter_action_allowlist": "",
+    # ADDITIONAL container names the firefighter must never restart (CSV).
+    # Empty is the correct default and is NOT an empty denylist: this UNIONS
+    # onto a hardcoded floor in brain/remediation/registry.py::_NEVER_RESTART
+    # (poindexter-postgres-local + poindexter-brain-daemon), which cannot be
+    # switched off from here. Those two destroy the record of their own restart
+    # — the brain runs the executor, postgres holds audit_log — and the console
+    # path refuses them for the same reason. Add names here for install-specific
+    # containers that are likewise unsafe to bounce automatically (poindexter#1026).
+    "ops_firefighter_restart_denylist": "",
     # ----- LLM long-tail selector (Plan B) -----
     # For an alert with NO deterministic rule, a small local model picks an action
     # from the registry allowlist (or abstains). Runs on the worker via
     # dispatch_complete (the brain image has no LLM libs), so the tag carries the
     # ``ollama/`` litellm prefix like its sibling ops_triage_writer_model.
-    "ops_firefighter_model": "ollama/llama3.2:3b",
+    # granite4.2:3b (IBM Granite, Apache-2.0, ~2.24 GB) replaced llama3.2:3b on
+    # 2026-08-27: the Llama 3.2 Community License is not permissive, and this is
+    # a default shipping in the OSS product. It is a THINKING model, which is
+    # safe ONLY because remediation_routes._SelectorModelRouter passes
+    # ``think=False`` — see the comment there before re-pinning or removing it.
+    # Bake-off on 11 real un-ruled alert_events rows against the shipping
+    # two-action catalog, 5 runs each, OVER LITELLM (measure any re-pin the same
+    # way — the raw /api/chat numbers disagree badly because LiteLLM applies its
+    # own sampling defaults). Granite picked correctly 41/55 vs llama's 23/55,
+    # and — the number that matters — produced 1 wrong pick above
+    # ops_firefighter_min_confidence vs llama's 27. Only those execute; the rest
+    # page. The old default was restarting a container in response to "tasks
+    # stuck in_progress" and restarting the Postgres container that
+    # db_recovery_policy exists to protect, so this swap fixed a live safety
+    # problem as a side effect. Granite fails the other way (over-abstains on
+    # clear restarts), which pages a human instead of acting wrongly.
+    # Keep any replacement in the ~2 GB class so the selector cannot
+    # oversubscribe a GPU already holding wan + image-gen — granite4.2:8b scored
+    # better on raw accuracy (51/55) but was rejected at 5.35 GB / 18x latency /
+    # 4 wrong-acting picks.
+    "ops_firefighter_model": "ollama/granite4.2:3b",
     # Persistence gate: the LLM path engages only after an un-ruled alert has
     # repeated this many times (a one-off blip pages as usual; only a persistent
     # un-ruled alert is worth an inference call).
@@ -208,6 +237,34 @@ DEFAULTS: dict[str, str] = {
     # deployments, not just fresh installs). The 3 secrets
     # (offsite_backup_restic_password / _s3_access_key_id /
     # _s3_secret_access_key) are NOT here — the wizard writes them encrypted.
+    # Second (tag=config) snapshot: the machine-config surface that the DB
+    # dump does not cover — bootstrap.toml (holds poindexter_secret_key) and
+    # the Claude memory tree. Carried ONLY by the Tier-3 DR USB job until
+    # 2026-08-27; without it, losing the disk makes this repo's own restic
+    # password undecryptable (poindexter#889). Paths are IN-CONTAINER mount
+    # points, bound read-only by the compose files.
+    # --- WAN egress-IP change probe (probe_wan_ip_change) ---
+    # Mercury and any other source-IP-allowlisted integration 401s from an
+    # unrecognised address, indistinguishable from an expired token. This
+    # host is on a residential WAN with no static guarantee.
+    'wan_ip_probe_enabled': 'true',
+    # Plain-text IP echo. Must return a BARE address and nothing else — the
+    # probe rejects any non-IP payload rather than storing it as a baseline.
+    'wan_ip_probe_url': 'https://api.ipify.org',
+    # Written by the job; '' means "not yet observed", never "it changed".
+    'wan_ip_last_seen': '',
+    'offsite_backup_config_enabled': 'true',
+    'offsite_backup_config_paths': '/config/poindexter,/config/claude',
+    'offsite_backup_config_excludes': (
+        '/config/poindexter/backups,/config/poindexter/video,'
+        '/config/poindexter/generated-images,/config/poindexter/generated-videos,'
+        '/config/poindexter/podcast,/config/poindexter/demo-clips,'
+        '/config/poindexter/singer-venv,/config/poindexter/deploy,'
+        '/config/poindexter/build,/config/poindexter/logs,'
+        '/config/poindexter/*.log,/config/poindexter/*.log.1,'
+        '/config/claude/shell-snapshots,/config/claude/session-env,'
+        '/config/claude/cache,/config/claude/uploads'
+    ),
     'offsite_backup_enabled': 'true',
     'offsite_backup_interval': '24h',
     'offsite_backup_keep_daily': '7',
@@ -278,8 +335,88 @@ DEFAULTS: dict[str, str] = {
     # sidecar's healthy working set. Inert while the opt-in
     # `--profile comfyui` sidecar isn't running.
     'comfyui_ram_recycle_enabled': 'true',
-    'comfyui_ram_recycle_watermark_gb': '20',
+    # 16, not 20: it is the floor of the 16-18 GB valley between comfyui's
+    # normal post-render working set (12-16 GB) and its accumulated state
+    # (20-30 GB). Lowered 2026-08-27 — comfyui alone reached 29.4 GB, 63% of
+    # the host's 47 GB swap, and stack#3409 removed ~10 spurious container
+    # recreations/week that had been clearing it for free. Full histogram in
+    # brain/comfyui_ram_watch.py.
+    'comfyui_ram_recycle_watermark_gb': '16',
     'comfyui_ram_recycle_cooldown_minutes': '60',
+
+    # Sidecar host-RAM recycle (2026-08-27 hard-reboot freeze). The comfyui
+    # keys above cover ONE container and it was not the one that filled swap;
+    # these cover the queue-less GPU sidecars that did (~29 GB parked while
+    # dormant). `targets` is `container:watermark_gb` CSV — an entry with no
+    # watermark is SKIPPED rather than defaulted, so a typo disarms one
+    # sidecar loudly instead of inventing a threshold nobody chose.
+    # A recycle needs BOTH idle proofs: the GPU scheduler advisory lock free
+    # AND the container's CPU under cpu_idle_percent (measured idle draw for
+    # these four is 0.09-1.21%). See docs/operations/host-oom-protection.md.
+    # --- ollama runner RAM recycle (poindexter#3434) -----------------------
+    # The llama-server runner ollama spawns leaks ~6.9 MiB per request
+    # (measured 2026-08-28, dead linear, no plateau): a fresh runner holds
+    # 0.30 GB, one that had served ~5.5h held 9.35 GB and was the single
+    # largest holder of host swap. sidecar_ram_recycle_* cannot reach it —
+    # that probe restarts DOCKER containers and ollama is a host systemd unit.
+    #
+    # OFF by default: every other install's ollama layout differs (one
+    # instance, a container, a remote host), and a probe that restarts
+    # someone's LLM endpoint uninvited is a bad default.
+    'ollama_runner_ram_recycle_enabled': 'false',
+    # unit|watermark_gb|endpoint|model — PIPE-delimited, unlike its colon-
+    # delimited sidecar sibling, because two fields carry their own colons (the
+    # endpoint is a URL, the model has a `:tag`) and a colon split is genuinely
+    # ambiguous. 4 GB sits well above a fresh runner (0.30 GB) and well below
+    # the 9.35 GB incident.
+    'ollama_runner_ram_recycle_targets':
+        'ollama-vision.service|4|http://host.docker.internal:11435|qwen3-vl:30b',
+    # A recycle costs an ~85s model reload, so do not churn.
+    'ollama_runner_ram_recycle_cooldown_minutes': '120',
+    # A loaded-but-idle runner reads 0.0%; one mid-generation pegs a core.
+    'ollama_runner_ram_recycle_cpu_idle_percent': '5',
+    # The GPU advisory lock is held by every QA rail that calls this endpoint,
+    # so a free lock proves no rail is mid-call. Global and blunt (free only
+    # ~7% of the time under render load), so relaxing it trades safety for
+    # responsiveness — see docs/operations/host-oom-protection.md.
+    'ollama_runner_ram_recycle_require_gpu_lock_free': 'true',
+    # Empty = derive from the runtime (host.docker.internal in a container,
+    # localhost otherwise). Set only for a non-standard exporter location.
+    'ollama_runner_ram_recycle_exporter_url': '',
+    'sidecar_ram_recycle_enabled': 'true',
+    'sidecar_ram_recycle_targets': (
+        'poindexter-chatterbox:6,poindexter-speaches:6,'
+        'poindexter-wan-server:6,poindexter-stable-audio:3'
+    ),
+    'sidecar_ram_recycle_cooldown_minutes': '60',
+    'sidecar_ram_recycle_cpu_idle_percent': '5',
+    # The GPU gate is global, so it blocks a chatterbox recycle while ComfyUI
+    # renders. Sampled during a busy window the lock was free only 7% of the
+    # time, so under sustained load this probe can defer for hours. It stays
+    # ON because the CPU check alone reads a CUDA-blocked sidecar as idle and
+    # would restart it mid-render. Flip to false only if the Findings board
+    # shows chronic deferral while swap climbs.
+    'sidecar_ram_recycle_require_gpu_lock_free': 'true',
+
+    # Prometheus alert thresholds are normally override-only: the renderer
+    # falls back to prometheus_rule_builder.DEFAULT_THRESHOLDS, so an unseeded
+    # key still works. This one is seeded anyway because it governs the alert
+    # that failed to fire before the 2026-08-27 freeze, and an operator tuning
+    # it should be able to FIND it in `poindexter settings` rather than know
+    # to invent the row. Value is pinned equal to DEFAULT_THRESHOLDS by
+    # tests/unit/services/test_prometheus_rule_builder.py so the two sources
+    # cannot drift.
+    'prometheus.threshold.host_memory_swap_free_warning_percent': '5',
+    'prometheus.threshold.host_swap_fast_tier_used_warning_percent': '90',
+    # How long a publishing drought runs before NoPublishedPostsRecently
+    # fires, in hours. Seeded for the same reason as the key above: it is the
+    # whole duration of an alert that previously failed to fire (it missed a
+    # 61h outage), so an operator adjusting "how long before you tell me"
+    # should find it rather than know to invent the row. This is the alert's
+    # query `offset`, NOT a `for:` — a Prometheus restart resets `for:` state
+    # but cannot touch a range query. Pinned equal to DEFAULT_THRESHOLDS by
+    # tests/unit/services/test_prometheus_rule_builder.py.
+    'prometheus.threshold.no_published_posts_hours': '48',
 
     # ----- Cost / billing -----
     'daily_spend_limit_usd': '2.0',
@@ -407,7 +544,14 @@ DEFAULTS: dict[str, str] = {
     # reloaded the writer into VRAM mid-media-render and CUDA-OOM'd the image-gen
     # server (2026-06-21). A 2 GB model coexists with wan + image-gen on a 32 GB card,
     # so triage can't oversubscribe the GPU even when un-gated.
-    'ops_triage_writer_model': 'ollama/llama3.2:3b',
+    # granite4.2:3b (IBM Granite, Apache-2.0, ~2.24 GB) replaced llama3.2:3b on
+    # 2026-08-27 — the Llama 3.2 Community License is not permissive and this
+    # default ships in the OSS product. It is a THINKING model, safe here ONLY
+    # because triage_routes._DefaultModelRouter passes ``think=False``; read
+    # that comment before re-pinning. MUST stay byte-identical to the
+    # 0000_baseline.seeds.sql row for this key or
+    # scripts/ci/settings_seed_value_drift_lint.py fails the build.
+    'ops_triage_writer_model': 'ollama/granite4.2:3b',
     # Video director + self-critique run on the writer model — scene judgment is
     # the top video-quality lever (video-quality spec §3.1). One shared key feeds
     # both the generate_video_shot_list draft pass and the review_video_shot_list
@@ -1206,9 +1350,31 @@ DEFAULTS: dict[str, str] = {
     'image_search_query_model': 'ollama/gemma3:27b',  # image_service Pexels query-gen (was gemma4:31b)
     'image_prompt_model': 'ollama/gemma3:27b',  # image_providers/ai_generation image-gen prompt-gen (was gemma4:31b)
     'writer_self_review_model': 'ollama/gemma3:27b',  # services/self_review writer self-review (was gemma4:31b)
-    # NOTE: retention/collapse cold-data summaries keep their existing per-step
-    # keys (memory_compression_summary_model / embedding_collapse_summary_model,
-    # both seeded ollama/phi4:14b in 0000_baseline.seeds.sql) — no new key here.
+    # Model for the self-review DETECT call only; the revise call always uses
+    # writer_self_review_model. EMPTY = use the reviser for both (the historical
+    # behaviour, and the default). The two calls have opposite demands: detect
+    # reads the whole draft and names contradictions, revise must edit
+    # surgically and stay inside the minimal-edit contract. Measured 2026-08-28
+    # on real posts with an injected contradiction (n=4/arm): gemma detected
+    # 1/4 but revised correctly; glm-4.7-5090 detected 4/4 and had EVERY
+    # revision rejected as too long (2.40x-7.39x). A thinking detector also
+    # needs the step-2 token budget to be useful here.
+    'writer_self_review_review_model': '',
+    # Token budget + timeout for the self-review DETECT call when the detect
+    # model is a thinking model (thinking_model_substrings). Mirrors the critic
+    # path's qa_thinking_model_max_tokens: reasoning tokens count against
+    # max_tokens and are emitted BEFORE the numbered findings, so the standard
+    # 1500 truncates the answer away. Measured 2026-08-28, glm-4.7-5090 on the
+    # longest published post, only the cap differing: 1500 -> 3 findings (cut
+    # mid-sentence), 8000 -> 9 findings. A harder truncation leaves zero
+    # numbered lines, which reads as a clean PASS — a silent false negative
+    # (Glad-Labs/poindexter#1031). Inert unless the detect model is a thinking
+    # model, so a non-thinking default install is unaffected.
+    'writer_self_review_thinking_max_tokens': '8000',
+    'writer_self_review_thinking_timeout_seconds': '300',
+    # NOTE: no new key — the two cold-data summary paths diverged. LIVE:
+    # memory_compression_summary_model (summarize_to_table; raw-SQL read, so its
+    # NULL last_read_at is not "dead"). Collapse: retention_embeddings_collapse.
     'use_ollama': 'false',
     # Boot-time validation of *_model keys against
     # installed Ollama models (glad-labs-stack#1284). Flip to 'false' on
@@ -1926,15 +2092,18 @@ DEFAULTS: dict[str, str] = {
     # the Phase-2 class→provider router is seeded from those win rates.
     # Dark-launched: everything below is inert until image_fanout_enabled.
     # Candidates: 'zimage' (production image-gen server, OCR-gated),
-    # 'schnell' + 'qwen' (ComfyUI sidecar — needs --profile comfyui up and
-    # the image weights in ~/.poindexter/comfyui/models; see
+    # 'schnell' + 'klein' + 'qwen' (ComfyUI sidecar — needs --profile comfyui
+    # up and the image weights in ~/.poindexter/comfyui/models; see
     # docs/architecture/image-fanout.md).
     'image_fanout_enabled': 'false',
-    'image_fanout_candidates': 'zimage,schnell,qwen',
+    # Render ORDER (the ComfyUI ones run in this order). Ascending by VRAM
+    # footprint — schnell 17GB, klein ~16GB, qwen ~28GB — so the heaviest
+    # load lands last and a mid-list failure doesn't strand the card full.
+    'image_fanout_candidates': 'zimage,schnell,klein,qwen',
     # Tie-break AND judge-down order — first listed wins when scores tie or
     # the judge is unavailable. zimage-first means a downed judge reproduces
     # today's single-model behaviour exactly.
-    'image_fanout_priority': 'zimage,schnell,qwen',
+    'image_fanout_priority': 'zimage,schnell,klein,qwen',
     'image_fanout_judge_enabled': 'true',
     'image_fanout_comfyui_url': 'http://comfyui:8188',
     # Per-candidate render budget. Warm renders are seconds (schnell ~3s,
@@ -1942,8 +2111,30 @@ DEFAULTS: dict[str, str] = {
     # take minutes — this budget must cover it or the candidate is skipped
     # for that post (the fan-out degrades gracefully, never blocks).
     'image_fanout_render_timeout_s': '600',
+    # Global render size, and the fallback for any candidate without its own.
     'image_fanout_width': '1024',
     'image_fanout_height': '1024',
+    # Per-candidate overrides. '' = inherit the global above (the app_settings
+    # convention for unset), which is what every candidate ships doing — these
+    # exist so a model can render at ITS best size, not to change anyone's
+    # behaviour by default.
+    #
+    # They ship empty rather than pre-tuned because the obvious tuning is
+    # unsafe here. Qwen-Image is trained at 1328x1328, but measured on the
+    # operator 32GB card (2026-08-27) that peaks at 31,537 MiB of 32,607 —
+    # ~1GB of headroom on a GPU that also drives the desktop, and a 14B video
+    # render already OOM'd this same card at 31.9GB. 1024 peaks at 31,185
+    # MiB, so qwen sits near the ceiling either way. Raise it only on a card
+    # with real headroom (or an idle one), and watch for the ComfyUI
+    # execution error rather than assuming it held.
+    # FLUX.1-schnell is the opposite case: it degrades above roughly 1.2 MP,
+    # so 1024x1024 (1.05 MP) is already its sweet spot. klein is native 1024.
+    'image_fanout_schnell_width': '',
+    'image_fanout_schnell_height': '',
+    'image_fanout_qwen_width': '',
+    'image_fanout_qwen_height': '',
+    'image_fanout_klein_width': '',
+    'image_fanout_klein_height': '',
     'image_fanout_schnell_checkpoint': 'flux1-schnell-fp8.safetensors',
     'image_fanout_schnell_steps': '4',
     'image_fanout_schnell_cfg': '1.0',
@@ -1954,6 +2145,18 @@ DEFAULTS: dict[str, str] = {
     'image_fanout_qwen_cfg': '2.5',
     # ModelSamplingAuraFlow shift — official Qwen-Image template value.
     'image_fanout_qwen_shift': '3.1',
+    # FLUX.2-klein-4B (Comfy-Org repackage). Apache-2.0 and ungated — unlike
+    # FLUX.2-dev and klein-9B, which carry flux-non-commercial-license and
+    # must NOT be pointed at from here: this pipeline publishes commercially.
+    # The DISTILLED file; the `flux-2-klein-base-4b` variant wants ~20 steps
+    # at cfg 5, so the file and the steps/cfg pair below move together.
+    'image_fanout_klein_model': 'flux-2-klein-4b.safetensors',
+    # FLUX.2's text embedder is architecture, not an interchangeable CLIP —
+    # loaded via CLIPLoader type 'flux2'.
+    'image_fanout_klein_text_encoder': 'qwen_3_4b.safetensors',
+    'image_fanout_klein_vae': 'flux2-vae.safetensors',
+    'image_fanout_klein_steps': '4',
+    'image_fanout_klein_cfg': '1.0',
     # Judge output budget. qwen3-vl's <think> trace shares it with the
     # JSON answer; 1024 starved the answer out of ~30% of live calls in
     # the first 8 days (unparseable-response fail-softs).
@@ -2789,6 +2992,17 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     # quiet internal warning). The scheduler's own WARNING log fires
     # regardless; this switch only gates the findings-pipeline escalation.
     'scheduler_alert_on_job_overlap': 'true',
+    # How long a job must be CONTINUOUSLY unable to start (previous run still
+    # in flight) before its `job_overlap_skipped` finding escalates info -> warn
+    # and pages. Below this it is recorded on the Findings board only.
+    # An interval is a POLL cadence for some jobs, not a runtime budget:
+    # dispatch_media_pipeline polls every 5 min but does GPU renders that take
+    # minutes, so it skips 2-6 due fires per render BY DESIGN. Paging on the
+    # first skip made it the loudest finding kind in the system (145 of 191
+    # fires over the 7d to 2026-08-27) while saying nothing true. The streak
+    # resets when the run ends, so only a job that never finishes escalates.
+    # 60 = an hour of being unable to start, which is a wedge at any cadence.
+    'scheduler_overlap_alert_after_minutes': '60',
 
     # ----- Scheduler job-metrics sink (Glad-Labs/poindexter#853) -----
     # Persist every metrics-emitting job fire as an audit_log 'job_run' row
@@ -2837,6 +3051,16 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     'findings.quality_regression.fallback': 'discord',
     'findings.quality_regression.cooldown_minutes': '1440',
     'findings.quality_regression.min_severity': 'warn',
+    # WAN egress-IP change probe (probe_wan_ip_change). Telegram, not
+    # Discord: this is the cause of an integration outage rather than routine
+    # noise, and it is only actionable while you remember the change happened.
+    # 0 cooldown because each distinct new IP is its own dedup key already —
+    # a cooldown here would swallow a second change while the allowlist you
+    # just edited is already stale.
+    'findings.wan_ip_changed.delivery': 'telegram',
+    'findings.wan_ip_changed.fallback': 'discord',
+    'findings.wan_ip_changed.cooldown_minutes': '0',
+    'findings.wan_ip_changed.min_severity': 'warn',
     'findings.broken_link.delivery': 'discord',
     'findings.broken_link.fallback': 'log_only',
     'findings.broken_link.cooldown_minutes': '360',
@@ -4456,6 +4680,10 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'findings.broken_internal_link.fallback': {'value_type': 'string'},
     'findings.broken_internal_link.min_severity': {'value_type': 'string'},
     'findings.broken_internal_link_autofixed.delivery': {'value_type': 'string'},
+    'findings.wan_ip_changed.cooldown_minutes': {'value_type': 'integer'},
+    'findings.wan_ip_changed.delivery': {'value_type': 'string'},
+    'findings.wan_ip_changed.fallback': {'value_type': 'string'},
+    'findings.wan_ip_changed.min_severity': {'value_type': 'string'},
     'findings.broken_link.cooldown_minutes': {'value_type': 'integer'},
     'findings.broken_link.delivery': {'value_type': 'string'},
     'findings.broken_link.fallback': {'value_type': 'string'},
@@ -4639,6 +4867,12 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'image_fanout_render_timeout_s': {'value_type': 'integer'},
     'image_fanout_width': {'value_type': 'integer'},
     'image_fanout_height': {'value_type': 'integer'},
+    'image_fanout_schnell_width': {'value_type': 'integer'},
+    'image_fanout_schnell_height': {'value_type': 'integer'},
+    'image_fanout_qwen_width': {'value_type': 'integer'},
+    'image_fanout_qwen_height': {'value_type': 'integer'},
+    'image_fanout_klein_width': {'value_type': 'integer'},
+    'image_fanout_klein_height': {'value_type': 'integer'},
     'image_fanout_schnell_checkpoint': {'value_type': 'string'},
     'image_fanout_schnell_steps': {'value_type': 'integer'},
     'image_fanout_schnell_cfg': {'value_type': 'float'},
@@ -4648,6 +4882,11 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'image_fanout_qwen_steps': {'value_type': 'integer'},
     'image_fanout_qwen_cfg': {'value_type': 'float'},
     'image_fanout_qwen_shift': {'value_type': 'float'},
+    'image_fanout_klein_model': {'value_type': 'string'},
+    'image_fanout_klein_text_encoder': {'value_type': 'string'},
+    'image_fanout_klein_vae': {'value_type': 'string'},
+    'image_fanout_klein_steps': {'value_type': 'integer'},
+    'image_fanout_klein_cfg': {'value_type': 'float'},
     'image_fanout_judge_max_tokens': {'value_type': 'integer'},
     'image_ocr_gate_enabled': {'value_type': 'boolean'},
     'image_ocr_gate_enforce': {'value_type': 'boolean'},
@@ -4749,6 +4988,12 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'niche_pool_read_per_source_limit': {'owner': 'topic_batch_service', 'value_type': 'integer'},
     'niche_top_n_per_pool': {'owner': 'topic_batch_service', 'value_type': 'integer'},
     'oauth_issuer_url': {'owner': 'oauth_routes'},
+    'wan_ip_last_seen': {'owner': 'probe_wan_ip_change', 'value_type': 'string'},
+    'wan_ip_probe_enabled': {'owner': 'probe_wan_ip_change', 'value_type': 'boolean'},
+    'wan_ip_probe_url': {'owner': 'probe_wan_ip_change', 'value_type': 'url'},
+    'offsite_backup_config_enabled': {'owner': 'backup', 'value_type': 'boolean'},
+    'offsite_backup_config_excludes': {'owner': 'backup', 'value_type': 'string'},
+    'offsite_backup_config_paths': {'owner': 'backup', 'value_type': 'string'},
     'offsite_backup_enabled': {'value_type': 'boolean'},
     'offsite_backup_interval': {'value_type': 'string'},
     'offsite_backup_keep_daily': {'value_type': 'integer'},
@@ -4965,6 +5210,7 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'scheduled_publisher_poll_seconds': {'owner': 'scheduled_publisher', 'value_type': 'integer'},
     'scheduler_alert_on_job_failure': {'owner': 'scheduler', 'value_type': 'boolean'},
     'scheduler_alert_on_job_overlap': {'owner': 'scheduler', 'value_type': 'boolean'},
+    'scheduler_overlap_alert_after_minutes': {'owner': 'scheduler', 'value_type': 'integer'},
     'scheduler_circular_job_page_threshold': {'owner': 'scheduler', 'value_type': 'integer'},
     'scheduler_job_metrics_capture_enabled': {'owner': 'scheduler', 'value_type': 'boolean'},
     'self_consistency_enabled': {'value_type': 'boolean'},
@@ -5102,6 +5348,9 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'writer_rag_two_pass_research_max_sources': {'owner': 'two_pass_writer', 'value_type': 'integer'},
     'writer_rag_two_pass_snippet_limit': {'owner': 'two_pass_writer', 'value_type': 'integer'},
     'writer_self_review_model': {'owner': 'self_review', 'value_type': 'model'},
+    'writer_self_review_review_model': {'owner': 'self_review', 'value_type': 'model'},
+    'writer_self_review_thinking_max_tokens': {'owner': 'self_review', 'value_type': 'integer'},
+    'writer_self_review_thinking_timeout_seconds': {'owner': 'self_review', 'value_type': 'integer'},
     'youtube_attribution_enabled': {'owner': 'content_reconcile_citations', 'value_type': 'boolean'},
     'youtube_oembed_timeout_seconds': {'owner': 'content_reconcile_citations', 'value_type': 'integer'},
 

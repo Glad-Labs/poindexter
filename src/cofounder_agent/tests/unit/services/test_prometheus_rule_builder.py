@@ -1017,12 +1017,17 @@ class TestRestartGapBridging:
         rule = rb.DEFAULT_RULES["NoPublishedPostsRecently"]
         expr = rule["expr"]
         # Both sides of the == carry the bridge: the current read AND the
-        # offset read (a restart hole 24h ago blanks the offset side today).
+        # offset read (a restart hole one window ago blanks the offset side
+        # today).
         assert expr.count("last_over_time(") == 2
         assert expr.count("[1h]") == 2
-        assert "offset 24h" in expr
-        # Intent unchanged: still the 24h-growth comparison held for 48h.
-        assert rule["for"] == "48h"
+        # The offset is threshold-driven since 2026-08-27 — the drought
+        # window moved OUT of `for:` and into the query, because a `for:`
+        # clock does not survive a Prometheus restart and a 48h one almost
+        # never completed. Asserting a literal `offset 24h` here would pin
+        # the shape that missed a 61h outage.
+        assert "offset {threshold.no_published_posts_hours}h" in expr
+        assert rule["for"] == "15m"
 
     def test_unapplied_migrations_bridges_with_last_not_max(self):
         rule = rb.DEFAULT_RULES["UnappliedMigrationsDrift"]
@@ -1050,7 +1055,7 @@ class TestRestartGapBridging:
         assert "last_over_time(poindexter_monthly_spend_usd[1h]) > 65.0" in out
         assert (
             'last_over_time(poindexter_posts_total{status=\\"published\\"}[1h]'
-            " offset 24h)" in out
+            " offset 48h)" in out
         )
 
     def test_ratchet_long_for_rules_bridge_or_run_on_independent_exporters(self):
@@ -1576,6 +1581,85 @@ class TestCpuTemperatureRules:
 # existing host-memory rule fired early)
 # ---------------------------------------------------------------------------
 
+def _for_seconds(raw: str) -> int:
+    """`"30m"` -> 1800. Only the units the rule table actually uses."""
+    unit = raw[-1]
+    return int(raw[:-1]) * {"s": 1, "m": 60, "h": 3600, "d": 86400}[unit]
+
+
+class TestForClauseCeiling:
+    """A Prometheus restart discards pending `for:` state.
+
+    Measured 2026-08-27: 28 restarts in 14d, median uptime 1.28h. A `for:`
+    longer than a typical uptime window is not "more conservative" — it is
+    less likely to EVER fire. Two rules were lost to this before it was
+    understood, so the ceiling is enforced rather than documented.
+    """
+
+    def test_no_rule_exceeds_the_for_clause_ceiling(self):
+        offenders = {
+            name: rule["for"]
+            for name, rule in rb.DEFAULT_RULES.items()
+            if "for" in rule
+            and _for_seconds(rule["for"]) > rb._FOR_CLAUSE_CEILING_SECONDS
+        }
+        assert not offenders, (
+            f"these rules use a `for:` longer than "
+            f"{rb._FOR_CLAUSE_CEILING_SECONDS}s and so are likelier to be "
+            f"interrupted by a Prometheus restart than to fire: {offenders}. "
+            f"Put the window in the query (offset / range vector / "
+            f"avg_over_time) instead — see NoPublishedPostsRecently."
+        )
+
+
+class TestNoPublishedPostsRecentlyRule:
+    """poindexter#1021 follow-up — the window moved out of `for:`.
+
+    The old shape (`offset 24h` + `for: 48h`) needed a drought to coincide
+    with a 48h+ Prometheus uptime window; only ~11% of windows qualify. It
+    caught 1 of the 2 qualifying droughts in the trailing 14d and stayed
+    silent through a 61h publishing outage (08-18 09:18 -> 08-20 22:28).
+    """
+
+    def test_window_lives_in_the_query_not_the_for_clause(self):
+        rule = rb.DEFAULT_RULES["NoPublishedPostsRecently"]
+        assert (
+            "offset {threshold.no_published_posts_hours}h" in rule["expr"]
+        ), "the drought window must be a query offset, not a `for:` duration"
+        assert _for_seconds(rule["for"]) <= 900, (
+            "`for:` here is a debounce, not the window — raising it is "
+            "exactly the regression that made this rule miss a 61h outage"
+        )
+
+    def test_threshold_is_tunable_and_seeded(self):
+        assert rb.DEFAULT_THRESHOLDS["no_published_posts_hours"] == "48"
+
+    def test_seeded_app_setting_matches_the_code_default(self):
+        """Second source for the same value — pin them (see the swap
+        threshold's twin test for why these are seeded at all)."""
+        from cofounder_agent.services.settings_defaults import DEFAULTS
+
+        assert DEFAULTS["prometheus.threshold.no_published_posts_hours"] == (
+            rb.DEFAULT_THRESHOLDS["no_published_posts_hours"]
+        )
+
+    def test_both_operands_bridge_scrape_holes(self):
+        """The 2026-07-11 fix stays: a hole on EITHER side blanks the
+        comparison, and the offset operand is the easy one to forget."""
+        expr = rb.DEFAULT_RULES["NoPublishedPostsRecently"]["expr"]
+        assert expr.count("last_over_time(") == 2
+
+    @pytest.mark.asyncio
+    async def test_renders_the_offset_with_the_threshold_substituted(self):
+        out = await rb.build_current(_FakePool([]))
+        section = out.split("alert: NoPublishedPostsRecently")[1].split(
+            "alert:", 1
+        )[0]
+        assert "{threshold." not in section
+        assert "offset 48h" in section
+        assert "for: 15m" in section
+
+
 class TestHostSwapExhaustedRule:
     """The chronic third leg of the host-memory family: MemoryLow watches
     RAM headroom, Thrashing watches acute PSI stall, this one watches the
@@ -1584,12 +1668,38 @@ class TestHostSwapExhaustedRule:
     def test_is_a_sustained_warning_not_a_page(self):
         rule = rb.DEFAULT_RULES["PoindexterHostSwapExhausted"]
         assert rule["severity"] == "warning"
-        # 2h: swap legitimately fills during a render window; only the
-        # sustained hold is the incident precursor.
-        assert rule["for"] == "2h"
         assert (
             "{threshold.host_memory_swap_free_warning_percent}" in rule["expr"]
         )
+
+    def test_averages_the_window_so_blips_cannot_reset_the_clock(self):
+        """2026-08-27 regression: the rule read the RAW gauge with `for: 2h`.
+
+        A thrashing host reclaims in bursts, so swap-free rattles above the
+        threshold every few minutes and each blip restarts the pending
+        clock. Measured on that incident's own series, the longest unbroken
+        sub-5% run was 71 min — the rule sat `pending` for 8h15m and never
+        fired while the box froze hard. Averaging the window first is what
+        makes the condition reachable, so it is the assertion, not the
+        `for:` duration.
+        """
+        rule = rb.DEFAULT_RULES["PoindexterHostSwapExhausted"]
+        assert "avg_over_time(node_memory_SwapFree_bytes[2h])" in rule["expr"]
+        # A bare SwapFree read outside the average would reintroduce the bug.
+        expr_without_avg = rule["expr"].replace(
+            "avg_over_time(node_memory_SwapFree_bytes[2h])", ""
+        )
+        assert "node_memory_SwapFree_bytes" not in expr_without_avg
+
+    def test_pending_clock_stays_shorter_than_the_average_window(self):
+        """Detection latency is window + `for:`, not `for:` alone.
+
+        Swap hitting 0% takes ~1.9h to drag a 2h mean under threshold, so a
+        second 2h here would push detection past 4h — slower than the rule
+        it replaced, which is how this regresses quietly.
+        """
+        rule = rb.DEFAULT_RULES["PoindexterHostSwapExhausted"]
+        assert rule["for"] == "30m"
 
     def test_no_swap_host_never_fires(self):
         """SwapTotal=0 → NaN division (dropped by the comparison); the
@@ -1604,6 +1714,22 @@ class TestHostSwapExhaustedRule:
             == "5"
         )
 
+    def test_seeded_app_setting_matches_the_code_default(self):
+        """This threshold is seeded into app_settings as well as living in
+        DEFAULT_THRESHOLDS, so an operator can find it in `poindexter
+        settings`. Two sources for one value is a drift pair — pin them.
+
+        If you change one, change both; if you'd rather not, delete the
+        app_settings row (the renderer falls back to DEFAULT_THRESHOLDS, so
+        thresholds work fine unseeded — that is the norm for the other 37).
+        """
+        from cofounder_agent.services.settings_defaults import DEFAULTS
+
+        key = "prometheus.threshold.host_memory_swap_free_warning_percent"
+        assert DEFAULTS[key] == (
+            rb.DEFAULT_THRESHOLDS["host_memory_swap_free_warning_percent"]
+        )
+
     @pytest.mark.asyncio
     async def test_renders_with_defaults_substituted(self):
         out = await rb.build_current(_FakePool([]))
@@ -1612,3 +1738,111 @@ class TestHostSwapExhaustedRule:
         )[0]
         assert "{threshold." not in section
         assert "< 5" in section
+
+
+class TestHostSwapFastTierFullRule:
+    """The TIER leg of the host-memory family (2026-08-28).
+
+    Its three siblings all read the swap pool as ONE number. On a
+    priority-tiered host that number hides the cliff that actually hurts:
+    zram (prio 1000) takes every page first, and once it is full each new
+    page falls to dm-crypt (prio -1) — compressed RAM to encrypted NVMe.
+    Measured the day this rule was written: zram 99.7% full while total
+    swap read 61%.
+    """
+
+    def test_is_a_sustained_warning_not_a_page(self):
+        rule = rb.DEFAULT_RULES["PoindexterHostSwapFastTierFull"]
+        assert rule["severity"] == "warning"
+        assert (
+            "{threshold.host_swap_fast_tier_used_warning_percent}"
+            in rule["expr"]
+        )
+
+    def test_matches_the_tier_label_not_a_device_name(self):
+        """`tier="fast"` is derived by the exporter from whichever device
+        currently holds the top swap priority.
+
+        A `device=~"zram.*"` matcher would look equivalent and read more
+        obviously, but it silently matches NOTHING the day the fast device
+        is renamed, replaced, or joined by a second one — and a rule that
+        matches nothing is indistinguishable from a healthy rule.
+        """
+        rule = rb.DEFAULT_RULES["PoindexterHostSwapFastTierFull"]
+        assert 'tier="fast"' in rule["expr"]
+        assert "zram" not in rule["expr"]
+
+    def test_averages_the_window_so_blips_cannot_reset_the_clock(self):
+        """Same trap that cost PoindexterHostSwapExhausted the 2026-08-27
+        freeze: a saturated tier rattles as reclaim bursts free a few
+        hundred MB, and every dip under the threshold restarts a raw
+        `for:` clock. The average is the fix, so it is the assertion."""
+        rule = rb.DEFAULT_RULES["PoindexterHostSwapFastTierFull"]
+        assert (
+            'avg_over_time(host_swap_device_used_bytes{tier="fast"}[1h])'
+            in rule["expr"]
+        )
+        expr_without_avg = rule["expr"].replace(
+            'avg_over_time(host_swap_device_used_bytes{tier="fast"}[1h])', ""
+        )
+        assert "host_swap_device_used_bytes" not in expr_without_avg
+
+    def test_pending_clock_stays_shorter_than_the_average_window(self):
+        rule = rb.DEFAULT_RULES["PoindexterHostSwapFastTierFull"]
+        assert rule["for"] == "15m"
+        assert _for_seconds(rule["for"]) < 60 * 60  # under the 1h window
+
+    def test_host_without_the_series_never_fires(self):
+        """No swap, or an exporter too old to emit the family, leaves the
+        division NaN; the explicit size conjunct documents that a host
+        without a fast tier stays silent by design rather than alerting on
+        absent data."""
+        rule = rb.DEFAULT_RULES["PoindexterHostSwapFastTierFull"]
+        assert 'host_swap_device_size_bytes{tier="fast"} > 0' in rule["expr"]
+
+    def test_fires_before_the_aggregate_rule_can(self):
+        """The reason this rule exists at all.
+
+        PoindexterHostSwapExhausted needs the WHOLE pool down to 5% free.
+        With a 16 GiB fast tier inside a 48 GiB pool, the fast tier is
+        already 100% gone when the pool is only a third used — a ~14 GiB
+        band in which the box pages to dm-crypt and the aggregate rule is
+        still quiet. If someone ever raises this threshold above what the
+        aggregate rule implies, the tier rule stops leading and becomes
+        redundant, which is the silent way this regresses.
+        """
+        fast_full_pct = float(
+            rb.DEFAULT_THRESHOLDS["host_swap_fast_tier_used_warning_percent"]
+        )
+        pool_free_pct = float(
+            rb.DEFAULT_THRESHOLDS["host_memory_swap_free_warning_percent"]
+        )
+        # The aggregate rule only speaks when the pool is this full.
+        pool_full_pct = 100 - pool_free_pct
+        assert fast_full_pct < pool_full_pct, (
+            "the fast-tier threshold must trip before the whole-pool rule, "
+            "otherwise it adds latency instead of lead time"
+        )
+
+    def test_threshold_is_seeded_and_tunable(self):
+        assert (
+            rb.DEFAULT_THRESHOLDS["host_swap_fast_tier_used_warning_percent"]
+            == "90"
+        )
+
+    def test_seeded_app_setting_matches_the_code_default(self):
+        from cofounder_agent.services.settings_defaults import DEFAULTS
+
+        key = "prometheus.threshold.host_swap_fast_tier_used_warning_percent"
+        assert DEFAULTS[key] == (
+            rb.DEFAULT_THRESHOLDS["host_swap_fast_tier_used_warning_percent"]
+        )
+
+    @pytest.mark.asyncio
+    async def test_renders_with_defaults_substituted(self):
+        out = await rb.build_current(_FakePool([]))
+        section = out.split("alert: PoindexterHostSwapFastTierFull")[1].split(
+            "alert:", 1
+        )[0]
+        assert "{threshold." not in section
+        assert "> 90" in section

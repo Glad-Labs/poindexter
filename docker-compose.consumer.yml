@@ -221,6 +221,13 @@ services:
       prometheus:
         condition: service_healthy
 
+  # NOTE: no grafana-image-renderer here, deliberately. The renderer is a
+  # ~560 MB image that runs a headless Chromium per render; that is the wrong
+  # trade on the 8-16 GB target this file exists for, and it buys convenience
+  # (panel PNGs, alert image attachments) rather than capability. The operator
+  # stack in docker-compose.local.yml has it. Dashboards render fine in a
+  # browser without it.
+
   # ===========================================
   # Brain Daemon — self-healing watchdog, knowledge graph
   # ===========================================
@@ -722,7 +729,14 @@ services:
     container_name: poindexter-backup-offsite
     restart: unless-stopped
     entrypoint: ["/app/run-offsite.sh"]
+    # Host uid, not the image's 1001 — the config surface is 0700/0600 owned
+    # by the host user and would otherwise be unreadable (restic exits 3 but
+    # still saves an EMPTY snapshot). Only this service; Tier 1's dump dirs
+    # are 1001-owned and must keep the image uid. See docker-compose.local.yml.
+    user: "${POINDEXTER_HOST_UID:-1000}:${POINDEXTER_HOST_GID:-1000}"
     environment:
+      # Image's /var/cache/restic is uid-1001-owned; /tmp (1777) works for any uid.
+      RESTIC_CACHE_DIR: /tmp/restic-cache
       PG_HOST: postgres-local
       PG_PORT: "5432"
       PG_USER: ${LOCAL_POSTGRES_USER:-poindexter}
@@ -737,6 +751,12 @@ services:
         required: false
     volumes:
       - ${POINDEXTER_BACKUP_DIR:-${USERPROFILE:-${HOME}}/.poindexter/backups/auto}:/backups:ro
+      # Config surface for the second (tag=config) snapshot — bootstrap.toml
+      # holds poindexter_secret_key. Without this the offsite repo is
+      # unopenable after a disk loss (poindexter#889). See run_config_backup
+      # in scripts/backup-offsite/run.sh.
+      - ${USERPROFILE:-${HOME}}/.poindexter:/config/poindexter:ro
+      - ${USERPROFILE:-${HOME}}/.claude:/config/claude:ro
     depends_on:
       postgres-local:
         condition: service_healthy

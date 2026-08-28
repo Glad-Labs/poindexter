@@ -16,10 +16,14 @@ import pytest
 
 from services import image_fanout
 from services.image_fanout import (
+    _COMFY_CANDIDATES,
     FanoutCandidate,
+    _build_candidate_graph,
+    _candidate_dimensions,
     _parse_score,
     _pick_winner,
     fanout_enabled,
+    klein_graph,
     qwen_graph,
     run_featured_fanout,
     schnell_graph,
@@ -63,6 +67,117 @@ class TestGraphs:
         assert g["8"]["inputs"]["model"] == ["4", 0]
         assert g["6"]["inputs"]["text"] == "ugly"
         assert g["2"]["inputs"]["type"] == "qwen_image"
+
+    def test_klein_shape(self):
+        g = klein_graph(
+            prompt="a console", seed=7, width=1024, height=1024,
+            model="k.safetensors", text_encoder="q3.safetensors",
+            vae="v.safetensors", steps=4, cfg=1.0,
+        )
+        assert g["1"]["inputs"]["unet_name"] == "k.safetensors"
+        # FLUX.2's text encoder is its own file loaded as type "flux2" —
+        # not the checkpoint-bundled CLIP schnell uses.
+        assert g["2"]["inputs"]["type"] == "flux2"
+        assert g["2"]["inputs"]["clip_name"] == "q3.safetensors"
+        assert "a console" in g["4"]["inputs"]["text"]
+        assert "no text" in g["4"]["inputs"]["text"]
+        # Negative = zeroed positive, NOT a second (8GB-encoder) text pass.
+        assert g["5"]["class_type"] == "ConditioningZeroOut"
+        assert g["5"]["inputs"]["conditioning"] == ["4", 0]
+        assert g["6"]["inputs"]["negative"] == ["5", 0]
+        assert g["6"]["inputs"]["cfg"] == 1.0
+        # Sampling is the SamplerCustomAdvanced path: Flux2Scheduler emits
+        # the sigmas, so steps/resolution live there and NOT on a KSampler.
+        assert g["8"]["class_type"] == "Flux2Scheduler"
+        assert g["8"]["inputs"]["steps"] == 4
+        assert g["8"]["inputs"]["width"] == 1024
+        assert g["11"]["inputs"]["sigmas"] == ["8", 0]
+        assert g["11"]["inputs"]["guider"] == ["6", 0]
+        assert g["10"]["class_type"] == "EmptyFlux2LatentImage"
+        # Decode reads the sampler's slot 0, and the VAE is its own loader.
+        assert g["12"]["inputs"]["samples"] == ["11", 0]
+        assert g["12"]["inputs"]["vae"] == ["3", 0]
+        assert not any(
+            n["class_type"] == "KSampler" for n in g.values()
+        ), "FLUX.2 cannot sample through KSampler — it needs SIGMAS"
+
+    def test_every_comfy_candidate_builds_a_graph(self):
+        """The wanted-filter and the graph dispatch are two places that must
+        agree. A name in ``_COMFY_CANDIDATES`` with no builder branch would
+        be silently skipped at render time (``graph is None`` → ``continue``),
+        so the candidate would just never appear — no error, no audit row."""
+        for name in _COMFY_CANDIDATES:
+            g = _build_candidate_graph(
+                name, prompt="p", negative="n", seed=1,
+                site_config=_FakeSiteConfig(),
+            )
+            assert g is not None, f"{name} has no graph builder"
+            assert any(
+                n["class_type"] == "SaveImage" for n in g.values()
+            ), f"{name} graph never saves an image"
+
+    def test_default_candidates_are_all_renderable(self):
+        """Every name in the shipped default list is either the
+        stage-rendered zimage or has a ComfyUI builder — a typo'd default
+        would drop a candidate silently."""
+        from services.image_fanout import _DEFAULT_CANDIDATES, _DEFAULT_PRIORITY
+
+        wanted = [n.strip() for n in _DEFAULT_CANDIDATES.split(",")]
+        assert set(wanted) <= {"zimage", *_COMFY_CANDIDATES}
+        # Priority must cover every candidate, or an unlisted one ranks last
+        # on ties and in the judge-down fall-open.
+        assert set(wanted) == {n.strip() for n in _DEFAULT_PRIORITY.split(",")}
+        assert wanted[0] == "zimage", "judge-down must reproduce production"
+
+
+class TestCandidateDimensions:
+    """Per-candidate render size, falling back to the global."""
+
+    def test_inherits_global_when_unset(self):
+        sc = _FakeSiteConfig({
+            "image_fanout_width": "1152", "image_fanout_height": "640"})
+        for name in _COMFY_CANDIDATES:
+            assert _candidate_dimensions(name, sc) == (1152, 640)
+
+    def test_empty_string_inherits(self):
+        """'' is the app_settings convention for unset — it must inherit, not
+        parse as 0 and render a zero-size latent."""
+        sc = _FakeSiteConfig({
+            "image_fanout_width": "1024", "image_fanout_height": "1024",
+            "image_fanout_qwen_width": "", "image_fanout_qwen_height": "",
+        })
+        assert _candidate_dimensions("qwen", sc) == (1024, 1024)
+
+    def test_per_candidate_overrides_global(self):
+        sc = _FakeSiteConfig({
+            "image_fanout_width": "1024", "image_fanout_height": "1024",
+            "image_fanout_qwen_width": "1328",
+            "image_fanout_qwen_height": "1328",
+        })
+        assert _candidate_dimensions("qwen", sc) == (1328, 1328)
+        # ...and only for that candidate.
+        assert _candidate_dimensions("schnell", sc) == (1024, 1024)
+
+    def test_override_reaches_the_built_graph(self):
+        """The knob is worthless if it stops at the resolver."""
+        sc = _FakeSiteConfig({
+            "image_fanout_qwen_width": "1328",
+            "image_fanout_qwen_height": "1328",
+            "image_fanout_klein_width": "768",
+            "image_fanout_klein_height": "768",
+        })
+        q = _build_candidate_graph(
+            "qwen", prompt="p", negative="n", seed=1, site_config=sc)
+        assert q["7"]["inputs"]["width"] == 1328
+        k = _build_candidate_graph(
+            "klein", prompt="p", negative="n", seed=1, site_config=sc)
+        # klein sizes BOTH the latent and the sigma schedule — Flux2Scheduler
+        # is resolution-aware, so a missed one silently mis-shifts the render.
+        assert k["10"]["inputs"]["width"] == 768
+        assert k["8"]["inputs"]["width"] == 768
+
+    def test_defaults_are_1024_with_no_config(self):
+        assert _candidate_dimensions("schnell", None) == (1024, 1024)
 
 
 class TestParseScore:
@@ -264,6 +379,74 @@ class TestRunFeaturedFanout:
         no_gpu_unload.assert_awaited_once_with(hard=True)
 
     @pytest.mark.asyncio
+    async def test_klein_renders_and_can_win(
+        self, zimage_file, tmp_path, no_gpu_unload,
+    ):
+        """klein is reachable end-to-end on the default candidate list, and
+        its render order sits between schnell and qwen (ascending VRAM)."""
+        klein_file = tmp_path / "klein.png"
+        klein_file.write_bytes(b"PNG4")
+        rendered: list[str] = []
+
+        async def render(name, graph, **kw):
+            rendered.append(name)
+            if name == "klein":
+                return str(klein_file), {"model": "klein", "elapsed_s": 1.0}
+            return None, {"failure": "skip"}
+
+        async def score(candidate, **kw):
+            candidate.score = 95.0 if candidate.name == "klein" else 50.0
+
+        pool = _pool()
+        with patch.object(image_fanout, "_render_via_comfy", render), \
+             patch.object(image_fanout, "_score_candidate", score):
+            out = await run_featured_fanout(
+                prompt="p", negative="n", zimage_path=zimage_file,
+                zimage_meta={}, site_config=_sc(), pool=pool, task_id="t1",
+            )
+        assert out is not None
+        path, meta = out
+        assert path == str(klein_file)
+        assert meta["fanout"]["winner"] == "klein"
+        assert rendered == ["schnell", "klein", "qwen"]
+        details = json.loads(pool.execute.await_args.args[4])
+        assert {c["name"] for c in details["candidates"]} == {"zimage", "klein"}
+
+    @pytest.mark.asyncio
+    async def test_outcome_row_records_per_candidate_resolution(
+        self, zimage_file, tmp_path, no_gpu_unload,
+    ):
+        """Resolution is a confound the Phase-2 router has to be able to see:
+        without it in the row, retuning a candidate's size splits the dataset
+        into before/after halves that read identically."""
+        f = tmp_path / "q.png"
+        f.write_bytes(b"PNG")
+
+        async def render(name, graph, **kw):
+            if name == "qwen":
+                return str(f), {"model": "qwen", "elapsed_s": 1.0}
+            return None, {"failure": "skip"}
+
+        pool = _pool()
+        with patch.object(image_fanout, "_render_via_comfy", render), \
+             patch.object(image_fanout, "_score_candidate", AsyncMock()):
+            await run_featured_fanout(
+                prompt="p", negative="n", zimage_path=zimage_file,
+                zimage_meta={},
+                site_config=_sc(image_fanout_qwen_width="1328",
+                                image_fanout_qwen_height="1328"),
+                pool=pool, task_id="t1",
+            )
+        details = json.loads(pool.execute.await_args.args[4])
+        by_name = {c["name"]: c for c in details["candidates"]}
+        assert (by_name["qwen"]["width"], by_name["qwen"]["height"]) == (1328, 1328)
+        # zimage is rendered by the stage, not sized here, so it carries no
+        # dimensions rather than a fabricated global that would misattribute
+        # its size. The row omits the key entirely — validate_event_details
+        # dumps with exclude_none, the same reason zimage has no elapsed_s.
+        assert "width" not in by_name["zimage"]
+
+    @pytest.mark.asyncio
     async def test_candidates_setting_filters(self, zimage_file, no_gpu_unload):
         """candidates='zimage' → no comfy renders, no unload needed."""
         render = AsyncMock()
@@ -362,6 +545,39 @@ class TestVramFixAndDatasetCompleteness:
             )
         details = json.loads(pool.execute.await_args.args[4])
         assert details["zimage_absent_reason"] == "HTTP 503"
+
+    @pytest.mark.asyncio
+    async def test_zimage_deselected_records_not_in_candidates(
+        self, tmp_path, no_gpu_unload,
+    ):
+        """A zimage-less row NEVER carries an empty reason.
+
+        Deselecting zimage is the one absence that used to fall through
+        silently, and silence reads identically to a producer bug — the
+        08-27 unexplained row cost a round of forensics to rule out as a
+        starvation before the candidate list explained it.
+        """
+        for name in ("schnell", "klein"):
+            (tmp_path / f"{name}.png").write_bytes(b"P")
+
+        async def render(name, graph, **kw):
+            return str(tmp_path / f"{name}.png"), {"model": name}
+
+        async def score(candidate, **kw):
+            candidate.score = 50.0
+
+        pool = _pool()
+        with patch.object(image_fanout, "_render_via_comfy", render), \
+             patch.object(image_fanout, "_score_candidate", score), \
+             patch("services.gpu_scheduler.gpu._unload_comfyui", AsyncMock()):
+            await run_featured_fanout(
+                prompt="p", negative="n", zimage_path=None, zimage_meta=None,
+                site_config=_sc(image_fanout_candidates="schnell,klein"),
+                pool=pool, task_id="t",
+            )
+        details = json.loads(pool.execute.await_args.args[4])
+        assert details["zimage_absent_reason"] == "not in candidates"
+        assert not any(c["name"] == "zimage" for c in details["candidates"])
 
     @pytest.mark.asyncio
     async def test_judge_token_budget_reads_setting(self, tmp_path):
