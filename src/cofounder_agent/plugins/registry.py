@@ -786,6 +786,16 @@ def get_core_samples() -> dict[str, list[Any]]:
             "services.jobs.media_orphan_sweep",
             "MediaOrphanSweepJob",
         ),
+        # Fan-out candidate prune — ages out the retained featured-fanout
+        # candidate images (fanout/**) that image_fanout._retain_candidates
+        # writes so judged rows stay checkable. Pure TTL on a prefix we own;
+        # deliberately NOT part of media_orphan_sweep, whose keep-set is
+        # reference-based and would read every candidate as an orphan.
+        (
+            "jobs",
+            "services.jobs.fanout_candidate_prune",
+            "FanoutCandidatePruneJob",
+        ),
         ("jobs", "services.jobs.crosspost_to_devto", "CrosspostToDevtoJob"),
         ("jobs", "services.jobs.classify_content_types", "ClassifyContentTypesJob"),
         ("jobs", "services.jobs.retry_failed_social_drafts", "RetryFailedSocialDraftsJob"),
@@ -1007,6 +1017,7 @@ def get_core_samples() -> dict[str, list[Any]]:
         # never ran and ``memory_sync_stale`` was paging on its
         # never-updating ``writer='collapse_job'``.
         ("jobs", "services.jobs.check_memory_staleness", "CheckMemoryStalenessJob"),
+        ("jobs", "services.jobs.extract_knowledge_edges", "ExtractKnowledgeEdgesJob"),
         # prune_orphan_embeddings / prune_stale_embeddings / collapse_old_embeddings
         # retired 2026-06-24 — folded into retention_policies declarative framework
         # as embeddings_orphan_prune and embeddings_collapse handlers.

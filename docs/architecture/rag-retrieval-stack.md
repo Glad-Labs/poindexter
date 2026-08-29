@@ -5,6 +5,202 @@ hitting the same `embeddings` pgvector table (16k+ rows, 768-dim
 nomic-embed-text vectors, HNSW-indexed). Operators pick which one runs
 via `app_settings.rag_engine_enabled`.
 
+## The retrieval payload — `chunk_text` vs `text_preview` (poindexter#1033)
+
+Two columns on `embeddings` hold text, and conflating them cost us most of the
+corpus for months.
+
+| Column         | Type           | Holds                                           | Read by                                                                                  |
+| -------------- | -------------- | ----------------------------------------------- | ---------------------------------------------------------------------------------------- |
+| `chunk_text`   | `text`         | The **full chunk the vector was computed over** | Retrieval payload, cross-encoder reranker, any consumer feeding retrieved text to an LLM |
+| `text_preview` | `varchar(500)` | A short **display** snippet                     | Memory dashboard, `poindexter memory` CLI, `chat_tools`, voice agent                     |
+
+The tap runner chunks at `app_settings.tap_chunk_max_chars` (default 6000) and
+embeds each chunk **in full**. Before #1033 only `text_preview` was persisted,
+and both `rag_engine` retriever paths built their `TextNode` from it. Measured
+on the live 196-post corpus:
+
+- 313 chunks, median **4,284** chars each (p90 5,751)
+- **1,079,141 of 1,234,626 chars discarded — 87.4%**
+- only 4/313 chunks (1.3%) fit inside the preview
+- across 40 sampled queries the best-matching 500-char window was **not** the
+  first one 40% of the time (median **+0.073 cosine** left on the table)
+
+The reranker consequence was unconditional: `rag_engine._rerank` scores
+`node.text`, so the cross-encoder — the most expensive stage in the stack — saw
+~12% of every candidate regardless of where the match sat.
+
+**Invariants to preserve:**
+
+- `_retrieval_text(row)` in `services/rag_engine.py` is the single seam that
+  decides what a consumer sees. It returns `chunk_text` and falls back to
+  `text_preview`. **The fallback is load-bearing, not defensive** — `chunk_text`
+  is NULL on every pre-migration row, so the column ships ahead of the backfill
+  without blanking retrieval.
+- `MemoryHit.text_preview` is **always** a preview and `MemoryHit.chunk_text`
+  **always** the full payload. The two search paths used to disagree (the
+  direct-pgvector path stored a preview, the rag_engine path stored
+  `node.text`); `_node_preview` re-clips on the rag path so they agree.
+- Don't add whole-chunk text to a display surface. Dashboards render 240 chars,
+  the CLI 80, voice 10 words — they must not pull 6 KB rows to do it.
+
+**Backfill.** Taps dedup on chunk-0 `content_hash`, so an unchanged document is
+skipped forever and would keep `chunk_text` NULL indefinitely. Use
+`scripts/backfill_embeddings_chunk_text.py`, which re-derives text from each
+Tap's own `extract()` and writes it only when two interlocks both hold: chunk 0's
+stored hash equals `content_hash(text)` (proving the source is unchanged since
+the vector was made) **and** the recomputed chunk count matches the stored row
+count. Anything failing either check is skipped and reported — writing the wrong
+text against a real vector is worse than NULL, because the fallback at least
+degrades honestly. No embedding calls; vectors are never touched. Verified
+196/196 posts (313 rows) recoverable at time of writing.
+
+```bash
+docker exec poindexter-worker python /app/scripts/backfill_embeddings_chunk_text.py --dry-run
+```
+
+### Lexical search reads the payload too
+
+`text_search` — the generated tsvector the hybrid retriever's BM25 half matches
+against — is `GENERATED ALWAYS AS (to_tsvector('simple', COALESCE(chunk_text,
+text_preview)))`. It indexed `text_preview` alone until migration
+`20260829_003232`, which left the _lexical_ half with the exact blind spot the
+vector half had just been cured of: a document whose matching term sits past
+character 500 was unfindable by BM25 no matter how well `chunk_text` served the
+consumer that finally received it. Verified against a throwaway database — a
+term planted at character 775 returns zero rows before the migration and one
+after.
+
+Redefining a generation expression needs drop + re-add, so the migration guards
+on the _expression_ rather than the column name: the column always exists, and a
+name check would rebuild the old definition on every re-run — a silent revert
+that logs as a successful apply.
+
+### Spending a capped budget on the right window
+
+Some consumers cannot afford a whole chunk. The writer's snippet block shares
+one `num_ctx` with the draft it is producing; the cross-encoder truncates at its
+own model window. Those call sites cap, and a naive `text[:max_chars]` recreates
+the original defect one layer up — the measurement behind #3452 found the best
+500-char window was **not** the first one 40% of the time.
+
+`services/rag_excerpt.py::excerpt_around_query` spends the same budget on the
+part of the chunk the query matched: lexical term-overlap scoring over sliding
+windows, no model call, deterministic, head-slice fallback when the query has no
+content words or none appear in the chunk. Applied at:
+
+| Call site                                      | Budget setting                         | Default                |
+| ---------------------------------------------- | -------------------------------------- | ---------------------- |
+| Writer snippet block (`_format_snippet_block`) | `writer_rag_context_snippet_max_chars` | `500`                  |
+| Cross-encoder reranker                         | `rag_rerank_max_chars`                 | `2000`                 |
+| MCP `search_memory`, cofounder chat lines      | fixed (200 / 180)                      | locators, not payloads |
+
+`rag_rerank_max_chars` defaults to roughly the 512 tokens
+`cross-encoder/ms-marco-MiniLM-L-6-v2` accepts. Past that **the model**
+head-truncates, silently — so handing it a 6000-char chunk does not mean it
+reads one. `0` disables the cap.
+
+> **`writer_rag_context_snippet_max_chars` is a live knob for the first time.**
+> It sat _above_ the old 500-char payload ceiling, so it could never bind. It is
+> now the writer's actual grounding budget. Raising it gives the writer more
+> evidence per snippet and grows the prompt by `snippet_limit × max_chars` —
+> raise `draft_generation_num_ctx` alongside it, or the draft loses the room it
+> needs to be written.
+
+## Measuring retrieval — the eval harness (poindexter#1033 step 2)
+
+`scripts/eval_retrieval.py` + `services/retrieval_eval.py` answer the question
+neither existing evaluator can: **given the whole corpus, does retrieval
+surface the chunk that holds the answer, and does the consumer receive that
+text?**
+
+- `ragas evaluate` scores _generated content_ given whatever retrieval returned.
+  A missed document looks like a thin answer.
+- `model_eval`'s reranker scorer ranks a _fixed candidate list_. It cannot see a
+  candidate the retriever never produced.
+
+### The golden set
+
+`services/model_eval/golden_sets/retrieval.py` mines cases from the live
+corpus: pick a real chunk, pick a real span inside it, ask a **pinned local
+model** to write a question that span answers. Cases are labelled by where the
+span sits:
+
+- `head` — span starts inside the first 500 chars (the pre-#1033 payload)
+- `deep` — span starts past it
+
+**Reporting recall per region is the point.** The obvious eval (post title → its
+own chunk) probes only a document's opening and would have scored clean straight
+through the #1033 truncation bug.
+
+Question generation deliberately passes `pool=None` to `ollama_chat_text` so it
+takes the direct-httpx path to local Ollama. Passing a pool routes through
+`dispatch_complete` → LiteLLM → **Anthropic** on the `budget` tier, i.e. a
+120-case golden-set build would spend real API money writing test questions.
+
+Two filters run on every generated question, and they are not cosmetic — they
+rejected **42 of 162** candidates on the first live build:
+
+- **meta** — the model was told not to say "passage"/"excerpt"/"the text", and
+  when it disobeys the question names no subject ("What does the passage suggest
+  about leverage?"). A miss there measures the question, not the retriever.
+- **vague** — fewer than 2 content words shared with the span. _Caveat: this
+  tilts the set slightly toward lexical retrieval. The floor is deliberately low
+  and `question_span_overlap` is recorded per case so the tilt is measurable._
+
+### Metrics
+
+`recall@{1,5,10}` / `MRR` / `nDCG@5`, plus two payload-aware ones:
+
+- `payload_contains_span` — did the **delivered text** contain the answer? A
+  correctly-ranked hit whose payload stops before the answer is not a hit for
+  any consumer.
+- `legacy_payload_contains_span` — would the pre-#1033 500-char preview have
+  contained it? The gap between these two is what the payload repair bought,
+  measured on today's corpus without reverting anything.
+
+Headline: **`deep_head_recall_gap`** = head recall@5 − deep recall@5.
+
+### Two traps this harness must keep guarding against
+
+**1. It must mirror the real consumer, not the config.** `score_retrieval`
+deliberately does **not** pass `site_config` to `get_rag_retriever`, because the
+entire settings block there is gated on `if site_config is not None`. Passing
+one activates `rag_source_filter` (`'posts'` on this install) — the first run did
+exactly that and scored `claude_sessions`/`memory`/`audit` at a flat `0.000`
+across 82 of 120 cases. That was not a quality finding; it was a scope no
+consumer uses. `MemoryClient._search_via_rag_engine` is the **only** production
+caller and it passes explicit parameters with no config object, so the eval
+reproduces that shape.
+
+> Corollary worth knowing on its own: **`rag_source_filter` binds for nobody in
+> production.** Changing it has no effect on any live retrieval path.
+
+**2. A degraded stage must not be silently measured as an enabled one.** When
+`rerank=True` but `sentence_transformers` is absent (it is an optional poetry
+extra, so a host run lacks it), `get_rag_retriever` degrades to passthrough with
+only a WARNING. Correct for production, wrong for an eval: the run gets labelled
+"prod" while measuring hybrid-without-rerank, and the two variants come back
+byte-identical — which reads as "the reranker does nothing" instead of "the
+reranker never ran." `score_retrieval` detects this and relabels the variant
+`[rerank-DEGRADED]`.
+
+Consequence: **a host run cannot measure the reranker.** Run in the worker
+container (or a throwaway container off the worker image) for a
+production-faithful number.
+
+### Running it
+
+```bash
+docker cp scripts/eval_retrieval.py poindexter-worker:/tmp/eval_retrieval.py
+docker exec poindexter-worker python /tmp/eval_retrieval.py --build --run --compare
+```
+
+`--build` regenerates the golden set (one small local LLM call per case),
+`--run` scores it, `--compare` also scores vector-only and hybrid-without-rerank
+against the identical cases, `--persist` writes to `audit_log`
+(`event_type='retrieval_eval'`).
+
 ## Path A — Legacy inline pgvector (default)
 
 `poindexter.memory.MemoryClient.search` embeds the query once via
@@ -91,11 +287,11 @@ The reason for the wire-in isn't the base vector query (Path A
 already handles that fine). It's the retriever **wrappers** that
 LlamaIndex's `BaseRetriever` interface composes naturally:
 
-| Wrapper                      | Setting              | Default | What it does                                                                                                                                                     |
-| ---------------------------- | -------------------- | ------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Hybrid (BM25 + vector + RRF) | `rag_hybrid_enabled` | `true`  | Wraps the vector retriever with a tsvector BM25 retriever; combines via Reciprocal Rank Fusion (constant `rag_rrf_k`, default 60). Catches lexical-only matches. |
-| Cross-encoder rerank         | `rag_rerank_enabled` | `true`  | Pulls `top_k * 4` candidates, re-scores with `rag_rerank_model` (default `cross-encoder/ms-marco-MiniLM-L-6-v2`), returns the top `top_k` after re-ranking.      |
-| Source filter                | `rag_source_filter`  | empty   | CSV of `source_table` values; same effect as Path A's `source_table=` arg but applied uniformly across the retriever stack.                                      |
+| Wrapper                      | Setting              | Default | What it does                                                                                                                                                                                                                                                     |
+| ---------------------------- | -------------------- | ------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Hybrid (BM25 + vector + RRF) | `rag_hybrid_enabled` | `true`  | Wraps the vector retriever with a tsvector BM25 retriever; combines via Reciprocal Rank Fusion (constant `rag_rrf_k`, default 60). Catches lexical-only matches.                                                                                                 |
+| Cross-encoder rerank         | `rag_rerank_enabled` | `true`  | Pulls `top_k * 4` candidates, re-scores with `rag_rerank_model` (default `cross-encoder/ms-marco-MiniLM-L-6-v2`), returns the top `top_k` after re-ranking. Each candidate is windowed onto the query at `rag_rerank_max_chars` — see the payload section above. |
+| Source filter                | `rag_source_filter`  | empty   | CSV of `source_table` values; same effect as Path A's `source_table=` arg but applied uniformly across the retriever stack.                                                                                                                                      |
 
 All three wrappers come from `services/rag_engine.py` —
 `_build_hybrid_retriever_class` and `_build_rerank_retriever_class`
@@ -159,6 +355,14 @@ A complementary deterministic **prompt-echo guard** in the same atom
 strips any prompt preamble the writer model regurgitates as content —
 see `docs/architecture/anti-hallucination.md` (Layer 1).
 
+Because it is a separate path, the poindexter#1033 payload fix did not reach
+it: the atom kept selecting `text_preview` while every `rag_engine` consumer
+moved to `chunk_text`, leaving the **largest** consumer of retrieved text
+grounding drafts in prefixes. It now selects
+`COALESCE(chunk_text, text_preview)` like the rest, and the truncation happens
+once — at prompt-build time, windowed onto `"{topic} — {angle}"`, the same
+string that was embedded to retrieve the snippets.
+
 #### Retrieval de-echo — MMR + near-duplicate ceiling
 
 Source-scoping fixed _ops-log_ pollution, but `posts` itself becomes the
@@ -215,10 +419,19 @@ All three knobs are DB-tunable app_settings. memory:
 
 ## Ground truth
 
-- Source: `services/rag_engine.py` (524 LOC), `poindexter/memory/client.py:418-690`
-- Migration: `services/migrations/0000_baseline.py` (originally `20260510_040315_seed_rag_engine_master_switch.py`, folded in by the 2026-06-22 squash)
-- Tests: `tests/unit/services/test_rag_engine.py` (15 cases),
-  `tests/unit/poindexter/memory/test_rag_engine_routing.py` (11 cases)
+- Source: `services/rag_engine.py`, `services/rag_excerpt.py`,
+  `poindexter/memory/client.py`
+- Migrations: `services/migrations/0000_baseline.py` (originally
+  `20260510_040315_seed_rag_engine_master_switch.py`, folded in by the
+  2026-06-22 squash);
+  `20260829_001056_add_embeddings_chunk_text_...py` (the payload column);
+  `20260829_003232_repoint_the_text_search_tsvector_at_chunk_text_...py`
+  (BM25 reads the payload too)
+- Tests: `tests/unit/services/test_rag_engine.py`,
+  `tests/unit/services/test_rag_chunk_text_payload.py`,
+  `tests/unit/services/test_rag_payload_followups.py`,
+  `tests/unit/services/test_rag_excerpt.py`,
+  `tests/unit/poindexter/memory/test_rag_engine_routing.py`
 - Issue: `Glad-Labs/poindexter#329` sub-issue 4 — third sub-issue
   closed in the Lane D push
 

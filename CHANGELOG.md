@@ -2,6 +2,58 @@
 
 ## Unreleased
 
+## [0.130.0](https://github.com/Glad-Labs/poindexter/compare/v0.129.0...v0.130.0) (2026-08-28)
+
+
+### Features
+
+* **brain:** recycle the dormant GPU sidecars that actually fill swap ([#3398](https://github.com/Glad-Labs/poindexter/issues/3398))
+* **brain:** recycle the leaking ollama runner — the probe gap nothing could reach ([#3441](https://github.com/Glad-Labs/poindexter/issues/3441))
+* **ci:** self-hosted Semgrep ratchet — the private overlay is scanned again ([#3433](https://github.com/Glad-Labs/poindexter/issues/3433))
+* **grafana:** add the image-renderer sidecar, and fix what it immediately caught ([#3425](https://github.com/Glad-Labs/poindexter/issues/3425))
+* **image:** add FLUX.2-klein-4B as a fourth featured-image fan-out candidate ([#3404](https://github.com/Glad-Labs/poindexter/issues/3404))
+* **image:** per-candidate render resolution for the featured fan-out ([#3408](https://github.com/Glad-Labs/poindexter/issues/3408))
+* **memory:** watch the swap FAST TIER, and size it for its new permanent tenant ([#3430](https://github.com/Glad-Labs/poindexter/issues/3430))
+* **probe:** notice when the WAN egress IP changes, so allowlist 401s read as a cause ([#3420](https://github.com/Glad-Labs/poindexter/issues/3420))
+* **rig:** put the real Glad Labs logo, large and centred, on the XC7 LCD ([#3395](https://github.com/Glad-Labs/poindexter/issues/3395))
+
+
+### Bug Fixes
+
+* **alerts:** move the publishing-drought window out of `for:` — it missed a 61h outage ([#3403](https://github.com/Glad-Labs/poindexter/issues/3403))
+* **alerts:** swap-exhaustion rule could not fire; add host OOM protection ([#3393](https://github.com/Glad-Labs/poindexter/issues/3393))
+* **backup:** config snapshot was unreadable by the container uid ([#3401](https://github.com/Glad-Labs/poindexter/issues/3401))
+* **backup:** offsite tier now covers bootstrap.toml + memory, not just the DB ([#3399](https://github.com/Glad-Labs/poindexter/issues/3399))
+* **brain:** lower the comfyui RAM watermark 20 -&gt; 16 GB, onto a measured valley ([#3412](https://github.com/Glad-Labs/poindexter/issues/3412))
+* **brain:** the firefighter model fallback still shipped llama3.2:3b ([#3411](https://github.com/Glad-Labs/poindexter/issues/3411))
+* **ci:** a check that scanned nothing must not report clean ([#3429](https://github.com/Glad-Labs/poindexter/issues/3429))
+* **content:** budget for reasoning on the self-review detect call ([#3444](https://github.com/Glad-Labs/poindexter/issues/3444))
+* **cost:** one row per model — log what ran, not what was asked ([#3422](https://github.com/Glad-Labs/poindexter/issues/3422))
+* **deploy:** stop a raced compose-apply from stranding the worker down ([#3407](https://github.com/Glad-Labs/poindexter/issues/3407))
+* **docs:** stop public docs linking into content the mirror strips ([#3431](https://github.com/Glad-Labs/poindexter/issues/3431))
+* **docs:** the ollama-vision swap shadow is a LEAK, not a permanent tenant ([#3434](https://github.com/Glad-Labs/poindexter/issues/3434))
+* **firefighter:** refuse to auto-restart the database and the brain itself ([#3413](https://github.com/Glad-Labs/poindexter/issues/3413))
+* **grafana:** 23 invisible threshold escalations across 6 boards, + a ratchet ([#3421](https://github.com/Glad-Labs/poindexter/issues/3421))
+* **grafana:** fleet dashboard cleanup — 26 defects found by rendering, not reading ([#3428](https://github.com/Glad-Labs/poindexter/issues/3428))
+* **grafana:** make the Database board legible — bound per-table panels, fix clipped headers ([#3414](https://github.com/Glad-Labs/poindexter/issues/3414))
+* **grafana:** set the renderer token — Grafana 13 refuses to start without it ([#3426](https://github.com/Glad-Labs/poindexter/issues/3426))
+* **grafana:** swap-tier panels were unreadable — colour was carrying meaning alone ([#3432](https://github.com/Glad-Labs/poindexter/issues/3432))
+* **image-fanout:** a deselected zimage says so instead of going silent ([#3427](https://github.com/Glad-Labs/poindexter/issues/3427))
+* **model-eval:** un-rot the eval harness — five bugs made every run vanish ([#3394](https://github.com/Glad-Labs/poindexter/issues/3394))
+* **ops:** drop the last non-permissive model default from the OSS product ([#3397](https://github.com/Glad-Labs/poindexter/issues/3397))
+* **ops:** retire the last non-permissive model defaults from app_settings ([#3400](https://github.com/Glad-Labs/poindexter/issues/3400))
+* **rig:** white CPU readout on the block — amber vanished into the artwork ([#3396](https://github.com/Glad-Labs/poindexter/issues/3396))
+* **scheduler:** stop a poll-cadence job reporting its own design as a fault ([#3415](https://github.com/Glad-Labs/poindexter/issues/3415))
+* **stack:** derive POINDEXTER_HOST_UID/GID instead of guessing 1000 ([#3402](https://github.com/Glad-Labs/poindexter/issues/3402))
+* **sync:** strip the vendored Semgrep rules — they froze the public mirror ([#3437](https://github.com/Glad-Labs/poindexter/issues/3437))
+* **video:** stop hero fallbacks double-paging, and surface the silent plate cap ([#3423](https://github.com/Glad-Labs/poindexter/issues/3423))
+* **watchdog:** stop recreating 5 containers on every ordinary deploy ([#3409](https://github.com/Glad-Labs/poindexter/issues/3409))
+
+
+### Code Refactoring
+
+* **content:** split writer_self_review into detect + revise atoms ([#3435](https://github.com/Glad-Labs/poindexter/issues/3435))
+
 ## [0.129.0](https://github.com/Glad-Labs/poindexter/compare/v0.128.0...v0.129.0) (2026-08-27)
 
 

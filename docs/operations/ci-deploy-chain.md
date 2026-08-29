@@ -244,6 +244,129 @@ bots, dependabot) multiplies fast. The rules that keep the bill down:
   / `trivy-fs` / `sbom` always run — a secret or CVE can land in any
   file. The weekly baseline + manual `workflow_dispatch` scans run
   every job regardless.
+  - **`.gitleaks.toml` carries one repo-local rule on top of the
+    bundled set** (`[extend] useDefault = true` keeps the defaults):
+    `github-app-token-stateless`. gitleaks' own `github-app-token` rule
+    is `(ghu|ghs)_[0-9a-zA-Z]{36}`, which only matches the CLASSIC
+    opaque installation token. GitHub began rolling installation tokens
+    over to a stateless `ghs_<APPID>_<JWT>` shape on 2026-04-27 (~520
+    chars, two dots, charset `[A-Za-z0-9._-]`) — the `_` and `.` break
+    that 36-char alphanumeric run, so a leaked modern token scanned
+    **clean** on both this gate and the `gitleaks protect --staged`
+    pre-commit hook, which share these rules. The rule is **additive**
+    on purpose: the bundled rule stays enabled so classic-token
+    coverage stays owned upstream, and the repo-local regex requires
+    the two-dot JWT tail so it does not double-report classic tokens.
+    Pinned by `tests/unit/scripts/test_gitleaks_app_token_rule.py`,
+    which reads the shipped config and exercises the regex without
+    needing the gitleaks binary. The same `ghs_` gap was closed in the
+    five Python scrubbers (`logger_config`, `rag_scrub`,
+    `taps/claude_code_sessions`, `scripts/regen-app-settings-doc.py`,
+    `scripts/ops_sessions/pro_freshness.py`) — in the two that also
+    carry a JWT pattern the `ghs_` entry must stay **above** it, or a
+    stateless token is only half-scrubbed and keeps a live
+    `ghs_<APPID>_` prefix.
+  - **The `gitleaks` job carries a positive control**
+    (`scripts/ci/gitleaks_canary.py`, run as a step so it inherits that
+    job's required-check gating). The scan proves nothing was _found_;
+    the canary proves the scanner can still _find_. It writes one pinned
+    credential per shape we care about to a temp dir, scans it with the
+    repo's own `.gitleaks.toml`, and fails when any expected rule stops
+    firing — plus negative prose samples that must stay clean, so an
+    over-broad new rule is caught before it buries real findings. This
+    is the control that would have caught the stateless-token gap four
+    months earlier. Two design points, both learned the hard way:
+    the corpus is **pinned, never generated** (detection is
+    byte-sensitive — `aws-access-token` accepts one 20-char value and
+    rejects a near neighbour one character apart, so a reseed silently
+    flips cases and the canary then fails for reasons unrelated to the
+    rules); and every `expected_rule` was determined **empirically**
+    against the pinned binary, since several documented guesses were
+    wrong. On a gitleaks upgrade, re-verify the _sample_ before editing
+    a rule. The script declares `# scan-floor-exempt:` because it builds
+    its own corpus rather than walking the repo tree.
+- **What is actually REQUIRED on `main`** (15 checks as of
+  2026-08-28; classic branch protection, `strict: false`):
+  `migrations-smoke`, `test-backend`, `mcp-server-tests`,
+  `backend-lint`, `syntax-check`, `gitleaks — secret scan`,
+  `public-mirror-safety`, `semgrep`, `docs-link-rot`,
+  `phantom-poindexter-set`, `Trivy — filesystem vuln scan`,
+  `Trivy — Dockerfile + IaC config`, `Lint third-party Actions for SHA
+pins`, `Lint shell + PowerShell scripts`, `poetry check --lock
+(src/cofounder_agent)`. The last six were promoted from advisory on
+  2026-08-28 — they already ran on every PR, so gating them cost zero
+  extra CI minutes and only changed whether a red result blocks.
+
+  **What can be promoted is decided by one mechanical rule.** A
+  workflow-level `paths:` filter means the workflow does not run at all
+  on an unrelated PR, so its check is _never created_ and a required
+  check sits pending forever — that is the required-check hang. A
+  job-level `if:` (the `needs: changes` pattern in `security.yml`)
+  always reports, as `skipped`, and GitHub counts a skipped required
+  check as satisfied. So `if:`-gated jobs are safe to require;
+  `paths:`-gated workflows are not, until they are converted to the
+  always-run + job-level `if:` shape. `integration-db`, `ports-lint`,
+  `rerank-import-guard` and `grafana-panels-lint` are the reasonable
+  Tier-2 candidates for that conversion; `docker-build` and
+  `playwright-e2e` are deliberately left advisory (too expensive per PR
+  for the signal).
+
+  **Gating is not a rot cure-all** — it fixes "red and ignored" and
+  "PR job wedged", and does nothing for the other shapes. A scheduled
+  job has no PR to block (those need a dead-man's switch — the
+  benchmarks→Grafana ingest is the pattern). A check that is green
+  because it scanned nothing needs a scan floor. And a check that is
+  green because its _rule_ went blind to a changed credential format
+  needs a positive control — see the `gitleaks` canary above, and
+  `reference_nongating_ci_jobs_rot_invisibly` for the full taxonomy.
+
+- **Scheduled workflows have a dead-man's switch**
+  (`brain/scheduled_workflow_watch.py`, 2026-08-28). Nothing gates a
+  cron: when a scheduled workflow starts failing — or stops firing —
+  no check anywhere changes colour. The 2026-08-25 sweep found
+  `benchmarks` had never once passed in 71 runs and the weekly
+  `playwright-e2e` never in 11. The probe emits an edge-triggered
+  `scheduled_workflow_stale` finding (warn → Discord via the findings
+  router) in two distinct modes, because they diagnose differently:
+  **`stale`** (last successful _scheduled_ run older than its window)
+  and **`never_green`** (scheduled runs exist, none has ever passed).
+
+  **Runs are filtered to `event=schedule`, and that filter is the
+  whole point.** `security`, `unit-tests`, `release-please` and
+  `console-contract-drift` also run on pushes and PRs — query their
+  last successful run unfiltered and you get today's push, so a cron
+  dead for three weeks reports perfectly healthy. Without the filter
+  the watchdog would itself be a "green while checking nothing" check.
+
+  Config is `app_settings.scheduled_workflows`, and it ships **empty**:
+  a useful default would have to name this operator's repos, and a
+  `Glad-Labs/poindexter` literal in `settings_defaults.py` would
+  reach the public mirror and trip the private-repo leak guard. Set
+  `max_age_hours` to roughly 1.5x the cron period — GitHub's scheduler
+  is best-effort and routinely runs late, so a window equal to the
+  period produces false alarms. The operator list for this install:
+
+  | workflow                     | cron          | `max_age_hours` |
+  | ---------------------------- | ------------- | --------------- |
+  | `benchmarks.yml`             | `0 7 * * *`   | 30              |
+  | `console-contract-drift.yml` | `0 8 * * *`   | 30              |
+  | `regen-app-settings-doc.yml` | `13 6 * * *`  | 30              |
+  | `sync-claude-md.yml`         | `17 6 * * *`  | 30              |
+  | `release-please.yml`         | `0 8 * * *`   | 30              |
+  | `unit-tests.yml`             | `0 9 * * *`   | 30              |
+  | `runner-healthcheck.yml`     | `0 */6 * * *` | 12              |
+  | `playwright-e2e.yml`         | `0 6 * * 1`   | 192             |
+  | `security.yml`               | `17 6 * * 1`  | 192             |
+
+  Not assessed (no finding) when httpx is missing, no `gh_token` is
+  configured, the workflow 404s, the API errors, or the workflow has no
+  scheduled runs at all — mirroring `data_freshness_probe`'s zero-rows
+  rule, so an operator who never enabled a cron is never alarmed about
+  it. Self-throttled to
+  `scheduled_workflow_watch_interval_minutes` (default 60) rather than
+  riding the brain's 5-minute cycle, since each target costs two
+  GitHub API calls.
+
 - **`grafana-panels-lint` is `paths:`-gated** to
   `infrastructure/grafana/**` + the lint script + migrations — the
   model the others copy.
@@ -306,6 +429,38 @@ force-push protection on a derived branch would just keep the mirror
 permanently stale. Public-side CI (test-backend, migrations-smoke,
 mcp-server-tests, Mintlify Deployment, link-rot) still has to pass on
 the resulting commit.
+
+### When the mirror sync fails, it files ONE issue and closes it itself
+
+The sync workflow opens a GitHub issue on `glad-labs-stack` when it goes
+red, so a frozen mirror shows up in notifications instead of sitting
+unnoticed on a derived branch nobody watches.
+
+The title is **stable** (`⚠️ poindexter mirror sync FAILED`, no run id)
+and that is load-bearing. The sync fires on every push to `main` and
+stays broken until the cause is fixed, so a per-run title filed one
+issue per push — 11 issues for one expired PAT (2026-06-13), 7 for one
+sample webhook URL (2026-08-28), 20 issues across 3 real incidents, all
+closed by hand. `scripts/ci/notify_operator_issue.py` now comments on
+the open issue instead, and a later green sync closes it. One incident,
+one issue, no manual cleanup. The same helper backs the `lint-main` and
+semgrep ratchet guards.
+
+**Three causes, and the run log tells them apart immediately:**
+
+| Symptom in the log                                                  | Cause                                                                                        | Fix                                                                                     |
+| ------------------------------------------------------------------- | -------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------- |
+| `[sync] Leak guard FAILED`                                          | Our `check_public_mirror_safety.py` found an operator-private pattern in a public-bound file | Rephrase the value or add the file to `_STRIP_FILES`                                    |
+| `GH013: Repository rule violations` / `Push cannot contain secrets` | **GitHub's** push protection on the receiving repo                                           | Rephrase the credential-shaped string, or strip the file in `scripts/sync-to-github.sh` |
+| `403` / `not authorized` on the push                                | The `glad-labs-mirror-sync` App lost access                                                  | Re-check the install's Contents + Workflows write                                       |
+
+The second one is the trap: it is **not** the leak guard, so our guard
+passing tells you nothing about it. On 2026-08-28 the log read
+`[sync] Leak guard passed.` immediately before GitHub rejected the push
+over a sample Slack webhook URL in a vendored semgrep rule file, and
+the issue text sent the reader to re-run the guard that had already
+passed. Do not click GitHub's "allow this secret" unblock URL to get
+past it — that ships the value.
 
 ## Deploying the local worker (bringing prod up to `main`)
 

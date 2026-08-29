@@ -334,6 +334,25 @@ DEFAULTS: dict[str, str] = {
     # cooldown bounds restart frequency if the watermark is set below the
     # sidecar's healthy working set. Inert while the opt-in
     # `--profile comfyui` sidecar isn't running.
+    # GPU advisory-lock device scoping (poindexter#3457 Phase 2). OFF by
+    # default, and even ON it changes nothing until `llm_primary` stops
+    # holding both cards — see DEFAULT_GPU_LOCK_SCOPES in gpu_scheduler.py.
+    # Roles, not backends: `render`/`qa_judge`/`llm_primary` stay meaningful
+    # across Ollama -> vLLM -> a managed API (empty list = no GPU, no lock).
+    'gpu_lock_per_device_enabled': 'false',
+    # Phase 3 (poindexter#3457): llm_primary is [0] because
+    # scripts/linux/ollama-primary.sh now UUID-pins primary to GPU 0 and
+    # refuses to start unpinned. qa_judge {1} is therefore genuinely
+    # disjoint from render {0} and primary {0}, so judges stop queueing
+    # behind renders. DO NOT narrow a role here without the matching
+    # ENFORCED pin — declaring a disjointness the hardware does not have
+    # removes mutual exclusion between two workloads on one card.
+    'gpu_lock_scopes': '{"render": [0], "qa_judge": [1], "llm_primary": [0]}',
+    # Empty = use the hostname. A GPU index is only unique WITHIN a host, so
+    # two nodes sharing one Postgres would otherwise serialise on the same key
+    # and the fleet would get one GPU's worth of throughput.
+    'gpu_lock_node_id': '',
+
     'comfyui_ram_recycle_enabled': 'true',
     # 16, not 20: it is the floor of the 16-18 GB valley between comfyui's
     # normal post-render working set (12-16 GB) and its accumulated state
@@ -1176,6 +1195,14 @@ DEFAULTS: dict[str, str] = {
     # estimate dropped entirely (kv_cache_gb=0): the runner allocates KV at
     # its configured context, not the caller's request, so admission must
     # charge for it — several GB on a 31B model at 8192.
+    #
+    # POST-PIN (poindexter#3457 Phase 3): scripts/linux/ollama-primary.sh now
+    # UUID-pins ollama-primary to GPU 0, so on the operator box this must be
+    # '0' (or unset) — listing a card primary can no longer reach makes the
+    # fit gate admit against VRAM that is not available to it. That is the
+    # OPPOSITE of the #1016 bug: widening was right while primary roamed both
+    # cards, narrowing is right now that it cannot. Change this ONLY together
+    # with the pin, never before it.
     'ollama_gpu_indexes': '',
     'gpu1_headroom_gb': '4.5',
     'gpu_admission_assumed_num_ctx': '8192',
@@ -1472,11 +1499,27 @@ DEFAULTS: dict[str, str] = {
     # (unlike rag_rerank_enabled below). Default true: glad-labs-stack#2133
     # closed the drift between this defaulting false and CLAUDE.md
     # documenting the three-mode RAG stack as live/stable on prod.
+    'rag_graph_expand_enabled': 'false',
+    'rag_graph_expand_max_neighbours': '10',
+    'rag_graph_expand_seed_k': '5',
     'rag_hybrid_enabled': 'true',
     'rag_min_similarity': '0.3',
     'rag_rerank_enabled': 'false',
     'rag_rerank_model': 'cross-encoder/ms-marco-MiniLM-L-6-v2',
     'rag_rerank_device': 'cpu',
+    # Per-candidate char budget handed to the cross-encoder. 2000 ~= the 512
+    # tokens ms-marco-MiniLM-L-6-v2 accepts; past that the MODEL truncates,
+    # silently and from the head. Excerpting to the same budget on our side
+    # (services/rag_excerpt.py) spends those tokens on the passage that
+    # matched. Raise it with a longer-window reranker model; 0 = uncapped.
+    'rag_rerank_max_chars': '2000',
+    'retrieval_eval_golden_size': '120',
+    'retrieval_eval_min_chunk_chars': '1200',
+    'retrieval_eval_per_source_cap': '60',
+    'retrieval_eval_question_max_tokens': '80',
+    'retrieval_eval_question_model': 'qwen2.5:7b',
+    'retrieval_eval_seed': '1033',
+    'retrieval_eval_span_chars': '400',
     'rag_rrf_k': '60',
     # CSV of embeddings.source_table values RAG retrieval may draw from. MUST
     # default to content-only ('posts'): the corpus is ~⅔ claude_sessions /
@@ -1532,7 +1575,15 @@ DEFAULTS: dict[str, str] = {
     # WORK" section. Independent of the discovery-side
     # niche_external_grounding_enabled; eligibility rides writer_rag_source_filter.
     'writer_internal_grounding_enabled': 'true',
-    'writer_rag_context_snippet_max_chars': '500',
+    # The writer's per-snippet grounding budget. It governed nothing until
+    # the chunk_text payload landed (poindexter#1033 + #3453) — snippets
+    # carried a 500-char preview, so a 500-char cap could never bind. Raised
+    # 500 -> 2000 (2026-08-29): 4x the evidence for +7.5k input tokens/draft
+    # (~$0.02 x ~5 drafts/day, against a $12/day throttle). NOT bounded by
+    # `num_ctx` — the writer is cloud (claude-sonnet-5) and num_ctx is
+    # stripped for non-local models; swap the writer local and
+    # `draft_generation_num_ctx` must exceed 20 x this.
+    'writer_rag_context_snippet_max_chars': '2000',
     'writer_rag_research_topic_max_sources': '2',
     'writer_rag_two_pass_research_max_sources': '2',
     'writer_rag_two_pass_snippet_limit': '20',
@@ -2157,10 +2208,30 @@ DEFAULTS: dict[str, str] = {
     'image_fanout_klein_vae': 'flux2-vae.safetensors',
     'image_fanout_klein_steps': '4',
     'image_fanout_klein_cfg': '1.0',
-    # Judge output budget. qwen3-vl's <think> trace shares it with the
-    # JSON answer; 1024 starved the answer out of ~30% of live calls in
-    # the first 8 days (unparseable-response fail-softs).
+    # Judge output budget FLOOR. qwen3-vl's reasoning trace shares it with
+    # the JSON answer, and losing that race returns EMPTY content rather
+    # than truncated JSON — 31 of the first 115 candidate scores, each
+    # having generated exactly this many output tokens. A thinking vision
+    # model is lifted from here to qa_vision_thinking_num_predict (8000) by
+    # image_fanout._judge_token_budget, mirroring the identical fix in
+    # multi_model_qa; raising THIS value alone only moved the loss rate
+    # 30.6% -> 20.9%, because a reasoning trace does not fit in a nudge.
     'image_fanout_judge_max_tokens': '2048',
+    # Keep every candidate image in the object store, keyed by day and task,
+    # so a judged row can be audited against the images it scored. Off means
+    # the losing candidates exist only in the worker's /tmp until the next
+    # restart, which is what made the first 48 rows uncheckable. Degrades
+    # quietly to no-op when no object-store credentials are configured.
+    'image_fanout_retain_candidates': 'true',
+    # How long a retained candidate image lives before FanoutCandidatePruneJob
+    # deletes it. Aligned to the audit_log retention window (90d) on purpose:
+    # the image exists to make its judged row checkable, so neither should
+    # outlive the other. The job refuses to run below a 7-day floor.
+    'image_fanout_candidate_retention_days': '90',
+    # Per-run delete cap, so a first pass over a large backlog is bounded and
+    # observable rather than one unbounded delete storm. Leftovers are taken
+    # by the next daily pass.
+    'image_fanout_candidate_prune_max_deletes_per_run': '500',
     # Per-call HTTP timeout (seconds) for a local image inference server
     # (image-gen / FLUX / Z-Image `/generate`) to render one image. Must cover a
     # COLD model load: the image-gen server unloads after 60s idle (so Ollama can
@@ -3024,6 +3095,14 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     'findings_daily_digest_lookback_hours': '24',
     'findings_daily_digest_top_n': '5',
 
+    # ----- alert-triage ops session: closing its own filed issues -----
+    # How long an alert must be SILENT before the daily alert-triage session
+    # closes the `probe bug: <alertname>` issue it filed. Nothing else ever
+    # closed these, and a stale open one is not merely clutter: the session
+    # skips filing for any alert that already has an open issue, so a fault
+    # that was fixed and later genuinely returns would never be re-filed.
+    'alert_triage_probe_issue_quiet_days': '7',
+
     # ----- Findings per-kind delivery policy (#461) -----
     # Per-kind policy for findings.<kind>.{delivery,fallback,cooldown_minutes,
     # min_severity}. Intended to drive per-kind suppression on the EXISTING
@@ -3524,6 +3603,29 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
         ' {"name": "page_views", "table": "page_views", "column": "created_at",'
         ' "threshold_minutes": 2880}]'
     ),
+
+    # ----- Scheduled-CI dead-man's switch (2026-08-28) -----
+    # brain/scheduled_workflow_watch.py. A required check that goes red blocks
+    # a merge; a SCHEDULED workflow that dies turns nothing red anywhere. The
+    # 2026-08-25 sweep found `benchmarks` had never passed in 71 runs and the
+    # weekly playwright job never in 11 — both silent for months.
+    #
+    # Ships EMPTY on purpose, for two reasons. A useful default would have to
+    # name this operator's repos, and a `Glad-Labs/poindexter` literal
+    # here would ship to the public mirror and trip the private-repo leak
+    # guard. And repo/workflow names are install-specific anyway — there is no
+    # value that is right for a second operator.
+    #
+    # Populate with a JSON list; max_age_hours wants ~1.5x the cron period,
+    # because GitHub's scheduler is best-effort and routinely runs late:
+    #   [{"repo": "<owner>/<repo>", "workflow": "benchmarks.yml",
+    #     "max_age_hours": 30}]
+    # See docs/operations/ci-deploy-chain.md for the full runbook.
+    'scheduled_workflow_watch_enabled': 'true',
+    'scheduled_workflows': '[]',
+    # Each target costs two GitHub API calls, and nothing here moves minute to
+    # minute — so this does not ride the brain's 5-minute cycle.
+    'scheduled_workflow_watch_interval_minutes': '60',
 
     # ----- DB wall-clock skew probe (2026-07-08 investigation) -----
     # brain/clock_skew_probe.py compares postgres clock_timestamp() to an
@@ -4373,6 +4475,14 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'vision_alt_model': {'owner': 'image_service', 'value_type': 'model'},
     'rag_rerank_model': {'owner': 'rag_engine', 'value_type': 'model'},
     'rag_rerank_device': {'owner': 'rag_engine', 'value_type': 'string'},
+    'rag_rerank_max_chars': {'owner': 'rag_engine', 'value_type': 'integer'},
+    'retrieval_eval_golden_size': {'owner': 'retrieval_eval', 'value_type': 'integer'},
+    'retrieval_eval_min_chunk_chars': {'owner': 'retrieval_eval', 'value_type': 'integer'},
+    'retrieval_eval_per_source_cap': {'owner': 'retrieval_eval', 'value_type': 'integer'},
+    'retrieval_eval_question_max_tokens': {'owner': 'retrieval_eval', 'value_type': 'integer'},
+    'retrieval_eval_question_model': {'owner': 'retrieval_eval', 'value_type': 'string'},
+    'retrieval_eval_seed': {'owner': 'retrieval_eval', 'value_type': 'integer'},
+    'retrieval_eval_span_chars': {'owner': 'retrieval_eval', 'value_type': 'integer'},
     'model_eval_promotion_margin': {'owner': 'model_eval', 'value_type': 'float'},
     'model_eval_reranker_golden_size': {'owner': 'model_eval', 'value_type': 'integer'},
     'model_eval_critic_good_posts': {'owner': 'model_eval', 'value_type': 'integer'},
@@ -4441,6 +4551,9 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'writer_internal_grounding_enabled': {
         'owner': 'two_pass_writer', 'value_type': 'boolean',
     },
+    'rag_graph_expand_enabled': {'owner': 'rag_engine', 'value_type': 'boolean'},
+    'rag_graph_expand_max_neighbours': {'owner': 'rag_engine', 'value_type': 'integer'},
+    'rag_graph_expand_seed_k': {'owner': 'rag_engine', 'value_type': 'integer'},
     'rag_hybrid_enabled': {'owner': 'rag_engine', 'value_type': 'boolean'},
     'rag_rerank_enabled': {'owner': 'rag_engine', 'value_type': 'boolean'},
     'rag_engine_enabled': {'owner': 'rag_engine', 'value_type': 'boolean'},
@@ -4888,6 +5001,11 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'image_fanout_klein_steps': {'value_type': 'integer'},
     'image_fanout_klein_cfg': {'value_type': 'float'},
     'image_fanout_judge_max_tokens': {'value_type': 'integer'},
+    'image_fanout_retain_candidates': {'value_type': 'boolean'},
+    'image_fanout_candidate_retention_days': {
+        'owner': 'fanout_candidate_prune', 'value_type': 'integer'},
+    'image_fanout_candidate_prune_max_deletes_per_run': {
+        'owner': 'fanout_candidate_prune', 'value_type': 'integer'},
     'image_ocr_gate_enabled': {'value_type': 'boolean'},
     'image_ocr_gate_enforce': {'value_type': 'boolean'},
     'image_ocr_gate_fail_closed_when_unavailable': {'value_type': 'boolean'},
@@ -5208,6 +5326,9 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'research_web_content_chars_per_source': {'owner': 'research_service', 'value_type': 'integer'},
     'router_feedback_alpha': {'owner': 'router_outcome_feedback', 'value_type': 'float'},
     'scheduled_publisher_poll_seconds': {'owner': 'scheduled_publisher', 'value_type': 'integer'},
+    'scheduled_workflow_watch_enabled': {'owner': 'scheduled_workflow_watch', 'value_type': 'boolean'},
+    'scheduled_workflow_watch_interval_minutes': {'owner': 'scheduled_workflow_watch', 'value_type': 'integer'},
+    'scheduled_workflows': {'owner': 'scheduled_workflow_watch', 'value_type': 'json'},
     'scheduler_alert_on_job_failure': {'owner': 'scheduler', 'value_type': 'boolean'},
     'scheduler_alert_on_job_overlap': {'owner': 'scheduler', 'value_type': 'boolean'},
     'scheduler_overlap_alert_after_minutes': {'owner': 'scheduler', 'value_type': 'integer'},
