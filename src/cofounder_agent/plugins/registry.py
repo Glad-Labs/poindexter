@@ -698,6 +698,18 @@ def get_core_samples() -> dict[str, list[Any]]:
             "services.jobs.probe_cloudflare_beacon",
             "ProbeCloudflareBeaconJob",
         ),
+        # Sibling detector for the /go affiliate Worker. Two tiers: an
+        # unknown-code request every run exercises config + map load with
+        # ZERO Analytics Engine writes (the Worker only logs a click once a
+        # target resolves), and a throttled daily request for a real code
+        # catches a Worker resolving against a stale or foreign link map.
+        # Sets poindexter_affiliate_redirect_healthy (->
+        # PoindexterAffiliateRedirectDown) and emits a finding on failure.
+        (
+            "jobs",
+            "services.jobs.probe_affiliate_redirect",
+            "ProbeAffiliateRedirectJob",
+        ),
         # Records this host's public egress IP and emits a finding when it
         # moves. Several integrations (Mercury) authorise by source-IP
         # allowlist, and a re-leased residential WAN address makes them 401
@@ -863,6 +875,7 @@ def get_core_samples() -> dict[str, list[Any]]:
         # app_settings keys whose last_read_at is still NULL past the grace
         # window are emitted as an advisory settings_zero_reader_keys finding
         # (orphan candidates -> Discord ops). poindexter#756 item 3.
+        ("jobs", "services.jobs.probe_retention_backlog", "ProbeRetentionBacklogJob"),
         ("jobs", "services.jobs.probe_zero_reader_settings", "ProbeZeroReaderSettingsJob"),
         # ProbeDisabledCapabilitiesJob — daily check of a curated list of
         # opt-in capability flags (writer self-review, self-consistency QA,
@@ -875,6 +888,26 @@ def get_core_samples() -> dict[str, list[Any]]:
         # 0-for-N rewrite streak so rescue burn is never silent again (the
         # 2026-07 collapse ran 0-for-116 unnoticed; poindexter#986).
         ("jobs", "services.jobs.probe_rescue_yield", "ProbeRescueYieldJob"),
+        # ProbeDecodeSplitCoverageJob — watchdog on the Ollama decode/prefill
+        # capture. That seam is a fail-open monkey-patch over LiteLLM internals,
+        # so a version bump can stop it SILENTLY while every call still
+        # succeeds; the signature-pin test only catches an upgrade in CI. The
+        # denominator self-calibrates (a model that ever reported a split is
+        # entitled to one) rather than hardcoding a local-model list that would
+        # rot on the next pin change.
+        (
+            "jobs",
+            "services.jobs.probe_decode_split_coverage",
+            "ProbeDecodeSplitCoverageJob",
+        ),
+        # ProbePipelineIdleJob — hourly watchdog on pipeline OUTPUT. Every
+        # other health signal is liveness (containers up, scheduler firing,
+        # jobs ok=True) and all of them stayed green through a 46-hour content
+        # outage: one unactioned topic batch blocks run_niche_topic_sweep, and
+        # its 7-day expiry meant the reaper would not free it either
+        # (poindexter#1036). Watching output catches every cause, not just that
+        # one.
+        ("jobs", "services.jobs.probe_pipeline_idle", "ProbePipelineIdleJob"),
         # ProbeHeroFallbackJob — 6-hourly watchdog for hero (i2v) animation:
         # per-shot hero_render_fallback findings are info-level and invisible
         # in aggregate, so a four-day outage shipped stills as "video" while
@@ -1076,6 +1109,17 @@ def get_core_samples() -> dict[str, list[Any]]:
         # queries as new topic candidates (poindexter#764). Ships inert:
         # gated on app_settings.seo.query_ingestion.enabled (default false).
         ("topic_sources", "services.topic_sources.gsc_query_gap", "GscQueryGapSource"),
+        # BenchmarkFindingsSource — the only topic source that reads our OWN
+        # instrumentation instead of the outside world. Proposes a post only
+        # when cost_logs supports a claim nobody else can make, and carries the
+        # measurements along as the task's research_context so the writer is
+        # grounded on them and qa.numeric_fidelity can check the draft against
+        # them. Ships disabled.
+        (
+            "topic_sources",
+            "services.topic_sources.benchmark_findings",
+            "BenchmarkFindingsSource",
+        ),
         # RssSource — generic RSS/Atom ingestion (poindexter#1017). One plugin,
         # N feeds: every feed is an external_taps row with tap_type='rss' and
         # config.feed_url. No engagement signal by design — a feed's signal is
@@ -1112,6 +1156,11 @@ def get_core_samples() -> dict[str, list[Any]]:
         # Poindexter itself. Diffusion cannot draw a real dashboard, so a
         # [SCREENSHOT: target] marker routes here instead. poindexter#1002.
         ("image_providers", "services.image_providers.screenshot", "ScreenshotProvider"),
+        # ChartProvider — the other half of the same gap: for a MEASUREMENT
+        # post the honest illustration is the numbers drawn to scale. Takes a
+        # data spec and renders it; deliberately has no query surface, so a
+        # writer-emitted marker can never make it fetch its own data.
+        ("image_providers", "services.image_providers.chart", "ChartProvider"),
         # Core VideoProviders. Imperative load until the packaging issue
         # (entry_points discovery in Docker) is resolved — same pattern
         # as the image_providers above.

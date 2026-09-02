@@ -2,6 +2,60 @@
 
 ## Unreleased
 
+## [0.131.0](https://github.com/Glad-Labs/poindexter/compare/v0.130.0...v0.131.0) (2026-09-01)
+
+
+### Features
+
+* **brain:** dead-man's switch for scheduled CI — nothing else watches a cron ([#3464](https://github.com/Glad-Labs/poindexter/issues/3464))
+* **distribution:** tag every outbound link with its surface so clicks are attributable ([#3508](https://github.com/Glad-Labs/poindexter/issues/3508))
+* **gpu:** pin ollama-primary to GPU 0, and make the lock split real ([#3470](https://github.com/Glad-Labs/poindexter/issues/3470))
+* **gpu:** set-based device locking — ships inert, self-corrects on unpin ([#3467](https://github.com/Glad-Labs/poindexter/issues/3467))
+* **image:** surface the fan-out judge-loss rate, and age out retained candidates ([#3462](https://github.com/Glad-Labs/poindexter/issues/3462))
+* **marketing:** add promotional product GIFs + reusable capture harness ([#3509](https://github.com/Glad-Labs/poindexter/issues/3509))
+* **marketing:** re-shoot grafana promo GIF over 30d/7d ranges ([#3511](https://github.com/Glad-Labs/poindexter/issues/3511))
+* **model-eval:** make the self-review detector measurable ([#3487](https://github.com/Glad-Labs/poindexter/issues/3487))
+* **ops:** alert when the pipeline stops PRODUCING, not just when it stops running ([#3485](https://github.com/Glad-Labs/poindexter/issues/3485))
+* **rag:** extend the knowledge graph to post internal links ([#3469](https://github.com/Glad-Labs/poindexter/issues/3469))
+* **rag:** make the curated memory wiki-link graph traversable (default off) ([#3466](https://github.com/Glad-Labs/poindexter/issues/3466))
+* **security:** positive control for the secret-scan gate — prove it can still see ([#3458](https://github.com/Glad-Labs/poindexter/issues/3458))
+* **topics:** keep discovering while promotion is throttled ([#3491](https://github.com/Glad-Labs/poindexter/issues/3491))
+* **youtube:** add a videos.update capability so published metadata can be fixed ([#3518](https://github.com/Glad-Labs/poindexter/issues/3518))
+* **youtube:** stop dumping the whole article into video descriptions ([#3517](https://github.com/Glad-Labs/poindexter/issues/3517))
+
+
+### Bug Fixes
+
+* **affiliate:** /go Worker config moves to deploy-proof secrets ([#3520](https://github.com/Glad-Labs/poindexter/issues/3520))
+* **analytics:** cap the CF ingest cursor at the visibility horizon ([#3523](https://github.com/Glad-Labs/poindexter/issues/3523))
+* **brain:** the scheduled-CI watchdog must be audible, and must not claim health it never checked ([#3468](https://github.com/Glad-Labs/poindexter/issues/3468))
+* **ci:** one issue per incident, closed by the fix — not one per failed run ([#3472](https://github.com/Glad-Labs/poindexter/issues/3472))
+* **console:** live wall clock only ticked on new pipeline events — give it a real 1s interval ([#3513](https://github.com/Glad-Labs/poindexter/issues/3513))
+* **console:** wall date was frozen at the mock epoch — derive it from the clock ([#3510](https://github.com/Glad-Labs/poindexter/issues/3510))
+* **e2e:** the glm-4.7 thinking-model test was flaky by construction ([#3471](https://github.com/Glad-Labs/poindexter/issues/3471))
+* **gpu:** a container hostname is not a node identity — fail closed ([#3473](https://github.com/Glad-Labs/poindexter/issues/3473))
+* **gpu:** fail-closed must BLOCK, and scoped sessions must hold a shared base ([#3507](https://github.com/Glad-Labs/poindexter/issues/3507))
+* **gpu:** give the ComfyUI reclaim rung a real hard path ([#3512](https://github.com/Glad-Labs/poindexter/issues/3512))
+* **gpu:** pin the advisory-lock key across trees, and ratchet new copies ([#3463](https://github.com/Glad-Labs/poindexter/issues/3463))
+* **gpu:** verify every hard reclaim rung, not just ComfyUI ([#3516](https://github.com/Glad-Labs/poindexter/issues/3516))
+* **image-gen:** decline /unload while a render is in flight ([#3524](https://github.com/Glad-Labs/poindexter/issues/3524))
+* **image:** stop the fan-out judge losing 1-in-5 scores, and retain what it judged ([#3455](https://github.com/Glad-Labs/poindexter/issues/3455))
+* **model-eval:** a challenger must clear an absolute floor, not just beat the champion ([#3488](https://github.com/Glad-Labs/poindexter/issues/3488))
+* **ops:** alert-triage closes what it files — a stale issue was suppressing it ([#3474](https://github.com/Glad-Labs/poindexter/issues/3474))
+* **ops:** don't re-file an alert whose triage already concluded elsewhere ([#3478](https://github.com/Glad-Labs/poindexter/issues/3478))
+* **qa:** budget the judge rails for a thinking model's reasoning trace ([#3477](https://github.com/Glad-Labs/poindexter/issues/3477))
+* **qa:** withhold JSON mode from thinking judges — revives all three LLM rails ([#3519](https://github.com/Glad-Labs/poindexter/issues/3519))
+* **rag:** finish the chunk_text payload — BM25, the writer, and the reranker ([#3453](https://github.com/Glad-Labs/poindexter/issues/3453))
+* **rag:** return the full chunk from retrieval, not the 500-char preview ([#3452](https://github.com/Glad-Labs/poindexter/issues/3452))
+* **readme:** graph node + QA-rail counts were stale, and unwatched ([#3526](https://github.com/Glad-Labs/poindexter/issues/3526))
+* **readme:** stale marketing stats, and put them on the nightly sync ([#3522](https://github.com/Glad-Labs/poindexter/issues/3522))
+* **scripts:** backfill script crashed on import and double-counted taps ([#3454](https://github.com/Glad-Labs/poindexter/issues/3454))
+* **security:** CF Worker origin allowlists move to deploy-proof secrets ([#3514](https://github.com/Glad-Labs/poindexter/issues/3514))
+* **security:** stateless GitHub App tokens scanned clean — ghs_ patterns missed the JWT format ([#3451](https://github.com/Glad-Labs/poindexter/issues/3451))
+* **topics:** carry-forward means "was not picked", not "was not ranked" ([#3489](https://github.com/Glad-Labs/poindexter/issues/3489))
+* **topics:** record carry-forward provenance, and make decay actually compound ([#3506](https://github.com/Glad-Labs/poindexter/issues/3506))
+* **writer:** bound naming a PERSON separately from naming a product ([#3475](https://github.com/Glad-Labs/poindexter/issues/3475))
+
 ## [0.130.0](https://github.com/Glad-Labs/poindexter/compare/v0.129.0...v0.130.0) (2026-08-28)
 
 

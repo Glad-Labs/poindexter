@@ -17,6 +17,7 @@ from .backup import backup_group
 from .community import community_group
 from .costs import costs_group
 from .dev_diary import dev_diary_group
+from .distribution import distribution_group
 from .doctor import doctor_group
 from .experiments import experiments_group
 from .firefighter import firefighter_group
@@ -123,6 +124,7 @@ main.add_command(auto_publish_group, name="auto-publish")
 main.add_command(affiliate_group, name="affiliate")
 main.add_command(game_group, name="game")
 main.add_command(community_group, name="community")
+main.add_command(distribution_group, name="distribution")
 main.add_command(dev_diary_group, name="dev-diary")
 main.add_command(publishers_group, name="publishers")
 main.add_command(social_group, name="social")
@@ -170,29 +172,6 @@ main.add_command(pipeline_group, name="pipeline")
 for _flat_alias in (*APPROVAL_FLAT_ALIASES, *PUBLISH_FLAT_ALIASES, *SCHEDULE_FLAT_ALIASES):
     main.add_command(_flat_alias)
 
-
-# Backcompat stub (one release, added 2026-08-24 — remove next minor):
-# `poindexter premium` was the Lemon Squeezy license-key activation group.
-# It stamped premium_* rows into app_settings that no code ever read (the
-# premium prompt gating died with the prompt_templates table, poindexter#47
-# Phase 2), and Pro is now delivered as GitHub collaborator access to the
-# private poindexter-pro repo (glad-labs-stack#3216) — nothing to activate
-# machine-side. Unlike the flat aliases above there is no command to
-# delegate to, so this is the CLI equivalent of 410 Gone: name the
-# replacement, exit non-zero.
-@main.command("premium", hidden=True)
-@click.argument("_args", nargs=-1)
-def premium_retired(_args: tuple[str, ...]) -> None:
-    """Retired: license activation is gone — see `poindexter pro`."""
-    click.echo(
-        "`poindexter premium` was retired: license-key activation never gated "
-        "anything, and Poindexter Pro is now delivered via GitHub collaborator "
-        "invite to the private poindexter-pro repo (glad-labs-stack#3216).\n"
-        "Operate the Pro delivery chain with `poindexter pro` "
-        "(status / sync / link / unlink).",
-        err=True,
-    )
-    raise SystemExit(2)
 
 # Module-contributed CLI groups (Module v1 Phase 5). Each registered module
 # mounts its own subcommands via register_cli, so a private module's CLI

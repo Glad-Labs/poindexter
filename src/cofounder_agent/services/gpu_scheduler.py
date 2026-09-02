@@ -120,6 +120,31 @@ def _sc() -> SiteConfig:
     return container.site_config if container is not None else _FALLBACK_SITE_CONFIG
 
 
+# Monotonic timestamp of the last queued restart PER CONTAINER, so a sidecar
+# that keeps squatting is not bounced on every ladder pass. In-process by
+# design: a worker restart clearing it is acceptable for a storm guard.
+_LAST_RESTART_REQUEST: dict[str, float] = {}
+
+# The only two statuses that mean a self-exit sidecar ACTED on a hard unload.
+# Everything else it can answer — nothing_to_reclaim / busy_generation_in_flight
+# / already_unloaded / degraded — is a deliberate decline, and restarting on a
+# decline would bounce a healthy (often actively rendering) service.
+_UNLOAD_ACTED_STATUSES = frozenset({"unloaded", "exiting"})
+
+
+def _container_pool() -> Any:
+    """The active container's DB pool, or None when nothing is registered.
+
+    Mirrors ``_sc()``: the reclaim ladder is reachable from CLI/test paths
+    that never bootstrap a container, and a missing pool must degrade the
+    hard rung to soft rather than raise inside a best-effort lever.
+    """
+    from services.container_registry import get_container
+
+    container = get_container()
+    return getattr(container, "pool", None) if container is not None else None
+
+
 def _sc_get(key: str, default: str = "") -> str:
     return _sc().get(key, default)
 
@@ -319,18 +344,61 @@ def _gpu_lock_scoping_enabled() -> bool:
     return _cfg_bool("gpu_lock_per_device_enabled", False)
 
 
+def _running_in_container() -> bool:
+    """True when this process's hostname is a container id, not a host name."""
+    try:
+        import os
+
+        if os.path.exists("/.dockerenv"):
+            return True
+        with open("/proc/1/cgroup", encoding="utf-8") as fh:
+            blob = fh.read()
+        return "docker" in blob or "containerd" in blob or "kubepods" in blob
+    except Exception:  # noqa: BLE001
+        # silent-ok: this swallow PRODUCES the safe answer rather than hiding a
+        # hazard — "cannot classify" returns True, which forces the explicit
+        # gpu_lock_node_id and falls back to the whole-GPU lock. Warning here
+        # would also spam: this runs on every lock acquire.
+        return True
+
+
 def gpu_lock_node_id() -> str:
-    """Identity of the machine whose cards we are locking.
+    """Identity of the machine whose cards we are locking. Empty ⇒ unusable.
 
     A GPU index is only unique WITHIN a host: node A's GPU 0 and node B's GPU 0
-    are different physical cards. Without this, two worker nodes sharing one
-    Postgres would serialise on the same key and the whole fleet would get one
-    GPU's worth of throughput. Single node today ⇒ a constant prefix ⇒
-    byte-identical keys; multi-node later ⇒ correct with no rewrite.
+    are different physical cards, so the key must carry the node.
+
+    **A CONTAINER HOSTNAME IS NOT A NODE IDENTITY** — and defaulting to one was
+    a real bug, caught on 2026-08-29 before it did damage. `socket.gethostname()`
+    inside a container returns the container id, so poindexter-worker and
+    poindexter-prefect-worker — two containers driving the SAME two cards —
+    derived completely different keys:
+
+        pop-os        gpu0=10738779002   (the host)
+        4cca811f97a6  gpu0=9614431085    (worker)
+        c7648be9330d  gpu0=9052941511    (prefect-worker)
+
+    Different keys for one card means NO mutual exclusion between them, which
+    is precisely the CUDA OOM this lock exists to prevent. Worse, a container id
+    changes on every recreate, so the keys would drift silently.
+
+    So: an explicit ``gpu_lock_node_id`` wins; a bare host (no container) may
+    use its hostname; a containerised process with no explicit setting returns
+    "" and the caller must fall back to the whole-GPU key. Fail closed —
+    over-serialising costs throughput, mis-splitting costs a card.
     """
     explicit = _sc_get("gpu_lock_node_id", "").strip()
     if explicit:
         return explicit
+    if _running_in_container():
+        logger.warning(
+            "[GPU] device scoping needs an explicit app_settings."
+            "gpu_lock_node_id when running in a container — a container "
+            "hostname is per-container and changes on recreate, so sibling "
+            "containers would derive DIFFERENT keys for the SAME card and "
+            "lose mutual exclusion. Falling back to the whole-GPU lock."
+        )
+        return ""
     try:
         import socket
 
@@ -462,19 +530,44 @@ def resolve_lock_keys(owner: str, model: str | None) -> list[int]:
         return [GPU_ADVISORY_LOCK_KEY]
     role = resolve_lock_role(owner, model)
     if not role:
-        return [GPU_ADVISORY_LOCK_KEY]
+        # Unknown owner: block every card rather than take a key nobody else
+        # holds. See _all_device_keys.
+        return _all_device_keys()
     scopes = _configured_scopes()
     if role not in scopes:
         logger.warning(
-            "[GPU] role %r missing from gpu_lock_scopes — using the whole-GPU "
-            "lock (fail-closed)", role,
+            "[GPU] role %r missing from gpu_lock_scopes — taking EVERY device "
+            "key (fail-closed)", role,
         )
-        return [GPU_ADVISORY_LOCK_KEY]
+        return _all_device_keys()
     indexes = scopes[role]
     if not indexes:
         return []  # no GPU: deliberately unserialised
     node = gpu_lock_node_id()
+    if not node:
+        # No trustworthy node identity ⇒ do not split. See gpu_lock_node_id.
+        return [GPU_ADVISORY_LOCK_KEY]
     return sorted({device_lock_key(node, int(i)) for i in indexes})
+
+
+def _all_device_keys() -> list[int]:
+    """Every device key on this node — the maximally-exclusive set.
+
+    This is what an UNRESOLVABLE caller must take. Returning the whole-GPU key
+    instead was a real bug (observed live 2026-08-31): once some callers are
+    scoped, the base key excludes nobody — it is simply a third key, and a
+    caller holding it runs concurrently with a scoped render on the same card.
+    "Fail closed" has to mean "block everyone", not "take the old key".
+    """
+    node = gpu_lock_node_id()
+    if not node:
+        return [GPU_ADVISORY_LOCK_KEY]
+    idxs: set[int] = set()
+    for indexes in _configured_scopes().values():
+        idxs.update(int(i) for i in indexes)
+    if not idxs:
+        return [GPU_ADVISORY_LOCK_KEY]
+    return sorted({device_lock_key(node, i) for i in idxs})
 
 
 def _emit_cfg_fetch_finding(
@@ -678,6 +771,9 @@ class GPUScheduler:
         #: anyway (they are session-scoped) — the explicit unlock is for a
         #: clean, observable release path.
         self._pg_lock_keys: list[int] = []
+        #: True when this session also holds the whole-GPU key in SHARED mode
+        #: (every scoped session does — see _acquire_pg_advisory_lock).
+        self._pg_lock_shared_base: bool = False
         # Lazily-initialised shared httpx client. Every public-API call
         # used to spin up a fresh ``httpx.AsyncClient(...)`` for one GET
         # (nvidia-smi exporter, Ollama /api/ps, image-gen /unload) — that's
@@ -723,6 +819,7 @@ class GPUScheduler:
                 pass
             self._pg_lock_conn = None
             self._pg_lock_keys = []
+            self._pg_lock_shared_base = False
 
     # ------------------------------------------------------------------
     # Cross-process pg_advisory_lock helpers (poindexter#731)
@@ -862,6 +959,28 @@ class GPUScheduler:
             # every key already taken. There is no partial-acquire state to
             # unwind by hand.
             want = sorted(keys) if keys is not None else [GPU_ADVISORY_LOCK_KEY]
+            # Cross-process transition safety (2026-08-31). Flipping
+            # `gpu_lock_per_device_enabled` is NOT atomic across processes:
+            # each reads its own SiteConfig cache, so for a window one worker
+            # takes device keys while another still takes the whole-GPU key —
+            # and two different keys exclude NOTHING. That was observed live,
+            # with poindexter-worker holding 7777777777 and 10738779002 at the
+            # same moment.
+            #
+            # Fix: a scoped session also holds the whole-GPU key in SHARED
+            # mode. Shared holders do not block each other, so two scoped
+            # callers on different cards still run concurrently — but an
+            # UNSCOPED caller takes that same key EXCLUSIVELY and therefore
+            # waits for them, and they for it. All four combinations are then
+            # correct:
+            #
+            #   unscoped vs unscoped   exclusive/exclusive  -> serialise
+            #   unscoped vs scoped     exclusive/shared     -> serialise
+            #   scoped   vs scoped     shared/shared, same device key
+            #                                               -> serialise
+            #   scoped   vs scoped     shared/shared, different device keys
+            #                                               -> CONCURRENT
+            scoped = want != [GPU_ADVISORY_LOCK_KEY]
             deadline = (
                 time.monotonic() + timeout_s if timeout_s and timeout_s > 0 else None
             )
@@ -878,16 +997,23 @@ class GPUScheduler:
                 conn = await asyncio.wait_for(asyncpg.connect(dsn), timeout=_remaining())
             else:
                 conn = await asyncpg.connect(dsn)
-            for key in want:
+            async def _take(sql: str, key: int) -> None:
                 if deadline is not None:
                     await asyncio.wait_for(
-                        conn.execute("SELECT pg_advisory_lock($1)", key),
-                        timeout=_remaining(),
+                        conn.execute(sql, key), timeout=_remaining()
                     )
                 else:
-                    await conn.execute("SELECT pg_advisory_lock($1)", key)
+                    await conn.execute(sql, key)
+
+            # Shared base FIRST, then the device keys ascending — one order for
+            # everyone, which is what keeps it deadlock-free.
+            if scoped:
+                await _take("SELECT pg_advisory_lock_shared($1)", GPU_ADVISORY_LOCK_KEY)
+            for key in want:
+                await _take("SELECT pg_advisory_lock($1)", key)
             self._pg_lock_conn = conn
             self._pg_lock_keys = list(want)
+            self._pg_lock_shared_base = scoped
             logger.debug("[GPU] pg_advisory_lock acquired (keys=%s)", want)
         except TimeoutError:
             # terminate() (not close()) — the session is mid-`pg_advisory_lock`
@@ -937,11 +1063,13 @@ class GPUScheduler:
         """
         conn = self._pg_lock_conn
         held_keys = list(self._pg_lock_keys)
+        shared_base = self._pg_lock_shared_base
         self._pg_lock_conn = None
         # Cleared HERE, not after the unlocks: every exit path below (timeout,
         # error, success) drops the connection, and a stale key list would be
         # replayed against the NEXT session's connection.
         self._pg_lock_keys = []
+        self._pg_lock_shared_base = False
         if conn is None:
             return
         release_timeout = _cfg_int(
@@ -951,6 +1079,19 @@ class GPUScheduler:
             # Reverse of the acquire order. Defaults to the single whole-GPU
             # key so an un-scoped session releases exactly what it took.
             held = held_keys or [GPU_ADVISORY_LOCK_KEY]
+            if shared_base:
+                if release_timeout > 0:
+                    await asyncio.wait_for(
+                        conn.execute(
+                            "SELECT pg_advisory_unlock_shared($1)",
+                            GPU_ADVISORY_LOCK_KEY,
+                        ),
+                        timeout=release_timeout,
+                    )
+                else:
+                    await conn.execute(
+                        "SELECT pg_advisory_unlock_shared($1)", GPU_ADVISORY_LOCK_KEY
+                    )
             for key in reversed(held):
                 if release_timeout > 0:
                     await asyncio.wait_for(
@@ -1944,11 +2085,29 @@ class GPUScheduler:
             kwargs: dict = {"timeout": 10}
             if hard:
                 kwargs["json"] = {"hard": True}
+            # Read BEFORE the unload so the verifier can tell "released
+            # nothing" from "there was nothing to release".
+            before_gb = await self._render_free_vram_gb() if hard else None
+            declined = False
             resp = await client.post(f"{image_gen_url}/unload", **kwargs)
             if resp.status_code == 200:
+                declined = self._declined_hard_unload(resp)
                 logger.info(
                     "[GPU] image-gen model unloaded via /unload endpoint%s",
                     " (hard)" if hard else "",
+                )
+            if hard:
+                # No busy_check: image-gen has no in-flight guard at all
+                # (poindexter#1024 — a reclaim mid-still-phase self-exits it
+                # and fails every remaining shot). This verification cannot
+                # make that worse: it only ever fires when the unload freed
+                # NOTHING, i.e. when the self-exit did not happen and there
+                # is no in-flight work to lose. Fixing the guard is #1024.
+                await self._verify_reclaim_or_restart(
+                    service="image-gen",
+                    container="poindexter-image-gen-server",
+                    before_gb=before_gb,
+                    declined=declined,
                 )
         except Exception as exc:
             # silent-ok: poindexter#455 — used to be `except: pass`. Log at
@@ -2051,12 +2210,24 @@ class GPUScheduler:
             kwargs: dict = {"timeout": 10}
             if hard:
                 kwargs["json"] = {"hard": True}
+            # Read BEFORE the unload so the verifier can tell "released
+            # nothing" from "there was nothing to release".
+            before_gb = await self._render_free_vram_gb() if hard else None
+            declined = False
             resp = await client.post(f"{base}/unload", **kwargs)
             if resp.status_code == 200:
+                declined = self._declined_hard_unload(resp)
                 logger.info(
                     "[GPU] wan model unloaded via /unload endpoint%s (%s)",
                     " (hard)" if hard else "",
                     (getattr(resp, "text", "") or "")[:120],
+                )
+            if hard:
+                await self._verify_reclaim_or_restart(
+                    service="wan",
+                    container="poindexter-wan-server",
+                    before_gb=before_gb,
+                    declined=declined,
                 )
         except Exception as exc:
             # silent-ok: same posture as _unload_image_gen — for hard=True a
@@ -2071,22 +2242,275 @@ class GPUScheduler:
                 type(exc).__name__, exc,
             )
 
+    async def _comfyui_busy(self, client: Any, base: str) -> bool:
+        """True when ComfyUI has work running or queued.
+
+        Unparseable/absent queue reads as BUSY: skipping one reclaim is far
+        cheaper than evicting a render we could not see (poindexter#3094).
+        """
+        try:
+            queue = await client.get(f"{base}/queue", timeout=10)
+        except Exception:  # noqa: BLE001
+            # silent-ok: the profile-gated sidecar being down is the common
+            # case, and the caller's own /free attempt reports it. "Not busy"
+            # is the right answer for a server that isn't running.
+            return False
+        if queue.status_code != 200:
+            return False
+        try:
+            q = queue.json()
+            return bool(
+                (q.get("queue_running") or []) or (q.get("queue_pending") or []),
+            )
+        except Exception:  # noqa: BLE001
+            # silent-ok: an unparseable queue must read as BUSY — skipping one
+            # reclaim is far cheaper than evicting a render we couldn't see
+            # (poindexter#3094). Failing safe IS the handling.
+            return True
+
+    @staticmethod
+    def _declined_hard_unload(resp: Any) -> bool:
+        """True when a self-exit sidecar answered WITHOUT acting.
+
+        wan / image-gen / stable-audio ``os._exit(0)`` on a real hard unload,
+        and that fires before uvicorn flushes — so for these three **a 200 at
+        all means they did not exit**. Only ``unloaded`` / ``exiting`` say
+        they acted; every other status is the server deliberately declining:
+
+            nothing_to_reclaim         below the reserved-pool floor
+            busy_generation_in_flight  a render is running (poindexter#992,
+                                       #1024) — the one case where obeying
+                                       destroys the very GPU work the reclaim
+                                       is trying to make room for
+            already_unloaded           nothing left to drop
+            degraded                   stable-audio in its degraded state
+
+        Enumerating only ``nothing_to_reclaim`` was not enough and would have
+        been actively harmful: wan and stable-audio ALREADY return
+        ``busy_generation_in_flight``, so a verifier that missed it would
+        measure no VRAM change and restart a service **mid-render** — exactly
+        the failure #3094 fixed.
+
+        Unknown/unparseable 200 also counts as a decline. The asymmetry is
+        deliberate: a spurious restart costs GPU-minutes and a piece's
+        re-dispatch cap, while a missed restart just leaves VRAM squatting
+        until the next ladder pass ~10 minutes later, which retries.
+
+        ComfyUI does not use this — its ``/free`` is a native endpoint with no
+        status field, and its in-flight protection is the ``/queue`` check.
+        """
+        if getattr(resp, "status_code", None) != 200:
+            # Not a 200: the server errored rather than declining. Fall
+            # through to the VRAM measurement, which decides on evidence.
+            return False
+        try:
+            body = resp.json()
+        except Exception:  # noqa: BLE001
+            # silent-ok: for a self-exit sidecar a 200 means it did NOT exit,
+            # so an unreadable reason is still a decline. Failing toward "do
+            # not restart" is the safe direction (see the asymmetry above).
+            return True
+        if not isinstance(body, dict):
+            return True
+        return body.get("status") not in _UNLOAD_ACTED_STATUSES
+
+    async def _verify_reclaim_or_restart(
+        self,
+        *,
+        service: str,
+        container: str,
+        before_gb: float | None,
+        declined: bool = False,
+        busy_check: Any = None,
+    ) -> None:
+        """Bounce ``container`` when its hard unload freed nothing.
+
+        Shared by every hard rung, because the failure it catches has now
+        recurred four times across four different services and a per-rung
+        copy is how the ladder drifted apart before (poindexter#999: a rung
+        missing from "the ladder" is invisible precisely when it matters).
+
+        **The success signal differs per service, so the caller decides what
+        it saw and this function only measures the consequence.**
+
+        - ComfyUI answers ``/free`` with 200 whether or not it freed anything.
+        - wan / image-gen / stable-audio ``os._exit(0)`` on a real hard unload,
+          which fires BEFORE uvicorn flushes — so a *reset connection* is the
+          reclaim working, and a clean 200 carrying
+          ``status: nothing_to_reclaim`` is a legitimate decline below the
+          reserved-pool floor.
+
+        ``declined=True`` means the server correctly said there was nothing to
+        reclaim: restarting then would bounce a healthy service for doing its
+        job, which is the mistake this guard exists to avoid.
+
+        Measured 2026-08-25 (poindexter#1019): ComfyUI held **20,700 MiB**
+        with an empty queue, ``/free`` returned 200 and released **0**, and a
+        ``docker restart`` freed ~20 GB immediately. What squats is the
+        caching-allocator pool + CUDA context, which only a process exit
+        returns — the identical lesson poindexter#999 recorded for
+        stable-audio (soft unload freed 3 MiB, restart freed 10.96 GiB).
+
+        The worker has no docker.sock, so the bounce goes through the
+        ``service_restart_requests`` queue that brain executes — the same
+        mechanism the console restart button uses.
+
+        Fail-safe in four places, because a spurious restart kills renders:
+        a legitimate ``nothing_to_reclaim`` decline is never restarted, an
+        unreadable VRAM figure declines (never bounce blind), an optional
+        ``busy_check`` is re-run after the settle (a render may have started),
+        and a per-container cooldown stops a squatting sidecar from being
+        restarted on every ladder pass.
+        """
+        if declined:
+            logger.info(
+                "[GPU] %s declined the hard unload (nothing_to_reclaim) — "
+                "below its reserved-pool floor, nothing to verify",
+                service,
+            )
+            return
+        if before_gb is None:
+            logger.info(
+                "[GPU] %s hard rung: free-VRAM unreadable, cannot verify the "
+                "unload — declining restart rather than bouncing blind",
+                service,
+            )
+            return
+
+        sc = _sc()
+        settle = sc.get_float("vram_reclaim_settle_seconds", 6.0) or 6.0
+        await asyncio.sleep(settle)
+
+        after_gb = await self._render_free_vram_gb()
+        if after_gb is None:
+            logger.info(
+                "[GPU] %s hard rung: post-unload VRAM unreadable — declining restart",
+                service,
+            )
+            return
+
+        freed = after_gb - before_gb
+        min_freed = sc.get_float("vram_reclaim_min_freed_gb", 1.0) or 1.0
+        if freed >= min_freed:
+            logger.info(
+                "[GPU] %s released %.1f GB (>= %.1f GB floor) — no restart needed",
+                service, freed, min_freed,
+            )
+            return
+
+        # A render may have started during the settle window.
+        if busy_check is not None and await busy_check():
+            logger.info(
+                "[GPU] %s restart declined — work started during the settle "
+                "window (poindexter#3094 posture)",
+                service,
+            )
+            return
+
+        cooldown_min = sc.get_float("vram_reclaim_restart_cooldown_minutes", 30.0) or 30.0
+        now = time.monotonic()
+        last = _LAST_RESTART_REQUEST.get(container)
+        if last is not None and (now - last) < cooldown_min * 60:
+            logger.info(
+                "[GPU] %s still squatting (%.1f GB freed) but a restart was "
+                "requested %.0fs ago — within the %.0f-minute cooldown",
+                service, freed, now - last, cooldown_min,
+            )
+            return
+
+        pool = _container_pool()
+        if pool is None:
+            logger.warning(
+                "[GPU] %s freed only %.1f GB and a restart is warranted, but "
+                "no DB pool is registered — cannot queue it",
+                service, freed,
+            )
+            return
+
+        from services.service_restart_requests import create_restart_request
+
+        row = await create_restart_request(
+            pool, container, requested_by="gpu_vram_reclaim",
+        )
+        _LAST_RESTART_REQUEST[container] = now
+        logger.warning(
+            "[GPU] %s hard unload freed only %.1f GB (floor %.1f) — queued "
+            "restart of %s (%s)",
+            service, freed, min_freed, container, row.get("id"),
+        )
+        try:
+            from utils.findings import emit_finding
+
+            emit_finding(
+                source="services.gpu_scheduler",
+                kind="comfyui_vram_squat",
+                title=(
+                    f"ComfyUI held its VRAM through /free — restart queued "
+                    f"(only {freed:.1f} GB freed)"
+                ),
+                body=(
+                    f"`POST /free` returned 200 and released {freed:.1f} GB, "
+                    f"below the {min_freed:.1f} GB floor, with an empty queue. "
+                    f"What squats is the caching-allocator pool + CUDA context, "
+                    f"which only a process exit returns (poindexter#1019, and "
+                    f"#999 before it for stable-audio).\n\n"
+                    f"Free VRAM {before_gb:.1f} GB -> {after_gb:.1f} GB. A "
+                    f"restart of `poindexter-comfyui` is queued on "
+                    f"`service_restart_requests` for the brain daemon to "
+                    f"execute; renders resume once it is back.\n\n"
+                    f"Repeated firings mean something re-loads ComfyUI between "
+                    f"reclaims — check the media pipeline cadence."
+                ),
+                severity="warn",
+                dedup_key="comfyui_vram_squat",
+                extra={
+                    "freed_gb": round(freed, 2),
+                    "before_gb": round(before_gb, 2),
+                    "after_gb": round(after_gb, 2),
+                    "min_freed_gb": min_freed,
+                },
+            )
+        except Exception:  # noqa: BLE001
+            # silent-ok: the restart is already queued and logged at WARNING by
+            # this point; a findings-emit failure must not undo it. The
+            # operator-visible outcome does not depend on this call.
+            logger.debug("[GPU] comfyui squat finding failed", exc_info=True)
+
+    async def _render_free_vram_gb(self) -> float | None:
+        """Free VRAM on the render GPU, or None when unreadable."""
+        try:
+            from services.render_vram import render_gpu_free_vram_gb
+
+            return await render_gpu_free_vram_gb(_sc())
+        except Exception:  # noqa: BLE001
+            # silent-ok: None is a MEANINGFUL return the caller acts on — it
+            # declines the restart rather than bouncing blind. Escalating here
+            # would page on an unreachable Prometheus, which is already its
+            # own signal.
+            logger.debug("[GPU] render free-VRAM read failed", exc_info=True)
+            return None
+
     async def _unload_comfyui(self, hard: bool = False):
         """Ask the ComfyUI sidecar to release models + free its torch cache.
 
         ComfyUI's native ``POST /free {"unload_models": true, "free_memory":
-        true}`` both drops the loaded models AND empties the CUDA caching
-        allocator, so unlike the bespoke sidecars there is no soft-vs-hard
-        split — ``hard`` is accepted for ladder-signature symmetry and does
-        the same thing (ComfyUI exposes no self-exit endpoint; if a wedged
-        CUDA context ever needs a process bounce, that's Docker's restart
-        policy via a manual ``docker restart``, not this rung).
+        true}`` is supposed to drop the loaded models AND empty the CUDA
+        caching allocator. **It is not reliable.** Measured 2026-08-25
+        (poindexter#1019): 20,700 MiB held with an empty queue, ``/free``
+        returned 200 and released 0, ``docker restart`` freed ~20 GB.
+
+        So ``hard=True`` now has a real hard path: measure free VRAM before
+        and after, and if ``/free`` did not actually release anything, queue
+        a container restart through ``service_restart_requests`` (the worker
+        has no docker.sock). ``hard=False`` is unchanged — soft callers get
+        exactly the old best-effort ``/free``.
 
         **Declines while a render is in flight** (poindexter#3094's lesson,
         learned on wan: a running renderer IS the "unhealthy GPU" state the
         reclaim fires for, and unloading it mid-generation kills the render
         this ladder exists to enable): checks ``/queue`` first and no-ops
-        when anything is running or pending.
+        when anything is running or pending — and re-checks it after the
+        settle window before any restart.
 
         URL resolution reuses the provider's chain
         (``video_comfyui_server_url`` → default ``:8188``) so the reclaim
@@ -2099,24 +2523,15 @@ class GPUScheduler:
         base = _resolve_server_url({}, _sc()).rstrip("/")
         try:
             client = self._get_http_client()
-            queue = await client.get(f"{base}/queue", timeout=10)
-            if queue.status_code == 200:
-                try:
-                    q = queue.json()
-                    busy = bool(
-                        (q.get("queue_running") or [])
-                        or (q.get("queue_pending") or []),
-                    )
-                except Exception:  # noqa: BLE001 — unparseable queue: treat
-                    # as busy; skipping one reclaim is cheaper than killing a
-                    # render we couldn't see.
-                    busy = True
-                if busy:
-                    logger.info(
-                        "[GPU] comfyui /free declined — render in flight "
-                        "(poindexter#3094 posture)",
-                    )
-                    return
+            if await self._comfyui_busy(client, base):
+                logger.info(
+                    "[GPU] comfyui /free declined — render in flight "
+                    "(poindexter#3094 posture)",
+                )
+                return
+            # Read BEFORE /free so the hard rung can tell "released nothing"
+            # from "there was nothing to release".
+            before_gb = await self._render_free_vram_gb() if hard else None
             resp = await client.post(
                 f"{base}/free",
                 json={"unload_models": True, "free_memory": True},
@@ -2127,6 +2542,13 @@ class GPUScheduler:
                     "[GPU] comfyui models unloaded + cache freed via /free%s",
                     " (hard)" if hard else "",
                 )
+                if hard:
+                    await self._verify_reclaim_or_restart(
+                        service="comfyui",
+                        container="poindexter-comfyui",
+                        before_gb=before_gb,
+                        busy_check=lambda: self._comfyui_busy(client, base),
+                    )
         except Exception as exc:
             # silent-ok: same posture as _unload_wan — the sidecar being
             # down between renders is the common case (profile-gated), not
@@ -2170,12 +2592,24 @@ class GPUScheduler:
             kwargs: dict = {"timeout": 10}
             if hard:
                 kwargs["json"] = {"hard": True}
+            # Read BEFORE the unload so the verifier can tell "released
+            # nothing" from "there was nothing to release".
+            before_gb = await self._render_free_vram_gb() if hard else None
+            declined = False
             resp = await client.post(f"{base}/unload", **kwargs)
             if resp.status_code == 200:
+                declined = self._declined_hard_unload(resp)
                 logger.info(
                     "[GPU] stable-audio unloaded via /unload endpoint%s (%s)",
                     " (hard)" if hard else "",
                     (getattr(resp, "text", "") or "")[:120],
+                )
+            if hard:
+                await self._verify_reclaim_or_restart(
+                    service="stable-audio",
+                    container="poindexter-stable-audio",
+                    before_gb=before_gb,
+                    declined=declined,
                 )
         except Exception as exc:
             # silent-ok: identical posture to _unload_wan / _unload_image_gen —

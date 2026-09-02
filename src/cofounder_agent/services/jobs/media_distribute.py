@@ -20,8 +20,11 @@ task-keyed render output to the post-keyed Gate-2 distribution world:
    upload the handler's external video id + public url are persisted via
    ``_persist_dispatch_result`` — merged into ``media_assets.platform_video_ids``
    (``{"youtube": "<videoId>"}``, a non-clobbering jsonb merge) and upserted as a
-   ``pipeline_distributions`` row (``target='youtube'``, ``external_id``,
-   ``external_url``, ``status='published'``) in the same transaction as the
+   ``pipeline_distributions`` row (``target='youtube'``, ``medium`` = which
+   render this was, ``external_id``, ``external_url``, ``status='published'``)
+   — the medium is part of that row's key, so a post that ships both a long form
+   and a Short lands two rows instead of one clobbering the other (migration
+   20260901_173133) — in the same transaction as the
    ``record_dispatched`` stamp. Without this the id/url were discarded and there
    was no record of what landed on YouTube (or any handle to dedupe re-uploads).
    Runs the same cycle as link/seed so a freshly-approved asset can reach YouTube
@@ -195,6 +198,7 @@ async def _dispatch_asset(
     from services.integrations.handlers import load_all
     from services.jobs.youtube_payload import (
         _build_youtube_description,
+        _build_youtube_title,
         _parse_seo_keywords,
     )
 
@@ -222,7 +226,12 @@ async def _dispatch_asset(
     tags = _parse_seo_keywords(row.get("seo_keywords") or "")
     payload = {
         "media_path": row["storage_path"],
-        "title": row.get("title") or "",
+        # Shorts get a distinguishing suffix — a post can produce BOTH a
+        # long-form video and a Short, and taking posts.title verbatim for
+        # each put two identically-named videos on the channel.
+        "title": _build_youtube_title(
+            row.get("title") or "", shorts=shorts, site_config=site_config,
+        ),
         "description": description,
         "tags": tags or None,
         "post_id": row["post_id"],
@@ -297,6 +306,11 @@ async def _persist_dispatch_result(
     ``asset_id`` / ``task_id`` on the approved-undispatched row, so it passes them
     straight through (no resolve query). ``record_dispatched`` still records a
     failed attempt so the row stays re-dispatchable.
+
+    ``medium`` is threaded into the distribution row, not just the dispatch
+    stamp: a post's long form and its Short are two deliveries to the same
+    ``(task_id, target)``, and until the row was keyed by medium the second one
+    overwrote the first (migration 20260901_173133).
     """
     ok = any(r.success for r in results)
     async with pool.acquire() as conn:
@@ -305,6 +319,7 @@ async def _persist_dispatch_result(
             await persist_platform_handles(
                 conn,
                 post_id=post_id,
+                medium=medium,
                 asset_id=asset_id,
                 task_id=task_id,
                 results=results,

@@ -197,6 +197,9 @@ _PREFIX_RULES_RAW: list[tuple[str, str]] = [
     # media
     ("media", "media"),
     ("image", "media"),
+    # charts are images — same subsystem, same bucket (chart_catalog_*,
+    # plugin.image_provider.chart.* already lands here via the plugin rule)
+    ("chart", "media"),
     ("post_edit", "media"),
     ("short_video", "media"),
     ("inline_image", "media"),
@@ -209,6 +212,7 @@ _PREFIX_RULES_RAW: list[tuple[str, str]] = [
     ("voice", "media"),
     ("tts", "media"),
     ("vision", "media"),
+    ("comfyui", "media"),
     ("stable_audio", "media"),
     ("audio", "media"),
     ("sdxl", "media"),
@@ -231,6 +235,10 @@ _PREFIX_RULES_RAW: list[tuple[str, str]] = [
     ("backfill_media_scripts", "media"),
     ("backfill_video_shot_lists", "media"),
     # distribution
+    # Outbound-link attribution (services/distribution_ref.py) — the tag every
+    # surface's back-link carries. Spelled out rather than left to fall through
+    # to "general", where a distribution knob is unfindable.
+    ("distribution_ref", "distribution"),
     ("social", "distribution"),
     ("publishing", "distribution"),
     ("postiz", "distribution"),
@@ -331,6 +339,10 @@ _PREFIX_RULES_RAW: list[tuple[str, str]] = [
     ("compose", "infrastructure"),
     ("restore", "infrastructure"),
     ("backup", "infrastructure"),
+    # Deploy-path dead-man's switch (#977) and the retention correctness
+    # probe (#933) — both are infra health, not content or pipeline config.
+    ("deploy_sync", "infrastructure"),
+    ("retention_backlog", "infrastructure"),
     ("migration", "infrastructure"),
     ("clock", "infrastructure"),
     ("rate_limit", "infrastructure"),

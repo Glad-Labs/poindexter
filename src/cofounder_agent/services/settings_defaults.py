@@ -247,12 +247,28 @@ DEFAULTS: dict[str, str] = {
     # Mercury and any other source-IP-allowlisted integration 401s from an
     # unrecognised address, indistinguishable from an expired token. This
     # host is on a residential WAN with no static guarantee.
+    # ----- Deploy-path dead-man's switch (brain/deploy_sync_probe.py, #977) --
+    # scripts/linux/deploy-checkout-sync.sh writes a `deploy_sync_run` audit_log
+    # heartbeat each pass; the probe pages when that goes stale (the deploy path
+    # stopped RUNNING) or when the last N runs all errored (it stopped
+    # SUCCEEDING). The timer fires every 10 min, so 35 allows three missed fires
+    # plus slack for a long rebuild pass.
+    'deploy_sync_probe_enabled': 'true',
+    'deploy_sync_max_age_minutes': '35',
+    'deploy_sync_error_streak_threshold': '3',
     'wan_ip_probe_enabled': 'true',
     # Plain-text IP echo. Must return a BARE address and nothing else — the
     # probe rejects any non-IP payload rather than storing it as a baseline.
     'wan_ip_probe_url': 'https://api.ipify.org',
     # Written by the job; '' means "not yet observed", never "it changed".
     'wan_ip_last_seen': '',
+    # CSV of databases to dump, one `restic backup --stdin` each under its own
+    # `<db>.dump` stream path (poindexter#891). Default is the single database
+    # the tier covered before the list existed, so an existing install's restic
+    # parent chain — which is keyed on that filename — is unchanged until an
+    # operator widens it. Distinct from PG_DATABASE, which is the database the
+    # runner reads app_settings FROM.
+    'offsite_backup_databases': 'poindexter_brain',
     'offsite_backup_config_enabled': 'true',
     'offsite_backup_config_paths': '/config/poindexter,/config/claude',
     'offsite_backup_config_excludes': (
@@ -280,6 +296,16 @@ DEFAULTS: dict[str, str] = {
     'offsite_backup_restic_image': 'restic/restic:0.16.4',
     'offsite_backup_s3_region': '',
     'offsite_backup_source_tier': 'daily',
+    # Coverage verification (poindexter#891 fix 3): assert every tick that the
+    # artifacts making a restore USABLE are actually in the newest config
+    # snapshot and match the on-disk file. `restic check`
+    # (offsite_backup_verify_enabled, below) proves the stored bytes are
+    # readable; it cannot notice that bootstrap.toml stopped being among them
+    # after a widened exclude or a dropped mount, which is the failure that
+    # leaves the repo reporting healthy while a restore can no longer decrypt
+    # app_settings secrets (#889). In-container paths, like the config paths.
+    'offsite_backup_verify_config_enabled': 'true',
+    'offsite_backup_verify_config_artifacts': '/config/poindexter/bootstrap.toml',
     'offsite_backup_verify_enabled': 'true',
     'offsite_backup_verify_interval_hours': '168',
     'offsite_backup_verify_read_data_subset_percent': '5',
@@ -1292,6 +1318,33 @@ DEFAULTS: dict[str, str] = {
     # Interval (seconds) between confirm-poll /api/ps checks. Smaller =
     # tighter handoff (less wasted wait once the model frees), more polls.
     'pipeline_writer_unload_poll_interval_seconds': '0.5',
+
+    # ----- Pipeline-idle watchdog (probe_pipeline_idle, poindexter#1036) -----
+    # Hours without a new pipeline_tasks row before the probe emits a
+    # `pipeline_idle` finding — only while at least one niche is active, since
+    # an idle pipeline is correct when nothing is meant to be producing. 12h is
+    # three missed slots on the observed 4-hourly cadence: long enough not to
+    # fire on a normal gap, short enough that a stall is caught the same day
+    # rather than after ~46 hours, which is what actually happened.
+    # ----- Hard VRAM reclaim verification (poindexter#1019) -----
+    # A hard unload reporting success is not evidence it worked: measured
+    # 2026-08-25, ComfyUI held 20,700 MiB with an empty queue, /free returned
+    # 200 and released 0, and a container restart freed ~20 GB. What squats is
+    # the caching-allocator pool + CUDA context, which only a process exit
+    # returns. Every hard rung (comfyui / wan / image-gen / stable-audio) now
+    # MEASURES free VRAM either side of its unload and queues a container
+    # restart when nothing moved.
+    #   settle   — seconds to wait before re-reading (release is not instant)
+    #   min_freed — GB that must be released for the unload to count as working
+    #   cooldown — minutes between queued restarts PER CONTAINER, so a
+    #              persistently squatting sidecar is not bounced every pass
+    'vram_reclaim_settle_seconds': '6.0',
+    'vram_reclaim_min_freed_gb': '1.0',
+    'vram_reclaim_restart_cooldown_minutes': '30',
+
+    'pipeline_idle_probe_enabled': 'true',
+    'pipeline_idle_max_hours': '12',
+
     # ----- Model-eval loop (champion–challenger; Plan 1 reranker slice) -----
     # Relative improvement a challenger must beat the champion by to be a
     # promotion candidate (0.02 = 2%), plus golden-set bootstrap sizing for
@@ -1303,6 +1356,21 @@ DEFAULTS: dict[str, str] = {
     # known-good cases (each also yields 2 deterministic corruptions as
     # known-bad), and the good-approve floor a judge must clear before a
     # pipeline_critic_model swap is trusted.
+    # Self-review detector golden set (poindexter#1031). Real published
+    # posts, each also used with an injected self-negating section, so a
+    # missed detection becomes a number instead of silence.
+    'model_eval_self_review_posts': '8',
+    # Absolute floor a challenger must CLEAR before propose_promotion will
+    # suggest it. The margin check is relative, so without a floor "better
+    # than a broken champion" is enough: the first real self-review bakeoff
+    # (2026-08-30) scored champion 0.375 vs challenger exactly 0.500 and would
+    # have opened a promotion PR — but 0.500 is the degenerate score for a
+    # balanced-accuracy metric (flag everything and flag nothing both score
+    # it). Keyed by METRIC name, because the floor is a property of what the
+    # number means, not of which slot produced it. Empty value = fall back to
+    # the code default; a metric with neither has no floor.
+    'model_eval_floor.self_review_balanced_accuracy': '0.5',
+    'model_eval_floor.judge_balanced_accuracy': '0.5',
     'model_eval_critic_good_posts': '8',
     'model_eval_critic_min_good_approve': '0.7',
     # Critic review window (poindexter#985). The judge previously saw a bare
@@ -1428,6 +1496,25 @@ DEFAULTS: dict[str, str] = {
     'plugin.image_provider.screenshot.targets': '',
     'plugin.image_provider.screenshot.timeout_ms': '60000',
     'plugin.image_provider.screenshot.upload_to': 'r2',
+    # ----- chart image provider (services/image_providers/chart.py) -----
+    # Draws a chart from a DATA SPEC supplied by whatever computed the numbers.
+    # There is deliberately no query surface here: the writer must never be able
+    # to make an image plugin fetch its own data (same lesson as the screenshot
+    # provider's target allowlist).
+    # Device pixel ratio. 2 keeps axis text crisp through the shared uploader's
+    # WebP transcode + 1920px fit.
+    # Per-install allowlist for [CHART: key] markers (CSV of catalog keys).
+    # EMPTY = every catalogued chart, which is the safe default here precisely
+    # because a chart is CODE-defined and read-only: the operator lever exists
+    # to narrow the list, not to switch on something that could surprise them.
+    # Charts are deliberately not definable in settings — that would mean
+    # operator-authored SQL reachable from an LLM-chosen key.
+    'chart_catalog_enabled_keys': '',
+    'plugin.image_provider.chart.scale': '2',
+    # Spec width in points; a spec's own `width` wins when present.
+    'plugin.image_provider.chart.width': '1200',
+    'plugin.image_provider.chart.timeout_ms': '30000',
+    'plugin.image_provider.chart.upload_to': 'r2',
     'plugin.llm_provider.gemini.enabled': 'false',
     # Refuse paid base_url targets unless explicitly opted in. The default
     # base_url is host.docker.internal:11434/v1 (Ollama) so most installs
@@ -1726,6 +1813,33 @@ DEFAULTS: dict[str, str] = {
     'qa_self_claim_enabled': 'true',
     'qa_self_claim_product_names': 'poindexter',
     'qa_self_claim_offender_penalty': '25',
+
+    # ----- qa.numeric_fidelity (arithmetic source-grounding rail) -----
+    # Master switch. Advisory-first via qa_gates.numeric_fidelity, so 'true'
+    # only means "score and surface", never "veto".
+    'qa_numeric_fidelity_enabled': 'true',
+    # Score penalty per attributed number that reconciles with nothing in the
+    # research corpus. Advisory, so this shapes the all-rail score and the
+    # operator's read, not the gate.
+    'qa_numeric_fidelity_offender_penalty': '25',
+    # Below this many numbers in the research corpus, "unsupported" says more
+    # about the research than the draft — the rail skips instead of guessing.
+    'qa_numeric_fidelity_min_corpus_numbers': '3',
+    # Allow a claim to be satisfied by a RECORDED derivation over a pair of
+    # corpus numbers (ratio / inverse-ratio / percent-change). OFF: measured
+    # against a 35-value fact block, 81 of 99 INVENTED percentages were
+    # "explained" by some pair (~3N^2 candidates chasing ~100 buckets), which
+    # blinds the rail to the fabrication it exists to catch. Cost of disabling,
+    # measured over 40 posts: one extra false positive. Only sound on a small,
+    # unit-homogeneous corpus.
+    'qa_numeric_fidelity_allow_derived': 'false',
+    # Checkable unit vocabulary (CSV). Empty = the code's DEFAULT_UNITS. What a
+    # niche measures in is per-install, so it is a setting, not a constant.
+    'qa_numeric_fidelity_units': '',
+    # Words that mark a number as SOURCED FACT rather than the author's own
+    # framing (CSV). Empty = the code's DEFAULT_ATTRIBUTION_MARKERS. Only
+    # attributed numbers are scored — see docs/architecture/numeric-fidelity.md.
+    'qa_numeric_fidelity_attribution_markers': '',
     # Web fact-check rail (qa.web_factcheck) claim-verification heuristics.
     # A claim is treated as VERIFIED when at least `match_ratio` of its key
     # terms (tokens longer than `min_term_len` chars) appear in the first
@@ -1765,6 +1879,12 @@ DEFAULTS: dict[str, str] = {
     # to awaiting_approval instead of discarded), then flipped on prod + here so
     # fresh installs default to never-discard. 'false' restores legacy discard.
     'qa_flag_instead_of_reject': 'true',
+    # May a THINKING judge use JSON mode (response_format -> Ollama
+    # format:json)? Default false: under constrained decoding it stops at
+    # ~30 tokens with EMPTY content, which took all three LLM rails dark on
+    # 100% of passes from 2026-08-28. Budget is NOT the lever; see
+    # thinking_models.judge_json_mode_supported. Inert for non-thinking judges.
+    'qa_judge_json_mode_thinking_enabled': 'false',
 
     # --- Title variety / avoidance (stack#3209) -------------------------
     # Strategy for steering the title model away from the recent corpus:
@@ -2004,6 +2124,15 @@ DEFAULTS: dict[str, str] = {
     # this to exclude a newly-spotted crawler without a release. An invalid
     # regex logs loud and falls back to the built-in pattern rather than
     # letting bots through as human.
+    # How often ProbeAffiliateRedirectJob resolves a REAL affiliate code end
+    # to end. The cheap unknown-code tier runs every cycle for free; this tier
+    # costs exactly one Analytics Engine data point per run, so it is throttled
+    # to daily. The resulting click is bot-classified by the pattern below and
+    # never reaches affiliate_link_clicks_human. 0 disables the deep tier.
+    'affiliate_redirect_probe_deep_interval_hours': '24',
+    # Watermark for the above (written by the job; seeded empty so the first
+    # run performs a deep check).
+    'affiliate_redirect_probe_last_deep_check': '',
     'affiliate_click_bot_ua_pattern': (
         r'(bot|crawler|spider|slurp|bingpreview|facebookexternalhit|headless|'
         r'python-requests|python-urllib|curl|wget|scrapy|monitor|uptime|'
@@ -2042,6 +2171,19 @@ DEFAULTS: dict[str, str] = {
     # (runs even without research). Fail-soft: a dead/private/unresolvable video
     # is left untouched. On by default.
     'youtube_attribution_enabled': 'true',
+    # How many characters of article body the YouTube description carries after
+    # the excerpt + tagged back-link. 0 (default) = none — the description is
+    # the hook and the link, the article stays on the site (operator decision
+    # 2026-08-31; the prior behaviour dumped the whole stripped body to the
+    # 4,800-char cap and every live video wore a one-paragraph markdown wall).
+    # Positive = opt a sentence-trimmed plain-text snippet back in.
+    'youtube_description_body_chars': '0',
+    # Appended to a Short's title so it doesn't collide with its long-form
+    # twin — a post can produce both, and each took posts.title verbatim, so
+    # the channel showed two identically-named videos. '#Shorts' also happens
+    # to be a marker YouTube keys off for Shorts classification. Empty = no
+    # distinction (an explicit operator choice, not an accident).
+    'youtube_short_title_suffix': ' #Shorts',
     # Per-request timeout (s) for the YouTube oEmbed lookup. Kept tight so a slow
     # YouTube doesn't stall the citation atom; a timeout just leaves the link as-is.
     'youtube_oembed_timeout_seconds': '8',
@@ -2654,6 +2796,19 @@ DEFAULTS: dict[str, str] = {
     # glued to a leading digit → "negative 5", and YYYY-MM-DD → "May 4,
     # 2026". Word-word compounds ("state-of-the-art") are untouched.
     'tts_dash_normalization_enabled': 'true',
+    # Word-word hyphens ("state-of-the-art") → a space at the render boundary.
+    # Chatterbox gives a compound hyphen a small breath rather than running the
+    # words together, so compound-dense narration comes out choppy: measured
+    # 2026-09-01 with ffmpeg silencedetect over matched renders, de-hyphenating
+    # cut 0.10-0.86s of internal silence per real script sentence and roughly
+    # halved the internal pause runs. Pervasive rather than dramatic — 9,406
+    # word-word hyphens across 953 stored scripts. A space (not a deletion)
+    # keeps the words identical: "re-sign" → "re sign", never "resign".
+    # Engine-specific: this exists because Chatterbox has no text-norm front
+    # end. Kokoro's G2P already handles hyphens (measured neutral), so a
+    # Kokoro install can set this false without losing anything.
+    # Set false to send compounds to the engine hyphenated.
+    'tts_compound_hyphen_to_space_enabled': 'true',
     # Spoken word for a glued leading minus: "negative 5". Operators who
     # prefer broadcast/weather style can set "minus".
     'tts_negative_number_word': 'negative',
@@ -2742,6 +2897,14 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     # `poindexter settings set` / the operator overlay (e.g. ai-ml,founder-meta).
     'devto_syndicate_content_types': '',
     'devto_syndicate_min_quality': '80',
+    # Footer appended to the syndicated Dev.to body. Dev.to's own "Originally
+    # published at …" line comes from the article's canonical_url, which must
+    # stay UNTAGGED (it is the canonicalisation signal) — so this is the
+    # attributable path back, and the more visible one. Placeholders: {url}
+    # (already carrying the devto tag) and {site_host}. Empty = no footer,
+    # which is a real choice rather than an off-by-default accident.
+    'devto_origin_backlink_template':
+        '---\n\n*Originally published at [{site_host}]({url}).*',
     # ----- Content-type classification (spec 2026-07-13) -----
     # An additive, multi-label content-type axis populated by
     # ClassifyContentTypesJob into the post_content_types table. The classifier
@@ -3122,6 +3285,24 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     'findings.anomaly.min_severity': 'critical',
     # db_clock_skew: a wrong DB wall-clock corrupts every timestamp and all
     # real-time correlation — page it like anomaly (telegram/critical).
+    # deploy_sync_stale: merged main is silently not shipping. Nothing else
+    # reports it — the sync emits nothing at all when it does not run.
+    'findings.deploy_sync_stale.delivery': 'telegram',
+    'findings.deploy_sync_stale.fallback': 'discord',
+    'findings.deploy_sync_stale.cooldown_minutes': '60',
+    'findings.deploy_sync_stale.min_severity': 'critical',
+    # deploy_sync_failing: the path runs but cannot finish. The timer keeps
+    # retrying on its own, so this informs rather than pages.
+    'findings.deploy_sync_failing.delivery': 'discord',
+    'findings.deploy_sync_failing.fallback': 'discord',
+    'findings.deploy_sync_failing.cooldown_minutes': '120',
+    'findings.deploy_sync_failing.min_severity': 'warning',
+    # retention_backlog: advisory. A policy that runs clean but does not drain
+    # is a slow leak, not an outage — Discord, not a page.
+    'findings.retention_backlog.delivery': 'discord',
+    'findings.retention_backlog.fallback': 'discord',
+    'findings.retention_backlog.cooldown_minutes': '720',
+    'findings.retention_backlog.min_severity': 'warn',
     'findings.db_clock_skew.delivery': 'telegram',
     'findings.db_clock_skew.fallback': 'discord',
     'findings.db_clock_skew.cooldown_minutes': '60',
@@ -3176,6 +3357,17 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     'findings.social_post_delivery_failed.fallback': 'log_only',
     'findings.social_post_delivery_failed.cooldown_minutes': '360',
     'findings.social_post_delivery_failed.min_severity': 'warn',
+    # A YouTube upload we recorded as published is no longer on the channel
+    # (youtube_metadata_sync demoted the row to status='deleted'). Routine
+    # Discord traffic per feedback_telegram_vs_discord — the row is already
+    # reconciled by the time this fires, and the video is usually gone because
+    # a human deleted it. It is still worth seeing: nothing else in the system
+    # would ever have told us a public surface went away. 24h cooldown, and the
+    # dedup_key is per-video so one deletion never mutes another's.
+    'findings.youtube_upload_vanished.delivery': 'discord',
+    'findings.youtube_upload_vanished.fallback': 'log_only',
+    'findings.youtube_upload_vanished.cooldown_minutes': '1440',
+    'findings.youtube_upload_vanished.min_severity': 'warn',
     'findings.topic_gap.delivery': 'discord',
     'findings.topic_gap.fallback': 'log_only',
     'findings.topic_gap.cooldown_minutes': '1440',
@@ -3389,6 +3581,14 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     # reports slow-changing operator-toggle state, not an actionable list
     # that shrinks as items get fixed, so a daily repeat would just be
     # nagging about unchanged state.
+    # Affiliate /go Worker liveness (ProbeAffiliateRedirectJob). Discord, not
+    # Telegram: it stops revenue ATTRIBUTION rather than the site, so it wants
+    # attention today, not at 3am. Short cooldown because every hour it stays
+    # broken is affiliate clicks that are served but never recorded.
+    'findings.affiliate_redirect_unhealthy.delivery': 'discord',
+    'findings.affiliate_redirect_unhealthy.fallback': 'log_only',
+    'findings.affiliate_redirect_unhealthy.cooldown_minutes': '120',
+    'findings.affiliate_redirect_unhealthy.min_severity': 'warn',
     'findings.disabled_capabilities.delivery': 'discord',
     'findings.disabled_capabilities.fallback': 'log_only',
     'findings.disabled_capabilities.cooldown_minutes': '10080',
@@ -3495,6 +3695,17 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     # the per-minute UPDATE only touches rows whose last_read_at is NULL or older
     # than this, so a constantly-read key is written ~1×/hour, not 60×.
     'settings_read_telemetry_min_restamp_seconds': '3600',
+    # ----- Retention correctness probe (probe_retention_backlog, #933) -----
+    # Liveness telemetry (last_error / last_run_at / total_deleted) reads
+    # identically for an idle policy and a misconfigured one — stack#2871 pruned
+    # nothing for months behind all-green signals. This measures the backlog each
+    # policy's own invariant says should be gone. A single non-zero reading is
+    # just inflow since the last pass (live_activity showed 1,699 overdue right
+    # after deleting 2,953), so PERSISTENCE across consecutive probes is the
+    # signal, not magnitude.
+    'retention_backlog_probe_enabled': 'true',
+    'retention_backlog_row_threshold': '100',
+    'retention_backlog_consecutive_probes': '3',
     'settings_zero_reader_probe_enabled': 'true',
     # ProbeDisabledCapabilitiesJob (#2133): daily check of a curated list of
     # opt-in capability flags (writer self-review, self-consistency QA,
@@ -3518,6 +3729,27 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     # Cap the per-finding key list so a big backlog doesn't blow up the Discord
     # embed / audit_log row.
     'settings_zero_reader_max_report': '50',
+
+    # ----- Ollama decode/prefill split capture (ProbeDecodeSplitCoverageJob) -----
+    # cost_logs.decode_duration_ms is populated by a fail-open monkey-patch over
+    # LiteLLM's Ollama transform_response (services/llm_providers/ollama_timings.py).
+    # Fail-open is correct for the call path but means the capture can stop
+    # SILENTLY on a litellm upgrade — this probe is the watcher for that.
+    'llm_decode_split_probe_enabled': 'true',
+    # Alert window. Coverage is judged over the last N hours only: a wider window
+    # keeps re-reporting the pre-2026-08-26 rows that predate the capture and can
+    # never be backfilled.
+    'llm_decode_split_window_hours': '24',
+    # Learning window for the self-calibrating denominator — a model counts as
+    # Ollama-routed (and is therefore entitled to a split) if it reported one at
+    # least once in this many days. Avoids hardcoding a local-model name list.
+    'llm_decode_split_learn_days': '30',
+    # Coverage below this percentage on a learned model raises the finding.
+    # Healthy prod sits at 100%; the headroom absorbs a single odd row.
+    'llm_decode_split_min_coverage_pct': '90',
+    # Below this many eligible calls in the window the percentage is noise
+    # (0/1 = 0%), so the probe reports without a verdict instead of paging.
+    'llm_decode_split_min_sample': '50',
 
     # ----- Findings issue labels (content-derived from kind; cite-or-surface) -----
     # Comma-separated labels stamped on the GitHub issue a github_issue-delivery
@@ -4079,6 +4311,15 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     # `seeds` is intentionally empty — guessing an operator's niche would be
     # worse than doing nothing, and seed_from_gsc_clicks grows the list from
     # queries that already earn clicks once the GSC tap has data.
+    # enabled=false for the same reason as search_autocomplete below: the
+    # runner defaults a MISSING plugin row to enabled=True, so shipping inert
+    # REQUIRES a seeded row. This source proposes real pipeline work off our
+    # own measured telemetry — an operator should read one proposal first.
+    'plugin.topic_source.benchmark_findings': (
+        '{"enabled": false, "config": {"window_days": 30, "min_calls": 30, '
+        '"min_models": 3, "min_spread_pct": 25, "cooldown_days": 30, '
+        '"new_model_days": 30, "max_topics": 2}}'
+    ),
     'plugin.topic_source.search_autocomplete': (
         '{"enabled": false, "config": {"seeds": [], "seed_from_gsc_clicks": true}}'
     ),
@@ -4149,6 +4390,29 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     # (147 hits / 145 paths, 2026-07-26, poindexter#973). Window-scoped and
     # backfill-less on purpose: bare UA strings are shared across real humans.
     'beacon_sweep_max_distinct_paths': '25',
+
+    # --- Distribution attribution (services/distribution_ref.py) ---
+    # Every outbound link Poindexter places on another platform carries a
+    # surface tag, so a click on the Dev.to back-link is distinguishable from a
+    # click on a Bluesky promo from someone typing the address. Without it the
+    # only signal is document.referrer, which social apps and in-app browsers
+    # suppress — 77 posted promos + 146 crossposts produced 3 identifiable
+    # referrals in the 90 days to 2026-08-31, and "delivers nothing" was
+    # indistinguishable from "delivers invisibly".
+    #
+    # Defaults ON, unlike most new switches. A default-off attribution feature
+    # ships inert and nobody notices for months (the devto_syndicate_* gate did
+    # exactly that), and the cost of being wrong here is a query parameter on a
+    # page that already emits <link rel="canonical"> at its untagged URL.
+    'distribution_ref_enabled': 'true',
+    # UTM vocabulary by default: Google Analytics parses it for free, so one
+    # tag feeds both our own beacon and GA4's acquisition reports. ViewTracker
+    # reads an allow-list of parameter names, so a shorter 'ref' also arrives.
+    'distribution_ref_source_param': 'utm_source',
+    # Empty = tag the source only. The medium is the surface CLASS (social /
+    # syndication / video / audio), which is what makes "what did social
+    # deliver in total" one query instead of a list of every platform.
+    'distribution_ref_medium_param': 'utm_medium',
 
     # Social media distribution — Postiz integration
     'social_drafts_enabled': 'false',
@@ -4348,10 +4612,17 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'content_originality_chunk_min_chars': {'owner': 'multi_model_qa', 'value_type': 'integer'},
     'content_originality_chunk_max_chars': {'owner': 'multi_model_qa', 'value_type': 'integer'},
     'content_originality_excluded_series': {'owner': 'multi_model_qa', 'value_type': 'string'},
+    'qa_judge_json_mode_thinking_enabled': {'owner': 'thinking_models', 'value_type': 'boolean'},
     'qa_title_coherence_enabled': {'owner': 'multi_model_qa', 'value_type': 'boolean'},
     'qa_self_claim_enabled': {'owner': 'multi_model_qa', 'value_type': 'boolean'},
     'qa_self_claim_product_names': {'owner': 'multi_model_qa', 'value_type': 'string'},
     'qa_self_claim_offender_penalty': {'owner': 'multi_model_qa', 'value_type': 'float'},
+    'qa_numeric_fidelity_allow_derived': {'owner': 'qa_numeric_fidelity', 'value_type': 'boolean'},
+    'qa_numeric_fidelity_attribution_markers': {'owner': 'qa_numeric_fidelity'},
+    'qa_numeric_fidelity_enabled': {'owner': 'qa_numeric_fidelity', 'value_type': 'boolean'},
+    'qa_numeric_fidelity_min_corpus_numbers': {'owner': 'qa_numeric_fidelity', 'value_type': 'integer'},
+    'qa_numeric_fidelity_offender_penalty': {'owner': 'qa_numeric_fidelity', 'value_type': 'float'},
+    'qa_numeric_fidelity_units': {'owner': 'qa_numeric_fidelity'},
     'qa_title_coherence_model': {'owner': 'multi_model_qa', 'value_type': 'model'},
     'qa_title_coherence_digest_chars': {'owner': 'multi_model_qa', 'value_type': 'integer'},
     'title_content_excerpt_chars': {'owner': 'title_generation', 'value_type': 'integer'},
@@ -4485,6 +4756,9 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'retrieval_eval_span_chars': {'owner': 'retrieval_eval', 'value_type': 'integer'},
     'model_eval_promotion_margin': {'owner': 'model_eval', 'value_type': 'float'},
     'model_eval_reranker_golden_size': {'owner': 'model_eval', 'value_type': 'integer'},
+    'model_eval_self_review_posts': {'owner': 'model_eval', 'value_type': 'integer'},
+    'model_eval_floor.self_review_balanced_accuracy': {'owner': 'model_eval', 'value_type': 'float'},
+    'model_eval_floor.judge_balanced_accuracy': {'owner': 'model_eval', 'value_type': 'float'},
     'model_eval_critic_good_posts': {'owner': 'model_eval', 'value_type': 'integer'},
     'model_eval_critic_min_good_approve': {'owner': 'model_eval', 'value_type': 'float'},
     'qa_review_content_max_chars': {'owner': 'multi_model_qa', 'value_type': 'integer'},
@@ -4514,6 +4788,11 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     # ----- QA thresholds -----
     'qa_pass_threshold': {'owner': 'multi_model_qa', 'value_type': 'float'},
     'qa_rewrite_max_attempts': {'owner': 'qa_aggregate', 'value_type': 'integer'},
+    'vram_reclaim_settle_seconds': {'owner': 'gpu_scheduler', 'value_type': 'float'},
+    'vram_reclaim_min_freed_gb': {'owner': 'gpu_scheduler', 'value_type': 'float'},
+    'vram_reclaim_restart_cooldown_minutes': {'owner': 'gpu_scheduler', 'value_type': 'integer'},
+    'pipeline_idle_probe_enabled': {'owner': 'probe_pipeline_idle', 'value_type': 'boolean'},
+    'pipeline_idle_max_hours': {'owner': 'probe_pipeline_idle', 'value_type': 'integer'},
     'qa_rescue_yield_probe_enabled': {'owner': 'probe_rescue_yield', 'value_type': 'boolean'},
     'qa_rescue_yield_window_days': {'owner': 'probe_rescue_yield', 'value_type': 'integer'},
     'qa_rescue_yield_min_attempts': {'owner': 'probe_rescue_yield', 'value_type': 'integer'},
@@ -4671,6 +4950,12 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     # keys whose consumer was individually confirmed to split on ',' — prose
     # that merely contains a comma is a `string`.
     'affiliate_click_bot_ua_pattern': {'owner': 'sync_affiliate_clicks', 'value_type': 'string'},
+    'affiliate_redirect_probe_deep_interval_hours': {'owner': 'probe_affiliate_redirect', 'value_type': 'integer'},
+    'affiliate_redirect_probe_last_deep_check': {'owner': 'probe_affiliate_redirect', 'value_type': 'string'},
+    'findings.affiliate_redirect_unhealthy.cooldown_minutes': {'value_type': 'integer'},
+    'findings.affiliate_redirect_unhealthy.delivery': {'value_type': 'string'},
+    'findings.affiliate_redirect_unhealthy.fallback': {'value_type': 'string'},
+    'findings.affiliate_redirect_unhealthy.min_severity': {'value_type': 'string'},
     'affiliate_disclosure_text': {'owner': 'static_export_service', 'value_type': 'string'},
     'affiliate_import_llm_model': {'owner': 'affiliate_import'},
     'affiliate_import_llm_timeout_seconds': {'owner': 'affiliate_import', 'value_type': 'integer'},
@@ -4709,6 +4994,12 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'citation_strip_unlinked_enabled': {'owner': 'content_reconcile_citations', 'value_type': 'boolean'},
     'classify_content_types_enabled': {'owner': 'classify_content_types', 'value_type': 'boolean'},
     'clock_skew_probe_enabled': {'owner': 'clock_skew_probe', 'value_type': 'boolean'},
+    'deploy_sync_error_streak_threshold': {'owner': 'deploy_sync_probe', 'value_type': 'integer'},
+    'deploy_sync_max_age_minutes': {'owner': 'deploy_sync_probe', 'value_type': 'integer'},
+    'deploy_sync_probe_enabled': {'owner': 'deploy_sync_probe', 'value_type': 'boolean'},
+    'retention_backlog_consecutive_probes': {'owner': 'probe_retention_backlog', 'value_type': 'integer'},
+    'retention_backlog_probe_enabled': {'owner': 'probe_retention_backlog', 'value_type': 'boolean'},
+    'retention_backlog_row_threshold': {'owner': 'probe_retention_backlog', 'value_type': 'integer'},
     'clock_skew_reference_url': {'owner': 'clock_skew_probe', 'value_type': 'url'},
     'clock_skew_renotify_minutes': {'owner': 'clock_skew_probe', 'value_type': 'integer'},
     'clock_skew_sample_retention_days': {'owner': 'clock_skew_probe', 'value_type': 'integer'},
@@ -4760,10 +5051,14 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'default_ollama_model': {'value_type': 'model'},
     'development_mode': {'value_type': 'boolean'},
     'devto_api_base': {'owner': 'devto_service', 'value_type': 'url'},
+    'devto_origin_backlink_template': {'owner': 'devto_service', 'value_type': 'string'},
     'devto_syndicate_content_types': {'owner': 'crosspost_to_devto'},
     'devto_syndicate_min_quality': {'owner': 'crosspost_to_devto', 'value_type': 'integer'},
     'disable_auth_for_dev': {'owner': 'token_validation', 'value_type': 'boolean'},
     'disabled_capabilities_probe_enabled': {'owner': 'probe_disabled_capabilities', 'value_type': 'boolean'},
+    'distribution_ref_enabled': {'owner': 'distribution_ref', 'value_type': 'boolean'},
+    'distribution_ref_medium_param': {'owner': 'distribution_ref', 'value_type': 'string'},
+    'distribution_ref_source_param': {'owner': 'distribution_ref', 'value_type': 'string'},
     'docker_port_forward_alert_only_backoff_minutes': {'owner': 'docker_port_forward_probe', 'value_type': 'integer'},
     'docker_port_forward_max_failed_recoveries_before_alert_only': {'owner': 'docker_port_forward_probe', 'value_type': 'integer'},
     'docker_port_forward_pg_auth_check_enabled': {'owner': 'docker_port_forward_probe', 'value_type': 'boolean'},
@@ -5162,6 +5457,11 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'pipeline_writer_unload_confirm_timeout_seconds': {'value_type': 'integer'},
     'pipeline_writer_unload_grace_seconds': {'owner': 'ollama_unload', 'value_type': 'integer'},
     'pipeline_writer_unload_poll_interval_seconds': {'value_type': 'float'},
+    'chart_catalog_enabled_keys': {'owner': 'chart_catalog'},
+    'plugin.image_provider.chart.scale': {'owner': 'chart', 'value_type': 'integer'},
+    'plugin.image_provider.chart.timeout_ms': {'owner': 'chart', 'value_type': 'integer'},
+    'plugin.image_provider.chart.upload_to': {'owner': 'chart'},
+    'plugin.image_provider.chart.width': {'owner': 'chart', 'value_type': 'integer'},
     'plugin.image_provider.flux_schnell.server_url': {'owner': 'flux_schnell'},
     'plugin.image_provider.screenshot.targets': {'owner': 'screenshot'},
     'plugin.image_provider.screenshot.timeout_ms': {'owner': 'screenshot', 'value_type': 'integer'},
@@ -5361,6 +5661,11 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'settings_read_telemetry_min_restamp_seconds': {'owner': 'flush_settings_read_telemetry', 'value_type': 'integer'},
     'settings_zero_reader_grace_days': {'owner': 'probe_zero_reader_settings', 'value_type': 'integer'},
     'settings_zero_reader_max_report': {'owner': 'probe_zero_reader_settings', 'value_type': 'integer'},
+    'llm_decode_split_learn_days': {'owner': 'probe_decode_split_coverage', 'value_type': 'integer'},
+    'llm_decode_split_min_coverage_pct': {'owner': 'probe_decode_split_coverage', 'value_type': 'integer'},
+    'llm_decode_split_min_sample': {'owner': 'probe_decode_split_coverage', 'value_type': 'integer'},
+    'llm_decode_split_probe_enabled': {'owner': 'probe_decode_split_coverage', 'value_type': 'boolean'},
+    'llm_decode_split_window_hours': {'owner': 'probe_decode_split_coverage', 'value_type': 'integer'},
     'settings_zero_reader_probe_enabled': {'owner': 'probe_zero_reader_settings', 'value_type': 'boolean'},
     'shared_http_client_max_connections': {'value_type': 'integer'},
     'shared_http_client_max_keepalive': {'value_type': 'integer'},
@@ -5473,6 +5778,8 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'writer_self_review_thinking_max_tokens': {'owner': 'self_review', 'value_type': 'integer'},
     'writer_self_review_thinking_timeout_seconds': {'owner': 'self_review', 'value_type': 'integer'},
     'youtube_attribution_enabled': {'owner': 'content_reconcile_citations', 'value_type': 'boolean'},
+    'youtube_description_body_chars': {'owner': 'media_distribute', 'value_type': 'integer'},
+    'youtube_short_title_suffix': {'owner': 'media_distribute', 'value_type': 'string'},
     'youtube_oembed_timeout_seconds': {'owner': 'content_reconcile_citations', 'value_type': 'integer'},
 
     # ----- Seed-gap audit, 2026-08-26 (see the matching DEFAULTS section) -----
