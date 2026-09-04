@@ -1,6 +1,6 @@
 [project]
 name = "poindexter-backend"
-version = "0.131.0"
+version = "0.132.0"
 description = "Poindexter backend — FastAPI + specialized AI agents. Built by Glad Labs LLC."
 authors = [{ name = "Glad Labs LLC", email = "hello@gladlabs.io" }]
 # SPDX license — Apache-2.0, matching LICENSE / src/LICENSE.md (poindexter#645).
@@ -135,7 +135,7 @@ torch = { version = ">=2.13.0,<2.14", source = "pytorch-cpu", optional = true }
 # re-degrades the cross-encoder reranker to passthrough and reopens the CVEs).
 # A dependency re-lock is verified by the rerank-import-guard workflow, which
 # imports the real stack at PR time (mirror of Dockerfile:73's build assertion).
-transformers = { version = ">=5.13.0", optional = true }
+transformers = { version = ">=5.16.1", optional = true }
 # `accelerate` removed — zero imports in tracked code. Was optional ml extra.
 
 # Additional Required Packages
@@ -146,7 +146,7 @@ diffusers = { version = ">=0.39.0,<0.40", optional = true }
 # `peft` removed — zero imports in tracked code. Was optional ml extra.
 
 # Content Processing
-markdown = "^3.5"
+markdown = "^3.10"
 
 # Utilities
 slowapi = "^0.1.9"
@@ -202,7 +202,7 @@ langgraph-checkpoint = ">=4.2.0,<5.0"
 # the libpq toolchain. v3.x is the current line; depends transitively
 # on langgraph-checkpoint>=2.1.2,<5.0 which is a subset of the >=4.0
 # floor we already declare above.
-langgraph-checkpoint-postgres = ">=3.1.1,<4.0"
+langgraph-checkpoint-postgres = ">=3.1.2,<4.0"
 psycopg = { version = ">=3.2.0,<4.0", extras = ["binary", "pool"] }
 # datasets pinned to ^3.0 to override the legacy 1.1.1 transitive dep
 # pulled in by ragas — 1.1.1 calls `pyarrow.PyExtensionType` which was
@@ -311,7 +311,7 @@ sentence-transformers = { version = "^6.0", optional = true }
 # through 2026-05-27 because of this exact mismatch (the ``^3.7.0``
 # caret was bumping the worker past the server's 3.6.x). Bump together
 # when upgrading.
-prefect = ">=3.6.29,<3.8.0"
+prefect = ">=3.7.7,<3.8.0"
 
 # YouTube Data API v3 — used by services/publish_adapters/youtube.py
 # for the videos.insert resumable upload path. Declared as an optional
@@ -628,6 +628,8 @@ markers = [
     # rerank-import-guard workflow).
     "rerank: real cross-encoder / sentence-transformers import guard (opt-in `rerank` extra)",
     "allow_network: test deliberately opens a socket (poindexter#1011 egress guard escape hatch)",
+    "gpu_lock_real_db: test asserts on the GPU lock's own DB calls; opts out of _isolate_gpu_lock_direct_db (it stubs asyncpg itself)",
+    "real_model_arch: test exercises services.vram_budget.read_model_arch directly; opts out of _isolate_ollama_model_arch_probe",
 ]
 filterwarnings = [
     "ignore::DeprecationWarning",

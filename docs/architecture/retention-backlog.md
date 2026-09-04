@@ -79,6 +79,67 @@ and lets the planner hash-join: measured on the live 7,123-row table, the
 strip-and-match form took **9.5s** and this one takes **0.05s** for the
 identical answer.
 
+## Sample AFTER the run, not on a fixed clock
+
+A backlog only means "failed to drain" if it is read once the policy has had
+its chance to drain. Read _before_ a pass it means "accumulated since last
+time", which for any healthy high-inflow policy is large by definition.
+
+The first version of this probe scheduled itself `every 6 hours` and asserted
+in a code comment that it was offset from `RunRetentionJob` "so a reading is
+taken shortly after a pass". **It was not.** Both jobs registered as
+`every 6 hours` from worker start and landed 26 minutes apart in the wrong
+direction — retention at `:41`, the probe at `:15` — so every sample was taken
+5h34m after the previous pass and 26 minutes before the next, at near-maximum
+backlog.
+
+It filed a false `retention_backlog` finding for `live_activity` on its third
+reading (2738 → 2746 → 2751) while that policy was draining **completely**
+every run: `last_run_deleted=2961`, `last_error` NULL. The probe built to
+distinguish a broken policy from an idle one had begun reporting a healthy one
+as broken, for the same underlying reason — it was measuring the wrong moment.
+
+So phase is not something to assert and hope for. The probe now ticks every 30
+minutes and records a reading for a policy **only** when:
+
+- that policy has run within `retention_backlog_sample_window_minutes` (90), and
+- it has not already been sampled for that pass — keyed on the policy's own
+  `last_run_at`, so a fast tick cannot stack three readings of one post-run
+  state and let the persistence rule call them a trend.
+
+Two schedules can drift apart; a policy's own `last_run_at` cannot lie about
+when it last ran. A tick where no policy is in-window records **nothing** and
+says so — writing an empty sample would break every persistence streak.
+
+A policy that has never run is not a backlog signal either: `RunRetentionJob`'s
+own liveness covers a policy that is not executing at all, and reporting a
+backlog for it would blame the wrong mechanism.
+
+### The schedule is DB-backed, and seeding is once
+
+Changing `schedule` on the job class does **not** change a deployment that has
+already registered it. The cadence lives in
+`app_settings.plugin.job.probe_retention_backlog.config.schedule`, seeded at
+first registration and never re-read from the class.
+
+The sampling fix shipped with exactly that gap: the class said
+`every 30 minutes`, the row still said `every 6 hours`, and with retention
+running at `:41` and this probe at `:15` it sat permanently 5h34m outside the
+90-minute window — sampling nothing on every tick, and reporting `ok=True`
+while doing it.
+
+So a probe that has recorded **no** reading for
+`retention_backlog_blind_after_hours` (12) now reports **not ok** and names the
+setting to check. One out-of-window tick is normal and stays quiet; never
+landing in a window is a phase fault. Changing the cadence in code requires
+updating the row too:
+
+```sql
+UPDATE app_settings
+   SET value = jsonb_set(value::jsonb, '{config,schedule}', '"every 30 minutes"')::text
+ WHERE key = 'plugin.job.probe_retention_backlog';
+```
+
 ## Persistence is the signal, not magnitude
 
 A single non-zero reading means nothing. `live_activity` has a 2-day TTL and
@@ -115,15 +176,44 @@ design, so a backlog is meaningless as a fault signal and would alarm forever.
 
 ## Settings
 
-| key                                    | default | meaning                                         |
-| -------------------------------------- | ------- | ----------------------------------------------- |
-| `retention_backlog_probe_enabled`      | `true`  | master switch                                   |
-| `retention_backlog_row_threshold`      | `100`   | rows above which a reading counts as breaching  |
-| `retention_backlog_consecutive_probes` | `3`     | consecutive breaching readings before a finding |
+| key                                       | default | meaning                                                  |
+| ----------------------------------------- | ------- | -------------------------------------------------------- |
+| `retention_backlog_probe_enabled`         | `true`  | master switch                                            |
+| `retention_backlog_row_threshold`         | `100`   | rows above which a reading counts as breaching           |
+| `retention_backlog_consecutive_probes`    | `3`     | consecutive breaching readings before a finding          |
+| `retention_backlog_sample_window_minutes` | `90`    | how soon after a policy's own run a reading still counts |
 
 Routing is `findings.retention_backlog.*` — Discord, 12h cooldown, advisory
 `warn`. A policy that runs clean but does not drain is a slow leak, not an
 outage.
+
+## Thread ids the prune cannot construct
+
+`retention.checkpoint_prune` discovers checkpoints by building
+`prefix || task_id`. Any thread named after something else is invisible to
+**every** retention policy — there is no query path from the checkpoint back to
+a policy decision.
+
+That, not deleted task rows, is what produced the residue in
+[#932](https://github.com/Glad-Labs/poindexter/issues/932). Measured on prod
+2026-09-02, of 7,846 unreachable rows:
+
+| thread shape                    | threads | rows  | cause                                    |
+| ------------------------------- | ------- | ----- | ---------------------------------------- |
+| `two_pass-{niche}-{topic[:32]}` | 28      | 7,763 | writer subgraph keyed on topic, not task |
+| `media-<task>-revalidate-1`     | 1       | 10    | one-off suffixed thread                  |
+| task-shaped, task row gone      | 1       | 6     | a genuine orphan                         |
+
+The issue's diagnosis — checkpoints whose source `pipeline_tasks` row was
+deleted — accounts for **6 of 7,846 rows**, and nothing prunes `pipeline_tasks`
+at all. The writer's key was also not unique per run: 176 distinct 32-char
+topic prefixes are shared by more than one task, the worst by 201 of them.
+
+Keying the writer's inner graph on `task_id` fixes the dominant case at the
+source and brings it under the existing handler via one new
+`thread_prefixes` entry. **A new subgraph that invents its own thread id
+inherits this problem** — if it is not `prefix || task_id`, nothing will ever
+delete its checkpoints.
 
 ## Related
 

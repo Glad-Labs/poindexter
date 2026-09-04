@@ -2,6 +2,40 @@
 
 ## Unreleased
 
+## [0.132.0](https://github.com/Glad-Labs/poindexter/compare/v0.131.0...v0.132.0) (2026-09-03)
+
+
+### Features
+
+* **affiliate:** active liveness probe for the /go redirect Worker ([#3533](https://github.com/Glad-Labs/poindexter/issues/3533))
+* **content:** give ChartProvider a caller — the [CHART: key] marker path ([#3544](https://github.com/Glad-Labs/poindexter/issues/3544))
+* **instrumentation:** guard the decode-split capture + render charts from data ([#3535](https://github.com/Glad-Labs/poindexter/issues/3535))
+* **ops:** put a dead-man's switch on the deploy path itself ([#3539](https://github.com/Glad-Labs/poindexter/issues/3539))
+* **qa:** add qa.numeric_fidelity — the first anti-hallucination rail that is arithmetic ([#3542](https://github.com/Glad-Labs/poindexter/issues/3542))
+* **retention:** give policies a correctness signal, not just a liveness one ([#3540](https://github.com/Glad-Labs/poindexter/issues/3540))
+* **seo:** noindex the dev diaries and drop them from the sitemap ([#3566](https://github.com/Glad-Labs/poindexter/issues/3566))
+* **topics:** propose posts from our own instrumentation + fix the pool-summary drop ([#3543](https://github.com/Glad-Labs/poindexter/issues/3543))
+
+
+### Bug Fixes
+
+* **backup:** dump every configured database, and assert the offsite copy is still sufficient ([#3537](https://github.com/Glad-Labs/poindexter/issues/3537))
+* **content:** put [SCREENSHOT:] on the writer that actually runs ([#3556](https://github.com/Glad-Labs/poindexter/issues/3556))
+* **deploy:** rebuild every image-baked service, not just five of them ([#3531](https://github.com/Glad-Labs/poindexter/issues/3531))
+* **deps:** floor transformers to 5.10.0 — CVE-2026-9856 (HIGH) ([#3559](https://github.com/Glad-Labs/poindexter/issues/3559))
+* **distribution:** make the own-site target a sentinel, not one operator's domain ([#3541](https://github.com/Glad-Labs/poindexter/issues/3541))
+* **qa:** hand the deepeval rails SiteConfig, not the async SettingsService ([#3525](https://github.com/Glad-Labs/poindexter/issues/3525))
+* **readme:** re-shoot the QA reviewers panel; alt text described a stale image ([#3530](https://github.com/Glad-Labs/poindexter/issues/3530))
+* **retention:** a probe that can never sample must not report ok ([#3564](https://github.com/Glad-Labs/poindexter/issues/3564))
+* **retention:** key the writer subgraph's checkpoints on the task, not the topic ([#3557](https://github.com/Glad-Labs/poindexter/issues/3557))
+* **retention:** sample the backlog AFTER the run, not on a fixed clock ([#3555](https://github.com/Glad-Labs/poindexter/issues/3555))
+* **settings-audit:** close four blind spots, and one false DEAD found doing it ([#3563](https://github.com/Glad-Labs/poindexter/issues/3563))
+* **topics:** carry the candidate summary into research_context at batch handoff ([#3565](https://github.com/Glad-Labs/poindexter/issues/3565))
+* **tts:** stop the engine breathing at every compound hyphen ([#3538](https://github.com/Glad-Labs/poindexter/issues/3538))
+* **youtube:** key pipeline_distributions on the medium so a Short survives ([#3536](https://github.com/Glad-Labs/poindexter/issues/3536))
+* **youtube:** let `setup --with-update` reuse the stored OAuth client ([#3532](https://github.com/Glad-Labs/poindexter/issues/3532))
+* **youtube:** stop pinning a scope list on Credentials — it broke token refresh ([#3529](https://github.com/Glad-Labs/poindexter/issues/3529))
+
 ## [0.131.0](https://github.com/Glad-Labs/poindexter/compare/v0.130.0...v0.131.0) (2026-09-01)
 
 
