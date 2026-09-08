@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## [0.133.0](https://github.com/Glad-Labs/poindexter/compare/v0.132.0...v0.133.0) (2026-09-07)
+
+
+### Features
+
+* **brain:** outlet guard — restore the PC's own wall plug when its relay opens ([#3576](https://github.com/Glad-Labs/poindexter/issues/3576))
+
 ## [0.132.0](https://github.com/Glad-Labs/poindexter/compare/v0.131.0...v0.132.0) (2026-09-03)
 
 

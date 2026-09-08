@@ -1926,6 +1926,14 @@ DEFAULTS: dict[str, str] = {
 
     # ----- Topic discovery / dedup / ranking -----
     'niche_batch_expires_days': '7',
+    # Per-source multiplier on the batch pre-rank embedding score (2026-09-07),
+    # CSV of source_name=factor. The embedding score measures fit to the
+    # niche's goals and nothing about search demand; the 2026-08-09 GSC audit
+    # found the site reliably picked on-goal topics nobody searches for, and
+    # the only demand-measuring sources (search_autocomplete, gsc_query_gap)
+    # contributed 0 topics. 1.5 is a nudge, not a lock: an off-goal demand
+    # topic still loses to a strongly on-goal one. Unlisted source = 1.0.
+    'topic_source_rank_weights': 'search_autocomplete=1.5,gsc_query_gap=1.5',
     'niche_carry_forward_decay_factor': '0.7',
     'niche_embedding_model': 'nomic-embed-text',
     'niche_goal_descriptions': '{"TRAFFIC": "Topic likely to attract organic search traffic; trending keyword, broad appeal, evergreen demand.", "EDUCATION": "Topic that teaches the reader something concrete and useful they didn\'t know before.", "BRAND": "Topic that reinforces the operator\'s positioning and unique perspective.", "AUTHORITY": "Topic that demonstrates the operator\'s depth and expertise on something specific.", "REVENUE": "Topic that drives a commercial outcome: signups, sales, conversions, paid feature awareness.", "COMMUNITY": "Topic that resonates with the operator\'s existing audience; sparks discussion, shares, replies.", "NICHE_DEPTH": "Topic that goes deep on the operator\'s niche specialty rather than broad-audience content."}',
@@ -2051,6 +2059,16 @@ DEFAULTS: dict[str, str] = {
     # specific metrics…"). 0 disables the retry — junk falls straight
     # through to the H1/topic fallback in choose_canonical_title.
     'title_junk_regen_max_retries': '1',
+    # ----- Title searchability gate (services/title_searchability.py, 2026-09-07) -----
+    # August 2026 cohort: 18 posts, 3.4 first-21-day impressions each, 0
+    # clicks; titles like "The Gap Nobody Names" carry no noun anyone types.
+    # The gate requires at least one searchable entity in the canonical title
+    # (a digit-bearing token, a proper noun/product name, or a word from the
+    # article's own keyword set). mode: 'regenerate' = one corrective retry
+    # that names the article's concrete terms, then ship the better candidate
+    # + finding; 'advisory' = finding only, never regenerate.
+    'title_searchable_entity_enabled': 'true',
+    'title_searchable_entity_mode': 'regenerate',
     # Content-validator per-category promotion thresholds. 0 = never promote
     # this warning category to a hard critical (Glad-Labs/poindexter#692):
     # both rules are pattern heuristics that can't tell a fabricated external
@@ -4154,6 +4172,38 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     # catching genuine sustained outages (#1301).
     'mcp_http_probe_min_consecutive_failures': '3',
 
+    # ----- Outlet guard (brain/outlet_guard_probe.py, 2026-09-06) -----
+    # The Shelly plug that meters the PC's wall power (bootstrap
+    # `shelly_psu_url` → SHELLY_PSU_URL) opened its relay with mains present;
+    # NUT shut the host down 18 minutes later and it sat dark for 12 hours.
+    # The brain now turns that outlet back on when: outlet off AND input
+    # voltage >= min_line_voltage (mains present, so not a real outage) AND
+    # the UPS is on battery (we ARE the load behind it). Unset SHELLY_PSU_URL
+    # = no-op. Kill-switch is fail-closed.
+    'outlet_guard_enabled': 'true',
+    # Below this input voltage the relay being open is a real outage — nothing
+    # to restore. 90 V is well under any 120 V nominal brownout and well over
+    # the ~0 V a dead feed reads.
+    'outlet_guard_min_line_voltage_volts': '90',
+    # Require the NUT exporter to report the UPS on battery before acting.
+    # 'false' only for a plug-only install with no UPS to cross-check (the
+    # guard will then restore on outlet-off + mains-present alone).
+    'outlet_guard_require_ups_on_battery': 'true',
+    # NUT exporter exposition (nut-exporter, profile `ups`, host network):
+    # /ups_metrics?ups=<name> — /metrics is only its Go runtime. Match the
+    # `nut` Prometheus job's target + ups name.
+    'outlet_guard_ups_metrics_url': 'http://host.docker.internal:9199/ups_metrics?ups=cyberpower',
+    'outlet_guard_http_timeout_seconds': '3',
+    # Restore attempts per rolling window; past the cap the guard stops
+    # switching and pages critical instead (a relay that keeps dropping is a
+    # hardware problem, not a software one).
+    'outlet_guard_restore_cap_per_window': '3',
+    'outlet_guard_restore_window_minutes': '60',
+    # Shelly switch component id (single-outlet plugs are always 0).
+    'outlet_guard_switch_id': '0',
+    # Per-alertname repeat suppression.
+    'outlet_guard_dedup_hours': '6',
+
     # ----- Compose-drift host-routed recovery (brain/compose_drift_probe.py) -----
     # Docker Compose project name the brain pins (COMPOSE_PROJECT_NAME) during
     # compose-drift auto-recover, so the recreate joins the stack's real project
@@ -5350,6 +5400,15 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'max_log_backup_count': {'value_type': 'integer'},
     'max_log_size_mb': {'value_type': 'integer'},
     'mcp_http_probe_min_consecutive_failures': {'owner': 'mcp_http_probe', 'value_type': 'integer'},
+    'outlet_guard_enabled': {'owner': 'outlet_guard_probe', 'value_type': 'boolean'},
+    'outlet_guard_min_line_voltage_volts': {'owner': 'outlet_guard_probe', 'value_type': 'float'},
+    'outlet_guard_require_ups_on_battery': {'owner': 'outlet_guard_probe', 'value_type': 'boolean'},
+    'outlet_guard_ups_metrics_url': {'owner': 'outlet_guard_probe', 'value_type': 'url'},
+    'outlet_guard_http_timeout_seconds': {'owner': 'outlet_guard_probe', 'value_type': 'integer'},
+    'outlet_guard_restore_cap_per_window': {'owner': 'outlet_guard_probe', 'value_type': 'integer'},
+    'outlet_guard_restore_window_minutes': {'owner': 'outlet_guard_probe', 'value_type': 'integer'},
+    'outlet_guard_switch_id': {'owner': 'outlet_guard_probe', 'value_type': 'integer'},
+    'outlet_guard_dedup_hours': {'owner': 'outlet_guard_probe', 'value_type': 'integer'},
     'media.caption.fidelity_min_ratio': {'owner': 'media_transcribe_narration', 'value_type': 'float'},
     'media.caption.script_alignment_enabled': {'owner': 'media_transcribe_narration', 'value_type': 'boolean'},
     'media.caption.alignment_min_ratio': {'owner': 'media_transcribe_narration', 'value_type': 'float'},
@@ -5405,6 +5464,9 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'newsletter_from_name': {'owner': 'newsletter_service'},
     'newsletter_provider': {'owner': 'newsletter_service', 'value_type': 'string'},
     'niche_batch_expires_days': {'owner': 'topic_batch_service', 'value_type': 'integer'},
+    'topic_source_rank_weights': {'owner': 'topic_batch_service', 'value_type': 'csv'},
+    'title_searchable_entity_enabled': {'owner': 'title_generation', 'value_type': 'boolean'},
+    'title_searchable_entity_mode': {'owner': 'title_generation', 'value_type': 'enum'},
     'niche_carry_forward_decay_factor': {'owner': 'topic_batch_service', 'value_type': 'float'},
     'niche_goal_descriptions': {'owner': 'topic_ranking', 'value_type': 'json'},
     'niche_internal_rag_batch_share_cap': {'owner': 'topic_batch_service', 'value_type': 'float'},
