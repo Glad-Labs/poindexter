@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## [0.134.0](https://github.com/Glad-Labs/poindexter/compare/v0.133.0...v0.134.0) (2026-09-08)
+
+
+### Features
+
+* **content:** searchable-entity title gate + wire the search-demand topic taps ([#3584](https://github.com/Glad-Labs/poindexter/issues/3584))
+
 ## [0.133.0](https://github.com/Glad-Labs/poindexter/compare/v0.132.0...v0.133.0) (2026-09-07)
 
 
