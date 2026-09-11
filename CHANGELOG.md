@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+## [0.136.0](https://github.com/Glad-Labs/poindexter/compare/v0.135.0...v0.136.0) (2026-09-11)
+
+
+### ⚠ BREAKING CHANGES
+
+* **backend:** delete the flat import roots and the alias finder (poindexter#1046 step 5a) ([#3662](https://github.com/Glad-Labs/poindexter/issues/3662))
+
+### Code Refactoring
+
+* **backend:** delete the flat import roots and the alias finder (poindexter[#1046](https://github.com/Glad-Labs/poindexter/issues/1046) step 5a) ([#3662](https://github.com/Glad-Labs/poindexter/issues/3662))
+* **backend:** kill the flat-root assumptions (poindexter[#1046](https://github.com/Glad-Labs/poindexter/issues/1046) step 4) ([#3660](https://github.com/Glad-Labs/poindexter/issues/3660))
+
 ## [0.135.0](https://github.com/Glad-Labs/poindexter/compare/v0.134.0...v0.135.0) (2026-09-11)
 
 
