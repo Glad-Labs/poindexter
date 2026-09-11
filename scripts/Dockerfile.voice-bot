@@ -27,9 +27,10 @@ RUN pip install --no-cache-dir --upgrade pip && pip install --no-cache-dir \
 WORKDIR /app
 
 COPY scripts/discord-voice-bot.py /app/discord-voice-bot.py
-COPY brain/ /brain/
+COPY src/cofounder_agent/poindexter/__init__.py /app/poindexter/
+COPY src/cofounder_agent/poindexter/brain /app/poindexter/brain
 
-ENV PYTHONPATH="/app:/:/brain"
+ENV PYTHONPATH="/app"
 
 # Drop privileges before running the bot. Trivy DS-0002 / CIS Docker
 # 4.1 — a container started without a USER directive runs as root,
@@ -40,7 +41,7 @@ ENV PYTHONPATH="/app:/:/brain"
 # (~370 MB) writes there without escalation.
 RUN groupadd --system --gid 1001 voicebot \
  && useradd  --system --uid 1001 --gid voicebot --create-home --home-dir /home/voicebot voicebot \
- && chown -R voicebot:voicebot /app /brain \
+ && chown -R voicebot:voicebot /app \
  && mkdir -p /home/voicebot/.cache/huggingface \
  && chown -R voicebot:voicebot /home/voicebot/.cache
 ENV HF_HOME=/home/voicebot/.cache/huggingface

@@ -20,9 +20,9 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from middleware.api_token_auth import verify_api_token
-from routes.approval_routes import router as approval_router
+from poindexter.routes.approval_routes import router as approval_router
+from poindexter.utils.route_utils import get_database_dependency
 from tests.unit.routes.conftest import make_mock_db
-from utils.route_utils import get_database_dependency
 
 # task_status_routes imports from task_routes which in turn imports status_router
 # back — a circular that crashes if imported at module level.  Import lazily
@@ -102,8 +102,10 @@ def _build_status_validated_client(mock_db=None, mock_status_service=None):
     directly; instead we patch the underlying function in ``utils.route_utils``
     (same pattern as ``test_task_status_routes.py``).
     """
-    from routes.task_routes import router as task_router  # noqa: PLC0415
-    from services.enhanced_status_change_service import EnhancedStatusChangeService  # noqa: PLC0415
+    from poindexter.routes.task_routes import router as task_router  # noqa: PLC0415
+    from poindexter.services.enhanced_status_change_service import (
+        EnhancedStatusChangeService,  # noqa: PLC0415
+    )
 
     if mock_db is None:
         mock_db = make_mock_db()
@@ -119,7 +121,7 @@ def _build_status_validated_client(mock_db=None, mock_status_service=None):
     app.dependency_overrides[get_database_dependency] = lambda: mock_db
 
     patcher = patch(
-        "utils.route_utils.get_enhanced_status_change_service",
+        "poindexter.utils.route_utils.get_enhanced_status_change_service",
         return_value=mock_status_service,
     )
     patcher.start()
@@ -137,7 +139,7 @@ def _build_status_validated_client(mock_db=None, mock_status_service=None):
 
 def _build_publishing_app(mock_db=None) -> FastAPI:
     """Minimal app with publishing_router (approve + publish + go-live)."""
-    from routes.task_publishing_routes import publishing_router
+    from poindexter.routes.task_publishing_routes import publishing_router
 
     if mock_db is None:
         mock_db = make_mock_db()
@@ -148,7 +150,7 @@ def _build_publishing_app(mock_db=None) -> FastAPI:
     app.dependency_overrides[verify_api_token] = lambda: "test-token"
     app.dependency_overrides[get_database_dependency] = lambda: mock_db
     # Override site_config dep so no DB config reads happen
-    from utils.route_utils import get_site_config_dependency
+    from poindexter.utils.route_utils import get_site_config_dependency
     mock_cfg = MagicMock()
     mock_cfg.get = MagicMock(return_value=None)
     mock_cfg.require = MagicMock(return_value="http://localhost")
@@ -306,7 +308,7 @@ class TestStatusValidatedWrongState409:
 
     def test_wrong_state_transition_returns_409(self):
         """Service returning 'Invalid status transition' should surface as 409."""
-        from services.enhanced_status_change_service import EnhancedStatusChangeService
+        from poindexter.services.enhanced_status_change_service import EnhancedStatusChangeService
 
         mock_db = make_mock_db()
         mock_db.get_task = AsyncMock(return_value=_PUBLISHED_TASK)
@@ -334,7 +336,7 @@ class TestStatusValidatedWrongState409:
 
     def test_wrong_state_transition_body_contains_message(self):
         """The 409 body should echo the transition error message."""
-        from services.enhanced_status_change_service import EnhancedStatusChangeService
+        from poindexter.services.enhanced_status_change_service import EnhancedStatusChangeService
 
         mock_db = make_mock_db()
         mock_db.get_task = AsyncMock(return_value=_PUBLISHED_TASK)
@@ -357,7 +359,7 @@ class TestStatusValidatedWrongState409:
 
     def test_successful_transition_still_returns_200(self):
         """Regression: valid transition still succeeds."""
-        from services.enhanced_status_change_service import EnhancedStatusChangeService
+        from poindexter.services.enhanced_status_change_service import EnhancedStatusChangeService
 
         mock_db = make_mock_db()
         mock_db.get_task = AsyncMock(return_value=_PENDING_TASK)
@@ -383,7 +385,7 @@ class TestStatusValidatedWrongState409:
 
     def test_deprecation_header_present_on_success(self):
         """The Deprecation response header should be set on every response."""
-        from services.enhanced_status_change_service import EnhancedStatusChangeService
+        from poindexter.services.enhanced_status_change_service import EnhancedStatusChangeService
 
         mock_db = make_mock_db()
         mock_db.get_task = AsyncMock(return_value=_PENDING_TASK)
@@ -407,7 +409,7 @@ class TestStatusValidatedWrongState409:
 
     def test_non_transition_failure_returns_200_success_false(self):
         """Other failures (e.g. update_failed) keep backward-compat 200 body."""
-        from services.enhanced_status_change_service import EnhancedStatusChangeService
+        from poindexter.services.enhanced_status_change_service import EnhancedStatusChangeService
 
         mock_db = make_mock_db()
         mock_db.get_task = AsyncMock(return_value=_PENDING_TASK)

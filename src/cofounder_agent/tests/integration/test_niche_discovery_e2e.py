@@ -44,7 +44,6 @@ whole module if no live Postgres DSN is reachable.
 from __future__ import annotations
 
 import secrets
-import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlparse, urlunparse
@@ -52,12 +51,12 @@ from urllib.parse import urlparse, urlunparse
 import pytest
 import pytest_asyncio
 
-from plugins.topic_source import DiscoveredTopic
-from services.niche_service import NicheService
-from services.site_config import SiteConfig
-from services.topic_batch_service import TopicBatchService
-from services.topic_pool import insert_pooled_topics
-from services.topic_sanity import evaluate_topic_sanity
+from poindexter.plugins.topic_source import DiscoveredTopic
+from poindexter.services.niche_service import NicheService
+from poindexter.services.site_config import SiteConfig
+from poindexter.services.topic_batch_service import TopicBatchService
+from poindexter.services.topic_pool import insert_pooled_topics
+from poindexter.services.topic_sanity import evaluate_topic_sanity
 
 pytestmark = [pytest.mark.asyncio(loop_scope="session"), pytest.mark.integration]
 
@@ -94,16 +93,12 @@ def _sane_title(title: str) -> str:
 
 
 def _bootstrap_resolve_dsn() -> str | None:
-    """Walk the tree up until we find brain/bootstrap.py, then call its
-    resolver. Same trick the unit-tier + integration_db conftests use.
+    """Resolve the DSN through the brain's canonical resolver (bootstrap.toml, then
+    the env); None when nothing resolves. ``poindexter.brain`` imports from the
+    backend root like every other package -- no sys.path walk (poindexter#1046).
     """
-    for p in Path(__file__).resolve().parents:
-        if (p / "brain" / "bootstrap.py").is_file():
-            if str(p) not in sys.path:
-                sys.path.insert(0, str(p))
-            break
     try:
-        from brain.bootstrap import resolve_database_url
+        from poindexter.brain.bootstrap import resolve_database_url
 
         return resolve_database_url()
     except Exception:
@@ -159,7 +154,7 @@ async def _e2e_db_pool_session():
 
     pool = await asyncpg.create_pool(test_dsn, min_size=1, max_size=4)
     try:
-        from services.migrations import run_migrations
+        from poindexter.services.migrations import run_migrations
 
         class _StubService:
             def __init__(self, pool):
@@ -217,7 +212,7 @@ def _clear_goal_vec_cache():
     persists for the process lifetime. Clear between tests so the second
     test doesn't inherit the first's monkeypatched fake vectors.
     """
-    from services.topic_ranking import _GOAL_VEC_CACHE
+    from poindexter.services.topic_ranking import _GOAL_VEC_CACHE
 
     _GOAL_VEC_CACHE.clear()
     yield
@@ -291,9 +286,9 @@ async def test_seeded_niche_sweep_produces_a_batch(db_pool, monkeypatch):
     async def fake_embed_text(text, *, site_config=None):
         return [0.1] * 768
 
-    monkeypatch.setattr("services.topic_ranking.embed_text", fake_embed_text)
+    monkeypatch.setattr("poindexter.services.topic_ranking.embed_text", fake_embed_text)
     monkeypatch.setattr(
-        "services.topic_ranking._embed_text_cached", fake_embed_text,
+        "poindexter.services.topic_ranking._embed_text_cached", fake_embed_text,
     )
 
     async def fake_llm_score(candidates, weights, *, model=None, site_config=None):
@@ -304,7 +299,7 @@ async def test_seeded_niche_sweep_produces_a_batch(db_pool, monkeypatch):
             result[c.id] = c
         return result
 
-    monkeypatch.setattr("services.topic_ranking.llm_final_score", fake_llm_score)
+    monkeypatch.setattr("poindexter.services.topic_ranking.llm_final_score", fake_llm_score)
 
     svc = TopicBatchService(db_pool, site_config=SiteConfig())
     batch = await svc.run_sweep(niche_id=n.id)

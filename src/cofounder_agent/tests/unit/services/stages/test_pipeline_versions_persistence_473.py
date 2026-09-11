@@ -69,7 +69,7 @@ class TestFinalizeTaskPersistsToPipelineVersions:
         This is the regression that #473 closed. Asserts every field a
         reader / operator UI needs is present in the upsert payload.
         """
-        from modules.content.stages.finalize_task import FinalizeTaskStage
+        from poindexter.modules.content.stages.finalize_task import FinalizeTaskStage
 
         db = _make_database_service()
 
@@ -114,17 +114,17 @@ class TestFinalizeTaskPersistsToPipelineVersions:
         }
 
         with patch(
-            "services.pipeline_db.PipelineDB", return_value=fake_pipeline_db,
+            "poindexter.services.pipeline_db.PipelineDB", return_value=fake_pipeline_db,
         ), patch(
-            "services.text_utils.normalize_text", side_effect=lambda s: s,
+            "poindexter.services.text_utils.normalize_text", side_effect=lambda s: s,
         ), patch(
-            "services.excerpt_generator.generate_excerpt",
+            "poindexter.services.excerpt_generator.generate_excerpt",
             return_value="The hidden costs of 128k context windows...",
         ), patch(
-            "services.title_generation.strip_qa_batch_suffix",
+            "poindexter.services.title_generation.strip_qa_batch_suffix",
             side_effect=lambda s: s.split(" (2026-")[0] if " (2026-" in s else s,
         ), patch(
-            "services.content_revisions_logger.log_revision",
+            "poindexter.services.content_revisions_logger.log_revision",
             new=AsyncMock(),
         ):
             await FinalizeTaskStage().execute(ctx, {})
@@ -141,7 +141,7 @@ class TestFinalizeTaskPersistsToPipelineVersions:
         assert data["seo_description"] == "The hidden costs of 128k context windows"
         assert data["seo_keywords"] == "context windows, LLM costs, inference"
         assert data["quality_score"] == 88
-        from modules.content.multi_model_qa import format_qa_feedback_from_reviews
+        from poindexter.modules.content.multi_model_qa import format_qa_feedback_from_reviews
         assert data["qa_feedback"] == format_qa_feedback_from_reviews(
             ctx["qa_reviews"], final_score=88, approved=True,
         )
@@ -173,7 +173,7 @@ class TestFinalizeTaskPersistsToPipelineVersions:
         via upsert_version). Both legacy and Prefect orchestrators
         get clickable links.
         """
-        from modules.content.stages.finalize_task import FinalizeTaskStage
+        from poindexter.modules.content.stages.finalize_task import FinalizeTaskStage
 
         db = _make_database_service()
         captured: dict = {}
@@ -196,15 +196,15 @@ class TestFinalizeTaskPersistsToPipelineVersions:
         }
 
         with patch(
-            "services.pipeline_db.PipelineDB", return_value=fake_pipeline_db,
+            "poindexter.services.pipeline_db.PipelineDB", return_value=fake_pipeline_db,
         ), patch(
-            "services.text_utils.normalize_text", side_effect=lambda s: s,
+            "poindexter.services.text_utils.normalize_text", side_effect=lambda s: s,
         ), patch(
-            "services.excerpt_generator.generate_excerpt", return_value="excerpt",
+            "poindexter.services.excerpt_generator.generate_excerpt", return_value="excerpt",
         ), patch(
-            "services.title_generation.strip_qa_batch_suffix", side_effect=lambda s: s,
+            "poindexter.services.title_generation.strip_qa_batch_suffix", side_effect=lambda s: s,
         ), patch(
-            "services.content_revisions_logger.log_revision", new=AsyncMock(),
+            "poindexter.services.content_revisions_logger.log_revision", new=AsyncMock(),
         ):
             await FinalizeTaskStage().execute(ctx, {})
 
@@ -229,7 +229,7 @@ class TestFinalizeTaskPersistsToPipelineVersions:
 
         Logged at WARNING so the regression is visible in Loki / Grafana.
         """
-        from modules.content.stages.finalize_task import FinalizeTaskStage
+        from poindexter.modules.content.stages.finalize_task import FinalizeTaskStage
 
         db = _make_database_service()
         fake_pipeline_db = MagicMock()
@@ -249,17 +249,17 @@ class TestFinalizeTaskPersistsToPipelineVersions:
         }
 
         with patch(
-            "services.pipeline_db.PipelineDB", return_value=fake_pipeline_db,
+            "poindexter.services.pipeline_db.PipelineDB", return_value=fake_pipeline_db,
         ), patch(
-            "services.text_utils.normalize_text", side_effect=lambda s: s,
+            "poindexter.services.text_utils.normalize_text", side_effect=lambda s: s,
         ), patch(
-            "services.excerpt_generator.generate_excerpt",
+            "poindexter.services.excerpt_generator.generate_excerpt",
             return_value="excerpt",
         ), patch(
-            "services.title_generation.strip_qa_batch_suffix",
+            "poindexter.services.title_generation.strip_qa_batch_suffix",
             side_effect=lambda s: s,
         ), patch(
-            "services.content_revisions_logger.log_revision",
+            "poindexter.services.content_revisions_logger.log_revision",
             new=AsyncMock(),
         ):
             result = await FinalizeTaskStage().execute(ctx, {})
@@ -280,7 +280,7 @@ class TestFinalizeTaskPersistsToPipelineVersions:
         Pins that we don't accidentally persist a ghost draft for a
         task the sweeper already terminated.
         """
-        from modules.content.stages.finalize_task import FinalizeTaskStage
+        from poindexter.modules.content.stages.finalize_task import FinalizeTaskStage
 
         db = _make_database_service()
         # Status guard returns None = "task is no longer pending/in_progress"
@@ -299,17 +299,17 @@ class TestFinalizeTaskPersistsToPipelineVersions:
         }
 
         with patch(
-            "services.pipeline_db.PipelineDB", return_value=fake_pipeline_db,
+            "poindexter.services.pipeline_db.PipelineDB", return_value=fake_pipeline_db,
         ), patch(
-            "services.text_utils.normalize_text", side_effect=lambda s: s,
+            "poindexter.services.text_utils.normalize_text", side_effect=lambda s: s,
         ), patch(
-            "services.excerpt_generator.generate_excerpt",
+            "poindexter.services.excerpt_generator.generate_excerpt",
             return_value="excerpt",
         ), patch(
-            "services.title_generation.strip_qa_batch_suffix",
+            "poindexter.services.title_generation.strip_qa_batch_suffix",
             side_effect=lambda s: s,
         ), patch(
-            "services.content_revisions_logger.log_revision",
+            "poindexter.services.content_revisions_logger.log_revision",
             new=AsyncMock(),
         ):
             result = await FinalizeTaskStage().execute(ctx, {})
@@ -339,7 +339,7 @@ class TestUpsertVersionHasProductionCallers:
         """The terminal stage must reference PipelineDB.upsert_version."""
         import inspect
 
-        from modules.content.stages import finalize_task
+        from poindexter.modules.content.stages import finalize_task
 
         source = inspect.getsource(finalize_task)
         assert "PipelineDB" in source, (
@@ -360,7 +360,7 @@ class TestUpsertVersionHasProductionCallers:
         """
         import inspect
 
-        from modules.content.atoms import _qa_persist
+        from poindexter.modules.content.atoms import _qa_persist
 
         source = inspect.getsource(_qa_persist)
         assert "PipelineDB" in source, (

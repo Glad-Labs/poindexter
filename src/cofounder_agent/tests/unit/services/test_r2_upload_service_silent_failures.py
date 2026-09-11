@@ -19,14 +19,14 @@ from typing import Any
 
 import pytest
 
-from services.r2_upload_service import R2UploadService
+from poindexter.services.r2_upload_service import R2UploadService
 
 pytestmark = [pytest.mark.unit, pytest.mark.asyncio]
 
 
 def _capture(monkeypatch) -> list[dict]:
     calls: list[dict] = []
-    import utils.findings as findings_module
+    import poindexter.utils.findings as findings_module
 
     monkeypatch.setattr(findings_module, "emit_finding", lambda **kw: calls.append(kw))
     return calls

@@ -24,14 +24,14 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-import modules.content.auto_publish_gate as apg
+import poindexter.modules.content.auto_publish_gate as apg
 
 pytestmark = [pytest.mark.unit, pytest.mark.asyncio]
 
 
 def _capture(monkeypatch) -> list[dict]:
     calls: list[dict] = []
-    import utils.findings as findings_module
+    import poindexter.utils.findings as findings_module
 
     monkeypatch.setattr(findings_module, "emit_finding", lambda **kw: calls.append(kw))
     return calls
@@ -40,7 +40,7 @@ def _capture(monkeypatch) -> list[dict]:
 async def test_backfill_failure_emits_finding(monkeypatch):
     calls = _capture(monkeypatch)
     monkeypatch.setattr(
-        "services.atom_runs.record_atom_run_outcome",
+        "poindexter.services.atom_runs.record_atom_run_outcome",
         AsyncMock(side_effect=RuntimeError("atom_runs backfill boom")),
     )
 
@@ -56,7 +56,7 @@ async def test_backfill_failure_emits_finding(monkeypatch):
 async def test_backfill_success_emits_no_finding(monkeypatch):
     calls = _capture(monkeypatch)
     monkeypatch.setattr(
-        "services.atom_runs.record_atom_run_outcome",
+        "poindexter.services.atom_runs.record_atom_run_outcome",
         AsyncMock(return_value=None),
     )
 

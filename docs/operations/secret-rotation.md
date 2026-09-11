@@ -4,7 +4,7 @@
 **Audience:** solo operator (Matt) at 2am during an incident, or doing scheduled rotation
 **Prereqs:** Local PC online, Docker running, gh CLI authed, poindexter CLI installed, `~/.poindexter/bootstrap.toml` accessible, `POINDEXTER_SECRET_KEY` set
 
-Every secret in Poindexter has a rotation procedure. Most live in `app_settings` with `is_secret=true` and are encrypted at rest via `pgcrypto` — see [`src/cofounder_agent/plugins/secrets.py`](../../src/cofounder_agent/plugins/secrets.py) for how that works. Two secrets (`database_url` and `POINDEXTER_SECRET_KEY` itself) are bootstrap-only and live in `~/.poindexter/bootstrap.toml`.
+Every secret in Poindexter has a rotation procedure. Most live in `app_settings` with `is_secret=true` and are encrypted at rest via `pgcrypto` — see [`src/cofounder_agent/poindexter/plugins/secrets.py`](../../src/cofounder_agent/poindexter/plugins/secrets.py) for how that works. Two secrets (`database_url` and `POINDEXTER_SECRET_KEY` itself) are bootstrap-only and live in `~/.poindexter/bootstrap.toml`.
 
 This runbook lists every known secret, where to obtain a fresh value, how to set the new value, and what to restart to pick it up.
 
@@ -113,9 +113,8 @@ chmod 600 "$NEWVAL_FILE"
 
 # 3. Set the new value via plugins.secrets (encrypts under current key)
 docker exec -i poindexter-worker python -c "
-import asyncio, asyncpg, os, sys
-sys.path.insert(0, '/app/src/cofounder_agent')
-from plugins.secrets import set_secret
+import asyncio, asyncpg, os
+from poindexter.plugins.secrets import set_secret
 async def main():
     val = open('/tmp/newval').read().strip()
     conn = await asyncpg.connect(os.environ['DATABASE_URL'])
@@ -192,9 +191,8 @@ OLD_KEY="$POINDEXTER_SECRET_KEY"
 
 # 3. Run the rotation (re-encrypts every is_secret=true row)
 docker exec -i poindexter-worker python -c "
-import asyncio, asyncpg, os, sys
-sys.path.insert(0, '/app/src/cofounder_agent')
-from plugins.secrets import rotate_key
+import asyncio, asyncpg, os
+from poindexter.plugins.secrets import rotate_key
 async def main():
     conn = await asyncpg.connect(os.environ['DATABASE_URL'])
     n = await rotate_key(conn, old_key='$OLD_KEY', new_key='$NEW_KEY')
@@ -777,5 +775,5 @@ A scheduled agent should be set up to remind on this cadence (see `/schedule` sk
 
 - [`disaster-recovery.md`](./disaster-recovery) — recovery from lost key (CONFIG-2)
 - [`incident-response.md`](./incident-response) — alert routing
-- `src/cofounder_agent/plugins/secrets.py` — encryption module reference
+- `src/cofounder_agent/poindexter/plugins/secrets.py` — encryption module reference
 - `src/cofounder_agent/poindexter/cli/auth.py` — implementation of `poindexter auth migrate-*`

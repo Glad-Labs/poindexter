@@ -241,7 +241,7 @@ _ensure_pipecat_stubs()
 
 
 # Now that stubs are in place, importing the module is safe.
-from services import voice_agent_livekit  # noqa: E402
+from poindexter.services import voice_agent_livekit  # noqa: E402
 
 
 class _FakeSiteConfig:
@@ -277,16 +277,16 @@ def fake_pool_and_config(monkeypatch):
     monkeypatch.setitem(sys.modules, "asyncpg", fake_asyncpg)
 
     fake_brain = types.ModuleType("brain")
-    fake_brain_bootstrap = types.ModuleType("brain.bootstrap")
+    fake_brain_bootstrap = types.ModuleType("poindexter.brain.bootstrap")
     fake_brain_bootstrap.require_database_url = lambda **_kw: "postgres://stub"
-    monkeypatch.setitem(sys.modules, "brain", fake_brain)
-    monkeypatch.setitem(sys.modules, "brain.bootstrap", fake_brain_bootstrap)
+    monkeypatch.setitem(sys.modules, "poindexter.brain", fake_brain)
+    monkeypatch.setitem(sys.modules, "poindexter.brain.bootstrap", fake_brain_bootstrap)
 
     # services.site_config is the canonical home of SiteConfig in the
     # real codebase; replace it with a swappable handle for the test.
     site_cfg_holder: dict[str, _FakeSiteConfig] = {"cfg": _FakeSiteConfig({})}
 
-    fake_site_config_module = types.ModuleType("services.site_config")
+    fake_site_config_module = types.ModuleType("poindexter.services.site_config")
 
     class _SwappableSiteConfig:
         def __init__(self):
@@ -299,7 +299,7 @@ def fake_pool_and_config(monkeypatch):
             return None
 
     fake_site_config_module.SiteConfig = _SwappableSiteConfig
-    monkeypatch.setitem(sys.modules, "services.site_config", fake_site_config_module)
+    monkeypatch.setitem(sys.modules, "poindexter.services.site_config", fake_site_config_module)
 
     return site_cfg_holder
 

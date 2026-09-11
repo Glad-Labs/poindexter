@@ -34,7 +34,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from services.site_config import SiteConfig
+from poindexter.services.site_config import SiteConfig
 
 try:  # pragma: no cover - import shape differs only under partial installs
     from unittest.mock import patch
@@ -42,7 +42,7 @@ except ImportError:  # pragma: no cover
     raise
 
 _STAGES_DIR = (
-    Path(__file__).resolve().parents[3] / "modules" / "content" / "stages"
+    Path(__file__).resolve().parents[3] / "poindexter" / "modules" / "content" / "stages"
 )
 _MEDIA_STAGE_FILES = (
     "generate_media_scripts.py",
@@ -54,7 +54,7 @@ _MEDIA_STAGE_FILES = (
 def _with_settings(**cfg):
     """Register a SiteConfig on the process container gpu_scheduler reads."""
     return patch(
-        "services.gpu_scheduler._sc",
+        "poindexter.services.gpu_scheduler._sc",
         return_value=SiteConfig(initial_config=cfg),
     )
 
@@ -74,7 +74,7 @@ def test_budget_defaults_between_llm_and_render_holds():
     105.3s must be waitable; qa_rewrite 210.5s, featured_image 228.7s,
     inline_image_batch 240.0s and media_render 383.5s must be skippable.
     """
-    from services.gpu_scheduler import media_wait_budget_s
+    from poindexter.services.gpu_scheduler import media_wait_budget_s
 
     with _with_settings():
         budget = media_wait_budget_s()
@@ -88,7 +88,7 @@ def test_budget_defaults_between_llm_and_render_holds():
 
 @pytest.mark.unit
 def test_budget_is_operator_tunable():
-    from services.gpu_scheduler import media_wait_budget_s
+    from poindexter.services.gpu_scheduler import media_wait_budget_s
 
     with _with_settings(gpu_sched_media_max_wait_s="240"):
         assert media_wait_budget_s() == 240.0
@@ -97,7 +97,7 @@ def test_budget_is_operator_tunable():
 @pytest.mark.unit
 def test_zero_restores_legacy_unbounded_contract():
     """The escape hatch: 0 means None, which is the un-migrated behaviour."""
-    from services.gpu_scheduler import media_wait_budget_s
+    from poindexter.services.gpu_scheduler import media_wait_budget_s
 
     with _with_settings(gpu_sched_media_max_wait_s="0"):
         assert media_wait_budget_s() is None
@@ -107,7 +107,7 @@ def test_zero_restores_legacy_unbounded_contract():
 def test_media_budget_exceeds_qa_rail_budget():
     """Media does real generation work where a rail does a judge call, so its
     budget must not silently inherit the rails' much tighter 45s."""
-    from services.gpu_scheduler import media_wait_budget_s, qa_rail_wait_budget_s
+    from poindexter.services.gpu_scheduler import media_wait_budget_s, qa_rail_wait_budget_s
 
     with _with_settings():
         assert media_wait_budget_s() > qa_rail_wait_budget_s()
@@ -242,7 +242,7 @@ def test_media_skip_finding_kind_is_distinct_from_qa_rails():
     """Separate kinds because the remedies differ: a QA skip means review is
     being crowded out, a media skip means the post shipped without a podcast
     script or shot list."""
-    from modules.content.stages._media_gpu_skip import surface_media_gpu_busy_skip
+    from poindexter.modules.content.stages._media_gpu_skip import surface_media_gpu_busy_skip
 
     class _Busy:
         reason = "holder_eta_exceeds_budget"
@@ -250,7 +250,7 @@ def test_media_skip_finding_kind_is_distinct_from_qa_rails():
 
     captured = {}
 
-    with patch("utils.findings.emit_finding", lambda **kw: captured.update(kw)):
+    with patch("poindexter.utils.findings.emit_finding", lambda **kw: captured.update(kw)):
         surface_media_gpu_busy_skip("media_scripts", _Busy(), task_id="t-3")
 
     # Assert the emitted kind, not the source text — the module docstring
@@ -265,14 +265,14 @@ def test_skip_finding_never_raises_into_the_caller():
     """The finding is telemetry on a degraded path — if emitting it could
     raise, a contention skip would become the stage crash it exists to avoid.
     """
-    from modules.content.stages._media_gpu_skip import surface_media_gpu_busy_skip
+    from poindexter.modules.content.stages._media_gpu_skip import surface_media_gpu_busy_skip
 
     class _Busy:
         reason = "holder_eta_exceeds_budget"
         eta_seconds = 230.0
 
     with patch(
-        "utils.findings.emit_finding", side_effect=RuntimeError("sink down"),
+        "poindexter.utils.findings.emit_finding", side_effect=RuntimeError("sink down"),
     ):
         surface_media_gpu_busy_skip("media_scripts", _Busy(), task_id="t-1")
 
@@ -281,7 +281,7 @@ def test_skip_finding_never_raises_into_the_caller():
 def test_skip_finding_tolerates_a_busy_error_without_eta():
     """``eta_seconds`` is None when admission refuses for a reason other than a
     holder estimate; formatting it must not blow up the degraded path."""
-    from modules.content.stages._media_gpu_skip import surface_media_gpu_busy_skip
+    from poindexter.modules.content.stages._media_gpu_skip import surface_media_gpu_busy_skip
 
     class _Busy:
         reason = "queue_depth"
@@ -292,7 +292,7 @@ def test_skip_finding_tolerates_a_busy_error_without_eta():
     def _capture(**kwargs):
         captured.update(kwargs)
 
-    with patch("utils.findings.emit_finding", _capture):
+    with patch("poindexter.utils.findings.emit_finding", _capture):
         surface_media_gpu_busy_skip("video_director", _Busy(), task_id="t-2")
 
     assert captured["kind"] == "media_gpu_busy_skip"
@@ -309,7 +309,7 @@ def test_skip_finding_tolerates_a_busy_error_without_eta():
 def test_skip_finding_is_log_only_by_default():
     """A bounded skip under load is the design working; routing it would page
     on ordinary render pressure."""
-    from services.settings_defaults import DEFAULTS
+    from poindexter.services.settings_defaults import DEFAULTS
 
     assert DEFAULTS["findings.media_gpu_busy_skip.delivery"] == "log_only"
     assert DEFAULTS["findings.media_gpu_busy_skip.min_severity"] == "info"
@@ -317,7 +317,7 @@ def test_skip_finding_is_log_only_by_default():
 
 @pytest.mark.unit
 def test_budget_default_is_seeded():
-    from services.settings_defaults import DEFAULTS
+    from poindexter.services.settings_defaults import DEFAULTS
 
     assert DEFAULTS["gpu_sched_media_max_wait_s"] == "120"
 
@@ -336,12 +336,12 @@ class TestTerminalGpuBusySkip:
     def _emit_capture(self, monkeypatch):
         captured: list[dict] = []
         monkeypatch.setattr(
-            "utils.findings.emit_finding", lambda **kw: captured.append(kw),
+            "poindexter.utils.findings.emit_finding", lambda **kw: captured.append(kw),
         )
         return captured
 
     def test_default_skip_stays_advisory(self, monkeypatch):
-        from modules.content.stages._media_gpu_skip import (
+        from poindexter.modules.content.stages._media_gpu_skip import (
             surface_media_gpu_busy_skip,
         )
 
@@ -356,7 +356,7 @@ class TestTerminalGpuBusySkip:
         assert captured[0]["extra"]["terminal"] is False
 
     def test_terminal_skip_warns_and_names_the_loss(self, monkeypatch):
-        from modules.content.stages._media_gpu_skip import (
+        from poindexter.modules.content.stages._media_gpu_skip import (
             surface_media_gpu_busy_skip,
         )
 
@@ -378,7 +378,7 @@ class TestTerminalGpuBusySkip:
         forgets to pass it."""
         import inspect
 
-        from modules.content.stages import generate_video_shot_list as mod
+        from poindexter.modules.content.stages import generate_video_shot_list as mod
 
         src = inspect.getsource(mod)
         assert 'surface_media_gpu_busy_skip(\n' in src

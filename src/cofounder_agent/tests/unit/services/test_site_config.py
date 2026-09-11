@@ -10,7 +10,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from services.site_config import SiteConfig
+from poindexter.services.site_config import SiteConfig
 
 
 @pytest.fixture
@@ -259,7 +259,7 @@ class TestGetSecret:
         pool.acquire = lambda: acquire_ctx
 
         cfg = SiteConfig(pool=pool)
-        with patch("plugins.secrets.get_secret",
+        with patch("poindexter.plugins.secrets.get_secret",
                    new=AsyncMock(return_value="s3cret-value")):
             val = await cfg.get_secret("api_key")
         assert val == "s3cret-value"
@@ -273,7 +273,7 @@ class TestGetSecret:
         pool.acquire = lambda: acquire_ctx
         cfg = SiteConfig(pool=pool)
 
-        with patch("plugins.secrets.get_secret",
+        with patch("poindexter.plugins.secrets.get_secret",
                    new=AsyncMock(return_value=None)):
             with patch.dict(os.environ, {"MY_SECRET_KEY": "from-env"}):
                 val = await cfg.get_secret("my_secret_key")
@@ -299,7 +299,7 @@ class TestGetSecret:
         Loki-only warning — otherwise a transient DB blip silently returns the
         default and callers treat an alerting webhook/token as 'not configured',
         silently disabling a notification channel (audit M2)."""
-        import services.site_config as sc_mod
+        import poindexter.services.site_config as sc_mod
 
         pool = AsyncMock()
         acquire_ctx = AsyncMock()
@@ -338,7 +338,7 @@ class TestGetSecret:
         pool.acquire = lambda: acquire_ctx
         cfg = SiteConfig(pool=pool)
 
-        with patch("plugins.secrets.get_secret",
+        with patch("poindexter.plugins.secrets.get_secret",
                    new=AsyncMock(return_value="")):
             with patch.dict(os.environ, {"EMPTY_KEY": "from-env"}):
                 val = await cfg.get_secret("empty_key", default="default-x")

@@ -19,8 +19,8 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from middleware.api_token_auth import verify_api_token
+from poindexter.utils.route_utils import get_database_dependency
 from tests.unit.routes.conftest import TEST_USER, make_mock_db
-from utils.route_utils import get_database_dependency
 
 
 def _import_publishing_module():
@@ -32,8 +32,8 @@ def _import_publishing_module():
     but since the module may already be loaded, we just grab it.
     """
     # If already imported (e.g. by the full app), just use it
-    if "routes.task_publishing_routes" in sys.modules:
-        return sys.modules["routes.task_publishing_routes"]
+    if "poindexter.routes.task_publishing_routes" in sys.modules:
+        return sys.modules["poindexter.routes.task_publishing_routes"]
 
     # Otherwise, mock the circular bit so we can import cleanly
     import importlib
@@ -41,9 +41,9 @@ def _import_publishing_module():
     # Ensure task_routes is loaded first — it registers the sub-router,
     # and triggering *this* import first seeds sys.modules so the cycle
     # resolves cleanly when task_publishing_routes imports back from it.
-    import routes.task_routes  # noqa: F401
+    import poindexter.routes.task_routes  # noqa: F401
 
-    return importlib.import_module("routes.task_publishing_routes")
+    return importlib.import_module("poindexter.routes.task_publishing_routes")
 
 
 _pub_mod = _import_publishing_module()
@@ -182,7 +182,7 @@ class TestDraftEditingRoutes:
     service logic itself is covered by tests/unit/modules/content."""
 
     def _client_with_fake_service(self, monkeypatch, calls):
-        from modules.content.post_edit_service import EditResult
+        from poindexter.modules.content.post_edit_service import EditResult
 
         mock_db = make_mock_db()
         mock_db.get_task = AsyncMock(return_value=_make_task())
@@ -217,6 +217,12 @@ class TestDraftEditingRoutes:
                     new_url="https://cdn/added.webp",
                 )
 
+            async def retitle(self, task_id, **kw):
+                calls["retitle"] = (task_id, kw)
+                if not kw["title"].strip():
+                    raise ValueError("title must not be blank")
+                return EditResult(task_id, "title", True, "retitled (v1)", warnings=["w2"])
+
         async def fake_enqueue(pool, task_id, *, allow_stock=False):
             calls["enqueue_image_rebuild"] = (task_id, {"allow_stock": allow_stock})
             return "rebuild-task-123"
@@ -225,7 +231,7 @@ class TestDraftEditingRoutes:
         monkeypatch.setattr(_pub_mod, "enqueue_image_rebuild", fake_enqueue)
         # Keep regen from building the real (image-gen) image service.
         monkeypatch.setattr(
-            "services.image_service.get_image_service",
+            "poindexter.services.image_service.get_image_service",
             lambda site_config=None: object(),
         )
         return TestClient(_build_app(mock_db))
@@ -242,6 +248,24 @@ class TestDraftEditingRoutes:
         tid, kw = calls["edit_body"]
         assert tid == VALID_TASK_ID
         assert kw == {"new_content": None, "find": "x", "replace": "y"}
+
+    def test_retitle_routes_to_service(self, monkeypatch):
+        calls: dict = {}
+        client = self._client_with_fake_service(monkeypatch, calls)
+        r = client.post(f"/{VALID_TASK_ID}/retitle", json={"title": "A Parent Built a MUD"})
+        assert r.status_code == 200, r.text
+        body = r.json()
+        assert body["ok"] is True
+        assert body["field"] == "title"
+        assert body["warnings"] == ["w2"]
+        assert calls["retitle"] == (VALID_TASK_ID, {"title": "A Parent Built a MUD"})
+
+    def test_retitle_value_error_maps_to_400(self, monkeypatch):
+        calls: dict = {}
+        client = self._client_with_fake_service(monkeypatch, calls)
+        r = client.post(f"/{VALID_TASK_ID}/retitle", json={"title": "   "})
+        assert r.status_code == 400
+        assert "blank" in r.json()["detail"]
 
     def test_replace_image_routes_to_service(self, monkeypatch):
         calls: dict = {}
@@ -339,7 +363,7 @@ class TestDraftEditingRoutes:
 
         monkeypatch.setattr(_pub_mod, "PostEditService", FailSvc)
         monkeypatch.setattr(
-            "services.image_service.get_image_service",
+            "poindexter.services.image_service.get_image_service",
             lambda site_config=None: object(),
         )
         client = TestClient(_build_app(mock_db))
@@ -617,17 +641,17 @@ class TestApproveTask:
         app = _build_app(mock_db)
         with (
             patch(
-                "services.default_author.get_or_create_default_author",
+                "poindexter.services.default_author.get_or_create_default_author",
                 new_callable=AsyncMock,
                 return_value="author-1",
             ),
             patch(
-                "services.category_resolver.select_category_for_topic",
+                "poindexter.services.category_resolver.select_category_for_topic",
                 new_callable=AsyncMock,
                 return_value="cat-1",
             ),
             patch(
-                "services.integrations.operator_notify.notify_operator",
+                "poindexter.services.integrations.operator_notify.notify_operator",
                 new_callable=AsyncMock,
             ),
         ):
@@ -698,7 +722,7 @@ class TestPublishTask:
             revalidation_success=True,
         )
         with patch(
-            "services.publish_service.publish_post_from_task",
+            "poindexter.services.publish_service.publish_post_from_task",
             new_callable=AsyncMock,
             return_value=mock_result,
         ):
@@ -717,12 +741,12 @@ class TestPublishTask:
         app = _build_app(mock_db)
         with (
             patch(
-                "services.default_author.get_or_create_default_author",
+                "poindexter.services.default_author.get_or_create_default_author",
                 new_callable=AsyncMock,
                 return_value="author-1",
             ),
             patch(
-                "services.category_resolver.select_category_for_topic",
+                "poindexter.services.category_resolver.select_category_for_topic",
                 new_callable=AsyncMock,
                 return_value="cat-1",
             ),
@@ -822,12 +846,12 @@ class TestPublishTask:
         app = _build_app(mock_db)
         with (
             patch(
-                "services.default_author.get_or_create_default_author",
+                "poindexter.services.default_author.get_or_create_default_author",
                 new_callable=AsyncMock,
                 return_value="author-1",
             ),
             patch(
-                "services.category_resolver.select_category_for_topic",
+                "poindexter.services.category_resolver.select_category_for_topic",
                 new_callable=AsyncMock,
                 return_value="cat-1",
             ),
@@ -865,12 +889,12 @@ class TestPublishTask:
         app = _build_app(mock_db)
         with (
             patch(
-                "services.default_author.get_or_create_default_author",
+                "poindexter.services.default_author.get_or_create_default_author",
                 new_callable=AsyncMock,
                 return_value="author-1",
             ),
             patch(
-                "services.category_resolver.select_category_for_topic",
+                "poindexter.services.category_resolver.select_category_for_topic",
                 new_callable=AsyncMock,
                 return_value="cat-1",
             ),
@@ -902,7 +926,7 @@ class TestPublishTask:
         app = _build_app(mock_db)
         # Overrides the autouse success=True mock for this test only.
         with patch(
-            "services.publish_service.publish_post_from_task",
+            "poindexter.services.publish_service.publish_post_from_task",
             new_callable=AsyncMock,
             return_value=failed,
         ):
@@ -925,7 +949,7 @@ class TestPublishTask:
 
         app = _build_app(mock_db)
         with patch(
-            "routes.task_publishing_routes.ModelConverter.task_response_to_unified",
+            "poindexter.routes.task_publishing_routes.ModelConverter.task_response_to_unified",
             side_effect=RuntimeError("converter boom"),
         ):
             client = TestClient(app)
@@ -1047,7 +1071,7 @@ class TestPublishTaskIdempotency:
             revalidation_success=True,
         )
         with patch(
-            "services.publish_service.publish_post_from_task",
+            "poindexter.services.publish_service.publish_post_from_task",
             new_callable=AsyncMock,
             return_value=mock_result,
         ):
@@ -1081,7 +1105,7 @@ class TestPublishTaskIdempotency:
 
         app = _build_app(mock_db)
         with patch(
-            "services.publish_service.publish_post_from_task",
+            "poindexter.services.publish_service.publish_post_from_task",
             new_callable=AsyncMock,
         ) as mock_pub:
             client = TestClient(app)
@@ -1174,7 +1198,7 @@ class TestGenerateTaskImage:
         mock_db.get_task = AsyncMock(return_value=task)
 
         app = _build_app(mock_db)
-        with patch("routes.task_publishing_routes.os.getenv", return_value=None):
+        with patch("poindexter.routes.task_publishing_routes.os.getenv", return_value=None):
             client = TestClient(app)
             resp = self._post_generate(client)
 
@@ -1232,7 +1256,7 @@ class TestGenerateTaskImage:
         mock_session_cls.return_value.__aexit__ = AsyncMock(return_value=None)
 
         with (
-            patch("routes.task_publishing_routes.os.getenv", return_value="test-pexels-key"),
+            patch("poindexter.routes.task_publishing_routes.os.getenv", return_value="test-pexels-key"),
             patch("aiohttp.ClientSession", mock_session_cls),
         ):
             client = TestClient(app)
@@ -1270,7 +1294,7 @@ class TestGenerateTaskImage:
         mock_session_cls.return_value.__aexit__ = AsyncMock(return_value=None)
 
         with (
-            patch("routes.task_publishing_routes.os.getenv", return_value="test-key"),
+            patch("poindexter.routes.task_publishing_routes.os.getenv", return_value="test-key"),
             patch("aiohttp.ClientSession", mock_session_cls),
         ):
             client = TestClient(app)
@@ -1316,7 +1340,7 @@ class TestGenerateTaskImage:
             async def get_secret(self, key, default=""):
                 return "fake-pexels-key" if key == "pexels_api_key" else default
 
-        from utils.route_utils import get_site_config_dependency
+        from poindexter.utils.route_utils import get_site_config_dependency
 
         app.dependency_overrides[get_site_config_dependency] = lambda: _SecretAwareCfg()
 
@@ -1390,8 +1414,8 @@ class TestApproveTaskScheduled:
         app = _build_app(mock_db)
 
         with (
-            patch("services.publish_service.publish_post_from_task", stage),
-            patch("services.scheduling_service.assign_slot", assign),
+            patch("poindexter.services.publish_service.publish_post_from_task", stage),
+            patch("poindexter.services.scheduling_service.assign_slot", assign),
         ):
             resp = self._approve(
                 TestClient(app),
@@ -1420,11 +1444,11 @@ class TestApproveTaskScheduled:
         app = _build_app(mock_db)
         with (
             patch(
-                "services.publish_service.publish_post_from_task",
+                "poindexter.services.publish_service.publish_post_from_task",
                 AsyncMock(return_value=self._staged()),
             ),
             patch(
-                "services.scheduling_service.assign_slot",
+                "poindexter.services.scheduling_service.assign_slot",
                 AsyncMock(return_value=self._slot_ok()),
             ),
         ):
@@ -1455,11 +1479,11 @@ class TestApproveTaskScheduled:
         app = _build_app(mock_db)
         with (
             patch(
-                "services.publish_service.publish_post_from_task",
+                "poindexter.services.publish_service.publish_post_from_task",
                 AsyncMock(return_value=self._staged()),
             ),
             patch(
-                "services.scheduling_service.assign_slot",
+                "poindexter.services.scheduling_service.assign_slot",
                 AsyncMock(return_value=refused),
             ),
         ):
@@ -1493,10 +1517,10 @@ class TestApproveTaskScheduled:
         app = _build_app(mock_db)
         with (
             patch(
-                "services.publish_service.publish_post_from_task",
+                "poindexter.services.publish_service.publish_post_from_task",
                 AsyncMock(return_value=failed),
             ),
-            patch("services.scheduling_service.assign_slot", assign),
+            patch("poindexter.services.scheduling_service.assign_slot", assign),
         ):
             resp = self._approve(
                 TestClient(app),
@@ -1521,7 +1545,7 @@ class TestApproveTaskScheduled:
 
         stage = AsyncMock()
         app = _build_app(mock_db)
-        with patch("services.publish_service.publish_post_from_task", stage):
+        with patch("poindexter.services.publish_service.publish_post_from_task", stage):
             resp = self._approve(
                 TestClient(app), approved=True, publish_at="next tuseday"
             )
@@ -1541,10 +1565,10 @@ class TestApproveTaskScheduled:
         app = _build_app(mock_db)
         with (
             patch(
-                "services.publish_service.publish_post_from_task",
+                "poindexter.services.publish_service.publish_post_from_task",
                 AsyncMock(return_value=self._staged()),
             ),
-            patch("services.scheduling_service.assign_slot", assign),
+            patch("poindexter.services.scheduling_service.assign_slot", assign),
         ):
             resp = self._approve(
                 TestClient(app), approved=True, publish_at="tomorrow 9am"
@@ -1565,8 +1589,8 @@ class TestApproveTaskScheduled:
         """
         from zoneinfo import ZoneInfo
 
-        from services.site_config import SiteConfig
-        from utils.route_utils import get_site_config_dependency
+        from poindexter.services.site_config import SiteConfig
+        from poindexter.utils.route_utils import get_site_config_dependency
 
         mock_db = make_mock_db()
         task = _make_task(status="awaiting_approval")
@@ -1580,10 +1604,10 @@ class TestApproveTaskScheduled:
 
         with (
             patch(
-                "services.publish_service.publish_post_from_task",
+                "poindexter.services.publish_service.publish_post_from_task",
                 AsyncMock(return_value=self._staged()),
             ),
-            patch("services.scheduling_service.assign_slot", assign),
+            patch("poindexter.services.scheduling_service.assign_slot", assign),
         ):
             resp = self._approve(
                 TestClient(app), approved=True, publish_at="2026-09-01 09:00"
@@ -1597,8 +1621,8 @@ class TestApproveTaskScheduled:
 
     def test_explicit_offset_overrides_the_operator_timezone(self):
         """An absolute instant is honoured as sent — the console's path."""
-        from services.site_config import SiteConfig
-        from utils.route_utils import get_site_config_dependency
+        from poindexter.services.site_config import SiteConfig
+        from poindexter.utils.route_utils import get_site_config_dependency
 
         mock_db = make_mock_db()
         task = _make_task(status="awaiting_approval")
@@ -1613,10 +1637,10 @@ class TestApproveTaskScheduled:
 
         with (
             patch(
-                "services.publish_service.publish_post_from_task",
+                "poindexter.services.publish_service.publish_post_from_task",
                 AsyncMock(return_value=self._staged()),
             ),
-            patch("services.scheduling_service.assign_slot", assign),
+            patch("poindexter.services.scheduling_service.assign_slot", assign),
         ):
             resp = self._approve(
                 TestClient(app),
@@ -1660,8 +1684,8 @@ class TestApproveTaskScheduled:
         assign = AsyncMock()
         app = _build_app(mock_db)
         with (
-            patch("services.publish_service.publish_post_from_task", stage),
-            patch("services.scheduling_service.assign_slot", assign),
+            patch("poindexter.services.publish_service.publish_post_from_task", stage),
+            patch("poindexter.services.scheduling_service.assign_slot", assign),
         ):
             resp = self._approve(TestClient(app), approved=True, auto_publish=False)
 

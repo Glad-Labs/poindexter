@@ -43,8 +43,8 @@ if str(_SRC) not in sys.path:
     sys.path.insert(0, str(_SRC))
 
 import asyncpg  # noqa: E402
-from services.excerpt_generator import generate_excerpt  # noqa: E402
-from modules.content.multi_model_qa import format_qa_feedback_from_reviews  # noqa: E402
+from poindexter.modules.content.multi_model_qa import format_qa_feedback_from_reviews  # noqa: E402
+from poindexter.services.excerpt_generator import generate_excerpt  # noqa: E402
 
 
 def _resolve_db_url() -> str:
@@ -59,9 +59,8 @@ def _resolve_db_url() -> str:
         val = os.getenv(env_key)
         if val:
             return val.replace("@localhost:", "@127.0.0.1:")
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     try:
-        from brain.bootstrap import resolve_database_url  # type: ignore
+        from poindexter.brain.bootstrap import resolve_database_url  # type: ignore
 
         dsn = resolve_database_url()
     except Exception as exc:  # bootstrap is best-effort on the host

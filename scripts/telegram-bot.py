@@ -33,9 +33,8 @@ import asyncpg
 import httpx
 
 _project_root = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(_project_root))
 sys.path.insert(0, str(_project_root / "scripts"))
-# `services.*` lives under src/cofounder_agent/ — add that to sys.path
+# `poindexter.*` lives under src/cofounder_agent/ — add that to sys.path
 # so we can import the integrations package without restructuring.
 sys.path.insert(0, str(_project_root / "src" / "cofounder_agent"))
 
@@ -49,7 +48,7 @@ API_URL = os.getenv("POINDEXTER_API_URL", "http://localhost:8002")
 
 
 def _resolve_db_url() -> str:
-    from brain.bootstrap import resolve_database_url
+    from poindexter.brain.bootstrap import resolve_database_url
 
     db_url = os.getenv("DATABASE_URL") or resolve_database_url()
     if not db_url:
@@ -70,7 +69,7 @@ async def _load_telegram_config(pool) -> dict:
     OAuth creds are NOT fetched here — the OAuth helper handles its own
     resolution (bootstrap.toml + app_settings + decryption).
     """
-    from plugins.secrets import get_secret
+    from poindexter.plugins.secrets import get_secret
 
     async with pool.acquire() as conn:
         token = await get_secret(conn, "telegram_bot_token")
@@ -165,7 +164,7 @@ class _BotSiteConfig:
             import asyncpg  # noqa: F401  # imported here so a missing dep
 
             # doesn't break the simple paths
-            from brain.bootstrap import resolve_database_url
+            from poindexter.brain.bootstrap import resolve_database_url
             dsn = os.getenv("DATABASE_URL") or resolve_database_url()
             if dsn:
                 async def _fetch_one():
@@ -202,7 +201,7 @@ def _load_passthrough_config(initial: dict[str, str]) -> dict[str, str]:
     extra: dict[str, str] = {}
     try:
         import asyncpg
-        from brain.bootstrap import resolve_database_url
+        from poindexter.brain.bootstrap import resolve_database_url
         dsn = os.getenv("DATABASE_URL") or resolve_database_url()
         if not dsn:
             return extra
@@ -231,7 +230,7 @@ _BOT_SITE_CONFIG = _BotSiteConfig({**_tg_cfg, **_passthrough_extra})
 async def _maybe_handle_cli(text: str, chat_id: str) -> str | None:
     """Route /cli messages to the passthrough; return reply text or None."""
     try:
-        from services.integrations.telegram_cli_passthrough import handle_cli_message
+        from poindexter.services.integrations.telegram_cli_passthrough import handle_cli_message
     except Exception as e:
         print(f"[CLI] Passthrough import failed: {e}")
         return None
@@ -375,7 +374,7 @@ async def handle_command(text: str, chat_id: str):
     elif cmd == "/stats":
         try:
             import asyncpg
-            from brain.bootstrap import resolve_database_url
+            from poindexter.brain.bootstrap import resolve_database_url
             dsn = os.getenv("DATABASE_URL") or resolve_database_url()
             conn = await asyncpg.connect(dsn)
             rows = await conn.fetch(
@@ -386,7 +385,7 @@ async def handle_command(text: str, chat_id: str):
             await conn.close()
             lines = [f"*{r['status']}:* {r['c']}" for r in rows]
             await send_message(
-                f"*Pipeline (24h):*\n" + "\n".join(lines) + f"\n\n*Total published:* {total}",
+                "*Pipeline (24h):*\n" + "\n".join(lines) + f"\n\n*Total published:* {total}",
                 chat_id,
             )
         except Exception as e:
@@ -449,7 +448,7 @@ async def poll_updates():
                         print(f"[CMD] dispatching {text[:30]!r}", flush=True)
                         try:
                             await handle_command(text, chat_id)
-                            print(f"[CMD] dispatched ok", flush=True)
+                            print("[CMD] dispatched ok", flush=True)
                         except Exception as e:
                             print(f"[CMD] ERROR: {type(e).__name__}: {e}", flush=True)
                             await send_message(f"Error: {e}", chat_id)

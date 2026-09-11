@@ -37,7 +37,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     xdg-utils \
     && rm -rf /var/lib/apt/lists/*
 
-# Install Poetry (2.2.1 — matches brain/Dockerfile; 1.8.x rejects the PEP-621
+# Install Poetry (2.2.1 — matches poindexter/brain/Dockerfile; 1.8.x rejects the PEP-621
 # [project] table used in pyproject.toml since poetry-core>=2.0.0).
 RUN pip install --no-cache-dir 'poetry==2.2.1'
 
@@ -60,7 +60,7 @@ COPY pyproject.toml poetry.lock ./
 # plugins/registry.py — the same path the worker image (Dockerfile.worker)
 # relies on with --no-root, proven working in production.
 RUN poetry config virtualenvs.create false && \
-    poetry install --no-root --only main --no-interaction --no-ansi --extras "rerank"
+    poetry install --no-root --only main --no-interaction --no-ansi --extras "rerank pipeline qa rag"
 
 # Fail-fast verification — confirm the rerank stack landed AND that torch is the
 # CPU build (mirror of the worker image). sentence-transformers is an opt-in

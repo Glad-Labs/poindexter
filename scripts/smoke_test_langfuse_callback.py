@@ -24,8 +24,7 @@ from pathlib import Path
 import asyncpg
 import httpx
 
-# Resolve repo root to sys.path so the cofounder_agent package + its
-# services subpackage import cleanly.
+# Put the backend root on sys.path so ``poindexter.*`` imports cleanly.
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(_REPO_ROOT / "src" / "cofounder_agent"))
 
@@ -38,9 +37,8 @@ def _resolve_db_url() -> str:
     """
     dsn = os.environ.get("DATABASE_URL")
     if not dsn:
-        sys.path.insert(0, str(_REPO_ROOT))
         try:
-            from brain.bootstrap import resolve_database_url  # type: ignore
+            from poindexter.brain.bootstrap import resolve_database_url  # type: ignore
 
             dsn = resolve_database_url()
         except Exception as exc:  # bootstrap is best-effort on the host
@@ -59,14 +57,14 @@ async def main() -> int:
 
     # Build a minimal SiteConfig from the live DB so configure_langfuse_callback
     # can read the four rows it needs.
-    from services.site_config import SiteConfig
+    from poindexter.services.site_config import SiteConfig
 
     site_config = SiteConfig(pool=pool)
     loaded = await site_config.load(pool)
     print(f"[smoke] loaded {loaded} settings from app_settings")
 
     # Wire up the callback.
-    from services.llm_providers.litellm_provider import (
+    from poindexter.services.llm_providers.litellm_provider import (
         LiteLLMProvider,
         configure_langfuse_callback,
     )
@@ -169,8 +167,8 @@ async def main() -> int:
         # Most recent trace is likely ours — print it for the reviewer.
         matched = traces[0]
         print(
-            f"[smoke] marker not found in trace summaries; using "
-            f"most recent trace (likely ours)"
+            "[smoke] marker not found in trace summaries; using "
+            "most recent trace (likely ours)"
         )
 
     if matched is None:

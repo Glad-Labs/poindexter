@@ -2,7 +2,7 @@
 
 Thin adapter over :mod:`services.declarative_config_service` (surface
 ``"alerts"``, poindexter#848) — mirrors ``poindexter retention``'s shape.
-Rows here are read by ``brain/alert_sync.py`` (GH-28) and pushed to
+Rows here are read by ``poindexter/brain/alert_sync.py`` (GH-28) and pushed to
 Grafana's native alert-rule provisioning API every
 ``grafana_alert_sync_interval_cycles`` brain cycles (default 15 min).
 
@@ -26,7 +26,7 @@ import sys
 import click
 
 from poindexter.cli._dataplane import dump_row, render_table, run_service
-from services import declarative_config_service as dcs
+from poindexter.services import declarative_config_service as dcs
 
 _SURFACE = "alerts"
 
@@ -203,7 +203,7 @@ def alerts_sync() -> None:
     """Push every enabled rule to Grafana immediately (what the brain daemon
     does every grafana_alert_sync_interval_cycles cycles)."""
     async def _impl(pool):
-        from brain.alert_sync import sync_alert_rules
+        from poindexter.brain.alert_sync import sync_alert_rules
 
         return await sync_alert_rules(pool)
 

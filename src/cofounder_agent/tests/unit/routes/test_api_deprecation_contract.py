@@ -26,7 +26,7 @@ import pytest
 from fastapi import APIRouter, FastAPI
 from fastapi.routing import APIRoute
 
-import routes as routes_pkg
+import poindexter.routes as routes_pkg
 
 pytestmark = pytest.mark.unit
 
@@ -38,7 +38,7 @@ def _all_api_routes() -> list[tuple[str, APIRoute]]:
     route module is covered automatically.
     """
     out: list[tuple[str, APIRoute]] = []
-    for mod_info in pkgutil.iter_modules(routes_pkg.__path__, "routes."):
+    for mod_info in pkgutil.iter_modules(routes_pkg.__path__, "poindexter.routes."):
         module = importlib.import_module(mod_info.name)
         for attr in vars(module).values():
             if isinstance(attr, APIRouter):
@@ -73,7 +73,7 @@ def test_legacy_skip_alias_is_machine_deprecated() -> None:
     """The ``skip`` pagination alias on ``GET /api/posts`` is a deprecated
     fallback for ``offset`` — it must be ``Query(deprecated=True)`` so the
     OpenAPI param carries ``deprecated: true``."""
-    from routes.cms_routes import router as cms_router
+    from poindexter.routes.cms_routes import router as cms_router
 
     app = FastAPI()
     app.include_router(cms_router)
@@ -94,7 +94,7 @@ def test_settings_page_per_page_are_machine_deprecated() -> None:
     canonical `offset`/`limit` pair (#635) but were never marked
     `deprecated=True` on the Query() declarations (poindexter#746 item 2),
     so OpenAPI/Swagger/codegen presented both systems as equally current."""
-    from routes.settings_routes import router as settings_router
+    from poindexter.routes.settings_routes import router as settings_router
 
     app = FastAPI()
     app.include_router(settings_router)
@@ -118,7 +118,7 @@ class TestDeprecationHeaders:
     HTTP client can detect on a sunsetting endpoint."""
 
     def test_minimal_emits_rfc8594_deprecation_true_and_warning(self) -> None:
-        from utils.deprecation import deprecation_headers
+        from poindexter.utils.deprecation import deprecation_headers
 
         headers = deprecation_headers(message="use PUT /x instead")
         # RFC 8594: bare deprecation (no firm date) is the literal "true".
@@ -134,7 +134,7 @@ class TestDeprecationHeaders:
     def test_sunset_formatted_as_imf_fixdate(self) -> None:
         from datetime import datetime, timezone
 
-        from utils.deprecation import deprecation_headers
+        from poindexter.utils.deprecation import deprecation_headers
 
         sunset = datetime(2026, 12, 31, 23, 59, 59, tzinfo=timezone.utc)
         headers = deprecation_headers(message="x", sunset=sunset)
@@ -147,7 +147,7 @@ class TestDeprecationHeaders:
     def test_sunset_is_converted_to_utc(self) -> None:
         from datetime import datetime, timedelta, timezone
 
-        from utils.deprecation import deprecation_headers
+        from poindexter.utils.deprecation import deprecation_headers
 
         # 2026-01-01 04:00 +05:00 is 2025-12-31 23:00 UTC — the header must
         # carry the UTC instant, not the local wall-clock time.
@@ -156,7 +156,7 @@ class TestDeprecationHeaders:
         assert "31 Dec 2025 23:00:00 GMT" in headers["Sunset"]
 
     def test_link_uses_rel_deprecation(self) -> None:
-        from utils.deprecation import deprecation_headers
+        from poindexter.utils.deprecation import deprecation_headers
 
         headers = deprecation_headers(
             message="x", link="https://example.test/migrate"

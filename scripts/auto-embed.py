@@ -75,7 +75,7 @@ if not _dsn:
                 if str(_p) not in sys.path:
                     sys.path.insert(0, str(_p))
                 break
-        from brain.bootstrap import resolve_database_url
+        from poindexter.brain.bootstrap import resolve_database_url
         _dsn = resolve_database_url() or ""
     except Exception:
         pass
@@ -243,7 +243,7 @@ async def main() -> None:
     # initialises it. The drop is logged loudly by services.audit_log, but a
     # detection signal that never leaves the process is no detection at all.
     try:
-        from services.audit_log import init_global_audit_logger
+        from poindexter.services.audit_log import init_global_audit_logger
 
         init_global_audit_logger(pool)
     except Exception as e:  # noqa: BLE001 — observability must not block ingest
@@ -251,7 +251,7 @@ async def main() -> None:
 
     local_conn = None
     try:
-        from services.taps.runner import run_all
+        from poindexter.services.taps.runner import run_all
 
         if not _HAS_MEMORY_CLIENT or MemoryClient is None:
             logger.error(
@@ -311,7 +311,7 @@ async def main() -> None:
         )
         logger.info("Auto-Embed run complete.\n")
 
-        # Liveness heartbeat — brain/auto_embed_watch.py reads the newest
+        # Liveness heartbeat — poindexter/brain/auto_embed_watch.py reads the newest
         # auto_embed_succeeded audit_log row to detect a wedged/dead embedder
         # (a hung Tap, a stuck Ollama call, a crashed container). Stamped on
         # every completed run regardless of embedded count: "the embedder

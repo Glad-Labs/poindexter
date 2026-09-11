@@ -20,8 +20,8 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from modules.content.atoms.content_persist_task import run as persist_run
-from modules.content.atoms.content_record_pipeline_version import run as record_run
+from poindexter.modules.content.atoms.content_persist_task import run as persist_run
+from poindexter.modules.content.atoms.content_record_pipeline_version import run as record_run
 
 PREVIEW_TOKEN = "abc123deadbeef0011223344"
 
@@ -33,7 +33,7 @@ def _capture_upserts() -> list[dict]:
     async def _upsert(task_id, data):
         calls.append(data)
 
-    import services.pipeline_db as _pdb
+    import poindexter.services.pipeline_db as _pdb
     _pdb.PipelineDB = lambda *_a, **_k: SimpleNamespace(upsert_version=_upsert)
     return calls
 

@@ -20,8 +20,8 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from services import doctor
-from services.doctor import (
+from poindexter.services import doctor
+from poindexter.services.doctor import (
     DEPENDS_ON,
     ROOTS,
     CheckResult,
@@ -72,7 +72,7 @@ class _FakePool:
         q = " ".join(query.split())  # collapse whitespace
         if "FROM brain_knowledge" in q and "health_status" in q and "MAX" not in q:
             return [_StrictRow(r) for r in self._probe_rows]
-        if "brain.cycle_heartbeat" in q or "AS sources" in q:
+        if "poindexter.brain.cycle_heartbeat" in q or "AS sources" in q:
             return [_StrictRow({"newest": self._newest_signal})]
         if "FROM app_settings" in q:
             return [
@@ -416,7 +416,7 @@ async def test_report_to_dict_shape(monkeypatch):
 
 
 def _report(checks, *, systemic=False, brain_stale=False):
-    from services.doctor import DoctorReport
+    from poindexter.services.doctor import DoctorReport
 
     return DoctorReport(
         score=score(checks),

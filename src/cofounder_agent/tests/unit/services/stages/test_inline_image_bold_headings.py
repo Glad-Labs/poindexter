@@ -24,7 +24,7 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
-from services.site_config import SiteConfig
+from poindexter.services.site_config import SiteConfig
 
 
 def _make_plan_images_result(*sections: str):
@@ -47,7 +47,7 @@ def _make_plan_images_result(*sections: str):
 async def test_bold_pseudo_headings_anchor_inline_image_placeholders():
     """The exact prod content shape: bold-text pseudo-headings.
     Verify ``_plan_and_inject_placeholders`` injects ``[IMAGE-N]``."""
-    from modules.content.atoms._image_helpers import (
+    from poindexter.modules.content.atoms._image_helpers import (
         _plan_and_inject_placeholders,
     )
 
@@ -62,7 +62,7 @@ async def test_bold_pseudo_headings_anchor_inline_image_placeholders():
     fake_plan = _make_plan_images_result("First Real Section", "Second Section")
 
     with patch(
-        "services.image_decision_agent.plan_images",
+        "poindexter.services.image_decision_agent.plan_images",
         new=AsyncMock(return_value=fake_plan),
     ):
         result_content, info = await _plan_and_inject_placeholders(
@@ -83,7 +83,7 @@ async def test_bold_pseudo_headings_anchor_inline_image_placeholders():
 async def test_real_h2_headings_still_take_priority():
     """When the writer DOES emit real H2 markdown, the bold-text
     fallback must NOT replace it — real headings win."""
-    from modules.content.atoms._image_helpers import (
+    from poindexter.modules.content.atoms._image_helpers import (
         _plan_and_inject_placeholders,
     )
 
@@ -99,7 +99,7 @@ async def test_real_h2_headings_still_take_priority():
     fake_plan = _make_plan_images_result("Real Section")
 
     with patch(
-        "services.image_decision_agent.plan_images",
+        "poindexter.services.image_decision_agent.plan_images",
         new=AsyncMock(return_value=fake_plan),
     ):
         result_content, _info = await _plan_and_inject_placeholders(
@@ -115,7 +115,7 @@ async def test_inline_bold_text_does_not_anchor_placeholders():
     """A bold phrase mid-paragraph is NOT a section heading and must
     NOT serve as an image anchor — otherwise we'd inject images inside
     paragraphs, not between them."""
-    from modules.content.atoms._image_helpers import (
+    from poindexter.modules.content.atoms._image_helpers import (
         _plan_and_inject_placeholders,
     )
 
@@ -127,7 +127,7 @@ async def test_inline_bold_text_does_not_anchor_placeholders():
     fake_plan = _make_plan_images_result("inline bold word")
 
     with patch(
-        "services.image_decision_agent.plan_images",
+        "poindexter.services.image_decision_agent.plan_images",
         new=AsyncMock(return_value=fake_plan),
     ):
         result_content, _info = await _plan_and_inject_placeholders(

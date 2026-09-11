@@ -18,8 +18,8 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from plugins import LLMProvider
-from plugins.llm_provider import Completion, Token
+from poindexter.plugins import LLMProvider
+from poindexter.plugins.llm_provider import Completion, Token
 
 # --------------------------------------------------------------------------- #
 # Fixture: install a mock ``litellm`` in sys.modules for the duration of the
@@ -47,7 +47,7 @@ def _provider_instance():
     """Construct a fresh LiteLLMProvider — re-imports so the test sees
     the mocked litellm, not the real one cached at module-load time.
     """
-    from services.llm_providers.litellm_provider import LiteLLMProvider
+    from poindexter.services.llm_providers.litellm_provider import LiteLLMProvider
     return LiteLLMProvider()
 
 

@@ -16,13 +16,13 @@ unit-test conftest snapshots + restores that dict between tests
 
 from __future__ import annotations
 
-from modules.content.content_validator import (
+from poindexter.modules.content.content_validator import (
     _check_code_block_density,
     _count_code_blocks_and_lines,
     _is_tech_post,
     validate_content,
 )
-from services.site_config import SiteConfig
+from poindexter.services.site_config import SiteConfig
 
 # #272 Phase-2g: content_validator's module-level ``site_config`` global was
 # deleted; injection is mandatory. The density tests own a local SiteConfig

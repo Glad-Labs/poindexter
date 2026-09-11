@@ -13,8 +13,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import httpx
 import pytest
 
-from plugins.topic_source import TopicSource
-from services.topic_sources.rss import RssSource
+from poindexter.plugins.topic_source import TopicSource
+from poindexter.services.topic_sources.rss import RssSource
 
 pytestmark = [pytest.mark.unit, pytest.mark.asyncio]
 

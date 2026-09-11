@@ -15,13 +15,13 @@ import sys
 from pathlib import Path
 
 _project_root = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(_project_root))
+sys.path.insert(0, str(_project_root / "src" / "cofounder_agent"))
 
 
 async def main():
     import asyncpg
     import httpx
-    from brain.bootstrap import resolve_database_url
+    from poindexter.brain.bootstrap import resolve_database_url
 
     db_url = os.getenv("DATABASE_URL") or resolve_database_url()
     conn = await asyncpg.connect(db_url)
@@ -74,7 +74,7 @@ async def main():
             if cmds:
                 print(f"  Cleared {len(cmds)} global commands from {bot_name}")
             else:
-                print(f"  No global commands to clear")
+                print("  No global commands to clear")
 
     print("\nDone. Restart the voice bot to re-register guild-specific commands.")
 

@@ -38,13 +38,12 @@ import os
 import sys
 from pathlib import Path
 
-# Make the repo-root brain/ package importable. When poetry runs this
-# script from src/cofounder_agent/ the brain/ module — which lives one
-# level up at the repo root — isn't on sys.path. Mirror the pattern
-# from src/cofounder_agent/migrations/apply_migrations.py.
-_REPO_ROOT = Path(__file__).resolve().parents[3]
-if str(_REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(_REPO_ROOT))
+# Put the backend root on sys.path so `poindexter.*` resolves whether poetry runs
+# this from src/cofounder_agent/ or it is launched by path from the repo root.
+# brain lives under poindexter/ (poindexter#1046), so no repo-root entry is needed.
+_BACKEND_ROOT = Path(__file__).resolve().parents[1]
+if str(_BACKEND_ROOT) not in sys.path:
+    sys.path.insert(0, str(_BACKEND_ROOT))
 
 # Point Prefect at the local server BEFORE importing prefect.* — the
 # settings snapshot is taken at import time, so setting this later
@@ -56,7 +55,7 @@ from prefect.client.orchestration import get_client  # noqa: E402
 from prefect.client.schemas.schedules import CronSchedule  # noqa: E402
 from prefect.types.entrypoint import EntrypointType  # noqa: E402
 
-from services.flows.content_generation import content_generation_flow  # noqa: E402
+from poindexter.services.flows.content_generation import content_generation_flow  # noqa: E402
 
 logger = logging.getLogger(__name__)
 
@@ -121,7 +120,8 @@ async def _resolve_setting(key: str, default: str) -> str:
     the heavier ``DatabaseService`` plumbing.
     """
     import asyncpg
-    from brain.bootstrap import resolve_database_url
+
+    from poindexter.brain.bootstrap import resolve_database_url
 
     try:
         dsn = resolve_database_url()

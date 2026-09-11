@@ -146,9 +146,9 @@ def _resolve_db_url(cli_value: str | None) -> str:
     # bootstrap.toml is canonical (#198) — resolve from it so the port tracks the
     # deploy; force IPv4 because Windows resolves ``localhost`` to ``::1`` first
     # and Docker Desktop's IPv6 port-proxy drops connections. (#1796)
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src" / "cofounder_agent"))
     try:
-        from brain.bootstrap import resolve_database_url  # type: ignore
+        from poindexter.brain.bootstrap import resolve_database_url  # type: ignore
 
         dsn = resolve_database_url()
     except Exception as exc:  # bootstrap is best-effort on the host
@@ -169,13 +169,11 @@ def _data_root() -> Path:
 
 
 def _ensure_backend_on_path() -> None:
-    """Put ``src/cofounder_agent`` (for ``services.*``) and the repo root (for
-    ``brain.*``) on sys.path so the script runs from the repo root without a
-    manual PYTHONPATH."""
-    root = Path(__file__).resolve().parent.parent
-    for p in (root / "src" / "cofounder_agent", root):
-        if p.is_dir() and str(p) not in sys.path:
-            sys.path.insert(0, str(p))
+    """Put ``src/cofounder_agent`` (the ``poindexter`` package root) on sys.path so
+    the script runs from the repo root without a manual PYTHONPATH."""
+    backend = Path(__file__).resolve().parent.parent / "src" / "cofounder_agent"
+    if backend.is_dir() and str(backend) not in sys.path:
+        sys.path.insert(0, str(backend))
 
 
 def _ensure_secret_key_env() -> bool:
@@ -189,7 +187,7 @@ def _ensure_secret_key_env() -> bool:
     if os.environ.get("POINDEXTER_SECRET_KEY"):
         return True
     try:
-        from brain.bootstrap import get_bootstrap_value
+        from poindexter.brain.bootstrap import get_bootstrap_value
     except Exception:
         return False
     secret_key = get_bootstrap_value("poindexter_secret_key")
@@ -243,8 +241,8 @@ async def _run(db_url: str, *, execute: bool) -> int:
             "change). Ensure ~/.poindexter/bootstrap.toml has poindexter_secret_key.",
         )
     import asyncpg
-    from services.bootstrap import build_container
-    from services.r2_upload_service import R2UploadService
+    from poindexter.services.bootstrap import build_container
+    from poindexter.services.r2_upload_service import R2UploadService
 
     host_root = _data_root()
     pool = await asyncpg.create_pool(db_url, min_size=1, max_size=4)

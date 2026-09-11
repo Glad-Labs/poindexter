@@ -2,10 +2,11 @@
 
 Every ``poindexter`` subcommand needs to read the same DB DSN. Originally
 each module had its own copy-pasted ``_dsn()`` that read env vars only —
-``brain.bootstrap`` is the canonical resolver but it's not on sys.path
-for installed CLI invocations (poindexter-backend ships only
-``cofounder_agent``), so importing it silently fails and we fall through
-to env vars.
+``brain.bootstrap`` is the canonical resolver, but until Glad-Labs/poindexter#1046
+it was not in the installed wheel (the old distribution shipped only
+``cofounder_agent``), so importing it silently failed and every command fell
+through to env vars. It ships as ``poindexter.brain.bootstrap`` now; this
+module stays as the dependency-free resolver every CLI shares.
 
 That bug class burned ``poindexter auth migrate-cli`` on Matt's host: a
 stale ``LOCAL_DATABASE_URL`` pointing at an unreachable cloud DSN took
@@ -140,7 +141,7 @@ async def open_cli_pool(
         dsn or resolve_dsn(), min_size=min_size, max_size=max_size, **kwargs
     )
     try:
-        from services.audit_log import init_global_audit_logger
+        from poindexter.services.audit_log import init_global_audit_logger
 
         # quiet=True: the info-level init line would print to stderr on
         # every CLI invocation (logger_config attaches a stderr handler at
@@ -171,7 +172,7 @@ async def close_cli_pool(pool) -> None:
     the pool closes no matter what the audit teardown does.
     """
     try:
-        from services.audit_log import drain_pending_writes, reset_global_audit_logger
+        from poindexter.services.audit_log import drain_pending_writes, reset_global_audit_logger
 
         reset_global_audit_logger(pool)
         await drain_pending_writes()

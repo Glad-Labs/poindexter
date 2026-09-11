@@ -36,8 +36,8 @@ else:  # pragma: no cover — repo invariant
 
 _BRAIN_DAEMON = None
 for _p in _HERE.parents:
-    if (_p / "brain" / "brain_daemon.py").is_file():
-        _BRAIN_DAEMON = _p / "brain" / "brain_daemon.py"
+    if (_p / "src" / "cofounder_agent" / "poindexter" / "brain" / "brain_daemon.py").is_file():
+        _BRAIN_DAEMON = _p / "src" / "cofounder_agent" / "poindexter" / "brain" / "brain_daemon.py"
         break
 
 
@@ -109,8 +109,8 @@ class TestMainLifespanWiresContainer:
         ``services.bootstrap`` — pinning the import path so a rename
         breaks loudly."""
         source = (_APP_ROOT / "main.py").read_text(encoding="utf-8")
-        assert "from services.bootstrap import build_container" in source, (
-            "main.py must import build_container from services.bootstrap"
+        assert "services.bootstrap import build_container" in source, (
+            "main.py must import build_container from services.bootstrap (either spelling)"
         )
 
 

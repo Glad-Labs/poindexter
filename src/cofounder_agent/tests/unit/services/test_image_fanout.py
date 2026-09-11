@@ -14,8 +14,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from services import image_fanout
-from services.image_fanout import (
+from poindexter.services import image_fanout
+from poindexter.services.image_fanout import (
     _COMFY_CANDIDATES,
     FanoutCandidate,
     _build_candidate_graph,
@@ -120,7 +120,7 @@ class TestGraphs:
         """Every name in the shipped default list is either the
         stage-rendered zimage or has a ComfyUI builder — a typo'd default
         would drop a candidate silently."""
-        from services.image_fanout import _DEFAULT_CANDIDATES, _DEFAULT_PRIORITY
+        from poindexter.services.image_fanout import _DEFAULT_CANDIDATES, _DEFAULT_PRIORITY
 
         wanted = [n.strip() for n in _DEFAULT_CANDIDATES.split(",")]
         assert set(wanted) <= {"zimage", *_COMFY_CANDIDATES}
@@ -268,7 +268,7 @@ def _no_live_object_store():
     run would otherwise write real objects. Retention tests re-patch locally;
     the innermost patch wins, same idiom as the gpu rungs.
     """
-    with patch("services.r2_upload_service.R2UploadService.upload_to_r2",
+    with patch("poindexter.services.r2_upload_service.R2UploadService.upload_to_r2",
                AsyncMock(return_value=None)):
         yield
 
@@ -287,8 +287,8 @@ def no_gpu_unload():
     # on the operator-box runner — the egress guard (poindexter#1011) caught
     # exactly that when this fixture only stubbed image-gen. Tests asserting
     # either rung re-patch locally; the innermost patch wins.
-    with patch("services.gpu_scheduler.gpu._unload_image_gen", AsyncMock()) as m, \
-         patch("services.gpu_scheduler.gpu._unload_comfyui", AsyncMock()):
+    with patch("poindexter.services.gpu_scheduler.gpu._unload_image_gen", AsyncMock()) as m, \
+         patch("poindexter.services.gpu_scheduler.gpu._unload_comfyui", AsyncMock()):
         yield m
 
 
@@ -494,7 +494,7 @@ class TestRunFeaturedFanout:
 
 class TestAuditSchema:
     def test_registered_and_validates_producer_shape(self):
-        from services.audit_event_schemas import (
+        from poindexter.services.audit_event_schemas import (
             EVENT_SCHEMAS,
             validate_event_details,
         )
@@ -534,7 +534,7 @@ class TestVramFixAndDatasetCompleteness:
         free = AsyncMock()
         with patch.object(image_fanout, "_render_via_comfy", render), \
              patch.object(image_fanout, "_score_candidate", score), \
-             patch("services.gpu_scheduler.gpu._unload_comfyui", free):
+             patch("poindexter.services.gpu_scheduler.gpu._unload_comfyui", free):
             out = await run_featured_fanout(
                 prompt="p", negative="n", zimage_path=zimage_file,
                 zimage_meta={}, site_config=_sc(), pool=_pool(), task_id="t",
@@ -545,7 +545,7 @@ class TestVramFixAndDatasetCompleteness:
     @pytest.mark.asyncio
     async def test_no_comfy_candidates_no_free(self, zimage_file, no_gpu_unload):
         free = AsyncMock()
-        with patch("services.gpu_scheduler.gpu._unload_comfyui", free):
+        with patch("poindexter.services.gpu_scheduler.gpu._unload_comfyui", free):
             await run_featured_fanout(
                 prompt="p", negative="n", zimage_path=zimage_file,
                 zimage_meta={},
@@ -567,7 +567,7 @@ class TestVramFixAndDatasetCompleteness:
 
         pool = _pool()
         with patch.object(image_fanout, "_render_via_comfy", render), \
-             patch("services.gpu_scheduler.gpu._unload_comfyui", AsyncMock()):
+             patch("poindexter.services.gpu_scheduler.gpu._unload_comfyui", AsyncMock()):
             await run_featured_fanout(
                 prompt="p", negative="n", zimage_path=None,
                 zimage_meta={"transient": True, "failure": "HTTP 503"},
@@ -599,7 +599,7 @@ class TestVramFixAndDatasetCompleteness:
         pool = _pool()
         with patch.object(image_fanout, "_render_via_comfy", render), \
              patch.object(image_fanout, "_score_candidate", score), \
-             patch("services.gpu_scheduler.gpu._unload_comfyui", AsyncMock()):
+             patch("poindexter.services.gpu_scheduler.gpu._unload_comfyui", AsyncMock()):
             await run_featured_fanout(
                 prompt="p", negative="n", zimage_path=None, zimage_meta=None,
                 site_config=_sc(image_fanout_candidates="schnell,klein"),
@@ -621,9 +621,9 @@ class TestVramFixAndDatasetCompleteness:
 
         prompt_mgr = MagicMock()
         prompt_mgr.get_prompt = MagicMock(return_value="judge prompt")
-        with patch("services.llm_providers.dispatcher.dispatch_complete",
+        with patch("poindexter.services.llm_providers.dispatcher.dispatch_complete",
                    fake_dispatch), \
-             patch("services.prompt_manager.get_prompt_manager",
+             patch("poindexter.services.prompt_manager.get_prompt_manager",
                    MagicMock(return_value=prompt_mgr)):
             await image_fanout._score_candidate(
                 cand, brief="b",
@@ -667,7 +667,7 @@ class TestJudgeThinkingBudget:
             "ollama/qwen3-vl:30b", 2048, sc) == 5000
 
     def test_registry_failure_falls_back_to_base(self):
-        with patch("services.llm_providers.thinking_models.is_thinking_model",
+        with patch("poindexter.services.llm_providers.thinking_models.is_thinking_model",
                    side_effect=RuntimeError("registry down")):
             assert image_fanout._judge_token_budget(
                 "ollama/qwen3-vl:30b", 2048, _FakeSiteConfig({})) == 2048
@@ -693,7 +693,7 @@ class TestCandidateRetention:
             seen.append(key)
             return f"https://cdn.example/{key}"
 
-        with patch("services.r2_upload_service.R2UploadService.upload_to_r2",
+        with patch("poindexter.services.r2_upload_service.R2UploadService.upload_to_r2",
                    fake_upload):
             await image_fanout._retain_candidates(
                 cands, task_id="t42", site_config=_sc())
@@ -714,7 +714,7 @@ class TestCandidateRetention:
         f.write_bytes(b"A")
         cand = FanoutCandidate(name="schnell", path=str(f))
         upload = AsyncMock(return_value="https://cdn.example/x")
-        with patch("services.r2_upload_service.R2UploadService.upload_to_r2",
+        with patch("poindexter.services.r2_upload_service.R2UploadService.upload_to_r2",
                    upload):
             await image_fanout._retain_candidates(
                 [cand], task_id="t",
@@ -728,7 +728,7 @@ class TestCandidateRetention:
         f = tmp_path / "a.png"
         f.write_bytes(b"A")
         cand = FanoutCandidate(name="schnell", path=str(f))
-        with patch("services.r2_upload_service.R2UploadService.upload_to_r2",
+        with patch("poindexter.services.r2_upload_service.R2UploadService.upload_to_r2",
                    AsyncMock(side_effect=RuntimeError("object store down"))):
             await image_fanout._retain_candidates(
                 [cand], task_id="t", site_config=_sc())
@@ -747,7 +747,7 @@ class TestCandidateRetention:
         pool = _pool()
         with patch.object(image_fanout, "_render_via_comfy", no_render), \
              patch.object(image_fanout, "_score_candidate", AsyncMock()), \
-             patch("services.r2_upload_service.R2UploadService.upload_to_r2",
+             patch("poindexter.services.r2_upload_service.R2UploadService.upload_to_r2",
                    fake_upload):
             await run_featured_fanout(
                 prompt="p", negative="n", zimage_path=zimage_file,
@@ -779,3 +779,165 @@ class TestCandidateRetention:
             )
         details = json.loads(pool.execute.await_args.args[4])
         assert "url" not in details["candidates"][0]
+
+
+class TestJudgeModelPin:
+    """The judge had no model pin and read ``qa_vision_model`` — the setting
+    the ARTICLE vision rail is tuned on. Repointing that key for `qa.vision`
+    (2026-09-09 14:21) silently changed the model generating the Phase-2
+    router's training data, mid-calibration, and the rows carried no marker
+    of it. These pin the seam and the marker.
+    """
+
+    def test_falls_back_to_qa_vision_model(self):
+        """Backcompat: an install that never sets the pin judges with exactly
+        the model it judges with today."""
+        assert image_fanout.resolve_judge_model(
+            _FakeSiteConfig({"qa_vision_model": "ollama/qwen3-vl:30b"}),
+        ) == "ollama/qwen3-vl:30b"
+
+    def test_pin_wins_over_qa_vision_model(self):
+        assert image_fanout.resolve_judge_model(_FakeSiteConfig({
+            "qa_vision_model": "ollama/qwen3-vl:30b-a3b-instruct",
+            "image_fanout_judge_model": "ollama/llava:34b",
+        })) == "ollama/llava:34b"
+
+    def test_blank_pin_is_not_a_model(self):
+        """An empty string is the documented 'unset', not a model name — a
+        whitespace value must not dispatch against ''."""
+        assert image_fanout.resolve_judge_model(_FakeSiteConfig({
+            "qa_vision_model": "ollama/qwen3-vl:30b",
+            "image_fanout_judge_model": "   ",
+        })) == "ollama/qwen3-vl:30b"
+
+    @pytest.mark.asyncio
+    async def test_pinned_model_is_the_one_dispatched(self, tmp_path):
+        cand = FanoutCandidate(name="qwen", path=str(tmp_path / "c.png"))
+        (tmp_path / "c.png").write_bytes(b"P")
+        seen = {}
+
+        async def fake_dispatch(pool, messages, model, **kw):
+            seen["model"] = model
+            return MagicMock(text='{"score": 70, "reason": "ok"}')
+
+        prompt_mgr = MagicMock()
+        prompt_mgr.get_prompt = MagicMock(return_value="judge prompt")
+        with patch("poindexter.services.llm_providers.dispatcher.dispatch_complete",
+                   fake_dispatch), \
+             patch("poindexter.services.prompt_manager.get_prompt_manager",
+                   MagicMock(return_value=prompt_mgr)):
+            await image_fanout._score_candidate(
+                cand, brief="b",
+                site_config=_FakeSiteConfig({
+                    "qa_vision_model": "llava:13b",
+                    "image_fanout_judge_model": "llava:34b",
+                }),
+                pool=MagicMock(),
+            )
+        assert seen["model"] == "llava:34b"
+        assert cand.meta["judge_model"] == "llava:34b"
+
+    @pytest.mark.asyncio
+    async def test_model_is_stamped_even_when_the_judge_call_fails(
+        self, tmp_path,
+    ):
+        """A failed judge call is still evidence ABOUT that model. Recording
+        the model only on success would hide exactly the failures worth
+        attributing to it."""
+        cand = FanoutCandidate(name="qwen", path=str(tmp_path / "c.png"))
+        (tmp_path / "c.png").write_bytes(b"P")
+
+        async def boom(*a, **kw):
+            raise RuntimeError("judge exploded")
+
+        prompt_mgr = MagicMock()
+        prompt_mgr.get_prompt = MagicMock(return_value="judge prompt")
+        with patch("poindexter.services.llm_providers.dispatcher.dispatch_complete",
+                   boom), \
+             patch("poindexter.services.prompt_manager.get_prompt_manager",
+                   MagicMock(return_value=prompt_mgr)):
+            await image_fanout._score_candidate(
+                cand, brief="b",
+                site_config=_FakeSiteConfig({"qa_vision_model": "llava:13b"}),
+                pool=MagicMock(),
+            )
+        assert cand.score is None
+        assert cand.meta["judge_model"] == "llava:13b"
+
+    @pytest.mark.asyncio
+    async def test_judge_model_reaches_the_outcome_row(
+        self, zimage_file, no_gpu_unload,
+    ):
+        """The marker has to land in the DATASET. Reconstructing a regime
+        boundary from app_settings.updated_at after the fact is how the
+        2026-09-09 swap was found — months late."""
+        async def render(name, graph, **kw):
+            return f"/tmp/{name}.png", {"elapsed_s": 1.0}
+
+        async def score(c, **kw):
+            c.score = 90.0
+            c.meta["judge_model"] = "ollama/qwen3-vl:30b-a3b-instruct"
+
+        pool = _pool()
+        with patch.object(image_fanout, "_render_via_comfy", render), \
+             patch.object(image_fanout, "_score_candidate", score), \
+             patch.object(image_fanout, "_retain_candidates", AsyncMock()):
+            await run_featured_fanout(
+                prompt="p", negative="n", zimage_path=zimage_file,
+                zimage_meta={"model": "z_image_turbo"},
+                site_config=_sc(), pool=pool, task_id="t10",
+            )
+        details = json.loads(pool.execute.await_args.args[4])
+        assert all(
+            c["judge_model"] == "ollama/qwen3-vl:30b-a3b-instruct"
+            for c in details["candidates"]
+        )
+
+
+class TestJudgePromptTextRule:
+    """The cap is the scoring function, not one criterion of four: 83% of all
+    sub-40 scores in the calibration corpus cite legible text. It was firing
+    on garbled pseudo-glyphs while missing readable digits — in five audited
+    rows the capped candidate carried LESS text than a sibling scoring >=90
+    (row20: large legible caliper digits -> 95 and won; row31: four images
+    with equally legible book text -> 45/65/92/92). The prompt is the only
+    place that distinction can be made, so pin that it is made.
+    """
+
+    @staticmethod
+    def _body() -> str:
+        from pathlib import Path
+
+        text = (
+            Path(__file__).resolve().parents[3]
+            / "skills" / "content" / "content-qa" / "SKILL.md"
+        ).read_text(encoding="utf-8")
+        start = text.index("## qa.featured_image_fanout")
+        body = text[start:text.index("```", text.index("```text", start) + 7)]
+        # Collapse the prompt's line wrapping: these assertions are about what
+        # the judge is TOLD, and a reflow must not fail them.
+        return " ".join(body.split())
+
+    def test_readable_text_still_caps_at_40(self):
+        assert "Caps the score at 40" in self._body()
+
+    def test_garbled_pseudo_text_deducts_instead_of_capping(self):
+        """Garbled marks are an artifact, not text — the old wording banned
+        'garbled or legible text' in CLEAN while the cap sentence said only
+        'legible', so the judge resolved the conflict differently per
+        candidate within the same row."""
+        body = self._body()
+        assert "GARBLED PSEUDO-TEXT" in body
+        assert "Do NOT cap" in body
+
+    def test_readability_is_the_test_not_text_shaped_marks(self):
+        body = self._body()
+        assert "could READ it" in body
+        assert "transcribe" in body
+
+    def test_text_adjacent_briefs_are_covered(self):
+        """The brief itself sometimes asks for text-adjacent content ('floating
+        syntax fragments', blueprint annotations, an open book) — row13 capped
+        the candidate with the LEAST glyph content while a sibling rendering
+        two full pseudo-code panels scored 97."""
+        assert "text-adjacent" in self._body()

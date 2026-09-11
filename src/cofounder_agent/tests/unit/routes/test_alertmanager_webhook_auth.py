@@ -26,8 +26,8 @@ from unittest.mock import AsyncMock, patch
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from routes.alertmanager_webhook_routes import router
-from utils.route_utils import get_database_dependency
+from poindexter.routes.alertmanager_webhook_routes import router
+from poindexter.utils.route_utils import get_database_dependency
 
 
 class _FakeConn:
@@ -78,7 +78,7 @@ class TestBearerTokenAuth:
     def test_token_mismatch_returns_401(self):
         client = _build_app()
         with patch(
-            "plugins.secrets.get_secret",
+            "poindexter.plugins.secrets.get_secret",
             new=AsyncMock(return_value="the-real-token-ABC123"),
         ):
             resp = client.post(
@@ -91,10 +91,10 @@ class TestBearerTokenAuth:
     def test_correct_token_passes(self):
         client = _build_app()
         with patch(
-            "plugins.secrets.get_secret",
+            "poindexter.plugins.secrets.get_secret",
             new=AsyncMock(return_value="correct-token"),
         ), patch(
-            "routes.alertmanager_webhook_routes._ensure_table",
+            "poindexter.routes.alertmanager_webhook_routes._ensure_table",
             new=AsyncMock(return_value=None),
         ):
             resp = client.post(
@@ -109,7 +109,7 @@ class TestBearerTokenAuth:
         unsigned webhooks."""
         client = _build_app()
         with patch(
-            "plugins.secrets.get_secret",
+            "poindexter.plugins.secrets.get_secret",
             new=AsyncMock(return_value=""),
         ):
             resp = client.post(
@@ -124,7 +124,7 @@ class TestBearerTokenAuth:
         doesn't exist at all. Also fail-closed."""
         client = _build_app()
         with patch(
-            "plugins.secrets.get_secret",
+            "poindexter.plugins.secrets.get_secret",
             new=AsyncMock(return_value=None),
         ):
             resp = client.post(
@@ -139,7 +139,7 @@ class TestImplementationDetails:
     def test_uses_hmac_compare_digest(self):
         """Make sure we didn't regress to ``==`` — timing-safe comparison
         matters when the attacker can observe response latency."""
-        from routes import alertmanager_webhook_routes as mod
+        from poindexter.routes import alertmanager_webhook_routes as mod
         source = __import__("inspect").getsource(mod.verify_alertmanager_token)
         assert "compare_digest" in source
 
@@ -174,13 +174,13 @@ class TestOAuthJWT:
         jwt_token = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ0ZXN0In0.fake-sig"
 
         with patch(
-            "plugins.secrets.get_secret",
+            "poindexter.plugins.secrets.get_secret",
             new=AsyncMock(side_effect=_boom),
         ), patch(
-            "services.auth.oauth_issuer.verify_token",
+            "poindexter.services.auth.oauth_issuer.verify_token",
             return_value=AsyncMock(),
         ), patch(
-            "routes.alertmanager_webhook_routes._ensure_table",
+            "poindexter.routes.alertmanager_webhook_routes._ensure_table",
             new=AsyncMock(return_value=None),
         ):
             resp = client.post(
@@ -197,7 +197,7 @@ class TestOAuthJWT:
         static credentials in the same request — which is silly, but
         also semantically wrong: a JWT-shaped payload is an OAuth
         client claim and a failed verify is a real auth failure."""
-        from services.auth.oauth_issuer import InvalidToken
+        from poindexter.services.auth.oauth_issuer import InvalidToken
 
         client = _build_app()
 
@@ -209,10 +209,10 @@ class TestOAuthJWT:
         jwt_token = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ4In0.fake"
 
         with patch(
-            "plugins.secrets.get_secret",
+            "poindexter.plugins.secrets.get_secret",
             new=AsyncMock(side_effect=_boom),
         ), patch(
-            "services.auth.oauth_issuer.verify_token",
+            "poindexter.services.auth.oauth_issuer.verify_token",
             side_effect=InvalidToken("bad signature"),
         ):
             resp = client.post(
@@ -230,10 +230,10 @@ class TestOAuthJWT:
         client = _build_app()
 
         with patch(
-            "plugins.secrets.get_secret",
+            "poindexter.plugins.secrets.get_secret",
             new=AsyncMock(return_value="legacy-static-token-abc123"),
         ), patch(
-            "routes.alertmanager_webhook_routes._ensure_table",
+            "poindexter.routes.alertmanager_webhook_routes._ensure_table",
             new=AsyncMock(return_value=None),
         ):
             resp = client.post(

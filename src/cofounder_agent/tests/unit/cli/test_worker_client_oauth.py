@@ -98,7 +98,7 @@ class TestWorkerClientOAuthPath:
         # Patch the OAuthClient's underlying httpx so no real network.
         # We can't easily reach into `_oauth._http` until __aenter__ has
         # finished, so we monkey-patch httpx.AsyncClient at import-time.
-        from services.auth import oauth_client as oac_module
+        from poindexter.services.auth import oauth_client as oac_module
 
         original_async_client = httpx.AsyncClient
 
@@ -276,7 +276,7 @@ class TestCredentialStoreReachability:
             AsyncMock(side_effect=[ConnectionResetError(64, "blip"), fake_conn]),
         )
         monkeypatch.setattr(
-            "plugins.secrets.get_secret",
+            "poindexter.plugins.secrets.get_secret",
             AsyncMock(side_effect=["pdx_client_abc", "shh-secret"]),
         )
 
@@ -296,7 +296,7 @@ class TestCredentialStoreReachability:
 
         monkeypatch.setattr(asyncpg, "connect", AsyncMock(return_value=AsyncMock()))
         monkeypatch.setattr(
-            "plugins.secrets.get_secret", AsyncMock(return_value=None)
+            "poindexter.plugins.secrets.get_secret", AsyncMock(return_value=None)
         )
 
         assert await _resolve_credentials("http://test-worker") == ("", "")
@@ -352,7 +352,7 @@ def _patched_httpx(handler):
     """Return ``(factory, oauth_module)`` — a drop-in ``httpx.AsyncClient``
     factory that routes every request through ``handler`` (a MockTransport),
     plus the oauth_client module to patch alongside the CLI module."""
-    from services.auth import oauth_client as oac_module
+    from poindexter.services.auth import oauth_client as oac_module
 
     original = httpx.AsyncClient
 

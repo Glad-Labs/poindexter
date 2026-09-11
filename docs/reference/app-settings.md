@@ -1,6 +1,6 @@
 # App settings reference
 
-> **Auto-generated from live `app_settings` table on 2026-09-08.**  
+> **Auto-generated from live `app_settings` table on 2026-09-11.**  
 > Every runtime-configurable knob in the Poindexter pipeline.
 > 678 active rows across 55 categories. 2 stored encrypted via pgcrypto (`is_secret=true`); 0 additional values redacted as secret-shaped (defense-in-depth); 13 values redacted as operator-specific (Tailnet IPs, financial reality, etc.) so this file is safe to ship to the public OSS mirror.
 
@@ -365,7 +365,7 @@ The worker re-reads on every poll; no restart needed.
 | `gpu_vram_gb` | `0` |  | GPU VRAM in GB (auto-detected by detect-hardware.py) |
 | `grafana_alert_sync_interval_cycles` | `3` |  |  |
 | `grafana_user` | `admin` |  | Grafana admin username |
-| `guardrails_enabled` | `true` |  |  |
+| `guardrails_enabled` | `false` |  |  |
 | `hn_min_score` | `50` |  |  |
 | `hn_top_stories` | `20` |  |  |
 | `host_home` | `` |  | Host home directory for Docker volume mounts |
@@ -549,7 +549,7 @@ The worker re-reads on every poll; no restart needed.
 | `video_tts_engine` | `` |  | Auto-seeded by services.settings_defaults (#379) |
 | `vision_alt_enabled` | `true` |  |  |
 | `vision_alt_max_tokens` | `2048` |  |  |
-| `vision_alt_model` | `ollama/qwen3-vl:30b` |  |  |
+| `vision_alt_model` | `ollama/qwen3-vl:30b-a3b-instruct` |  |  |
 | `voice_agent_brain` | `ollama` |  | Auto-seeded by services.settings_defaults (#379) |
 | `voice_agent_brain_mode` | `ollama` |  |  |
 | `voice_agent_identity` | `poindexter-bot` |  | Bot identity inside the LiveKit room. Multiple bots in one room need distinct identities. Defaults to 'poindexter-bot... |

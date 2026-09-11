@@ -1,0 +1,209 @@
+"""
+Worker Service — manages worker registration, heartbeat, and capability announcement.
+
+A worker is a compute node (local PC, cloud GPU, etc.) that can process tasks.
+Workers register in the capability_registry table, send periodic heartbeats
+with health metrics, and claim tasks atomically.
+"""
+
+import asyncio
+import faulthandler
+import json
+import os
+import platform
+import socket
+from datetime import datetime, timezone
+from typing import Any
+
+from poindexter.services.logger_config import get_logger
+from poindexter.services.site_config import SiteConfig
+
+logger = get_logger(__name__)
+
+# Default heartbeat cadence (seconds). Overridable at runtime via
+# app_settings.worker_heartbeat_interval_seconds — read on each tick so a
+# live settings change is honoured without a worker restart. The brain's
+# "worker offline" threshold is the consumer that pairs with this cadence.
+DEFAULT_HEARTBEAT_INTERVAL = 30
+
+
+class WorkerService:
+    def __init__(self, pool, worker_type: str = "local", *, site_config: SiteConfig | None = None):
+        self.pool = pool
+        self.worker_type = worker_type
+        self.worker_id = f"{worker_type}-{socket.gethostname()}-{os.getpid()}"
+        self._running = False
+        self._capabilities: dict[str, Any] = {}
+        self._current_task_id: str | None = None
+        self._site_config: SiteConfig = site_config if site_config is not None else SiteConfig()
+        # Strong ref to the heartbeat task so asyncio doesn't GC it.
+        self._heartbeat_task: asyncio.Task | None = None
+
+    @property
+    def capabilities(self) -> dict[str, Any]:
+        """Discover local capabilities."""
+        if not self._capabilities:
+            caps: dict[str, Any] = {
+                "hostname": socket.gethostname(),
+                "platform": platform.system(),
+                "python": platform.python_version(),
+            }
+            # Check for Ollama
+            ollama_url = self._site_config.get("ollama_base_url", "http://host.docker.internal:11434")
+            caps["ollama_url"] = ollama_url
+            # Check for image gen server
+            caps["image_gen"] = bool(self._site_config.get("image_gen_api_url"))
+            # GPU info (basic — enhance later with nvidia-smi)
+            caps["gpu"] = self._site_config.get("gpu_name", "unknown")
+            caps["vram_gb"] = int(self._site_config.get("gpu_vram_gb", "0"))
+            self._capabilities = caps
+        return self._capabilities
+
+    async def register(self):
+        """Register this worker in the capability_registry."""
+        async with self.pool.acquire() as conn:
+            await conn.execute(
+                """
+                INSERT INTO capability_registry (id, entity_type, name, capabilities, status, last_heartbeat)
+                VALUES ($1, 'worker', $2, $3::jsonb, 'online', NOW())
+                ON CONFLICT (id) DO UPDATE SET
+                    status = 'online',
+                    capabilities = $3::jsonb,
+                    last_heartbeat = NOW(),
+                    updated_at = NOW()
+                """,
+                self.worker_id,
+                f"Worker {self.worker_id}",
+                json.dumps(self.capabilities),
+            )
+        logger.info("[WORKER] Registered as %s", self.worker_id)
+
+    async def start_heartbeat(self):
+        """Start the heartbeat loop."""
+        self._running = True
+        self._heartbeat_task = asyncio.create_task(
+            self._heartbeat_loop(), name=f"heartbeat({self.worker_id})"
+        )
+        interval = self._site_config.get_int(
+            "worker_heartbeat_interval_seconds", DEFAULT_HEARTBEAT_INTERVAL
+        )
+        logger.info("[WORKER] Heartbeat started (every %ds)", interval)
+
+    async def stop(self):
+        """Mark worker as offline."""
+        self._running = False
+        try:
+            async with self.pool.acquire() as conn:
+                await conn.execute(
+                    """
+                    UPDATE capability_registry
+                    SET status = 'offline', updated_at = NOW()
+                    WHERE id = $1
+                    """,
+                    self.worker_id,
+                )
+            logger.info("[WORKER] Marked offline: %s", self.worker_id)
+        except Exception:
+            # silent-ok: graceful-shutdown courtesy. Offline is authoritatively
+            # detected by heartbeat staleness — the brain's worker-offline
+            # threshold keys off last_heartbeat age, NOT this status flip (a hard
+            # crash never runs stop() at all), so a failed mark-offline just
+            # falls back to that always-required detection path. DEBUG (not the
+            # WARNING used on the recurring heartbeat-failure handler above) is
+            # deliberate: a one-shot DB-down shutdown is not independently
+            # actionable, and offline detection is unaffected.
+            logger.debug("[WORKER] Failed to mark offline", exc_info=True)
+
+    async def _heartbeat_loop(self):
+        """Send periodic heartbeats with health metrics."""
+        try:
+            while self._running:
+                try:
+                    health = await self._collect_health_metrics()
+                    async with self.pool.acquire() as conn:
+                        await conn.execute(
+                            """
+                            UPDATE capability_registry
+                            SET last_heartbeat = NOW(),
+                                health = $2::jsonb,
+                                status = CASE
+                                    WHEN $3::text IS NOT NULL THEN 'busy'
+                                    ELSE 'online'
+                                END,
+                                updated_at = NOW()
+                            WHERE id = $1
+                            """,
+                            self.worker_id,
+                            json.dumps(health),
+                            self._current_task_id,
+                        )
+                except Exception:
+                    # Per feedback_no_silent_defaults: heartbeat failures must
+                    # surface — without them the brain can't see worker state.
+                    # Log at WARNING (not DEBUG) so the suppressed exception
+                    # actually shows up in production logs. Loop keeps running
+                    # so a transient DB blip doesn't kill the heartbeat forever.
+                    logger.warning("[WORKER] Heartbeat failed", exc_info=True)
+                # Re-arm the hang watchdog each tick (audit M7): a healthy
+                # iteration resets the deadline, so the all-thread traceback
+                # dump only fires if THIS loop stalls past the timeout (a
+                # wedged event loop / deadlock) — turning a silent hang into a
+                # captured stack trace.
+                self._arm_hang_watchdog()
+                interval = self._site_config.get_int(
+                    "worker_heartbeat_interval_seconds", DEFAULT_HEARTBEAT_INTERVAL
+                )
+                await asyncio.sleep(interval)
+        finally:
+            self._disarm_hang_watchdog()
+
+    async def _collect_health_metrics(self) -> dict[str, Any]:
+        """Collect current health metrics."""
+        # Basic metrics — enhance with nvidia-smi for GPU util later
+        return {
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "current_task": self._current_task_id,
+        }
+
+    def set_current_task(self, task_id: str | None):
+        """Track which task is being processed."""
+        self._current_task_id = task_id
+
+    # ------------------------------------------------------------------
+    # Hang diagnostics (audit M7)
+    # ------------------------------------------------------------------
+
+    def _hang_dump_seconds(self) -> float:
+        """Heartbeat-loop stall (seconds) before faulthandler dumps all thread
+        stacks. 0 disables. DB-tunable via app_settings.worker_hang_dump_seconds
+        (default 300 — ~10x the 30s heartbeat interval, so only a real wedge
+        trips it)."""
+        try:
+            return float(self._site_config.get("worker_hang_dump_seconds", "300"))
+        except (TypeError, ValueError):
+            return 300.0
+
+    def _arm_hang_watchdog(self) -> None:
+        """(Re)arm the faulthandler hang watchdog.
+
+        ``dump_traceback_later`` schedules a one-shot all-thread traceback dump
+        via a separate watchdog thread that fires even when the event loop is
+        blocked. Re-armed each heartbeat tick, so it only dumps if a tick stalls
+        past the timeout. Best-effort — a faulthandler failure (e.g. no stderr
+        fileno under captured output) must never break the worker."""
+        secs = self._hang_dump_seconds()
+        if secs <= 0:
+            return
+        try:
+            if not faulthandler.is_enabled():
+                faulthandler.enable()
+            faulthandler.dump_traceback_later(secs, repeat=False)
+        except Exception:  # noqa: BLE001 — silent-ok: best-effort faulthandler diagnostics must not break the worker; a failure loses only the optional hang stack-dump (e.g. no stderr fileno under captured output), not any worker function
+            logger.debug("[WORKER] hang watchdog arm failed", exc_info=True)
+
+    def _disarm_hang_watchdog(self) -> None:
+        """Cancel any pending hang-watchdog dump (loop exit / shutdown)."""
+        try:
+            faulthandler.cancel_dump_traceback_later()
+        except Exception:  # noqa: BLE001 — silent-ok: best-effort watchdog teardown at loop exit; the process is shutting down, so a cancel-dump failure is inert
+            pass

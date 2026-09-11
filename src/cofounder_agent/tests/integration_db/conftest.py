@@ -42,7 +42,6 @@ Usage:
 from __future__ import annotations
 
 import secrets
-import sys
 from collections.abc import AsyncGenerator
 from pathlib import Path
 from urllib.parse import urlparse, urlunparse
@@ -52,17 +51,12 @@ import pytest_asyncio
 
 
 def _bootstrap_resolve_dsn() -> str | None:
-    """Walk the tree up until we find brain/bootstrap.py, then call its
-    resolver. Same trick the production code uses to avoid hardcoded
-    DATABASE_URL reads.
+    """Resolve the DSN through the brain's canonical resolver (bootstrap.toml, then
+    the env); None when nothing resolves. ``poindexter.brain`` imports from the
+    backend root like every other package -- no sys.path walk (poindexter#1046).
     """
-    for p in Path(__file__).resolve().parents:
-        if (p / "brain" / "bootstrap.py").is_file():
-            if str(p) not in sys.path:
-                sys.path.insert(0, str(p))
-            break
     try:
-        from brain.bootstrap import resolve_database_url
+        from poindexter.brain.bootstrap import resolve_database_url
         return resolve_database_url()
     except Exception:
         return None
@@ -139,7 +133,7 @@ async def test_dsn(admin_dsn: str, test_db_name: str) -> AsyncGenerator[str, Non
             await fresh.execute("CREATE EXTENSION IF NOT EXISTS vector")
             for p in Path(__file__).resolve().parents:
                 schema_sql = (
-                    p / "src" / "cofounder_agent" / "services"
+                    p / "src" / "cofounder_agent" / "poindexter" / "services"
                     / "migrations" / "0000_baseline.schema.sql"
                 )
                 if schema_sql.is_file():
@@ -184,7 +178,7 @@ async def schema_loaded(test_dsn: str) -> str:
     """
     import asyncpg
 
-    from services.migrations import run_migrations
+    from poindexter.services.migrations import run_migrations
 
     pool = await asyncpg.create_pool(test_dsn, min_size=1, max_size=2)
     try:

@@ -36,8 +36,8 @@ import pytest
 pytestmark = pytest.mark.unit
 
 _ROOT = Path(__file__).resolve().parents[3]
-_SEEDS = _ROOT / "services" / "migrations" / "0000_baseline.seeds.sql"
-_PIPELINE_DB = _ROOT / "services" / "pipeline_db.py"
+_SEEDS = _ROOT / "poindexter" / "services" / "migrations" / "0000_baseline.seeds.sql"
+_PIPELINE_DB = _ROOT / "poindexter" / "services" / "pipeline_db.py"
 
 # Statuses a run can still resume from — pruning these destroys live state.
 _MUST_NOT_PRUNE = (
@@ -72,7 +72,7 @@ def _completed_at_statuses() -> set[str]:
 
 
 def _handler_default() -> list[str]:
-    from services.integrations.handlers.retention_checkpoint_prune import (
+    from poindexter.services.integrations.handlers.retention_checkpoint_prune import (
         _DEFAULT_TERMINAL_STATUSES,
     )
 
@@ -118,7 +118,7 @@ def test_never_prunes_resumable_statuses(source: str):
 @pytest.mark.parametrize("source", ["seed", "handler"])
 def test_statuses_are_real(source: str):
     """Catch typos: every entry must be a status the DB constraint allows."""
-    from modules.content.atoms.set_task_status import _VALID_STATUSES
+    from poindexter.modules.content.atoms.set_task_status import _VALID_STATUSES
 
     configured = set(
         _seed_terminal_statuses() if source == "seed" else _handler_default()

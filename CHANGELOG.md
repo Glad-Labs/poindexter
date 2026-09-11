@@ -2,6 +2,46 @@
 
 ## Unreleased
 
+## [0.135.0](https://github.com/Glad-Labs/poindexter/compare/v0.134.0...v0.135.0) (2026-09-11)
+
+
+### Features
+
+* **imports:** alias finder so flat and poindexter.* spellings are one module ([#1046](https://github.com/Glad-Labs/poindexter/issues/1046) step 2, PR 0) ([#3624](https://github.com/Glad-Labs/poindexter/issues/3624))
+* **pypi:** reserve the `poindexter` name, and gate publishing on a clean install ([#3618](https://github.com/Glad-Labs/poindexter/issues/3618))
+* **tasks:** retitle an awaiting_approval draft — re-slugs and rewrites social-draft URLs ([#3613](https://github.com/Glad-Labs/poindexter/issues/3613))
+* **topics:** Wikipedia pageviews as a topic-demand signal + dual-signal bonus ([#3592](https://github.com/Glad-Labs/poindexter/issues/3592))
+
+
+### Bug Fixes
+
+* **alerting:** mount the alertmanager template DIRECTORY, not the file ([#3602](https://github.com/Glad-Labs/poindexter/issues/3602))
+* **brain:** boot grace — a DOWN seen while the brain itself is booting does not feed auto-restart ([#3603](https://github.com/Glad-Labs/poindexter/issues/3603))
+* **entity_demand:** price/ordinal/bare-number digits, list + disambiguation pages, 429s ([#3594](https://github.com/Glad-Labs/poindexter/issues/3594))
+* **entity_demand:** resolver precision from the first live sweep ([#3593](https://github.com/Glad-Labs/poindexter/issues/3593))
+* **gpu:** ComfyUI VRAM-squat finding is info when the restart queues, warn only when it cannot ([#3600](https://github.com/Glad-Labs/poindexter/issues/3600))
+* **image:** make the fan-out judge's text cap mean what it says, and pin its model ([#3625](https://github.com/Glad-Labs/poindexter/issues/3625))
+* **images:** inject chart results instead of stripping them ([#3617](https://github.com/Glad-Labs/poindexter/issues/3617))
+* **images:** top up illustrations after writer evidence markers; gate screenshots to posts about this system ([#3615](https://github.com/Glad-Labs/poindexter/issues/3615))
+* **llm:** thinking-model classifier vetoes instruct-tagged siblings ([#3611](https://github.com/Glad-Labs/poindexter/issues/3611))
+* **probe:** beacon probe retries once and needs two failed runs before it emits ([#3601](https://github.com/Glad-Labs/poindexter/issues/3601))
+* **qa:** judge rails — forward the output budget, retry empty verdicts, lift the Ragas job timeout ([#3605](https://github.com/Glad-Labs/poindexter/issues/3605))
+* **qa:** retire three gates no atom wires, instead of claiming they run ([#3623](https://github.com/Glad-Labs/poindexter/issues/3623))
+* **site:** author archive pages join the profile slug to author_id via authors.json ([#3599](https://github.com/Glad-Labs/poindexter/issues/3599))
+* **topics:** pool rows stay 'batched' only while a candidate references them ([#3595](https://github.com/Glad-Labs/poindexter/issues/3595))
+* **topics:** put benchmark findings in the internal bucket so they can win a batch ([#3616](https://github.com/Glad-Labs/poindexter/issues/3616))
+* **topics:** two-signal duplicate rule — shared distinctive title phrase relaxes the coverage floor ([#3614](https://github.com/Glad-Labs/poindexter/issues/3614))
+
+
+### Code Refactoring
+
+* **brain:** move brain/ under poindexter/ ([#1046](https://github.com/Glad-Labs/poindexter/issues/1046) step 2, PR B) ([#3630](https://github.com/Glad-Labs/poindexter/issues/3630))
+* **imports:** move the eight backend roots under poindexter/ ([#1046](https://github.com/Glad-Labs/poindexter/issues/1046) step 2, PR A) ([#3626](https://github.com/Glad-Labs/poindexter/issues/3626))
+* **imports:** route every string-named project module through one resolver ([#1046](https://github.com/Glad-Labs/poindexter/issues/1046) step 1) ([#3619](https://github.com/Glad-Labs/poindexter/issues/3619))
+* **imports:** spell modules/plugins/utils as poindexter.* everywhere ([#1046](https://github.com/Glad-Labs/poindexter/issues/1046) step 3, kernel roots) ([#3654](https://github.com/Glad-Labs/poindexter/issues/3654))
+* **imports:** spell routes/schemas/config/brain as poindexter.* — step 3 complete ([#1046](https://github.com/Glad-Labs/poindexter/issues/1046)) ([#3655](https://github.com/Glad-Labs/poindexter/issues/3655))
+* **imports:** spell services.* as poindexter.services.* everywhere ([#1046](https://github.com/Glad-Labs/poindexter/issues/1046) step 3, services) ([#3653](https://github.com/Glad-Labs/poindexter/issues/3653))
+
 ## [0.134.0](https://github.com/Glad-Labs/poindexter/compare/v0.133.0...v0.134.0) (2026-09-08)
 
 

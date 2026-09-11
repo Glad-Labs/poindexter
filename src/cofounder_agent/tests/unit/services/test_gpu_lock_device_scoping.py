@@ -14,8 +14,8 @@ import json
 
 import pytest
 
-from services import gpu_scheduler as gs
-from services.site_config import SiteConfig
+from poindexter.services import gpu_scheduler as gs
+from poindexter.services.site_config import SiteConfig
 
 #: Pinned in every fixture so these tests never depend on whether the RUNNER
 #: is containerised. Without it `gpu_lock_node_id()` falls back to ambient
@@ -187,7 +187,7 @@ def test_every_declared_split_is_backed_by_an_enforced_pin():
     judge = set(scopes.get("qa_judge", []))
     primary = set(scopes.get("llm_primary", []))
     if judge.isdisjoint(primary):
-        repo = Path(gs.__file__).resolve().parents[3]
+        repo = Path(gs.__file__).resolve().parents[4]  # poindexter/services/ -> repo root
         for script, card in (
             ("scripts/linux/ollama-primary.sh", "0"),
             ("scripts/linux/ollama-vision.sh", "1"),

@@ -24,7 +24,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from services.admin_db import AdminDatabase
+from poindexter.services.admin_db import AdminDatabase
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -96,7 +96,7 @@ def _make_db(pool=None) -> AdminDatabase:
     return AdminDatabase(pool=pool or _make_pool())
 
 
-_CONVERTER = "services.admin_db.ModelConverter"
+_CONVERTER = "poindexter.services.admin_db.ModelConverter"
 
 
 def _make_cost_log_sentinel():
@@ -269,7 +269,7 @@ class TestGetTaskCosts:
     @pytest.mark.asyncio
     async def test_success_builds_breakdown_by_phase(self):
         """get_task_costs groups entries by phase and sums cost_usd correctly."""
-        from schemas.database_response_models import CostLogResponse
+        from poindexter.schemas.database_response_models import CostLogResponse
 
         now = datetime.now(timezone.utc)
 
@@ -323,7 +323,7 @@ class TestGetTaskCosts:
     @pytest.mark.asyncio
     async def test_none_cost_usd_treated_as_zero(self):
         """Rows with NULL cost_usd should be treated as 0.0."""
-        from schemas.database_response_models import CostLogResponse
+        from poindexter.schemas.database_response_models import CostLogResponse
 
         now = datetime.now(timezone.utc)
 
@@ -497,7 +497,7 @@ class TestGetSetting:
         so live keys (max_posts_per_day, daily_post_limit, …) looked unread to
         the zero-reader probe. Mirrors SettingsService.get's record_read.
         """
-        from services import settings_read_sink
+        from poindexter.services import settings_read_sink
 
         settings_read_sink.drain_read_keys()  # clear any prior state
         pool = _make_pool(fetchrow_result=object())
@@ -515,7 +515,7 @@ class TestGetSetting:
         """The ask is recorded regardless of where the value resolves — a
         cache hit still stamps last_read_at, mirroring SettingsService.get
         (which records before consulting its cache)."""
-        from services import settings_read_sink
+        from poindexter.services import settings_read_sink
 
         settings_read_sink.drain_read_keys()
         pool = _make_pool()

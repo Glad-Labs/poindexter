@@ -1,6 +1,6 @@
 # Newsletter Service
 
-**File:** `src/cofounder_agent/services/newsletter_service.py`
+**File:** `src/cofounder_agent/poindexter/services/newsletter_service.py`
 **Tested by:** `src/cofounder_agent/tests/unit/services/test_newsletter_service.py`
 **Last reviewed:** 2026-04-30
 
@@ -200,7 +200,7 @@ All from `app_settings` via `services.site_config`:
   ```
 - **Trigger manually for an existing post (one-off):**
   ```python
-  from services.newsletter_service import send_post_newsletter
+  from poindexter.services.newsletter_service import send_post_newsletter
   result = await send_post_newsletter(
       pool, title="Title", excerpt="Excerpt", slug="some-slug",
   )

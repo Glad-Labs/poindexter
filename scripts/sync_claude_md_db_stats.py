@@ -12,7 +12,7 @@ the live production database can answer:
 * total ``embeddings`` vectors
 
 Because those need a DB connection, this script runs **locally** (on the
-brain/worker box, where ``bootstrap.toml`` resolves a DSN) — never in CI,
+poindexter/brain/worker box, where ``bootstrap.toml`` resolves a DSN) — never in CI,
 which has no path to the operator's Postgres. The daily ``claude-md-sync``
 ops session (``scripts/ops_sessions/claude_md_sync.py``, fired by a systemd
 timer) invokes it, then opens the CLAUDE.md PR. (It used to name
@@ -64,11 +64,15 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 CLAUDE_MD = ROOT / "CLAUDE.md"
 
-# Make ``brain`` importable regardless of the caller's CWD (the script is
-# launched from the repo root, from src/cofounder_agent via poetry, or from
-# a scheduled-session worktree). ``brain.bootstrap`` owns DSN resolution.
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
+# Make ``scripts.lib_readme_stats`` (repo root) and ``poindexter.brain.bootstrap``
+# (src/cofounder_agent, which owns DSN resolution) importable regardless of the
+# caller's CWD: the script is launched from the repo root, from src/cofounder_agent
+# via poetry, or from a scheduled-session worktree. Each root is added on its own
+# -- nesting the second insert under the first's guard skipped it whenever the
+# repo root was already on sys.path.
+for _root in (ROOT, ROOT / "src" / "cofounder_agent"):
+    if str(_root) not in sys.path:
+        sys.path.insert(0, str(_root))
 
 from scripts.lib_readme_stats import (  # noqa: E402  (needs the path bootstrap above)
     FLOOR_STEPS,
@@ -335,7 +339,7 @@ def apply_to_readme(
 
 def _resolve_dsn(explicit: str | None) -> str:
     """Resolve the prod DSN via the brain's canonical resolver; exit 2 if none."""
-    from brain.bootstrap import (
+    from poindexter.brain.bootstrap import (
         resolve_database_url,  # type: ignore[import-not-found]  # lazy: brain pkg on sys.path at runtime
     )
 

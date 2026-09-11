@@ -1,15 +1,16 @@
-"""poindexter — shared public package for the open-source AI content pipeline.
+"""poindexter -- the open-source AI content pipeline, as one importable package.
 
-This is the top-level namespace for code that ships with the public
-`Glad-Labs/poindexter` release. Everything under `poindexter.*` is public;
-private operator code stays under `gladlabs.*`.
+Everything the backend ships lives under this root: ``poindexter.services``,
+``poindexter.plugins``, ``poindexter.modules``, ``poindexter.utils``,
+``poindexter.routes``, ``poindexter.schemas``, ``poindexter.config``,
+``poindexter.tasks``, ``poindexter.brain`` (the standalone watchdog daemon),
+``poindexter.cli`` and ``poindexter.memory``. The flat spellings those packages
+had before Glad-Labs/poindexter#1046 (``import services.x``) are gone: no alias,
+no stub, one module object per name.
 
-Current contents:
-- `poindexter.memory` — shared pgvector memory client (MemoryClient)
-
-Filesystem location caveat: this package currently lives under
-`src/cofounder_agent/poindexter/` because the worker's docker build-context
-is `src/cofounder_agent`. The eventual layout (per Gitea #192) is
-`src/poindexter/` at the repo root. The import namespace is stable either
-way — callers always write `from poindexter.memory import MemoryClient`.
+Filesystem note: the package sits at ``src/cofounder_agent/poindexter/`` because
+``src/cofounder_agent`` is the worker image's build context and the process
+working directory (``main.py``, ``tests/``, ``skills/`` live beside it). The
+import namespace does not depend on that -- callers always write
+``from poindexter.services.x import ...``.
 """

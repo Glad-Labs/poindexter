@@ -29,14 +29,14 @@
 
 Poindexter keeps inventing "feature parent + sources as children" informally in config (`enabled_topic_sources`, `image_primary_source`, `qa_workflow_*`) but the code doesn't match. The result is god files that make every new integration a painful edit:
 
-| File                                            | Lines | What it does                      |
-| ----------------------------------------------- | ----- | --------------------------------- |
-| `services/content_router_service.py`            | 2776  | Pipeline orchestration            |
-| `services/idle_worker.py`                       | 2169  | 20+ housekeeping jobs, hardcoded  |
-| `scripts/auto-embed.py`                         | 1157  | 6 embedding phases, each bespoke  |
-| `services/image_service.py`                     | 1143  | Pexels + image-gen + AI-gen fused |
-| `services/topic_discovery.py`                   | 955   | Sources dispatched via if-chain   |
-| `brain/health_probes.py` + `business_probes.py` | ~1000 | Flat functions; Protocol unused   |
+| File                                                       | Lines | What it does                      |
+| ---------------------------------------------------------- | ----- | --------------------------------- |
+| `services/content_router_service.py`                       | 2776  | Pipeline orchestration            |
+| `services/idle_worker.py`                                  | 2169  | 20+ housekeeping jobs, hardcoded  |
+| `scripts/auto-embed.py`                                    | 1157  | 6 embedding phases, each bespoke  |
+| `services/image_service.py`                                | 1143  | Pexels + image-gen + AI-gen fused |
+| `services/topic_discovery.py`                              | 955   | Sources dispatched via if-chain   |
+| `poindexter/brain/health_probes.py` + `business_probes.py` | ~1000 | Flat functions; Protocol unused   |
 
 Every new Tap (Slack, Notion, Gmail), Provider (Midjourney, Flux), Reviewer (plagiarism check), or Adapter (new social platform) requires editing a 1000+ line file instead of dropping in a file. That blocks the plugin ecosystem vision and the Pro subscription overlay.
 
@@ -65,7 +65,7 @@ Provider variants like `image_providers`, `video_providers`,
 `media_compositors`, `publish_adapters`, and the Module v1 group
 that bundles capability plugins into business-function units).
 
-All live under `src/cofounder_agent/plugins/` as the canonical contracts. All discovered via `importlib.metadata.entry_points`.
+All live under `src/cofounder_agent/poindexter/plugins/` as the canonical contracts. All discovered via `importlib.metadata.entry_points`.
 
 ### 1. `Tap` — data ingestion
 
@@ -157,6 +157,8 @@ memory = "poindexter_tap_memory:MemoryFilesTap"
 [project.entry-points."poindexter.llm_providers"]
 openai_compat = "poindexter_llm_openai_compat:OpenAICompatProvider"
 ```
+
+**Import root.** Since Glad-Labs/poindexter#1046 the in-tree plugins live under the `poindexter` package — `poindexter.plugins.*` for the contracts and registry, `poindexter.services.taps.*` / `poindexter.services.llm_providers.*` for the shipped providers — and the in-tree entry points are spelled the same way (`memory = "poindexter.services.taps.memory:MemoryFilesTap"`). External plugins keep their own package names, as in the example above; the flat spellings (`services.x`, `plugins.x`) are compatibility aliases scheduled for removal.
 
 Poindexter loads them via `importlib.metadata.entry_points(group="poindexter.taps")`. No pkgutil scan, no custom registry, no decorators. This is the same pattern pytest, click, flask use.
 

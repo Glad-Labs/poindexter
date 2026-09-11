@@ -19,14 +19,14 @@ from typing import Any
 
 import pytest
 
-from services.qa_gates_db_writer import record_chain_run
+from poindexter.services.qa_gates_db_writer import record_chain_run
 
 pytestmark = [pytest.mark.unit, pytest.mark.asyncio]
 
 
 def _capture(monkeypatch) -> list[dict]:
     calls: list[dict] = []
-    import utils.findings as findings_module
+    import poindexter.utils.findings as findings_module
 
     monkeypatch.setattr(findings_module, "emit_finding", lambda **kw: calls.append(kw))
     return calls

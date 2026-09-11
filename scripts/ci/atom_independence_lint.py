@@ -72,7 +72,7 @@ from lib_scan_floor import require_scanned  # noqa: E402
 REPO_ROOT = Path(__file__).resolve().parents[2]
 BASELINE_PATH = Path(__file__).resolve().parent / "atom_independence_baseline.json"
 
-CONTENT_DIR = REPO_ROOT / "src" / "cofounder_agent" / "modules" / "content"
+CONTENT_DIR = REPO_ROOT / "src" / "cofounder_agent" / "poindexter" / "modules" / "content"
 ATOMS_DIR = CONTENT_DIR / "atoms"
 
 STAGE_PREFIX = "modules.content.stages"
@@ -131,7 +131,7 @@ def scan_source(source: str, *, check_sibling_atoms: bool = True) -> list[tuple[
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
-                name = alias.name
+                name = alias.name.removeprefix("poindexter.")  # #1046 step 3: both spellings
                 if _is_stage_module(name):
                     if not _node_has_override(node, lines):
                         out.append((node.lineno, f"imports stage module {name}"))
@@ -140,7 +140,7 @@ def scan_source(source: str, *, check_sibling_atoms: bool = True) -> list[tuple[
                     if seg and not _node_has_override(node, lines):
                         out.append((node.lineno, f"imports sibling atom {seg}"))
         elif isinstance(node, ast.ImportFrom) and node.module:
-            module = node.module
+            module = node.module.removeprefix("poindexter.")  # #1046 step 3: both spellings
             if _is_stage_module(module):
                 if not _node_has_override(node, lines):
                     out.append((node.lineno, f"imports stage module {module}"))
@@ -179,8 +179,11 @@ def _atom_imported_local_libs() -> set[Path]:
         except (SyntaxError, ValueError, OSError):
             continue
         for node in ast.walk(tree):
-            if isinstance(node, ast.ImportFrom) and node.module and node.module.startswith(CONTENT_PREFIX):
-                rest = node.module[len(CONTENT_PREFIX) :]
+            # #1046 step 3: the import may spell `poindexter.modules.content.x` -- normalise
+            # before the prefix test or library-file discovery silently shrinks (78 -> 71).
+            mod = node.module.removeprefix("poindexter.") if isinstance(node, ast.ImportFrom) and node.module else ""
+            if mod.startswith(CONTENT_PREFIX):
+                rest = mod[len(CONTENT_PREFIX) :]
                 if "." not in rest and rest not in ("atoms", "stages"):
                     cand = CONTENT_DIR / f"{rest}.py"
                     if cand.exists():

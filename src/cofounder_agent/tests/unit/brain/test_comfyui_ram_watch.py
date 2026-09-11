@@ -28,7 +28,7 @@ import pytest
 
 # pythonpath in pyproject.toml includes "../.." so the brain package resolves
 # the same way the postiz_queue_watch tests import it.
-from brain import comfyui_ram_watch as cw
+from poindexter.brain import comfyui_ram_watch as cw
 
 
 def _make_pool(*, setting_values=None, executed=None):
@@ -328,7 +328,7 @@ class TestWatermarkPlacement:
 
     def test_seeded_app_setting_matches_the_module_default(self):
         """Two sources for one value is a drift pair — pin them."""
-        from cofounder_agent.services.settings_defaults import DEFAULTS
+        from poindexter.services.settings_defaults import DEFAULTS
 
         assert float(DEFAULTS["comfyui_ram_recycle_watermark_gb"]) == (
             cw.DEFAULT_WATERMARK_GB

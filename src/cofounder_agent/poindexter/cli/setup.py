@@ -41,18 +41,13 @@ from poindexter.cli._bootstrap import close_cli_pool, open_cli_pool
 
 
 def _import_bootstrap():
-    """Ensure the repo root is on sys.path and return the bootstrap module.
+    """Return the bootstrap module.
 
-    The CLI lives at src/cofounder_agent/poindexter/cli/setup.py; the
-    brain/ package lives at the repo root, so walk up until we find it.
+    ``brain`` is ``poindexter.brain`` since poindexter#1046 step 2 -- a sibling
+    package of this CLI, importable wherever the CLI itself is. Kept as a
+    function because callers (and tests) patch it.
     """
-    here = Path(__file__).resolve()
-    for parent in here.parents:
-        if (parent / "brain" / "bootstrap.py").is_file():
-            if str(parent) not in sys.path:
-                sys.path.insert(0, str(parent))
-            break
-    from brain import bootstrap
+    from poindexter.brain import bootstrap
 
     return bootstrap
 
@@ -101,7 +96,7 @@ async def _run_migrations(dsn: str) -> tuple[bool, str]:
     ``oauth_clients`` for step 4 OAuth provisioning).
     """
     try:
-        from services.migrations import run_migrations
+        from poindexter.services.migrations import run_migrations
     except Exception as e:
         return False, f"could not import migration runner: {e}"
 
@@ -149,7 +144,7 @@ async def _run_migrations(dsn: str) -> tuple[bool, str]:
         # SKIP for keys that have a real default in code.
         seeded = 0
         try:
-            from services.settings_defaults import seed_all_defaults
+            from poindexter.services.settings_defaults import seed_all_defaults
 
             seeded = await seed_all_defaults(pool)
         except Exception as e:  # noqa: BLE001
@@ -209,7 +204,7 @@ async def _check_migrations_status(dsn: str) -> tuple[bool, str]:
         # Discover on-disk migration files via the same path the runner
         # uses, so the count matches.
         try:
-            from services import migrations as _migrations_pkg
+            from poindexter.services import migrations as _migrations_pkg
 
             migrations_dir = Path(_migrations_pkg.__file__).resolve().parent
             on_disk = sorted(
@@ -319,7 +314,7 @@ async def _setting_value(dsn: str, key: str) -> str:
     try:
         import asyncpg
 
-        from plugins.secrets import get_secret
+        from poindexter.plugins.secrets import get_secret
 
         conn = await asyncpg.connect(dsn, timeout=5)
         try:
@@ -509,7 +504,7 @@ def _auto_provision() -> str:
         # Best-effort: pull the DSN from the running bootstrap.toml if it
         # matches this container.
         try:
-            from brain import bootstrap
+            from poindexter.brain import bootstrap
 
             existing_dsn = bootstrap.resolve_database_url()
             if existing_dsn and f":{_AUTO_PORT}/" in existing_dsn:
@@ -793,12 +788,12 @@ async def _provision_initial_oauth_client(dsn: str) -> tuple[str, str]:
     from mcp.shared.auth import OAuthClientInformationFull
     from pydantic import AnyUrl
 
-    from plugins.secrets import set_secret
-    from services.auth.oauth_issuer import (
+    from poindexter.plugins.secrets import set_secret
+    from poindexter.services.auth.oauth_issuer import (
         generate_client_id,
         generate_client_secret,
     )
-    from services.auth.oauth_provider import PoindexterOAuthProvider
+    from poindexter.services.auth.oauth_provider import PoindexterOAuthProvider
 
     client_id = generate_client_id()
     client_secret = generate_client_secret()

@@ -21,7 +21,8 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from brain import branch_drift_probe as bdp
+
+from poindexter.brain import branch_drift_probe as bdp
 
 _FIXED_NOW = datetime(2026, 6, 2, 12, 0, 0, tzinfo=timezone.utc)
 _LOCAL_HEAD = "abbad234cfa31863c8c43b4587784771d9a76612"
@@ -262,7 +263,7 @@ async def test_min_commits_behind_is_configurable():
 def test_min_commits_behind_default_is_seeded():
     """The go-forward default ships in settings_defaults (every-tunable-in-
     app_settings rule); the probe's code default is the backstop."""
-    from services.settings_defaults import DEFAULTS
+    from poindexter.services.settings_defaults import DEFAULTS
 
     assert DEFAULTS["branch_drift_min_commits_behind"] == "3"
     assert int(DEFAULTS["branch_drift_min_commits_behind"]) == bdp.DEFAULT_MIN_COMMITS_BEHIND

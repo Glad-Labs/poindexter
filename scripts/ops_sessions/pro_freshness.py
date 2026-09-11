@@ -446,7 +446,7 @@ def _ensure_clone(log) -> bool:
 
 def notify_info(title: str, detail: str) -> None:
     try:
-        from brain.operator_notifier import notify_operator
+        from poindexter.brain.operator_notifier import notify_operator
 
         notify_operator(title, detail, source="pro-freshness", severity="info")
     except Exception:  # noqa: BLE001 — a note must never mask the build result
@@ -468,7 +468,7 @@ def main() -> int:
     # resolve_category comes from the live stack tree so identity-key policy
     # can never drift from the taxonomy the app itself uses.
     sys.path.insert(0, str(stack / "src" / "cofounder_agent"))
-    from services.settings_categories import resolve_category  # noqa: E402
+    from poindexter.services.settings_categories import resolve_category  # noqa: E402
 
     if not _ensure_clone(log):
         return 2
@@ -482,7 +482,7 @@ def main() -> int:
             )
         )
     ]
-    from services.settings_defaults import DEFAULTS  # noqa: E402
+    from poindexter.services.settings_defaults import DEFAULTS  # noqa: E402
 
     seed, drops = build_seed(rows, resolve_category, frozenset(DEFAULTS))
     seed_path = CLONE_DIR / "config" / "seed-settings.json"

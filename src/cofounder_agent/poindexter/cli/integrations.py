@@ -213,7 +213,7 @@ def _run_consent_flow(
 
     # Pull scopes from the adapter so we don't drift — single source
     # of truth for "what the operator consented to grant us".
-    from services.publish_adapters.youtube import _SCOPES, _SCOPES_WITH_UPDATE
+    from poindexter.services.publish_adapters.youtube import _SCOPES, _SCOPES_WITH_UPDATE
 
     flow = InstalledAppFlow.from_client_config(
         _build_client_config_dict(client_id, client_secret),
@@ -295,7 +295,7 @@ async def _write_secrets(
     leave the adapter in a half-configured state per
     `feedback_no_silent_defaults`.
     """
-    from plugins.secrets import ensure_pgcrypto, set_secret
+    from poindexter.plugins.secrets import ensure_pgcrypto, set_secret
 
     from ._bootstrap import ensure_secret_key
 
@@ -350,7 +350,7 @@ async def _read_secrets() -> dict[str, str]:
     Used by the smoke-test path; the adapter's normal flow goes
     through SiteConfig.get_secret instead.
     """
-    from plugins.secrets import get_secret
+    from poindexter.plugins.secrets import get_secret
 
     from ._bootstrap import ensure_secret_key
 
@@ -702,7 +702,7 @@ def youtube_test(
         async def get_secret(self, key: str, default: str = "") -> str:
             return self._secrets.get(key, default)
 
-    from services.publish_adapters.youtube import YouTubePublishAdapter
+    from poindexter.services.publish_adapters.youtube import YouTubePublishAdapter
 
     adapter = YouTubePublishAdapter(site_config=_StubSiteConfig(secrets))
 
@@ -775,8 +775,8 @@ def youtube_sync_metadata(selector: str | None, limit: int | None, do_apply: boo
     Re-consent once with `poindexter integrations youtube setup --with-update`.
     """
     from poindexter.cli._dataplane import run_service
-    from services.site_config import SiteConfig
-    from services.youtube_metadata_sync import (
+    from poindexter.services.site_config import SiteConfig
+    from poindexter.services.youtube_metadata_sync import (
         find_unrecorded_uploads,
         sync_youtube_metadata,
     )

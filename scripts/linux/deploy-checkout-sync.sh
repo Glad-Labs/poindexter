@@ -21,7 +21,7 @@
 #   5. rebuild map: diff (last-deployed..HEAD) -> image-baked services whose
 #      build inputs changed get `start-stack.sh build <svc>` (generalized from
 #      the ps1's brain-only rebuild — restarts/rebuilds are safe by design):
-#        brain/**                                   -> brain-daemon
+#        src/cofounder_agent/poindexter/brain/**    -> brain-daemon
 #        src/cofounder_agent/pyproject.toml|poetry.lock
 #          |scripts/Dockerfile.worker               -> worker prefect-worker
 #        scripts/Dockerfile.gpu-exporter
@@ -311,8 +311,10 @@ log "Code advanced $last_short -> $short_head; deploying."
 # expected set from the Dockerfiles themselves and fails when a baked service
 # has no entry, so the next sidecar cannot re-open this gap silently.
 declare -A REBUILD_MAP=(
-  # gpu-exporter COPYs brain/ too — found by the coverage test, not by hand.
-  ['^brain/']="brain-daemon auto-embed gpu-exporter"
+  # brain lives under poindexter/ (poindexter#1046 step 2). brain-daemon is the
+  # only image that bakes it: the worker bind-mounts src/cofounder_agent, and
+  # auto-embed's own entry below already covers poindexter/.
+  ['^src/cofounder_agent/poindexter/(brain/|__init__\.py$)']="brain-daemon"
   ['^src/cofounder_agent/(pyproject\.toml|poetry\.lock)$|^scripts/Dockerfile\.worker$']="worker prefect-worker"
   ['^scripts/Dockerfile\.gpu-exporter$|^scripts/nvidia-smi-exporter\.py$']="gpu-exporter"
   ['^scripts/Dockerfile\.voice-agent$']="voice-agent-livekit"
@@ -331,13 +333,16 @@ declare -A REBUILD_MAP=(
   # worker does: adding a single COPY once let three LLM providers register
   # whose SDKs the image lacks, and every embedding store failed. So it is
   # baked on purpose — and therefore must rebuild when that subset changes.
-  ['^scripts/(Dockerfile\.auto-embed|auto-embed\.py)$|^src/cofounder_agent/(poindexter|plugins|services|modules|schemas|utils)/']="auto-embed"
+  ['^scripts/(Dockerfile\.auto-embed|auto-embed\.py)$|^src/cofounder_agent/poindexter/']="auto-embed"
 )
 rebuild_services=""; diff_ok=0
 if diff_paths="$(git -C "$DEPLOY_DIR" diff --name-only "$last_deployed" "$head_sha" 2>/dev/null)"; then
   diff_ok=1
   for re in "${!REBUILD_MAP[@]}"; do
-    if echo "$diff_paths" | grep -qE "$re"; then
+    # here-string, not `echo | grep -q`: under pipefail a diff longer than the pipe
+    # buffer makes echo take SIGPIPE when grep -q exits early, and the map entry
+    # silently does not fire (stack#3626 found this shape in unit-tests.yml).
+    if grep -qE "$re" <<<"$diff_paths"; then
       rebuild_services="$rebuild_services ${REBUILD_MAP[$re]}"
     fi
   done
@@ -350,8 +355,8 @@ fi
 # same posture as the brain rebuild above)
 mcp_changed=0; mcp_deps_changed=0
 if [ "$diff_ok" = "1" ]; then
-  echo "$diff_paths" | grep -qE '^mcp-server/' && mcp_changed=1
-  echo "$diff_paths" | grep -qE '^mcp-server/(pyproject\.toml|uv\.lock)$' && mcp_deps_changed=1
+  grep -qE '^mcp-server/' <<<"$diff_paths" && mcp_changed=1
+  grep -qE '^mcp-server/(pyproject\.toml|uv\.lock)$' <<<"$diff_paths" && mcp_deps_changed=1
 else
   mcp_changed=1; mcp_deps_changed=1
 fi

@@ -27,10 +27,9 @@ import click
 # the issuer: bootstrap normally exports it, but CLI invocations skip the
 # worker startup path, so it is read from bootstrap.toml directly. This module
 # used to vendor its own copy of that (plus the bootstrap.toml reader beneath
-# it), predating _bootstrap.py — the reason for the vendoring, that
-# ``brain.bootstrap`` is not on sys.path for a ``pip install
-# poindexter-backend`` CLI, is exactly why _bootstrap.py exists and is
-# satisfied by importing from it.
+# it), predating _bootstrap.py — the reason for the vendoring (``brain.bootstrap``
+# was not in the installed wheel before poindexter#1046) is exactly why
+# _bootstrap.py exists, and is satisfied by importing from it.
 from poindexter.cli._bootstrap import close_cli_pool, ensure_secret_key, open_cli_pool
 
 
@@ -125,8 +124,8 @@ def register_client(
         from mcp.shared.auth import OAuthClientInformationFull
         from pydantic import AnyUrl
 
-        from services.auth.oauth_issuer import generate_client_id, generate_client_secret
-        from services.auth.oauth_provider import PoindexterOAuthProvider
+        from poindexter.services.auth.oauth_issuer import generate_client_id, generate_client_secret
+        from poindexter.services.auth.oauth_provider import PoindexterOAuthProvider
 
         client_id = generate_client_id()
         client_secret = generate_client_secret()
@@ -313,8 +312,8 @@ def mint_token(client_id: str, client_secret: str, scopes: str) -> None:
     async def _impl():
         import hmac
 
-        from services.auth.oauth_issuer import InvalidScope, issue_token
-        from services.auth.oauth_provider import PoindexterOAuthProvider
+        from poindexter.services.auth.oauth_issuer import InvalidScope, issue_token
+        from poindexter.services.auth.oauth_provider import PoindexterOAuthProvider
 
         pool = await _pool()
         try:
@@ -379,9 +378,9 @@ async def _provision_consumer_client(
     from mcp.shared.auth import OAuthClientInformationFull
     from pydantic import AnyUrl
 
-    from plugins.secrets import set_secret
-    from services.auth.oauth_issuer import generate_client_id, generate_client_secret
-    from services.auth.oauth_provider import PoindexterOAuthProvider
+    from poindexter.plugins.secrets import set_secret
+    from poindexter.services.auth.oauth_issuer import generate_client_id, generate_client_secret
+    from poindexter.services.auth.oauth_provider import PoindexterOAuthProvider
 
     client_id = generate_client_id()
     client_secret = generate_client_secret()
@@ -784,8 +783,8 @@ def mint_grafana_token(ttl_str: str, scopes: str, name: str, persist: bool) -> N
     GRAFANA_JWT_KEY = "grafana_webhook_oauth_jwt"
 
     async def _impl():
-        from plugins.secrets import get_secret, set_secret
-        from services.auth.oauth_issuer import (
+        from poindexter.plugins.secrets import get_secret, set_secret
+        from poindexter.services.auth.oauth_issuer import (
             InvalidScope,
             issue_token,
         )
@@ -1046,7 +1045,7 @@ def _write_bootstrap_oauth_creds(client_id: str, client_secret: str) -> bool:
         # silent-ok: permission tightening only, and explicitly best-effort
         # ("no-op on Windows" above). The credential WRITE itself is already
         # handled loudly — the `except OSError` a few lines up echoes a yellow
-        # WARN and returns False. Same shape as brain/bootstrap.py.
+        # WARN and returns False. Same shape as poindexter/brain/bootstrap.py.
         pass
     return True
 

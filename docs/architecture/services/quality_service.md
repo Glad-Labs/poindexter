@@ -1,6 +1,6 @@
 # Quality Service (Unified)
 
-**File:** `src/cofounder_agent/modules/content/quality_service.py`
+**File:** `src/cofounder_agent/poindexter/modules/content/quality_service.py`
 **Tested by:** `src/cofounder_agent/tests/unit/services/test_quality_service.py`
 **Last reviewed:** 2026-04-30
 
@@ -193,7 +193,7 @@ ORDER BY created_at DESC LIMIT 50;`
 - **Run a one-off evaluation in the REPL:**
   ```python
   import asyncio
-  from modules.content.quality_service import UnifiedQualityService, EvaluationMethod
+  from poindexter.modules.content.quality_service import UnifiedQualityService, EvaluationMethod
   qs = UnifiedQualityService()
   result = asyncio.run(qs.evaluate("# Post\n\nBody...", context={"topic": "fastapi"}))
   print(result.overall_score, result.passing, result.suggestions)

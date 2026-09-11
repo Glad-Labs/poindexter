@@ -34,7 +34,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from services.experiment_runner import ExperimentVariant
+from poindexter.services.experiment_runner import ExperimentVariant
 
 pytestmark = pytest.mark.asyncio
 
@@ -80,7 +80,7 @@ async def test_no_active_experiment_state_unchanged() -> None:
     """When pick_variant returns None, the writer's metrics dict must
     NOT contain variant_id / variant_label / experiment_*. The
     production path is byte-equivalent to pre-PR behavior."""
-    from modules.content.stages.generate_content import GenerateContentStage
+    from poindexter.modules.content.stages.generate_content import GenerateContentStage
 
     stage = GenerateContentStage()
     db = _fake_database_service()
@@ -95,21 +95,21 @@ async def test_no_active_experiment_state_unchanged() -> None:
     # Stub the helper DB reads inside _generate_via_two_pass_atom so
     # they don't go to a real DB.
     with patch(
-        "modules.content.stages.generate_content.GenerateContentStage._read_writer_prompt_override",
+        "poindexter.modules.content.stages.generate_content.GenerateContentStage._read_writer_prompt_override",
         new=AsyncMock(return_value=None),
     ), patch(
-        "modules.content.stages.generate_content.GenerateContentStage._read_context_bundle",
+        "poindexter.modules.content.stages.generate_content.GenerateContentStage._read_context_bundle",
         new=AsyncMock(return_value=None),
     ), patch(
-        "modules.content.atoms.two_pass_writer.run",
+        "poindexter.modules.content.atoms.two_pass_writer.run",
         new=AsyncMock(return_value=fake_atom_result),
     ), patch(
-        "services.experiment_runner.pick_variant",
+        "poindexter.services.experiment_runner.pick_variant",
         new=AsyncMock(return_value=None),
     ), patch(
         # gpu.lock is an async context manager; replace it with a
         # passthrough that does nothing.
-        "services.gpu_scheduler.gpu.lock",
+        "poindexter.services.gpu_scheduler.gpu.lock",
         new=_passthrough_lock,
     ):
         content, model_used, metrics = await stage._generate_via_two_pass_atom(
@@ -139,7 +139,7 @@ async def test_research_context_forwarded_to_writer_atom() -> None:
     never given them — so every ``glad-labs`` post was rejected for
     "completely ignores the provided SOURCES corpus".
     """
-    from modules.content.stages.generate_content import GenerateContentStage
+    from poindexter.modules.content.stages.generate_content import GenerateContentStage
 
     stage = GenerateContentStage()
     db = _fake_database_service()
@@ -157,18 +157,18 @@ async def test_research_context_forwarded_to_writer_atom() -> None:
     research = "Source A: 2026 survey (https://example.com/s) — 60% cite the gap."
 
     with patch(
-        "modules.content.stages.generate_content.GenerateContentStage._read_writer_prompt_override",
+        "poindexter.modules.content.stages.generate_content.GenerateContentStage._read_writer_prompt_override",
         new=AsyncMock(return_value=None),
     ), patch(
-        "modules.content.stages.generate_content.GenerateContentStage._read_context_bundle",
+        "poindexter.modules.content.stages.generate_content.GenerateContentStage._read_context_bundle",
         new=AsyncMock(return_value=None),
     ), patch(
-        "modules.content.atoms.two_pass_writer.run", new=fake_run,
+        "poindexter.modules.content.atoms.two_pass_writer.run", new=fake_run,
     ), patch(
-        "services.experiment_runner.pick_variant",
+        "poindexter.services.experiment_runner.pick_variant",
         new=AsyncMock(return_value=None),
     ), patch(
-        "services.gpu_scheduler.gpu.lock", new=_passthrough_lock,
+        "poindexter.services.gpu_scheduler.gpu.lock", new=_passthrough_lock,
     ):
         await stage._generate_via_two_pass_atom(
             topic="t", style="", tone="", tags=[],
@@ -191,7 +191,7 @@ async def test_active_experiment_writer_model_override_flows_through() -> None:
     threads via ``writer_model_override=...`` kwarg into
     ``two_pass_writer.run``. The metrics dict carries the variant ids
     so capability_outcomes can stamp them."""
-    from modules.content.stages.generate_content import GenerateContentStage
+    from poindexter.modules.content.stages.generate_content import GenerateContentStage
 
     stage = GenerateContentStage()
     db = _fake_database_service()
@@ -220,18 +220,18 @@ async def test_active_experiment_writer_model_override_flows_through() -> None:
         }
 
     with patch(
-        "modules.content.stages.generate_content.GenerateContentStage._read_writer_prompt_override",
+        "poindexter.modules.content.stages.generate_content.GenerateContentStage._read_writer_prompt_override",
         new=AsyncMock(return_value=None),
     ), patch(
-        "modules.content.stages.generate_content.GenerateContentStage._read_context_bundle",
+        "poindexter.modules.content.stages.generate_content.GenerateContentStage._read_context_bundle",
         new=AsyncMock(return_value=None),
     ), patch(
-        "modules.content.atoms.two_pass_writer.run", new=fake_run,
+        "poindexter.modules.content.atoms.two_pass_writer.run", new=fake_run,
     ), patch(
-        "services.experiment_runner.pick_variant",
+        "poindexter.services.experiment_runner.pick_variant",
         new=AsyncMock(return_value=variant),
     ), patch(
-        "services.gpu_scheduler.gpu.lock", new=_passthrough_lock,
+        "poindexter.services.gpu_scheduler.gpu.lock", new=_passthrough_lock,
     ):
         content, model_used, metrics = await stage._generate_via_two_pass_atom(
             topic="t", style="", tone="", tags=[],
@@ -265,7 +265,7 @@ async def test_active_experiment_writer_model_override_flows_through() -> None:
 
 
 async def test_active_experiment_no_overrides_preserves_defaults() -> None:
-    from modules.content.stages.generate_content import GenerateContentStage
+    from poindexter.modules.content.stages.generate_content import GenerateContentStage
 
     stage = GenerateContentStage()
     db = _fake_database_service()
@@ -292,18 +292,18 @@ async def test_active_experiment_no_overrides_preserves_defaults() -> None:
         }
 
     with patch(
-        "modules.content.stages.generate_content.GenerateContentStage._read_writer_prompt_override",
+        "poindexter.modules.content.stages.generate_content.GenerateContentStage._read_writer_prompt_override",
         new=AsyncMock(return_value=None),
     ), patch(
-        "modules.content.stages.generate_content.GenerateContentStage._read_context_bundle",
+        "poindexter.modules.content.stages.generate_content.GenerateContentStage._read_context_bundle",
         new=AsyncMock(return_value=None),
     ), patch(
-        "modules.content.atoms.two_pass_writer.run", new=fake_run,
+        "poindexter.modules.content.atoms.two_pass_writer.run", new=fake_run,
     ), patch(
-        "services.experiment_runner.pick_variant",
+        "poindexter.services.experiment_runner.pick_variant",
         new=AsyncMock(return_value=variant),
     ), patch(
-        "services.gpu_scheduler.gpu.lock", new=_passthrough_lock,
+        "poindexter.services.gpu_scheduler.gpu.lock", new=_passthrough_lock,
     ):
         content, model_used, metrics = await stage._generate_via_two_pass_atom(
             topic="t", style="", tone="", tags=[],
@@ -330,7 +330,7 @@ async def test_variant_id_propagates_to_record_run() -> None:
     """End-to-end at the recorder boundary: when the writer atom
     returns a metrics dict carrying ``variant_id``, ``record_run`` must
     INSERT it into the variant_id column."""
-    from services.capability_outcomes import record_run
+    from poindexter.services.capability_outcomes import record_run
 
     # Reuse the test_capability_outcomes pool stub shape inline.
     executed: list[tuple[str, tuple[Any, ...]]] = []
@@ -415,7 +415,7 @@ async def test_rag_config_shallow_merge_via_hook_helper() -> None:
     sets ``snippet_limit=10`` + ``max_tokens=4000``, the resulting
     state['rag_config'] must be {snippet_limit:10, max_tokens:4000}
     — variant wins on conflict, non-conflicting keys carry through."""
-    from services.experiment_runner import apply_variant_to_state
+    from poindexter.services.experiment_runner import apply_variant_to_state
 
     variant = ExperimentVariant(
         variant_id="00000000-0000-0000-0000-000000000004",
@@ -467,7 +467,7 @@ async def test_prompt_size_metrics_forwarded_to_stage_metrics() -> None:
     """poindexter#868: two_pass_writer.run()'s writer_prompt_* fields (plus
     revision_loops) must land on the metrics dict _generate_via_two_pass_atom
     returns, with revision_loops renamed writer_prompt_revise_calls."""
-    from modules.content.stages.generate_content import GenerateContentStage
+    from poindexter.modules.content.stages.generate_content import GenerateContentStage
 
     stage = GenerateContentStage()
     db = _fake_database_service()
@@ -487,19 +487,19 @@ async def test_prompt_size_metrics_forwarded_to_stage_metrics() -> None:
     }
 
     with patch(
-        "modules.content.stages.generate_content.GenerateContentStage._read_writer_prompt_override",
+        "poindexter.modules.content.stages.generate_content.GenerateContentStage._read_writer_prompt_override",
         new=AsyncMock(return_value=None),
     ), patch(
-        "modules.content.stages.generate_content.GenerateContentStage._read_context_bundle",
+        "poindexter.modules.content.stages.generate_content.GenerateContentStage._read_context_bundle",
         new=AsyncMock(return_value=None),
     ), patch(
-        "modules.content.atoms.two_pass_writer.run",
+        "poindexter.modules.content.atoms.two_pass_writer.run",
         new=AsyncMock(return_value=fake_atom_result),
     ), patch(
-        "services.experiment_runner.pick_variant",
+        "poindexter.services.experiment_runner.pick_variant",
         new=AsyncMock(return_value=None),
     ), patch(
-        "services.gpu_scheduler.gpu.lock",
+        "poindexter.services.gpu_scheduler.gpu.lock",
         new=_passthrough_lock,
     ):
         _content, _model_used, metrics = await stage._generate_via_two_pass_atom(
@@ -524,7 +524,7 @@ async def test_prompt_size_metrics_absent_when_atom_doesnt_return_them() -> None
     older in-flight LangGraph checkpoint from before this deploy), the
     forwarding block must not KeyError — it omits them, exactly like the
     existing prompt_template_key guard already does."""
-    from modules.content.stages.generate_content import GenerateContentStage
+    from poindexter.modules.content.stages.generate_content import GenerateContentStage
 
     stage = GenerateContentStage()
     db = _fake_database_service()
@@ -536,19 +536,19 @@ async def test_prompt_size_metrics_absent_when_atom_doesnt_return_them() -> None
     }
 
     with patch(
-        "modules.content.stages.generate_content.GenerateContentStage._read_writer_prompt_override",
+        "poindexter.modules.content.stages.generate_content.GenerateContentStage._read_writer_prompt_override",
         new=AsyncMock(return_value=None),
     ), patch(
-        "modules.content.stages.generate_content.GenerateContentStage._read_context_bundle",
+        "poindexter.modules.content.stages.generate_content.GenerateContentStage._read_context_bundle",
         new=AsyncMock(return_value=None),
     ), patch(
-        "modules.content.atoms.two_pass_writer.run",
+        "poindexter.modules.content.atoms.two_pass_writer.run",
         new=AsyncMock(return_value=fake_atom_result),
     ), patch(
-        "services.experiment_runner.pick_variant",
+        "poindexter.services.experiment_runner.pick_variant",
         new=AsyncMock(return_value=None),
     ), patch(
-        "services.gpu_scheduler.gpu.lock",
+        "poindexter.services.gpu_scheduler.gpu.lock",
         new=_passthrough_lock,
     ):
         _content, _model_used, metrics = await stage._generate_via_two_pass_atom(

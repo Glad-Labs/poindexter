@@ -22,7 +22,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from services.sync_service import SyncService
+from poindexter.services.sync_service import SyncService
 
 # ---------------------------------------------------------------------------
 # Fixtures
@@ -107,7 +107,7 @@ class TestSyncServiceInit:
         }
         with patch.dict("os.environ", env_patch), patch.dict(
             "os.environ", {"DATABASE_URL": "", "POINDEXTER_MEMORY_DSN": ""},
-        ), patch("brain.bootstrap._read_bootstrap_toml", return_value={}):
+        ), patch("poindexter.brain.bootstrap._read_bootstrap_toml", return_value={}):
             svc = SyncService()
             assert svc.cloud_url == "postgres://env-cloud"
             assert svc.local_url == "postgres://env-local"
@@ -117,7 +117,7 @@ class TestSyncServiceInit:
         env_patch = {"DATABASE_URL": "postgres://env-database-url"}
         with patch.dict("os.environ", env_patch), patch.dict(
             "os.environ", {"CLOUD_DATABASE_URL": ""},
-        ), patch("brain.bootstrap._read_bootstrap_toml", return_value={}):
+        ), patch("poindexter.brain.bootstrap._read_bootstrap_toml", return_value={}):
             svc = SyncService(local_url="postgres://local-explicit")
             assert svc.cloud_url == "postgres://env-database-url"
 
@@ -129,7 +129,7 @@ class TestSyncServiceInit:
             "os.environ",
             {"LOCAL_DATABASE_URL": "postgres://env-loses", "DATABASE_URL": ""},
         ), patch(
-            "brain.bootstrap._read_bootstrap_toml",
+            "poindexter.brain.bootstrap._read_bootstrap_toml",
             return_value={"database_url": "postgres://bootstrap-wins"},
         ):
             svc = SyncService(cloud_url="postgres://cloud-explicit")
@@ -397,7 +397,7 @@ class TestConnect:
         # Each call to create_pool returns a different awaitable result
         create_pool = AsyncMock(side_effect=[cloud_pool_obj, local_pool_obj])
 
-        with patch("services.sync_service.asyncpg.create_pool", create_pool):
+        with patch("poindexter.services.sync_service.asyncpg.create_pool", create_pool):
             await svc.connect()
 
         assert svc._cloud_pool is cloud_pool_obj
@@ -413,7 +413,7 @@ class TestConnect:
         # First call (cloud) raises, second (local) succeeds
         create_pool = AsyncMock(side_effect=[RuntimeError("cloud unreachable"), local_pool_obj])
 
-        with patch("services.sync_service.asyncpg.create_pool", create_pool):
+        with patch("poindexter.services.sync_service.asyncpg.create_pool", create_pool):
             await svc.connect()  # should not raise
 
         assert svc._cloud_pool is None

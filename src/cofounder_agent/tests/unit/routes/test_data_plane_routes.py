@@ -14,14 +14,14 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from middleware.api_token_auth import verify_api_token
+from poindexter.utils.route_utils import get_database_dependency
 from tests.unit.routes.conftest import make_mock_db
-from utils.route_utils import get_database_dependency
 
-_SVC = "services.declarative_config_service"
+_SVC = "poindexter.services.declarative_config_service"
 
 
 def _app(mock_db=None):
-    from routes.data_plane_routes import router
+    from poindexter.routes.data_plane_routes import router
 
     app = FastAPI()
     app.include_router(router)
@@ -88,7 +88,7 @@ class TestDataPlaneRoutes:
 
     def test_upsert_validation_error_returns_400(self):
         app, _ = _app()
-        from services.declarative_config_service import SurfaceValidationError
+        from poindexter.services.declarative_config_service import SurfaceValidationError
 
         with patch(
             f"{_SVC}.upsert_row",
@@ -113,7 +113,7 @@ class TestDataPlaneRoutes:
     def test_every_route_requires_auth(self):
         # Core to #1340: the HTTP mirror must be OAuth-guarded. Assert every
         # route declares the verify_api_token dependency.
-        from routes.data_plane_routes import router
+        from poindexter.routes.data_plane_routes import router
 
         for route in router.routes:
             calls = {d.call for d in route.dependant.dependencies}

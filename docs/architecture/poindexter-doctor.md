@@ -9,7 +9,7 @@ sections below are the v1 design as built.
 
 ## Problem
 
-Detection is dense — ~27 DB-backed probes (`brain/health_probes.py::PROBES`) plus
+Detection is dense — ~27 DB-backed probes (`poindexter/brain/health_probes.py::PROBES`) plus
 the watchdog `Probe` Protocol classes — but the signals are **scattered**: each
 probe writes its own `brain_knowledge` row and pages independently. Nothing
 computes a single health score, nobody notices "5 unrelated probes degraded at
@@ -127,7 +127,7 @@ reads. **No LLM in v1** — the recover/deliver path stays deterministic
 
 ## Files (v1)
 
-- **New** `src/cofounder_agent/services/doctor.py` — `CheckResult`, `DEPENDS_ON`,
+- **New** `src/cofounder_agent/poindexter/services/doctor.py` — `CheckResult`, `DEPENDS_ON`,
   `load_check_results(pool)` (reads `brain_knowledge`), `build_graph()` /
   root-cause suppression, `score()`, `correlate()`, `run_doctor(pool) ->
 DoctorReport`. Pure-ish + unit-testable (feed fake `brain_knowledge` rows).

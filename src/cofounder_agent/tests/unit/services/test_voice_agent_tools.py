@@ -25,7 +25,7 @@ import pytest
 # resolve without the real Pipecat / livekit packages installed.
 # isort: off
 from tests.unit.services import test_voice_agent_service_mode  # noqa: F401
-import services.voice_agent_livekit as voice_agent_livekit  # noqa: E402
+import poindexter.services.voice_agent_livekit as voice_agent_livekit  # noqa: E402
 # isort: on
 
 
@@ -288,7 +288,6 @@ def stub_memory_client(monkeypatch):
     # Also short-circuit _ensure_brain_on_path (it tries to walk the
     # filesystem looking for brain/bootstrap.py and will fail under the
     # test runner's working directory).
-    monkeypatch.setattr(voice_agent_livekit, "_ensure_brain_on_path", lambda: None)
     return holder
 
 
@@ -336,7 +335,7 @@ def stub_pr_env(monkeypatch):
     repos configured" branch.
     """
     # Fake plugins.secrets.get_secret returning a token (or empty string).
-    fake_secrets = types.ModuleType("plugins.secrets")
+    fake_secrets = types.ModuleType("poindexter.plugins.secrets")
 
     async def _get_secret(_conn, key):
         if key == "gh_token":
@@ -344,15 +343,15 @@ def stub_pr_env(monkeypatch):
         return None
 
     fake_secrets.get_secret = _get_secret
-    monkeypatch.setitem(sys.modules, "plugins.secrets", fake_secrets)
+    monkeypatch.setitem(sys.modules, "poindexter.plugins.secrets", fake_secrets)
 
     # Fake brain.bootstrap so resolve_database_url returns a sentinel.
     fake_brain = types.ModuleType("brain")
-    fake_bootstrap = types.ModuleType("brain.bootstrap")
+    fake_bootstrap = types.ModuleType("poindexter.brain.bootstrap")
     fake_bootstrap.resolve_database_url = lambda **_kw: "postgres://stub"
     fake_bootstrap.require_database_url = lambda **_kw: "postgres://stub"
-    monkeypatch.setitem(sys.modules, "brain", fake_brain)
-    monkeypatch.setitem(sys.modules, "brain.bootstrap", fake_bootstrap)
+    monkeypatch.setitem(sys.modules, "poindexter.brain", fake_brain)
+    monkeypatch.setitem(sys.modules, "poindexter.brain.bootstrap", fake_bootstrap)
 
     # ``__captured_headers__`` collects the headers dict passed to each
     # outbound GitHub request so tests can assert the crawler User-Agent on
@@ -391,8 +390,6 @@ def stub_pr_env(monkeypatch):
     fake_asyncpg.create_pool = _create_pool
     monkeypatch.setitem(sys.modules, "asyncpg", fake_asyncpg)
 
-    # Disable the brain-on-path walker (it would try to add a real path).
-    monkeypatch.setattr(voice_agent_livekit, "_ensure_brain_on_path", lambda: None)
 
     # ``responses`` is declared above (with ``__repos__`` slot) so the
     # fake conn and fake httpx share the same mapping.

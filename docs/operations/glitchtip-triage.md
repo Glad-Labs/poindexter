@@ -8,10 +8,10 @@ error tracker: a 364-issue list trains you to ignore the list.
 Noise is suppressed at **two** layers. Reach for the earlier one first — it is
 strictly better to never capture a non-error than to capture and then close it.
 
-| Layer            | Where                                                                                     | Use it for                                              |
-| ---------------- | ----------------------------------------------------------------------------------------- | ------------------------------------------------------- |
-| **Capture-side** | `services/sentry_integration.py::_before_send`                                            | Events that should never have been errors at all        |
-| **Triage-side**  | `brain/glitchtip_triage_probe.py` + `app_settings.glitchtip_triage_auto_resolve_patterns` | Real errors that are known/expected, and stale one-offs |
+| Layer            | Where                                                                                                | Use it for                                              |
+| ---------------- | ---------------------------------------------------------------------------------------------------- | ------------------------------------------------------- |
+| **Capture-side** | `services/sentry_integration.py::_before_send`                                                       | Events that should never have been errors at all        |
+| **Triage-side**  | `poindexter/brain/glitchtip_triage_probe.py` + `app_settings.glitchtip_triage_auto_resolve_patterns` | Real errors that are known/expected, and stale one-offs |
 
 ## Layer 1 — capture-side (`_before_send`)
 
@@ -138,8 +138,8 @@ inside the brain container so they reuse its DSN and secret decryption:
 
 ```bash
 docker exec poindexter-brain-daemon python3 -c "
-import asyncio,sys; sys.path.insert(0,'/app/brain')
-import asyncpg, bootstrap, httpx, glitchtip_triage_probe as p
+import asyncio, asyncpg, httpx
+from poindexter.brain import bootstrap, glitchtip_triage_probe as p
 async def m():
     pool=await asyncpg.create_pool(bootstrap.resolve_database_url())
     tok=await p._read_secret(pool,p.TOKEN_SETTING_KEY)
@@ -180,8 +180,8 @@ Other traps worth knowing:
 
 ## Related
 
-- [`brain/glitchtip_triage_probe.py`](../../brain/glitchtip_triage_probe.py) — the probe
-- [`services/sentry_integration.py`](../../src/cofounder_agent/services/sentry_integration.py) — capture-side filter
+- [`poindexter/brain/glitchtip_triage_probe.py`](../../src/cofounder_agent/poindexter/brain/glitchtip_triage_probe.py) — the probe
+- [`services/sentry_integration.py`](../../src/cofounder_agent/poindexter/services/sentry_integration.py) — capture-side filter
 - [Findings dashboard](http://localhost:3000/d/findings) — the _other_ signal
   path; a condition worth an operator's attention should be a
   [finding](../architecture/anti-hallucination.md), not just a captured

@@ -19,13 +19,12 @@ import subprocess
 import sys
 from pathlib import Path
 
-# Make `services.*` (and brain.bootstrap for the audit_log write) importable
+# Make `poindexter.*` (incl. brain.bootstrap for the audit_log write) importable
 # when run as a bare script.
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(_REPO_ROOT / "src" / "cofounder_agent"))
-sys.path.insert(0, str(_REPO_ROOT))
 
-from services.triage.sweep import find_gaps  # noqa: E402
+from poindexter.services.triage.sweep import find_gaps  # noqa: E402
 
 # Issues are content-routed to BOTH repos (OSS -> poindexter, business/internal
 # -> glad-labs-stack), and a label is an issue-write, so the sweep applies the
@@ -60,7 +59,7 @@ async def _record(applied: list[dict]) -> None:
         return
     try:
         import asyncpg  # local import: only needed when actually writing
-        from brain.bootstrap import resolve_database_url
+        from poindexter.brain.bootstrap import resolve_database_url
     except Exception as exc:  # pragma: no cover
         print(f"[sweep] audit_log skipped (deps unavailable): {exc}", file=sys.stderr)
         return

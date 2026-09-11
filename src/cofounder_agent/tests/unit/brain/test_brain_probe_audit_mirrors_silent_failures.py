@@ -44,11 +44,9 @@ _REPO_ROOT = next(
     p for p in Path(__file__).resolve().parents
     if (p / "pyproject.toml").exists() and (p / "src").exists()
 )
-_BRAIN_DIR = _REPO_ROOT / "brain"
+_BRAIN_DIR = _REPO_ROOT / "src" / "cofounder_agent" / "poindexter" / "brain"
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
-if str(_BRAIN_DIR) not in sys.path:
-    sys.path.insert(0, str(_BRAIN_DIR))
 
 # (module, audit-helper attribute) — restore_test_probe named its helper
 # without the _event suffix.
@@ -67,7 +65,7 @@ _AUDIT_HELPERS = [
 async def test_audit_mirror_write_failure_is_visible(mod_name, helper_name, caplog):
     """A failed audit_log write must WARN — for these five probes the audit
     row is the only record of an audit-only event."""
-    mod = importlib.import_module(f"brain.{mod_name}")
+    mod = importlib.import_module(f"poindexter.brain.{mod_name}")
     helper = getattr(mod, helper_name)
 
     pool = MagicMock()
@@ -92,7 +90,7 @@ async def test_audit_mirror_write_failure_is_visible(mod_name, helper_name, capl
 def test_malformed_max_count_gate_is_visible(caplog):
     """A malformed ``max_count`` skips the gate and lets the rule match anyway
     (fail-open, on an auto-resolve path). Behaviour is preserved; it must warn."""
-    gtp = importlib.import_module("brain.glitchtip_triage_probe")
+    gtp = importlib.import_module("poindexter.brain.glitchtip_triage_probe")
 
     rule = {
         "max_count": "not-a-number",  # operator typo

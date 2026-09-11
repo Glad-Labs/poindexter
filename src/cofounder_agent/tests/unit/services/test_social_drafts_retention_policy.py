@@ -38,17 +38,17 @@ pytestmark = pytest.mark.unit
 
 _SEEDS = (
     Path(__file__).resolve().parents[3]
-    / "services" / "migrations" / "0000_baseline.seeds.sql"
+    / "poindexter" / "services" / "migrations" / "0000_baseline.seeds.sql"
 )
 _SERVICE = (
-    Path(__file__).resolve().parents[3] / "services" / "social_drafts.py"
+    Path(__file__).resolve().parents[3] / "poindexter" / "services" / "social_drafts.py"
 )
 
 # Statuses that are NEVER safe to prune, because a surviving row of this status
 # is what suppresses regeneration of its (task, platform, subreddit) key. Read
 # from the service so the two can't drift: a status added to the live-key set
 # is automatically covered by the prune-safety test below.
-from services.social_drafts import _KEY_HELD_STATUSES as _KEY_HOLDING_STATUSES
+from poindexter.services.social_drafts import _KEY_HELD_STATUSES as _KEY_HOLDING_STATUSES
 
 
 def _policy_line() -> str:

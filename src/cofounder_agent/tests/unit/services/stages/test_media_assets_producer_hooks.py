@@ -20,7 +20,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from modules.content.stages.source_featured_image import (
+from poindexter.modules.content.stages.source_featured_image import (
     GeneratedImage,
     SourceFeaturedImageStage,
 )
@@ -70,14 +70,14 @@ class TestSourceFeaturedImageRecordsAsset:
         }
         recorder = AsyncMock(return_value="asset-row-1")
         with patch(
-            "modules.content.stages.source_featured_image._try_image_gen_featured",
+            "poindexter.modules.content.stages.source_featured_image._try_image_gen_featured",
             AsyncMock(return_value=GeneratedImage(
                 url="https://r2.example/featured.png",
                 photographer="AI Generated (image-gen)",
                 source="image_gen_local",
             )),
         ), patch(
-            "services.media_asset_recorder.record_media_asset",
+            "poindexter.services.media_asset_recorder.record_media_asset",
             recorder,
         ):
             result = await SourceFeaturedImageStage().execute(ctx, {})
@@ -121,10 +121,10 @@ class TestSourceFeaturedImageRecordsAsset:
         # image-gen is now always attempted (2026-05-27 gate change in source_featured_image.py);
         # force the image-gen path to miss so the Pexels fallback runs.
         with patch(
-            "modules.content.stages.source_featured_image._try_image_gen_featured",
+            "poindexter.modules.content.stages.source_featured_image._try_image_gen_featured",
             AsyncMock(return_value=None),
         ), patch(
-            "services.media_asset_recorder.record_media_asset",
+            "poindexter.services.media_asset_recorder.record_media_asset",
             recorder,
         ):
             result = await SourceFeaturedImageStage().execute(ctx, {})
@@ -158,10 +158,10 @@ class TestSourceFeaturedImageRecordsAsset:
         # image-gen is now always attempted (2026-05-27 gate change in source_featured_image.py);
         # force the image-gen path to miss so search_featured_image is reached.
         with patch(
-            "modules.content.stages.source_featured_image._try_image_gen_featured",
+            "poindexter.modules.content.stages.source_featured_image._try_image_gen_featured",
             AsyncMock(return_value=None),
         ), patch(
-            "services.media_asset_recorder.record_media_asset",
+            "poindexter.services.media_asset_recorder.record_media_asset",
             recorder,
         ):
             await SourceFeaturedImageStage().execute(ctx, {})
@@ -215,10 +215,10 @@ class TestFeaturedImageDataContextUpdates:
             },
         )
         with patch(
-            "modules.content.stages.source_featured_image._try_image_gen_featured",
+            "poindexter.modules.content.stages.source_featured_image._try_image_gen_featured",
             AsyncMock(return_value=gen_img),
         ), patch(
-            "services.media_asset_recorder.record_media_asset",
+            "poindexter.services.media_asset_recorder.record_media_asset",
             AsyncMock(return_value="asset-row"),
         ):
             result = await SourceFeaturedImageStage().execute(ctx, {})
@@ -272,10 +272,10 @@ class TestFeaturedImageDataContextUpdates:
         )
         recorder = AsyncMock(return_value="row")
         with patch(
-            "modules.content.stages.source_featured_image._try_image_gen_featured",
+            "poindexter.modules.content.stages.source_featured_image._try_image_gen_featured",
             AsyncMock(return_value=gen_img),
         ), patch(
-            "services.media_asset_recorder.record_media_asset",
+            "poindexter.services.media_asset_recorder.record_media_asset",
             recorder,
         ):
             await SourceFeaturedImageStage().execute(ctx, {})
@@ -314,10 +314,10 @@ class TestFeaturedImageDataContextUpdates:
         # image-gen is now always attempted (2026-05-27 gate change in source_featured_image.py);
         # force the image-gen path to miss so the Pexels branch populates featured_image_data.
         with patch(
-            "modules.content.stages.source_featured_image._try_image_gen_featured",
+            "poindexter.modules.content.stages.source_featured_image._try_image_gen_featured",
             AsyncMock(return_value=None),
         ), patch(
-            "services.media_asset_recorder.record_media_asset",
+            "poindexter.services.media_asset_recorder.record_media_asset",
             AsyncMock(return_value="row"),
         ):
             result = await SourceFeaturedImageStage().execute(ctx, {})

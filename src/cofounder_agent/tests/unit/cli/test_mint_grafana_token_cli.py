@@ -167,9 +167,9 @@ class TestMintGrafanaHappyPath:
         ), patch.object(
             auth_mod, "_pool", side_effect=_fake_pool_factory,
         ), patch(
-            "plugins.secrets.get_secret", new=AsyncMock(side_effect=_get_secret),
+            "poindexter.plugins.secrets.get_secret", new=AsyncMock(side_effect=_get_secret),
         ), patch(
-            "services.auth.oauth_issuer.issue_token",
+            "poindexter.services.auth.oauth_issuer.issue_token",
             return_value=(
                 "fake.jwt.token",
                 _make_fake_claims(
@@ -219,9 +219,9 @@ class TestMintGrafanaHappyPath:
         ), patch.object(
             auth_mod, "_pool", side_effect=_fake_pool_factory,
         ), patch(
-            "plugins.secrets.get_secret", new=AsyncMock(side_effect=_get_secret),
+            "poindexter.plugins.secrets.get_secret", new=AsyncMock(side_effect=_get_secret),
         ), patch(
-            "services.auth.oauth_issuer.issue_token",
+            "poindexter.services.auth.oauth_issuer.issue_token",
             return_value=(
                 "rotated.jwt.token",
                 _make_fake_claims(
@@ -341,13 +341,13 @@ class TestMintGrafanaPersist:
         ), patch.object(
             auth_mod, "_pool", side_effect=_fake_pool_factory,
         ), patch(
-            "plugins.secrets.get_secret",
+            "poindexter.plugins.secrets.get_secret",
             new=AsyncMock(side_effect=_get_secret),
         ), patch(
-            "plugins.secrets.set_secret",
+            "poindexter.plugins.secrets.set_secret",
             new=AsyncMock(side_effect=_capture_set_secret),
         ), patch(
-            "services.auth.oauth_issuer.issue_token",
+            "poindexter.services.auth.oauth_issuer.issue_token",
             return_value=(
                 "persist.jwt.token",
                 _make_fake_claims(
@@ -404,12 +404,12 @@ class TestMintGrafanaPersist:
         ), patch.object(
             auth_mod, "_pool", side_effect=_fake_pool_factory,
         ), patch(
-            "plugins.secrets.get_secret",
+            "poindexter.plugins.secrets.get_secret",
             new=AsyncMock(side_effect=_get_secret),
         ), patch(
-            "plugins.secrets.set_secret", new=set_secret_mock,
+            "poindexter.plugins.secrets.set_secret", new=set_secret_mock,
         ), patch(
-            "services.auth.oauth_issuer.issue_token",
+            "poindexter.services.auth.oauth_issuer.issue_token",
             return_value=(
                 "nopersist.jwt.token",
                 _make_fake_claims(

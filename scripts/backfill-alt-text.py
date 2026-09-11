@@ -45,7 +45,7 @@ _SERVICES_PARENT = _REPO_ROOT / "src" / "cofounder_agent"
 if str(_SERVICES_PARENT) not in sys.path:
     sys.path.insert(0, str(_SERVICES_PARENT))
 
-from services.alt_text import (  # noqa: E402  (sys.path munge above)
+from poindexter.services.alt_text import (  # noqa: E402  (sys.path munge above)
     strip_tokens_from_img_tags,
 )
 
@@ -64,9 +64,8 @@ def _resolve_db_url(cli_value: str | None) -> str:
     # bootstrap.toml is canonical (#198) — resolve from it so the port tracks the
     # deploy; force IPv4 because Windows resolves ``localhost`` to ``::1`` first
     # and Docker Desktop's IPv6 port-proxy drops connections. (#1796)
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     try:
-        from brain.bootstrap import resolve_database_url  # type: ignore
+        from poindexter.brain.bootstrap import resolve_database_url  # type: ignore
 
         dsn = resolve_database_url()
     except Exception as exc:  # bootstrap is best-effort on the host
@@ -208,7 +207,7 @@ def _verify_alts_clean(samples: Iterable[str]) -> None:
     Not used in the main flow; kept here so operators can extend the
     script if they want to audit the DB after running.
     """
-    from services.alt_text import assert_alt_text_clean
+    from poindexter.services.alt_text import assert_alt_text_clean
 
     for alt in samples:
         try:

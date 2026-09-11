@@ -1,6 +1,6 @@
 # Internal Link Coherence
 
-**File:** `src/cofounder_agent/modules/content/internal_link_coherence.py`
+**File:** `src/cofounder_agent/poindexter/modules/content/internal_link_coherence.py`
 **Tested by:** `src/cofounder_agent/tests/unit/services/test_internal_link_coherence.py`
 **Last reviewed:** 2026-04-30
 
@@ -175,7 +175,7 @@ filter failed"` via `logger.exception` — the candidate list falls
 - **Audit a specific candidate:** construct one and run it through
   the filter directly:
   ```python
-  from modules.content.internal_link_coherence import (
+  from poindexter.modules.content.internal_link_coherence import (
       InternalLinkCoherenceFilter, LinkCandidate
   )
   cand = LinkCandidate(slug="foo", title="Foo")

@@ -18,7 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from lib_scan_floor import require_dir, require_scanned  # noqa: E402
 
 ROOT = Path(__file__).parents[2] / "src" / "cofounder_agent"
-CONTENT_DIR = ROOT / "modules" / "content"
+CONTENT_DIR = ROOT / "poindexter" / "modules" / "content"
 
 # modules/content/ arrived as a physical code move and could move again; a
 # vanished CONTENT_DIR used to rglob to nothing and print "clean (0 files
@@ -42,7 +42,9 @@ for py_file in sorted(CONTENT_DIR.rglob("*.py")):
     for node in ast.walk(tree):
         if isinstance(node, (ast.Import, ast.ImportFrom)):
             if isinstance(node, ast.ImportFrom) and node.module:
-                module = node.module
+                # poindexter#1046 step 3: imports spell `poindexter.services.x`; the banned
+                # list stays keyed on the module, whichever spelling reached it.
+                module = node.module.removeprefix("poindexter.")
                 for banned_mod, hint in BANNED:
                     if module == banned_mod or module.startswith(banned_mod + "."):
                         # Check if any of the names imported are the banned ones

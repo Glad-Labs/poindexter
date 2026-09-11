@@ -87,7 +87,7 @@ async def _resolve_livekit_creds_db_first() -> tuple[str, str, str]:
     import os
 
     _ensure_services_on_path()
-    from services.voice_pipecat import (  # noqa: PLC0415 -- path set above
+    from poindexter.services.voice_pipecat import (  # noqa: PLC0415 -- path set above
         resolve_livekit_creds,
         resolve_livekit_creds_async,
     )
@@ -102,7 +102,7 @@ async def _resolve_livekit_creds_db_first() -> tuple[str, str, str]:
             raise RuntimeError("no DATABASE_URL (env or bootstrap.toml)")
 
         import asyncpg
-        from services.site_config import SiteConfig
+        from poindexter.services.site_config import SiteConfig
 
         pool = await asyncpg.create_pool(dsn, min_size=1, max_size=1)
         try:
@@ -125,29 +125,30 @@ async def _resolve_livekit_creds_db_first() -> tuple[str, str, str]:
 # this MCP server's directory.
 #
 # The MCP server gets started by ``uv run --directory mcp-server-voice``,
-# so ``import services.voice_pipecat`` won't resolve until we add the
-# repo root to ``sys.path``. Mirrors the exact technique
-# ``services/voice_agent_livekit.py::_ensure_brain_on_path`` uses.
+# so ``poindexter.services.voice_pipecat`` won't resolve until we add
+# ``src/cofounder_agent`` to ``sys.path``. Mirrors the exact technique
+# the backend's retired ``_ensure_brain_on_path`` helpers used (poindexter#1046).
 # ---------------------------------------------------------------------------
 
 
 def _ensure_services_on_path() -> None:
-    """Walk parents until ``src/cofounder_agent/services/voice_pipecat.py``
+    """Walk parents until ``src/cofounder_agent/poindexter/services/voice_pipecat.py``
     appears, then prepend that ``src/cofounder_agent`` directory to
     ``sys.path``. Idempotent and side-effect-free past the first call.
     """
     here = Path(__file__).resolve()
     candidates = [here.parent, *here.parents]
     for parent in candidates:
-        target = parent / "src" / "cofounder_agent" / "services" / "voice_pipecat.py"
+        target = parent / "src" / "cofounder_agent" / "poindexter" / "services" / "voice_pipecat.py"
         if target.is_file():
             services_root = parent / "src" / "cofounder_agent"
             p = str(services_root)
             if p not in sys.path:
                 sys.path.insert(0, p)
             return
-        # In Docker the layout is /app/services/voice_pipecat.py.
-        flat = parent / "services" / "voice_pipecat.py"
+        # In Docker the layout is /app/poindexter/services/voice_pipecat.py
+        # (poindexter#1046); /app is the sys.path root the package resolves from.
+        flat = parent / "poindexter" / "services" / "voice_pipecat.py"
         if flat.is_file():
             p = str(parent)
             if p not in sys.path:
@@ -265,7 +266,7 @@ class PipecatAudioMediaPlane(AudioMediaPlane):
             SpeechTimeoutUserTurnStopStrategy,
         )
         from pipecat.turns.user_turn_strategies import UserTurnStrategies
-        from services.voice_pipecat import (
+        from poindexter.services.voice_pipecat import (
             build_kokoro_tts,
             build_livekit_bridge_transport,
             build_whisper_stt,
