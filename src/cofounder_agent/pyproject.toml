@@ -1,6 +1,6 @@
 [project]
 name = "poindexter"
-version = "0.136.0"
+version = "0.136.1"
 description = "Poindexter — the open-source AI content pipeline: CLI, services, plugins and the brain watchdog, as one package. Built by Glad Labs LLC."
 authors = [{ name = "Glad Labs LLC", email = "hello@gladlabs.io" }]
 # SPDX license — Apache-2.0, matching LICENSE / src/LICENSE.md (poindexter#645).
@@ -176,7 +176,7 @@ pyroscope-io = { version = "^1.0.12", optional = true, markers = "sys_platform !
 # and pipeline_templates/__init__.py all import it directly. It was riding in
 # transitively via langgraph; declaring it lets us own the floor (poindexter#739).
 langchain-core = ">=1.5.1,<2.0"
-langgraph = ">=1.2.9,<2.0"
+langgraph = ">=1.2.11,<2.0"
 # Explicit floor — langgraph 1.x's resolver allows <5.0.0 but Poetry
 # prefers the older 3.x without prodding. <4.0 has a BaseCache RCE
 # (Deserialization of Untrusted Data, GHSA-via-#17). Pin to 4.x+.
@@ -643,7 +643,8 @@ filterwarnings = [
 ]
 
 [tool.coverage.run]
-source = ["cofounder_agent"]
+# The importable packages (poindexter#1046): the old `cofounder_agent` name measured nothing.
+source = ["poindexter", "main", "middleware"]
 omit = [
     "*/tests/*",
     "*/migrations/*",
