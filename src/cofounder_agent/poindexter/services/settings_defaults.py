@@ -2312,7 +2312,20 @@ DEFAULTS: dict[str, str] = {
     # Leave empty to keep "text, words, letters, watermark, face, person, ..."
     # (Ignored by guidance-distilled models like z_image_turbo, which run at
     # CFG 0 and take no negative prompt.)
-    'image_negative_prompt': 'text, words, letters, numbers, watermark, signature, logo, face, person, human, hands, fingers, blurry, low quality, distorted, deformed',
+    # Human terms (face, person, human, hands, fingers) moved out of this base
+    # on 2026-09-14: services/media_subject_policy.py appends them only when the
+    # niche's ``media_human_subjects`` is ``none``.
+    'image_negative_prompt': 'text, words, letters, numbers, watermark, signature, logo, blurry, low quality, distorted, deformed',
+    # ----- Media subject / style policy (services/media_subject_policy.py, 2026-09-14) -----
+    # Whether AI media may show people and whether it may be photoreal, resolved
+    # niche-first: ``niche.<slug>.media.human_subjects`` / ``.style_policy``
+    # override these. Values: allow | stylized_only | none; stylized | any.
+    # The blanket no-people rule was written for models that melted faces and
+    # hands; the current models do not, so people are allowed by default and a
+    # niche can opt back out.
+    'media_human_subjects': 'allow',
+    'media_style_policy': 'stylized',
+    'media_negative_prompt_human_terms': 'face, person, human, hands, fingers',
     # Style suffix appended to every image-gen prompt — niche brand voice.
     # Examples: "cyberpunk, neon accents" (tech), "natural light, botanical" (gardening)
     'image_base_style_prompt': '',
@@ -4251,6 +4264,25 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     # catching genuine sustained outages (#1301).
     'mcp_http_probe_min_consecutive_failures': '3',
 
+    # ----- Deploy health gate (scripts/linux/deploy_health_gate.py, 2026-09-13) -----
+    # After the deploy sync rebuilds an image it waits for the recreated
+    # container to be healthy and rolls back onto the previous image when it
+    # comes up restarting/exited/unhealthy (chatterbox: 507 restarts behind a
+    # "deployed" log line). Seconds to wait; how long a no-healthcheck service
+    # must stay running; whether to roll back or only page.
+    'deploy_health_gate_seconds': '300',
+    'deploy_health_gate_settle_seconds': '30',
+    'deploy_rollback_on_unhealthy': 'true',
+    # ----- Container restart-loop watch (poindexter/brain/container_restart_loop_probe.py) -----
+    # A poindexter-* container whose RestartCount grows by >= threshold within
+    # one brain cycle (~5 min), or sits `restarting` past it, pages critical
+    # with its last log lines. 2026-09-13: chatterbox looped 507 times in 8 h
+    # and only a downstream probe noticed.
+    'container_restart_loop_probe_enabled': 'true',
+    'container_restart_loop_threshold': '3',
+    # Reminder cadence while the loop continues; 0 = page once per episode.
+    'container_restart_loop_reminder_hours': '1',
+
     # ----- Outlet guard (poindexter/brain/outlet_guard_probe.py, 2026-09-06) -----
     # The Shelly plug that meters the PC's wall power (bootstrap
     # `shelly_psu_url` → SHELLY_PSU_URL) opened its relay with mains present;
@@ -5425,6 +5457,9 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'image_gen_server_url': {'value_type': 'url'},
     'image_model': {'value_type': 'model'},
     'image_negative_prompt': {'value_type': 'string'},
+    'media_human_subjects': {'owner': 'media_policy', 'value_type': 'string'},
+    'media_style_policy': {'owner': 'media_policy', 'value_type': 'string'},
+    'media_negative_prompt_human_terms': {'owner': 'media_policy', 'value_type': 'string'},
     'image_fanout_enabled': {'value_type': 'boolean'},
     'image_fanout_candidates': {'value_type': 'string'},
     'image_fanout_priority': {'value_type': 'string'},
@@ -5496,6 +5531,12 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'max_log_backup_count': {'value_type': 'integer'},
     'max_log_size_mb': {'value_type': 'integer'},
     'mcp_http_probe_min_consecutive_failures': {'owner': 'mcp_http_probe', 'value_type': 'integer'},
+    'deploy_health_gate_seconds': {'owner': 'deploy_sync', 'value_type': 'integer'},
+    'deploy_health_gate_settle_seconds': {'owner': 'deploy_sync', 'value_type': 'integer'},
+    'deploy_rollback_on_unhealthy': {'owner': 'deploy_sync', 'value_type': 'boolean'},
+    'container_restart_loop_probe_enabled': {'owner': 'container_restart_loop_probe', 'value_type': 'boolean'},
+    'container_restart_loop_reminder_hours': {'owner': 'container_restart_loop_probe', 'value_type': 'integer'},
+    'container_restart_loop_threshold': {'owner': 'container_restart_loop_probe', 'value_type': 'integer'},
     'outlet_guard_enabled': {'owner': 'outlet_guard_probe', 'value_type': 'boolean'},
     'outlet_guard_min_line_voltage_volts': {'owner': 'outlet_guard_probe', 'value_type': 'float'},
     'outlet_guard_require_ups_on_battery': {'owner': 'outlet_guard_probe', 'value_type': 'boolean'},

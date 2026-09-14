@@ -307,6 +307,7 @@ _PREFIX_RULES_RAW: list[tuple[str, str]] = [
     ("self_heal", "self_healing"),
     ("mcp_http_probe", "self_healing"),
     ("outlet_guard", "self_healing"),
+    ("container_restart_loop", "self_healing"),
     ("notification", "self_healing"),
     ("anticipation", "self_healing"),
     # plugins
@@ -343,6 +344,8 @@ _PREFIX_RULES_RAW: list[tuple[str, str]] = [
     # Deploy-path dead-man's switch (#977) and the retention correctness
     # probe (#933) — both are infra health, not content or pipeline config.
     ("deploy_sync", "infrastructure"),
+    ("deploy_health_gate", "infrastructure"),
+    ("deploy_rollback", "infrastructure"),
     ("retention_backlog", "infrastructure"),
     ("migration", "infrastructure"),
     ("clock", "infrastructure"),

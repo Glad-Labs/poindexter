@@ -1,6 +1,6 @@
 [project]
 name = "poindexter"
-version = "0.136.1"
+version = "0.137.0"
 description = "Poindexter — the open-source AI content pipeline: CLI, services, plugins and the brain watchdog, as one package. Built by Glad Labs LLC."
 authors = [{ name = "Glad Labs LLC", email = "hello@gladlabs.io" }]
 # SPDX license — Apache-2.0, matching LICENSE / src/LICENSE.md (poindexter#645).
@@ -72,7 +72,7 @@ aiolimiter = "^1.2"
 # pandas, numpy removed — never imported in production code.
 
 # Logging & Monitoring
-setuptools = "<84"  # Pin to avoid pkg_resources deprecation (see: setuptools#3932)
+setuptools = ">=84"  # 84 dropped pkg_resources entirely; every remaining importer in our tree (litellm, pytz, sentry_sdk, pytest) guards it behind importlib.resources
 # sentry-sdk re-added 2026-04-21 — GlitchTip DSN now configured in
 # app_settings.sentry_dsn, error tracking is active for the cofounder-agent
 # project. [fastapi] extra wires the ASGI + Starlette middleware.
@@ -109,7 +109,7 @@ python-multipart = ">=0.0.31"
 # in this lock. <2.12 bounds the pin so a re-lock can't silently jump to
 # a new CUDA-major torch (the 2.12/CUDA-13 split that bit #1891). See
 # docs/superpowers/specs/2026-06-23-worker-cpu-torch-design.md.
-torch = { version = ">=2.13.0,<2.14", source = "pytorch-cpu", optional = true }
+torch = { version = ">=2.14.0,<2.15", source = "pytorch-cpu", optional = true }
 # Floor at 5.3.0 closes CVE-2026-4372 (HIGH) + CVE-2026-1839 (RCE via
 # malicious checkpoint / Text2Text pipeline). The 5.x line requires the
 # sentence-transformers >=5.6 bump below (3.x hard-caps transformers <5).
@@ -167,7 +167,7 @@ prometheus-client = "^0.26.0"
 # sys_platform marker: pyroscope-io ships no Windows wheels (closes #224)
 # — required for Matt's Windows host `poetry install --extras profiling`
 # to skip cleanly instead of falling through to a Rust source build.
-pyroscope-io = { version = "^1.0.12", optional = true, markers = "sys_platform != 'win32'" }
+pyroscope-io = { version = "^1.2.3", optional = true, markers = "sys_platform != 'win32'" }
 # Bumped past 1.0.10 to clear GHSA — checkpoint loading had unsafe
 # msgpack deserialization in <1.0.10. langgraph 1.x is API-compatible
 # with the StateGraph + END + MemorySaver surface used in
@@ -264,7 +264,7 @@ ragas = { version = ">=0.2,<0.5", optional = true }
 langchain-community = { version = ">=0.4,<0.4.2", optional = true }
 langchain-ollama = { version = "^1.1.0", optional = true }
 llama-index-core = { version = "^0.14.24", optional = true }
-llama-index-embeddings-ollama = { version = "^0.9.0", optional = true }
+llama-index-embeddings-ollama = { version = "^0.10.0", optional = true }
 # Cross-encoder reranker for the LlamaIndex rag_engine Phase C wrapper
 # (services/rag_engine.py::_build_rerank_retriever_class). The warmup
 # task in main.py's lifespan imports CrossEncoder when
@@ -311,9 +311,9 @@ prefect = { version = ">=3.7.7,<3.8.0", optional = true }
 # in units (10,000/day default), NOT dollars. videos.insert is ~1,600
 # units, so a single channel can ship ~6 uploads/day without paying
 # anything. This is NOT a `feedback_no_paid_apis` violation.
-google-auth = { version = "^2.56.3", optional = true }
+google-auth = { version = "^2.58.0", optional = true }
 google-auth-oauthlib = { version = "^1.2.1", optional = true }
-google-api-python-client = { version = "^2.198.0", optional = true }
+google-api-python-client = { version = "^2.200.0", optional = true }
 # pyasn1 is a transitive dep of google-auth but only needed for the YouTube
 # upload path — moved from unconditional main group to the youtube extra
 # so prod images without --extras youtube don't carry the extra wheel.
@@ -363,12 +363,12 @@ hypothesis = "^6.165"  # property-based tests for the deterministic quality scor
 
 # Code Quality — ruff is the single linter+formatter (supersedes black + isort
 # + pylint; the `I` rule replaces isort, `ruff format` replaces black).
-ruff = "^0.16.6"
+ruff = "^0.16.7"
 mypy = ">=2.3.0,<3"
 bandit = "^1.7"
 
 # Pre-commit
-pre-commit = ">=4.6.1,<5"
+pre-commit = ">=4.6.2,<5"
 
 # Development Tools
 ipython = "^9.16"

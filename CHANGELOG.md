@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+## [0.137.0](https://github.com/Glad-Labs/poindexter/compare/v0.136.1...v0.137.0) (2026-09-13)
+
+
+### Features
+
+* **mcp-http:** report connector errors to GlitchTip ([#3719](https://github.com/Glad-Labs/poindexter/issues/3719))
+* **starter:** Next 16 + React 19, and fix the post-list contract ([#3689](https://github.com/Glad-Labs/poindexter/issues/3689))
+
+
+### Bug Fixes
+
+* **brain,audit:** persist the triage probe's alerted set; retry audit writes before declaring a finding lost ([#3720](https://github.com/Glad-Labs/poindexter/issues/3720))
+* **brain:** name the stage that hung when the cycle watchdog fires ([#3723](https://github.com/Glad-Labs/poindexter/issues/3723))
+* **brain:** read probe ownership from the DB, and stop the seeder hiding why it never got there ([#3705](https://github.com/Glad-Labs/poindexter/issues/3705))
+* **brain:** stop the operator-URL probe paging on URLs another probe owns ([#3673](https://github.com/Glad-Labs/poindexter/issues/3673))
+* **mcp-http:** put the worker tree on sys.path before importing the bootstrap reader ([#3671](https://github.com/Glad-Labs/poindexter/issues/3671))
+* **ops:** doc-sync must match path references at a token boundary ([#3687](https://github.com/Glad-Labs/poindexter/issues/3687))
+* **sentry:** group structured log lines by event, drop shutdown noise, name and version every process ([#3721](https://github.com/Glad-Labs/poindexter/issues/3721))
+* **topics:** a Google suggest 5xx is a skipped probe, not an exception ([#3722](https://github.com/Glad-Labs/poindexter/issues/3722))
+
 ## [0.136.1](https://github.com/Glad-Labs/poindexter/compare/v0.136.0...v0.136.1) (2026-09-12)
 
 
