@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+## [0.138.0](https://github.com/Glad-Labs/poindexter/compare/v0.137.0...v0.138.0) (2026-09-14)
+
+
+### Features
+
+* **brain:** page on any container restart loop, with the crashing traceback attached ([#3744](https://github.com/Glad-Labs/poindexter/issues/3744))
+* **deploy:** health-gate every rebuilt service and roll back to the previous image when it fails ([#3746](https://github.com/Glad-Labs/poindexter/issues/3746))
+* **media:** brand subject/style rules become a per-niche policy; people allowed by default ([#3758](https://github.com/Glad-Labs/poindexter/issues/3758))
+* **ops:** auto-merge green production minors, holding only what the suite cannot see ([#3735](https://github.com/Glad-Labs/poindexter/issues/3735))
+
+
+### Bug Fixes
+
+* **affiliate:** never match a keyword inside an identifier ([#3747](https://github.com/Glad-Labs/poindexter/issues/3747))
+* **brain:** keep paging while the MCP connector stays down; alert on restart loops ([#3731](https://github.com/Glad-Labs/poindexter/issues/3731))
+* **retention:** anchor the ttl_prune backlog count at the policy's last run ([#3742](https://github.com/Glad-Labs/poindexter/issues/3742))
+* **topics:** score the per-goal breakdown shape instead of degrading every candidate ([#3743](https://github.com/Glad-Labs/poindexter/issues/3743))
+* **tts:** copy _voice_paths.py into the chatterbox image — the sidecar has been crash-looping since [#3730](https://github.com/Glad-Labs/poindexter/issues/3730) ([#3741](https://github.com/Glad-Labs/poindexter/issues/3741))
+
 ## [0.137.0](https://github.com/Glad-Labs/poindexter/compare/v0.136.1...v0.137.0) (2026-09-13)
 
 

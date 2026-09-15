@@ -22,7 +22,8 @@ to the LLM and HTTP reviewers.
 `qa.deepeval` → `qa.ragas` → `qa.vision` →
 `qa.topic_delivery` → `qa.citations` → `qa.unlinked_attribution` →
 `qa.consistency` → `qa.self_consistency` → `qa.content_originality` →
-`qa.title_coherence` → `qa.self_claim` → `qa.web_factcheck` → `qa.aggregate`.
+`qa.title_coherence` → `qa.self_claim` → `qa.freshness` → `qa.web_factcheck` →
+`qa.aggregate`.
 Each rail atom delegates to the matching `MultiModelQA` rail methods (the
 `_review_with_cloud_model` critic plus the per-rail DeepEval, Ragas, vision,
 topic-delivery, citation, consistency, self-consistency, and web-factcheck
@@ -72,19 +73,28 @@ OWN system (product-name markers from `qa_self_claim_product_names` +
 `site_name`, or first-person-plural system prose — the precision gate that
 keeps another product's version numbers out of scope), it verifies the
 claims the truth-oriented rails structurally cannot: the corpus for these is
-the repo and the live database, not the research bundle. Four layers:
+the repo, the live database and the host, not the research bundle. Six layers:
 version strings claimed for our release vs the running `pyproject.toml`
 version; quality-score claims ("a Q of 85") vs the real `pipeline_tasks`
 distribution (±1); backticked settings-shaped keys vs `app_settings`;
-package-relative file paths vs the tree on disk. Three fabricated/stale
-self-claims reached `awaiting_approval` at Q94–95 on 2026-08-09 — the
-deterministic layers catch two of the three outright (invented scores, a
-stale version); the invented-mechanism class needs the grounded-LLM
-treatment and is deliberately deferred. A draft with no falsifiable
-self-claims appends no review at all (dev-diary prose must not fire, and a
-vacuous 100 would skew the all-rail average). DB layers skip silently
-without a pool — reduced coverage, never a fake verdict. Advisory-first via
-`qa_gates.self_claim`.
+package-relative file paths vs the tree on disk; **named capabilities** ("we
+run/use/rely on X", "our X tool") vs the **operating record**
+(`services/operating_record.py`: `qa_self_claim_known_components` + product
+names + `site_name` + every `plugin.<kind>.<name>.*` settings segment + the
+`cost_logs` models of the trailing 90 days); and **install specs** in our-system
+context (system RAM vs `/proc/meminfo`, VRAM and GPU model vs
+`operating_record_gpus` / `gpu_model`). Build-class verbs ("we built X") are
+not extracted — they name our own features, which no record enumerates. The
+last two layers landed 2026-09-15 after the queue review found "We also run
+Jettison" (a contrast lifted from one of our own published posts) and "a 5090
+with 128GB of system RAM" (the host has 64) at QA 95–97; earlier, three
+fabricated/stale self-claims reached `awaiting_approval` at Q94–95 on
+2026-08-09 (invented scores, a stale version). The invented-mechanism class
+still needs the grounded-LLM treatment. A draft with no falsifiable self-claims
+appends no review at all (dev-diary prose must not fire, and a vacuous 100 would
+skew the all-rail average). A fact the record cannot derive is skipped, never
+guessed. **Required since 2026-09-15** (migration `20260915_014128`); the
+poindexter#454 lever demotes it without a deploy.
 `qa.aggregate` combines them into the gate decision and halts the graph
 on reject. `multi_model_qa.py` stays as the rail library the (other) atoms
 delegate to.
@@ -636,6 +646,26 @@ mean — see the scoring contract above), to be graduated later via
   hard-veto escape (`< qa_consistency_veto_threshold`) lived in `review()`, not
   the rail aggregator, and is intentionally NOT re-introduced — that would be a
   new veto path, out of scope for the additive restore.
+- **`qa.freshness`** (no `MultiModelQA` method — deterministic, reviewer and
+  provider `freshness`; 2026-09-15) — the stale news-take veto. The
+  2026-09-14 queue review found a reaction to OpenAI's September 8 paper that
+  reached approval on the 11th reading "OpenAI put out a paper this week" and
+  was still there on the 14th; every truth rail passed it because none of them
+  knows what day it is. Two signals: relative-time phrasing in the draft
+  ("this week", "yesterday", "earlier today", "just announced", "hours ago",
+  "breaking") and the event's age — the newest dated source line in
+  `research_context` ("Sep 8, 2026" / "8 September 2026" / "2026-09-08"), else
+  the task's `created_at`. A draft is news-shaped when it carries that
+  phrasing or its topic came from a source in `qa_freshness_news_sources`
+  (`pipeline_tasks.metadata->>'discovered_by'`); news-shaped and older than
+  `qa_freshness_max_age_days` (default 5) → veto. The veto is deliberately
+  **non-rescuable** (`freshness` sits in
+  `_qa_rail_common._NON_TEXT_FIXABLE_PROVIDERS`): a rewrite can make the words
+  current but not the piece — publish today or drop it. Evergreen drafts get
+  no review at all, and so does anchored prose with nothing to date it (the
+  rail never guesses an age). A hard gate from day one
+  (`qa_gates.freshness.required_to_pass=true`); `qa_freshness_enabled` is the
+  master switch. Ordered after `qa.self_claim`, before `qa.web_factcheck`.
 - **`qa.web_factcheck`** (`_web_fact_check` → reviewer `web_factcheck`,
   `web_factcheck` provider; Glad-Labs/poindexter#661) — DuckDuckGo product/spec
   verification (the training-cutoff override). Ordered **last** in the qa block,
@@ -747,16 +777,21 @@ at draft time, the fix is a deterministic lookup, not a guess:
   graduation. Gated by `citation_reconcile_llm_enabled` (default on); model pin
   `citation_reconcile_llm_model` (empty → `structured_extraction_model`).
 
-- **`qa.unlinked_attribution`** (advisory rail, after `qa.citations`): sees the
+- **`qa.unlinked_attribution`** (hard gate since 2026-09-15, after `qa.citations`): sees the
   RESIDUAL — attribution subjects that match no corpus source and aren't already
-  linked (author names / unknown brands a deterministic linker can't safely
-  repair). It scores that density (gentle penalty, floored) and lists the
-  offenders in its feedback (→ `qa_feedback` + the QA Rails dashboard, which
-  groups by reviewer dynamically). **Advisory** via
-  `qa_gates.unlinked_attribution.required_to_pass` (seeded `false`) — it surfaces
-  feedback but neither vetoes nor feeds the gated score (advisory rails are
-  excluded from the weighted mean); graduate it with the poindexter#454 lever. Returns nothing when there's no corpus (real-vs-fabricated is then
-  `content.llm_reconcile_citations`' job — the grounded-LLM pass above).
+  linked (author names / unknown brands / phantom "pieces" a deterministic linker
+  can't safely repair). It scores that density (gentle penalty, floored) and lists
+  the offenders in its feedback (→ `qa_feedback` + the QA Rails dashboard). Born
+  advisory (poindexter#765); **graduated to `required_to_pass=true`** by migration
+  `20260915_013131` after the 2026-09-14 queue review found three phantom sources at
+  QA 97 that the frames could not see — "the VRLA Tech piece", "the AiCybr
+  writeup", "according to the breakdown at Tutorials Point" — plus an unlinked real
+  one ("per a recent LinkedIn analysis"). The frames now cover `per <X> <noun>`,
+  `the <X> <noun>` and `a <noun> from/by/at/in <X>`, with topic acronyms (AI, GPU,
+  LLM…) stopworded so they never read as sources. A hit vetoes; the rescue cycle
+  can link or drop the phrase before the terminal reject; the poindexter#454 lever
+  demotes it back to advisory without a deploy. Returns nothing when there's no
+  corpus (real-vs-fabricated is then `content.llm_reconcile_citations`' job).
 
 A grounded LLM citation pass is intentionally deferred — measure the
 deterministic coverage first. `test_citation_match.py` (matching core),

@@ -437,6 +437,7 @@ verify_config_coverage() {
     # One listing for the whole snapshot, reused for every artifact. `latest`
     # resolves against the --tag/--host filters, so this is the same snapshot
     # run_config_backup just wrote.
+    #
     local listing rc=0
     listing=$(restic -r "${repo}" ls latest --tag config --host "${restic_host}" 2>/dev/null) || rc=$?
     if [[ "${rc}" -ne 0 || -z "${listing}" ]]; then
@@ -457,7 +458,23 @@ verify_config_coverage() {
         fi
         checked=$((checked + 1))
         # -x -F: whole-line, fixed-string. A path is not a regex.
-        if ! printf '%s\n' "${listing}" | grep -qxF "${artifact}"; then
+        #
+        # here-string, NOT `printf | grep -q`: `set -o pipefail` is global, and
+        # `grep -q` exits the instant it matches. If any listing remains
+        # unwritten at that moment printf takes SIGPIPE (141), pipefail
+        # propagates it, and a SUCCESSFUL MATCH is read as a failure — the
+        # check then pages CRITICAL saying bootstrap.toml is missing from a
+        # snapshot that demonstrably contains it.
+        #
+        # It is intermittent for the worst possible reason: SIGPIPE only fires
+        # when enough output follows the match to overrun the 64 KB pipe
+        # buffer, so whether a match is believed depends on where the artifact
+        # sorts and how large the snapshot is. A 4,152-entry listing passed;
+        # a 23,763-entry one reported the same present file as missing.
+        #
+        # Same shape as stack#3626 (deploy-checkout-sync.sh), where a long diff
+        # silently skipped rebuild-map entries. Fixed the same way.
+        if ! grep -qxF "${artifact}" <<<"${listing}"; then
             log "config coverage: MISSING from newest config snapshot: ${artifact}"
             missing=$((missing + 1))
             emit_alert "critical" \

@@ -685,6 +685,25 @@ DEFAULTS: dict[str, str] = {
     # excess hero shots to image_kenburns (see shot_list_renderer._cap_hero_shots).
     'generative_video_model': 'Wan-AI/Wan2.2-TI2V-5B',
     'video_hero_shots_max': '3',
+    # Presenter (talking-head) shots — source "presenter" in the shot list,
+    # rendered through the ComfyUI provider's speech path with the niche's
+    # persona (docs/architecture/media-personas.md). ~420 s and ~31.9 GB per
+    # 4.8 s chunk on a 5090 (2026-09-14), so the cap is GPU budget, not taste.
+    'video_presenter_shots_max': '2',
+    # YouTube altered/synthetic-content disclosure: auto = true when the video
+    # has a presenter shot and the niche's persona is photoreal; true/false
+    # force it for the channel.
+    'youtube_contains_synthetic_media': 'auto',
+    # Free VRAM the render insists on before starting a chunk; below it the
+    # shot falls back rather than OOM-ing the card mid-video.
+    'video_presenter_min_free_vram_gb': '26',
+    # S2V render prompt; {display_name} is the persona's display name. The
+    # persona's render_prompt_suffix and the shot's delivery note are appended.
+    'video_presenter_render_prompt': (
+        '{display_name} speaks directly to the camera in a studio, natural facial '
+        'expressions, lips synchronized with the speech, subtle head movements, '
+        'steady framing, soft key light, sharp focus'
+    ),
     # Hero (i2v) render geometry — Wan 2.2 TI2V-5B's documented 720P@24fps
     # working range. Authored landscape-first; the renderer swaps
     # width/height for the portrait (9:16) short lane
@@ -782,6 +801,28 @@ DEFAULTS: dict[str, str] = {
     # substituted typed before submission. Empty = the code-built 14B
     # two-expert graph. See services/video_providers/comfyui.py docstring.
     'video_comfyui_workflow_override_json': '',
+    # Speech-to-video (talking heads) through the SAME sidecar — Wan 2.2 S2V 14B
+    # fp8 + the wav2vec2 audio encoder (Comfy-Org/Wan_2.2_ComfyUI_Repackaged).
+    # Selected per call by config['audio_path']; one chunk = length_frames at
+    # video_comfyui_fps (77 @ 16 = 4.8 s), longer audio chains
+    # WanSoundImageToVideoExtend up to max_chunks. Spike 2026-09-14: 20 steps /
+    # cfg 6 / shift 8 / uni_pc held identity + lip shapes; ~7 min and ~31.9 GB
+    # peak per chunk on a 5090, so the render owns the card.
+    'video_comfyui_s2v_model': 'wan2.2_s2v_14B_fp8_scaled.safetensors',
+    'video_comfyui_s2v_audio_encoder': 'wav2vec2_large_english_fp16.safetensors',
+    'video_comfyui_s2v_steps': '20',
+    'video_comfyui_s2v_cfg': '6.0',
+    'video_comfyui_s2v_shift': '8.0',
+    'video_comfyui_s2v_sampler': 'uni_pc',
+    'video_comfyui_s2v_length_frames': '77',
+    'video_comfyui_s2v_max_chunks': '6',
+    # Per-chunk render budget; the call's timeout is this x chunks (a 20-step
+    # chunk took ~420 s on an otherwise idle 5090).
+    'video_comfyui_s2v_timeout_per_chunk_s': '900',
+    # Same placeholder contract as video_comfyui_workflow_override_json plus
+    # __AUDIO__ (server-side filename of the uploaded speech) — empty → the
+    # code-built S2V graph.
+    'video_comfyui_s2v_workflow_override_json': '',
     # Canonical short-form target length in seconds (issue #867): drives BOTH the
     # short prompt's narration ask (generate_media_scripts._build_scene_prompt)
     # AND the shot-list duration clamp (generate_video_shot_list.
@@ -1349,6 +1390,11 @@ DEFAULTS: dict[str, str] = {
     'vram_reclaim_settle_seconds': '6.0',
     'vram_reclaim_min_freed_gb': '1.0',
     'vram_reclaim_restart_cooldown_minutes': '30',
+    # A sidecar is only restarted for squatting while the render GPU has
+    # less than this much free VRAM (GB). Above it, freeing nothing means
+    # holding nothing; below it, even a nothing_to_reclaim decline is
+    # treated as a squat (the allocator view cannot see the CUDA context).
+    'vram_reclaim_restart_below_free_gb': '12.0',
 
     'pipeline_idle_probe_enabled': 'true',
     'pipeline_idle_max_hours': '12',
@@ -1829,6 +1875,28 @@ DEFAULTS: dict[str, str] = {
     'qa_self_claim_enabled': 'true',
     'qa_self_claim_product_names': 'poindexter',
     'qa_self_claim_offender_penalty': '25',
+    # Operating record (services/operating_record.py) — what qa.self_claim
+    # checks named capabilities ("we run X") and install specs (RAM, GPUs,
+    # VRAM) against. Names: this CSV + product names + site_name + the
+    # plugin.<kind>.<name>.* settings + cost_logs models. Seeded with the stack
+    # a Poindexter install runs; extend it rather than hardcode exceptions.
+    'qa_self_claim_known_components': (
+        'poindexter, python, postgres, postgresql, pgvector, docker, docker compose, '
+        'ollama, litellm, langgraph, langfuse, llamaindex, ragas, deepeval, prefect, fastapi, '
+        'next.js, nextjs, vercel, cloudflare, r2, grafana, prometheus, loki, tempo, pyroscope, '
+        'glitchtip, sentry, uptime kuma, alertmanager, comfyui, wan, wan 2.2, wan 2.1, qwen, '
+        'qwen image, flux, flux.2, sdxl, z-image, kokoro, chatterbox, speaches, whisper, '
+        'faster-whisper, pexels, postiz, livekit, tailscale, telegram, discord, github, '
+        'github actions, dependabot, playwright, ffmpeg, pgadmin, mintlify, anthropic, claude, '
+        'claude sonnet, gemma, phi, phi4, granite, llama.cpp, nvidia, cuda, rtx 5090, rtx 3090, '
+        'pop!_os, ubuntu, linux, systemd, google search console, search console, google analytics, '
+        'adsense, youtube, linkedin, x, twitter, reddit, mastodon, tiktok, instagram, dev.to, '
+        'hacker news, wikipedia, restic'
+    ),
+    # GPUs as "NAME:VRAM_GB,..." (e.g. "RTX 5090:32,RTX 3090:24"); empty falls
+    # back to parsing gpu_model. Host RAM: 'auto' = /proc/meminfo, or a number.
+    'operating_record_gpus': '',
+    'operating_record_ram_gb': 'auto',
 
     # ----- qa.numeric_fidelity (arithmetic source-grounding rail) -----
     # Master switch. Advisory-first via qa_gates.numeric_fidelity, so 'true'
@@ -1868,6 +1936,12 @@ DEFAULTS: dict[str, str] = {
     'qa_web_factcheck_snippet_chars': '500',
     'qa_web_factcheck_min_term_len': '2',
     'qa_web_factcheck_max_claims': '3',
+    # qa.freshness — stale news-take veto (2026-09-15). A draft anchored to a
+    # moment (relative-time phrasing) or sourced from a news feed must reach QA
+    # within max_age_days of its newest dated source; older = non-rescuable veto.
+    'qa_freshness_enabled': 'true',
+    'qa_freshness_max_age_days': '5',
+    'qa_freshness_news_sources': 'rss,hacker_news,hn,google_news,news,reddit,search_autocomplete',
     # QA rescue cycle: max bounded rewrite passes before a salvageable reject is
     # hard-rejected. Default 2 = write -> qa -> revise -> qa -> revise (the
     # one-shot default was 0-for-4 at saving a post). 0 disables; clamped [0,3].
@@ -2326,6 +2400,26 @@ DEFAULTS: dict[str, str] = {
     'media_human_subjects': 'allow',
     'media_style_policy': 'stylized',
     'media_negative_prompt_human_terms': 'face, person, human, hands, fingers',
+    # Presenter personas — a face bound to a voice, one key family per slug
+    # (docs/architecture/media-personas.md). Selection: niche.<slug>.media.persona
+    # → media_default_persona → none. The seeded default inherits the install's
+    # narration voice (empty voice_id = podcast_tts_voice) so nothing changes
+    # until an operator pins a voice or a portrait.
+    'media_default_persona': 'presenter',
+    'persona.presenter.display_name': 'Presenter',
+    'persona.presenter.description': (
+        'a friendly technology presenter in their thirties, head and shoulders, '
+        'looking straight into the camera'
+    ),
+    'persona.presenter.voice_provider': 'kokoro',
+    'persona.presenter.voice_id': '',
+    'persona.presenter.voice_ref_audio_url': '',
+    'persona.presenter.portrait_url': '',
+    'persona.presenter.portrait_prompt': '',
+    'persona.presenter.portrait_seed': '',
+    'persona.presenter.style_policy': 'photoreal',
+    'persona.presenter.enabled': 'true',
+    'persona.presenter.render_prompt_suffix': '',
     # Style suffix appended to every image-gen prompt — niche brand voice.
     # Examples: "cyberpunk, neon accents" (tech), "natural light, botanical" (gardening)
     'image_base_style_prompt': '',
@@ -2608,6 +2702,14 @@ DEFAULTS: dict[str, str] = {
     # (Stable Audio Open `/generate`) to render one clip. Was a hardcoded
     # literal in services/audio_gen_providers/stable_audio_open.py.
     'audio_render_timeout_seconds': '180',
+    # generate_media_scripts node-timeout floor (llm_calls x llm_budget +
+    # audio_render_timeout_seconds + cold-load allowance + overhead = 600 s).
+    # The static 300 s killed the ambient bed's stable-audio cold load
+    # (~125 s) and the stage errored at exactly 300 s five times in 30 days.
+    'media_scripts_llm_call_budget_seconds': '120',
+    'media_scripts_llm_calls': '2',
+    'audio_gen_cold_load_allowance_seconds': '150',
+    'media_scripts_stage_overhead_seconds': '30',
     # Stage-2 media trigger (#689 Plan 7) — the dispatch_media_pipeline job is
     # scheduled but DORMANT until media_pipeline_trigger_enabled flips on; this
     # is what takes media_pipeline from dormant to LIVE in prod.
@@ -4797,6 +4899,9 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'qa_self_claim_enabled': {'owner': 'multi_model_qa', 'value_type': 'boolean'},
     'qa_self_claim_product_names': {'owner': 'multi_model_qa', 'value_type': 'string'},
     'qa_self_claim_offender_penalty': {'owner': 'multi_model_qa', 'value_type': 'float'},
+    'qa_self_claim_known_components': {'owner': 'multi_model_qa', 'value_type': 'string'},
+    'operating_record_gpus': {'owner': 'multi_model_qa', 'value_type': 'string'},
+    'operating_record_ram_gb': {'owner': 'multi_model_qa', 'value_type': 'string'},
     'qa_numeric_fidelity_allow_derived': {'owner': 'qa_numeric_fidelity', 'value_type': 'boolean'},
     'qa_numeric_fidelity_attribution_markers': {'owner': 'qa_numeric_fidelity'},
     'qa_numeric_fidelity_enabled': {'owner': 'qa_numeric_fidelity', 'value_type': 'boolean'},
@@ -4820,6 +4925,10 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'video_pexels_video_enabled': {'owner': 'video', 'value_type': 'boolean'},
     'generative_video_model': {'owner': 'video', 'value_type': 'model'},
     'video_hero_shots_max': {'owner': 'video', 'value_type': 'integer'},
+    'video_presenter_shots_max': {'owner': 'video', 'value_type': 'integer'},
+    'youtube_contains_synthetic_media': {'owner': 'video', 'value_type': 'string'},
+    'video_presenter_min_free_vram_gb': {'owner': 'video', 'value_type': 'float'},
+    'video_presenter_render_prompt': {'owner': 'video', 'value_type': 'string'},
     'video_hero_width': {'owner': 'video', 'value_type': 'integer'},
     'video_hero_height': {'owner': 'video', 'value_type': 'integer'},
     'video_hero_fps': {'owner': 'video', 'value_type': 'integer'},
@@ -4842,6 +4951,16 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'video_comfyui_timeout_s': {'owner': 'video', 'value_type': 'integer'},
     'video_comfyui_ready_wait_s': {'owner': 'video', 'value_type': 'integer'},
     'video_comfyui_workflow_override_json': {'owner': 'video', 'value_type': 'string'},
+    'video_comfyui_s2v_model': {'owner': 'video', 'value_type': 'string'},
+    'video_comfyui_s2v_audio_encoder': {'owner': 'video', 'value_type': 'string'},
+    'video_comfyui_s2v_steps': {'owner': 'video', 'value_type': 'integer'},
+    'video_comfyui_s2v_cfg': {'owner': 'video', 'value_type': 'float'},
+    'video_comfyui_s2v_shift': {'owner': 'video', 'value_type': 'float'},
+    'video_comfyui_s2v_sampler': {'owner': 'video', 'value_type': 'string'},
+    'video_comfyui_s2v_length_frames': {'owner': 'video', 'value_type': 'integer'},
+    'video_comfyui_s2v_max_chunks': {'owner': 'video', 'value_type': 'integer'},
+    'video_comfyui_s2v_timeout_per_chunk_s': {'owner': 'video', 'value_type': 'integer'},
+    'video_comfyui_s2v_workflow_override_json': {'owner': 'video', 'value_type': 'string'},
     'video_short_target_seconds': {'owner': 'video', 'value_type': 'integer'},
     'video_short_max_seconds': {'owner': 'video', 'value_type': 'integer'},
     'video_render_min_shot_ratio': {'owner': 'media_render', 'value_type': 'float'},
@@ -4971,6 +5090,7 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'vram_reclaim_settle_seconds': {'owner': 'gpu_scheduler', 'value_type': 'float'},
     'vram_reclaim_min_freed_gb': {'owner': 'gpu_scheduler', 'value_type': 'float'},
     'vram_reclaim_restart_cooldown_minutes': {'owner': 'gpu_scheduler', 'value_type': 'integer'},
+    'vram_reclaim_restart_below_free_gb': {'owner': 'gpu_scheduler', 'value_type': 'float'},
     'pipeline_idle_probe_enabled': {'owner': 'probe_pipeline_idle', 'value_type': 'boolean'},
     'pipeline_idle_max_hours': {'owner': 'probe_pipeline_idle', 'value_type': 'integer'},
     'qa_rescue_yield_probe_enabled': {'owner': 'probe_rescue_yield', 'value_type': 'boolean'},
@@ -5152,6 +5272,10 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'atom_runs_output_preview_max_bytes': {'owner': 'pipeline_architect', 'value_type': 'integer'},
     'audio_gen_engine': {'owner': 'audio_gen_service'},
     'audio_render_timeout_seconds': {'owner': 'stable_audio_open', 'value_type': 'integer'},
+    'media_scripts_llm_call_budget_seconds': {'owner': 'generate_media_scripts', 'value_type': 'integer'},
+    'media_scripts_llm_calls': {'owner': 'generate_media_scripts', 'value_type': 'integer'},
+    'audio_gen_cold_load_allowance_seconds': {'owner': 'generate_media_scripts', 'value_type': 'integer'},
+    'media_scripts_stage_overhead_seconds': {'owner': 'generate_media_scripts', 'value_type': 'integer'},
     'auto_embed_max_age_hours': {'owner': 'auto_embed_watch', 'value_type': 'integer'},
     'auto_embed_watch_enabled': {'owner': 'auto_embed_watch', 'value_type': 'boolean'},
     'auto_embed_watch_max_retries': {'owner': 'auto_embed_watch', 'value_type': 'integer'},
@@ -5460,6 +5584,18 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'media_human_subjects': {'owner': 'media_policy', 'value_type': 'string'},
     'media_style_policy': {'owner': 'media_policy', 'value_type': 'string'},
     'media_negative_prompt_human_terms': {'owner': 'media_policy', 'value_type': 'string'},
+    'media_default_persona': {'owner': 'media_policy', 'value_type': 'string'},
+    'persona.presenter.display_name': {'owner': 'media_policy', 'value_type': 'string'},
+    'persona.presenter.description': {'owner': 'media_policy', 'value_type': 'string'},
+    'persona.presenter.voice_provider': {'owner': 'media_policy', 'value_type': 'string'},
+    'persona.presenter.voice_id': {'owner': 'media_policy', 'value_type': 'string'},
+    'persona.presenter.voice_ref_audio_url': {'owner': 'media_policy', 'value_type': 'string'},
+    'persona.presenter.portrait_url': {'owner': 'media_policy', 'value_type': 'string'},
+    'persona.presenter.portrait_prompt': {'owner': 'media_policy', 'value_type': 'string'},
+    'persona.presenter.portrait_seed': {'owner': 'media_policy', 'value_type': 'string'},
+    'persona.presenter.style_policy': {'owner': 'media_policy', 'value_type': 'string'},
+    'persona.presenter.enabled': {'owner': 'media_policy', 'value_type': 'boolean'},
+    'persona.presenter.render_prompt_suffix': {'owner': 'media_policy', 'value_type': 'string'},
     'image_fanout_enabled': {'value_type': 'boolean'},
     'image_fanout_candidates': {'value_type': 'string'},
     'image_fanout_priority': {'value_type': 'string'},
@@ -5833,6 +5969,9 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'qa_web_factcheck_min_term_len': {'owner': 'multi_model_qa', 'value_type': 'integer'},
     'qa_web_factcheck_num_results': {'owner': 'multi_model_qa', 'value_type': 'integer'},
     'qa_web_factcheck_snippet_chars': {'owner': 'multi_model_qa', 'value_type': 'integer'},
+    'qa_freshness_enabled': {'owner': 'multi_model_qa', 'value_type': 'boolean'},
+    'qa_freshness_max_age_days': {'owner': 'multi_model_qa', 'value_type': 'integer'},
+    'qa_freshness_news_sources': {'owner': 'multi_model_qa', 'value_type': 'csv'},
     'rag_default_top_k': {'owner': 'rag_engine', 'value_type': 'integer'},
     'rag_embed_retry_attempts': {'owner': 'rag_engine', 'value_type': 'integer'},
     'rag_embed_retry_base_delay_seconds': {'owner': 'rag_engine', 'value_type': 'float'},

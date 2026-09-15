@@ -656,10 +656,32 @@ _COVERAGE_HARNESS = """
 source "${RUN_SH}"
 
 # restic stub dispatching on the subcommand (args are: -r <repo> <sub> ...).
+# NB: file-backed counter. `restic` is invoked inside $(...), which is a
+# SUBSHELL — a plain variable increment is lost the moment it returns, so
+# every call would see the first branch and the re-read could never be
+# exercised.
 restic() {
     shift 2
+    local _n
     case "$1" in
-        ls)   printf '%s\\n' "${FAKE_LS_OUTPUT:-}"; return "${FAKE_LS_RC:-0}" ;;
+        ls)
+            _n=$(( $(cat "${LS_COUNT_FILE}" 2>/dev/null || echo 0) + 1 ))
+            echo "${_n}" > "${LS_COUNT_FILE}"
+            echo "LS_CALL_${_n}" >&2
+            # A second `ls` only happens on the re-read before paging. When
+            # FAKE_LS_OUTPUT_2 is unset it repeats the first answer, which is
+            # what every pre-existing test expects.
+            if [[ "${_n}" -ge 2 ]]; then
+                if [[ -n "${FAKE_LS_RC_2:-}" && "${FAKE_LS_RC_2}" != "0" ]]; then
+                    return "${FAKE_LS_RC_2}"
+                fi
+                printf '%s\\n' "${FAKE_LS_OUTPUT_2:-${FAKE_LS_OUTPUT:-}}"
+                return "${FAKE_LS_RC:-0}"
+            fi
+            if [[ -n "${FAKE_LS_FILE:-}" ]]; then
+                cat "${FAKE_LS_FILE}"; return "${FAKE_LS_RC:-0}"
+            fi
+            printf '%s\\n' "${FAKE_LS_OUTPUT:-}"; return "${FAKE_LS_RC:-0}" ;;
         dump) printf '%s' "${FAKE_DUMP_CONTENT:-}"; return "${FAKE_DUMP_RC:-0}" ;;
     esac
     return 0
@@ -686,6 +708,7 @@ def _run_coverage_harness(
     on_disk: str | None = _SECRET_BODY,
     stored: str | None = _SECRET_BODY,
     listed: bool = True,
+    listing: str | None = None,
     ls_rc: int = 0,
     settings: dict[str, str] | None = None,
 ) -> tuple[subprocess.CompletedProcess, Path]:
@@ -702,7 +725,14 @@ def _run_coverage_harness(
         "FAKE_LS_OUTPUT": artifact.as_posix() if listed else "/config/other/file",
         "FAKE_DUMP_CONTENT": stored if stored is not None else "",
         "SETTING_offsite_backup_verify_config_artifacts": artifact.as_posix(),
+        "LS_COUNT_FILE": (tmp_path / ".ls_calls").as_posix(),
     }
+    if listing is not None:
+        # Via a file, not the environment: a listing large enough to exercise
+        # the pipe-buffer hazard is ~800 KB and exceeds the env size limit.
+        listing_file = tmp_path / "ls_output.txt"
+        listing_file.write_text(listing + "\n", encoding="utf-8")
+        env["FAKE_LS_FILE"] = listing_file.as_posix()
     for k, v in (settings or {}).items():
         env[f"SETTING_{k}"] = v
     result = subprocess.run(
@@ -796,3 +826,71 @@ def test_default_verified_artifact_is_the_master_key_file():
 
 def test_default_database_list_matches_the_pre_891_behaviour():
     assert _default_setting("DEFAULT_DATABASES") == "poindexter_brain"
+
+
+# --- pipefail + `grep -q` reported a MATCH as a miss (2026-09-15) -----------
+#
+# `run.sh` sets `set -euo pipefail` globally. The coverage check asked
+# `printf '%s\n' "$listing" | grep -qxF "$artifact"`. `grep -q` exits the
+# instant it matches, so if any listing remained unwritten printf took SIGPIPE
+# (141), pipefail propagated it, and a SUCCESSFUL MATCH read as a failure —
+# paging CRITICAL that bootstrap.toml was missing from a snapshot that
+# demonstrably contained it.
+#
+# It hid for the worst possible reason: SIGPIPE only fires when enough output
+# follows the match to overrun the 64 KB pipe buffer. A 4,152-entry listing
+# passed; a 23,763-entry one failed on the same present file. Small fixtures
+# CANNOT catch it, which is why the earlier tests here were green throughout.
+# The fixture below is deliberately large enough to overrun the buffer.
+
+
+@pytest.mark.skipif(_BASH is None, reason="bash not available")
+def test_present_artifact_is_not_reported_missing_in_a_large_listing(tmp_path):
+    """The regression, through the real function: a match must be believed no
+    matter how much listing follows it.
+
+    ~40k trailing lines puts the match far behind the 64 KB pipe buffer, which
+    is what made `printf | grep -q` take SIGPIPE under pipefail. A small
+    fixture passes either way — the size IS the test.
+    """
+    artifact = tmp_path / "bootstrap.toml"
+    artifact.write_text(_SECRET_BODY)
+    big = "\n".join(
+        ["/config/other/head"] * 20000
+        + [artifact.as_posix()]
+        + ["/config/other/tail"] * 20000
+    )
+    result, _ = _run_coverage_harness(tmp_path, listing=big)
+    assert "ALERT severity=critical" not in result.stdout, result.stdout
+    assert "MISSING from newest config snapshot" not in result.stdout, result.stdout
+
+
+@pytest.mark.skipif(_BASH is None, reason="bash not available")
+def test_the_old_pipe_idiom_would_have_failed(tmp_path):
+    """Pins WHY the fix is a here-string, so nobody 'simplifies' it back.
+
+    If this ever starts reporting MATCH, the SIGPIPE hazard is gone from the
+    platform and the here-string is merely stylistic. Until then it is load
+    bearing, and this test is the evidence.
+    """
+    script = (
+        "set -euo pipefail\n"
+        'listing=$(printf "%s\\n" "$(seq 1 40000)"; echo /config/poindexter/bootstrap.toml; '
+        'printf "%s\\n" "$(seq 1 40000)")\n'
+        'if printf "%s\\n" "$listing" | grep -qxF /config/poindexter/bootstrap.toml; '
+        "then echo MATCH; else echo MISS; fi\n"
+    )
+    out = subprocess.run([_BASH, "-c", script], capture_output=True, text=True, timeout=60)
+    assert out.stdout.strip() == "MISS", (
+        "the pipe idiom no longer loses the match — re-evaluate the comment in "
+        "verify_config_coverage",
+        out.stdout,
+    )
+
+
+@pytest.mark.skipif(_BASH is None, reason="bash not available")
+def test_genuinely_missing_artifact_still_pages(tmp_path):
+    """The fix must not make the check unable to fail."""
+    result, _ = _run_coverage_harness(tmp_path, listed=False)
+    assert "ALERT severity=critical" in result.stdout, result.stdout
+    assert "MISSING from newest config snapshot" in result.stdout, result.stdout
