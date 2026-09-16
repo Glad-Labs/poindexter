@@ -2,6 +2,46 @@
 
 ## Unreleased
 
+## [0.139.0](https://github.com/Glad-Labs/poindexter/compare/v0.138.0...v0.139.0) (2026-09-15)
+
+
+### Features
+
+* **backups:** POINDEXTER_BACKUP_ROOT — move the whole tree off the OS disk ([#3771](https://github.com/Glad-Labs/poindexter/issues/3771))
+* **host:** protect the desktop from reclaim, and stop ollama re-reading models ([#3777](https://github.com/Glad-Labs/poindexter/issues/3777))
+* **media:** a persona owns the TTS engine and its clone reference ([#3768](https://github.com/Glad-Labs/poindexter/issues/3768))
+* **media:** presenter personas — a face bound to a voice ([#3765](https://github.com/Glad-Labs/poindexter/issues/3765))
+* **monitoring:** instrument the water loop — pump, coolant, fans ([#3763](https://github.com/Glad-Labs/poindexter/issues/3763))
+* **qa:** add the qa.freshness rail — a stale news take is vetoed, not rewritten ([#3778](https://github.com/Glad-Labs/poindexter/issues/3778))
+* **qa:** self_claim checks capabilities and install specs against an operating record, and gates ([#3775](https://github.com/Glad-Labs/poindexter/issues/3775))
+* **qa:** unlinked_attribution sees the shapes fabrications take, and gates ([#3774](https://github.com/Glad-Labs/poindexter/issues/3774))
+* **video:** presenter shots — the niche's persona on camera in a video ([#3766](https://github.com/Glad-Labs/poindexter/issues/3766))
+* **video:** speech-to-video talking heads through the ComfyUI provider ([#3764](https://github.com/Glad-Labs/poindexter/issues/3764))
+* **youtube:** synthetic-media disclosure derived from presenter shots ([#3767](https://github.com/Glad-Labs/poindexter/issues/3767))
+
+
+### Bug Fixes
+
+* **architect:** tolerate a copied version suffix on atom references ([#3780](https://github.com/Glad-Labs/poindexter/issues/3780))
+* **backup:** pipefail + `grep -q` reported a MATCH as a miss ([#3779](https://github.com/Glad-Labs/poindexter/issues/3779))
+* **backup:** re-read before paging that the offsite config snapshot lost bootstrap.toml ([#3773](https://github.com/Glad-Labs/poindexter/issues/3773))
+* **brain:** a stopped container is drift, and game mode's parked services come back ([#3787](https://github.com/Glad-Labs/poindexter/issues/3787))
+* **brain:** game mode stops a parked GPU sidecar that is still running ([#3781](https://github.com/Glad-Labs/poindexter/issues/3781))
+* **brain:** RAM watch treats a stopped sidecar as down, not as a read failure ([#3783](https://github.com/Glad-Labs/poindexter/issues/3783))
+* **chat:** catch a model that claims tool use without calling the tool ([#3782](https://github.com/Glad-Labs/poindexter/issues/3782))
+* **chat:** catch prose outcome claims made without a tool call ([#3789](https://github.com/Glad-Labs/poindexter/issues/3789))
+* **ci:** COPY-closure lint broke on the self-hosted runner's Python 3.8 ([#3772](https://github.com/Glad-Labs/poindexter/issues/3772))
+* **ci:** the pipe-to-grep lint matched one spelling, not the hazard ([#3793](https://github.com/Glad-Labs/poindexter/issues/3793))
+* **deploy:** re-park game-mode sidecars that compose-apply woke ([#3784](https://github.com/Glad-Labs/poindexter/issues/3784))
+* **gpu:** restart a squatting sidecar only while the render GPU is short, and remember it across processes ([#3796](https://github.com/Glad-Labs/poindexter/issues/3796))
+* **grafana:** electricity-source stat could not see a dead meter ([#3770](https://github.com/Glad-Labs/poindexter/issues/3770))
+* **media:** generate_media_scripts' node timeout contains its own work ([#3797](https://github.com/Glad-Labs/poindexter/issues/3797))
+* **media:** media_distribute reads the niche from the task, not the post ([#3786](https://github.com/Glad-Labs/poindexter/issues/3786))
+* **monitoring:** ingest openlinkhub_* — and gate the allowlist that dropped it ([#3769](https://github.com/Glad-Labs/poindexter/issues/3769))
+* **oauth-helper:** bind an OS-assigned port instead of a hardcoded 8765 ([#3776](https://github.com/Glad-Labs/poindexter/issues/3776))
+* **qa:** freshness reads task facts from the real schema ([#3795](https://github.com/Glad-Labs/poindexter/issues/3795))
+* **writer:** the image-subject rule reads the niche's media policy, quietly ([#3788](https://github.com/Glad-Labs/poindexter/issues/3788))
+
 ## [0.138.0](https://github.com/Glad-Labs/poindexter/compare/v0.137.0...v0.138.0) (2026-09-14)
 
 

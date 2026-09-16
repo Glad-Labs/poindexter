@@ -1297,6 +1297,14 @@ DEFAULTS: dict[str, str] = {
     # errored — it just never granted eviction credit. Read by
     # services/gpu_registry.py::evictable_ollama_gb.
     'gpu_evictable_process_pattern': 'llama-server,ollama',
+    # Second admission credit tier (poindexter#1054): processes the media
+    # sidecar ladder (gpu_scheduler.reclaim_render_vram) can reclaim —
+    # image-gen, chatterbox, wan, stable-audio, comfyui, all python
+    # entrypoints. Disjoint from the Ollama pattern above ('python' is not
+    # a substring of 'llama-server'). Keep it in step with the ladder's
+    # levers: naming something the ladder cannot evict grants capacity
+    # that never arrives.
+    'gpu_sidecar_process_pattern': 'python',
     # GPU-serialize fix: hold gpu.lock("ollama") around every LOCAL LLM dispatch
     # (services/llm_providers/dispatcher.py::dispatch_complete) so scheduled
     # worker jobs (topic research, SEO, newsletter) can't load the ~19GB writer
@@ -3805,6 +3813,10 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     'findings.disabled_capabilities.fallback': 'log_only',
     'findings.disabled_capabilities.cooldown_minutes': '10080',
     'findings.disabled_capabilities.min_severity': 'warn',
+    'findings.unproductive_capabilities.delivery': 'discord',
+    'findings.unproductive_capabilities.fallback': 'log_only',
+    'findings.unproductive_capabilities.cooldown_minutes': '10080',
+    'findings.unproductive_capabilities.min_severity': 'warn',
     # Prompt-catalog drift. SyncPromptCatalogToLangfuseJob emits
     # prompt_catalog_drift (dot-free kind — same 3-segment parser note as
     # above) at severity='warn' for orphaned Langfuse names (key gone from the
@@ -3934,6 +3946,8 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     # opt-in capability flags (writer self-review, self-consistency QA,
     # video/podcast/newsletter/social) that ship disabled.
     'disabled_capabilities_probe_enabled': 'true',
+    'unproductive_capabilities_probe_enabled': 'true',
+    'unproductive_capabilities_min_runs': '20',
     # Langfuse prompt mirror (SyncPromptCatalogToLangfuseJob): pushes SKILL.md
     # catalog defaults into Langfuse every 6h so the UI shows all production
     # prompts for review. No-ops quietly when Langfuse isn't configured, so
@@ -4024,6 +4038,13 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     # prefect_stuck_flow_auto_crash master switch as the RUNNING/PENDING crash
     # path. Tune DOWN for tighter detection. See project_prefect_concurrency_zombie_stall.
     'prefect_stuck_flow_cancelling_threshold_minutes': '10',
+    # Orphan rule: a flow run that started BEFORE the prefect-worker
+    # container did lost its subprocess to that restart and can never
+    # finish — force-CRASH it immediately instead of waiting out the
+    # 30-minute RUNNING threshold while the concurrency=1 pool backs up
+    # (2026-09-15: 29 SCHEDULED runs queued behind one such zombie).
+    'prefect_stuck_flow_orphan_reap_enabled': 'true',
+    'prefect_stuck_flow_worker_container': 'poindexter-prefect-worker',
 
     # ----- Operator-page cooldown (2026-07-01 alert-noise audit) -----
     # Repeat-suppression window for the brain's direct notify_operator()
@@ -5370,6 +5391,8 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'devto_syndicate_min_quality': {'owner': 'crosspost_to_devto', 'value_type': 'integer'},
     'disable_auth_for_dev': {'owner': 'token_validation', 'value_type': 'boolean'},
     'disabled_capabilities_probe_enabled': {'owner': 'probe_disabled_capabilities', 'value_type': 'boolean'},
+    'unproductive_capabilities_probe_enabled': {'owner': 'probe_unproductive_capabilities', 'value_type': 'boolean'},
+    'unproductive_capabilities_min_runs': {'owner': 'probe_unproductive_capabilities', 'value_type': 'integer'},
     'distribution_ref_enabled': {'owner': 'distribution_ref', 'value_type': 'boolean'},
     'distribution_ref_medium_param': {'owner': 'distribution_ref', 'value_type': 'string'},
     'distribution_ref_source_param': {'owner': 'distribution_ref', 'value_type': 'string'},
@@ -5424,6 +5447,8 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'findings.default.min_severity': {'value_type': 'string'},
     'findings.disabled_capabilities.cooldown_minutes': {'value_type': 'integer'},
     'findings.disabled_capabilities.delivery': {'value_type': 'string'},
+    'findings.unproductive_capabilities.cooldown_minutes': {'value_type': 'integer'},
+    'findings.unproductive_capabilities.delivery': {'value_type': 'string'},
     'findings.disabled_capabilities.fallback': {'value_type': 'string'},
     'findings.disabled_capabilities.min_severity': {'value_type': 'string'},
     'findings.duplicate_post.delivery': {'value_type': 'string'},
@@ -5552,6 +5577,7 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'gpu1_headroom_gb': {'owner': 'gpu_scheduler', 'value_type': 'float'},
     'gpu_admission_assumed_num_ctx': {'owner': 'gpu_scheduler', 'value_type': 'integer'},
     'gpu_evictable_process_pattern': {'owner': 'gpu_registry', 'value_type': 'csv'},
+    'gpu_sidecar_process_pattern': {'owner': 'gpu_registry', 'value_type': 'csv'},
     'gpu_evictable_unattributed_tolerance_gb': {'owner': 'gpu_registry', 'value_type': 'float'},
     'gpu_external_workload_wait_enabled': {'owner': 'gpu_scheduler', 'value_type': 'boolean'},
     'gpu_lock_acquire_timeout_seconds': {'owner': 'gpu_scheduler', 'value_type': 'integer'},
@@ -5882,6 +5908,8 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'postiz_queue_watch_retry_delay_seconds': {'owner': 'postiz_queue_watch', 'value_type': 'integer'},
     'prefect_content_flow_concurrency': {'owner': 'deploy_content_flow', 'value_type': 'integer'},
     'prefect_stuck_flow_cancelling_threshold_minutes': {'owner': 'prefect_stuck_flow_probe', 'value_type': 'integer'},
+    'prefect_stuck_flow_orphan_reap_enabled': {'owner': 'prefect_stuck_flow_probe', 'value_type': 'boolean'},
+    'prefect_stuck_flow_worker_container': {'owner': 'prefect_stuck_flow_probe', 'value_type': 'string'},
     'prefect_stuck_flow_progress_stall_minutes': {'owner': 'prefect_stuck_flow_probe', 'value_type': 'integer'},
     'prefect_stuck_flow_queue_depth_threshold': {'owner': 'prefect_stuck_flow_probe', 'value_type': 'integer'},
     'prefect_stuck_flow_queue_reap_minutes': {'owner': 'prefect_stuck_flow_probe', 'value_type': 'integer'},

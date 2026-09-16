@@ -1,6 +1,6 @@
 [project]
 name = "poindexter"
-version = "0.138.0"
+version = "0.139.0"
 description = "Poindexter — the open-source AI content pipeline: CLI, services, plugins and the brain watchdog, as one package. Built by Glad Labs LLC."
 authors = [{ name = "Glad Labs LLC", email = "hello@gladlabs.io" }]
 # SPDX license — Apache-2.0, matching LICENSE / src/LICENSE.md (poindexter#645).
@@ -431,7 +431,6 @@ hackernews = "poindexter.services.topic_sources.hackernews:HackerNewsSource"
 devto = "poindexter.services.topic_sources.devto:DevtoSource"
 web_search = "poindexter.services.topic_sources.web_search:WebSearchSource"
 knowledge = "poindexter.services.topic_sources.knowledge:KnowledgeSource"
-codebase = "poindexter.services.topic_sources.codebase:CodebaseSource"
 dev_diary = "poindexter.services.topic_sources.dev_diary_source:DevDiarySource"
 igdb = "poindexter.services.topic_sources.igdb:IGDBSource"
 gsc_query_gap = "poindexter.services.topic_sources.gsc_query_gap:GscQueryGapSource"
