@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+## [0.140.0](https://github.com/Glad-Labs/poindexter/compare/v0.139.0...v0.140.0) (2026-09-16)
+
+
+### Features
+
+* **chat:** a plan can declare which niche it runs in ([#3803](https://github.com/Glad-Labs/poindexter/issues/3803))
+* **probe:** surface capabilities that are ON and have never produced anything ([#3807](https://github.com/Glad-Labs/poindexter/issues/3807))
+
+
+### Bug Fixes
+
+* **architect:** refuse graphs that deadlock or strand a node ([#3808](https://github.com/Glad-Labs/poindexter/issues/3808))
+* **brain:** reap flow runs orphaned by a prefect-worker restart ([#3800](https://github.com/Glad-Labs/poindexter/issues/3800))
+* **gpu:** admission counts the VRAM its own ladder can reclaim ([#3802](https://github.com/Glad-Labs/poindexter/issues/3802))
+* **router:** a node that raised marks its task failed ([#3790](https://github.com/Glad-Labs/poindexter/issues/3790))
+* **topics:** calibrate the gsc_query_gap thresholds to a reachable pair ([#3805](https://github.com/Glad-Labs/poindexter/issues/3805))
+* **topics:** retire the codebase topic source instead of leaving it half-wired ([#3806](https://github.com/Glad-Labs/poindexter/issues/3806))
+* **video:** the presenter gate reclaims the whole card before measuring it ([#3804](https://github.com/Glad-Labs/poindexter/issues/3804))
+
 ## [0.139.0](https://github.com/Glad-Labs/poindexter/compare/v0.138.0...v0.139.0) (2026-09-15)
 
 

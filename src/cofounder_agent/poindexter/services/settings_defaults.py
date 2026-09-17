@@ -697,6 +697,10 @@ DEFAULTS: dict[str, str] = {
     # Free VRAM the render insists on before starting a chunk; below it the
     # shot falls back rather than OOM-ing the card mid-video.
     'video_presenter_min_free_vram_gb': '26',
+    # After the reclaim ladder queues sidecar restarts, the brain executes
+    # them seconds later; the presenter floor polls free VRAM (+ ComfyUI's
+    # own reusable pool) for up to this long before refusing the shot.
+    'video_presenter_reclaim_wait_s': '60',
     # S2V render prompt; {display_name} is the persona's display name. The
     # persona's render_prompt_suffix and the shot's delivery note are appended.
     'video_presenter_render_prompt': (
@@ -1394,10 +1398,23 @@ DEFAULTS: dict[str, str] = {
     #   settle   — seconds to wait before re-reading (release is not instant)
     #   min_freed — GB that must be released for the unload to count as working
     #   cooldown — minutes between queued restarts PER CONTAINER, so a
-    #              persistently squatting sidecar is not bounced every pass
+    #              persistently squatting sidecar is not bounced every pass.
+    #              5, not 30 (2026-09-15): the storm this guarded against —
+    #              ComfyUI bounced 8x/day for idling at 0.5 GB — is now stopped
+    #              upstream by vram_reclaim_restart_below_free_gb, which refuses
+    #              to restart anything while the render GPU has room. At 30 the
+    #              cooldown blocked the ONE restart a presenter render needed:
+    #              every sidecar answered nothing_to_reclaim while holding its
+    #              CUDA context, the card sat at 5.6 GB free, and the log read
+    #              "a restart was requested 676s ago — within the 30-minute
+    #              cooldown". The presenter shot fell back to a brand card and
+    #              the hero animation degraded to a still. Restarts are only
+    #              ever queued while the GPU is short, so 5 minutes is enough
+    #              to stop thrash inside one busy window without out-waiting
+    #              the render that asked.
     'vram_reclaim_settle_seconds': '6.0',
     'vram_reclaim_min_freed_gb': '1.0',
-    'vram_reclaim_restart_cooldown_minutes': '30',
+    'vram_reclaim_restart_cooldown_minutes': '5',
     # A sidecar is only restarted for squatting while the render GPU has
     # less than this much free VRAM (GB). Above it, freeing nothing means
     # holding nothing; below it, even a nothing_to_reclaim decline is
@@ -3012,6 +3029,20 @@ DEFAULTS: dict[str, str] = {
     # glued to a leading digit → "negative 5", and YYYY-MM-DD → "May 4,
     # 2026". Word-word compounds ("state-of-the-art") are untouched.
     'tts_dash_normalization_enabled': 'true',
+    # Numbers/units/quotes at the TTS boundary (2026-09-16). Measured on the
+    # first presenter video: "236.7 tok/s" was voiced as "2036.7 talks",
+    # "2,068 ms" as "2068 misses", "2,218" as "2000 to 2008". The map is
+    # written→spoken; bare abbreviations fire only after a digit, slash
+    # units anywhere as whole tokens. Percent after a digit is always
+    # spoken and thousands commas dropped while the switch is on.
+    'tts_number_normalization_enabled': 'true',
+    'tts_unit_expansions': '{"tok/s": "tokens per second", "t/s": "tokens per second", "ms": "milliseconds"}',
+    'tts_strip_quotes': 'true',
+    # Numbers as words at the TTS boundary: digit forms read right in every
+    # probe yet the rendered narration still said "2036.7" for 236.7 and
+    # "218" for 2218 — the engine's number parser is context-sensitive.
+    # Money, identifiers glued to letters, versions and times stay digits.
+    'tts_spell_numbers_enabled': 'true',
     # Word-word hyphens ("state-of-the-art") → a space at the render boundary.
     # Chatterbox gives a compound hyphen a small breath rather than running the
     # words together, so compound-dense narration comes out choppy: measured
@@ -4949,6 +4980,7 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'video_presenter_shots_max': {'owner': 'video', 'value_type': 'integer'},
     'youtube_contains_synthetic_media': {'owner': 'video', 'value_type': 'string'},
     'video_presenter_min_free_vram_gb': {'owner': 'video', 'value_type': 'float'},
+    'video_presenter_reclaim_wait_s': {'owner': 'video', 'value_type': 'integer'},
     'video_presenter_render_prompt': {'owner': 'video', 'value_type': 'string'},
     'video_hero_width': {'owner': 'video', 'value_type': 'integer'},
     'video_hero_height': {'owner': 'video', 'value_type': 'integer'},
@@ -6125,6 +6157,10 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'tts_domain_tld_pronunciations': {'owner': 'podcast_service', 'value_type': 'json'},
     'tts_model_name_families': {'owner': 'podcast_service', 'value_type': 'csv'},
     'tts_pronunciations': {'owner': 'podcast_service', 'value_type': 'json'},
+    'tts_number_normalization_enabled': {'owner': 'podcast_service', 'value_type': 'boolean'},
+    'tts_unit_expansions': {'owner': 'podcast_service', 'value_type': 'json'},
+    'tts_strip_quotes': {'owner': 'podcast_service', 'value_type': 'boolean'},
+    'tts_spell_numbers_enabled': {'owner': 'podcast_service', 'value_type': 'boolean'},
     'tts_voice_pool': {'owner': 'podcast_service'},
     'tts_voice_rotation_enabled': {'owner': 'podcast_service', 'value_type': 'boolean'},
     'unlinked_attribution_enabled': {'owner': 'qa_unlinked_attribution', 'value_type': 'boolean'},

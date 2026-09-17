@@ -367,8 +367,9 @@ def _get_model_families(*, site_config: "SiteConfig | None" = None) -> tuple[str
 def _normalize_model_names(text: str, *, families: tuple[str, ...]) -> str:
     """Speak model identifiers as family + version/size, dropping config noise.
 
-    ``gemma-4-31B-it-qat:latest`` → ``gemma 4 31B``, ``glm-4.7-5090`` →
-    ``glm 4.7``, ``qwen3:30b`` → ``qwen 3 30b``, ``phi4`` → ``phi 4``.
+    ``gemma-4-31B-it-qat:latest`` → ``gemma 4, 31B``, ``glm-4.7-5090`` →
+    ``glm 4.7``, ``qwen3:30b`` → ``qwen 3, 30b``, ``phi4`` → ``phi 4``. The
+    comma keeps the engine from fusing version and size into one number.
 
     Only tokens anchored on a known *family* AND carrying a real version/size
     (a ``\\d+B`` size, a ``\\d.\\d`` decimal, or a family-glued version) are
@@ -410,7 +411,21 @@ def _normalize_model_names(text: str, *, families: tuple[str, ...]) -> str:
         if not model_like:
             return m.group(0)
         kept = ([ver] if ver else []) + [s for s in segs if _keep(s)]
-        return fam + "".join(f" {k}" for k in kept)
+        # A comma between a version and the size that follows it. Spoken as
+        # "qwen 2.5 7b" the engine runs the two numbers together — whisper
+        # over the rendered 2026-09-16 narration heard "QN2.57b", and
+        # "phi 4 14b" came back "PHY 414b". With the comma ("qwen 2.5, 7b")
+        # the same voice separated them cleanly ("QN2.5-7B"); spacing the
+        # size ("7 B") did not help ("2.57b" again). Measured on bf_emma via
+        # speaches + faster-whisper-medium, same day.
+        out = fam
+        prev_was_version = False
+        for k in kept:
+            is_size = re.fullmatch(r"\d+[Bb]", k) is not None
+            sep = ", " if (is_size and prev_was_version) else " "
+            out += sep + k
+            prev_was_version = not is_size
+        return out
 
     return pattern.sub(_repl, text)
 
@@ -494,6 +509,191 @@ def _spoken_iso_date(m: "re.Match[str]") -> str:
     if not (1 <= month <= 12 and 1 <= day <= 31):
         return m.group(0)
     return f"{_MONTH_NAMES[month - 1]} {day}, {year}"
+
+
+# ---------------------------------------------------------------------------
+# Numbers, units and quotes at the TTS boundary (2026-09-16)
+# ---------------------------------------------------------------------------
+# Measured on the first presenter video (task 3f5990c6), whisper over the
+# RENDERED narration (the transcript is the right instrument for "which words
+# came out"; silencedetect for timing):
+#
+#   written                         heard
+#   ------------------------------  -------------------------------------
+#   "decodes at 236.7 tok/s"        "decodes at 2036.7 talks"
+#   "105.5 tok/s, 55.4% gone"       "105 talks by 5, 4% gone"
+#   "a 2,068 ms overhead"           "a 2068 misses overhead"
+#   "from 2,218 production calls"   "from 2000 to 2008 production calls"
+#
+# Each raw form reads correctly in a short isolated sentence; the damage only
+# appears in the real utterance where they cluster ("tok/s, 55.4%", a
+# thousands comma two words from a decimal). Handing the engine unambiguous
+# spoken forms removes the ambiguity instead of hoping its number parser gets
+# the context right:
+#
+#   thousands comma   2,218 → 2218            (the comma is a pause to it)
+#   unit after digit  2068 ms → 2068 milliseconds; 236.7 tok/s → 236.7 tokens
+#                     per second; 55.4% → 55.4 percent
+#   tok/s anywhere    "measured in tok/s" → "measured in tokens per second"
+#
+# Verified 2026-09-16 on the prod voice (bf_emma, Kokoro via speaches): the
+# rewritten qwen sentence came back from whisper as "236.7 tokens per second
+# ... 105.5 tokens per second, 55.4% ... 2068 milliseconds". Decimals stay as
+# digits — spelling "236 point 7" read identically, so it buys nothing and
+# would cost the money/version edge cases.
+#
+# Quotes: a quoted word ("evalduration.", "real") is a visual device the
+# engine cannot voice; straight quotes are dropped and single quotes that
+# WRAP a word are unwrapped, apostrophes inside words untouched. Measured at
+# most 0.08 s of extra gap in isolation, but the operator heard breaks around
+# quoted words in the full narration, and the characters carry nothing.
+#
+# Speech boundary only — stored scripts keep the written forms, per the
+# 2026-08-01 generation/speech split. Unit map is DB-tunable
+# (`tts_unit_expansions`, JSON written→spoken, matched only after a digit
+# except for keys containing "/" which match anywhere as whole tokens);
+# `tts_number_normalization_enabled` and `tts_strip_quotes` are the switches.
+_THOUSANDS_COMMA_RE = re.compile(r"(?<=\d),(?=\d{3}(?!\d))")
+_PERCENT_AFTER_DIGIT_RE = re.compile(r"(?<=\d)\s*%")
+_DEFAULT_UNIT_EXPANSIONS: dict[str, str] = {
+    "tok/s": "tokens per second",
+    "t/s": "tokens per second",
+    "ms": "milliseconds",
+}
+
+
+def _get_unit_expansions(*, site_config: "SiteConfig | None" = None) -> dict[str, str]:
+    _sc = _resolve_site_config(site_config)
+    raw = str(_sc.get("tts_unit_expansions", "") or "").strip()
+    if not raw:
+        return dict(_DEFAULT_UNIT_EXPANSIONS)
+    try:
+        import json
+
+        data = json.loads(raw)
+    except ValueError:
+        logger.warning("[TTS] tts_unit_expansions is not valid JSON — using the built-in map")
+        return dict(_DEFAULT_UNIT_EXPANSIONS)
+    if not isinstance(data, dict):
+        return dict(_DEFAULT_UNIT_EXPANSIONS)
+    return {str(k).strip(): str(v).strip() for k, v in data.items() if str(k).strip() and str(v).strip()}
+
+
+def _normalize_numbers_for_speech(text: str, *, site_config: "SiteConfig | None" = None) -> str:
+    """Thousands commas, digit-anchored units and percent → spoken forms."""
+    _sc = _resolve_site_config(site_config)
+    enabled_raw = str(_sc.get("tts_number_normalization_enabled", "") or "").strip().lower()
+    if enabled_raw and enabled_raw not in ("true", "1", "yes", "on"):
+        return text
+    text = _THOUSANDS_COMMA_RE.sub("", text)
+    text = _PERCENT_AFTER_DIGIT_RE.sub(" percent", text)
+    for written, spoken in _get_unit_expansions(site_config=site_config).items():
+        esc = re.escape(written)
+        if "/" in written:
+            # A slash unit ("tok/s") is unambiguous wherever it appears.
+            text = re.sub(rf"(?<![\w/]){esc}(?![\w/])", spoken, text)
+        else:
+            # A bare abbreviation ("ms") only after a number — "Ms. Smith"
+            # and "the ms in the name" are not units.
+            text = re.sub(rf"(?<=\d)\s*{esc}\b", f" {spoken}", text)
+    return text
+
+
+# Numbers as WORDS (2026-09-16, second presenter render). The digit forms
+# survived every short probe — "236.7" and "2218" read correctly alone and in
+# the exact sentence — yet whisper over the RENDERED narration still heard
+# "2036.7" and "218 production calls". The engine's number parser is
+# context-sensitive in ways a probe cannot reproduce, so the boundary stops
+# giving it digits to parse at all: "236.7" → "two hundred thirty-six point
+# seven", "2218" → "two thousand two hundred eighteen". Words are unambiguous
+# to every engine. A whisper round-trip still verifies the result, because
+# whisper writes spoken numbers back as digits.
+#
+# Left as digits, deliberately: money ("$1.65 trillion" — the engine reads
+# currency well and the words form is awkward), anything glued to a letter
+# ("7b", "14B", "phi4", "v2" — identifiers, not quantities), and dotted or
+# colon-joined sequences (versions, times, IPs). Four-digit 1900–2099 numbers
+# that stand alone are spoken as years ("twenty twenty-six", "two thousand
+# nine") because that is how a reader says them.
+_ONES = ["", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine",
+         "ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen",
+         "seventeen", "eighteen", "nineteen"]
+_TENS = ["", "", "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety"]
+_SCALES = [(1_000_000_000_000, "trillion"), (1_000_000_000, "billion"), (1_000_000, "million"), (1_000, "thousand")]
+
+
+def _int_to_words(n: int) -> str:
+    if n == 0:
+        return "zero"
+    if n >= 1_000_000_000_000_000:
+        return str(n)  # beyond what prose says out loud; leave the digits
+    parts: list[str] = []
+    for value, name in _SCALES:
+        if n >= value:
+            parts.append(f"{_int_to_words(n // value)} {name}")
+            n %= value
+    if n >= 100:
+        parts.append(f"{_ONES[n // 100]} hundred")
+        n %= 100
+    if n >= 20:
+        parts.append(_TENS[n // 10] + (f"-{_ONES[n % 10]}" if n % 10 else ""))
+    elif n:
+        parts.append(_ONES[n])
+    return " ".join(parts)
+
+
+def _year_to_words(n: int) -> str:
+    if 2000 <= n <= 2009:
+        return _int_to_words(n)
+    hi, lo = divmod(n, 100)
+    return f"{_int_to_words(hi)} {'oh-' + _ONES[lo] if 0 < lo < 10 else _int_to_words(lo) if lo else 'hundred'}"
+
+
+# A standalone number: not glued to a letter, a currency sign, a dot/colon
+# neighbour, or a slash — those are identifiers, money, versions and ratios.
+_NUMBER_RE = re.compile(r"(?<![\w$€£.:/-])(\d+)(?:\.(\d+))?(?![\w.:/])")
+_YEAR_UNIT_RE = re.compile(r"^\s*(percent|milliseconds|seconds|tokens|ms|GB|MB|TB|bytes|users|calls|posts|points?)\b", re.I)
+
+
+def _spell_numbers_for_speech(text: str, *, site_config: "SiteConfig | None" = None) -> str:
+    """Replace standalone digit sequences with their spoken words."""
+    _sc = _resolve_site_config(site_config)
+    enabled_raw = str(_sc.get("tts_spell_numbers_enabled", "") or "").strip().lower()
+    if enabled_raw and enabled_raw not in ("true", "1", "yes", "on"):
+        return text
+
+    # A thousands-grouped number is ONE number. Strip its commas here as well
+    # (idempotent with the units pass), or with that pass switched off
+    # "2,068" would be spelled as "two" and "sixty eight" — caught by the
+    # switch test on 2026-09-16.
+    text = _THOUSANDS_COMMA_RE.sub("", text)
+
+    def _repl(m: "re.Match[str]") -> str:
+        whole, frac = m.group(1), m.group(2)
+        if len(whole) > 15:
+            return m.group(0)
+        n = int(whole)
+        if frac is not None:
+            return f"{_int_to_words(n)} point {' '.join(_ONES[int(d)] if d != '0' else 'zero' for d in frac)}"
+        if len(whole) == 4 and 1900 <= n <= 2099 and not _YEAR_UNIT_RE.match(text[m.end():]):
+            return _year_to_words(n)
+        return _int_to_words(n)
+
+    return _NUMBER_RE.sub(_repl, text)
+
+
+_WRAPPING_SINGLE_QUOTES_RE = re.compile(r"(?<!\w)'([^'\n]{1,80}?)'(?!\w)")
+
+
+def _strip_quotes_for_speech(text: str, *, site_config: "SiteConfig | None" = None) -> str:
+    """Drop straight double quotes; unwrap 'quoted' words; keep apostrophes."""
+    _sc = _resolve_site_config(site_config)
+    enabled_raw = str(_sc.get("tts_strip_quotes", "") or "").strip().lower()
+    if enabled_raw and enabled_raw not in ("true", "1", "yes", "on"):
+        return text
+    text = text.replace('"', "")
+    text = _WRAPPING_SINGLE_QUOTES_RE.sub(r"\1", text)
+    return re.sub(r"  +", " ", text)
 
 
 def _normalize_dashes(text: str, *, site_config: "SiteConfig | None" = None) -> str:
@@ -605,6 +805,11 @@ def _normalize_for_speech(text: str, *, site_config: "SiteConfig | None" = None)
     # replacement/structural passes (whose " - " → ", " and em-dash → pause
     # rules would otherwise turn a spaced digit range into a comma).
     text = _normalize_dashes(text, site_config=site_config)
+    # Thousands commas, digit-anchored units, percent (see the rules above).
+    text = _normalize_numbers_for_speech(text, site_config=site_config)
+    # Then every standalone number becomes words, so the engine has nothing
+    # left to parse (see _spell_numbers_for_speech).
+    text = _spell_numbers_for_speech(text, site_config=site_config)
     # Simple replacements (DB-configurable via tts_pronunciations).
     for written, spoken in _get_tts_replacements(site_config=site_config):
         text = _apply_spoken_replacement(text, written, spoken)
@@ -618,6 +823,9 @@ def _normalize_for_speech(text: str, *, site_config: "SiteConfig | None" = None)
     # (URLs, filenames, pronunciation keys), so spacing compounds any earlier
     # pulls those matches apart. See _space_compound_hyphens.
     text = _space_compound_hyphens(text, site_config=site_config)
+    # Quotes last: the structural pass above has already turned smart quotes
+    # into straight ones, and every earlier rule matched on the written form.
+    text = _strip_quotes_for_speech(text, site_config=site_config)
     return text
 
 
