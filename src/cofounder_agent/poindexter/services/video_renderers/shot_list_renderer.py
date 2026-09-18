@@ -41,6 +41,7 @@ import asyncio
 import difflib
 import json
 import logging
+import math
 import os
 import re
 import shutil
@@ -570,6 +571,40 @@ async def _wan_resident_gb(site_config: Any) -> float:
         return 0.0
 
 
+def _hero_animator_is_comfyui(site_config: Any) -> bool:
+    """True when ``video_generative_provider`` routes hero clips to ComfyUI."""
+    if site_config is None:
+        return False
+    try:
+        choice = str(site_config.get("video_generative_provider", "wan21") or "wan21")
+    except Exception:  # noqa: BLE001
+        # silent-ok: a settings read must not decide the geometry; the
+        # deployed default animator (wan21) has no reusable pool.
+        return False
+    return choice.strip().lower() == "comfyui"
+
+
+async def _hero_headroom_gb(site_config: Any) -> float | None:
+    """VRAM a hero clip can actually use: live free, plus ComfyUI's own pool
+    when ComfyUI is the animator.
+
+    ComfyUI keeps its caching-allocator pool between prompts, so after the
+    FIRST hero clip the device reads ~15 GB fuller than it is for the SECOND —
+    measured 2026-09-17 15:50: 25.9 GB free before hero 1, 11.3 GB after it,
+    and heroes 2 and 3 were downgraded to Ken Burns stills on a card whose
+    only occupant was the animator about to render them. The presenter floor
+    already counted that pool (stack#3825); this is the same accounting for
+    the hero gate. A wan21 animator is a different process, so ComfyUI's pool
+    is NOT its headroom and only live free counts.
+    """
+    free = await _live_free_vram_gb(site_config)
+    if free is None:
+        return None
+    if not _hero_animator_is_comfyui(site_config):
+        return free
+    return free + await _comfyui_reserved_gb(site_config)
+
+
 async def _fit_hero_dims_to_free_vram(
     width: int, height: int, site_config: Any,
 ) -> tuple[int, int] | None:
@@ -620,8 +655,10 @@ async def _fit_hero_dims_to_free_vram(
     # single sample taken 3s later still reports the PRE-reclaim figure. Take
     # the max of a few samples across one scrape interval so a stale low
     # reading cannot decide against a card that was just freed.
-    # Prefer the live device reading; Prometheus is the fallback.
-    live = await _live_free_vram_gb(site_config)
+    # Prefer the live device reading; Prometheus is the fallback. When the
+    # animator IS ComfyUI, its own cached pool is headroom too (see
+    # ``_hero_headroom_gb``) — the same accounting the presenter floor uses.
+    live = await _hero_headroom_gb(site_config)
     if live is not None:
         free_gb = live
         landscape = width >= height
@@ -637,8 +674,8 @@ async def _fit_hero_dims_to_free_vram(
                 )
                 return new_w, new_h
         logger.warning(
-            "[SHOT_LIST] only %.1fGB free (live) — NOT animating this hero; "
-            "using its Ken Burns still.", free_gb,
+            "[SHOT_LIST] only %.1fGB usable (live free + the animator's own pool) "
+            "— NOT animating this hero; using its Ken Burns still.", free_gb,
         )
         return None
 
@@ -1080,6 +1117,117 @@ async def _clear_wan_for_stills(shots: list[Shot], site_config: Any) -> None:
         )
 
 
+_DEFAULT_INTERPOLATION_FILTER = (
+    "minterpolate=fps={fps}:mi_mode=mci:mc_mode=aobmc:me_mode=bidir:vsbmc=1"
+)
+
+
+async def _probe_fps(path: str, *, ffprobe: str = "ffprobe") -> float | None:
+    """The clip's video frame rate, or None when unreadable."""
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            ffprobe, "-v", "error", "-select_streams", "v:0",
+            "-show_entries", "stream=r_frame_rate",
+            "-of", "default=noprint_wrappers=1:nokey=1", path,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+        )
+        out, _ = await asyncio.wait_for(proc.communicate(), timeout=30)
+    except Exception:  # noqa: BLE001
+        # silent-ok: an unreadable rate means "leave the clip alone", which
+        # the caller treats as the documented no-op.
+        return None
+    raw = (out or b"").decode("utf-8", "replace").strip().splitlines()
+    if not raw:
+        return None
+    num, _, den = raw[0].partition("/")
+    try:
+        return float(num) / float(den or 1)
+    except (ValueError, ZeroDivisionError):
+        return None
+
+
+async def _interpolate_clip_fps(clip_path: str, *, site_config: Any) -> tuple[bool, str]:
+    """Raise a generative clip's frame rate to the timeline's with motion
+    interpolation (ffmpeg ``minterpolate``), in place.
+
+    Wan renders at its native 16 fps (S2V; hero i2v through ComfyUI) and the
+    compositor assembles at 30, so without this every other frame in a
+    talking-head or hero shot was a duplicate — visibly stuttery next to the
+    30 fps stock and Ken Burns scenes (operator feedback 2026-09-17). Doing it
+    here, at the provider's small native geometry, keeps it cheap: measured
+    27 s of CPU for a 9.6 s 960x544 clip (154 → 286 frames, 32 cores); at
+    1080p in the compositor it would be several minutes per scene.
+
+    Returns ``(changed, detail)``. Never raises and never destroys the clip:
+    the interpolated file replaces the original only after ffmpeg exits 0
+    and the output exists. Gated by ``video_clip_interpolation_enabled``;
+    the target is ``video_clip_interpolation_target_fps`` (the compositor's
+    30) and the filter chain is ``video_clip_interpolation_filter``
+    (``{fps}`` substituted) so an operator can trade quality for time.
+    """
+    if site_config is None:
+        return False, "no site_config"
+    try:
+        if not site_config.get_bool("video_clip_interpolation_enabled", True):
+            return False, "disabled"
+        target_fps = float(site_config.get_float("video_clip_interpolation_target_fps", 30.0) or 30.0)
+        filter_tpl = str(
+            site_config.get("video_clip_interpolation_filter", "") or ""
+        ).strip() or _DEFAULT_INTERPOLATION_FILTER
+        timeout_s = float(site_config.get_float("video_clip_interpolation_timeout_s", 600.0) or 600.0)
+    except Exception:  # noqa: BLE001
+        # silent-ok: a settings read must not decide a render's fate; the
+        # clip ships as the provider made it.
+        return False, "settings unreadable"
+    src_fps = await _probe_fps(clip_path)
+    if src_fps is None:
+        return False, "source fps unreadable"
+    if src_fps >= target_fps - 0.5:
+        return False, f"already {src_fps:.3g} fps"
+    vf = filter_tpl.replace("{fps}", f"{target_fps:g}")
+    tmp_out = f"{clip_path}.interp.mp4"
+    started = time.monotonic()
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "ffmpeg", "-loglevel", "error", "-y", "-i", clip_path,
+            "-vf", vf, "-c:v", "libx264", "-crf", "18", "-preset", "veryfast",
+            "-pix_fmt", "yuv420p", "-c:a", "copy", tmp_out,
+            stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE,
+        )
+        _, err = await asyncio.wait_for(proc.communicate(), timeout=timeout_s)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(
+            "[SHOT_LIST] frame interpolation of %s failed to run (%s) — keeping the %.3g fps clip",
+            os.path.basename(clip_path), describe_exception(exc), src_fps,
+        )
+        _remove_quietly(tmp_out)
+        return False, describe_exception(exc)
+    if proc.returncode != 0 or not os.path.exists(tmp_out) or os.path.getsize(tmp_out) == 0:
+        logger.warning(
+            "[SHOT_LIST] frame interpolation of %s exited %s (%s) — keeping the %.3g fps clip",
+            os.path.basename(clip_path), proc.returncode,
+            (err or b"").decode("utf-8", "replace").strip()[:200], src_fps,
+        )
+        _remove_quietly(tmp_out)
+        return False, f"ffmpeg rc={proc.returncode}"
+    os.replace(tmp_out, clip_path)
+    logger.info(
+        "[SHOT_LIST] interpolated %s %.3g -> %g fps in %.0fs",
+        os.path.basename(clip_path), src_fps, target_fps, time.monotonic() - started,
+    )
+    return True, f"{src_fps:.3g} -> {target_fps:g} fps"
+
+
+def _remove_quietly(path: str) -> None:
+    try:
+        if os.path.exists(path):
+            os.remove(path)
+    except OSError:
+        # silent-ok: a leftover temp file in the per-render work dir is
+        # swept with the work dir; it is not worth failing the render over.
+        pass
+
+
 async def _render_generative_clip(
     *,
     prompt: str,
@@ -1201,6 +1349,11 @@ async def _render_generative_clip(
         return False, (
             f"{provider_choice} provider result had no output file on disk"
         )
+    # Conform the clip to the timeline's frame rate by MOTION INTERPOLATION
+    # here, at the provider's native (small) geometry, rather than letting the
+    # compositor duplicate frames at 1080p. Best-effort: a failed or skipped
+    # interpolation leaves the provider's clip exactly as rendered.
+    await _interpolate_clip_fps(str(results[0].file_path), site_config=site_config)
     return True, ""
 
 
@@ -1895,12 +2048,14 @@ async def _render_one_shot(
     narration_path: str | None = None,
     niche_slug: str | None = None,
     heartbeat_cb: Any = None,
+    presenter_window: tuple[float, float] | None = None,
 ) -> ShotRenderResult:
     """Produce a clip file for one shot.
 
-    ``narration_path`` / ``niche_slug`` feed the ``presenter`` branch only: a
-    talking-head shot cuts its own window from the narration track and speaks
-    it with the niche's persona.
+    ``narration_path`` / ``niche_slug`` / ``presenter_window`` feed the
+    ``presenter`` branch only: a talking-head shot cuts its own window from
+    the narration track — the fitted window when the caller planned one —
+    and speaks it with the niche's persona.
 
     Returns a ``ShotRenderResult`` with ``clip_path`` set on success.
     Holdover shots reuse ``prior_clip`` (V1 simplification — a true
@@ -2110,6 +2265,7 @@ async def _render_one_shot(
             narration_path=narration_path,
             niche_slug=niche_slug,
             heartbeat_cb=heartbeat_cb,
+            narration_window=presenter_window,
         )
     if source in ("generative", "wan21"):
         still_result = await _render_hero_still(
@@ -2166,9 +2322,10 @@ def _compose_presenter_prompt(shot: Shot, persona: Any, site_config: Any) -> str
     """S2V render prompt: the DB template with the persona's name, then the
     persona's own suffix, then the shot's delivery note."""
     template = (
-        "{display_name} speaks directly to the camera in a studio, natural facial "
-        "expressions, lips synchronized with the speech, subtle head movements, "
-        "steady framing, soft key light, sharp focus"
+        "{display_name} speaks directly to the camera in a studio, calm and "
+        "composed, nearly still, minimal head movement, relaxed shoulders, no hand "
+        "gestures, natural blinking, lips synchronized with the speech, "
+        "locked-off camera, soft key light, sharp focus"
     )
     if site_config is not None:
         try:
@@ -2185,6 +2342,28 @@ def _compose_presenter_prompt(shot: Shot, persona: Any, site_config: Any) -> str
     if note:
         parts.append(note)
     return ". ".join(p.rstrip(".") for p in parts) + "."
+
+
+def _presenter_negative_prompt(site_config: Any) -> dict[str, str]:
+    """``{"negative_prompt": …}`` for the S2V render, or ``{}`` to inherit the
+    shared Wan negative.
+
+    The shared negative (``video_comfyui_negative_prompt``) is tuned for hero
+    i2v clips and penalises stillness (静态 / 静止 / 静止不动的画面) — the right
+    pressure for an illustration that should move, the wrong one for a
+    person talking to camera, whom it pushes into head-bobbing and
+    exaggerated expressions (operator feedback 2026-09-17). The presenter
+    reads its own negative from ``video_presenter_negative_prompt``.
+    """
+    if site_config is None:
+        return {}
+    try:
+        text = str(site_config.get("video_presenter_negative_prompt", "") or "").strip()
+    except Exception:  # noqa: BLE001
+        # silent-ok: a settings read must not decide a render's fate; the
+        # provider's shared negative applies.
+        return {}
+    return {"negative_prompt": text} if text else {}
 
 
 async def _fetch_presenter_portrait(
@@ -2262,9 +2441,21 @@ async def _render_presenter_clip(
     narration_path: str | None,
     niche_slug: str | None,
     heartbeat_cb: Any = None,
+    narration_window: tuple[float, float] | None = None,
 ) -> ShotRenderResult:
     """Render a talking-head clip: the niche's persona speaks this shot's
     narration window through the ComfyUI provider's speech path.
+
+    ``narration_window`` is ``(offset_s, duration_s)`` in the REAL narration
+    track — the window the assembled video will play under this shot. The
+    director's ``shot.narration_offset_s`` / ``duration_s`` are a plan laid
+    out on its own estimated timeline; the narration-fit at assembly
+    rescales every scene to span the actual voiceover, so the audio under a
+    shot lands wherever the fit puts it. Cutting the speech at the PLANNED
+    offset lip-synced the persona to the wrong sentences (2026-09-17 render
+    671c94b3: 13 shots planned at 209 s over a 284 s narration; the closing
+    face spoke words that had played 38 s earlier). ``None`` keeps the
+    planned window — the pre-fix contract for callers that do not fit.
 
     Every miss returns ``success=False`` with a ``presenter_render_fallback``
     finding so the substitution ladder fills the slot — a presenter that
@@ -2290,9 +2481,22 @@ async def _render_presenter_clip(
     if not portrait:
         return _fail(f"could not fetch the persona portrait {persona.portrait_url}")
     segment = str(work_dir / f"presenter_{shot.idx}.wav")
+    cut_offset = float(shot.narration_offset_s)
+    cut_duration = float(shot.duration_s)
+    if narration_window is not None:
+        cut_offset, cut_duration = float(narration_window[0]), float(narration_window[1])
+        if abs(cut_offset - float(shot.narration_offset_s)) > 0.5 or abs(
+            cut_duration - float(shot.duration_s)
+        ) > 0.5:
+            logger.info(
+                "[SHOT_LIST] presenter shot %d speaks its FITTED window %.1f+%.1fs "
+                "(director planned %.1f+%.1fs) — the assembly stretches scenes to "
+                "the real narration, so the lips follow the audio that will play",
+                shot.idx, cut_offset, cut_duration,
+                float(shot.narration_offset_s), float(shot.duration_s),
+            )
     if not await _cut_narration_window(
-        narration_path, segment,
-        offset_s=float(shot.narration_offset_s), duration_s=float(shot.duration_s),
+        narration_path, segment, offset_s=cut_offset, duration_s=cut_duration,
     ):
         return _fail("ffmpeg could not cut the narration window")
     # The speech path needs the WHOLE card, so run the shared ladder rather
@@ -2333,19 +2537,24 @@ async def _render_presenter_clip(
         prompt=_compose_presenter_prompt(shot, persona, site_config),
         output_path=clip_path,
         image_path=portrait,
-        duration_s=int(shot.duration_s),
+        duration_s=int(math.ceil(cut_duration)),
         site_config=site_config,
         width=width,
         height=height,
         fps=fps,
         extra_config={
             "audio_path": segment,
-            "audio_duration_s": float(shot.duration_s),
+            "audio_duration_s": cut_duration,
+            **_presenter_negative_prompt(site_config),
         },
         provider_override="comfyui",
     )
     if not ok:
         return _fail(error)
+    # Report the DIRECTOR's duration, not the fitted one: the assembly fits
+    # every rendered duration to the narration again, and the presenter's
+    # fitted window was derived from that same plan — reporting the fitted
+    # value would stretch it twice.
     return ShotRenderResult(
         idx=shot.idx, source=shot.source, success=True,
         clip_path=clip_path, duration_s=shot.duration_s,
@@ -2563,6 +2772,7 @@ async def _render_pass(
     *,
     render_kwargs: dict[str, Any],
     progress_cb: ProgressCb | None = None,
+    presenter_window_fn: Any = None,
 ) -> list[_ShotState]:
     """Render every shot once, in two VRAM-coherent phases (poindexter#966).
 
@@ -2606,6 +2816,7 @@ async def _render_pass(
     render_prior: str | None = None
     total = len(shots)
     pending_heroes: list[_ShotState] = []
+    pending_presenters: list[_ShotState] = []
 
     # The previous render's hero phase exits image-gen to free the card, so
     # this still phase can arrive while it is still cold-booting. Wait for
@@ -2641,6 +2852,21 @@ async def _render_pass(
             state = _ShotState(shot=shot, result=result, is_reused=False)
             if result.success and result.clip_path:
                 pending_heroes.append(state)
+        elif shot.source == _PRESENTER_SOURCE:
+            # Deferred to the final phase. A presenter clip is a Wan S2V
+            # render through ComfyUI, whose ~17 GB pool then stays resident;
+            # run inside the still phase it starved image-gen (Z-Image, ~18
+            # GB) for every illustration after it — 2026-09-16 render
+            # ea9b3fff: "CUDA out of memory ... 193 MiB free", image-gen 503
+            # on 8 of 15 shots, all filled with keyword stock. Stills first,
+            # heroes next, presenters last: each model gets the card while
+            # its whole batch runs.
+            result = ShotRenderResult(
+                idx=shot.idx, source=shot.source, success=False,
+                error="deferred to the presenter phase",
+            )
+            state = _ShotState(shot=shot, result=result, is_reused=False)
+            pending_presenters.append(state)
         else:
             result = await _render_one_shot(
                 shot, prior_clip=render_prior, **render_kwargs,
@@ -2702,7 +2928,104 @@ async def _render_pass(
             for other in states:
                 if other.is_reused and other.result.clip_path == still_path:
                     other.result.clip_path = state.result.clip_path
+
+    # Presenter phase, last: S2V through ComfyUI. Image-gen and wan have no
+    # work left this pass, so the presenter floor's reclaim can take the card.
+    # Running last also means every other shot's rendered duration is known,
+    # which is what ``presenter_window_fn`` needs to place the persona's
+    # speech on the timeline the assembly will actually build.
+    presenter_total = len(pending_presenters)
+    for j, state in enumerate(pending_presenters, start=1):
+        await _safe_progress(progress_cb, f"presenter clip {j}/{presenter_total}", None)
+        window: tuple[float, float] | None = None
+        if presenter_window_fn is not None:
+            try:
+                window = await presenter_window_fn(state.shot, states)
+            except Exception as exc:  # noqa: BLE001
+                # silent-ok: the window is a refinement — without it the
+                # planned window applies, exactly the pre-fix behaviour.
+                logger.warning(
+                    "[SHOT_LIST] presenter window planner failed for shot %d (%s) "
+                    "— using the director's planned window",
+                    state.shot.idx, describe_exception(exc),
+                )
+        state.result = await _render_one_shot(
+            state.shot, prior_clip=None, presenter_window=window, **render_kwargs,
+        )
     return states
+
+
+def _holds_last_frame(result: ShotRenderResult) -> bool:
+    """Presenter clips freeze on their final frame when shorter than their
+    scene; every other source keeps the compositor's loop-to-fill default."""
+    return getattr(result, "source", None) == _PRESENTER_SOURCE
+
+
+def _fitted_shot_window(
+    position: int,
+    shot_durations: list[float],
+    fit_target_s: float,
+    *,
+    max_shot_s: float,
+    min_shot_s: float = 0.0,
+    shortfall_hold_s: float | None = None,
+) -> tuple[float, float]:
+    """``(offset_s, duration_s)`` the shot at ``position`` occupies once the
+    narration-fit has laid the scenes out — the same ``_fit_scene_durations``
+    call the assembly makes, so the presenter speaks the audio that will
+    actually play under it. In the pathological (cycling) regime the shot's
+    FIRST occurrence is the window. Pure, so it is unit-testable."""
+    layout = _fit_scene_durations(
+        shot_durations, fit_target_s,
+        max_shot_s=max_shot_s, min_shot_s=min_shot_s, shortfall_hold_s=shortfall_hold_s,
+    )
+    offset = 0.0
+    for idx, dur in layout:
+        if idx == position:
+            return round(offset, 3), round(float(dur), 3)
+        offset += float(dur)
+    # Not in the layout (max_scenes cut the cycle short) — the planned window
+    # is the only honest answer left.
+    return round(sum(shot_durations[:position]), 3), round(float(shot_durations[position]), 3)
+
+
+def _endcard_fit_target(
+    narration_dur: float,
+    *,
+    site_config: Any,
+    caption_path: str | None,
+    endcard_cta_text: str,
+    narration_fit_hold_s: float | None,
+) -> tuple[float, float | None, tuple[float, float] | None]:
+    """The fit target the assembly will use: ``(fit_target_s, fit_hold_s,
+    endcard_plan)``. When a branded end-card covers the CTA tail, the content
+    scenes are fitted to the narration MINUS the card window, so anything
+    that must agree with the assembly's timeline (the presenter windows) has
+    to carve the same window out. ``endcard_plan`` is ``(content_target,
+    card_s)`` or None when no card will be laid."""
+    fit_target = float(narration_dur)
+    fit_hold = narration_fit_hold_s
+    if _endcard_enabled(site_config) and (endcard_cta_text or "").strip():
+        srt_text = ""
+        if caption_path and os.path.exists(caption_path):
+            try:
+                with open(caption_path, encoding="utf-8") as fh:
+                    srt_text = fh.read()
+            except OSError:
+                srt_text = ""
+        min_card_s, max_card_s = _endcard_bounds(site_config)
+        plan = _plan_endcard(
+            narration_s=float(narration_dur),
+            hold_s=narration_fit_hold_s or 0.0,
+            cta_text=endcard_cta_text,
+            srt_text=srt_text,
+            min_card_s=min_card_s,
+            max_card_s=max_card_s,
+        )
+        if plan:
+            content_target, _card_s = plan
+            return float(content_target), 0.0, plan
+    return fit_target, fit_hold, None
 
 
 async def _score_pass(
@@ -3505,8 +3828,52 @@ async def render_shot_list(
         available=_presenter_policy.presenter_available,
     )
 
+    presenter_window_fn = None
+    if narration_fit and audio_path and any(
+        _s.source == _PRESENTER_SOURCE for _s in capped_shots
+    ):
+        _probed: dict[str, float | None] = {}
+
+        async def presenter_window_fn(
+            shot: Shot, states_so_far: list[_ShotState],
+        ) -> tuple[float, float] | None:
+            """Where this presenter shot's audio will land after the fit."""
+            if "dur" not in _probed:
+                _probed["dur"] = await _probe_duration_s(audio_path)
+            narration_dur = _probed["dur"]
+            if not narration_dur:
+                return None
+            # Every shot's best-known duration, in order: rendered clips as
+            # rendered (cli_demo clamps, etc.), everything else as planned —
+            # the substitute ladder keeps the director's duration.
+            shot_durs = [
+                float(st.result.duration_s)
+                if st.result.success and st.result.clip_path and st.result.duration_s
+                else float(st.shot.duration_s)
+                for st in states_so_far
+            ]
+            position = next(
+                (i for i, st in enumerate(states_so_far) if st.shot.idx == shot.idx), None,
+            )
+            if position is None:
+                return None
+            fit_target, fit_hold, _plan = _endcard_fit_target(
+                narration_dur,
+                site_config=site_config,
+                caption_path=caption_path,
+                endcard_cta_text=endcard_cta_text,
+                narration_fit_hold_s=narration_fit_hold_s,
+            )
+            return _fitted_shot_window(
+                position, shot_durs, fit_target,
+                max_shot_s=narration_fit_max_shot_s,
+                min_shot_s=narration_fit_min_shot_s,
+                shortfall_hold_s=fit_hold,
+            )
+
     states = await _render_pass(
         capped_shots, render_kwargs=render_kwargs, progress_cb=progress_cb,
+        presenter_window_fn=presenter_window_fn,
     )
     await _score_pass(
         states, qa=qa, site_config=site_config, pool=pool,
@@ -3573,78 +3940,70 @@ async def render_shot_list(
             # rendered FIRST — if it somehow fails (PIL floor, so nearly
             # never), the fit falls back to the plain full-window layout
             # rather than leaving a hole where the card would have been.
-            fit_target = narration_dur
-            fit_hold = narration_fit_hold_s
-            if _endcard_enabled(site_config) and (endcard_cta_text or "").strip():
-                srt_text = ""
-                if caption_path and os.path.exists(caption_path):
-                    try:
-                        with open(caption_path, encoding="utf-8") as fh:
-                            srt_text = fh.read()
-                    except OSError:
-                        srt_text = ""
-                min_card_s, max_card_s = _endcard_bounds(site_config)
-                plan = _plan_endcard(
-                    narration_s=narration_dur,
-                    hold_s=narration_fit_hold_s or 0.0,
-                    cta_text=endcard_cta_text,
-                    srt_text=srt_text,
-                    min_card_s=min_card_s,
-                    max_card_s=max_card_s,
+            # One planner for the target the content scenes are fitted to,
+            # shared with the presenter-window closure above — the presenter
+            # speaks the timeline the assembly builds, so both must carve
+            # the same end-card window out of the narration.
+            fit_target, fit_hold, plan = _endcard_fit_target(
+                narration_dur,
+                site_config=site_config,
+                caption_path=caption_path,
+                endcard_cta_text=endcard_cta_text,
+                narration_fit_hold_s=narration_fit_hold_s,
+            )
+            if plan:
+                content_target, card_s = plan
+                card_path = str(work_dir / "endcard.png")
+                # On-theme card first (site gradient + flow motif + brand
+                # fonts + operator logo, 2026-08-26); the plain brand card
+                # stays the guaranteed floor when it declines.
+                from poindexter.services.video_renderers.brand_endcard import (
+                    render_endcard,
                 )
-                if plan:
-                    content_target, card_s = plan
-                    card_path = str(work_dir / "endcard.png")
-                    # On-theme card first (site gradient + flow motif + brand
-                    # fonts + operator logo, 2026-08-26); the plain brand card
-                    # stays the guaranteed floor when it declines.
-                    from poindexter.services.video_renderers.brand_endcard import (
-                        render_endcard,
-                    )
 
-                    card_ok = render_endcard(
+                card_ok = render_endcard(
+                    output_path=card_path,
+                    width=width,
+                    height=height,
+                    wordmark=wordmark,
+                    tagline=_resolve_endcard_tagline(site_config),
+                    logo_path=str(
+                        site_config.get("video_endcard_logo_path", "") or ""
+                    ).strip() if site_config is not None else "",
+                )
+                if not card_ok:
+                    card_ok = _render_brand_card(
                         output_path=card_path,
                         width=width,
                         height=height,
                         wordmark=wordmark,
                         tagline=_resolve_endcard_tagline(site_config),
-                        logo_path=str(
-                            site_config.get("video_endcard_logo_path", "") or ""
-                        ).strip() if site_config is not None else "",
+                        # Portrait captions burn middle-center — keep the
+                        # wordmark in the upper third so they never
+                        # collide; landscape captions sit in the bottom
+                        # band, so the wordmark rides just above true
+                        # center. On the end-card the brand mark IS the
+                        # shot — width/9 vs the ladder card's width/18.
+                        wordmark_y_frac=0.30 if height > width else 0.44,
+                        wordmark_px=max(48, width // 9),
                     )
-                    if not card_ok:
-                        card_ok = _render_brand_card(
-                            output_path=card_path,
-                            width=width,
-                            height=height,
-                            wordmark=wordmark,
-                            tagline=_resolve_endcard_tagline(site_config),
-                            # Portrait captions burn middle-center — keep the
-                            # wordmark in the upper third so they never
-                            # collide; landscape captions sit in the bottom
-                            # band, so the wordmark rides just above true
-                            # center. On the end-card the brand mark IS the
-                            # shot — width/9 vs the ladder card's width/18.
-                            wordmark_y_frac=0.30 if height > width else 0.44,
-                            wordmark_px=max(48, width // 9),
-                        )
-                    if card_ok:
-                        fit_target = content_target
-                        fit_hold = 0.0  # content must END where the card begins
-                        endcard_scene = CompositionScene(
-                            clip_path=card_path,
-                            narration_path=None,
-                            duration_s=card_s,
-                            # A locked-off brand frame — a Ken Burns drift on
-                            # the logo reads as a mistake (operator feedback
-                            # 2026-08-26).
-                            ken_burns=False,
-                        )
-                        logger.info(
-                            "[SHOT_LIST] end-card: content fitted to %.1fs, "
-                            "%.1fs branded card covers the CTA tail",
-                            content_target, card_s,
-                        )
+                if card_ok:
+                    fit_target = content_target
+                    fit_hold = 0.0  # content must END where the card begins
+                    endcard_scene = CompositionScene(
+                        clip_path=card_path,
+                        narration_path=None,
+                        duration_s=card_s,
+                        # A locked-off brand frame — a Ken Burns drift on
+                        # the logo reads as a mistake (operator feedback
+                        # 2026-08-26).
+                        ken_burns=False,
+                    )
+                    logger.info(
+                        "[SHOT_LIST] end-card: content fitted to %.1fs, "
+                        "%.1fs branded card covers the CTA tail",
+                        content_target, card_s,
+                    )
             scene_plan = _fit_scene_durations(
                 shot_durs,
                 fit_target,
@@ -3671,6 +4030,13 @@ async def render_shot_list(
             clip_path=rendered[idx].clip_path or "",
             narration_path=None,
             duration_s=dur,
+            # A presenter clip covers its speech in whole S2V chunks capped
+            # by video_comfyui_s2v_max_chunks, so it can run a little short
+            # of the fitted scene. The compositor's default for a short clip
+            # is to loop it — fine for an abstract hero, but a face that
+            # jumps back to its first frame mid-sentence breaks the lip-sync
+            # the fitted window just bought. Hold the last frame instead.
+            hold_last_frame=_holds_last_frame(rendered[idx]),
         )
         for idx, dur in scene_plan
     ]

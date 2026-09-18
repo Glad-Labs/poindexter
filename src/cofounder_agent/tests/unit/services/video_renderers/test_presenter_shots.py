@@ -321,3 +321,224 @@ class TestPresenterHeadroomCountsComfyAndWaits:
 
         monkeypatch.setattr(httpx, "AsyncClient", _Boom)
         assert await slr._comfyui_reserved_gb(_sc()) == 0.0
+
+
+class TestFittedNarrationWindow:
+    """2026-09-17 render 671c94b3: 13 shots planned at 209 s over a 284 s
+    narration. The assembly stretched every scene 1.36x, so the closing
+    presenter scene played at 4:01-4:39 while its speech had been cut at the
+    director's planned offset — the words that played at 3:23-3:50. The face
+    lip-synced to sentences the viewer had already heard."""
+
+    @pytest.mark.asyncio
+    async def test_fitted_window_is_cut_and_spoken_but_the_planned_duration_is_reported(
+        self, tmp_path, quiet_gpu, monkeypatch,
+    ):
+        narration = tmp_path / "narration.mp3"
+        narration.write_bytes(b"MP3")
+
+        async def fake_fetch(url, dest, factory):
+            dest.write_bytes(b"PNG")
+            return str(dest)
+
+        cuts = []
+
+        async def fake_cut(src, dst, *, offset_s, duration_s):
+            open(dst, "wb").write(b"WAV")
+            cuts.append((offset_s, duration_s))
+            return True
+
+        seen = {}
+
+        async def fake_render(**kw):
+            seen.update(kw)
+            open(kw["output_path"], "wb").write(b"MP4")
+            return True, ""
+
+        monkeypatch.setattr(slr, "_fetch_presenter_portrait", fake_fetch)
+        monkeypatch.setattr(slr, "_cut_narration_window", fake_cut)
+        monkeypatch.setattr(slr, "_render_generative_clip", fake_render)
+        shot = _shot(12, duration_s=29.4, narration_offset_s=177.0)
+        result = await slr._render_one_shot(
+            shot, prior_clip=None, work_dir=tmp_path, image_gen_url="",
+            site_config=_sc(), http_client_factory=None, orientation="landscape", post_id="p1",
+            narration_path=str(narration), niche_slug="glad-labs",
+            presenter_window=(240.4, 39.93),
+        )
+        assert result.success is True
+        assert cuts == [(240.4, 39.93)], "the speech must be cut where the fit puts the scene"
+        assert seen["extra_config"]["audio_duration_s"] == 39.93
+        assert seen["duration_s"] == 40  # ceil of the fitted window, for the chunk count
+        # The assembly fits every rendered duration again; reporting the
+        # fitted value would stretch the presenter scene twice.
+        assert result.duration_s == 29.4
+
+    @pytest.mark.asyncio
+    async def test_no_window_keeps_the_planned_cut(self, tmp_path, quiet_gpu, monkeypatch):
+        narration = tmp_path / "narration.mp3"
+        narration.write_bytes(b"MP3")
+
+        async def fake_fetch(url, dest, factory):
+            dest.write_bytes(b"PNG")
+            return str(dest)
+
+        cuts = []
+
+        async def fake_cut(src, dst, *, offset_s, duration_s):
+            open(dst, "wb").write(b"WAV")
+            cuts.append((offset_s, duration_s))
+            return True
+
+        async def fake_render(**kw):
+            open(kw["output_path"], "wb").write(b"MP4")
+            return True, ""
+
+        monkeypatch.setattr(slr, "_fetch_presenter_portrait", fake_fetch)
+        monkeypatch.setattr(slr, "_cut_narration_window", fake_cut)
+        monkeypatch.setattr(slr, "_render_generative_clip", fake_render)
+        await slr._render_one_shot(
+            _shot(3), prior_clip=None, work_dir=tmp_path, image_gen_url="",
+            site_config=_sc(), http_client_factory=None, orientation="landscape", post_id="p1",
+            narration_path=str(narration), niche_slug="glad-labs",
+        )
+        assert cuts == [(15.0, 5.0)]
+
+
+class TestFittedShotWindow:
+    """Pure: the window a shot occupies after the narration-fit."""
+
+    def test_gentle_stretch_scales_offset_and_duration(self):
+        # The 671c94b3 shape: planned 209.4 s, narration 284.4 s, scale 1.358.
+        durs = [8.0, 14.0, 12.0, 18.0, 20.0, 15.0, 16.0, 14.0, 5.8, 22.0, 14.0, 6.2, 29.4]
+        assert round(sum(durs), 1) == 194.4
+        off, dur = slr._fitted_shot_window(12, durs, 264.0, max_shot_s=60.0)
+        scale = 264.0 / 194.4
+        assert abs(off - (194.4 - 29.4) * scale) < 0.01
+        assert abs(dur - 29.4 * scale) < 0.01
+
+    def test_no_fit_needed_keeps_the_planned_window(self):
+        durs = [8.0, 5.0, 7.0]
+        assert slr._fitted_shot_window(2, durs, 20.5, max_shot_s=9.0) == (13.0, 7.0)
+
+    def test_first_shot_always_starts_at_zero(self):
+        durs = [8.0, 5.0, 7.0]
+        off, dur = slr._fitted_shot_window(0, durs, 40.0, max_shot_s=60.0)
+        assert off == 0.0 and dur == 16.0
+
+    def test_cycling_regime_uses_the_first_occurrence(self):
+        # Pathological: average shot would exceed the ceiling → cap + cycle.
+        durs = [2.0, 2.0, 2.0]
+        off, dur = slr._fitted_shot_window(1, durs, 60.0, max_shot_s=4.0)
+        assert (off, dur) == (4.0, 4.0)
+
+    def test_endcard_carves_its_window_out_of_the_target(self, tmp_path):
+        sc = SiteConfig(initial_config={"video_endcard_enabled": "false"})
+        target, hold, plan = slr._endcard_fit_target(
+            284.4, site_config=sc, caption_path=None, endcard_cta_text="like and subscribe",
+            narration_fit_hold_s=1.5,
+        )
+        assert (target, hold, plan) == (284.4, 1.5, None)
+
+
+class TestPresenterNegativePrompt:
+    """The shared Wan negative punishes stillness (静态 / 静止 / 静止不动的画面) —
+    right for a hero illustration, wrong for a person talking to camera, whom
+    it pushes into head-bobbing (operator feedback 2026-09-17: "doesn't look
+    natural"). The presenter render carries its own negative."""
+
+    def test_default_negative_drops_the_anti_stillness_terms(self):
+        from poindexter.services.settings_defaults import DEFAULTS
+        from poindexter.services.video_providers.comfyui import _DEFAULT_NEGATIVE
+
+        neg = DEFAULTS["video_presenter_negative_prompt"]
+        for term in ("静态", "静止", "静止不动的画面"):
+            assert term in _DEFAULT_NEGATIVE and term not in neg, term
+        # The quality/anatomy terms the model was trained against stay.
+        for term in ("过曝", "画得不好的脸部", "多余的手指", "字幕"):
+            assert term in neg, term
+        # And the talking-head failure modes are named.
+        assert "夸张的表情" in neg and "摇头晃脑" in neg
+
+    def test_setting_reaches_the_speech_provider_config(self):
+        sc = _sc(video_presenter_negative_prompt="夸张的表情，摇头晃脑")
+        assert slr._presenter_negative_prompt(sc) == {"negative_prompt": "夸张的表情，摇头晃脑"}
+
+    def test_empty_setting_inherits_the_shared_negative(self):
+        assert slr._presenter_negative_prompt(_sc(video_presenter_negative_prompt="")) == {}
+        assert slr._presenter_negative_prompt(None) == {}
+
+    @pytest.mark.asyncio
+    async def test_render_passes_the_negative_in_extra_config(self, tmp_path, quiet_gpu, monkeypatch):
+        narration = tmp_path / "narration.mp3"
+        narration.write_bytes(b"MP3")
+
+        async def fake_fetch(url, dest, factory):
+            dest.write_bytes(b"PNG")
+            return str(dest)
+
+        async def fake_cut(src, dst, **kw):
+            open(dst, "wb").write(b"WAV")
+            return True
+
+        seen = {}
+
+        async def fake_render(**kw):
+            seen.update(kw)
+            open(kw["output_path"], "wb").write(b"MP4")
+            return True, ""
+
+        monkeypatch.setattr(slr, "_fetch_presenter_portrait", fake_fetch)
+        monkeypatch.setattr(slr, "_cut_narration_window", fake_cut)
+        monkeypatch.setattr(slr, "_render_generative_clip", fake_render)
+        await slr._render_one_shot(
+            _shot(0), prior_clip=None, work_dir=tmp_path, image_gen_url="",
+            site_config=_sc(video_presenter_negative_prompt="摇头晃脑"), http_client_factory=None,
+            orientation="landscape", post_id="p1", narration_path=str(narration), niche_slug="glad-labs",
+        )
+        assert seen["extra_config"]["negative_prompt"] == "摇头晃脑"
+        assert seen["extra_config"]["audio_path"].endswith("presenter_0.wav")
+
+
+class TestPresenterSceneHoldsLastFrame:
+    def test_only_presenter_results_hold(self):
+        pres = slr.ShotRenderResult(idx=10, source="presenter", success=True, clip_path="/p.mp4", duration_s=13.6)
+        hero = slr.ShotRenderResult(idx=4, source="generative", success=True, clip_path="/h.mp4", duration_s=5.0)
+        stock = slr.ShotRenderResult(idx=5, source="pexels", success=True, clip_path="/s.mp4", duration_s=5.0)
+        assert slr._holds_last_frame(pres) is True
+        assert slr._holds_last_frame(hero) is False and slr._holds_last_frame(stock) is False
+
+
+class TestCalmMotionDefaults:
+    """Measured 2026-09-17 (one portrait, one line, one seed): motion index
+    6.57 (prior defaults) -> 6.38 (presenter negative alone) -> 5.59 with the
+    calm wording at cfg 4.0. The POSITIVE prompt dominated the negative by ~4x,
+    so the default asks for stillness rather than only forbidding motion."""
+
+    def test_default_prompt_asks_for_stillness(self):
+        from poindexter.services.settings_defaults import DEFAULTS
+
+        text = DEFAULTS["video_presenter_render_prompt"]
+        assert "{display_name}" in text, "the template must stay per-persona"
+        for phrase in ("nearly still", "minimal head movement", "no hand gestures", "locked-off"):
+            assert phrase in text, phrase
+        assert "subtle head movements" not in text
+
+    def test_code_fallback_matches_the_seeded_default(self):
+        """A fresh install with no DB row must render the same register."""
+        from poindexter.services.persona_service import get_persona
+        from poindexter.services.settings_defaults import DEFAULTS
+
+        sc = _sc()  # no video_presenter_render_prompt key -> code fallback
+        text = slr._compose_presenter_prompt(_shot(0), get_persona(sc, "presenter"), sc)
+        seeded = DEFAULTS["video_presenter_render_prompt"].replace("{display_name}", "Ada")
+        assert text.startswith(seeded.rstrip("."))
+
+    def test_s2v_cfg_default_is_the_calm_end_and_agrees_with_the_provider(self):
+        from poindexter.services.settings_defaults import DEFAULTS
+        from poindexter.services.video_providers.comfyui import _DEFAULT_S2V_CFG
+
+        assert float(DEFAULTS["video_comfyui_s2v_cfg"]) == 4.0
+        assert _DEFAULT_S2V_CFG == float(DEFAULTS["video_comfyui_s2v_cfg"]), (
+            "a settings/provider disagreement means the seeded value and the "
+            "no-DB fallback render at different motion amplitudes"
+        )

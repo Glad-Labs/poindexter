@@ -3588,3 +3588,148 @@ class TestRestockQueryEchoRejection:
         assert _clean_stock_query('Query: "server room cooling fans"') == (
             "server room cooling fans"
         )
+
+
+class TestPresenterRendersAfterStillsAndHeroes:
+    """2026-09-16 render ea9b3fff: the presenter S2V (ComfyUI, ~17 GB pool that
+    stays resident) ran inside the still phase, and every illustration after it
+    hit image-gen's "CUDA out of memory ... 193 MiB free" → 503 on 8 of 15
+    shots, all filled with keyword stock. Stills first, heroes next, presenters
+    last — each model gets the card for its whole batch."""
+
+    def _shots(self):
+        return [
+            Shot(idx=0, duration_s=8.0, intent="open", source="presenter",
+                 prompt="the persona speaks", narration_offset_s=0.0),
+            Shot(idx=1, duration_s=5.0, intent="mid", source="image_kenburns",
+                 prompt="abstract gradient", kenburns_zoom=(1.0, 1.1), narration_offset_s=8.0),
+            Shot(idx=2, duration_s=5.0, intent="hero", source="generative",
+                 prompt="hero subject", motion="slow push-in", narration_offset_s=13.0),
+            Shot(idx=3, duration_s=7.0, intent="close", source="presenter",
+                 prompt="the persona closes", narration_offset_s=18.0),
+        ]
+
+    @pytest.mark.asyncio
+    async def test_presenter_clips_render_last_and_land_on_their_shots(self, tmp_path):
+        from poindexter.services.video_renderers import shot_list_renderer as slr
+
+        order: list[str] = []
+
+        async def fake_still(*, prompt, output_path, **kwargs):
+            order.append("still")
+            with open(output_path, "wb") as fh:
+                fh.write(b"png")
+            return True
+
+        async def fake_clip(*, prompt, output_path, image_path, **kwargs):
+            order.append("hero")
+            with open(output_path, "wb") as fh:
+                fh.write(b"mp4")
+            return True, ""
+
+        real_one_shot = slr._render_one_shot
+
+        async def fake_one_shot(shot, *, prior_clip, **kwargs):
+            if shot.source == "presenter":
+                order.append(f"presenter:{shot.idx}")
+                p = tmp_path / f"presenter_{shot.idx}.mp4"
+                p.write_bytes(b"mp4")
+                return slr.ShotRenderResult(idx=shot.idx, source="presenter", success=True, clip_path=str(p), duration_s=shot.duration_s)
+            order.append(f"other:{shot.source}")
+            return await real_one_shot(shot, prior_clip=prior_clip, **kwargs)
+
+        render_kwargs = dict(
+            work_dir=tmp_path, image_gen_url="http://image-gen:9836",
+            site_config=None, http_client_factory=None, pexels_key="",
+            orientation="landscape", post_id="p-presenter-order",
+        )
+        with patch.object(slr, "_render_image_gen_image", fake_still), \
+             patch.object(slr, "_render_generative_clip", fake_clip), \
+             patch.object(slr, "_render_one_shot", fake_one_shot):
+            states = await slr._render_pass(self._shots(), render_kwargs=render_kwargs)
+
+        # Every presenter render comes after every still and every hero.
+        first_presenter = next(i for i, c in enumerate(order) if c.startswith("presenter:"))
+        assert all(c.startswith("presenter:") for c in order[first_presenter:]), order
+        assert "hero" in order[:first_presenter] and "still" in order[:first_presenter], order
+        # Both presenter shots got real clips, in their original positions.
+        by_idx = {st.shot.idx: st for st in states}
+        assert [st.shot.idx for st in states] == [0, 1, 2, 3]
+        assert by_idx[0].result.success and by_idx[0].result.clip_path.endswith("presenter_0.mp4")
+        assert by_idx[3].result.success and by_idx[3].result.clip_path.endswith("presenter_3.mp4")
+        assert order.count("presenter:0") == 1 and order.count("presenter:3") == 1
+
+
+class TestPresenterWindowHandoff:
+    """The presenter phase asks the planner where each presenter's audio will
+    land and hands that window to the render (2026-09-17 lip-sync fix)."""
+
+    @pytest.mark.asyncio
+    async def test_render_pass_passes_the_planned_window_to_presenter_shots(self, tmp_path):
+        from poindexter.services.video_renderers import shot_list_renderer as slr
+
+        shots = [
+            Shot(idx=0, duration_s=8.0, intent="open", source="presenter",
+                 prompt="the persona speaks", narration_offset_s=0.0),
+            Shot(idx=1, duration_s=5.0, intent="mid", source="image_kenburns",
+                 prompt="abstract gradient", kenburns_zoom=(1.0, 1.1), narration_offset_s=8.0),
+            Shot(idx=2, duration_s=7.0, intent="close", source="presenter",
+                 prompt="the persona closes", narration_offset_s=13.0),
+        ]
+        seen: dict[int, tuple[float, float] | None] = {}
+        asked: list[tuple[int, list[float]]] = []
+
+        async def fake_still(*, prompt, output_path, **kwargs):
+            with open(output_path, "wb") as fh:
+                fh.write(b"png")
+            return True
+
+        real_one_shot = slr._render_one_shot
+
+        async def fake_one_shot(shot, *, prior_clip, presenter_window=None, **kwargs):
+            if shot.source == "presenter":
+                seen[shot.idx] = presenter_window
+                p = tmp_path / f"presenter_{shot.idx}.mp4"
+                p.write_bytes(b"mp4")
+                return slr.ShotRenderResult(idx=shot.idx, source="presenter", success=True,
+                                            clip_path=str(p), duration_s=shot.duration_s)
+            return await real_one_shot(shot, prior_clip=prior_clip, **kwargs)
+
+        async def planner(shot, states):
+            asked.append((shot.idx, [float(st.shot.duration_s) for st in states]))
+            return (shot.narration_offset_s * 1.5, shot.duration_s * 1.5)
+
+        render_kwargs = dict(
+            work_dir=tmp_path, image_gen_url="http://image-gen:9836",
+            site_config=None, http_client_factory=None, pexels_key="",
+            orientation="landscape", post_id="p-window",
+        )
+        with patch.object(slr, "_render_image_gen_image", fake_still), \
+             patch.object(slr, "_render_one_shot", fake_one_shot):
+            await slr._render_pass(shots, render_kwargs=render_kwargs, presenter_window_fn=planner)
+
+        assert seen == {0: (0.0, 12.0), 2: (19.5, 10.5)}
+        # The planner saw every shot's state (all three) for both presenters.
+        assert [n for n, _ in asked] == [0, 2] and all(d == [8.0, 5.0, 7.0] for _, d in asked)
+
+    @pytest.mark.asyncio
+    async def test_planner_failure_falls_back_to_the_planned_window(self, tmp_path):
+        from poindexter.services.video_renderers import shot_list_renderer as slr
+
+        shots = [Shot(idx=0, duration_s=8.0, intent="open", source="presenter",
+                      prompt="the persona speaks", narration_offset_s=0.0)]
+        seen = {}
+
+        async def fake_one_shot(shot, *, prior_clip, presenter_window=None, **kwargs):
+            seen[shot.idx] = presenter_window
+            return slr.ShotRenderResult(idx=shot.idx, source="presenter", success=True,
+                                        clip_path=str(tmp_path / "p.mp4"), duration_s=8.0)
+
+        async def boom(shot, states):
+            raise RuntimeError("ffprobe missing")
+
+        render_kwargs = dict(work_dir=tmp_path, image_gen_url="", site_config=None,
+                             http_client_factory=None, pexels_key="", orientation="landscape", post_id="p")
+        with patch.object(slr, "_render_one_shot", fake_one_shot):
+            await slr._render_pass(shots, render_kwargs=render_kwargs, presenter_window_fn=boom)
+        assert seen == {0: None}

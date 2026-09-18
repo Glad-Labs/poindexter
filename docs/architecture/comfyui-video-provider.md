@@ -158,6 +158,139 @@ Operational rules that follow from the numbers:
   not send yet — that gate lands with the presenter-persona work, before any
   such upload.
 
+## Frame-rate conformance: interpolate, don't duplicate
+
+Wan renders at its native **16 fps** (S2V; hero i2v through ComfyUI) and the
+compositor assembles the timeline at **30 fps**. Left alone, ffmpeg conforms
+the rate by duplicating frames, so every talking-head and hero shot played
+with each frame shown twice — visibly stuttery next to the 30 fps stock and
+Ken Burns scenes (operator feedback 2026-09-17, "do the interpolation anyway
+for better quality").
+
+Since stack#3841 `_render_generative_clip` motion-interpolates every clip it
+produces **in place, right after the provider writes it**, with ffmpeg's
+`minterpolate` (motion-compensated, bidirectional). Doing it there — at the
+provider's small native geometry, before the compositor scales to 1080p — is
+what keeps it cheap: measured 27 s of CPU for a 9.6 s 960x544 clip (154 → 286
+frames, 32 cores). In the compositor at 1080p the same filter would cost
+minutes per scene, which is why it does *not* live there. Stock clips (24–30
+fps already) never pass through this path.
+
+Settings: `video_clip_interpolation_enabled` (default true),
+`video_clip_interpolation_target_fps` (30 — must match the compositor's output
+rate), `video_clip_interpolation_filter` (the chain, `{fps}` substituted; swap
+in `framerate=fps={fps}` for a cheaper blend, or a RIFE node later),
+`video_clip_interpolation_timeout_s` (600). Best-effort by contract: the
+interpolated file replaces the original only after ffmpeg exits 0 with output
+on disk; any failure keeps the provider's clip and logs why.
+
+## Presenter motion register: three settings, no code
+
+Operator feedback 2026-09-17: the talking head "doesn't look natural" — too
+animated. The S2V model takes its motion register from three places, all
+`app_settings`:
+
+1. **`video_presenter_negative_prompt`** (stack#3840) — the presenter's own
+   negative. The shared `video_comfyui_negative_prompt` is the canonical Wan
+   negative for hero i2v clips and *penalises stillness* (静态 / 静止 /
+   静止不动的画面): exactly the pressure an illustration needs and exactly the
+   wrong one for a person talking to camera, whom it pushes into head-bobbing
+   and exaggerated expressions. The presenter default keeps the quality and
+   anatomy terms, drops the three anti-stillness terms, and names the
+   talking-head failure modes (夸张的表情, 摇头晃脑, 大幅度的头部动作, 手势, 抖动).
+   Empty inherits the shared negative. Chinese on purpose — the model was
+   trained against a Chinese negative and an English one is measurably weaker.
+2. **`video_presenter_render_prompt`** — motion language in the positive
+   prompt is read literally by Wan, and **this lever dominates**: the default
+   asks for "calm and composed, nearly still, minimal head movement, relaxed
+   shoulders, no hand gestures, locked-off camera".
+3. **`video_comfyui_s2v_cfg`** (default 4.0, vs 6.0 on the i2v lane) and
+   **`video_comfyui_s2v_shift`** (8.0) — CFG amplifies prompt adherence *and*
+   motion amplitude, so a talking head wants the calm end of the range.
+
+**Measured 2026-09-17** (one portrait, one 9.6 s line, one seed; motion index =
+mean mouth/head-region frame delta, tool `headcmp/motion_index.py`):
+
+| variant | motion index | peak |
+| --- | --- | --- |
+| prior defaults ("natural facial expressions, subtle head movements", cfg 6.0) | 6.57 | 28.2 |
+| + presenter negative prompt only | 6.38 | 30.0 |
+| + calm wording + cfg 4.0 (**today's defaults**) | 5.59 | 24.8 |
+
+The negative prompt alone barely moved it. **Asking for stillness beat
+forbidding motion by roughly 4x** — reach for the positive prompt first when
+tuning register, and A/B on the same portrait + narration + seed
+(`headcmp/s2v_ab.py`) rather than changing several knobs at once.
+
+## Chunk chaining: the Extend node reads its audio offset off the latent
+
+Wan 2.2 S2V renders 77 frames (4.8 s) per chunk; longer speech is chained with
+`WanSoundImageToVideoExtend`. That node has no "offset" input — it derives
+where this chunk sits in the speech from the **length of the latent it is
+handed** (`frame_offset = video_latent.shape[-3] * 4`, then
+`wan_sound_to_video` slices the audio embedding at that offset), and uses only
+the latent's last 19 frames as motion reference. So the graph must hand every
+Extend the **whole video so far**, concatenated along time with
+`LatentConcat(dim="t")` (stack#3843). Handing it just the previous chunk — the
+obvious wiring, and what the graph did until 2026-09-17 — gave every chunk
+after the second the same 4.8 s offset: the closing talking head of render
+c1c43a8b (17.6 s, four chunks) mouthed the words from 4.8–9.6 s twice over,
+while two-chunk opening shots always looked right. Measured per chunk with a
+mouth-motion vs audio-envelope cross-correlation: chunks 1–2 aligned within
+0.1 s, chunks 3–4 off by 1–3 s and incoherent.
+
+The lesson generalizes: when a node infers a parameter from a tensor's shape,
+the wiring that "looks like" the tutorial can still be wrong — read the
+node's `execute` before chaining it.
+
+## Presenter speech is cut on the FITTED timeline
+
+A presenter shot lip-syncs to a window of the narration track. The director
+plans that window (`narration_offset_s` + `duration_s`) on its **own estimated
+timeline**, but the assembly's narration-fit rescales every scene so the
+visuals span the *actual* voiceover — on 2026-09-17 (render 671c94b3) 13 shots
+planned at 209 s were stretched 1.36× over a 284 s narration. Cutting the
+speech at the planned offset put the closing face on screen at 4:01–4:39
+speaking the sentences that had played at 3:23–3:50.
+
+Since stack#3839 the presenter phase (which runs last, when every other shot's
+rendered duration is known) asks `_fitted_shot_window` where the shot will land
+once `_fit_scene_durations` has laid the scenes out — the same call, the same
+end-card carve-out (`_endcard_fit_target`), so both agree — and cuts the
+speech there. The clip reports the **director's** duration back, because the
+assembly fits every rendered duration again; reporting the fitted value would
+stretch the presenter scene twice. The rule: whoever slices audio for a scene
+must use the timeline the assembly builds, not the one the director imagined.
+
+A fitted window longer than `video_comfyui_s2v_max_chunks × 4.8 s` still
+renders short (the renderer logs `speech is Xs but … covers only Ys`); since
+stack#3842 the presenter scene sets `CompositionScene.hold_last_frame`, so the
+compositor freezes the final frame for the remainder (`tpad=stop_mode=clone`)
+instead of looping the clip back to its first frame mid-sentence. Looping stays
+the default for every other source — an abstract hero clip loops invisibly.
+
+## Headroom accounting: the animator's own pool counts
+
+ComfyUI keeps its caching-allocator pool between prompts. After the first
+hero clip the device reads ~15 GB fuller than it is for the *second* clip,
+because the memory is held by the very process about to render it. Measured
+2026-09-17 15:50 on the fifth presenter render: 25.9 GB free before hero 1,
+11.3 GB after it, and heroes 2 and 3 were downgraded to Ken Burns stills on a
+card whose only occupant was the animator.
+
+Two gates therefore read **live free + ComfyUI's `torch_vram_total`** (from
+`/system_stats`) rather than live free alone, and only when ComfyUI is the
+process that will use it:
+
+- the presenter (S2V) floor, `video_presenter_min_free_vram_gb` (stack#3825);
+- the hero plate ladder, `_fit_hero_dims_to_free_vram`, when
+  `video_generative_provider=comfyui` (stack#3838). With `wan21` as the
+  animator ComfyUI's pool is *not* wan's headroom and only live free counts.
+
+The rule generalizes: a sidecar's cached pool is headroom for **that sidecar's
+next request** and dead weight for everyone else's. Do not add it to a gate
+that admits a different process.
+
 ## Non-goals (this iteration)
 
 - Replacing wan-server (it stays the default; retire only after comfyui has

@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+## [0.140.1](https://github.com/Glad-Labs/poindexter/compare/v0.140.0...v0.140.1) (2026-09-17)
+
+
+### Bug Fixes
+
+* **ci:** bandit never scanned modules/ — 33k LOC outside the gate ([#3814](https://github.com/Glad-Labs/poindexter/issues/3814))
+* **gpu:** the reclaim ladder spares the sidecar its caller is about to use ([#3817](https://github.com/Glad-Labs/poindexter/issues/3817))
+* **gpu:** the reclaim restart cooldown defaults to 5 minutes, not 30 ([#3812](https://github.com/Glad-Labs/poindexter/issues/3812))
+* **media:** a finished shot is graph progress — stamp last_progress_at per shot ([#3813](https://github.com/Glad-Labs/poindexter/issues/3813))
+* **tts:** a comma between a model's version and its size ([#3821](https://github.com/Glad-Labs/poindexter/issues/3821))
+* **tts:** numbers reach the engine as words ([#3826](https://github.com/Glad-Labs/poindexter/issues/3826))
+* **tts:** numbers, units and quotes reach the engine in spoken form ([#3820](https://github.com/Glad-Labs/poindexter/issues/3820))
+* **video:** a running ComfyUI prompt is progress — heartbeat the stall probe ([#3827](https://github.com/Glad-Labs/poindexter/issues/3827))
+* **video:** the presenter floor counts ComfyUI's pool and waits for reclaim ([#3825](https://github.com/Glad-Labs/poindexter/issues/3825))
+
 ## [0.140.0](https://github.com/Glad-Labs/poindexter/compare/v0.139.0...v0.140.0) (2026-09-16)
 
 

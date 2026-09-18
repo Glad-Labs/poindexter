@@ -703,10 +703,45 @@ DEFAULTS: dict[str, str] = {
     'video_presenter_reclaim_wait_s': '60',
     # S2V render prompt; {display_name} is the persona's display name. The
     # persona's render_prompt_suffix and the shot's delivery note are appended.
+    # Wan reads motion language LITERALLY, and the positive prompt dominates:
+    # measured 2026-09-17 on one portrait + line + seed, motion index 6.57
+    # (this wording's predecessor, "natural facial expressions / subtle head
+    # movements") -> 6.38 (presenter negative alone) -> 5.59 with THIS wording
+    # at s2v cfg 4.0, peaks 28.2 -> 24.8. Asking for stillness moved the needle
+    # ~4x further than forbidding motion did.
     'video_presenter_render_prompt': (
-        '{display_name} speaks directly to the camera in a studio, natural facial '
-        'expressions, lips synchronized with the speech, subtle head movements, '
-        'steady framing, soft key light, sharp focus'
+        '{display_name} speaks directly to the camera in a studio, calm and '
+        'composed, nearly still, minimal head movement, relaxed shoulders, no hand '
+        'gestures, natural blinking, lips synchronized with the speech, '
+        'locked-off camera, soft key light, sharp focus'
+    ),
+    # The presenter's OWN negative prompt for the S2V render. The shared Wan
+    # negative (video_comfyui_negative_prompt) is tuned for hero i2v clips and
+    # PUNISHES stillness — 静态 (static), 静止 (still), 静止不动的画面 (motionless
+    # frame) — which pushes a talking head into head-bobbing and exaggerated
+    # expressions (operator feedback 2026-09-17: "doesn't look natural"). This
+    # keeps the canonical quality terms, drops the three anti-stillness terms,
+    # and adds the talking-head failure modes. Chinese because the model was
+    # trained against a Chinese negative (an English one is measurably weaker).
+    # Empty = fall back to the shared Wan negative.
+    # Generative clips (Wan S2V + hero i2v) render at the model's native 16 fps
+    # while the timeline is 30 fps; without interpolation the compositor
+    # duplicates every other frame and the shot stutters next to 30 fps stock.
+    # The renderer motion-interpolates each clip in place right after the
+    # provider writes it (ffmpeg minterpolate at the clip's small native
+    # geometry — measured 27 s CPU for a 9.6 s 960x544 clip). {fps} in the
+    # filter is the target. Disable to ship the provider's frames as-is.
+    'video_clip_interpolation_enabled': 'true',
+    'video_clip_interpolation_target_fps': '30',
+    'video_clip_interpolation_filter': (
+        'minterpolate=fps={fps}:mi_mode=mci:mc_mode=aobmc:me_mode=bidir:vsbmc=1'
+    ),
+    'video_clip_interpolation_timeout_s': '600',
+    'video_presenter_negative_prompt': (
+        '色调艳丽，过曝，细节模糊不清，字幕，风格，作品，画作，画面，整体发灰，最差质量，低质量，'
+        'JPEG压缩残留，丑陋的，残缺的，多余的手指，画得不好的手部，画得不好的脸部，畸形的，毁容的，'
+        '形态畸形的肢体，手指融合，杂乱的背景，背景人很多，夸张的表情，摇头晃脑，大幅度的头部动作，'
+        '手势，抖动，闪烁，镜头晃动，身体摇摆'
     ),
     # Hero (i2v) render geometry — Wan 2.2 TI2V-5B's documented 720P@24fps
     # working range. Authored landscape-first; the renderer swaps
@@ -815,7 +850,10 @@ DEFAULTS: dict[str, str] = {
     'video_comfyui_s2v_model': 'wan2.2_s2v_14B_fp8_scaled.safetensors',
     'video_comfyui_s2v_audio_encoder': 'wav2vec2_large_english_fp16.safetensors',
     'video_comfyui_s2v_steps': '20',
-    'video_comfyui_s2v_cfg': '6.0',
+    # 4.0, not the 6.0 the i2v lane uses: CFG amplifies prompt adherence AND
+    # motion amplitude, and a talking head wants the calm end of the range
+    # (2026-09-17 measurement above). Keep in step with _DEFAULT_S2V_CFG.
+    'video_comfyui_s2v_cfg': '4.0',
     'video_comfyui_s2v_shift': '8.0',
     'video_comfyui_s2v_sampler': 'uni_pc',
     'video_comfyui_s2v_length_frames': '77',
@@ -1420,6 +1458,17 @@ DEFAULTS: dict[str, str] = {
     # holding nothing; below it, even a nothing_to_reclaim decline is
     # treated as a squat (the allocator view cannot see the CUDA context).
     'vram_reclaim_restart_below_free_gb': '12.0',
+    # Brain-side guard on the ladder's restart requests (requested_by=
+    # gpu_vram_reclaim): before bouncing a sidecar, brain resolves its host pids
+    # (docker top) and sums their VRAM from the gpu-exporter's per-pid metric;
+    # below vram_reclaim_min_freed_gb the request is finalized as skipped.
+    # 2026-09-17: 35 restarts in 3 h, all of idle sidecars holding ~0.5 GB
+    # while the card was full of someone else's work. Console clicks bypass it.
+    'vram_reclaim_restart_footprint_guard_enabled': 'true',
+    # Where brain reads the gpu-exporter's Prometheus text (pid: host, so its
+    # pids are host pids). Empty = derive from the runtime (host.docker.internal
+    # inside a container, localhost outside).
+    'gpu_exporter_metrics_url': 'http://host.docker.internal:9835/metrics',
 
     'pipeline_idle_probe_enabled': 'true',
     'pipeline_idle_max_hours': '12',
@@ -1900,6 +1949,16 @@ DEFAULTS: dict[str, str] = {
     'qa_self_claim_enabled': 'true',
     'qa_self_claim_product_names': 'poindexter',
     'qa_self_claim_offender_penalty': '25',
+    # poindexter#1055 — first-person biography layer. Advisory at birth even
+    # though it measured 0 false positives across 207 published posts, because
+    # the rail is required_to_pass and an offender would otherwise veto.
+    # 'off' | 'advisory' | 'enforcing'.
+    'qa_self_claim_biography_mode': 'advisory',
+    # The ONLY source that can license a first-person claim about the author.
+    # Empty = every such claim is unsourced, which is the intended default:
+    # research_context cannot ground a claim about us (it routinely carries
+    # someone else's personal story, which is exactly how #1055 slipped).
+    'qa_self_claim_founder_facts': '',
     # Operating record (services/operating_record.py) — what qa.self_claim
     # checks named capabilities ("we run X") and install specs (RAM, GPUs,
     # VRAM) against. Names: this CSV + product names + site_name + the
@@ -3043,6 +3102,10 @@ DEFAULTS: dict[str, str] = {
     # "218" for 2218 — the engine's number parser is context-sensitive.
     # Money, identifiers glued to letters, versions and times stay digits.
     'tts_spell_numbers_enabled': 'true',
+    # "large language model (LLM)" is a written device; spoken it became
+    # "large language model, L L L M". Drop an initialism that follows its
+    # own expansion (initials match); standalone acronyms are untouched.
+    'tts_drop_redundant_initialism': 'true',
     # Word-word hyphens ("state-of-the-art") → a space at the render boundary.
     # Chatterbox gives a compound hyphen a small breath rather than running the
     # words together, so compound-dense narration comes out choppy: measured
@@ -3941,6 +4004,13 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     # call cold-loads mid-pipeline and the rail passes open. No-ops on installs
     # with no override map configured (the OSS single-endpoint path).
     'warm_pinned_llm_endpoints_enabled': 'true',
+    # How many of its OWN override tags one pinned endpoint may hold at once.
+    # A pinned instance normally runs OLLAMA_MAX_LOADED_MODELS=1, so when the
+    # override map routes two tags to it the warmer must warm ONE and report
+    # the other (pinned_endpoint_overcommitted) rather than evict-reload both
+    # every fire — measured 2026-09-17: two 50 s loads per fire, judge cold for
+    # real calls half the time. Raise only if the instance really holds more.
+    'warm_pinned_llm_max_models_per_endpoint': '1',
     # ----- Settings read-telemetry + orphan probe (#756 items 2-3) -----
     # SiteConfig.get records read keys in-memory; FlushSettingsReadTelemetryJob
     # stamps app_settings.last_read_at each minute; ProbeZeroReaderSettingsJob
@@ -4951,6 +5021,8 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'qa_self_claim_enabled': {'owner': 'multi_model_qa', 'value_type': 'boolean'},
     'qa_self_claim_product_names': {'owner': 'multi_model_qa', 'value_type': 'string'},
     'qa_self_claim_offender_penalty': {'owner': 'multi_model_qa', 'value_type': 'float'},
+    'qa_self_claim_biography_mode': {'owner': 'multi_model_qa', 'value_type': 'string'},
+    'qa_self_claim_founder_facts': {'owner': 'multi_model_qa', 'value_type': 'string'},
     'qa_self_claim_known_components': {'owner': 'multi_model_qa', 'value_type': 'string'},
     'operating_record_gpus': {'owner': 'multi_model_qa', 'value_type': 'string'},
     'operating_record_ram_gb': {'owner': 'multi_model_qa', 'value_type': 'string'},
@@ -4982,6 +5054,11 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'video_presenter_min_free_vram_gb': {'owner': 'video', 'value_type': 'float'},
     'video_presenter_reclaim_wait_s': {'owner': 'video', 'value_type': 'integer'},
     'video_presenter_render_prompt': {'owner': 'video', 'value_type': 'string'},
+    'video_presenter_negative_prompt': {'owner': 'video', 'value_type': 'string'},
+    'video_clip_interpolation_enabled': {'owner': 'video', 'value_type': 'boolean'},
+    'video_clip_interpolation_target_fps': {'owner': 'video', 'value_type': 'integer'},
+    'video_clip_interpolation_filter': {'owner': 'video', 'value_type': 'string'},
+    'video_clip_interpolation_timeout_s': {'owner': 'video', 'value_type': 'integer'},
     'video_hero_width': {'owner': 'video', 'value_type': 'integer'},
     'video_hero_height': {'owner': 'video', 'value_type': 'integer'},
     'video_hero_fps': {'owner': 'video', 'value_type': 'integer'},
@@ -5144,6 +5221,8 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'vram_reclaim_min_freed_gb': {'owner': 'gpu_scheduler', 'value_type': 'float'},
     'vram_reclaim_restart_cooldown_minutes': {'owner': 'gpu_scheduler', 'value_type': 'integer'},
     'vram_reclaim_restart_below_free_gb': {'owner': 'gpu_scheduler', 'value_type': 'float'},
+    'vram_reclaim_restart_footprint_guard_enabled': {'owner': 'service_restart', 'value_type': 'boolean'},
+    'gpu_exporter_metrics_url': {'owner': 'service_restart', 'value_type': 'url'},
     'pipeline_idle_probe_enabled': {'owner': 'probe_pipeline_idle', 'value_type': 'boolean'},
     'pipeline_idle_max_hours': {'owner': 'probe_pipeline_idle', 'value_type': 'integer'},
     'qa_rescue_yield_probe_enabled': {'owner': 'probe_rescue_yield', 'value_type': 'boolean'},
@@ -6161,6 +6240,7 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'tts_unit_expansions': {'owner': 'podcast_service', 'value_type': 'json'},
     'tts_strip_quotes': {'owner': 'podcast_service', 'value_type': 'boolean'},
     'tts_spell_numbers_enabled': {'owner': 'podcast_service', 'value_type': 'boolean'},
+    'tts_drop_redundant_initialism': {'owner': 'podcast_service', 'value_type': 'boolean'},
     'tts_voice_pool': {'owner': 'podcast_service'},
     'tts_voice_rotation_enabled': {'owner': 'podcast_service', 'value_type': 'boolean'},
     'unlinked_attribution_enabled': {'owner': 'qa_unlinked_attribution', 'value_type': 'boolean'},
@@ -6192,6 +6272,7 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'voice_agent_whisper_model': {'value_type': 'model'},
     'wan_server_url': {'owner': 'wan2_1'},
     'warm_pinned_llm_endpoints_enabled': {'owner': 'warm_pinned_llm_endpoints', 'value_type': 'boolean'},
+    'warm_pinned_llm_max_models_per_endpoint': {'owner': 'warm_pinned_llm_endpoints', 'value_type': 'integer'},
     'worker_heartbeat_interval_seconds': {'owner': 'worker_service', 'value_type': 'integer'},
     'writer_disable_thinking': {'owner': 'two_pass_writer', 'value_type': 'boolean'},
     'writer_length_expansion_enabled': {'owner': 'two_pass_writer', 'value_type': 'boolean'},
