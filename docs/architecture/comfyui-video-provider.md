@@ -184,6 +184,43 @@ in `framerate=fps={fps}` for a cheaper blend, or a RIFE node later),
 interpolated file replaces the original only after ffmpeg exits 0 with output
 on disk; any failure keeps the provider's clip and logs why.
 
+
+### The interpolator: RIFE, with ffmpeg as the fallback
+
+`minterpolate` warps pixels along estimated motion vectors. Where estimation
+fails — on a talking head that is the mouth and teeth — the result **morphs**
+(operator, 2026-09-18: "a weird morphing of the image"). It is inherent to
+block-matching motion compensation, not a tuning problem: `mi_mode=blend`
+removes the warping but ghosts moving edges, and `mi_mode=dup` is the judder we
+added interpolation to remove.
+
+Since stack#3862 the renderer prefers the **RIFE sidecar** (`rife-server`,
+`scripts/rife-server.py`), which predicts the intermediate frame with a learned
+flow model. Notes that matter:
+
+- **It is a sidecar, not a ComfyUI node.** `Dockerfile.comfyui` is deliberately
+  core-nodes-only ("custom nodes are ComfyUI's malware surface") and RIFE ships
+  as a custom node pack. A sidecar keeps that boundary *and* serves every clip
+  the renderer makes, including hero i2v from the `wan21` provider.
+- **Weights and architecture are one pinned, MIT-licensed HF repo**
+  (`TensorForger/RIFE-safetensors`, RIFE v4 / ECCV2022-RIFE, © Megvii), 12 MB,
+  vendored into the image at build time — never into the repo tree, the same
+  posture as the pinned ComfyUI clone.
+- **The model only does midpoints.** An arbitrary rate change is recursive
+  bisection to a power-of-two dense grid, then a nearest-frame resample. The
+  grid deliberately overshoots the target by `RIFE_DENSE_MULTIPLE` (2.0):
+  stopping at 32 fps for a 30 fps ask leaves up to 15.6 ms of timing error,
+  nearly half an output frame, which reads as judder; 64 fps halves it to
+  7.8 ms for 3 model calls per source pair instead of 1.
+- **It never squats the render card.** 12 MB, unloads after 5 minutes idle,
+  and honours `/unload` (soft and hard) like every other sidecar.
+
+`video_clip_interpolation_engine`: `auto` (RIFE when it answers, else ffmpeg),
+`rife` (RIFE or leave the native rate — an operator who would rather ship 16 fps
+than morphed faces), `ffmpeg` (block matching only). The fallback direction is
+deliberate: an ffmpeg-interpolated clip is a quality regression, a missing clip
+is a lost shot.
+
 ## Presenter motion register: three settings, no code
 
 Operator feedback 2026-09-17: the talking head "doesn't look natural" — too
@@ -221,6 +258,47 @@ The negative prompt alone barely moved it. **Asking for stillness beat
 forbidding motion by roughly 4x** — reach for the positive prompt first when
 tuning register, and A/B on the same portrait + narration + seed
 (`headcmp/s2v_ab.py`) rather than changing several knobs at once.
+
+## Audio pace: a chunk eats 5.000 s of speech but renders 4.8125 s of video
+
+Three numbers, all read from ComfyUI's `comfy_extras/nodes_wan.py` rather than
+inferred:
+
+- `latent_t = ((length - 1) // 4) + 1` — **20** for the default 77 frames.
+- `batch_frames = latent_t * 4` — **80** audio-embed buckets consumed per
+  chunk, and `get_audio_embed_bucket_fps` samples those buckets at
+  `target_fps = fps` (16), so one chunk eats **5.000 s** of speech.
+- the VAE decodes `latent_t` latents into `(latent_t - 1) * 4 + 1` = **77**
+  frames — **4.8125 s** of video (confirmed on render e4ccafa2: 6 chunks
+  produced 461 frames).
+
+So the mouth runs **80/77 = 3.9 % fast**, and the error is *cumulative within a
+clip*: ~0.41 s by the end of a 10.6 s opening, ~0.96 s by the end of a 24.5 s
+closing. That is exactly the asymmetry the operator reported — "the intro
+presenter is pretty good, the final is a little bit off still" — and it is why
+the defect hid for so long: every short clip looked fine.
+
+**No choice of `length` fixes it.** Video frames are always `4·latent_t − 3`
+while the audio window is always `4·latent_t`; the slip is exactly three frames
+per chunk for every length. Since stack#3848 the provider instead **stretches
+the conditioning audio** by that factor (`atempo`, pitch preserved) before
+upload, so chunk *k* covers real speech `[(k−1)·length/fps, k·length/fps]` —
+precisely the video it renders. The clip's own audio track stays real-time: a
+second `LoadAudio` node feeds `CreateVideo` whenever the two differ, so a
+viewer of the standalone clip hears unmodified speech. Setting:
+`video_comfyui_s2v_audio_pace_correction_enabled`. Best-effort — a failed
+stretch conditions on the original audio, because an uncorrected clip is the
+old behaviour while a missing clip is a lost shot.
+
+This also makes `s2v_chunks_for` honest: it counts chunks at the video rate,
+which is only the speech rate once the audio is corrected.
+
+**How it was caught.** Lip-sync cross-correlation was too noisy to see it
+(r ≈ 0.1). The decisive evidence was arithmetic read from the node's source,
+plus a CPU-only three-arm test on the already-rendered clip: resampling the
+video by 80/77 raised its correlation with the audio (+0.056) while the inverse
+lowered it (−0.008) — `headcmp/stretch_test.py`. Reach for a transform test on
+existing output before spending a GPU hour on a re-render.
 
 ## Chunk chaining: the Extend node reads its audio offset off the latent
 
@@ -268,6 +346,31 @@ stack#3842 the presenter scene sets `CompositionScene.hold_last_frame`, so the
 compositor freezes the final frame for the remainder (`tpad=stop_mode=clone`)
 instead of looping the clip back to its first frame mid-sentence. Looping stays
 the default for every other source — an abstract hero clip loops invisibly.
+
+## Version pin: how to bump ComfyUI safely
+
+`Dockerfile.comfyui` pins a release tag and the comment says to bump
+deliberately, because the pinned version *is* the render behaviour behind the
+provider. The 2026-09-18 bump (v0.9.2 → v0.36.0, driven by LTX-2.5 evaluation)
+established the procedure worth repeating:
+
+1. **Build the candidate as a SEPARATE image and run it on another port**
+   (`comfyui-ltx-spike:v0.36.0` on :8189) with the same read-only model
+   mounts. Production keeps serving from its pin throughout; nothing about the
+   experiment can alter a live hero render.
+2. **Diff `/object_info` between the two servers**, not by eye but against the
+   node classes and input fields our own providers emit. The bump added 406
+   classes and removed 29 — all of the removals paid third-party API nodes we
+   never use. Every one of the 20 classes we emit survived with every field
+   intact.
+3. **Then render both lanes for real on the candidate**, submitting the graphs
+   `build_graph()` / `build_s2v_graph()` actually produce rather than a
+   hand-written approximation, and check the output is real imagery rather
+   than a black frame. Hero came back 81 frames @ 832×480; presenter S2V 154
+   frames, exactly 2 × 77, which also exercises the `LatentConcat` chunk chain.
+
+Step 2 alone is not enough — "the node exists" and "the output is unchanged"
+are different claims, and only step 3 tests the second.
 
 ## Headroom accounting: the animator's own pool counts
 

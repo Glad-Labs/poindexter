@@ -732,6 +732,16 @@ DEFAULTS: dict[str, str] = {
     # geometry — measured 27 s CPU for a 9.6 s 960x544 clip). {fps} in the
     # filter is the target. Disable to ship the provider's frames as-is.
     'video_clip_interpolation_enabled': 'true',
+    # Which interpolator. 'auto' = RIFE when the sidecar answers, else ffmpeg's
+    # minterpolate; 'rife' = RIFE or nothing (leave the native frame rate
+    # rather than ship morphed faces); 'ffmpeg' = the block-matching path only.
+    # minterpolate warps pixels along estimated motion vectors and morphs a
+    # talking head's mouth where estimation fails (operator, 2026-09-18);
+    # RIFE predicts the intermediate frame with a learned flow model.
+    'video_clip_interpolation_engine': 'auto',
+    # The RIFE sidecar (scripts/rife-server.py, compose service rife-server).
+    # Empty = no sidecar, so 'auto' silently uses ffmpeg.
+    'rife_server_url': 'http://rife-server:9842',
     'video_clip_interpolation_target_fps': '30',
     'video_clip_interpolation_filter': (
         'minterpolate=fps={fps}:mi_mode=mci:mc_mode=aobmc:me_mode=bidir:vsbmc=1'
@@ -857,6 +867,15 @@ DEFAULTS: dict[str, str] = {
     'video_comfyui_s2v_shift': '8.0',
     'video_comfyui_s2v_sampler': 'uni_pc',
     'video_comfyui_s2v_length_frames': '77',
+    # Each S2V chunk consumes batch_frames = latent_t*4 (80) audio-embed frames
+    # at 16 fps = 5.000 s of speech, but the VAE decodes latent_t latents into
+    # (latent_t-1)*4+1 = 77 frames = 4.8125 s of video — so the mouth runs
+    # 80/77 = 3.9% fast, CUMULATIVELY (~0.4 s by the end of a 10 s clip, ~1.0 s
+    # by the end of a 25 s one; measured on render e4ccafa2, 2026-09-18).
+    # No choice of length fixes it: video frames are always 4*latent_t-3 while
+    # the audio window is always 4*latent_t. Pre-stretching the CONDITIONING
+    # audio does. The clip's own audio track stays real-time either way.
+    'video_comfyui_s2v_audio_pace_correction_enabled': 'true',
     'video_comfyui_s2v_max_chunks': '6',
     # Per-chunk render budget; the call's timeout is this x chunks (a 20-step
     # chunk took ~420 s on an otherwise idle 5090).
@@ -1929,6 +1948,17 @@ DEFAULTS: dict[str, str] = {
     # represents the article (wrong-domain titles, directive leaks, generic
     # mush — the task-1149dfc8/1afabaf9 class). Scores on every run; veto is
     # DB-gated via qa_gates.title_coherence.
+    # poindexter#1009 — should this named human be in the post at all?
+    # Advisory-first; qa_gates.person_mention.required_to_pass graduates it.
+    'qa_person_mention_enabled': 'true',
+    'qa_person_mention_model': '',
+    'qa_person_mention_digest_chars': '4000',
+    # 400 truncated 3 of 10 judgments during the 2026-09-01 calibration.
+    'qa_person_mention_max_tokens': '900',
+    # Runaway guard, not a working limit — named individuals are rare in
+    # this corpus, and a draft naming twenty people is itself the finding.
+    'qa_person_mention_max_people': '8',
+    'qa_person_mention_offender_penalty': '25',
     'qa_title_coherence_enabled': 'true',
     # Judge model. EMPTY = pipeline_seo_model → pipeline_local_writer_model.
     # Deliberately never pipeline_writer_model — a cloud writer canary must
@@ -1954,6 +1984,12 @@ DEFAULTS: dict[str, str] = {
     # the rail is required_to_pass and an offender would otherwise veto.
     # 'off' | 'advisory' | 'enforcing'.
     'qa_self_claim_biography_mode': 'advisory',
+    # poindexter#1050/#1052 — conducted-experiment claims whose figure is
+    # absent from research_context. Advisory at birth: 0 false positives
+    # across 89 published posts, but the positive controls are the
+    # fabricated sentences as quoted in the issue rather than the original
+    # drafts, which were edited before publish. 'off'|'advisory'|'enforcing'.
+    'qa_self_claim_experiment_mode': 'advisory',
     # The ONLY source that can license a first-person claim about the author.
     # Empty = every such claim is unsourced, which is the intended default:
     # research_context cannot ground a claim about us (it routinely carries
@@ -3671,6 +3707,69 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     'findings.social_post_delivery_failed.fallback': 'log_only',
     'findings.social_post_delivery_failed.cooldown_minutes': '360',
     'findings.social_post_delivery_failed.min_severity': 'warn',
+    # ----- Media QA findings (podcast + video) -----
+    # Every one of these inherited findings.default.delivery='log_only', so the
+    # whole media-QA surface emitted into audit_log and told nobody: 74
+    # long-silence findings (23 of them on shipped podcast episodes) and every
+    # faithfulness result routed nowhere for three months. All routine-ops →
+    # Discord per feedback_telegram_vs_discord; none of these is a page.
+    #
+    # Cooldowns matter more here than elsewhere: the dedup_key carries the
+    # task/post id, so every episode is a fresh fingerprint and dispatcher
+    # dedup cannot collapse a batch. The per-kind cooldown is the only throttle
+    # (docs/architecture/findings-routing.md).
+    #
+    # TTS dropout / truncation — the audio has a hole a listener will hear.
+    'findings.audio_long_silence.delivery': 'discord',
+    'findings.audio_long_silence.fallback': 'log_only',
+    'findings.audio_long_silence.cooldown_minutes': '360',
+    'findings.audio_long_silence.min_severity': 'warn',
+    # Distortion — clipping is unrecoverable once the episode ships.
+    'findings.audio_clipping.delivery': 'discord',
+    'findings.audio_clipping.fallback': 'log_only',
+    'findings.audio_clipping.cooldown_minutes': '360',
+    'findings.audio_clipping.min_severity': 'warn',
+    # Inaudible narration — same class of defect from the other end.
+    'findings.audio_too_quiet.delivery': 'discord',
+    'findings.audio_too_quiet.fallback': 'log_only',
+    'findings.audio_too_quiet.cooldown_minutes': '360',
+    'findings.audio_too_quiet.min_severity': 'warn',
+    # Rendered audio far shorter than its script = truncated narration. (The
+    # "longer than expected" half emits at info, which is never routable.)
+    'findings.audio_duration_mismatch.delivery': 'discord',
+    'findings.audio_duration_mismatch.fallback': 'log_only',
+    'findings.audio_duration_mismatch.cooldown_minutes': '360',
+    'findings.audio_duration_mismatch.min_severity': 'warn',
+    # The episode drifted from the article it claims to narrate. This is the
+    # single content-fidelity signal the podcast lane has, so it gets the
+    # shortest cooldown of the group — a fabricating TTS/script path is worth
+    # hearing about per-episode.
+    'findings.podcast_faithfulness_low.delivery': 'discord',
+    'findings.podcast_faithfulness_low.fallback': 'log_only',
+    'findings.podcast_faithfulness_low.cooldown_minutes': '60',
+    'findings.podcast_faithfulness_low.min_severity': 'warn',
+    # Layer 1 passed but Layer 2 could not score — the file is ungraded on
+    # content. Routed because the whole point of writing NULL instead of a
+    # fabricated 100 is that the hole becomes visible.
+    'findings.media_layer2_unavailable.delivery': 'discord',
+    'findings.media_layer2_unavailable.fallback': 'log_only',
+    'findings.media_layer2_unavailable.cooldown_minutes': '720',
+    'findings.media_layer2_unavailable.min_severity': 'warn',
+    # The configured faithfulness judge is the model that wrote the script.
+    # A misconfiguration, so it fires on every eval until corrected — daily
+    # cooldown, and the dedup_key is the writer model, not the episode.
+    'findings.media_judge_is_writer.delivery': 'discord',
+    'findings.media_judge_is_writer.fallback': 'log_only',
+    'findings.media_judge_is_writer.cooldown_minutes': '1440',
+    'findings.media_judge_is_writer.min_severity': 'warn',
+    # The TTS render succeeded but the move to durable storage failed, so
+    # media_reconciliation will re-dispatch and re-pay the render until the
+    # disk/permission fault is fixed (poindexter#877).
+    'findings.podcast_persist_failed.delivery': 'discord',
+    'findings.podcast_persist_failed.fallback': 'log_only',
+    'findings.podcast_persist_failed.cooldown_minutes': '120',
+    'findings.podcast_persist_failed.min_severity': 'warn',
+
     # A YouTube upload we recorded as published is no longer on the channel
     # (youtube_metadata_sync demoted the row to status='deleted'). Routine
     # Discord traffic per feedback_telegram_vs_discord — the row is already
@@ -4073,6 +4172,14 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     # LiteLLM's Ollama transform_response (services/llm_providers/ollama_timings.py).
     # Fail-open is correct for the call path but means the capture can stop
     # SILENTLY on a litellm upgrade — this probe is the watcher for that.
+    # poindexter#1032 — fan-out router-dataset health. Window is a WEEK
+    # because the fan-out produces ~3 judged rows/day; 24h would sit
+    # under any useful sample floor.
+    'image_fanout_probe_enabled': 'true',
+    'image_fanout_probe_window_hours': '168',
+    'image_fanout_probe_min_sample': '20',
+    'image_fanout_probe_max_unscored_pct': '10',
+    'image_fanout_probe_min_url_coverage_pct': '95',
     'llm_decode_split_probe_enabled': 'true',
     # Alert window. Coverage is judged over the last N hours only: a wider window
     # keeps re-reporting the pre-2026-08-26 rows that predate the capture and can
@@ -5017,11 +5124,18 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'content_originality_chunk_max_chars': {'owner': 'multi_model_qa', 'value_type': 'integer'},
     'content_originality_excluded_series': {'owner': 'multi_model_qa', 'value_type': 'string'},
     'qa_judge_json_mode_thinking_enabled': {'owner': 'thinking_models', 'value_type': 'boolean'},
+    'qa_person_mention_enabled': {'owner': 'multi_model_qa', 'value_type': 'boolean'},
+    'qa_person_mention_model': {'owner': 'multi_model_qa', 'value_type': 'model'},
+    'qa_person_mention_digest_chars': {'owner': 'multi_model_qa', 'value_type': 'integer'},
+    'qa_person_mention_max_tokens': {'owner': 'multi_model_qa', 'value_type': 'integer'},
+    'qa_person_mention_max_people': {'owner': 'multi_model_qa', 'value_type': 'integer'},
+    'qa_person_mention_offender_penalty': {'owner': 'multi_model_qa', 'value_type': 'integer'},
     'qa_title_coherence_enabled': {'owner': 'multi_model_qa', 'value_type': 'boolean'},
     'qa_self_claim_enabled': {'owner': 'multi_model_qa', 'value_type': 'boolean'},
     'qa_self_claim_product_names': {'owner': 'multi_model_qa', 'value_type': 'string'},
     'qa_self_claim_offender_penalty': {'owner': 'multi_model_qa', 'value_type': 'float'},
     'qa_self_claim_biography_mode': {'owner': 'multi_model_qa', 'value_type': 'string'},
+    'qa_self_claim_experiment_mode': {'owner': 'multi_model_qa', 'value_type': 'string'},
     'qa_self_claim_founder_facts': {'owner': 'multi_model_qa', 'value_type': 'string'},
     'qa_self_claim_known_components': {'owner': 'multi_model_qa', 'value_type': 'string'},
     'operating_record_gpus': {'owner': 'multi_model_qa', 'value_type': 'string'},
@@ -5056,6 +5170,8 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'video_presenter_render_prompt': {'owner': 'video', 'value_type': 'string'},
     'video_presenter_negative_prompt': {'owner': 'video', 'value_type': 'string'},
     'video_clip_interpolation_enabled': {'owner': 'video', 'value_type': 'boolean'},
+    'video_clip_interpolation_engine': {'owner': 'video', 'value_type': 'string'},
+    'rife_server_url': {'owner': 'video', 'value_type': 'url'},
     'video_clip_interpolation_target_fps': {'owner': 'video', 'value_type': 'integer'},
     'video_clip_interpolation_filter': {'owner': 'video', 'value_type': 'string'},
     'video_clip_interpolation_timeout_s': {'owner': 'video', 'value_type': 'integer'},
@@ -5088,6 +5204,7 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'video_comfyui_s2v_shift': {'owner': 'video', 'value_type': 'float'},
     'video_comfyui_s2v_sampler': {'owner': 'video', 'value_type': 'string'},
     'video_comfyui_s2v_length_frames': {'owner': 'video', 'value_type': 'integer'},
+    'video_comfyui_s2v_audio_pace_correction_enabled': {'owner': 'video', 'value_type': 'boolean'},
     'video_comfyui_s2v_max_chunks': {'owner': 'video', 'value_type': 'integer'},
     'video_comfyui_s2v_timeout_per_chunk_s': {'owner': 'video', 'value_type': 'integer'},
     'video_comfyui_s2v_workflow_override_json': {'owner': 'video', 'value_type': 'string'},
@@ -5519,6 +5636,22 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'environment': {'value_type': 'string'},
     'experiment_weighted_selection_enabled': {'owner': 'experiment_runner', 'value_type': 'boolean'},
     'findings.anomaly.cooldown_minutes': {'value_type': 'integer'},
+    'findings.audio_clipping.cooldown_minutes': {'value_type': 'integer'},
+    'findings.audio_clipping.delivery': {'value_type': 'string'},
+    'findings.audio_clipping.fallback': {'value_type': 'string'},
+    'findings.audio_clipping.min_severity': {'value_type': 'string'},
+    'findings.audio_duration_mismatch.cooldown_minutes': {'value_type': 'integer'},
+    'findings.audio_duration_mismatch.delivery': {'value_type': 'string'},
+    'findings.audio_duration_mismatch.fallback': {'value_type': 'string'},
+    'findings.audio_duration_mismatch.min_severity': {'value_type': 'string'},
+    'findings.audio_long_silence.cooldown_minutes': {'value_type': 'integer'},
+    'findings.audio_long_silence.delivery': {'value_type': 'string'},
+    'findings.audio_long_silence.fallback': {'value_type': 'string'},
+    'findings.audio_long_silence.min_severity': {'value_type': 'string'},
+    'findings.audio_too_quiet.cooldown_minutes': {'value_type': 'integer'},
+    'findings.audio_too_quiet.delivery': {'value_type': 'string'},
+    'findings.audio_too_quiet.fallback': {'value_type': 'string'},
+    'findings.audio_too_quiet.min_severity': {'value_type': 'string'},
     'findings.anomaly.delivery': {'value_type': 'string'},
     'findings.anomaly.fallback': {'value_type': 'string'},
     'findings.anomaly.min_severity': {'value_type': 'string'},
@@ -5541,6 +5674,22 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'findings.wan_ip_changed.fallback': {'value_type': 'string'},
     'findings.wan_ip_changed.min_severity': {'value_type': 'string'},
     'findings.broken_link.cooldown_minutes': {'value_type': 'integer'},
+    'findings.media_judge_is_writer.cooldown_minutes': {'value_type': 'integer'},
+    'findings.media_judge_is_writer.delivery': {'value_type': 'string'},
+    'findings.media_judge_is_writer.fallback': {'value_type': 'string'},
+    'findings.media_judge_is_writer.min_severity': {'value_type': 'string'},
+    'findings.media_layer2_unavailable.cooldown_minutes': {'value_type': 'integer'},
+    'findings.media_layer2_unavailable.delivery': {'value_type': 'string'},
+    'findings.media_layer2_unavailable.fallback': {'value_type': 'string'},
+    'findings.media_layer2_unavailable.min_severity': {'value_type': 'string'},
+    'findings.podcast_faithfulness_low.cooldown_minutes': {'value_type': 'integer'},
+    'findings.podcast_faithfulness_low.delivery': {'value_type': 'string'},
+    'findings.podcast_faithfulness_low.fallback': {'value_type': 'string'},
+    'findings.podcast_faithfulness_low.min_severity': {'value_type': 'string'},
+    'findings.podcast_persist_failed.cooldown_minutes': {'value_type': 'integer'},
+    'findings.podcast_persist_failed.delivery': {'value_type': 'string'},
+    'findings.podcast_persist_failed.fallback': {'value_type': 'string'},
+    'findings.podcast_persist_failed.min_severity': {'value_type': 'string'},
     'findings.broken_link.delivery': {'value_type': 'string'},
     'findings.broken_link.fallback': {'value_type': 'string'},
     'findings.broken_link.min_severity': {'value_type': 'string'},
@@ -6166,6 +6315,11 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'llm_decode_split_learn_days': {'owner': 'probe_decode_split_coverage', 'value_type': 'integer'},
     'llm_decode_split_min_coverage_pct': {'owner': 'probe_decode_split_coverage', 'value_type': 'integer'},
     'llm_decode_split_min_sample': {'owner': 'probe_decode_split_coverage', 'value_type': 'integer'},
+    'image_fanout_probe_enabled': {'owner': 'probe_fanout_dataset_health', 'value_type': 'boolean'},
+    'image_fanout_probe_window_hours': {'owner': 'probe_fanout_dataset_health', 'value_type': 'integer'},
+    'image_fanout_probe_min_sample': {'owner': 'probe_fanout_dataset_health', 'value_type': 'integer'},
+    'image_fanout_probe_max_unscored_pct': {'owner': 'probe_fanout_dataset_health', 'value_type': 'integer'},
+    'image_fanout_probe_min_url_coverage_pct': {'owner': 'probe_fanout_dataset_health', 'value_type': 'integer'},
     'llm_decode_split_probe_enabled': {'owner': 'probe_decode_split_coverage', 'value_type': 'boolean'},
     'llm_decode_split_window_hours': {'owner': 'probe_decode_split_coverage', 'value_type': 'integer'},
     'settings_zero_reader_probe_enabled': {'owner': 'probe_zero_reader_settings', 'value_type': 'boolean'},

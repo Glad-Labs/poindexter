@@ -2,6 +2,31 @@
 
 ## Unreleased
 
+## [0.141.0](https://github.com/Glad-Labs/poindexter/compare/v0.140.1...v0.141.0) (2026-09-18)
+
+
+### Features
+
+* **sync:** put the gladlabs.ai claims in the nightly DB-stat sync ([#3832](https://github.com/Glad-Labs/poindexter/issues/3832))
+* **video:** give the presenter its own S2V negative prompt ([#3840](https://github.com/Glad-Labs/poindexter/issues/3840))
+* **video:** make the calm presenter register the default (measured) ([#3847](https://github.com/Glad-Labs/poindexter/issues/3847))
+* **video:** motion-interpolate generative clips to the timeline's frame rate ([#3841](https://github.com/Glad-Labs/poindexter/issues/3841))
+
+
+### Bug Fixes
+
+* **brain:** measure a sidecar's GPU footprint before honoring a reclaim restart ([#3838](https://github.com/Glad-Labs/poindexter/issues/3838))
+* **qa:** a required rail with nothing to judge records a pass, not silence ([#3846](https://github.com/Glad-Labs/poindexter/issues/3846))
+* **qa:** flag unsourced first-person biography, measured at 0/207 false positives ([#3845](https://github.com/Glad-Labs/poindexter/issues/3845))
+* **qa:** stop Ragas re-entering the flow's event loop and crashing the run ([#3848](https://github.com/Glad-Labs/poindexter/issues/3848))
+* **tts:** drop an initialism that follows its own expansion ([#3833](https://github.com/Glad-Labs/poindexter/issues/3833))
+* **video:** a presenter clip shorter than its scene holds its last frame, never loops ([#3842](https://github.com/Glad-Labs/poindexter/issues/3842))
+* **video:** cut presenter speech on the fitted timeline, not the director's plan ([#3839](https://github.com/Glad-Labs/poindexter/issues/3839))
+* **video:** hand every S2V extend chunk the whole video so far, not the previous chunk ([#3843](https://github.com/Glad-Labs/poindexter/issues/3843))
+* **video:** hero plate gate counts ComfyUI's own pool as headroom ([#3837](https://github.com/Glad-Labs/poindexter/issues/3837))
+* **video:** presenter clips render last, after every still and hero ([#3834](https://github.com/Glad-Labs/poindexter/issues/3834))
+* **warmer:** never evict a pinned sibling on a one-slot endpoint ([#3836](https://github.com/Glad-Labs/poindexter/issues/3836))
+
 ## [0.140.1](https://github.com/Glad-Labs/poindexter/compare/v0.140.0...v0.140.1) (2026-09-17)
 
 

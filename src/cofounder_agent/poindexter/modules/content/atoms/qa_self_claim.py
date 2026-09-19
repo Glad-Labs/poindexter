@@ -42,6 +42,16 @@ no LLM call:
    a PROVENANCE check, not a record lookup — nothing can enumerate a
    childhood — and it deliberately runs outside the self-reference gate.
 
+8. **Conducted-experiment claims** — "we ran the audit; X came out 18%
+   faster than Y" — vs the figures in ``research_context``. Added 2026-09-18
+   (poindexter#1050/#1052) after a draft narrated an internal engine benchmark
+   that never happened, twice, at Q97.8. Neither neighbour owned it:
+   ``qa.numeric_fidelity`` scores only numbers presented as SOURCED fact and
+   defers our-own claims here, while this rail did record-resolution and no
+   record enumerates experiments we ran. Deliberately narrow — see the layer's
+   own comment for the three groundedness widths that were measured and
+   rejected first.
+
 The fuzzier "named mechanism vs repo symbol" layer (instance 1) needs the
 grounded-LLM treatment (propose → verify the symbol resolves, the
 ``content.llm_reconcile_citations`` pattern) and is deliberately NOT here.
@@ -62,11 +72,16 @@ first-person-plural system prose), and the version extractor additionally
 requires our-system context in its local window — a post reviewing
 another product's v2.3.1 must never be judged against OUR version.
 
-A draft with NO falsifiable self-claims appends no review at all (per the
-issue's acceptance: dev-diary prose about the pipeline that asserts
-nothing checkable does not fire). DB-dependent layers (2, 3) skip
-silently without a pool — the file/version layers still run; a skipped
-layer is reduced coverage, never a fake verdict.
+A draft with NO falsifiable self-claims appends a scoreless
+``not_applicable`` review (per the issue's acceptance: dev-diary prose
+about the pipeline that asserts nothing checkable does not fire — and
+``not_applicable`` carries no score into either mean, so it cannot). It
+must not append NOTHING: this rail is ``required_to_pass`` and speaks on
+~2% of drafts, so silence reads to ``qa.aggregate`` as an absent required
+gate and hard-vetoes every post that does not talk about us
+(poindexter#1060). DB-dependent layers (2, 3) skip silently without a
+pool — the file/version layers still run; a skipped layer is reduced
+coverage, never a fake verdict.
 
 Advisory at birth (seeded ``qa_gates.self_claim.required_to_pass=false``),
 **required since 2026-09-15** (migration ``20260915_014128``): with the
@@ -86,7 +101,11 @@ from pathlib import Path
 from typing import Any
 
 from poindexter.modules.content.atoms._pool import resolve_pool
-from poindexter.modules.content.atoms._qa_rail_common import resolve_gate_states, reviewer_to_dict
+from poindexter.modules.content.atoms._qa_rail_common import (
+    not_applicable_review,
+    resolve_gate_states,
+    reviewer_to_dict,
+)
 from poindexter.plugins.atom import AtomMeta, FieldSpec
 
 logger = logging.getLogger(__name__)
@@ -101,13 +120,20 @@ ATOM_META = AtomMeta(
         "pipeline_tasks, backticked settings keys vs app_settings, package "
         "file paths vs the tree, named capabilities (\"we run X\") and install "
         "specs (RAM/VRAM/GPU) vs the operating record, plus unsourced "
-        "first-person biography vs qa_self_claim_founder_facts (advisory). "
+        "first-person biography vs qa_self_claim_founder_facts and "
+        "conducted-experiment figures vs research_context (both advisory). "
         "Gate status DB-driven via qa_gates.self_claim (required since "
         "2026-09-15)."
     ),
     inputs=(
         FieldSpec(name="content", type="str", description="draft to review"),
         FieldSpec(name="topic", type="str", description="assignment topic", required=False),
+        FieldSpec(
+            name="research_context",
+            type="str",
+            description="corpus layer 8 reconciles conducted-experiment figures against",
+            required=False,
+        ),
     ),
     outputs=(
         FieldSpec(
@@ -340,6 +366,171 @@ def _biography_supported(sentence: str, facts: str) -> bool:
     return hits >= max(2, int(0.6 * len(words)))
 
 
+# Layer 8 — CONDUCTED-EXPERIMENT claims. "We ran the audit properly. Ollama
+# came out about 18% faster than vLLM" reached the queue at Q97.8 twice — the
+# reject-with-retry regenerated the same story — narrating an internal
+# benchmark that never happened (poindexter#1050/#1052). It is the highest-trust
+# sentence the site can print and the easiest one to fabricate.
+#
+# NEITHER neighbouring rail owns it, and that is structural rather than an
+# oversight. ``qa.numeric_fidelity`` scores only numbers presented as SOURCED
+# fact, and explicitly treats a claim about our own work as this rail's corpus;
+# this rail did only record-resolution, and no record enumerates "experiments
+# we ran". A claim each rail believes the other owns is how it shipped.
+#
+# **The scope is narrow ON PURPOSE, and three measurements set the boundary.**
+# Checking first-person claims for groundedness in ``research_context`` was
+# tried at three widths against the real corpus and failed every time, because
+# that corpus is outside sources and can never witness our own work:
+#
+#   | detector                                   | fired on |
+#   | ------------------------------------------ | -------- |
+#   | first-person build/measure + proper-noun   | 24% of 207 posts, nearly all TRUE |
+#   | first-person RESULT verb + number          | 38 of 41 sentences, all TRUE |
+#   | ...scoped to canonical_blog only           | 4 of 7, all TRUE |
+#
+# What survives is the intersection that is actually checkable: the draft says
+# WE CONDUCTED a comparison, and reports a FIGURE for its outcome. A figure we
+# obtained from an experiment we ran is either in the corpus that experiment
+# produced, or it was invented. Measured at **0 false positives across 89
+# published posts** with 11/11 controls correct.
+#
+# It deliberately does NOT cover vague experiential prose ("we went through
+# this exact decision"), which is uncheckable by construction — the published
+# corpus contains "We went through this exact realization building our own
+# content pipeline", which is fine, and no instrument separates those two.
+_EXPERIMENT_NOUN_RE = re.compile(
+    r"\b(?:we|our\s+team|i)\s+(?:\w+\s+){0,3}?"
+    r"(?:ran|did|conducted|performed)\s+(?:a|an|the|our)?\s*"
+    r"(?:audit|test|testing|benchmark\w*|experiment|comparison|bake-?off|"
+    r"trial|evaluation|shoot-?out)\b",
+    re.IGNORECASE,
+)
+# The weaker frame — any first-person measuring verb — only counts alongside a
+# comparative outcome. On its own it matches ordinary dev-diary reporting
+# ("we measured 10,240 MiB held ~6.5h"), which is true and must never fire.
+_CONDUCTED_RE = re.compile(
+    r"\b(?:we|our\s+team|i)\s+(?:\w+\s+){0,3}?"
+    r"(?:ran|did|conducted|performed|benchmarked|measured|tested|profiled|"
+    r"compared|timed|clocked|audited|evaluated)\b",
+    re.IGNORECASE,
+)
+_COMPARATIVE_RE = re.compile(
+    r"\b(?:faster|slower|cheaper|better|worse|outperform\w*|beat|ahead\s+of|"
+    r"versus|vs\.?|compared\s+(?:to|with)|edge\s+over)\b",
+    re.IGNORECASE,
+)
+# The comma-grouped alternative REQUIRES a comma group. With `*` it matched
+# "202" out of "2026" and the year filter — which compares the captured text —
+# then let the fragment through as a measurement.
+_FIGURE_RE = re.compile(
+    r"(?<![\w.])(\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)(?![\d,])"
+)
+_YEAR_RE = re.compile(r"^(?:19|20)\d\d$")
+
+# The claim and its figure routinely sit in adjacent sentences — the draft that
+# earned this layer said "We ran the audit properly." and put the 18% in the
+# NEXT sentence, which carries no first-person marker at all.
+_CLAIM_WINDOW_SENTENCES = 3
+
+# Below this much corpus there is nothing to reconcile against, and every
+# figure would read as invented. 42% of runs carry no research_context at all.
+_MIN_CORPUS_CHARS = 200
+
+
+def extract_figures(text: str) -> list[str]:
+    """Numbers in ``text``, excluding bare years — a date is not a measurement."""
+    out: list[str] = []
+    for m in _FIGURE_RE.finditer(text):
+        raw = m.group(1).replace(",", "")
+        if _YEAR_RE.match(raw) or raw in out:
+            continue
+        out.append(raw)
+    return out
+
+
+def figure_in_corpus(figure: str, corpus: str) -> bool:
+    """Whether ``corpus`` carries this figure AT THE PRECISION WRITTEN.
+
+    Rounding a source value for prose is normal writing, so "2.3" reconciles
+    against 2.34 — the same rule ``qa.numeric_fidelity`` uses.
+    """
+    if figure in corpus:
+        return True
+    try:
+        claimed = float(figure)
+    except ValueError:
+        return False
+    decimals = len(figure.split(".")[1]) if "." in figure else 0
+    for found in _FIGURE_RE.findall(corpus):
+        try:
+            value = float(found.replace(",", ""))
+        except ValueError:
+            continue
+        if round(value, decimals) == round(claimed, decimals):
+            return True
+    return False
+
+
+def extract_experiment_claims(content: str) -> list[tuple[str, list[str]]]:
+    """``(passage, figures)`` for conducted-experiment claims carrying a figure.
+
+    Fires on either an explicitly NAMED experiment ("we ran a bake-off") or a
+    measuring verb paired with a comparative outcome ("we benchmarked both and
+    X turned out 2.3x faster"). Both were measured at zero false positives; the
+    weaker frame alone was not.
+    """
+    sentences = [
+        " ".join(s.split()) for s in _SENTENCE_END_RE.split(content or "") if s.strip()
+    ]
+    claims: list[tuple[str, list[str]]] = []
+    # Windows OVERLAP, so one fabrication sits inside several of them. Reporting
+    # each is not just noisy — every duplicate costs another penalty, so a
+    # single invented benchmark could zero the score on its own.
+    #
+    # De-duplicate on the FIGURES rather than on position: a window whose
+    # numbers are already covered is the same claim seen again, while a later
+    # passage with genuinely different figures is a genuinely different claim.
+    # Positional skipping was tried first and merged two distinct adjacent
+    # experiments into one.
+    reported: list[set[str]] = []
+    for i in range(len(sentences)):
+        window = " ".join(sentences[i : i + _CLAIM_WINDOW_SENTENCES])
+        named = bool(_EXPERIMENT_NOUN_RE.search(window))
+        compared = bool(_CONDUCTED_RE.search(window)) and bool(
+            _COMPARATIVE_RE.search(window)
+        )
+        if not (named or compared):
+            continue
+        figures = extract_figures(window)
+        if not figures:
+            continue
+        found = set(figures)
+        if any(found <= seen for seen in reported):
+            continue
+        reported.append(found)
+        claims.append((window, figures))
+    return claims
+
+
+def check_experiment_claims(
+    claims: list[tuple[str, list[str]]], corpus: str,
+) -> list[str]:
+    """Claims reporting a figure that appears nowhere in the corpus."""
+    offenders: list[str] = []
+    for passage, figures in claims:
+        missing = [f for f in figures if not figure_in_corpus(f, corpus)]
+        if not missing:
+            continue
+        excerpt = passage if len(passage) <= 140 else passage[:137] + "..."
+        offenders.append(
+            f"reports conducting an experiment whose figure(s) "
+            f"{', '.join(missing[:4])} appear nowhere in the research context: "
+            f'"{excerpt}"'
+        )
+    return offenders
+
+
 def extract_capability_claims(content: str) -> list[str]:
     """Capitalised names the draft says WE run/use/rely on, in order, deduped."""
     names: list[str] = []
@@ -462,6 +653,26 @@ def _biography_mode(site_config: Any) -> str:
     return mode if mode in ("off", "advisory", "enforcing") else "advisory"
 
 
+def _experiment_mode(site_config: Any) -> str:
+    """``off`` | ``advisory`` (default) | ``enforcing``.
+
+    Advisory at birth despite 0 false positives across 89 published posts: the
+    rail is ``required_to_pass``, and the positive controls are the fabricated
+    sentences as QUOTED IN THE ISSUE rather than the original draft blobs,
+    which were edited before publish and pruned from pipeline_versions. The
+    negative evidence is strong; the positive evidence is reconstructed, and
+    that asymmetry is a reason to score rather than veto.
+    """
+    try:
+        raw = str(site_config.get("qa_self_claim_experiment_mode", "advisory") or "advisory")
+    except Exception:  # noqa: BLE001 — stubbed site_config
+        # silent-ok: an unreadable switch falls back to the seeded default,
+        # which only scores and never vetoes.
+        return "advisory"
+    mode = raw.strip().lower()
+    return mode if mode in ("off", "advisory", "enforcing") else "advisory"
+
+
 def _founder_facts(site_config: Any) -> str:
     try:
         return str(site_config.get("qa_self_claim_founder_facts", "") or "")
@@ -473,7 +684,7 @@ def _founder_facts(site_config: Any) -> str:
 
 def _product_markers(site_config: Any) -> list[str]:
     """Lowercased markers that make a draft 'about our system'."""
-    markers = []
+    markers: list[str] = []
     try:
         raw = site_config.get("qa_self_claim_product_names", "poindexter") or ""
     except Exception:  # noqa: BLE001 — stubbed site_config
@@ -590,11 +801,32 @@ def check_paths(paths: list[str], root: Path | None = None) -> list[str]:
     ]
 
 
+def _na(reason: str) -> dict[str, Any]:
+    """The rail ran and found nothing falsifiable — an honest pass.
+
+    ``self_claim`` is ``required_to_pass`` and speaks on ~2% of drafts (4 of
+    171 passes over 45 days), so a bare ``{}`` reads to ``qa.aggregate`` as an
+    ABSENT required gate and hard-vetoes every post that simply does not talk
+    about us (poindexter#1060).
+    """
+    return {"qa_rail_reviews": [not_applicable_review(
+        reviewer="self_claim", provider="programmatic", feedback=reason,
+    )]}
+
+
 async def run(state: dict[str, Any]) -> dict[str, Any]:
     content = (state.get("content") or "").strip()
     site_config = state.get("site_config")
-    if not content or site_config is None or not _is_enabled(site_config):
+    if not content or site_config is None:
+        # Genuinely COULD NOT run. Fail closed: a required gate with no review
+        # is a veto, and that is the guard working as intended here.
         return {}
+    if not _is_enabled(site_config):
+        # A disabled rail must not be able to veto. qa_self_claim_enabled says
+        # whether the rail RUNS; qa_gates.self_claim.required_to_pass says
+        # whether it GATES. Returning {} makes the off switch hard-reject
+        # every post, so the two levers would fight.
+        return _na("Self-claim rail disabled (qa_self_claim_enabled=false).")
 
     topic = str(state.get("topic") or "")
     markers = _product_markers(site_config)
@@ -611,8 +843,35 @@ async def run(state: dict[str, Any]) -> dict[str, Any]:
             bio_checked = True
             bio_offenders = check_biography(bio_claims, _founder_facts(site_config))
 
-    if not is_self_referential(content, topic, markers) and not bio_checked:
-        return {}
+    # Layer 8 also runs outside the self-reference gate: "we ran a benchmark
+    # and X came out 18% faster" is a claim about work we did, whether or not
+    # the post is about our stack.
+    exp_mode = _experiment_mode(site_config)
+    exp_offenders: list[str] = []
+    exp_checked = False
+    if exp_mode != "off":
+        corpus = str(state.get("research_context") or "")
+        exp_claims = extract_experiment_claims(content)
+        if exp_claims and len(corpus) >= _MIN_CORPUS_CHARS:
+            # Without a corpus every figure reads as invented, so a thin
+            # research_context (42% of runs carry none) is "nothing to judge",
+            # never "all fabricated".
+            exp_checked = True
+            exp_offenders = check_experiment_claims(exp_claims, corpus)
+        elif exp_claims:
+            logger.info(
+                "[qa.self_claim] %d conducted-experiment claim(s) not judged — "
+                "research_context is %d chars (floor %d)",
+                len(exp_claims), len(corpus), _MIN_CORPUS_CHARS,
+            )
+
+    if not is_self_referential(content, topic, markers) and not (
+        bio_checked or exp_checked
+    ):
+        return _na(
+            "Draft makes no claims about this system — nothing to check "
+            "against the repo, the settings table or the operating record."
+        )
 
     self_referential = is_self_referential(content, topic, markers)
 
@@ -634,6 +893,10 @@ async def run(state: dict[str, Any]) -> dict[str, Any]:
     offenders += check_paths(paths)
 
     pool = resolve_pool(state, atom="qa.self_claim")
+    # Layers a failed dependency prevented from running. The rail stays
+    # fail-open (reduced coverage, never a fake verdict), but the N/A review
+    # must SAY so rather than read as "the draft asserted nothing".
+    coverage_gaps: list[str] = []
     checked_db_layers = False
     if pool is not None and (qscore_claims or settings_tokens):
         try:
@@ -658,6 +921,7 @@ async def run(state: dict[str, Any]) -> dict[str, Any]:
                     ]
             checked_db_layers = True
         except Exception as e:  # noqa: BLE001
+            coverage_gaps.append("quality-score/settings layers (DB unavailable)")
             logger.warning(
                 "[qa.self_claim] DB layers skipped (reduced coverage, "
                 "never a fake verdict): %s", e,
@@ -675,6 +939,7 @@ async def run(state: dict[str, Any]) -> dict[str, Any]:
 
             record = await load_operating_record(site_config, pool)
         except Exception as e:  # noqa: BLE001
+            coverage_gaps.append("capability/install-spec layers (operating record unavailable)")
             logger.warning(
                 "[qa.self_claim] operating record unavailable — capability/spec "
                 "layers skipped (reduced coverage, never a fake verdict): %s", e,
@@ -687,9 +952,11 @@ async def run(state: dict[str, Any]) -> dict[str, Any]:
             if install_specs:
                 spec_offenders, specs_checked = check_install_specs(install_specs, record)
                 offenders += spec_offenders
-    # Nothing falsifiable EXTRACTED → no review at all. Prose ABOUT the
-    # pipeline that asserts nothing checkable must not fire (issue
-    # acceptance), and a vacuous 100 would skew the all-rail average.
+    # Nothing falsifiable EXTRACTED → a scoreless not_applicable pass, never
+    # silence. Prose ABOUT the pipeline that asserts nothing checkable must
+    # not fire (issue acceptance) and a vacuous 100 must not skew the all-rail
+    # average — not_applicable gives both, while still satisfying the required
+    # gate honestly instead of by absence (poindexter#1060).
     checked_anything = (
         versions_checked
         or bool(paths)
@@ -697,16 +964,27 @@ async def run(state: dict[str, Any]) -> dict[str, Any]:
         or capabilities_checked
         or specs_checked
         or bio_checked
+        or exp_checked
     )
     # An ENFORCING biography layer vetoes with the rest; an advisory one only
     # scores and names the claim, so graduating it is a settings change.
-    if bio_mode == "enforcing":
-        offenders += bio_offenders
-        advisory_offenders: list[str] = []
-    else:
-        advisory_offenders = bio_offenders
+    advisory_offenders: list[str] = []
+    for mode, found in ((bio_mode, bio_offenders), (exp_mode, exp_offenders)):
+        if mode == "enforcing":
+            offenders += found
+        else:
+            advisory_offenders += found
     if not offenders and not advisory_offenders and not checked_anything:
-        return {}
+        if coverage_gaps:
+            return _na(
+                "No verdict — reduced coverage: " + "; ".join(coverage_gaps)
+                + ". Nothing was resolved, so nothing is claimed either way."
+            )
+        return _na(
+            "Draft discusses this system but asserts nothing falsifiable — "
+            "no version, path, settings key, quality score, named capability, "
+            "install spec, biography or conducted-experiment claim to resolve."
+        )
 
     from poindexter.modules.content.multi_model_qa import MultiModelQA, ReviewerResult
 
@@ -753,8 +1031,9 @@ async def run(state: dict[str, Any]) -> dict[str, Any]:
     if advisory_offenders:
         logger.info(
             "[qa.self_claim] %d unsourced first-person claim(s), advisory "
-            "(qa_self_claim_biography_mode=%s): %s",
-            len(advisory_offenders), bio_mode, "; ".join(advisory_offenders[:3]),
+            "(biography_mode=%s experiment_mode=%s): %s",
+            len(advisory_offenders), bio_mode, exp_mode,
+            "; ".join(advisory_offenders[:3]),
         )
     return {"qa_rail_reviews": [reviewer_to_dict(review)]}
 
