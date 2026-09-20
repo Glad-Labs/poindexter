@@ -2,6 +2,29 @@
 
 ## Unreleased
 
+## [0.142.0](https://github.com/Glad-Labs/poindexter/compare/v0.141.0...v0.142.0) (2026-09-19)
+
+
+### Features
+
+* **gpu:** attribute lock timeouts to the work that lost, not just the lock ([#3863](https://github.com/Glad-Labs/poindexter/issues/3863))
+* **observability:** watch the featured fan-out's router training data ([#3856](https://github.com/Glad-Labs/poindexter/issues/3856))
+* **qa:** add qa.person_mention — should this named human be in the post? ([#3853](https://github.com/Glad-Labs/poindexter/issues/3853))
+* **video:** RIFE frame-interpolation sidecar; ffmpeg becomes the fallback ([#3861](https://github.com/Glad-Labs/poindexter/issues/3861))
+
+
+### Bug Fixes
+
+* **gpu:** a cancelled release must not leave the in-process gate held ([#3865](https://github.com/Glad-Labs/poindexter/issues/3865))
+* **gpu:** a Ragas contention skip must report as contention, not breakage ([#3872](https://github.com/Glad-Labs/poindexter/issues/3872))
+* **gpu:** name the cross-process lock holder in the timeout, not "holder None" ([#3855](https://github.com/Glad-Labs/poindexter/issues/3855))
+* **media-qa:** a podcast the system never graded must not read as a pass ([#3873](https://github.com/Glad-Labs/poindexter/issues/3873))
+* **qa:** a required rail must never answer with silence ([#3869](https://github.com/Glad-Labs/poindexter/issues/3869))
+* **qa:** catch conducted-experiment claims whose figures aren't in the corpus ([#3859](https://github.com/Glad-Labs/poindexter/issues/3859))
+* **qa:** flag anonymous appeals to authority, calibrated at 0 false positives ([#3868](https://github.com/Glad-Labs/poindexter/issues/3868))
+* **qa:** the Ragas degraded finding must name its rail ([#3867](https://github.com/Glad-Labs/poindexter/issues/3867))
+* **video:** pace-correct the S2V conditioning audio so the mouth stops running fast ([#3857](https://github.com/Glad-Labs/poindexter/issues/3857))
+
 ## [0.141.0](https://github.com/Glad-Labs/poindexter/compare/v0.140.1...v0.141.0) (2026-09-18)
 
 
