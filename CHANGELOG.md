@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+## [0.143.0](https://github.com/Glad-Labs/poindexter/compare/v0.142.0...v0.143.0) (2026-09-20)
+
+
+### Features
+
+* **console:** give Ollama a real liveness signal instead of a dark node ([#3880](https://github.com/Glad-Labs/poindexter/issues/3880))
+
+
+### Bug Fixes
+
+* **console:** the Map described a stack that no longer exists ([#3879](https://github.com/Glad-Labs/poindexter/issues/3879))
+
 ## [0.142.0](https://github.com/Glad-Labs/poindexter/compare/v0.141.0...v0.142.0) (2026-09-19)
 
 

@@ -1728,11 +1728,29 @@ def _resolve_endcard_tagline(site_config: Any) -> str:
     return str(site_config.get("site_domain", "") or "").strip()
 
 
-def _emit_shot_fallback_finding(*, shot: Shot, post_id: str, rung: str) -> None:
+# Cap on a failure reason copied into a finding body — long enough to keep the
+# provider's own message, short enough that a finding stays readable on a phone.
+_MAX_FALLBACK_REASON_CHARS = 240
+
+
+def _emit_shot_fallback_finding(
+    *, shot: Shot, post_id: str, rung: str, reason: str = "",
+) -> None:
     """Advisory (info) finding when a shot was filled by the fallback ladder
     rather than its primary source. Info severity ⇒ lands in audit_log (the
     Findings/Pipeline dashboards read it) but is below the router floor, so it
-    does NOT page — the 'mostly cards = outage' escalation is the gate's job."""
+    does NOT page — the 'mostly cards = outage' escalation is the gate's job.
+
+    ``reason`` is the failed primary's ``ShotRenderResult.error``. It is not
+    decoration: 306 of these findings accumulated over 60 days recording THAT a
+    shot fell back but never WHY, while the cause sat unused on the same result
+    object — so the audit trail could say "image_kenburns filled via substitute"
+    306 times and still not answer which rung of image-gen was broken. Same
+    doctrine as ``hero_render_fallback``: name the cause here, because the
+    sidecar that produced it may be gone by the time anyone looks.
+    """
+    reason = (reason or "").strip()
+    tail = f" reason: {reason[:_MAX_FALLBACK_REASON_CHARS]}" if reason else ""
     emit_finding(
         source="shot_list_renderer",
         kind="shot_fallback",
@@ -1741,11 +1759,14 @@ def _emit_shot_fallback_finding(*, shot: Shot, post_id: str, rung: str) -> None:
             f"shot {shot.idx} ({shot.source}) produced no clip from its primary "
             f"source; the fallback ladder filled the slot via '{rung}' so the "
             f"timeline stays whole. Many cards in one render signal an "
-            f"image-gen/Pexels outage. Advisory only."
+            f"image-gen/Pexels outage. Advisory only.{tail}"
         ),
         severity="info",
         dedup_key=f"shot_fallback:{post_id}:{shot.idx}",
-        extra={"shot_idx": shot.idx, "source": shot.source, "rung": rung},
+        extra={
+            "shot_idx": shot.idx, "source": shot.source, "rung": rung,
+            "reason": reason[:_MAX_FALLBACK_REASON_CHARS],
+        },
     )
 
 
@@ -1757,6 +1778,20 @@ _STYLE_MODIFIERS = (
     "line art", "cyberpunk neon", "glassmorphism", "low poly", "watercolor",
     "pixel art", "paper cutout",
 )
+
+# Style NOUNS the director writes AFTER a modifier ("cyberpunk neon
+# illustration, <subject>"). Only two entries above already carry the noun, so
+# stripping the modifier alone leaves the noun as the first comma clause and
+# ``split(",")[0]`` hands Pexels the literal word "illustration" — which
+# returns a street artist painting a mural, the same top hit every time. The
+# noun is stripped HERE rather than folded into ``_STYLE_MODIFIERS`` because
+# that tuple is also the escalation-style vocabulary (``_select_ai_style``),
+# where the modifier must stay bare.
+_STYLE_NOUNS = frozenset({
+    "illustration", "illustrations", "style", "art", "artwork", "render",
+    "rendering", "image", "images", "graphic", "graphics", "scene", "design",
+    "shot", "photo", "picture", "view", "look",
+})
 
 # Sources whose failures may substitute to Pexels. Pexels itself is excluded —
 # a missed pexels shot goes straight to the card (never image-gen a human).
@@ -1968,17 +2003,44 @@ def _ai_prompt_from_stock_shot(shot: Shot, *, style: str) -> str:
 
 def _pexels_query_from_shot(shot: Shot) -> str:
     """Best-effort stock-search query for an image-gen-family shot falling back
-    to Pexels. Prefers the concrete prompt subject (leading style-modifier and
-    trailing palette clause stripped) over the abstract intent. The image-gen
-    prompt policy forbids human nouns, so the derived subject is non-human by
-    contract."""
+    to Pexels. Prefers the concrete prompt subject (leading style-modifier,
+    any style noun it left behind, and the trailing palette clause stripped)
+    over the abstract intent. The image-gen prompt policy forbids human nouns,
+    so the derived subject is non-human by contract.
+
+    Stripping the style NOUN is load-bearing, not tidying. Measured on
+    production shot lists 2026-09-20: five of eight real director prompts
+    reduced to the query ``"illustration"`` or ``"style"``, because
+    ``_STYLE_MODIFIERS`` holds ``"cyberpunk neon"`` while the director writes
+    ``"cyberpunk neon illustration, <subject>"``. Pexels answers
+    ``"illustration"`` with the same clip of a muralist every time, so two
+    unrelated published videos opened the same shot with the same painter.
+    """
     prompt = (shot.prompt or "").strip()
     low = prompt.lower()
     for mod in _STYLE_MODIFIERS:
         if low.startswith(mod):
             prompt = prompt[len(mod):].lstrip(" ,").strip()
             break
+    # Peel style nouns the modifier left at the front, whether they stand as
+    # their own clause ("illustration, a server hall") or lead the subject
+    # clause ("illustration of a server hall").
+    while prompt:
+        head, sep, rest = prompt.partition(",")
+        head = head.strip()
+        if head.lower() in _STYLE_NOUNS:
+            prompt = rest.strip()
+            continue
+        tokens = head.split()
+        if tokens and tokens[0].lower() in _STYLE_NOUNS:
+            prompt = (" ".join(tokens[1:]) + sep + rest).lstrip(" ,").strip()
+            continue
+        break
     subject = prompt.split(",")[0].strip() if prompt else ""
+    # A bare style word is worse than no query at all: the caller falls through
+    # to the brand card, which beats an irrelevant stock clip nobody reviewed.
+    if subject.lower() in _STYLE_NOUNS:
+        subject = ""
     return subject or (shot.intent or "").strip()
 
 
@@ -2034,6 +2096,10 @@ async def _backfill_pass(
     for st in states:
         if st.result.success and st.result.clip_path:
             continue  # primary / holdover / substitute already filled the slot
+        # Read the primary's error NOW: every rung below replaces ``st.result``
+        # with its own success row, which carries no error, so reading it after
+        # the swap would always report an empty reason.
+        primary_error = st.result.error or ""
         if st.shot.source in _IMAGE_GEN_FAMILY:
             sub_path = await _substitute_failed_shot(
                 st.shot,
@@ -2050,6 +2116,7 @@ async def _backfill_pass(
                 st.rung = "substitute"
                 _emit_shot_fallback_finding(
                     shot=st.shot, post_id=post_id, rung="substitute",
+                    reason=primary_error,
                 )
                 continue
         if card_ok:
@@ -2062,7 +2129,10 @@ async def _backfill_pass(
                     clip_path=card_path, duration_s=st.shot.duration_s,
                 )
                 st.rung = "card"
-                _emit_shot_fallback_finding(shot=st.shot, post_id=post_id, rung="card")
+                _emit_shot_fallback_finding(
+                    shot=st.shot, post_id=post_id, rung="card",
+                    reason=primary_error,
+                )
                 continue
         st.rung = "dropped"
 

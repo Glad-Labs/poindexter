@@ -800,6 +800,9 @@ DEFAULTS: dict[str, str] = {
     # Default stays wan21 so a fresh install works without the extra
     # sidecar + ~38GB of weights; flipping is a settings change, no deploy.
     'video_generative_provider': 'wan21',
+    'video_shot_qa_crop_enabled': 'true',
+    'video_shot_qa_crop_fraction': '0.62',
+    'video_shot_qa_crop_zoom': '2.0',
     # Compose-network service DNS, NOT host.docker.internal: the sidecar
     # publishes on 127.0.0.1 only (unauthenticated API stays off the LAN),
     # and a loopback publish is unreachable via the host-gateway route —
@@ -3506,6 +3509,13 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     # render Ollama permanently green on the Services page and System Map.
     # See services/host_service_health.py. (2026-09-20)
     'host_probe_staleness_seconds': '900',
+    # Second, vision/judge-pinned Ollama endpoint (the documented ':11434
+    # all-GPU + :11435 vision-pinned' layout). EMPTY by default: most installs
+    # run one instance, and `probe_ollama_vision_models` treats a blank value as
+    # a clean skip rather than a failure, so an operator who never set this up
+    # is never paged about it. Set it and the judge endpoint gains a health
+    # probe and a row on the console's Services page. (2026-09-20)
+    'ollama_vision_base_url': '',
     # Seconds the brain's event loop may stall before faulthandler dumps every
     # thread's traceback to stderr (0 disables). Deepest hang backstop: a sync
     # C-level freeze parks the single thread so the asyncio cycle-watchdog can't
@@ -5189,6 +5199,9 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'video_hero_fps': {'owner': 'video', 'value_type': 'integer'},
     'video_hero_motion_default': {'owner': 'video', 'value_type': 'string'},
     'video_generative_provider': {'owner': 'video', 'value_type': 'string'},
+    'video_shot_qa_crop_enabled': {'owner': 'video', 'value_type': 'boolean'},
+    'video_shot_qa_crop_fraction': {'owner': 'video', 'value_type': 'float'},
+    'video_shot_qa_crop_zoom': {'owner': 'video', 'value_type': 'float'},
     'video_comfyui_server_url': {'owner': 'video', 'value_type': 'string'},
     'video_comfyui_steps': {'owner': 'video', 'value_type': 'integer'},
     'video_comfyui_cfg': {'owner': 'video', 'value_type': 'float'},
@@ -5465,6 +5478,7 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'brain_cycle_timeout_seconds': {'owner': 'brain_daemon', 'value_type': 'integer'},
     'brain_heartbeat_interval_seconds': {'owner': 'brain_daemon', 'value_type': 'integer'},
     'host_probe_staleness_seconds': {'owner': 'operator_console', 'value_type': 'integer'},
+    'ollama_vision_base_url': {'owner': 'brain_daemon', 'value_type': 'string'},
     'brain_hang_dump_seconds': {'owner': 'brain_daemon', 'value_type': 'integer'},
 
     # ----- Brain / service-monitor restart discipline (2026-08-15) -----

@@ -497,15 +497,41 @@ SHOT INTENT (why this shot exists): {intent}
 SHOT SUBJECT (what it should show): {visual}
 SHOT SOURCE: {source}
 
-Judge:
-- MATCH - does the image depict the shot's subject / intent?
-- BRAND - dark-techno palette (deep navy, cyan, teal, gold), stylized not photoreal
-  for AI sources; clean real footage for pexels. No garbled text, no warped
-  artifacts, no melted faces / six-fingered hands.
-- USABLE - would this hold the screen for a few seconds, or is it AI slop?
+Two questions, in this order:
+
+1. ON TOPIC - does this shot serve its intent? Would a viewer understand why it
+   is on screen at this moment? A shot that is well made but about something
+   else is the worst outcome here.
+
+2. LOOKS GOOD - is this an attractive, well-made frame? Judge composition,
+   lighting, clarity and finish, the way you would judge a stock clip you were
+   deciding whether to licence.
+   People, faces, hands and text are all WELCOME and are never defects in
+   themselves. Judge whether they are rendered WELL:
+   - a person who looks real and natural is a good shot; melted features,
+     extra fingers or warped anatomy are not
+   - text that reads as real words is a good shot; text smeared into
+     letter-like shapes is not. Judge only text the shot MEANS for a viewer to
+     read - a screen of logs, a caption, a label. Incidental lettering that
+     would be unreadable in real life too (a number plate at speed, a distant
+     sign, a blurred logo) is scenery, not a fault. Read text that matters
+     letter by letter; if it is too small or blurred to read, answer
+     "unverifiable" - never assume it is correct, never invent what it says
+   - the house look is dark-techno (deep navy, cyan, teal, gold) and stylized
+     rather than photoreal for AI-rendered shots; real stock footage is exempt
+
+Name a fault only when you can point at it in this image. A shot with nothing
+wrong scores high - do not hunt for faults to justify a lower number.
+
+Score bands:
+- 85-100 on topic and good-looking; nothing worth naming
+- 60-84  on topic and usable, one cosmetic nit
+- 30-59  a fault a viewer would notice - visible warping, garbled text, muddy
+         or ugly rendering, or only loosely related to the intent
+- 0-29   off topic, or so mangled it reads as slop
 
 Output EXACTLY one JSON object, no prose, no code fences:
-{{"score": <integer 0-100>, "reason": "<one short sentence>"}}
+{{"defects": ["<short phrase>", ...], "score": <integer 0-100>, "reason": "<one short sentence>"}}
 ```
 
 ## qa.deepeval_g_eval_criterion
