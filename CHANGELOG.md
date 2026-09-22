@@ -2,6 +2,28 @@
 
 ## Unreleased
 
+## [0.144.0](https://github.com/Glad-Labs/poindexter/compare/v0.143.0...v0.144.0) (2026-09-21)
+
+
+### Features
+
+* **brain:** probe the second, vision-pinned Ollama ([#3888](https://github.com/Glad-Labs/poindexter/issues/3888))
+* **ci:** a producer must have a consumer — ratchet it ([#3893](https://github.com/Glad-Labs/poindexter/issues/3893))
+* **ci:** stop stale comments — ratchet dead file refs, report dead memory refs ([#3894](https://github.com/Glad-Labs/poindexter/issues/3894))
+* **deploy:** verify containers run the code we deployed, not just that they're healthy ([#3895](https://github.com/Glad-Labs/poindexter/issues/3895))
+
+
+### Bug Fixes
+
+* **brain:** name every URL the probe config sync resolves ([#3889](https://github.com/Glad-Labs/poindexter/issues/3889))
+* **console:** a sidecar parked by game mode is not a fault ([#3887](https://github.com/Glad-Labs/poindexter/issues/3887))
+* **console:** the GPU convergence point was an unlabelled node ([#3885](https://github.com/Glad-Labs/poindexter/issues/3885))
+* **qa:** the alias guard could not catch the bug it was written for ([#3891](https://github.com/Glad-Labs/poindexter/issues/3891))
+* **video:** grade shots on looks and topic, not on containing people ([#3892](https://github.com/Glad-Labs/poindexter/issues/3892))
+* **video:** make the shot vision-QA rail able to see defects ([#3890](https://github.com/Glad-Labs/poindexter/issues/3890))
+* **video:** record WHY a shot fell back, not just that it did ([#3886](https://github.com/Glad-Labs/poindexter/issues/3886))
+* **video:** stop the Pexels fallback searching for the word "illustration" ([#3884](https://github.com/Glad-Labs/poindexter/issues/3884))
+
 ## [0.143.0](https://github.com/Glad-Labs/poindexter/compare/v0.142.0...v0.143.0) (2026-09-20)
 
 

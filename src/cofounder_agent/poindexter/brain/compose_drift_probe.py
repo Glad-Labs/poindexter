@@ -215,16 +215,28 @@ COMPOSE_WORKING_DIR_LABEL = "com.docker.compose.project.working_dir"
 ON_DEMAND_SERVICES_SETTING_KEY = "compose_drift_on_demand_services"
 ON_DEMAND_SERVICES_DEFAULT = "wan-server,image-gen-server"
 
-# Compose `profiles:` the operator has activated at `docker compose up` (CSV,
-# e.g. "operator,ci-runner"). A service gated behind a profile NOT in this set
-# is opt-in and legitimately not running, so its `container_missing` is
-# suppressed exactly like an on-demand service — the probe can't otherwise tell
-# "profile off (fine)" from "profile on but crashed (page)". Empty default =
-# treat every profiled service as inactive (no false pages out of the box);
-# list your active profiles to restore crash-detection for their services.
-# Incident 2026-06-21: gpu-exporter `profiles:[linux-gpu]` false-paged CRITICAL
-# every cycle on this Windows host, where the host nvidia-smi exporter (not the
-# profile-gated container) serves GPU metrics.
+# Compose `profiles:` the stack was actually launched with. A service gated
+# behind a profile NOT in this set is opt-in and legitimately not running, so
+# its `container_missing` is suppressed exactly like an on-demand service — the
+# probe can't otherwise tell "profile off (fine)" from "profile on but crashed
+# (page + recover)".
+#
+# Source of truth is ``COMPOSE_PROFILES`` in the brain's own environment:
+# ``start-stack.sh`` exports bootstrap.toml's ``compose_profiles`` under that
+# name, and docker-compose.local.yml passes it into brain-daemon. It is the
+# same value compose used to start the stack, so the watch list can't drift
+# from what is running (incident 2026-09-21: the setting said
+# `ci-runner,operator` while the stack ran six profiles, so crashes in postiz,
+# gpu-exporter, nut-exporter and chatterbox were never detected or healed).
+# Changing ``compose_profiles`` and re-running start-stack recreates the brain
+# with the new list.
+#
+# ``compose_drift_active_profiles`` (CSV) is only the fallback for a brain
+# started without that env var (a bare `docker compose up`, tests). Its empty
+# default treats every profiled service as inactive — no false pages out of
+# the box. Incident 2026-06-21: gpu-exporter `profiles:[linux-gpu]` false-paged
+# CRITICAL every cycle on a Windows host that never ran that profile.
+ACTIVE_PROFILES_ENV_VAR = "COMPOSE_PROFILES"
 ACTIVE_PROFILES_SETTING_KEY = "compose_drift_active_profiles"
 
 # How long to wait after ``docker compose up -d`` before re-probing.
@@ -821,7 +833,7 @@ async def _read_game_mode_state(pool) -> tuple[bool, set[str]]:
     val = await _read_setting(
         pool,
         "game_mode_parked_services",
-        default="speaches,chatterbox,stable-audio,image-gen-server,wan-server",
+        default="speaches,chatterbox,stable-audio-server,image-gen-server,wan-server,comfyui",
     )
     parked = {s.strip() for s in val.split(",") if s.strip()}
     raw = await _read_setting(pool, "game_mode_until", default="")
@@ -886,7 +898,7 @@ async def _read_game_mode_parked(pool) -> set[str]:
     val = await _read_setting(
         pool,
         "game_mode_parked_services",
-        default="speaches,chatterbox,stable-audio,image-gen-server,wan-server",
+        default="speaches,chatterbox,stable-audio-server,image-gen-server,wan-server,comfyui",
     )
     parked = {s.strip() for s in val.split(",") if s.strip()}
     if parked:
@@ -899,7 +911,11 @@ async def _read_game_mode_parked(pool) -> set[str]:
 
 
 async def _read_active_profiles(pool) -> set[str]:
-    val = await _read_setting(pool, ACTIVE_PROFILES_SETTING_KEY, default="")
+    """Profiles the stack was launched with — ``COMPOSE_PROFILES`` if the brain
+    has it, else the ``compose_drift_active_profiles`` setting."""
+    val = os.environ.get(ACTIVE_PROFILES_ENV_VAR, "").strip()
+    if not val:
+        val = await _read_setting(pool, ACTIVE_PROFILES_SETTING_KEY, default="")
     return {s.strip() for s in val.split(",") if s.strip()}
 
 
@@ -1355,15 +1371,21 @@ async def run_compose_drift_probe(
         # Game mode OFF: a service on the parked list that is sitting stopped
         # is the brain's own doing — put it back regardless of the general
         # auto-recover flag (`game off` promises "restart on the next cycle").
-        # Not for on-demand / inactive-profile services (allowed to be down,
-        # and we do not know whether they ran before the game). Only
+        # Not for on-demand services (allowed to be down, and we do not know
+        # whether they ran before the game). An inactive compose profile does
+        # NOT exempt a parked service: the operator listing it on
+        # `game_mode_parked_services` is the statement that it normally runs,
+        # and `_inspect_stopped` already requires an existing container, so a
+        # profile that was never brought up has nothing to restore. Incident
+        # 2026-09-21: chatterbox (`profiles: [tts-hq]`, profile not in
+        # compose_drift_active_profiles) stayed `exited` after the window
+        # while the narration probe paged critical every hour. Only
         # exited/created/dead, never restarting; a failed start falls through
         # to the ordinary drift handling below.
         if (
             not game_mode_active
             and svc_name in game_mode_parked_list
             and svc_name not in on_demand_services
-            and not profile_inactive
             and _inspect_stopped(inspect)
         ):
             ok, msg = await asyncio.to_thread(start_fn, container_name)

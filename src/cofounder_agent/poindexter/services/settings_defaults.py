@@ -696,11 +696,34 @@ DEFAULTS: dict[str, str] = {
     'youtube_contains_synthetic_media': 'auto',
     # Free VRAM the render insists on before starting a chunk; below it the
     # shot falls back rather than OOM-ing the card mid-video.
-    'video_presenter_min_free_vram_gb': '26',
+    # Minimum usable VRAM (free + ComfyUI's reusable pool) before a presenter
+    # chunk is attempted. MEASURED, not guessed.
+    #
+    # Sampled on the 5090 during real S2V renders of the production graph
+    # (2026-09-21): a 1-chunk presenter clip peaks at 20.2 GB attributable,
+    # a 3-chunk clip at 20.5 GB — roughly +0.17 GB per extra chunk, because
+    # the chunks chain latents rather than re-allocating. At the
+    # `video_comfyui_s2v_max_chunks` ceiling of 7 that is ~21.2 GB, so 23
+    # leaves ~1.8 GB of headroom.
+    #
+    # This was 26, and the presenter therefore almost never ran: the recorded
+    # refusals are "only 25.6 GB free", "only 25.9 GB free" — missing the gate
+    # by 100-400 MB on a card that had comfortably enough for a 20.2 GB
+    # render. The reclaim ladder above it was already correct; only the
+    # threshold was wrong, which is why fixing the reclaim (2026-09-15) did
+    # not make presenter shots appear.
+    'video_presenter_min_free_vram_gb': '23',
     # After the reclaim ladder queues sidecar restarts, the brain executes
     # them seconds later; the presenter floor polls free VRAM (+ ComfyUI's
     # own reusable pool) for up to this long before refusing the shot.
     'video_presenter_reclaim_wait_s': '60',
+    # Same wait for the HERO plate gate (2026-09-22). The live path read
+    # headroom ONCE, 3 s after the ladder call, while the evictions it
+    # triggered (Ollama keep_alive=0, sidecar restarts) landed 65-120 s later
+    # — hero shot 5 of 0bce0e39 became a Ken Burns still on a card that read
+    # 4.3 GB used a minute after the refusal. Polls every 5 s until the
+    # requested plate's rung fits or this budget ends; 0 = single read.
+    'video_hero_reclaim_wait_s': '120',
     # S2V render prompt; {display_name} is the persona's display name. The
     # persona's render_prompt_suffix and the shot's delivery note are appended.
     # Wan reads motion language LITERALLY, and the positive prompt dominates:
@@ -894,6 +917,13 @@ DEFAULTS: dict[str, str] = {
     # prompt vs a 45s clamp guaranteed a ~15s frozen tail on every compliant
     # short). The word target is derived: round(target * 2.5 WPS).
     'video_short_target_seconds': '45',
+    # Narration pace in words/second, used to convert every second-target
+    # into a word budget (short + long script asks, the runaway caps, and
+    # the shot-list duration estimate). MEASURED, not assumed: chatterbox
+    # runs 2.11 wps (whisper over 9 rendered shorts, 1085 words / 515 s,
+    # 2026-09-21). The old hardcoded 2.5 let a 60 s cap pass a script that
+    # speaks for 71 s. Retune when the TTS voice or engine changes.
+    'media_narration_words_per_second': '2.1',
     # Hard cap on the short narration length in seconds (issue #867). A runaway
     # short script (the model ignoring the target) is trimmed to the last full
     # sentence within this budget so a "short" can't balloon to 2-3 minutes. Set
@@ -1203,7 +1233,7 @@ DEFAULTS: dict[str, str] = {
     'game_mode_until': '',
     # Compose SERVICE names (the vocabulary compose_drift_probe speaks), not
     # container names — the docker prefix is applied separately below.
-    'game_mode_parked_services': 'speaches,chatterbox,stable-audio,image-gen-server,wan-server',
+    'game_mode_parked_services': 'speaches,chatterbox,stable-audio-server,image-gen-server,wan-server,comfyui',
     'game_mode_default_hours': '4',
     # Evict resident Ollama models on enable so the parked VRAM is actually
     # freed rather than merely idle.
@@ -2461,6 +2491,23 @@ DEFAULTS: dict[str, str] = {
     # to be a marker YouTube keys off for Shorts classification. Empty = no
     # distinction (an explicit operator choice, not an accident).
     'youtube_short_title_suffix': ' #Shorts',
+    # A Short's title comes from its OWN narration (2026-09-22): the first
+    # sentence of short_summary_script — the cold-open line the short-form
+    # director writes to hook the viewer — shortened to the feed-visible
+    # budget below, then the suffix. 'post_title' = the article title (the
+    # pre-2026-09-22 behaviour; the Shorts feed showed ~40 chars of it, so
+    # the pair read as two identical stubs on the channel page).
+    'youtube_short_title_source': 'script_hook',
+    'youtube_short_title_max_chars': '60',
+    # Hashtags appended to a Short's description after '#Shorts' — CamelCase
+    # forms of the post's first N seo_keywords. 0 = '#Shorts' alone.
+    'youtube_short_hashtags_max': '3',
+    # Link the pair to each other: the Short's description carries "Watch the
+    # full breakdown: <watch URL>" and the long form's "Watch the Short:
+    # <shorts URL>" — composed from what is LIVE (pipeline_distributions
+    # status='published') and recomposed when the twin lands later. false =
+    # neither line, ever.
+    'youtube_pair_cross_links': 'true',
     # Per-request timeout (s) for the YouTube oEmbed lookup. Kept tight so a slow
     # YouTube doesn't stall the citation atom; a timeout just leaves the link as-is.
     'youtube_oembed_timeout_seconds': '8',
@@ -2522,6 +2569,12 @@ DEFAULTS: dict[str, str] = {
     # niche can opt back out.
     'media_human_subjects': 'allow',
     'media_style_policy': 'stylized',
+    # One look per video for AI-rendered shots — free text prepended to every
+    # image_gen / image_kenburns / generative prompt by the director, used
+    # verbatim for escalations, and stripped by the Pexels fallback. Empty =
+    # the director may vary the modifier per shot. Per-niche override:
+    # niche.<slug>.media.house_style.
+    'media_house_style': '',
     'media_negative_prompt_human_terms': 'face, person, human, hands, fingers',
     # Presenter personas — a face bound to a voice, one key family per slug
     # (docs/architecture/media-personas.md). Selection: niche.<slug>.media.persona
@@ -2534,6 +2587,16 @@ DEFAULTS: dict[str, str] = {
         'a friendly technology presenter in their thirties, head and shoulders, '
         'looking straight into the camera'
     ),
+    # A resolved persona's provider OVERRIDES `podcast_tts_engine`
+    # (podcast_service._generate_narration: 'kokoro' forces engine='speaches',
+    # 'chatterbox' forces chatterbox). Keep this consistent with the engine
+    # THIS install uses — 'kokoro' matches the empty `podcast_tts_engine`
+    # default, which routes to speaches. An install that sets
+    # `podcast_tts_engine='chatterbox'` must set this to 'chatterbox' too, or
+    # the day the persona seam starts resolving the narration voice changes
+    # underneath it. The override now warns rather than acting silently.
+    # Empty `voice_ref_audio_url` inherits the chatterbox plugin's own
+    # `audio_prompt_path`, so no voice file needs to exist for this default.
     'persona.presenter.voice_provider': 'kokoro',
     'persona.presenter.voice_id': '',
     'persona.presenter.voice_ref_audio_url': '',
@@ -3348,6 +3411,13 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     # lagged the voice). Conventional subtitling leads by ~100-200ms; text
     # appearing exactly at word onset still reads late. 0 disables the lead.
     'media.caption.cue_lead_ms': '120',
+    # Reclaim-then-retry for a transient ASR failure (2026-09-22): the
+    # speaches whisper load is a render-GPU allocation and Stage 2 starts
+    # seconds after the director's LLMs finished, so it OOM'd and both lanes
+    # rendered without captions behind an info finding. On an HTTP 5xx /
+    # connection failure the atom runs the shared VRAM reclaim ladder (evict
+    # Ollama + idle sidecars) and asks once more. false = legacy single try.
+    'media.caption.reclaim_retry_enabled': 'true',
     # Caption burn styling (FFmpegLocalCompositor). Glyph height as a PERCENT
     # of frame height — resolution-independent: 4.5 ⇒ ≈86px lines on a
     # 1080×1920 short, ≈49px on 16:9 1080p. (ffmpeg's subtitles filter
@@ -3910,6 +3980,20 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     'findings.vram_reclaim_ineffective.fallback': 'log_only',
     'findings.vram_reclaim_ineffective.cooldown_minutes': '180',
     'findings.vram_reclaim_ineffective.min_severity': 'warn',
+    # Stage-2 caption outcomes (media.transcribe_narration, 2026-09-22). The
+    # first miss is info and stays in the log; a miss that SURVIVED a VRAM
+    # reclaim + retry is warn and reaches the routine channel — that is the
+    # render shipping without captions when the fix already ran. The
+    # recovery finding is routine too: if it fires on every render, the
+    # card is routinely full when Stage 2 starts (director LLMs resident).
+    'findings.caption_unavailable.delivery': 'discord',
+    'findings.caption_unavailable.fallback': 'log_only',
+    'findings.caption_unavailable.cooldown_minutes': '180',
+    'findings.caption_unavailable.min_severity': 'warn',
+    'findings.caption_retry_recovered.delivery': 'discord',
+    'findings.caption_retry_recovered.fallback': 'log_only',
+    'findings.caption_retry_recovered.cooldown_minutes': '180',
+    'findings.caption_retry_recovered.min_severity': 'info',
     # Topic-sanity gate (2026-06-30 dots-topic incident) — a tap/RAG source
     # emitting contentless titles is a source bug worth seeing on the routine
     # ops channel, not a page; 6h cooldown keeps a persistently garbage
@@ -4686,15 +4770,13 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     # Max start-stack reapplies per rolling window before escalating to a page.
     'compose_drift_host_recover_cap_per_window': '3',
     'compose_drift_host_recover_window_minutes': '60',
-    # Compose `profiles:` the operator activates at `docker compose up` (CSV,
-    # e.g. "operator,ci-runner"). A service gated behind a profile NOT listed
-    # here is opt-in and legitimately not running, so the drift probe suppresses
-    # its container_missing (it still diffs the service if it IS running). Empty
-    # default = treat every profiled service as inactive — no false pages out of
-    # the box. Incident 2026-06-21: gpu-exporter profiles:[linux-gpu] false-paged
-    # CRITICAL every cycle on this Windows host, where the host nvidia-smi
-    # exporter (not the profile-gated container) serves GPU metrics. List your
-    # active profiles to restore crash-detection for their services.
+    # Fallback only. The drift probe reads the compose profiles the stack was
+    # launched with from COMPOSE_PROFILES (bootstrap.toml `compose_profiles`,
+    # passed into brain-daemon by docker-compose.local.yml); this CSV is used
+    # only when that env var is absent (e.g. a bare `docker compose up`). Empty
+    # = treat every profiled service as inactive, so no false pages out of the
+    # box (incident 2026-06-21: gpu-exporter false-paged on a Windows host that
+    # never ran linux-gpu).
     'compose_drift_active_profiles': '',
 
     # ----- Docker port-forward adaptive recovery (poindexter/brain/docker_port_forward_probe.py) -----
@@ -5186,6 +5268,7 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'youtube_contains_synthetic_media': {'owner': 'video', 'value_type': 'string'},
     'video_presenter_min_free_vram_gb': {'owner': 'video', 'value_type': 'float'},
     'video_presenter_reclaim_wait_s': {'owner': 'video', 'value_type': 'integer'},
+    'video_hero_reclaim_wait_s': {'owner': 'video', 'value_type': 'integer'},
     'video_presenter_render_prompt': {'owner': 'video', 'value_type': 'string'},
     'video_presenter_negative_prompt': {'owner': 'video', 'value_type': 'string'},
     'video_clip_interpolation_enabled': {'owner': 'video', 'value_type': 'boolean'},
@@ -5231,6 +5314,7 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'video_comfyui_s2v_timeout_per_chunk_s': {'owner': 'video', 'value_type': 'integer'},
     'video_comfyui_s2v_workflow_override_json': {'owner': 'video', 'value_type': 'string'},
     'video_short_target_seconds': {'owner': 'video', 'value_type': 'integer'},
+    'media_narration_words_per_second': {'owner': 'video', 'value_type': 'float'},
     'video_short_max_seconds': {'owner': 'video', 'value_type': 'integer'},
     'video_render_min_shot_ratio': {'owner': 'media_render', 'value_type': 'float'},
     'video_fallback_card_enabled': {'owner': 'media_render', 'value_type': 'boolean'},
@@ -5849,6 +5933,14 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'findings.vram_reclaim_ineffective.delivery': {'value_type': 'string'},
     'findings.vram_reclaim_ineffective.fallback': {'value_type': 'string'},
     'findings.vram_reclaim_ineffective.min_severity': {'value_type': 'string'},
+    'findings.caption_unavailable.cooldown_minutes': {'value_type': 'integer'},
+    'findings.caption_unavailable.delivery': {'value_type': 'string'},
+    'findings.caption_unavailable.fallback': {'value_type': 'string'},
+    'findings.caption_unavailable.min_severity': {'value_type': 'string'},
+    'findings.caption_retry_recovered.cooldown_minutes': {'value_type': 'integer'},
+    'findings.caption_retry_recovered.delivery': {'value_type': 'string'},
+    'findings.caption_retry_recovered.fallback': {'value_type': 'string'},
+    'findings.caption_retry_recovered.min_severity': {'value_type': 'string'},
     'findings_daily_digest_enabled': {'owner': 'findings_daily_digest', 'value_type': 'boolean'},
     'findings_daily_digest_lookback_hours': {'owner': 'findings_daily_digest', 'value_type': 'integer'},
     'findings_daily_digest_top_n': {'owner': 'findings_daily_digest', 'value_type': 'integer'},
@@ -5893,6 +5985,7 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'image_negative_prompt': {'value_type': 'string'},
     'media_human_subjects': {'owner': 'media_policy', 'value_type': 'string'},
     'media_style_policy': {'owner': 'media_policy', 'value_type': 'string'},
+    'media_house_style': {'owner': 'media_policy', 'value_type': 'string'},
     'media_negative_prompt_human_terms': {'owner': 'media_policy', 'value_type': 'string'},
     'media_default_persona': {'owner': 'media_policy', 'value_type': 'string'},
     'persona.presenter.display_name': {'owner': 'media_policy', 'value_type': 'string'},
@@ -5999,6 +6092,7 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'media.caption.long_max_cue_words': {'owner': 'media_transcribe_narration', 'value_type': 'integer'},
     'media.caption.min_cue_seconds': {'owner': 'media_transcribe_narration', 'value_type': 'float'},
     'media.caption.cue_lead_ms': {'owner': 'media_transcribe_narration', 'value_type': 'integer'},
+    'media.caption.reclaim_retry_enabled': {'owner': 'media_transcribe_narration', 'value_type': 'boolean'},
     'plugin.media_compositor.ffmpeg_local.caption_font_height_pct': {
         'owner': 'media_compositors', 'value_type': 'float',
     },
@@ -6468,6 +6562,10 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'youtube_attribution_enabled': {'owner': 'content_reconcile_citations', 'value_type': 'boolean'},
     'youtube_description_body_chars': {'owner': 'media_distribute', 'value_type': 'integer'},
     'youtube_short_title_suffix': {'owner': 'media_distribute', 'value_type': 'string'},
+    'youtube_short_title_source': {'owner': 'media_distribute', 'value_type': 'string'},
+    'youtube_short_title_max_chars': {'owner': 'media_distribute', 'value_type': 'integer'},
+    'youtube_short_hashtags_max': {'owner': 'media_distribute', 'value_type': 'integer'},
+    'youtube_pair_cross_links': {'owner': 'media_distribute', 'value_type': 'boolean'},
     'youtube_oembed_timeout_seconds': {'owner': 'content_reconcile_citations', 'value_type': 'integer'},
 
     # ----- Seed-gap audit, 2026-08-26 (see the matching DEFAULTS section) -----

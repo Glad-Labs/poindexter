@@ -176,6 +176,7 @@ HARD RULES
    of holding one shot past 30 seconds.
 8. AI-source prompts (image_gen / image_kenburns / generative) MUST follow the
    HUMAN-SUBJECT POLICY and STYLE POLICY above. {human_subject_rule}
+   Never ask an AI image for WORDS: no logos, brand names, titles, labels, signs or UI text as the subject or the point of the shot — the image OCR gate rejects renders carrying more than a few characters and the shot ships as a plain brand card instead. Illustrate the idea (a screen, a terminal, a device) and let the captions and the brand card carry the words.
 9. Set director_model to "{model}" and director_prompt_version to "v1.4".
 10. Set director_decided_at to the current UTC ISO timestamp: "{now_iso}"
 
@@ -377,6 +378,7 @@ HARD RULES (short-form)
 8. Never more than 2 consecutive shots from the same source. First and last
    shots MUST NOT be "generative".
 9. AI-source prompts MUST follow the HUMAN-SUBJECT + STYLE policies above.
+   Never ask an AI image for WORDS: no logos, brand names, titles, labels, signs or UI text as the subject or the point of the shot — the image OCR gate rejects renders carrying more than a few characters and the shot ships as a plain brand card instead. Illustrate the idea (a screen, a terminal, a device) and let the captions and the brand card carry the words.
    {human_subject_rule}
 10. Set director_model to "{model}", director_prompt_version to "short_v1.3",
     director_decided_at to "{now_iso}".
@@ -442,17 +444,24 @@ REVISE it against these criteria, then output the REVISED shot list:
    reveal, the close) and upgrade them to source "generative" for real motion. Keep
    generative OFF the very first and very last shot. Never exceed 3 generative shots.
    Every generative shot carries a "motion" sentence (see FIELD RULES).
-4. ON-BRAND - image_gen / image_kenburns / generative prompts use the dark-techno palette
-   (deep navy, cyan, teal, gold accents) and a stylized modifier (flat vector /
-   cinematic illustration / isometric 3D / cyberpunk neon / glassmorphism).
-   Never photoreal.
+4. ON-BRAND - image_gen / image_kenburns / generative prompts keep the dark-techno
+   palette (deep navy, cyan, teal, gold accents) and follow the STYLE POLICY
+   below EXACTLY. The draft's AI prompts already obey it: when you rewrite a
+   prompt, keep its style modifier; never introduce a style the policy does
+   not name, and never make a video wear more than one look.
+
+STYLE POLICY (binding for every image_gen / image_kenburns / generative prompt):
+{style_policy}
 
 CONSTRAINTS (keep the draft valid):
 - FIELD RULES (the #1 thing to get right) - each shot carries ONLY the field its
   source needs, and when you CHANGE a shot's source you MUST swap its field:
     * pexels                       -> "query": a stock-footage search string
     * image_gen / image_kenburns / generative -> "prompt": a non-empty, on-brand image
-      description (dark-techno palette, stylized, no humans) and NO "query"
+      description (dark-techno palette, per the STYLE POLICY and HUMAN-SUBJECT
+      POLICY below) and NO "query". Never words: no logos, brand names, titles or
+      UI text as the subject — the image OCR gate rejects them and the shot ships
+      as a plain brand card.
     * generative ADDITIONALLY carries "motion": one sentence of motion
       direction (the camera move + what physically moves, e.g. "slow push-in;
       particles drift upward with gentle parallax"). PRESERVE the existing
@@ -508,12 +517,19 @@ REVISE for retention, then output the REVISED list:
 3. VARIETY + HERO - vary source; upgrade at most 1-2 mid-clip beats to "generative"
    for motion (never the first or last shot; never more than 2 generative in a short).
 4. ON-BRAND + HUMAN/STYLE POLICY - identical to the long director (dark-techno
-   palette, per the style policy). {human_subject_rule}
+   palette). {human_subject_rule} The STYLE POLICY below is binding for every
+   image_gen / image_kenburns / generative prompt: keep the draft's style
+   modifier when you rewrite a prompt, never introduce a style it does not
+   name, never let the short wear more than one look.
+   STYLE POLICY:
+   {style_policy}
 5. PRESENTER - {presenter_policy} At most 1 presenter shot in a short; it
    carries no "query"/"demo_id" and an optional one-line "prompt".
 
 CONSTRAINTS: FIELD RULES (get this right) - pexels uses "query"; image_gen /
-image_kenburns / generative use a non-empty on-brand "prompt" (per the human-subject policy) and NO
+image_kenburns / generative use a non-empty on-brand "prompt" (per the human-subject policy; never
+words, logos or brand names as the subject - the image OCR gate rejects them and the shot ships as a
+plain brand card) and NO
 "query"; generative ALSO carries "motion" (one sentence: camera move + what
 physically moves - preserve it when keeping a generative shot, write one when
 upgrading to generative); holdover uses neither. When you change a shot's

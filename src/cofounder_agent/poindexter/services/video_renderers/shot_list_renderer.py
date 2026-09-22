@@ -487,6 +487,10 @@ async def _render_pexels_video(
 # so one sample right after a reclaim reports the pre-reclaim figure. Sample
 # across a scrape interval and keep the max.
 _FREE_VRAM_SAMPLES = 4
+# Hero headroom wait (2026-09-22): poll cadence while the reclaim ladder's
+# evictions land. Budget is ``video_hero_reclaim_wait_s`` (default 120).
+_HERO_HEADROOM_POLL_S = 5.0
+_HERO_RECLAIM_WAIT_DEFAULT_S = 120.0
 _FREE_VRAM_SAMPLE_GAP_S = 4.0
 
 # (width, height, free_GB_required). Landscape-first; the caller swaps for
@@ -605,6 +609,72 @@ async def _hero_headroom_gb(site_config: Any) -> float | None:
     return free + await _comfyui_reserved_gb(site_config)
 
 
+def _hero_target_gb(width: int, height: int) -> float:
+    """VRAM the REQUESTED plate needs: the smallest ladder rung whose area
+    covers it, or the top rung when the request exceeds the ladder."""
+    area = width * height
+    fits = [needs for lw, lh, needs in _HERO_PLATE_LADDER if lw * lh >= area]
+    return min(fits) if fits else _HERO_PLATE_LADDER[0][2]
+
+
+def _hero_reclaim_wait_s(site_config: Any) -> float:
+    if site_config is None:
+        return _HERO_RECLAIM_WAIT_DEFAULT_S
+    try:
+        return max(0.0, float(site_config.get_float(
+            "video_hero_reclaim_wait_s", _HERO_RECLAIM_WAIT_DEFAULT_S,
+        )))
+    except Exception:  # noqa: BLE001  # silent-ok: a settings read must not decide a render
+        return _HERO_RECLAIM_WAIT_DEFAULT_S
+
+
+async def _wait_for_hero_headroom(
+    site_config: Any, target_gb: float, *, first: float,
+) -> float | None:
+    """Poll the hero headroom until it clears ``target_gb`` or the wait budget
+    ends; returns the last reading (``None`` = probe went unreadable).
+
+    The reclaim ladder is fire-and-forget on the evictions that matter: an
+    Ollama ``keep_alive=0`` returns before the runner exits, sidecar restarts
+    are executed by the brain seconds later, and the measured gap between
+    the ladder call and the VRAM actually coming back was 65-120 s on
+    2026-09-22 (18.6 GB used at 03:06:01, 4.3 GB at 03:07:01). The live path
+    used to read headroom ONCE, three seconds after the ladder, so hero
+    shot 5 became a Ken Burns still on a card that was free a minute later
+    (poindexter#992 has the timeline). Same shape as
+    :func:`_wait_for_presenter_headroom`; ``video_hero_reclaim_wait_s`` = 0
+    restores the single read. Bounded by attempts as well as wall-clock so
+    it stays deterministic under a patched ``asyncio.sleep``.
+    """
+    wait_s = _hero_reclaim_wait_s(site_config)
+    if wait_s <= 0 or first >= target_gb:
+        return first
+    attempts = max(1, math.ceil(wait_s / _HERO_HEADROOM_POLL_S))
+    deadline = time.monotonic() + wait_s
+    headroom: float | None = first
+    polls = 0
+    while (
+        headroom is not None and headroom < target_gb
+        and polls < attempts and time.monotonic() < deadline
+    ):
+        await asyncio.sleep(_HERO_HEADROOM_POLL_S)
+        headroom = await _hero_headroom_gb(site_config)
+        polls += 1
+    if headroom is not None and headroom >= target_gb:
+        logger.info(
+            "[SHOT_LIST] hero headroom %.1fGB -> %.1fGB after %d poll(s) — the "
+            "ladder's evictions landed; animating at the requested plate",
+            first, headroom, polls,
+        )
+    elif headroom is not None:
+        logger.info(
+            "[SHOT_LIST] hero headroom %.1fGB -> %.1fGB after %d poll(s) / %.0fs "
+            "budget (needs %.0fGB) — choosing a plate from what the card has",
+            first, headroom, polls, wait_s, target_gb,
+        )
+    return headroom
+
+
 async def _fit_hero_dims_to_free_vram(
     width: int, height: int, site_config: Any,
 ) -> tuple[int, int] | None:
@@ -659,6 +729,18 @@ async def _fit_hero_dims_to_free_vram(
     # animator IS ComfyUI, its own cached pool is headroom too (see
     # ``_hero_headroom_gb``) — the same accounting the presenter floor uses.
     live = await _hero_headroom_gb(site_config)
+    if live is not None:
+        # The ladder's evictions land 65-120 s after the call (measured
+        # 2026-09-22); a single read taken 3 s later downgrades a hero the
+        # card could have animated a minute later. Wait, bounded, for the
+        # headroom the REQUESTED plate needs before choosing a rung.
+        live = await _wait_for_hero_headroom(
+            site_config, _hero_target_gb(width, height), first=live,
+        )
+        if live is None:
+            # The probe went unreadable mid-wait — same fail-open rule as an
+            # unreadable first read: never shrink a render on no evidence.
+            return width, height
     if live is not None:
         free_gb = live
         landscape = width >= height
@@ -794,6 +876,13 @@ async def _comfyui_reserved_gb(site_config: Any) -> float:
     adds wan's own pool back for the hero path. Read from ComfyUI's
     ``/system_stats`` (``torch_vram_total`` = torch reserved on its device).
     Fail-soft to 0.0: under-counting only makes the floor stricter.
+
+    Known blind spot (2026-09-22): under ComfyUI's ``cudaMallocAsync``
+    allocator this reads ~0 GB while the process holds 13+ GB (measured:
+    ``torch_vram_total`` 0.06 GB against 13.7 GB in nvidia-smi), so the pool
+    term rarely helps on that build. The gates therefore ask ComfyUI to
+    ``/free`` first (``reclaim_render_vram(soft=("comfyui",))``) and let the
+    live device-free reading decide.
     """
     try:
         import httpx
@@ -864,8 +953,15 @@ async def _reclaim_card_for_presenter() -> None:
         from poindexter.services.gpu_scheduler import gpu
 
         # ComfyUI is the S2V engine this very clip is about to call — never
-        # let the ladder restart it out from under the prompt (17:02Z today).
-        await gpu.reclaim_render_vram(include_ollama=True, exclude=("comfyui",))
+        # let the ladder RESTART it out from under the prompt (17:02Z,
+        # 2026-09-16). But do ask it to drop what it holds (2026-09-22): the
+        # i2v/S2V weights it keeps between prompts (13-17 GB) are invisible
+        # to the pool accounting under cudaMallocAsync, so excluding it
+        # outright left the floor reading "13.8 GB usable" for its whole
+        # wait and both presenter shots of a render became brand cards. The
+        # soft rung declines while a prompt is in flight and never queues a
+        # restart; ComfyUI reloads the next model from its RAM cache.
+        await gpu.reclaim_render_vram(include_ollama=True, soft=("comfyui",))
     except Exception as exc:  # noqa: BLE001 — a failed reclaim must not become a certain skip
         from poindexter.utils.exception_format import describe_exception
 
@@ -918,6 +1014,13 @@ async def _clear_image_gen_for_hero(site_config: Any) -> None:
             if site_config is not None else True
         ):
             await gpu._unload_ollama_models()
+        if _hero_animator_is_comfyui(site_config):
+            # The previous hero's weights (2026-09-22): after hero clip 1
+            # ComfyUI kept ~13 GB, the fit read "13.9 GB usable" and hero
+            # clip 2 became a Ken Burns still. A soft /free (never a restart:
+            # the next prompt is about to go to this very server) returns it,
+            # and ComfyUI reloads from its RAM cache.
+            await gpu._unload_comfyui(hard=False)
         settle = (
             site_config.get_float("video_hero_unload_settle_seconds", 3.0)
             if site_config is not None else 3.0
@@ -1793,6 +1896,14 @@ _STYLE_NOUNS = frozenset({
     "shot", "photo", "picture", "view", "look",
 })
 
+# Usable-VRAM floor for a presenter chunk, mirroring the seeded
+# `video_presenter_min_free_vram_gb`. Measured on the 5090 2026-09-21: 20.2 GB
+# for one chunk, 20.5 GB for three (~+0.17 GB/chunk), so ~21.2 GB at the
+# 7-chunk ceiling; 23 leaves ~1.8 GB. The previous 26 refused renders on a
+# card holding 25.9 GB free.
+_PRESENTER_MIN_FREE_VRAM_GB = 23.0
+
+
 # Sources whose failures may substitute to Pexels. Pexels itself is excluded —
 # a missed pexels shot goes straight to the card (never image-gen a human).
 _IMAGE_GEN_FAMILY = frozenset({"image_gen", "image_kenburns", "generative", "wan21"})
@@ -1968,10 +2079,20 @@ async def _llm_restock_query(
     return cleaned
 
 
-def _select_ai_style(site_config: Any, shot_idx: int) -> str:
-    """Style modifier for an escalated shot, rotated by index so several
-    escalations in one video don't all land in the same look. Operators can
-    narrow the pool via ``video_shot_escalation_styles`` (CSV)."""
+def _select_ai_style(site_config: Any, shot_idx: int, *, niche_slug: str | None = None) -> str:
+    """Style modifier for an escalated shot.
+
+    With a house style set (``media_house_style`` / the niche override) every
+    escalation uses it — an escalated shot must not be the one shot in the
+    video wearing a different look. Otherwise rotate by index so several
+    escalations in one video don't all land in the same modifier; operators
+    can narrow that pool via ``video_shot_escalation_styles`` (CSV)."""
+    if site_config is not None:
+        from poindexter.services.media_subject_policy import resolve_media_policy
+
+        house = resolve_media_policy(site_config, niche_slug).house_style
+        if house:
+            return house
     styles: tuple[str, ...] = _STYLE_MODIFIERS
     if site_config is not None:
         raw = str(site_config.get("video_shot_escalation_styles", "") or "").strip()
@@ -2001,7 +2122,7 @@ def _ai_prompt_from_stock_shot(shot: Shot, *, style: str) -> str:
     )
 
 
-def _pexels_query_from_shot(shot: Shot) -> str:
+def _pexels_query_from_shot(shot: Shot, *, house_style: str = "") -> str:
     """Best-effort stock-search query for an image-gen-family shot falling back
     to Pexels. Prefers the concrete prompt subject (leading style-modifier,
     any style noun it left behind, and the trailing palette clause stripped)
@@ -2018,6 +2139,13 @@ def _pexels_query_from_shot(shot: Shot) -> str:
     """
     prompt = (shot.prompt or "").strip()
     low = prompt.lower()
+    # The house style is a modifier too, and it is NOT in ``_STYLE_MODIFIERS``
+    # (it is operator text). Left unstripped it would become the Pexels query
+    # verbatim — the #3884 muralist bug back through a new door.
+    hs = (house_style or "").strip().lower()
+    if hs and low.startswith(hs):
+        prompt = prompt[len(hs):].lstrip(" ,").strip()
+        low = prompt.lower()
     for mod in _STYLE_MODIFIERS:
         if low.startswith(mod):
             prompt = prompt[len(mod):].lstrip(" ,").strip()
@@ -2051,6 +2179,7 @@ async def _substitute_failed_shot(
     pexels_key: str,
     orientation: str,
     http_client_factory: Any,
+    house_style: str = "",
 ) -> str | None:
     """Rung-2 cross-family substitute: an image-gen-family shot whose render
     hard-failed retries as REAL Pexels footage (video first, then photo) from a
@@ -2058,7 +2187,7 @@ async def _substitute_failed_shot(
     direction (pexels → image-gen) is intentionally never attempted."""
     if not pexels_key:
         return None
-    query = _pexels_query_from_shot(shot)
+    query = _pexels_query_from_shot(shot, house_style=house_style)
     if not query:
         return None
     video_path = str(work_dir / f"shot_{shot.idx:02d}_sub.mp4")
@@ -2093,6 +2222,12 @@ async def _backfill_pass(
     """
     card_ok = _card_enabled(site_config)
     work_dir: Path = render_kwargs["work_dir"]
+    house_style = ""
+    if site_config is not None:
+        from poindexter.services.media_subject_policy import resolve_media_policy
+
+        house_style = resolve_media_policy(
+            site_config, render_kwargs.get("niche_slug")).house_style
     for st in states:
         if st.result.success and st.result.clip_path:
             continue  # primary / holdover / substitute already filled the slot
@@ -2107,6 +2242,7 @@ async def _backfill_pass(
                 pexels_key=render_kwargs["pexels_key"],
                 orientation=render_kwargs["orientation"],
                 http_client_factory=render_kwargs["http_client_factory"],
+                house_style=house_style,
             )
             if sub_path:
                 st.result = ShotRenderResult(
@@ -2666,13 +2802,15 @@ async def _render_presenter_clip(
     # must not turn a possible render into a certain skip — the floor check
     # below still refuses rather than OOM'ing mid-video.
     await _reclaim_card_for_presenter()
-    min_free = 26.0
+    min_free = _PRESENTER_MIN_FREE_VRAM_GB
     if site_config is not None:
         try:
-            min_free = float(site_config.get_float("video_presenter_min_free_vram_gb", 26.0))
+            min_free = float(site_config.get_float(
+                "video_presenter_min_free_vram_gb",
+                _PRESENTER_MIN_FREE_VRAM_GB))
         except Exception:  # noqa: BLE001  # silent-ok: settings read must not
             # decide a render's fate; the code floor stands.
-            min_free = 26.0
+            min_free = _PRESENTER_MIN_FREE_VRAM_GB
     # Headroom = free VRAM + what ComfyUI already holds (it is the engine that
     # renders this clip, so its pool is reusable), polled while the ladder's
     # queued restarts land. 2026-09-16: shot 12 was refused at "0.7 GB free"
@@ -3409,7 +3547,8 @@ async def _escalate_offtopic_stock(
             )
             continue
 
-        style = _select_ai_style(site_config, st.shot.idx)
+        style = _select_ai_style(
+            site_config, st.shot.idx, niche_slug=render_kwargs.get("niche_slug"))
         try:
             ai_shot = st.shot.model_copy(update={
                 "source": "image_kenburns",
