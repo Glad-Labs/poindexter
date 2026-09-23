@@ -27,6 +27,7 @@ import re
 import uuid
 from typing import Any
 
+from poindexter.modules.content.short_hook_repair import repair_short_hook
 from poindexter.modules.content.stages._media_gpu_skip import surface_media_gpu_busy_skip
 from poindexter.plugins.stage import StageResult
 from poindexter.services.audio_gen_service import generate_audio, is_audio_gen_enabled
@@ -592,6 +593,21 @@ class GenerateMediaScriptsStage:
                             },
                         )
 
+                # The opening line is also the Short's YouTube title (#3944).
+                # Deterministic gate first, so a hook that is already a clean
+                # claim costs nothing; only a defective one buys an LLM call,
+                # and only a strictly better replacement is spliced in.
+                short_summary, _hook_outcome = await repair_short_hook(
+                    short_summary,
+                    title=title,
+                    article=clean_content,
+                    site_config=sc,
+                    platform=platform,
+                    pool=pool,
+                    task_id=context.get("task_id"),
+                    target_seconds=short_target_s,
+                )
+
             # Audio gen — ambient video bed via StableAudioOpen. Gated off in
             # video-only mode: unlike the podcast blocks (dead once Call 1 is
             # skipped), this keys off video_scenes, which video-only DOES
@@ -873,9 +889,18 @@ def _build_scene_prompt(
         "summarizing the article for TikTok/YouTube Shorts. "
         f"Start with a hook, cover 2-3 key takeaways, end with \"Full article at {site_name}.\"\n"
         "Narration rules: spoken prose only — no emojis, no markdown, no "
-        "hashtags, at most one exclamation mark. Open on the article's single "
-        "most surprising concrete fact — never with \"Ever wondered\", "
-        "\"Imagine\", or a question cliche. Keep every number and statistic "
+        "hashtags, at most one exclamation mark. THE FIRST SENTENCE IS THE "
+        "TITLE — it is published verbatim as the video's title, and a Shorts "
+        "feed shows about its first forty characters — so make it a flat "
+        "claim THIS article proves, naming this article's own subject in the "
+        "first three words, under ten words total, nothing before it. Write "
+        "the claim itself, never a description of it: an opener that begins "
+        "\"Discover how\", \"Learn how\", \"Find out\" or \"This article\" is "
+        "describing the article instead of making its point. Cut every "
+        "run-up — \"In today's ...\", \"In the world of ...\", \"These days "
+        "...\", \"As we all know ...\", \"Let's talk about ...\" — and every "
+        "question cliche (\"Ever wondered\", \"Imagine\"): they spend the "
+        "hook saying nothing. Keep every number and statistic "
         "exactly as the article states it. Use commas and periods, not "
         "semicolons. Output NOTHING after the narration text — no notes, no "
         "commentary about the script, no END marker.\n\n"

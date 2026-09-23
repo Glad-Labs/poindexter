@@ -16,6 +16,7 @@ import re
 from typing import Any
 
 from poindexter.services.distribution_ref import tag_for
+from poindexter.services.short_hook import strip_preamble
 from poindexter.utils.exception_format import describe_exception
 
 logger = logging.getLogger(__name__)
@@ -199,14 +200,19 @@ def short_hook_title(script: str, *, site_config: Any) -> str:
     parts = _sentences(script)
     if not parts:
         return ""
-    first = parts[0]
+    first = strip_preamble(parts[0])
     hook = first if len(first) <= limit + limit // 4 else shorten_at_word(first, limit)
     return hook.rstrip(".").strip()
 
 
 def short_hook_line(script: str) -> str:
-    """The Short's description opener: its first one or two whole sentences."""
-    return first_sentences(script, max_sentences=2, limit=_SHORT_HOOK_DESCRIPTION_MAX)
+    """The Short's description opener: its first one or two whole sentences,
+    with the same scene-setting run-up stripped off the first."""
+    parts = _sentences(script)
+    if not parts:
+        return ""
+    parts[0] = strip_preamble(parts[0])
+    return first_sentences(" ".join(parts[:2]), max_sentences=2, limit=_SHORT_HOOK_DESCRIPTION_MAX)
 
 
 def hashtags_for_short(keywords: list[str], *, site_config: Any) -> list[str]:
@@ -465,6 +471,7 @@ __all__ = [
     "hashtags_for_short",
     "short_hook_line",
     "short_hook_title",
+    "strip_preamble",
     "shorten_at_word",
     "twin_watch_url",
 ]

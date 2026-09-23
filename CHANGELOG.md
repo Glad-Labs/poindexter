@@ -2,6 +2,38 @@
 
 ## Unreleased
 
+## [0.145.0](https://github.com/Glad-Labs/poindexter/compare/v0.144.0...v0.145.0) (2026-09-22)
+
+
+### Features
+
+* **media:** one look per video — media_house_style, honoured by escalations, stripped by the Pexels fallback ([#3930](https://github.com/Glad-Labs/poindexter/issues/3930))
+* **youtube:** a Short gets its own title, description and utm medium, and the pair cross-links ([#3944](https://github.com/Glad-Labs/poindexter/issues/3944))
+
+
+### Bug Fixes
+
+* **brain:** probe URLs froze at process start — re-resolve every cycle ([#3942](https://github.com/Glad-Labs/poindexter/issues/3942))
+* **captions:** cut display cues on the writer's punctuation, not a word count ([#3929](https://github.com/Glad-Labs/poindexter/issues/3929))
+* clear the 14 stale memory citations, and the two bugs that hid them ([#3896](https://github.com/Glad-Labs/poindexter/issues/3896))
+* **deploy:** the identity check reported a stale container as current, three ways ([#3943](https://github.com/Glad-Labs/poindexter/issues/3943))
+* **deps:** revert the pytorch base bump again, and hold docker base images so it cannot re-land ([#3947](https://github.com/Glad-Labs/poindexter/issues/3947))
+* **drift-probe:** watch the compose profiles the stack was launched with ([#3924](https://github.com/Glad-Labs/poindexter/issues/3924))
+* **game-mode:** correct parked service names, resolve real container names, park comfyui ([#3923](https://github.com/Glad-Labs/poindexter/issues/3923))
+* **image-gen:** unbreak the build against the new pytorch base — deploys have been failing since 06:31 ([#3946](https://github.com/Glad-Labs/poindexter/issues/3946))
+* **media:** captions retry once after a VRAM reclaim when the ASR sidecar fails transiently ([#3934](https://github.com/Glad-Labs/poindexter/issues/3934))
+* **media:** directors never ask an AI image for words, logos or brand names ([#3938](https://github.com/Glad-Labs/poindexter/issues/3938))
+* **media:** hero plate gate waits for the reclaim ladder's evictions to land ([#3936](https://github.com/Glad-Labs/poindexter/issues/3936))
+* **media:** measure the narration rate instead of assuming 2.5 words/second ([#3925](https://github.com/Glad-Labs/poindexter/issues/3925))
+* **media:** regen seeds niche_slug so regenerated shot lists honour the niche house style ([#3932](https://github.com/Glad-Labs/poindexter/issues/3932))
+* **media:** reseed media_pipeline v5 so the niche_slug contract change loads in prod ([#3931](https://github.com/Glad-Labs/poindexter/issues/3931))
+* **media:** seed niche_slug into the media pipeline so Stage 2 stops being niche-blind ([#3928](https://github.com/Glad-Labs/poindexter/issues/3928))
+* **media:** soft-free ComfyUI's stale weights before the presenter and hero gates ([#3937](https://github.com/Glad-Labs/poindexter/issues/3937))
+* **media:** stop a persona silently overriding the narration engine ([#3927](https://github.com/Glad-Labs/poindexter/issues/3927))
+* **media:** the shot-list reviewer keeps the house style instead of re-rotating modifiers ([#3935](https://github.com/Glad-Labs/poindexter/issues/3935))
+* **probes:** make narration + compose-drift probes game-mode aware ([#3919](https://github.com/Glad-Labs/poindexter/issues/3919))
+* **video:** set the presenter VRAM gate from a measurement, not a guess ([#3926](https://github.com/Glad-Labs/poindexter/issues/3926))
+
 ## [0.144.0](https://github.com/Glad-Labs/poindexter/compare/v0.143.0...v0.144.0) (2026-09-21)
 
 

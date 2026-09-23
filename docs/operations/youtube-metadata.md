@@ -188,7 +188,12 @@ Now (`services/jobs/youtube_payload.py`, both the upload and the sync go
 through the same builders):
 
 - **Short title** = the first sentence of its narration, shortened on a word
-  boundary to `youtube_short_title_max_chars` (default 60), then the suffix.
+  boundary to `youtube_short_title_max_chars` (default **70** — punchy
+  without clipping; see the budget note below), then the suffix. That first
+  sentence is
+  gated and, when it has a CONTENT defect, repaired at script time by
+  `modules/content/short_hook_repair.py`, so the fixed line is what the
+  presenter says as well as what the title shows.
   `youtube_short_title_source=post_title` restores the article title; an empty
   script falls back to it too.
 - **Suffix** (`youtube_short_title_suffix`, default `" #Shorts"`) still applies
@@ -202,6 +207,130 @@ through the same builders):
   CamelCase hashtags from `seo_keywords`. No body snippet on a Short.
 - **Long-form description** gains `Watch the Short:
   https://www.youtube.com/shorts/<short id>` after the article link.
+
+### The hook the title comes from
+
+Measured 2026-09-22 over the ten most recent published posts, with the
+production scene model (`video_scene_model`, phi4:14b):
+
+| | result |
+| --- | --- |
+| a verbatim example in the script prompt | copied onto 4 of 10 unrelated articles (#3951, reverted #3952) |
+| example removed | 0/10 parrot, but 4/10 opened "Discover how …" and 10/10 overran the feed's ~40 chars |
+| `services/short_hook.py` strip + gate | every title on-topic and inside the budget |
+
+Two lessons are baked into the design:
+
+* **Never put a quotable example sentence in a prompt whose output is
+  published.** The model copied it verbatim. `build_hook_prompt` names the
+  shapes to avoid instead of demonstrating one.
+* **Length is a shortening problem; content is a regeneration problem.** Only
+  a CONTENT defect (`services/short_hook.CONTENT_DEFECTS` — run-up, describes
+  the article, question, not a claim, restates the title, fragment, runaway)
+  buys the one corrective LLM call. Over-long is shortened at a word boundary
+  by the title builder, because the sentences phi4 wrote at 59-92 characters
+  were good claims.
+
+### What comes off the hook before it becomes a title
+
+Two passes run before either the gate or the title builder sees the sentence.
+
+**Scaffolding** (`strip_scaffold`) is wrapper the model added around the line
+instead of writing the line. Over the same 489 stored scripts, **157 first
+sentences carried some** and every one became a YouTube title verbatim:
+
+| wrapper | count | example |
+| --- | --- | --- |
+| a quote character | 144 | `"Imagine having an AI assistant that never goes down` |
+| a code fence | 7 | an opened fence the model never closed |
+| a stage direction or label | 6 | `[ Hook ]` · `[0:00]` · `HOOK:` · `**Narration:**` |
+
+Only a wrapper comes off. An INTERNAL quote is part of the claim, so
+`He said "no" to the merge` keeps its quotes, and a bracketed token the
+sentence is about (`Shipping [skip-public-sync] keeps a commit private`) is
+not a stage direction. A line that is ONLY scaffolding comes back empty,
+which the gate reads as the `empty` defect and regenerates — better than a
+title reading `[Intro music plays]`.
+
+### Which opening clauses the strip eats, and which it must not
+
+A census of all 489 stored `short_summary_script` rows: the strip fires on 24
+first sentences, and 34 more open with a leading clause. Nine of those 34 are
+genuine run-ups, in three families — `In a surprising twist,` /
+`In a groundbreaking study,` (6), `In a world where …,` (1), and the bare
+stance adverbs `Surprisingly,` / `Finally,` (2), which editorialise the claim
+instead of making it.
+
+The other 25 must survive, and are pinned by test as must-survive:
+
+| clause | why it stays |
+| --- | --- |
+| `In 2026,` · `On June 19th,` · `In December 2025,` | a date is usually the most concrete thing in the hook |
+| `In production environments,` · `In our development stack,` | a real qualifier scopes the claim rather than delaying it |
+| `In a single afternoon,` | `In a <noun>,` only goes when the noun is a framing device |
+
+`Imagine you're building …` needs no strip: it is already a `question`
+defect, so it buys the corrective call instead.
+
+### When the corrective call's answer is accepted
+
+A candidate replaces the original only when it is **strictly better**, ranked
+on `(content defects, characters over budget)` — not on defect count alone.
+
+Defect count cannot tell a 201-character run-on from the 119-character
+finished claim offered to replace it: both carry exactly `runaway`, so
+`len(new) < len(old)` is `1 < 1` and the better sentence is thrown away along
+with the call that bought it. Measured on prod 2026-09-22, that was 2 of 2
+repair attempts on the published corpus, which holds 16 runaway hooks.
+
+The overage is only a tie-break, so it can never let a candidate in on length
+alone: more content defects always ranks worse, whatever the length. Two
+sentences both inside the budget tie at 0 overage, so a same-defect swap is
+correctly no improvement.
+
+The hook model defaults to the **scene model**, not a bigger one, and that is
+measured rather than assumed: given the focused prompt, `gemma-4-31B` restated
+the brief on 10 of 10 (`Goal: Write the opening line for a 45-second …`) while
+phi4 wrote clean claims, and alternating an 8 GB scene model with a 17 GB hook
+model made GPU admission refuse 7 of 10 script calls. Override per install
+with `media.short_hook.model`.
+
+### The budget, and why it is 70 and not 42
+
+42 is the Shorts feed's visible window, and it was tried first. Measured over
+the same ten posts, the stripped first sentences land at **33, 55, 59, 59, 67,
+70, 78, 82, 114, 149** characters — median 70:
+
+| budget | hooks that survive whole |
+| --- | --- |
+| 42 | 1 of 10 |
+| 55 | 2 of 10 |
+| 60 | 4 of 10 |
+| **70** | **6 of 10** |
+| 85 | 8 of 10 |
+
+At 42 the builder was cutting 9 of 10 mid-phrase ("JPMorgan's 2026 report
+confirms tech") to win a truncation the feed performs anyway — the feed shows
+an ellipsis, the title builder shows a stump, and only the stump is ours.
+Asking the model for "at most 42 characters" did not work either. 60 was still
+cutting two finished claims at 67 and 70 characters, so the budget is the
+median, 70: punchy, not clipped. With the 8-character `" #Shorts"` suffix that
+is 78, well inside YouTube's 100-character cap.
+
+**The budget is not a hard cut.** `short_hook_title` keeps a sentence whole
+when it is within the budget *plus a quarter* (70 → 87) and only shortens
+past that, because chopping a claim that is barely over buys nothing. So the
+ten measured hooks land as **8 kept whole, 0 shortened, 2 regenerated** — the
+shortening band between 87 and the runaway threshold at 105 is deliberately
+narrow. The suffix still fits: 87 + `" #Shorts"` = 95, under the 100 cap.
+
+The two worst hooks in that set were 114 and 149 characters — run-ons the
+model never finished, where shortening leaves a stump no matter the budget.
+Those are now a `runaway` CONTENT defect past
+`media.short_hook.runaway_factor` × the budget (default 1.5, i.e. 105
+characters — in the gap between the longest real claim at 82 and those two),
+so they buy the corrective call instead. A merely-long good claim is still
+just shortened.
 
 **Cross-links follow what is live, never what is planned.** The two renders
 are approved, rejected and uploaded independently (7 of 13 posts on the
