@@ -93,10 +93,49 @@ def _unsubscribe_url(token: str, *, site_config: SiteConfig) -> str:
     agree on shape or one-click clients (Gmail/Apple Mail) silently
     fall back to the inline link.
 
-    DI (#272 Phase-2b): threads the keyword-required ``site_config``
-    through to ``_site_url``.
+    Points at the **unsubscribe relay** (a Cloudflare Worker,
+    ``infrastructure/cloudflare/unsubscribe-relay``). It has to be a public
+    surface: a recipient clicking a link in their mail client must reach
+    something live, and this worker is local-first with no public ingress —
+    the one part of the system a poll cannot substitute for.
+
+    This previously built ``{site_url}/newsletter/unsubscribe``, a page that
+    does not exist on the public site. Every email sent between the #252
+    hardening and 2026-09-23 carried a 404 in both the body link and the
+    ``List-Unsubscribe`` header, so the flow was complete on the backend and
+    unreachable from the outside.
+
+    Falls back to the legacy ``{site_url}/newsletter/unsubscribe`` path when
+    no relay is configured. That path is **known dead** — it is the 404 this
+    whole relay exists to replace — but the operator chose warn-and-send over
+    refusing (see the send-time warning in ``send_post_newsletter``), and a
+    link that 404s still beats omitting the unsubscribe entirely: Gmail's
+    bulk-sender rules require a ``List-Unsubscribe`` header to be present at
+    all, and a missing one is a deliverability problem on top of the
+    compliance one.
     """
-    return f"{_site_url(site_config=site_config)}/newsletter/unsubscribe?token={token}"
+    base = _unsubscribe_base(site_config=site_config)
+    if base is None:
+        base = f"{_site_url(site_config=site_config)}/newsletter/unsubscribe"
+    return f"{base}?token={token}"
+
+
+#: Shared by the raising and non-raising accessors so the operator sees the
+#: same remediation whichever path reports it.
+_NO_RELAY_MESSAGE = (
+    "newsletter_unsubscribe_relay_url is not set, so this send carried the "
+    "legacy {site_url}/newsletter/unsubscribe link — which 404s. Recipients "
+    "cannot opt out (CAN-SPAM / GDPR / Gmail one-click). Sending anyway is "
+    "the operator's deliberate choice; deploy "
+    "infrastructure/cloudflare/unsubscribe-relay and set the URL to close it "
+    "(see that directory's README)."
+)
+
+
+def _unsubscribe_base(*, site_config: SiteConfig) -> str | None:
+    """The relay base URL, or ``None`` when unconfigured."""
+    url = (site_config.get("newsletter_unsubscribe_relay_url", "") or "").strip()
+    return url.rstrip("/") or None
 
 
 def _build_html(
@@ -376,6 +415,25 @@ async def send_post_newsletter(
         logger.warning("[NEWSLETTER] SMTP selected but no host configured")
         result["skipped_reason"] = "no_smtp_host"
         return result
+
+    # Checked BEFORE the send loop, not per-subscriber: the whole campaign is
+    # non-compliant without a reachable opt-out, so refusing once is the
+    # honest outcome rather than mailing some of the list and failing on the
+    # rest. Emits a finding because a silently-skipped newsletter looks
+    # identical to "no posts published".
+    if _unsubscribe_base(site_config=site_config) is None:
+        from poindexter.utils.findings import emit_finding
+
+        logger.warning("[NEWSLETTER] %s", _NO_RELAY_MESSAGE)
+        emit_finding(
+            source="newsletter",
+            kind="newsletter_unsubscribe_unconfigured",
+            title="Newsletter sent with a dead unsubscribe link",
+            body=_NO_RELAY_MESSAGE,
+            severity="warn",
+            dedup_key="newsletter_unsubscribe_unconfigured",
+        )
+        result["unsubscribe_degraded"] = True
 
     try:
         from_header = _from_header(cfg)

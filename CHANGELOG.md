@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+## [0.146.0](https://github.com/Glad-Labs/poindexter/compare/v0.145.0...v0.146.0) (2026-09-23)
+
+
+### Features
+
+* **media:** gate the Short's hook, repair it with one focused call, tighten the title to the feed ([#3953](https://github.com/Glad-Labs/poindexter/issues/3953))
+* **media:** the Short's first sentence is a claim, not a run-up ([#3951](https://github.com/Glad-Labs/poindexter/issues/3951))
+* **revenue:** capture every Lemon Squeezy charge, renewal and refund from the invoice API ([#3954](https://github.com/Glad-Labs/poindexter/issues/3954))
+
+
+### Bug Fixes
+
+* **captions:** measure caption fidelity in words, not autojunked characters ([#3959](https://github.com/Glad-Labs/poindexter/issues/3959))
+* **deploy:** recreate what we rebuilt — compose leaves same-tag image changes alone ([#3950](https://github.com/Glad-Labs/poindexter/issues/3950))
+* **media:** the hook example was being copied onto unrelated articles ([#3952](https://github.com/Glad-Labs/poindexter/issues/3952))
+* **shorts:** accept the corrective hook when it is better but still long ([#3957](https://github.com/Glad-Labs/poindexter/issues/3957))
+* **shorts:** clean the hook before it becomes a title ([#3956](https://github.com/Glad-Labs/poindexter/issues/3956))
+* **shorts:** relax the hook budget to 70/14 and make a run-on regenerate ([#3955](https://github.com/Glad-Labs/poindexter/issues/3955))
+* **video:** make the house style replace the modifier menu, not precede it ([#3958](https://github.com/Glad-Labs/poindexter/issues/3958))
+
 ## [0.145.0](https://github.com/Glad-Labs/poindexter/compare/v0.144.0...v0.145.0) (2026-09-22)
 
 

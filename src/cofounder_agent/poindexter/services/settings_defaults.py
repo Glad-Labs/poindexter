@@ -72,6 +72,20 @@ DEFAULTS: dict[str, str] = {
     # operator-facing timestamps in (store-UTC / present-local, services/clock.py).
     # OSS default UTC — location-neutral; the operator overlay sets the real zone.
     "operator_timezone": "UTC",
+    # Hostname the OPERATOR'S BROWSER uses to reach the sibling service UIs
+    # (Prefect :4200, Langfuse :3010, GlitchTip :8080, pgAdmin :18443,
+    # Prometheus :9091, worker API :8002) that Grafana dashboards link out to.
+    # Rendered into the dashboard JSON at Grafana container start, replacing the
+    # __POINDEXTER_SERVICE_HOST__ placeholder — Grafana does NOT interpolate
+    # env vars or ${__env.X} inside dashboard JSON (verified on 13.0.1), so a
+    # render step is the only way this can be configuration rather than a
+    # hardcoded literal. OSS default `localhost` reproduces the historical
+    # behaviour exactly: correct for a browser on the Docker host, and the
+    # single value a fresh install wants. An operator who reaches Grafana from
+    # another device (phone over a tailnet, say) sets this to the name that
+    # resolves there, and every cross-service dashboard link follows.
+    # Host ONLY — no scheme, no port, no trailing slash.
+    "operator_service_host": "localhost",
     # ----- Console task-trace (per-node capture) -----
     # Max bytes of a node's changed-output snapshot stored in
     # atom_runs.output_preview (the readable per-node preview the console
@@ -688,8 +702,11 @@ DEFAULTS: dict[str, str] = {
     # Presenter (talking-head) shots — source "presenter" in the shot list,
     # rendered through the ComfyUI provider's speech path with the niche's
     # persona (docs/architecture/media-personas.md). ~420 s and ~31.9 GB per
-    # 4.8 s chunk on a 5090 (2026-09-14), so the cap is GPU budget, not taste.
-    'video_presenter_shots_max': '2',
+    # 4.8 s chunk on a 5090 (2026-09-14). -1 = uncapped: the opening, midpoint
+    # and closing beats are the format and the director adds as many more as
+    # the script earns (operator, 2026-09-23: no limit the render does not
+    # need to work). A number >= 0 is an optional GPU budget.
+    'video_presenter_shots_max': '-1',
     # YouTube altered/synthetic-content disclosure: auto = true when the video
     # has a presenter shot and the niche's persona is photoreal; true/false
     # force it for the channel.
@@ -724,6 +741,12 @@ DEFAULTS: dict[str, str] = {
     # 4.3 GB used a minute after the refusal. Polls every 5 s until the
     # requested plate's rung fits or this budget ends; 0 = single read.
     'video_hero_reclaim_wait_s': '120',
+    # Mid-wait newcomer eviction (2026-09-23): both headroom waits clear the
+    # card again when a reading drops >= 2 GB (an unrelated app loaded an
+    # 18 GB Ollama model 78 s into a hero wait). Each re-clear makes that
+    # client reload on its next call, so this caps re-clears per wait to keep
+    # it from becoming a model-thrash loop. 0 = the old single up-front clear.
+    'video_reclaim_reclear_max': '2',
     # S2V render prompt; {display_name} is the persona's display name. The
     # persona's render_prompt_suffix and the shot's delivery note are appended.
     # Wan reads motion language LITERALLY, and the positive prompt dominates:
@@ -826,6 +849,10 @@ DEFAULTS: dict[str, str] = {
     'video_shot_qa_crop_enabled': 'true',
     'video_shot_qa_crop_fraction': '0.62',
     'video_shot_qa_crop_zoom': '2.0',
+    # Stock clips are judged on FIT to the video over this many frames spread
+    # across the part that plays; the worst frame decides (2026-09-24: a single
+    # frame ~1 s in let a mostly black glitch clip through).
+    'video_shot_qa_stock_frames': '3',
     # Compose-network service DNS, NOT host.docker.internal: the sidecar
     # publishes on 127.0.0.1 only (unauthenticated API stays off the LAN),
     # and a loopback publish is unreachable via the host-gateway route —
@@ -1268,6 +1295,15 @@ DEFAULTS: dict[str, str] = {
     # locks server-side. Read via _cfg_int in services/gpu_scheduler.py.
     'gpu_lock_acquire_timeout_seconds': '900',
     'gpu_lock_release_timeout_seconds': '15',
+    # How long a GPU wait must last before it is mirrored into `gpu_queue` for
+    # the console/Grafana queue view. The grace is what keeps an uncontended
+    # acquire zero-I/O; it replaced a rule that mirrored only waits queued
+    # behind an IN-PROCESS holder, which made a wait's visibility depend on
+    # which stage it parked at — a caller blocked at the pg_advisory stage
+    # behind another container was invisible for the full 900s ceiling. Raise
+    # it to quieten a chatty queue panel, lower it to see short waits. Read
+    # via _cfg_float in services/gpu_scheduler.py.
+    'gpu_queue_mirror_delay_seconds': '2',
     # --- GPU scheduler P1: queue admission + wait contracts (poindexter#914,
     # spec docs/superpowers/specs/2026-07-26-gpu-scheduler-queue-admission-design.md).
     # Master switch for the admission step in gpu.lock(): when true AND a caller
@@ -1605,6 +1641,23 @@ DEFAULTS: dict[str, str] = {
     # at 1024, so the vision leg returns None and qa.vision false-pages the model
     # as "unavailable" though it ran fine (vision_scorer_unavailable RCA 2026-07-12).
     'qa_vision_thinking_num_predict': '8000',
+    # Rendered-text penalty for the image-relevance rail. The vision judge
+    # scores SUBJECT relevance and is structurally blind to text garbage — on
+    # task 243f3123 (2026-09-23) it scored a hero 95 whose top ~40% was a
+    # nonsense headline, and cited the gibberish as "its title". Text in these
+    # images is always unintended (the image negative prompt bans it), so any
+    # coverage deducts. Proportional so a stray glyph in a corner doesn't tank
+    # an otherwise good illustration: 0 at or below _ignore_coverage_pct,
+    # ramping to _penalty_max at or above _full_penalty_pct. At the defaults a
+    # 40%-of-frame headline costs 60 points, which drops a 95 to 35 — under
+    # qa_vision_pass_threshold (60).
+    'qa_vision_text_penalty_max': '60',
+    # Min text-penalised average per-image score for qa.vision to approve.
+    # Read since the rail existed but never seeded, so every install ran on a
+    # `or 60` literal in code (and a deliberate 0 would have been read as 60).
+    'qa_vision_pass_threshold': '60',
+    'qa_vision_text_ignore_coverage_pct': '5',
+    'qa_vision_text_full_penalty_pct': '40',
     # why: structured-JSON extraction calls (topic discovery distill +
     # candidate ranking) need a JSON-reliable INSTRUCT model. The writer
     # model (pipeline_writer_model) may be a reasoning model that returns
@@ -2887,6 +2940,32 @@ DEFAULTS: dict[str, str] = {
     # server logs at ERROR. Turn it on when no image at all is preferable to
     # an unverified one.
     'image_ocr_gate_fail_closed_when_unavailable': 'false',
+    # Backend-agnostic text scan (services/image_text_scan.py, 2026-09-23).
+    # The gate above only ever scanned image-gen's OWN renders, so the fan-out's
+    # ComfyUI candidates and the flux_schnell provider were never held to the
+    # no-text rule. The scan applies the SAME image_ocr_gate_* knobs (enabled /
+    # max_chars / min_confidence / enforce / fail_closed) to any image, via POST
+    # /scan on the image-gen server. Empty server_url = image_gen_server_url.
+    'image_text_scan_server_url': '',
+    # Per-request budget. The reader is CPU-only and lazy-loads on first use
+    # in a fresh process (~100 MB of weights from the mounted cache), which the
+    # first scan after a hard unload pays.
+    'image_text_scan_timeout_seconds': '90',
+    # Transport retries — a connection refused while image-gen restarts from
+    # the fan-out's own hard unload is a window, not a verdict. A scan VERDICT
+    # is never retried.
+    'image_text_scan_attempts': '4',
+    'image_text_scan_retry_backoff_seconds': '5',
+    # Text policy per image-provider kind. `forbidden` = scanned and held to
+    # max_chars; `expected` = text is the content (charts, screenshots, the
+    # composed brand hero), never scanned or penalised; `not_applicable` = not
+    # ours to judge (stock photos). A kind missing from BOTH this list and the
+    # code table is not scanned — adding a provider must never start rejecting
+    # its output silently. Listed kinds override the code default one by one.
+    'image_text_kind_policy': (
+        'generate=forbidden,chart=expected,screenshot=expected,'
+        'composed=expected,search=not_applicable'
+    ),
 
     # ----- Video / podcast / TTS -----
     'audio_gen_engine': '',
@@ -3344,6 +3423,14 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     'newsletter_enabled': 'false',
     'newsletter_from_name': '',
     'newsletter_provider': 'resend',
+    # Unsubscribe relay (infrastructure/cloudflare/unsubscribe-relay). Empty
+    # by default: a fresh install has no Worker deployed. While unset, sends
+    # continue but carry the legacy {site_url}/newsletter/unsubscribe link,
+    # which 404s — so each send raises newsletter_unsubscribe_unconfigured.
+    # A 404 opt-out is a compliance problem (CAN-SPAM, GDPR, Gmail
+    # bulk-sender one-click) and it is what shipped in every email between
+    # #252 and 2026-09-23; the warning exists so it cannot go quiet again.
+    'newsletter_unsubscribe_relay_url': '',
     'smtp_host': '',
     'smtp_port': '587',
     'smtp_use_tls': 'true',
@@ -3769,6 +3856,34 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     'findings.deploy_sync_failing.fallback': 'discord',
     'findings.deploy_sync_failing.cooldown_minutes': '120',
     'findings.deploy_sync_failing.min_severity': 'warning',
+    # resend_delivery_poll_failed: the newsletter still SENDS when this
+    # fires — only the receipt feed is down, so it informs rather than
+    # pages. Its predecessor (the unreachable webhook) failed silently for
+    # two months behind a threshold raised 7 -> 180 days, which is the
+    # outcome a declared policy exists to prevent: findings.default is
+    # log_only, so an undeclared kind reaches nobody at all.
+    'findings.resend_delivery_poll_failed.delivery': 'discord',
+    'findings.resend_delivery_poll_failed.fallback': 'discord',
+    'findings.resend_delivery_poll_failed.cooldown_minutes': '180',
+    'findings.resend_delivery_poll_failed.min_severity': 'warning',
+    # newsletter_unsubscribe_unconfigured: the send goes out anyway carrying
+    # a dead unsubscribe link (operator's deliberate choice), so this fires on
+    # EVERY publish until the relay is deployed. Discord + a daily cooldown:
+    # Telegram is for waking someone up, and a chronic accepted condition
+    # repeated per-post is how an alert channel gets tuned out
+    # (feedback_telegram_vs_discord, feedback_dont_silence_fix_dedup — the fix
+    # is deploying the relay, not muting this).
+    'findings.newsletter_unsubscribe_unconfigured.delivery': 'discord',
+    'findings.newsletter_unsubscribe_unconfigured.fallback': 'discord',
+    'findings.newsletter_unsubscribe_unconfigured.cooldown_minutes': '1440',
+    'findings.newsletter_unsubscribe_unconfigured.min_severity': 'warning',
+    # unsubscribe_relay_poll_failed: queued opt-outs are not lost (they sit
+    # in KV for RETENTION_DAYS), but they are not APPLIED either, so the next
+    # send would mail someone who asked to leave.
+    'findings.unsubscribe_relay_poll_failed.delivery': 'discord',
+    'findings.unsubscribe_relay_poll_failed.fallback': 'discord',
+    'findings.unsubscribe_relay_poll_failed.cooldown_minutes': '180',
+    'findings.unsubscribe_relay_poll_failed.min_severity': 'warning',
     # retention_backlog: advisory. A policy that runs clean but does not drain
     # is a slow leak, not an outage — Discord, not a page.
     'findings.retention_backlog.delivery': 'discord',
@@ -4216,6 +4331,14 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     'findings.vision_scorer_unavailable.fallback': 'log_only',
     'findings.vision_scorer_unavailable.cooldown_minutes': '360',
     'findings.vision_scorer_unavailable.min_severity': 'warn',
+    # The vision judge stopped returning the text_coverage array the
+    # qa.vision_image_relevance prompt asks for — the rendered-text deduction
+    # is inert and gibberish-headline heroes score in the 90s again. Long
+    # cooldown: it is a prompt/model regression, not a per-post event.
+    'findings.vision_text_signal_missing.delivery': 'discord',
+    'findings.vision_text_signal_missing.fallback': 'log_only',
+    'findings.vision_text_signal_missing.cooldown_minutes': '1440',
+    'findings.vision_text_signal_missing.min_severity': 'warn',
 
     # ----- GPU eviction-credit staleness tolerance (poindexter#914) -----
     # Per-card VRAM that nvidia_gpu_process_memory_mib may leave unattributed
@@ -4326,6 +4449,12 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     'image_fanout_probe_min_sample': '20',
     'image_fanout_probe_max_unscored_pct': '10',
     'image_fanout_probe_min_url_coverage_pct': '95',
+    # Share of text-scanned fan-out candidates whose scan came back
+    # `unavailable` (image-gen down, or a server image that predates POST
+    # /scan). Above this the symmetric text gate is effectively off — every
+    # candidate competes unverified while the rows still look complete — so
+    # the probe pages. A check that scanned nothing has not passed.
+    'image_fanout_probe_max_text_scan_unavailable_pct': '10',
     'llm_decode_split_probe_enabled': 'true',
     # Alert window. Coverage is judged over the last N hours only: a wider window
     # keeps re-reporting the pre-2026-08-26 rows that predate the capture and can
@@ -5312,6 +5441,7 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'video_presenter_min_free_vram_gb': {'owner': 'video', 'value_type': 'float'},
     'video_presenter_reclaim_wait_s': {'owner': 'video', 'value_type': 'integer'},
     'video_hero_reclaim_wait_s': {'owner': 'video', 'value_type': 'integer'},
+    'video_reclaim_reclear_max': {'owner': 'video', 'value_type': 'integer'},
     'video_presenter_render_prompt': {'owner': 'video', 'value_type': 'string'},
     'video_presenter_negative_prompt': {'owner': 'video', 'value_type': 'string'},
     'video_clip_interpolation_enabled': {'owner': 'video', 'value_type': 'boolean'},
@@ -5328,6 +5458,7 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'video_shot_qa_crop_enabled': {'owner': 'video', 'value_type': 'boolean'},
     'video_shot_qa_crop_fraction': {'owner': 'video', 'value_type': 'float'},
     'video_shot_qa_crop_zoom': {'owner': 'video', 'value_type': 'float'},
+    'video_shot_qa_stock_frames': {'owner': 'video', 'value_type': 'integer'},
     'video_comfyui_server_url': {'owner': 'video', 'value_type': 'string'},
     'video_comfyui_steps': {'owner': 'video', 'value_type': 'integer'},
     'video_comfyui_cfg': {'owner': 'video', 'value_type': 'float'},
@@ -5438,6 +5569,10 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'qa_preview_vision_model': {'owner': 'multi_model_qa', 'value_type': 'model'},
     'qa_vision_num_predict': {'owner': 'multi_model_qa', 'value_type': 'integer'},
     'qa_vision_thinking_num_predict': {'owner': 'multi_model_qa', 'value_type': 'integer'},
+    'qa_vision_text_penalty_max': {'owner': 'multi_model_qa', 'value_type': 'integer'},
+    'qa_vision_pass_threshold': {'owner': 'multi_model_qa', 'value_type': 'integer'},
+    'qa_vision_text_ignore_coverage_pct': {'owner': 'multi_model_qa', 'value_type': 'integer'},
+    'qa_vision_text_full_penalty_pct': {'owner': 'multi_model_qa', 'value_type': 'integer'},
     'vision_alt_model': {'owner': 'image_service', 'value_type': 'model'},
     'rag_rerank_model': {'owner': 'rag_engine', 'value_type': 'model'},
     'rag_rerank_device': {'owner': 'rag_engine', 'value_type': 'string'},
@@ -5972,6 +6107,10 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'findings.vision_scorer_unavailable.delivery': {'value_type': 'string'},
     'findings.vision_scorer_unavailable.fallback': {'value_type': 'string'},
     'findings.vision_scorer_unavailable.min_severity': {'value_type': 'string'},
+    'findings.vision_text_signal_missing.cooldown_minutes': {'value_type': 'integer'},
+    'findings.vision_text_signal_missing.delivery': {'value_type': 'string'},
+    'findings.vision_text_signal_missing.fallback': {'value_type': 'string'},
+    'findings.vision_text_signal_missing.min_severity': {'value_type': 'string'},
     'findings.vram_reclaim_ineffective.cooldown_minutes': {'value_type': 'integer'},
     'findings.vram_reclaim_ineffective.delivery': {'value_type': 'string'},
     'findings.vram_reclaim_ineffective.fallback': {'value_type': 'string'},
@@ -6011,6 +6150,7 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'gpu_metrics_prometheus_url': {'value_type': 'url'},
     'gpu_model': {'owner': 'startup_manager'},
     'gpu_pinned_endpoint_skips_lock': {'owner': 'dispatcher', 'value_type': 'boolean'},
+    'gpu_queue_mirror_delay_seconds': {'owner': 'gpu_scheduler', 'value_type': 'float'},
     'gpu_sched_aging_seconds': {'owner': 'gpu_scheduler', 'value_type': 'integer'},
     'gpu_sched_enabled': {'owner': 'gpu_scheduler', 'value_type': 'boolean'},
     'gpu_sched_eta_fallback_seconds': {'owner': 'gpu_scheduler', 'value_type': 'integer'},
@@ -6090,6 +6230,11 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'image_ocr_gate_max_attempts': {'value_type': 'integer'},
     'image_ocr_gate_max_chars': {'value_type': 'integer'},
     'image_ocr_gate_min_confidence': {'value_type': 'float'},
+    'image_text_scan_server_url': {'owner': 'image_text_scan', 'value_type': 'url'},
+    'image_text_scan_timeout_seconds': {'owner': 'image_text_scan', 'value_type': 'integer'},
+    'image_text_scan_attempts': {'owner': 'image_text_scan', 'value_type': 'integer'},
+    'image_text_scan_retry_backoff_seconds': {'owner': 'image_text_scan', 'value_type': 'integer'},
+    'image_text_kind_policy': {'owner': 'image_text_scan', 'value_type': 'string'},
     'image_pexels_fallback_keywords': {'owner': 'image_service'},
     'image_prompt_max_tokens': {'value_type': 'integer'},
     'image_prompt_model': {'owner': 'ai_generation', 'value_type': 'model'},
@@ -6247,6 +6392,7 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'ollama_model_validation_skip_keys': {'owner': 'startup_manager'},
     'operator_page_cooldown_minutes': {'owner': 'brain_daemon', 'value_type': 'integer'},
     'operator_timezone': {'value_type': 'string'},
+    'operator_service_host': {'value_type': 'string'},
     'ops_firefighter_action_allowlist': {'owner': 'rules'},
     'ops_firefighter_enabled': {'value_type': 'boolean'},
     'ops_firefighter_llm_exclude_regex': {'owner': 'rules', 'value_type': 'string'},
@@ -6493,6 +6639,7 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'image_fanout_probe_min_sample': {'owner': 'probe_fanout_dataset_health', 'value_type': 'integer'},
     'image_fanout_probe_max_unscored_pct': {'owner': 'probe_fanout_dataset_health', 'value_type': 'integer'},
     'image_fanout_probe_min_url_coverage_pct': {'owner': 'probe_fanout_dataset_health', 'value_type': 'integer'},
+    'image_fanout_probe_max_text_scan_unavailable_pct': {'owner': 'probe_fanout_dataset_health', 'value_type': 'integer'},
     'llm_decode_split_probe_enabled': {'owner': 'probe_decode_split_coverage', 'value_type': 'boolean'},
     'llm_decode_split_window_hours': {'owner': 'probe_decode_split_coverage', 'value_type': 'integer'},
     'settings_zero_reader_probe_enabled': {'owner': 'probe_zero_reader_settings', 'value_type': 'boolean'},

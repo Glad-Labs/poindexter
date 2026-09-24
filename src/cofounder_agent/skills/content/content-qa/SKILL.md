@@ -52,13 +52,16 @@ metadata:
       description: 'LLM-based quality scoring — 7 dimensions (clarity, accuracy, completeness, relevance, seo_quality, readability, engagement) on 0-10 each. Replaces the inline f-string in quality_service.UnifiedQualityService when llm_client is wired.'
     - key: qa.vision_image_relevance
       output_format: json
-      description: "Vision-QA: per-image relevance scoring. A vision-capable Ollama model rates each inline image 0-100 on how well it represents the article's subject. Used by MultiModelQA.review_images_with_vision_model. Migrated from inline string 2026-05-28."
+      description: "Vision-QA: per-image relevance scoring. A vision-capable Ollama model rates each inline image 0-100 on how well it represents the article's subject, and separately estimates what share of the frame rendered text covers (always a defect — the generator is told to draw none). Used by MultiModelQA._check_image_relevance, which subtracts a proportional text penalty. Migrated from inline string 2026-05-28; text_coverage added 2026-09-23."
     - key: qa.vision_preview_screenshot
       output_format: json
       description: 'Vision-QA: full-page screenshot review. A vision-capable Ollama model rates the rendered preview 0-100 on layout, image rendering, and visual professionalism. Used by MultiModelQA.review_preview_screenshot. Migrated from inline string 2026-05-28.'
     - key: qa.video_shot_quality
       output_format: json
       description: 'Vision-QA: per-shot rendered-frame scoring (video-quality Piece 2 render-check loop). A vision-capable Ollama model rates one rendered video shot 0-100 on match-to-intent, on-brand palette, and usability. Used by services.video_renderers.shot_vision_qa.score_shot_frame.'
+    - key: qa.video_stock_fit
+      output_format: json
+      description: 'Vision-QA for STOCK footage: does one frame of a Pexels clip fit the video topic and the narration spoken over it? Returns a fit label (fits / loose / off) and a 0-100 score; the label caps the score under the escalation threshold for loose and off. Used by services.video_renderers.shot_vision_qa.score_shot_frame for source=pexels.'
     - key: qa.deepeval_g_eval_criterion
       output_format: text
       description: 'DeepEval g-eval grounding rubric — the single-sentence criterion the LLM judge derives its chain-of-thought evaluation steps from. Used by services.deepeval_rails.evaluate_g_eval; the seeded app_settings.deepeval_g_eval_criterion operator override still wins when set.'
@@ -451,7 +454,8 @@ Return JSON with these keys:
 ## qa.vision_image_relevance
 
 ```text
-You are reviewing images attached to a blog post for relevance.
+You are reviewing images attached to a blog post. Report TWO independent
+judgements for EACH image attached, in attachment order.
 
 TITLE: {title}
 TOPIC: {topic}
@@ -459,10 +463,28 @@ TOPIC: {topic}
 ARTICLE SNIPPET:
 {content_snippet}
 
-For EACH image attached, rate 0-100 how well the image represents the article's subject and would help a reader understand the content. A generic stock photo with no connection to the topic scores below 50. An image that directly illustrates a concept from the article scores 80+.
+1. RELEVANCE, 0-100: how well the image represents the article's subject and
+   would help a reader understand the content. A generic stock photo with no
+   connection to the topic scores below 50. An image that directly illustrates
+   a concept from the article scores 80+. Judge the PICTURE - its subject,
+   setting and action. Lettering in the frame is never evidence that an image
+   is on-topic: these images are generated with an explicit instruction to
+   render no text at all, so a headline, caption, label or signature is an
+   artifact the generator was told not to draw, not a title anyone chose.
+   Never cite words you can see in the image as a reason for a high score.
 
-Respond with ONLY valid JSON:
-{{"scores": [int,...], "reasons": ["short reason per image", ...], "overall": int}}
+2. TEXT_COVERAGE, 0-100: the percentage of the image area taken up by rendered
+   text. Count BOTH readable words or digits AND garbled pseudo-text that only
+   resembles writing - unreadable letter-like squiggles, fake glyph rows
+   standing in for body copy, nonsense words. Both are defects here, because
+   the generator was told to produce neither. Estimate the share of the frame
+   that the lettering and its block occupy: 0 for a clean frame, a few percent
+   for a small mark in one corner, 30 or more when a banner headline or a block
+   of fake copy fills a band of the image.
+
+Respond with ONLY valid JSON. Both arrays must have one entry per attached
+image, in the same order:
+{{"scores": [int,...], "text_coverage": [int,...], "reasons": ["short reason per image", ...], "overall": int}}
 ```
 
 ## qa.vision_preview_screenshot
@@ -532,6 +554,44 @@ Score bands:
 
 Output EXACTLY one JSON object, no prose, no code fences:
 {{"defects": ["<short phrase>", ...], "score": <integer 0-100>, "reason": "<one short sentence>"}}
+```
+
+## qa.video_stock_fit
+
+```text
+You are checking one frame of REAL STOCK FOOTAGE chosen for a moment in a
+Glad Labs explainer video. Stock is found by search, so the search words only
+record how the clip was found. Judge the picture against the video and the
+words being spoken.
+
+VIDEO TOPIC: {topic}
+NARRATION WHILE THIS CLIP IS ON SCREEN: "{narration}"
+WHY THE DIRECTOR WANTED A SHOT HERE: {intent}
+SEARCH WORDS USED TO FIND IT: {visual}
+
+1. FIT - would a viewer watching a video about the VIDEO TOPIC, hearing the
+   NARRATION, see why this footage is on screen?
+   - FITS: it shows what the narration is about, a concrete thing the narration
+     names, or the setting that work happens in (hardware, a data centre, a
+     person at a workstation, for a sentence about computing). Stock is expected
+     to illustrate like this; it does not have to show the exact idea.
+   - LOOSE: the link needs explaining - decorative light, texture or noise
+     standing in for an idea.
+   - OFF: a different subject, or readable text or interface on screen that is
+     about something other than this video.
+
+2. LOOKS GOOD - composition, lighting, focus and finish, as if you were
+   deciding whether to licence the clip. A black, blank or empty frame reads as
+   broken.
+
+Score bands:
+- 85-100 fits, and looks good
+- 60-84  fits, with one cosmetic nit
+- 30-59  loose, or a fault a viewer would notice
+- 0-29   off, or a black / blank / broken frame
+
+Output EXACTLY one JSON object, no prose, no code fences:
+{{"fit": "fits|loose|off", "defects": ["<short phrase>", ...], "score": <integer 0-100>, "reason": "<one short sentence>"}}
 ```
 
 ## qa.deepeval_g_eval_criterion

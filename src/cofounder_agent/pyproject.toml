@@ -1,6 +1,6 @@
 [project]
 name = "poindexter"
-version = "0.145.0"
+version = "0.146.0"
 description = "Poindexter — the open-source AI content pipeline: CLI, services, plugins and the brain watchdog, as one package. Built by Glad Labs LLC."
 authors = [{ name = "Glad Labs LLC", email = "hello@gladlabs.io" }]
 # SPDX license — Apache-2.0, matching LICENSE / src/LICENSE.md (poindexter#645).
@@ -640,6 +640,7 @@ markers = [
     "allow_network: test deliberately opens a socket (poindexter#1011 egress guard escape hatch)",
     "gpu_lock_real_db: test asserts on the GPU lock's own DB calls; opts out of _isolate_gpu_lock_direct_db (it stubs asyncpg itself)",
     "real_model_arch: test exercises services.vram_budget.read_model_arch directly; opts out of _isolate_ollama_model_arch_probe",
+    "real_image_text_scan: test exercises services.image_text_scan.ImageGenServerScanBackend.scan directly; opts out of _isolate_image_text_scan",
 ]
 filterwarnings = [
     "ignore::DeprecationWarning",

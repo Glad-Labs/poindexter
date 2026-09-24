@@ -48,7 +48,7 @@ import shutil
 import tempfile
 import time
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -56,6 +56,7 @@ import httpx
 
 from poindexter.plugins.media_compositor import CompositionRequest, CompositionScene
 from poindexter.schemas.video_shot_list import _DEMO_ID_RE, Shot, VideoShotList
+from poindexter.services.media_compositors.ffmpeg_local import KEN_BURNS_CENTER
 from poindexter.services.settings_defaults import default_int
 from poindexter.services.video_renderers.shot_vision_qa import ShotQAResult, score_shot_frame
 from poindexter.utils.exception_format import describe_exception
@@ -157,11 +158,15 @@ class ShotListRenderResult:
 
 @dataclass
 class _QAConfig:
-    """Render-check loop tunables, read once per render off the DI seam."""
+    """Render-check loop tunables, read once per render off the DI seam, plus
+    the per-render context the stock-fit judge needs: what the video is about
+    and the words spoken over each shot (``qa.video_stock_fit``)."""
 
     enabled: bool
     threshold: float
     max_retries: int
+    topic: str = ""
+    narration: dict[int, str] = field(default_factory=dict)
 
 
 @dataclass
@@ -492,6 +497,67 @@ _FREE_VRAM_SAMPLES = 4
 _HERO_HEADROOM_POLL_S = 5.0
 _HERO_RECLAIM_WAIT_DEFAULT_S = 120.0
 _FREE_VRAM_SAMPLE_GAP_S = 4.0
+# Newcomer detection (2026-09-23). The co-resident clear runs once, BEFORE a
+# headroom wait, so a model that lands DURING the wait was never evicted: an
+# unrelated local app loaded an 18 GB Ollama model 78 s into a hero wait
+# (headroom 25.8 -> 7.4 GB) and the hero shipped as a still. A reading this
+# far below the previous one means something loaded, so the wait clears again.
+_NEWCOMER_DROP_GB = 2.0
+# How many re-clears one wait may run (``video_reclaim_reclear_max``). Bounded
+# because each re-clear makes the newcomer reload on its next call, and an
+# unbounded loop against a client that keeps calling is a model-thrash loop.
+# Those freeze the desktop (reference_ollama_model_thrash_freezes_desktop).
+_RECLEAR_MAX_DEFAULT = 2
+
+
+def _reclear_max(site_config: Any) -> int:
+    if site_config is None:
+        return _RECLEAR_MAX_DEFAULT
+    try:
+        return max(0, int(site_config.get_int("video_reclaim_reclear_max", _RECLEAR_MAX_DEFAULT)))
+    except Exception:  # noqa: BLE001  # silent-ok: a settings read must not decide a render
+        return _RECLEAR_MAX_DEFAULT
+
+
+def _newcomer_landed(previous: float | None, current: float | None, target: float) -> bool:
+    """Did something load onto the card between two headroom readings?"""
+    return (
+        previous is not None and current is not None and current < target
+        and previous - current >= _NEWCOMER_DROP_GB
+    )
+
+
+async def _evict_newcomers(*, evict_ollama: bool) -> None:
+    """Clear what can land on the card mid-wait, with no restart side effects.
+
+    Deliberately NOT the full pre-hero clear: its image-gen hard rung QUEUES A
+    RESTART when it frees nothing while the card is short, and "short because
+    of someone else's model" is exactly this situation (the reclaim
+    restart-storm trap). Ollama's eviction is confirmed against ``/api/ps``,
+    and speaches and RIFE only drop idle models.
+    """
+    try:
+        from poindexter.services.gpu_scheduler import gpu
+
+        if evict_ollama:
+            await gpu._unload_ollama_models()
+        await gpu._unload_speaches()
+        await gpu._unload_rife()
+    except Exception as exc:  # noqa: BLE001  # silent-ok: best-effort, logged
+        logger.warning(
+            "[SHOT_LIST] mid-wait newcomer eviction failed (%s) — the wait "
+            "carries on with what the card has", describe_exception(exc),
+        )
+
+
+def _hero_evicts_ollama(site_config: Any) -> bool:
+    try:
+        return (
+            site_config.get_bool("video_hero_evict_ollama", True)
+            if site_config is not None else True
+        )
+    except Exception:  # noqa: BLE001  # silent-ok: default to the documented behaviour
+        return True
 
 # (width, height, free_GB_required). Landscape-first; the caller swaps for
 # portrait. Ordered largest-first — the first rung that fits wins.
@@ -505,10 +571,12 @@ _FREE_VRAM_SAMPLE_GAP_S = 4.0
 #
 # There is deliberately NO rung above 832x480 on this hardware. The same fit
 # puts 896x512 at ~27.5 GB peak (~29.3 required) and 960x544 at ~29.9 GB peak
-# (~31.7 required) on a 31.8 GB card — and speaches alone holds ~2.8 GB that
-# the reclaim ladder deliberately never evicts (it is load-bearing for
-# podcast/video TTS). A rung above 832x480 could therefore never fire; adding
-# one would be dead code that makes the ceiling look higher than it is.
+# (~31.7 required) on a 31.8 GB card. A rung above 832x480 could therefore
+# never fire; adding one would be dead code that makes the ceiling look higher
+# than it is. (This comment used to add that speaches "holds ~2.8 GB the ladder
+# never evicts". It holds ~0.5 GB idle; the rest was Whisper + Kokoro on a
+# 300 s idle timer after the render's own caption check, which the pre-hero
+# clear now unloads without restarting the service: 2026-09-23.)
 _HERO_PLATE_LADDER: tuple[tuple[int, int, float], ...] = (
     (832, 480, 27.0),   # validated: 4-for-4, good output; measured peak 25.2GB
     (704, 400, 22.0),   # quality floor — modest step, still coherent
@@ -652,18 +720,30 @@ async def _wait_for_hero_headroom(
     attempts = max(1, math.ceil(wait_s / _HERO_HEADROOM_POLL_S))
     deadline = time.monotonic() + wait_s
     headroom: float | None = first
-    polls = 0
+    polls = reclears = 0
+    reclear_max = _reclear_max(site_config)
     while (
         headroom is not None and headroom < target_gb
         and polls < attempts and time.monotonic() < deadline
     ):
         await asyncio.sleep(_HERO_HEADROOM_POLL_S)
-        headroom = await _hero_headroom_gb(site_config)
+        previous, headroom = headroom, await _hero_headroom_gb(site_config)
         polls += 1
+        if _newcomer_landed(previous, headroom, target_gb) and reclears < reclear_max:
+            reclears += 1
+            logger.info(
+                "[SHOT_LIST] hero headroom fell %.1fGB -> %.1fGB mid-wait — "
+                "something loaded onto the card; evicting it (%d/%d)",
+                previous, headroom, reclears, reclear_max,
+            )
+            await _evict_newcomers(evict_ollama=_hero_evicts_ollama(site_config))
+            headroom = await _hero_headroom_gb(site_config)
     if headroom is not None and headroom >= target_gb:
+        # No claim about WHO freed it: on 2026-09-23 this line credited the
+        # ladder when speaches' own idle timer had fired a second earlier.
         logger.info(
-            "[SHOT_LIST] hero headroom %.1fGB -> %.1fGB after %d poll(s) — the "
-            "ladder's evictions landed; animating at the requested plate",
+            "[SHOT_LIST] hero headroom %.1fGB -> %.1fGB after %d poll(s) — "
+            "enough for the requested plate",
             first, headroom, polls,
         )
     elif headroom is not None:
@@ -934,9 +1014,20 @@ async def _wait_for_presenter_headroom(
             wait_s = 60.0
     deadline = time.monotonic() + max(0.0, wait_s)
     headroom = await _presenter_headroom_gb(site_config)
+    reclears, reclear_max = 0, _reclear_max(site_config)
     while headroom is not None and headroom < min_free and time.monotonic() < deadline:
         await asyncio.sleep(5.0)
-        headroom = await _presenter_headroom_gb(site_config)
+        previous, headroom = headroom, await _presenter_headroom_gb(site_config)
+        if _newcomer_landed(previous, headroom, min_free) and reclears < reclear_max:
+            reclears += 1
+            logger.info(
+                "[presenter] headroom fell %.1fGB -> %.1fGB mid-wait — something "
+                "loaded onto the card; evicting it (%d/%d)",
+                previous, headroom, reclears, reclear_max,
+            )
+            # The presenter ladder always evicts Ollama (include_ollama=True).
+            await _evict_newcomers(evict_ollama=True)
+            headroom = await _presenter_headroom_gb(site_config)
     return headroom
 
 
@@ -1021,6 +1112,22 @@ async def _clear_image_gen_for_hero(site_config: Any) -> None:
             # the next prompt is about to go to this very server) returns it,
             # and ComfyUI reloads from its RAM cache.
             await gpu._unload_comfyui(hard=False)
+        # Idle models the clip does not need (2026-09-23): the render's own
+        # caption check leaves speaches' Whisper resident on its idle timer,
+        # and RIFE keeps its model after interpolating the previous hero.
+        # Together about 2.4 GB, which is what kept every hero wait of that
+        # render under the 27 GB plate. Both are soft (no restart) and both
+        # sidecars refuse while their own work is in flight. Isolated, and
+        # after the levers above: an optional sidecar failing must not cost
+        # the hero its ComfyUI or Ollama headroom.
+        for lever in (gpu._unload_speaches, gpu._unload_rife):
+            try:
+                await lever()
+            except Exception as exc:  # noqa: BLE001  # silent-ok: logged, best-effort
+                logger.warning(
+                    "[SHOT_LIST] pre-hero idle-model unload failed (%s) — "
+                    "continuing", describe_exception(exc),
+                )
         settle = (
             site_config.get_float("video_hero_unload_settle_seconds", 3.0)
             if site_config is not None else 3.0
@@ -1030,7 +1137,8 @@ async def _clear_image_gen_for_hero(site_config: Any) -> None:
         await asyncio.sleep(settle)
         logger.info(
             "[SHOT_LIST] cleared co-residents before hero clip (image-gen "
-            "hard-unload + Ollama evict, settle %.1fs) — poindexter#907/#992",
+            "hard-unload + Ollama evict + speaches/RIFE idle models, settle "
+            "%.1fs) — poindexter#907/#992",
             settle,
         )
     except Exception as exc:  # noqa: BLE001  # silent-ok: reclaim is an
@@ -1710,6 +1818,71 @@ def _parse_srt_cues(srt_text: str) -> list[tuple[float, float, str]]:
     return cues
 
 
+# Enough of the narration for the stock judge to see the shot's point.
+_QA_NARRATION_MAX_WORDS = 60
+
+
+def _read_caption_cues(caption_path: str | None) -> list[tuple[float, float, str]]:
+    """The caption track's cues, or ``[]`` when there is no readable SRT."""
+    if not caption_path or not os.path.exists(caption_path):
+        return []
+    try:
+        with open(caption_path, encoding="utf-8") as fh:
+            return _parse_srt_cues(fh.read())
+    except OSError:
+        return []
+
+
+def _narration_by_shot(
+    shots: list[Shot],
+    cues: list[tuple[float, float, str]],
+    *,
+    narration_s: float | None = None,
+) -> dict[int, str]:
+    """The words spoken while each shot is planned to be on screen.
+
+    Shot offsets are in the director's plan; the narration runs to its own
+    length, and the assembly later fits one to the other proportionally. So
+    each window is scaled by ``narration / plan`` before collecting the cues it
+    overlaps. Approximate by a sentence at most, which is plenty for judging
+    whether footage fits what is being said.
+    """
+    plan_total = sum(float(s.duration_s) for s in shots)
+    total = narration_s or max((end for _, end, _ in cues), default=0.0)
+    if not cues or plan_total <= 0 or total <= 0:
+        return {}
+    scale = total / plan_total
+    out: dict[int, str] = {}
+    for shot in shots:
+        start = float(shot.narration_offset_s) * scale
+        end = start + float(shot.duration_s) * scale
+        words = " ".join(text for a, b, text in cues if b > start and a < end).split()
+        if words:
+            out[shot.idx] = " ".join(words[:_QA_NARRATION_MAX_WORDS])
+    return out
+
+
+_VIDEO_TOPIC_SQL = """
+    SELECT COALESCE(NULLIF(p.title, ''), pt.topic) AS topic
+      FROM pipeline_tasks pt
+      LEFT JOIN posts p ON p.metadata->>'pipeline_task_id' = pt.task_id::text
+     WHERE pt.task_id::text = $1
+     LIMIT 1
+"""
+
+
+async def _video_topic(pool: Any, task_id: str) -> str:
+    """What the video is about: the post's title, else the task's topic."""
+    if pool is None or not task_id:
+        return ""
+    try:
+        row = await pool.fetchrow(_VIDEO_TOPIC_SQL, task_id)
+    except Exception as exc:  # noqa: BLE001  # silent-ok: the judge still has the narration
+        logger.debug("[SHOT_QA] topic lookup failed for %s: %s", task_id, describe_exception(exc))
+        return ""
+    return str(row["topic"] or "") if row else ""
+
+
 def _endcard_tokens(text: str) -> list[str]:
     return [
         t for t in (
@@ -2101,6 +2274,34 @@ def _select_ai_style(site_config: Any, shot_idx: int, *, niche_slug: str | None 
             if picked:
                 styles = picked
     return styles[shot_idx % len(styles)]
+
+
+#: Compositions whose subject recedes to a point in the MIDDLE of the frame —
+#: a corridor, an aisle, a tunnel, a beam converging. The Ken Burns rotation
+#: is blind to content and will happily drift one of these toward a corner,
+#: panning away from the thing the picture is looking down (operator
+#: feedback 2026-09-23, on a long shot of a pipe hallway that drifted to the
+#: top-left). These pin the centre-anchored preset instead.
+_VANISHING_POINT_RE = re.compile(
+    r"\b(hallway|corridor|aisle|tunnel|walkway|passage|nave|"
+    r"vanishing point|receding|recedes|converging|converges|"
+    r"down a row|rows? of|into the distance|stretching away|"
+    r"perspective view|one[- ]point perspective)\b",
+    re.I,
+)
+
+
+def kenburns_variant_for(prompt: str) -> int | None:
+    """Pin a Ken Burns preset from what the shot DEPICTS, or ``None``.
+
+    Only one rule today, because only one is earned: a composition that
+    recedes to a central vanishing point must zoom toward that centre. Every
+    other shot keeps the by-index rotation, which is what stops adjacent
+    stills all drifting the same way.
+    """
+    if not prompt:
+        return None
+    return KEN_BURNS_CENTER if _VANISHING_POINT_RE.search(prompt) else None
 
 
 def _ai_prompt_from_stock_shot(shot: Shot, *, style: str) -> str:
@@ -3250,8 +3451,128 @@ async def _render_pass(
 
 def _holds_last_frame(result: ShotRenderResult) -> bool:
     """Presenter clips freeze on their final frame when shorter than their
-    scene; every other source keeps the compositor's loop-to-fill default."""
+    scene. Other video clips never reach the compositor's loop-to-fill
+    default any more: :func:`_scenes_for_plan` plays them once and continues
+    on their final frame."""
     return getattr(result, "source", None) == _PRESENTER_SOURCE
+
+
+# A video clip shorter than its scene used to LOOP: the compositor feeds any
+# short clip through ``-stream_loop -1``, so a ~5 s hero clip (81 frames at
+# 16 fps) in an 18 s scene played three and a half times. That was the "single
+# shot repeating" the operator flagged on 2026-09-23. A gap under this is too
+# short to be worth a continuation scene, so the clip holds its final frame for
+# it instead. It must NOT fall through to the compositor's loop: the first
+# render with the continuation (2026-09-24) ended both Short hero scenes
+# (5.000 s clips in 5.333 s slots) with a 0.33 s snap back to the clip's
+# first frame.
+_CONTINUE_MIN_GAP_S = 0.5
+
+
+async def _last_frame_still(clip_path: str, *, width: int, height: int) -> str | None:
+    """The final frame of ``clip_path``, fitted to ``width``x``height`` exactly
+    as the compositor fits a video scene (contain + centred pad). The
+    continuation still then starts pixel-identical to where the clip stopped,
+    so the cut between them is invisible. ``None`` on any failure: the caller
+    keeps the single-scene layout."""
+    out = f"{os.path.splitext(clip_path)[0]}_lastframe.png"
+    fit = (
+        f"scale=w={width}:h={height}:force_original_aspect_ratio=decrease,"
+        f"pad=w={width}:h={height}:x=(ow-iw)/2:y=(oh-ih)/2"
+    )
+    try:
+        # -sseof seeks near the end; -update 1 rewrites one file per decoded
+        # frame, so what is left on disk is the clip's very last frame.
+        proc = await asyncio.create_subprocess_exec(
+            "ffmpeg", "-loglevel", "error", "-y", "-sseof", "-0.5", "-i", clip_path,
+            "-vf", fit, "-update", "1", out,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        await proc.communicate()
+        if proc.returncode != 0 or not os.path.exists(out) or os.path.getsize(out) == 0:
+            return None
+        return out
+    except Exception as exc:  # noqa: BLE001  # silent-ok: fall back to the single scene
+        logger.debug("[SHOT_LIST] last-frame grab failed for %s: %s", clip_path, describe_exception(exc))
+        return None
+
+
+async def _scenes_for_plan(
+    scene_plan: list[tuple[int, float]],
+    rendered: list[ShotRenderResult],
+    shot_list: Any,
+    *,
+    width: int,
+    height: int,
+    probe: Any = None,
+    grab: Any = None,
+) -> list[CompositionScene]:
+    """One composition scene per planned slot, with no clip ever looping.
+
+    A video clip shorter than its slot by at least ``_CONTINUE_MIN_GAP_S``
+    becomes two scenes: the clip once, then its final frame as a still with a
+    slow centred push for the remainder. The compositor joins scenes with the
+    concat demuxer, which is hard cuts with no overlap, so the split adds no
+    time and the narration stays in sync. Every other video scene holds its
+    final frame for whatever the clip does not cover (a sub-threshold sliver,
+    or a probe/grab failure), so nothing reaches the compositor's loop.
+    Presenter clips keep their hold, and stills are untouched.
+    """
+    from poindexter.services.media_compositors.ffmpeg_local import _is_still_image
+
+    probe = probe or _probe_duration_s
+    grab = grab or _last_frame_still
+    clip_s: dict[int, float | None] = {}
+    stills: dict[int, str | None] = {}
+    scenes: list[CompositionScene] = []
+    for idx, dur in scene_plan:
+        result = rendered[idx]
+        clip = result.clip_path or ""
+        # The compositor cannot see the prompt; we can. A corridor shot zooms
+        # to its vanishing point instead of drifting to a corner.
+        # ``scene_plan`` may CYCLE indices to stretch a short plan over a long
+        # narration, so index defensively rather than zip.
+        variant = kenburns_variant_for(
+            str(getattr(shot_list.shots[idx], "prompt", "") or "")
+            if 0 <= idx < len(shot_list.shots) else ""
+        )
+        # A presenter clip covers its speech in whole S2V chunks capped by
+        # video_comfyui_s2v_max_chunks, so it can run a little short of the
+        # fitted scene; a face that jumps back to its first frame mid-sentence
+        # breaks the lip-sync, so it holds its last frame instead.
+        hold = _holds_last_frame(result)
+        if clip and not hold and not _is_still_image(clip):
+            if idx not in clip_s:
+                clip_s[idx] = await probe(clip)
+            played = clip_s[idx]
+            if played and dur - played >= _CONTINUE_MIN_GAP_S:
+                if idx not in stills:
+                    stills[idx] = await grab(clip, width=width, height=height)
+                if stills[idx]:
+                    scenes.append(CompositionScene(
+                        clip_path=clip, narration_path=None,
+                        duration_s=round(played, 3), ken_burns_variant=variant,
+                        # Covers the rounding sliver at the end of the clip.
+                        hold_last_frame=True,
+                    ))
+                    scenes.append(CompositionScene(
+                        clip_path=stills[idx] or "", narration_path=None,
+                        duration_s=round(dur - played, 3),
+                        # Push into the centre: the still starts as the exact
+                        # frame the clip ended on, so any drift would read as
+                        # the camera lurching sideways at the cut.
+                        ken_burns_variant=KEN_BURNS_CENTER,
+                    ))
+                    continue
+        scenes.append(CompositionScene(
+            clip_path=clip, narration_path=None, duration_s=dur,
+            ken_burns_variant=variant,
+            # Never loop. For a clip longer than its slot ``-t`` trims it, so
+            # the hold only ever covers a remainder.
+            hold_last_frame=hold or bool(clip and not _is_still_image(clip)),
+        ))
+    return scenes
 
 
 def _fitted_shot_window(
@@ -3343,6 +3664,7 @@ async def _score_pass(
         st.qa = await score_shot_frame(
             frame_path=st.result.clip_path, shot=st.shot,
             site_config=site_config, pool=pool,
+            topic=qa.topic, narration=qa.narration.get(st.shot.idx, ""),
         )
 
 
@@ -3400,6 +3722,7 @@ async def _repair_pass(
             cand_qa = await score_shot_frame(
                 frame_path=cand.clip_path, shot=st.shot,
                 site_config=site_config, pool=pool,
+                topic=qa.topic, narration=qa.narration.get(st.shot.idx, ""),
             )
             best = st.qa
             if (cand_qa.score is not None and best is not None
@@ -3498,6 +3821,7 @@ async def _escalate_offtopic_stock(
                 cand_qa = await score_shot_frame(
                     frame_path=cand.clip_path, shot=requeried,
                     site_config=site_config, pool=pool,
+                    topic=qa.topic, narration=qa.narration.get(st.shot.idx, ""),
                 )
                 if cand_qa.score is not None and cand_qa.score > st.qa.score:
                     logger.info(
@@ -3584,6 +3908,7 @@ async def _escalate_offtopic_stock(
         cand_qa = await score_shot_frame(
             frame_path=cand.clip_path, shot=ai_shot,
             site_config=site_config, pool=pool,
+            topic=qa.topic, narration=qa.narration.get(st.shot.idx, ""),
         )
         if cand_qa.score is None or cand_qa.score <= st.qa.score:
             # Log the REJECTION too. A silent keep-best made the whole repair
@@ -4169,6 +4494,15 @@ async def render_shot_list(
         capped_shots, render_kwargs=render_kwargs, progress_cb=progress_cb,
         presenter_window_fn=presenter_window_fn,
     )
+    if qa.enabled:
+        qa = replace(
+            qa,
+            topic=await _video_topic(pool, post_id),
+            narration=_narration_by_shot(
+                capped_shots, _read_caption_cues(caption_path),
+                narration_s=await _probe_duration_s(audio_path) if audio_path else None,
+            ),
+        )
     await _score_pass(
         states, qa=qa, site_config=site_config, pool=pool,
     )
@@ -4319,21 +4653,15 @@ async def render_shot_list(
                 "keeping director durations (compositor tail-pad handles it)",
                 audio_path,
             )
-    scenes: list[CompositionScene] = [
-        CompositionScene(
-            clip_path=rendered[idx].clip_path or "",
-            narration_path=None,
-            duration_s=dur,
-            # A presenter clip covers its speech in whole S2V chunks capped
-            # by video_comfyui_s2v_max_chunks, so it can run a little short
-            # of the fitted scene. The compositor's default for a short clip
-            # is to loop it — fine for an abstract hero, but a face that
-            # jumps back to its first frame mid-sentence breaks the lip-sync
-            # the fitted window just bought. Hold the last frame instead.
-            hold_last_frame=_holds_last_frame(rendered[idx]),
+    scenes = await _scenes_for_plan(
+        scene_plan, rendered, shot_list, width=width, height=height,
+    )
+    continued = len(scenes) - len(scene_plan)
+    if continued:
+        logger.info(
+            "[SHOT_LIST] %d clip(s) shorter than their scene play once and "
+            "continue on their final frame (no looping)", continued,
         )
-        for idx, dur in scene_plan
-    ]
     if endcard_scene is not None:
         # A SCENE, not a shot: shots_total / shots_carded stay untouched, so
         # the real-source ship gate never counts the deliberate end-card as a
