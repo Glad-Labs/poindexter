@@ -534,14 +534,15 @@ async def _evict_newcomers(*, evict_ollama: bool) -> None:
     RESTART when it frees nothing while the card is short, and "short because
     of someone else's model" is exactly this situation (the reclaim
     restart-storm trap). Ollama's eviction is confirmed against ``/api/ps``,
-    and speaches and RIFE only drop idle models.
+    and RIFE only drops an idle model. speaches is left alone: its unload API
+    deadlocks it (2026-09-24), and its idle Whisper leaves on its own
+    ``WHISPER__TTL`` timer.
     """
     try:
         from poindexter.services.gpu_scheduler import gpu
 
         if evict_ollama:
             await gpu._unload_ollama_models()
-        await gpu._unload_speaches()
         await gpu._unload_rife()
     except Exception as exc:  # noqa: BLE001  # silent-ok: best-effort, logged
         logger.warning(
@@ -1112,22 +1113,20 @@ async def _clear_image_gen_for_hero(site_config: Any) -> None:
             # the next prompt is about to go to this very server) returns it,
             # and ComfyUI reloads from its RAM cache.
             await gpu._unload_comfyui(hard=False)
-        # Idle models the clip does not need (2026-09-23): the render's own
-        # caption check leaves speaches' Whisper resident on its idle timer,
-        # and RIFE keeps its model after interpolating the previous hero.
-        # Together about 2.4 GB, which is what kept every hero wait of that
-        # render under the 27 GB plate. Both are soft (no restart) and both
-        # sidecars refuse while their own work is in flight. Isolated, and
-        # after the levers above: an optional sidecar failing must not cost
-        # the hero its ComfyUI or Ollama headroom.
-        for lever in (gpu._unload_speaches, gpu._unload_rife):
-            try:
-                await lever()
-            except Exception as exc:  # noqa: BLE001  # silent-ok: logged, best-effort
-                logger.warning(
-                    "[SHOT_LIST] pre-hero idle-model unload failed (%s) — "
-                    "continuing", describe_exception(exc),
-                )
+        # RIFE keeps its model after interpolating the previous hero (~0.86 GB,
+        # 2026-09-23). The unload is soft (no restart) and RIFE refuses while
+        # it is interpolating. Isolated, and after the levers above: an
+        # optional sidecar failing must not cost the hero its ComfyUI or
+        # Ollama headroom. speaches' idle Whisper is deliberately NOT unloaded
+        # here: its unload API deadlocks it (2026-09-24, see the note above
+        # gpu_scheduler._unload_rife). It leaves on its own WHISPER__TTL timer.
+        try:
+            await gpu._unload_rife()
+        except Exception as exc:  # noqa: BLE001  # silent-ok: logged, best-effort
+            logger.warning(
+                "[SHOT_LIST] pre-hero idle-model unload failed (%s) — "
+                "continuing", describe_exception(exc),
+            )
         settle = (
             site_config.get_float("video_hero_unload_settle_seconds", 3.0)
             if site_config is not None else 3.0
@@ -1137,7 +1136,7 @@ async def _clear_image_gen_for_hero(site_config: Any) -> None:
         await asyncio.sleep(settle)
         logger.info(
             "[SHOT_LIST] cleared co-residents before hero clip (image-gen "
-            "hard-unload + Ollama evict + speaches/RIFE idle models, settle "
+            "hard-unload + Ollama evict + RIFE idle model, settle "
             "%.1fs) — poindexter#907/#992",
             settle,
         )
@@ -2252,6 +2251,113 @@ async def _llm_restock_query(
     return cleaned
 
 
+#: Things an image model renders WITH legible writing on them. The OCR gate
+#: rejects those renders, so an escalation subject naming one is discarded in
+#: favour of the shot's intent (2026-09-24: a graph screen and scrolling code
+#: drew 26-235 characters and failed all six attempts).
+_TEXT_MAGNET_RE = re.compile(
+    r"\b(screens?|monitors?|displays?|terminals?|code|dashboards?|charts?|graphs?|"
+    r"diagrams?|documents?|spreadsheets?|text|letters?|words?|signs?|signage|labels?|"
+    r"logos?|newspapers?|books?|pages?|keyboards?|whiteboards?|numbers?|digits?)\b",
+    re.I,
+)
+_SUBJECT_ECHO_STARTS = (
+    "write", "provide", "return", "here", "output", "sure", "certainly", "describe",
+)
+
+
+def _clean_image_subject(raw: str) -> str:
+    """Reduce an LLM reply to a wordless illustration subject, or ``""``.
+
+    First non-empty line, a short leading label dropped, quotes and the final
+    full stop stripped. Rejected (``""``): an instruction echo, a length
+    outside 3-24 words, and a subject naming something the image model would
+    draw with writing on it (``_TEXT_MAGNET_RE``).
+    """
+    line = ""
+    for candidate in (raw or "").splitlines():
+        candidate = candidate.strip()
+        if candidate:
+            line = candidate
+            break
+    if ":" in line and len(line.split(":", 1)[0]) <= 12:
+        line = line.split(":", 1)[1]  # drop a "Subject:" style label
+    line = " ".join(line.strip().strip("\"'`").split()).rstrip(".").strip()[:200]
+    low = line.lower()
+    words = line.split()
+    if not (3 <= len(words) <= 24):
+        return ""
+    if words[0].lower().strip(",") in _SUBJECT_ECHO_STARTS or any(
+        w in low for w in ("this shot", "the intent", "the subject", "illustration shows")
+    ):
+        return ""
+    if _TEXT_MAGNET_RE.search(line):
+        return ""
+    return line
+
+
+async def _llm_image_subject(
+    shot: Shot,
+    *,
+    all_shots: list[Shot],
+    site_config: Any,
+    pool: Any,
+) -> str:
+    """Ask the director model for a WORDLESS subject to illustrate one shot.
+
+    Used by the cross-family escalation (rung 2), whose substitute still is
+    checked by image-gen's OCR gate. Same model and thinking switch as the
+    re-query. Returns ``""`` on any failure, including a subject that names a
+    text-bearing thing, and the caller falls back to the shot's intent.
+    """
+    if site_config is None or pool is None:
+        return ""
+    model = (site_config.get("video_director_model", "") or "").strip()
+    if not model:
+        return ""
+    context = "; ".join(
+        (s.intent or "").strip() for s in all_shots
+        if s.idx != shot.idx and (s.intent or "").strip()
+    )[:600]
+
+    from poindexter.services.prompt_manager import get_prompt_manager
+
+    prompt = get_prompt_manager().get_prompt(
+        "video.escalation_image_subject",
+        video_context=context or "(no other shots)",
+        intent=(shot.intent or "").strip(),
+    )
+
+    from poindexter.services.llm_providers.dispatcher import dispatch_complete
+
+    kwargs: dict[str, Any] = {}
+    if str(
+        site_config.get("video_director_disable_thinking", "true") or "true",
+    ).strip().lower() in ("true", "1", "yes"):
+        kwargs["think"] = False
+    try:
+        completion = await dispatch_complete(
+            pool, [{"role": "user", "content": prompt}], model,
+            tier="standard", phase="video_escalation_subject",
+            temperature=0.5, max_tokens=256, timeout_s=90.0, **kwargs,
+        )
+        raw = getattr(completion, "text", "") or ""
+    except Exception as exc:  # noqa: BLE001 — a subject failure must not halt the render
+        logger.warning(
+            "[SHOT_QA] shot %d illustration-subject call failed: %s",
+            shot.idx, describe_exception(exc),
+        )
+        return ""
+    cleaned = _clean_image_subject(raw)
+    if not cleaned:
+        logger.info(
+            "[SHOT_QA] shot %d illustration subject unusable (model said %r) — "
+            "using the shot's intent",
+            shot.idx, raw.strip()[:120],
+        )
+    return cleaned
+
+
 def _select_ai_style(site_config: Any, shot_idx: int, *, niche_slug: str | None = None) -> str:
     """Style modifier for an escalated shot.
 
@@ -2304,19 +2410,26 @@ def kenburns_variant_for(prompt: str) -> int | None:
     return KEN_BURNS_CENTER if _VANISHING_POINT_RE.search(prompt) else None
 
 
-def _ai_prompt_from_stock_shot(shot: Shot, *, style: str) -> str:
+def _ai_prompt_from_stock_shot(shot: Shot, *, style: str, subject: str = "") -> str:
     """Build a stylized image-gen prompt for an off-topic stock shot.
 
-    The stock QUERY is what went wrong (a literal scene noun the search
-    matched to unrelated footage), so the prompt leads with the shot's
-    INTENT — why the shot exists, which carries the topic — and keeps the
-    query only as secondary subject detail. Style modifier + palette follow
-    the director's STYLE POLICY (stylized, never photoreal) so the
-    substitute lands on-brand rather than as a second miss.
+    The subject is, in order: a wordless visual metaphor the director model
+    wrote for the shot (``_llm_image_subject``), else the shot's INTENT, which
+    carries the topic. The stock QUERY is left out. It is what went wrong (a
+    literal scene noun the search matched to unrelated footage), and its camera
+    nouns are exactly what an image model draws WITH writing on: on 2026-09-24
+    "diverging lines graph screen" and "computer code scrolling on monitor"
+    drew 26-235 legible characters, the OCR gate rejected every attempt, and
+    both shots shipped as the previous shot running on. The query is only the
+    last resort for a shot with no intent. Style modifier + palette follow the
+    director's STYLE POLICY (stylized, never photoreal) so the substitute
+    lands on-brand rather than as a second miss.
     """
-    intent = (shot.intent or "").strip().rstrip(".")
-    query = (shot.query or "").strip()
-    subject = f"{intent}, {query}" if intent and query else (intent or query)
+    subject = (
+        (subject or "").strip()
+        or (shot.intent or "").strip().rstrip(".")
+        or (shot.query or "").strip()
+    )
     return (
         f"{style}, {subject}, deep navy and cyan palette, "
         "clean composition, empty unpopulated scene"
@@ -3498,6 +3611,35 @@ async def _last_frame_still(clip_path: str, *, width: int, height: int) -> str |
         return None
 
 
+def _merge_repeated_slots(
+    scene_plan: list[tuple[int, float]], rendered: list[ShotRenderResult],
+) -> list[tuple[int, float]]:
+    """Fold a slot into the one before it when both resolve to the same clip.
+
+    A holdover, a pexels miss, and a shot the QA finalize could not rescue all
+    resolve to the PREVIOUS shot's clip, and as a separate scene that clip
+    starts again from its first frame: the same image twice in a row (the
+    f555bedc long video, 2026-09-24, showed three such repeats of 11 s each).
+    Merged, it is one longer continuous shot. The combined duration is
+    unchanged, so narration sync is unaffected, and a video clip that now runs
+    short of its longer scene is continued on its final frame, never looped.
+    """
+    merged: list[tuple[int, float]] = []
+    for idx, dur in scene_plan:
+        clip = rendered[idx].clip_path or ""
+        if merged and clip and (rendered[merged[-1][0]].clip_path or "") == clip:
+            prev_idx, prev_dur = merged[-1]
+            merged[-1] = (prev_idx, round(prev_dur + dur, 3))
+            continue
+        merged.append((idx, dur))
+    if len(merged) < len(scene_plan):
+        logger.info(
+            "[SHOT_LIST] %d slot(s) run on from the previous shot instead of "
+            "replaying its clip", len(scene_plan) - len(merged),
+        )
+    return merged
+
+
 async def _scenes_for_plan(
     scene_plan: list[tuple[int, float]],
     rendered: list[ShotRenderResult],
@@ -3523,9 +3665,11 @@ async def _scenes_for_plan(
 
     probe = probe or _probe_duration_s
     grab = grab or _last_frame_still
+    scene_plan = _merge_repeated_slots(scene_plan, rendered)
     clip_s: dict[int, float | None] = {}
     stills: dict[int, str | None] = {}
     scenes: list[CompositionScene] = []
+    continued = 0
     for idx, dur in scene_plan:
         result = rendered[idx]
         clip = result.clip_path or ""
@@ -3564,6 +3708,7 @@ async def _scenes_for_plan(
                         # the camera lurching sideways at the cut.
                         ken_burns_variant=KEN_BURNS_CENTER,
                     ))
+                    continued += 1
                     continue
         scenes.append(CompositionScene(
             clip_path=clip, narration_path=None, duration_s=dur,
@@ -3572,6 +3717,11 @@ async def _scenes_for_plan(
             # the hold only ever covers a remainder.
             hold_last_frame=hold or bool(clip and not _is_still_image(clip)),
         ))
+    if continued:
+        logger.info(
+            "[SHOT_LIST] %d clip(s) shorter than their scene play once and "
+            "continue on their final frame (no looping)", continued,
+        )
     return scenes
 
 
@@ -3730,6 +3880,54 @@ async def _repair_pass(
                 st.result, st.qa = cand, cand_qa
 
 
+async def _ready_card_for_escalation(render_kwargs: dict[str, Any]) -> None:
+    """Give image-gen the card before an escalation still renders.
+
+    Escalation runs after the hero and presenter phases, when ComfyUI still
+    holds the last clip's weights and something else may have loaded since. On
+    f555bedc (2026-09-24) three of four escalation stills died on image-gen
+    503 "CUDA out of memory" with 78 MiB free, and each of those shots fell back
+    to replaying the one before it. Soft levers only (ComfyUI /free, Ollama
+    evict, idle chatterbox / RIFE models): none queues a restart, so a card
+    that is short because of someone else's model cannot set off the restart
+    storm. speaches is not a lever: its unload API deadlocks it (2026-09-24),
+    and its idle Whisper leaves on its own WHISPER__TTL timer. Then wait for
+    image-gen /health, since the hero phase hard-exits it.
+    """
+    site_config = render_kwargs.get("site_config")
+    try:
+        from poindexter.services.gpu_scheduler import gpu
+
+        levers = (
+            ("comfyui", lambda: gpu._unload_comfyui(hard=False)),
+            ("ollama", gpu._unload_ollama_models),
+            ("chatterbox", gpu._unload_chatterbox),
+            ("rife", gpu._unload_rife),
+        )
+        for name, lever in levers:
+            try:
+                await lever()
+            except Exception as exc:  # noqa: BLE001  # silent-ok: best-effort, logged
+                logger.warning(
+                    "[SHOT_QA] pre-escalation %s release failed (%s) — continuing",
+                    name, describe_exception(exc),
+                )
+        await asyncio.sleep(3.0)
+    except Exception as exc:  # noqa: BLE001  # silent-ok: the render is attempted regardless
+        logger.warning("[SHOT_QA] pre-escalation card clear failed: %s", describe_exception(exc))
+    try:
+        budget = (
+            float(site_config.get_float("video_image_gen_ready_wait_s", 90.0))
+            if site_config is not None else 90.0
+        )
+    except Exception:  # noqa: BLE001  # silent-ok: fall back to the documented default
+        budget = 90.0
+    if budget > 0:
+        await _wait_image_gen_ready(
+            render_kwargs.get("image_gen_url", ""), site_config, budget_s=budget,
+        )
+
+
 async def _escalate_offtopic_stock(
     states: list[_ShotState],
     *,
@@ -3761,7 +3959,9 @@ async def _escalate_offtopic_stock(
        home for humans IS real footage (2026-08-27 operator call: "stock video
        should be fine if it illustrates the shot").
     2. **Cross-family** — if it's STILL off-topic, re-render as a stylized
-       Ken-Burns still built from the shot's intent.
+       Ken-Burns still of a wordless visual metaphor the director model writes
+       for the shot's intent (``video.escalation_image_subject``; the intent
+       itself when that fails). The card is cleared before every still.
 
     The AI-human ban applies to rung 2 only, and stays: synthetic faces/hands
     are the strongest slop tell, so a human-subject shot keeps its real
@@ -3873,10 +4073,13 @@ async def _escalate_offtopic_stock(
 
         style = _select_ai_style(
             site_config, st.shot.idx, niche_slug=render_kwargs.get("niche_slug"))
+        subject = await _llm_image_subject(
+            st.shot, all_shots=all_shots, site_config=site_config, pool=pool,
+        )
         try:
             ai_shot = st.shot.model_copy(update={
                 "source": "image_kenburns",
-                "prompt": _ai_prompt_from_stock_shot(st.shot, style=style),
+                "prompt": _ai_prompt_from_stock_shot(st.shot, style=style, subject=subject),
                 "query": None,
                 "kenburns_zoom": (1.0, 1.12),
             })
@@ -3892,16 +4095,33 @@ async def _escalate_offtopic_stock(
             "< %.0f) with prompt %r",
             st.shot.idx, st.qa.score, qa.threshold, ai_shot.prompt,
         )
+        # Before EVERY still, not once per pass: rung 1's re-query and the
+        # subject call above load the director model onto the render GPU, so
+        # a card cleared for the previous shot is full again by now
+        # (2026-09-24: shots 12 and 14 hit CUDA OOM with ~25 GB of it resident).
+        await _ready_card_for_escalation(render_kwargs)
         cand = await _render_one_shot(
             ai_shot, prior_clip=None, attempt=0, **render_kwargs,
         )
+        if not (cand.success and cand.clip_path):
+            # One retry after clearing again: whatever took the card between
+            # escalations (an Ollama client, a sidecar) is usually evictable.
+            logger.info(
+                "[SHOT_QA] shot %d escalation render failed (%s) — clearing the "
+                "card and retrying once",
+                st.shot.idx, cand.error or "no clip produced",
+            )
+            await _ready_card_for_escalation(render_kwargs)
+            cand = await _render_one_shot(
+                ai_shot, prior_clip=None, attempt=1, **render_kwargs,
+            )
         if not (cand.success and cand.clip_path):
             # Image-gen can be cold or evicted at this point in the render
             # (the hero phase hard-unloads it), and a silent `continue` here
             # was indistinguishable from the escalation never running.
             logger.warning(
-                "[SHOT_QA] shot %d escalation render failed (%s) — keeping the "
-                "off-topic stock frame",
+                "[SHOT_QA] shot %d escalation render failed twice (%s) — the shot "
+                "stays below threshold, so the previous shot runs on over it",
                 st.shot.idx, cand.error or "no clip produced",
             )
             continue
@@ -4656,12 +4876,6 @@ async def render_shot_list(
     scenes = await _scenes_for_plan(
         scene_plan, rendered, shot_list, width=width, height=height,
     )
-    continued = len(scenes) - len(scene_plan)
-    if continued:
-        logger.info(
-            "[SHOT_LIST] %d clip(s) shorter than their scene play once and "
-            "continue on their final frame (no looping)", continued,
-        )
     if endcard_scene is not None:
         # A SCENE, not a shot: shots_total / shots_carded stay untouched, so
         # the real-source ship gate never counts the deliberate end-card as a

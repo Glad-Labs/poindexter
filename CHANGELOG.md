@@ -2,6 +2,40 @@
 
 ## Unreleased
 
+## [0.147.0](https://github.com/Glad-Labs/poindexter/compare/v0.146.0...v0.147.0) (2026-09-24)
+
+
+### Features
+
+* **charts:** render in a proportional face, with Liberation Sans leading ([#3978](https://github.com/Glad-Labs/poindexter/issues/3978))
+* **grafana:** render dashboard link hosts from app_settings ([#3976](https://github.com/Glad-Labs/poindexter/issues/3976))
+* **images:** backend-agnostic text scan — every fan-out candidate faces the no-text rule ([#3985](https://github.com/Glad-Labs/poindexter/issues/3985))
+* **newsletter:** a working unsubscribe — edge relay + outbound drain ([#3981](https://github.com/Glad-Labs/poindexter/issues/3981))
+* **newsletter:** recover the delivery-receipt feed by polling Resend, not by ingress ([#3971](https://github.com/Glad-Labs/poindexter/issues/3971))
+* **newsletter:** warn and send instead of refusing, per operator decision ([#3982](https://github.com/Glad-Labs/poindexter/issues/3982))
+* **video:** presenter opens, returns at the midpoint and closes every video ([#3987](https://github.com/Glad-Labs/poindexter/issues/3987))
+* **youtube:** repair a Short's stored hook on --apply, and write it back ([#3966](https://github.com/Glad-Labs/poindexter/issues/3966))
+
+
+### Bug Fixes
+
+* **auto-publish:** stop autojunk inflating the gate's edit distance ([#3964](https://github.com/Glad-Labs/poindexter/issues/3964))
+* **charts:** size the bar gutter from rendered label width, not character count ([#3970](https://github.com/Glad-Labs/poindexter/issues/3970))
+* **deploy:** start-stack.sh stdout is data — a log line there halted every deploy ([#3984](https://github.com/Glad-Labs/poindexter/issues/3984))
+* **gpu:** name the GPU holder across processes, not just in this one ([#3974](https://github.com/Glad-Labs/poindexter/issues/3974))
+* **grafana:** repair the dashboard links that never resolved off-host ([#3972](https://github.com/Glad-Labs/poindexter/issues/3972))
+* **image-gen:** /scan hands the OCR reader a real PNG, not raw bytes under `.img` ([#3986](https://github.com/Glad-Labs/poindexter/issues/3986))
+* **newsletter:** email is the identity — stop binding an int to a uuid column ([#3975](https://github.com/Glad-Labs/poindexter/issues/3975))
+* **probe:** point the revenue-freshness alert at the producer, not the dead webhook ([#3969](https://github.com/Glad-Labs/poindexter/issues/3969))
+* **qa:** penalise rendered text in the vision rail, proportionally to frame ([#3973](https://github.com/Glad-Labs/poindexter/issues/3973))
+* **research:** dedup snippets by words, not autojunked characters ([#3965](https://github.com/Glad-Labs/poindexter/issues/3965))
+* **shorts:** strip markdown emphasis wrapping a hook, and nest the wrappers ([#3967](https://github.com/Glad-Labs/poindexter/issues/3967))
+* **video:** a clip a sliver short of its scene holds its last frame, never loops ([#3990](https://github.com/Glad-Labs/poindexter/issues/3990))
+* **video:** a clip shorter than its scene plays once, never loops ([#3989](https://github.com/Glad-Labs/poindexter/issues/3989))
+* **video:** evict idle speaches/RIFE models and mid-wait newcomers before heroes ([#3988](https://github.com/Glad-Labs/poindexter/issues/3988))
+* **video:** judge stock footage on fit to the video, not on its search words ([#3994](https://github.com/Glad-Labs/poindexter/issues/3994))
+* **video:** pan to the vanishing point, sprinkle the presenter, cut faster ([#3979](https://github.com/Glad-Labs/poindexter/issues/3979))
+
 ## [0.146.0](https://github.com/Glad-Labs/poindexter/compare/v0.145.0...v0.146.0) (2026-09-23)
 
 

@@ -92,6 +92,12 @@ DEFAULTS: dict[str, str] = {
     # trace deep-dive shows). Bounded so a full draft never lands in every
     # row. Capture itself is gated by atom_runs_capture_enabled (baseline).
     "atom_runs_output_preview_max_bytes": "2048",
+    # pipeline_atoms catalogue (poindexter#1066): atom_registry.sync_to_db
+    # deletes rows no process has stamped in this many days — atoms whose file
+    # is gone. A grace window, not "absent from this process's discovery", so
+    # one process that fails to import an atom cannot flap the catalogue.
+    # 0 disables pruning.
+    "pipeline_atoms_prune_after_days": "7",
     # How many recently-finished tasks the trace board's "recent" rail shows
     # (GET /api/trace/active). The running list is unbounded (few at a time).
     "trace_recent_limit": "10",
@@ -1835,6 +1841,12 @@ DEFAULTS: dict[str, str] = {
     'rag_rerank_enabled': 'false',
     'rag_rerank_model': 'cross-encoder/ms-marco-MiniLM-L-6-v2',
     'rag_rerank_device': 'cpu',
+    # HF weight pins (poindexter#879): a commit SHA of the model named in the
+    # sibling key; '' = track upstream main. Seeded to the SHA verified equal
+    # to both upstream main and the workers' on-host HF cache (2026-09-24), so
+    # landing the pin is a no-op. Change model and revision together.
+    'rag_rerank_model_revision': '233902d25c440f23af6f7d6e94d2946bac0bee0a',
+    'topic_dedup_embedding_model_revision': '1110a243fdf4706b3f48f1d95db1a4f5529b4d41',
     # Per-candidate char budget handed to the cross-encoder. 2000 ~= the 512
     # tokens ms-marco-MiniLM-L-6-v2 accepts; past that the MODEL truncates,
     # silently and from the head. Excerpting to the same budget on our side
@@ -3090,8 +3102,14 @@ DEFAULTS: dict[str, str] = {
     # wasted duplicate render (~25 min GPU) per completed video. A genuinely
     # dead flow ages past the grace and re-dispatches exactly as before. Size
     # comfortably above the slowest expected render, below the point where a
-    # dead flow's recovery lag hurts.
-    'media_redispatch_inflight_grace_minutes': '45',
+    # dead flow's recovery lag hurts. 120 since poindexter#1069: a render with
+    # two S2V presenter clips measured 58 min.
+    'media_redispatch_inflight_grace_minutes': '120',
+    # Liveness (poindexter#1069): a render whose live_activity row or
+    # last_progress_at heartbeat is younger than this is ALIVE and is never
+    # re-dispatched, whatever its claim age. The grace above is the outer
+    # bound; this is what tells a slow render from a dead one.
+    'media_redispatch_liveness_window_seconds': '600',
     # media_feed_reconciliation — converges the published podcast/video RSS
     # feeds on R2 onto the DB's eligible-episode set. ON by default: unlike the
     # Stage-2 media jobs it needs no GPU and no dormant master switch, and its
@@ -4888,6 +4906,19 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     'container_restart_loop_threshold': '3',
     # Reminder cadence while the loop continues; 0 = page once per episode.
     'container_restart_loop_reminder_hours': '1',
+    # ----- Container health watch (poindexter/brain/container_health_watch.py) -----
+    # Docker restart policies act only when a process EXITS; a container that is
+    # alive but failing its healthcheck stays wedged. A container unhealthy this
+    # long fires `container_unhealthy` every cycle until it recovers; restarting
+    # it is a firefighter remediation_rules row per safe-to-bounce container
+    # (docs/operations/self-healing.md). 2026-09-24: speaches sat unhealthy for
+    # 154 min (wedged 5.5 h in all) and every render in that window lost its
+    # captions.
+    'container_health_watch_enabled': 'true',
+    'container_health_alert_after_minutes': '10',
+    # name=minutes overrides. image-gen-server serves /health on the event loop
+    # its inference blocks, so it reads unhealthy for 8-22 min while it works.
+    'container_health_alert_after_overrides': 'poindexter-image-gen-server=30',
 
     # ----- Outlet guard (poindexter/brain/outlet_guard_probe.py, 2026-09-06) -----
     # The Shelly plug that meters the PC's wall power (bootstrap
@@ -5372,6 +5403,7 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
 METADATA: dict[str, dict[str, str | bool | None]] = {
     # ----- Cost guard (incident: spend-limit rename fallthrough 2026-05-27) -----
     'daily_spend_limit_usd': {'owner': 'cost_guard', 'value_type': 'float'},
+    'pipeline_atoms_prune_after_days': {'owner': 'atom_registry', 'value_type': 'integer'},
     'monthly_spend_limit_usd': {'owner': 'cost_guard', 'value_type': 'float'},
     'electricity_measured_min_coverage_pct': {'owner': 'cost_ledger', 'value_type': 'float'},
     'electricity_source_gap_minutes': {'owner': 'cost_ledger', 'value_type': 'integer'},
@@ -5576,6 +5608,8 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'vision_alt_model': {'owner': 'image_service', 'value_type': 'model'},
     'rag_rerank_model': {'owner': 'rag_engine', 'value_type': 'model'},
     'rag_rerank_device': {'owner': 'rag_engine', 'value_type': 'string'},
+    'rag_rerank_model_revision': {'owner': 'rag_engine', 'value_type': 'string'},
+    'topic_dedup_embedding_model_revision': {'owner': 'topic_dedup_semantic', 'value_type': 'string'},
     'rag_rerank_max_chars': {'owner': 'rag_engine', 'value_type': 'integer'},
     'retrieval_eval_golden_size': {'owner': 'retrieval_eval', 'value_type': 'integer'},
     'retrieval_eval_min_chunk_chars': {'owner': 'retrieval_eval', 'value_type': 'integer'},
@@ -5716,6 +5750,7 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'media_redispatch_cap_reset_cooldown_hours': {'owner': 'media_reconciliation', 'value_type': 'integer'},
     'media_redispatch_cap_reset_max_resets': {'owner': 'media_reconciliation', 'value_type': 'integer'},
     'media_redispatch_inflight_grace_minutes': {'owner': 'media_reconciliation', 'value_type': 'integer'},
+    'media_redispatch_liveness_window_seconds': {'owner': 'media_reconciliation', 'value_type': 'integer'},
 
     # ----- R2 media orphan-reaper (design 2026-07-11) -----
     'media_orphan_sweep_armed': {'owner': 'media_orphan_sweep', 'value_type': 'boolean'},
@@ -6271,6 +6306,9 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'container_restart_loop_probe_enabled': {'owner': 'container_restart_loop_probe', 'value_type': 'boolean'},
     'container_restart_loop_reminder_hours': {'owner': 'container_restart_loop_probe', 'value_type': 'integer'},
     'container_restart_loop_threshold': {'owner': 'container_restart_loop_probe', 'value_type': 'integer'},
+    'container_health_watch_enabled': {'owner': 'container_health_watch', 'value_type': 'boolean'},
+    'container_health_alert_after_minutes': {'owner': 'container_health_watch', 'value_type': 'float'},
+    'container_health_alert_after_overrides': {'owner': 'container_health_watch', 'value_type': 'string'},
     'outlet_guard_enabled': {'owner': 'outlet_guard_probe', 'value_type': 'boolean'},
     'outlet_guard_min_line_voltage_volts': {'owner': 'outlet_guard_probe', 'value_type': 'float'},
     'outlet_guard_require_ups_on_battery': {'owner': 'outlet_guard_probe', 'value_type': 'boolean'},
