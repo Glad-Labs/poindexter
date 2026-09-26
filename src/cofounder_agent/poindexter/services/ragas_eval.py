@@ -244,16 +244,17 @@ def _build_dispatcher_ragas_wrappers(
 
     json_mode_ok = judge_json_mode_supported(judge_model, site_config)
 
-    # The judge's context window. ``qa_ragas_judge_num_ctx`` was seeded
-    # (16384) but nothing read it, so every Ragas call went out with no
-    # ``num_ctx`` and Ollama served it at its 8192 default. Two costs, both
-    # measured 2026-09-25 on the :11435 judge instance: (1) prompt + answer
-    # are capped at 8192 together, so faithfulness — whose verdict list grows
-    # with the draft — ran out of room on a 12.7k-char post (4098 in + 4094
-    # out, three times) and scored -1.0; (2) the instance holds ONE model at
-    # ONE context size, and the other callers (deepeval judge, shot-vision QA)
-    # send 16384, so each Ragas run reloaded the model at 8192 and the next
-    # caller reloaded it back — five 10-40 s reloads in three minutes.
+    # The judge's context window, sent explicitly from qa_ragas_judge_num_ctx.
+    # In a real flow the dispatcher already backfills the per-phase num_ctx
+    # from the app container, so this mainly covers callers with no container
+    # (scripts, smoke runs), which otherwise fall back to 8192. It only sizes a
+    # judge on a SHARED endpoint: when ragas_judge_model routes to a GPU-pinned
+    # one (the :11435 judge), dispatch_complete runs the call at
+    # pinned_llm_endpoint_num_ctx instead, because that instance holds one
+    # model at one context and reloads it (10-40 s on the 3090) for any other
+    # size. Long drafts can still overflow 16384 in faithfulness (statement
+    # extraction alone ran ~10k output tokens on a 23k-char draft, 2026-09-25)
+    # and score -1.0.
     judge_extra: dict[str, Any] = {}
     try:
         judge_num_ctx = (
@@ -463,6 +464,21 @@ async def _build_ragas_models(
 # ---------------------------------------------------------------------------
 
 
+# Faithfulness scales with the DRAFT, not the corpus: Ragas first splits the
+# draft into statements (~0.45 output tokens per draft character), then judges
+# every statement against the context. Both steps must fit the judge's window
+# (pinned_llm_endpoint_num_ctx for the pinned :11435 judge, else
+# qa_ragas_judge_num_ctx; 16384 on the operator stack). Measured 2026-09-25:
+# drafts of 4.6k-13.2k chars scored; a 23.4k-char draft filled the window on
+# every long call (prompt + answer = 16384 exactly) and scored -1.0 on all
+# three QA passes, burning ~5 min of judge time per pass. Scaling the 12.7k
+# smoke run puts the verdict step's overflow near 15-16k chars, so the default
+# cut sits at 14k. deepeval_faithfulness still scores faithfulness on these
+# drafts. 0 = never skip.
+_FAITHFULNESS_MAX_DRAFT_CHARS_DEFAULT = 14000
+_ALL_METRICS = ("faithfulness", "answer_relevancy", "context_precision")
+
+
 def _int_setting(site_config: Any, key: str, default: int) -> int:
     """Integer app_setting via the DI'd SiteConfig; missing/unparseable →
     code default (these are run-config dials, not gates)."""
@@ -595,6 +611,8 @@ def _emit_ragas_score_audit(
     scores: dict[str, float],
     topic: str,
     task_id: str | None,
+    *,
+    skipped: tuple[str, ...] = (),
 ) -> None:
     """Fire-and-forget audit_log write powering the Grafana ragas panel.
 
@@ -627,11 +645,16 @@ def _emit_ragas_score_audit(
             "ragas_eval",
             {
                 "score": round(float(avg), 4),
-                "faithfulness": round(float(scores.get("faithfulness", -1.0)), 4),
-                "answer_relevancy": round(float(scores.get("answer_relevancy", -1.0)), 4),
-                "context_precision": round(float(scores.get("context_precision", -1.0)), 4),
+                # A deliberately skipped metric is null (a blank cell on the
+                # QA Rails table), never -1.0, which reads as a failure.
+                **{
+                    name: (None if name in skipped
+                           else round(float(scores.get(name, -1.0)), 4))
+                    for name in _ALL_METRICS
+                },
                 "topic": (topic or "")[:200],
                 "metric_count": len(valid),
+                **({"skipped_metrics": list(skipped)} if skipped else {}),
             },
             task_id=task_id,
             severity="info",
@@ -679,6 +702,22 @@ async def evaluate_sample(
             "context_precision": -1.0,
         }
 
+    max_chars = _int_setting(
+        site_config, "ragas_faithfulness_max_draft_chars",
+        _FAITHFULNESS_MAX_DRAFT_CHARS_DEFAULT,
+    )
+    skipped: tuple[str, ...] = ()
+    if max_chars > 0 and len(generated_content) > max_chars:
+        skipped = ("faithfulness",)
+        logger.info(
+            "[ragas] faithfulness skipped — draft is %d chars, over "
+            "ragas_faithfulness_max_draft_chars=%d (it would overflow the "
+            "judge window and score -1.0; deepeval_faithfulness covers it)",
+            len(generated_content), max_chars,
+        )
+    metric_names = tuple(m for m in _ALL_METRICS if m not in skipped)
+    sentinels = dict.fromkeys(metric_names, -1.0)
+
     contexts = retrieved_contexts or [""]
 
     try:
@@ -723,9 +762,14 @@ async def evaluate_sample(
             of its own and the flow's loop is never re-entered; the bridges
             above hand every pool-bound call back to it.
             """
+            by_name = {
+                "faithfulness": faithfulness,
+                "answer_relevancy": answer_relevancy,
+                "context_precision": context_precision,
+            }
             return evaluate(
                 ds,
-                metrics=[faithfulness, answer_relevancy, context_precision],
+                metrics=[by_name[name] for name in metric_names],
                 llm=llm,
                 embeddings=embeddings,
                 raise_exceptions=False,
@@ -749,18 +793,12 @@ async def evaluate_sample(
                 getattr(busy, "reason", "?"), len(gpu_busy_seen),
             )
             _surface_gpu_busy_skip("ragas", busy, task_id=task_id)
-            return {
-                "faithfulness": -1.0,
-                "answer_relevancy": -1.0,
-                "context_precision": -1.0,
-            }
+            return dict(sentinels)
         scores_raw = result.scores[0] if result.scores else {}  # type: ignore[union-attr]
-        scores = {
-            "faithfulness": _coerce_metric(scores_raw.get("faithfulness")),
-            "answer_relevancy": _coerce_metric(scores_raw.get("answer_relevancy")),
-            "context_precision": _coerce_metric(scores_raw.get("context_precision")),
-        }
-        _emit_ragas_score_audit(scores, topic, task_id)
+        # A skipped metric is ABSENT from the result — never a -1.0 sentinel,
+        # which callers read as a failed metric and page on.
+        scores = {name: _coerce_metric(scores_raw.get(name)) for name in metric_names}
+        _emit_ragas_score_audit(scores, topic, task_id, skipped=skipped)
         return scores
     except ImportError:
         # A broken ragas import chain (e.g. ragas 0.4.x importing
@@ -787,18 +825,10 @@ async def evaluate_sample(
             f"{busy.eta_seconds:.0f}" if busy.eta_seconds is not None else "?",
         )
         _surface_gpu_busy_skip("ragas", busy, task_id=task_id)
-        return {
-            "faithfulness": -1.0,
-            "answer_relevancy": -1.0,
-            "context_precision": -1.0,
-        }
+        return dict(sentinels)
     except Exception as e:
         logger.warning("[ragas] evaluate_sample failed: %s", e, exc_info=True)
-        return {
-            "faithfulness": -1.0,
-            "answer_relevancy": -1.0,
-            "context_precision": -1.0,
-        }
+        return dict(sentinels)
 
 
 def is_enabled(site_config: Any) -> bool:

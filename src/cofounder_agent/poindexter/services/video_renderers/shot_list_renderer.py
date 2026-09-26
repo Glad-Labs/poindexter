@@ -57,7 +57,8 @@ import httpx
 from poindexter.plugins.media_compositor import CompositionRequest, CompositionScene
 from poindexter.schemas.video_shot_list import _DEMO_ID_RE, Shot, VideoShotList
 from poindexter.services.media_compositors.ffmpeg_local import KEN_BURNS_CENTER
-from poindexter.services.settings_defaults import default_int
+from poindexter.services.settings_defaults import DEFAULTS, default_int
+from poindexter.services.video_providers import configured_animator
 from poindexter.services.video_renderers.shot_vision_qa import ShotQAResult, score_shot_frame
 from poindexter.utils.exception_format import describe_exception
 from poindexter.utils.findings import emit_finding
@@ -139,6 +140,9 @@ class ShotRenderResult:
     clip_path: str | None = None
     duration_s: float = 0.0
     error: str | None = None
+    # Hero shots only: the image-gen init still the clip was animated from.
+    # A clip judged bad only at its end can fall back to it (``_finalize_pass``).
+    still_path: str | None = None
 
 
 @dataclass
@@ -188,6 +192,10 @@ class _ShotState:
     qa: ShotQAResult | None = None  # best score (None ⇒ unscored / couldn't score)
     attempts: int = 0  # regen rounds spent on this shot
     rung: str = "primary"  # fill provenance: primary | substitute | card | dropped
+    # A render of this shot ended in a detail collapse, the incumbent's or a
+    # candidate that lost keep-best. Every later re-roll holds the camera
+    # (``_candidate_shot``): the shot's own motion is the likeliest cause.
+    collapse_seen: bool = False
 
 
 def _build_qa_config(site_config: Any) -> _QAConfig:
@@ -560,28 +568,56 @@ def _hero_evicts_ollama(site_config: Any) -> bool:
     except Exception:  # noqa: BLE001  # silent-ok: default to the documented behaviour
         return True
 
-# (width, height, free_GB_required). Landscape-first; the caller swaps for
-# portrait. Ordered largest-first — the first rung that fits wins.
+# Quality-validated hero plates, (width, height), landscape-first — the caller
+# swaps for portrait. Ordered largest-first: the first plate whose free-VRAM
+# requirement the card clears wins. "full" is 832x480, "floor" is 704x400.
 #
-# The GB figures are a REQUIREMENT (free VRAM before starting), not the peak.
-# Validated against Prometheus `nvidia_gpu_process_memory_mib` over the 7d to
-# 2026-08-28: wan peaked at 25.1-25.3 GB across 8 separate render sessions,
-# all at 832x480 — so the 27.0 rung carries ~1.8 GB of headroom over measured
-# peak. Fitting base + k*pixels through both rungs recovers a ~10 GB model base
-# and ~42.5 GB/Mpx of activations, which reproduces the 27.0 figure exactly.
+# There is deliberately NO plate above 832x480 on this hardware. For wan, the
+# base + k*pixels fit below puts 896x512 at ~29.3 GB required and 960x544 at
+# ~31.7 GB on a 31.8 GB card, so a larger plate could never fire; adding one
+# would be dead code that makes the ceiling look higher than it is.
+_HERO_PLATES: tuple[tuple[int, int], ...] = ((832, 480), (704, 400))
+_HERO_PLATE_ROLES: tuple[str, ...] = ("full", "floor")
+
+# Free VRAM (GB) each plate needs BEFORE the render starts, per animator:
+# ``(full, floor)``. Operator-tunable per install as
+# ``video_hero_{full,floor}_plate_min_free_gb_{wan21,comfyui}``; these are the
+# defaults, and ``settings_defaults.py`` seeds the same values.
 #
-# There is deliberately NO rung above 832x480 on this hardware. The same fit
-# puts 896x512 at ~27.5 GB peak (~29.3 required) and 960x544 at ~29.9 GB peak
-# (~31.7 required) on a 31.8 GB card. A rung above 832x480 could therefore
-# never fire; adding one would be dead code that makes the ceiling look higher
-# than it is. (This comment used to add that speaches "holds ~2.8 GB the ladder
-# never evicts". It holds ~0.5 GB idle; the rest was Whisper + Kokoro on a
-# 300 s idle timer after the render's own caption check, which the pre-hero
-# clear now unloads without restarting the service: 2026-09-23.)
-_HERO_PLATE_LADDER: tuple[tuple[int, int, float], ...] = (
-    (832, 480, 27.0),   # validated: 4-for-4, good output; measured peak 25.2GB
-    (704, 400, 22.0),   # quality floor — modest step, still coherent
-)
+# Per animator because the footprint belongs to the engine, not the plate. One
+# shared table is how wan's calibration came to gate ComfyUI: after the
+# 2026-09 provider flip every hero read 26.1-26.9 GB against wan's 27.0 bar
+# and shipped at 704x400, while ComfyUI renders 832x480 at full speed in far
+# less (below). The animator follows ``video_generative_provider`` exactly as
+# ``_render_generative_clip`` resolves it: ``comfyui``, else wan21.
+#
+# wan21 — the diffusers wan-server, Wan 2.2 TI2V-5B, no offload, so short of
+# its peak it OOMs. Prometheus ``nvidia_gpu_process_memory_mib`` over the 7d to
+# 2026-08-28: it peaked at 25.1-25.3 GB across 8 render sessions at 832x480,
+# so 27.0 carries ~1.8 GB over the measured peak. Fitting base + k*pixels
+# through both plates recovers a ~10 GB model base and ~42.5 GB/Mpx of
+# activations, which reproduces 27.0 and 22.0.
+#
+# comfyui — Wan 2.2 14B fp8 two-expert i2v, prod regime (20 steps, cfg 3.5, no
+# LoRA, 81 frames). Measured 2026-09-25 with nvidia-smi at 1 s per process and
+# 250 ms per device, rendering a real f555bedc hero under ballast to set the
+# gate reading (docs/architecture/video-render-vram-gate.md has the runs). Its
+# peak is NOT its requirement: ComfyUI 0.36 runs comfy-aimdo, which grows into
+# whatever the card has free and pages weights back out under NVML pressure.
+# On an empty card both plates peaked near 24 GiB and left the card ~2.2 GiB
+# free — 704x400 held MORE than 832x480, because its smaller activations left
+# room to keep the text encoder cached. Paging costs almost nothing (each
+# step is ~17 s of compute), so 832x480 still rendered at full speed from a
+# 15.9 GiB reading — but its load transient then took the whole card to
+# 673 MiB free, and this card also drives the desktop. The thresholds are
+# therefore the lowest readings where the render ran at full speed AND the
+# card never dropped below 2 GiB free: 832x480 at 21.9 GiB (368 s vs 392 s
+# on an empty card, lowest 2,053 MiB free), 704x400 at 20.3 GiB (237 s vs
+# 226 s, lowest 2,257 MiB free).
+_HERO_PLATE_MIN_FREE_GB: dict[str, tuple[float, float]] = {
+    "wan21": (27.0, 22.0),
+    "comfyui": (22.0, 20.5),
+}
 
 
 async def _live_free_vram_gb(site_config: Any) -> float | None:
@@ -594,8 +630,12 @@ async def _live_free_vram_gb(site_config: Any) -> float | None:
     showed 16955, so the plate gate skipped every hero as "no room" on a card
     that had just been cleared for it.
 
-    wan runs ON the card and answers from ``torch.cuda.mem_get_info``, so its
-    ``/health`` is exact and instant. None means "ask Prometheus instead".
+    wan runs ON the card and answers from NVML's device counter, so its
+    ``/health`` is exact and instant, and polling it creates no CUDA context
+    (since 2026-09-25; ``device_free_source`` says ``"cuda"`` on an image
+    whose NVML is unusable, where the read goes through
+    ``torch.cuda.mem_get_info`` as before). None means "ask Prometheus
+    instead".
     """
     try:
         import httpx
@@ -645,16 +685,12 @@ async def _wan_resident_gb(site_config: Any) -> float:
 
 
 def _hero_animator_is_comfyui(site_config: Any) -> bool:
-    """True when ``video_generative_provider`` routes hero clips to ComfyUI."""
-    if site_config is None:
-        return False
-    try:
-        choice = str(site_config.get("video_generative_provider", "wan21") or "wan21")
-    except Exception:  # noqa: BLE001
-        # silent-ok: a settings read must not decide the geometry; the
-        # deployed default animator (wan21) has no reusable pool.
-        return False
-    return choice.strip().lower() == "comfyui"
+    """True when ``video_generative_provider`` routes hero clips to ComfyUI.
+
+    An unreadable setting resolves to the default animator (wan21), which
+    has no reusable pool.
+    """
+    return configured_animator(site_config) == "comfyui"
 
 
 async def _hero_headroom_gb(site_config: Any) -> float | None:
@@ -678,12 +714,62 @@ async def _hero_headroom_gb(site_config: Any) -> float | None:
     return free + await _comfyui_reserved_gb(site_config)
 
 
-def _hero_target_gb(width: int, height: int) -> float:
+def _hero_animator(site_config: Any) -> str:
+    """The animator whose VRAM calibration applies: ``comfyui`` or ``wan21``."""
+    return "comfyui" if _hero_animator_is_comfyui(site_config) else "wan21"
+
+
+def _plate_min_free_gb(site_config: Any, key: str, default: float) -> float:
+    """One plate threshold from app_settings, or ``default``.
+
+    A value that is not a positive number falls back to the calibrated
+    default, loudly: a typo in a threshold must not decide whether a hero
+    animates, and must not do it silently either.
+    """
+    if site_config is None:
+        return default
+    try:
+        raw = site_config.get(key, "")
+    except Exception:  # noqa: BLE001  # silent-ok: a settings read must not decide a render
+        return default
+    if raw in (None, ""):
+        return default
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        value = 0.0
+    if math.isfinite(value) and value > 0:
+        return value
+    logger.warning(
+        "[SHOT_LIST] %s=%r is not a positive GB figure — using the "
+        "calibrated %.1fGB", key, raw, default,
+    )
+    return default
+
+
+def _hero_plate_ladder(site_config: Any) -> tuple[tuple[int, int, float], ...]:
+    """``(width, height, min_free_gb)`` for each quality plate, largest first,
+    for the configured animator (see ``_HERO_PLATE_MIN_FREE_GB``)."""
+    animator = _hero_animator(site_config)
+    defaults = _HERO_PLATE_MIN_FREE_GB[animator]
+    return tuple(
+        (w, h, _plate_min_free_gb(
+            site_config, f"video_hero_{role}_plate_min_free_gb_{animator}", default,
+        ))
+        for (w, h), role, default in zip(
+            _HERO_PLATES, _HERO_PLATE_ROLES, defaults, strict=True,
+        )
+    )
+
+
+def _hero_target_gb(
+    width: int, height: int, ladder: tuple[tuple[int, int, float], ...],
+) -> float:
     """VRAM the REQUESTED plate needs: the smallest ladder rung whose area
     covers it, or the top rung when the request exceeds the ladder."""
     area = width * height
-    fits = [needs for lw, lh, needs in _HERO_PLATE_LADDER if lw * lh >= area]
-    return min(fits) if fits else _HERO_PLATE_LADDER[0][2]
+    fits = [needs for lw, lh, needs in ladder if lw * lh >= area]
+    return min(fits) if fits else ladder[0][2]
 
 
 def _hero_reclaim_wait_s(site_config: Any) -> float:
@@ -750,7 +836,7 @@ async def _wait_for_hero_headroom(
     elif headroom is not None:
         logger.info(
             "[SHOT_LIST] hero headroom %.1fGB -> %.1fGB after %d poll(s) / %.0fs "
-            "budget (needs %.0fGB) — choosing a plate from what the card has",
+            "budget (needs %.1fGB) — choosing a plate from what the card has",
             first, headroom, polls, wait_s, target_gb,
         )
     return headroom
@@ -780,6 +866,10 @@ async def _fit_hero_dims_to_free_vram(
         # documented default (adaptive on) applies.
         pass
 
+    # The configured animator's thresholds (per-render read: a provider flip
+    # or a re-measured threshold is a settings change, not a deploy).
+    ladder = _hero_plate_ladder(site_config)
+
     # Configured LARGER than the ladder's top rung? Then the operator's setting
     # is unreachable and every render silently caps below it. Say so once per
     # call rather than letting the cap be invisible: `video_hero_width/height`
@@ -787,11 +877,11 @@ async def _fit_hero_dims_to_free_vram(
     # ladder's top rung is 832x480 the "never step UP" guard below matched on
     # every render — so the configured tier never rendered and nothing said so.
     # Measured on the RTX 5090 (31.8 GB): wan peaks at 25.2 GB for 832x480,
-    # which fits the ladder's 27 GB requirement almost exactly, and the same
+    # which fits wan's 27 GB requirement almost exactly, and the same
     # base+activation fit puts 960x544 at ~29.9 GB peak / ~31.7 GB required —
     # i.e. it needs the card to be entirely empty, so there is deliberately NO
     # rung for it. Adding one would be a rung that can never fire.
-    _top_w, _top_h, _ = _HERO_PLATE_LADDER[0]
+    _top_w, _top_h, _ = ladder[0]
     if width * height > _top_w * _top_h:
         logger.warning(
             "[SHOT_LIST] configured hero plate %dx%d exceeds the ladder's top "
@@ -816,7 +906,7 @@ async def _fit_hero_dims_to_free_vram(
         # card could have animated a minute later. Wait, bounded, for the
         # headroom the REQUESTED plate needs before choosing a rung.
         live = await _wait_for_hero_headroom(
-            site_config, _hero_target_gb(width, height), first=live,
+            site_config, _hero_target_gb(width, height, ladder), first=live,
         )
         if live is None:
             # The probe went unreadable mid-wait — same fail-open rule as an
@@ -825,23 +915,33 @@ async def _fit_hero_dims_to_free_vram(
     if live is not None:
         free_gb = live
         landscape = width >= height
-        for lw, lh, needs_gb in _HERO_PLATE_LADDER:
+        for lw, lh, needs_gb in ladder:
             if free_gb >= needs_gb:
                 new_w, new_h = (lw, lh) if landscape else (lh, lw)
                 if new_w * new_h >= width * height:
                     return width, height
                 logger.info(
                     "[SHOT_LIST] hero plate %dx%d -> %dx%d (%.1fGB free live, "
-                    "needs %.0fGB)", width, height, new_w, new_h,
-                    free_gb, needs_gb,
+                    "%s needs %.1fGB for it)", width, height, new_w, new_h,
+                    free_gb, _hero_animator(site_config), needs_gb,
                 )
                 return new_w, new_h
         logger.warning(
-            "[SHOT_LIST] only %.1fGB usable (live free + the animator's own pool) "
-            "— NOT animating this hero; using its Ken Burns still.", free_gb,
+            "[SHOT_LIST] only %.1fGB usable (live free + the animator's own pool; "
+            "%s needs %.1fGB for its smallest plate) — NOT animating this hero; "
+            "using its Ken Burns still.",
+            free_gb, _hero_animator(site_config), ladder[-1][2],
         )
         return None
 
+    # Say so when the live probe is gone. Under ComfyUI the dispatch gate no
+    # longer defers on a wan-server outage (wan is only this probe there), so
+    # this degraded sizing path must not be silent.
+    logger.warning(
+        "[SHOT_LIST] live VRAM probe (wan-server /health) unreadable; sizing "
+        "the %s hero plate from Prometheus, which lags up to ~40 s behind the "
+        "card", _hero_animator(site_config),
+    )
     try:
         from poindexter.services.gpu_registry import GPURegistry
 
@@ -851,7 +951,7 @@ async def _fit_hero_dims_to_free_vram(
             sample = await registry.free_gb(0)
             if sample is not None:
                 free_gb = sample if free_gb is None else max(free_gb, sample)
-            if free_gb is not None and free_gb >= _HERO_PLATE_LADDER[0][2]:
+            if free_gb is not None and free_gb >= ladder[0][2]:
                 break  # already ample; no need to wait out the scrape
             if attempt < _FREE_VRAM_SAMPLES - 1:
                 await asyncio.sleep(_FREE_VRAM_SAMPLE_GAP_S)
@@ -875,7 +975,7 @@ async def _fit_hero_dims_to_free_vram(
     free_gb += await _wan_resident_gb(site_config)
 
     landscape = width >= height
-    for lw, lh, needs_gb in _HERO_PLATE_LADDER:
+    for lw, lh, needs_gb in ladder:
         if free_gb >= needs_gb:
             new_w, new_h = (lw, lh) if landscape else (lh, lw)
             # Never step UP past what the operator configured.
@@ -883,14 +983,14 @@ async def _fit_hero_dims_to_free_vram(
                 return width, height
             logger.info(
                 "[SHOT_LIST] hero plate %dx%d -> %dx%d (%.1fGB free, needs "
-                "%.0fGB) — stepping down rather than OOMing into a still",
+                "%.1fGB) — stepping down rather than OOMing into a still",
                 width, height, new_w, new_h, free_gb, needs_gb,
             )
             return new_w, new_h
 
-    _, _, floor_gb = _HERO_PLATE_LADDER[-1]
+    _, _, floor_gb = ladder[-1]
     logger.warning(
-        "[SHOT_LIST] only %.1fGB free (quality floor needs %.0fGB) — NOT "
+        "[SHOT_LIST] only %.1fGB free (quality floor needs %.1fGB) — NOT "
         "animating this hero; using its Ken Burns still. A sub-floor plate "
         "renders unwatchable morphing, which is worse than a clean still.",
         free_gb, floor_gb,
@@ -1083,6 +1183,15 @@ async def _clear_image_gen_for_hero(site_config: Any) -> None:
 
     Gated on ``video_hero_unload_image_gen`` (default on) so an operator whose
     card comfortably fits both can avoid paying image-gen's cold reload.
+
+    An idle wan-server is deliberately left alone when ComfyUI animates.
+    Until 2026-09-25 it held ~0.5 GB, the CUDA context its own ``/health``
+    created by reading ``device_free_mb`` through ``torch.cuda.mem_get_info``,
+    with 0 MB reserved, so the hard unload's reserved-pool floor declined it
+    (``nothing_to_reclaim``). ``/health`` now reads NVML and an idle wan-server
+    holds 0 MiB (measured per PID), so there is nothing to reclaim. A forced
+    exit would still only blind the gate's live probe while the container
+    restarts.
     """
     try:
         enabled = (
@@ -1583,18 +1692,10 @@ async def _render_generative_clip(
     # picks the animator per install via ``video_generative_provider`` —
     # ``wan21`` (deployed 5B sidecar, the default) or ``comfyui`` (Wan 2.2
     # 14B via the ComfyUI sidecar). Read per clip, so flipping is a settings
-    # change, not a deploy.
-    provider_choice = "wan21"
-    if provider_override:
-        provider_choice = provider_override
-    elif site_config is not None:
-        try:
-            provider_choice = str(
-                site_config.get("video_generative_provider", "wan21") or "wan21",
-            ).strip().lower()
-        except Exception:  # noqa: BLE001  # silent-ok: a settings read must
-            # not decide a render's fate; the deployed default provider stands.
-            provider_choice = "wan21"
+    # change, not a deploy. ``configured_animator`` is also what the Stage-2
+    # dispatch gate reads to pick its animator probe, so the gate and the
+    # render cannot disagree about which server a hero clip needs.
+    provider_choice = provider_override or configured_animator(site_config)
     provider: Any
     if provider_choice == "comfyui":
         from poindexter.services.video_providers.comfyui import ComfyUIProvider
@@ -2889,6 +2990,10 @@ async def _render_one_shot(
             site_config=site_config,
             orientation=orientation,
             post_id=post_id,
+            # The repair pass re-rolls a hero through here, and a ComfyUI
+            # render runs minutes: without the heartbeat the task reads as
+            # stalled for the whole re-roll.
+            heartbeat_cb=heartbeat_cb,
         )
 
     return ShotRenderResult(
@@ -3346,6 +3451,7 @@ async def _animate_hero(
             success=True,
             clip_path=clip_path,
             duration_s=shot.duration_s,
+            still_path=still_path,
         )
     _emit_hero_fallback_finding(shot=shot, post_id=post_id, reason=clip_error)
     return ShotRenderResult(
@@ -3834,6 +3940,45 @@ def _needs_repair(st: _ShotState, *, qa: _QAConfig) -> bool:
     )
 
 
+def _collapse_reroll_motion(site_config: Any) -> str:
+    """``video_hero_collapse_reroll_motion``, or ``""`` when the operator has
+    emptied it to keep the director's motion on every re-roll."""
+    key = "video_hero_collapse_reroll_motion"
+    if site_config is None:
+        return DEFAULTS[key]
+    try:
+        return str(site_config.get(key, DEFAULTS[key]) or "").strip()
+    except Exception:  # noqa: BLE001  # silent-ok: a settings read must not
+        return DEFAULTS[key]        # decide a render's fate.
+
+
+def _candidate_shot(st: _ShotState, site_config: Any) -> Shot:
+    """The shot a re-roll renders: ``st.shot``, or for a hero whose render has
+    ended in a detail collapse, a copy with the camera held on its subject.
+
+    A collapse is usually the camera leaving its subject because the shot's
+    motion asked it to: two of the three ComfyUI collapses on disk (2026-09-22
+    to 09-25) were sent "slow zoom out" (the third's still prompt shrank its
+    own subject). f555bedc long shot 15 asked for "slow zoom out ... glowing
+    lines connect the desk to the horizon" and pulled back on all five renders
+    of it, the one re-roll included, which collapsed again: a re-roll with the
+    same motion spends ~5 min of GPU asking for the same pull-back. So the
+    candidate's motion becomes ``video_hero_collapse_reroll_motion``. Replayed
+    on that re-roll's own still and seed, only the motion changed, the ending's
+    edge ratio went 0.20 -> 0.99 (docs/architecture/video-composition.md).
+    The still prompt, and so the subject, stays the director's, and
+    ``st.shot`` is left alone: the swap is for this candidate only.
+    """
+    if st.shot.source not in _HERO_SOURCES:
+        return st.shot
+    if not (st.collapse_seen or (st.qa is not None and st.qa.detail_collapse)):
+        return st.shot
+    motion = _collapse_reroll_motion(site_config)
+    if not motion:
+        return st.shot
+    return st.shot.model_copy(update={"motion": motion})
+
+
 async def _repair_pass(
     states: list[_ShotState],
     *,
@@ -3850,19 +3995,47 @@ async def _repair_pass(
     way) instead of once per failure. A shot leaves the batch the moment its
     best score clears threshold or it exhausts ``max_retries``. Keep-best:
     a candidate replaces the incumbent only when it scores strictly higher.
+
+    Candidates render into their own subdirectory, never over the incumbent's
+    files, and the card is cleared before every image-gen-family candidate:
+    this pass runs after the hero and presenter phases, which leave image-gen
+    exited and ComfyUI holding the last clip's weights. That is the state in
+    which escalation stills died on CUDA OOM (``_ready_card_for_escalation``),
+    and a hero re-roll begins with exactly such a still.
+
+    A hero whose render ended in a detail collapse is re-rolled with its
+    camera held (``_candidate_shot``), not with the motion that emptied the
+    frame.
     """
     if not qa.enabled or qa.max_retries <= 0:
         return
-    for _ in range(qa.max_retries):
+    for round_no in range(1, qa.max_retries + 1):
         pending = [st for st in states if _needs_repair(st, qa=qa)]
         if not pending:
             break
+        round_kwargs = _candidate_render_kwargs(render_kwargs, f"repair{round_no}")
         # Re-render the batch (image model resident — no vision call between).
         cands: list[tuple[_ShotState, ShotRenderResult]] = []
         for st in pending:
             st.attempts += 1
+            if st.shot.source in _IMAGE_GEN_FAMILY:
+                # Before every one: a hero's animation re-fills the card that
+                # the previous candidate's clear emptied.
+                await _ready_card_for_escalation(render_kwargs)
+            shot = _candidate_shot(st, site_config)
+            if shot is not st.shot:
+                logger.info(
+                    "[SHOT_QA] shot %d re-roll %d holds the camera (a render of it "
+                    "ended in a detail collapse): motion %r -> %r",
+                    st.shot.idx, st.attempts, st.shot.motion, shot.motion,
+                )
             cand = await _render_one_shot(
-                st.shot, prior_clip=None, attempt=st.attempts, **render_kwargs,
+                shot, prior_clip=None, attempt=st.attempts, **round_kwargs,
+            )
+            logger.info(
+                "[SHOT_QA] shot %d (%s) re-roll %d/%d: %s", st.shot.idx,
+                st.shot.source, st.attempts, qa.max_retries,
+                cand.clip_path if cand.success else (cand.error or "no clip"),
             )
             cands.append((st, cand))
         # Re-score the batch (vision model resident), keep-best per shot.
@@ -3874,16 +4047,49 @@ async def _repair_pass(
                 site_config=site_config, pool=pool,
                 topic=qa.topic, narration=qa.narration.get(st.shot.idx, ""),
             )
+            # Remembered even when this candidate loses keep-best, so the next
+            # re-roll holds the camera either way.
+            st.collapse_seen = st.collapse_seen or cand_qa.detail_collapse
             best = st.qa
-            if (cand_qa.score is not None and best is not None
-                    and best.score is not None and cand_qa.score > best.score):
+            kept = bool(
+                cand_qa.score is not None and best is not None
+                and best.score is not None and cand_qa.score > best.score
+            )
+            # Both outcomes, as the escalation logs them: a re-roll that ran
+            # and lost reads the same as one that never ran otherwise.
+            logger.info(
+                "[SHOT_QA] shot %d re-roll %d scored %s vs incumbent %s — %s",
+                st.shot.idx, st.attempts,
+                "unscorable" if cand_qa.score is None else f"{cand_qa.score:.0f}",
+                "?" if best is None or best.score is None else f"{best.score:.0f}",
+                "kept" if kept else f"discarded ({cand_qa.reason})",
+            )
+            if kept:
                 st.result, st.qa = cand, cand_qa
 
 
-async def _ready_card_for_escalation(render_kwargs: dict[str, Any]) -> None:
-    """Give image-gen the card before an escalation still renders.
+def _candidate_render_kwargs(render_kwargs: dict[str, Any], tag: str) -> dict[str, Any]:
+    """``render_kwargs`` rendering into ``work_dir/<tag>`` instead of ``work_dir``.
 
-    Escalation runs after the hero and presenter phases, when ComfyUI still
+    Every source names its file after the shot index alone (``shot_04.png``,
+    ``shot_04.mp4``, ``shot_04_pexels.mp4``), so a candidate rendered in the
+    same directory overwrote the incumbent it was competing with. Keep-best
+    then kept the incumbent's SCORE while its file held the candidate, and a
+    hero re-roll replaced the init still a clip judged bad at its end falls
+    back to.
+    """
+    work_dir = render_kwargs.get("work_dir")
+    if not work_dir:
+        return dict(render_kwargs)
+    sub = Path(work_dir) / tag
+    sub.mkdir(parents=True, exist_ok=True)
+    return {**render_kwargs, "work_dir": sub}
+
+
+async def _ready_card_for_escalation(render_kwargs: dict[str, Any]) -> None:
+    """Give image-gen the card before an escalation or repair still renders.
+
+    Both run after the hero and presenter phases, when ComfyUI still
     holds the last clip's weights and something else may have loaded since. On
     f555bedc (2026-09-24) three of four escalation stills died on image-gen
     503 "CUDA out of memory" with 78 MiB free, and each of those shots fell back
@@ -4014,8 +4220,12 @@ async def _escalate_offtopic_stock(
         )
         if new_query and new_query.lower() != (st.shot.query or "").lower():
             requeried = st.shot.model_copy(update={"query": new_query})
+            # Its own directory: the re-query downloads to the incumbent's
+            # file name (shot_NN_pexels.mp4), and a candidate that loses must
+            # not have replaced the clip it lost to.
             cand = await _render_one_shot(
-                requeried, prior_clip=None, attempt=0, **render_kwargs,
+                requeried, prior_clip=None, attempt=0,
+                **_candidate_render_kwargs(render_kwargs, "requery"),
             )
             if cand.success and cand.clip_path:
                 cand_qa = await score_shot_frame(
@@ -4100,8 +4310,9 @@ async def _escalate_offtopic_stock(
         # a card cleared for the previous shot is full again by now
         # (2026-09-24: shots 12 and 14 hit CUDA OOM with ~25 GB of it resident).
         await _ready_card_for_escalation(render_kwargs)
+        escalate_kwargs = _candidate_render_kwargs(render_kwargs, "escalate")
         cand = await _render_one_shot(
-            ai_shot, prior_clip=None, attempt=0, **render_kwargs,
+            ai_shot, prior_clip=None, attempt=0, **escalate_kwargs,
         )
         if not (cand.success and cand.clip_path):
             # One retry after clearing again: whatever took the card between
@@ -4113,7 +4324,7 @@ async def _escalate_offtopic_stock(
             )
             await _ready_card_for_escalation(render_kwargs)
             cand = await _render_one_shot(
-                ai_shot, prior_clip=None, attempt=1, **render_kwargs,
+                ai_shot, prior_clip=None, attempt=1, **escalate_kwargs,
             )
         if not (cand.success and cand.clip_path):
             # Image-gen can be cold or evicted at this point in the render
@@ -4225,6 +4436,28 @@ def _emit_hero_fallback_finding(*, shot: Shot, post_id: str, reason: str = "") -
     )
 
 
+def _hero_still_fallback(st: _ShotState, *, qa: _QAConfig) -> str | None:
+    """The init still a below-threshold hero clip can fall back to, or ``None``.
+
+    Only when the clip's FINAL frame decided the score and its opening frame
+    passed: the still is where the animation started, so an opening that
+    passed vouches for it, while a clip that was wrong from the start (off
+    topic, a bad still) keeps the holdover path. Mirrors ``_animate_hero``,
+    which already ships the still when the i2v render misses or its motion is
+    dead (spec §3.3: a hero falls back to its own still, not the prior clip).
+    """
+    if st.shot.source not in _HERO_SOURCES or st.qa is None:
+        return None
+    still = st.result.still_path
+    if not still or still == st.result.clip_path or not os.path.exists(still):
+        return None
+    if st.qa.frame != "final" or st.qa.opening_score is None:
+        return None
+    if st.qa.opening_score < qa.threshold:
+        return None
+    return still
+
+
 async def _finalize_pass(
     states: list[_ShotState],
     *,
@@ -4238,7 +4471,9 @@ async def _finalize_pass(
     Outcomes are preserved verbatim from the old per-shot loop:
     ``accepted`` / ``regenerated`` / ``fallback_holdover`` / ``kept_below``
     (or ``None`` when QA is off, the frame couldn't be scored, or the shot
-    reused a prior clip). Holdover / pexels-miss shots are re-pointed to the
+    reused a prior clip), plus ``fallback_still``: a hero clip that went wrong
+    only at its end ships the still it was animated from (see
+    ``_hero_still_fallback``). Holdover / pexels-miss shots are re-pointed to the
     post-QA ``final_prior`` so a below-threshold frame never propagates into a
     following holdover (the old loop got this for free by being sequential).
     """
@@ -4277,7 +4512,28 @@ async def _finalize_pass(
             unscored.append(st)
         elif st.qa.score < qa.threshold:
             qa_score = st.qa.score
-            if final_prior:
+            still = _hero_still_fallback(st, qa=qa)
+            if still:
+                # The clip went wrong only at its end (the frame the compositor
+                # holds) and its opening passed, so the init still it was
+                # animated from is sound: a Ken Burns still of the right
+                # subject, not the previous shot running on over this one.
+                _emit_fallback_finding(
+                    shot=shot, score=st.qa.score, threshold=qa.threshold,
+                    post_id=post_id,
+                    title=f"shot {shot.idx} ({shot.source}) fell back to its still",
+                    body=(f"shot {shot.idx} scored {st.qa.score:.0f} < "
+                          f"{qa.threshold:.0f} after {st.attempts} regen(s) — "
+                          f"{st.qa.reason}. Its opening frame scored "
+                          f"{st.qa.opening_score:.0f}, so the shot uses the still "
+                          f"it was animated from (Ken Burns) instead."),
+                )
+                result = ShotRenderResult(
+                    idx=shot.idx, source=shot.source, success=True,
+                    clip_path=still, duration_s=shot.duration_s,
+                )
+                qa_outcome = "fallback_still"
+            elif final_prior:
                 _emit_fallback_finding(
                     shot=shot, score=st.qa.score, threshold=qa.threshold,
                     post_id=post_id,

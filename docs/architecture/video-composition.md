@@ -255,6 +255,266 @@ finalize held each slot over with the previous shot: three 11 s repeats.
   attempt, image-gen's OCR gate rejected all of them, and both shots shipped as
   the previous shot running on for ~20 s.
 
+### Hero clips are judged on the frame the viewer sees longest (2026-09-25)
+
+A hero clip is ~5 s against a scene of ~11 s, and `_scenes_for_plan` continues
+it on its final frame for the rest of the scene. Shot QA judged one frame ~1 s
+in (`_extract_video_frame`), so the frame on screen longest was never seen. On
+the f555bedc re-renders, one hero panned until its cloud sat cut off at the
+bottom of an almost empty navy frame (held ~4 s), and another grew a large
+pseudo-text banner mid-animation (held ~6 s). Both had passed at 92. The
+banner came from the video model: its init still had passed image-gen's OCR
+gate.
+
+`shot_vision_qa.score_shot_frame` now judges a hero clip (`generative`,
+`wan21`) twice, at 1 s and on its final frame (the frame `_last_frame_still`
+holds), and the worse frame wins, the same rule as the full-frame and crop
+views of one frame. Two mechanisms feed the verdict, because the judge's
+number misses both failures:
+
+- **A text label, capped.** `qa.video_shot_quality` asks for
+  `text: none | readable | garbled` about LARGE lettering (a headline, banner,
+  sign or caption). Small marks on screens, panels, devices and objects are
+  scenery. `garbled` on the full frame caps the score at
+  `video_shot_qa_garbled_text_cap` (45), under the repair threshold. The number
+  alone did not do it: the banner scored 65 while the judge's own reason said
+  "garbled text". Only the full frame's label counts. The 2x crop turns a row
+  of small marks on the subject into what the judge then calls large lettering
+  (a cube in f555bedc hero 10: `none` at full frame, `garbled` cropped, on
+  every run). The crop's score still counts as a view.
+- **Detail collapse, no model call.** The judge scores an empty frame as a
+  calm composition (the cloud frame: 87, 92). The final frame's edge density
+  (central 80%, grayscale, `FIND_EDGES` at 640 px wide, 1 px filter border
+  excluded) under `video_shot_qa_detail_collapse_ratio` (0.30) of the 1 s
+  frame's scores `video_shot_qa_detail_collapse_score` (30). An opening under
+  `video_shot_qa_detail_collapse_min_opening_edge` (1.0) has no detail to lose
+  (a deliberately minimal shot), so the rule stays out of it.
+
+The ratio was calibrated on 145 hero clips still on disk: the 30 ComfyUI
+Wan 2.2 outputs from 2026-09-22 to 09-24 (every one labelled by eye from its
+1 s and final frames) and 115 wan21 clips from August (the 14 under 0.63
+labelled by eye).
+
+| ending                                                   | ratio (final / 1 s) |
+| -------------------------------------------------------- | ------------------- |
+| ComfyUI, collapsed to a near-empty frame (3 of 30)       | 0.10, 0.10, 0.17    |
+| ComfyUI, lowest acceptable ending (a clean single shape) | 0.39                |
+| ComfyUI, the garbled banner (the text label's case)      | 0.48                |
+| wan21, went black / grey / blown out / faded (5)         | 0.08 - 0.24         |
+| wan21, lowest acceptable ending (a cube mid-dissolve)    | 0.38                |
+| talking heads (51)                                       | 0.87 - 1.23         |
+
+At 0.30 the rule flags no clean clip in either set: 0 of the 26 clean ComfyUI
+clips, and all five wan21 clips it flags ended black, grey, blown out or
+faded. No talking head comes near it. One miss is known: a wan21 clip whose
+one object dissolved out of an already sparse frame (0.31). Smeared or
+washed-out endings (wan21, 0.42 and up) are the judge's to catch, not this
+rule's.
+
+The judge side was calibrated on the 27 ComfyUI heroes whose shot could be
+recovered (21 from the surviving shot lists, 6 from the judge's own prompts in
+Langfuse). Each clip's 1 s and final frames were judged, full frame and crop,
+twice, by the production judge (`qwen3-vl:30b-a3b-instruct`), and the
+production decision was replayed per clip:
+
+| per clip-run (two runs per clip)                                    | bad endings caught | clean clips flagged |
+| ------------------------------------------------------------------- | ------------------ | ------------------- |
+| old prompt judging the final frame too (no label, no collapse rule) | 3 of 8             | 0 of 2 controls     |
+| this change                                                         | 8 of 8             | 0 of 45             |
+
+The old prompt passed two of the three collapsed endings at 92 in both views,
+and scored the banner 35 on one run and 65 on the other. The new label read
+`garbled` on the banner's full frame both times and `none` on all 104 other
+full hero frames. Clean hero frames scored 85-95. The 16 stills and the 15
+presenter clips from the same renders all scored 92-95 with no `garbled`
+label (a clock face read `readable`).
+
+Presenters are not judged on their final frame. They cannot be re-rolled, so a
+failing verdict could only swap the face and its lip-synced line for the
+previous shot, which is worse than a short hold. `video_shot_qa_final_frame_enabled`
+turns the whole final-frame pass off.
+
+**The repair path this feeds had never run for a hero.** Over the 30 days to
+2026-09-25, 125 generative shots were accepted and none was re-rolled, since
+the judge scored nearly every one 92. Three defects were waiting for the first
+re-roll:
+
+- Every candidate rendered to the incumbent's file names (`shot_NN.png`,
+  `shot_NN.mp4`, `shot_NN_pexels.mp4`), so a losing candidate overwrote the
+  clip that beat it while keep-best kept the old score. Candidates now render
+  into `work_dir/repairN` (the stock re-query into `requery`, escalation
+  stills into `escalate`).
+- The repair pass runs after the hero and presenter phases, the card state
+  that OOM'd escalation stills. It now clears the card
+  (`_ready_card_for_escalation`) before every image-gen-family candidate.
+- The re-roll's ComfyUI render ran without the heartbeat callback.
+
+A hero still below threshold after its re-rolls falls back to the still it was
+animated from (`fallback_still`) when only its final frame failed and its
+opening passed, not to the previous shot running on. This mirrors
+`_animate_hero`'s own fallback for an i2v miss or dead motion.
+
+### A collapse is re-rolled with the camera held (2026-09-25)
+
+The first live re-roll of a collapsed hero asked for the same failure again.
+The collapse rule sent f555bedc long shot 15 to `_repair_pass`, which rendered
+the same `Shot` with a new still and a new seed but the same motion: "slow zoom
+out from the screen to reveal the person's focused expression; glowing lines
+connect the desk to the horizon". ComfyUI embeds each prompt's workflow in its
+mp4, and it shows all five renders of the shot got exactly that text. All five
+pulled the camera back:
+
+| render (UTC)                 | plate   | ratio (final / 1 s) | ending                                      |
+| ---------------------------- | ------- | ------------------- | ------------------------------------------- |
+| hero_00012, 09-24 02:57      | 832x480 | 0.50                | the whole scene shrunk to mid-frame         |
+| hero_00022, 09-24 16:11      | 704x400 | 0.71                | desk pushed left, a line out to a far cloud |
+| hero_00027 (v4), 09-24 20:31 | 704x400 | 0.10                | empty navy frame, cloud cut off at bottom   |
+| hero_00030 (v5), 09-24 23:06 | 704x400 | 0.52                | small desk bottom-left under a small cloud  |
+| hero_00036 (re-roll), 09-25  | 704x400 | 0.21                | desk cut off at the bottom under a cloud    |
+
+(Raw 16 fps ComfyUI clips, `shot_vision_qa._edge_density`.) Two of the three
+ComfyUI collapses on disk had asked for a zoom out. The third (`hero_00004`,
+0.10) had a push-in, but its still prompt shrank its own subject ("a massive
+monolithic block of data shrinking rapidly into a small ... cube").
+
+`ShotQAResult.detail_collapse` now marks a score that came from the collapse
+rule rather than the judge. `_repair_pass` renders such a hero's candidate from
+`shot.model_copy(update={"motion": video_hero_collapse_reroll_motion})`, a
+slow, steady push-in that keeps the main subject centred and fully in frame to
+the last frame. Only the candidate changes: `st.shot` keeps the director's
+motion, keep-best decides as before, and candidates still render into
+`work_dir/repairN`. A collapse on a candidate that lost keep-best also holds
+the camera for the next round. Emptying the setting keeps the shot's own
+motion on every re-roll.
+
+The wording is positive, since a camera move the prompt names is one the model
+is asked for. It asks for a push-in rather than a static camera because prod
+renders at 20 steps / CFG 3.5, where the negative prompt is live, and Wan's
+canonical negative lists 静态 and 静止 (static, still).
+
+**Measured on the live stack**, as a paired replay: the init still the live
+re-roll animated, its 704x400 plate, the production animate path (ComfyUI,
+RIFE, motion check) under `gpu.lock("video")`, and one seed per pair. The
+motion text is the only difference inside a pair. Pair 0 uses the re-roll's own
+seed and reproduced it: ratio 0.199 post-RIFE against 0.21 raw, motion delta
+26.37 against 26.31.
+
+| seed                          | director's motion                   | held camera     |
+| ----------------------------- | ----------------------------------- | --------------- |
+| 2691865440545043204 (re-roll) | 0.199, collapse (30)                | 0.995, judge 92 |
+| 1111111111                    | 0.691, judge 92 (still pulled back) | 0.980, judge 92 |
+| 2222222222                    | 0.267, collapse (30)                | 1.090, judge 92 |
+
+The director's motion pulled back on every seed. Two fell under the collapse
+ratio, and the third shrank the scene to an island mid-frame that the rule
+(0.69) and the judge (92) both passed. The held camera kept the whole scene
+centred on every seed, with no garbled text, and stayed animated: the
+renderer's own motion metric read 8.8-14.0, against the 2.0 dead-motion gate
+and 22-29 for the pull-backs.
+
+The real `_repair_pass` then re-rolled the collapsed clip once, end to end: a
+fresh still, the provider's own seed, the plate the fit chose (832x480). The
+workflow embedded in the output shows ComfyUI received the still prompt
+followed by the held camera. The candidate ended on the full scene (ratio
+1.00, judge 92, motion 6.6) and was kept over the incumbent's 30. The round
+took 9 min under the lock: 2 min 42 s for the fresh still (image-gen cold after
+the hero phase exited it), 6 min for the animation, and seconds for RIFE and
+the judge. The incumbent's still had already passed at 92, so re-using it
+would save the still's share.
+
+### The director ends a hero's motion on its subject (2026-09-25)
+
+The held camera above changes only a re-roll. A hero's first render follows the
+director's motion, and nothing told the director where a move should end.
+`skills/content/video-director/SKILL.md` never said the last frame is held, and
+hard rule 7 still said a generative clip "loops when its shot is longer", which
+stopped being true when `_scenes_for_plan` began holding every video scene's
+final frame.
+
+That frame is most of what a long-video hero shows. Heroes are planned at a
+median 18 s (8-30 s across 78 heroes in the last 45 days of shot lists), so a
+~5 s clip leaves its final frame on screen for about 13 of those 18 seconds.
+Short heroes run a median 6 s. Across every stored shot list (long lists on
+`posts`, short lists in `pipeline_versions`), 20 of 149 generative motions
+asked the camera to zoom out or pull back: 7 of 40 long, 13 of 109 short.
+
+The four templates that write or revise a motion (`video.director_v1`,
+`video.director_short_v1`, `video.review_v1`, `video.review_short_v1`) now
+carry one identical paragraph, HOW A HERO PLAYS:
+
+- the clip runs about 5 seconds and plays once, and its last frame stays on
+  screen for the rest of the shot, so it is the frame the viewer sees longest;
+- the still in `"prompt"` is the clip's first frame, so everything the viewer
+  should see goes into it;
+- each motion ends on its subject, in frame and at least as large as in the
+  first frame: a slow push-in, a pan, drift or orbit that keeps it in frame, or
+  the subject's own motion under a gentle drift;
+- the sentence names what fills the frame when the move ends.
+
+The reviewers used to preserve every motion. They now keep one that ends on
+its subject and rewrite one that ends anywhere else.
+
+The wording follows three rules on purpose:
+
+- **Positive only.** No template names a pull-back, and none frames a hero as
+  a reveal. The worked example's hero was "the key reveal", and the long
+  reviewer upgraded "a key reveal" beat to generative.
+- **No quotable example motion.** The three `e.g.` motion quotes are gone. A
+  model copies an example more readily than it follows a rule: the Short
+  hook's one example sentence landed on 4 of 10 unrelated articles
+  ([youtube-metadata](../operations/youtube-metadata.md)), and twenty example
+  titles primed the habit they were meant to suppress
+  ([title-variety](title-variety.md)). The one worked example now
+  demonstrates the rule on its own subject.
+- **Static text.** The director and reviewer call sites pass different
+  variables. A placeholder one of them lacks raises `KeyError`, which both
+  catch as "prompt render failed — skipping", so the stage would quietly stop.
+
+The stale "keep duration_s ≤ 5 seconds; longer clips show seams" became the
+fact it stood for: the clip covers about 5 seconds and its last frame the rest.
+Prompt versions moved to `v1.5`, `short_v1.4`, `review_v1.1` and
+`review_short_v1.1`, so a stored list says which rule produced it.
+
+**Measured on two real posts (2026-09-25), both under real GPU contention**
+(production traffic and a concurrent experiment were sharing the same
+`gpu.lock`). Both runs went through the real `GenerateVideoShotListStage` —
+same model (`ollama/gemma-4-31B-it-qat:latest`), same settings, same niche
+policy (house style, presenter format) — with only `skills/content/video-director/SKILL.md`
+swapped. Nothing persisted.
+
+f555bedc ("Skip NCCL"): both arms were live regenerations.
+
+| arm | long motions | long pull-backs            | short motions | short pull-backs                            |
+| --- | ------------ | -------------------------- | ------------- | ------------------------------------------- |
+| old | 2            | 0 (1 shrinks into a point) | 1             | 1 ("zoom out as the cable network expands") |
+| new | 2            | 0                          | 1             | 0                                           |
+
+243f3123 ("Beyond Arrival"): "old" is the shot list this post actually
+SHIPPED WITH (`director_prompt_version=review_v1`, 2026-09-21) — a real
+before, not a re-simulated one; "new" is a fresh live regeneration.
+
+| arm           | long motions | long pull-backs                                   | short motions | short pull-backs |
+| ------------- | ------------ | ------------------------------------------------- | ------------- | ---------------- |
+| old (shipped) | 3            | 1 ("zoom out; the trophy fragments drift upward") | 2             | 0                |
+| new (live)    | 2            | 0                                                 | 2             | 0                |
+
+Combined: **old 2 of 8 pull back (0 name an ending); new 0 of 7 (6 of 7 name
+an ending)** — e.g. "push-in toward the pupil as the reflected data
+shifts... **ending on the center of the iris**", "orbit around the golden
+cube **until it is centered and dominant in the frame**". Against the corpus
+baseline above (20 of 149, 13.4%), two posts is not a large sample, but it
+shows the fix changes real model output in the intended direction on real
+posts — the corpus census is the "before" that matters at scale; these two
+posts are "regenerate a shot list and count before vs after" done literally.
+The classification (pull-back / ends-named) is a small regex script run
+against the stored motion strings, not a hand count — see
+`motion_classify.py` in this session's scratchpad.
+
+`tests/unit/services/test_video_director_skill.py` pins the paragraph in all
+four templates (identical, placeholder-free), and checks that no template says
+a clip loops, names a pull-back or a reveal, or quotes an example motion. It
+also checks that the worked example's hero moves toward its subject and names
+an ending on it.
 
 ## Per-source plugin contract
 

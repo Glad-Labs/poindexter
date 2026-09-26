@@ -130,20 +130,31 @@ def _make_creds(refresh_token: str = "fresh-rtok") -> MagicMock:
     return creds
 
 
-def _patch_consent(monkeypatch, integrations_module, creds: Any) -> list[tuple[str, str, bool]]:
-    """Record (client_id, client_secret, with_update) per consent call.
+def _patch_consent(
+    monkeypatch, integrations_module, creds: Any, *, granted: list[str] | None = None,
+) -> list[tuple[str, str, bool]]:
+    """Record (client_id, client_secret, requested force-ssl?) per consent call,
+    and the full scope list on ``calls.scopes``.
 
-    ``with_update`` is what selects the wider youtube.force-ssl scope needed by
-    videos.update, so the tests assert on it rather than on the scope list the
-    real flow builds internally.
+    ``_granted_scopes`` is stubbed too — it is a real token exchange with
+    Google — returning ``granted`` (what the stored token "holds").
     """
-    calls: list[tuple[str, str, bool]] = []
 
-    def fake_consent(cid: str, csecret: str, *, with_update: bool = False) -> Any:
-        calls.append((cid, csecret, with_update))
+    class _Calls(list):
+        scopes: list[list[str]]
+
+    calls = _Calls()
+    calls.scopes = []
+
+    def fake_consent(cid: str, csecret: str, *, scopes: list[str]) -> Any:
+        calls.append((cid, csecret, any("force-ssl" in s for s in scopes)))
+        calls.scopes.append(list(scopes))
         return creds
 
     monkeypatch.setattr(integrations_module, "_run_consent_flow", fake_consent)
+    monkeypatch.setattr(
+        integrations_module, "_granted_scopes", lambda *a, **k: granted,
+    )
     return calls
 
 
@@ -832,6 +843,66 @@ class TestSetupUpdateScope:
         assert "youtube.force-ssl" in " ".join(_SCOPES_WITH_UPDATE)
 
 
+class TestSetupScopes:
+    """Which scopes a (re-)consent asks for. Consent REPLACES the refresh
+    token, so what is not requested is lost."""
+
+    _UPLOAD = "https://www.googleapis.com/auth/youtube.upload"
+    _UPDATE = "https://www.googleapis.com/auth/youtube.force-ssl"
+    _ANALYTICS = "https://www.googleapis.com/auth/yt-analytics.readonly"
+
+    def _setup(self, runner, integrations_module, stub_db_calls, monkeypatch, args, *, granted):
+        calls = _patch_consent(monkeypatch, integrations_module, _make_creds(), granted=granted)
+        _patch_verify(monkeypatch, integrations_module)
+        stub_db_calls["read_returns"].update(
+            client_id="stored-id", client_secret="stored-secret", refresh_token="old-rtok",
+        )
+        result = runner.invoke(
+            integrations_module.integrations_group, ["youtube", "setup", *args], input="n\n",
+        )
+        assert result.exit_code == 0, result.output
+        return calls.scopes[0], result.output
+
+    def test_with_analytics_adds_the_read_only_scope(
+        self, runner, integrations_module, stub_db_calls, monkeypatch,
+    ):
+        scopes, output = self._setup(
+            runner, integrations_module, stub_db_calls, monkeypatch,
+            ["--with-analytics"], granted=None,
+        )
+        assert scopes == [self._UPLOAD, self._ANALYTICS]
+        assert "youtube_reach" in output  # the operator is told what it is for
+
+    def test_re_consent_keeps_what_the_token_already_holds(
+        self, runner, integrations_module, stub_db_calls, monkeypatch,
+    ):
+        """The trap this closes: `--with-analytics` after a `--with-update`
+        grant would otherwise mint a token without force-ssl and break
+        `sync-metadata`."""
+        scopes, output = self._setup(
+            runner, integrations_module, stub_db_calls, monkeypatch,
+            ["--with-analytics"], granted=[self._UPLOAD, self._UPDATE],
+        )
+        assert set(scopes) == {self._UPLOAD, self._UPDATE, self._ANALYTICS}
+        assert "already granted, kept" in output
+
+    def test_reset_scopes_narrows_on_purpose(
+        self, runner, integrations_module, stub_db_calls, monkeypatch,
+    ):
+        scopes, _ = self._setup(
+            runner, integrations_module, stub_db_calls, monkeypatch,
+            ["--reset-scopes"], granted=[self._UPLOAD, self._UPDATE],
+        )
+        assert scopes == [self._UPLOAD]
+
+    def test_scopes_to_request_is_ordered_and_deduplicated(self, integrations_module):
+        got = integrations_module._scopes_to_request(
+            with_update=True, with_analytics=True,
+            granted=[self._UPDATE, "https://example.test/other"], reset=False,
+        )
+        assert got == [self._UPLOAD, self._UPDATE, self._ANALYTICS, "https://example.test/other"]
+
+
 class TestSetupReusesStoredClient:
     """Re-consent must not require re-supplying the OAuth client.
 
@@ -1012,3 +1083,128 @@ def test_unrecorded_uploads_are_named_even_when_nothing_matched(runner, monkeypa
     )
     assert "orphanVid" in res.output
     assert "no pipeline_distributions row" in res.output
+
+
+# ---------------------------------------------------------------------------
+# thumbnails — backfill onto already-published long videos
+# ---------------------------------------------------------------------------
+#
+# The service's contract (apply uploads exactly what the dry run stored) is
+# covered in tests/unit/services/test_youtube_thumbnail_backfill. What's
+# asserted here is the CLI's side: dry run by default, the flags reach the
+# service, and a refused upload fails the run with its fix on screen.
+
+
+def _stub_thumbnails(monkeypatch, outcomes):
+    import poindexter.cli._dataplane as dp
+    import poindexter.services.di_wiring as di
+    import poindexter.services.youtube_thumbnail_backfill as svc
+
+    calls: list[dict[str, Any]] = []
+
+    async def _backfill(_pool, _sc, **kw):
+        calls.append(kw)
+        return list(outcomes)
+
+    async def _wire(_pool):
+        return object(), None
+
+    def _run_service(factory):
+        import asyncio
+
+        return asyncio.run(factory(object()))
+
+    monkeypatch.setattr(svc, "backfill_youtube_thumbnails", _backfill)
+    monkeypatch.setattr(di, "build_and_wire_subprocess_with_container", _wire)
+    monkeypatch.setattr(dp, "run_service", _run_service)
+    return calls
+
+
+def _thumb(**kw: Any):
+    from poindexter.services.youtube_thumbnail_backfill import ThumbnailOutcome
+
+    base = dict(video_id="vidA", title="A post", action="composed — review, then --apply",
+                path="/videos/t1_thumbnail.jpg", hook="No NCCL", background="featured_image")
+    base.update(kw)
+    return ThumbnailOutcome(**base)  # type: ignore[arg-type]
+
+
+def test_thumbnails_default_is_a_dry_run_that_names_the_files(runner, monkeypatch):
+    calls = _stub_thumbnails(monkeypatch, [_thumb()])
+    res = runner.invoke(_integrations_mod.integrations_group, ["youtube", "thumbnails"])
+    assert res.exit_code == 0, res.output
+    assert calls == [{"selector": None, "apply": False, "recompose": False, "limit": None, "hook": None}]
+    assert "DRY RUN" in res.output and "nothing sent" in res.output
+    assert "/videos/t1_thumbnail.jpg" in res.output and "'No NCCL'" in res.output
+    assert "re-run with --apply" in res.output
+
+
+def test_thumbnails_flags_reach_the_service(runner, monkeypatch):
+    calls = _stub_thumbnails(monkeypatch, [_thumb(action="uploaded")])
+    res = runner.invoke(
+        _integrations_mod.integrations_group,
+        ["youtube", "thumbnails", "--post", "vidA", "--limit", "2", "--apply"],
+    )
+    assert res.exit_code == 0, res.output
+    assert calls == [{"selector": "vidA", "apply": True, "recompose": False, "limit": 2, "hook": None}]
+    assert "APPLIED" in res.output and "re-run with --apply" not in res.output
+
+
+def test_a_refused_thumbnail_upload_fails_the_run_with_its_fix(runner, monkeypatch):
+    _stub_thumbnails(monkeypatch, [
+        _thumb(action="upload failed", error="the channel cannot set custom thumbnails yet — verify it"),
+    ])
+    res = runner.invoke(
+        _integrations_mod.integrations_group, ["youtube", "thumbnails", "--apply"],
+    )
+    assert res.exit_code == 1
+    assert "custom thumbnails yet" in res.output
+
+
+def test_no_published_long_video_is_said_plainly(runner, monkeypatch):
+    _stub_thumbnails(monkeypatch, [])
+    res = runner.invoke(_integrations_mod.integrations_group, ["youtube", "thumbnails"])
+    assert res.exit_code == 0
+    assert "No published long videos matched." in res.output
+
+
+
+def test_thumbnails_hook_reaches_the_service_and_a_pending_video_is_labelled(runner, monkeypatch):
+    calls = _stub_thumbnails(monkeypatch, [
+        _thumb(video_id="", action="composed — uploads with the video when you approve it"),
+    ])
+    res = runner.invoke(
+        _integrations_mod.integrations_group,
+        ["youtube", "thumbnails", "--post", "task-1", "--hook", "Beat the zero-click era"],
+    )
+    assert res.exit_code == 0, res.output
+    assert calls[0]["hook"] == "Beat the zero-click era" and calls[0]["selector"] == "task-1"
+    assert "(pending)" in res.output
+    assert "re-run with --apply" not in res.output   # approval uploads it, not --apply
+
+
+def test_a_refused_hook_combination_exits_with_the_reason(runner, monkeypatch):
+    import poindexter.cli._dataplane as dp
+    import poindexter.services.di_wiring as di
+    import poindexter.services.youtube_thumbnail_backfill as svc
+
+    async def _refuse(_pool, _sc, **_kw):
+        raise ValueError("--hook needs --post naming exactly one long video; 13 matched")
+
+    async def _wire(_pool):
+        return object(), None
+
+    def _run_service(factory):
+        import asyncio
+
+        return asyncio.run(factory(object()))
+
+    monkeypatch.setattr(svc, "backfill_youtube_thumbnails", _refuse)
+    monkeypatch.setattr(di, "build_and_wire_subprocess_with_container", _wire)
+    monkeypatch.setattr(dp, "run_service", _run_service)
+    res = runner.invoke(
+        _integrations_mod.integrations_group, ["youtube", "thumbnails", "--hook", "x"],
+    )
+    assert res.exit_code == 1
+    assert "exactly one long video" in res.output
+

@@ -8,6 +8,9 @@ def test_firefighter_defaults_present_and_typed():
     assert DEFAULTS["ops_firefighter_max_attempts_per_window"] == "3"
     assert DEFAULTS["ops_firefighter_window_minutes"] == "60"
     assert DEFAULTS["ops_firefighter_verify_after_seconds"] == "120"
+    # Alertmanager-delivered alerts wait for a resolved notification, which
+    # lands on the notifier's group_interval tick (5 min): a longer grace.
+    assert DEFAULTS["ops_firefighter_alertmanager_verify_after_seconds"] == "600"
     assert DEFAULTS["ops_firefighter_max_actions_per_hour"] == "10"
     # Empty CSV = "all registered actions allowed" (not NULL — value_not_null rule)
     assert DEFAULTS["ops_firefighter_action_allowlist"] == ""
@@ -42,6 +45,14 @@ def test_firefighter_llm_longtail_engine_gate_defaults():
     # It actually matches the LLM's own substrate so those alerts stay rule-only.
     assert re.search(excl, "OllamaUnresponsive")
     assert re.search(excl, "GPUTempHigh")
+
+
+def test_the_llm_long_tail_ships_observing():
+    """glad-labs-stack#4022 made the long-tail reachable for the first time. It
+    ships as a dry run (record the pick, act on nothing), and an LLM action is
+    judged over the alert's own re-fire cadence, not the flat 120 s floor."""
+    assert DEFAULTS["ops_firefighter_llm_dry_run"] == "true"
+    assert float(DEFAULTS["ops_firefighter_llm_verify_intervals"]) >= 1.0
 
 
 @pytest.mark.parametrize("key", ["ops_firefighter_model", "ops_triage_writer_model"])

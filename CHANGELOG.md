@@ -2,6 +2,35 @@
 
 ## Unreleased
 
+## [0.148.0](https://github.com/Glad-Labs/poindexter/compare/v0.147.0...v0.148.0) (2026-09-25)
+
+
+### Features
+
+* **brain:** watch for containers stuck unhealthy; firefighter rules restart the safe ones ([#4009](https://github.com/Glad-Labs/poindexter/issues/4009))
+
+
+### Bug Fixes
+
+* **architect:** a composed plan on an existing post may not write a post ([#4011](https://github.com/Glad-Labs/poindexter/issues/4011))
+* **atoms:** prune pipeline_atoms rows no sync has seen in a grace window ([#3998](https://github.com/Glad-Labs/poindexter/issues/3998))
+* **captions:** reattach a sentence tail Whisper stranded on the next segment ([#4005](https://github.com/Glad-Labs/poindexter/issues/4005))
+* **chat:** the plan card an operator approves is the graph that runs ([#4010](https://github.com/Glad-Labs/poindexter/issues/4010))
+* **deploy:** hold the worker bounce for a busy stack even when no reset ran ([#4001](https://github.com/Glad-Labs/poindexter/issues/4001))
+* **gpu:** stop unloading speaches through its API — it deadlocks the Whisper manager ([#4013](https://github.com/Glad-Labs/poindexter/issues/4013))
+* **media:** don't re-dispatch a video render that is still heartbeating ([#4000](https://github.com/Glad-Labs/poindexter/issues/4000))
+* **media:** wire the short-lane prompt through the video SKILL pack ([#4004](https://github.com/Glad-Labs/poindexter/issues/4004))
+* **migrations:** unwrap the 58 double-encoded jsonb values in the baseline seeds ([#4003](https://github.com/Glad-Labs/poindexter/issues/4003))
+* **publishing:** record every media_distribute attempt on its adapter row ([#4006](https://github.com/Glad-Labs/poindexter/issues/4006))
+* **qa:** keep qa_gates rows consistent with their rails' master switches ([#3996](https://github.com/Glad-Labs/poindexter/issues/3996))
+* **qa:** the Ragas judge sends its configured num_ctx ([#4016](https://github.com/Glad-Labs/poindexter/issues/4016))
+* **qa:** web_factcheck tells "no claims" apart from "search failed" ([#3997](https://github.com/Glad-Labs/poindexter/issues/3997))
+* **rag:** pin the Hugging Face weights behind the reranker and topic dedup ([#4012](https://github.com/Glad-Labs/poindexter/issues/4012))
+* **retention:** declare backlog invariants for downsample and orphan prune ([#4007](https://github.com/Glad-Labs/poindexter/issues/4007))
+* **shorts:** catch the four hook openers that announce the article ([#3999](https://github.com/Glad-Labs/poindexter/issues/3999))
+* **video:** escalation stills draw a wordless subject on a card cleared for each one ([#4015](https://github.com/Glad-Labs/poindexter/issues/4015))
+* **video:** no slot replays the previous clip; escalation stills get the GPU ([#4002](https://github.com/Glad-Labs/poindexter/issues/4002))
+
 ## [0.147.0](https://github.com/Glad-Labs/poindexter/compare/v0.146.0...v0.147.0) (2026-09-24)
 
 

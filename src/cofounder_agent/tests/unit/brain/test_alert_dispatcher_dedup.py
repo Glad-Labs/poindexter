@@ -51,6 +51,19 @@ from poindexter.brain import alert_dispatcher as ad  # noqa: E402
 # ---------------------------------------------------------------------------
 
 
+@pytest.fixture(autouse=True)
+def _llm_selector_abstains(monkeypatch):
+    """The firefighter is on by default, so a burst's second row is the
+    repeat where the alert turns persistent and the LLM long-tail gets its
+    look (glad-labs-stack#4022). These tests are about dedup and summaries,
+    so the selector abstains here: no network, and the paging they assert is
+    exactly what an abstain leaves in place."""
+    async def _abstain(*, alert, catalog):
+        return None
+
+    monkeypatch.setattr(ad, "_make_select_fn", lambda pool: _abstain)
+
+
 def _make_row(
     *,
     row_id: int,
@@ -976,3 +989,205 @@ class TestTriageSkippedForSuppressedRows:
             "triage must run only for genuinely dispatched rows, not "
             f"suppressed repeats; got {triaged_rows}"
         )
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+class TestResolvedRowsNeverSummarize:
+    """A resolved row ends a burst; it must not escalate to the AI summary.
+
+    Alertmanager's resolved notification shares the firing row's dedup key
+    (same fingerprint, same severity label). Past the summary threshold it used
+    to page "[SUMMARY] ... Repeating alert -- fired N times" with nothing saying
+    the alert had resolved: 50 such pages in 90 days on prod, 8 critical.
+    """
+
+    _CONFIG = {"suppress_window_minutes": 120, "summarize_threshold_minutes": 30}
+
+    async def _decide(self, pool, *, status, at):
+        return await ad._evaluate_dedup_decision(
+            pool, message="ignored", severity="warning", alertname="PyroscopeDown",
+            category="infrastructure", config=self._CONFIG, now_fn=lambda: at,
+            stored_fingerprint="a9b4c69fd247b1e8", status=status,
+        )
+
+    async def test_a_resolved_row_past_the_threshold_is_suppressed(self):
+        pool = _StatePool()
+        base = datetime(2026, 9, 25, 10, 0, tzinfo=timezone.utc)
+        first = await self._decide(pool, status="firing", at=base)
+        assert first["action"] == "dispatch"
+        resolved = await self._decide(pool, status="resolved", at=base + timedelta(minutes=45))
+        assert resolved["action"] == "suppress"
+        state = pool.dedup_state["a9b4c69fd247b1e8|warning"]
+        assert state["summary_dispatched_at"] is None  # still owed to a real repeat
+
+    async def test_the_next_firing_row_still_gets_the_summary(self):
+        pool = _StatePool()
+        base = datetime(2026, 9, 25, 10, 0, tzinfo=timezone.utc)
+        await self._decide(pool, status="firing", at=base)
+        await self._decide(pool, status="resolved", at=base + timedelta(minutes=45))
+        again = await self._decide(pool, status="firing", at=base + timedelta(minutes=50))
+        assert again["action"] == "summary"
+        assert again["repeat_count"] == 3
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+class TestSummaryDiagnosisHonoursTheTriageSwitch:
+    """With ``ops_triage_enabled=false`` the worker 503s every /api/triage
+    call, so the summary path must not make one (161 wasted round-trips in 29
+    days on prod before this) and falls back to its degraded text."""
+
+    async def test_no_post_when_triage_is_off(self, monkeypatch):
+        posts = []
+        monkeypatch.setattr(ad, "_post_triage_sync", lambda *a: posts.append(a) or (200, b"{}"))
+        pool = _StatePool(app_settings={"ops_triage_enabled": "false",
+                                        "api_base_url": "http://worker:8002"})
+        diagnosis = await ad._request_summary_diagnosis(
+            pool, row=_make_row(row_id=1), base_message="m", repeat_count=4,
+            duration_min=35, correlated=[], config={},
+        )
+        assert diagnosis == ""
+        assert posts == []
+
+
+# ---------------------------------------------------------------------------
+# glad-labs-stack#4024 — a run that a resolved notification started.
+# ---------------------------------------------------------------------------
+
+from tests.unit.brain._remediation_fakes import FirefighterWorld  # noqa: E402
+
+_AM_FP = "a9b4c69fd247b1e8"
+_AM_LABELS = {"job": "pyroscope", "alertname": "PyroscopeDown",
+              "severity": "warning", "category": "infrastructure"}
+
+
+class _DedupWorld:
+    """The real dispatcher over FirefighterWorld with prod's dedup settings and
+    the firefighter off, so what is measured is dedup alone."""
+
+    def __init__(self):
+        self.world = FirefighterWorld(app_settings={
+            "alert_repeat_suppress_window_minutes": "120",
+            "alert_repeat_summarize_threshold_minutes": "30",
+            "ops_triage_enabled": "false",
+            "ops_firefighter_enabled": "false",
+        })
+        self.notify = AsyncMock(return_value={"ok": True})
+
+    def notification(self, status):
+        """What the Alertmanager webhook writes: firing and resolved rows share
+        the fingerprint AND the severity label, so they share a dedup key."""
+        return self.world.fire(alertname="PyroscopeDown", fingerprint=_AM_FP,
+                               severity="warning", status=status, labels=_AM_LABELS)
+
+    async def cycle(self, *, after_minutes=0.0):
+        self.world.advance(minutes=after_minutes)
+        await ad.poll_and_dispatch(self.world, notify_fn=self.notify)
+
+    def pages(self):
+        return [c.args[0].split("\n", 1)[0] for c in self.notify.await_args_list]
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+class TestRunStartedByAResolvedRow:
+    """Alertmanager re-sends a still-firing alert only every 4 h, so its
+    resolved notification can land after the 120-min window closed on the last
+    firing one. It then STARTS a dedup run (and pages "[RESOLVED ...]"). The
+    next firing notification used to be a suppressed repeat of that run: the
+    operator was told the alert resolved, and heard nothing when it came back
+    (35 times on prod in the 90 days to 2026-09-25)."""
+
+    async def test_the_alert_coming_back_pages_after_a_resolved_row_started_the_run(self):
+        w = _DedupWorld()
+        w.notification("firing")
+        await w.cycle()
+        w.notification("resolved")
+        await w.cycle(after_minutes=150)          # the window closed on the firing row
+        back = w.notification("firing")
+        await w.cycle(after_minutes=20)
+        assert back["dispatch_result"] == "sent"
+        assert [p.split(" — ")[0] for p in w.pages()] == [
+            "[FIRING · warning] PyroscopeDown",
+            "[RESOLVED · warning] PyroscopeDown",
+            "[FIRING · warning] PyroscopeDown",
+        ]
+
+    async def test_after_that_the_run_dedups_and_summarizes_as_usual(self):
+        w = _DedupWorld()
+        w.notification("firing")
+        await w.cycle()
+        w.notification("resolved")
+        await w.cycle(after_minutes=150)
+        w.notification("firing")
+        await w.cycle(after_minutes=20)           # the run restarts here
+        repeat = w.notification("firing")
+        await w.cycle(after_minutes=5)
+        assert repeat["dispatch_result"].startswith("suppressed:")
+        burst = w.notification("firing")
+        await w.cycle(after_minutes=30)           # 35 min into the restarted run
+        assert burst["dispatch_result"].startswith("sent: summary")
+
+    async def test_a_flapping_alert_still_pages_once(self):
+        """A run that began with a firing row is unchanged: its re-fires after
+        a resolved row stay suppressed (the anti-flap dedup)."""
+        w = _DedupWorld()
+        w.notification("firing")
+        await w.cycle()
+        for _ in range(3):                       # 24 min: under the summary threshold
+            w.notification("resolved")
+            await w.cycle(after_minutes=4)
+            refire = w.notification("firing")
+            await w.cycle(after_minutes=4)
+            assert refire["dispatch_result"].startswith("suppressed:")
+        assert len(w.pages()) == 1
+
+    async def test_a_probe_recovery_run_does_not_reset_the_firing_run(self):
+        """A probe that writes its recovery at another severity (the container
+        health watch: firing warning, resolved info) keeps two runs. The info
+        run has no firing rows, but it never sees one either."""
+        w = _DedupWorld()
+
+        def row(status, severity):
+            return w.world.fire(alertname="container_unhealthy",
+                                fingerprint="container_health_watch:poindexter-speaches",
+                                severity=severity, status=status)
+
+        row("firing", "warning")
+        await w.cycle()
+        row("resolved", "info")
+        await w.cycle(after_minutes=10)
+        again = row("firing", "warning")
+        await w.cycle(after_minutes=10)
+        assert again["dispatch_result"].startswith("suppressed:")
+
+    async def test_an_unreadable_run_status_leaves_plain_dedup(self, caplog):
+        w = _DedupWorld()
+        real_fetchval = w.world.fetchval
+
+        async def fetchval(sql, *args):
+            if sql == ad._RUN_HAS_FIRED_SQL:
+                raise RuntimeError("alert_events unavailable")
+            return await real_fetchval(sql, *args)
+
+        w.world.fetchval = fetchval
+        w.notification("firing")
+        await w.cycle()
+        w.notification("resolved")
+        await w.cycle(after_minutes=150)
+        back = w.notification("firing")
+        import logging
+        with caplog.at_level(logging.WARNING, logger="brain.alert_dispatcher"):
+            await w.cycle(after_minutes=20)
+        assert back["dispatch_result"].startswith("suppressed:")
+        assert any("run-status lookup failed" in r.getMessage() for r in caplog.records)
+
+    async def test_no_producer_fingerprint_means_no_lookup(self):
+        pool = AsyncMock()
+        fired = await ad._run_has_fired(
+            pool, fingerprint="hash", alertname="X", stored_fingerprint="",
+            severity="warning", run_started_at=datetime.now(timezone.utc),
+        )
+        assert fired is True
+        pool.fetchval.assert_not_called()

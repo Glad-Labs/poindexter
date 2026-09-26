@@ -64,6 +64,10 @@ named nobody (it can only see one container, and the console labels it
 reported, as `unknown` with its backend pid — "held by someone who won't say
 who" is a different fact from "free", and collapsing the two was the bug.
 
+Admission's ETA gate kept the same process-local view after the console
+moved to Postgres (stack#3974). It reads the Postgres holders too now; see
+[Which holder admission weighs](#which-holder-admission-weighs).
+
 ## Queue admission (P1 — opt-in per caller)
 
 `gpu.lock()` accepts two contract kwargs:
@@ -81,11 +85,74 @@ async with gpu.lock("ollama", model=..., phase=...,
   VRAM fit on the pipeline GPU. A hopeless request raises `GpuBusyError`
   **immediately** — an honest skip instead of a doomed wait — and emits an
   info `gpu_admission_rejected` finding (dedup-keyed
-  `owner:phase:reason`). The budget also caps the actual lock wait.
+  `owner:phase:reason`). The budget also caps the actual lock wait. The
+  holder can be in any container; see
+  [Which holder admission weighs](#which-holder-admission-weighs). Only an
+  `ollama` owner's model is sized for the fit check: a render owner's label
+  (an image model, an audio engine) has no Ollama arch to read, so its fit
+  gate is skipped without asking Ollama.
 - `priority` — in-process wake order: `pipeline` > `operator` >
   `background`, FIFO within a class; a parked waiter is promoted one class
   per `gpu_sched_aging_seconds` waited, so background work can be delayed
   but never starved.
+
+### Which holder admission weighs
+
+The ETA gate needs a holder to estimate against, and the pipeline's GPU work
+is split across containers. Content flows run in `poindexter-prefect-worker`.
+Media renders (`video/media_render`, p90 ≈ 2530 s on prod) run in
+`poindexter-worker`. Until 2026-09-25 admission read only its own process
+(`_current_owner`), so a budgeted caller in prefect-worker saw no holder
+behind a render in the other container. It was granted, spent its whole
+budget at the pg-advisory step, and ended in `GpuLockTimeoutError` plus a
+warn `gpu_lock_timeout` finding instead of an up-front `GpuBusyError`.
+
+The holder is now resolved in this order:
+
+1. **This process's own session**, when it holds a card the caller is about
+   to take (the caller's `resolve_lock_keys`). This costs nothing beyond the
+   stats read admission always did.
+2. **Otherwise, Postgres.** `list_pg_holders()` lists every session holding
+   the base key. `pg_holder_blocks` keeps only the sessions that would
+   actually block this caller, using the per-key lock modes the query
+   returns (`exclusive_keys`):
+
+   | Caller                                                    | Blocked by                                                                                                  |
+   | --------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
+   | unscoped (`[7777777777]`, takes the base key exclusively) | any holder of the base key, in either mode                                                                  |
+   | scoped (base key shared + its device keys exclusive)      | a holder of the base key in exclusive mode (an unscoped process), or a holder of one of its own device keys |
+
+   So a GPU-1 judge is never refused because of a GPU-0 render: the render
+   holds the base key shared and only GPU 0's device key. A scoped _waiter_
+   holds the base key shared while it queues for its device key, so it shows
+   up in `list_pg_holders`, but it is not mistaken for the holder. The caller
+   has to outlast every blocker, so admission weighs the one with the longest
+   estimated remaining time (`p90 − held_for_s`). All their stats come back in
+   one `read_stats_many` query.
+
+**Cost.** One `pg_locks` query, plus one stats query when something blocks.
+It runs on the budgeted path only (`max_wait_s` set and `gpu_sched_enabled`
+on), and only when no in-process holder answered.
+
+**Fail-open, with one deliberate difference from the in-process path.** A
+failed or empty lookup means no holder: the ETA gate is skipped and the caller
+waits at the lock, bounded by its budget, as before. A cross-process blocker
+with **no `gpu_lease_stats` profile** is also treated as no holder, rather
+than given `gpu_sched_eta_fallback_seconds`. In this process a holder is
+always a scheduler session, so "no stats" just means a phase too new to have
+a p90. In Postgres it can be anything that takes the key. The brain's probes
+(`brain_probe/content_gen`, `brain_probe/ollama_embedding`) hold it for
+seconds and are never profiled, and the 120 s fallback would refuse a 45 s QA
+rail behind a five-second probe. Untagged sessions (no `poindexter-gpu:` tag)
+are skipped the same way.
+
+The `gpu_admission_rejected` finding names the holder it weighed. `extra`
+carries `holder_owner`, `holder_phase`, `holder_source` (`in_process` or
+`postgres`) and `holder_elapsed_s`, and the body reads e.g.
+`behind video/media_render (another process, held 300s)`. To see it working
+in prod, look for rejects with `extra->>'holder_source' = 'postgres'` during a
+media render. `gpu_lock_timeout` rows with `timeout_s` 45 or 120 from
+prefect-worker callers should fall as they appear.
 
 Fit math: `estimate ≤ free − headroom` grants; adding the per-card
 eviction credit (`nvidia_gpu_process_memory_mib` — the resident Ollama
@@ -107,11 +174,11 @@ caller. Migration is P2 — one group per PR, sized off the soak numbers.
 
 ### P2 caller migration
 
-| Group               | Callers                                                                                                           | Budget key (default)                         | What a refusal costs                                                                                |
-| ------------------- | ----------------------------------------------------------------------------------------------------------------- | -------------------------------------------- | --------------------------------------------------------------------------------------------------- |
-| 1 — QA rails        | `ragas_eval`, `deepeval_rails`                                                                                    | `gpu_sched_qa_rail_max_wait_s` (45s)         | Sentinel scores + a `qa_rail_gpu_busy_skip` finding. Never blocks publish, never fabricates a pass. |
-| 2 — media stages    | `generate_media_scripts`, `generate_video_shot_list`, `review_video_shot_list`                                    | `gpu_sched_media_max_wait_s` (120s)          | The post ships without that artefact + a `media_gpu_busy_skip` finding.                             |
-| 3 — operator images | `services/image_service.py` (`poindexter tasks regen-image` / `add-image`, `POST /api/tasks/{id}/generate-image`) | `gpu_sched_operator_image_max_wait_s` (150s) | **Nothing is skipped** — a human gets an immediate 503 naming the holder ETA, and retries.          |
+| Group               | Callers                                                                                                                                                    | Budget key (default)                         | What a refusal costs                                                                                |
+| ------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------- | --------------------------------------------------------------------------------------------------- |
+| 1 — QA rails        | `ragas_eval`, `deepeval_rails`                                                                                                                             | `gpu_sched_qa_rail_max_wait_s` (45s)         | Sentinel scores + a `qa_rail_gpu_busy_skip` finding. Never blocks publish, never fabricates a pass. |
+| 2 — media stages    | `generate_media_scripts` (its LLM calls, and its two Stable Audio renders under `gpu.lock("video")`), `generate_video_shot_list`, `review_video_shot_list` | `gpu_sched_media_max_wait_s` (120s)          | The post ships without that artefact + a `media_gpu_busy_skip` finding.                             |
+| 3 — operator images | `services/image_service.py` (`poindexter tasks regen-image` / `add-image`, `POST /api/tasks/{id}/generate-image`)                                          | `gpu_sched_operator_image_max_wait_s` (150s) | **Nothing is skipped** — a human gets an immediate 503 naming the holder ETA, and retries.          |
 
 Group 3 is the odd one out and worth understanding before touching it.
 Groups 1-2 are fail-soft callers whose work is genuinely optional, so a
@@ -148,18 +215,85 @@ Pre-existing lock tunables (`gpu_lock_acquire_timeout_seconds`,
 `gpu_lock_release_timeout_seconds`, `gpu_serialize_llm_dispatch`, the
 gaming-detection knobs) are unchanged.
 
+## Per-task GPU economics (`gpu_task_sessions`)
+
+Every `gpu.lock(...)` that carries a `task_id` writes one `gpu_task_sessions`
+row when it releases: phase, model, hold duration, and what the hold cost on
+the GPU. The write is best-effort. Both locks are already released when it
+runs, and a failure emits the info `gpu_task_session_write_failed` finding
+instead of reaching the caller.
+
+**Which cards.** `resolve_session_devices(owner, model)` follows the same
+claim the lock follows, so a session is costed on the cards it held:
+
+| Device scoping                           | Session                                     | Cards sampled                                               |
+| ---------------------------------------- | ------------------------------------------- | ----------------------------------------------------------- |
+| off, or `gpu_lock_scopes` will not parse | any                                         | `pipeline_gpu_index` (the pre-scoping behaviour)            |
+| on                                       | role found in `gpu_lock_scopes`             | that role's cards (the qwen3-vl judge → `qa_judge` → GPU 1) |
+| on                                       | unknown owner, or role missing from the map | every card in the map, which is what the lock takes         |
+| on                                       | role mapped to `[]`                         | none: the row carries no GPU figures                        |
+
+**What the row records.**
+
+| Column                                         | Source                                                                                                                                                     |
+| ---------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `gpu_model`                                    | the exporter's `nvidia_gpu_info{gpu,uuid,name}` name label (nvidia-smi's product name); two cards read `NVIDIA GeForce RTX 5090 + NVIDIA GeForce RTX 3090` |
+| `avg_power_watts`                              | `avg_over_time(nvidia_gpu_power_draw_watts[<hold>s])` per card, summed across cards                                                                        |
+| `peak_power_watts`                             | `max_over_time(...)` per card, summed (exact for one card; an upper bound across several, since cards need not peak together)                              |
+| `avg_utilization_pct`                          | `avg_over_time(nvidia_gpu_utilization_percent[<hold>s])`, mean across cards                                                                                |
+| `kwh_consumed`                                 | average power × hold                                                                                                                                       |
+| `electricity_rate_kwh`, `electricity_cost_usd` | `app_settings.electricity_rate_kwh`, which `UpdateUtilityRatesJob` keeps current and the cost ledger reads, × kWh                                          |
+
+A hold shorter than the 30 s scrape interval can contain no sample, so each
+query falls back to the latest sample (PromQL `or`). That is the value the old
+release-time read returned. A card with no reading leaves its figure NULL
+rather than a partial sum, and an exporter image that predates
+`nvidia_gpu_info` leaves `gpu_model` NULL with one WARNING per process. These
+are card figures only. For whole-box energy, use the Shelly wall meter on the
+Hardware & Power board.
+
+**Rows written before 2026-09-25 are not comparable.** They carry the literal
+`RTX 5090` for every session, GPU 0's draw read once at release, and a price
+of `0.12` (the code default for `electricity_rate_kwh_usd`, a key nothing
+seeds). Measured on the operator box that day, the release-time read was off
+by up to ~9×: a 51-minute render averaged 307.7 W and was recorded at 36.8 W,
+and 34 qwen3-vl `caption_image` sessions that ran on the RTX 3090 were
+recorded as 5090 work. New rows name the card by its full nvidia-smi name, so
+the old literal separates the two populations:
+
+```sql
+SELECT phase, gpu_model, count(*),
+       round(sum(kwh_consumed), 3)         AS kwh,
+       round(sum(electricity_cost_usd), 4) AS usd
+  FROM gpu_task_sessions
+ WHERE started_at > now() - interval '7 days'
+   AND gpu_model IS DISTINCT FROM 'RTX 5090'
+ GROUP BY 1, 2
+ ORDER BY kwh DESC NULLS LAST;
+```
+
 ## Per-process VRAM metric
 
 The eviction credit needs `nvidia_gpu_process_memory_mib{gpu,pid,process}`
 from the nvidia-smi exporter (`scripts/nvidia-smi-exporter.py`, container
-`poindexter-gpu-exporter`). After merging an exporter change, rebuild it:
+`poindexter-gpu-exporter`), and the economics row above needs its
+`nvidia_gpu_info` series. The exporter is baked into its image. When
+`scripts/nvidia-smi-exporter.py` or `scripts/Dockerfile.gpu-exporter` changes,
+`deploy-checkout-sync` rebuilds and force-recreates it. To do it by hand, run
+from the deploy checkout (`start-stack.sh` supplies the bootstrap secrets the
+compose file needs):
 
 ```bash
-docker compose -f docker-compose.local.yml up -d --build gpu-exporter
+bash scripts/start-stack.sh build gpu-exporter
 ```
 
-Until the rebuilt exporter serves the metric, the credit reads 0.0 and
-admission simply never grants on eviction — conservative, not broken.
+```bash
+bash scripts/start-stack.sh up -d --no-deps --force-recreate gpu-exporter
+```
+
+`up -d` alone keeps the old container after a same-tag rebuild. Until the
+rebuilt exporter serves the metric, the credit reads 0.0 and admission simply
+never grants on eviction — conservative, not broken.
 
 ## Multi-instance Ollama and never-unload pins (poindexter#997)
 

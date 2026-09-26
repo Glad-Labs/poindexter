@@ -19,9 +19,10 @@ Lifecycle per cycle (mirrors brain/glitchtip_triage_probe.py):
 4. For each open PR:
    * Compute age = now - created_at in hours. Skip if age <
      ``pr_staleness_min_hours`` (default 24).
-   * Fetch ``GET /repos/{repo}/commits/{sha}/check-runs`` to confirm
-     CI is all-green. Skip if any check-run is non-success or still
-     in progress.
+   * Fetch ``GET /repos/{repo}/actions/runs?head_sha={sha}`` to confirm
+     CI is all-green: the latest run of every workflow completed as
+     success, skipped or neutral, and at least one succeeded. (Actions,
+     not check-runs: a fine-grained token has no Checks permission.)
    * If CI green AND age >= threshold AND not deduped (per-PR
      fingerprint inside the dedup window) → collect.
 5. If any collected → write ONE coalesced ``alert_events`` row at
@@ -47,6 +48,14 @@ Design parity with the rest of the brain:
   a ``probe.pr_staleness_failed`` audit row at severity=warning and
   return ``ok=False`` so the brain cycle's probe-failures count
   reflects reality.
+- Pages a broken probe ONCE per failure episode, not once per pass.
+  The episode lives in ``brain_knowledge`` so a brain restart does
+  not re-page; the operator hears again only when the failure changes,
+  when a replaced ``gh_token`` fails too, as a reminder every
+  ``pr_staleness_failure_repage_hours``, and once more on recovery.
+  See "Failure episodes" below for the incident that earned this; the
+  mechanism is shared with the branch-drift canary in
+  ``brain/failure_episode.py``.
 """
 
 from __future__ import annotations
@@ -63,8 +72,31 @@ try:  # pragma: no cover — only fails when the dep is uninstalled
 except ImportError:  # pragma: no cover
     httpx = None  # type: ignore[assignment]
 
+from poindexter.brain import failure_episode
+from poindexter.brain.failure_episode import (
+    PAGE_CHANGED,
+    PAGE_NEW,
+    PAGE_REMINDER,
+    PAGE_TOKEN_REPLACED,
+    PAGE_UNDELIVERED,
+)
+from poindexter.brain.github_errors import TOKEN_FIX as _TOKEN_FIX
+from poindexter.brain.github_errors import GitHubAPIError
+from poindexter.brain.github_errors import github_message as _github_message
 from poindexter.brain.operator_notifier import notify_operator
 from poindexter.brain.secret_reader import read_app_setting as _shared_read_app_setting
+
+# Re-exported: the page reasons appear in this probe's summaries and tests.
+__all__ = [
+    "PAGE_CHANGED",
+    "PAGE_NEW",
+    "PAGE_REMINDER",
+    "PAGE_TOKEN_REPLACED",
+    "PAGE_UNDELIVERED",
+    "GitHubAPIError",
+    "PRStalenessProbe",
+    "run_pr_staleness_probe",
+]
 
 logger = logging.getLogger("brain.pr_staleness_probe")
 
@@ -81,6 +113,7 @@ MIN_HOURS_KEY = "pr_staleness_min_hours"
 DEDUP_HOURS_KEY = "pr_staleness_dedup_hours"
 REPO_KEY = "pr_staleness_repo"
 MAX_PRS_PER_ALERT_KEY = "pr_staleness_max_prs_per_alert"
+FAILURE_REPAGE_HOURS_KEY = "pr_staleness_failure_repage_hours"
 
 # Token reuse — same secret the dev_diary topic source already populates.
 TOKEN_SETTING_KEY = "gh_token"
@@ -91,6 +124,7 @@ DEFAULT_MIN_HOURS = 24
 DEFAULT_DEDUP_HOURS = 12
 DEFAULT_REPO = "Glad-Labs/poindexter"
 DEFAULT_MAX_PRS_PER_ALERT = 5
+DEFAULT_FAILURE_REPAGE_HOURS = 24
 
 # Brain default cycle is ~5 min; the registry-driven probe path runs
 # every cycle and the inner cadence gate decides whether to do real work.
@@ -103,7 +137,7 @@ HTTP_READ_TIMEOUT_S = 15.0
 
 # Hard cap on PRs scanned per cycle. The ?per_page=50 call covers any
 # realistic open-PR backlog; without a cap a misconfigured repo with
-# thousands of stale PRs would fan out into thousands of check-runs
+# thousands of stale PRs would fan out into thousands of Actions-runs
 # requests.
 MAX_PRS_PER_CYCLE = 50
 
@@ -122,13 +156,18 @@ MAX_DETAIL_BODY_CHARS = 1800
 # ---------------------------------------------------------------------------
 
 _state: dict[str, Any] = {
-    "last_real_pass_at": None,  # datetime — last "do work" cycle
+    "last_real_pass_at": None,  # datetime — last "do work" cycle, failed or not
+    # Operator-facing text of the last failed pass, None once a pass succeeds.
+    # Lets the cycles skipped by the cadence gate keep reporting ok=False
+    # while the probe is broken, instead of reading as healthy 11 cycles in 12.
+    "failing_detail": None,
 }
 
 
 def _reset_state() -> None:
     """Test hook — clear the cadence-gate memory."""
     _state["last_real_pass_at"] = None
+    _state["failing_detail"] = None
 
 
 # ---------------------------------------------------------------------------
@@ -197,6 +236,11 @@ async def _read_config(pool: Any) -> dict[str, Any]:
     )
     if max_prs <= 0:
         max_prs = DEFAULT_MAX_PRS_PER_ALERT
+    # 0 is meaningful here: page once per episode and never remind.
+    failure_repage_hours = max(0, _coerce_int(
+        await _read_setting(pool, FAILURE_REPAGE_HOURS_KEY, DEFAULT_FAILURE_REPAGE_HOURS),
+        DEFAULT_FAILURE_REPAGE_HOURS,
+    ))
 
     return {
         "enabled": enabled,
@@ -205,6 +249,7 @@ async def _read_config(pool: Any) -> dict[str, Any]:
         "dedup_hours": dedup_hours,
         "repo": repo,
         "max_prs": max_prs,
+        "failure_repage_hours": failure_repage_hours,
     }
 
 
@@ -284,6 +329,44 @@ async def _record_pr_dedup(
             "[PR_STALENESS] alert_dedup_state upsert failed for %s: %s",
             fingerprint, exc,
         )
+
+
+# ---------------------------------------------------------------------------
+# Failure episodes — page a broken probe once, not every pass.
+#
+# 2026-09-23 23:13 UTC the gh_token was replaced with one that cannot see the
+# private repo, and from 23:37 every pass failed with the same 404. The
+# failure path neither advanced the hourly cadence gate nor remembered that it
+# had paged, so the probe retried every ~5-min brain cycle and called
+# notify_operator each time: 286 pages on 2026-09-24, 52 of them delivered to
+# Discord. The only brake was the notifier's in-memory 30-min
+# ``operator_page_cooldown_minutes``, and every brain restart reset even that.
+# ``pr_staleness_dedup_hours`` never applied: it dedups stale-PR alerts, not
+# the probe's own failure.
+#
+# The brain cannot fix a bad token — only the operator can — so the failure
+# opens an EPISODE, persisted in brain_knowledge (restart-safe), and pages
+# when it opens, when the failure changes, when a replaced gh_token fails
+# too, when the last page reached no channel, and every
+# ``pr_staleness_failure_repage_hours`` as a reminder (0 = never). Every
+# failure of this probe is LOUD — it has always paged on GitHub errors — so
+# a 5xx pages too, grouped so that 502/503 flapping is one failure. The
+# mechanism is ``brain/failure_episode.py``, shared with the branch-drift
+# canary. Every other failing pass is still recorded — audit_log row,
+# WARNING log, ok=False — it just does not page. The first successful pass
+# after a paged episode sends one recovery note and closes the episode.
+# ---------------------------------------------------------------------------
+
+FAILURE_STATE_ENTITY = "pr_staleness_probe"
+
+
+def _failure_key(repo: str) -> failure_episode.EpisodeKey:
+    """Where the open failure episode for ``repo`` lives in brain_knowledge."""
+    return failure_episode.EpisodeKey(
+        entity=FAILURE_STATE_ENTITY,
+        attribute=f"failure_episode:{repo}",
+        label="PR_STALENESS",
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -386,6 +469,77 @@ async def _emit_stale_alert(
 # ---------------------------------------------------------------------------
 
 
+def _describe_failure(exc: BaseException, *, repo: str, has_token: bool) -> tuple[str, str]:
+    """Map a failed round-trip to ``(signature, operator-facing detail)``.
+
+    ``signature`` is the failure's identity for episode dedup: the same
+    signature on the next pass is the same failure, not news. It groups by
+    what the operator would do about it — every 5xx is one "GitHub is
+    having a bad day" failure — so flapping between 502 and 503 stays quiet.
+    """
+    if not isinstance(exc, GitHubAPIError):
+        name = type(exc).__name__
+        # str() of an httpx timeout is the EMPTY string; name the class alone.
+        msg = str(exc).strip()
+        what = f"{name}: {msg[:200]}" if msg else name
+        return name, (
+            f"{what} — the GitHub round-trip for {repo} did not complete. "
+            f"Usually a network or GitHub blip; the probe retries on its "
+            f"next pass."
+        )
+
+    status = exc.status_code
+    said = _github_message(exc.body)
+    if exc.rate_limited:
+        return f"{exc.endpoint}:rate-limited", (
+            f"GitHub rate-limited the probe on /{exc.endpoint} (HTTP {status}: "
+            f"{said}). It retries on its next pass; if this persists, another "
+            f"gh_token consumer is spending the budget."
+        )
+    if status >= 500:
+        return f"{exc.endpoint}:5xx", (
+            f"GitHub /{exc.endpoint} for {repo} returned {status} — a GitHub-side "
+            f"error. The probe retries on its next pass."
+        )
+    if status == 401:
+        return f"{exc.endpoint}:401", (
+            f"GitHub rejected the gh_token (HTTP 401: {said}) — it is invalid, "
+            f"expired or revoked. Replace it with {_TOKEN_FIX}."
+        )
+    if exc.endpoint == "pulls" and status == 404:
+        if not has_token:
+            return "pulls:404-no-token", (
+                f"gh_token is not set, and GitHub answers 404 to an anonymous "
+                f"request for {repo} — the repo is private, or the name in "
+                f"app_settings.{REPO_KEY} is wrong. Set a token that can read "
+                f"its pull requests and Actions runs with {_TOKEN_FIX}."
+            )
+        return "pulls:404", (
+            f"The gh_token cannot see {repo}, check its scopes. GitHub answers "
+            f"404, not 403, for a private repo the token has no access to, so "
+            f"unless app_settings.{REPO_KEY} is misspelled, the token is the "
+            f"problem. It needs {repo} in its repository access with Pull "
+            f"requests (read) and Actions (read). Rotate it with {_TOKEN_FIX}."
+        )
+    if exc.endpoint == "pulls" and status == 403:
+        return "pulls:403", (
+            f"The gh_token may not list pull requests on {repo} (HTTP 403: "
+            f"{said}), check its scopes: it needs Pull requests (read) and "
+            f"Actions (read). Rotate it with {_TOKEN_FIX}."
+        )
+    if exc.endpoint == "actions/runs" and status in (403, 404):
+        return f"actions/runs:{status}", (
+            f"The gh_token can list pull requests on {repo} but cannot read its "
+            f"GitHub Actions runs (HTTP {status}: {said}), which is how this "
+            f"probe tells whether a PR's CI is green — grant it Actions (read), "
+            f"or rotate it with {_TOKEN_FIX}. Nothing is surfaced for any PR "
+            f"until it can."
+        )
+    return f"{exc.endpoint}:{status}", (
+        f"GitHub /{exc.endpoint} for {repo} returned HTTP {status}: {said}"
+    )
+
+
 async def _fetch_open_prs(
     client: httpx.AsyncClient,
     repo: str,
@@ -396,10 +550,7 @@ async def _fetch_open_prs(
         params={"state": "open", "per_page": MAX_PRS_PER_CYCLE},
     )
     if r.status_code != 200:
-        raise RuntimeError(
-            f"GitHub /pulls returned {r.status_code}: "
-            f"{(r.text or '')[:200]}"
-        )
+        raise GitHubAPIError.from_response("pulls", r)
     data = r.json()
     if not isinstance(data, list):
         raise RuntimeError(
@@ -408,49 +559,72 @@ async def _fetch_open_prs(
     return data
 
 
-async def _fetch_check_runs(
+async def _fetch_workflow_runs(
     client: httpx.AsyncClient,
     repo: str,
     sha: str,
 ) -> list[dict[str, Any]]:
-    """Return the check-run list for one commit SHA."""
+    """Return the GitHub Actions runs for one head commit SHA.
+
+    CI is read from Actions, not ``/commits/{sha}/check-runs``: a
+    fine-grained token has no Checks permission at all (it is GitHub-App
+    only), so check runs on a private repo are unreadable to the token
+    this probe is given. ``Actions (read)`` covers this endpoint.
+    """
     r = await client.get(
-        f"https://api.github.com/repos/{repo}/commits/{sha}/check-runs",
-        params={"per_page": 100},
+        f"https://api.github.com/repos/{repo}/actions/runs",
+        params={"head_sha": sha, "per_page": 100},
     )
     if r.status_code != 200:
-        raise RuntimeError(
-            f"GitHub /check-runs returned {r.status_code}: "
-            f"{(r.text or '')[:200]}"
-        )
+        raise GitHubAPIError.from_response("actions/runs", r, ref=sha)
     data = r.json()
     if not isinstance(data, dict):
         raise RuntimeError(
-            f"GitHub /check-runs returned non-dict payload: {type(data).__name__}"
+            f"GitHub /actions/runs returned non-dict payload: {type(data).__name__}"
         )
-    runs = data.get("check_runs")
+    runs = data.get("workflow_runs")
     if not isinstance(runs, list):
         return []
     return runs
 
 
-def _ci_all_green(check_runs: list[dict[str, Any]]) -> bool:
-    """Return True iff every check-run is completed AND conclusion=success.
+# A skipped workflow (every job's ``if:`` false) or a neutral one is not a
+# failure. Counting them as failures is what blinded this probe: every
+# glad-labs-stack PR carries skipped path-filtered jobs, so from August
+# 2026 no PR ever read as green (#4041 merged CLEAN with 14 successful and
+# 8 skipped check runs, and would have been "CI not green" here).
+_GREEN_CONCLUSIONS = frozenset({"success", "skipped", "neutral"})
 
-    Empty list also counts as "not green" — a PR with zero check-runs
-    isn't a confirmed pass and we'd rather under-alert than nag the
-    operator about an unreviewable PR.
+
+def _ci_all_green(workflow_runs: list[dict[str, Any]]) -> bool:
+    """True iff the head commit's latest run of every workflow finished green.
+
+    Judged per workflow on its most recent run, so a run cancelled by a
+    concurrency group and superseded by a successful one doesn't hold a PR
+    back. At least one run must have SUCCEEDED: a commit with no runs, or
+    only skipped ones, isn't a confirmed pass, and we'd rather under-alert
+    than nag the operator about an unreviewable PR.
     """
-    if not check_runs:
+    latest: dict[Any, dict[str, Any]] = {}
+    for run in workflow_runs:
+        key = run.get("workflow_id") or run.get("name")
+        stamp = (str(run.get("created_at") or ""), _coerce_int(run.get("id"), 0))
+        held = latest.get(key)
+        if held is None or stamp > (
+            str(held.get("created_at") or ""), _coerce_int(held.get("id"), 0),
+        ):
+            latest[key] = run
+    if not latest:
         return False
-    for run in check_runs:
-        status = (run.get("status") or "").strip().lower()
-        if status != "completed":
+    saw_success = False
+    for run in latest.values():
+        if (run.get("status") or "").strip().lower() != "completed":
             return False
         conclusion = (run.get("conclusion") or "").strip().lower()
-        if conclusion != "success":
+        if conclusion not in _GREEN_CONCLUSIONS:
             return False
-    return True
+        saw_success = saw_success or conclusion == "success"
+    return saw_success
 
 
 def _parse_iso8601_utc(raw: Any) -> datetime | None:
@@ -508,6 +682,32 @@ def _build_discord_body(
     return body
 
 
+def _build_failure_page(
+    *,
+    repo: str,
+    reason: str,
+    detail: str,
+    episode: dict[str, Any],
+    poll_interval_minutes: int,
+    repage_hours: int,
+) -> tuple[str, str]:
+    """Render ``(title, body)`` for a failure page."""
+    if reason == PAGE_REMINDER:
+        title = f"PR staleness probe still failing against {repo}"
+    else:
+        title = f"PR staleness probe failed against {repo}"
+    lines = [detail, ""]
+    lines += failure_episode.episode_lines(
+        episode,
+        reason=reason,
+        retry_minutes=poll_interval_minutes,
+        repage_hours=repage_hours,
+        repage_setting_key=FAILURE_REPAGE_HOURS_KEY,
+        credential_key=TOKEN_SETTING_KEY,
+    )
+    return title, "\n".join(lines)
+
+
 # ---------------------------------------------------------------------------
 # Top-level probe entry point
 # ---------------------------------------------------------------------------
@@ -515,6 +715,128 @@ def _build_discord_body(
 
 NotifyFn = Callable[..., Any]
 HttpClientFactory = Callable[..., Any]
+
+
+async def _handle_round_trip_failure(
+    pool: Any,
+    exc: BaseException,
+    *,
+    repo: str,
+    has_token: bool,
+    now_utc: datetime,
+    config: dict[str, Any],
+    notify_fn: NotifyFn,
+    pr_count_seen: int,
+) -> dict[str, Any]:
+    """Record a failed pass; page only when the episode says it is news."""
+    signature, detail = _describe_failure(exc, repo=repo, has_token=has_token)
+    # A traceback adds nothing to a status code GitHub sent us; keep it for
+    # the failures nobody anticipated.
+    logger.warning(
+        "[PR_STALENESS] GitHub round-trip failed (%s): %s", signature, detail,
+        exc_info=not isinstance(exc, GitHubAPIError),
+    )
+    _state["failing_detail"] = detail
+
+    repage_hours = int(config["failure_repage_hours"])
+    poll_interval_minutes = int(config["poll_interval_minutes"])
+    outcome = await failure_episode.record_failure(
+        pool,
+        _failure_key(repo),
+        signature=signature,
+        detail=detail,
+        now_utc=now_utc,
+        notify_fn=notify_fn,
+        render=lambda episode, reason: _build_failure_page(
+            repo=repo,
+            reason=reason,
+            detail=detail,
+            episode=episode,
+            poll_interval_minutes=poll_interval_minutes,
+            repage_hours=repage_hours,
+        ),
+        source="brain.pr_staleness_probe",
+        # Per-failure key so the notifier's own cooldown can never swallow a
+        # CHANGED failure behind the previous page.
+        dedup_prefix=f"pr_staleness_failed:{repo}",
+        repage_hours=repage_hours,
+        credential_key=TOKEN_SETTING_KEY,
+    )
+    episode = outcome.episode
+    await _emit_audit_event(
+        pool,
+        "probe.pr_staleness_failed",
+        detail,
+        extra={
+            "repo": repo,
+            "signature": signature,
+            "attempts": episode.get("attempts"),
+            "failing_since": episode.get("since"),
+            "page_reason": outcome.reason,
+            "paged": outcome.paged,
+        },
+        severity="warning",
+    )
+    return {
+        "ok": False,
+        "status": "github_error",
+        "stale_prs": 0,
+        "alert_emitted": False,
+        "pr_count_seen": pr_count_seen,
+        "detail": detail,
+        "failure_signature": signature,
+        "failed_attempts": episode.get("attempts"),
+        "failing_since": episode.get("since"),
+        "page_reason": outcome.reason,
+        "paged": outcome.paged,
+    }
+
+
+async def _close_failure_episode(
+    pool: Any,
+    *,
+    repo: str,
+    notify_fn: NotifyFn,
+) -> bool:
+    """End an open failure episode after a clean pass; True if one was open.
+
+    Sends one recovery note — only when the episode reached the operator;
+    an episode nobody was told about has nothing to take back.
+    """
+    episode = await failure_episode.close_episode(pool, _failure_key(repo))
+    if not episode:
+        return False
+
+    note = (
+        f"GitHub answered for {repo} again "
+        f"{failure_episode.recovery_summary(episode)}. Stale-PR checks resume "
+        f"on the normal cadence."
+    )
+    logger.info("[PR_STALENESS] recovered — %s", note)
+    await _emit_audit_event(
+        pool,
+        "probe.pr_staleness_recovered",
+        note,
+        extra={
+            "repo": repo,
+            "signature": episode.get("signature") or "unknown",
+            "attempts": episode.get("attempts"),
+            "failing_since": episode.get("since"),
+            "was_paged": bool(episode.get("paged_at")),
+        },
+    )
+    if episode.get("paged_at"):
+        failure_episode.send_page(
+            notify_fn,
+            label="PR_STALENESS",
+            title=f"PR staleness probe recovered against {repo}",
+            detail=note,
+            source="brain.pr_staleness_probe",
+            severity="info",
+            dedup_key=f"pr_staleness_recovered:{repo}",
+            if_undelivered="the operator still believes the probe is failing",
+        )
+    return True
 
 
 async def run_pr_staleness_probe(
@@ -532,8 +854,9 @@ async def run_pr_staleness_probe(
             Tests inject a fixed clock so dedup math is deterministic.
         notify_fn: operator notifier callable. Defaults to
             ``brain.operator_notifier.notify_operator``. Used ONLY for
-            loud-failure paths (GitHub auth misconfig). The success
-            path writes a Discord-only ``alert_events`` row.
+            the probe's own health — a failure page per episode (see
+            "Failure episodes") and the recovery note that ends one.
+            Stale PRs go out as a Discord-only ``alert_events`` row.
         http_client_factory: zero-arg callable returning an
             ``httpx.AsyncClient`` context manager — supplied by tests so
             they can inject a mock client without monkeypatching httpx.
@@ -567,14 +890,18 @@ async def run_pr_staleness_probe(
     if isinstance(last_pass, datetime):
         elapsed = (now_utc - last_pass).total_seconds()
         if elapsed < poll_interval_minutes * 60:
+            # A skipped cycle inherits the last real pass's verdict, so the
+            # brain heartbeat keeps showing a broken probe as broken.
+            failing = _state.get("failing_detail")
+            detail = f"Within poll interval ({poll_interval_minutes} min) — skipped."
+            if failing:
+                detail += f" Last attempt failed: {failing}"
             return {
-                "ok": True,
+                "ok": failing is None,
                 "status": "skipped_interval",
                 "stale_prs": 0,
                 "alert_emitted": False,
-                "detail": (
-                    f"Within poll interval ({poll_interval_minutes} min) — skipped."
-                ),
+                "detail": detail,
             }
 
     if httpx is None:  # pragma: no cover — only when dep is uninstalled
@@ -591,6 +918,13 @@ async def run_pr_staleness_probe(
             "alert_emitted": False,
             "detail": "httpx not installed in brain image",
         }
+
+    # Every real attempt advances the cadence gate, failed ones included, so
+    # a persistent failure is retried once per poll interval rather than
+    # every ~5-min brain cycle (branch_drift_probe does the same). Until
+    # 2026-09-25 only a clean pass advanced it, which is how one bad token
+    # became 286 attempts — and 286 pages — in a day.
+    _state["last_real_pass_at"] = now_utc
 
     # ---- GitHub round-trip ----------------------------------------------
     token = await _read_token(pool)
@@ -641,7 +975,7 @@ async def run_pr_staleness_probe(
                     skipped_ci_not_green += 1
                     continue
 
-                runs = await _fetch_check_runs(client, repo, str(sha))
+                runs = await _fetch_workflow_runs(client, repo, str(sha))
                 if not _ci_all_green(runs):
                     skipped_ci_not_green += 1
                     continue
@@ -672,54 +1006,22 @@ async def run_pr_staleness_probe(
                     "fingerprint": fingerprint,
                 })
     except Exception as exc:  # noqa: BLE001 — fail loud per feedback_no_silent_defaults
-        detail = f"{type(exc).__name__}: {str(exc)[:300]}"
-        logger.warning("[PR_STALENESS] GitHub round-trip failed: %s", detail, exc_info=True)
-        await _emit_audit_event(
+        return await _handle_round_trip_failure(
             pool,
-            "probe.pr_staleness_failed",
-            detail,
-            extra={"repo": repo},
-            severity="warning",
+            exc,
+            repo=repo,
+            has_token=bool(token),
+            now_utc=now_utc,
+            config=config,
+            notify_fn=notify_fn,
+            pr_count_seen=pr_count_seen,
         )
-        # Loud-failure operator nudge — surfaces the misconfig once even
-        # if the dispatcher's per-fingerprint dedup later collapses repeats.
-        try:
-            notify_fn(
-                title=f"PR staleness probe failed against {repo}",
-                detail=(
-                    f"{detail}\n\n"
-                    f"Fix: confirm app_settings.gh_token is set and has "
-                    f"`repo` read scope, or unset "
-                    f"app_settings.{ENABLED_KEY} until the API is reachable."
-                ),
-                source="brain.pr_staleness_probe",
-                severity="warning",
-            )
-        except Exception as notify_exc:  # noqa: BLE001
-            # The probe failure itself is already logged above; what would be
-            # lost here is that the operator's PAGE never went out. This
-            # system is run from a phone via Telegram/Discord, so a dead
-            # notifier reads as "no stale PRs" — silence looks like health.
-            logger.warning(
-                "[PR_STALENESS] probe-failure notification could not be "
-                "delivered (%s: %s) — the operator was NOT paged about the "
-                "GitHub error above",
-                type(notify_exc).__name__, notify_exc,
-            )
-        return {
-            "ok": False,
-            "status": "github_error",
-            "stale_prs": 0,
-            "alert_emitted": False,
-            "pr_count_seen": pr_count_seen,
-            "detail": detail,
-        }
 
-    # Mark the cadence gate now that the round-trip completed cleanly.
-    _state["last_real_pass_at"] = now_utc
+    _state["failing_detail"] = None
+    await _close_failure_episode(pool, repo=repo, notify_fn=notify_fn)
 
     if not stale_prs:
-        summary = {
+        summary: dict[str, Any] = {
             "ok": True,
             "status": "no_stale_prs",
             "stale_prs": 0,
@@ -835,6 +1137,10 @@ class PRStalenessProbe:
                     "skipped_too_young",
                     "skipped_ci_not_green",
                     "skipped_deduped",
+                    "failure_signature",
+                    "failed_attempts",
+                    "page_reason",
+                    "paged",
                 )
                 if k in summary
             },

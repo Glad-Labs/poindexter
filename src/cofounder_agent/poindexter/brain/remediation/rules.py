@@ -82,11 +82,20 @@ async def load_firefighter_config(pool: Any) -> dict[str, Any]:
     allowlist_raw = await _read_str(pool, "ops_firefighter_action_allowlist", "")
     allowlist = [p.strip() for p in allowlist_raw.split(",") if p.strip()]
     longtail_raw = await _read_str(pool, "ops_firefighter_llm_longtail_enabled", "true")
+    # Fallback "true": a DB without the row (the worker seeds it on boot, the
+    # brain can boot first) must observe, not act.
+    dry_run_raw = await _read_str(pool, "ops_firefighter_llm_dry_run", "true")
     return {
         "enabled": enabled_raw.strip().lower() in _TRUTHY,
         "max_attempts_per_window": await _read_int(pool, "ops_firefighter_max_attempts_per_window", 3),
         "window_minutes": await _read_int(pool, "ops_firefighter_window_minutes", 60),
         "verify_after_seconds": await _read_int(pool, "ops_firefighter_verify_after_seconds", 120),
+        # The same grace for an alert that Alertmanager (or Grafana) delivered:
+        # its resolved notification can't arrive before the next group_interval
+        # tick. See engine.verify_signal_for.
+        "alertmanager_verify_after_seconds": await _read_int(
+            pool, "ops_firefighter_alertmanager_verify_after_seconds", 600
+        ),
         "max_actions_per_hour": await _read_int(pool, "ops_firefighter_max_actions_per_hour", 10),
         "action_allowlist": allowlist,
         # --- Plan B: LLM long-tail selector gates ---
@@ -106,6 +115,8 @@ async def load_firefighter_config(pool: Any) -> dict[str, Any]:
         "llm_exclude_regex": await _read_str(
             pool, "ops_firefighter_llm_exclude_regex", _DEFAULT_LLM_EXCLUDE_REGEX
         ),
+        "llm_dry_run": dry_run_raw.strip().lower() in _TRUTHY,
+        "llm_verify_intervals": await _read_float(pool, "ops_firefighter_llm_verify_intervals", 2.0),
     }
 
 

@@ -69,14 +69,56 @@ requires a second endpoint.
   "passing open" rather than as an error. Set
   `gpu_pinned_endpoint_skips_lock=false` if your second instance shares one
   physical GPU with the first — two servers on one card genuinely do contend.
+- **A routed model runs at one context size.** An instance that holds one
+  model (`OLLAMA_MAX_LOADED_MODELS=1`, `KEEP_ALIVE=-1`) holds it at one
+  `num_ctx`. Ollama reloads a resident model whenever a request asks for a
+  different one, and for a ~20 GB vision judge that is a 10-40 s cold load in
+  the middle of a QA rail. So every dispatch routed through this map runs at
+  `pinned_llm_endpoint_num_ctx` (default 16384). That overrides the caller's
+  `num_ctx` and every per-phase `*_num_ctx` key, including
+  `qa_ragas_judge_num_ctx` and `qa_deepeval_judge_num_ctx`, which only size a
+  judge that is _not_ pinned. The first time an override changes a size, a
+  warning names the phase. `WarmPinnedLlmEndpointsJob` warms at the same size,
+  and the brain's Ollama RAM-recycle re-pins at it. Anything outside Poindexter
+  that sends no `num_ctx` gets the instance's `OLLAMA_CONTEXT_LENGTH`, so set
+  that to the same value in the wrapper (the recipe below does). If the warm
+  job finds the model resident at any other size it raises
+  `pinned_endpoint_context_mismatch` and leaves the model loaded, because
+  re-warming would fight the other caller. Set the key to `0` to go back to
+  per-phase sizes. Before this rule the reference judge logged 48 loads in one
+  day (2026-09-24), alternating 16384 / 32768 / 8192.
+- **A routed model's cold load skips the render-GPU reclaim, but only when its
+  card is declared.** Before a local model of at least `coldload_reclaim_min_gb`
+  (default 8) cold-loads, the cold-load guard clears idle media sidecars
+  (ComfyUI, image-gen, wan, chatterbox, stable-audio, RIFE) off the render GPU,
+  so the load cannot run out of memory beside them. A model whose instance sits
+  on another card gains nothing from that, so the guard stands down for it.
+  Being routed is not enough, though: the placement has to be declared. Three
+  settings together make that declaration:
+  - `ollama_vision_base_url` must name the instance, which gives it the
+    `qa_judge` role.
+  - `gpu_lock_per_device_enabled` must be `true`.
+  - `gpu_lock_scopes` must put `qa_judge` on cards that share nothing with
+    `render` or `pipeline_gpu_index`.
+
+  With any of those missing, the guard assumes the render GPU and runs the
+  ladder.
+  Compare the lock rule above, where the override alone is enough. The
+  difference is deliberate. Skipping the lock wrongly costs visible contention.
+  Skipping the reclaim wrongly causes the render-GPU out-of-memory crash the
+  guard exists to prevent (2026-08-25). When the guard stands down, its
+  `[COLDLOAD_GUARD]` line names both cards and ends in `skipping it`. Before
+  2026-09-25 it had no such rule, and every cold load of the reference judge
+  ran the ladder in the middle of renders.
 
 ## Recipe: a second Ollama pinned to a specific GPU
 
 Ollama has no per-model GPU affinity — one instance schedules across
 every GPU it can see. Hard placement means a second instance that can
-only see the target GPU. On Windows (`scripts/ollama-vision-gpu1.ps1`
-is the reference implementation, registered as a scheduled task by
-`scripts/background-services.ps1`):
+only see the target GPU. On Linux the reference implementation is
+`scripts/linux/ollama-vision.sh`, run as the `ollama-vision.service`
+systemd unit. On Windows it was `scripts/ollama-vision-gpu1.ps1`,
+registered as a scheduled task by `scripts/background-services.ps1`:
 
 ```powershell
 # Resolve the target GPU's UUID (index from `nvidia-smi -L`)
@@ -88,13 +130,16 @@ $env:OLLAMA_VULKAN = "false"           # REQUIRED — see gotchas
 $env:OLLAMA_HOST = "127.0.0.1:11435"
 $env:OLLAMA_KEEP_ALIVE = "-1"          # keep the routed model warm forever
 $env:OLLAMA_MAX_LOADED_MODELS = "1"
+$env:OLLAMA_CONTEXT_LENGTH = "16384"   # = pinned_llm_endpoint_num_ctx
 & "$env:LOCALAPPDATA\Programs\Ollama\ollama.exe" serve
 ```
 
-Then set the override map to point the model at `:11435` and warm it once
-(`curl :11435/api/generate` with a one-word prompt). With
-`OLLAMA_KEEP_ALIVE=-1` it stays resident; the primary instance cannot
-evict it because it's a separate server process.
+Then set the override map to point the model at `:11435`.
+`WarmPinnedLlmEndpointsJob` loads it within five minutes. To warm it by hand,
+send `options.num_ctx` equal to `pinned_llm_endpoint_num_ctx`, or the first
+real call reloads it at that size. With `OLLAMA_KEEP_ALIVE=-1` it stays
+resident; the primary instance cannot evict it because it's a separate server
+process.
 
 ### Gotchas (each of these cost us a debugging round)
 
@@ -133,6 +178,17 @@ evict it because it's a separate server process.
    refusals to `:11435` with sub-10ms latency (an instant refusal, not a
    slow/contended timeout), check `tasklist | grep ollama` for a missing
    second process before assuming GPU contention.
+7. **Every context-size change is a full reload.** A pinned judge that
+   answers slowly with a tiny decode time is usually reloading, not slow:
+   look for a huge `cost_logs.duration_ms` beside a small
+   `decode_duration_ms`. The serve log records every load with its size.
+   Count them by size (Linux, systemd unit):
+   `journalctl -u ollama-vision.service --since today | grep -o 'starting llama-server.* -c [0-9]*' | grep -o ' -c [0-9]*$' | sort | uniq -c`.
+   A healthy instance shows one size, loaded once per restart or RAM
+   recycle. Two sizes mean a caller is bypassing the dispatcher. Map the
+   loads to callers with the `[GIN]` lines that complete right after each
+   `starting llama-server` line: their client IP names the container, and
+   `::1` is a process on the host.
 
 ## Verifying a routed model end-to-end
 
@@ -143,3 +199,15 @@ evict it because it's a separate server process.
    (`ollama ps` against the default base stays clean).
 3. If you pinned it to a GPU, watch that GPU's utilization spike during
    the call.
+4. Confirm it stays at one context: `curl <override-base>/api/ps` shows
+   `context_length` equal to `pinned_llm_endpoint_num_ctx`, and the serve
+   log's load count (gotcha 7) does not grow between recycles.
+5. If you declared its card (see the cold-load bullet above), unload it with
+   `curl <override-base>/api/generate -d '{"model":"<name>","keep_alive":0}'`
+   and dispatch it again. The calling process's log (worker or
+   prefect-worker) should show the guard's `skipping it` line with no
+   `[GPU] … unloaded` lines after it, and there should be no new
+   `service_restart_requests` rows. The media sidecars' own logs should show
+   no `POST /unload` in that window. A big cold model on the default instance
+   still runs the ladder, and its `[COLDLOAD_GUARD]` line says why
+   (`loads on GPU 0, overlapping the render GPU 0`).

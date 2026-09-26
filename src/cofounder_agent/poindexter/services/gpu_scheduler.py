@@ -3,7 +3,8 @@ GPU Scheduler — serializes access to the shared GPU across the stack's own
 model consumers (Ollama LLM inference, image-gen image gen, wan video render), and
 *optionally* yields to external (non-stack) GPU workloads when sharing the box.
 
-With a single GPU (RTX 5090, 32GB), only one large workload can run at a time.
+A card runs one large workload at a time. The operator box has two (an RTX
+5090 and an RTX 3090), and "Device scoping" below keys the lock per card.
 This module provides an async lock so that:
   - Ollama LLM inference, image-gen image generation, and video render don't fight
     for VRAM
@@ -61,6 +62,7 @@ Usage:
 
 import asyncio
 import itertools
+import math
 import time
 import uuid
 from collections.abc import Callable, Collection
@@ -621,6 +623,13 @@ def parse_holder_tag_fields(application_name: str) -> dict[str, Any]:
 # takes it exclusively, a device-scoped one takes it shared (see
 # _acquire_pg_advisory_lock). So one filter on the base key enumerates every
 # holder without having to know the unbounded set of device keys.
+#
+# `exclusive_keys` names the keys held in ExclusiveLock mode, which is what
+# admission needs to decide whether a holder blocks a caller
+# (pg_holder_blocks). `exclusive` alone cannot answer that: a scoped holder
+# (shared base + exclusive device key) and an unscoped one (exclusive base)
+# both read `exclusive=true`, and only the unscoped one blocks a scoped caller
+# on another card.
 _PG_HOLDERS_SQL = """
 WITH holders AS (
     SELECT DISTINCT l.pid
@@ -635,6 +644,8 @@ SELECT a.pid                                          AS backend_pid,
                                                        AS held_for_s,
        array_agg(DISTINCT ((l.classid::bigint << 32) | l.objid::bigint))
                                                        AS keys,
+       array_agg(DISTINCT ((l.classid::bigint << 32) | l.objid::bigint))
+           FILTER (WHERE l.mode = 'ExclusiveLock')     AS exclusive_keys,
        bool_or(l.mode = 'ExclusiveLock')               AS exclusive
   FROM holders h
   JOIN pg_stat_activity a ON a.pid = h.pid
@@ -651,11 +662,11 @@ async def list_pg_holders(dsn: str | None = None) -> list[dict[str, Any]]:
     """Who holds the GPU right now, ACROSS processes — Postgres as the truth.
 
     ``_current_owner`` answers only for the calling process, so every consumer
-    outside the holding process (the console route, an operator error message)
-    read it as "nobody" while a render in another container held the card.
-    Postgres already knows: the advisory lock sits on a connection this module
-    stamps with ``_holder_tag``, so the holder is self-describing and any
-    process can read it back.
+    outside the holding process (the console route, an operator error message,
+    admission's ETA gate) read it as "nobody" while a render in another
+    container held the card. Postgres already knows: the advisory lock sits on
+    a connection this module stamps with ``_holder_tag``, so the holder is
+    self-describing and any process can read it back.
 
     Fail-soft and honest-empty: every failure path returns ``[]``, and an
     empty list means "no holder found", never "the query broke" — callers that
@@ -724,10 +735,60 @@ async def list_pg_holders(dsn: str | None = None) -> list[dict[str, Any]]:
                 "application_name": fields["application_name"],
                 "held_for_s": max(0.0, float(held)) if held is not None else None,
                 "keys": [int(k) for k in (r["keys"] or [])],
+                # NULL when every key is held shared (the FILTER matched no row).
+                "exclusive_keys": [int(k) for k in (r["exclusive_keys"] or [])],
                 "exclusive": bool(r["exclusive"]),
             }
         )
     return holders
+
+
+def pg_holder_blocks(holder: dict[str, Any], want_keys: Collection[int]) -> bool:
+    """Would ``holder`` (a ``list_pg_holders`` row) block a caller taking ``want_keys``?
+
+    Mirrors the lock modes ``_acquire_pg_advisory_lock`` takes. An unscoped
+    caller (``want_keys == [GPU_ADVISORY_LOCK_KEY]``) takes the base key
+    EXCLUSIVELY, so any holder of it blocks, in either mode. A scoped caller
+    takes the base key SHARED plus its device keys exclusively, so it is
+    blocked only by an exclusive holder of the base key, or by any holder of
+    one of its own device keys.
+
+    That is what keeps a GPU-1 judge from being refused behind a GPU-0
+    render: the render shares the base key and holds only GPU 0's device
+    key, which the judge never asks for. It also skips a scoped WAITER, which
+    holds the base key shared while it queues for its device key and so looks
+    like a holder in ``list_pg_holders``, since it holds nothing a scoped
+    caller conflicts with.
+
+    ``want_keys`` empty means the caller takes no lock and nobody blocks it.
+    A row missing ``exclusive_keys`` counts as holding everything shared:
+    admission then under-counts blockers, which fails toward "grant".
+    """
+    want = {int(k) for k in want_keys}
+    if not want:
+        return False
+    held = {int(k) for k in (holder.get("keys") or [])}
+    if want == {GPU_ADVISORY_LOCK_KEY}:
+        return GPU_ADVISORY_LOCK_KEY in held
+    exclusive = {int(k) for k in (holder.get("exclusive_keys") or [])}
+    return GPU_ADVISORY_LOCK_KEY in exclusive or bool(held & want)
+
+
+def _holder_stats_key(holder: dict[str, Any]) -> tuple[str, str] | None:
+    """The ``gpu_lease_stats`` key a Postgres holder's tag maps to, or None.
+
+    ``lock()`` records releases under ``(owner, phase or owner)``, so a tag
+    whose phase is missing (or the ``?`` placeholder ``_holder_tag`` writes
+    for one) maps to the owner. An untagged session has no key: nothing
+    profiles it, so admission cannot estimate its remaining time.
+    """
+    owner = holder.get("owner")
+    if not owner or owner == "?":
+        return None
+    phase = holder.get("phase")
+    if not phase or phase == "?":
+        phase = owner
+    return (str(owner), str(phase))
 
 
 async def _describe_pg_holder(dsn: str, keys: list[int]) -> str:
@@ -852,20 +913,25 @@ def resolve_lock_role(owner: str, model: str | None) -> str:
     return ""
 
 
+def _parse_scope_map(raw: str) -> dict[str, list[int]]:
+    """Parse a ``gpu_lock_scopes`` row. Raises on anything malformed."""
+    import json
+
+    parsed = json.loads(raw)
+    if not isinstance(parsed, dict):
+        raise ValueError("gpu_lock_scopes must be a JSON object")
+    out: dict[str, list[int]] = {}
+    for role, idxs in parsed.items():
+        out[str(role)] = [int(i) for i in idxs]
+    return out
+
+
 def _configured_scopes() -> dict[str, list[int]]:
     raw = _sc_get("gpu_lock_scopes", "").strip()
     if not raw:
         return DEFAULT_GPU_LOCK_SCOPES
     try:
-        import json
-
-        parsed = json.loads(raw)
-        if not isinstance(parsed, dict):
-            raise ValueError("gpu_lock_scopes must be a JSON object")
-        out: dict[str, list[int]] = {}
-        for role, idxs in parsed.items():
-            out[str(role)] = [int(i) for i in idxs]
-        return out
+        return _parse_scope_map(raw)
     except Exception as exc:  # noqa: BLE001
         logger.warning(
             "[GPU] gpu_lock_scopes unparseable (%s) — using defaults", exc
@@ -927,6 +993,210 @@ def _all_device_keys() -> list[int]:
     if not idxs:
         return [GPU_ADVISORY_LOCK_KEY]
     return sorted({device_lock_key(node, i) for i in idxs})
+
+
+# ---------------------------------------------------------------------------
+# Ollama instance placement (2026-09-25)
+# ---------------------------------------------------------------------------
+#
+# The scope map says which CARDS each role occupies, and the lock reads it by
+# role. The cold-load VRAM guard (services.llm_providers.coldload_guard) needs
+# the same claim looked up by the Ollama INSTANCE a call is about to hit, to
+# answer "will this load land on the render GPU?" before it runs the render
+# reclaim ladder. Without an answer it ran the ladder for every big cold load,
+# including the 19.6 GB judge cold-loading on the GPU-1-pinned :11435 instance
+# in the middle of renders: RIFE and chatterbox unloaded, ComfyUI sent /free
+# (and once restarted), wan / image-gen / stable-audio queued for restarts, all
+# to clear a card the judge never touches.
+#
+# Keyed on the instance's base URL, never on a model name. A pin applies to a
+# whole Ollama server (CUDA_VISIBLE_DEVICES on its systemd unit), so a model
+# moved between instances takes its answer with it and no list of model names
+# can go stale. Every "don't know" returns None, and a caller treats None
+# exactly as it did before this section existed.
+
+#: Host names that reach the same host port. ``localize_url`` in the brain
+#: rewrites these to ``host.docker.internal`` for the same reason.
+_LOOPBACK_HOST_ALIASES = ("localhost", "127.0.0.1")
+
+
+def _canonical_base_url(url: str | None) -> str:
+    """Comparable identity of a base URL; ``""`` when blank.
+
+    Case and a trailing slash never name a different instance, and
+    ``localhost`` / ``127.0.0.1`` name the host port a container reaches as
+    ``host.docker.internal``. Nothing else is folded: a false match would
+    borrow another instance's cards.
+    """
+    text = str(url or "").strip().rstrip("/").lower()
+    for alias in _LOOPBACK_HOST_ALIASES:
+        text = text.replace(f"://{alias}:", "://host.docker.internal:")
+    return text
+
+
+def ollama_host_role(api_base: str | None) -> str:
+    """Scope role of the Ollama instance at ``api_base``; ``""`` when unknown.
+
+    ``ollama_base_url`` (the primary) is ``llm_primary`` and
+    ``ollama_vision_base_url`` (the judge-pinned second instance) is
+    ``qa_judge``. Any other URL is unknown. The primary wins a tie: a vision
+    URL that points back at the primary names the same server, which shares
+    the primary's cards (``pinned_api_base_for`` treats an override pointing
+    back at the default endpoint the same way).
+    """
+    host = _canonical_base_url(api_base)
+    if not host:
+        return ""
+    from poindexter.services.bootstrap_defaults import DEFAULT_OLLAMA_URL
+
+    primary = _canonical_base_url(
+        _sc_get("ollama_base_url", "") or DEFAULT_OLLAMA_URL,
+    )
+    if host == primary:
+        return "llm_primary"
+    judge = _canonical_base_url(_sc_get("ollama_vision_base_url", ""))
+    if judge and host == judge:
+        return "qa_judge"
+    return ""
+
+
+def _placement_scopes() -> dict[str, list[int]] | None:
+    """The scope map as a claim about hardware, or ``None`` when it is not one.
+
+    Trusted only while ``gpu_lock_per_device_enabled`` is on. Turning that on
+    is the last step of the scoping rollout, after each narrowed role's pin is
+    verified; before then the SHIPPED map (two cards) describes the operator
+    box, not necessarily this one. Unlike the lock, a malformed row gives
+    ``None`` rather than the defaults: nothing here serialises anything, so a
+    row that cannot be read must not be read as a split.
+    """
+    if not _gpu_lock_scoping_enabled():
+        return None
+    raw = _sc_get("gpu_lock_scopes", "").strip()
+    if not raw:
+        return DEFAULT_GPU_LOCK_SCOPES
+    try:
+        return _parse_scope_map(raw)
+    except Exception:  # noqa: BLE001
+        # silent-ok: the lock reads this same row on every acquire and warns
+        # there (_configured_scopes); None sends the caller down its
+        # pre-placement path, which is the safe one.
+        return None
+
+
+def ollama_host_devices(api_base: str | None) -> frozenset[int] | None:
+    """Cards the Ollama instance at ``api_base`` loads models onto.
+
+    ``None`` means unknown: the URL names no configured instance, its role is
+    missing from ``gpu_lock_scopes``, or the map is not a trusted hardware
+    claim (see :func:`_placement_scopes`). An empty set is the lock's
+    "occupies no GPU".
+    """
+    scopes = _placement_scopes()
+    if scopes is None:
+        return None
+    role = ollama_host_role(api_base)
+    if not role or role not in scopes:
+        return None
+    return frozenset(int(i) for i in scopes[role])
+
+
+def render_devices() -> frozenset[int] | None:
+    """Cards the render reclaim ladder frees, or ``None`` when unknown.
+
+    ``gpu_lock_scopes["render"]`` is where the media sidecars run and
+    ``pipeline_gpu_index`` is the card the ladder itself measures. Both name
+    the render GPU; if they ever disagree the union keeps every card either
+    one claims, which errs toward "a load there might land beside the
+    sidecars", i.e. toward reclaiming.
+    """
+    scopes = _placement_scopes()
+    if scopes is None or "render" not in scopes:
+        return None
+    cards = {int(i) for i in scopes["render"]}
+    cards.add(_cfg_int("pipeline_gpu_index", 0))
+    return frozenset(cards)
+
+
+def resolve_session_devices(owner: str, model: str | None) -> list[int]:
+    """Cards a GPU session's work ran on, ascending. Its economics row reads these.
+
+    ``gpu_task_sessions`` records each task session's card model, power and
+    utilisation. Once device scoping split the box, "the GPU" stopped being
+    one card: the judge instance runs on GPU 1 while ``pipeline_gpu_index``
+    names GPU 0, so reading the pipeline card for every session recorded
+    3090 work as 5090 work, at the 5090's draw.
+
+    The answer follows the claim the lock follows. With scoping on, the
+    session's role names its cards in ``gpu_lock_scopes``. A caller the lock
+    cannot place (an unknown owner, or a role missing from the map) takes
+    every device key, so it is attributed to every card the map names. ``[]``
+    means the role occupies no GPU, and the row then carries no GPU figures.
+    When the map is not a trusted hardware claim (scoping off, or a row that
+    will not parse; see :func:`_placement_scopes`) the answer is the single
+    card the scheduler has always read, ``pipeline_gpu_index``.
+    """
+    scopes = _placement_scopes()
+    if scopes is None:
+        return [_cfg_int("pipeline_gpu_index", 0)]
+    role = resolve_lock_role(owner, model)
+    if role and role in scopes:
+        return sorted({int(i) for i in scopes[role]})
+    every = sorted({int(i) for indexes in scopes.values() for i in indexes})
+    # A map that names no cards at all sends the lock back to the legacy
+    # whole-GPU key (_all_device_keys), and the pipeline card is what that
+    # key has always stood for here.
+    return every or [_cfg_int("pipeline_gpu_index", 0)]
+
+
+@dataclass(frozen=True)
+class _SessionGpuSample:
+    """The GPU figures one ``gpu_task_sessions`` row records. ``None`` = unknown."""
+
+    gpu_model: str | None = None
+    avg_utilization_pct: float | None = None
+    avg_power_watts: float | None = None
+    peak_power_watts: float | None = None
+
+
+def _values_by_card(series: list[dict[str, Any]] | None) -> dict[int, float]:
+    """``{gpu index: value}`` from an instant vector labelled ``gpu``.
+
+    A series with no readable ``gpu`` label or value is left out, so its card
+    counts as unread and any figure that needed it stays ``None``.
+    """
+    out: dict[int, float] = {}
+    for item in series or []:
+        try:
+            index = int(item["metric"]["gpu"])
+            value = float(item["value"][1])
+        except (KeyError, IndexError, TypeError, ValueError):
+            continue
+        # A "NaN" or "+Inf" sample parses as a float, and storing it would
+        # carry into the row's kWh and cost.
+        if math.isfinite(value):
+            out[index] = value
+    return out
+
+
+def _names_by_card(series: list[dict[str, Any]] | None) -> dict[int, str]:
+    """``{gpu index: product name}`` from the exporter's ``nvidia_gpu_info``."""
+    out: dict[int, str] = {}
+    for item in series or []:
+        labels = item.get("metric") or {}
+        name = str(labels.get("name") or "").strip()
+        try:
+            index = int(labels["gpu"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if name:
+            out.setdefault(index, name)
+    return out
+
+
+# Set once this process has said the exporter serves no ``nvidia_gpu_info``,
+# so a stale exporter image costs one warning rather than one per release.
+_warned_no_gpu_info = False
 
 
 def _emit_cfg_fetch_finding(
@@ -1638,7 +1908,10 @@ class GPUScheduler:
         2026-07-26-gpu-scheduler-queue-admission-design.md):
           - ``max_wait_s`` opts this call into ADMISSION: before any wait, the
             pure calculator (``services.gpu_admission.decide``) estimates the
-            holder's remaining time from its ``gpu_lease_stats`` p90 and
+            holder's remaining time from its ``gpu_lease_stats`` p90 — the
+            holder being this process's own session on a card the caller
+            needs, else whichever session in another process Postgres shows
+            blocking this caller's keys — and
             checks VRAM fit; a hopeless wait raises :class:`GpuBusyError`
             IMMEDIATELY (honest skip) instead of burning the budget, and the
             budget also caps the actual lock wait. ``None`` (the default) is
@@ -1674,6 +1947,16 @@ class GPUScheduler:
             yield
             return
 
+        # Which physical cards does this caller contend for? Derived from the
+        # owner/model args every call site already passes (#3457 Phase 2).
+        # Returns the single whole-GPU key when scoping is off or unresolvable
+        # — today's exact behaviour — and [] when the caller occupies no GPU at
+        # all (managed API / serverless / CPU). Resolved before admission,
+        # which judges a holder by whether it blocks THESE keys, and before the
+        # wait below, whose waiter mirror needs the same answer: a caller that
+        # takes no key contends for nothing and must not appear in a GPU queue.
+        want_keys = resolve_lock_keys(owner, model)
+
         # Admission (poindexter#914 P1) — BEFORE any wait, including the
         # gaming check. Doubly gated: the caller must declare a budget AND
         # the operator must have flipped gpu_sched_enabled. A reject raises
@@ -1684,7 +1967,8 @@ class GPUScheduler:
         reclaim_sidecars_before_yield = False
         if max_wait_s is not None and _cfg_bool("gpu_sched_enabled", False):
             decision = await self._admission_check(
-                owner=owner, model=model, phase=phase, max_wait_s=max_wait_s
+                owner=owner, model=model, phase=phase, max_wait_s=max_wait_s,
+                lock_keys=want_keys,
             )
             evict_before_yield = decision.action == "grant_after_unload"
             # The fit only closed once the media sidecars were counted, so
@@ -1696,15 +1980,6 @@ class GPUScheduler:
 
         # Wait for gaming to stop before acquiring lock
         await self._wait_for_gaming_clear()
-
-        # Which physical cards does this caller contend for? Derived from the
-        # owner/model args every call site already passes (#3457 Phase 2).
-        # Returns the single whole-GPU key when scoping is off or unresolvable
-        # — today's exact behaviour — and [] when the caller occupies no GPU at
-        # all (managed API / serverless / CPU). Resolved HERE, above the wait,
-        # because the waiter mirror needs the same answer: a caller that takes
-        # no key contends for nothing and must not appear in a GPU queue.
-        want_keys = resolve_lock_keys(owner, model)
 
         waited = self._any_gate_locked()
         if waited:
@@ -1953,13 +2228,16 @@ class GPUScheduler:
                 logger.debug("gpu_lease_stats capture scheduling failed")
             # internal tracker Phase 3.A3 — record the session so model/phase
             # compute economics are queryable per task. Best-effort; a
-            # write failure never breaks the GPU lock lifecycle.
+            # write failure never breaks the GPU lock lifecycle. Both locks
+            # are already released above, and the cards are resolved inside
+            # this guard, so nothing here can fail the release.
             if task_id:
                 try:
                     await self._record_task_session(
                         task_id=task_id,
                         phase=phase or owner,
                         model=model,
+                        devices=resolve_session_devices(owner, model),
                         started_at=session_start,
                         duration_seconds=duration,
                     )
@@ -2005,27 +2283,44 @@ class GPUScheduler:
         return self._registry
 
     async def _admission_check(self, *, owner: str, model: str | None,
-                               phase: str | None, max_wait_s: float):
+                               phase: str | None, max_wait_s: float,
+                               lock_keys: list[int] | None = None):
         """Assemble live telemetry, run the pure calculator, act on a reject.
 
         Every read here is individually fail-open (None / 0.0) so admission
         can only ever be as strict as its data is real — a Prometheus blip or
         missing stats row degrades to "grant", never to a false reject.
+        ``lock_keys`` are the advisory keys this caller is about to take; the
+        holder admission weighs is one that blocks them (see
+        ``_resolve_admission_holder``).
         Returns the AdmissionDecision; raises GpuBusyError on reject.
         """
         from poindexter.services import gpu_admission
 
         inputs = await self._assemble_admission_inputs(
-            model=model, max_wait_s=max_wait_s
+            # Only an Ollama-served model has an /api/show arch to size. A
+            # render owner's label (an image model, an audio engine) never
+            # does, so sizing it could only come back None and skip the fit
+            # gate anyway, after POSTing Ollama /api/show for a name it has
+            # never heard of and logging the 404 as a warning on every acquire
+            # (z_image_turbo from operator_image: 14 in 7 days).
+            model=model if owner == "ollama" else None,
+            max_wait_s=max_wait_s,
+            lock_keys=lock_keys,
         )
         decision = gpu_admission.decide(inputs)
         if decision.action == "reject":
+            holder_owner, holder_phase = inputs.holder_key or (None, None)
             self._emit_admission_rejected_finding(
                 owner=owner,
                 phase=phase or owner,
                 reason=decision.reason or "unknown",
                 eta_seconds=decision.eta_seconds,
                 max_wait_s=max_wait_s,
+                holder_owner=holder_owner,
+                holder_phase=holder_phase,
+                holder_source=inputs.holder_source,
+                holder_elapsed_s=inputs.holder_elapsed_s,
             )
             logger.info(
                 "GPU admission rejected",
@@ -2034,6 +2329,9 @@ class GPUScheduler:
                 reason=decision.reason,
                 eta_seconds=decision.eta_seconds,
                 max_wait_s=max_wait_s,
+                holder_owner=holder_owner,
+                holder_phase=holder_phase,
+                holder_source=inputs.holder_source,
             )
             raise gpu_admission.GpuBusyError(
                 decision.reason or "unknown", decision.eta_seconds
@@ -2078,23 +2376,135 @@ class GPUScheduler:
             return _cfg_float("gpu0_headroom_gb", 6.0)
         return _cfg_float(f"gpu{index}_headroom_gb", 4.5)
 
-    async def _assemble_admission_inputs(self, *, model: str | None,
-                                         max_wait_s: float):
-        from poindexter.services.gpu_admission import AdmissionInputs, CardVram
+    def _overlapping_in_process_holder(self, lock_keys: list[int] | None) -> bool:
+        """True when a session in THIS process holds a card the caller needs.
 
-        holder_key = holder_elapsed = holder_stats = None
-        if self._any_gate_locked() and self._current_owner is not None:
-            h_owner = self._current_owner
+        ``_current_owner`` is set only once a session holds both its gates and
+        its pg lock, so a gate-holder still parked at the pg step is not a
+        holder here. It is waiting too, and the session it waits behind is
+        found in Postgres instead.
+
+        ``lock_keys=None`` means the caller did not say which keys it will
+        take. Any in-process holder then counts, which was admission's whole
+        view before it learned about keys.
+        """
+        if self._current_owner is None:
+            return False
+        if lock_keys is None:
+            return self._any_gate_locked()
+        return bool(set(lock_keys) & set(self._held_keys))
+
+    async def _resolve_admission_holder(
+        self, lock_keys: list[int] | None, eta_fallback_s: float,
+    ) -> tuple[tuple[str, str], float | None, Any, str] | None:
+        """The holder admission estimates against: ``(key, elapsed_s, stats, source)``.
+
+        This process's own session comes first because it costs no extra I/O
+        beyond the stats read admission always did. Failing that, the session
+        is looked up in Postgres. The pipeline's GPU work is split across
+        containers (content flows in ``poindexter-prefect-worker``, media
+        renders in ``poindexter-worker``), and a budgeted caller that could
+        see only its own process met a 40-minute render at the pg-advisory
+        step. It burned its whole budget there and ended in
+        ``GpuLockTimeoutError`` plus a warn finding, instead of the up-front
+        ``GpuBusyError`` admission exists to give.
+
+        ``None`` means no holder blocks this caller as far as admission can
+        tell, and the ETA gate is skipped.
+        """
+        h_owner = self._current_owner
+        if h_owner is not None and self._overlapping_in_process_holder(lock_keys):
             h_phase = self._current_phase or h_owner
-            holder_key = (h_owner, h_phase)
-            holder_elapsed = time.monotonic() - self._acquired_at
+            elapsed = time.monotonic() - self._acquired_at
             try:
                 from poindexter.services import gpu_lease_stats as _lease_stats
 
-                holder_stats = await _lease_stats.read_stats(h_owner, h_phase)
+                stats = await _lease_stats.read_stats(h_owner, h_phase)
             except Exception:
                 # silent-ok: stats degrade to the fallback ETA inside decide().
-                holder_stats = None
+                stats = None
+            return (h_owner, h_phase), elapsed, stats, "in_process"
+        if not lock_keys:
+            # None: the caller did not name its keys, so overlap cannot be
+            # judged. []: it takes no lock, so nothing can block it.
+            return None
+        try:
+            return await self._cross_process_admission_holder(
+                lock_keys, eta_fallback_s
+            )
+        except Exception:
+            # Both reads below are fail-soft on their own (an unreachable DB
+            # comes back as "no holders" / "no stats"), so reaching this is a
+            # code defect rather than an outage — worth a warning. Admission
+            # still fails OPEN: no holder, so the caller waits at the lock
+            # exactly as it did before this lookup existed.
+            logger.warning(
+                "[GPU] cross-process holder lookup for admission failed — "
+                "granting without an ETA", exc_info=True,
+            )
+            return None
+
+    async def _cross_process_admission_holder(
+        self, lock_keys: list[int], eta_fallback_s: float,
+    ) -> tuple[tuple[str, str], float | None, Any, str] | None:
+        """The session in another process this caller would wait longest behind.
+
+        One ``list_pg_holders`` round-trip, filtered by ``pg_holder_blocks`` to
+        the sessions that actually conflict with ``lock_keys``. Under device
+        scoping that means a GPU-1 judge is never refused because of a GPU-0
+        render. Then one ``read_stats_many`` round-trip covers every blocker.
+        The caller has to outlast all of them, so the one with the longest
+        estimated remaining time is the holder admission weighs.
+
+        A blocker with no stats is left out, not given
+        ``gpu_sched_eta_fallback_seconds``. In this process a holder is always
+        a scheduler session, so "no stats" means a phase too new to have a
+        p90. In Postgres it can be anything that takes the key. The brain's
+        probes take it for seconds at a time and are never profiled, so the
+        120 s fallback would refuse a 45 s QA rail behind a five-second probe.
+        No evidence of a long hold means no reject. The caller waits at the
+        lock, bounded by its budget, as it did before this lookup existed.
+        """
+        from poindexter.services import gpu_lease_stats as _lease_stats
+        from poindexter.services.gpu_admission import holder_remaining_s
+
+        blockers: list[tuple[tuple[str, str], float]] = []
+        for holder in await list_pg_holders():
+            if not pg_holder_blocks(holder, lock_keys):
+                continue
+            key = _holder_stats_key(holder)
+            elapsed = holder.get("held_for_s")
+            if key is None or elapsed is None:
+                # Untagged, or no timing: nothing to estimate from.
+                continue
+            blockers.append((key, float(elapsed)))
+        if not blockers:
+            return None
+
+        stats = await _lease_stats.read_stats_many([key for key, _ in blockers])
+        best: tuple[float, tuple[str, str], float, Any] | None = None
+        for key, elapsed in blockers:
+            profile = stats.get(key)
+            if profile is None or profile.p90_ms is None:
+                continue
+            remaining = holder_remaining_s(profile, elapsed, eta_fallback_s)
+            if best is None or remaining > best[0]:
+                best = (remaining, key, elapsed, profile)
+        if best is None:
+            return None
+        _, key, elapsed, profile = best
+        return key, elapsed, profile, "postgres"
+
+    async def _assemble_admission_inputs(self, *, model: str | None,
+                                         max_wait_s: float,
+                                         lock_keys: list[int] | None = None):
+        from poindexter.services.gpu_admission import AdmissionInputs, CardVram
+
+        eta_fallback_s = _cfg_float("gpu_sched_eta_fallback_seconds", 120.0)
+        holder_key = holder_elapsed = holder_stats = holder_source = None
+        holder = await self._resolve_admission_holder(lock_keys, eta_fallback_s)
+        if holder is not None:
+            holder_key, holder_elapsed, holder_stats, holder_source = holder
 
         # Multi-card telemetry (poindexter#1016): one CardVram per card
         # ollama-primary can place on. Per-card None keeps the #914 contract
@@ -2154,7 +2564,8 @@ class GPUScheduler:
             holder_key=holder_key,
             holder_elapsed_s=holder_elapsed,
             holder_stats=holder_stats,
-            eta_fallback_s=_cfg_float("gpu_sched_eta_fallback_seconds", 120.0),
+            holder_source=holder_source,
+            eta_fallback_s=eta_fallback_s,
             cards=tuple(cards),
             model_estimate_gb=estimate_gb,
         )
@@ -2162,12 +2573,21 @@ class GPUScheduler:
     def _emit_admission_rejected_finding(
         self, *, owner: str, phase: str, reason: str,
         eta_seconds: float | None, max_wait_s: float,
+        holder_owner: str | None = None,
+        holder_phase: str | None = None,
+        holder_source: str | None = None,
+        holder_elapsed_s: float | None = None,
     ) -> None:
         """Emit an info ``gpu_admission_rejected`` finding. Never raises.
 
         Info, not warn: a reject is the mechanism WORKING (an honest skip
         instead of a doomed wait). Dedup folds repeats per (owner, phase,
         reason) so a busy render window produces one row, not one per rail.
+
+        The ``holder_*`` fields name the session the ETA was computed against
+        and where it was found (``in_process`` or ``postgres``). Without them a
+        reject reads as "the GPU was busy" with no way to tell a render in
+        another container from a slow writer in this one.
         """
         try:
             from poindexter.utils.findings import emit_finding
@@ -2177,6 +2597,15 @@ class GPUScheduler:
                 if eta_seconds is not None
                 else f"budget {max_wait_s:.0f}s"
             )
+            holder_txt = ""
+            if holder_owner:
+                where = (
+                    "another process" if holder_source == "postgres" else "this process"
+                )
+                held_txt = (
+                    f", held {holder_elapsed_s:.0f}s" if holder_elapsed_s is not None else ""
+                )
+                holder_txt = f" behind {holder_owner}/{holder_phase} ({where}{held_txt})"
             emit_finding(
                 source="gpu_scheduler",
                 kind="gpu_admission_rejected",
@@ -2184,9 +2613,9 @@ class GPUScheduler:
                 title=f"GPU admission rejected ({owner}, {phase}): {reason}",
                 body=(
                     f"gpu.lock({owner!r}, phase={phase!r}) was admission-rejected "
-                    f"({reason}; {eta_txt}) and raised GpuBusyError before "
-                    "waiting. The caller skips honestly this cycle instead of "
-                    "burning its budget behind the current holder "
+                    f"({reason}; {eta_txt}){holder_txt} and raised GpuBusyError "
+                    "before waiting. The caller skips honestly this cycle instead "
+                    "of burning its budget behind the current holder "
                     "(poindexter#914 P1)."
                 ),
                 dedup_key=f"gpu-admission:{owner}:{phase}:{reason}",
@@ -2196,6 +2625,10 @@ class GPUScheduler:
                     "reason": reason,
                     "eta_seconds": eta_seconds,
                     "max_wait_s": max_wait_s,
+                    "holder_owner": holder_owner,
+                    "holder_phase": holder_phase,
+                    "holder_source": holder_source,
+                    "holder_elapsed_s": holder_elapsed_s,
                 },
             )
         except Exception:
@@ -2210,15 +2643,24 @@ class GPUScheduler:
         task_id: str,
         phase: str,
         model: str | None,
+        devices: list[int],
         started_at: datetime,
         duration_seconds: float,
     ) -> None:
         """Insert a row into gpu_task_sessions for internal tracker Phase 3.A3.
 
-        Samples current GPU utilisation + power once at release time. A
-        future enhancement can take a rolling average over the window via
-        the nvidia-smi exporter's range queries; one sample is enough to
-        start populating the table with directional signal.
+        ``devices`` are the cards the session's work ran on
+        (:func:`resolve_session_devices`). Every GPU figure on the row comes
+        from those cards: the card model, the power averaged over the hold,
+        its peak, and utilisation (see :meth:`_sample_session_gpus`). So a
+        judge call on GPU 1 is costed at GPU 1's draw rather than at whatever
+        the pipeline card was doing.
+
+        kWh is that average power times the hold, priced at
+        ``electricity_rate_kwh``, the rate ``UpdateUtilityRatesJob`` keeps
+        current and the cost ledger reads. The row used to read
+        ``electricity_rate_kwh_usd``, a key nothing seeds, so every row was
+        priced at the 0.12 code default whatever the real rate was.
         """
         # Lazy DB connection — the scheduler shouldn't carry a pool
         # reference; resolve via brain.bootstrap so it works the same in
@@ -2238,16 +2680,14 @@ class GPUScheduler:
         if not dsn:
             return
 
-        # Sample utilisation / power in parallel with the close path.
-        util_pct = await self._get_gpu_utilization()
-        power_w = await self._get_gpu_power_watts()
-        electricity_rate = _cfg_float(
-            "electricity_rate_kwh_usd", 0.12,
-        )
-        kwh = 0.0
-        cost_usd = 0.0
-        if power_w and duration_seconds > 0:
-            kwh = (power_w / 1000.0) * (duration_seconds / 3600.0)
+        sample = await self._sample_session_gpus(devices, duration_seconds)
+        # Same key and default as cost_guard: the seeded bootstrap rate until
+        # UpdateUtilityRatesJob writes the live one.
+        electricity_rate = _cfg_float("electricity_rate_kwh", 0.16)
+        kwh: float | None = None
+        cost_usd: float | None = None
+        if sample.avg_power_watts is not None and duration_seconds > 0:
+            kwh = (sample.avg_power_watts / 1000.0) * (duration_seconds / 3600.0)
             cost_usd = kwh * electricity_rate
 
         conn = None
@@ -2261,23 +2701,116 @@ class GPUScheduler:
                     avg_power_watts, peak_power_watts, kwh_consumed,
                     electricity_rate_kwh, electricity_cost_usd, model_name
                 )
-                VALUES ($1, $2, $3, NOW(), $4, $5, $6, $7, $7, $8, $9, $10, $11)
+                VALUES ($1, $2, $3, NOW(), $4, $5, $6, $7, $8, $9, $10, $11, $12)
                 """,
                 str(task_id),
                 phase,
                 started_at,
                 float(duration_seconds),
-                "RTX 5090",
-                float(util_pct) if util_pct is not None else None,
-                float(power_w) if power_w is not None else None,
-                float(kwh) if kwh else None,
+                sample.gpu_model,
+                sample.avg_utilization_pct,
+                sample.avg_power_watts,
+                sample.peak_power_watts,
+                kwh,
                 float(electricity_rate),
-                float(cost_usd) if cost_usd else None,
+                cost_usd,
                 model,
             )
         finally:
             if conn is not None:
                 await conn.close()
+
+    async def _sample_session_gpus(
+        self, devices: list[int], duration_seconds: float,
+    ) -> _SessionGpuSample:
+        """Card model, power and utilisation of ``devices`` over the session.
+
+        Averaged over the hold (``avg_over_time`` across the session's own
+        duration) rather than read once at release. The release-time read was
+        off by up to ~9x: a 51-minute render averaged 307.7 W on GPU 0 and was
+        recorded at the 36.8 W the card had dropped to once the lock came back,
+        and a 107 s director call was recorded at a 399.8 W spike over a
+        162.1 W average. A hold shorter than the scrape interval can contain
+        no sample, so each query falls back (PromQL ``or``) to the latest one,
+        which is the value the release-time read returned.
+
+        With several cards, power is the SUM of the cards' averages and
+        utilisation their MEAN. Peak is the sum of each card's maximum, an
+        upper bound, since the cards need not peak together. A card with no
+        reading leaves that figure ``None``: a partial sum would understate it.
+        The card model is the exporter's ``nvidia_gpu_info`` name label
+        (nvidia-smi's own product name), joined with " + " across cards.
+        """
+        global _warned_no_gpu_info
+
+        cards = sorted({int(i) for i in devices})
+        if not cards:
+            return _SessionGpuSample()
+        # PromQL range durations are whole seconds; anything shorter than a
+        # scrape interval falls through to the instant sample either way.
+        window = max(1, math.ceil(duration_seconds))
+        # Regex label matches are anchored, so "1" never matches gpu="10".
+        match = "|".join(str(i) for i in cards)
+
+        def over_session(metric: str, over_time: str, combine: str) -> str:
+            selector = f'{metric}{{gpu=~"{match}"}}'
+            # `by (gpu)` folds any duplicate target into one series per card.
+            return (
+                f"{combine} by (gpu) "
+                f"({over_time}({selector}[{window}s]) or {selector})"
+            )
+
+        power_avg, power_peak, util_avg, info = await asyncio.gather(
+            self._query_prometheus_vector(
+                over_session("nvidia_gpu_power_draw_watts", "avg_over_time", "avg"),
+                metric="nvidia_gpu_power_draw_watts",
+            ),
+            self._query_prometheus_vector(
+                over_session("nvidia_gpu_power_draw_watts", "max_over_time", "max"),
+                metric="nvidia_gpu_power_draw_watts",
+            ),
+            self._query_prometheus_vector(
+                over_session("nvidia_gpu_utilization_percent", "avg_over_time", "avg"),
+                metric="nvidia_gpu_utilization_percent",
+            ),
+            self._query_prometheus_vector(
+                f'nvidia_gpu_info{{gpu=~"{match}"}}', metric="nvidia_gpu_info",
+            ),
+        )
+        avg_w = _values_by_card(power_avg)
+        peak_w = _values_by_card(power_peak)
+        util = _values_by_card(util_avg)
+        names = _names_by_card(info)
+
+        if info is not None and not names and avg_w and not _warned_no_gpu_info:
+            # Prometheus answered and has power for these cards but no identity
+            # series: the exporter image predates nvidia_gpu_info. The row
+            # records gpu_model NULL (unknown) rather than guessing a card.
+            _warned_no_gpu_info = True
+            logger.warning(
+                "[GPU] the exporter serves no nvidia_gpu_info series, so "
+                "gpu_task_sessions.gpu_model is recorded NULL. Rebuild the "
+                "gpu-exporter image (deploy-checkout-sync does this when "
+                "scripts/nvidia-smi-exporter.py changes)."
+            )
+
+        def read_all(values: dict[int, Any]) -> bool:
+            return all(card in values for card in cards)
+
+        return _SessionGpuSample(
+            gpu_model=(
+                " + ".join(names[card] for card in cards) if read_all(names) else None
+            ),
+            avg_utilization_pct=(
+                sum(util[card] for card in cards) / len(cards) if read_all(util) else None
+            ),
+            avg_power_watts=(
+                sum(avg_w[card] for card in cards) if read_all(avg_w) else None
+            ),
+            peak_power_watts=(
+                sum(peak_w[card] for card in cards) if read_all(peak_w) else None
+            ),
+        )
 
     async def _emit_exporter_finding(self, metric: str, detail: str) -> None:
         """Surface an nvidia-smi-exporter unreachability finding so the
@@ -2300,10 +2833,12 @@ class GPUScheduler:
                 body=(
                     f"Prometheus instant query for {metric} failed: {detail} "
                     f"(GET {_prometheus_query_url()}/api/v1/query). The "
-                    "scheduler treats the missing reading as 'idle' and "
-                    "proceeds (poindexter#455 — fail-loud, not silent). "
-                    "Check the poindexter-prometheus container and that the "
-                    "nvidia-smi-host scrape target is up."
+                    "scheduler treats the missing reading as unknown: the "
+                    "gaming check proceeds as if the GPU were idle, and "
+                    "gpu_task_sessions rows record NULL for the figure "
+                    "(poindexter#455 — fail-loud, not silent). Check the "
+                    "poindexter-prometheus container and that the nvidia-smi "
+                    "scrape target (gpu-exporter:9835) is up."
                 ),
                 dedup_key=f"nvidia_exporter_unreachable_{metric}",
             )
@@ -2315,6 +2850,40 @@ class GPUScheduler:
                 "emit_finding unavailable in gpu_scheduler", exc_info=True,
             )
 
+    async def _query_prometheus_vector(
+        self, query: str, *, metric: str | None = None,
+    ) -> list[dict[str, Any]] | None:
+        """Every series an instant query returns, or ``None`` when it failed.
+
+        ``[]`` is a successful query with no series (no recent scrape), which
+        is not an outage and stays quiet. A connectivity or non-200 failure
+        logs a warning and emits the ``nvidia_exporter_unreachable`` finding,
+        keyed on ``metric``: the metric FAMILY, not the expression, so a
+        windowed query whose range changes on every call still folds into one
+        alert per family. ``metric`` defaults to ``query`` for a bare selector.
+        """
+        family = metric or query
+        url = f"{_prometheus_query_url()}/api/v1/query"
+        try:
+            client = self._get_http_client()
+            resp = await client.get(url, params={"query": query}, timeout=5)
+            if resp.status_code != 200:
+                logger.warning(
+                    "[GPU] Prometheus query %s returned HTTP %s — reading unavailable",
+                    family, resp.status_code,
+                )
+                await self._emit_exporter_finding(family, f"HTTP {resp.status_code}")
+                return None
+            payload = resp.json()
+            return list((payload.get("data") or {}).get("result") or [])
+        except Exception as exc:
+            logger.warning(
+                "[GPU] Prometheus unreachable for %s: %s: %s",
+                family, type(exc).__name__, exc,
+            )
+            await self._emit_exporter_finding(family, f"{type(exc).__name__}: {exc}")
+            return None
+
     async def _query_prometheus_scalar(self, metric: str) -> float | None:
         """Return the latest scalar value of ``metric`` from Prometheus, or None.
 
@@ -2324,51 +2893,32 @@ class GPUScheduler:
         (Prometheus is up but has no recent scrape of the metric) returns None
         quietly — a transient scrape gap is not a pageable outage.
         """
-        url = f"{_prometheus_query_url()}/api/v1/query"
-        try:
-            client = self._get_http_client()
-            resp = await client.get(url, params={"query": metric}, timeout=5)
-            if resp.status_code != 200:
-                logger.warning(
-                    "[GPU] Prometheus query %s returned HTTP %s — reading unavailable",
-                    metric, resp.status_code,
-                )
-                await self._emit_exporter_finding(metric, f"HTTP {resp.status_code}")
-                return None
-            payload = resp.json()
-            result = (payload.get("data") or {}).get("result") or []
-            if not result:
+        result = await self._query_prometheus_vector(metric)
+        if not result:
+            if result is not None:
                 logger.debug(
                     "[GPU] Prometheus has no series for %s yet (no recent scrape)",
                     metric,
                 )
-                return None
+            return None
+        try:
             # Instant-vector sample: value = [<unix_ts>, "<scalar as string>"].
             return float(result[0]["value"][1])
-        except Exception as exc:
+        except (KeyError, IndexError, TypeError, ValueError) as exc:
             logger.warning(
-                "[GPU] Prometheus unreachable for %s: %s: %s",
+                "[GPU] Prometheus returned an unreadable sample for %s: %s: %s",
                 metric, type(exc).__name__, exc,
             )
             await self._emit_exporter_finding(metric, f"{type(exc).__name__}: {exc}")
             return None
 
-    async def _get_gpu_power_watts(self) -> float | None:
-        """Current power draw (watts) of the pipeline GPU, via Prometheus.
-
-        Targets the pipeline/display GPU explicitly (``pipeline_gpu_index``,
-        default 0) rather than an unlabelled metric. The exporter emits one
-        ``nvidia_gpu_*`` series per GPU, so once a second card is in the box an
-        unlabelled query resolves to a nondeterministic ``result[0]`` — it could
-        read the idle 3090 instead of the 5090 the pipeline actually runs on.
-        """
-        idx = _cfg_int("pipeline_gpu_index", 0)
-        return await self._query_prometheus_scalar(
-            f'nvidia_gpu_power_draw_watts{{gpu="{idx}"}}'
-        )
-
     async def _get_gpu_utilization(self) -> float | None:
-        """Current utilization (%) of the pipeline GPU, via Prometheus."""
+        """Current utilization (%) of the pipeline GPU, via Prometheus.
+
+        The external-workload (gaming) check's reading, taken from
+        ``pipeline_gpu_index``, the card that heuristic has always watched.
+        Per-session figures come from :meth:`_sample_session_gpus` instead.
+        """
         idx = _cfg_int("pipeline_gpu_index", 0)
         return await self._query_prometheus_scalar(
             f'nvidia_gpu_utilization_percent{{gpu="{idx}"}}'
@@ -3018,6 +3568,36 @@ class GPUScheduler:
                 )
                 return
 
+        # What the findings below report, named per service. This verifier
+        # serves every hard rung, yet through 2026-09-25 each finding said
+        # "ComfyUI held its VRAM through /free", while ~73% of the restarts it
+        # queued in 30 days were image-gen, wan and stable-audio. A declined
+        # unload never checks `before_gb`, so it can be unread here; the
+        # finding used to raise formatting it and was dropped (648 findings
+        # for 667 queued restarts).
+        if declined:
+            what_happened = (
+                f"{service} declined the hard unload (it reported nothing to "
+                f"reclaim) while the render GPU had only {after_gb:.1f} GB free, "
+                f"under the {below_free_gb:.1f} GB restart threshold"
+            )
+        else:
+            before_text = "unread" if before_gb is None else f"{before_gb:.1f} GB"
+            what_happened = (
+                f"{service}'s hard unload freed {freed:.1f} GB (render GPU free "
+                f"VRAM {before_text} -> {after_gb:.1f} GB), under the "
+                f"{min_freed:.1f} GB floor"
+            )
+        squat_extra = {
+            "service": service,
+            "container": container,
+            "declined": declined,
+            "freed_gb": round(freed, 2),
+            "before_gb": round(before_gb, 2) if before_gb is not None else None,
+            "after_gb": round(after_gb, 2),
+            "min_freed_gb": min_freed,
+        }
+
         # A render may have started during the settle window.
         if busy_check is not None and await busy_check():
             logger.info(
@@ -3065,27 +3645,26 @@ class GPUScheduler:
                 from poindexter.utils.findings import emit_finding
                 emit_finding(
                     source="services.gpu_scheduler",
+                    # Historical name: this kind routes every sidecar's squat.
                     kind="comfyui_vram_squat",
                     title=(
-                        f"ComfyUI held its VRAM through /free and NO restart "
-                        f"could be queued (only {freed:.1f} GB freed)"
+                        f"{service} still held VRAM after its hard unload and "
+                        f"NO restart could be queued"
                     ),
                     body=(
-                        f"`POST /free` released {freed:.1f} GB, below the "
-                        f"{min_freed:.1f} GB floor, and no DB pool is registered "
-                        f"in this process so the restart request could not be "
-                        f"written to `service_restart_requests`. The render GPU "
-                        f"stays squatted until something restarts "
-                        f"`{container}` by hand."
+                        f"{what_happened}. No DB pool is registered in this "
+                        f"process, so the restart request could not be written "
+                        f"to `service_restart_requests`. The render GPU stays "
+                        f"short until something restarts `{container}` by hand."
                     ),
                     severity="warn",
                     dedup_key="comfyui_vram_squat:unqueued",
-                    extra={"service": service, "freed_gb": round(freed, 2), "min_freed_gb": min_freed},
+                    extra=squat_extra,
                 )
             except Exception:  # noqa: BLE001
                 # silent-ok: already logged at WARNING above; the finding is a
                 # second channel, not the outcome.
-                logger.debug("[GPU] comfyui squat (unqueued) finding failed", exc_info=True)
+                logger.debug("[GPU] %s squat (unqueued) finding failed", service, exc_info=True)
             return
 
         from poindexter.services.service_restart_requests import create_restart_request
@@ -3104,23 +3683,21 @@ class GPUScheduler:
 
             emit_finding(
                 source="services.gpu_scheduler",
+                # Historical name: this kind routes every sidecar's squat.
                 kind="comfyui_vram_squat",
                 title=(
-                    f"ComfyUI held its VRAM through /free — restart queued "
-                    f"(only {freed:.1f} GB freed)"
+                    f"{service} still held VRAM after its hard unload — "
+                    f"restart of {container} queued"
                 ),
                 body=(
-                    f"`POST /free` returned 200 and released {freed:.1f} GB, "
-                    f"below the {min_freed:.1f} GB floor, with an empty queue. "
-                    f"What squats is the caching-allocator pool + CUDA context, "
-                    f"which only a process exit returns (poindexter#1019, and "
-                    f"#999 before it for stable-audio).\n\n"
-                    f"Free VRAM {before_gb:.1f} GB -> {after_gb:.1f} GB. A "
-                    f"restart of `poindexter-comfyui` is queued on "
+                    f"{what_happened}. What squats is the caching-allocator "
+                    f"pool + CUDA context, which only a process exit returns "
+                    f"(poindexter#1019, and #999 before it for stable-audio).\n\n"
+                    f"A restart of `{container}` is queued on "
                     f"`service_restart_requests` for the brain daemon to "
                     f"execute; renders resume once it is back.\n\n"
-                    f"Repeated firings mean something re-loads ComfyUI between "
-                    f"reclaims — check the media pipeline cadence."
+                    f"Repeated firings mean something re-loads {service} "
+                    f"between reclaims — check the media pipeline cadence."
                 ),
                 # info, not warn (stack#3585): the restart IS the designed
                 # remedy for the caching-allocator squat (poindexter#1019) and
@@ -3130,18 +3707,13 @@ class GPUScheduler:
                 # above where the self-heal could not engage.
                 severity="info",
                 dedup_key="comfyui_vram_squat",
-                extra={
-                    "freed_gb": round(freed, 2),
-                    "before_gb": round(before_gb, 2),
-                    "after_gb": round(after_gb, 2),
-                    "min_freed_gb": min_freed,
-                },
+                extra=squat_extra,
             )
         except Exception:  # noqa: BLE001
             # silent-ok: the restart is already queued and logged at WARNING by
             # this point; a findings-emit failure must not undo it. The
             # operator-visible outcome does not depend on this call.
-            logger.debug("[GPU] comfyui squat finding failed", exc_info=True)
+            logger.debug("[GPU] %s squat finding failed", service, exc_info=True)
 
     async def _render_free_vram_gb(self) -> float | None:
         """Free VRAM on the render GPU, or None when unreadable."""

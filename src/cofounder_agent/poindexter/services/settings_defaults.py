@@ -178,6 +178,12 @@ DEFAULTS: dict[str, str] = {
     "ops_firefighter_window_minutes": "60",
     # Grace period before the verify scan re-checks whether the alert cleared.
     "ops_firefighter_verify_after_seconds": "120",
+    # The same grace for an alert Alertmanager (or Grafana alerting) delivered,
+    # when the rule sets none. Such a notifier only says an alert cleared with
+    # a resolved notification, sent at its next group_interval tick (5 min), so
+    # 120 s would judge every fix of one "still firing". 600 s covers a
+    # relapse too: the rule's for: (5 min for PyroscopeDown) + group_interval.
+    "ops_firefighter_alertmanager_verify_after_seconds": "600",
     # Global backstop across ALL actions, per rolling hour.
     "ops_firefighter_max_actions_per_hour": "10",
     # CSV of enabled action_names; empty = all registered actions allowed.
@@ -229,7 +235,22 @@ DEFAULTS: dict[str, str] = {
     "ops_firefighter_llm_longtail_enabled": "true",
     # Persistence gate (alternative to min_repeats): an un-ruled alert also
     # qualifies for the LLM path once it has been firing this many minutes.
+    # The dispatcher offers an alert once per dedup run, on the repeat where it
+    # first passes either gate (glad-labs-stack#4022).
     "ops_firefighter_min_age_minutes": "10",
+    # Dry run: the LLM long-tail selects but does not act. Each pick that clears
+    # every gate is written to audit_log as a remediation_dry_run row and noted
+    # on the alert row; nothing is restarted and no page is held. Ships "true"
+    # because the long-tail never ran before #4022 (a 90-day replay offered it
+    # 643 alerts, nearly all pipeline findings no restart fixes). Graduate by
+    # setting "false" once the picks it records have been reviewed.
+    "ops_firefighter_llm_dry_run": "true",
+    # An LLM-picked action is verified after this many of the alert's own
+    # re-fire intervals (the run's mean gap between rows at the persistent
+    # repeat), and never sooner than ops_firefighter_verify_after_seconds. A
+    # flat 120 s verify reads "resolved" before a slow producer can re-fire:
+    # 94% of replayed LLM actions did. Rules set their own verify window.
+    "ops_firefighter_llm_verify_intervals": "2",
     # Circular-dependency guard — the LLM path is SKIPPED for alerts whose name
     # matches this regex, so the model is never asked to fix the substrate it
     # runs on (Ollama / GPU / inference). Those stay deterministic-rule-only.
@@ -358,6 +379,32 @@ DEFAULTS: dict[str, str] = {
     # here (the code default in poindexter/brain/branch_drift_probe.py is the backstop).
     'branch_drift_min_commits_behind': '3',
 
+    # brain branch_drift_probe — when the canary ITSELF cannot run. A
+    # credential failure (gh_token rejected, forbidden, or blind to the private
+    # repo: GitHub answers 404 for that) pages once per failure episode; this
+    # is the reminder interval while it persists. 0 = never remind. Before
+    # this (2026-09-25) every GitHub error was audit-only, and the canary was
+    # blind for two days on a replaced token with nobody told.
+    'branch_drift_failure_repage_hours': '24',
+    # ...and how long a TRANSIENT failure (5xx, timeout, DNS, rate limit) must
+    # last, unbroken, before the canary pages that it is blind. 0 = never page
+    # a transient failure. Matches branch_drift_dedup_hours: the canary may be
+    # blind for as long as it would stay quiet about an unchanged drift anyway.
+    # Both seed here (the code defaults in
+    # poindexter/brain/branch_drift_probe.py are the backstop).
+    'branch_drift_transient_failure_page_hours': '6',
+
+    # brain pr_staleness_probe — hours between reminder pages while the probe
+    # ITSELF keeps failing the same way (bad gh_token, GitHub unreachable).
+    # The episode pages once when it opens, again if the failure changes or a
+    # replaced token fails too, then only on this reminder, and once on
+    # recovery. 0 = never remind. Before this (2026-09-24) one bad token paged
+    # every 5-min brain cycle: 286 pages in a day, 52 delivered to Discord.
+    # The other pr_staleness_* keys seed via baseline.seeds.sql; this
+    # go-forward key seeds here (the code default in
+    # poindexter/brain/pr_staleness_probe.py is the backstop).
+    'pr_staleness_failure_repage_hours': '24',
+
     # Postiz queue-wedge watch (poindexter/brain/postiz_queue_watch.py) — detects posts
     # stuck in QUEUE/ERROR past their publishDate via the Postiz API (the
     # Temporal-restart wedge: our social_post_drafts rows read 'posted' but
@@ -395,6 +442,10 @@ DEFAULTS: dict[str, str] = {
     # behind renders. DO NOT narrow a role here without the matching
     # ENFORCED pin — declaring a disjointness the hardware does not have
     # removes mutual exclusion between two workloads on one card.
+    # The LLM cold-load guard reads the same claim: an Ollama instance whose
+    # role (ollama_base_url -> llm_primary, ollama_vision_base_url -> qa_judge)
+    # misses every render card skips the render-GPU reclaim ladder, so a wrong
+    # narrowing also lets a big cold load land beside idle media sidecars.
     'gpu_lock_scopes': '{"render": [0], "qa_judge": [1], "llm_primary": [0]}',
     # Empty = use the hostname. A GPU index is only unique WITHIN a host, so
     # two nodes sharing one Postgres would otherwise serialise on the same key
@@ -421,10 +472,13 @@ DEFAULTS: dict[str, str] = {
     # AND the container's CPU under cpu_idle_percent (measured idle draw for
     # these four is 0.09-1.21%). See docs/operations/host-oom-protection.md.
     # --- ollama runner RAM recycle (poindexter#3434) -----------------------
-    # The llama-server runner ollama spawns leaks ~6.9 MiB per request
-    # (measured 2026-08-28, dead linear, no plateau): a fresh runner holds
-    # 0.30 GB, one that had served ~5.5h held 9.35 GB and was the single
-    # largest holder of host swap. sidecar_ram_recycle_* cannot reach it —
+    # The llama-server runner ollama spawns keeps a host-RAM prompt cache
+    # (--cache-ram, 8 GiB of KV by default; re-measured 2026-09-25 — first read
+    # as a ~6.9 MiB/request leak on 2026-08-28). It costs 96 KiB per cached
+    # token: ~5 MiB for a short prompt, ~151 MiB for one video frame, 356 MiB
+    # for a 3,800-token prompt. Image entries carry ~46 MiB each that the cap
+    # does not count, so a vision-heavy runner plateaued at 10.6 GB and was
+    # the largest holder of host swap. sidecar_ram_recycle_* cannot reach it —
     # that probe restarts DOCKER containers and ollama is a host systemd unit.
     #
     # OFF by default: every other install's ollama layout differs (one
@@ -434,18 +488,21 @@ DEFAULTS: dict[str, str] = {
     # unit|watermark_gb|endpoint|model — PIPE-delimited, unlike its colon-
     # delimited sidecar sibling, because two fields carry their own colons (the
     # endpoint is a URL, the model has a `:tag`) and a colon split is genuinely
-    # ambiguous. 4 GB sits well above a fresh runner (0.30 GB) and well below
-    # the 9.35 GB incident.
+    # ambiguous. 4 GB sits above a fresh runner (0.2-0.4 GB) and below the
+    # cache's own 8 GiB cap, so it trips on any workload that can fill it.
+    # Memory, not a request count: per-request cost spans 75x.
     'ollama_runner_ram_recycle_targets':
         'ollama-vision.service|4|http://host.docker.internal:11435|qwen3-vl:30b-a3b-instruct',
-    # A recycle costs an ~85s model reload, so do not churn.
+    # A recycle costs a 40-85 s model reload, so do not churn.
     'ollama_runner_ram_recycle_cooldown_minutes': '120',
     # A loaded-but-idle runner reads 0.0%; one mid-generation pegs a core.
     'ollama_runner_ram_recycle_cpu_idle_percent': '5',
-    # The GPU advisory lock is held by every QA rail that calls this endpoint,
-    # so a free lock proves no rail is mid-call. Global and blunt (free only
-    # ~7% of the time under render load), so relaxing it trades safety for
-    # responsiveness — see docs/operations/host-oom-protection.md.
+    # Read for the target endpoint's OWN cards (gpu_lock_scopes), plus any
+    # whole-box session; it used to read the whole box, so a GPU-0 render
+    # deferred the GPU-1 judge's recycle for hours. It sees only callers that
+    # lock the judge explicitly: QA rails and qa_shot_vision dispatch to a
+    # pinned endpoint and take no lock (#2646), and the runner-CPU gate is
+    # what sees those. See docs/operations/host-oom-protection.md.
     'ollama_runner_ram_recycle_require_gpu_lock_free': 'true',
     # Empty = derive from the runtime (host.docker.internal in a container,
     # localhost otherwise). Set only for a non-standard exporter location.
@@ -717,6 +774,71 @@ DEFAULTS: dict[str, str] = {
     # has a presenter shot and the niche's persona is photoreal; true/false
     # force it for the channel.
     'youtube_contains_synthetic_media': 'auto',
+    # ----- Custom YouTube thumbnails (services/video_thumbnail.py) -----
+    # Composed, not generated: real type over a text-free background, rendered
+    # by headless chromium at render time so it is reviewed with the video and
+    # uploaded with it. Until 2026-09-25 every upload showed a random frame.
+    'video_thumbnail_enabled': 'true',
+    # First source that yields an image wins: featured_image (the post's),
+    # presenter_portrait (the persona's studio portrait), presenter_frame
+    # (the opening presenter scene), video_frame (frame at *_frame_at_s),
+    # brand (brand ground, no image — always available).
+    'video_thumbnail_background_order': 'featured_image,presenter_portrait,brand',
+    'video_thumbnail_hook_enabled': 'true',
+    # Model for the hook text; empty = video_director_model.
+    'video_thumbnail_hook_model': '',
+    # Longest hook that still reads at thumbnail size; longer is rejected
+    # (one corrective retry, then no text).
+    'video_thumbnail_hook_max_chars': '32',
+    'video_thumbnail_hook_temperature': '0.7',
+    # Reply budget for the hook call. The hook is one short line; raise it only
+    # for a model that thinks aloud before answering.
+    'video_thumbnail_hook_max_tokens': '256',
+    'video_thumbnail_hook_timeout_seconds': '90',
+    # Opener variety: a hook that opens with the same word as _max_repeats or
+    # more of the last _window thumbnails is sent back once (the first 13-video
+    # backfill opened six with "STOP"). max_repeats 0 = off.
+    'video_thumbnail_hook_opener_window': '12',
+    'video_thumbnail_hook_opener_max_repeats': '2',
+    'video_thumbnail_width': '1280',
+    'video_thumbnail_height': '720',
+    # Lead with an installed family (the worker ships JetBrains Mono and
+    # Liberation only); the fit script measures in the rendering chromium.
+    'video_thumbnail_font_family': 'JetBrains Mono',
+    'video_thumbnail_font_weight': '800',
+    'video_thumbnail_max_font_px': '120',
+    'video_thumbnail_min_font_px': '48',
+    'video_thumbnail_text_color': '#f4f8fb',
+    'video_thumbnail_accent_color': '#00e5ff',
+    # Trailing words of the hook drawn in the accent colour.
+    'video_thumbnail_accent_words': '1',
+    'video_thumbnail_uppercase': 'true',
+    # left | center | bottom (full-bleed backgrounds).
+    'video_thumbnail_text_position': 'left',
+    'video_thumbnail_text_width_pct': '52',
+    # right = a person on the right, text beside it; cover = full-bleed.
+    'video_thumbnail_person_layout': 'right',
+    'video_thumbnail_person_width_pct': '58',
+    # Vertical crop anchor for the person's image (0 = top, 100 = bottom);
+    # raise it for a portrait framed with more headroom.
+    'video_thumbnail_person_focus_y_pct': '22',
+    # Darkening behind the text over full-bleed backgrounds, in the ground
+    # colour (video_thumbnail_background_color), 0-1.
+    'video_thumbnail_scrim_opacity': '0.78',
+    'video_thumbnail_brand_mark_enabled': 'true',
+    # Brand mark text; empty = site_name.
+    'video_thumbnail_brand_mark': '',
+    'video_thumbnail_brand_mark_color': '#7a8a92',
+    'video_thumbnail_background_color': '#070a0f',
+    'video_thumbnail_jpeg_quality': '88',
+    # YouTube's documented thumbnail ceiling for long-form uploads.
+    'video_thumbnail_max_bytes': '2000000',
+    # Share of a video frame cropped off the bottom (the burned-in captions).
+    'video_thumbnail_frame_crop_bottom': '0.22',
+    'video_thumbnail_presenter_offset_s': '1.5',
+    'video_thumbnail_frame_at_s': '5.0',
+    # Upload the composed thumbnail with the long-form video.
+    'youtube_custom_thumbnail_enabled': 'true',
     # Free VRAM the render insists on before starting a chunk; below it the
     # shot falls back rather than OOM-ing the card mid-video.
     # Minimum usable VRAM (free + ComfyUI's reusable pool) before a presenter
@@ -842,6 +964,21 @@ DEFAULTS: dict[str, str] = {
         'slow cinematic push-in with gentle parallax; ambient particles and '
         'light drift softly; smooth continuous motion, stable composition'
     ),
+    # Motion a hero re-roll gets in place of its own once a render of it ended
+    # in a detail collapse (video_shot_qa_detail_collapse_ratio), which is
+    # usually the camera leaving its subject because the shot's motion asked
+    # it to. All five renders of f555bedc long shot 15 were sent "slow zoom
+    # out ... connect the desk to the horizon" and all five pulled back, the
+    # re-roll included.
+    # Worded positively, since a camera move this names is one the model is
+    # asked for, and a slow push-in rather than a static camera, since the Wan
+    # negative prompt (video_comfyui_negative_prompt) steers away from still
+    # frames. Empty keeps the shot's own motion on every re-roll.
+    'video_hero_collapse_reroll_motion': (
+        'slow, steady push-in on the main subject, which stays centred and '
+        'fully in frame to the last frame; the camera holds its angle and '
+        'height; ambient light and particles drift softly; stable composition'
+    ),
     # ------------------------------------------------------------------
     # Generative hero provider seam (2026-08-15 ComfyUI spike). 'wan21' =
     # the deployed 5B diffusers sidecar; 'comfyui' = Wan 2.2 14B via the
@@ -859,6 +996,31 @@ DEFAULTS: dict[str, str] = {
     # across the part that plays; the worst frame decides (2026-09-24: a single
     # frame ~1 s in let a mostly black glitch clip through).
     'video_shot_qa_stock_frames': '3',
+    # Hero clips (generative / wan21) are also judged on their FINAL frame,
+    # the one the compositor holds for the rest of the scene; the worst frame
+    # decides (2026-09-25: a hero ended on an empty frame, another grew a
+    # garbled text banner, and both were held for seconds after passing at
+    # 1 s). Presenters are not: they cannot be re-rolled, so a failing verdict
+    # could only drop them. 'false' restores judging the ~1 s frame only.
+    'video_shot_qa_final_frame_enabled': 'true',
+    # Score ceiling when the judge labels a frame's large lettering "garbled".
+    # The label is reliable where the number is not: the garbled banner scored
+    # 65, over the 60 threshold, with "garbled text" in its own reason. Keep it
+    # under video_shot_qa_threshold or the label stops sending shots to repair.
+    'video_shot_qa_garbled_text_cap': '45',
+    # Detail collapse: the final frame's edge density under this fraction of
+    # the 1 s frame's means the clip ended empty, black, blown out or faded
+    # (the judge passes those). Measured on 145 hero clips: every such ending
+    # read 0.08-0.24, the lowest acceptable ending 0.38. 0 disables the rule.
+    'video_shot_qa_detail_collapse_ratio': '0.30',
+    # The score a collapsed final frame gets (no model call). Under
+    # video_shot_qa_threshold so the shot is re-rolled.
+    'video_shot_qa_detail_collapse_score': '30',
+    # The collapse rule skips a clip whose 1 s frame has less edge density
+    # than this: a deliberately minimal shot has no detail to lose, and a
+    # ratio of two near-zero numbers means nothing. The lowest opening among
+    # the 30 ComfyUI heroes measured 1.3 (one light in a dark void).
+    'video_shot_qa_detail_collapse_min_opening_edge': '1.0',
     # Compose-network service DNS, NOT host.docker.internal: the sidecar
     # publishes on 127.0.0.1 only (unauthenticated API stays off the LAN),
     # and a loopback publish is unreachable via the host-gateway route —
@@ -1068,13 +1230,27 @@ DEFAULTS: dict[str, str] = {
     # reclaim rung) were the dominant cause of 44 still-fallbacks in one week.
     # 0 disables; timeout proceeds into the normal still-fallback.
     'video_hero_wan_ready_wait_s': '90',
-    # Step the hero i2v plate down the _HERO_PLATE_LADDER when the card is
-    # short on free VRAM. The dispatcher's pre-flight gate can't see the
-    # DESKTOP allocating afterwards — Chrome + the COSMIC shell held ~3GB
-    # while wan wanted 26.7GB of 32.6GB and the hero OOM'd on its last
-    # 320 MiB. A smaller clip upscaled still reads as motion; an OOM reads
-    # as a still. false = always use video_hero_width/height.
+    # Step the hero i2v plate down (832x480 -> 704x400 -> Ken Burns still)
+    # when the card is short on free VRAM. The dispatcher's pre-flight gate
+    # can't see the DESKTOP allocating afterwards — Chrome + the COSMIC shell
+    # held ~3GB while wan wanted 26.7GB of 32.6GB and the hero OOM'd on its
+    # last 320 MiB. false = always use video_hero_width/height.
     'video_hero_adaptive_plate_enabled': 'true',
+    # Free VRAM (GB, as the hero gate reads it after the pre-hero clear) each
+    # plate needs, PER ANIMATOR — the footprint is the engine's, and one
+    # shared bar is how wan's 27 GB came to downgrade every ComfyUI hero to
+    # 704x400 at 26.1-26.9 GB (2026-09-24). full = 832x480, floor = 704x400;
+    # below floor the hero ships as its still. The renderer picks the pair
+    # matching video_generative_provider. wan21: measured peak 25.2 GB at
+    # 832x480 (no offload, so short of it wan OOMs). comfyui: measured
+    # 2026-09-25 at 1 s on real heroes — comfy-aimdo pages weights instead of
+    # OOMing, so each number is the lowest reading where the render ran at
+    # full speed AND left the card (which also drives the desktop) >= 2 GiB
+    # free, not its peak (docs/architecture/video-render-vram-gate.md).
+    'video_hero_full_plate_min_free_gb_wan21': '27.0',
+    'video_hero_floor_plate_min_free_gb_wan21': '22.0',
+    'video_hero_full_plate_min_free_gb_comfyui': '22.0',
+    'video_hero_floor_plate_min_free_gb_comfyui': '20.5',
     # ProbeHeroFallbackJob — the aggregate watchdog over the per-shot
     # hero_render_fallback findings. Those are info-level by design (a still
     # beats a hole), which made a four-day total hero outage invisible until
@@ -2154,6 +2330,25 @@ DEFAULTS: dict[str, str] = {
     'qa_web_factcheck_snippet_chars': '500',
     'qa_web_factcheck_min_term_len': '2',
     'qa_web_factcheck_max_claims': '3',
+    # Legacy app_settings half of the web_factcheck gate (defense in depth
+    # alongside the qa_gates row) — seed-gap audit 2026-09-25, previously
+    # read with no row at all (settings_phantom_read_lint.py).
+    'qa_web_factcheck_enabled': 'true',
+    # QA gate LLM call budget (multi_model_qa.py fallback-critic path).
+    # Seed-gap audit 2026-09-25.
+    'qa_gate_max_tokens': '600',
+    # Per-phase judge context-window overrides — only apply when the judge
+    # endpoint is NOT pinned (see pinned_llm_endpoint_num_ctx elsewhere in
+    # this file); 0 means "leave the model at its default", matching the
+    # previously-unseeded read. Seed-gap audit 2026-09-25.
+    'qa_ragas_judge_num_ctx': '0',
+    'qa_deepeval_judge_num_ctx': '0',
+    # qa.preview screenshot gate (multi_model_qa.py _evaluate_preview) +
+    # the QA vision-review image cap. Seed-gap audit 2026-09-25.
+    'qa_preview_pass_threshold': '70',
+    'qa_preview_viewport_width': '1280',
+    'qa_preview_viewport_height': '1024',
+    'qa_vision_max_images': '3',
     # qa.freshness — stale news-take veto (2026-09-15). A draft anchored to a
     # moment (relative-time phrasing) or sourced from a news feed must reach QA
     # within max_age_days of its newest dated source; older = non-rescuable veto.
@@ -2431,6 +2626,11 @@ DEFAULTS: dict[str, str] = {
     'guardrails_enabled': 'false',
     # why: advisory rail, cheap to run, data flows to audit_log for tuning per 2026-05-10 Lane D close-out
     'ragas_enabled': 'true',
+    # Skip Ragas faithfulness on drafts longer than this (chars): faithfulness
+    # scales with the draft and overflows the judge window above ~15k chars,
+    # scoring -1.0 after ~5 min of judge time. deepeval_faithfulness still
+    # covers those drafts. 0 = never skip. See ragas_eval.py.
+    'ragas_faithfulness_max_draft_chars': '14000',
     # poindexter#1035: Ragas's per-job timeout (library default 180 s) — a
     # metric job is several sequential judge calls at 60–107 s each on the
     # thinking judge, so 180 s collapsed faithfulness/context_precision to the
@@ -2986,7 +3186,8 @@ DEFAULTS: dict[str, str] = {
     # literal in services/audio_gen_providers/stable_audio_open.py.
     'audio_render_timeout_seconds': '180',
     # generate_media_scripts node-timeout floor (llm_calls x llm_budget +
-    # audio_render_timeout_seconds + cold-load allowance + overhead = 600 s).
+    # audio_render_timeout_seconds + cold-load allowance + the ambient bed's
+    # render-lock wait (gpu_sched_media_max_wait_s) + overhead = 720 s).
     # The static 300 s killed the ambient bed's stable-audio cold load
     # (~125 s) and the stage errored at exactly 300 s five times in 30 days.
     'media_scripts_llm_call_budget_seconds': '120',
@@ -3723,6 +3924,10 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     # a clean skip rather than a failure, so an operator who never set this up
     # is never paged about it. Set it and the judge endpoint gains a health
     # probe and a row on the console's Services page. (2026-09-20)
+    # It also names the instance behind the `qa_judge` role in
+    # `gpu_lock_scopes`: with device scoping on, the LLM cold-load guard skips
+    # the render-GPU reclaim ladder for a cold load here when those cards miss
+    # the render card (gpu_scheduler.ollama_host_devices). (2026-09-25)
     'ollama_vision_base_url': '',
     # Seconds the brain's event loop may stall before faulthandler dumps every
     # thread's traceback to stderr (0 disables). Deepest hang backstop: a sync
@@ -3962,6 +4167,14 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     'findings.social_post_delivery_failed.fallback': 'log_only',
     'findings.social_post_delivery_failed.cooldown_minutes': '360',
     'findings.social_post_delivery_failed.min_severity': 'warn',
+    # A long-form upload that landed without its custom thumbnail
+    # (media_distribute). The video is live either way, so routine ops →
+    # Discord; cooldown 6h because an unverified channel fails every upload
+    # until the operator verifies it (the finding body names the fix).
+    'findings.youtube_thumbnail_failed.delivery': 'discord',
+    'findings.youtube_thumbnail_failed.fallback': 'log_only',
+    'findings.youtube_thumbnail_failed.cooldown_minutes': '360',
+    'findings.youtube_thumbnail_failed.min_severity': 'warn',
     # ----- Media QA findings (podcast + video) -----
     # Every one of these inherited findings.default.delivery='log_only', so the
     # whole media-QA surface emitted into audit_log and told nobody: 74
@@ -4349,6 +4562,16 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     'findings.vision_scorer_unavailable.fallback': 'log_only',
     'findings.vision_scorer_unavailable.cooldown_minutes': '360',
     'findings.vision_scorer_unavailable.min_severity': 'warn',
+    # A GPU-pinned endpoint (the :11435 judge) is resident at a context other
+    # than pinned_llm_endpoint_num_ctx, so the next rail call reloads it. Seen by
+    # WarmPinnedLlmEndpointsJob in /api/ps; the cause is a caller outside the
+    # dispatcher (no num_ctx -> the instance's OLLAMA_CONTEXT_LENGTH, or its own
+    # options.num_ctx). Discord with a 6 h cooldown: a mis-sized poller repeats
+    # every few minutes until it is fixed, and one message per shift is enough.
+    'findings.pinned_endpoint_context_mismatch.delivery': 'discord',
+    'findings.pinned_endpoint_context_mismatch.fallback': 'log_only',
+    'findings.pinned_endpoint_context_mismatch.cooldown_minutes': '360',
+    'findings.pinned_endpoint_context_mismatch.min_severity': 'warn',
     # The vision judge stopped returning the text_coverage array the
     # qa.vision_image_relevance prompt asks for — the rendered-text deduction
     # is inert and gibberish-headline heroes score in the 90s again. Long
@@ -4397,6 +4620,23 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     # every fire — measured 2026-09-17: two 50 s loads per fire, judge cold for
     # real calls half the time. Raise only if the instance really holds more.
     'warm_pinned_llm_max_models_per_endpoint': '1',
+    # The ONE context size every call to a GPU-pinned endpoint runs at (the
+    # :11435 judge on the 3090). Such an instance holds one model at one size,
+    # and Ollama reloads it whenever a request asks for another num_ctx: 10-40 s
+    # for the 19.6 GB judge, mid-rail. dispatch_complete therefore runs every
+    # call routed there at this value, overriding the caller's num_ctx and every
+    # per-phase *_num_ctx key (qa_ragas_judge_num_ctx and
+    # qa_deepeval_judge_num_ctx included, which then only size a judge that is
+    # NOT pinned). WarmPinnedLlmEndpointsJob warms at it, and the brain's
+    # ollama_runner_ram_watch re-pins at it. Measured before this existed
+    # (2026-09-24): 48 llama-server starts in a day on ollama-vision.service,
+    # alternating 16384 / 32768 / 8192. Keep OLLAMA_CONTEXT_LENGTH in
+    # scripts/linux/ollama-vision.sh equal to it (test-enforced against this
+    # default), since that is the size a caller outside Poindexter gets when it
+    # sends none. Sized to the pinned card: the judge leaves ~1.8 GB free on the
+    # 24 GB 3090 at 16384, so check that headroom before raising it. 0 = off
+    # (pinned calls resolve per phase again, which reintroduces the reloads).
+    'pinned_llm_endpoint_num_ctx': '16384',
     # ----- Settings read-telemetry + orphan probe (#756 items 2-3) -----
     # SiteConfig.get records read keys in-memory; FlushSettingsReadTelemetryJob
     # stamps app_settings.last_read_at each minute; ProbeZeroReaderSettingsJob
@@ -4603,6 +4843,20 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     # Each target costs two GitHub API calls, and nothing here moves minute to
     # minute — so this does not ride the brain's 5-minute cycle.
     'scheduled_workflow_watch_interval_minutes': '60',
+    # When the watchdog ITSELF cannot read workflow runs. A credential failure
+    # (gh_token rejected, forbidden, or blind to the private repo: GitHub
+    # answers 404 for that) or a watched workflow that does not exist pages
+    # once per failure episode; this is the reminder interval while it
+    # persists. 0 = never remind. Before this (2026-09-25) such a failure only
+    # left the target "not assessed" and the pass reported ok, so from
+    # 2026-09-23 23:13 UTC every watched workflow went unchecked, unreported.
+    'scheduled_workflow_watch_failure_repage_hours': '24',
+    # ...and how long a TRANSIENT failure (5xx, timeout, DNS, rate limit) must
+    # last, unbroken, before the watchdog pages that it is blind. 0 = never
+    # page a transient failure. The same as the branch-drift canary. Both seed
+    # here (the code defaults in poindexter/brain/scheduled_workflow_watch.py
+    # are the backstop).
+    'scheduled_workflow_watch_transient_failure_page_hours': '6',
 
     # ----- DB wall-clock skew probe (2026-07-08 investigation) -----
     # poindexter/brain/clock_skew_probe.py compares postgres clock_timestamp() to an
@@ -4916,9 +5170,10 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     # captions.
     'container_health_watch_enabled': 'true',
     'container_health_alert_after_minutes': '10',
-    # name=minutes overrides. image-gen-server serves /health on the event loop
-    # its inference blocks, so it reads unhealthy for 8-22 min while it works.
-    'container_health_alert_after_overrides': 'poindexter-image-gen-server=30',
+    # name=minutes overrides, for a container whose healthcheck fails while it
+    # works. Empty: image-gen-server held 30 until 2026-09-25, when its GPU
+    # work left the event loop (stack#4021) and /health answered mid-render.
+    'container_health_alert_after_overrides': '',
 
     # ----- Outlet guard (poindexter/brain/outlet_guard_probe.py, 2026-09-06) -----
     # The Shelly plug that meters the PC's wall power (bootstrap
@@ -5380,6 +5635,90 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     'sentry_debug_logging': 'false',
     'oauth_dcr_enabled': 'false',
 
+    # ----- Seed-gap audit, 2026-09-25 (scripts/ci/settings_phantom_read_lint.py) -----
+    # These keys were read in code (so tunable in principle) but seeded
+    # NOWHERE in any of the three sources the new phantom-read ratchet checks
+    # (this file, 0000_baseline.seeds.sql, brain/seed_app_settings.json) — the
+    # class of bug that let gpu_scheduler.py price every GPU task session off
+    # the 0.12 code default for `electricity_rate_kwh_usd` while the real,
+    # EIA-maintained `electricity_rate_kwh` read 0.2883 (stack#4065; that one
+    # fix lands in its own already-open PR, so it is not repeated here). Every
+    # value below is the exact inline code default at its read site, so
+    # seeding is behavior-neutral by construction — the row's existence is
+    # what changes (discoverable + tunable without reading source).
+    # Canonical embedding model for RAG (publish_service / rag_engine /
+    # ragas_eval all read this same key with the same fallback).
+    'embedding_model': 'nomic-embed-text',
+    # The eight qa_* keys from this same audit (qa_gate_max_tokens,
+    # qa_ragas_judge_num_ctx, qa_deepeval_judge_num_ctx, qa_preview_*,
+    # qa_vision_max_images, qa_web_factcheck_enabled) live with the rest of
+    # the qa_ cluster above (near qa_web_factcheck_max_claims), not here —
+    # test_qa_keys_are_grouped_together wants every qa_ key in one
+    # contiguous-ish block.
+    # research_quality_service.py tunables — every one of these five is
+    # already labelled "tunable via app_settings" in that file's own
+    # docstrings, but no row ever backed the claim.
+    'research_min_snippet_length': '50',
+    'research_min_snippet_words': '10',
+    'research_dedup_similarity_threshold': '0.7',
+    'research_tier1_domains': 'edu,gov,ac.uk,org',
+    'research_tier2_domains': (
+        'medium.com,dev.to,github.com,stackoverflow.com,wikipedia.org,'
+        'arxiv.org,research.google.com,aws.amazon.com,cloud.google.com,'
+        'microsoft.com,apple.com'
+    ),
+    # qa.audio rail thresholds (qa_audio.py) — dotted namespace matches the
+    # `media.*` config convention used elsewhere for media-pipeline knobs.
+    'media.qa.audio.max_silence_s': '3.0',
+    'media.qa.audio.min_mean_volume_db': '-35.0',
+    'media.qa.audio.max_volume_clip_db': '-0.1',
+    'media.qa.audio.words_per_second': '2.5',
+    'media.qa.audio.duration_short_ratio': '0.4',
+    'media.qa.audio.duration_long_ratio': '2.5',
+    # Anthropic + Gemini LLM-provider plugin config. Both providers resolve
+    # these through a layered default (hardcoded -> per-call -> SiteConfig),
+    # where '' means "this layer has no opinion, defer to the layer below" —
+    # so '' is the exact value that reproduces today's unseeded behavior,
+    # not a placeholder. Seeding it only makes the row discoverable.
+    'plugin.llm_provider.anthropic.enabled': '',
+    'plugin.llm_provider.anthropic.request_timeout_s': '',
+    'plugin.llm_provider.anthropic.prompt_caching': '',
+    'plugin.llm_provider.gemini.default_model': '',
+    'plugin.llm_provider.gemini.embed_model': '',
+    'plugin.llm_provider.gemini.request_timeout_s': '',
+    # Local (non-cloud) asyncpg pool bounds (database_service.py).
+    'local_database_pool_min_size': '2',
+    'local_database_pool_max_size': '20',
+    # GPU model -> TDP watts JSON override for the electricity-cost estimator
+    # (update_utility_rates.py); '' keeps the shipped DEFAULT_GPU_TDP_MAP.
+    'gpu_tdp_map': '',
+    # Additional comma-separated terms layered onto the anti-hallucination
+    # whitelist (content_validator.py); '' adds nothing beyond the base set.
+    'hallucination_whitelist_additions': '',
+    # JSON override for the curated "known references" doc corpus
+    # (research_service.py); '' keeps the built-in curated list.
+    'known_references_json': '',
+    # Optional contact URL for the topic-research URL scraper's User-Agent
+    # (url_scraper.py) — distinct from crawler_contact_url (crawler_ua.py's
+    # shared outbound-probe UA), which stays unseeded on purpose so OSS forks
+    # never inherit the source operator's contact URL as a baked default.
+    'site_contact_url': '',
+    # Comma-separated domains content_validator treats as "known-good" link
+    # targets on top of the built-in localhost check.
+    'site_domains': '',
+    # Embedding model for topic semantic-dedup (topic_dedup_semantic.py) —
+    # deliberately its own key from `embedding_model` above (a smaller,
+    # dedup-tuned sentence-transformer, not the RAG embedding model).
+    'topic_dedup_embedding_model': 'all-MiniLM-L6-v2',
+    'topic_discovery_max_pending': '50',
+    # Resend webhook signature timestamp tolerance, in seconds.
+    'resend_webhook_tolerance_seconds': '300',
+    # Retention-janitor sweep cadence, in hours.
+    'retention_janitor_interval_hours': '24.0',
+    # LiveKit voice-agent JWT refresh margin, in minutes (voice bridge is
+    # parked, but this stays correct for when it's re-enabled).
+    'voice_agent_token_refresh_margin_minutes': '5',
+
 }
 
 
@@ -5470,6 +5809,42 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'video_hero_shots_max': {'owner': 'video', 'value_type': 'integer'},
     'video_presenter_shots_max': {'owner': 'video', 'value_type': 'integer'},
     'youtube_contains_synthetic_media': {'owner': 'video', 'value_type': 'string'},
+    'video_thumbnail_enabled': {'owner': 'video_thumbnail', 'value_type': 'boolean'},
+    'video_thumbnail_background_order': {'owner': 'video_thumbnail', 'value_type': 'string'},
+    'video_thumbnail_hook_enabled': {'owner': 'video_thumbnail', 'value_type': 'boolean'},
+    'video_thumbnail_hook_model': {'owner': 'video_thumbnail', 'value_type': 'model'},
+    'video_thumbnail_hook_max_chars': {'owner': 'video_thumbnail', 'value_type': 'integer'},
+    'video_thumbnail_hook_temperature': {'owner': 'video_thumbnail', 'value_type': 'float'},
+    'video_thumbnail_hook_max_tokens': {'owner': 'video_thumbnail', 'value_type': 'integer'},
+    'video_thumbnail_hook_timeout_seconds': {'owner': 'video_thumbnail', 'value_type': 'integer'},
+    'video_thumbnail_hook_opener_window': {'owner': 'video_thumbnail', 'value_type': 'integer'},
+    'video_thumbnail_hook_opener_max_repeats': {'owner': 'video_thumbnail', 'value_type': 'integer'},
+    'video_thumbnail_width': {'owner': 'video_thumbnail', 'value_type': 'integer'},
+    'video_thumbnail_height': {'owner': 'video_thumbnail', 'value_type': 'integer'},
+    'video_thumbnail_font_family': {'owner': 'video_thumbnail', 'value_type': 'string'},
+    'video_thumbnail_font_weight': {'owner': 'video_thumbnail', 'value_type': 'integer'},
+    'video_thumbnail_max_font_px': {'owner': 'video_thumbnail', 'value_type': 'integer'},
+    'video_thumbnail_min_font_px': {'owner': 'video_thumbnail', 'value_type': 'integer'},
+    'video_thumbnail_text_color': {'owner': 'video_thumbnail', 'value_type': 'string'},
+    'video_thumbnail_accent_color': {'owner': 'video_thumbnail', 'value_type': 'string'},
+    'video_thumbnail_accent_words': {'owner': 'video_thumbnail', 'value_type': 'integer'},
+    'video_thumbnail_uppercase': {'owner': 'video_thumbnail', 'value_type': 'boolean'},
+    'video_thumbnail_text_position': {'owner': 'video_thumbnail', 'value_type': 'string'},
+    'video_thumbnail_text_width_pct': {'owner': 'video_thumbnail', 'value_type': 'integer'},
+    'video_thumbnail_person_layout': {'owner': 'video_thumbnail', 'value_type': 'string'},
+    'video_thumbnail_person_width_pct': {'owner': 'video_thumbnail', 'value_type': 'integer'},
+    'video_thumbnail_person_focus_y_pct': {'owner': 'video_thumbnail', 'value_type': 'integer'},
+    'video_thumbnail_scrim_opacity': {'owner': 'video_thumbnail', 'value_type': 'float'},
+    'video_thumbnail_brand_mark_enabled': {'owner': 'video_thumbnail', 'value_type': 'boolean'},
+    'video_thumbnail_brand_mark': {'owner': 'video_thumbnail', 'value_type': 'string'},
+    'video_thumbnail_brand_mark_color': {'owner': 'video_thumbnail', 'value_type': 'string'},
+    'video_thumbnail_background_color': {'owner': 'video_thumbnail', 'value_type': 'string'},
+    'video_thumbnail_jpeg_quality': {'owner': 'video_thumbnail', 'value_type': 'integer'},
+    'video_thumbnail_max_bytes': {'owner': 'video_thumbnail', 'value_type': 'integer'},
+    'video_thumbnail_frame_crop_bottom': {'owner': 'video_thumbnail', 'value_type': 'float'},
+    'video_thumbnail_presenter_offset_s': {'owner': 'video_thumbnail', 'value_type': 'float'},
+    'video_thumbnail_frame_at_s': {'owner': 'video_thumbnail', 'value_type': 'float'},
+    'youtube_custom_thumbnail_enabled': {'owner': 'media_distribute', 'value_type': 'boolean'},
     'video_presenter_min_free_vram_gb': {'owner': 'video', 'value_type': 'float'},
     'video_presenter_reclaim_wait_s': {'owner': 'video', 'value_type': 'integer'},
     'video_hero_reclaim_wait_s': {'owner': 'video', 'value_type': 'integer'},
@@ -5486,11 +5861,17 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'video_hero_height': {'owner': 'video', 'value_type': 'integer'},
     'video_hero_fps': {'owner': 'video', 'value_type': 'integer'},
     'video_hero_motion_default': {'owner': 'video', 'value_type': 'string'},
+    'video_hero_collapse_reroll_motion': {'owner': 'video', 'value_type': 'string'},
     'video_generative_provider': {'owner': 'video', 'value_type': 'string'},
     'video_shot_qa_crop_enabled': {'owner': 'video', 'value_type': 'boolean'},
     'video_shot_qa_crop_fraction': {'owner': 'video', 'value_type': 'float'},
     'video_shot_qa_crop_zoom': {'owner': 'video', 'value_type': 'float'},
     'video_shot_qa_stock_frames': {'owner': 'video', 'value_type': 'integer'},
+    'video_shot_qa_final_frame_enabled': {'owner': 'video', 'value_type': 'boolean'},
+    'video_shot_qa_garbled_text_cap': {'owner': 'video', 'value_type': 'integer'},
+    'video_shot_qa_detail_collapse_ratio': {'owner': 'video', 'value_type': 'float'},
+    'video_shot_qa_detail_collapse_score': {'owner': 'video', 'value_type': 'integer'},
+    'video_shot_qa_detail_collapse_min_opening_edge': {'owner': 'video', 'value_type': 'float'},
     'video_comfyui_server_url': {'owner': 'video', 'value_type': 'string'},
     'video_comfyui_steps': {'owner': 'video', 'value_type': 'integer'},
     'video_comfyui_cfg': {'owner': 'video', 'value_type': 'float'},
@@ -5540,6 +5921,10 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'video_fit_trailing_hold_seconds': {'owner': 'media_render', 'value_type': 'float'},
     'video_hero_wan_ready_wait_s': {'owner': 'media_render', 'value_type': 'float'},
     'video_hero_adaptive_plate_enabled': {'owner': 'media_render', 'value_type': 'boolean'},
+    'video_hero_full_plate_min_free_gb_wan21': {'owner': 'media_render', 'value_type': 'float'},
+    'video_hero_floor_plate_min_free_gb_wan21': {'owner': 'media_render', 'value_type': 'float'},
+    'video_hero_full_plate_min_free_gb_comfyui': {'owner': 'media_render', 'value_type': 'float'},
+    'video_hero_floor_plate_min_free_gb_comfyui': {'owner': 'media_render', 'value_type': 'float'},
     'backfill_video_shot_lists_enabled': {'owner': 'backfill_video_shot_lists', 'value_type': 'boolean'},
     'backfill_video_shot_lists_batch': {'owner': 'backfill_video_shot_lists', 'value_type': 'integer'},
     'backfill_media_scripts_enabled': {'owner': 'backfill_media_scripts', 'value_type': 'boolean'},
@@ -5673,6 +6058,7 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'non_thinking_model_substrings': {'category': 'llm', 'description': 'JSON array of model-name needles that VETO a thinking_model_substrings match: an instruction-tuned sibling of a thinking family (qwen3-vl:30b-a3b-instruct) must not get the reasoning budget or lose JSON mode. Set [] to disable the veto.', 'value_type': 'json', 'owner': 'thinking_models'},
     'guardrails_enabled': {'owner': 'multi_model_qa', 'value_type': 'boolean'},
     'ragas_enabled': {'owner': 'multi_model_qa', 'value_type': 'boolean'},
+    'ragas_faithfulness_max_draft_chars': {'owner': 'ragas_eval', 'value_type': 'integer'},
     'ragas_job_timeout_seconds': {'owner': 'ragas_eval', 'value_type': 'integer'},
     'ragas_max_workers': {'owner': 'ragas_eval', 'value_type': 'integer'},
 
@@ -5859,6 +6245,9 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'brain_anomaly_current_window_hours': {'owner': 'detect_anomalies', 'value_type': 'integer'},
     'brain_digest_window_hours': {'owner': 'brain_daemon', 'value_type': 'integer'},
     'branch_drift_min_commits_behind': {'owner': 'branch_drift_probe', 'value_type': 'integer'},
+    'branch_drift_failure_repage_hours': {'owner': 'branch_drift_probe', 'value_type': 'integer'},
+    'branch_drift_transient_failure_page_hours': {'owner': 'branch_drift_probe', 'value_type': 'integer'},
+    'pr_staleness_failure_repage_hours': {'owner': 'pr_staleness_probe', 'value_type': 'integer'},
     'cadence_slo_enabled': {'owner': 'health_probes', 'value_type': 'boolean'},
     'cadence_slo_expected_posts_per_day': {'owner': 'health_probes', 'value_type': 'integer'},
     'cadence_slo_shortfall_ratio': {'owner': 'health_probes', 'value_type': 'float'},
@@ -6432,9 +6821,12 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'operator_timezone': {'value_type': 'string'},
     'operator_service_host': {'value_type': 'string'},
     'ops_firefighter_action_allowlist': {'owner': 'rules'},
+    'ops_firefighter_alertmanager_verify_after_seconds': {'owner': 'rules', 'value_type': 'integer'},
     'ops_firefighter_enabled': {'value_type': 'boolean'},
+    'ops_firefighter_llm_dry_run': {'owner': 'rules', 'value_type': 'boolean'},
     'ops_firefighter_llm_exclude_regex': {'owner': 'rules', 'value_type': 'string'},
     'ops_firefighter_llm_longtail_enabled': {'owner': 'rules', 'value_type': 'boolean'},
+    'ops_firefighter_llm_verify_intervals': {'owner': 'rules', 'value_type': 'float'},
     'ops_firefighter_max_actions_per_hour': {'owner': 'rules', 'value_type': 'integer'},
     'ops_firefighter_max_attempts_per_window': {'owner': 'rules', 'value_type': 'integer'},
     'ops_firefighter_min_age_minutes': {'owner': 'rules', 'value_type': 'integer'},
@@ -6636,6 +7028,8 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'scheduled_publisher_poll_seconds': {'owner': 'scheduled_publisher', 'value_type': 'integer'},
     'scheduled_workflow_watch_enabled': {'owner': 'scheduled_workflow_watch', 'value_type': 'boolean'},
     'scheduled_workflow_watch_interval_minutes': {'owner': 'scheduled_workflow_watch', 'value_type': 'integer'},
+    'scheduled_workflow_watch_failure_repage_hours': {'owner': 'scheduled_workflow_watch', 'value_type': 'integer'},
+    'scheduled_workflow_watch_transient_failure_page_hours': {'owner': 'scheduled_workflow_watch', 'value_type': 'integer'},
     'scheduled_workflows': {'owner': 'scheduled_workflow_watch', 'value_type': 'json'},
     'scheduler_alert_on_job_failure': {'owner': 'scheduler', 'value_type': 'boolean'},
     'scheduler_alert_on_job_overlap': {'owner': 'scheduler', 'value_type': 'boolean'},
@@ -6785,6 +7179,7 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'wan_server_url': {'owner': 'wan2_1'},
     'warm_pinned_llm_endpoints_enabled': {'owner': 'warm_pinned_llm_endpoints', 'value_type': 'boolean'},
     'warm_pinned_llm_max_models_per_endpoint': {'owner': 'warm_pinned_llm_endpoints', 'value_type': 'integer'},
+    'pinned_llm_endpoint_num_ctx': {'owner': 'dispatcher', 'value_type': 'integer'},
     'worker_heartbeat_interval_seconds': {'owner': 'worker_service', 'value_type': 'integer'},
     'writer_disable_thinking': {'owner': 'two_pass_writer', 'value_type': 'boolean'},
     'writer_length_expansion_enabled': {'owner': 'two_pass_writer', 'value_type': 'boolean'},
@@ -6838,6 +7233,46 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'worker_hang_dump_seconds': {'owner': 'worker_service', 'value_type': 'integer'},
     'sentry_debug_logging': {'owner': 'sentry_integration', 'value_type': 'boolean'},
     'oauth_dcr_enabled': {'owner': 'oauth_routes', 'value_type': 'boolean'},
+
+    # ----- Seed-gap audit, 2026-09-25 (see the matching DEFAULTS section) -----
+    'embedding_model': {'owner': 'rag_engine', 'value_type': 'model'},
+    'qa_gate_max_tokens': {'owner': 'multi_model_qa', 'value_type': 'integer'},
+    'qa_ragas_judge_num_ctx': {'owner': 'ragas_eval', 'value_type': 'integer'},
+    'qa_deepeval_judge_num_ctx': {'owner': 'deepeval_rails', 'value_type': 'integer'},
+    'qa_preview_pass_threshold': {'owner': 'multi_model_qa', 'value_type': 'integer'},
+    'qa_preview_viewport_width': {'owner': 'multi_model_qa', 'value_type': 'integer'},
+    'qa_preview_viewport_height': {'owner': 'multi_model_qa', 'value_type': 'integer'},
+    'qa_vision_max_images': {'owner': 'multi_model_qa', 'value_type': 'integer'},
+    'qa_web_factcheck_enabled': {'owner': 'multi_model_qa', 'value_type': 'boolean'},
+    'research_min_snippet_length': {'owner': 'research_quality_service', 'value_type': 'integer'},
+    'research_min_snippet_words': {'owner': 'research_quality_service', 'value_type': 'integer'},
+    'research_dedup_similarity_threshold': {'owner': 'research_quality_service', 'value_type': 'float'},
+    'research_tier1_domains': {'owner': 'research_quality_service', 'value_type': 'string'},
+    'research_tier2_domains': {'owner': 'research_quality_service', 'value_type': 'string'},
+    'media.qa.audio.max_silence_s': {'owner': 'qa_audio', 'value_type': 'float'},
+    'media.qa.audio.min_mean_volume_db': {'owner': 'qa_audio', 'value_type': 'float'},
+    'media.qa.audio.max_volume_clip_db': {'owner': 'qa_audio', 'value_type': 'float'},
+    'media.qa.audio.words_per_second': {'owner': 'qa_audio', 'value_type': 'float'},
+    'media.qa.audio.duration_short_ratio': {'owner': 'qa_audio', 'value_type': 'float'},
+    'media.qa.audio.duration_long_ratio': {'owner': 'qa_audio', 'value_type': 'float'},
+    'plugin.llm_provider.anthropic.enabled': {'owner': 'anthropic', 'value_type': 'boolean'},
+    'plugin.llm_provider.anthropic.request_timeout_s': {'owner': 'anthropic', 'value_type': 'integer'},
+    'plugin.llm_provider.anthropic.prompt_caching': {'owner': 'anthropic', 'value_type': 'boolean'},
+    'plugin.llm_provider.gemini.default_model': {'owner': 'gemini', 'value_type': 'model'},
+    'plugin.llm_provider.gemini.embed_model': {'owner': 'gemini', 'value_type': 'model'},
+    'plugin.llm_provider.gemini.request_timeout_s': {'owner': 'gemini', 'value_type': 'integer'},
+    'local_database_pool_min_size': {'owner': 'database_service', 'value_type': 'integer'},
+    'local_database_pool_max_size': {'owner': 'database_service', 'value_type': 'integer'},
+    'gpu_tdp_map': {'owner': 'update_utility_rates', 'value_type': 'string'},
+    'hallucination_whitelist_additions': {'owner': 'content_validator', 'value_type': 'string'},
+    'known_references_json': {'owner': 'research_service', 'value_type': 'string'},
+    'site_contact_url': {'owner': 'url_scraper', 'value_type': 'url'},
+    'site_domains': {'owner': 'content_validator', 'value_type': 'string'},
+    'topic_dedup_embedding_model': {'owner': 'topic_dedup_semantic', 'value_type': 'model'},
+    'topic_discovery_max_pending': {'owner': 'topic_proposal_service', 'value_type': 'integer'},
+    'resend_webhook_tolerance_seconds': {'owner': 'external_webhooks', 'value_type': 'integer'},
+    'retention_janitor_interval_hours': {'owner': 'retention_janitor', 'value_type': 'float'},
+    'voice_agent_token_refresh_margin_minutes': {'owner': 'voice_agent_livekit', 'value_type': 'integer'},
 }
 
 

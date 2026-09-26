@@ -23,11 +23,32 @@ from poindexter.modules.content.stages.generate_media_scripts import (
     _resolve_media_title,
     _trim_to_word_budget,
 )
+from poindexter.services.gpu_admission import GpuBusyError
 
 
 @contextlib.asynccontextmanager
 async def _fake_lock(*_a: Any, **_kw: Any):
     yield
+
+
+@pytest.fixture(autouse=True)
+def _neutralize_gpu_lock():
+    """No test in this file may reach the REAL cross-process GPU lock.
+
+    ``gpu.lock`` takes a Postgres ``pg_advisory_lock`` whenever a DSN resolves.
+    On the operator PC bootstrap.toml resolves one, the live pipeline holds the
+    lock, and a test that reaches it queues for up to
+    ``gpu_lock_acquire_timeout_seconds`` before the stage's fail-soft handlers
+    turn the timeout into a degraded result. CI has no DSN, so the flake only
+    ever shows up locally (#2252). Most tests below also swap the whole ``gpu``
+    object; this covers any that do not, including the stable-audio renders.
+
+    Patched on the SOURCE singleton: the stage imports ``gpu`` function-locally,
+    so a call-site patch would be ignored. ``test_audio_renders_never_reach_the_
+    real_gpu_lock`` is the tripwire for this fixture.
+    """
+    with patch("poindexter.services.gpu_scheduler.gpu.lock", _fake_lock):
+        yield
 
 
 def _ctx() -> dict[str, Any]:
@@ -46,6 +67,15 @@ def _ctx() -> dict[str, Any]:
     # bare MagicMock would return a MagicMock and break the numeric short-cap
     # comparison (#867). Mirror the real semantics for every get_int key.
     sc.get_int.side_effect = lambda _key, default=0: default
+    # Same trap, and it cost more than a failed comparison. `is_tts_enabled`
+    # reads `get_bool("podcast_tts_enabled", False)`, a bare MagicMock returns
+    # a truthy MagicMock, and so every test that did not patch TTS synthesized
+    # its podcast script for real. On the self-hosted CI runner `speaches:8000`
+    # is the PRODUCTION TTS server, and it answered ten syntheses per CI job
+    # until 2026-09-25. Unset keys now read as unset. (The stage has since
+    # stopped synthesizing speech at all; see
+    # test_stage_never_synthesizes_the_podcast.)
+    sc.get_bool.side_effect = lambda key, default=False: _cfg.get(key, default)
     db = SimpleNamespace(pool=MagicMock())
     return {
         "title": "A Real Title",
@@ -287,10 +317,6 @@ async def test_audio_gen_intro_called_when_enabled():
          patch(
              "poindexter.modules.content.stages.generate_media_scripts.generate_audio",
              new=mock_generate_audio,
-         ), \
-         patch(
-             "poindexter.modules.content.stages.generate_media_scripts.is_tts_enabled",
-             return_value=False,
          ):
         result = await GenerateMediaScriptsStage().execute(ctx, {})
 
@@ -328,10 +354,6 @@ async def test_audio_gen_skipped_when_disabled():
          patch(
              "poindexter.modules.content.stages.generate_media_scripts.generate_audio",
              new=mock_generate_audio,
-         ), \
-         patch(
-             "poindexter.modules.content.stages.generate_media_scripts.is_tts_enabled",
-             return_value=False,
          ):
         result = await GenerateMediaScriptsStage().execute(ctx, {})
 
@@ -340,32 +362,27 @@ async def test_audio_gen_skipped_when_disabled():
 
 
 @pytest.mark.asyncio
-async def test_tts_called_when_enabled():
-    """When podcast_tts_enabled is True and script is long enough,
-    synthesize_speech must be called."""
-    from types import SimpleNamespace
+async def test_stage_never_synthesizes_the_podcast():
+    """Stage 1 writes the podcast SCRIPT and nothing reads it aloud here.
 
+    podcast.render (Stage 3) synthesizes the episode from podcast_script with
+    its CTA outro, and each video lane renders its own narration
+    (media.render_narration). The Speaches read this stage used to do wrote a
+    {task}_tts.mp3 that no loader ever picked up, and it was the slowest step
+    in the stage. TTS is switched ON here so a re-added synthesis would run.
+    """
     gpu = SimpleNamespace(lock=_fake_lock)
-    tts_calls = []
-
-    async def mock_synthesize_speech(text, *, site_config, output_path=None):
-        tts_calls.append(text)
-        return b"RIFF_fake_wav"
-
+    synth = AsyncMock(return_value=b"RIFF_fake_wav")
     ctx = _ctx()
+    ctx["site_config"]._cfg["podcast_tts_enabled"] = True
+
     with patch("poindexter.services.gpu_scheduler.gpu", gpu), \
          patch(
              "poindexter.services.podcast_service._build_script_with_llm",
              new=AsyncMock(return_value="E" * 500),
          ), \
-         patch(
-             "poindexter.modules.content.stages.generate_media_scripts.is_tts_enabled",
-             return_value=True,
-         ), \
-         patch(
-             "poindexter.modules.content.stages.generate_media_scripts.synthesize_speech",
-             new=mock_synthesize_speech,
-         ), \
+         patch("poindexter.services.tts_service.synthesize_speech", new=synth), \
+         patch("poindexter.services.tts_service.render_openai_tts", new=synth), \
          patch(
              "poindexter.modules.content.stages.generate_media_scripts.is_audio_gen_enabled",
              return_value=False,
@@ -373,7 +390,9 @@ async def test_tts_called_when_enabled():
         result = await GenerateMediaScriptsStage().execute(ctx, {})
 
     assert result.ok
-    assert len(tts_calls) == 1
+    assert result.context_updates["podcast_script"] == "E" * 500
+    synth.assert_not_awaited()
+    assert "podcast_audio_path" not in result.context_updates
 
 
 @pytest.mark.asyncio
@@ -441,83 +460,19 @@ async def test_ambient_and_sting_outputs_are_durable_not_tempfiles(tmp_path):
     assert by_kind["intro"]["output_stem"] == "t-mediascripts_intro"
 
 
-@pytest.mark.asyncio
-async def test_tts_output_path_is_durable(tmp_path):
-    """Same contract for the podcast TTS narration: an explicit durable
-    output path under PODCAST_DIR with the task stem, never a tempfile."""
-    from poindexter.modules.content.stages import generate_media_scripts as gms
-
-    gpu = SimpleNamespace(lock=_fake_lock)
-    seen: dict[str, str] = {}
-
-    async def mock_synthesize_speech(text, *, site_config, output_path=None):
-        seen["path"] = output_path
-        return b"RIFF_fake_wav"
-
-    ctx = _ctx()
-    with patch("poindexter.services.gpu_scheduler.gpu", gpu), \
-         patch("poindexter.services.podcast_service._build_script_with_llm",
-               new=AsyncMock(return_value="E" * 500)), \
-         patch("poindexter.modules.content.stages.generate_media_scripts.is_tts_enabled",
-               return_value=True), \
-         patch("poindexter.modules.content.stages.generate_media_scripts.synthesize_speech",
-               new=mock_synthesize_speech), \
-         patch("poindexter.modules.content.stages.generate_media_scripts.is_audio_gen_enabled",
-               return_value=False), \
-         patch.object(gms, "PODCAST_DIR", tmp_path / "podcast"):
-        result = await GenerateMediaScriptsStage().execute(ctx, {})
-
-    assert result.ok
-    path = seen["path"]
-    assert path.startswith(str(tmp_path / "podcast"))
-    assert "t-mediascripts_tts." in path
-    assert (tmp_path / "podcast").is_dir()  # mkdir'd before synth
-    assert result.context_updates.get("podcast_audio_path") == path
-
-
 # ---------------------------------------------------------------------------
 # Podcast audio paths via context_updates (poindexter#690) — the podcast-audio
-# twin of the #679 ambient discard. The TTS narration + intro sting were
-# written via direct ``context[...] =`` (dropped by make_stage_node) AND were
-# undeclared PipelineState channels (dropped by LangGraph). They must instead
-# flow out via context_updates, and survive a later scene-parse failure since
-# they are built before the video-scenes call.
+# twin of the #679 ambient discard. The intro sting was written via direct
+# ``context[...] =`` (dropped by make_stage_node) AND was an undeclared
+# PipelineState channel (dropped by LangGraph). It must instead flow out via
+# context_updates, and survive a later scene-parse failure since it is built
+# before the video-scenes call. (The TTS narration that used to sit beside it
+# is no longer produced here; podcast.render synthesizes the episode.)
 # ---------------------------------------------------------------------------
 
 # (_FakeNamedTmp removed with #1021 — the stage no longer creates tempfiles;
 # audio outputs go to the durable PODCAST_DIR/VIDEO_DIR, patched to tmp_path
 # in the tests above.)
-
-
-@pytest.mark.asyncio
-async def test_podcast_audio_path_returned_via_context_updates(tmp_path):
-    """The TTS narration path lands in context_updates — since #1021 as a
-    durable per-task path under PODCAST_DIR, never a tempfile (the frozen
-    path is consumed by another container, possibly days later)."""
-    from poindexter.modules.content.stages import generate_media_scripts as gms
-
-    gpu = SimpleNamespace(lock=_fake_lock)
-    ctx = _ctx()  # no platform → scene call skipped, only the TTS block runs
-
-    async def _mock_tts(text, *, site_config, output_path=None):
-        return b"RIFF_fake_wav"
-
-    with patch("poindexter.services.gpu_scheduler.gpu", gpu), \
-         patch("poindexter.services.podcast_service._build_script_with_llm",
-               new=AsyncMock(return_value="P" * 600)), \
-         patch("poindexter.modules.content.stages.generate_media_scripts.is_tts_enabled",
-               return_value=True), \
-         patch("poindexter.modules.content.stages.generate_media_scripts.synthesize_speech",
-               new=_mock_tts), \
-         patch("poindexter.modules.content.stages.generate_media_scripts.is_audio_gen_enabled",
-               return_value=False), \
-         patch.object(gms, "PODCAST_DIR", tmp_path / "podcast"):
-        result = await GenerateMediaScriptsStage().execute(ctx, {})
-
-    assert result.ok
-    path = result.context_updates.get("podcast_audio_path")
-    assert path.startswith(str(tmp_path / "podcast"))
-    assert "t-mediascripts_tts." in path
 
 
 @pytest.mark.asyncio
@@ -531,9 +486,7 @@ async def test_intro_sting_path_returned_via_context_updates():
          patch("poindexter.modules.content.stages.generate_media_scripts.is_audio_gen_enabled",
                return_value=True), \
          patch("poindexter.modules.content.stages.generate_media_scripts.generate_audio",
-               new=AsyncMock(return_value=SimpleNamespace(file_path="/tmp/intro.wav"))), \
-         patch("poindexter.modules.content.stages.generate_media_scripts.is_tts_enabled",
-               return_value=False):
+               new=AsyncMock(return_value=SimpleNamespace(file_path="/tmp/intro.wav"))):
         result = await GenerateMediaScriptsStage().execute(ctx, {})
 
     assert result.ok
@@ -542,8 +495,8 @@ async def test_intro_sting_path_returned_via_context_updates():
 
 @pytest.mark.asyncio
 async def test_podcast_audio_paths_preserved_on_scene_failure(tmp_path):
-    """TTS + intro sting are built before the video-scenes call. A later
-    scene-parse failure must NOT discard them (same preservation contract as
+    """The intro sting is built before the video-scenes call. A later
+    scene-parse failure must NOT discard it (same preservation contract as
     podcast_script)."""
     gpu = SimpleNamespace(lock=_fake_lock)
     ctx = _ctx()
@@ -552,18 +505,11 @@ async def test_podcast_audio_paths_preserved_on_scene_failure(tmp_path):
         return_value=SimpleNamespace(text="PART1\n\nSHORT:\nsummary"),
     )
 
-    async def _mock_tts(text, *, site_config, output_path=None):
-        return b"RIFF_fake_wav"
-
     from poindexter.modules.content.stages import generate_media_scripts as gms
 
     with patch("poindexter.services.gpu_scheduler.gpu", gpu), \
          patch("poindexter.services.podcast_service._build_script_with_llm",
                new=AsyncMock(return_value="R" * 600)), \
-         patch("poindexter.modules.content.stages.generate_media_scripts.is_tts_enabled",
-               return_value=True), \
-         patch("poindexter.modules.content.stages.generate_media_scripts.synthesize_speech",
-               new=_mock_tts), \
          patch("poindexter.modules.content.stages.generate_media_scripts.is_audio_gen_enabled",
                return_value=True), \
          patch("poindexter.modules.content.stages.generate_media_scripts.generate_audio",
@@ -575,7 +521,6 @@ async def test_podcast_audio_paths_preserved_on_scene_failure(tmp_path):
 
     # Scene parse raised, but the audio built beforehand must survive.
     assert result.context_updates.get("podcast_script") == "R" * 600
-    assert "t-mediascripts_tts." in result.context_updates.get("podcast_audio_path")
     assert result.context_updates.get("podcast_intro_audio_path") == "/tmp/intro.wav"
 
 
@@ -762,8 +707,6 @@ async def test_video_long_script_emitted_via_context_updates():
                new=AsyncMock(return_value="A" * 500)), \
          patch("poindexter.services.podcast_service._normalize_for_speech",
                new=lambda text, **_k: text), \
-         patch("poindexter.modules.content.stages.generate_media_scripts.is_tts_enabled",
-               return_value=False), \
          patch("poindexter.modules.content.stages.generate_media_scripts.is_audio_gen_enabled",
                return_value=False):
         result = await GenerateMediaScriptsStage().execute(ctx, {})
@@ -1112,10 +1055,6 @@ async def test_curated_sting_file_skips_generation(tmp_path):
          patch(
              "poindexter.modules.content.stages.generate_media_scripts.generate_audio",
              new=mock_generate_audio,
-         ), \
-         patch(
-             "poindexter.modules.content.stages.generate_media_scripts.is_tts_enabled",
-             return_value=False,
          ):
         result = await GenerateMediaScriptsStage().execute(ctx, {})
 
@@ -1186,8 +1125,6 @@ async def test_video_only_never_generates_ambient_bed():
                new=AsyncMock(return_value="P" * 600)), \
          patch("poindexter.modules.content.stages.generate_media_scripts.is_audio_gen_enabled",
                return_value=True), \
-         patch("poindexter.modules.content.stages.generate_media_scripts.is_tts_enabled",
-               return_value=True), \
          patch("poindexter.modules.content.stages.generate_media_scripts.generate_audio",
                new=generate_audio_mock):
         result = await GenerateMediaScriptsStage().execute(ctx, {})
@@ -1195,4 +1132,298 @@ async def test_video_only_never_generates_ambient_bed():
     assert result.ok
     generate_audio_mock.assert_not_called()
     assert result.context_updates["video_ambient_audio_path"] == ""
-    assert result.context_updates["podcast_audio_path"] == ""
+    assert result.context_updates["podcast_intro_audio_path"] == ""
+
+
+# ---------------------------------------------------------------------------
+# Render-GPU lock around the Stable Audio renders
+#
+# Both stable-audio renders (podcast intro sting, video ambient bed) ran
+# outside any gpu.lock while every LLM call in this stage held one, so a render
+# could land on the render GPU beside a wan / ComfyUI / image-gen render or the
+# resident llm_primary model. The sidecar has held ~11 GB there
+# (poindexter#999).
+# ---------------------------------------------------------------------------
+
+_MOD = "poindexter.modules.content.stages.generate_media_scripts"
+_AUDIO_PHASES = ("podcast_intro_sting", "video_ambient_bed")
+# Two scene lines, then a short long enough to clear video_short_min_words (25)
+# — the ambient bed only renders when the scene call produced scenes.
+_SCENES_WITH_SHORT = (
+    "1. a cinematic wide shot of mountains at dawn\n"
+    "2. a close view of a server rack glowing blue\n\n"
+    "SHORT:\n" + ("word " * 30).strip()
+)
+
+
+class _LockRecorder:
+    """``gpu.lock`` stand-in that records every acquire and what is held.
+
+    ``busy`` names phases whose acquire raises ``GpuBusyError``, the way a
+    budgeted lock does when admission refuses the wait.
+    """
+
+    def __init__(self, busy: tuple[str, ...] = ()) -> None:
+        self.calls: list[dict[str, Any]] = []
+        self.held: list[dict[str, Any]] = []
+        self._busy = set(busy)
+
+    @contextlib.asynccontextmanager
+    async def lock(self, owner, model=None, task_id=None, phase=None,
+                   max_wait_s=None, priority="pipeline"):
+        call = {
+            "owner": owner, "model": model, "task_id": task_id,
+            "phase": phase, "max_wait_s": max_wait_s, "priority": priority,
+        }
+        self.calls.append(call)
+        if phase in self._busy:
+            raise GpuBusyError("eta_exceeds_budget", 2300.0)
+        self.held.append(call)
+        try:
+            yield
+        finally:
+            self.held.remove(call)
+
+    def audio_calls(self) -> list[dict[str, Any]]:
+        return [c for c in self.calls if c["phase"] in _AUDIO_PHASES]
+
+
+async def _run_with_audio(
+    generate_audio: Any,
+    *,
+    rec: _LockRecorder | None = None,
+    audio_enabled: bool = True,
+    curated_sting: str | None = None,
+) -> tuple[Any, MagicMock, MagicMock]:
+    """Run the stage with scenes produced and audio gen on (or off).
+
+    ``rec=None`` leaves ``gpu.lock`` to the module's autouse fixture — the
+    tripwire needs exactly that.
+    """
+    ctx = _ctx()
+    ctx["site_config"]._cfg["audio_gen_engine"] = "stable-audio-open-1.0"
+    if curated_sting:
+        ctx["site_config"]._cfg["podcast_sting_file_path"] = curated_sting
+    ctx["platform"] = MagicMock()
+    ctx["platform"].dispatch.complete = AsyncMock(
+        return_value=SimpleNamespace(text=_SCENES_WITH_SHORT),
+    )
+    with contextlib.ExitStack() as stack:
+        if rec is not None:
+            stack.enter_context(
+                patch("poindexter.services.gpu_scheduler.gpu.lock", rec.lock),
+            )
+        stack.enter_context(patch(
+            "poindexter.services.podcast_service._build_script_with_llm",
+            new=AsyncMock(return_value="P" * 600),
+        ))
+        stack.enter_context(
+            patch(f"{_MOD}.is_audio_gen_enabled", return_value=audio_enabled),
+        )
+        stack.enter_context(patch(f"{_MOD}.generate_audio", new=generate_audio))
+        skip = stack.enter_context(patch(f"{_MOD}.surface_media_gpu_busy_skip"))
+        log = stack.enter_context(patch(f"{_MOD}.logger"))
+        result = await GenerateMediaScriptsStage().execute(ctx, {})
+    return result, skip, log
+
+
+def _rendered_kinds(generate_audio: AsyncMock) -> list[str]:
+    # generate_audio(prompt, kind, *, site_config, ...)
+    return [c.args[1] for c in generate_audio.await_args_list]
+
+
+def _warnings(log: MagicMock) -> list[str]:
+    return [str(c.args[0]) for c in log.warning.call_args_list]
+
+
+@pytest.mark.asyncio
+async def test_both_stable_audio_renders_run_inside_the_render_gpu_lock():
+    """Each render holds its OWN render lock while it runs, and no other.
+
+    "No other" matters because the lock is reentrant: a render nested inside
+    one of the stage's ollama locks would get a pass-through no-op, taking no
+    render key and evicting nothing.
+    """
+    from poindexter.services.gpu_scheduler import media_wait_budget_s
+
+    rec = _LockRecorder()
+    held_while_rendering: dict[str, list[str]] = {}
+
+    async def _generate_audio(prompt, kind, *, site_config, **kw):
+        held_while_rendering[kind] = [c["phase"] for c in rec.held]
+        return SimpleNamespace(file_path=f"/tmp/{kind}.wav")
+
+    result, skip, _log = await _run_with_audio(_generate_audio, rec=rec)
+
+    assert result.ok
+    assert held_while_rendering == {
+        "intro": ["podcast_intro_sting"],
+        "ambient": ["video_ambient_bed"],
+    }
+    audio = rec.audio_calls()
+    assert [c["phase"] for c in audio] == list(_AUDIO_PHASES)
+    for call in audio:
+        assert call["owner"] == "video"
+        assert call["model"] == "stable-audio-open-1.0"
+        assert call["task_id"] == "t-mediascripts"
+        assert call["priority"] == "background"
+        assert call["max_wait_s"] == media_wait_budget_s()
+    skip.assert_not_called()
+    assert result.context_updates["podcast_intro_audio_path"] == "/tmp/intro.wav"
+    assert result.context_updates["video_ambient_audio_path"] == "/tmp/ambient.wav"
+
+
+@pytest.mark.asyncio
+async def test_render_lock_owner_takes_only_the_render_card_and_evicts_ollama():
+    """Derived from the scheduler, not restated: whatever owner the stage
+    passes must resolve to the render scope and clear Ollama on acquire.
+
+    An owner resolve_lock_role does not know fails CLOSED to every device key,
+    so a 47 s music bed would block the GPU-1 judge too, and it would evict
+    nothing, leaving the resident llm_primary model beside the render.
+    """
+    import json
+
+    from poindexter.services import gpu_scheduler as gs
+    from poindexter.services.site_config import SiteConfig
+
+    rec = _LockRecorder()
+    await _run_with_audio(
+        AsyncMock(return_value=SimpleNamespace(file_path="/tmp/a.wav")), rec=rec,
+    )
+    audio = rec.audio_calls()
+    assert len(audio) == 2
+
+    scoped = SiteConfig(initial_config={
+        "gpu_lock_per_device_enabled": "true",
+        "gpu_lock_node_id": "node-a",
+        "gpu_lock_scopes": json.dumps(
+            {"render": [0], "qa_judge": [1], "llm_primary": [0]},
+        ),
+    })
+    with patch("poindexter.services.gpu_scheduler._sc", return_value=scoped):
+        every_card = gs._all_device_keys()
+        for call in audio:
+            assert gs.resolve_lock_role(call["owner"], call["model"]) == "render"
+            keys = gs.resolve_lock_keys(call["owner"], call["model"])
+            assert keys == [gs.device_lock_key("node-a", 0)]
+            assert keys != every_card
+
+    for call in audio:
+        sched = gs.GPUScheduler()
+        sched._acquire_pg_advisory_lock = AsyncMock()
+        sched._release_pg_advisory_lock = AsyncMock()
+        sched._wait_for_gaming_clear = AsyncMock()
+        sched._unload_ollama_models = AsyncMock()
+        async with sched.lock(call["owner"], model=call["model"], phase=call["phase"]):
+            pass
+        sched._unload_ollama_models.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_ambient_bed_gpu_busy_is_a_skip_not_a_failure():
+    rec = _LockRecorder(busy=("video_ambient_bed",))
+    gen = AsyncMock(return_value=SimpleNamespace(file_path="/tmp/intro.wav"))
+
+    result, skip, log = await _run_with_audio(gen, rec=rec)
+
+    assert result.ok
+    # Never rendered without the lock.
+    assert _rendered_kinds(gen) == ["intro"]
+    skip.assert_called_once()
+    label, busy = skip.call_args.args
+    assert label == "media_scripts_ambient_bed"
+    assert isinstance(busy, GpuBusyError)
+    assert skip.call_args.kwargs["task_id"] == "t-mediascripts"
+    assert not [w for w in _warnings(log) if "ambient" in w]
+    assert any(
+        "video ambient bed skipped" in str(c.args[0]) for c in log.info.call_args_list
+    )
+    # Every script built before the skip ships; only the bed is missing.
+    updates = result.context_updates
+    assert updates["video_ambient_audio_path"] == ""
+    assert updates["podcast_script"] == "P" * 600
+    assert updates["video_scenes"]
+    assert updates["short_summary_script"]
+    assert updates["stages"]["4b_media_scripts"] is True
+
+
+@pytest.mark.asyncio
+async def test_intro_sting_gpu_busy_is_a_skip_and_the_stage_carries_on():
+    rec = _LockRecorder(busy=("podcast_intro_sting",))
+    gen = AsyncMock(return_value=SimpleNamespace(file_path="/tmp/ambient.wav"))
+
+    result, skip, log = await _run_with_audio(gen, rec=rec)
+
+    assert result.ok
+    assert _rendered_kinds(gen) == ["ambient"]
+    skip.assert_called_once()
+    assert skip.call_args.args[0] == "media_scripts_intro_sting"
+    assert not [w for w in _warnings(log) if "sting" in w]
+    updates = result.context_updates
+    assert updates["podcast_intro_audio_path"] == ""
+    # The calls after the sting still ran.
+    assert updates["video_long_script"]
+    assert updates["video_scenes"]
+    assert updates["video_ambient_audio_path"] == "/tmp/ambient.wav"
+
+
+@pytest.mark.asyncio
+async def test_no_render_lock_when_audio_gen_is_off():
+    """Taking the render lock evicts Ollama, so nothing may take it for a
+    render that is not going to happen."""
+    rec = _LockRecorder()
+    gen = AsyncMock()
+
+    result, _skip, _log = await _run_with_audio(gen, rec=rec, audio_enabled=False)
+
+    assert result.ok
+    gen.assert_not_awaited()
+    assert [c for c in rec.calls if c["owner"] == "video"] == []
+
+
+@pytest.mark.asyncio
+async def test_curated_sting_takes_no_render_lock_for_the_intro(tmp_path):
+    """The prod configuration: the pinned theme is used verbatim, so only the
+    ambient bed renders and only the ambient bed takes the lock."""
+    theme = tmp_path / "theme.wav"
+    theme.write_bytes(b"RIFFfake")
+    rec = _LockRecorder()
+    gen = AsyncMock(return_value=SimpleNamespace(file_path="/tmp/ambient.wav"))
+
+    result, _skip, _log = await _run_with_audio(gen, rec=rec, curated_sting=str(theme))
+
+    assert result.ok
+    assert _rendered_kinds(gen) == ["ambient"]
+    assert [c["phase"] for c in rec.audio_calls()] == ["video_ambient_bed"]
+    assert result.context_updates["podcast_intro_audio_path"] == str(theme)
+
+
+@pytest.mark.asyncio
+async def test_audio_renders_never_reach_the_real_gpu_lock(monkeypatch):
+    """Tripwire for ``_neutralize_gpu_lock``.
+
+    Sabotage the REAL lock's cross-process acquire so that reaching it is
+    fatal, then run the stage with nothing but the autouse fixture between it
+    and the scheduler. With the fixture in force both renders happen. If it
+    regresses, the first lock the stage takes raises, the stage bails out
+    through its broad handler, and neither render happens: a deterministic CI
+    failure instead of a 900 s wait on the operator PC.
+    """
+    from poindexter.services import gpu_scheduler
+
+    async def _sabotaged_acquire(self, *_args, **_kwargs):
+        raise gpu_scheduler.GpuLockTimeoutError(
+            "simulated contended GPU lock — generate_media_scripts reached the "
+            "REAL pg_advisory_lock instead of the test no-op"
+        )
+
+    monkeypatch.setattr(
+        gpu_scheduler.GPUScheduler, "_acquire_pg_advisory_lock", _sabotaged_acquire,
+    )
+    gen = AsyncMock(return_value=SimpleNamespace(file_path="/tmp/x.wav"))
+
+    result, _skip, _log = await _run_with_audio(gen)
+
+    assert result.ok
+    assert _rendered_kinds(gen) == ["intro", "ambient"]

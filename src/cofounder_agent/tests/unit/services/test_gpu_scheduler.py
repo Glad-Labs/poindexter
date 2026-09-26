@@ -16,6 +16,25 @@ from poindexter.services.gpu_scheduler import GPU_ADVISORY_LOCK_KEY, GPUSchedule
 # ``with patch(...)`` block, which wins for that scope.
 
 
+@pytest.fixture(autouse=True)
+def _no_live_render_vram_read(monkeypatch):
+    """A hard rung reads the render GPU's free VRAM before and after its unload.
+
+    ``_render_free_vram_gb`` queries Prometheus, and the rung tests below inject
+    their own HTTP client but never replaced that read. So the wan and ComfyUI
+    hard-rung tests queried the live Prometheus on every run. On the CI runner
+    that is the production server, and the restart decision those tests walk
+    through depended on how busy the real GPU was at that moment.
+
+    ``None`` is the documented "unreadable" reading, and every hard rung then
+    declines a restart. A test that needs a number patches
+    ``_render_free_vram_gb`` on its own instance, which wins.
+    """
+    monkeypatch.setattr(
+        GPUScheduler, "_render_free_vram_gb", AsyncMock(return_value=None),
+    )
+
+
 class TestGPUScheduler:
     """Core GPU scheduler behavior."""
 
@@ -301,7 +320,13 @@ class TestGpuMetricsFromPrometheus:
         )
 
     @pytest.mark.asyncio
-    async def test_power_draw_parsed_from_prometheus(self):
+    async def test_session_power_reads_the_real_power_metric(self):
+        """Per-session power (``gpu_task_sessions``) is sampled over the hold by
+        ``_sample_session_gpus``; its contract lives in
+        test_gpu_task_session_economics.py. This pins the metric NAME through
+        the real HTTP path: nvidia_gpu_power_draw_watts, NOT the
+        nvidia_gpu_power_usage_watts an earlier version read, which never
+        existed."""
         from unittest.mock import patch
 
         from poindexter.services.gpu_scheduler import GPUScheduler
@@ -309,15 +334,10 @@ class TestGpuMetricsFromPrometheus:
         scheduler = GPUScheduler()
         client = self._mock_client(value="284.5")
         with patch("httpx.AsyncClient", return_value=client):
-            result = await scheduler._get_gpu_power_watts()
-        assert result == 284.5
-        # Correct metric name (nvidia_gpu_power_draw_watts, NOT the old
-        # nvidia_gpu_power_usage_watts which never existed), scoped to the
-        # pipeline GPU (pipeline_gpu_index default 0).
-        assert (
-            client.get.call_args.kwargs["params"]["query"]
-            == 'nvidia_gpu_power_draw_watts{gpu="0"}'
-        )
+            await scheduler._sample_session_gpus([0], 30.0)
+        queries = [c.kwargs["params"]["query"] for c in client.get.call_args_list]
+        assert any("nvidia_gpu_power_draw_watts{" in q for q in queries)
+        assert not any("power_usage" in q for q in queries)
 
     @pytest.mark.asyncio
     async def test_empty_result_returns_none_without_finding(self):
@@ -640,16 +660,17 @@ class TestUnloadComfyui:
 
 def _mock_all_rungs(scheduler):
     """AsyncMock every reclaim rung — a partially-stubbed scheduler runs
-    REAL sidecar HTTP from a unit test (the partial-probe-stub trap)."""
+    REAL sidecar HTTP from a unit test (the partial-probe-stub trap).
+
+    The rung list is derived from the scheduler rather than typed out here, so
+    a rung added to the ladder cannot be the one left real
+    (tests/unit/_gpu_isolation.py)."""
     from unittest.mock import AsyncMock
 
-    scheduler._unload_ollama_models = AsyncMock()
-    scheduler._unload_image_gen = AsyncMock()
-    scheduler._unload_chatterbox = AsyncMock()
-    scheduler._unload_wan = AsyncMock()
-    scheduler._unload_stable_audio = AsyncMock()
-    scheduler._unload_comfyui = AsyncMock()
-    scheduler._unload_rife = AsyncMock()
+    from tests.unit._gpu_isolation import reclaim_rung_names
+
+    for name in reclaim_rung_names():
+        setattr(scheduler, name, AsyncMock())
 
 
 class TestReclaimRenderVram:

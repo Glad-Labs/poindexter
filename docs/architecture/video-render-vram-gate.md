@@ -13,7 +13,7 @@ Root-cause investigation (2026-07-12): the scheduler's pre-render eviction only 
 
 ## The gate
 
-`services/media_infra_health.py::check_media_infra_health` — already the Stage‑2 dispatch health gate for wan-server / image-gen / DNS — gains a **render‑GPU free‑VRAM preflight**:
+`services/media_infra_health.py::check_media_infra_health` — already the Stage‑2 dispatch health gate for the hero animator (wan-server, or ComfyUI since 2026-09-25, see [Animator probe](#animator-probe-2026-09-25)) / image-gen / DNS — gains a **render‑GPU free‑VRAM preflight**:
 
 1. `services/render_vram.py::render_gpu_free_vram_gb(site_config)` reads live free VRAM on `pipeline_gpu_index` from Prometheus: `nvidia_gpu_memory_total_mib{gpu="<idx>"} − nvidia_gpu_memory_used_mib{gpu="<idx>"}` (base URL `gpu_metrics_prometheus_url`, default `http://prometheus:9090` — the same seam the GPU scheduler already uses). Returns `None` when unreadable.
 2. If free VRAM `< media_render_min_free_vram_gb` **or** unreadable, the pass is `unhealthy` (with `vram_insufficient=True`).
@@ -43,6 +43,35 @@ engine URL resolves. A TTS failure never sets `vram_insufficient` — a VRAM
 reclaim can't fix a stopped sidecar. Because `media_reconciliation` requires a
 healthy pass before resetting a cap-wedged task's re-dispatch counter, attempts
 burned during a TTS outage now also self-heal on recovery, same as wan outages.
+
+### Animator probe (2026-09-25)
+
+Until 2026-09-25 the pass probed wan-server's `/health` whatever
+`video_generative_provider` said. Under `comfyui`, which prod runs, wan renders
+nothing: it is only the renderer's live VRAM probe. So a wan outage deferred
+every media dispatch for a server the render would never call, while ComfyUI,
+which renders every hero clip and every presenter shot, was never probed. A
+ComfyUI outage let the render go ahead and ship each hero as its still and each
+presenter shot as a brand card.
+
+The pass now probes the animator the render will actually call. It resolves
+the setting through `video_providers.configured_animator`, the same function
+the renderer builds its provider from, so the two cannot disagree:
+
+| `video_generative_provider`                                 | Probe                                                                                      | Down means                                                               |
+| ----------------------------------------------------------- | ------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------ |
+| `wan21` (the default, and any value no provider implements) | wan-server `GET /health`                                                                   | defer, as before                                                         |
+| `comfyui`                                                   | ComfyUI `GET /system_stats` (the route its provider's ready-wait and its healthcheck poll) | defer; the detail names `docker compose --profile comfyui up -d comfyui` |
+
+Under `comfyui` a wan-server outage no longer defers anything. The hero plate
+gate then sizes plates from Prometheus, which lags the card by up to ~40 s, and
+logs a warning per hero saying so (`live VRAM probe (wan-server /health)
+unreadable`). Still not gated: presenter shots render through ComfyUI whatever
+the setting says, so an install that animates heroes with `wan21` and also
+runs presenters does not defer on a ComfyUI outage. Probing ComfyUI there
+would block dispatch on every install that doesn't run it (it is
+profile-gated), so doing it right means gating on the persona configuration.
+That is a separate change.
 
 ## Settings (`settings_defaults.py`, DB-tunable)
 
@@ -93,6 +122,8 @@ The #999 lesson generalized: a rung missing from "the ladder" is invisible preci
 The same day supplied the reverse-direction incident the ladder had never covered: the hourly topic harvest requested `structured_extraction_model` (`gemma-4-31B-it-qat:latest`, ~18 GB) from the primary Ollama, which cold-loaded it onto the render GPU while **ComfyUI idle-squatted 7.4 GB** between renders. The fit failed — `CUDA error: out of memory`, a llama-server segfault, a CPU-projector retry — and the OOM storm took down Chrome and Claude Desktop, whose GPU processes render on the same card. Media renders had always evicted Ollama first (`ollama_unload`); nothing evicted media before a big Ollama load.
 
 **The cold-load guard** (`services/llm_providers/coldload_guard.py`) closes that: before `LiteLLMProvider.complete()`/`stream()` dispatches to a local Ollama-prefixed model, it checks `/api/ps` (resident → no-op, the steady-state cost is one ~2 ms local GET) and `/api/tags` (below `coldload_reclaim_min_gb`, default 8 → no-op), and only for a big non-resident model runs `reclaim_render_vram(include_ollama=False)`. Every rung declines mid-render and no-ops when its sidecar is absent, so the guard is safe on every install; it never raises and never blocks the LLM call. Tunables live on the `plugin.llm_provider.litellm` config row: `coldload_reclaim_enabled` / `coldload_reclaim_min_gb`.
+
+**Only for loads that land on the render GPU (2026-09-25).** The guard first shipped on the belief that the GPU-1-pinned judge instance (:11435, `KEEP_ALIVE=-1`) is always warm and so never fires it. It is not always warm. The judge reloads several times a day, and each cold call (qwen3-vl, 19.6 GB) ran the full ladder against GPU 0. That included the shot-QA score pass inside video renders. RIFE and chatterbox unloaded, ComfyUI got a hard `/free`, and wan / image-gen / stable-audio were queued for restarts. At 14:58Z one such pass, during an image fan-out, got ComfyUI (holding 19.8 GB) restarted by the brain's squat rule, and all of it cleared a card the judge never touches. The guard now asks where the instance the call resolves to loads its models: `gpu_scheduler.ollama_host_devices(api_base)` maps `ollama_base_url` → `llm_primary` and `ollama_vision_base_url` → `qa_judge` and reads their cards from `gpu_lock_scopes`, the same hardware claim the device-scoped GPU lock serialises on. `render_devices()` is `gpu_lock_scopes["render"]` ∪ `pipeline_gpu_index`. The ladder is skipped only when both sets are known and disjoint; the skip is logged with both card lists. Anything unproven runs the ladder as before: an unrecognised host, a role missing from the map, a malformed map, or `gpu_lock_per_device_enabled=false` (the shipped two-card map describes the operator box until an operator turns scoping on). Placement is keyed on the instance URL, never on model names, so moving a model back to :11434 re-arms the ladder with no config change. Unpinning the judge is the same one edit the lock already requires: widen `qa_judge` in `gpu_lock_scopes`.
 
 > **Measured, not computed.** CPU offload was evaluated as an alternative (`enable_model_cpu_offload`): it does work now that the old ~23 GB WSL RAM ceiling is gone, cutting wan's peak to **15.5 GiB** — but at **324.8s vs 144.1s**, a 2.25× penalty. Reclaiming the ghost buys more headroom for free, so offload stays unused. Keep it in mind only for a card that genuinely cannot be cleared.
 
@@ -175,7 +206,11 @@ though the ladder was working. Two separate things were on the card:
 
 - **Our own idle models.** The render's caption-fidelity check transcribes the
   narration through speaches, which then keeps faster-whisper-medium and
-  Kokoro resident on its idle timer (`WHISPER__TTL=300`), about 2.1 GB. RIFE
+  Kokoro resident on its idle timer (`WHISPER__TTL=300`), about 2.1 GB. That
+  speaches process was running Kokoro on the CPU (see
+  `docs/operations/speaches-kokoro-gpu.md`), so none of the 2.1 GB was Kokoro.
+  A Kokoro session on the GPU also holds an onnxruntime CUDA arena until the
+  same timer fires, which reached 6.8 GB after one 5,069-character read. RIFE
   keeps its model after interpolating a hero, about 0.86 GB. Neither was a
   rung, so every hero wait started just under the 27 GB plate (25.8, 26.8 GB).
   One hero only animated because speaches' timer fired 23 s into its wait,
@@ -226,17 +261,137 @@ Finding who loaded something is `journalctl -u ollama-primary` around the drop:
 a `starting llama-server` line plus its `[GIN] POST`. Client `::1` means a
 host process; `172.18.0.x` means a container.
 
+### Plate thresholds per animator, measured at 1 s (2026-09-25)
+
+On the 2026-09-24 re-render of f555bedc every hero logged `hero headroom
+26.9GB -> 26.9GB after 24 poll(s) / 120s budget (needs 27GB)` and shipped at
+704x400. The 27.0 GB bar was wan's: diffusers wan peaks at 25.2 GB at
+832x480 and cannot offload, so short of that it OOMs. ComfyUI took over as
+the animator (`video_generative_provider=comfyui`) and inherited the bar
+without ever being measured, except as 30 s Prometheus samples.
+
+**Method.** One real f555bedc hero (shot 4's still and prompt), prod regime
+(Wan 2.2 14B fp8 two-expert i2v, 20 steps, cfg 3.5, no LoRA, 81 frames),
+driven through `ComfyUIProvider` from the prefect-worker. Each run held
+`gpu.lock("video")` and ran the production pre-hero clear first, like a real
+render. `nvidia-smi` sampled per-process memory every 1 s and device memory
+every 250 ms. For the lower readings, a throwaway container held a fixed torch
+allocation on the 5090 (a "ballast"). It existed only while the lock was
+held, and each run ended with a soft `/free` so ComfyUI gave the card back.
+Scratch MP4s only; nothing was approved or published.
+
+| run | plate   | gate reading | render (s/step) | ComfyUI peak / steady | lowest card free | card < 2 GiB free |
+| --- | ------- | ------------ | --------------- | --------------------- | ---------------- | ----------------- |
+| R1  | 832x480 | 26.5 GiB     | 392 s (17.1)    | 24.7 / 18.8 GiB       | 2,296 MiB        | 0 s               |
+| R2  | 704x400 | 26.3 GiB     | 226 s (10.0)    | 23.9 / 21.1-23.0 GiB  | 2,249 MiB        | 0 s               |
+| R3  | 832x480 | 21.9 GiB     | 368 s (17.2)    | 20.5 / 14.4 GiB       | 2,053 MiB        | 0 s               |
+| R4  | 832x480 | 15.9 GiB     | 382 s (17.6)    | 15.7 / 12.3 GiB       | **673 MiB**      | 1.75 s            |
+| R5  | 704x400 | 20.3 GiB     | 237 s (10.0)    | 18.8 / 15.1-16.2 GiB  | 2,257 MiB        | 0 s               |
+
+"Gate reading" is what `_hero_headroom_gb` returned after the clear: live
+device free from wan's `/health` plus ComfyUI's pool, which reads ~0 under
+cudaMallocAsync. "Steady" is ComfyUI's footprint while sampling; "lowest
+card free" is the whole 32,607 MiB card at 250 ms. Before each run ComfyUI
+idled at 0.5-0.7 GiB. The other residents were chatterbox 0.7, RIFE 0.6,
+speaches 0.5, wan-server 0.5, image-gen 0.5 GiB, and ~1 GiB of desktop.
+
+What the runs show:
+
+- **ComfyUI's peak is not its requirement.** ComfyUI 0.36 runs comfy-aimdo
+  (`--reserve-vram 1.5`, NVML pressure). It grows into whatever the card has
+  free and pages weights back out when other processes need the room. On an
+  empty card both plates drove the card to ~2.2 GiB free, and each peak was a
+  three-sample transient of cache on top of the work: in R1 the text encoder
+  was still cached when the first step's activations landed, in R2 the second
+  expert paged in over the first. 704x400 held _more_ than 832x480 in its first
+  phase, because its smaller activations left room for the encoder. A
+  threshold of "peak + margin" would describe the card, not the render.
+- **Paging is nearly free.** At 15.9 GiB, 832x480 still ran at 17.6 s/step
+  against 17.1 on the empty card. Each step is ~17 s of compute, and
+  re-streaming the 14 GB fp8 expert over PCIe takes well under a second.
+- **The desktop is the real limit.** At 15.9 GiB the load transient, with the
+  encoder still cached while the 13.6 GB expert paged in, took the whole card
+  to 673 MiB free for about 1 s before aimdo reacted. The 5090 also drives the
+  display, and that is the zone where Chrome and XWayland crashed on
+  2026-07-26. At 21.9 GiB the worst second still left 2,053 MiB.
+
+So each ComfyUI threshold is the lowest measured reading where the render ran
+at full speed _and_ the card kept 2 GiB free: **832x480 = 22.0 GiB**
+(measured at 21.9) and **704x400 = 20.5 GiB** (measured at 20.3). The ≥2 GiB
+left at the worst second is the margin for everything else on the card. The
+idle contexts are already inside the reading. Against the readings the gate
+actually sees after the clear (26.1-26.9 GiB), 832x480 now clears with 4 GiB
+to spare, and the wait no longer spends its 120 s budget chasing a bar
+ComfyUI does not need. wan keeps 27.0 / 22.0.
+
+Thresholds are **per animator** (`_HERO_PLATE_MIN_FREE_GB`, DB-tunable as
+`video_hero_{full,floor}_plate_min_free_gb_{wan21,comfyui}`), because one
+shared bar is how this happened: the footprint belongs to the engine, not the
+plate. The renderer picks the pair per render from `video_generative_provider`,
+so a provider flip brings its own calibration. Re-measure after a ComfyUI
+model or regime change. The prod regime is the heavy one (cfg 3.5 batches
+cond + uncond; the code-default 4-step LoRA regime runs cfg 1.0), so these
+defaults are conservative for the fast regime. A value that is not a positive
+number falls back to the calibrated default with a warning.
+
+**The idle wan-server stays off the pre-hero clear, and now holds nothing.**
+Its ~0.5 GB looked like the obvious lever (it alone was bigger than the 0.1 GB
+miss), but a throwaway container of the wan-server image showed what it was.
+Importing torch, `is_available`, device properties and allocator stats: 0 MiB.
+The instant `torch.cuda.mem_get_info(0)` ran: 498 MiB, with 0 MB reserved and
+0 MB allocated. That call was `/health`'s `device_free_mb`, which the hero gate
+polls every 5 s and the Docker healthcheck every 30 s, so the context never
+left. The hard unload is floor-gated on reserved memory, so it declined
+(`nothing_to_reclaim`, as the cold-load guard logs), and the brain's restart
+executor skipped the same process as "0.49 GB, below the 1.0 GB squat floor".
+A forced exit would only have blinded the gate until the next poll created the
+context again.
+
+**`/health` reads NVML since the same day.** `device_free_mb` now comes from
+`nvmlDeviceGetMemoryInfo` (`nvidia-ml-py`, installed in its own image layer so
+the cached dependency layer is reused unchanged). The NVML handle is matched
+to CUDA device 0 by UUID, so CUDA and NVML device ordering cannot disagree.
+NVML reads the driver's counter without a context: in the throwaway container
+the NVML calls held 0 MiB, and NVML free and `mem_get_info` free were both
+21,673 MiB at the same instant. `/health` names the read in
+`device_free_source`. If NVML is unusable (an image without the binding, or no
+`utility` driver capability), it falls back to `mem_get_info`, logs one
+warning and reports `"cuda"`, which is the old behaviour, context included.
+`vram_used_mb` is still this process's torch allocations, which the renderer
+adds back. `vram_total_mb` still comes from `get_device_properties` (32,088
+MiB, CUDA's usable total; NVML's 32,607 includes the driver's reserve).
+
+Verified live after the rebuild, per PID from the host's nvidia-smi every 2 s:
+
+| state                                                                                  | wan process                         | `/health`                                     | nvidia-smi free |
+| -------------------------------------------------------------------------------------- | ----------------------------------- | --------------------------------------------- | --------------- |
+| old image, idle                                                                        | 498 MiB                             | `idle`, 26,785 (no source field)              | 26,786 MiB      |
+| new image, idle through 3 healthchecks (47 samples)                                    | 0 MiB                               | `idle`, 27,292, `nvml`                        | 27,293 MiB      |
+| after the first `/generate` (256x256, 5 frames, 2 steps, under `gpu.lock("video")`)    | 23,081 MB resident (62 s cold load) | `ready`, 2,091, `nvml`, `vram_used_mb` 23,090 | 2,092 MiB       |
+| after `POST /unload {"hard": true}` (exited at 9,610 MB reserved; Docker restarted it) | 0 MiB                               | `idle`, 27,292, `nvml`                        | 27,293 MiB      |
+
+The render returned a 5-frame h264 clip in 2.2 s. The renderer's own
+`_live_free_vram_gb` read 26.65 GB before it and 24.59 GB after (free plus
+wan's own pool, as designed). An idle wan now leaves its ~0.5 GB to the gate
+reading instead of squatting on it. The pre-hero clear still leaves wan alone,
+because there is nothing left to reclaim and a forced exit would only blind
+the gate while the container restarts.
+
 ### Settings (`settings_defaults.py`)
 
-| Key                                     | Default | Meaning                                                                                                                  |
-| --------------------------------------- | ------- | ------------------------------------------------------------------------------------------------------------------------ |
-| `media_render_reclaim_enabled`          | `true`  | Master switch for the reclaim-then-reprobe attempt.                                                                      |
-| `media_render_reclaim_settle_seconds`   | `8`     | Delay between the reclaim and the re-probe, so Prometheus has re-scraped.                                                |
-| `media_render_reclaim_cooldown_minutes` | `30`    | Pause after a reclaim that left the gate unhealthy. `0` restores the old every-cycle behaviour.                          |
-| `image_gen_hard_unload_min_reserved_mb` | `512`   | Reserved-VRAM floor below which image-gen refuses a hard unload (nothing worth the exit).                                |
-| `video_hero_unload_image_gen`           | `true`  | Hard-unload image-gen immediately before each wan hero load (#907). Off = skip the cold reload on a card that fits both. |
-| `video_hero_unload_settle_seconds`      | `3`     | Pause after that unload so the CUDA context returns to the host before wan asks for it.                                  |
-| `video_reclaim_reclear_max`             | `2`     | Newcomer evictions per headroom wait (hero and presenter). `0` = the single up-front clear.                               |
+| Key                                          | Default | Meaning                                                                                                                  |
+| -------------------------------------------- | ------- | ------------------------------------------------------------------------------------------------------------------------ |
+| `media_render_reclaim_enabled`               | `true`  | Master switch for the reclaim-then-reprobe attempt.                                                                      |
+| `media_render_reclaim_settle_seconds`        | `8`     | Delay between the reclaim and the re-probe, so Prometheus has re-scraped.                                                |
+| `media_render_reclaim_cooldown_minutes`      | `30`    | Pause after a reclaim that left the gate unhealthy. `0` restores the old every-cycle behaviour.                          |
+| `image_gen_hard_unload_min_reserved_mb`      | `512`   | Reserved-VRAM floor below which image-gen refuses a hard unload (nothing worth the exit).                                |
+| `video_hero_unload_image_gen`                | `true`  | Hard-unload image-gen immediately before each wan hero load (#907). Off = skip the cold reload on a card that fits both. |
+| `video_hero_unload_settle_seconds`           | `3`     | Pause after that unload so the CUDA context returns to the host before wan asks for it.                                  |
+| `video_reclaim_reclear_max`                  | `2`     | Newcomer evictions per headroom wait (hero and presenter). `0` = the single up-front clear.                              |
+| `video_hero_full_plate_min_free_gb_comfyui`  | `22.0`  | Hero gate reading (GiB) ComfyUI needs for the 832x480 plate. Measured 2026-09-25, see above.                             |
+| `video_hero_floor_plate_min_free_gb_comfyui` | `20.5`  | Same for the 704x400 floor plate; below it the hero ships as its still.                                                  |
+| `video_hero_full_plate_min_free_gb_wan21`    | `27.0`  | wan-server's 832x480 bar (measured peak 25.2 GB, no offload).                                                            |
+| `video_hero_floor_plate_min_free_gb_wan21`   | `22.0`  | wan-server's 704x400 floor.                                                                                              |
 
 ### The un-claim is bounded (poindexter#995, 2026-08-07)
 

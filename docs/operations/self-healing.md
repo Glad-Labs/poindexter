@@ -21,6 +21,61 @@ A _successful_ self-heal is recorded in `audit_log` (and surfaces on the
 Findings / System Health dashboards) but does **not** page — the whole point is
 that the operator doesn't have to care about transient failures.
 
+### Which brain notices page
+
+Paging means Telegram. The brain daemon sends its own notices (the ones
+that bypass the alert dispatcher) through two senders in `brain_daemon.py`:
+
+- `notify` pages: Telegram **and** Discord #ops. It takes no severity, so
+  anything handed to it reaches the phone.
+- `notify_discord_ops` sends a Discord #ops notice and never touches
+  Telegram. It resolves the webhook the same way `notify` does
+  (`app_settings.discord_ops_webhook_url`, then the
+  `DISCORD_OPS_WEBHOOK_URL` env var) and logs a WARNING when a notice
+  reaches no one.
+
+An outage, or a self-heal that failed or could not run, pages. A self-heal
+that worked, a recovery, and an informational or warning heads-up is a
+Discord notice. Alerts and findings that go through the dispatcher are
+routed by severity there instead (`alert_dispatcher._channels_for`; see
+[findings routing](../architecture/findings-routing.md)).
+
+| Notice                                                                                                                       | Sent by                                                                  | Channel |
+| ---------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------ | ------- |
+| `ALERT: <svc> is DOWN` / `🚨 <svc> DOWN (Nx)`                                                                                | `monitor_services`, a critical service with no usable response           | page    |
+| `⚠️ Service <svc> DEGRADED` / `✅ Service <svc> recovered from degraded`                                                     | `monitor_services`, the up-but-pressured transition and its end          | Discord |
+| `Auto-restarted <container>`                                                                                                 | `restart_service`, the restart worked                                    | Discord |
+| `Failed to restart …` / `Service <svc> is down. …` (Docker CLI missing, restart error, no container mapping, no host script) | `restart_service`, the heal failed or has no path                        | page    |
+| `🚨 <SERVICE> MAJOR OUTAGE`                                                                                                  | `monitor_external_services`, status page at major / critical             | page    |
+| `✅ <SERVICE> recovered`                                                                                                     | `monitor_external_services`, a paged outage back to operational          | Discord |
+| `🔧 Auto-remediation: cancelled N stuck task(s) …`                                                                           | `auto_remediate`, the stuck-`in_progress` sweep                          | Discord |
+| `🔧 Auto-remediation: pipeline idle …` / `… high failure rate …`                                                             | `auto_remediate`, once per episode                                       | Discord |
+| `🚨 No metered PSU power …`                                                                                                  | PSU watchdog in `log_electricity_cost`, critical                         | page    |
+| `✅ PSU wall-power recovered` / `↗️ PSU partial recovery` / `⚠️ Shelly meter dropped …`                                      | PSU watchdog, info                                                       | Discord |
+| `🔴 Probe '<name>' failed Nx` / `⚠️ Probe '<name>' ERRORED` / a `⚠️ Self-heal …` that failed                                 | `health_probes.run_health_probes` (`notify_fn`)                          | page    |
+| `✅ Probe '<name>' recovered` / a `🔧 Self-heal …` that worked                                                               | `health_probes.run_health_probes` (`info_fn`)                            | Discord |
+| `grafana_api_token has been empty …`                                                                                         | `alert_sync`, after 4, 8, 16 … empty cycles, never more than ~24 h apart | Discord |
+
+Two failure modes this table exists to prevent, both seen on prod in the 30
+days to 2026-09-25:
+
+- **Notices that paged.** Every Discord row above except the degraded and
+  PSU notes used to go through `notify`. The "pipeline idle" line was
+  re-sent every 5-minute cycle while the state held and reached Telegram 41
+  times. Successful self-heals and probe recoveries paged too. `auto_remediate` now announces a lasting state (idle, high
+  failure rate) once, when it starts, and again only after it has ended and
+  come back. The state is held in memory, so a brain restart mid-episode
+  costs one repeat notice.
+- **Notices that went nowhere.** `send_discord(msg)` with no `webhook_url`
+  resolves the public lab-logs channel (`discord_lab_logs_webhook_url`), not
+  #ops, and prod does not configure it. The degraded notices and the PSU
+  info notes went through that path. All 16 degraded notices and their 16
+  recovery notices were dropped, while this doc said they reached Discord.
+  Any PSU note would have been dropped too; they aren't logged, so none
+  were counted. A Discord-only notice must go through
+  `notify_discord_ops`. The one deliberate lab-logs sender is the operator
+  digest.
+
 ## Deterministic firefighter (detect → act → verify → escalate)
 
 The probes below are the _original_ self-heal: each one hard-codes its own
@@ -33,32 +88,162 @@ without a bespoke probe. It lives in `poindexter/brain/remediation/` (`registry.
 
 The loop, when an alert is about to page:
 
-1. **Detect.** The dispatcher holds an `alert_events` row it's about to send.
+1. **Detect.** The dispatcher holds an `alert_events` row it's about to send:
+   the first row of a dedup run, or the first row of a new episode inside one
+   (see [Episodes](#episodes--one-look-per-recurrence-not-per-dedup-window)).
 2. **Match.** `engine.evaluate_for_dispatch` looks up a `remediation_rules` row
    for the alert (exact `alertname` first, then `match_regex` over
    alertname/fingerprint). A matched rule acts deterministically. **No rule →
-   the gated LLM long-tail path** (Plan B, below); only if that abstains or is
-   disabled does the alert page as usual, so the firefighter stays invisible to
-   unconfigured alerts unless the long-tail engages.
+   the alert pages as usual**: a first sighting is never persistent, so the
+   LLM long-tail declines it. The long-tail gets its one look later, on the
+   repeat where the alert turns persistent (Plan B, below).
 3. **Act.** The matched rule names an action in the **action registry** (below).
    The engine runs it, writes a `remediation_action` row to `audit_log`, and — if
    the action ran OK — **holds the page**. The `alert_events` row is marked
    `remediating: <action> (run <id>)` instead of sent.
-4. **Verify.** On a later poll cycle (once the rule's `verify_after_seconds`
-   grace has elapsed), `engine.run_verify_scan` asks _did it work?_ The signal is
-   `alert_dedup_state.last_seen_at`: the dispatcher bumps it every time the alert
-   re-fires (even when suppressed), keyed by the same fingerprint the engine
-   stored. Not advanced past the moment we acted → **resolved, silently**
-   (`remediation_verify` row, `result=resolved`, no page). Advanced → **still
-   firing → page now** (`result=still_firing`), because the fix didn't hold.
+4. **Verify.** On a later poll cycle (once the grace, `verify_after_seconds`,
+   has elapsed), `engine.run_verify_scan` asks _did it work?_ It reads the
+   alert's own rows in `alert_events`, found by the fingerprint the producer
+   stamped on the row the firefighter acted on. What counts as a fix depends on
+   who produced the alert (see [the verify](#the-verify--what-counts-as-a-fix)).
+   Fixed → **resolved, silently** (`remediation_verify` row, `result=resolved`,
+   no page). Not fixed → **still firing → page now** (`result=still_firing`),
+   on the channels the alert's own page would have reached (see
+   [Safety guardrails](#safety-guardrails)). Either way the row records the
+   `evidence` it went on.
 5. **Escalate.** An action that couldn't even run pages immediately — there's
    nothing to wait for. A tripped circuit breaker or rate cap pages as usual —
    the firefighter steps aside rather than hammering a broken thing.
 
 Everything rides existing tables — no new state store. `remediation_rules` holds
 the rules; `audit_log` (`event_type IN ('remediation_action','remediation_verify')`)
-is both the durable history and the circuit-breaker's memory; `alert_dedup_state`
-is the "still firing?" oracle.
+is both the durable history and the circuit-breaker's memory; `alert_events` is
+the "still firing?" oracle.
+
+### The verify — what counts as a fix
+
+Two kinds of producer write `alert_events`, and silence after an action means
+opposite things from each:
+
+| Producer                                                                       | How it reports                                                                                                                                                    | Fixed                                                                                   | Not fixed                                                                                                                | Grace when the rule sets none                                                                                                                                          |
+| ------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| A probe: the container health watch, most brain probes, findings               | Re-fires every cycle while the problem lasts.                                                                                                                     | No firing row since the action (`no_refire`).                                           | A firing row at the alert's severity since the action (`refired`), even if a recovery row follows: the fix did not hold. | `ops_firefighter_verify_after_seconds` (120). An LLM pick waits longer when the alert re-fires slowly: `ops_firefighter_llm_verify_intervals` of its re-fire interval. |
+| Alertmanager, and Grafana alerting (both post to `/api/webhooks/alertmanager`) | Sends a firing notification once per episode, repeats it only every `repeat_interval` (4 h for Alertmanager, 1 h for Grafana), and a resolved one when it clears. | Its latest notification since the row acted on is `resolved` (`resolved_notification`). | Its latest is `firing`, because the alert came back (`refired`), or it has sent nothing (`no_resolved_notification`).    | `ops_firefighter_alertmanager_verify_after_seconds` (600)                                                                                                              |
+
+Only a firing row is ever a re-fire. Alertmanager's resolved notification
+carries the firing row's fingerprint and severity, so it shares the dedup key.
+
+The engine tells the two apart by `starts_at` (`engine.verify_signal_for`). A
+notifier reports when the alert's episode began: every notification of one
+episode carries the same `starts_at`, and it is never the moment the row was
+written. A probe either leaves `starts_at` out or stamps `NOW()` in the same
+insert, which makes it equal to `received_at`. On prod that splits the table
+exactly along the webhook (2026-09-25: 1,810 webhook rows, 9,541 probe and
+findings rows, no exceptions). `starts_at` being set is not enough on its own:
+eight brain probes stamp it, among them `docker_port_forward_restart_skipped`,
+which re-fires every five minutes. A probe that one day writes a real episode
+start would be read as a notifier. Its verify would then wait for a resolved
+row and page without one, a loud failure rather than a blind one.
+
+**Why this changed (glad-labs-stack#4023).** Until 2026-09-25 the verify read
+`alert_dedup_state.last_seen_at`, which the dispatcher moves on every row of the
+alert's dedup key. That works for a probe. For Alertmanager it was blind both
+ways. A failed restart of Pyroscope or Promtail read as resolved: nothing
+re-fires inside the 120 s grace, since Alertmanager repeats every 4 h. The 4 h
+repeat then landed outside the 120-minute dedup window, started a new run, and
+was restarted and "resolved" again. That cycle repeated every four hours and
+never paged. The other way round, the resolved notification moves
+`last_seen_at` too, so any grace long enough to see it read a fix that worked as
+still firing. An action recorded without the producer's fingerprint (before the
+change, or an alert whose row has none) is still judged that way, with evidence
+`dedup_state`.
+
+**Sizing the grace for an Alertmanager rule.** A resolved notification lands at
+the notifier's first `group_interval` tick after the alert clears (5 min for
+both notifiers here), so a grace shorter than that pages every fix as still
+firing. A target that comes back up and dies again re-fires once the rule's
+`for:` has elapsed, at the tick after that. Cover `for:` + `group_interval` and
+the verify sees the relapse. A shorter grace isn't silent: the relapse is
+restarted as a new episode and the circuit breaker bounds it, but the operator
+hears later. The 600 s default covers PyroscopeDown (`for: 5m`) and PromtailDown
+(`for: 3m`). `test_the_alertmanager_grace_covers_a_resolved_notification_and_a_relapse`
+reads the notifier configs and those two rules and fails if either outgrows
+it. For a rule on an alert with a longer `for:`, pass `--verify-after`.
+
+The page for a fix that did not hold says which evidence it went on, for
+example
+`[FIREFIGHTER] auto-remediation did not resolve PyroscopeDown: attempted restart_container, still firing after 600s (no resolved notification since the action)`.
+PyroscopeDown is a warning, so that page goes to Discord only (see
+[Safety guardrails](#safety-guardrails)).
+
+### Episodes — one look per recurrence, not per dedup window
+
+The dispatcher's dedup run collapses every repeat of a fingerprint for paging.
+A run lasts until the alert has been quiet for
+`alert_repeat_suppress_window_minutes` (120 on prod). A probe that re-fires every
+cycle keeps pushing `last_seen_at` forward, so its run lasts as long as the
+problem, plus two hours. Until 2026-09-25 the firefighter saw only the first row
+of a run. An alert that came back inside the window after a successful fix was
+just a suppressed repeat. It was never remediated, and it paged only through
+the run's one AI summary, or not at all if that summary had already gone out.
+
+Now the firefighter sees the first row of every **episode**. A firing row inside
+a run starts a new episode when the previous one demonstrably ended since the
+fingerprint's last remediation attempt (`_detect_new_episode` in
+`alert_dispatcher.py`):
+
+| Boundary            | When                                                                                                                                                                                                           | Paging                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| ------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Verified fix**    | The fingerprint's latest `remediation_action` has a `remediation_verify` with `result=resolved`, written during this run.                                                                                      | The dedup run restarts at this row. The firefighter acts and the page is held. Or it declines, and the row pages like a first fire. The page says the alert came back after a verified fix, and why it was not remediated this time.                                                                                                                                                                                                        |
+| **Source resolved** | The producer wrote a `status='resolved'` row for the alert (same stored fingerprint) after the last attempt, or after the run began if there was none. This row is the first firing row of its key since then. | Offered to the firefighter like a first sighting. If it acts, the page is held. If it declines, dedup decides as before (suppressed, or the run's summary), and the row records why. The operator has already been paged in this run: every way into this case goes through a failed verify, a failed action, or a first fire the firefighter did not hold (a run that a resolved row started restarts at its first firing row, see below). |
+
+Around the two boundaries:
+
+- A **pending** attempt (acted, not yet verified) is never a boundary. A
+  re-fire then means the fix did not hold, and the verify pages.
+- Repeats inside an episode stay suppressed and are not offered again.
+- A `resolved` row never opens an episode. Since 2026-09-25 it also never
+  escalates to the run's AI summary. Alertmanager's resolved notification shares
+  the firing row's dedup key, so past the 30-minute threshold it used to page
+  "Repeating alert — fired N times" with nothing saying the alert had resolved.
+  That was 50 pages in the 90 days before the change, 8 of them critical.
+- A run that a `resolved` row **started** restarts at its first firing row.
+  Alertmanager re-sends a still-firing alert only every 4 h, so its resolved
+  notification can land after the window closed on the last firing one. It then
+  starts a run and pages `[RESOLVED …]`. The next firing notification used to be
+  a suppressed repeat of that run: the operator was told the alert resolved and
+  heard nothing when it came back (glad-labs-stack#4024). Since 2026-09-25 it is
+  a first fire: it pages, and the firefighter sees it. Replaying the 90 days of
+  prod `alert_events`, 26 recurrences page as `[FIRING …]`. Of those, 17 had been
+  silent and 9 had been folded into a "Repeating alert" summary. The net change
+  is 22 more pages, all from Alertmanager or Grafana alerts.
+- A new episode is offered with `repeat_count` 1, like any first sighting, so the
+  LLM long-tail's persistence gate declines it. The long-tail's look comes on
+  the repeat where the dedup run turns persistent (see
+  [LLM long-tail](#llm-long-tail--the-un-ruled-path-plan-b)). A verified-fix
+  episode restarts the run, so it gets its own look. A source-resolved episode
+  does not, because its run already had one.
+
+The dispatch result records which boundary fired, for example
+`remediating: restart_container (run 1f3a9c2e; new episode after a verified fix)`.
+
+**The circuit breaker is the bound.** Every attempt counts toward the
+per-`(fingerprint, action)` breaker, whether it came from a first fire or a new
+episode. A container that keeps wedging is restarted once per episode until
+`max_attempts_per_window` attempts fall inside `window_minutes`. The next
+episode then pages with
+`Not auto-remediated (restart_container: circuit breaker tripped)`, and its
+repeats stay quiet. The breaker is a rate, not a latch. Once the oldest attempt ages out of the window, the next episode is
+remediated again.
+
+**Size the window to the flapping you want to hear about.** With the defaults
+(3 per 60 minutes), only a container that comes back within about 20 minutes of
+each restart trips the breaker. One that wedges every 45 minutes is restarted
+every time and never pages. That is the self-heal doing its job, but it also
+hides a recurring fault. If a third restart in six hours should page, remove
+the rule and add it back with `--max-attempts 2 --window-minutes 360` (there is
+no in-place edit). Whether a twice-a-day wedge deserves a page, or is the known
+behaviour the rule exists to absorb, is a per-rule call.
 
 ### The action registry
 
@@ -115,7 +300,7 @@ ladder, which queues a restart when a sidecar answers `nothing_to_reclaim`
 while the render GPU is short — a blind inference, since the worker has no
 per-process view of the card. On 2026-09-17 that produced 35 restarts in three
 hours, every one of an idle sidecar holding ~0.5 GB, because the card was full
-of someone *else's* work (the director LLM cold-loading 18.5 GB, ComfyUI at
+of someone _else's_ work (the director LLM cold-loading 18.5 GB, ComfyUI at
 27 GB mid-S2V); restarting image-gen mid-still-phase is how illustrations turn
 into stock substitutes. Brain is the one process that sees both docker and the
 gpu-exporter's per-pid metric, so before bouncing it resolves the container's
@@ -147,7 +332,9 @@ the container on a guess is worse than reporting it.
   `ops_firefighter_max_attempts_per_window` / `ops_firefighter_window_minutes`)
   the firefighter stops acting and pages — a genuinely broken thing can't spin a
   restart loop. Counted from the `remediation_action` audit rows, so it survives a
-  brain restart.
+  brain restart. It is also the only bound on re-remediating an alert that keeps
+  coming back (see Episodes above), so size a rule's window to the recurrence you
+  want paged.
 - **Global rate cap.** `ops_firefighter_max_actions_per_hour` (default `10`)
   across all actions — a backstop when many alerts fire at once.
 - **Allowlist.** `ops_firefighter_action_allowlist` (CSV, default empty = every
@@ -185,7 +372,49 @@ the container on a guess is worse than reporting it.
   worker.
 - **Verify-then-page.** A successful action never silences an unfixed problem: if
   the alert is still firing after the grace window, it pages. Silence is earned
-  only by the alert actually stopping.
+  only by the alert actually stopping. For an alert Alertmanager delivered, that
+  takes its resolved notification. Alertmanager going quiet proves nothing (see
+  [the verify](#the-verify--what-counts-as-a-fix)).
+- **A failed fix pages where the alert would have.** The firefighter held the
+  alert's own page, so the verify's page is the first the operator hears of it.
+  It goes through the dispatcher's severity router (`_routed_notify`, the same
+  one every alert page uses): a warning reaches Discord only, critical and error
+  reach Telegram as well, and the force-Telegram list
+  (`alert_force_telegram_event_types`) and a finding's `force_channel` apply as
+  they did to the alert. A warning finding whose kind is delivered on Telegram
+  (`findings.<kind>.delivery=telegram`) still pages its failed fix there. Every
+  `remediation_action` records what the router needs: `alertname`,
+  `alert_severity`, `alert_category` and `alert_force_channel`, from the labels
+  the dispatcher routed the alert by, whether or not the row has a producer
+  fingerprint.
+
+  Until 2026-09-25 the verify called the notifier directly with
+  `critical=False`, and the brain's notifier ignores that flag and sends to both
+  channels. Every failed fix reached Telegram whatever its severity: both
+  PyroscopeDown (warning) pages in that day's drill did.
+
+  **An action with no recorded severity pages loud.** Two kinds of action lack
+  one: any recorded before glad-labs-stack#4030, and, until 2026-09-25, one for
+  an alert whose row had no producer fingerprint. Nothing says where their page
+  belongs, so it goes to both channels, as every verify page did before. That
+  page is the operator's only word of an alert whose page was held, and the two
+  ways to be wrong are not equal: guessing warning could keep a critical alert
+  off Telegram, guessing critical costs at most one Telegram message about a
+  warning. On prod the fallback had nothing left to catch when it shipped: one
+  such action ever (the 2026-07-04 drill), verified that day. An alert that
+  had _no severity label_ is a different case. It records an empty severity,
+  and its failed fix goes to Discord only, as its own page did.
+
+- **A held page stays held.** A row the firefighter acted on gets no triage
+  follow-up either. Triage threads its diagnosis under the page, and a held row
+  has no page, so the diagnosis would go out on its own: a message about an
+  alert that is being fixed. (Latent since Plan B; triage is currently off,
+  `ops_triage_enabled=false`.) If the fix does not hold, the verify pages.
+- **A page it let through says why.** When a rule (or the LLM) had an action for
+  the alert but the firefighter did not hold the page, the page ends with the
+  reason, for example
+  `Not auto-remediated (restart_container: circuit breaker tripped).` A page for
+  an alert with no rule carries no note.
 
 ### LLM long-tail — the un-ruled path (Plan B)
 
@@ -200,28 +429,56 @@ brain POSTs the alert + the allowlisted catalog to the worker route
 sent**, and the engine re-validates that pick before acting. Local-only by
 policy — never a cloud LLM (`no_paid_apis`).
 
-The path is gated — each gate that fails pages as usual, with **no inference
-call**:
+The path is gated. A gate that fails leaves paging as it was, with **no
+inference call**:
 
 - **Master switch.** `ops_firefighter_llm_longtail_enabled` (default `true`).
   Off → only the deterministic rule path runs, even with the firefighter
   enabled.
-- **Persistence.** A one-off blip pages without ever asking the model. The LLM
-  path engages only once the alert is persistent —
-  `repeat_count >= ops_firefighter_min_repeats` (default `2`) **or** it has been
-  firing longer than `ops_firefighter_min_age_minutes` (default `10`).
+- **Persistence: one look per dedup run.** A one-off blip is never sent to the
+  model. The long-tail acts only on a persistent alert:
+  `repeat_count >= ops_firefighter_min_repeats` (default `2`) **or** firing for
+  `ops_firefighter_min_age_minutes` (default `10`). A run's first row is never
+  persistent, so it pages as usual. The dispatcher offers the alert again on
+  the repeat where it _becomes_ persistent: persistent now, and not at the
+  previous repeat. It reads this from `alert_dedup_state` (`repeat_count`,
+  `first_seen_at`, `last_seen_at`) before counting the repeat, so it needs no
+  extra state. With the defaults that is the run's second row. That row is a
+  repeat the first row already paged for, so paging stays with dedup (it is
+  suppressed, or it is the run's 30-minute summary). If the long-tail acts, the
+  row is held and marked, for example
+  `remediating: restart_container (run 1f3a9c2e; persistent at repeat 2 (44 min))`.
+  Rules are not asked twice. A rule had the episode's first row, so a matching
+  rule keeps the model out of the persistent repeat and does not run again.
 - **Circular-dependency guard.** An alert whose name matches
   `ops_firefighter_llm_exclude_regex` (default
   `(?i)(ollama|gpu|vram|cuda|inference)`) is **never** sent to the model — you
   can't ask the LLM to fix the substrate it runs on. Those stay
   deterministic-rule-only.
 - **Confidence.** A selection below `ops_firefighter_min_confidence` (default
-  `0.6`) pages instead of acting.
+  `0.6`) is not acted on.
 - **Untrusted output.** The model's `action_name` must be one of the catalog
   names it was sent — re-validated on **both** the worker and the brain — so an
   off-list, malformed, low-confidence, or Ollama-unreachable selection degrades
-  to _abstain → page_. Model quality affects the recovery _rate_, never
-  _safety_.
+  to _abstain_. Model quality affects the recovery _rate_, never _safety_.
+- **Dry run.** `ops_firefighter_llm_dry_run` (default `true`). A pick that
+  clears every gate, including the allowlist, the circuit breaker and the rate
+  cap, is recorded but not run. See
+  [Graduating the long-tail](#graduating-the-long-tail-from-dry-run).
+- **The rules-only label and the restart denylist** apply here as they do on a
+  first row (see Safety guardrails).
+
+Every look is visible on the alert's own row. The persistent repeat's
+`dispatch_result` ends with what the model did, for example
+`persistent at repeat 2 (44 min), not auto-remediated (no rule; llm abstained)`.
+The **LLM long-tail looks by outcome** panel on the System Health board counts
+those rows.
+
+**Until 2026-09-25 this path never ran** (glad-labs-stack#4022). The
+dispatcher offered only first rows, with `repeat_count` 1 and no age, and the
+persistence gate refuses every one of those. Over 29 days prod logged 161
+`/api/triage` requests and 0 `/api/remediation/select`. The 2026-07-07 smoke
+test called the selector directly, which skipped that gate.
 
 **Swapping the selector model.** `ops_firefighter_model` takes any local Ollama
 tag (carry the `ollama/` prefix — it routes through `dispatch_complete`). Two
@@ -282,12 +539,114 @@ source split** and **LLM selector hit-rate per model** panels on the System
 Health dashboard track how much the long-tail is doing and whether the model is
 good enough.
 
+**On a probe's alert, the verify waits out the alert's own cadence.** For a
+probe, the verify calls an action resolved when the alert has not re-fired
+since (see [the verify](#the-verify--what-counts-as-a-fix)). That only means
+something once a re-fire was due. The persistent repeat of a run arrives a
+median 44 minutes after its first row on prod, so a producer like that is
+silent for the first 120 s whether the restart worked or not. An LLM action on
+a probe's alert is therefore judged after `ops_firefighter_llm_verify_intervals`
+(default `2`) of the alert's own re-fire intervals: the run's mean gap between
+rows when the action ran. It is never judged sooner than the default grace. An
+Alertmanager or Grafana alert keeps its 600 s grace, because its resolved
+notification is evidence whenever it arrives. A rule keeps its own
+`verify_after_seconds`, because its author knows the producer.
+Replayed over 90 days with a model that always picks a restart, the flat
+120 s window read **1,271 of 1,347** LLM actions as resolved. Each one would
+have filed a false "self-heal worked" finding. Each recurrence then restarted
+its dedup run as a new episode, paged, and got restarted again. With the
+derived window the verify sees the re-fires: 274 resolved and 377 still
+firing, out of 651 actions.
+
 **The learning loop.** When an LLM-chosen action **resolves** (verified silent
 success), the verify scan emits a `remediation_candidate_rule` **finding** —
 surfaced on the Findings dashboard + `findings_list` — so you can promote the
 proven fix to a durable `remediation_rules` row. Once promoted it runs
 deterministically, with no inference call or persistence wait. A still-firing
-attempt, or a rule-source resolve, emits nothing.
+attempt, or a rule-source resolve, emits nothing. A resolve cannot tell a fix
+from an alert that stopped on its own. The dry-run review below shows how often
+the second one happens.
+
+### What reaches the long-tail
+
+Measured by replaying prod's 90 days of `alert_events` (11,351 rows,
+2026-06-28 to 2026-09-25) through the real dispatcher and engine:
+
+- **709 persistent repeats**, one per dedup run of an un-ruled alert that
+  repeated. 66 of them are refused by the exclusion regex (GPU and Ollama
+  alerts). **643 reach the selector**: about 7 a day, 36 on the busiest day,
+  17 in the busiest hour. They span 86 alert names.
+- Nearly all are **pipeline and job findings** that no container restart
+  fixes: `hero_render_fallback`, `run_taps:job_failure`,
+  `critic_model_collision`, `qa_rail_degraded`, `topic_sanity_rejected`,
+  `stale_task_reclaimed` and similar. The two-action catalog
+  (`restart_container`, `run_auto_remediate`) fits very few of them. Here the
+  model is mostly deciding whether to abstain, and a wrong restart is how it
+  would hurt. `poindexter-worker` and `poindexter-prefect-worker` are not on the
+  restart denylist. Restarting either interrupts pipeline work, and a
+  prefect-worker restart mid-flow orphans the running flow run.
+- Alertmanager alerts almost never reach it. AM re-sends a firing alert every
+  4 hours (`repeat_interval`), longer than the 120-minute dedup window, so each
+  re-send starts a new run with one row. When a resolved notification lands on
+  a run's second row, it takes the persistent repeat and nothing is asked
+  about it. Grafana-managed alerts re-send hourly, so their second row does
+  reach the selector (`Traffic Anomaly`, `Pipeline Stalled`,
+  `MonthlySpendHigh` and others).
+- In dry run, and even if the model picked a restart for every one of the 643,
+  **no paging decision changes**: 4,333 pages before and after.
+
+### Graduating the long-tail from dry run
+
+The long-tail ships observing (`ops_firefighter_llm_dry_run=true`). Each pick
+that would have run is a `remediation_dry_run` row in `audit_log`. The row holds
+the action, params, confidence and model, plus what a live action's verify
+would have read: the verify window, the alert row acted on
+(`alert_event_id`, `alert_fingerprint`, `alert_severity`) and the
+`verify_signal`. The breaker, the rate cap and the verify scan never read that
+event type, so a dry run changes nothing. Review a week of picks before
+switching it on. The **LLM dry-run picks** table on the System Health board
+shows each pick with `without_the_action`: how the verify would have judged
+the alert if the action had done nothing, by the same evidence a live action
+gets (see [the verify](#the-verify--what-counts-as-a-fix)). This query lists
+the raw rows:
+
+```sql
+SELECT d.timestamp, d.details->>'alertname' AS alert,
+       d.details->>'action_name' AS action, d.details->'params' AS params,
+       d.details->>'confidence' AS confidence, d.details->>'reason' AS why,
+       d.details->>'refused' AS executor_would_refuse,
+       d.details->>'verify_signal' AS verify_signal,
+       d.details->>'verify_after_seconds' AS window_seconds
+FROM audit_log d
+WHERE d.event_type = 'remediation_dry_run'
+ORDER BY d.timestamp DESC;
+```
+
+What to look for:
+
+1. **Every pick is an action you would take yourself.** Check the container in
+   particular. A restart of `poindexter-worker` or `poindexter-prefect-worker`
+   for a job failure is the failure mode to rule out. Add any container that
+   must never be bounced to `ops_firefighter_restart_denylist`. Narrow
+   `ops_firefighter_action_allowlist` if one action is the problem. A dry run
+   never calls the executor, so it asks the executor's own refusal check
+   instead. `executor_would_refuse` is set when a live run would have been
+   refused, for example because the model picked the database.
+2. **`without_the_action`.** `still firing` means a live action would have been
+   tested for real, and paged if it failed. `stopped on its own` means the
+   alert cleared without it, and a live run would have been credited with a fix
+   it didn't make. A week of mostly `stopped on its own` means the long-tail
+   would mostly collect false credit.
+3. **The rate.** Live picks share `ops_firefighter_max_actions_per_hour` with
+   the rules. A burst of LLM picks can use up the hour and leave a rule
+   refused ("global rate cap").
+4. **Alerts that deserve a rule.** A pick you agree with on an alert that
+   recurs is better as a `remediation_rules` row: it runs on the first row,
+   with no inference call and a verify window you choose.
+
+Then `poindexter settings set ops_firefighter_llm_dry_run false`. The brain
+reads it on the next 30-second cycle, with no restart. Setting it back to
+`true` returns the long-tail to observing on the next cycle.
 
 ### Managing rules
 
@@ -343,7 +702,10 @@ poindexter firefighter rule rm 3              # or: --alert SomeSidecarDown (thi
 silent dead row, so it's rejected up front. Known actions today: `restart_container`,
 `run_auto_remediate`. Optional per-rule circuit-breaker caps: `--max-attempts`,
 `--window-minutes`, `--verify-after` (each falls back to the global default when
-omitted).
+omitted). The default `--verify-after` depends on who produces the alert: 120 s
+for a probe, 600 s for an alert Alertmanager or Grafana delivered (see
+[sizing the grace](#the-verify--what-counts-as-a-fix)). PyroscopeDown and
+PromtailDown, the two Alertmanager rules on prod, set none and get the 600 s.
 
 **Only wire an action to an alert it can actually fix.** `restart_container`
 targets **containers** — confirm the surface is one (`docker ps`) before pointing
@@ -536,11 +898,13 @@ twice in one night, cancelling an in-flight media render):
   **503** while `{"status": "degraded"}` (DB pool pressure, startup error)
   so load balancers can shed on the status code. `check_json_status`
   parses the body even on HTTP errors: a "degraded" body is **up** — the
-  knowledge graph records `degraded`, a routine **Discord** notice fires on
-  the transition (plus a recovery notice when it clears), and there is **no
-  restart and no Telegram page**. Restarting a busy worker cancels the
-  in-flight work that caused the pressure and creates the 40-90 s outage
-  the alert claims.
+  knowledge graph records `degraded`, a routine **Discord #ops** notice
+  (`notify_discord_ops`) fires on the transition (plus a recovery notice
+  when it clears), and there is **no restart and no Telegram page**. Until
+  2026-09-25 these two notices went to the unset lab-logs webhook and were
+  dropped; see [Which brain notices page](#which-brain-notices-page).
+  Restarting a busy worker cancels the in-flight work that caused the
+  pressure and creates the 40-90 s outage the alert claims.
 - **Hard-down restarts are gated on consecutive failures.** No response at
   all (refused / timeout / DNS / non-health HTTP error) increments a
   per-service counter; the auto-restart fires only at
@@ -551,6 +915,11 @@ twice in one night, cancelling an in-flight media render):
   is unchanged; only the side-effecting heal waits for confirmation. The
   counter is in-memory: a brain restart forgives it, costing at most one
   extra cycle before a genuine heal.
+- **A restart that works is a notice, one that fails is a page.**
+  `restart_service` posts `Auto-restarted <container>` to Discord #ops and
+  does not page, per the principle above. Every failure branch pages
+  Telegram + Discord: the restart returned non-zero, the Docker CLI is
+  missing, the call raised, or the service has no container mapping.
 
 Related knob: `brain_docker_restart_timeout_seconds` (default 90) bounds the
 `docker restart` subprocess. The old hardcoded 30 s was shorter than the
@@ -605,13 +974,13 @@ answering is caught late or not at all.
 reads each `poindexter-*` container's health, reusing the restart-loop probe's
 single `docker inspect`:
 
-| Container state | What the probe does |
-| --- | --- |
+| Container state                                                                                                           | What the probe does                                                                                                                                                                  |
+| ------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `unhealthy` for at least `container_health_alert_after_minutes` (default 10, measured as failing streak × check interval) | Opens an episode and writes a firing `container_unhealthy` row: fingerprint `container_health_watch:<name>`, severity `warning`, the last log lines, label `remediation=rules_only`. |
-| still `unhealthy`, episode open | Fires again every cycle, with no threshold. The dispatcher collapses the repeats into one page, and the firefighter's verify step reads them. |
-| `starting` (start period, e.g. just restarted) | Nothing. The episode stays open. |
-| `healthy` after an episode | Writes a resolved row that says whether the container was restarted in between (its `StartedAt` moved). |
-| no healthcheck | Ignored. |
+| still `unhealthy`, episode open                                                                                           | Fires again every cycle, with no threshold. The dispatcher collapses the repeats into one page, and the firefighter's verify step reads them.                                        |
+| `starting` (start period, e.g. just restarted)                                                                            | Nothing. The episode stays open.                                                                                                                                                     |
+| `healthy` after an episode                                                                                                | Writes a resolved row that says whether the container was restarted in between (its `StartedAt` moved).                                                                              |
+| no healthcheck                                                                                                            | Ignored.                                                                                                                                                                             |
 
 **The probe restarts nothing; a firefighter rule does.** Some containers are
 safe to bounce, such as a stateless sidecar. Others are not: a GPU renderer
@@ -649,18 +1018,28 @@ because this alert covers the containers where a blind bounce kills work in
 progress.
 
 **Per-container thresholds.** `container_health_alert_after_overrides` takes
-`name=minutes,...` and defaults to `poindexter-image-gen-server=30`.
-image-gen-server runs inference and model loads on its event loop, so `/health`
-cannot answer while it works. In the same 15 days it read unhealthy 13 times,
-for 8 to 22 minutes each. The override keeps that from paging until its health
-endpoint is served off the event loop.
+`name=minutes,...` and is empty by default. It shipped as
+`poindexter-image-gen-server=30`: image-gen ran inference and model loads on its
+event loop, so `/health` could not answer while it worked, and in the same 15
+days it read unhealthy 13 times, for 8 to 22 minutes each. On 2026-09-25 its
+GPU work moved to worker threads behind a lock (glad-labs-stack#4021), its
+healthcheck stayed green through a live cold load and back-to-back renders, and
+the override was retired. Reach for an override only for a container whose
+healthcheck fails while it works. The better fix is the one image-gen got:
+serve `/health` off the work.
 
-**Known limit: one restart per dedup window.** The dispatcher consults the
-firefighter only for a page it is about to send, and repeats of a fingerprint
-inside `alert_repeat_suppress_window_minutes` (120) are suppressed rather than
-re-evaluated. A sidecar that wedges again within two hours of an earlier episode
-is therefore not restarted a second time. It pages instead, through the verify
-step's "did not resolve" or the dispatcher's summary. The same holds for every
+**One restart per episode, not one per dedup window.** A sidecar that wedges
+again after a verified restart is restarted again. The dispatcher treats the
+recurrence as a new episode even inside `alert_repeat_suppress_window_minutes`
+(see [Episodes](#episodes--one-look-per-recurrence-not-per-dedup-window)). The
+same happens after a restart that did not hold, once this probe's resolved row
+shows the container recovered, by hand or on its own. Each restart counts toward
+the rule's circuit breaker, so a container that keeps wedging ends in a page.
+With the default breaker (3 per 60 minutes) that only happens if it comes back
+within about 20 minutes of each restart. Size the window to the recurrence you
+want to hear about. Before 2026-09-25 the second wedge was only a suppressed
+repeat. The probe's re-firing kept the dedup window open, so the container
+stayed wedged until someone noticed. The same limit applied to every other
 firefighter rule.
 
 ## Docker port-forward recovery — restart vs alert-only
@@ -1005,39 +1384,42 @@ full incident write-up.
 
 ## Settings reference
 
-| Setting                                                       | Default                                    | Meaning                                                                                                                                                                                      |
-| ------------------------------------------------------------- | ------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `brain_restart_consecutive_failures`                          | `2`                                        | Consecutive hard-down monitor cycles before `monitor_services` auto-restarts a local service (degraded never restarts).                                                                      |
-| `brain_docker_restart_timeout_seconds`                        | `90`                                       | Subprocess timeout for the brain's `docker restart` heal — must exceed the worker's graceful stop+start (~30-45 s).                                                                          |
-| `compose_drift_host_recover_enabled`                          | `true`                                     | Auto-heal compose drift via the host agent.                                                                                                                                                  |
-| `compose_drift_host_recover_cap_per_window`                   | `3`                                        | Max reapplies before escalating to a page.                                                                                                                                                   |
-| `compose_drift_host_recover_window_minutes`                   | `60`                                       | The rolling window for the cap.                                                                                                                                                              |
-| `compose_drift_on_demand_services`                            | `wan-server,image-gen-server`              | CSV of services started on demand — exempt from the missing-container check.                                                                                                                 |
-| `compose_drift_active_profiles`                               | (empty)                                    | Fallback when the brain has no `COMPOSE_PROFILES` env var. CSV of active compose `profiles:`; services behind an unlisted profile are exempt from the missing-container check. |
-| `compose_drift_auto_recover_enabled`                          | `false`                                    | Brain-side `docker compose up` — keep OFF on Windows hosts.                                                                                                                                  |
-| `mcp_http_probe_recovery_url`                                 | (empty)                                    | Recovery Agent endpoint, e.g. `http://host.docker.internal:9841/recover`. Shared by all host-recover probes.                                                                                 |
-| `mcp_http_probe_recovery_token`                               | secret                                     | Bearer token matching the agent's `poindexter_recovery_token`.                                                                                                                               |
-| `offsite_backup_watch_enabled`                                | `true`                                     | Backup-freshness probe.                                                                                                                                                                      |
-| `auto_embed_watch_enabled`                                    | `true`                                     | Embedder-freshness probe.                                                                                                                                                                    |
-| `docker_port_forward_max_failed_recoveries_before_alert_only` | `1`                                        | Consecutive failed recoveries before a `restart` entry switches to alert-only (adaptive give-up).                                                                                            |
-| `docker_port_forward_alert_only_backoff_minutes`              | `60`                                       | Minutes a container stays alert-only after the give-up trips, before one more restart is allowed.                                                                                            |
-| `docker_port_forward_pg_auth_check_enabled`                   | `true`                                     | Toggles the real-auth SCRAM-corruption tier for `probe_type=postgres` entries, independent of the base probe.                                                                                |
-| `docker_port_forward_pg_auth_timeout_seconds`                 | `5`                                        | Timeout for the real-auth `asyncpg.connect()` attempt (a few round trips, not one — set slightly above the base timeout).                                                                    |
-| `container_health_watch_enabled`                              | `true`                                     | Container health watch: fire `container_unhealthy` while a container stays unhealthy.                                                                                                     |
-| `container_health_alert_after_minutes`                        | `10`                                       | Minutes of consecutive failed healthchecks before a container's first `container_unhealthy` row.                                                                                          |
-| `container_health_alert_after_overrides`                      | `poindexter-image-gen-server=30`           | Per-container `name=minutes` thresholds for containers whose healthcheck fails while they work.                                                                                            |
-| `ops_firefighter_enabled`                                     | `true`                                     | Master switch for the deterministic firefighter. Off = every alert pages the old way.                                                                                                        |
-| `ops_firefighter_max_attempts_per_window`                     | `3`                                        | Per-`(fingerprint, action)` circuit-breaker cap; a matched rule may override.                                                                                                                |
-| `ops_firefighter_window_minutes`                              | `60`                                       | Circuit-breaker rolling window (minutes); a matched rule may override.                                                                                                                       |
-| `ops_firefighter_verify_after_seconds`                        | `120`                                      | Grace before the verify scan judges an action resolved vs still-firing; a matched rule may override.                                                                                         |
-| `ops_firefighter_max_actions_per_hour`                        | `10`                                       | Global cap on firefighter actions across all rules per hour.                                                                                                                                 |
-| `ops_firefighter_action_allowlist`                            | (empty)                                    | CSV of allowed `action_name`s; empty = every registered action allowed.                                                                                                                      |
-| `ops_firefighter_llm_longtail_enabled`                        | `true`                                     | Master switch for the LLM long-tail (un-ruled) path. Off = deterministic rules only.                                                                                                         |
-| `ops_firefighter_model`                                       | `ollama/granite4.2:3b`                     | Local Ollama model the worker uses to pick an action for an un-ruled alert. Apache-2.0 and ~2.24 GB; a thinking model, made safe by the unconditional `think=False` on the call (see below). |
-| `ops_firefighter_min_repeats`                                 | `2`                                        | LLM path engages after an un-ruled alert repeats this many times…                                                                                                                            |
-| `ops_firefighter_min_age_minutes`                             | `10`                                       | …or has been firing this long (either signal qualifies).                                                                                                                                     |
-| `ops_firefighter_min_confidence`                              | `0.6`                                      | LLM selections below this confidence page instead of acting.                                                                                                                                 |
-| `ops_firefighter_llm_exclude_regex`                           | `(?i)(ollama\|gpu\|vram\|cuda\|inference)` | Circular-dependency guard — alertnames matching this regex never take the LLM path.                                                                                                          |
+| Setting                                                       | Default                                    | Meaning                                                                                                                                                                                           |
+| ------------------------------------------------------------- | ------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `brain_restart_consecutive_failures`                          | `2`                                        | Consecutive hard-down monitor cycles before `monitor_services` auto-restarts a local service (degraded never restarts).                                                                           |
+| `brain_docker_restart_timeout_seconds`                        | `90`                                       | Subprocess timeout for the brain's `docker restart` heal — must exceed the worker's graceful stop+start (~30-45 s).                                                                               |
+| `compose_drift_host_recover_enabled`                          | `true`                                     | Auto-heal compose drift via the host agent.                                                                                                                                                       |
+| `compose_drift_host_recover_cap_per_window`                   | `3`                                        | Max reapplies before escalating to a page.                                                                                                                                                        |
+| `compose_drift_host_recover_window_minutes`                   | `60`                                       | The rolling window for the cap.                                                                                                                                                                   |
+| `compose_drift_on_demand_services`                            | `wan-server,image-gen-server`              | CSV of services started on demand — exempt from the missing-container check.                                                                                                                      |
+| `compose_drift_active_profiles`                               | (empty)                                    | Fallback when the brain has no `COMPOSE_PROFILES` env var. CSV of active compose `profiles:`; services behind an unlisted profile are exempt from the missing-container check.                    |
+| `compose_drift_auto_recover_enabled`                          | `false`                                    | Brain-side `docker compose up` — keep OFF on Windows hosts.                                                                                                                                       |
+| `mcp_http_probe_recovery_url`                                 | (empty)                                    | Recovery Agent endpoint, e.g. `http://host.docker.internal:9841/recover`. Shared by all host-recover probes.                                                                                      |
+| `mcp_http_probe_recovery_token`                               | secret                                     | Bearer token matching the agent's `poindexter_recovery_token`.                                                                                                                                    |
+| `offsite_backup_watch_enabled`                                | `true`                                     | Backup-freshness probe.                                                                                                                                                                           |
+| `auto_embed_watch_enabled`                                    | `true`                                     | Embedder-freshness probe.                                                                                                                                                                         |
+| `docker_port_forward_max_failed_recoveries_before_alert_only` | `1`                                        | Consecutive failed recoveries before a `restart` entry switches to alert-only (adaptive give-up).                                                                                                 |
+| `docker_port_forward_alert_only_backoff_minutes`              | `60`                                       | Minutes a container stays alert-only after the give-up trips, before one more restart is allowed.                                                                                                 |
+| `docker_port_forward_pg_auth_check_enabled`                   | `true`                                     | Toggles the real-auth SCRAM-corruption tier for `probe_type=postgres` entries, independent of the base probe.                                                                                     |
+| `docker_port_forward_pg_auth_timeout_seconds`                 | `5`                                        | Timeout for the real-auth `asyncpg.connect()` attempt (a few round trips, not one — set slightly above the base timeout).                                                                         |
+| `container_health_watch_enabled`                              | `true`                                     | Container health watch: fire `container_unhealthy` while a container stays unhealthy.                                                                                                             |
+| `container_health_alert_after_minutes`                        | `10`                                       | Minutes of consecutive failed healthchecks before a container's first `container_unhealthy` row.                                                                                                  |
+| `container_health_alert_after_overrides`                      | `''` (none)                                | Per-container `name=minutes` thresholds for containers whose healthcheck fails while they work.                                                                                                   |
+| `ops_firefighter_enabled`                                     | `true`                                     | Master switch for the deterministic firefighter. Off = every alert pages the old way.                                                                                                             |
+| `ops_firefighter_max_attempts_per_window`                     | `3`                                        | Per-`(fingerprint, action)` circuit-breaker cap; a matched rule may override.                                                                                                                     |
+| `ops_firefighter_window_minutes`                              | `60`                                       | Circuit-breaker rolling window (minutes); a matched rule may override.                                                                                                                            |
+| `ops_firefighter_verify_after_seconds`                        | `120`                                      | Grace before the verify scan judges an action on a probe's alert resolved vs still-firing; a matched rule may override.                                                                           |
+| `ops_firefighter_alertmanager_verify_after_seconds`           | `600`                                      | The same grace for an alert Alertmanager or Grafana delivered, which only a resolved notification proves fixed. Covers `for:` + `group_interval` for the live rules; a matched rule may override. |
+| `ops_firefighter_max_actions_per_hour`                        | `10`                                       | Global cap on firefighter actions across all rules per hour.                                                                                                                                      |
+| `ops_firefighter_action_allowlist`                            | (empty)                                    | CSV of allowed `action_name`s; empty = every registered action allowed.                                                                                                                           |
+| `ops_firefighter_llm_longtail_enabled`                        | `true`                                     | Master switch for the LLM long-tail (un-ruled) path. Off = deterministic rules only.                                                                                                              |
+| `ops_firefighter_model`                                       | `ollama/granite4.2:3b`                     | Local Ollama model the worker uses to pick an action for an un-ruled alert. Apache-2.0 and ~2.24 GB; a thinking model, made safe by the unconditional `think=False` on the call (see below).      |
+| `ops_firefighter_min_repeats`                                 | `2`                                        | LLM path engages after an un-ruled alert repeats this many times…                                                                                                                                 |
+| `ops_firefighter_min_age_minutes`                             | `10`                                       | …or has been firing this long (either signal qualifies). The alert is offered once per dedup run, on the repeat where it first qualifies.                                                         |
+| `ops_firefighter_min_confidence`                              | `0.6`                                      | LLM selections below this confidence page instead of acting.                                                                                                                                      |
+| `ops_firefighter_llm_exclude_regex`                           | `(?i)(ollama\|gpu\|vram\|cuda\|inference)` | Circular-dependency guard — alertnames matching this regex never take the LLM path.                                                                                                               |
+| `ops_firefighter_llm_dry_run`                                 | `true`                                     | The LLM long-tail records each pick (`remediation_dry_run` in `audit_log`) instead of running it. Set `false` to graduate it; see Graduating the long-tail.                                       |
+| `ops_firefighter_llm_verify_intervals`                        | `2`                                        | An LLM action on a probe's alert is verified after this many of the alert's own re-fire intervals, never sooner than `ops_firefighter_verify_after_seconds`.                                      |
 
 ## Deploying the Recovery Agent
 
