@@ -2,6 +2,68 @@
 
 ## Unreleased
 
+## [0.149.0](https://github.com/Glad-Labs/poindexter/compare/v0.148.0...v0.149.0) (2026-09-26)
+
+
+### Features
+
+* **backup:** add a volume-backup tier for observability data ([#4089](https://github.com/Glad-Labs/poindexter/issues/4089))
+* **ci:** ratchet net-new phantom app_settings reads ([#4088](https://github.com/Glad-Labs/poindexter/issues/4088))
+* **thumbnails:** set one video's text by hand, and reach videos awaiting approval ([#4077](https://github.com/Glad-Labs/poindexter/issues/4077))
+* **youtube:** composed custom thumbnails for long-form uploads, reviewed with the video ([#4031](https://github.com/Glad-Labs/poindexter/issues/4031))
+* **youtube:** reach tap lands thumbnail impressions + CTR in external_metrics ([#4029](https://github.com/Glad-Labs/poindexter/issues/4029))
+
+
+### Bug Fixes
+
+* **affiliate-redirect:** mark every /go/ response noindex ([#4044](https://github.com/Glad-Labs/poindexter/issues/4044))
+* **brain:** a run a resolved notification started restarts at its first firing row ([#4078](https://github.com/Glad-Labs/poindexter/issues/4078)), closes [#4024](https://github.com/Glad-Labs/poindexter/issues/4024)
+* **brain:** image-gen answers to the default health threshold again ([#4027](https://github.com/Glad-Labs/poindexter/issues/4027))
+* **brain:** page a blind branch-drift canary once per failure episode ([#4051](https://github.com/Glad-Labs/poindexter/issues/4051))
+* **brain:** page a blind scheduled-CI watchdog once per failure episode ([#4064](https://github.com/Glad-Labs/poindexter/issues/4064))
+* **brain:** page a failing PR staleness probe once, not every cycle ([#4041](https://github.com/Glad-Labs/poindexter/issues/4041))
+* **brain:** PR staleness reads CI from Actions runs; skipped is green ([#4067](https://github.com/Glad-Labs/poindexter/issues/4067))
+* **brain:** route the brain's success, recovery and info notices to Discord, not Telegram ([#4063](https://github.com/Glad-Labs/poindexter/issues/4063))
+* **brain:** scope the ollama runner recycle's lock gate to the judge's own card ([#4069](https://github.com/Glad-Labs/poindexter/issues/4069))
+* **brain:** the firefighter gets one look per episode, not one per dedup window ([#4025](https://github.com/Glad-Labs/poindexter/issues/4025))
+* **brain:** the firefighter pages a failed fix where the alert's own page would have gone ([#4047](https://github.com/Glad-Labs/poindexter/issues/4047))
+* **brain:** the firefighter's verify reads the alert's own rows; an Alertmanager fix needs its resolved notification ([#4023](https://github.com/Glad-Labs/poindexter/issues/4023)) ([#4030](https://github.com/Glad-Labs/poindexter/issues/4030))
+* **brain:** the LLM long-tail looks at the repeat where an alert turns persistent ([#4022](https://github.com/Glad-Labs/poindexter/issues/4022)) ([#4032](https://github.com/Glad-Labs/poindexter/issues/4032))
+* **cf-workers:** restore vite to three Worker lockfiles so npm ci works ([#4046](https://github.com/Glad-Labs/poindexter/issues/4046))
+* **ci:** gate tests/unit/{seo,console,infrastructure}; scope [#4011](https://github.com/Glad-Labs/poindexter/issues/4011)'s rule to compose() ([#4043](https://github.com/Glad-Labs/poindexter/issues/4043))
+* **ci:** unit-test dir lint counts only steps whose pytest can fail the job ([#4056](https://github.com/Glad-Labs/poindexter/issues/4056))
+* **coldload-guard:** reclaim the render GPU only for loads that land on it ([#4042](https://github.com/Glad-Labs/poindexter/issues/4042))
+* **deploy:** hold the worker bounce for the gap between media lanes ([#4085](https://github.com/Glad-Labs/poindexter/issues/4085))
+* **gpu:** admission weighs a holder in another container, scoped to the caller's cards ([#4060](https://github.com/Glad-Labs/poindexter/issues/4060))
+* **gpu:** cost each GPU session on the cards it held, over the whole hold ([#4065](https://github.com/Glad-Labs/poindexter/issues/4065))
+* **gpu:** name the sidecar a VRAM-squat restart bounced, and keep its finding ([#4068](https://github.com/Glad-Labs/poindexter/issues/4068))
+* **grafana:** point the Loki Explore link at a label this Loki actually has ([#3980](https://github.com/Glad-Labs/poindexter/issues/3980))
+* **image-gen:** /health answers mid-render; a GPU lock keeps renders one at a time ([#4021](https://github.com/Glad-Labs/poindexter/issues/4021))
+* **llm:** run every call to the pinned judge at one context size ([#4054](https://github.com/Glad-Labs/poindexter/issues/4054))
+* **media:** stop reading the podcast aloud in Stage 1; nothing used it ([#4053](https://github.com/Glad-Labs/poindexter/issues/4053))
+* **media:** take the render GPU lock around the Stable Audio renders ([#4048](https://github.com/Glad-Labs/poindexter/issues/4048))
+* **ollama:** pin the vision instance's default context to 16384 ([#4040](https://github.com/Glad-Labs/poindexter/issues/4040)), closes [#4039](https://github.com/Glad-Labs/poindexter/issues/4039)
+* **qa:** image_relevance judges each image in its own call ([#4081](https://github.com/Glad-Labs/poindexter/issues/4081))
+* **qa:** skip Ragas faithfulness on drafts that overflow the judge window ([#4038](https://github.com/Glad-Labs/poindexter/issues/4038))
+* **rife:** one interpolation at a time; a request's files leave with it ([#4055](https://github.com/Glad-Labs/poindexter/issues/4055))
+* **speaches:** start Kokoro on the GPU at every container start, not on a coin flip ([#4070](https://github.com/Glad-Labs/poindexter/issues/4070))
+* **stable-audio:** /health answers mid-load; a GPU lock keeps renders one at a time ([#4034](https://github.com/Glad-Labs/poindexter/issues/4034))
+* **tests:** CI unit tests stop hard-unloading production GPU sidecars ([#4036](https://github.com/Glad-Labs/poindexter/issues/4036))
+* **tests:** stop two unit tests writing outside tmp_path ([#4073](https://github.com/Glad-Labs/poindexter/issues/4073))
+* **tests:** unit tier stops exporting Langfuse spans and fetching live feeds ([#4052](https://github.com/Glad-Labs/poindexter/issues/4052))
+* **thumbnails:** keep a hyphenated hook word on one line ([#4037](https://github.com/Glad-Labs/poindexter/issues/4037))
+* **thumbnails:** vary hook openers; never set a hook over an image's own type ([#4035](https://github.com/Glad-Labs/poindexter/issues/4035))
+* **video:** hero plate thresholds per animator, measured on ComfyUI at 1 s ([#4026](https://github.com/Glad-Labs/poindexter/issues/4026))
+* **video:** judge a hero clip's final frame, the one the compositor holds ([#4028](https://github.com/Glad-Labs/poindexter/issues/4028))
+* **video:** re-roll a collapsed hero with its camera held ([#4045](https://github.com/Glad-Labs/poindexter/issues/4045))
+* **video:** the director ends a hero's motion on its subject ([#4072](https://github.com/Glad-Labs/poindexter/issues/4072))
+* **wan:** read /health free VRAM via NVML; gate probes the configured animator ([#4050](https://github.com/Glad-Labs/poindexter/issues/4050))
+
+
+### Code Refactoring
+
+* **publish:** republish RSS feeds through the shared rebuild seam ([#4059](https://github.com/Glad-Labs/poindexter/issues/4059))
+
 ## [0.148.0](https://github.com/Glad-Labs/poindexter/compare/v0.147.0...v0.148.0) (2026-09-25)
 
 
