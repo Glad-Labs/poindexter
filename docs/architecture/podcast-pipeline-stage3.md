@@ -74,6 +74,9 @@ FEED — GET /podcast-feed.xml (Next.js) → R2 podcast/feed.xml
 SAFETY NET — media_reconciliation
   drift detected (published podcast-wanting post, no asset) → re-dispatch podcast_pipeline
   (clear podcast_dispatched_at, capped attempts); keep drift alert. No inline regen.
+  delivered episode whose object the BUCKET says is gone (authenticated HEAD, not the
+  public URL — see "Delivered-episode integrity" in §4) → re-upload the durable local
+  render; a store that can't answer → unverified, asked again next cycle.
 ```
 
 > **Interim self-healing seed (shipped 2026-06-14, ahead of §11).** Until the
@@ -140,6 +143,36 @@ delegates to the same helper (one rebuild seam, not two copies). Both the CLI
 `site_config`. Non-fatal + idempotent — a rebuild failure never breaks the
 already-committed approval.
 
+> **Update (2026-09-28): a reject rebuilds too
+> ([poindexter#1088](https://github.com/Glad-Labs/poindexter/issues/1088)).**
+> The rebuild above ran on approve only. Rejecting an item that was already
+> approved, and so already in `podcast/feed.xml` or `video/feed.xml`,
+> rebuilt nothing, from the CLI (`poindexter media reject`) and the HTTP
+> route alike. The item stayed live until `media_feed_reconciliation`
+> converged it, and that pass then reported a missed upstream rebuild
+> (`media_feed_drift`) for a removal the operator made on purpose. On
+> 2026-09-28, 7 approved videos whose renders were lost were rejected in two
+> batches (5, then 2). That is the removal the `video_r2_mirror_blocked`
+> finding (§11) recommends. The video feed kept listing 69 items while 64
+> were eligible, until it was reconciled by hand. `decide()` now rebuilds
+> after every decision when a `site_config` is passed. A pending → rejected
+> decision can't change the feed, so its rebuild re-uploads an identical
+> one. That is cheap at operator pace, and it makes re-issuing a decision a
+> retry for a rebuild that failed.
+>
+> A reject shrinks the feed, and it goes through `rebuild_feed_for_medium`
+> rather than `reconcile_feed` on purpose. Since 2026-09-27 every
+> event-driven rebuild applies the reconciler's shrink guard
+> (`media_feed_reconcile_max_shrink`, default 5), so `reconcile_feed` would
+> add no protection. The rebuild also escalates a refusal itself
+> (`media_feed_render_collapse`) and treats `video_short` as a no-op, where
+> `reconcile_feed` raises. Rebuilding per decision is also what keeps a
+> deliberate removal under the guard: each reject shrinks the feed by one.
+> Left to the reconciler, more than 5 rejects between two passes look the
+> same as a collapsed render. Every pass then refuses the shrink and pages,
+> while the rejected items stay live. The first batch above was exactly at
+> the limit.
+
 ### Feed reconciliation — state, not events (shipped 2026-07-18)
 
 The approval-time rebuild above narrowed the window but did not close the class.
@@ -169,6 +202,18 @@ happens to rebuild it. Measured 2026-07-18: `podcast/feed.xml` on R2 listed
 > human to notice is the same failure as a thirty-episode one — but the
 > magnitude was overstated. Count public surfaces with a parser, not a prompt.
 
+> **Update (2026-09-25).** The `publish_service` row in the table above no
+> longer applies — its immediate-publish tail (`_upload_media_to_r2_bg`, the
+> only place it ever rebuilt a feed) was retired entirely. It was unreachable
+> from the default approve→`stage_only`→promote flow (the tail is the third
+> of three exits from `publish_post_from_task`, and the other two never spawn
+> it), and even on the rare path that did reach it, `DatabaseService.close()`
+> cancelled it mid-sleep before any upload. Its file-naming convention was
+> also stale on both media types — every podcast/video file on disk is
+> task-keyed, never the post-keyed name it looked for. The reconciliation loop
+> below is now the only one of these triggers that never depended on
+> `publish_service` having worked in the first place.
+
 `services/jobs/media_feed_reconciliation.py` (`MediaFeedReconciliationJob`, every
 15 min, `media_feed_reconciliation_enabled` default **true**) makes the feed a
 function of DB **state** instead of events. Per medium with an RSS surface
@@ -176,7 +221,7 @@ function of DB **state** instead of events. Per medium with an RSS surface
 route, read the published object out of the bucket, republish when they differ.
 No future delivery path can starve the feed, including ones not written yet.
 
-Two implementation details carry the weight:
+Three implementation details carry the weight:
 
 - **The published copy is read via authenticated S3 `GetObject`**
   (`R2UploadService.get_object_text`), not by fetching the public
@@ -196,13 +241,30 @@ Two implementation details carry the weight:
   turning a staleness bug into an outage. The reconciler grows a feed freely but
   refuses to remove more than `media_feed_reconcile_max_shrink` items (default 5) in one pass, leaving the published feed untouched and escalating instead.
 
+A render can also fail a level below "zero items": the feed route itself can
+answer with a non-2xx status — `storage_public_url` unset 503s both routes,
+and a missing `site_url` raises, which the app's generic exception handler
+turns into a 500. That response body is not a feed (it's an `HTTPException`
+detail or a 500 handler's JSON envelope), so `_fetch_rendered_feed` checks the
+status code and treats a non-2xx the same as "nothing to publish" — every
+caller used to upload that error body to R2 as the feed itself, whichever
+route hit it first. The two callers diverge on purpose: the event-coupled
+rebuilds (`rebuild_podcast_feed`/`rebuild_video_feed`) just skip the upload,
+same as an unreachable worker, since they already swallow every failure
+silently and the reconciler is the backstop. `reconcile_feed` does not stay
+quiet — a non-2xx response means the _route_ is broken, which is strictly
+more actionable than "nothing changed" (an unreachable worker), so it refuses
+to publish and reports through the same escalation path a collapsed render
+uses (`media_feed_render_collapse`), with the HTTP status in the finding body
+in place of an (invented) item count.
+
 Findings follow the `media_reconciliation` fail-loud contract — a self-heal that
 stayed quiet would hide the upstream regression:
 
-| Finding                      | Severity | Route        | Meaning                                                                |
-| ---------------------------- | -------- | ------------ | ---------------------------------------------------------------------- |
-| `media_feed_drift`           | `warn`   | Discord, 6h  | Feed had drifted and was republished. An upstream rebuild was dropped. |
-| `media_feed_render_collapse` | `error`  | Telegram, 2h | Render collapsed; republish **refused**. The renderer or DB is broken. |
+| Finding                      | Severity | Route        | Meaning                                                                                                             |
+| ---------------------------- | -------- | ------------ | ------------------------------------------------------------------------------------------------------------------- |
+| `media_feed_drift`           | `warn`   | Discord, 6h  | Feed had drifted and was republished. An upstream rebuild was dropped.                                              |
+| `media_feed_render_collapse` | `error`  | Telegram, 2h | Republish **refused** — either the render collapsed (renderer/DB broken) or the feed route itself returned non-2xx. |
 
 The same commit also gave `media_distribute` the podcast lane's long-missing
 `rebuild_video_feed` call after a long-form delivery (shorts excluded — no RSS
@@ -216,6 +278,62 @@ what guarantees convergence.
 > This is why the public feed can still lag R2 right after a reconcile. Not
 > changed here — shortening it is a deploy-side cost/freshness call, not a
 > pipeline fix.
+
+### Delivered-episode integrity: ask the bucket (2026-09-28, poindexter#1086)
+
+`media_reconciliation` re-uploads a delivered (`cloudflare_r2`) episode whose
+object has vanished. It uses the durable local render, so there is no
+re-render and no Gate-2 re-entry. Until this fix it decided "vanished" from an
+unauthenticated HEAD on the public URL
+(`{storage_public_url}/podcast/v2/{post_id}.mp3`), fired for every scanned
+post at once. The public `*.r2.dev` URL is rate-limited, so a throttled burst
+read as data loss.
+
+Measured in the worker's Loki logs from 2026-09-10 to 09-28 (1,718 cycles):
+
+- **39 cycles each read 18–64 delivered episodes as "R2-lost".** At the
+  worst, on 09-28, that was 64 of the 65 delivered episodes. The objects were
+  in the bucket: the next clean cycle read them all present again, and the
+  only uploads in between were the throttled cycles' own re-uploads.
+- Each of those cycles re-uploaded up to three of the newest episodes (the
+  per-cycle cap). That came to **89 uploads of 19 episodes**, two of them 17
+  times each, and it was still happening on the day of the fix. None caused a
+  re-render: when a local render was missing, the re-dispatch fallback was
+  stopped by its caps.
+- `missing_podcast` (no row at all) held at 9–10 through every one of those
+  cycles. Only the delivered verdict was hit, never the no-row one.
+
+The decisions:
+
+- **A public miss is only a suspicion, and the bucket decides.** A delivered
+  episode whose public HEAD fails is re-asked with
+  `R2UploadService.object_size`, the authenticated S3 `HeadObject` the video
+  mirror uses. There are three answers:
+  - a size means present, so nothing happens;
+  - `None` means gone, so the episode is re-delivered;
+  - `ObjectStoreUnavailable`, or any other error, means unverified. The
+    episode is skipped this cycle, never re-delivered, and never counted as
+    R2-lost.
+
+  An episode counts as lost only when the store itself answers "no such key".
+
+- **The public HEAD stays as the first filter.** A clean cycle sends no
+  authenticated HEADs, since only misses are re-asked. The public HEAD alone
+  still drives the #560 row-stamp pass, where a false negative only delays a
+  stamp.
+- **One HEAD at a time, and the first error ends the asking for that cycle.**
+  Every remaining HEAD would fail the same way, which is the video mirror's
+  rule too. A store that can't be reached costs one timeout, not one per
+  episode.
+- **Visible, not silent.** Whenever the public HEAD missed a delivered episode,
+  the job logs one line per cycle, of the form
+  `public HEAD failed for N delivered podcast(s); the bucket has N, …`.
+  `r2_lost_podcast` and `unverified_podcast` are now part of the job's metrics.
+
+A read-only dry run of the fixed decision path ran against prod on 2026-09-28:
+real rows, real HEADs, no writes. It scanned 121 posts, 65 of them with a
+delivered episode. An authenticated HEAD on each of the 65 found every one
+present, in 7.5 s one at a time.
 
 ## 5. Vocabulary
 
@@ -339,6 +457,9 @@ Reject → dump = status stays `rejected`, no re-dispatch (optional R2/asset pur
 ## 9. Issues
 
 - **Closes with the podcast PR:** #746 (podcast `/episodes` pagination part).
+- **Later removed:** the paginated `/episodes` list (Glad-Labs/poindexter#1089).
+  It kept scanning the podcast directory after the feed moved to
+  `media_assets`, so it labelled task-keyed files as post ids.
 - **Closed by the §11 video-side cutover (#1460):** #573 (`video_long` rows), #668
   (delete backfill jobs), #569 (`video_long` strings).
 - **References (deferred):** #685/#686/#687/#688/#669/#1193/#531/#449/#1343.
@@ -413,6 +534,93 @@ all producers are conflict-aware so the one-video-per-post invariant holds going
 > un-reviewed video correctly stays off the feed until approved. This gates the
 > read-side surface independently of the §11 `video_long`→`video` rename +
 > distributor re-dispatch cutover above.
+
+### The video feed's copy in the bucket (shipped 2026-09-27 — poindexter#1085)
+
+The cutover left one duty behind. Item 2 made `media_distribute` the only video
+distributor, but it only uploaded to YouTube. The video RSS feed gives each
+approved, published long-form video an enclosure built from `media_assets.url`,
+falling back to `video/{post_id}.mp4`. Everything that used to write that key
+was post-keyed: the retired `_regen_video`, and `publish_service`'s
+publish-time upload (itself dead and retired in #4086). From #1460 on, renders
+were task-keyed (`{task_id}.mp4`, `storage_provider='local'`, `url=''`), so
+nothing wrote the key or stamped the URL. Every long-form video approved since
+then shipped a dead enclosure. The podcast lane never had this gap:
+`podcast_distribute._deliver_podcast` uploads the MP3 and stamps its URL.
+
+Measured 2026-09-25 and re-checked 2026-09-27:
+
+- The feed had 69 items and **11 enclosures returned 404**, all task-keyed
+  renders published 2026-06-23 to 09-15.
+- 13 feed items had no stamped URL: those 11, plus 2 whose key did resolve,
+  but to a pre-cutover render of another size (61.7 MB and 5.4 MB, against
+  rows recording 39.2 MB and 46.4 MB).
+- Of the 11, **6 still had their local render** (41–97 MB). **5 did not.** The
+  oldest file left in the video dir is from 2026-08-02.
+- A dry run of the new pass against prod on 2026-09-27 (the real query and
+  real HEADs; writes recorded, not executed) chose exactly that: upload 6
+  (420 MB), park 5 as `source_missing` and the 2 as `mismatch`, and raise one
+  finding for the 7.
+
+**The fix is a mirror pass in `media_distribute`** (`services/video_r2_mirror.py`),
+the video twin of `_deliver_podcast`. It uploads the render to
+`video/{post_id}.mp4` and stamps `url` + `storage_provider='cloudflare_r2'`.
+The decisions:
+
+- **It is its own pass, keyed on state.** It is not a step inside the YouTube
+  pass (pass 3), because pass 3 selects `dispatched_at IS NULL` and never
+  revisits a row once YouTube lands. An upload that failed after a YouTube
+  success could never be retried there, and the backlog (all dispatched
+  months ago) was invisible to it. The mirror selects "feed items with no
+  stamped URL" using the feed's own gates. A test compares the two queries
+  gate by gate. So the pass retries its own failures, and it clears the
+  backlog on its first cycle after deploy, as in §10. There is no backfill
+  script.
+- **The key is `video/{post_id}.mp4`, unversioned.** It is the key the feed's
+  fallback already advertised, and the key all 59 pre-cutover rows were stamped
+  with. So the URL a subscriber already holds for a dead item starts resolving
+  where it is, and the rendered feed doesn't change when the stamp lands. No
+  republish is needed. There is no `cdn_ver` as podcast has, because a post
+  holds one long-form video (`uniq_media_assets_post_video_type`) and the
+  object is written once. The key is now spelled in one place,
+  `r2_upload_service.video_episode_key`, which the feed and the mirror both call.
+- **It checks the bucket before uploading, with an authenticated HEAD.**
+  `R2UploadService.object_size` sends an S3 `HeadObject` rather than hitting the
+  rate-limited public URL. It returns a size, "absent", or raises
+  `ObjectStoreUnavailable`. An object matching the render's size is only
+  stamped, so there is no 100 MB re-upload. A different object under a present
+  render is replaced with the approved one, since that render is what the
+  operator reviewed at Gate 2. A store that can't answer ends the pass for
+  that cycle; it never counts as "absent".
+- **Rows it can't deliver are parked, not retried every cycle.** When the
+  render is gone, the pass writes `media_assets.metadata->'r2_mirror'`
+  (`source_missing`, or `mismatch` when the key holds another file) and
+  re-checks the row every `video_r2_mirror_recheck_hours` (24). A render
+  restored to its `storage_path` is picked up with no flag to clear. One
+  `video_r2_mirror_blocked` finding (Discord) fires per newly blocked set,
+  never per cycle. The finding lists the recovery options:
+  - restore the render (YouTube Studio can download the approved upload);
+  - drop the item from the feed with `poindexter media reject <post> video`;
+  - re-render. That means deleting the `video` row first, and the new render
+    inherits the existing approval.
+- **The upload runs off the event loop.** `upload_to_r2` now runs the boto3
+  transfer in `asyncio.to_thread`, for every caller. The measured uplink is
+  ~10 MB/s, with 20–54 s stalls on 5 MB podcasts. A 97 MB video on the loop
+  would stall the worker's `/api/health` long enough for the brain to restart
+  the worker mid-upload.
+- **`video_short` is not mirrored, by choice.** Shorts go to YouTube Shorts and
+  have no RSS surface, so a copy in the bucket would have no reader.
+- `video_r2_mirror_enabled` (default `true`) turns the pass off for an install
+  that doesn't publish the video feed. The pass also runs only while
+  `media_pipeline_trigger_enabled` is on, like the rest of `media_distribute`.
+
+**Still open:** `media_reconciliation` treats video presence as "has a `video`
+row" and never HEADs video objects. Nothing checks whether a delivered video's
+object is still there, which the podcast lane does with
+`podcast_delivered_gone`. A video twin should decide "gone" the way the podcast
+check does since poindexter#1086: an authenticated `object_size`, never the
+public URL (§4, "Delivered-episode integrity"). The stamped URL keeps the
+object in `media_orphan_sweep`'s keep-set, so that sweep won't delete it.
 
 ## 12. Podcast one-per-post parity (shipped 2026-07-17 — #884)
 

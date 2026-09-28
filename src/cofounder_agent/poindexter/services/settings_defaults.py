@@ -2844,7 +2844,6 @@ DEFAULTS: dict[str, str] = {
 
     # ----- Image generation -----
     'image_gen_enabled': 'true',
-    'enable_image_gen_warmup': '',
     # Worker in-process diffusers registry default (services/image_providers).
     # The live render path is the image-gen HTTP server, which reads the separate
     # 'image_generation_model' key (seeded in 0000_baseline.seeds.sql); both
@@ -3231,6 +3230,15 @@ DEFAULTS: dict[str, str] = {
     # published post + seeds Gate-2 approvals; caps assets linked per cycle.
     # Gated on the same media_pipeline_trigger_enabled master switch.
     'media_distribute_max_per_cycle': '20',
+    # media_distribute's mirror pass (services/video_r2_mirror.py) uploads the
+    # raw MP4 of every long-form video the RSS feed lists to video/{post_id}.mp4
+    # and stamps media_assets.url; without it every enclosure since #1460
+    # 404ed (poindexter#1085). Turn off only on an install that doesn't publish
+    # the video feed. A video it can't mirror (the local render is gone) is
+    # parked for video_r2_mirror_recheck_hours, so the pass doesn't HEAD dead
+    # rows every cycle and still picks up a render restored to its path.
+    'video_r2_mirror_enabled': 'true',
+    'video_r2_mirror_recheck_hours': '24',
     # Stage-3 podcast lane (#689 deviation — separate isolated graph). Its own
     # master switch so podcast goes live independently of the video media_pipeline
     # (default off — safe for OSS forks; the operator flips prod to 'true').
@@ -3708,11 +3716,6 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     # is pure wasted bucket space with zero possible visual benefit.
     'storage_image_max_width': '1920',
     'storage_image_max_height': '1920',
-    # Wait this many seconds after a post publishes before uploading
-    # podcast/video/short to the object-store CDN — gives generation
-    # time to finish. Storage-agnostic rename of the deprecated
-    # ``media_r2_upload_delay_seconds`` (#731).
-    'media_upload_delay_seconds': '240',
     # Minimum ASR-vs-script similarity ratio for the Stage-2 caption
     # fidelity check (media.transcribe_narration, Plan 5 #676). When the
     # one-ASR-pass transcript diverges below this normalized
@@ -3974,11 +3977,14 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     # DOWN probe result is alerted but NOT counted toward auto-restart — the
     # brain's first cycle after a container recreate can fail on its own DNS.
     'brain_boot_grace_seconds': '120',
-    # Subprocess timeout (seconds) for the brain's `docker restart` heal.
-    # The worker needs ~30-45 s for a graceful stop + start; the old
-    # hardcoded 30 s expired on every worker restart and paged a
-    # misleading "Restart failed" while dockerd completed the restart
-    # anyway. (2026-08-15)
+    # Subprocess timeout (seconds) for every brain `docker restart` that goes
+    # through poindexter/brain/docker_utils.restart_container: the monitor's
+    # restart_service heal, the firefighter + console restarts, and the
+    # health_probes self-heal. `docker restart` waits out the container's
+    # stop_grace_period (the worker's is 75 s) before it kills and starts it;
+    # a hardcoded 30 s under that paged a misleading "Restart failed" while
+    # dockerd completed the restart anyway. (2026-08-15; all three paths
+    # share it since 2026-09-28)
     'brain_docker_restart_timeout_seconds': '90',
 
     # ----- Migration-drift in-flight guard (poindexter/brain/migration_drift_probe.py, #228) -----
@@ -4012,6 +4018,16 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     'cadence_slo_expected_posts_per_day': '1',
     'cadence_slo_window_hours': '24',
     'cadence_slo_shortfall_ratio': '0.5',
+
+    # ----- Cost freshness probe (brain probe_cost_freshness) -----
+    # Hours cost_logs may go without an inference row before the brain reports
+    # STALE (a Discord notice; the brain owns this signal, no Prometheus rule
+    # covers it). Over the 90 days to 2026-09-28 the longest inference gap
+    # with the brain running was 10.0h; every longer one was a host or stack
+    # outage. Re-derive from cost_logs against brain_decisions before moving
+    # it. Its expected-idle check reads max_approval_queue, the throttle's
+    # own key.
+    'cost_freshness_max_age_hours': '24',
 
     # ----- Scheduler job-failure escalation (#302 / alert audit) -----
     # When a scheduled job returns ok=False or raises, the scheduler emits a
@@ -4202,6 +4218,14 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     'findings.youtube_thumbnail_failed.fallback': 'log_only',
     'findings.youtube_thumbnail_failed.cooldown_minutes': '360',
     'findings.youtube_thumbnail_failed.min_severity': 'warn',
+    # Approved long-form videos whose RSS enclosure can't be put in the bucket
+    # because the local render is gone (media_distribute's mirror pass). One
+    # finding per newly blocked SET, never per cycle — the rows are parked, so
+    # the cooldown only spaces two different sets. Routine ops → Discord.
+    'findings.video_r2_mirror_blocked.delivery': 'discord',
+    'findings.video_r2_mirror_blocked.fallback': 'log_only',
+    'findings.video_r2_mirror_blocked.cooldown_minutes': '60',
+    'findings.video_r2_mirror_blocked.min_severity': 'warn',
     # ----- Media QA findings (podcast + video) -----
     # Every one of these inherited findings.default.delivery='log_only', so the
     # whole media-QA surface emitted into audit_log and told nobody: 74
@@ -4264,6 +4288,15 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     'findings.podcast_persist_failed.fallback': 'log_only',
     'findings.podcast_persist_failed.cooldown_minutes': '120',
     'findings.podcast_persist_failed.min_severity': 'warn',
+    # ResearchQualityService rejected every web source we could read, so the
+    # draft is written with no web tier. Our own snippet thresholds cause it
+    # (dedup always keeps one copy), so it is tunable: Discord, and a daily
+    # per-kind cooldown, because too-strict thresholds would fire it for every
+    # topic until fixed.
+    'findings.research_web_sources_all_filtered.delivery': 'discord',
+    'findings.research_web_sources_all_filtered.fallback': 'log_only',
+    'findings.research_web_sources_all_filtered.cooldown_minutes': '1440',
+    'findings.research_web_sources_all_filtered.min_severity': 'warn',
 
     # A YouTube upload we recorded as published is no longer on the channel
     # (youtube_metadata_sync demoted the row to status='deleted'). Routine
@@ -4687,8 +4720,10 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     'pinned_llm_endpoint_cache_ram_mib': '3072',
     # ----- Settings read-telemetry + orphan probe (#756 items 2-3) -----
     # SiteConfig.get records read keys in-memory; FlushSettingsReadTelemetryJob
-    # stamps app_settings.last_read_at each minute; ProbeZeroReaderSettingsJob
-    # surfaces keys never read past the grace window as orphan candidates.
+    # stamps app_settings.last_read_at each minute for the worker, and each
+    # Prefect content-flow run stamps its own reads when it ends;
+    # ProbeZeroReaderSettingsJob surfaces keys never read past the grace window
+    # as orphan candidates. The enabled flag gates both flushes.
     'settings_read_telemetry_enabled': 'true',
     # Re-stamp a hot key at most once per this many seconds (write-amp guard):
     # the per-minute UPDATE only touches rows whose last_read_at is NULL or older
@@ -4885,6 +4920,10 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     # because GitHub's scheduler is best-effort and routinely runs late:
     #   [{"repo": "<owner>/<repo>", "workflow": "benchmarks.yml",
     #     "max_age_hours": 30}]
+    # Only '' or '[]' means "not configured". A value the watchdog cannot use
+    # as written (invalid JSON, not a list, or any entry it has to ignore)
+    # pages once per episode and reports ok=False; until 2026-09-28 it read
+    # as "no workflows configured", ok.
     # See docs/operations/ci-deploy-chain.md for the full runbook.
     'scheduled_workflow_watch_enabled': 'true',
     'scheduled_workflows': '[]',
@@ -4922,6 +4961,23 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     'clock_skew_severity': 'critical',
     'clock_skew_renotify_minutes': '60',
     'clock_skew_sample_retention_days': '30',
+
+    # ----- Brain probe failure-page severity (2026-09-25) -----
+    # poindexter/brain/probe_severity.py decides whether a probe's FAILURE
+    # notice (health_probes.run_health_probes, business_probes.py,
+    # post_performance_probe.py) reaches Telegram or lands as a Discord
+    # notice only. Most probes are non-paging by default
+    # (probe_severity.PROBE_DEFAULT_SEVERITY names only the handful that
+    # represent a genuine outage or a monitoring-blind condition — see its
+    # module docstring for why that list is deliberately small). This JSON
+    # object overrides any probe's severity by name, e.g.
+    # '{"worker_error_rate": "warning", "cadence_slo": "critical"}' — one
+    # entry per probe, same shape as clock_skew_severity above but for
+    # every brain probe at once rather than a single dedicated key per
+    # probe (that would mean 30+ new settings for a page-routing decision
+    # most operators never touch). '' means "use the code defaults for
+    # every probe".
+    'brain_probe_severity_overrides': '',
 
     # ----- Content-flow concurrency cap (Glad-Labs/poindexter#578) -----
     # The native Prefect work-pool concurrency limit caps how many
@@ -5337,7 +5393,6 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     'rate_limit_remediation_select_per_ip': '30/minute',  # POST /api/remediation/select — firefighter LLM long-tail pick
     'rate_limit_topics_from_url_per_ip': '10/minute',  # POST /api/topics/from-url — outbound fetch
     'rate_limit_podcast_generate_per_ip': '5/minute',  # POST /api/podcast/generate/{id} — GPU
-    'rate_limit_video_generate_per_ip': '5/minute',    # POST /api/video/generate/{id} — GPU
 
     # ----- Experiment / variant selection (#361) -----
     # EWMA damping for the outcome→experiment-variant-weight feedback loop.
@@ -5709,12 +5764,55 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     'research_min_snippet_length': '50',
     'research_min_snippet_words': '10',
     'research_dedup_similarity_threshold': '0.7',
-    'research_tier1_domains': 'edu,gov,ac.uk,org',
+    # 'org' dropped 2026-09-28 (open registration is no credibility signal);
+    # migration 20260928_130429_drop_org_from_research_tier1_domains.py
+    # rewrites a prod row still at the old default.
+    'research_tier1_domains': 'edu,gov,ac.uk',
+    # Curated 2026-09-28: github.com, medium.com and dev.to dropped (they host
+    # anyone's writing), authoritative .org hosts added now that "org" is out of
+    # tier 1. Migration
+    # 20260928_141243_curate_research_tier2_domains.py rewrites a prod row
+    # still at the previous default.
     'research_tier2_domains': (
-        'medium.com,dev.to,github.com,stackoverflow.com,wikipedia.org,'
-        'arxiv.org,research.google.com,aws.amazon.com,cloud.google.com,'
-        'microsoft.com,apple.com'
+        'stackoverflow.com,wikipedia.org,arxiv.org,research.google.com,'
+        'aws.amazon.com,cloud.google.com,microsoft.com,apple.com,'
+        'python.org,pypi.org,postgresql.org,mozilla.org,rust-lang.org,pytorch.org,'
+        'nodejs.org,apache.org,r-project.org,'
+        'w3.org,ietf.org,rfc-editor.org,owasp.org,opensource.org,'
+        'linuxfoundation.org,eff.org,'
+        'acm.org,aclanthology.org,dblp.org,semanticscholar.org,jstor.org,nber.org,'
+        'mlcommons.org,'
+        'imf.org,oecd.org,worldbank.org,'
+        'hbr.org,npr.org,propublica.org'
     ),
+    # The four source-scoring weights, added 2026-09-27: _weight() reads them as
+    # f"research_{key}_weight", which the literal-key phantom-read lint cannot
+    # see, so the audit above missed them. Values are the class constants. They
+    # summed to 1.0 while overall_score was their weighted sum; since
+    # 2026-09-28 it is a weighted average over five components (with
+    # research_search_rank_weight below), so they no longer need to.
+    'research_credibility_weight': '0.4',
+    'research_snippet_quality_weight': '0.3',
+    'research_recency_weight': '0.2',
+    'research_uniqueness_weight': '0.1',
+    # The search engine's own order, added 2026-09-28 when the service was
+    # wired into research_service (same f-string read, so the same caveat).
+    # overall_score became the weighted AVERAGE of five components, so the
+    # four above keep their seeded values and the weights no longer need to
+    # sum to 1. 0.4 was chosen on the replay of 181 stored web tiers and a live
+    # check of 19 topics: with no rank signal the ranker replaced DuckDuckGo's
+    # first result in 102 and 13 of them, four in five on weak signals. At 0.4
+    # a tier-1 (.edu / .gov) host right behind can pass a result, a tier-2 host
+    # alone cannot (its promotions were a coin flip in the evidence), and
+    # several signals together can.
+    'research_search_rank_weight': '0.4',
+    # Recency windows (days) for that weight, applied to the date DuckDuckGo
+    # leads a snippet with: up to fresh_days old scores 0.9, up to recent_days
+    # 0.8, older 0.6, undated 0.7. Added 2026-09-28 when the service was wired
+    # into research_service; they replace an hour/day/week/month substring
+    # match that scored every absolute date ("Mar 15, 2024") as old.
+    'research_recency_fresh_days': '7',
+    'research_recency_recent_days': '365',
     # qa.audio rail thresholds (qa_audio.py) — dotted namespace matches the
     # `media.*` config convention used elsewhere for media-pipeline knobs.
     'media.qa.audio.max_silence_s': '3.0',
@@ -6301,6 +6399,7 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'cadence_slo_expected_posts_per_day': {'owner': 'health_probes', 'value_type': 'integer'},
     'cadence_slo_shortfall_ratio': {'owner': 'health_probes', 'value_type': 'float'},
     'cadence_slo_window_hours': {'owner': 'health_probes', 'value_type': 'integer'},
+    'cost_freshness_max_age_hours': {'owner': 'health_probes', 'value_type': 'float'},
     'citation_reconcile_enabled': {'owner': 'content_reconcile_citations', 'value_type': 'boolean'},
     'citation_reconcile_llm_enabled': {'owner': 'content_llm_reconcile_citations', 'value_type': 'boolean'},
     'citation_reconcile_llm_max_content_chars': {'owner': 'content_llm_reconcile_citations', 'value_type': 'integer'},
@@ -6324,6 +6423,7 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'clock_skew_sample_retention_days': {'owner': 'clock_skew_probe', 'value_type': 'integer'},
     'clock_skew_severity': {'owner': 'clock_skew_probe', 'value_type': 'string'},
     'clock_skew_threshold_seconds': {'owner': 'clock_skew_probe', 'value_type': 'integer'},
+    'brain_probe_severity_overrides': {'owner': 'probe_severity', 'value_type': 'json'},
     'cloudflare_beacon_url': {'owner': 'probe_cloudflare_beacon'},
     'cloudflare_beacon_probe_attempts': {'owner': 'probe_cloudflare_beacon', 'value_type': 'integer'},
     'cloudflare_beacon_probe_min_consecutive_failures': {'owner': 'probe_cloudflare_beacon', 'value_type': 'integer'},
@@ -6390,7 +6490,6 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'docker_port_forward_recovery_poll_interval_seconds': {'owner': 'docker_port_forward_probe', 'value_type': 'integer'},
     'electricity_rate_kwh': {'value_type': 'float'},
     'embed_num_gpu': {'value_type': 'integer'},
-    'enable_image_gen_warmup': {'owner': 'startup_manager'},
     'enable_writer_self_review': {'value_type': 'boolean'},
     'environment': {'value_type': 'string'},
     'experiment_weighted_selection_enabled': {'owner': 'experiment_runner', 'value_type': 'boolean'},
@@ -6449,6 +6548,10 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'findings.podcast_persist_failed.delivery': {'value_type': 'string'},
     'findings.podcast_persist_failed.fallback': {'value_type': 'string'},
     'findings.podcast_persist_failed.min_severity': {'value_type': 'string'},
+    'findings.research_web_sources_all_filtered.cooldown_minutes': {'value_type': 'integer'},
+    'findings.research_web_sources_all_filtered.delivery': {'value_type': 'string'},
+    'findings.research_web_sources_all_filtered.fallback': {'value_type': 'string'},
+    'findings.research_web_sources_all_filtered.min_severity': {'value_type': 'string'},
     'findings.broken_link.delivery': {'value_type': 'string'},
     'findings.broken_link.fallback': {'value_type': 'string'},
     'findings.broken_link.min_severity': {'value_type': 'string'},
@@ -6603,6 +6706,10 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'findings.short_hook_unrepaired.fallback': {'value_type': 'string'},
     'findings.short_hook_unrepaired.cooldown_minutes': {'value_type': 'integer'},
     'findings.short_hook_unrepaired.min_severity': {'value_type': 'string'},
+    'findings.video_r2_mirror_blocked.delivery': {'value_type': 'string'},
+    'findings.video_r2_mirror_blocked.fallback': {'value_type': 'string'},
+    'findings.video_r2_mirror_blocked.cooldown_minutes': {'value_type': 'integer'},
+    'findings.video_r2_mirror_blocked.min_severity': {'value_type': 'string'},
     'findings_daily_digest_enabled': {'owner': 'findings_daily_digest', 'value_type': 'boolean'},
     'findings_daily_digest_lookback_hours': {'owner': 'findings_daily_digest', 'value_type': 'integer'},
     'findings_daily_digest_top_n': {'owner': 'findings_daily_digest', 'value_type': 'integer'},
@@ -6795,6 +6902,8 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'media.video.topic_match_min': {'owner': 'media_quality_service', 'value_type': 'integer'},
     'media.video.topic_match_model': {'owner': 'media_quality_service'},
     'media_distribute_max_per_cycle': {'owner': 'media_distribute', 'value_type': 'integer'},
+    'video_r2_mirror_enabled': {'owner': 'video_r2_mirror', 'value_type': 'boolean'},
+    'video_r2_mirror_recheck_hours': {'owner': 'video_r2_mirror', 'value_type': 'integer'},
     'media_feed_reconcile_max_shrink': {'owner': 'media_feed_rebuild', 'value_type': 'integer'},
     'media_feed_reconciliation_enabled': {'owner': 'media_feed_reconciliation', 'value_type': 'boolean'},
     'media_pipeline_max_per_cycle': {'owner': 'dispatch_media_pipeline', 'value_type': 'integer'},
@@ -6807,7 +6916,6 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'media_render_reclaim_enabled': {'owner': 'dispatch_media_pipeline', 'value_type': 'boolean'},
     'media_render_reclaim_settle_seconds': {'owner': 'dispatch_media_pipeline', 'value_type': 'integer'},
     'media_render_vram_gate_enabled': {'owner': 'media_infra_health', 'value_type': 'boolean'},
-    'media_upload_delay_seconds': {'owner': 'publish_service', 'value_type': 'integer'},
     'migration_drift_deploy_checkout_path': {'owner': 'migration_drift_probe', 'value_type': 'string'},
     'migration_drift_max_inflight_defers': {'owner': 'migration_drift_probe', 'value_type': 'integer'},
     'migration_drift_recover_max_attempts': {'owner': 'migration_drift_probe', 'value_type': 'integer'},
@@ -7069,7 +7177,6 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'rate_limit_token_per_ip': {'value_type': 'string'},
     'rate_limit_topics_from_url_per_ip': {'owner': 'topics_routes', 'value_type': 'string'},
     'rate_limit_triage_per_ip': {'owner': 'triage_routes', 'value_type': 'string'},
-    'rate_limit_video_generate_per_ip': {'value_type': 'string'},
     'research_extract_web_content': {'owner': 'research_service', 'value_type': 'boolean'},
     'research_require_fetched_source_for_citation': {'owner': 'research_service', 'value_type': 'boolean'},
     'research_web_content_chars_per_source': {'owner': 'research_service', 'value_type': 'integer'},
@@ -7298,6 +7405,13 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'research_dedup_similarity_threshold': {'owner': 'research_quality_service', 'value_type': 'float'},
     'research_tier1_domains': {'owner': 'research_quality_service', 'value_type': 'string'},
     'research_tier2_domains': {'owner': 'research_quality_service', 'value_type': 'string'},
+    'research_credibility_weight': {'owner': 'research_quality_service', 'value_type': 'float'},
+    'research_snippet_quality_weight': {'owner': 'research_quality_service', 'value_type': 'float'},
+    'research_recency_weight': {'owner': 'research_quality_service', 'value_type': 'float'},
+    'research_uniqueness_weight': {'owner': 'research_quality_service', 'value_type': 'float'},
+    'research_search_rank_weight': {'owner': 'research_quality_service', 'value_type': 'float'},
+    'research_recency_fresh_days': {'owner': 'research_quality_service', 'value_type': 'integer'},
+    'research_recency_recent_days': {'owner': 'research_quality_service', 'value_type': 'integer'},
     'media.qa.audio.max_silence_s': {'owner': 'qa_audio', 'value_type': 'float'},
     'media.qa.audio.min_mean_volume_db': {'owner': 'qa_audio', 'value_type': 'float'},
     'media.qa.audio.max_volume_clip_db': {'owner': 'qa_audio', 'value_type': 'float'},

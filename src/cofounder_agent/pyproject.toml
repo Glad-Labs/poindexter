@@ -1,7 +1,7 @@
 [project]
 name = "poindexter"
-version = "0.149.0"
-description = "Poindexter — the open-source AI content pipeline: CLI, services, plugins and the brain watchdog, as one package. Built by Glad Labs LLC."
+version = "0.149.1"
+description = "Poindexter™ by Glad Labs — the open-source AI content pipeline: CLI, services, plugins and the brain watchdog, as one package. Built by Glad Labs LLC."
 authors = [{ name = "Glad Labs LLC", email = "hello@gladlabs.io" }]
 # SPDX license — Apache-2.0, matching LICENSE / src/LICENSE.md (poindexter#645).
 license = "Apache-2.0"
@@ -176,7 +176,7 @@ pyroscope-io = { version = "^1.2.3", optional = true, markers = "sys_platform !=
 # and pipeline_templates/__init__.py all import it directly. It was riding in
 # transitively via langgraph; declaring it lets us own the floor (poindexter#739).
 langchain-core = ">=1.5.1,<2.0"
-langgraph = ">=1.2.11,<2.0"
+langgraph = ">=1.2.12,<2.0"
 # Explicit floor — langgraph 1.x's resolver allows <5.0.0 but Poetry
 # prefers the older 3.x without prodding. <4.0 has a BaseCache RCE
 # (Deserialization of Untrusted Data, GHSA-via-#17). Pin to 4.x+.
@@ -641,6 +641,7 @@ markers = [
     "gpu_lock_real_db: test asserts on the GPU lock's own DB calls; opts out of _isolate_gpu_lock_direct_db (it stubs asyncpg itself)",
     "real_model_arch: test exercises services.vram_budget.read_model_arch directly; opts out of _isolate_ollama_model_arch_probe",
     "real_image_text_scan: test exercises services.image_text_scan.ImageGenServerScanBackend.scan directly; opts out of _isolate_image_text_scan",
+    "real_operator_notifier: test exercises operator_notifier's own channel functions (_try_telegram/_try_discord/_append_alerts_log); opts out of _isolate_operator_notifier",
 ]
 filterwarnings = [
     "ignore::DeprecationWarning",

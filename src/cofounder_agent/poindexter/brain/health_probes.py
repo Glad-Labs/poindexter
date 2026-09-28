@@ -2,7 +2,9 @@
 Health probes — exercise each service with real inputs to verify they work.
 
 Unlike basic HTTP checks, these probes send actual requests and validate responses.
-Each probe runs on its own schedule (tracked by last-run time).
+Each probe runs on its own schedule, tracked by last-run times that survive a
+brain restart (see probe_schedule.py). Consecutive-failure counts and self-heal
+cooldowns survive one too (see probe_failure_state.py).
 Results are stored in brain_knowledge for trend analysis.
 
 Standalone: only depends on asyncpg + urllib (no FastAPI imports).
@@ -15,14 +17,19 @@ import logging
 import os
 import platform
 import shutil
-import subprocess
 import time
 import urllib.error
 import urllib.request
 from datetime import UTC
 from typing import Any
 
-from poindexter.brain import cycle_stage
+from poindexter.brain import (
+    cycle_stage,
+    docker_utils,
+    probe_failure_state,
+    probe_schedule,
+    probe_severity,
+)
 from poindexter.brain.docker_utils import localize_url, resolve_url
 from poindexter.brain.secret_reader import read_app_setting as _read_app_setting
 
@@ -88,7 +95,7 @@ except ImportError:  # pragma: no cover - exercised in minimal dev envs
     class _NoopTracer:
         start_as_current_span = staticmethod(_noop_span)
 
-    _tracer = _NoopTracer()
+    _tracer = _NoopTracer()  # type: ignore[assignment]
 
 # Podcast staleness — the operator-tunable app_settings key and the default
 # the probe falls back to. The default is DERIVED FROM OBSERVED CADENCE, not
@@ -107,6 +114,26 @@ except ImportError:  # pragma: no cover - exercised in minimal dev envs
 # number when the cadence changes.
 PODCAST_STALE_DAYS_SETTING = "podcast_staleness_max_age_days"
 PODCAST_STALE_DAYS_DEFAULT = 14.0
+
+# cost_freshness — how long cost_logs may go without an inference row before
+# the probe reports STALE. Derived from observed gaps, not picked: over the 90
+# days to 2026-09-28 (cost_logs inference rows against brain_decisions), the
+# longest inference gap while the brain was running was 10.0h (2026-08-16).
+# Every longer gap had the brain silent for all but minutes of it — host or
+# stack outages, 73.8h from 2026-07-20 and 47.5h from 2026-08-04 among them —
+# and a brain that is down reports nothing either way. 24h clears the quiet
+# band with room. Re-derive from the same two tables before moving it.
+COST_FRESHNESS_MAX_AGE_SETTING = "cost_freshness_max_age_hours"
+COST_FRESHNESS_MAX_AGE_DEFAULT = 24.0
+
+# The approval-queue throttle's limit, read from the key the throttle itself
+# reads (services/pipeline_throttle.is_queue_full). The brain can't import the
+# worker's services (stdlib + asyncpg only), so the fallback the throttle uses
+# when the row is missing is mirrored by value here, and
+# test_brain_health_probes.py runs both on the same raw values so the two can't
+# drift apart. 0 or below turns the throttle off.
+MAX_APPROVAL_QUEUE_SETTING = "max_approval_queue"
+MAX_APPROVAL_QUEUE_FALLBACK = 3
 
 # Bootstrap defaults — overridden from app_settings on first probe run.
 # localize_url rewrites `localhost` to `host.docker.internal` when running
@@ -201,7 +228,7 @@ _CONFIG_BASELINE = {
 }
 
 
-async def _sync_config_from_db(pool):
+async def _sync_config_from_db(pool: Any) -> None:
     """Re-resolve URL/connection config from app_settings each probe cycle.
 
     Env vars take priority (Docker sets them correctly for the container
@@ -262,15 +289,6 @@ async def _sync_config_from_db(pool):
     except Exception as e:
         logger.warning("[PROBES] Failed to sync config from DB, using env defaults: %s", e)
 
-# Note: a previous version of this file had a `_create_gitea_issue` helper
-# that auto-filed Gitea tickets on 3-consecutive probe failures. Gitea was
-# decommissioned 2026-04-30 (see CLAUDE.md "Deployment" section); the
-# helper was removed in the same PR that wrapped these probes for async-
-# correctness. The `_created_issues` dedupe set used to live here too —
-# see `_failure_counts` below for the still-live consecutive-failure
-# tracking that drives notification escalation, which goes through the
-# brain's `notify_operator` (Telegram + Discord) instead now.
-
 # Probe schedules (seconds between runs)
 PROBE_SCHEDULES = {
     "db_ping": 300,            # 5 min
@@ -304,20 +322,16 @@ PROBE_SCHEDULES = {
     "cadence_slo": 3600,             # 1 hour — catch a cadence shortfall within hours, not days
 }
 
-# Track last run times
-_last_run: dict[str, float] = {}
-
-
 def _is_due(probe_name: str) -> bool:
     """Check if a probe is due to run based on its schedule."""
-    last = _last_run.get(probe_name, 0)
-    interval = PROBE_SCHEDULES.get(probe_name, 3600)
-    return (time.time() - last) >= interval
+    return probe_schedule.schedule.is_due(
+        probe_name, PROBE_SCHEDULES.get(probe_name, 3600),
+    )
 
 
-def _mark_run(probe_name: str):
-    """Mark a probe as having just run."""
-    _last_run[probe_name] = time.time()
+async def _mark_run(pool, probe_name: str) -> None:
+    """Mark a probe as having just run, in memory and in brain_knowledge."""
+    await probe_schedule.schedule.mark_run(pool, probe_name)
 
 
 # --- app_settings value coercion -------------------------------------------
@@ -338,6 +352,18 @@ def _setting_float(val: str | None, default: float) -> float:
         return default
     try:
         return float(val)
+    except (TypeError, ValueError):
+        return default
+
+
+def _setting_int(val: str | None, default: int) -> int:
+    # Same parse as SiteConfig.get_int (int() of the raw text, the default on
+    # anything else, "5.0" included), so a key the worker also reads through
+    # SiteConfig resolves to the same number in the brain.
+    if val is None or val == "":
+        return default
+    try:
+        return int(val)
     except (TypeError, ValueError):
         return default
 
@@ -1217,49 +1243,117 @@ async def probe_publish_rate(pool) -> dict:
 
 
 async def probe_cost_freshness(pool) -> dict:
-    """Probe: Alert if cost_logs haven't been written in 24 hours. Correlates with approval queue."""
+    """Probe: has any LLM inference been cost-logged recently?
+
+    Fails when ``cost_logs`` has had no inference row for
+    ``cost_freshness_max_age_hours`` (default 24) and the approval-queue
+    throttle doesn't explain it. Two different faults look like that:
+
+    * the pipeline has stopped calling LLMs (no tasks, a wedged flow), or
+    * it still calls them and the calls no longer reach ``cost_logs``, which
+      leaves the spend gauges, the Cost dashboard and cost_guard's daily cap
+      reading $0 of API spend.
+
+    The brain reports this probe itself, at its own severity (``warning``, a
+    Discord notice). It is not in ``PROMETHEUS_COVERING_RULES``: no Prometheus
+    rule measures cost_logs freshness, and the spend-level rules it deferred
+    to from 2026-04-19 to 2026-09-28 read low in exactly this condition, so
+    for those five months a drought reached no one while Alertmanager was up.
+
+    **Expected idle.** A full approval queue throttles the pipeline, so a
+    drought then is back-pressure, not a fault: the probe passes with
+    ``status='expected_idle'``. "Full" is the throttle's own test
+    (``services/pipeline_throttle.is_queue_full``): at least
+    ``max_approval_queue`` tasks awaiting approval, counted on the same view,
+    and never when the limit is 0 or below (throttle off). This was a
+    hardcoded 3 while the throttle read the setting (5 on prod, 100 by
+    default), so on prod 3 or 4 waiting tasks turned a real drought into
+    "approval queue full (3/3), pipeline throttled".
+
+    Only inference rows count (``cost_type`` NULL or ``'inference'``). The
+    electricity rows the brain writes every cycle would make any drought look
+    fresh, which is what the old fallback query did: when its first query
+    failed for any reason it re-read ``MAX(created_at)`` over every row. It
+    was a shim for migration 0061 adding ``cost_type`` (2026-04-07); the
+    column has been in ``0000_baseline`` since the 2026-05-08 squash, so any
+    error now fails the probe with the real message.
+    """
     try:
-        # Try with cost_type column; fall back if migration hasn't run yet
-        try:
-            row = await pool.fetchrow("""
-                SELECT
-                    (SELECT MAX(created_at) FROM cost_logs WHERE cost_type IS NULL OR cost_type = 'inference') as last_inference,
-                    (SELECT MAX(created_at) FROM cost_logs) as last_any,
-                    (SELECT COUNT(*) FROM pipeline_tasks_view WHERE status = 'awaiting_approval') as approval_queue
-            """)
-        except Exception:
-            row = await pool.fetchrow("""
-                SELECT
-                    (SELECT MAX(created_at) FROM cost_logs) as last_inference,
-                    (SELECT MAX(created_at) FROM cost_logs) as last_any,
-                    (SELECT COUNT(*) FROM pipeline_tasks_view WHERE status = 'awaiting_approval') as approval_queue
-            """)
-        if not row or not row["last_any"]:
-            return {"ok": True, "detail": "no cost_logs entries yet (pipeline idle)"}
+        rows = await pool.fetch(
+            "SELECT key, value FROM app_settings WHERE key = ANY($1::text[])",
+            [COST_FRESHNESS_MAX_AGE_SETTING, MAX_APPROVAL_QUEUE_SETTING],
+        )
+        settings = {r["key"]: r["value"] for r in rows}
+        max_age_hours = _setting_float(
+            settings.get(COST_FRESHNESS_MAX_AGE_SETTING),
+            COST_FRESHNESS_MAX_AGE_DEFAULT,
+        )
+        queue_limit = _setting_int(
+            settings.get(MAX_APPROVAL_QUEUE_SETTING), MAX_APPROVAL_QUEUE_FALLBACK,
+        )
+
+        row = await pool.fetchrow("""
+            SELECT
+                (SELECT MAX(created_at) FROM cost_logs
+                  WHERE cost_type IS NULL OR cost_type = 'inference') AS last_inference,
+                (SELECT COUNT(*) FROM content_tasks
+                  WHERE status = 'awaiting_approval') AS approval_queue
+        """)
+        last = row["last_inference"] if row else None
+        if last is None:
+            return {
+                "ok": True,
+                "status": "no_inference_yet",
+                "detail": "no inference rows in cost_logs yet (no LLM call logged)",
+            }
         from datetime import datetime
-        # Check inference costs specifically (electricity logs every 5 min)
-        last = row["last_inference"] or row["last_any"]
         if last.tzinfo is None:
             last = last.replace(tzinfo=UTC)
         age_hours = (datetime.now(UTC) - last).total_seconds() / 3600
-        approval_queue = row["approval_queue"] or 0
-        stale = age_hours > 24
-
-        # Correlate: if stale AND approval queue is full, explain the root cause
-        if stale and approval_queue >= 3:
-            return {
-                "ok": True,  # Not a real failure — root cause is approval queue
-                "status": "expected_idle",
-                "age_hours": round(age_hours, 1),
-                "approval_queue": approval_queue,
-                "detail": f"inference idle {age_hours:.0f}h — approval queue full ({approval_queue}/3), pipeline throttled",
-            }
-        return {
-            "ok": not stale,
+        approval_queue = int(row["approval_queue"] or 0)
+        measured = {
             "age_hours": round(age_hours, 1),
-            "detail": f"inference costs last entry {age_hours:.1f}h ago" + (" — STALE" if stale else ""),
+            "max_age_hours": max_age_hours,
+            "approval_queue": approval_queue,
+            "approval_queue_limit": queue_limit,
+        }
+        if age_hours <= max_age_hours:
+            return {
+                "ok": True,
+                **measured,
+                "detail": (
+                    f"inference costs last entry {age_hours:.1f}h ago "
+                    f"(threshold {max_age_hours:g}h)"
+                ),
+            }
+        if queue_limit > 0 and approval_queue >= queue_limit:
+            return {
+                "ok": True,  # back-pressure, not a fault
+                "status": "expected_idle",
+                **measured,
+                "detail": (
+                    f"inference idle {age_hours:.0f}h — approval queue full "
+                    f"({approval_queue}/{queue_limit}), pipeline throttled"
+                ),
+            }
+        queue = (
+            f"{approval_queue}/{queue_limit}"
+            if queue_limit > 0
+            else f"{approval_queue}, throttle off"
+        )
+        return {
+            "ok": False,
+            **measured,
+            "detail": (
+                f"no inference cost-logged for {age_hours:.1f}h (threshold "
+                f"{max_age_hours:g}h) — STALE. The approval queue ({queue}) "
+                "is not throttling the pipeline, so either nothing is calling "
+                "an LLM or the calls are not reaching cost_logs"
+            ),
         }
     except Exception as e:
+        if _is_missing_relation(e):
+            return {"ok": True, "detail": "cost_logs / content_tasks not created yet"}
         return {"ok": False, "detail": str(e)[:200]}
 
 
@@ -1883,9 +1977,9 @@ PROBES = {
     "cadence_slo": probe_cadence_slo,
 }
 
-# Track consecutive failures for alerting
-_failure_counts: dict[str, int] = {}
-ALERT_AFTER_FAILURES = 3  # Alert on Telegram after 3 consecutive failures
+# A probe's failure notice goes out on its third failure in a row, at the
+# probe's severity. The counts are kept in probe_failure_state.
+ALERT_AFTER_FAILURES = 3
 
 # Probes whose alerts are now owned by Prometheus + Alertmanager
 # (Phase D cutover). They still RUN — their results land in brain_knowledge
@@ -1893,15 +1987,37 @@ ALERT_AFTER_FAILURES = 3  # Alert on Telegram after 3 consecutive failures
 # Telegram alerts. Moving them fully out of this file is tracked as a
 # follow-up; this set is the "one source of truth for pages" boundary.
 #
-# Keep in sync with infrastructure/prometheus/alerts/infrastructure.yml
-# + app_settings prometheus.rule.* (see services/prometheus_rule_builder.py).
-PROMETHEUS_COVERED_PROBES: frozenset[str] = frozenset({
-    "db_ping",                # → PoindexterPostgresDown
-    "ollama_models",          # → PoindexterOllamaDown
-    "embeddings_freshness",   # → EmbeddingsStale
-    "cost_freshness",         # → DailySpend*/MonthlySpend*
-    "publish_rate",           # → NoPublishedPostsRecently
-})
+# Each covered probe maps to the Prometheus rule(s) that notify in its place:
+# static rules in infrastructure/prometheus/alerts/*.yml, or DB-rendered ones
+# from services/prometheus_rule_builder.DEFAULT_RULES (tunable per install
+# through app_settings prometheus.rule.*). While Alertmanager is healthy the
+# brain says nothing about these probes, so a covering rule that is gone, or
+# that doesn't page when the probe's own severity says it should, silences
+# the signal outright. PoindexterOllamaDown was warning (Discord only) from
+# 2026-04-19 to 2026-09-28 while ollama_models was critical.
+# tests/unit/brain/test_prometheus_covered_probes.py checks both.
+#
+# What no test can check is that a rule watches the same thing as the probe,
+# so a rule belongs here only if it fires in the probe's own failure
+# condition. A rule on a related number is worse than none: the brain goes
+# quiet and the rule stays quiet with it.
+PROMETHEUS_COVERING_RULES: dict[str, tuple[str, ...]] = {
+    "db_ping": ("PoindexterPostgresDown",),
+    "ollama_models": ("PoindexterOllamaDown",),
+    "embeddings_freshness": ("EmbeddingsStale",),
+    # cost_freshness is deliberately absent. It fails when no inference has
+    # been cost-logged for cost_freshness_max_age_hours (24), and from
+    # 2026-04-19 to 2026-09-28 it deferred to DailySpendApproachingLimit,
+    # DailySpendOverBudget and MonthlySpendHigh. Those fire on spend LEVEL,
+    # which reads low in exactly that condition, and none of the 67 alerting
+    # rules live on prod (20 static, 47 DB-rendered; checked 2026-09-28)
+    # measures cost_logs freshness. Grafana's "Ollama Unresponsive" overlaps
+    # only while tasks are pending. So the brain reports it itself, as a
+    # warning (a Discord notice). Map it again only to a rule that fires on
+    # staleness.
+    "publish_rate": ("NoPublishedPostsRecently",),
+}
+PROMETHEUS_COVERED_PROBES: frozenset[str] = frozenset(PROMETHEUS_COVERING_RULES)
 
 
 def _alertmanager_healthy_blocking(base_url: str, timeout: float = 3.0) -> bool:
@@ -1935,18 +2051,30 @@ async def _alertmanager_healthy() -> bool:
 async def run_health_probes(pool, notify_fn=None, info_fn=None):
     """Run all due health probes, store results in brain_knowledge, alert on failures.
 
-    ``notify_fn`` pages: a probe failing ``ALERT_AFTER_FAILURES`` times,
-    or a self-heal that did not work. ``info_fn`` carries the two notices
-    that must not page: a probe that recovered, and a self-heal that
-    worked. The brain passes ``brain_daemon.notify`` (Telegram + Discord)
-    and ``brain_daemon.notify_discord_ops`` (Discord #ops only). With no
-    ``info_fn`` those two notices fall back to ``notify_fn``, the behaviour
-    before 2026-09-25, when they reached Telegram because the brain's
-    ``notify`` has no severity.
+    ``notify_fn`` pages: a probe classified ``critical``/``error`` (see
+    ``probe_severity``) failing or crashing ``ALERT_AFTER_FAILURES`` times,
+    and a self-heal that did not work, whatever the probe's severity.
+    ``info_fn`` carries everything that must not page: a probe that
+    recovered, a self-heal that worked, and a failure or crash of a probe
+    classified ``warning``/``info`` (the default for any probe
+    ``probe_severity.PROBE_DEFAULT_SEVERITY`` doesn't name; see its module
+    docstring for why that list is deliberately small). A
+    Prometheus-covered probe is silent while Alertmanager can deliver and
+    goes out at its own severity when it can't. The brain passes ``brain_daemon.notify``
+    (Telegram + Discord) and ``brain_daemon.notify_discord_ops`` (Discord
+    #ops only). With no ``info_fn`` every notice falls back to
+    ``notify_fn``, the behaviour before 2026-09-25 (recovery/self-heal
+    notices) and before the severity classification below (a business
+    signal like ``cadence_slo`` paged the phone exactly like a database
+    outage — 20 such pages in the 30 days to 2026-09-25).
     """
     await _sync_config_from_db(pool)
+    await probe_schedule.schedule.load(pool)
+    failure_state = probe_failure_state.state
+    await failure_state.load(pool)
     results = {}
     info = info_fn or notify_fn
+    severity_overrides = await probe_severity.load_overrides(pool)
 
     # Whether Prometheus/Alertmanager can actually deliver right now. When it
     # can't, the brain must NOT suppress alerts for PROMETHEUS_COVERED probes
@@ -1965,7 +2093,7 @@ async def run_health_probes(pool, notify_fn=None, info_fn=None):
         if not _is_due(name):
             continue
 
-        _mark_run(name)
+        await _mark_run(pool, name)
         # Per-probe child span — gives Tempo a flame-graph entry per probe so
         # slow/failing probes are visible instead of aggregating under the
         # parent run_health_probes span (issue #176).
@@ -2023,59 +2151,81 @@ async def run_health_probes(pool, notify_fn=None, info_fn=None):
         # Track failures and alert.
         # Probes in PROMETHEUS_COVERED_PROBES no longer Telegram-alert —
         # Prometheus + Alertmanager own human-visible alerts for those
-        # signals. We still track failure counts so remediation logic
-        # fires and Gitea issues get filed.
+        # signals. Their failures are still counted, so their self-heals
+        # still run.
         prom_covered = name in PROMETHEUS_COVERED_PROBES
         crashed = bool(result.get("crashed"))
-        # Suppress brain-side paging ONLY when Prometheus/Alertmanager truly
+        # Suppress brain-side notices ONLY when Prometheus/Alertmanager truly
         # owns this signal AND can deliver. A probe CRASH is never suppressed
         # — it means the monitoring code is broken, which Prometheus does not
         # cover. And when Alertmanager is down, suppression would be a
-        # double-blind, so we page directly (#304).
+        # double-blind, so the brain delivers it itself (#304).
         suppress = prom_covered and am_healthy and not crashed
         if ok:
             if (
-                _failure_counts.get(name, 0) >= ALERT_AFTER_FAILURES
+                failure_state.failures.get(name, 0) >= ALERT_AFTER_FAILURES
                 and info
                 and not suppress
             ):
                 await _maybe_await(
                     info(f"✅ Probe '{name}' recovered: {result.get('detail', '')}")
                 )
-            _failure_counts[name] = 0
+            await failure_state.record_success(pool, name)
         else:
-            _failure_counts[name] = _failure_counts.get(name, 0) + 1
+            failures = await failure_state.record_failure(pool, name)
             logger.warning("[PROBES] %s %s (%d consecutive): %s",
                            name, "CRASHED" if crashed else "FAILED",
-                           _failure_counts[name], result.get("detail", ""))
-            if _failure_counts[name] == ALERT_AFTER_FAILURES:
+                           failures, result.get("detail", ""))
+            if failures == ALERT_AFTER_FAILURES:
                 detail = result.get('detail', 'unknown error')
                 if notify_fn and not suppress:
+                    # Every failure-side notice — a plain failure, a crash,
+                    # and the Alertmanager double-blind — goes out at the
+                    # probe's own severity (probe_severity). Most probes
+                    # default to a Discord notice; only the few named in
+                    # PROBE_DEFAULT_SEVERITY (or promoted through
+                    # brain_probe_severity_overrides) page. A crash follows
+                    # it too: being blind to a warning-class signal is a
+                    # warning, the rule #4051 set for the branch-drift
+                    # canary, and a critical probe's crash still pages. The
+                    # double-blind case needs delivery, not specifically
+                    # Telegram; any delivery ends the blindness.
+                    severity = probe_severity.severity_for(name, severity_overrides)
+                    pages = probe_severity.is_paging_severity(severity)
+                    send = notify_fn if pages else info
+                    mark = "🔴" if pages else "⚠️"
                     if crashed:
-                        await _maybe_await(notify_fn(
+                        await _maybe_await(send(
                             f"⚠️ Probe '{name}' ERRORED {ALERT_AFTER_FAILURES}x "
-                            f"(bug in the probe — monitoring is BLIND for this "
-                            f"check, not necessarily a service outage): {detail}"
+                            f"({severity}; a bug in the probe — monitoring is "
+                            f"BLIND for this check, not necessarily a service "
+                            f"outage): {detail}"
                         ))
                     elif prom_covered and not am_healthy:
-                        await _maybe_await(notify_fn(
-                            f"🔴 Probe '{name}' failed {ALERT_AFTER_FAILURES}x "
-                            f"AND Alertmanager is unreachable — Prometheus "
-                            f"coverage is BLIND, brain is paging directly: {detail}"
+                        await _maybe_await(send(
+                            f"{mark} Probe '{name}' failed {ALERT_AFTER_FAILURES}x "
+                            f"({severity}) AND Alertmanager is unreachable — "
+                            f"Prometheus coverage is BLIND, the brain is "
+                            f"reporting it directly: {detail}"
                         ))
-                    else:
-                        await _maybe_await(notify_fn(
+                    elif pages:
+                        await _maybe_await(send(
                             f"🔴 Probe '{name}' failed {ALERT_AFTER_FAILURES}x: {detail}"
                         ))
-                # The Gitea-issue auto-create paper trail was removed when
-                # Gitea was decommissioned (2026-04-30). The notify_operator
-                # call above is now the only escalation; the brain's
-                # alert_dispatcher writes a row into alert_events for the
-                # broader monitoring view.
+                    else:
+                        await _maybe_await(send(
+                            f"⚠️ Probe '{name}' failed {ALERT_AFTER_FAILURES}x "
+                            f"({severity}): {detail}"
+                        ))
 
     # --- Self-healing: execute remediation actions for persistent failures ---
-    for name, count in _failure_counts.items():
-        if count >= ALERT_AFTER_FAILURES and name in REMEDIATIONS:
+    # Walks PROBES rather than the counts: a count read back from
+    # brain_knowledge can outlive a probe that has since been removed.
+    for name in PROBES:
+        if (
+            failure_state.failures.get(name, 0) >= ALERT_AFTER_FAILURES
+            and name in REMEDIATIONS
+        ):
             await _try_remediation(
                 name, results.get(name, {}), notify_fn, pool=pool, info_fn=info_fn,
             )
@@ -2092,18 +2242,47 @@ async def run_health_probes(pool, notify_fn=None, info_fn=None):
 # Self-healing: remediation actions
 # ---------------------------------------------------------------------------
 
-# Track remediation cooldowns (prevent restart loops)
-_last_remediation: dict[str, float] = {}
-REMEDIATION_COOLDOWN = 900  # 15 minutes between remediation attempts per probe
+# Minimum time between the starts of two remediation attempts for one probe
+# (prevents restart loops). The start times are kept in probe_failure_state.
+REMEDIATION_COOLDOWN = 900  # 15 minutes
 
 
-async def _call_agent_recovery(pool, service: str) -> tuple[bool, str]:
+def _agent_said(response) -> str:
+    """The recovery agent's own words from its JSON body, or "".
+
+    ``detail`` when it ran an action (``restarted ollama-primary.service
+    (system)``, or systemd's error when the restart failed), ``error`` when it
+    refused the request (``invalid token``, ``unknown service: 'x'``).
+    """
+    try:
+        body = response.json()
+    except Exception:
+        # silent-ok: this only ENRICHES the "HTTP <status>" detail with the
+        # response body. On a non-JSON body the caller keeps the plain status,
+        # and a failure is still returned as (False, detail).
+        return ""
+    if not isinstance(body, dict):
+        return ""
+    for key in ("detail", "error"):
+        said = body.get(key)
+        if isinstance(said, str) and said.strip():
+            return said.strip()
+    return ""
+
+
+async def _call_agent_recovery(pool, service: str, *, timeout: float = 15.0) -> tuple[bool, str]:
     """POST to the host recovery agent to restart a host-side service.
 
-    Container-safe: the agent runs on the Windows host at the URL stored in
+    Container-safe: the agent runs on the host at the URL stored in
     ``mcp_http_probe_recovery_url`` and is reachable via ``host.docker.internal``
     from the brain container. Mirrors ``mcp_http_probe._try_http_recovery`` but
-    reads the URL/token from the DB and is called from health_probes remediation.
+    reads the URL/token from the DB. Called from health_probes remediation and
+    from the firefighter's ``restart_host_service`` action
+    (``remediation/host_services.py``), which passes a ``timeout`` longer than
+    the agent's own 30 s wait on ``systemctl restart``.
+
+    The detail carries what the agent said as well as the status, on success
+    too, so a remediation record names the unit that was restarted.
     """
     if pool is None:
         return False, "pool unavailable — cannot read recovery agent config"
@@ -2118,7 +2297,7 @@ async def _call_agent_recovery(pool, service: str) -> tuple[bool, str]:
         return False, "httpx not installed in brain image"
 
     try:
-        async with httpx.AsyncClient(timeout=15) as client:
+        async with httpx.AsyncClient(timeout=timeout) as client:
             response = await client.post(
                 recovery_url,
                 json={"service": service},
@@ -2126,32 +2305,18 @@ async def _call_agent_recovery(pool, service: str) -> tuple[bool, str]:
             )
             ok = 200 <= response.status_code < 300
             detail = f"HTTP {response.status_code}"
-            if not ok:
-                try:
-                    detail += f" — {response.json().get('detail', '')}"
-                except Exception:
-                    # silent-ok: this only ENRICHES an error string with the
-                    # response body. On a non-JSON body we keep the plain
-                    # "HTTP <status>" detail, and the real failure is still
-                    # returned as (False, detail) below.
-                    pass
+            said = _agent_said(response)
+            if said:
+                detail += f" — {said}"
             return ok, detail
     except Exception as exc:  # noqa: BLE001
         return False, f"{type(exc).__name__}: {exc}"
 
 
-def _restart_container(container_name: str) -> tuple[bool, str]:
-    """Restart a Docker container. Returns (success, message)."""
-    try:
-        result = subprocess.run(
-            ["docker", "restart", container_name],
-            capture_output=True, text=True, timeout=60,
-        )
-        if result.returncode == 0:
-            return True, f"Restarted {container_name}"
-        return False, f"docker restart failed: {result.stderr[:200]}"
-    except Exception as e:
-        return False, f"restart error: {str(e)[:200]}"
+# The brain's shared ``docker restart`` implementation (inspect pre-check,
+# app_settings.brain_docker_restart_timeout_seconds, off the event loop),
+# bound under the name the self-heal below calls so tests can stub it here.
+_restart_container = docker_utils.restart_container
 
 
 async def _try_remediation(
@@ -2162,9 +2327,17 @@ async def _try_remediation(
     A heal that worked is reported through ``info_fn`` (a notice, falling
     back to ``notify_fn`` when none is given); a heal that failed pages
     through ``notify_fn``. See ``run_health_probes``.
+
+    A container restart whose target is missing (``docker compose up
+    --force-recreate`` leaves the name unbound for a second or two) did
+    nothing, so it sends nothing. Its cooldown has already started, which
+    also keeps the next attempt off the container that was just recreated:
+    an error-rate probe can still be counting failures from before it. The
+    probe's failure has already been reported, and a container that stays
+    missing is ``compose_drift_probe``'s to report.
     """
-    last = _last_remediation.get(probe_name, 0)
-    if (time.time() - last) < REMEDIATION_COOLDOWN:
+    failure_state = probe_failure_state.state
+    if not failure_state.remediation_due(probe_name, REMEDIATION_COOLDOWN):
         return  # Too soon since last attempt
 
     action = REMEDIATIONS.get(probe_name)
@@ -2173,23 +2346,31 @@ async def _try_remediation(
 
     logger.info("[SELF-HEAL] Attempting remediation for '%s': %s",
                 probe_name, action.get("description", "unknown"))
+    # The cooldown starts before the action does, so an attempt that never
+    # finishes still counts: the cycle watchdog can cancel the cycle during a
+    # container restart, and the brain itself can restart during one.
+    await failure_state.mark_remediation(pool, probe_name)
 
     ok, msg = False, "no action taken"
     action_type = action.get("type")
 
-    if action_type == "restart_container":
-        ok, msg = await asyncio.to_thread(_restart_container, action["container"])
-    elif action_type == "restart_multiple":
-        msgs = []
-        for container in action["containers"]:
-            c_ok, c_msg = await asyncio.to_thread(_restart_container, container)
-            msgs.append(c_msg)
-            ok = ok or c_ok
-        msg = "; ".join(msgs)
+    if action_type in ("restart_container", "restart_multiple"):
+        containers = (
+            [action["container"]] if action_type == "restart_container"
+            else list(action["containers"])
+        )
+        outcomes = [await _restart_container(c, pool=pool) for c in containers]
+        if all(o.status == docker_utils.RESTART_MISSING for o in outcomes):
+            logger.info(
+                "[SELF-HEAL] Skipped remediation for '%s': %s — nothing restarted; "
+                "the next attempt waits out the cooldown",
+                probe_name, "; ".join(o.detail for o in outcomes),
+            )
+            return
+        ok = any(o.ok for o in outcomes)
+        msg = "; ".join(o.detail for o in outcomes)
     elif action_type == "recover_via_agent":
         ok, msg = await _call_agent_recovery(pool, action["service"])
-
-    _last_remediation[probe_name] = time.time()
 
     detail = result.get("detail", "")
     send = (info_fn or notify_fn) if ok else notify_fn

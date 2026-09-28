@@ -1,22 +1,24 @@
 """
 Business Probes — operator-level monitoring that runs on the brain daemon cycle.
 
-These are Glad Labs private probes, NOT part of Poindexter open source.
-They implement the Probe interface from probe_interface.py.
+Plain ``(pool, notify_fn, *, info_fn=None) -> dict`` functions called by
+``run_business_probes`` each cycle; each gates itself on its own interval,
+and ``probe_severity`` decides whether its finding pages (``notify_fn``) or
+is a Discord notice (``info_fn``).
 
 Probes:
-  - webhook_freshness: alert when revenue/subscriber webhooks go quiet
-    (Glad-Labs/poindexter#27 follow-up — webhooks were wired with test
-    rows on Apr 25 but no real provider deliveries since)
-  - (future) email_triage: Gmail inbox scan, flag actionable items
-  - (future) revenue_monitor: storefront sales + bank balance
+  - webhook_freshness: alert when revenue_events / subscriber_events stop
+    receiving rows (Glad-Labs/poindexter#27 follow-up)
+  - silent_alerter: page when no alert has gone out for hours while probes
+    are failing — the alerting path itself may be dead
 """
 
 import inspect
 import logging
-import time
 from datetime import UTC
 from typing import Any
+
+from poindexter.brain import probe_schedule, probe_severity
 
 logger = logging.getLogger("brain.business_probes")
 
@@ -33,31 +35,31 @@ async def _maybe_await(value: Any) -> Any:
         return await value
     return value
 
-# Schedule tracking — brain runs every 5 min, probes run on their own intervals
-_last_run: dict[str, float] = {}
 
-
+# Brain runs every 5 min, probes run on their own intervals. Last-run times
+# survive a brain restart (see probe_schedule.py).
 def _is_due(probe_name: str, interval_minutes: int) -> bool:
     """Check if a probe is due to run based on its interval."""
-    last = _last_run.get(probe_name, 0)
-    return (time.time() - last) >= interval_minutes * 60
+    return probe_schedule.schedule.is_due(probe_name, interval_minutes * 60)
 
 
-def _mark_run(probe_name: str):
-    """Record that a probe just ran."""
-    _last_run[probe_name] = time.time()
+async def _mark_run(pool, probe_name: str) -> None:
+    """Record that a probe just ran, in memory and in brain_knowledge."""
+    await probe_schedule.schedule.mark_run(pool, probe_name)
 
 
 # ============================================================================
 # WEBHOOK FRESHNESS — alert when revenue / subscriber tables go quiet
 # ============================================================================
 #
-# Glad-Labs/poindexter#27 follow-up. Both Lemon Squeezy and Resend webhook
-# handlers shipped (signature-verified, registered, idempotent). But each
-# table has exactly one row from 2026-04-25 — the test fires at
-# handler-wire time. No real provider deliveries since.
-#
-# Two ways that can be the system's fault:
+# Glad-Labs/poindexter#27 follow-up. A quiet table has two causes that are
+# the system's fault — its producer stopped, or rows are dropped on the way
+# in — and one that isn't: no sales or sends happened. This probe can't tell
+# them apart; it makes the silence visible and names each table's producer,
+# so the operator can. Both producers are polls now, not the webhook routes,
+# which are unreachable from the internet.
+
+
 async def _read_setting(pool, key: str, default: str) -> str:
     """Read an app_settings value with a typed default. Never raises."""
     try:
@@ -101,13 +103,23 @@ async def _row_age_days(pool, table: str, column: str = "created_at") -> float |
     return delta.total_seconds() / 86400.0
 
 
-async def probe_webhook_freshness(pool, notify_fn) -> dict:
+async def probe_webhook_freshness(pool, notify_fn, *, info_fn=None) -> dict:
     """Check that revenue_events + subscriber_events tables are seeing fresh rows.
 
     Every ``probe_webhook_freshness_interval_minutes`` (default 24h) the
     probe queries the newest row in each table. If either is older than
     its configured threshold, send an operator notification with a
     pointer to the provider admin URL the human should verify.
+
+    A quiet webhook is a business/SEO-adjacent signal, not an outage
+    (``probe_severity.PROBE_DEFAULT_SEVERITY["webhook_freshness"]`` is the
+    default "warning") — it goes through ``info_fn`` (Discord), falling
+    back to ``notify_fn`` when ``info_fn`` is omitted, exactly like
+    ``health_probes.run_health_probes``'s notices. 31 pages in the 30 days
+    to 2026-09-25, all within 15 minutes of a brain restart: ``_is_due``'s
+    schedule was in-process until #4116 persisted it (probe_schedule.py),
+    so every restart re-ran the "daily" check. Repeats, not 31 new
+    findings.
 
     Best-effort: never raises, returns ``{"ok": False, "detail": ...}``
     on internal error so the brain cycle can keep going.
@@ -119,6 +131,7 @@ async def probe_webhook_freshness(pool, notify_fn) -> dict:
     interval = int(await _read_setting(
         pool, "probe_webhook_freshness_interval_minutes", "1440",
     ) or 1440)
+    await probe_schedule.schedule.load(pool)
     if not _is_due("webhook_freshness", interval):
         return {"ok": True, "detail": "not due yet"}
 
@@ -185,11 +198,15 @@ async def probe_webhook_freshness(pool, notify_fn) -> dict:
             age_str = f"{subscriber_age:.1f}d"
         alerts.append(
             f"subscriber_events: no row in {age_str} (threshold "
-            f"{subscriber_threshold_days:.0f}d). Verify Resend webhook "
-            "config: https://resend.com/webhooks"
+            f"{subscriber_threshold_days:.0f}d). The producer is the "
+            "sync_resend_delivery job (Resend GET /emails, hourly) — check "
+            "its run metrics first, NOT the webhook config: the "
+            "/api/webhooks/resend route is unreachable from the internet. "
+            "No row in this window means either no newsletter sends or a "
+            "broken poll."
         )
 
-    _mark_run("webhook_freshness")
+    await _mark_run(pool, "webhook_freshness")
 
     if not alerts:
         logger.info(
@@ -212,7 +229,8 @@ async def probe_webhook_freshness(pool, notify_fn) -> dict:
         "leaves every config surface still reading \"enabled\"."
     )
     try:
-        await _maybe_await(notify_fn(body))
+        sender = await probe_severity.sender_for(pool, "webhook_freshness", notify_fn, info_fn)
+        await _maybe_await(sender(body))
     except Exception as e:
         logger.warning("[BUSINESS_PROBE] notify_fn failed: %s", e)
     logger.warning("[BUSINESS_PROBE] webhook_freshness fired %d alert(s)", len(alerts))
@@ -241,7 +259,7 @@ async def probe_webhook_freshness(pool, notify_fn) -> dict:
 # signal: 0 alerts in a healthy system is fine; 0 alerts while probes
 # are red is a self-silencing failure.
 
-async def probe_silent_alerter(pool, notify_fn) -> dict:
+async def probe_silent_alerter(pool, notify_fn, *, info_fn=None) -> dict:
     """Page if no alert_events have arrived in N hours AND probes are red.
 
     Cadence is governed by ``silent_alerter_probe_interval_minutes``
@@ -253,13 +271,22 @@ async def probe_silent_alerter(pool, notify_fn) -> dict:
     misconfig, dead webhook target, dispatcher crash) are case-by-case
     and need a human to decide what to fix. The probe's job is to
     make sure the operator *finds out*.
+
+    Always pages ``notify_fn``. ``info_fn`` is accepted so
+    ``run_business_probes`` can pass it to every probe, and deliberately
+    unused. ``probe_severity.PROBE_DEFAULT_SEVERITY`` classifies
+    ``silent_alerter`` "critical" on purpose: it fires only when probes
+    are red and no alert has gone out for hours, so the paging path itself
+    may be broken. That is every page going missing at once, and it is
+    worth using both channels to say so.
     """
     interval_minutes = await _setting_int(
         pool, "silent_alerter_probe_interval_minutes", 60,
     )
+    await probe_schedule.schedule.load(pool)
     if not _is_due("silent_alerter", interval_minutes):
         return {"ok": True, "detail": "not due yet"}
-    _mark_run("silent_alerter")
+    await _mark_run(pool, "silent_alerter")
 
     if not await _setting_bool(pool, "silent_alerter_probe_enabled", True):
         return {"ok": True, "detail": "disabled via app_settings"}
@@ -444,15 +471,18 @@ async def _setting_bool(pool, key: str, default: bool) -> bool:
 # RUNNER — called from brain daemon's run_cycle
 # ============================================================================
 
-async def run_business_probes(pool, notify_fn) -> dict:
+async def run_business_probes(pool, notify_fn, *, info_fn=None) -> dict:
     """Run all business probes. Called every brain cycle (5 min).
 
-    Each probe manages its own schedule internally.
+    Each probe manages its own schedule internally. ``info_fn`` is passed
+    through to each probe uniformly; ``webhook_freshness`` (warning) uses
+    it, ``silent_alerter`` (critical) ignores it and always pages — see
+    each probe's own docstring.
     """
     results = {}
 
-    results["webhook_freshness"] = await probe_webhook_freshness(pool, notify_fn)
-    results["silent_alerter"] = await probe_silent_alerter(pool, notify_fn)
+    results["webhook_freshness"] = await probe_webhook_freshness(pool, notify_fn, info_fn=info_fn)
+    results["silent_alerter"] = await probe_silent_alerter(pool, notify_fn, info_fn=info_fn)
 
     # Future probes:
     # results["email_triage"] = await probe_email_triage(pool, notify_fn)

@@ -1,8 +1,8 @@
 # App settings reference
 
-> **Auto-generated from live `app_settings` table on 2026-09-25.**  
+> **Auto-generated from live `app_settings` table on 2026-09-28.**  
 > Every runtime-configurable knob in the Poindexter pipeline.
-> 678 active rows across 55 categories. 2 stored encrypted via pgcrypto (`is_secret=true`); 0 additional values redacted as secret-shaped (defense-in-depth); 13 values redacted as operator-specific (Tailnet IPs, financial reality, etc.) so this file is safe to ship to the public OSS mirror.
+> 675 active rows across 55 categories. 2 stored encrypted via pgcrypto (`is_secret=true`); 0 additional values redacted as secret-shaped (defense-in-depth); 13 values redacted as operator-specific (Tailnet IPs, financial reality, etc.) so this file is safe to ship to the public OSS mirror.
 
 > Generated values are example/per-operator. Set yours via `poindexter settings set <key> <value>` (add `--secret` to store the value encrypted with `is_secret=true`).
 
@@ -41,7 +41,7 @@ The worker re-reads on every poll; no restart needed.
 - [experiments](#experiments) (3 keys)
 - [features](#features) (4 keys)
 - [firefighter](#firefighter) (7 keys)
-- [general](#general) (307 keys)
+- [general](#general) (304 keys)
 - [gpu](#gpu) (1 key)
 - [identity](#identity) (16 keys)
 - [image](#image) (2 keys)
@@ -296,7 +296,6 @@ The worker re-reads on every poll; no restart needed.
 | `docker_port_forward_watch_list` | `[{"container": "poindexter-pyroscope"...` |  |  |
 | `embed_model` | `nomic-embed-text` |  | Auto-seeded by services.settings_defaults (#379) |
 | `enabled_topic_sources` | `knowledge,codebase,hackernews,devto,w...` |  |  |
-| `enable_image_gen_warmup` | `` |  | Warm up the image-gen server on startup (lazy-loads otherwise) |
 | `enable_writer_self_review` | `true` |  | Auto-seeded by services.settings_defaults (#379) |
 | `environment` | `development` |  | Auto-seeded by services.settings_defaults (#379) |
 | `findings.anomaly.cooldown_minutes` | `60` |  |  |
@@ -375,7 +374,6 @@ The worker re-reads on every poll; no restart needed.
 | `indexnow_ping_url` | `https://api.indexnow.org/indexnow` |  | Auto-seeded by services.settings_defaults (#379) |
 | `internal_api_base_url` | `http://localhost:8002` |  | Base URL for the internal worker API (used for self-calls like the podcast feed regen) |
 | `media_approval_discord_notify_enabled` | `true` |  | Master switch — when true, a Discord ops ping fires when a newly-generated podcast/video/short lands in media_approva... |
-| `media_upload_delay_seconds` | `240` |  | Wait this many seconds after a post publishes before uploading podcast/video/short to the object-store CDN |
 | `memory_stale_last_alerts` | `{"shared-context": "2026-04-15T22:13:...` |  |  |
 | `memory_stale_threshold_seconds_openclaw` | `2592000` |  |  |
 | `memory_stale_threshold_seconds_shared-context` | `2592000` |  |  |
@@ -525,7 +523,6 @@ The worker re-reads on every poll; no restart needed.
 | `shared_http_client_max_connections` | `100` |  | Auto-seeded by services.settings_defaults (#379) |
 | `shared_http_client_max_keepalive` | `20` |  | Auto-seeded by services.settings_defaults (#379) |
 | `shared_http_client_timeout_seconds` | `30.0` |  | Auto-seeded by services.settings_defaults (#379) |
-| `short_video_post_publish_delay_seconds` | `180` |  | Wait this many seconds after a post publishes before kicking off short-video generation (lets podcast finish first) |
 | `smtp_host` | `` |  | Auto-seeded by services.settings_defaults (#379) |
 | `smtp_port` | `587` |  | Auto-seeded by services.settings_defaults (#379) |
 | `smtp_use_tls` | `true` |  | Auto-seeded by services.settings_defaults (#379) |

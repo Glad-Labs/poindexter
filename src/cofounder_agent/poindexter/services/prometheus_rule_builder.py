@@ -1799,7 +1799,12 @@ DEFAULT_RULES: dict[str, dict[str, Any]] = {
         # no models". Without the guard it double-fired a spurious "up but no
         # models" critical during a media render (observed 2026-06-21 18:21).
         # The guard keeps ONLY the genuine up-but-empty signal (reachable=1,
-        # count=0).
+        # count=0). PoindexterOllamaDown is critical too since 2026-09-28, so
+        # the guard no longer decides whether an unreachable Ollama pages, only
+        # which alert it pages under (and after 3m rather than 2m). The
+        # measurement behind that change (on the current host the timeout case
+        # never lasted 3 minutes, and renders don't cause it) is in
+        # infrastructure/prometheus/alerts/infrastructure.yml.
         "expr": (
             "poindexter_ollama_model_count == 0 "
             "unless poindexter_ollama_reachable == 0"
@@ -1815,18 +1820,23 @@ DEFAULT_RULES: dict[str, dict[str, Any]] = {
         ),
     },
     # --- Business / cost ---
-    # Cost alerts include an ``unless approval_queue_length > 0`` cross-check
-    # so they don't fire while the pipeline is throttling on pending human
-    # approvals (Gitea #238 — matches the retired cost_freshness probe's
-    # ``expected_idle`` logic).
+    # These watch spend LEVEL. None of them reports cost_logs going stale:
+    # when inference stops being logged, these gauges read low and nothing
+    # here can fire. The brain's cost_freshness probe (not retired) reports
+    # that itself; see health_probes.PROMETHEUS_COVERING_RULES.
+    #
+    # No approval-queue guard. Until 2026-09-28 both daily rules ended in
+    # ``unless poindexter_approval_queue_length > 0``, copied in Gitea #238
+    # from cost_freshness's expected-idle check. That check explains a quiet
+    # pipeline; a task awaiting approval doesn't make money spent any less
+    # spent. The queue was non-empty 72% of the 15 days to 2026-09-28, and on
+    # the one day total spend crossed the warning line (2026-07-14, $4.11
+    # from 22:33 UTC) tasks were waiting and no alert arrived.
     "DailySpendApproachingLimit": {
         "enabled": True,
         "group": "poindexter-business",
         "interval": "1m",
-        "expr": (
-            "poindexter_daily_spend_usd > {threshold.daily_spend_warning_usd} "
-            "unless poindexter_approval_queue_length > 0"
-        ),
+        "expr": "poindexter_daily_spend_usd > {threshold.daily_spend_warning_usd}",
         "for": "5m",
         "severity": "warning",
         "category": "business",
@@ -1847,10 +1857,7 @@ DEFAULT_RULES: dict[str, dict[str, Any]] = {
         "enabled": True,
         "group": "poindexter-business",
         "interval": "1m",
-        "expr": (
-            "poindexter_daily_spend_usd > {threshold.daily_spend_critical_usd} "
-            "unless poindexter_approval_queue_length > 0"
-        ),
+        "expr": "poindexter_daily_spend_usd > {threshold.daily_spend_critical_usd}",
         "for": "2m",
         "severity": "critical",
         "category": "business",

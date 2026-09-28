@@ -1,12 +1,35 @@
 # Brain Daemon
 
-**Last Updated:** 2026-07-11
+**Last Updated:** 2026-09-28
 
 The brain daemon is the always-on supervisor for a Poindexter install.
 It runs alongside the worker (`poindexter-brain-daemon` container)
 and is responsible for monitoring services, detecting drift in
 operator-facing surfaces, and firing Telegram/Discord alerts when
 something needs attention.
+
+## Startup and logging
+
+The container runs `python -m poindexter.brain.brain_daemon`, which calls
+`run()`. That entry point does the two process-wide things, in this order:
+
+1. `configure_logging()` sends root logging at INFO to stdout (what
+   `docker logs` and Loki read) and to `~/.content-pipeline/brain.log`
+   (`/root/.content-pipeline/brain.log` in the container, which runs as root).
+   `APP_LOG_DIR` renames the directory. The file lives in the container's
+   writable layer, so it survives a restart but starts fresh when the container
+   is recreated.
+2. `require_database_url()` resolves the DSN from `~/.poindexter/bootstrap.toml`,
+   then `DATABASE_URL` / `LOCAL_DATABASE_URL` / `POINDEXTER_MEMORY_DSN`. If none
+   resolves it pages the operator and exits 2. Logging is already up by then,
+   so the page also lands in both log sinks.
+
+Importing `brain_daemon` does neither. Until 2026-09-28 both ran at import, so
+a test process created `~/.content-pipeline` in the developer's home and leaked
+an open `brain.log` handle, and the CI image smoke needed a dummy DSN just to
+import the module. `tests/unit/brain/test_brain_daemon_import_side_effects.py`
+checks the import in a fresh interpreter: no root handler, no file opened for
+writing, no directory created, no DSN needed.
 
 ## What the daemon checks
 
@@ -75,12 +98,23 @@ brain's own stale detector.
 
 The rule: **inside an `async def`, never call a blocking primitive directly.**
 
-| Blocking work                        | Do this instead                                |
-| ------------------------------------ | ---------------------------------------------- |
-| `subprocess.run(...)` (docker/git/…) | `await asyncio.to_thread(subprocess.run, ...)` |
-| a sync helper that shells out        | `await asyncio.to_thread(helper, ...)`         |
-| a `urllib` / `requests` call         | `await asyncio.to_thread(fetch, ...)`          |
-| a retry / recovery wait              | `await asyncio.sleep(seconds)`                 |
+| Blocking work                        | Do this instead                                         |
+| ------------------------------------ | ------------------------------------------------------- |
+| `docker restart <container>`         | `await docker_utils.restart_container(name, pool=pool)` |
+| `subprocess.run(...)` (docker/git/…) | `await asyncio.to_thread(subprocess.run, ...)`          |
+| a sync helper that shells out        | `await asyncio.to_thread(helper, ...)`                  |
+| a `urllib` / `requests` call         | `await asyncio.to_thread(fetch, ...)`                   |
+| a retry / recovery wait              | `await asyncio.sleep(seconds)`                          |
+
+`docker_utils.restart_container` is the brain's shared `docker restart`: it runs
+`docker inspect` first (a container missing mid-recreate comes back
+`RESTART_MISSING`, not restarted), waits
+`app_settings.brain_docker_restart_timeout_seconds` (the worker's stop grace
+alone is 75 s), and returns a `ContainerRestart` instead of raising. What an
+outcome means (a notice, a page, silence) stays with the caller. A ratchet in
+`tests/unit/brain/test_docker_utils_restart.py` fails on any new module that
+shells out `docker restart` itself; the seven probe-owned restarts that predate
+the helper are listed there until they move over.
 
 For an injectable wait seam (`sleep_fn`), default it to `asyncio.sleep` and
 `await` it — mirror `alert_dispatcher.py`, not the pre-2026-07 watch probes that
@@ -265,6 +299,6 @@ named `poindexter.brain.probes`.
 | `bootstrap.py`           | Brain bootstrap / first-boot setup                                 |
 | `seed_loader.py`         | Loads `seed_app_settings.json` defaults on first boot              |
 | `seed_app_settings.json` | Default `app_settings` rows shipped with the brain daemon          |
-| `docker_utils.py`        | Helpers for inspecting / restarting compose containers             |
+| `docker_utils.py`        | URL localizing + `restart_container`, the shared docker restart    |
 | `Dockerfile`             | Container image for `poindexter-brain-daemon`                      |
 | `hallucination-check/`   | Reference data (PyPI top-500, stdlib modules, Ollama models, etc.) |

@@ -10,7 +10,7 @@ This module hosts two complementary container types:
    constructor-DI migration (design doc:
    ``docs/architecture/2026-05-28-site-config-di-migration.md``).
    Constructed once per entry point (worker lifespan, Prefect
-   subprocess, CLI command, brain daemon, test fixture). Services that
+   subprocess, CLI command, test fixture). Services that
    need ``SiteConfig`` reach it through this container — no
    module-level singletons. During the migration period it starts
    essentially empty; each migration PR adds a ``cached_property`` for
@@ -111,7 +111,7 @@ class AppContainer:
     """Composition root: every service the app needs, wired with deps.
 
     Constructed once per entry point (worker lifespan, Prefect subprocess,
-    CLI command, brain daemon, test fixture). Services that need
+    CLI command, test fixture). Services that need
     ``SiteConfig`` reach it through this container — no module-level
     singletons.
 
@@ -324,12 +324,18 @@ class AppContainer:
 
         Reads the ``research_*_weight`` scoring tunables +
         ``research_min_snippet_length`` / ``research_min_snippet_words`` /
-        ``research_dedup_similarity_threshold`` + the
-        ``research_tier1_domains`` / ``research_tier2_domains`` overrides
-        from ``SiteConfig`` at construction. ``research_service`` builds its
-        own per-call instance from the context SiteConfig (caller-bridge);
-        this property is the canonical wiring seam for container-aware
-        callers + tests.
+        ``research_dedup_similarity_threshold`` /
+        ``research_recency_fresh_days`` / ``research_recency_recent_days`` +
+        the ``research_tier1_domains`` / ``research_tier2_domains`` overrides
+        from ``SiteConfig`` on every call, so this cached instance never goes
+        stale. ``ResearchService`` builds its own per-instance scorer from the
+        SiteConfig it is handed (caller-bridge) and runs every web tier through
+        it in ``build_context``. That covers both production paths: the
+        canonical_blog writer's ``research_context`` and the two_pass writer's
+        ``research_topic`` lookups. This property is the canonical wiring seam
+        for container-aware callers + tests. Unwired from Glad-Labs/poindexter#367
+        (which deleted its only caller, the content_agent research agent)
+        until 2026-09-28.
 
         ``WebhookDeliveryService`` migrated in the same batch but needs a
         runtime ``pool`` the container can't supply at build time, so it has

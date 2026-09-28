@@ -14,9 +14,12 @@ Functions:
   5. Can trigger restarts of other services
 
 Usage:
-    python brain/brain_daemon.py                # Run forever
-    python brain/brain_daemon.py --once         # Run one cycle and exit
-    pythonw brain/brain_daemon.py               # Run windowless (background)
+    python -m poindexter.brain.brain_daemon          # Run forever (the container's CMD)
+    python -m poindexter.brain.brain_daemon --once   # Run one cycle and exit
+
+Importing this module has no side effects. ``run()``, the process entry point,
+configures logging (``~/.content-pipeline/brain.log`` + stdout) and resolves the
+database URL, exiting 2 when none resolves; see ``configure_logging``.
 """
 
 import asyncio
@@ -36,8 +39,13 @@ from typing import Literal
 # Standalone — no imports from the FastAPI codebase
 import asyncpg
 
-from poindexter.brain import cycle_stage
+from poindexter.brain import cycle_stage, docker_utils
 from poindexter.brain.alert_sync import sync_alert_rules
+
+# #198: the database URL resolves through the bootstrap helper, so
+# ~/.poindexter/bootstrap.toml or any of DATABASE_URL / LOCAL_DATABASE_URL /
+# POINDEXTER_MEMORY_DSN works. Called from ``run()``, never at import.
+from poindexter.brain.bootstrap import require_database_url
 from poindexter.brain.health_probes import run_health_probes
 
 # Brain-local secret reader — single source of truth for app_settings
@@ -655,40 +663,67 @@ async def _init_sentry(pool) -> bool:
         return False
 
 
-LOG_DIR = os.path.join(os.path.expanduser("~"), os.getenv("APP_LOG_DIR", ".content-pipeline"))
-os.makedirs(LOG_DIR, exist_ok=True)
-LOG_FILE = os.path.join(LOG_DIR, "brain.log")
-
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(message)s",
-    handlers=[
-        logging.FileHandler(LOG_FILE),
-        logging.StreamHandler(sys.stdout),
-    ],
-)
 logger = logging.getLogger("brain")
 
-# Local brain DB — the daemon writes ALL data here (brain_knowledge, brain_decisions, etc.)
-# #198: resolve via bootstrap helper so ~/.poindexter/bootstrap.toml or any
-# of DATABASE_URL / LOCAL_DATABASE_URL / POINDEXTER_MEMORY_DSN works. If
-# none of those yield a value, require_database_url() notifies the operator
-# and exits cleanly.
-from poindexter.brain.bootstrap import require_database_url
+# Logging and the database URL are set up by run(), the process entry point,
+# not at import. Until 2026-09-28 they ran here, so every importer paid for
+# them: a test process got ~/.content-pipeline created in the developer's home
+# and a leaked brain.log handle (basicConfig ignores the handlers it is given
+# once pytest has put capture handlers on the root logger, so the FileHandler
+# was opened and dropped unclosed); the CI image smoke needed a dummy DSN to
+# import at all; and the second module instance that alert_dispatcher /
+# alert_sync import lazily while the daemon runs as __main__ (#344) re-ran
+# all of it.
+BRAIN_LOG_FORMAT = "%(asctime)s [%(levelname)s] %(message)s"
 
-LOCAL_BRAIN_DB = require_database_url(source="brain_daemon")
+
+def brain_log_file() -> str:
+    """Path of the daemon's log file: ``~/<APP_LOG_DIR>/brain.log``.
+
+    ``APP_LOG_DIR`` defaults to ``.content-pipeline``. In the container the
+    daemon runs as root, so this is ``/root/.content-pipeline/brain.log``.
+    """
+    log_dir = os.path.join(
+        os.path.expanduser("~"), os.getenv("APP_LOG_DIR", ".content-pipeline")
+    )
+    return os.path.join(log_dir, "brain.log")
+
+
+def configure_logging() -> str:
+    """Send root logging to ``brain.log`` and stdout at INFO. Returns the log path.
+
+    Same format, file and stream the daemon has always used; ``docker logs``
+    reads the stdout copy. Only ``run()`` calls this. A process that merely
+    imports the module keeps its own logging configuration.
+    """
+    log_file = brain_log_file()
+    os.makedirs(os.path.dirname(log_file), exist_ok=True)
+    logging.basicConfig(
+        level=logging.INFO,
+        format=BRAIN_LOG_FORMAT,
+        handlers=[
+            logging.FileHandler(log_file),
+            logging.StreamHandler(sys.stdout),
+        ],
+    )
+    return log_file
+
 
 # Telegram + Discord notification config — NOT cached at module level.
 #
-# Glad-Labs/poindexter#344: the brain image's Dockerfile mirrors files
-# into both ``/app`` (flat layout) and ``/app/brain/`` (package layout)
-# so ``from brain.X import Y`` and ``from X import Y`` both resolve.
-# That import duality is fine for stateless helpers, but module-level
-# globals (``TELEGRAM_BOT_TOKEN = ""``) created TWO independent copies
-# of the secret cache — one per module instance — and ``_load_config_from_db``
-# only updated the instance it was called from. Whichever path the
-# alert_dispatcher used to reach ``send_telegram`` read the empty copy
-# and silently dropped every page.
+# Glad-Labs/poindexter#344: this module can be loaded twice in one
+# process. The daemon runs it as ``__main__`` (``python -m
+# poindexter.brain.brain_daemon``), and alert_dispatcher, alert_sync,
+# service_restart and the remediation registry import it lazily by its
+# package name, which loads a second module object. (At #344 the cause
+# was the image copying brain/ into both ``/app`` and ``/app/brain/``;
+# the image has had one package layout since poindexter#1046, and the
+# duplication outlived it.) That is fine for stateless helpers, but
+# module-level globals (``TELEGRAM_BOT_TOKEN = ""``) created TWO
+# independent copies of the secret cache — one per module instance — and
+# ``_load_config_from_db`` only updated the instance it was called from.
+# Whichever path the alert_dispatcher used to reach ``send_telegram`` read
+# the empty copy and silently dropped every page.
 #
 # Fix: ``send_telegram``/``send_discord`` re-fetch their secrets from
 # app_settings on every call via ``read_app_setting`` (which decrypts
@@ -1008,13 +1043,10 @@ BRAIN_BOOT_GRACE_SECONDS_DEFAULT = 120
 # of when the degradation was first seen, for transition notices.
 _degraded_since: dict[str, float] = {}
 
-# ``docker restart`` subprocess timeout. The worker takes ~30-45 s to stop
-# (graceful uvicorn drain) + start, so the old hardcoded 30 s expired on
-# every worker restart: dockerd finished the restart anyway, but the brain
-# paged a misleading "Restart failed: ... timed out" alert each time
-# (observed in both 2026-08-15 incidents). DB-tunable via
-# app_settings.brain_docker_restart_timeout_seconds.
-BRAIN_DOCKER_RESTART_TIMEOUT_DEFAULT_SECONDS = 90
+# The ``docker restart`` timeout (app_settings.brain_docker_restart_timeout_seconds,
+# default 90 s) lives with the shared restart implementation that
+# restart_service and docker_restart_container call:
+# ``docker_utils.restart_container``.
 
 CYCLE_SECONDS = 300  # 5 minutes between full cycles
 
@@ -1108,29 +1140,6 @@ def get_oauth_client():
     return _OAUTH_CLIENT
 
 
-# SiteConfig constructor-DI migration PR 2 (design doc:
-# ``docs/architecture/2026-05-28-site-config-di-migration.md``).
-# Module-level handle on the lifespan-bound ``AppContainer`` — built
-# once in ``main()`` after the asyncpg pool is alive, read via
-# ``get_app_container()``. Stays ``None`` during the migration when
-# ``services.bootstrap`` isn't importable from the brain image (the
-# import is best-effort — see ``main()`` for the rationale).
-_APP_CONTAINER = None
-
-
-def get_app_container():
-    """Return the brain's lifespan-bound ``AppContainer``, or ``None``.
-
-    Mirror of :func:`get_oauth_client` for the SiteConfig DI migration.
-    Probes that migrate to the container model in PR 3+ call this from
-    their cycle body; until then it's a forward-compatibility seam.
-    Returns ``None`` before ``main()`` builds the container, and in
-    environments where ``services.bootstrap`` isn't on PYTHONPATH (the
-    bare-brain unit-test harness).
-    """
-    return _APP_CONTAINER
-
-
 # Vercel's edge protection (BotID + bot-blocking ruleset) returns 403
 # for the default Python-urllib UA, which made the brain repeatedly
 # alert "Service site is DOWN: Forbidden" against a perfectly healthy
@@ -1214,14 +1223,14 @@ def check_json_status(url: str, timeout: int = 10) -> tuple:
 
 # Cross-module-instance pool registry.
 #
-# The brain Docker image mirrors source files into both ``/app`` (flat)
-# and ``/app/brain/`` (package) so two import paths resolve. Module-level
-# variables on this file therefore live in TWO namespaces — see the
-# Glad-Labs/poindexter#344 fix for the gory details. ``sys.modules`` is
-# the only namespace guaranteed to be shared, so we stash the daemon's
-# pool on a sentinel ``ModuleType`` keyed there. Both module instances
-# look up the same key and read back the same pool, even when ``main()``
-# only ran on one of them.
+# The daemon runs this file as ``__main__`` while the brain modules that
+# reach it lazily import it by package name, so module-level variables
+# on this file live in TWO namespaces — see the notification-config note
+# above and the Glad-Labs/poindexter#344 fix for the gory details.
+# ``sys.modules`` is the only namespace guaranteed to be shared, so we
+# stash the daemon's pool on a sentinel ``ModuleType`` keyed there. Both
+# module instances look up the same key and read back the same pool, even
+# when ``main()`` only ran on one of them.
 _POOL_REGISTRY_KEY = "_brain_daemon_pool_registry"
 
 
@@ -1282,10 +1291,11 @@ async def send_telegram(
             lands under the raw alert in the operator's chat.
 
     History — #344: this function previously read a module-level
-    ``TELEGRAM_BOT_TOKEN`` global. The brain Docker image mirrors files
-    into both ``/app`` and ``/app/brain/`` so a process that imports
-    ``brain.brain_daemon`` AND has ``brain_daemon`` in ``sys.modules``
-    sees TWO module instances each with their own copy of the global.
+    ``TELEGRAM_BOT_TOKEN`` global. The brain process can hold TWO
+    instances of this module (then: the image copied brain/ into both
+    ``/app`` and ``/app/brain/``; now: the daemon runs as ``__main__``
+    while lazy importers load it by package name), each with its own
+    copy of the global.
     The fix is to re-read the secret from app_settings on every call
     via ``read_app_setting`` (one DB roundtrip per alert is negligible).
 
@@ -1662,39 +1672,28 @@ async def send_followup(
 
 
 async def docker_restart_container(container: str, *, pool=None) -> tuple[bool, str]:
-    """Docker-restart a named container. Inspect-then-restart to avoid racing a
-    mid-recreate window (the same guard restart_service uses). Returns
-    (ok, detail). Silent on success — the firefighter engine records the
-    outcome to audit_log; this helper does NOT page.
+    """Docker-restart a named container. Returns (ok, detail).
+
+    Used by the firefighter's ``restart_container`` action and by console
+    restart requests (``service_restart``). Silent either way: those callers
+    record the outcome to audit_log, and the firefighter engine decides
+    whether it pages. This helper never notifies.
 
     Distinct from restart_service (which maps a handful of *logical* names to
     containers and notifies): the firefighter needs to restart an *arbitrary*
-    container named in a remediation_rules row.
+    container named in a remediation_rules row. Both go through
+    ``docker_utils.restart_container``, so both inspect before restarting (a
+    container missing mid-recreate comes back ``(False, "... not found
+    (likely mid-recreate)")``), both wait
+    ``app_settings.brain_docker_restart_timeout_seconds`` (read via ``pool``),
+    and neither blocks the event loop.
     """
-    del pool  # reserved for future settings-driven behavior; unused today
     if not IS_DOCKER:
         return (False, "not running in docker; no container-restart path")
-    try:
-        inspect = await asyncio.to_thread(
-            subprocess.run,
-            ["docker", "inspect", "--format", "{{.State.Status}}", container],
-            capture_output=True, text=True, timeout=10,
-        )
-        if inspect.returncode != 0:
-            return (False, f"container {container} not found (likely mid-recreate)")
-        result = await asyncio.to_thread(
-            subprocess.run,
-            ["docker", "restart", container],
-            capture_output=True, text=True, timeout=30,
-        )
-        if result.returncode == 0:
-            logger.info("[BRAIN] firefighter docker-restarted container %s", container)
-            return (True, f"restarted {container}")
-        return (False, f"docker restart failed for {container}: {result.stderr[:200]}")
-    except FileNotFoundError:
-        return (False, "docker CLI not available in brain container")
-    except Exception as e:  # noqa: BLE001
-        return (False, f"docker restart error for {container}: {e}"[:200])
+    outcome = await docker_utils.restart_container(container, pool=pool)
+    if outcome.ok:
+        logger.info("[BRAIN] firefighter docker-restarted container %s", container)
+    return (outcome.ok, outcome.detail)
 
 
 async def restart_service(name: str, *, pool=None):
@@ -1710,64 +1709,45 @@ async def restart_service(name: str, *, pool=None):
         }
         container = _container_map.get(name)
         if container:
-            try:
-                # Pre-check container existence. ``docker compose up
-                # --force-recreate`` runs stop → rm → run sequentially and
-                # leaves the container name unbound for ~1-2 seconds; a
-                # health probe firing in that window would otherwise
-                # ``docker restart`` against a missing container, the
-                # operator gets a noisy "No such container" notification,
-                # and the next cycle (≤5 min later) sees the recreated
-                # container as healthy. Treat absence as transient and
-                # skip the alert — if the container is genuinely gone the
-                # next cycle will see the same state and the upstream
-                # health probe (not this restart helper) is the right
-                # surface to escalate it.
-                inspect = await asyncio.to_thread(
-                    subprocess.run,
-                    ["docker", "inspect", "--format", "{{.State.Status}}", container],
-                    capture_output=True, text=True, timeout=10,
+            # docker_utils.restart_container inspects before it restarts,
+            # waits app_settings.brain_docker_restart_timeout_seconds (the
+            # worker's stop grace alone is 75 s), runs both docker calls off
+            # the event loop, and never raises. What each outcome means for
+            # the operator is decided here.
+            outcome = await docker_utils.restart_container(container, pool=pool)
+            if outcome.status == docker_utils.RESTART_MISSING:
+                # ``docker compose up --force-recreate`` runs stop → rm → run
+                # and leaves the container name unbound for ~1-2 seconds; a
+                # health probe firing in that window would otherwise page a
+                # noisy "No such container", and the next cycle (≤5 min
+                # later) sees the recreated container as healthy. Treat
+                # absence as transient and skip the alert — if the container
+                # is genuinely gone the next cycle will see the same state
+                # and the upstream health probe (not this restart helper) is
+                # the right surface to escalate it.
+                logger.info(
+                    "[BRAIN] container %s not found (likely mid-recreate) — "
+                    "skipping auto-restart this cycle", container,
                 )
-                if inspect.returncode != 0:
-                    logger.info(
-                        "[BRAIN] container %s not found (likely mid-recreate) — "
-                        "skipping auto-restart this cycle", container,
-                    )
-                    return
-
-                # The worker needs ~30-45 s for a graceful stop + start,
-                # so a 30 s subprocess timeout expired on every worker
-                # restart and paged "Restart failed" while dockerd was
-                # completing the restart fine. Default 90 s covers the
-                # observed worst case with headroom.
-                restart_timeout = BRAIN_DOCKER_RESTART_TIMEOUT_DEFAULT_SECONDS
-                if pool is not None:
-                    restart_timeout = await _setting_int(
-                        pool,
-                        "brain_docker_restart_timeout_seconds",
-                        BRAIN_DOCKER_RESTART_TIMEOUT_DEFAULT_SECONDS,
-                    )
-                result = await asyncio.to_thread(
-                    subprocess.run,
-                    ["docker", "restart", container],
-                    capture_output=True, text=True, timeout=restart_timeout,
-                )
-                if result.returncode == 0:
-                    logger.info("[BRAIN] Docker-restarted container %s", container)
-                    # A heal that worked is a notice, not a page ("self-heal
-                    # before paging", docs/operations/self-healing.md). Every
-                    # failure branch below still pages: the service is down
-                    # and the brain could not bring it back.
-                    await notify_discord_ops(f"Auto-restarted {container}", pool=pool)
-                else:
-                    logger.warning("[BRAIN] Docker restart failed for %s: %s", container, result.stderr[:100])
-                    await notify(f"Failed to restart {container}: {result.stderr[:100]}", pool=pool)
-            except FileNotFoundError:
+            elif outcome.ok:
+                logger.info("[BRAIN] Docker-restarted container %s", container)
+                # A heal that worked is a notice, not a page ("self-heal
+                # before paging", docs/operations/self-healing.md). Every
+                # failure branch below still pages: the service is down
+                # and the brain could not bring it back.
+                await notify_discord_ops(f"Auto-restarted {container}", pool=pool)
+            elif outcome.status == docker_utils.RESTART_FAILED:
+                logger.warning("[BRAIN] Docker restart failed for %s: %s", container, outcome.stderr[:100])
+                await notify(f"Failed to restart {container}: {outcome.stderr[:100]}", pool=pool)
+            elif outcome.status == docker_utils.RESTART_NO_DOCKER_CLI:
                 logger.warning("[BRAIN] Docker CLI not available in container — install docker-cli or mount the binary")
                 await notify(f"Service {name} is down. Docker CLI not found in brain container.", pool=pool)
-            except Exception as e:
-                logger.warning("[BRAIN] Docker restart error for %s: %s", name, e)
-                await notify(f"Service {name} is down. Restart failed: {e}", pool=pool)
+            else:
+                # Timed out (dockerd may still finish it), or docker could
+                # not be reached / raised.
+                reason = outcome.error or outcome.detail
+                logger.warning("[BRAIN] Docker restart error for %s: %s", name, reason)
+                await notify(f"Service {name} is down. Restart failed: {reason}", pool=pool)
         else:
             await notify(f"Service {name} is down — no container mapping for auto-restart.", pool=pool)
         return
@@ -2897,18 +2877,22 @@ async def run_cycle(pool):
 
     # Health probes — exercise services with real inputs (each on its own schedule)
     cycle_stage.set_stage("run_health_probes")
-    # notify pages (a probe failing, a self-heal that failed); a probe's
-    # recovery and a self-heal that worked are Discord #ops notices.
+    # notify pages the failure or crash of a probe classified
+    # critical/error, and a self-heal that failed; info_fn carries a
+    # probe's recovery, a self-heal that worked, and the failure or crash
+    # of a probe classified warning/info (the default; see
+    # poindexter.brain.probe_severity) as a Discord notice.
     probe_results = await run_health_probes(
         pool, notify_fn=notify, info_fn=notify_discord_ops,
     )
-    probe_failures = [name for name, r in probe_results.items() if not r.get("ok")]
 
     # Business probes — operator-level monitoring (Glad Labs private, #215)
     if _HAS_BUSINESS_PROBES:
         try:
             cycle_stage.set_stage("run_business_probes")
-            biz_results = await run_business_probes(pool, notify_fn=notify)
+            biz_results = await run_business_probes(
+                pool, notify_fn=notify, info_fn=notify_discord_ops,
+            )
             probe_results.update(biz_results)
         except Exception as e:
             logger.warning("[BRAIN] Business probes failed: %s", e)
@@ -2918,7 +2902,9 @@ async def run_cycle(pool):
     if _HAS_POST_PERFORMANCE_PROBE:
         try:
             cycle_stage.set_stage("probe_post_performance")
-            pp_result = await probe_post_performance(pool, notify_fn=notify)
+            pp_result = await probe_post_performance(
+                pool, notify_fn=notify, info_fn=notify_discord_ops,
+            )
             probe_results["post_performance"] = pp_result
         except Exception as e:
             logger.warning("[BRAIN] post_performance_probe failed: %s", e)
@@ -3163,9 +3149,10 @@ async def run_cycle(pool):
     # `scheduled_workflow_stale` finding when a watched workflow's last
     # SUCCESSFUL scheduled run ages out, or when it has never succeeded at
     # all. When the watchdog itself cannot read the runs (a gh_token that
-    # cannot see the repo, a watched workflow that does not exist) it pages
-    # once per failure episode and reports ok=False. Self-throttling (default
-    # hourly) — see brain/scheduled_workflow_watch.py.
+    # cannot see the repo, a watched workflow that does not exist), or cannot
+    # use app_settings.scheduled_workflows as written, it pages once per
+    # failure episode and reports ok=False. Self-throttling (default hourly)
+    # — see brain/scheduled_workflow_watch.py.
     if _HAS_SCHEDULED_WORKFLOW_WATCH:
         try:
             sw_summary = await run_scheduled_workflow_watch(pool)
@@ -3412,6 +3399,15 @@ async def run_cycle(pool):
         name: ("ok" if r.get("ok") else "issue")
         for name, r in probe_results.items()
     }
+    # Tallied off the finished map, never earlier, so the heartbeat's
+    # probes_failed, the brain_decisions row and the cycle-end log line always
+    # agree with probe_status. It used to run straight after run_health_probes,
+    # before any of the gated probes above had been added, so their failures
+    # never counted: on 2026-09-27 the log read "30 probes (0 failed)" beside a
+    # heartbeat whose probe_status held scheduled_workflow_watch="issue".
+    probe_failures = [
+        name for name, status in probe_status_map.items() if status == "issue"
+    ]
     await write_cycle_heartbeat(
         pool,
         probes_run=len(probe_results),
@@ -3436,10 +3432,13 @@ async def run_cycle(pool):
                 len(all_issues), len(issues), len(ext_issues), len(probe_results), len(probe_failures))
 
 
-async def main():
+async def main(db_url: str):
+    """Run the daemon against ``db_url`` until shutdown (one cycle with --once).
+
+    ``run()`` resolves ``db_url`` and configures logging before calling this.
+    """
     one_shot = "--once" in sys.argv
 
-    db_url = LOCAL_BRAIN_DB
     if not db_url:
         logger.error("[BRAIN] No DATABASE_URL — cannot start")
         sys.exit(1)
@@ -3495,54 +3494,6 @@ async def main():
     # under service="poindexter-brain" so the daemon shows up alongside
     # the worker / voice agents in the Grafana flame-graph panel.
     await _setup_brain_pyroscope(pool)
-
-    # SiteConfig constructor-DI migration PR 2 (design doc:
-    # ``docs/architecture/2026-05-28-site-config-di-migration.md``).
-    # Build the ``AppContainer`` and stash it module-globally so probes
-    # / restart paths that get migrated in PR 3+ can reach the wired
-    # services through ``brain.brain_daemon.get_app_container()`` instead
-    # of constructing services per-call.
-    #
-    # The brain is standalone (no SiteConfig DI seam today — probes
-    # talk to the DB directly, see ``_setup_brain_pyroscope`` /
-    # ``write_prometheus_secrets`` for examples). Container construction
-    # here is additive — no existing probe path changes. PR 3+ migrates
-    # probes one at a time to use ``container.<service>``.
-    #
-    # Best-effort import: ``services.bootstrap`` lives in the worker
-    # tree, not the brain tree. The brain container's image mirrors the
-    # services tree onto PYTHONPATH so the import resolves at runtime;
-    # in environments where it doesn't (eg the bare-brain unit-test
-    # harness) we log loudly per ``feedback_no_silent_defaults`` and
-    # continue — every existing probe path still works since none of
-    # them read the container today.
-    global _APP_CONTAINER
-    try:
-        # Lazy import — brain's PYTHONPATH includes the worker services
-        # tree at /app in the container build (see brain/Dockerfile).
-        from poindexter.services.bootstrap import build_container as _build_app_container
-
-        _APP_CONTAINER = await _build_app_container(pool)
-        logger.info(
-            "[BRAIN] AppContainer built and stashed module-globally "
-            "(get_app_container() returns it)"
-        )
-    except ImportError as exc:
-        logger.warning(
-            "[BRAIN] services.bootstrap unavailable — AppContainer not "
-            "built; brain probes that depend on it (PR 3+) will fail: %s",
-            exc,
-        )
-        _APP_CONTAINER = None
-    except Exception:
-        # build_container raises RuntimeError loudly when app_settings
-        # query fails. Re-raise so the daemon doesn't boot in a half-
-        # state where every probe that needs the container would crash.
-        logger.exception(
-            "[BRAIN] AppContainer build failed — refusing to start brain "
-            "daemon with a half-wired DI seam"
-        )
-        raise
 
     # Build the shared OAuth client so probes can hit authenticated
     # worker endpoints with cached JWTs (#245). Falls back to the
@@ -3666,15 +3617,20 @@ async def main():
     # Also keep Docker path for container healthcheck compatibility
     _docker_heartbeat = "/tmp/brain_heartbeat" if IS_DOCKER else None
 
-    def _touch_heartbeat(cycle_issues=0, probe_failures=0):
-        """Write structured heartbeat — timestamp + cycle stats."""
+    def _touch_heartbeat():
+        """Write the liveness heartbeat — timestamp + pid, nothing else.
+
+        Its readers only ask "is the daemon alive?": the Docker healthcheck
+        reads the file's mtime and the legacy host watchdogs read ``ts``. The
+        cycle's probe stats live in the ``brain.cycle_heartbeat`` audit_log row
+        that ``run_cycle`` writes. This file used to carry ``cycle_ok`` /
+        ``issues`` / ``probe_failures`` too, but no caller ever passed them, so
+        they read healthy on every write.
+        """
         data = json.dumps({
             "ts": time.time(),
             "iso": datetime.now(UTC).isoformat(),
             "pid": os.getpid(),
-            "cycle_ok": cycle_issues == 0 and probe_failures == 0,
-            "issues": cycle_issues,
-            "probe_failures": probe_failures,
         })
         try:
             with open(_heartbeat_path, "w") as hb:
@@ -3932,11 +3888,24 @@ async def main():
     logger.info("[BRAIN] Pool closed, exiting")
 
 
-if __name__ == "__main__":
+def run() -> None:
+    """Process entry point: what ``python -m poindexter.brain.brain_daemon`` runs.
+
+    Owns the two process-wide side effects the module used to perform at
+    import. Logging is configured first, so that when no database URL resolves,
+    the operator page ``require_database_url`` sends is logged to brain.log and
+    stdout before it exits 2, exactly as when both ran at import.
+    """
+    configure_logging()
+    db_url = require_database_url(source="brain_daemon")
     try:
-        asyncio.run(main())
+        asyncio.run(main(db_url))
     except KeyboardInterrupt:
         # silent-ok: Ctrl-C is an OPERATOR-INITIATED shutdown, not a failure —
         # the person who caused it is watching the terminal. info is the right
         # level; a warning would cry wolf on every intentional stop.
-        logging.getLogger("brain").info("[BRAIN] Interrupted, exiting")
+        logger.info("[BRAIN] Interrupted, exiting")
+
+
+if __name__ == "__main__":
+    run()

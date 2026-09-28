@@ -19,7 +19,11 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from poindexter.brain import docker_utils, probe_failure_state, probe_schedule
 from poindexter.brain import health_probes as hp
+from poindexter.brain import probe_severity as ps
+from poindexter.brain.probe_failure_state import ProbeFailureState
+from poindexter.brain.probe_schedule import ProbeSchedule
 
 
 class _AcquireCM:
@@ -56,16 +60,11 @@ def _make_pool():
 
 
 @pytest.fixture(autouse=True)
-def _reset_module_state():
-    # _created_issues was removed when the Gitea-issue auto-create helper
-    # was deleted (Gitea decommissioned 2026-04-30).
-    hp._last_run.clear()
-    hp._failure_counts.clear()
-    hp._last_remediation.clear()
-    yield
-    hp._last_run.clear()
-    hp._failure_counts.clear()
-    hp._last_remediation.clear()
+def _reset_module_state(monkeypatch):
+    # A fresh probe schedule, failure counts and self-heal cooldowns per test,
+    # as in a newly started brain.
+    monkeypatch.setattr(probe_schedule, "schedule", ProbeSchedule())
+    monkeypatch.setattr(probe_failure_state, "state", ProbeFailureState())
 
 
 @pytest.fixture(autouse=True)
@@ -89,16 +88,16 @@ class TestIsDue:
     def test_returns_true_when_never_run(self):
         assert hp._is_due("db_ping") is True
 
-    def test_returns_false_when_within_interval(self):
-        hp._mark_run("db_ping")
+    async def test_returns_false_when_within_interval(self):
+        await hp._mark_run(_make_pool(), "db_ping")
         assert hp._is_due("db_ping") is False
 
     def test_returns_true_after_interval_elapsed(self):
-        hp._last_run["db_ping"] = time.time() - 1000
+        probe_schedule.schedule.last_run["db_ping"] = time.time() - 1000
         assert hp._is_due("db_ping") is True
 
-    def test_unknown_probe_uses_default_interval(self):
-        hp._mark_run("unknown_probe_name")
+    async def test_unknown_probe_uses_default_interval(self):
+        await hp._mark_run(_make_pool(), "unknown_probe_name")
         assert hp._is_due("unknown_probe_name") is False
 
 
@@ -189,27 +188,139 @@ class TestStuckProbe:
         assert r.get("ok") is True
 
 
+def _restart_outcome(
+    ok: bool, detail: str, *, status: str | None = None, container: str = "poindexter-grafana",
+) -> docker_utils.ContainerRestart:
+    """What a stubbed ``docker_utils.restart_container`` returns."""
+    if status is None:
+        status = docker_utils.RESTART_OK if ok else docker_utils.RESTART_FAILED
+    return docker_utils.ContainerRestart(container, status, detail, 90)
+
+
 @pytest.mark.unit
-class TestRestartContainer:
-    def test_success_returns_ok(self):
-        fake = MagicMock(returncode=0, stderr="")
-        with patch("subprocess.run", return_value=fake):
-            flag, msg = hp._restart_container("svc")
-        assert flag is True
-        assert "svc" in msg
+def test_the_self_heal_restarts_through_the_shared_helper():
+    assert hp._restart_container is docker_utils.restart_container
 
-    def test_failure_returns_not_ok(self):
-        fake = MagicMock(returncode=1, stderr="No such container")
-        with patch("subprocess.run", return_value=fake):
-            flag, msg = hp._restart_container("svc")
-        assert flag is False
-        assert "failed" in msg.lower()
 
-    def test_subprocess_exception_returns_not_ok(self):
-        with patch("subprocess.run", side_effect=FileNotFoundError("docker missing")):
-            flag, msg = hp._restart_container("svc")
-        assert flag is False
-        assert "error" in msg
+@pytest.mark.unit
+@pytest.mark.asyncio
+class TestSelfHealRestart:
+    """The REMEDIATIONS container restarts go through the brain's one
+    ``docker restart`` implementation (``docker_utils.restart_container``,
+    tested in ``tests/unit/brain/test_docker_utils_restart.py``). Before it,
+    this self-heal ran its own: a hardcoded 60 s timeout, under the worker's
+    75 s stop grace, and no inspect pre-check. These pin what
+    ``_try_remediation`` does with each outcome."""
+
+    async def test_the_pool_is_passed_so_the_timeout_knob_applies(self):
+        pool = _make_pool()
+        restart = AsyncMock(return_value=_restart_outcome(True, "restarted poindexter-grafana"))
+
+        with patch.object(hp, "_restart_container", new=restart):
+            await hp._try_remediation(
+                "grafana_datasources", {"detail": "datasource broken"}, MagicMock(), pool=pool,
+            )
+
+        restart.assert_awaited_once_with("poindexter-grafana", pool=pool)
+
+    async def test_real_helper_inspects_first_and_waits_the_db_timeout(self):
+        """End to end through ``docker_utils`` with only ``subprocess.run``
+        faked: inspect, then restart on the knob's timeout (was 60 s)."""
+        pool = _make_pool()
+        pool.fetchval = AsyncMock(return_value="120")
+        run = MagicMock(side_effect=[
+            MagicMock(returncode=0, stdout="running\n", stderr=""),
+            MagicMock(returncode=0, stdout="", stderr=""),
+        ])
+        notices: list[str] = []
+
+        with patch.object(docker_utils.subprocess, "run", run):
+            await hp._try_remediation(
+                "grafana_datasources", {"detail": "datasource broken"},
+                MagicMock(), pool=pool, info_fn=notices.append,
+            )
+
+        argvs = [c.args[0] for c in run.call_args_list]
+        assert argvs[0][:2] == ["docker", "inspect"]
+        assert argvs[1] == ["docker", "restart", "poindexter-grafana"]
+        assert run.call_args_list[1].kwargs["timeout"] == 120
+        assert len(notices) == 1 and "restarted poindexter-grafana" in notices[0]
+
+    async def test_missing_container_sends_nothing_but_keeps_its_cooldown(self):
+        """Mid-recreate there is nothing to restart and nothing to report.
+        The cooldown stamped before the attempt still stands, so the next
+        attempt waits it out instead of landing on the container that was
+        just recreated."""
+        pages: list[str] = []
+        notices: list[str] = []
+        restart = AsyncMock(return_value=_restart_outcome(
+            False, "container poindexter-grafana not found (likely mid-recreate)",
+            status=docker_utils.RESTART_MISSING,
+        ))
+
+        with patch.object(hp, "_restart_container", new=restart):
+            for _ in range(2):
+                await hp._try_remediation(
+                    "grafana_datasources", {"detail": "datasource broken"},
+                    pages.append, pool=_make_pool(), info_fn=notices.append,
+                )
+
+        assert pages == [] and notices == []
+        assert restart.await_count == 1
+        assert not probe_failure_state.state.remediation_due(
+            "grafana_datasources", hp.REMEDIATION_COOLDOWN,
+        )
+
+    async def test_a_restart_that_timed_out_pages(self):
+        pages: list[str] = []
+        notices: list[str] = []
+        detail = (
+            "docker restart poindexter-worker did not return within 90s "
+            "(app_settings.brain_docker_restart_timeout_seconds); dockerd may still complete it"
+        )
+        restart = AsyncMock(return_value=_restart_outcome(
+            False, detail, status=docker_utils.RESTART_TIMED_OUT, container="poindexter-worker",
+        ))
+
+        with patch.object(hp, "_restart_container", new=restart):
+            await hp._try_remediation(
+                "worker_error_rate", {"detail": "100% errors"},
+                pages.append, pool=_make_pool(), info_fn=notices.append,
+            )
+
+        assert notices == []
+        assert len(pages) == 1
+        assert pages[0].startswith("⚠️ Self-heal 'worker_error_rate': docker restart poindexter-worker did not return")
+
+    @pytest.mark.parametrize(
+        ("statuses", "expected"),
+        [
+            ((docker_utils.RESTART_OK, docker_utils.RESTART_MISSING), "notice"),
+            ((docker_utils.RESTART_FAILED, docker_utils.RESTART_MISSING), "page"),
+            ((docker_utils.RESTART_MISSING, docker_utils.RESTART_MISSING), "nothing"),
+        ],
+    )
+    async def test_restart_multiple_reports_every_container(self, statuses, expected):
+        pages: list[str] = []
+        notices: list[str] = []
+        outcomes = [
+            _restart_outcome(st == docker_utils.RESTART_OK, f"{c}: {st}", status=st, container=c)
+            for c, st in zip(("a", "b"), statuses, strict=True)
+        ]
+        action = {"type": "restart_multiple", "containers": ["a", "b"], "description": "both"}
+
+        with patch.dict(hp.REMEDIATIONS, {"multi_probe": action}, clear=True), \
+                patch.object(hp, "_restart_container", new=AsyncMock(side_effect=outcomes)):
+            await hp._try_remediation(
+                "multi_probe", {"detail": "x"}, pages.append, pool=_make_pool(), info_fn=notices.append,
+            )
+
+        if expected == "nothing":
+            assert pages == [] and notices == []
+        else:
+            sent, other = (notices, pages) if expected == "notice" else (pages, notices)
+            assert other == []
+            assert len(sent) == 1 and f"a: {statuses[0]}; b: {statuses[1]}" in sent[0]
 
 
 # TestCreateGiteaIssue removed 2026-05-03 alongside the underlying
@@ -225,7 +336,7 @@ class TestRunHealthProbes:
     async def test_skips_undue_probes(self):
         now = time.time()
         for name in hp.PROBES.keys():
-            hp._last_run[name] = now
+            probe_schedule.schedule.last_run[name] = now
 
         p = _make_pool()
         results = await hp.run_health_probes(p)
@@ -333,12 +444,22 @@ class TestPerProbeSpans:
 @pytest.mark.unit
 @pytest.mark.asyncio
 class TestConditionalSuppressionAndCrash:
-    """#304 — PROMETHEUS_COVERED suppression is conditional on Alertmanager
-    health, and probe CRASHES always page (distinct from service-down)."""
+    """#304: PROMETHEUS_COVERED suppression is conditional on Alertmanager
+    health, and a probe CRASH is never suppressed (the monitoring code is
+    broken, which Prometheus does not cover).
+
+    Since 2026-09-25 both go out at the probe's own severity. The
+    double-blind case needs *delivery*, and any delivery ends it, so a
+    covered warning-class probe (``publish_rate``) is a Discord notice
+    rather than a page just because Alertmanager is down. A crash follows
+    the probe's severity too, the rule #4051 set for the branch-drift
+    canary. Before this, the severity of the five covered probes was
+    consulted on no path at all.
+    """
 
     async def _run_with(self, probe_fn, *, probe_name, am_healthy):
-        hp._failure_counts.clear()
-        notifies: list[str] = []
+        pages: list[str] = []
+        notices: list[str] = []
         with patch.dict(hp.PROBES, {probe_name: probe_fn}, clear=True), \
                 patch.object(hp, "_is_due", return_value=True), \
                 patch.object(hp, "ALERT_AFTER_FAILURES", 1), \
@@ -347,35 +468,65 @@ class TestConditionalSuppressionAndCrash:
                     new=AsyncMock(return_value=am_healthy),
                 ):
             await hp.run_health_probes(
-                _make_pool(), notify_fn=lambda m: notifies.append(m)
+                _make_pool(), notify_fn=pages.append, info_fn=notices.append,
             )
-        return notifies
+        return pages, notices
 
     async def test_covered_probe_suppressed_when_alertmanager_healthy(self):
         async def fail(_pool):
             return {"ok": False, "detail": "db down"}
 
         # db_ping IS in PROMETHEUS_COVERED_PROBES; Alertmanager healthy => Prom owns it.
-        notifies = await self._run_with(fail, probe_name="db_ping", am_healthy=True)
-        assert notifies == []  # suppressed — Prometheus/Alertmanager pages
+        pages, notices = await self._run_with(fail, probe_name="db_ping", am_healthy=True)
+        assert pages == [] and notices == []  # Prometheus/Alertmanager delivers it
 
-    async def test_covered_probe_pages_when_alertmanager_down(self):
+    async def test_cost_freshness_reports_itself_while_alertmanager_is_healthy(self):
+        # Until 2026-09-28 this failure was suppressed here, deferred to
+        # spend-level rules that read low in exactly this condition. It is
+        # warning-class, so it is a Discord notice, not a page.
+        async def stale(_pool):
+            return {"ok": False, "detail": "no inference cost-logged for 30.0h — STALE"}
+
+        pages, notices = await self._run_with(
+            stale, probe_name="cost_freshness", am_healthy=True,
+        )
+        assert pages == []
+        assert len(notices) == 1
+        assert "cost_freshness" in notices[0] and "STALE" in notices[0]
+
+    @pytest.mark.parametrize(
+        ("probe_name", "channel"),
+        [("db_ping", "page"), ("publish_rate", "notice")],
+    )
+    async def test_covered_probe_goes_out_at_its_severity_when_alertmanager_down(
+        self, probe_name, channel,
+    ):
         async def fail(_pool):
-            return {"ok": False, "detail": "db down"}
+            return {"ok": False, "detail": "down"}
 
-        notifies = await self._run_with(fail, probe_name="db_ping", am_healthy=False)
-        assert len(notifies) == 1
-        assert "Alertmanager is unreachable" in notifies[0]
+        pages, notices = await self._run_with(fail, probe_name=probe_name, am_healthy=False)
 
-    async def test_crash_always_pages_even_when_covered_and_am_healthy(self):
+        sent, other = (pages, notices) if channel == "page" else (notices, pages)
+        assert len(sent) == 1 and other == []
+        assert "Alertmanager is unreachable" in sent[0]
+
+    @pytest.mark.parametrize(
+        ("probe_name", "channel"),
+        [("db_ping", "page"), ("publish_rate", "notice")],
+    )
+    async def test_a_crash_is_never_suppressed_and_follows_severity(
+        self, probe_name, channel,
+    ):
         async def crash(_pool):
             raise RuntimeError("probe bug")
 
-        # Even a covered probe with healthy Alertmanager pages on a CRASH —
-        # the monitoring code itself is broken, which Prometheus doesn't cover.
-        notifies = await self._run_with(crash, probe_name="db_ping", am_healthy=True)
-        assert len(notifies) == 1
-        assert "ERRORED" in notifies[0]
+        # Covered probe, healthy Alertmanager: a plain failure would be
+        # suppressed, a crash is not — at the probe's own severity.
+        pages, notices = await self._run_with(crash, probe_name=probe_name, am_healthy=True)
+
+        sent, other = (pages, notices) if channel == "page" else (notices, pages)
+        assert len(sent) == 1 and other == []
+        assert "ERRORED" in sent[0]
 
 
 @pytest.mark.unit
@@ -419,11 +570,15 @@ class TestAsyncNotifyFnAwaited:
 @pytest.mark.asyncio
 class TestNoticesThatMustNotPage:
     """2026-09-25: a probe's recovery and a self-heal that worked go to
-    ``info_fn``; failures still page through ``notify_fn``. The brain passes
-    ``notify`` (Telegram + Discord) and ``notify_discord_ops`` (Discord #ops
-    only), and ``notify`` has no severity, so before ``info_fn`` every
-    "✅ recovered" reached Telegram. Without an ``info_fn`` both notices
-    fall back to ``notify_fn``, which is the old behaviour."""
+    ``info_fn``; a probe classified critical/error still pages through
+    ``notify_fn`` (this helper uses "disk_space", which
+    ``probe_severity.PROBE_DEFAULT_SEVERITY`` classifies critical). The
+    brain passes ``notify`` (Telegram + Discord) and ``notify_discord_ops``
+    (Discord #ops only), and ``notify`` has no severity, so before
+    ``info_fn`` every "✅ recovered" reached Telegram. Without an
+    ``info_fn`` both notices fall back to ``notify_fn``, which is the old
+    behaviour. See ``TestProbeFailureSeverityRouting`` below for the
+    warning/info-default case (most probes)."""
 
     async def _fail_then_recover(self, *, notify_fn, info_fn):
         results = iter([{"ok": False, "detail": "down"}, {"ok": True, "detail": "back"}])
@@ -431,7 +586,7 @@ class TestNoticesThatMustNotPage:
         async def probe(_pool):
             return next(results)
 
-        with patch.dict(hp.PROBES, {"fake_probe": probe}, clear=True), \
+        with patch.dict(hp.PROBES, {"disk_space": probe}, clear=True), \
                 patch.object(hp, "_is_due", return_value=True), \
                 patch.object(hp, "ALERT_AFTER_FAILURES", 1):
             for _ in range(2):
@@ -447,7 +602,7 @@ class TestNoticesThatMustNotPage:
 
         assert any("failed" in p for p in pages)
         assert not any("recovered" in p for p in pages)
-        assert notices == ["✅ Probe 'fake_probe' recovered: back"]
+        assert notices == ["✅ Probe 'disk_space' recovered: back"]
 
     async def test_without_info_fn_the_recovery_falls_back_to_notify_fn(self):
         pages: list[str] = []
@@ -464,7 +619,8 @@ class TestNoticesThatMustNotPage:
         pages: list[str] = []
         notices: list[str] = []
 
-        with patch.object(hp, "_restart_container", return_value=(heal_ok, "restarted grafana")):
+        restart = AsyncMock(return_value=_restart_outcome(heal_ok, "restarted grafana"))
+        with patch.object(hp, "_restart_container", new=restart):
             await hp._try_remediation(
                 "grafana_datasources", {"detail": "datasource broken"},
                 pages.append, pool=_make_pool(), info_fn=notices.append,
@@ -478,13 +634,176 @@ class TestNoticesThatMustNotPage:
     async def test_self_heal_success_without_info_fn_falls_back_to_notify_fn(self):
         pages: list[str] = []
 
-        with patch.object(hp, "_restart_container", return_value=(True, "restarted grafana")):
+        restart = AsyncMock(return_value=_restart_outcome(True, "restarted grafana"))
+        with patch.object(hp, "_restart_container", new=restart):
             await hp._try_remediation(
                 "grafana_datasources", {"detail": "datasource broken"},
                 pages.append, pool=_make_pool(),
             )
 
         assert len(pages) == 1 and pages[0].startswith("🔧 Self-heal")
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+class TestProbeFailureSeverityRouting:
+    """2026-09-25: a probe's failure or crash pages or notices depending
+    on ``probe_severity.severity_for`` (the Prometheus-covered cases are in
+    ``TestConditionalSuppressionAndCrash``). Most probes default to
+    "warning" (Discord, via ``info_fn``); only the small
+    ``probe_severity.PROBE_DEFAULT_SEVERITY`` allowlist pages by default.
+    Fixes the shape that let ``cadence_slo`` page Telegram 8 times and
+    ``pipeline_throughput`` 6 times in the 30 days to 2026-09-25 for
+    business/quality signals, not outages."""
+
+    async def _fail_n_times(
+        self, probe_name: str, *, notify_fn, info_fn, n: int = 1, pool=None,
+        crash: bool = False,
+    ) -> None:
+        async def probe(_pool):
+            if crash:
+                raise RuntimeError("probe bug")
+            return {"ok": False, "detail": "boom"}
+
+        # REMEDIATIONS is cleared: several critical probes (worker_error_rate,
+        # ollama_models, public_site) also have a self-heal entry, which
+        # would fire its OWN notice/page as soon as ALERT_AFTER_FAILURES is
+        # hit — a real subprocess.run(["docker", "restart", ...]) with no
+        # docker socket in this test, confirmed by the 60s hang before this
+        # guard was added. These tests are isolating the plain
+        # probe-failure severity routing, not remediation (already covered
+        # by TestNoticesThatMustNotPage above).
+        with patch.dict(hp.PROBES, {probe_name: probe}, clear=True), \
+                patch.object(hp, "_is_due", return_value=True), \
+                patch.object(hp, "ALERT_AFTER_FAILURES", n), \
+                patch.object(hp, "REMEDIATIONS", {}):
+            for _ in range(n):
+                await hp.run_health_probes(
+                    pool or _make_pool(), notify_fn=notify_fn, info_fn=info_fn,
+                )
+
+    async def test_unclassified_probe_defaults_to_a_notice_not_a_page(self):
+        """A probe nobody has reconsidered (not in PROBE_DEFAULT_SEVERITY,
+        no DB override) must NOT page — the safe default direction."""
+        pages: list[str] = []
+        notices: list[str] = []
+
+        await self._fail_n_times(
+            "some_new_probe_nobody_classified", notify_fn=pages.append, info_fn=notices.append,
+        )
+
+        assert pages == []
+        assert len(notices) == 1
+        assert "Probe 'some_new_probe_nobody_classified' failed" in notices[0]
+        assert "warning" in notices[0]
+
+    async def test_unclassified_probe_falls_back_to_notify_fn_without_info_fn(self):
+        """Without an info_fn, even a non-paging severity still reaches the
+        operator somehow — falls back to notify_fn, same contract as the
+        recovery/self-heal notices."""
+        pages: list[str] = []
+
+        await self._fail_n_times("some_unclassified_probe", notify_fn=pages.append, info_fn=None)
+
+        assert len(pages) == 1
+        assert "failed" in pages[0]
+
+    @pytest.mark.parametrize("probe_name", sorted(ps.PROBE_DEFAULT_SEVERITY))
+    async def test_every_default_critical_probe_pages(self, probe_name):
+        """Every probe PROBE_DEFAULT_SEVERITY classifies critical must
+        actually page when it fails — a live check against the table
+        itself, not a hardcoded example, so a future edit to the table is
+        covered automatically."""
+        if ps.PROBE_DEFAULT_SEVERITY[probe_name] not in ps.PAGING_SEVERITIES:
+            pytest.skip(f"{probe_name} is not classified as paging")
+        pages: list[str] = []
+        notices: list[str] = []
+
+        await self._fail_n_times(probe_name, notify_fn=pages.append, info_fn=notices.append)
+
+        assert len(pages) == 1, f"{probe_name} (critical) did not page: {pages=} {notices=}"
+        assert notices == []
+
+    def _pool_with_override(self, overrides_json: str):
+        """A pool whose ``brain_probe_severity_overrides`` row answers
+        ``overrides_json``; every other app_settings read (the URL
+        resolution ``_sync_config_from_db`` runs every cycle) sees no
+        row, so it falls through to its own default rather than being
+        confused by an unrelated fixed return value."""
+        pool = _make_pool()
+
+        async def _fv(_query, *args):
+            key = args[0] if args else None
+            if key == ps.SEVERITY_OVERRIDES_SETTING_KEY:
+                return overrides_json
+            return None
+
+        pool.fetchval = AsyncMock(side_effect=_fv)
+        return pool
+
+    async def test_db_override_downgrades_a_critical_probe_to_a_notice(self):
+        """The operator can decide a normally-critical probe no longer
+        needs to page on their install."""
+        pages: list[str] = []
+        notices: list[str] = []
+
+        pool = self._pool_with_override('{"worker_error_rate": "warning"}')
+        await self._fail_n_times(
+            "worker_error_rate", notify_fn=pages.append, info_fn=notices.append, pool=pool,
+        )
+
+        assert pages == []
+        assert len(notices) == 1
+
+    async def test_db_override_promotes_a_warning_probe_to_paging(self):
+        """The operator can decide a normally-non-critical probe SHOULD
+        page on their install (e.g. cadence_slo matters more for them)."""
+        pages: list[str] = []
+        notices: list[str] = []
+
+        pool = self._pool_with_override('{"cadence_slo": "critical"}')
+        await self._fail_n_times(
+            "cadence_slo", notify_fn=pages.append, info_fn=notices.append, pool=pool,
+        )
+
+        assert len(pages) == 1
+        assert notices == []
+
+    @pytest.mark.parametrize(
+        ("probe_name", "channel"),
+        [("worker_error_rate", "page"), ("cadence_slo", "notice")],
+    )
+    async def test_a_crash_follows_the_probes_severity(self, probe_name, channel):
+        """A CRASH means the monitoring code is broken, so this check is
+        blind. Blindness to a warning-class signal is a warning (the rule
+        #4051 set for the branch-drift canary); a critical probe's crash
+        still pages."""
+        pages: list[str] = []
+        notices: list[str] = []
+
+        await self._fail_n_times(
+            probe_name, notify_fn=pages.append, info_fn=notices.append, crash=True,
+        )
+
+        sent, other = (pages, notices) if channel == "page" else (notices, pages)
+        assert len(sent) == 1 and other == []
+        assert "ERRORED" in sent[0]
+
+
+@pytest.mark.unit
+def test_default_severity_keys_are_real_probe_names():
+    """Every ``probe_severity.PROBE_DEFAULT_SEVERITY`` key must be a probe
+    that actually exists in ``health_probes.PROBES`` or one of the
+    business/post-performance probe names — catches a renamed or removed
+    probe leaving a stale severity entry behind (the exact shape CLAUDE.md
+    calls out for the qa_gates alias guard: an expectation must be
+    verified against the live source, not trusted by construction)."""
+    known = set(hp.PROBES) | {"webhook_freshness", "silent_alerter", "post_performance"}
+    unknown = set(ps.PROBE_DEFAULT_SEVERITY) - known
+    assert not unknown, (
+        f"probe_severity.PROBE_DEFAULT_SEVERITY names probes that don't "
+        f"exist: {sorted(unknown)}"
+    )
 
 
 @pytest.mark.unit
@@ -922,6 +1241,188 @@ class TestProbePodcastHealth:
         assert "updated_at" not in media_sql
         assert "pipeline_tasks" not in media_sql
         assert "ILIKE" not in media_sql.upper()
+
+
+def _cost_freshness_pool(*, age_hours, queue=0, settings=None):
+    """Pool for probe_cost_freshness: ``fetch`` answers the app_settings read,
+    ``fetchrow`` the cost_logs / approval-queue aggregate. ``age_hours=None``
+    means cost_logs holds no inference row at all."""
+    p = _make_pool()
+    p.fetch.return_value = [
+        {"key": key, "value": value} for key, value in (settings or {}).items()
+    ]
+    last = (
+        None if age_hours is None else datetime.now(UTC) - timedelta(hours=age_hours)
+    )
+    p.fetchrow.return_value = {"last_inference": last, "approval_queue": queue}
+    return p
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+class TestProbeCostFreshness:
+    """probe_cost_freshness: is LLM inference still being cost-logged?
+
+    The brain reports this probe itself. From 2026-04-19 to 2026-09-28 it
+    deferred to spend-level Prometheus rules, which read low in exactly the
+    condition it fails on (test_prometheus_covered_probes.py keeps it out of
+    that map). These pin the settings-driven threshold, the expected-idle
+    check against the throttle's real limit (a hardcoded 3 while prod
+    throttled at 5), and that only an inference row can make it look fresh.
+    """
+
+    async def test_recent_inference_is_healthy(self):
+        r = await hp.probe_cost_freshness(_cost_freshness_pool(age_hours=2))
+        assert r["ok"] is True
+        assert r["age_hours"] == pytest.approx(2.0, abs=0.1)
+        assert r["max_age_hours"] == 24.0
+        assert "STALE" not in r["detail"]
+
+    async def test_drought_with_room_in_the_queue_fails(self):
+        r = await hp.probe_cost_freshness(_cost_freshness_pool(
+            age_hours=30, queue=1, settings={"max_approval_queue": "5"},
+        ))
+        assert r["ok"] is False
+        assert "STALE" in r["detail"]
+        assert "(1/5)" in r["detail"]
+
+    async def test_drought_with_a_full_queue_is_expected_idle(self):
+        r = await hp.probe_cost_freshness(_cost_freshness_pool(
+            age_hours=30, queue=5, settings={"max_approval_queue": "5"},
+        ))
+        assert r["ok"] is True
+        assert r["status"] == "expected_idle"
+        assert "(5/5)" in r["detail"]
+
+    async def test_three_waiting_tasks_do_not_excuse_a_drought_at_prods_limit(self):
+        # The old hardcoded 3 reported "approval queue full (3/3), pipeline
+        # throttled" here, while the throttle (max_approval_queue=5 on prod)
+        # was not throttling anything.
+        r = await hp.probe_cost_freshness(_cost_freshness_pool(
+            age_hours=30, queue=3, settings={"max_approval_queue": "5"},
+        ))
+        assert r["ok"] is False
+        assert r["approval_queue_limit"] == 5
+
+    async def test_throttle_off_never_excuses_a_drought(self):
+        r = await hp.probe_cost_freshness(_cost_freshness_pool(
+            age_hours=30, queue=50, settings={"max_approval_queue": "0"},
+        ))
+        assert r["ok"] is False
+        assert "throttle off" in r["detail"]
+
+    async def test_missing_settings_rows_use_the_documented_defaults(self):
+        # A brain racing the seeder: 24h, and the throttle's own fallback
+        # limit when its row is missing.
+        r = await hp.probe_cost_freshness(_cost_freshness_pool(age_hours=30, queue=3))
+        assert r["ok"] is True
+        assert r["status"] == "expected_idle"
+        assert r["max_age_hours"] == hp.COST_FRESHNESS_MAX_AGE_DEFAULT
+        assert r["approval_queue_limit"] == hp.MAX_APPROVAL_QUEUE_FALLBACK
+
+    @pytest.mark.parametrize(
+        ("threshold", "age_hours", "ok"),
+        [("6", 7, False), ("6", 5, True), ("48", 30, True), ("48", 50, False)],
+    )
+    async def test_the_threshold_is_a_setting(self, threshold, age_hours, ok):
+        r = await hp.probe_cost_freshness(_cost_freshness_pool(
+            age_hours=age_hours, settings={"cost_freshness_max_age_hours": threshold},
+        ))
+        assert r["ok"] is ok
+        assert r["max_age_hours"] == float(threshold)
+
+    async def test_unparseable_threshold_falls_back_to_default(self):
+        r = await hp.probe_cost_freshness(_cost_freshness_pool(
+            age_hours=2, settings={"cost_freshness_max_age_hours": "a day"},
+        ))
+        assert r["ok"] is True
+        assert r["max_age_hours"] == hp.COST_FRESHNESS_MAX_AGE_DEFAULT
+
+    async def test_no_inference_row_yet_is_ok(self):
+        r = await hp.probe_cost_freshness(_cost_freshness_pool(age_hours=None))
+        assert r["ok"] is True
+        assert r["status"] == "no_inference_yet"
+
+    async def test_only_inference_rows_can_make_it_fresh(self):
+        # The brain writes an electricity row every cycle. An unfiltered
+        # MAX(created_at) would read any drought as minutes old.
+        p = _cost_freshness_pool(age_hours=2)
+        await hp.probe_cost_freshness(p)
+        sql = " ".join(p.fetchrow.await_args.args[0].split())
+        assert "FROM cost_logs WHERE cost_type IS NULL OR cost_type = 'inference'" in sql
+        assert sql.count("FROM cost_logs") == 1
+
+    async def test_a_query_error_fails_with_the_real_message(self):
+        # The old fallback re-ran MAX(created_at) over every cost_logs row on
+        # ANY error, electricity rows included, so a failing query read as
+        # fresh. One query, and its error is the result.
+        p = _cost_freshness_pool(age_hours=2)
+        p.fetchrow.side_effect = Exception("canceling statement due to statement timeout")
+        r = await hp.probe_cost_freshness(p)
+        assert r["ok"] is False
+        assert "statement timeout" in r["detail"]
+        assert p.fetchrow.await_count == 1
+
+    async def test_the_expected_idle_count_is_the_throttles_view(self):
+        p = _cost_freshness_pool(age_hours=2)
+        await hp.probe_cost_freshness(p)
+        sql = " ".join(p.fetchrow.await_args.args[0].split())
+        assert "FROM content_tasks WHERE status = 'awaiting_approval'" in sql
+
+
+@pytest.mark.unit
+def test_cost_freshness_default_is_the_seeded_default():
+    from poindexter.services.settings_defaults import DEFAULTS, METADATA
+
+    key = hp.COST_FRESHNESS_MAX_AGE_SETTING
+    assert float(DEFAULTS[key]) == hp.COST_FRESHNESS_MAX_AGE_DEFAULT
+    assert METADATA[key] == {"owner": "health_probes", "value_type": "float"}
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+class TestCostFreshnessUsesTheThrottlesLimit:
+    """The probe's "expected idle" is a claim about the throttle: inference
+    is quiet because ``pipeline_throttle.is_queue_full`` says the approval
+    queue is full. The brain can't import the throttle, so it re-reads the
+    same key with the same fallback. This runs both on the same raw values
+    instead of trusting two hand-typed copies to agree, which also catches
+    either side renaming the key."""
+
+    @pytest.fixture(autouse=True)
+    def _fresh_throttle(self, monkeypatch):
+        from poindexter.services import pipeline_throttle
+
+        # SiteConfig.get falls back to this env var when the key is absent.
+        monkeypatch.delenv("MAX_APPROVAL_QUEUE", raising=False)
+        pipeline_throttle.reset_for_tests()
+        yield
+        pipeline_throttle.reset_for_tests()
+
+    @pytest.mark.parametrize(
+        "raw", [None, "", "5", "3", "100", "0", "-1", "abc", "5.0", " 7 "],
+    )
+    @pytest.mark.parametrize("queue", [0, 2, 3, 4, 5, 7, 100])
+    async def test_expected_idle_exactly_when_the_throttle_is_full(self, raw, queue):
+        from poindexter.services import pipeline_throttle
+        from poindexter.services.site_config import SiteConfig
+
+        throttle_pool = MagicMock()
+        throttle_pool.fetchrow = AsyncMock(return_value={"c": queue})
+        initial = {} if raw is None else {"max_approval_queue": raw}
+        full, _size, _limit = await pipeline_throttle.is_queue_full(
+            throttle_pool, site_config=SiteConfig(initial_config=initial),
+        )
+
+        r = await hp.probe_cost_freshness(_cost_freshness_pool(
+            age_hours=30, queue=queue, settings=initial,
+        ))
+
+        assert (r.get("status") == "expected_idle") is full, (
+            f"max_approval_queue={raw!r}, {queue} awaiting approval: the "
+            f"throttle says full={full}, the probe says {r}"
+        )
+        assert r["ok"] is full
 
 
 @pytest.mark.unit
@@ -1530,6 +2031,60 @@ class TestCallAgentRecovery:
 
 @pytest.mark.unit
 @pytest.mark.asyncio
+class TestCallAgentRecoveryDetail:
+    """What ``_call_agent_recovery`` says back, and how long it waits. The
+    firefighter's ``restart_host_service`` records this detail on its
+    remediation_action and pages with it, so the agent's own words matter."""
+
+    @staticmethod
+    def _agent(status, body=None, *, raises=None):
+        response = MagicMock()
+        response.status_code = status
+        if raises is not None:
+            response.json.side_effect = raises
+        else:
+            response.json.return_value = body
+        client = AsyncMock()
+        client.post = AsyncMock(return_value=response)
+        fake_httpx = MagicMock()
+        fake_httpx.AsyncClient.return_value.__aenter__ = AsyncMock(return_value=client)
+        fake_httpx.AsyncClient.return_value.__aexit__ = AsyncMock(return_value=False)
+        return fake_httpx
+
+    async def _call(self, fake_httpx, **kwargs):
+        configured = AsyncMock(side_effect=["http://host.docker.internal:9841/recover", "tok"])
+        with patch.object(hp, "_read_app_setting", new=configured), \
+             patch.object(hp, "httpx", fake_httpx):
+            return await hp._call_agent_recovery(_make_pool(), "ollama", **kwargs)
+
+    async def test_success_names_what_the_agent_restarted(self):
+        fake = self._agent(200, {"ok": True, "service": "ollama",
+                                 "detail": "restarted ollama-primary.service (system)"})
+        assert await self._call(fake) == (True, "HTTP 200 — restarted ollama-primary.service (system)")
+
+    async def test_a_refused_request_reports_the_agents_error(self):
+        """The agent answers a bad token or an unknown service with ``error``,
+        not ``detail``; the old read dropped it and said only "HTTP 401 — "."""
+        fake = self._agent(401, {"ok": False, "error": "invalid token"})
+        assert await self._call(fake) == (False, "HTTP 401 — invalid token")
+
+    async def test_a_body_that_is_not_json_keeps_the_plain_status(self):
+        fake = self._agent(502, raises=ValueError("not json"))
+        assert await self._call(fake) == (False, "HTTP 502")
+
+    async def test_the_probe_path_keeps_its_15_second_wait(self):
+        fake = self._agent(200, {"ok": True})
+        await self._call(fake)
+        fake.AsyncClient.assert_called_once_with(timeout=15.0)
+
+    async def test_a_caller_can_wait_longer(self):
+        """The firefighter waits past the agent's own 30 s on systemctl."""
+        fake = self._agent(200, {"ok": True})
+        await self._call(fake, timeout=45.0)
+        fake.AsyncClient.assert_called_once_with(timeout=45.0)
+
+
+@pytest.mark.unit
 class TestOllamaRemediation:
     """REMEDIATIONS config and _try_remediation routing for Ollama probes."""
 

@@ -1,11 +1,21 @@
 # Poindexter CLI Reference
 
-**Last Updated:** 2026-06-21
+**Last Updated:** 2026-09-28
 
 The `poindexter` command is installed as a console script when you
 `pip install -e src/cofounder_agent`. It's the primary operator
 interface for everything you'd otherwise do by hand with `psql` or
 `curl`.
+
+> **Operator hosts that run the stack from a deploy clone (Linux)** install
+> the CLI with `bash ~/.poindexter/deploy/glad-labs-stack/scripts/linux/install-host-cli.sh`
+> instead. That makes `poindexter` run the **deployed** code, the same tree
+> the worker bind-mounts, and keeps its dependencies on the deployed
+> `poetry.lock`. An editable install of a working checkout runs that
+> checkout's code. That's right for developing the CLI and wrong for
+> operating the stack: many commands call service code in-process, so a
+> checkout that has fallen behind `main` quietly runs old behaviour. See
+> [the host CLI surface](ci-deploy-chain.md#the-host-cli-is-a-fifth-surface-and-it-runs-the-deploy-clone).
 
 All commands take `--help` for inline documentation. This page is the
 consolidated reference.
@@ -235,9 +245,13 @@ loud. Flags:
 - `--excerpt TEXT` — optional excerpt / SEO description.
 - `--status {draft,awaiting_approval}` — initial status (default `draft`).
   `awaiting_approval` routes it into the approval queue.
-- `--media A,B` — media to generate **at publish time** (`podcast`, `video`,
-  `video_short`; `short` is an alias for `video_short`). Defaults to
-  `default_media_to_generate`.
+- `--media A,B` — media this post wants (`podcast`, `video`, `video_short`;
+  `short` is an alias for `video_short`). Defaults to
+  `default_media_to_generate`. **Recorded only, not yet rendered:** the media
+  pipeline renders from a source pipeline task and its Stage-1 scripts, which a
+  hand-written post doesn't have (stack#4099). For a podcast today, publish
+  the post and call
+  `POST /api/podcast/generate/{post_id}`.
 - `--force` — bypass the semantic dedup guard **and** idempotency.
 - `--json` — machine-readable output.
 

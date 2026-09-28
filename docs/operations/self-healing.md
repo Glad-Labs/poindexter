@@ -34,27 +34,162 @@ that bypass the alert dispatcher) through two senders in `brain_daemon.py`:
   `DISCORD_OPS_WEBHOOK_URL` env var) and logs a WARNING when a notice
   reaches no one.
 
-An outage, or a self-heal that failed or could not run, pages. A self-heal
-that worked, a recovery, and an informational or warning heads-up is a
-Discord notice. Alerts and findings that go through the dispatcher are
-routed by severity there instead (`alert_dispatcher._channels_for`; see
+An outage, a probe classified `critical`/`error`, or a self-heal that
+failed or could not run, pages. A self-heal that worked, a recovery, an
+informational or warning heads-up, and a probe classified `warning`/`info`
+(the default for any probe nobody has reconsidered) is a Discord notice.
+Alerts and findings that go through the dispatcher are routed by severity
+there instead (`alert_dispatcher._channels_for`; see
 [findings routing](../architecture/findings-routing.md)).
 
-| Notice                                                                                                                       | Sent by                                                                  | Channel |
-| ---------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------ | ------- |
-| `ALERT: <svc> is DOWN` / `🚨 <svc> DOWN (Nx)`                                                                                | `monitor_services`, a critical service with no usable response           | page    |
-| `⚠️ Service <svc> DEGRADED` / `✅ Service <svc> recovered from degraded`                                                     | `monitor_services`, the up-but-pressured transition and its end          | Discord |
-| `Auto-restarted <container>`                                                                                                 | `restart_service`, the restart worked                                    | Discord |
-| `Failed to restart …` / `Service <svc> is down. …` (Docker CLI missing, restart error, no container mapping, no host script) | `restart_service`, the heal failed or has no path                        | page    |
-| `🚨 <SERVICE> MAJOR OUTAGE`                                                                                                  | `monitor_external_services`, status page at major / critical             | page    |
-| `✅ <SERVICE> recovered`                                                                                                     | `monitor_external_services`, a paged outage back to operational          | Discord |
-| `🔧 Auto-remediation: cancelled N stuck task(s) …`                                                                           | `auto_remediate`, the stuck-`in_progress` sweep                          | Discord |
-| `🔧 Auto-remediation: pipeline idle …` / `… high failure rate …`                                                             | `auto_remediate`, once per episode                                       | Discord |
-| `🚨 No metered PSU power …`                                                                                                  | PSU watchdog in `log_electricity_cost`, critical                         | page    |
-| `✅ PSU wall-power recovered` / `↗️ PSU partial recovery` / `⚠️ Shelly meter dropped …`                                      | PSU watchdog, info                                                       | Discord |
-| `🔴 Probe '<name>' failed Nx` / `⚠️ Probe '<name>' ERRORED` / a `⚠️ Self-heal …` that failed                                 | `health_probes.run_health_probes` (`notify_fn`)                          | page    |
-| `✅ Probe '<name>' recovered` / a `🔧 Self-heal …` that worked                                                               | `health_probes.run_health_probes` (`info_fn`)                            | Discord |
-| `grafana_api_token has been empty …`                                                                                         | `alert_sync`, after 4, 8, 16 … empty cycles, never more than ~24 h apart | Discord |
+| Notice                                                                                                                       | Sent by                                                                                       | Channel |
+| ---------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------- | ------- |
+| `ALERT: <svc> is DOWN` / `🚨 <svc> DOWN (Nx)`                                                                                | `monitor_services`, a critical service with no usable response                                | page    |
+| `⚠️ Service <svc> DEGRADED` / `✅ Service <svc> recovered from degraded`                                                     | `monitor_services`, the up-but-pressured transition and its end                               | Discord |
+| `Auto-restarted <container>`                                                                                                 | `restart_service`, the restart worked                                                         | Discord |
+| `Failed to restart …` / `Service <svc> is down. …` (Docker CLI missing, restart error, no container mapping, no host script) | `restart_service`, the heal failed or has no path                                             | page    |
+| `🚨 <SERVICE> MAJOR OUTAGE`                                                                                                  | `monitor_external_services`, status page at major / critical                                  | page    |
+| `✅ <SERVICE> recovered`                                                                                                     | `monitor_external_services`, a paged outage back to operational                               | Discord |
+| `🔧 Auto-remediation: cancelled N stuck task(s) …`                                                                           | `auto_remediate`, the stuck-`in_progress` sweep                                               | Discord |
+| `🔧 Auto-remediation: pipeline idle …` / `… high failure rate …`                                                             | `auto_remediate`, once per episode                                                            | Discord |
+| `🚨 No metered PSU power …`                                                                                                  | PSU watchdog in `log_electricity_cost`, critical                                              | page    |
+| `✅ PSU wall-power recovered` / `↗️ PSU partial recovery` / `⚠️ Shelly meter dropped …`                                      | PSU watchdog, info                                                                            | Discord |
+| `🔴 Probe '<name>' failed Nx` / `⚠️ Probe '<name>' ERRORED` — probe classified `critical`/`error`                            | `health_probes.run_health_probes` (`notify_fn`)                                               | page    |
+| `⚠️ Probe '<name>' failed Nx (warning)` / `⚠️ Probe '<name>' ERRORED` — probe classified `warning`/`info` (the default)      | `health_probes.run_health_probes` (`info_fn`)                                                 | Discord |
+| `… failed Nx (<severity>) AND Alertmanager is unreachable …`                                                                 | `health_probes.run_health_probes`, a Prometheus-covered probe, at the probe's own severity    | either  |
+| a `⚠️ Self-heal …` that failed                                                                                               | `health_probes.run_health_probes` (`notify_fn`), whatever the probe's severity                | page    |
+| `✅ Probe '<name>' recovered` / a `🔧 Self-heal …` that worked                                                               | `health_probes.run_health_probes` (`info_fn`)                                                 | Discord |
+| `⚠️ ALERTER APPEARS SILENT …`                                                                                                | `business_probes.probe_silent_alerter` — classified `critical` (the pager may itself be dead) | page    |
+| `WEBHOOK QUIET — …`                                                                                                          | `business_probes.probe_webhook_freshness` — classified `warning`                              | Discord |
+| `BROKEN POSTS — …`                                                                                                           | `post_performance_probe.probe_post_performance` — classified `warning`                        | Discord |
+| `grafana_api_token has been empty …`                                                                                         | `alert_sync`, after 4, 8, 16 … empty cycles, never more than ~24 h apart                      | Discord |
+
+**Probe severity is a small allowlist, not a full map.**
+`poindexter/brain/probe_severity.py`'s `PROBE_DEFAULT_SEVERITY` names only
+the probes whose failure is a genuine outage or blinds the monitoring:
+`db_ping`, `ollama_models`, `worker_error_rate`, `disk_space`,
+`public_site`, `gpu_temperature` and `silent_alerter`. Every other probe,
+including `cadence_slo`, `approval_queue`, `pipeline_throughput`,
+`webhook_freshness`, `post_performance` and any probe added later, defaults
+to `warning`, a Discord notice. That is the safe direction: a probe nobody
+has classified should not page.
+
+A probe's severity decides all of its failure-side notices. A crash
+follows it: the monitoring code is broken, so the check is blind, and
+being blind to a warning-class signal is a warning (the rule #4051 set for
+the branch-drift canary). A critical probe's crash still pages, and a
+crash is never suppressed by Prometheus coverage. A Prometheus-covered
+probe's own report when Alertmanager can't deliver follows it too; that
+case needs delivery, not specifically Telegram. A failed self-heal pages
+whatever the probe's severity, because escalating when recovery fails is
+the principle this doc opens with.
+
+One gap to know about:
+
+- `disk_space` fires at 10% free of the brain container's root
+  filesystem, about 180 GB on prod's 1.8 TB Docker disk. That is well
+  ahead of Prometheus's `PoindexterDiskSpaceLow` (20 GB, warning) and
+  `PoindexterDiskSpaceCritical` (10 GB, critical).
+
+**A Prometheus-covered probe pages through its covering rule.** While
+Alertmanager is healthy the brain says nothing about `db_ping`,
+`ollama_models`, `embeddings_freshness` and `publish_rate`. The rules
+named for each in `health_probes.PROMETHEUS_COVERING_RULES` notify instead,
+and `tests/unit/brain/test_prometheus_covered_probes.py` fails if a
+covering rule is gone or if a probe classified `critical`/`error` is covered
+only by rules that don't page. The test exists because the two sides
+disagreed for five months: `PoindexterOllamaDown` was `warning` (Discord
+only) from 2026-04-19 to 2026-09-28 while `ollama_models` was `critical`, so
+an unreachable Ollama never paged, while `OllamaNoModelsLoaded` ("up but
+empty") did.
+
+`PoindexterOllamaDown` is `critical` since 2026-09-28, still `for: 3m`,
+with no `unless` guard. The risk in raising it was a false page: a slow
+`/api/tags` zeroes `poindexter_ollama_reachable`, and on 2026-06-21 a render
+did exactly that. Measured first, over Prometheus's full 15-day retention
+(2026-09-13 to 09-28, one sample per 15-second scrape):
+
+- 23 of 85,318 samples read 0: 12 isolated single samples and two short
+  episodes, about a minute on 2026-09-21 and two minutes on 2026-09-26
+  (during a UPS-on-battery event). The longest unbroken run was 90 s. The
+  rule went pending 3 times, for 60 s at most, and never fired.
+- Renders don't zero it: 1 zero in 32.5 h of `media_render`, 22 in the
+  other 323 h, and 1 in the 44 h that GPU 0 ran at 80% or more. The
+  2026-06-21 timeout was on the old Windows host. A GPU-busy guard would
+  blind the rule during every render and filter out nothing that was
+  measured.
+- A zero is the worker's check failing, not Ollama. For the 8 zeros the
+  host journal still covers, Ollama's access log has no request from the
+  worker at that moment, and the 9,773 `/api/tags` requests it did log
+  answered in under 1 ms at p99 and never took over 1 s.
+- The brain doesn't cause it. All 47 RAM recycles since 2026-09-12 targeted
+  `ollama-vision` (:11435), which this gauge doesn't watch, and a recycle
+  unloads a runner through Ollama's API without stopping the server.
+  `recover_via_agent` restarts `ollama-primary` only after three failed
+  5-minute probes. In 30 days of brain logs `ollama_models` never failed
+  and `ollama_embedding` failed at most twice in a row, so it never ran,
+  and a unit restart takes about a second.
+- `alert_events` holds 9 firings, all 2026-07-13 to 07-19 on the old
+  Windows host (three alongside `PoindexterHostMemoryThrashing`), and none
+  in the 71 days since, while other Prometheus alerts arrived every week.
+  That stretch covers all of the Linux host's time (it took over
+  2026-07-23), so at `critical` the rule would never have paged there.
+
+Without a firefighter rule, the page goes out before the brain's own restart
+of `ollama-primary` would run (3 minutes against 10 to 15), the same order as
+`PoindexterWorkerDown` and the worker restart. With the `restart_host_service`
+rule (see [Host services](#host-services--restart_host_service)), the
+[firefighter](#deterministic-firefighter-detect--act--verify--escalate) holds
+the page. It asks Ollama for `/api/tags` from the brain, and if nothing
+answers it restarts `ollama-primary` through the Recovery Agent, within
+about 30 s of Alertmanager's notification. It pages only if the alert hasn't
+resolved 600 s later. If Ollama answers the brain, or the restart fails, it
+pages at once, and the page ends with the reason.
+
+**A covering rule has to fire in the probe's own failure condition, and no
+test can check that.** `cost_freshness` deferred to
+`DailySpendApproachingLimit`, `DailySpendOverBudget` and `MonthlySpendHigh`
+from 2026-04-19 to 2026-09-28. The probe fails when no inference has been
+cost-logged for `cost_freshness_max_age_hours` (default 24) and the
+approval-queue throttle doesn't explain it. The spend rules fire on spend
+level, which reads low in exactly that condition, so an inference drought,
+or LLM calls that stopped reaching `cost_logs`, reached no one while
+Alertmanager was up. None of the 67 alerting rules live on prod measures
+`cost_logs` freshness. Grafana's "Ollama Unresponsive" overlaps only while
+tasks are pending, and `ProbePipelineIdleJob` watches task creation, not
+inference. So the probe is out of the map and the brain reports it itself,
+as a warning (a Discord notice). Measured before lifting the suppression:
+
+- In 30 days of brain logs (8,644 `[PROBES]` lines to 2026-09-28)
+  `cost_freshness` never failed, while 12 other probes did, so the change
+  adds no notice at current behaviour.
+- Over 90 days of `cost_logs`, the longest inference gap with the brain
+  running was 10.0 h (2026-08-16). Every longer gap had the brain silent for
+  all but minutes of it: host or stack outages, including the only two over
+  24 h (73.8 h from 2026-07-20, 47.5 h from 2026-08-04). A brain that is down
+  reports nothing either way.
+
+The probe's expected-idle check reads the throttle's own limit now. A
+drought while the approval queue is full is back-pressure, and "full" was a
+hardcoded 3 while `pipeline_throttle.is_queue_full` reads
+`max_approval_queue` (5 on prod, 100 by default), so on prod 3 or 4 waiting
+tasks turned a real drought into "pipeline throttled". The probe reads
+`max_approval_queue` with the throttle's fallback and its 0-means-off rule,
+and `test_brain_health_probes.py` runs the throttle and the probe on the
+same values.
+
+The mix-up also ran the other way. Gitea #238 copied that approval-queue
+check onto `DailySpendApproachingLimit` and `DailySpendOverBudget` as
+`unless poindexter_approval_queue_length > 0`, which muted both whenever a
+task awaited approval: 72% of the 15 days to 2026-09-28. On 2026-07-14, the
+one day total spend crossed the $4 warning line ($4.11 from 22:33 UTC), at
+least three tasks were waiting and no alert arrived. Both rules fire on
+spend alone since 2026-09-28.
+
+Every probe is tunable through one JSON setting,
+`app_settings.brain_probe_severity_overrides` (for example
+`{"worker_error_rate": "warning", "cadence_slo": "critical"}`), read each
+brain cycle, so changing a probe's channel needs no redeploy.
 
 Two failure modes this table exists to prevent, both seen on prod in the 30
 days to 2026-09-25:
@@ -65,7 +200,22 @@ days to 2026-09-25:
   times. Successful self-heals and probe recoveries paged too. `auto_remediate` now announces a lasting state (idle, high
   failure rate) once, when it starts, and again only after it has ended and
   come back. The state is held in memory, so a brain restart mid-episode
-  costs one repeat notice.
+  costs one repeat notice. A **third** case of the same failure mode
+  surfaced the same day: a probe _failure_ had no severity either, so a
+  business/quality signal — `cadence_slo` (missed cadence target),
+  `pipeline_throughput` (7-day dip), `approval_queue` (backlog) — paged
+  exactly like a database outage. 20 such pages in the 30 days to
+  2026-09-25 and none was an outage; all 20 are Discord notices now.
+  `business_probes.py` and
+  `post_performance_probe.py` had the identical shape:
+  `post_performance` paged 120 times and `webhook_freshness` 31 times, for
+  business/SEO signals, never outages. 111 and 31 of those came within 15
+  minutes of a brain restart. Both kept their "daily" schedule in a
+  module-level `_last_run` dict that every restart emptied, so each
+  restart re-sent the same finding (fixed; see
+  [Probe schedules survive a restart](#probe-schedules-survive-a-restart)).
+  For `post_performance` that was the whole broken-post list: one post
+  until 2026-09-04, then 78 growing to 129.
 - **Notices that went nowhere.** `send_discord(msg)` with no `webhook_url`
   resolves the public lab-logs channel (`discord_lab_logs_webhook_url`), not
   #ops, and prod does not configure it. The degraded notices and the PSU
@@ -249,17 +399,138 @@ behaviour the rule exists to absorb, is a per-rule call.
 
 `poindexter/brain/remediation/registry.py` maps an `action_name` to an executor. Executors
 **must be idempotent, reversible, and blast-radius-bounded, and must never raise**
-into the loop (they return `ActionResult(status="failed", …)` instead). v1 ships
-two, each wrapping a primitive the brain already owns:
+into the loop (they return `ActionResult(status="failed", …)` instead). There are
+three, each wrapping a primitive the brain already owns:
 
-| `action_name`        | Params                    | Does                                                                                                                                              |
-| -------------------- | ------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `restart_container`  | `{"container": "<name>"}` | `docker restart <name>` (inspect-then-restart) via `brain_daemon.docker_restart_container`. Refuses the restart denylist — see Safety guardrails. |
-| `run_auto_remediate` | _(none)_                  | Re-runs `brain_daemon.auto_remediate` — the stuck-`in_progress` / stale-`awaiting_approval` `pipeline_tasks` sweep.                               |
+| `action_name`          | Params                    | Does                                                                                                                                                                                                                                                                                                                                      |
+| ---------------------- | ------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `restart_container`    | `{"container": "<name>"}` | `docker restart <name>` (inspect-then-restart, `brain_docker_restart_timeout_seconds`) via `brain_daemon.docker_restart_container`. Refuses the restart denylist — see Safety guardrails.                                                                                                                                                 |
+| `restart_host_service` | `{"service": "ollama"}`   | Restarts an allowlisted host systemd unit through the host Recovery Agent (`ollama` is `ollama-primary.service`), the same POST the probe path makes. Only after the brain has asked the service itself and got no answer. **Rules-only**: never offered to the LLM long-tail. See [Host services](#host-services--restart_host_service). |
+| `run_auto_remediate`   | _(none)_                  | Re-runs `brain_daemon.auto_remediate` — the stuck-`in_progress` / stale-`awaiting_approval` `pipeline_tasks` sweep.                                                                                                                                                                                                                       |
 
 Adding an action = register one more executor in `ACTION_REGISTRY` (+ the
-primitive it wraps). An unknown `action_name` is `skipped` — it never crashes the
-loop.
+primitive it wraps), and add it to `_KNOWN_ACTIONS` in
+`services/remediation_rules_service.py`, which the CLI validates rules against
+(a test fails until the two agree). An unknown `action_name` is `skipped` — it
+never crashes the loop.
+
+### Host services — `restart_host_service`
+
+Ollama is not a container here. It runs as two host systemd units,
+`ollama-primary.service` (:11434, the instance at `ollama_base_url`) and
+`ollama-vision.service` (:11435, the pinned judge), so `restart_container` can't
+touch it, and before this action the firefighter couldn't hold
+`PoindexterOllamaDown`: the page landed first, and the probe path's
+`recover_via_agent` restart ran 10 to 15 minutes later. `restart_host_service`
+posts to the same [host Recovery Agent](#the-host-recovery-agent) with the same
+call (`health_probes._call_agent_recovery`: agent URL and token from
+`mcp_http_probe_recovery_url` / `mcp_http_probe_recovery_token` through the
+brain's secret reader). It waits 45 s for the answer, longer than the agent's
+own 30 s wait on `systemctl restart`, so a restart that takes 20 s is recorded
+as done rather than as a failure. The record carries what the agent said, for
+example `recovery agent: HTTP 200 — restarted ollama-primary.service (system)`.
+The code is `poindexter/brain/remediation/host_services.py`.
+
+**An allowlist, in code.** `host_services.HOST_SERVICES` names the services
+this action may restart, and each entry carries its own check that the service
+is really down, so adding one means writing that check. Today it holds only
+`ollama`. The agent's other two services stay off it. `compose-reapply` isn't
+a service restart: it recreates every drifted container, and
+`compose_drift_probe` owns it with its own cap. `mcp-http` has its own
+confirm-then-recover path in `mcp_http_probe`. `poindexter firefighter rule add`
+refuses any other `service`, from a local copy of the allowlist kept equal to
+the brain's by a test.
+
+**It restarts only an Ollama that doesn't answer.** Before restarting, the brain
+asks the primary for `/api/tags` itself (the container's `OLLAMA_URL`, else
+`ollama_base_url`: the same instance the worker's gauge reads), twice, 5 s
+each, a second apart. Any HTTP answer, an error status included, means the
+server is up, and the action refuses (`skipped`), so the alert pages with the
+reason:
+`Not auto-remediated (restart_host_service: action skipped: restart_host_service: Ollama answers http://host.docker.internal:11434/api/tags from the brain (HTTP 200), so it is not down; a live server is not restarted).`
+Only silence on both tries (refused, reset, timed out) lets the restart run.
+The alert is one vantage point, the worker's. Of the zeros it recorded before
+it went critical, every one the host journal could still check was the
+worker's request never reaching Ollama, while Ollama answered everything else
+in under 1 ms (see [Which brain notices page](#which-brain-notices-page)). A
+restart then would kill live work and fix nothing. The check also makes a
+mis-wired rule harmless: pointed at an alert that isn't an Ollama outage, it
+finds Ollama answering and refuses. A URL that isn't `http(s)`, or a check
+that fails in a way it can't classify, refuses too.
+
+**Not gated on the GPU lock.** Restarting `ollama-primary` kills whatever it is
+generating, which is why the brain's two paths that touch a healthy Ollama
+wait: `ollama_embedding` defers while the GPU advisory lock is held, and
+`ollama_runner_ram_watch` recycles only an idle runner. This action acts on an
+Ollama that answers no one, so it is generating for no one. The lock would be
+the wrong signal here, measured over the 324.5 h from 2026-09-15 to 09-28
+(`gpu_task_sessions`):
+
+- `media_render` held it for 32.6 h, 10% of the time, in sessions of 48 min on
+  average, and image generation for 2.1 h more. A render holds GPU 0's device
+  key, the same key every locked call to the primary needs (`render` and
+  `llm_primary` are both `[0]` in `gpu_lock_scopes`), so no locked LLM call runs
+  on the primary under it, and the render doesn't use Ollama. A lock gate would
+  refuse the self-heal through every render and protect nothing.
+- LLM calls held it for 8.7 h, since `dispatch_complete` takes
+  `gpu.lock("ollama")` around each call. During an outage that holder is the
+  pipeline's own call failing against Ollama, the thing the restart fixes.
+
+What's left is an Ollama that accepts connections but answers nothing for
+5 s, twice, while a runner still streams a reply. The restart loses that
+reply. Nothing like it has been observed, and the probe path already restarts
+in that state without asking.
+
+**Rules-only.** `restart_host_service` is never in the catalog the LLM
+long-tail sees (`registry.is_rules_only`), and a model that names it anyway is
+refused as off-catalog. Its only target is Ollama, which the selector itself
+runs on. The exclusion regex keeps Ollama's alerts away from the model, and
+this keeps "restart Ollama" out of its answers to everything else, such as the
+pipeline findings that make up nearly all of what reaches it (see
+[What reaches the long-tail](#what-reaches-the-long-tail)).
+
+**The rule for `PoindexterOllamaDown`**, added after the deploy (see
+[Deploy order](#deploy-order-rules-come-last)):
+
+```bash
+poindexter firefighter rule add \
+  --action restart_host_service \
+  --alert PoindexterOllamaDown \
+  --param service=ollama \
+  --description "Ollama unreachable: confirm from the brain, restart ollama-primary via the Recovery Agent, page if Alertmanager hasn't resolved it by the verify."
+```
+
+It sets no `--verify-after`, so the verify waits the Alertmanager default, 600 s
+([sizing the grace](#the-verify--what-counts-as-a-fix)). The rule's `for: 3m`
+plus Alertmanager's 5 min `group_interval` is 480 s, which leaves 2 minutes for
+the rule's 30 s evaluation interval and the brain's 30 s poll, the steps that
+formula leaves out.
+`test_the_alertmanager_grace_covers_a_resolved_notification_and_a_relapse`
+reads the rule and fails if its `for:` outgrows the default. The circuit
+breaker keeps the defaults (3 restarts per 60 minutes), so a fourth outage
+inside an hour pages with `circuit breaker tripped`.
+
+What the operator sees, in each case:
+
+| Outcome                                      | When                                                                 | Page                                                                                                                                                        |
+| -------------------------------------------- | -------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Restarted, and Alertmanager resolves it      | resolved notification at the next `group_interval` tick, about 5 min | none; a `remediation_verify` row with `result=resolved`                                                                                                     |
+| Restarted, still firing                      | the verify, 600 s after the restart                                  | `[FIREFIGHTER] auto-remediation did not resolve PoindexterOllamaDown: attempted restart_host_service, still firing after 600s (…)`, on Telegram and Discord |
+| Ollama answers the brain, or the agent fails | at once                                                              | the alert's own page, ending `Not auto-remediated (restart_host_service: …)` with the reason                                                                |
+
+The probe path still runs alongside: `ollama_models` restarts `ollama-primary`
+itself after three failed 5-minute probes. It needs at least 10 minutes of
+outage to act, and the firefighter acts 3.5 to 5 minutes in (`for: 3m`, the
+30 s rule evaluation, Alertmanager's 30 s `group_wait`, the brain's 30 s poll),
+so it's the second attempt when the first didn't take. Once the firefighter's
+restart works, the probe passes and its failure count resets.
+
+**Stopping Ollama on purpose.** A deliberate `systemctl stop ollama-primary`
+fires the alert after 3 minutes, and with the rule in place the firefighter
+restarts it. Disable the rule first (`poindexter firefighter rule disable
+--alert PoindexterOllamaDown`), or silence the alert in Alertmanager, and put it
+back afterwards. The probe path would restart it anyway after 10 to 15 minutes,
+as it always has.
 
 ### Operator-triggered restart — a third path into the same primitive
 
@@ -361,6 +632,12 @@ the container on a guess is worse than reporting it.
   names both containers as never-choose, which suppresses most picks at the
   source — the executor guard is the backstop for the rest.
 
+- **Host services: allowlisted, and only when down.** `restart_host_service`
+  restarts only the services in `host_services.HOST_SERVICES` (today `ollama`,
+  hardcoded, each with its own is-it-down check), and only after the brain has
+  asked the service itself and got no answer. A service that answers is
+  refused, which pages. No LLM pick can run it (rules-only). See
+  [Host services](#host-services--restart_host_service).
 - **Firing alerts only.** A resolved row is never remediated. A probe's recovery
   row, or Alertmanager's resolved notification, carries the same alertname and
   fingerprint prefix as the firing alert, so before this guard (2026-09-24) a
@@ -454,7 +731,9 @@ inference call**:
   `ops_firefighter_llm_exclude_regex` (default
   `(?i)(ollama|gpu|vram|cuda|inference)`) is **never** sent to the model — you
   can't ask the LLM to fix the substrate it runs on. Those stay
-  deterministic-rule-only.
+  deterministic-rule-only. The other half is the catalog: `restart_host_service`,
+  whose only target is Ollama, is rules-only, so the model is never offered
+  "restart Ollama" as the answer to any other alert either.
 - **Confidence.** A selection below `ops_firefighter_min_confidence` (default
   `0.6`) is not acted on.
 - **Untrusted output.** The model's `action_name` must be one of the catalog
@@ -466,7 +745,9 @@ inference call**:
   cap, is recorded but not run. See
   [Graduating the long-tail](#graduating-the-long-tail-from-dry-run).
 - **The rules-only label and the restart denylist** apply here as they do on a
-  first row (see Safety guardrails).
+  first row (see Safety guardrails). A rules-only _action_ never reaches the
+  model at all: `describe_catalog` leaves it out, and a pick that names it is
+  refused as off-catalog.
 
 Every look is visible on the alert's own row. The persistent repeat's
 `dispatch_result` ends with what the model did, for example
@@ -579,8 +860,9 @@ Measured by replaying prod's 90 days of `alert_events` (11,351 rows,
 - Nearly all are **pipeline and job findings** that no container restart
   fixes: `hero_render_fallback`, `run_taps:job_failure`,
   `critic_model_collision`, `qa_rail_degraded`, `topic_sanity_rejected`,
-  `stale_task_reclaimed` and similar. The two-action catalog
-  (`restart_container`, `run_auto_remediate`) fits very few of them. Here the
+  `stale_task_reclaimed` and similar. The two actions the model is offered
+  (`restart_container`, `run_auto_remediate`; `restart_host_service` is
+  rules-only) fit very few of them. Here the
   model is mostly deciding whether to abstain, and a wrong restart is how it
   would hurt. `poindexter-worker` and `poindexter-prefect-worker` are not on the
   restart denylist. Restarting either interrupts pipeline work, and a
@@ -697,29 +979,38 @@ poindexter firefighter rule rm 3              # or: --alert SomeSidecarDown (thi
 ```
 
 `add` **validates before it writes**: an unknown `--action`, a rule with neither
-`--alert` nor `--match`, or a `restart_container` rule missing
-`--param container=…` all fail loud — a rule the brain could never run is a
-silent dead row, so it's rejected up front. Known actions today: `restart_container`,
-`run_auto_remediate`. Optional per-rule circuit-breaker caps: `--max-attempts`,
+`--alert` nor `--match`, a `restart_container` rule missing
+`--param container=…`, or a `restart_host_service` rule whose `--param service=…`
+is missing or not on the host-service allowlist all fail loud — a rule the brain
+could never run is a silent dead row, so it's rejected up front. Known actions
+today: `restart_container`, `restart_host_service`, `run_auto_remediate`.
+Optional per-rule circuit-breaker caps: `--max-attempts`,
 `--window-minutes`, `--verify-after` (each falls back to the global default when
 omitted). The default `--verify-after` depends on who produces the alert: 120 s
 for a probe, 600 s for an alert Alertmanager or Grafana delivered (see
-[sizing the grace](#the-verify--what-counts-as-a-fix)). PyroscopeDown and
-PromtailDown, the two Alertmanager rules on prod, set none and get the 600 s.
+[sizing the grace](#the-verify--what-counts-as-a-fix)). PyroscopeDown,
+PromtailDown and PoindexterOllamaDown, the Alertmanager rules on prod, set none
+and get the 600 s.
 
 **Only wire an action to an alert it can actually fix.** `restart_container`
 targets **containers** — confirm the surface is one (`docker ps`) before pointing
-a rule at it. Several _noisy_ surfaces are **host-native, not containers**, so a
+a rule at it. Some surfaces are **host systemd units, not containers**, so a
 `docker restart` can't touch them and the rule would act uselessly, then page:
 
-- **Ollama** (`Ollama Unresponsive`) runs on the host
-  (`host.docker.internal:11434`), not in a container.
-- The **MCP HTTP server** (`mcp_http_server_unreachable`) is a host Scheduled
-  Task — it already has the `mcp-http` host-recover path (see the Recovery Agent
-  below).
-- **image-gen / wan** inference servers are host-native too.
+- **Ollama** runs as `ollama-primary.service` (:11434) and
+  `ollama-vision.service` (:11435). For `PoindexterOllamaDown`, use
+  `restart_host_service` with `service=ollama` (see
+  [Host services](#host-services--restart_host_service)), which restarts the
+  primary. `OllamaNoModelsLoaded` is Ollama up with an empty library, which a
+  restart doesn't fix.
+- The **MCP HTTP server** is `poindexter-mcp-http.service`. It has its own
+  confirm-then-recover path (`mcp_http_probe` → the agent's `mcp-http`, see the
+  Recovery Agent below), and `restart_host_service` doesn't offer it.
 
-Route those through a probe + host Recovery Agent action, not a firefighter rule.
+**image-gen** and **wan** were host processes on the Windows host and are
+containers on Linux (`poindexter-image-gen-server`, `poindexter-wan-server`),
+but they hold GPU renders for minutes at a time, so no rule restarts them; the
+container health watch marks its alerts rules-only for the same reason.
 And note `run_auto_remediate` already runs unconditionally every brain cycle, so a
 rule for it only adds an _on-demand_ re-run between cycles.
 
@@ -739,6 +1030,14 @@ Until step 3 the firefighter is live but inert (enabled, no rules). The
 **Self-Healing / Remediation** row on the System Health dashboard shows silent
 auto-recoveries, still-firing/paged counts, actions-by-type, and the latest
 actions once rules begin matching.
+
+The same order holds for a rule on a **new action** (`restart_host_service`
+arrived 2026-09-28), and it has two halves to wait for. The brain image must
+have the executor: until then the rule is an unknown action, and every firing
+pages with `Not auto-remediated (restart_host_service: action skipped: unknown
+action: restart_host_service)`. The `poindexter` CLI must run code that knows
+the action too, since `add` validates against `_KNOWN_ACTIONS`. On the operator
+box the CLI runs the main checkout, not the deploy clone.
 
 ## The detector / actor split
 
@@ -794,11 +1093,11 @@ On Linux the agent runs as `poindexter-recovery-agent.service`
 watchdog, so `recovery-agent-watchdog.ps1` has no Linux counterpart) and the
 action registry switches to `_LINUX_SERVICES`, whose surfaces are systemd units:
 
-| Service           | Kind      | Action                                                  |
-| ----------------- | --------- | ------------------------------------------------------- |
-| `ollama`          | `systemd` | `sudo -n systemctl restart ollama-primary.service`      |
-| `mcp-http`        | `systemd` | `sudo -n systemctl restart poindexter-mcp-http.service` |
-| `compose-reapply` | `compose` | `start-stack.sh up -d --no-build` (unchanged)           |
+| Service           | Kind      | Action                                                  | Called by                                                                                                           |
+| ----------------- | --------- | ------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------- |
+| `ollama`          | `systemd` | `sudo -n systemctl restart ollama-primary.service`      | the `ollama_models` / `ollama_embedding` probes (`recover_via_agent`), and the firefighter's `restart_host_service` |
+| `mcp-http`        | `systemd` | `sudo -n systemctl restart poindexter-mcp-http.service` | `mcp_http_probe`                                                                                                    |
+| `compose-reapply` | `compose` | `start-stack.sh up -d --no-build` (unchanged)           | `compose_drift_probe`                                                                                               |
 
 Install (deploy clone on `origin/main`):
 
@@ -922,9 +1221,45 @@ twice in one night, cancelling an in-flight media render):
   missing, the call raised, or the service has no container mapping.
 
 Related knob: `brain_docker_restart_timeout_seconds` (default 90) bounds the
-`docker restart` subprocess. The old hardcoded 30 s was shorter than the
-worker's graceful stop (~30-45 s), so every worker heal paged a misleading
-"Restart failed: timed out" while dockerd completed the restart fine.
+`docker restart` subprocess on every path that goes through the brain's
+shared restart implementation, `docker_utils.restart_container`
+(`poindexter/brain/docker_utils.py`):
+
+- `restart_service`, this monitor's heal;
+- `docker_restart_container`, the firefighter's `restart_container` action
+  and console restart requests (see [The action registry](#the-action-registry));
+- the `health_probes` `REMEDIATIONS` self-heal (`worker_error_rate`,
+  `stuck_tasks` and `public_site` restart the worker; `grafana_datasources`
+  restarts Grafana).
+
+`docker restart` waits out the container's `stop_grace_period` before it
+kills and starts it, and the worker's is 75 s, so the timeout must exceed the
+longest grace of anything these paths restart. The old hardcoded 30 s here
+was shorter than the worker's graceful stop (~30-45 s), so every worker heal
+paged a misleading "Restart failed: timed out" while dockerd completed the
+restart fine (2026-08-15). The knob fixed `restart_service` only: until the
+shared helper (2026-09-28) the firefighter and console path still waited a
+hardcoded 30 s and the self-heal 60 s, both under the worker's grace. A
+restart that does outlive the timeout still fails, and says so: "did not
+return within Ns … dockerd may still complete it".
+
+The helper runs the `docker inspect` pre-check for all three. Only docker's
+own "no such container" counts as the compose recreate window:
+`restart_service` and the self-heal then skip quietly (the self-heal's
+cooldown, stamped before the attempt, still stands, which keeps its next
+attempt off the freshly recreated container), and the firefighter gets
+`(False, "container … not found (likely mid-recreate)")`. A docker daemon the
+brain cannot reach fails the inspect too. `restart_service` used to skip that
+as "mid-recreate"; now it pages as a failed restart.
+
+Not on the helper yet: seven probe-owned restarts with their own timeouts —
+`migration_drift_probe` (the worker, hardcoded 30 s), `backup_watcher`,
+`auto_embed_watch`, `offsite_backup_watch` and `docker_port_forward_probe`
+(30 s), `postiz_queue_watch` and `ram_recycle_common` (60 s). All but
+`migration_drift_probe` restart sidecars on docker's default 10 s grace. The
+ratchet in `tests/unit/brain/test_docker_utils_restart.py` fails if a brain
+module adds its own `docker restart`, or if one of these seven moves onto the
+helper without leaving the list.
 
 ## Liveness probes
 
@@ -952,6 +1287,154 @@ in-container Docker `HEALTHCHECK` is impossible. Their liveness is an **external
 Prometheus rule instead (`up{job="..."} == 0` in
 `infrastructure/prometheus/alerts/observability-sidecars.yml`).
 
+## Probe schedules survive a restart
+
+`health_probes.py`, `business_probes.py` and `post_performance_probe.py` run
+each probe on its own interval: `PROBE_SCHEDULES` for the health probes, and
+an `*_interval_minutes` setting for each of the others. Every run's time is
+written to `brain_knowledge`, and a new brain process reads those rows back
+on its first cycle (`poindexter/brain/probe_schedule.py`). A restart no
+longer makes every probe due at once.
+
+It used to. The last-run times lived only in memory, and the brain restarted
+111 times in the 30 days to 2026-09-25. 111 of `post_performance`'s 120 pages
+and all 31 of `webhook_freshness`'s alerts came within 15 minutes of a
+restart. Their 24-hour intervals had not elapsed; the new process had no
+record of the old one's runs.
+
+| Column      | Value                        |
+| ----------- | ---------------------------- |
+| `entity`    | `probe.<name>`               |
+| `attribute` | `last_run_at`                |
+| `value`     | ISO-8601 UTC time of the run |
+| `source`    | `probe_schedule`             |
+
+The rows sit beside each probe's `health_status` row. Keep the `probe.`
+prefix: the knowledge topic source (`services/topic_sources/knowledge.py`)
+skips `probe.` entities when it mines `brain_knowledge` for blog topics.
+
+When did each probe last run?
+
+```sql
+SELECT entity, value FROM brain_knowledge
+ WHERE attribute = 'last_run_at' AND source = 'probe_schedule'
+ ORDER BY value DESC;
+```
+
+To make a probe run on the next cycle, delete its row, then restart the brain.
+The running process keeps its own copy of the time until it restarts.
+
+```sql
+DELETE FROM brain_knowledge
+ WHERE entity = 'probe.post_performance' AND attribute = 'last_run_at';
+```
+
+Every failure falls back to running the probe, because an extra run can be
+recovered from and a probe that never runs is silent:
+
+- The table is read once per process. If that read fails, it is retried each
+  cycle, and until it succeeds probes run as if they had never run.
+- A failed write logs a warning. This process's schedule is unaffected; only
+  a restart before that probe's next run would run it early.
+- A value that doesn't parse is ignored. One dated in the future counts as
+  now, so it can delay a probe by one interval but never disable it.
+
+## Failure counts and self-heal cooldowns survive a restart
+
+`health_probes.run_health_probes` sends a probe's failure notice on its third
+failure in a row (`ALERT_AFTER_FAILURES`) and runs a probe's self-heal at most
+once every 15 minutes (`REMEDIATION_COOLDOWN`). Each count and each self-heal's
+start time is written to `brain_knowledge`, and a new brain process reads them
+back on its first cycle (`poindexter/brain/probe_failure_state.py`). Three
+failures in a row now means three runs in a row, whether or not the brain
+restarted between them.
+
+Both used to live only in memory. Over the 30 days to 2026-09-28 (Loki,
+`container="poindexter-brain-daemon"`) the brain restarted 91 times, and 50
+failure streaks crossed a restart and started again from one. Leaving out
+`publish_rate`, whose notices Prometheus owns:
+
+- 8 of the 19 failure notices announced a streak a second time
+  (`pipeline_throughput` 5, `cadence_slo` 2, `approval_queue` 1).
+- 4 streaks of three or more failures were never announced: `traffic_anomaly`
+  (10 failed runs in four hours, each the first run after one of nine
+  restarts), `quality_trend` twice, and `worker_error_rate`.
+- 3 announced streaks ended with no recovery notice, because the process that
+  saw the probe pass had not announced the streak itself.
+
+Most of that window predates the schedule fix above, when a restart also ran
+every probe at once, so streaks built faster than they do now. The
+`worker_error_rate` streak was three runs in six minutes during a deploy. With
+schedules persisted, the same three failures take at least ten minutes.
+
+After a restart, a self-heal could also run again sooner than 15 minutes after
+the previous one.
+
+| Column      | Consecutive failures         | Last self-heal                          |
+| ----------- | ---------------------------- | --------------------------------------- |
+| `entity`    | `probe.<name>`               | `probe.<name>`                          |
+| `attribute` | `consecutive_failures`       | `last_remediation_at`                   |
+| `value`     | the count, `0` while passing | ISO-8601 UTC time the self-heal started |
+| `source`    | `probe_failure_state`        | `probe_failure_state`                   |
+
+Which probes are failing, and for how many runs?
+
+```sql
+SELECT entity, value::int AS consecutive_failures, updated_at
+  FROM brain_knowledge
+ WHERE source = 'probe_failure_state' AND attribute = 'consecutive_failures'
+   AND value <> '0'
+ ORDER BY value::int DESC;
+```
+
+To make a probe's next failure start a new streak, delete its
+`consecutive_failures` row, then restart the brain. Deleting its
+`last_remediation_at` row the same way lets a self-heal run before its
+cooldown ends. The running process keeps its own copy until it restarts, and
+writes the count back the next time it changes. This deletes both rows for one
+probe:
+
+```sql
+DELETE FROM brain_knowledge
+ WHERE entity = 'probe.worker_error_rate' AND source = 'probe_failure_state';
+```
+
+How the state is kept:
+
+- A count is written only when it changes: on each failure, and on the pass
+  that ends a streak. A passing probe writes nothing per run. A probe with no
+  row yet writes one `0` the first time it passes.
+- The count is per run, not per hour. A probe that failed three times before a
+  brain outage and fails again on its first run after continues at four: it
+  does not page a second time, and it sends a recovery notice when it passes.
+- A self-heal's time is written when it starts, before the container restart
+  or the Recovery Agent call. An attempt that never finishes still counts
+  toward the cooldown, whether the cycle watchdog cancelled the cycle
+  (`brain_cycle_timeout_seconds`, 240 s) or the brain restarted. The cooldown
+  now runs from the start of one attempt to the start of the next. That is
+  shorter than before by at most one attempt's length: a `docker restart` is
+  capped at `brain_docker_restart_timeout_seconds` (90 s), after a `docker
+inspect` capped at 10 s.
+- A self-heal runs only for a probe in `health_probes.PROBES`, so a count left
+  behind by a removed probe can't restart anything.
+  `tests/unit/brain/test_probe_failure_state.py` also checks that every
+  `REMEDIATIONS` entry names a probe in `PROBES`.
+
+A database failure never stops a probe from running, paging or self-healing.
+It only costs the restart protection:
+
+- The table is read once per process. If that read fails, it is retried each
+  cycle. Until it succeeds, counts start from zero and no cooldown is known,
+  which was the behaviour before. When the read does succeed, a count this
+  process has already recorded wins over the row and is written back.
+- A failed count write logs a warning and is retried with the probe's next
+  result. A stale count matters: after a restart it could self-heal a service
+  that had recovered, or carry a new failure past the notice.
+- A failed self-heal time write logs a warning. It matters only if the brain
+  restarts before that cooldown ends.
+- A row that doesn't parse is ignored. A self-heal time in the future counts
+  as now.
+
 ## Container health watch — unhealthy is not exited
 
 Docker's restart policy acts when a container's main process **exits**. A
@@ -971,8 +1454,8 @@ quick as the container's own healthcheck. A wedge that leaves `/health`
 answering is caught late or not at all.
 
 `poindexter/brain/container_health_watch.py` detects that state. Every cycle it
-reads each `poindexter-*` container's health, reusing the restart-loop probe's
-single `docker inspect`:
+reads each running `poindexter-*` container's health from the summary that the
+restart-loop probe's `inspect_stack_containers()` builds:
 
 | Container state                                                                                                           | What the probe does                                                                                                                                                                  |
 | ------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
@@ -981,6 +1464,17 @@ single `docker inspect`:
 | `starting` (start period, e.g. just restarted)                                                                            | Nothing. The episode stays open.                                                                                                                                                     |
 | `healthy` after an episode                                                                                                | Writes a resolved row that says whether the container was restarted in between (its `StartedAt` moved).                                                                              |
 | no healthcheck                                                                                                            | Ignored.                                                                                                                                                                             |
+| stopped (`exited`, `created`, ...), whatever its last health status                                                       | Ignored. Docker keeps a stopped container's last status, and the parked voice containers have read `unhealthy` since July. Exits belong to the restart-loop probe.                   |
+
+**Blind until 2026-09-28 (Glad-Labs/poindexter#1092).** The probe read raw
+`docker inspect` fields (`State.Health.Status`, `FailingStreak`), but in
+production it received the summary dicts from `inspect_stack_containers()`. So
+every container looked as if it had no healthcheck. On that day it could read 0
+of the 45 health statuses there were, `alert_events` had never held a
+`container_unhealthy` row, and none of the rules below had ever run. Its tests
+passed because they gave the probe raw-shaped dicts directly. A seam test now
+drives the real docker parsing. The absence of `container_unhealthy` rows before
+that date tells you nothing.
 
 **The probe restarts nothing; a firefighter rule does.** Some containers are
 safe to bounce, such as a stateless sidecar. Others are not: a GPU renderer
@@ -1200,7 +1694,14 @@ is restarted by the same death-watch (`_alert_dispatch_died`) if it ever exits.
 Its cadence + hang-dump config are read **once at startup** — re-reading them on
 the one loop that must survive a wedged DB would re-introduce a DB dependency on
 the liveness path. The end-of-cycle write still happens too, carrying the full
-probe stats (`kind="cycle"` vs the loop's `kind="liveness"`).
+probe stats (`kind="cycle"` vs the loop's `kind="liveness"`). Its
+`probes_failed` is the number of `"issue"` entries in the same row's
+`probe_status`, tallied after the last probe has run; the "Cycle complete"
+`brain_decisions` row and the `=== Cycle end: … N probes (M failed) ===` log
+line use the same tally. (Before 2026-09-28 the tally ran straight after
+`run_health_probes`, so a failing gated probe was missing from all three
+counts.) The file heartbeat carries `ts` / `iso` / `pid` only; its readers ask
+whether the daemon is alive, not how the cycle went.
 
 ### Diagnosing a total freeze — faulthandler + py-spy
 
@@ -1387,7 +1888,7 @@ full incident write-up.
 | Setting                                                       | Default                                    | Meaning                                                                                                                                                                                           |
 | ------------------------------------------------------------- | ------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `brain_restart_consecutive_failures`                          | `2`                                        | Consecutive hard-down monitor cycles before `monitor_services` auto-restarts a local service (degraded never restarts).                                                                           |
-| `brain_docker_restart_timeout_seconds`                        | `90`                                       | Subprocess timeout for the brain's `docker restart` heal — must exceed the worker's graceful stop+start (~30-45 s).                                                                               |
+| `brain_docker_restart_timeout_seconds`                        | `90`                                       | Timeout for every `docker restart` via `docker_utils.restart_container` (monitor, firefighter, console, self-heal). Must exceed the longest `stop_grace_period` it restarts (worker: 75 s).       |
 | `compose_drift_host_recover_enabled`                          | `true`                                     | Auto-heal compose drift via the host agent.                                                                                                                                                       |
 | `compose_drift_host_recover_cap_per_window`                   | `3`                                        | Max reapplies before escalating to a page.                                                                                                                                                        |
 | `compose_drift_host_recover_window_minutes`                   | `60`                                       | The rolling window for the cap.                                                                                                                                                                   |

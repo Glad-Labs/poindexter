@@ -3,45 +3,44 @@ Unified Image Service
 
 Consolidates all image processing functionality:
 - Featured image sourcing (Pexels API - free, unlimited)
-- Image generation (switchable models: image-gen, image-gen Lightning, Flux)
-- Image optimization and attribution
+- Image generation, rendered by the image-gen HTTP server
 - Gallery image sourcing
-- Metadata generation
+- Metadata generation and photographer attribution
 
 Architecture:
-- All operations are async (httpx for Pexels, GPU for generation)
-- Model registry pattern — switch models like LLM model_router
-- Lazy loading — models only loaded on first generation request
-- Proper error handling and fallback chains
+- All operations are async (httpx for Pexels and for the image-gen server)
+- Generation POSTs to the image-gen HTTP server (``scripts/image-gen-server.py``,
+  its own CUDA container) under ``gpu.lock("image_gen")``. The server picks the
+  model from ``app_settings.image_generation_model``, lazy-loads it on the
+  first request and unloads it when idle. This module loads no model and
+  imports no torch or diffusers.
+- A failed render returns an ``ImageGenOutcome`` naming the reason (the
+  server's own diagnosis, where it gave one) instead of a bare ``False``
 - Automatic photographer attribution from Pexels
 
-Supported Models: defined canonically in ``services.image_providers._image_models``
-(``ImageModel`` / ``IMAGE_MODEL_REGISTRY``), imported + re-exported here. The
-live default is ``z_image_turbo`` (HTTP image-gen server); sdxl_base /
-sdxl_lightning / flux_schnell describe the retired local-diffusers path.
+Model names: defined canonically in ``services.image_providers._image_models``
+(``ImageModel`` / ``IMAGE_MODEL_REGISTRY``), imported + re-exported here.
 
-Cost: $0/month for all options (local GPU or CPU fallback)
+Cost: $0/month (Pexels free tier; generation on the local GPU)
 """
 
 import asyncio
-import importlib
-import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING, Any
+from typing import Any
+
+import httpx
 
 from poindexter.services import live_activity
 from poindexter.services.image_providers._image_models import (
     IMAGE_MODEL_REGISTRY,
     ImageModel,
     ImageModelConfig,  # noqa: F401 — re-exported for back-compat (callers/tests import from here)
-    get_default_image_model,
+    get_default_image_model,  # noqa: F401 — re-exported for back-compat (callers/tests import from here)
 )
 from poindexter.services.logger_config import get_logger
 from poindexter.services.site_config import SiteConfig
-
-if TYPE_CHECKING:
-    import httpx
+from poindexter.utils.exception_format import describe_exception
 
 # SiteConfig DI (#272 Phase-2e): the module-level ``site_config`` global +
 # ``set_site_config`` setter were removed. Injection is mandatory —
@@ -62,11 +61,6 @@ def set_http_client(client: "httpx.AsyncClient | None") -> None:
     """Wire the lifespan-bound shared httpx.AsyncClient."""
     global http_client
     http_client = client
-
-# Module-level logger (unified across the codebase). Used once at import
-# time below for the diffusers-missing warning — the rest of the file
-# uses `logger` from get_logger().
-_import_logger = get_logger(__name__)
 
 
 def _write_image_bytes(path: str, content: bytes) -> None:
@@ -111,39 +105,6 @@ def _server_error_detail(resp: Any) -> str:
         return "unreadable response body"
 
 
-try:
-    import httpx
-
-    HTTPX_AVAILABLE = True
-except ImportError:
-    HTTPX_AVAILABLE = False
-
-try:
-    import torch
-
-    TORCH_AVAILABLE = True
-except ImportError:
-    TORCH_AVAILABLE = False
-
-# Diffusers pipelines — imported lazily per model type
-DIFFUSERS_AVAILABLE = False
-try:
-    from diffusers import StableDiffusionXLPipeline
-
-    DIFFUSERS_AVAILABLE = True
-except (ImportError, RuntimeError) as e:
-    StableDiffusionXLPipeline = None  # type: ignore[misc, assignment]
-    _import_logger.warning("Diffusers library not available: %s", e)
-
-# Optional optimization packages. find_spec instead of try/import —
-# lets us probe availability without holding a reference to the module
-# we never call (ruff F401). E402 suppressed because this deliberately
-# lives below the try/except ImportError block that provisions the
-# diffusers fallback.
-from importlib.util import find_spec as _find_spec  # noqa: E402
-
-XFORMERS_AVAILABLE = _find_spec("xformers") is not None
-
 logger = get_logger(__name__)
 
 
@@ -185,10 +146,17 @@ class ImageGenOutcome:
     ``detail`` is the human string to surface (already truncated). Tokens:
 
     * ``gpu_busy`` — admission refused, or the lock wait timed out.
-    * ``server_error`` — image-gen answered non-2xx (OOM lives here).
-    * ``bad_response`` — 2xx with an unusable body (no filename, fetch failed).
-    * ``unavailable`` — no image-gen server AND no local diffusers fallback.
-    * ``render_failed`` — the local diffusers path raised.
+    * ``server_error`` — image-gen answered non-200 (OOM lives here), or
+      could not be reached at all (connection refused, timeout).
+    * ``bad_response`` — 200 with an unusable body: unparseable JSON, no
+      filename, an unexpected content type, or the rendered image could not
+      be fetched.
+    * ``write_failed`` — the server rendered the image but the worker could
+      not write it to ``output_path``.
+
+    The image-gen server is the only render path, so every failure is one of
+    these. The worker's in-process diffusers fallback was removed in 2026-09,
+    and with it the ``unavailable`` and ``render_failed`` tokens it produced.
     """
 
     ok: bool
@@ -197,9 +165,8 @@ class ImageGenOutcome:
 
     # Deliberately NOT given a __bool__. Making a failed outcome falsy reads
     # nicely at a call site (`if outcome:`) and is a trap everywhere else — it
-    # silently breaks `found_error or fallback`, which is exactly how the
-    # image-gen diagnosis is carried across the diffusers fallback below.
-    # Callers test ``.ok``.
+    # silently breaks `outcome or fallback`, discarding the diagnosis a failed
+    # outcome carries. Callers test ``.ok``.
 
     @property
     def message(self) -> str:
@@ -308,258 +275,11 @@ class ImageService:
         ).rstrip("/")
         self.pexels_headers: dict[str, str] = {"Authorization": self.pexels_api_key} if self.pexels_api_key else {}
 
-        # Image generation state (lazy-loaded on first generate_image call)
-        self._gen_pipe = None  # Active generation pipeline
-        self._active_model: ImageModel | None = None  # Currently loaded model
-        self.gen_available = False  # Kept for backward compat (True when any model loaded)
-        self.gen_initialized = False  # Track if we've attempted initialization
-        self.use_device = "cpu"  # Updated during model initialization
-        # NOTE: Models are lazily initialized only when generate_image() is called.
-        # This avoids loading huge models if only Pexels search is needed.
+        # No image-generation state lives here: the image-gen HTTP server owns
+        # the model (see _generate_image_impl), so there is nothing to lazily
+        # load, track or unload in the worker.
 
         self.search_cache: dict[str, list[FeaturedImageMetadata]] = {}
-
-    def _initialize_model(self, model: ImageModel | None = None) -> None:
-        """
-        Initialize or switch the active image generation model.
-
-        Supports lazy loading, hot-swapping between models, and automatic
-        cleanup of previously loaded models to free VRAM.
-
-        Args:
-            model: Which model to load. Defaults to get_default_image_model().
-        """
-        if model is None:
-            model = get_default_image_model(site_config=self._site_config)
-
-        # Already loaded — nothing to do
-        if self._active_model == model and self._gen_pipe is not None:
-            logger.debug("Model %s already loaded, skipping init", model.value)
-            return
-
-        # Check prerequisites
-        if not DIFFUSERS_AVAILABLE:
-            logger.warning("Diffusers library not installed - image generation will be unavailable")
-            self.gen_available = False
-            return
-
-        if not TORCH_AVAILABLE:
-            logger.warning("PyTorch not installed - image generation will be unavailable")
-            self.gen_available = False
-            return
-
-        # Unload any previously loaded model first
-        if self._gen_pipe is not None:
-            logger.info(
-                "Switching model: %s -> %s",
-                self._active_model.value if self._active_model else 'none',
-                model.value,
-            )
-            self._unload_model()
-
-        config = IMAGE_MODEL_REGISTRY[model]
-
-        try:
-            # Determine device: CUDA (if compatible) or CPU
-            use_device = "cpu"
-            torch_dtype = torch.float32
-
-            if torch.cuda.is_available():
-                try:
-                    capability = torch.cuda.get_device_capability(0)
-                    device_name = torch.cuda.get_device_name(0)
-                    current_cap = capability[0] * 10 + capability[1]
-                    supported_caps = [
-                        50,
-                        60,
-                        61,
-                        70,
-                        75,
-                        80,
-                        86,
-                        90,
-                        120,
-                    ]
-
-                    logger.info(
-                        "GPU: %s, Capability: sm_%s%s",
-                        device_name, capability[0], capability[1],
-                    )
-
-                    if current_cap in supported_caps:
-                        use_device = "cuda"
-                        gpu_memory = torch.cuda.get_device_properties(0).total_memory / (1024**3)
-                        logger.info("GPU Memory: %.1fGB - Using CUDA acceleration", gpu_memory)
-                    else:
-                        logger.warning(
-                            "GPU capability sm_%s%s not officially supported. "
-                            "Falling back to CPU mode.",
-                            capability[0], capability[1],
-                        )
-                except Exception as e:
-                    logger.warning(
-                        "Could not verify GPU capability: %s. Using CPU mode.", e, exc_info=True
-                    )
-            else:
-                logger.warning("CUDA not available - using CPU mode (slower)")
-
-            # Determine torch dtype from config
-            if use_device == "cpu":
-                torch_dtype = torch.float32
-                logger.info("CPU mode: using fp32 (full precision)")
-            elif config.torch_dtype_str == "bfloat16":
-                torch_dtype = torch.bfloat16
-                logger.info("Using bfloat16 precision")
-            else:
-                torch_dtype = torch.float16
-                logger.info("Using fp16 (half precision) for memory efficiency")
-
-            # Dynamically import the pipeline class
-            pipeline_cls = self._import_pipeline_class(config.pipeline_class)
-
-            # Load model
-            logger.info("Loading %s (%s) on %s...", config.display_name, config.model_id, use_device)
-            load_kwargs = {
-                "torch_dtype": torch_dtype,
-                "use_safetensors": True,
-            }
-            # Only pass variant for fp16 models (not bfloat16 or fp32)
-            if torch_dtype == torch.float16:
-                load_kwargs["variant"] = "fp16"
-
-            pipe = pipeline_cls.from_pretrained(config.model_id, **load_kwargs).to(use_device)
-
-            # Apply LoRA weights if configured (e.g. Stable Diffusion XL Lightning)
-            if config.lora_repo:
-                logger.info("Loading LoRA weights from %s...", config.lora_repo)
-                pipe.load_lora_weights(config.lora_repo, weight_name=config.lora_weight_name)
-                pipe.fuse_lora()
-                logger.info("LoRA weights fused successfully")
-
-            # Override scheduler if configured (e.g. EulerDiscreteScheduler for Lightning)
-            if config.scheduler_override:
-                logger.info("Applying scheduler override: %s", config.scheduler_override)
-                from diffusers import EulerDiscreteScheduler
-
-                sched_kwargs = config.scheduler_kwargs or {}
-                pipe.scheduler = EulerDiscreteScheduler.from_config(
-                    pipe.scheduler.config, **sched_kwargs
-                )
-
-            # Apply performance optimizations
-            self._apply_model_optimizations(pipe, use_device)
-
-            # Store state
-            self._gen_pipe = pipe
-            self._active_model = model
-            self.use_device = use_device
-            self.gen_available = True
-
-            logger.info("%s loaded successfully", config.display_name)
-            logger.info("   Device: %s", use_device.upper())
-            logger.info(
-                "   Default steps: %s, guidance: %s",
-                config.default_steps, config.default_guidance_scale,
-            )
-            logger.info(
-                "   Optimizations: %s",
-                'ENABLED (xformers)' if XFORMERS_AVAILABLE else 'BASIC (no xformers)',
-            )
-
-        except Exception as e:
-            logger.error("Failed to load %s: %s", config.display_name, e, exc_info=True)
-            self.gen_available = False
-
-    def _initialize_image_gen(self) -> None:
-        """Backward-compatible alias for _initialize_model()."""
-        self._initialize_model()
-
-    def _unload_model(self) -> None:
-        """Unload the current model and free VRAM/RAM."""
-        if self._gen_pipe is not None:
-            model_name = self._active_model.value if self._active_model else "unknown"
-            logger.info("Unloading model: %s", model_name)
-            del self._gen_pipe
-
-        self._gen_pipe = None
-        self._active_model = None
-        self.gen_available = False
-
-        if TORCH_AVAILABLE and torch.cuda.is_available():
-            torch.cuda.empty_cache()
-            logger.debug("CUDA cache cleared")
-
-    @staticmethod
-    def _import_pipeline_class(dotted_path: str):
-        """
-        Dynamically import a pipeline class from a dotted path.
-
-        Args:
-            dotted_path: e.g. "diffusers.StableDiffusionXLPipeline"
-
-        Returns:
-            The imported class.
-        """
-        parts = dotted_path.rsplit(".", 1)
-        if len(parts) != 2:
-            raise ImportError(f"Invalid pipeline class path: {dotted_path}")
-        module_path, class_name = parts
-        module = importlib.import_module(module_path)
-        return getattr(module, class_name)
-
-    def _apply_model_optimizations(self, pipe, device: str) -> None:
-        """
-        Apply performance optimizations to image-gen pipeline.
-
-        Optimizations:
-        - Memory-efficient attention (xformers if available)
-        - Flash Attention v2
-        - Model CPU offloading for 16GB GPU
-        - Reduced precision where safe
-
-        These work on both CPU and GPU and will benefit future GPU usage.
-        """
-        try:
-            # 1. Enable attention slicing for memory efficiency
-            pipe.enable_attention_slicing()
-            logger.info("   Attention slicing enabled")
-
-            # 2. Use xformers memory efficient attention if available
-            if XFORMERS_AVAILABLE:
-                try:
-                    pipe.enable_xformers_memory_efficient_attention()
-                    logger.info("   xformers memory-efficient attention enabled (2-4x faster)")
-                except Exception as e:
-                    logger.warning("   Could not enable xformers: %s", e, exc_info=True)
-
-            # 3. Enable Flash Attention v2 if available (PyTorch 2.0+)
-            try:
-                if hasattr(pipe.unet, "enable_flash_attn"):
-                    pipe.unet.enable_flash_attn(use_flash_attention_v2=True)
-                    logger.info("   Flash Attention v2 enabled (30-50% faster)")
-            except Exception as e:
-                logger.debug("   Flash Attention v2 not available: %s", e)
-
-            # 4. Enable sequential CPU offloading for GPU mode (frees VRAM between steps)
-            if device == "cuda":
-                try:
-                    pipe.enable_sequential_cpu_offload()
-                    logger.info("   Sequential CPU offloading enabled (GPU memory saver)")
-                except Exception as e:
-                    logger.debug("   Sequential CPU offload not available: %s", e)
-
-            # 5. Enable model CPU offload for memory-constrained GPUs
-            if device == "cuda":
-                try:
-                    gpu_mem = torch.cuda.get_device_properties(0).total_memory / (1024**3)
-                    if gpu_mem < 20:
-                        pipe.enable_model_cpu_offload()
-                        logger.info("   Model CPU offload enabled (constrained GPU memory)")
-                except Exception as e:
-                    logger.debug("   Model CPU offload not available: %s", e)
-
-        except Exception as e:
-            logger.warning("Error applying optimizations: %s", e, exc_info=True)
 
     # =========================================================================
     # DB-FIRST KEY LOADING
@@ -892,7 +612,7 @@ class ImageService:
             return []
 
     # =========================================================================
-    # IMAGE GENERATION (Stable Diffusion XL - Local GPU)
+    # IMAGE GENERATION (image-gen HTTP server)
     # =========================================================================
 
     async def generate_image(
@@ -1033,29 +753,47 @@ class ImageService:
         model: ImageModel | None = None,
     ) -> ImageGenOutcome:
         """
-        Generate an image using the configured (or specified) model.
+        Render one image on the image-gen HTTP server and write it to ``output_path``.
 
         Caller holds ``gpu.lock("image_gen")`` — see
         :meth:`generate_image_result`. This method does the rendering only.
+
+        The server (``scripts/image-gen-server.py``, a GPU-resident container
+        on the shared compose network) is the only render path. The worker
+        image installs no diffusers, so the in-process fallback that used to
+        follow a failed request here could never run. A failure is therefore
+        the server's failure, and the outcome carries the server's own
+        diagnosis.
 
         Args:
             prompt: Image generation prompt
             output_path: Local path to save generated image
             negative_prompt: Negative prompt for quality improvement
-            num_inference_steps: Override inference steps (defaults to model config)
-            guidance_scale: Override guidance scale (defaults to model config)
-            task_id: Optional task ID for progress tracking via WebSocket
-            model: Which model to use (defaults to IMAGE_MODEL env or sdxl_lightning)
+            num_inference_steps: Override inference steps. Left out of the
+                request when None, so the server's per-model registry decides.
+            guidance_scale: Override guidance scale. Left out when None, as above.
+            task_id: Sent to the server, which stamps it on its
+                ``image_ocr_gate_result`` audit row — the same field the
+                pipeline's own render paths send.
+            model: Accepted for backward compatibility and ignored, with a
+                warning when set. The server renders the model named by
+                ``app_settings.image_generation_model``; a request cannot
+                choose another.
 
         Returns:
             An :class:`ImageGenOutcome` — ``ok`` plus, on failure, the reason
             token and the underlying detail (the image-gen server's own error
             body, where it gave one).
         """
-        # Strategy 1: Try the image-gen server (GPU-resident container on the
-        # shared compose network — addressed by its service DNS name so the
-        # request never traverses the flaky host-published-port proxy).
+        if model is not None:
+            logger.warning(
+                "ImageService: model=%s ignored — the image-gen server renders "
+                "app_settings.image_generation_model and takes no per-request model",
+                getattr(model, "value", model),
+            )
         _sc = self._site_config
+        # Addressed by its compose service DNS name so the request never
+        # traverses the flaky host-published-port proxy.
         image_gen_server_url = _sc.get("image_gen_server_url", "http://image-gen-server:9836")
         from poindexter.services.settings_defaults import default_int
 
@@ -1063,56 +801,75 @@ class ImageService:
             "image_render_timeout_seconds",
             default_int("image_render_timeout_seconds"),
         )
-        # Holds Strategy 1's diagnosis across the Strategy 2 fallback. When
-        # diffusers isn't installed — the norm, since torch left the worker
-        # image — this is the ONLY real explanation available, so reporting a
-        # generic "no backend" instead would discard the OOM we just read.
-        server_error: ImageGenOutcome | None = None
-        try:
-            import httpx
+        # Only forward steps / guidance_scale when the caller set them
+        # explicitly; otherwise let the image-gen server's per-model registry
+        # drive them. The old `or 4` / `or 1.0` fallback forced Stable
+        # Diffusion XL-Turbo's params onto z_image_turbo, which is
+        # guidance-distilled (wants 9 steps / CFG 0) — the mismatch produced
+        # degraded images. Matches replace_inline_images.
+        # #image-zimage-and-variety.
+        _gen_body: dict[str, object] = {
+            "prompt": prompt,
+            "negative_prompt": negative_prompt or "",
+        }
+        if num_inference_steps is not None:
+            _gen_body["steps"] = num_inference_steps
+        if guidance_scale is not None:
+            _gen_body["guidance_scale"] = guidance_scale
+        if task_id:
+            _gen_body["task_id"] = str(task_id)
 
+        try:
             # Always use a fresh client for image-gen calls. The shared
             # http_client pools keep-alive connections, but uvicorn's
             # default 5s keep-alive means the image-gen server closes the
             # connection between infrequent regen calls. The pooled
             # connection then goes stale and the next request gets
-            # "Server disconnected without sending a response" →
-            # silent fallthrough to diffusers (not installed) → 503.
+            # "Server disconnected without sending a response".
             # A per-call client never reuses stale connections.
             async with httpx.AsyncClient(
                 timeout=httpx.Timeout(float(render_timeout), connect=5.0),
             ) as client:
-                # Only forward steps / guidance_scale when the caller set
-                # them explicitly; otherwise let the image-gen server's per-model
-                # registry drive them. The old `or 4` / `or 1.0` fallback
-                # forced Stable Diffusion XL-Turbo's params onto z_image_turbo, which is
-                # guidance-distilled (wants 9 steps / CFG 0) — the mismatch
-                # produced degraded images. Matches replace_inline_images.
-                # #image-zimage-and-variety.
-                _gen_body: dict[str, object] = {
-                    "prompt": prompt,
-                    "negative_prompt": negative_prompt or "",
-                }
-                if num_inference_steps is not None:
-                    _gen_body["steps"] = num_inference_steps
-                if guidance_scale is not None:
-                    _gen_body["guidance_scale"] = guidance_scale
                 resp = await client.post(
                     f"{image_gen_server_url}/generate",
                     json=_gen_body,
                     timeout=render_timeout,
                 )
-                # The sidecar at scripts/image-gen-server.py returns JSON
-                # (image_path + filename + generation_time_ms), NOT raw
-                # bytes. Fetch the actual image via the secondary endpoint
-                # ``GET /images/{filename}`` since the worker container
-                # doesn't share the sidecar's volume mount. Original code
-                # assumed Content-Type: image/* and broke against the JSON
-                # response — see Glad-Labs/poindexter#334.
+                if resp.status_code != 200:
+                    # Carry the server's OWN diagnosis forward. Its 503 body is
+                    # the only place the real cause is stated in words — "CUDA
+                    # out of memory. Tried to allocate 76.00 MiB", "image-gen
+                    # server degraded: <reason>" — and dropping it is what left
+                    # the operator with an unactionable "produced no output".
+                    detail = _server_error_detail(resp)
+                    logger.warning(
+                        "image-gen server returned %s: %s", resp.status_code, detail,
+                    )
+                    return ImageGenOutcome(
+                        False, "server_error",
+                        f"image-gen server returned HTTP {resp.status_code}: {detail}",
+                    )
                 ctype = resp.headers.get("content-type", "")
-                if resp.status_code == 200 and ctype.startswith("application/json"):
-                    body = resp.json()
-                    filename = body.get("filename")
+                if ctype.startswith("application/json"):
+                    # The sidecar at scripts/image-gen-server.py returns JSON
+                    # (image_path + filename + generation_time_ms), NOT raw
+                    # bytes. Fetch the actual image via the secondary endpoint
+                    # ``GET /images/{filename}`` since the worker container
+                    # doesn't share the sidecar's volume mount. Original code
+                    # assumed Content-Type: image/* and broke against the JSON
+                    # response — see Glad-Labs/poindexter#334.
+                    try:
+                        body = resp.json()
+                    except ValueError:
+                        logger.warning(
+                            "image-gen server returned 200 with unparseable JSON: %s",
+                            _server_error_detail(resp),
+                        )
+                        return ImageGenOutcome(
+                            False, "bad_response",
+                            "image-gen server returned 200 with an unparseable JSON body",
+                        )
+                    filename = body.get("filename") if isinstance(body, dict) else None
                     if not filename:
                         logger.warning(
                             "image-gen server response missing filename: %s", body,
@@ -1135,35 +892,26 @@ class ImageService:
                             f"fetching the rendered image returned HTTP "
                             f"{img_resp.status_code}",
                         )
-                    await asyncio.to_thread(
-                        _write_image_bytes, output_path, img_resp.content,
+                    image_bytes = img_resp.content
+                    render_time = f"{body.get('generation_time_ms', '?')}ms"
+                elif ctype.startswith("image/"):
+                    # Legacy path — sidecar streamed image bytes directly.
+                    # Kept for back-compat in case a future sidecar version
+                    # reverts to the pre-JSON response shape.
+                    image_bytes = resp.content
+                    render_time = f"{resp.headers.get('X-Elapsed-Seconds', '?')}s"
+                else:
+                    logger.warning(
+                        "image-gen server returned 200 with content-type %r: %s",
+                        ctype, _server_error_detail(resp),
                     )
-                    logger.info(
-                        "image-gen image generated via host server in %sms: %s",
-                        body.get("generation_time_ms", "?"), output_path,
+                    return ImageGenOutcome(
+                        False, "bad_response",
+                        f"image-gen server returned 200 with content-type "
+                        f"{ctype or 'none'}, expected JSON or an image",
                     )
-                    return ImageGenOutcome(True)
-                # Legacy path — sidecar streamed image bytes directly.
-                # Kept for back-compat in case a future sidecar version
-                # reverts to the pre-JSON response shape.
-                if resp.status_code == 200 and ctype.startswith("image/"):
-                    await asyncio.to_thread(_write_image_bytes, output_path, resp.content)
-                    elapsed = resp.headers.get("X-Elapsed-Seconds", "?")
-                    logger.info("image-gen image generated via host server in %ss: %s", elapsed, output_path)
-                    return ImageGenOutcome(True)
-                logger.warning("image-gen server returned %s: %s", resp.status_code, resp.text[:200])
-                # Carry the server's OWN diagnosis forward. Its 503 body is the
-                # only place the real cause is stated in words — "CUDA out of
-                # memory. Tried to allocate 76.00 MiB", "image-gen server
-                # degraded: <reason>" — and dropping it here is what left the
-                # operator with an unactionable "produced no output".
-                server_error = ImageGenOutcome(
-                    False, "server_error",
-                    f"image-gen server returned HTTP {resp.status_code}: "
-                    f"{_server_error_detail(resp)}",
-                )
         except Exception as e:
-            logger.warning("image-gen host server unavailable (%s), trying local diffusers...", e)
+            logger.warning("image-gen host server unavailable (%s)", describe_exception(e))
             # Exception TYPE only, never str(e). `detail` is destined for an
             # HTTP response body, and an httpx ConnectError embeds the resolved
             # address of the host it failed to reach — the disclosure
@@ -1171,164 +919,34 @@ class ImageService:
             # is the part the operator acts on (ConnectError = container down,
             # ReadTimeout = alive but wedged); the full error is in the log
             # line directly above.
-            server_error = ImageGenOutcome(
+            return ImageGenOutcome(
                 False, "server_error",
                 f"image-gen server unreachable ({type(e).__name__})",
             )
 
-        # Strategy 2: Try local diffusers (if available)
-        # Lazy initialize on first generation request
-        if not self.gen_initialized or (model is not None and model != self._active_model):
-            target = model or get_default_image_model(site_config=self._site_config)
-            logger.info("First generation request detected - initializing %s...", target.value)
-            self._initialize_model(target)
-            self.gen_initialized = True
-
-        if not self.gen_available:
-            logger.warning("Image generation model not available - generation skipped")
-            if server_error is not None:
-                return server_error
-            return ImageGenOutcome(
-                False, "unavailable",
-                "no image-gen server reached and local diffusers is not installed",
-            )
-
-        # Resolve defaults from the active model config
-        if self._active_model is None:
-            logger.warning("Image generation requested before a model was activated - skipping")
-            if server_error is not None:
-                return server_error
-            return ImageGenOutcome(
-                False, "unavailable", "no image model is active",
-            )
-        config = IMAGE_MODEL_REGISTRY[self._active_model]
-        if num_inference_steps is None:
-            num_inference_steps = config.default_steps
-        if guidance_scale is None:
-            guidance_scale = config.default_guidance_scale
-
         try:
-            logger.info("Generating image for prompt: '%s'", prompt)
-            logger.info(
-                "   Model: %s, steps=%s, guidance=%s, device=%s",
-                config.display_name, num_inference_steps, guidance_scale, self.use_device.upper(),
+            await asyncio.to_thread(_write_image_bytes, output_path, image_bytes)
+        except OSError as e:
+            # The render succeeded, so this is not the server's failure:
+            # reporting it as one would send the operator to a healthy
+            # container. Type only in `detail`, for the same reason as above —
+            # the message carries the local path.
+            logger.error(
+                "image-gen rendered the image but writing %s failed: %s",
+                output_path, describe_exception(e),
             )
-
-            # Run generation in thread pool to avoid blocking
-            loop = asyncio.get_running_loop()
-            await loop.run_in_executor(
-                None,
-                self._generate_image_sync,
-                prompt,
-                output_path,
-                negative_prompt,
-                num_inference_steps,
-                guidance_scale,
-                task_id,
-            )
-
-            logger.info("Image saved to %s", output_path)
-
-            # Mark progress as complete if tracking
-            if task_id:
-                from poindexter.services.progress_service import get_progress_service
-
-                progress_service = get_progress_service()
-                progress_service.mark_complete(task_id, "Image generation complete")
-
-            return ImageGenOutcome(True)
-
-        except Exception as e:
-            logger.error("Error generating image: %s", e, exc_info=True)
-
-            # Mark progress as failed if tracking
-            if task_id:
-                from poindexter.services.progress_service import get_progress_service
-
-                progress_service = get_progress_service()
-                progress_service.mark_failed(task_id, str(e))
-
             return ImageGenOutcome(
-                False, "render_failed", f"{type(e).__name__}: {e}",
+                False, "write_failed",
+                f"the image rendered but could not be written ({type(e).__name__})",
             )
-
-    def _generate_image_sync(
-        self,
-        prompt: str,
-        output_path: str,
-        negative_prompt: str | None = None,
-        num_inference_steps: int = 30,
-        guidance_scale: float = 7.5,
-        task_id: str | None = None,
-    ) -> None:
-        """
-        Synchronous image generation using the active model pipeline.
-
-        Runs in a thread pool to avoid blocking async operations.
-        Emits progress updates if task_id is provided (for WebSocket streaming).
-        """
-        if not self._gen_pipe:
-            raise RuntimeError("Image generation model not initialized")
-
-        negative_prompt = negative_prompt or ""
-        start_time = time.time()
-
-        # Initialize progress tracking if task_id provided
-        progress_service = None
-        if task_id:
-            from poindexter.services.progress_service import get_progress_service
-
-            progress_service = get_progress_service()
-            progress_service.create_progress(task_id, num_inference_steps)
-
-        def progress_callback(step: int, _timestep: Any, _latents: Any) -> None:
-            """Callback for each generation step."""
-            if progress_service and task_id:
-                elapsed = time.time() - start_time
-                progress_service.update_progress(
-                    task_id,
-                    step + 1,  # 1-indexed for display
-                    stage="generation",
-                    elapsed_time=elapsed,
-                    message=f"Generating: step {step + 1}/{num_inference_steps}",
-                )
-
-        model_name = self._active_model.value if self._active_model else "unknown"
-        logger.info("   Generating with %s (%s steps)...", model_name, num_inference_steps)
-
-        if progress_service and task_id:
-            progress_service.update_progress(
-                task_id, 0, stage="generation", message="Starting image generation..."
-            )
-
-        result = self._gen_pipe(
-            prompt=prompt,
-            negative_prompt=negative_prompt,
-            num_inference_steps=num_inference_steps,
-            guidance_scale=guidance_scale,
-            output_type="pil",
-            callback=progress_callback if task_id else None,
-            callback_steps=1 if task_id else None,
+        logger.info(
+            "image-gen image generated via host server in %s: %s", render_time, output_path,
         )
-
-        image = result.images[0]
-        logger.info("   Generation complete, saving image...")
-
-        try:
-            image.save(output_path)
-            elapsed = time.time() - start_time
-            logger.info("   Image saved to %s (%.1fs)", output_path, elapsed)
-        except Exception as save_error:
-            logger.error("   Save failed: %s", save_error, exc_info=True)
-            raise
+        return ImageGenOutcome(True)
 
     # =========================================================================
     # MODEL INTROSPECTION
     # =========================================================================
-
-    def get_active_model(self) -> ImageModel | None:
-        """Return the currently loaded model enum, or None if no model is loaded."""
-        return self._active_model
 
     @staticmethod
     def list_available_models() -> dict[str, dict[str, Any]]:

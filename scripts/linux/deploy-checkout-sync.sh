@@ -26,7 +26,7 @@
 #      the ps1's brain-only rebuild — restarts/rebuilds are safe by design):
 #        src/cofounder_agent/poindexter/brain/**    -> brain-daemon
 #        src/cofounder_agent/pyproject.toml|poetry.lock
-#          |scripts/Dockerfile.worker               -> worker prefect-worker
+#          |src/cofounder_agent/Dockerfile.worker   -> worker prefect-worker pipeline-bot demo-recorder
 #        scripts/Dockerfile.gpu-exporter
 #          |scripts/nvidia-smi-exporter.py          -> gpu-exporter
 #          (the .py is bind-mounted, so a restart would suffice to reload it —
@@ -34,30 +34,55 @@
 #           that re-injects NVIDIA device nodes, which bind at container-create
 #           time. A card added after the container was created is otherwise
 #           invisible forever; that hid an RTX 3090 for 7+ days, 2026-07-26.)
-#        scripts/Dockerfile.voice-agent             -> voice-agent-livekit
+#        scripts/Dockerfile.voice-agent             -> voice-agent-livekit voice-agent-claude-code
 #        scripts/Dockerfile.backup|scripts/backup/**-> backup-daily backup-hourly backup-offsite
 #      (diff-uncomputable -> defensive brain-daemon rebuild, same as the ps1)
+#      Building never starts anything: a rebuilt service that is not running
+#      (a parked, profile-gated one) is built and left stopped — see 6a-bis.
 #   6. compose-apply: clone's `start-stack.sh up -d --no-build` — recreates
-#      services whose compose STANZA changed; no-op for code-only merges.
-#      NOT for a freshly-built image: compose keys recreate on the service
-#      config hash, not the resolved image ID, so an image rebuilt under the
-#      same tag leaves the container alone (verified by --dry-run 2026-09-22 —
-#      five just-rebuilt services all reported `Running`). Step 6a-bis below
-#      force-recreates what this pass rebuilt; without it every baked-image
-#      deploy was silently a no-op. Attempted TWICE: recreating a service that others
+#      services whose compose STANZA changed, AND every service whose freshly
+#      built image has different CONTENT: compose compares the platform
+#      manifest digest it recorded on the container (`com.docker.compose.image`)
+#      with the one the tag now names. A rebuild that changed nothing mints a
+#      new image ID but the same manifest, and compose rightly leaves that
+#      container running. Verified 2026-09-28 on a throwaway project (dry-run
+#      and real run agree), and in this log: across all 46 passes with a
+#      rebuild from 09-23 to 09-28, every service compose left alone was a
+#      failed or no-op build. The 09-22 belief that compose never recreates a
+#      same-tag rebuild was a false positive from comparing image IDs (see
+#      6a-bis). Attempted TWICE: recreating a service that others
 #      `depends_on: service_healthy` can lose a race against its own recreate
 #      ("No such container: <id>"), which strands the dependents CREATED and
 #      never started. That failure also never stamps the new config-hash, so
 #      the next pass re-runs the same recreate and loses the same race — a
 #      10-minute loop that kept worker+grafana down (2026-08-27). The second
 #      attempt sees the dependency already recreated and healthy.
+#   6a-bis. recreate check (only after a successful compose-apply): for each
+#      service this pass rebuilt, compare the platform manifest its container
+#      runs with the one its image ref names (`deploy_health_gate.py
+#      recreate-plan`) and force-recreate only the ones compose-apply left on
+#      the previous image. Normally none: this is the check that compose did
+#      its job, and the repair if it did not. Until 2026-09-28 it
+#      force-recreated EVERY rebuilt service, so each one compose had just
+#      recreated started twice (16 of 48 brain starts in a week came 72-138 s
+#      after the one before — an ~80 s monitoring gap each, which also reset
+#      the brain's in-memory failure counts and alert cooldowns). Only LIVE
+#      services are ever named, recreated or gated: those running before this
+#      pass touched them, or running after compose-apply. A rebuilt service
+#      that is neither is parked (voice, demo-recorder): naming it in
+#      `up --force-recreate` enables its profile and starts it, and gating it
+#      would read `exited` as a broken image whose rollback starts it too.
+#      That holds even when the plan cannot run or compose-apply failed.
+#      Anything live the plan cannot compare is recreated; a failed recreate,
+#      or a state that cannot be read, withholds the marker.
 #   6b. stranded sweep: start any project container left in `created` state.
 #      `created` = never started, which is only ever an interrupted recreate —
 #      a deliberately-stopped service (parked voice-agent) is `exited`, so this
 #      cannot resurrect one. Runs even on a clean apply, and is reported in the
 #      status file, because a silent self-heal hides a recurring fault.
 #   6b. health gate (scripts/linux/deploy_health_gate.py, 2026-09-13): every
-#      rebuilt service is watched until it is healthy; a container that comes up
+#      live rebuilt service (6a-bis) is watched until it is healthy — a parked
+#      one is not, since its rollback would start it; a container that comes up
 #      `restarting`/`exited`/`unhealthy` is ROLLED BACK onto the image it ran
 #      before the rebuild (snapshot taken before `build`), a critical alert
 #      carries its last log lines, and the sha is recorded in
@@ -81,8 +106,10 @@
 #      (worker, pipeline-bot) so changed Python is re-imported. prefect-worker
 #      is deliberately NOT bounced (each flow run is a fresh subprocess that
 #      re-imports /app; a bounce would kill an in-flight post). Two guards:
-#      skip a container whose process already started after this pass's reset
-#      (it's necessarily on the new tree), and -- ONCE PER TREE -- skip the whole
+#      skip a container whose process already started after the clone reached
+#      this tree, since it is necessarily on it ("reached" = this pass's reset,
+#      or, when the clone was already current, HEAD's last move in git's
+#      reflog); and -- ONCE PER TREE -- skip the whole
 #      bounce when ~/.poindexter/deploy-last-bounced-sha already names HEAD and
 #      this pass did no reset. That file is written as soon as the restarts
 #      succeed, independently of the deploy marker below, so a pass that is
@@ -108,6 +135,23 @@
 #      redoes only what did not complete: the bounce and the connector restart
 #      remember the tree they last finished for (see 7 and 8) and are skipped
 #      while HEAD is unchanged -- restarting a healthy container is NOT a no-op.
+#  10. host CLI environment (stack#4156): the host `poindexter` command runs out
+#      of ~/.poindexter/cli-venv, whose package is editable-installed from THIS
+#      clone (scripts/linux/cli-venv-sync.sh, poindexter-cli.sh). Code needs
+#      nothing, because each CLI call is a fresh process. A poetry.lock change
+#      does have to reach the venv, so every pass that reaches a deploy decision
+#      runs the clone's cli-venv-sync.sh (all but a deferral or a fetch/reset
+#      failure), no-change passes included: that is how a failed sync heals.
+#      On a deploy pass it runs LAST, after the marker and status are written.
+#      A lockfile change rebuilds the worker images AND needs this sync, and
+#      the unit kills the whole pass at TimeoutStartSec, so running it any
+#      earlier could cost the marker and trigger a second round of rebuilds and
+#      force-recreates. Its timeout, SYNC_CLI_VENV_TIMEOUT_SEC (300s), plus the
+#      longest pass seen (~400s) stays inside the unit's 900s. A failure never
+#      withholds the marker: PyPI being unreachable is not a failed container
+#      deploy. It amends the status detail instead, and the launcher retries on
+#      the operator's next command. A host that never installed the host CLI
+#      has no venv: the script exits 3 and the step is silent.
 #
 # Marker  : ~/.poindexter/deploy-last-restarted-sha   (outside the clone; a fully clean pass)
 #           ~/.poindexter/deploy-last-bounced-sha     (tree the app containers were last restarted onto)
@@ -143,6 +187,13 @@ APPLY_RETRY_SETTLE_SEC="${SYNC_APPLY_RETRY_SETTLE_SEC:-15}"
 # the step without config. SYNC_UV_BIN overrides uv discovery (systemd PATH
 # doesn't include ~/.local/bin, so we probe the standard install dirs).
 MCP_UNIT="${SYNC_MCP_UNIT:-poindexter-mcp-http.service}"
+# Host CLI environment (step 10). The script is read from the CLONE, like the
+# health gate, so its logic deploys itself; only these call sites ride the
+# operator checkout. CLI_ENV_NOTE carries a failure into write_status.
+CLI_VENV_SYNC="$DEPLOY_DIR/scripts/linux/cli-venv-sync.sh"
+CLI_VENV_TIMEOUT_SEC="${SYNC_CLI_VENV_TIMEOUT_SEC:-300}"
+CLI_ENV_NOTE=""
+STATUS_AMEND=0
 
 POINDEXTER_HOME="$HOME/.poindexter"
 LOG_FILE="$POINDEXTER_HOME/deploy-checkout-sync.log"
@@ -168,6 +219,7 @@ for arg in "$@"; do
       [ -f "$BOUNCE_MARKER_FILE" ] && echo "  containers last bounced onto: $(cut -c1-9 "$BOUNCE_MARKER_FILE")"
       [ -f "$STATUS_FILE" ] && { echo "  --- last status ---"; cat "$STATUS_FILE"; echo; }
       [ -f "$LOG_FILE" ] && { echo "  --- last 15 log lines ---"; tail -15 "$LOG_FILE"; }
+      [ -f "$CLI_VENV_SYNC" ] && { echo "  --- host CLI env ---"; bash "$CLI_VENV_SYNC" --status 2>&1 | sed 's/^/  /'; }
       exit 0 ;;
     --no-restart) NO_RESTART=1 ;;
     --no-flow-check) NO_FLOW_CHECK=1 ;;
@@ -183,11 +235,15 @@ log() { # log <msg> [LEVEL]
 }
 
 write_status() { # write_status <result> <head> <prev> <restarted-csv> <detail>
+  # Step 10 never changes the result; a failure there rides along in the detail.
+  local detail="${5:-}"
+  [ -n "${CLI_ENV_NOTE:-}" ] && detail="${detail:+$detail; }$CLI_ENV_NOTE"
   printf '{"timestamp":"%s","result":"%s","head":"%s","previousHead":"%s","restarted":[%s],"detail":"%s","host":"%s"}\n' \
     "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$1" "$2" "$3" \
     "$(echo "${4:-}" | sed 's/[^,]\+/"&"/g')" \
-    "$(echo "${5:-}" | tr '"' "'")" "$(hostname)" > "$STATUS_FILE" 2>/dev/null || true
-  emit_run_heartbeat "$@"
+    "$(echo "$detail" | tr '"' "'")" "$(hostname)" > "$STATUS_FILE" 2>/dev/null || true
+  # One heartbeat per pass: step 10's late amendment rewrites only the file.
+  [ "$STATUS_AMEND" = "1" ] || emit_run_heartbeat "$1" "$2" "$3" "${4:-}" "$detail"
 }
 
 # Mirror the status into audit_log so the deploy path has a LIVENESS signal
@@ -341,6 +397,22 @@ wait_for_gap_or_defer() { # wait_for_gap_or_defer <what>
   fi
 }
 
+# Step 10 (see header). Never fails the pass: a failure sets CLI_ENV_NOTE, which
+# write_status appends to whatever this pass reports. rc 3 = this host never
+# installed the host CLI.
+sync_host_cli_env() {
+  [ -f "$CLI_VENV_SYNC" ] || return 0
+  local rc=0
+  timeout "$CLI_VENV_TIMEOUT_SEC" bash "$CLI_VENV_SYNC" >>"$LOG_FILE" 2>&1 || rc=$?
+  case "$rc" in
+    0|3) return 0 ;;
+    124) CLI_ENV_NOTE="host CLI env sync timed out after ${CLI_VENV_TIMEOUT_SEC}s" ;;
+    *) CLI_ENV_NOTE="host CLI env sync failed (rc=$rc)" ;;
+  esac
+  log "$CLI_ENV_NOTE — the CLI still runs this clone's code on its previous dependency set, and the launcher retries on the next command. Log: ~/.poindexter/cli-venv-sync.log" ERROR
+  return 0
+}
+
 reset_at_epoch=""
 if [ "$need_reset" = "1" ]; then
   wait_for_gap_or_defer "reset ($behind_raw commit(s) behind)"
@@ -357,8 +429,33 @@ head_sha="$(git -C "$DEPLOY_DIR" rev-parse HEAD | tr -d '[:space:]')"
 short_head="${head_sha:0:9}"
 log "Deploy checkout now at $short_head ($SOURCE_REMOTE/$SYNC_BRANCH)."
 
+# Since when the clone has been on this tree. The bounce (step 7) leaves alone a
+# container that started after it: that container already loaded the tree.
+# After a reset it is the reset. Already current means something else moved
+# the clone here — a pass that reset and then failed or died, the brain's
+# migration-drift probe (reset --hard, then its own `docker restart
+# poindexter-worker`), a hand fast-forward — and git's reflog records when.
+# The entry counts only if it names HEAD and is no older than HEAD's own commit:
+# the clone cannot reach a commit before it exists, and a selector read as an
+# index (HEAD@{0}) would otherwise date the move to 1970 and skip every
+# container. Otherwise fall back to now, which is still before this pass has
+# touched a container.
+tree_since_epoch="$reset_at_epoch"
+if [ -z "$tree_since_epoch" ]; then
+  reflog_sha=""; reflog_sel=""; moved_at=""
+  read -r reflog_sha reflog_sel < <(git -C "$DEPLOY_DIR" reflog -1 --date=unix --format='%H %gd' HEAD 2>/dev/null)
+  [ "$reflog_sha" = "$head_sha" ] && [[ "$reflog_sel" =~ @\{([0-9]+)\}$ ]] && moved_at="${BASH_REMATCH[1]}"
+  committed_at="$(git -C "$DEPLOY_DIR" log -1 --format=%ct HEAD 2>/dev/null)"
+  if [[ "$moved_at" =~ ^[0-9]+$ && "$committed_at" =~ ^[0-9]+$ ]] && [ "$moved_at" -ge "$committed_at" ]; then
+    tree_since_epoch="$moved_at"
+  else
+    tree_since_epoch="$(date -u +%s)"
+  fi
+fi
+
 if [ "$NO_RESTART" = "1" ]; then
   log "--no-restart set; code synced on disk, containers left as-is."
+  sync_host_cli_env
   write_status synced-norestart "$head_sha" "" "" ""
   exit 0
 fi
@@ -367,11 +464,13 @@ last_deployed="$(cat "$MARKER_FILE" 2>/dev/null | tr -d '[:space:]')"
 if [ -z "$last_deployed" ]; then
   printf '%s' "$head_sha" > "$MARKER_FILE"
   log "No prior deploy marker; recorded baseline $short_head without restarting."
+  sync_host_cli_env
   write_status baseline-recorded "$head_sha" "" "" ""
   exit 0
 fi
 if [ "$last_deployed" = "$head_sha" ]; then
   log "Containers already on $short_head; nothing to restart."
+  sync_host_cli_env
   write_status synced-no-change "$head_sha" "" "" ""
   exit 0
 fi
@@ -410,9 +509,26 @@ declare -A REBUILD_MAP=(
   # only image that bakes it: the worker bind-mounts src/cofounder_agent, and
   # auto-embed's own entry below already covers poindexter/.
   ['^src/cofounder_agent/poindexter/(brain/|__init__\.py$)']="brain-daemon"
-  ['^src/cofounder_agent/(pyproject\.toml|poetry\.lock)$|^scripts/Dockerfile\.worker$']="worker prefect-worker"
+  # Every service built from Dockerfile.worker, not just the first two. They
+  # bind-mount src/cofounder_agent over the baked `COPY . .`, so source edits
+  # only need the restart below — but the poetry-installed dependency layer and
+  # the Dockerfile itself are baked. pipeline-bot was missing: every dependency
+  # bump left it on the old packages (verify-deploy-identity flagged it stale
+  # 2026-09-28, image a week older than its poetry.lock). The Dockerfile path
+  # also read scripts/Dockerfile.worker, which does not exist — the file lives
+  # in the build context — so a Dockerfile edit rebuilt none of the three.
+  # demo-recorder is the fourth: a profile-gated `compose run --rm` one-shot
+  # that builds this Dockerfile into the worker's own image tag. Naming it
+  # costs a cached second build of that tag, and it is never started here:
+  # it has no running service container, so 6a-bis leaves it parked.
+  ['^src/cofounder_agent/(pyproject\.toml|poetry\.lock|Dockerfile\.worker)$']="worker prefect-worker pipeline-bot demo-recorder"
   ['^scripts/Dockerfile\.gpu-exporter$|^scripts/nvidia-smi-exporter\.py$']="gpu-exporter"
-  ['^scripts/Dockerfile\.voice-agent$']="voice-agent-livekit"
+  # Both voice agents build this Dockerfile into one image and both are
+  # profile-gated. On the operator host both are parked (`voice` since
+  # 2026-08-19; `voice-dev` since 2026-06-21, the paid claude -p path), so a
+  # rebuild refreshes the image and 6a-bis leaves them stopped. One the
+  # operator has started by hand is live, so it is recreated onto the new image.
+  ['^scripts/Dockerfile\.voice-agent$']="voice-agent-livekit voice-agent-claude-code"
   # backup-offsite/ is a SIBLING of backup/, so '^scripts/backup/' never
   # matched it — the offsite runner could change without a rebuild.
   ['^scripts/Dockerfile\.backup$|^scripts/backup/|^scripts/backup-offsite/']="backup-daily backup-hourly backup-offsite"
@@ -424,11 +540,13 @@ declare -A REBUILD_MAP=(
   ['^scripts/(Dockerfile\.rife|rife-server\.py)$']="rife-server"
   ['^scripts/Dockerfile\.chatterbox$|^scripts/tts_sidecars/']="chatterbox"
   ['^scripts/(Dockerfile\.comfyui|comfyui-extra-model-paths\.yaml)$']="comfyui"
-  # auto-embed bakes a hand-picked SUBSET of the backend tree into a minimal
-  # image (short pip list, no poetry deps). It cannot bind-mount the tree the
-  # worker does: adding a single COPY once let three LLM providers register
-  # whose SDKs the image lacks, and every embedding store failed. So it is
-  # baked on purpose — and therefore must rebuild when that subset changes.
+  # auto-embed bakes the whole poindexter/ package (one COPY since
+  # poindexter#1046) into a minimal image (short pip list, no poetry deps). It
+  # cannot bind-mount the tree the worker does: adding a single COPY once let
+  # three LLM providers register whose SDKs the image lacks, and every
+  # embedding store failed. So it is baked on purpose — and therefore must
+  # rebuild when poindexter/ changes, which is most backend merges; compose
+  # recreates it each time because its image content genuinely changed.
   ['^scripts/(Dockerfile\.auto-embed|auto-embed\.py)$|^src/cofounder_agent/poindexter/']="auto-embed"
 )
 rebuild_services=""; diff_ok=0
@@ -474,6 +592,41 @@ if [ -n "$rebuild_services" ] && [ -f "$ROLLBACK_MARKER_FILE" ]; then
     [ -n "$gate_skipped" ] && log "Not rebuilding $gate_skipped: rolled back at $short_head (deploy-rolled-back-sha); merge a fix to retry." WARN
   fi
 fi
+
+# ---- which rebuilt services are live? (read BEFORE anything is touched) ----
+# Naming a service on `docker compose up` STARTS it, whatever its `profiles:`
+# say (verified on compose 5.5.1). So 6a-bis must never name, and the health
+# gate must never watch, a rebuilt service that is not live, and neither may
+# rest on the recreate plan alone: when the plan cannot run, or compose-apply
+# failed and there is no plan, the fallbacks would otherwise reach a parked
+# service (voice-agent-livekit, parked since 2026-08-19, is in REBUILD_MAP).
+# Building is unaffected. `build <svc>` leaves a stopped service stopped, and
+# compose moves it onto the new image the next time it starts it.
+#
+# service_state <svc> -> running | stopped | unknown. It goes through
+# start-stack.sh like every compose call here, so it queries the project the
+# apply uses and can never match a same-named service of another project.
+# `ps -q <svc>` lists that service's running containers. Naming the service
+# enables its profile for the query, so a parked one reads "stopped". It
+# leaves out `compose run` one-offs, so a demo-recorder bake in flight does
+# not count; `-a` would count that and every exited container. Each id is
+# confirmed with docker inspect in case a compose's `ps` lists stopped
+# containers. A restarting (crash-looping) container IS running to docker,
+# which is right: it is meant to be up, on the new image, in front of the gate.
+service_state() { # service_state <compose service>
+  local out id
+  out="$(bash "$DEPLOY_DIR/scripts/start-stack.sh" ps -q "$1" 2>>"$LOG_FILE")" || { echo unknown; return; }
+  while IFS= read -r id; do
+    [[ "$id" =~ ^[0-9a-f]{12,64}$ ]] || continue  # stdout is data (see the stranded sweep)
+    if [ "$(docker inspect -f '{{.State.Running}}' "$id" 2>/dev/null)" = "true" ]; then
+      echo running; return
+    fi
+  done <<<"$out"
+  echo stopped
+}
+declare -A state_before=()
+for svc in $rebuild_services; do state_before[$svc]="$(service_state "$svc")"; done
+
 gate_pre_ok=0
 if [ -n "$rebuild_services" ] && [ "$NO_GATE" = "0" ] && [ -f "$HEALTH_GATE" ]; then
   # shellcheck disable=SC2086
@@ -504,6 +657,10 @@ fi
 # dependency is already recreated and healthy by then), which is exactly what
 # the 10-minutes-later retry was accomplishing, minus the outage in between.
 apply_failed=0
+# The recreate check (6a-bis) uses this to tell "compose-apply recreated it"
+# from "it was already running that image", and "parked before this pass" from
+# "started by this pass and then died".
+apply_started_epoch="$(date -u +%s)"
 for attempt in 1 2; do
   [ "$attempt" = "2" ] && log "Retrying compose-apply once (transient dependency race)..." WARN
   log "Applying compose from clone: start-stack.sh up -d --no-build (attempt $attempt/2)"
@@ -517,30 +674,96 @@ done
 [ "$apply_failed" = "1" ] && \
   log "compose-apply failed twice; continuing to container restarts — marker withheld, retries next cycle." ERROR
 
-# ---- recreate what we rebuilt (step 6a-bis, 2026-09-22) --------------------
-# `up -d` does NOT recreate a container whose image was rebuilt under the SAME
-# tag when the service definition is unchanged: compose keys the decision on the
-# service config hash, not the resolved image ID. Verified with `--dry-run` on
-# this stack — five services whose images had just been rebuilt all reported
-# `Running` (up-to-date), and the same services under `--force-recreate`
-# reported `Recreate`.
+# ---- recreate check: is every rebuilt service on its new image? (6a-bis) ----
+# compose-apply above already recreates a container whose rebuilt image has
+# different content — it compares the platform manifest digest it recorded on
+# the container with the one the tag now names — and leaves one alone when the
+# rebuild changed nothing. This step checks that it did, per service, with the
+# same comparison, and force-recreates only what is still on the previous
+# image: normally nothing.
 #
-# So every baked-image deploy was a no-op unless the compose definition happened
-# to change too. On 2026-09-22 this pass rebuilt eight images, recreated three,
-# and logged "Pipeline now running <sha>" while five services kept serving the
-# previous image — healthy, green in `docker ps`, and wrong. It is the root
-# cause of the brain daemon running stale code after a merge.
+# History, because the wrong version of this cost a restart per deploy. On
+# 2026-09-22 the identity check (step 6d) reported five just-rebuilt services
+# as "rebuilt and never recreated", and a `--dry-run` showed compose leaving
+# them `Running`. The conclusion drawn — compose never recreates a same-tag
+# rebuild — was wrong: under the containerd image store every build mints a
+# new image ID (the OCI index carries a fresh attestation manifest) around an
+# unchanged platform manifest, so those five were no-op rebuilds that compose
+# correctly left alone, and the ID comparison was the false positive. The step
+# written from it force-recreated EVERY rebuilt service, so each one compose
+# had just recreated started a second time about a minute later: 16 of 48
+# brain starts from 09-20 to 09-27 came 72-138 s after the previous one. The
+# 09-27 deploy of 49d4052c7 shows it plainly: `Container poindexter-brain-daemon
+# Recreate` in step 6, then a second recreate here.
 #
-# Scoped to the services THIS pass rebuilt. A blanket --force-recreate would
-# bounce the whole stack every deploy.
-if [ -n "$rebuild_services" ] && [ "$apply_failed" = "0" ]; then
-  log "Recreating rebuilt services (compose leaves same-tag image changes alone): $rebuild_services"
-  # shellcheck disable=SC2086
-  if bash "$DEPLOY_DIR/scripts/start-stack.sh" up -d --no-build --no-deps \
-       --force-recreate $rebuild_services >>"$LOG_FILE" 2>&1; then
-    log "  recreated: $rebuild_services"
-  else
-    log "force-recreate of rebuilt services failed; they are still on the previous image" ERROR
+# Parked services are left alone, and that is decided from liveness
+# (service_state above) BEFORE the plan, so it holds on every path. A rebuilt
+# service is live if it was running before this pass touched it, or is running
+# after compose-apply. Either check alone loses one: "after" misses a service
+# compose-apply recreated that then died, which must still be gated; "before"
+# misses a game-mode-parked sidecar the apply started. A service that is
+# neither is parked (voice). It is never passed to the plan, never named in
+# `up --force-recreate` (which enables its profile and starts it), and never
+# gated below, where "exited" reads as a failed deploy whose rollback starts it.
+# This runs even when compose-apply failed: the gate needs it then too. A state
+# that cannot be read starts nothing and withholds the marker.
+#
+# Fail-safe in one direction only: a LIVE service the plan cannot account for
+# is recreated, exactly as before. A failed recreate withholds the marker so
+# the next pass retries — the service would otherwise sit on the old image with
+# the pass recorded as deployed.
+recreate_now=""; recreate_failed=0; parked_services=""
+live_services=""; state_unknown=""; state_failed=0
+for svc in $rebuild_services; do
+  before="${state_before[$svc]:-unknown}"; now="(not read)"
+  [ "$before" = "running" ] || now="$(service_state "$svc")"
+  case "$before/$now" in
+    running/*|*/running) live_services="${live_services:+$live_services }$svc" ;;
+    stopped/stopped)
+      parked_services="${parked_services:+$parked_services }$svc"
+      log "  not recreating $svc: not running before this pass or after compose-apply (parked); a named recreate would start it" ;;
+    *) state_unknown="${state_unknown:+$state_unknown }$svc" ;;
+  esac
+done
+if [ -n "$state_unknown" ]; then
+  state_failed=1
+  log "could not read whether $state_unknown is running (start-stack.sh ps failed); not recreated or gated, since that could start a parked service — marker withheld, retries next cycle." ERROR
+fi
+if [ -n "$live_services" ] && [ "$apply_failed" = "0" ]; then
+  plan=""
+  if [ -f "$HEALTH_GATE" ]; then
+    # shellcheck disable=SC2086
+    if ! plan="$(python3 "$HEALTH_GATE" recreate-plan --since "$apply_started_epoch" \
+                   --services $live_services 2>>"$LOG_FILE")"; then
+      log "recreate check: could not compare images; recreating every live rebuilt service to be safe" WARN
+      plan=""
+    fi
+  fi
+  for svc in $live_services; do
+    action=""; why=""
+    while IFS=$'\t' read -r p_action p_svc p_why; do
+      if [ "$p_svc" = "$svc" ]; then action="$p_action"; why="$p_why"; break; fi
+    done <<<"$plan"
+    case "$action" in
+      skip)
+        log "  not recreating $svc: $why" ;;
+      parked)
+        parked_services="${parked_services:+$parked_services }$svc"
+        log "  not recreating $svc: $why" ;;
+      *)
+        recreate_now="${recreate_now:+$recreate_now }$svc"
+        log "  recreating $svc: ${why:-no image comparison available; recreating to be safe}" WARN ;;
+    esac
+  done
+  if [ -n "$recreate_now" ]; then
+    # shellcheck disable=SC2086
+    if bash "$DEPLOY_DIR/scripts/start-stack.sh" up -d --no-build --no-deps \
+         --force-recreate $recreate_now >>"$LOG_FILE" 2>&1; then
+      log "  recreated: $recreate_now"
+    else
+      recreate_failed=1
+      log "force-recreate of $recreate_now failed; still on the previous image — marker withheld, retries next cycle." ERROR
+    fi
   fi
 fi
 
@@ -548,10 +771,18 @@ fi
 # Once per tree. A pass that did NOT reset (HEAD unchanged since the last pass)
 # and whose HEAD is already the tree the containers were bounced onto is a retry
 # of some other failed step; bouncing again would kill whatever the worker is
-# doing for nothing (stack#3661). The per-container StartedAt guard inside the
-# loop stays for the same-pass case (compose-apply recreated it moments ago).
-# No bounce record yet (first pass after this change, or the file was removed)
-# means "unknown": bounce once and record, exactly the pre-3661 behaviour.
+# doing for nothing (stack#3661). No bounce record yet (first pass after this
+# change, or the file was removed) means "unknown": bounce once and record,
+# exactly the pre-3661 behaviour.
+#
+# Per container, a process that started after the clone reached this tree
+# (tree_since_epoch, above) is already running it and is skipped: one that
+# compose-apply or the rebuilt-service recreate started moments ago, or one the
+# drift probe restarted after moving the clone. Until 2026-09-28 this check ran
+# only when the same pass had reset, so a pass that found the clone already
+# current `docker restart`ed a container it had itself just recreated, seconds
+# earlier. That hit worker on every such dependency deploy (it is in REBUILD_MAP
+# and in RESTART_CONTAINERS), and pipeline-bot too once stack#4144 mapped it.
 restart_failed=0; restarted=""; skipped=""; bounce_skipped=0
 last_bounced="$(cat "$BOUNCE_MARKER_FILE" 2>/dev/null | tr -d '[:space:]')"
 if [ -z "$reset_at_epoch" ] && [ -n "$last_bounced" ] && [ "$last_bounced" = "$head_sha" ]; then
@@ -563,10 +794,12 @@ for c in "${RESTART_CONTAINERS[@]}"; do
   if ! docker container inspect "$c" >/dev/null 2>&1; then
     log "  skip '$c' (not present)"; continue
   fi
-  if [ -n "$reset_at_epoch" ]; then
+  # Empty means no guard (bounce): in $((...)) it would read as epoch 0 and
+  # skip every container.
+  if [ -n "$tree_since_epoch" ]; then
     started_at="$(docker container inspect -f '{{.State.StartedAt}}' "$c" 2>/dev/null)"
     started_epoch="$(date -u -d "$started_at" +%s 2>/dev/null || echo "")"
-    if [ -n "$started_epoch" ] && [ "$started_epoch" -gt $((reset_at_epoch + SKEW_MARGIN_SEC)) ]; then
+    if [ -n "$started_epoch" ] && [ "$started_epoch" -gt $((tree_since_epoch + SKEW_MARGIN_SEC)) ]; then
       skipped="$skipped$c "; log "  skip '$c' (already restarted onto this tree at $started_at)"; continue
     fi
   fi
@@ -629,7 +862,17 @@ done < <(bash "$DEPLOY_DIR/scripts/start-stack.sh" ps --status=created --format 
 gate_result=""; gate_rolled_back=""
 if [ "$NO_GATE" = "0" ] && [ -f "$HEALTH_GATE" ] && { [ -n "$rebuild_services" ] || [ -n "$restarted" ]; }; then
   gate_units=""
-  [ "$build_failed" = "0" ] && gate_units="$rebuild_services"
+  if [ "$build_failed" = "0" ]; then
+    # Live services only (6a-bis), minus any the plan found parked. A parked
+    # service is not meant to be running: gating it would read "exited" as a
+    # broken image, and the rollback (`up --force-recreate`) would start it.
+    # Liveness is read whether or not compose-apply succeeded, so this holds
+    # on a pass with no plan too. An unreadable one is not gated either.
+    for svc in $live_services; do
+      case " $parked_services " in *" $svc "*) continue ;; esac
+      gate_units="${gate_units:+$gate_units }$svc"
+    done
+  fi
   for c in $(echo "$restarted" | tr ',' ' '); do gate_units="${gate_units:+$gate_units }container:$c"; done
   if [ -n "$gate_units" ]; then
     gate_args=(verify --sha "$head_sha" --stack-cmd "bash $DEPLOY_DIR/scripts/start-stack.sh")
@@ -770,10 +1013,14 @@ elif [ "$mcp_changed" = "1" ]; then
 fi
 
 # ---- outcome (step independence: marker only on a fully-clean pass) --------
-if [ "$build_failed" = "0" ] && [ "$apply_failed" = "0" ] && [ "$restart_failed" = "0" ] && [ "$stranded_failed" = "0" ] && [ "$mcp_failed" = "0" ]; then
+if [ "$build_failed" = "0" ] && [ "$apply_failed" = "0" ] && [ "$recreate_failed" = "0" ] && [ "$state_failed" = "0" ] && [ "$restart_failed" = "0" ] && [ "$stranded_failed" = "0" ] && [ "$mcp_failed" = "0" ]; then
   printf '%s' "$head_sha" > "$MARKER_FILE"
   detail=""
   [ -n "$rebuild_services" ] && detail="rebuilt: $rebuild_services"
+  # Normally empty: compose-apply recreates what changed. Non-empty means it
+  # left something on the previous image and this pass had to repair it.
+  [ -n "$recreate_now" ] && detail="${detail:+$detail; }recreated after compose-apply: $recreate_now"
+  [ -n "$parked_services" ] && detail="${detail:+$detail; }left parked: $parked_services"
   [ -n "$skipped" ] && detail="${detail:+$detail; }skipped already-fresh: $skipped"
   [ "$bounce_skipped" = "1" ] && detail="${detail:+$detail; }restarts skipped: containers already on $short_head"
   # Surface the recovery in the status file even on a clean pass — a sweep that
@@ -788,6 +1035,8 @@ else
   steps=""
   [ "$build_failed" = "1" ] && steps="${steps}image-rebuild "
   [ "$apply_failed" = "1" ] && steps="${steps}compose-apply "
+  [ "$recreate_failed" = "1" ] && steps="${steps}recreate-rebuilt "
+  [ "$state_failed" = "1" ] && steps="${steps}service-state "
   [ "$restart_failed" = "1" ] && steps="${steps}container-restart "
   [ "$stranded_failed" = "1" ] && steps="${steps}stranded-start "
   [ "$mcp_failed" = "1" ] && steps="${steps}mcp-connector "
@@ -795,4 +1044,14 @@ else
   log "Deploy pass incomplete (failed: $steps); NOT recording marker — retries next cycle$note." ERROR
   write_status error "$head_sha" "$last_deployed" "$restarted" "failed steps: $steps$note"
   exit 1
+fi
+
+# ---- host CLI environment (step 10) ---------------------------------------
+# Last, once the pass is recorded: this step can neither delay a container step
+# nor cost the marker if the unit's TimeoutStartSec cuts it short. A pass with a
+# failed step (exit 1 above) leaves it to the next pass and to the launcher.
+sync_host_cli_env
+if [ -n "$CLI_ENV_NOTE" ]; then
+  STATUS_AMEND=1
+  write_status deployed "$head_sha" "$last_deployed" "$restarted" "$detail"
 fi

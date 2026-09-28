@@ -216,6 +216,11 @@ decorators in `test_database_service.py` and
   minutes). When none are online, it clears `CI_RUNNER` so `unit-tests`
   falls back to `ubuntu-latest` and a PR's required check can still pass.
   Override via `CI_RUNNER_MODE` repo var (`auto` / `on` / `off`).
+  Clearing the variable only reaches runs created afterwards, so when none
+  are online it also force-cancels and re-runs runs already queued for the
+  self-hosted labels (`scripts/ci/recover_stranded_runs.py`; see
+  `self-hosted-ci-runner.md`, "Recovering runs already queued for dead
+  runners").
 - `src/cofounder_agent/tests/` — Python unit tests (pytest). The
   `test-backend` check runs the full backend suite (several thousand
   cases; the exact count drifts as agents add tests, so it is not
@@ -368,7 +373,46 @@ pins`, `Lint shell + PowerShell scripts`, `poetry check --lock
   (default 60) rather than riding the brain's 5-minute cycle, since each
   target costs two GitHub API calls. A throttled cycle reports the last real
   pass's verdict, so a failing or blind watchdog reads as failing on every
-  brain cycle, not one in twelve.
+  brain cycle, not one in twelve. When no verdict is recorded yet (the first
+  cycle after an upgrade, or a lost row), the cycle runs a real pass instead
+  of reporting ok. The upgrade to this behaviour read ok from 23:24 to 23:56
+  UTC on 2026-09-25 while `playwright-e2e` was stale.
+
+  **A watch list it cannot use pages too** (2026-09-28). Only an empty
+  value (`''` or `[]`, the default) means "not configured". Anything else
+  that cannot be used as written reports `ok=False` and pages once per
+  episode, under its own `failure_episode:_config` key:
+  - **Invalid JSON, or JSON that is not a list**, leaves nothing watched. The
+    page quotes the parser's error with the text around it, and names the
+    usual mistakes: a single object not wrapped in `[ ]`, or a list stored
+    as a JSON string (encoded twice).
+  - **An entry it has to ignore**: a repo that is not `owner/name`, a
+    workflow that is not a bare `.yml`/`.yaml` file name, a `max_age_hours`
+    that is not a finite number above 0, or a repeat of an earlier entry.
+    The page names each ignored entry by position and says why (five at
+    most; the brain log has them all), and the valid entries are still
+    checked. `NaN` and `Infinity` used to be accepted as windows, and a
+    workflow with either could never go stale.
+
+  Every entry is either watched or named in a page. Fix the list with
+  `poindexter settings set scheduled_workflows '<json>'`, which replaces
+  the whole value. The page repeats when the problem changes, when it
+  reached no channel, and on the
+  `scheduled_workflow_watch_failure_repage_hours` reminder. A change is an
+  edit that moves the JSON error, changes an ignored entry, or leaves no
+  valid entry at all. An edit that leaves the problem as it was is not
+  news. One info note follows when the list is usable again, or emptied. The
+  list is parsed on every brain cycle, silently. Its WARNING is logged once
+  per real pass, and a throttled cycle reports that pass's verdict. Each
+  failing pass writes a `probe.scheduled_workflow_watch_config_failed` audit
+  row, and the fix writes `probe.scheduled_workflow_watch_config_recovered`.
+  A failed read of the setting reports `ok=False`. It used to report "no
+  workflows configured", which could also sweep every open repo episode
+  closed. Until
+  2026-09-28 every case above read as "no workflows configured", ok, with a
+  WARNING per dropped entry on every 5-minute cycle and no page. The
+  watchdog watched nothing, or less than the operator believed, and
+  reported healthy: the `gh_token` incident's failure class, one layer up.
 
   **When the watchdog itself cannot read the runs**, it pages once per
   failure episode per repo (`poindexter/brain/failure_episode.py`, shared
@@ -400,7 +444,15 @@ pins`, `Lint shell + PowerShell scripts`, `poetry check --lock
   One recovery note follows on the first clean pass after a page, and a
   workflow that went stale meanwhile is reported on that same pass. Every
   failing pass writes a `probe.scheduled_workflow_watch_failed` audit row,
-  and the recovery writes `probe.scheduled_workflow_watch_recovered`. Until
+  and the recovery writes `probe.scheduled_workflow_watch_recovered`.
+  Taking a failing repo out of `scheduled_workflows` (or leaving it only
+  invalid entries) closes its episode, since it will never be checked
+  again. A closing note is sent if the episode paged, and
+  `probe.scheduled_workflow_watch_unwatched` is written either way. If the
+  list does not parse, nothing is closed, so a JSON typo cannot end every
+  episode at once. The sweep only closes repo episodes. It never touches
+  the watch list's own `_config` episode, which closes when the list is
+  fixed. Until
   2026-09-25 each of these failures only left the target "not assessed"
   and the pass reported ok. From 2026-09-23 23:13 UTC the replaced
   `gh_token` could not see the repo, all nine workflows 404'd on every
@@ -566,11 +618,66 @@ auto-deploy too. `deploy-worker.ps1` remains the tool for an _immediate_ deploy
 elsewhere (which need `docker compose build`) and for `poindexter-prefect-worker`
 bootstrap-level changes.
 
+**A rebuilt image goes into service once, by compose-apply.** `up -d`
+recreates a container whose rebuilt image has different content — compose
+compares the platform manifest digest it recorded on the container
+(`com.docker.compose.image`) with the one the tag now names — and leaves the
+container running when the rebuild changed nothing. The sync's step 6a-bis then
+checks every rebuilt service with the same comparison
+(`scripts/linux/deploy_health_gate.py recreate-plan`, logged as
+`not recreating <svc>: compose-apply already recreated …`) and force-recreates
+only a service compose left on the previous image: normally none. A repair
+shows in the status file as `recreated after compose-apply: <svc>`, and a
+failed one withholds the marker so the next pass retries.
+
+Do not judge this by image IDs. Under the containerd image store every build
+mints a new ID, because the OCI index it names carries a fresh attestation
+manifest, around an unchanged platform manifest; an ID comparison calls every
+no-op rebuild stale. That false positive made step 6a-bis force-recreate every
+rebuilt service from 2026-09-22 to 09-28, so each one compose had just recreated
+started a second time about a minute later — two brain restarts per brain
+deploy. `verify_deploy_identity.py` (step 6d) uses the same comparison as
+6a-bis, so the two cannot disagree.
+
+A rebuilt service that is stopped and was not started by the pass belongs to a
+parked compose profile (voice). It is neither recreated, because naming it in
+`up --force-recreate` enables its profile and starts it, nor health-gated,
+because the gate would read `exited` as a broken image. The status file says
+`left parked: <svc>`, and compose recreates it from the fresh image when the
+profile comes back.
+
+Parked is decided from _liveness_ before the plan runs (2026-09-28), so it
+holds on every path. A rebuilt service is live if `start-stack.sh ps -q <svc>`
+showed it running before the pass touched it, or after compose-apply. That
+query is project-scoped, lists running service containers only, and leaves
+out `compose run` one-offs. Only live services reach the plan, the
+force-recreate and the gate. Before this, three fallbacks could still start a
+parked service. When the plan could not run, the step recreated every rebuilt
+service "to be safe". When a docker call failed, or two containers answered to
+the label, the plan itself said "recreate to be safe". And when compose-apply
+failed there was no plan at all, so the gate watched the parked service and
+its rollback started it. A service whose state cannot be read is neither
+recreated nor gated, and the pass fails with `service-state` and retries. This
+is also why the profile-gated services now have REBUILD_MAP entries of their
+own: `demo-recorder` with the Dockerfile.worker services, and
+`voice-agent-claude-code` with `voice-agent-livekit`. They are rebuilt and
+left parked.
+
 **Overlapping restarts coalesce instead of stacking.** The sync skips its
 bounce for any container whose current process already started _after_ the
-pass's `git reset` (bind-mounted code ⇒ it is already running the new tree), so
-a manual post-merge `docker restart` and the next scheduled cycle no longer
-double-bounce the worker. The worker service also sets `stop_grace_period: 75s`:
+deploy clone reached the tree being deployed (bind-mounted code ⇒ it is already
+running that tree). "Reached" is the pass's own `git reset`. If the clone was
+already current because something else moved it (the brain's migration-drift
+probe, a pass that reset and then failed, a hand fast-forward), it is the time
+git's reflog gives for HEAD's last move. So a container the same pass has just
+recreated (compose-apply, or the rebuilt-service recreate) is not restarted
+again seconds later. And a restart that came after the clone moved, such as the
+drift probe's own `docker restart poindexter-worker`, is not repeated by the
+next cycle. Until 2026-09-28 the check ran only after the pass's own reset, so
+a pass that found the clone current restarted worker, and since
+glad-labs-stack#4144 pipeline-bot, right after recreating them on a dependency
+bump. The worker
+service also sets `stop_grace_period: 75s`:
 uvicorn only honors a SIGTERM received mid-startup once lifespan startup
 (~40-55 s) completes, and Docker's default 10 s stop window used to SIGKILL the
 half-started process whenever restarts collided (observed 5x during the
@@ -640,17 +747,18 @@ Deploying the canary itself requires a brain image rebuild
 
 ## The ops-session wrapper is a third deploy surface
 
-"Deployed" means four surfaces across three trees on this host, each with its
+"Deployed" means five surfaces across three trees on this host, each with its
 own sync mechanism:
 
-| Surface                                           | Tree                                                                          | Synced by                                                                                                       |
-| ------------------------------------------------- | ----------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------- |
-| Public site                                       | Vercel build of `glad-labs-stack`                                             | Vercel, on push to `main`                                                                                       |
-| Worker / brain / pipeline containers              | `~/.poindexter/deploy/glad-labs-stack`                                        | `deploy-checkout-sync.sh` (10-min timer; `reset --hard` + `clean -fd`)                                          |
-| claude.ai phone connector (`poindexter-mcp-http`) | `~/.poindexter/deploy/glad-labs-stack` (`mcp-server/` + its in-clone `.venv`) | same `deploy-checkout-sync.sh` pass (2026-08-16): unit restart on `mcp-server/**`, `uv sync` on lockfile change |
-| Ops-session wrapper + shared payload              | `~/glad-labs-website` (the working checkout)                                  | `run-session.sh`'s own ff-only pre-flight (2026-08-15)                                                          |
+| Surface                                           | Tree                                                                              | Synced by                                                                                                                                   |
+| ------------------------------------------------- | --------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
+| Public site                                       | Vercel build of `glad-labs-stack`                                                 | Vercel, on push to `main`                                                                                                                   |
+| Worker / brain / pipeline containers              | `~/.poindexter/deploy/glad-labs-stack`                                            | `deploy-checkout-sync.sh` (10-min timer; `reset --hard` + `clean -fd`)                                                                      |
+| claude.ai phone connector (`poindexter-mcp-http`) | `~/.poindexter/deploy/glad-labs-stack` (`mcp-server/` + its in-clone `.venv`)     | same `deploy-checkout-sync.sh` pass (2026-08-16): unit restart on `mcp-server/**`, `uv sync` on lockfile change                             |
+| Host `poindexter` CLI                             | `~/.poindexter/deploy/glad-labs-stack`, via the editable `~/.poindexter/cli-venv` | code: nothing to sync (each call imports the clone); deps: `poetry sync` on lockfile change, by the launcher and the same pass (2026-09-28) |
+| Ops-session wrapper + shared payload              | `~/glad-labs-website` (the working checkout)                                      | `run-session.sh`'s own ff-only pre-flight (2026-08-15)                                                                                      |
 
-The third row was the gap: the systemd session units exec `run-session.sh`
+The ops-session row was the gap: the systemd session units exec `run-session.sh`
 out of the **working checkout**, and until 2026-08-15 nothing auto-updated it —
 PR #3228's fetch retry merged but the deployed wrapper kept running the old
 code, 3 commits behind, until a human fast-forwarded it. The worktree-session
@@ -706,6 +814,113 @@ at the working checkout:
 Unit-template changes for the connector remain manual, same as the session
 units: copy the rendered template to `/etc/systemd/system`, then
 `sudo systemctl daemon-reload && sudo systemctl restart poindexter-mcp-http`.
+
+## The host CLI is a fifth surface, and it runs the deploy clone
+
+The `poindexter` command on the operator host is not a container, so none of the
+surfaces above covered it until 2026-09-28 (Glad-Labs/poindexter#4156).
+It ran out of a poetry venv editable-installed against the **working
+checkout**: `~/.local/bin/poindexter` was a hand-written launcher that exec'd
+the newest `~/.cache/pypoetry/virtualenvs/poindexter-*/bin/poindexter`, and
+that venv's `poindexter.pth` pointed at `~/glad-labs-website/src/cofounder_agent`.
+CLI groups that open their own DB pool and call service code in-process
+(`media approve/reject`, `settings`, `tasks`, …) therefore ran whatever that
+working tree held. On 2026-09-28 it held 2026-09-23's `main`, 148 commits
+behind. That meant `media approve/reject` rebuilt the RSS feed without #4108's
+shrink guard, and #4148's reject-rebuild would never have reached the operator
+at all. The only thing that ever advances that tree is `run-session.sh`'s
+ff-only pre-flight. It had skipped 34 runs in a row because the tree had
+uncommitted edits, which is its correct behaviour, and that is why the fix
+cannot depend on it.
+
+**How it works now.**
+
+- `~/.local/bin/poindexter` is a **symlink** to the deploy clone's
+  `scripts/linux/poindexter-cli.sh`. The launcher, the sync logic it calls and
+  the CLI code are all read from the clone on each call. A merged change to any
+  of them reaches the operator on the next sync pass, and nothing needs
+  reinstalling.
+- The launcher execs `~/.poindexter/cli-venv/bin/poindexter`. That venv's
+  `poindexter` package is editable-installed from
+  `~/.poindexter/deploy/glad-labs-stack/src/cofounder_agent`, so **code** needs
+  no sync step: every CLI call is a fresh process importing the clone's current
+  files.
+- **Dependencies** are what `scripts/linux/cli-venv-sync.sh` manages. It
+  fingerprints `(pyproject.toml, poetry.lock, extras, project dir)` and runs
+  `poetry sync --only main --extras "pipeline qa rag youtube"` into the venv
+  when the fingerprint moves. It stamps the new fingerprint only after the
+  synced env imports `poindexter` from the clone and `poindexter --help` exits 0. The extras are the worker image's set minus `rerank` (≈3 GB of CUDA torch)
+  and `profiling`. With a warm poetry cache a lockfile bump syncs in seconds,
+  and a full build takes about 10 s.
+- Two callers keep it current, serialised on `flock(~/.poindexter/cli-venv.lock)`:
+  - The **launcher** runs `--ensure` before every command, which costs about
+    5 ms when the venv is current.
+  - The **deploy-sync pass** runs the default mode as its step 10, on
+    no-change passes too. On a deploy pass it runs **last**, after the marker
+    and status are written. A `poetry.lock` change triggers both a worker-image
+    rebuild and this sync, and the unit kills the whole pass at
+    `TimeoutStartSec=900`, so an earlier slot could cost the marker and a second
+    round of rebuilds and force-recreates. It is bounded by
+    `SYNC_CLI_VENV_TIMEOUT_SEC` (300 s; the longest recent pass took ~400 s).
+
+  A failed sync never fails the pass or withholds the marker: PyPI being
+  unreachable is not a failed container deploy. It amends the status `detail`
+  (`host CLI env sync failed (rc=N)`) without a second heartbeat, and the CLI
+  keeps running the clone's code on its previous dependency set until a sync
+  succeeds. After a failure
+  the launcher backs off for 15 minutes per lockfile, so a box that cannot
+  reach PyPI doesn't pay a failing sync on every command. The deploy-sync pass
+  does not back off.
+
+- It never runs another tree quietly. A missing clone or venv exits 127 with
+  the fix in the message. A `PYTHONPATH` entry holding a `poindexter` package
+  is honoured, because `PYTHONPATH=<worktree>/src/cofounder_agent poindexter …`
+  is how you try a branch's CLI code, but the launcher names it on stderr.
+
+**Why not the other two shapes.**
+
+- **`docker exec poindexter-worker python -m poindexter …` for everything.**
+  That ties the CLI to worker liveness. The worker restarts on every deploy,
+  the CLI is the tool you recover it with, and an exec'd job dies with the
+  worker. Several commands also need the host: `media open` (xdg-open), `game`
+  and `backup` (the docker CLI), `setup` and `auth … --bootstrap` (they write
+  `~/.poindexter/bootstrap.toml`), and every interactive prompt. The container
+  is still the right place for commands that call the Ollama fleet or write
+  embeddings, because app_settings points them at `host.docker.internal`, which
+  resolves only there. That is a URL problem, not a staleness one.
+- **Fast-forward the working checkout when it is clean.** That mechanism
+  already exists in `run-session.sh`, and it is exactly what had been skipping
+  for five days. A working tree is legitimately dirty for days. The CLI's
+  behaviour must not depend on whether the operator is mid-edit, and the working
+  checkout must never receive more than an ff-only merge.
+
+**Install and operate.**
+
+```bash
+# one-time; the launcher it replaces is kept as ~/.local/bin/poindexter.pre-host-cli-<ts>
+bash ~/.poindexter/deploy/glad-labs-stack/scripts/linux/install-host-cli.sh
+# where does the CLI run from, and is it current?
+bash ~/.poindexter/deploy/glad-labs-stack/scripts/linux/cli-venv-sync.sh --status
+# retry a failed sync now, ignoring the launcher's backoff
+bash ~/.poindexter/deploy/glad-labs-stack/scripts/linux/cli-venv-sync.sh --force
+```
+
+`deploy-checkout-sync.sh --status` includes the same report. Log:
+`~/.poindexter/cli-venv-sync.log`. Env seams: `POINDEXTER_CLI_VENV`,
+`POINDEXTER_CLI_EXTRAS`, `POINDEXTER_CLI_PYTHON` (default `python3.13`),
+`POINDEXTER_POETRY_BIN` (systemd's PATH has no `~/.local/bin`, so the standard
+install dirs are probed), and `POINDEXTER_CLI_NO_SYNC=1` (the launcher skips
+the dependency check; emergencies only).
+
+The working checkout's own poetry venv is untouched. It is still the one to run
+tests with, and its `bin/poindexter` still runs the working tree's CLI when that
+is what you want.
+
+**Activation caveat.** Step 10's call sites live in `deploy-checkout-sync.sh`.
+The unit runs that script out of the working checkout on purpose (see the unit
+file: a broken merge must not brick the syncer that would fix it), so the
+pre-warm starts only once that checkout has been fast-forwarded. The launcher's
+own `--ensure` does not wait for that; it covers the gap.
 
 ## Automatic rollback: the post-deploy health gate
 

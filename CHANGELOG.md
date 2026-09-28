@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+## [0.149.1](https://github.com/Glad-Labs/poindexter/compare/v0.149.0...v0.149.1) (2026-09-27)
+
+
+### Bug Fixes
+
+* **brain:** cap the ollama-vision prompt cache at the source, raise the watermark to a backstop ([#4098](https://github.com/Glad-Labs/poindexter/issues/4098))
+* **ci:** comment-reference-lint reports found vs baselined separately ([#4095](https://github.com/Glad-Labs/poindexter/issues/4095))
+* **gpu:** concurrent sessions on different cards keep their own lock state ([#4096](https://github.com/Glad-Labs/poindexter/issues/4096))
+* **gpu:** return the CUDA context RIFE/chatterbox/stable-audio/wan hold after unload ([#4097](https://github.com/Glad-Labs/poindexter/issues/4097))
+* **mypy:** clear shot_list_renderer's 21 mypy errors + imported modules ([#4079](https://github.com/Glad-Labs/poindexter/issues/4079))
+* **qa:** freshness stops reading bare "breaking" as a news anchor ([#4074](https://github.com/Glad-Labs/poindexter/issues/4074))
+* **seo:** FixMissingSeoJob writes on a live connection and fails loud ([#4071](https://github.com/Glad-Labs/poindexter/issues/4071))
+* **video:** re-animate a collapsed hero's vetted still instead of rendering a new one ([#4083](https://github.com/Glad-Labs/poindexter/issues/4083))
+
 ## [0.149.0](https://github.com/Glad-Labs/poindexter/compare/v0.148.0...v0.149.0) (2026-09-26)
 
 

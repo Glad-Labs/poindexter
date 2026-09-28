@@ -37,7 +37,7 @@ Multiple alerts at once?
 
 Telegram silent but you SEE a problem?
   -> Brain daemon may be dead.
-     Check: cat ~/.poindexter/heartbeat
+     Check: docker exec poindexter-brain-daemon cat /tmp/brain_heartbeat
      Then:  docker ps | grep brain-daemon
      Jump to "Brain Daemon Stale" alert section.
 ```
@@ -65,6 +65,7 @@ These are the active Grafana alert rules in `infrastructure/grafana/provisioning
 | Page-View Capture Dead         | warning  | [§ Page-View Capture Dead](#page-view-capture-dead)                 |
 | Pipeline Stalled               | warning  | [§ Pipeline Stalled](#pipeline-stalled)                             |
 | Ollama Unresponsive            | warning  | [§ Ollama Unresponsive](#ollama-unresponsive)                       |
+| PoindexterOllamaDown (Prom.)   | critical | [§ Ollama Unresponsive](#ollama-unresponsive)                       |
 | Zero Published Posts This Week | warning  | [§ Zero Published Posts This Week](#zero-published-posts-this-week) |
 | GPU Metrics Stale              | warning  | [§ GPU Metrics Stale](#gpu-metrics-stale)                           |
 | Disk Space Low (Prometheus)    | warning  | [§ Disk Space Low](#disk-space-low)                                 |
@@ -118,8 +119,13 @@ If the container won't start (crashloop), see [`troubleshooting.md`](./troublesh
 **Triage.**
 
 ```bash
-cat ~/.poindexter/heartbeat
-# Should be a unix timestamp from < 5 minutes ago.
+docker exec poindexter-brain-daemon cat /tmp/brain_heartbeat
+# {"ts": ..., "iso": ..., "pid": ...}. The liveness loop rewrites it every
+# brain_heartbeat_interval_seconds (default 60), independently of the cycle,
+# so "iso" should be under ~2 minutes old. Fresh here while brain_decisions
+# is stale = the cycle is hung; stale here too = the whole event loop froze.
+# (The host path ~/.poindexter/heartbeat only exists for a brain run outside
+# Docker.)
 
 docker ps --filter name=poindexter-brain-daemon --format "{{.Status}}"
 ```
@@ -412,6 +418,16 @@ docker exec poindexter-postgres-local psql -U poindexter -d poindexter_brain -c 
 
 > **Why the predicate looks the way it does.** It keys on `cost_usd = 0` (local inference is free — `cost_guard` stamps `is_local` calls at $0), _not_ `provider = 'ollama'`. Since the 2026-05-16 LiteLLM router cutover, local inference is logged `provider='litellm'` (the real Ollama model is in the `model` column), so the old `provider = 'ollama'` literal matched zero rows and the alert false-fired on every active task. `cost_usd = 0` also means a cloud fallback through LiteLLM (`cost_usd > 0`) is deliberately excluded, so a dead Ollama masked by a paid fallback still surfaces. Do not "simplify" it back to a provider literal.
 
+**PoindexterOllamaDown (Prometheus, critical) means** the worker's `/api/tags` check against Ollama (:11434, `poindexter_ollama_reachable`) has failed for 3 minutes. It is the fast signal and the one that pages: the brain's own `ollama_models` probe stays quiet while Alertmanager is up. A single failed check is common and harmless (the worker's request not reaching Ollama, not Ollama being down), which is what the 3-minute `for:` absorbs. Over 2026-09-13 to 09-28 the rule never got past 60 s pending. So when it fires, treat it as real. Measurements and reasoning: [self-healing.md → Which brain notices page](self-healing.md#which-brain-notices-page).
+
+With the firefighter rule on this alert (`restart_host_service`, see [self-healing.md → Host services](self-healing.md#host-services--restart_host_service)), a restart that works never pages: the brain asks Ollama itself, restarts `ollama-primary` through the Recovery Agent, and stays quiet once Alertmanager resolves the alert. A page means one of three things, and says which:
+
+- `Not auto-remediated (restart_host_service: action skipped: … Ollama answers … from the brain …)`: Ollama is up, and the worker's check is what fails. Look at the worker (`docker logs poindexter-worker`) and its route to `host.docker.internal:11434`, not at Ollama.
+- `Not auto-remediated (restart_host_service: action failed: recovery agent: …)`: the restart itself failed, and the agent's reason follows (`journalctl -u poindexter-recovery-agent`).
+- `[FIREFIGHTER] auto-remediation did not resolve PoindexterOllamaDown …`: the restart ran and Ollama was still unreachable 10 minutes later. Start with `journalctl -u ollama-primary`.
+
+Separately, the brain's `ollama_models` probe restarts `ollama-primary` after three failed 5-minute checks, so check for a `🔧 Self-heal 'ollama_models'` notice on Discord before restarting by hand.
+
 **Triage.**
 
 ```bash
@@ -426,6 +442,10 @@ nvidia-smi  # Is Ollama using GPU?
 
 ```bash
 # Restart Ollama
+# Linux (systemd units in infrastructure/systemd/):
+sudo systemctl restart ollama-primary       # :11434, what the alert checks
+journalctl -u ollama-primary -n 100         # why it stopped answering
+# ollama-vision (:11435, the pinned judge) is a separate unit.
 # Windows: net stop ollama; net start ollama
 # Or just: ollama serve   (foreground)
 

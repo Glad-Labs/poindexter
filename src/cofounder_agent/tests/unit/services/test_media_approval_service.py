@@ -10,6 +10,7 @@ common denominator: an object with async ``fetchrow`` / ``fetch`` /
 
 from __future__ import annotations
 
+import logging
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -253,14 +254,24 @@ async def test_decide_raises_when_row_does_not_exist(
 
 
 # ---------------------------------------------------------------------------
-# decide — rebuild matching feed on approve (self-healing propagation)
+# decide — rebuild the matching feed after every decision (self-healing
+# propagation). An approve adds the item to the feed; rejecting an item that
+# was already approved takes it back out (poindexter#1088).
 # ---------------------------------------------------------------------------
+
+_DECIDE_POST = "00000000-0000-0000-0000-000000000001"
+
+
+def _rss(post_ids: list[str]) -> str:
+    """A minimal RSS body with one ``<item>`` per post, as the feed route renders."""
+    items = "".join(f"<item><guid>{p}</guid></item>" for p in post_ids)
+    return f'<?xml version="1.0"?><rss><channel>{items}</channel></rss>'
 
 
 async def test_decide_approve_rebuilds_matching_feed(mock_db: MagicMock) -> None:
     """On approve with a site_config, the matching R2 feed is rebuilt so the
-    approval reaches Apple/Spotify/the video feed immediately — media is
-    approved AFTER publish, when the publish-time R2 rebuild already ran."""
+    approval reaches Apple/Spotify/the video feed immediately, rather than
+    waiting for the next event-coupled trigger or reconciliation cycle."""
     mock_db.fetchrow.return_value = {"status": "approved"}
     sc = MagicMock()
     with patch(
@@ -274,52 +285,184 @@ async def test_decide_approve_rebuilds_matching_feed(mock_db: MagicMock) -> None
     rebuild.assert_awaited_once_with(sc, "podcast")
 
 
-async def test_decide_reject_does_not_rebuild_feed(mock_db: MagicMock) -> None:
-    """A rejection never reaches a public surface, so nothing to rebuild."""
+@pytest.mark.parametrize(
+    ("medium", "r2_path"),
+    [("podcast", "podcast/feed.xml"), ("video", "video/feed.xml")],
+)
+async def test_decide_reject_rebuilds_matching_feed(
+    mock_db: MagicMock, medium: str, r2_path: str,
+) -> None:
+    """A reject rebuilds the feed that listed the item (poindexter#1088).
+
+    Rejecting an item that was already approved takes it out of the feed.
+    Before the fix nothing rebuilt on reject: the item stayed live until the
+    reconciler converged it, and that pass reported a missed upstream
+    rebuild for a removal the operator made on purpose (7 CLI rejects of
+    approved videos on 2026-09-28). A pending item's reject rebuilds too,
+    re-uploading an identical feed, which is harmless.
+
+    Runs through the real ``rebuild_feed_for_medium`` routing, so the
+    assertion is on the feed object that gets rebuilt, not on a seam name.
+    """
+    from poindexter.services import media_feed_rebuild
+
     mock_db.fetchrow.return_value = {"status": "rejected"}
     sc = MagicMock()
-    with patch(
-        "poindexter.services.media_feed_rebuild.rebuild_feed_for_medium",
-        new=AsyncMock(),
+    with patch.object(
+        media_feed_rebuild, "_rebuild_feed", new=AsyncMock(),
     ) as rebuild:
         await media_approval_service.decide(
-            mock_db, "00000000-0000-0000-0000-000000000001", "podcast",
+            mock_db, _DECIDE_POST, medium,
             approved=False, decided_by="operator:cli", site_config=sc,
         )
-    rebuild.assert_not_awaited()
+    assert mock_db.fetchrow.call_args.args[3] == "rejected"
+    rebuild.assert_awaited_once()
+    assert rebuild.await_args.kwargs["r2_path"] == r2_path
 
 
-async def test_decide_without_site_config_does_not_rebuild(
+async def test_reject_burst_past_max_shrink_publishes_where_one_reconcile_refuses(
     mock_db: MagicMock,
+) -> None:
+    """Rejecting approved items takes each one out of the published feed,
+    and a burst larger than ``media_feed_reconcile_max_shrink`` never trips
+    the shrink guard, because every reject rebuilds and shrinks the feed by
+    one.
+
+    The counterfactual is why the reject rebuild has to be per-decision.
+    Left to one reconciler pass, the same removals are a single shrink past
+    the limit, which the guard can't tell from a collapsed render. It
+    refuses, and the rejected items stay live.
+
+    The feed route, the bucket and the upload are faked; the rebuild, the
+    shrink guard and ``reconcile_feed`` are real.
+    """
+    from poindexter.services import media_feed_rebuild
+
+    limit = 5
+    live = [f"00000000-0000-0000-0000-{i:012d}" for i in range(1, 21)]
+    eligible = list(live)  # what the feed route renders from the DB
+    bucket = {"video/feed.xml": _rss(live)}  # what subscribers read
+
+    async def _update(_sql, post_id, _medium, status, _by, _notes):
+        # decide()'s UPDATE: a rejected item leaves the feed's eligible set.
+        if status == "rejected":
+            eligible.remove(post_id)
+        return {"status": status}
+
+    async def _render(_sc, _route):
+        return media_feed_rebuild._FeedFetch(body=_rss(eligible), status_code=200)
+
+    async def _read(_sc, r2_path):
+        return bucket.get(r2_path)
+
+    async def _upload(_sc, body, *, r2_path, label):
+        bucket[r2_path] = body
+        return True
+
+    sc = MagicMock()
+    sc.get.side_effect = lambda k, d=None: {
+        "media_feed_reconcile_max_shrink": str(limit),
+    }.get(k, d)
+    mock_db.fetchrow = AsyncMock(side_effect=_update)
+    rejected = live[: limit + 1]
+
+    with patch.object(
+        media_feed_rebuild, "_fetch_rendered_feed", new=_render,
+    ), patch.object(
+        media_feed_rebuild, "_read_published_feed", new=_read,
+    ), patch.object(
+        media_feed_rebuild, "_upload_feed", new=_upload,
+    ), patch.object(
+        media_feed_rebuild, "_emit_render_collapse_finding",
+    ) as collapse:
+        for post_id in rejected:
+            await media_approval_service.decide(
+                mock_db, post_id, "video",
+                approved=False, decided_by="operator:cli", site_config=sc,
+            )
+
+        collapse.assert_not_called()
+        published = bucket["video/feed.xml"]
+        assert media_feed_rebuild.count_feed_items(published) == len(live) - len(rejected)
+        assert not any(f"<guid>{p}</guid>" in published for p in rejected)
+
+        # Counterfactual: the same six removals, left to one reconciler pass.
+        bucket["video/feed.xml"] = _rss(live)
+        res = await media_feed_rebuild.reconcile_feed(sc, "video")
+
+    assert res.refused and not res.healed
+    assert bucket["video/feed.xml"] == _rss(live)  # rejected items still live
+
+
+@pytest.mark.parametrize("approved", [True, False])
+async def test_decide_without_site_config_does_not_rebuild(
+    mock_db: MagicMock, approved: bool,
 ) -> None:
     """Backcompat: callers that don't pass site_config (existing call sites,
     jobs, tests) still work — the rebuild is simply skipped, no error."""
-    mock_db.fetchrow.return_value = {"status": "approved"}
+    mock_db.fetchrow.return_value = {
+        "status": "approved" if approved else "rejected",
+    }
     with patch(
         "poindexter.services.media_feed_rebuild.rebuild_feed_for_medium",
         new=AsyncMock(),
     ) as rebuild:
         await media_approval_service.decide(
-            mock_db, "00000000-0000-0000-0000-000000000001", "podcast",
-            approved=True, decided_by="operator:cli",
+            mock_db, _DECIDE_POST, "podcast",
+            approved=approved, decided_by="operator:cli",
         )
     rebuild.assert_not_awaited()
 
 
-async def test_decide_rebuild_failure_is_non_fatal(mock_db: MagicMock) -> None:
-    """A feed-rebuild failure must NOT bubble out of decide() — the approval is
-    already committed to the DB; the rebuild is additive self-healing."""
-    mock_db.fetchrow.return_value = {"status": "approved"}
+@pytest.mark.parametrize("approved", [True, False])
+async def test_decide_rebuild_failure_is_non_fatal(
+    mock_db: MagicMock, approved: bool, caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A feed-rebuild failure must NOT bubble out of decide(), on an approve
+    or a reject: the decision is already committed to the DB, and the rebuild
+    is additive self-healing that the reconciler backstops. The warning names
+    the exception type, because ``str()`` of a bare timeout is empty."""
+    status = "approved" if approved else "rejected"
+    mock_db.fetchrow.return_value = {"status": status}
     sc = MagicMock()
     with patch(
         "poindexter.services.media_feed_rebuild.rebuild_feed_for_medium",
-        new=AsyncMock(side_effect=RuntimeError("worker down")),
-    ):
+        new=AsyncMock(side_effect=TimeoutError()),
+    ), caplog.at_level(logging.WARNING, logger=media_approval_service.__name__):
         # Must not raise.
         await media_approval_service.decide(
-            mock_db, "00000000-0000-0000-0000-000000000001", "podcast",
-            approved=True, decided_by="operator:cli", site_config=sc,
+            mock_db, _DECIDE_POST, "video",
+            approved=approved, decided_by="operator:cli", site_config=sc,
         )
+    assert mock_db.fetchrow.call_args.args[3] == status
+    assert any(
+        f"feed rebuild after video was {status}" in r.message
+        and "TimeoutError" in r.message
+        for r in caplog.records
+    )
+
+
+@pytest.mark.parametrize("approved", [True, False])
+async def test_decide_video_short_rebuilds_no_feed(
+    mock_db: MagicMock, approved: bool,
+) -> None:
+    """Shorts go to YouTube Shorts and have no RSS surface, so a decision on
+    one, approve or reject, rebuilds nothing. Runs through the real
+    ``rebuild_feed_for_medium`` routing down to ``_rebuild_feed``, the one
+    funnel both feeds share, so a short can't reach either feed or R2."""
+    from poindexter.services import media_feed_rebuild
+
+    mock_db.fetchrow.return_value = {
+        "status": "approved" if approved else "rejected",
+    }
+    with patch.object(
+        media_feed_rebuild, "_rebuild_feed", new=AsyncMock(),
+    ) as rebuild:
+        await media_approval_service.decide(
+            mock_db, _DECIDE_POST, "video_short",
+            approved=approved, decided_by="operator:cli", site_config=MagicMock(),
+        )
+    rebuild.assert_not_awaited()
 
 
 # ---------------------------------------------------------------------------
@@ -1226,3 +1369,115 @@ async def test_eval_still_runs_on_a_row_an_AUTO_tier_decided(
         )
 
     eval_podcast.assert_awaited_once()
+
+
+# ---------------------------------------------------------------------------
+# get_preview_media — the draft preview's media (Glad-Labs/poindexter#1089)
+#
+# The SQL (both sides of the post <-> task seam, the approval join) runs on
+# the real schema in tests/integration_db/test_preview_media_sql.py. These pin
+# what the Python does with the rows it gets back.
+# ---------------------------------------------------------------------------
+
+_PREVIEW_SC = MagicMock()
+_PREVIEW_SC.get.side_effect = lambda key, default="": {
+    "storage_public_url": "https://cdn.example/",
+    "podcast_cdn_version": "v7",
+}.get(key, default)
+
+
+def _asset_row(kind: str, *, post_id: str | None = "p1", url: str | None = None,
+               approval: str | None = "approved") -> dict:
+    return {"type": kind, "post_id": post_id, "url": url, "approval": approval}
+
+
+async def test_preview_media_needs_a_key(mock_db: MagicMock) -> None:
+    assert await media_approval_service.get_preview_media(
+        mock_db, site_config=_PREVIEW_SC,
+    ) == {}
+    mock_db.fetch.assert_not_awaited()
+
+
+async def test_preview_media_binds_post_then_task(mock_db: MagicMock) -> None:
+    await media_approval_service.get_preview_media(
+        mock_db, site_config=_PREVIEW_SC, task_id="t1",
+    )
+    sql, post_arg, task_arg = mock_db.fetch.await_args.args
+    assert (post_arg, task_arg) == (None, "t1")
+    # Both preview branches depend on following the canonical seam both ways.
+    assert sql.count("metadata->>'pipeline_task_id'") == 2
+    assert "LEFT JOIN media_approvals" in sql
+    assert "'video_short'" not in sql
+
+
+async def test_preview_media_plays_the_stamped_url(mock_db: MagicMock) -> None:
+    mock_db.fetch.return_value = [
+        _asset_row("video", url="https://cdn.example/video/p1.mp4"),
+    ]
+    media = await media_approval_service.get_preview_media(
+        mock_db, site_config=_PREVIEW_SC, post_id="p1",
+    )
+    assert media == {"video": "https://cdn.example/video/p1.mp4"}
+
+
+async def test_preview_media_falls_back_to_the_delivery_keys(mock_db: MagicMock) -> None:
+    """An approved asset delivered without a stamped URL plays from the key the
+    feed advertises: the podcast's carries podcast_cdn_version."""
+    mock_db.fetch.return_value = [_asset_row("podcast"), _asset_row("video")]
+    media = await media_approval_service.get_preview_media(
+        mock_db, site_config=_PREVIEW_SC, post_id="p1",
+    )
+    assert media == {
+        "podcast": "https://cdn.example/podcast/v7/p1.mp3",
+        "video": "https://cdn.example/video/p1.mp4",
+    }
+
+
+async def test_preview_media_never_links_unapproved_media(mock_db: MagicMock) -> None:
+    """Pending, rejected and unlinked (no approval row yet) media is shown as
+    present but gets no URL, stamped or not."""
+    mock_db.fetch.return_value = [
+        _asset_row("podcast", approval="pending"),
+        _asset_row("video", url="https://cdn.example/video/p1.mp4", approval="rejected"),
+    ]
+    media = await media_approval_service.get_preview_media(
+        mock_db, site_config=_PREVIEW_SC, task_id="t1",
+    )
+    assert media == {"podcast": None, "video": None}
+
+    mock_db.fetch.return_value = [_asset_row("video", post_id=None, approval=None)]
+    media = await media_approval_service.get_preview_media(
+        mock_db, site_config=_PREVIEW_SC, task_id="t1",
+    )
+    assert media == {"video": None}
+
+
+async def test_preview_media_takes_the_newest_approved_asset(mock_db: MagicMock) -> None:
+    """Rows arrive newest first. A newer render still awaiting approval must not
+    hide the approved one the feed publishes."""
+    mock_db.fetch.return_value = [
+        _asset_row("podcast", post_id="p1", approval="pending"),
+        _asset_row("podcast", post_id="p1", url="https://cdn.example/new.mp3"),
+        _asset_row("podcast", post_id="p1", url="https://cdn.example/old.mp3"),
+    ]
+    media = await media_approval_service.get_preview_media(
+        mock_db, site_config=_PREVIEW_SC, post_id="p1",
+    )
+    assert media == {"podcast": "https://cdn.example/new.mp3"}
+
+
+async def test_preview_media_does_not_guess_without_a_public_base(
+    mock_db: MagicMock,
+) -> None:
+    """With no storage_public_url there is no key to fall back to: omit the
+    link rather than build a broken one. A stamped URL still plays."""
+    sc = MagicMock()
+    sc.get.side_effect = lambda key, default="": default
+    mock_db.fetch.return_value = [
+        _asset_row("podcast"),
+        _asset_row("video", url="https://cdn.example/video/p1.mp4"),
+    ]
+    media = await media_approval_service.get_preview_media(
+        mock_db, site_config=sc, post_id="p1",
+    )
+    assert media == {"podcast": None, "video": "https://cdn.example/video/p1.mp4"}

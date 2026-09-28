@@ -58,6 +58,8 @@ import json
 import logging
 from typing import Any
 
+from poindexter.services.r2_upload_service import podcast_episode_key, video_episode_key
+from poindexter.utils.exception_format import describe_exception
 from poindexter.utils.findings import emit_finding  # noqa: E402 — audit observability
 
 logger = logging.getLogger(__name__)
@@ -583,15 +585,30 @@ async def decide(
     let an operator pre-approve a not-yet-generated medium, which
     bypasses the whole gate.
 
-    When ``approved`` and a ``site_config`` is supplied, the matching R2
-    RSS feed is rebuilt immediately (non-fatal) so the approval reaches
-    Apple / Spotify / the video feed without waiting for the next publish —
-    media is approved *after* the post publishes, when the publish-time R2
-    rebuild has already run. Callers without a ``site_config`` (jobs, tests,
-    legacy call sites) simply skip the rebuild — backcompat preserved
+    When a ``site_config`` is supplied, the matching R2 RSS feed is rebuilt
+    after EVERY decision (non-fatal), because a decision in either
+    direction can change what the feed lists: an approve adds the item to
+    ``podcast/feed.xml`` / ``video/feed.xml``, and rejecting an item that
+    was already approved takes it back out. Both then reach Apple / Spotify
+    / the video feed right away instead of waiting for the
+    ``media_feed_reconciliation`` watchdog (up to 15 min). The watchdog
+    also reports every removal it converges as a missed upstream rebuild
+    (``media_feed_drift``), which is wrong when the operator removed the
+    item on purpose. Rebuilds used to run on approve only, so every reject
+    of an approved item was left for the watchdog (poindexter#1088).
+
+    A decision that can't change the feed (pending → rejected) re-renders
+    and re-uploads an identical feed. That is cheap at operator pace, and it
+    makes re-issuing a decision a retry for a rebuild that failed.
+    ``video_short`` has no RSS surface, so its decisions rebuild nothing.
+    Callers without a ``site_config`` (jobs, tests, legacy call sites) skip
+    the rebuild; the watchdog still converges the feed, just not instantly
     (``feedback_backcompat_now_required``).
 
-    ``db`` accepts either an asyncpg Pool or Connection.
+    ``db`` accepts either an asyncpg Pool or Connection. The rebuild renders
+    the feed through the worker's feed route on its own connection, so it
+    sees this decision only once it is committed: pass a pool or an
+    autocommit connection, not one inside an open transaction.
     """
     _validate_medium(medium)
     new_status = "approved" if approved else "rejected"
@@ -617,20 +634,38 @@ async def decide(
         new_status, decided_by, medium, post_id,
     )
 
-    # Self-healing feed propagation: media is approved AFTER publish, so the
-    # R2 feed (rebuilt only on publish in publish_service) is stale until the
-    # next publish — an approval would otherwise never reach Apple/Spotify/the
-    # video feed. Rebuild the matching feed now. Non-fatal + idempotent; the
-    # approval is already committed above, so a rebuild failure must not bubble.
-    if approved and site_config is not None:
+    # Propagate the decision to the published feed now, in both directions
+    # (see the docstring for why a reject needs it as much as an approve).
+    #
+    # A reject shrinks the feed, and the feed has a shrink guard
+    # (media_feed_reconcile_max_shrink, default 5). This goes through
+    # rebuild_feed_for_medium rather than reconcile_feed on purpose:
+    # - Both paths apply the same guard (_shrink_guard_verdict), so a render
+    #   that collapsed on a DB error is refused here exactly as the watchdog
+    #   would refuse it. reconcile_feed would add no protection.
+    # - The rebuild escalates a refusal itself (media_feed_render_collapse).
+    #   reconcile_feed only returns a verdict and leaves the finding to its
+    #   caller, the watchdog.
+    # - rebuild_feed_for_medium treats video_short as a no-op. reconcile_feed
+    #   raises for it, since there it would be a programming error.
+    # - Rebuilding per decision is what keeps a deliberate removal under the
+    #   guard: each reject shrinks the feed by one. Left to the watchdog,
+    #   more than max_shrink rejects between two passes look the same as a
+    #   collapsed render. Every pass then refuses the shrink (and pages as
+    #   media_feed_render_collapse) while the rejected items stay live.
+    #
+    # Non-fatal: the decision is already committed above, so a rebuild
+    # failure must not bubble. The watchdog converges whatever this misses.
+    if site_config is not None:
         try:
             from poindexter.services.media_feed_rebuild import rebuild_feed_for_medium
 
             await rebuild_feed_for_medium(site_config, medium)
         except Exception as e:  # noqa: BLE001 — feed rebuild is additive
             logger.warning(
-                "[media_approval] feed rebuild after approving %s for post %s "
-                "failed (non-fatal): %s", medium, post_id, e,
+                "[media_approval] feed rebuild after %s was %s for post %s "
+                "failed (non-fatal): %s",
+                medium, new_status, post_id, describe_exception(e),
             )
 
 
@@ -808,3 +843,89 @@ async def get_thumbnail_storage_path(db: Any, post_id: str) -> str | None:
         post_id,
     )
     return row["storage_path"] if row is not None else None
+
+
+async def get_preview_media(
+    db: Any,
+    *,
+    site_config: Any,
+    post_id: str | None = None,
+    task_id: str | None = None,
+) -> dict[str, str | None]:
+    """The podcast and long-form video a draft preview can show.
+
+    Returns ``{medium: url}``, with a key for ``podcast`` / ``video`` when an
+    asset of that type is recorded (with a URL or a local file). The value is
+    the URL of the copy the RSS feed publishes, or ``None`` when there is none.
+
+    Backs both branches of ``routes/cms_routes.py::preview_post``: a legacy
+    post carrying ``posts.preview_token`` (pass ``post_id``), and a pipeline
+    task carrying the token in its metadata (pass ``task_id``). Either key is
+    followed across the ``posts.metadata->>'pipeline_task_id'`` seam. A render
+    is recorded against its task, with ``post_id`` NULL until the distribute
+    jobs link it; pre-cutover rows carry only the post.
+
+    Only an approved medium has a URL, by the feed's own rule: the stamped
+    ``media_assets.url``, else the delivery key under ``storage_public_url``
+    (26 approved podcast rows had no URL on 2026-09-28; see
+    Glad-Labs/poindexter#1090). Either way the preview plays the file the feed
+    serves. A pending or rejected medium has no public copy, so the preview
+    shows that it exists and plays nothing; Gate 2 decides whether it leaves
+    the machine.
+    The preview used to build both URLs from post-keyed file names, which match
+    no render since the task-keyed cutover (Glad-Labs/poindexter#1089).
+
+    ``db`` accepts either an asyncpg Pool or Connection.
+    """
+    if not post_id and not task_id:
+        return {}
+    rows = await db.fetch(
+        """
+        SELECT ma.type, ma.post_id::text AS post_id, ma.url,
+               apr.status AS approval
+          FROM media_assets ma
+          LEFT JOIN media_approvals apr
+                 ON apr.post_id = ma.post_id AND apr.medium = ma.type
+         WHERE ma.type IN ('podcast', 'video')
+           AND (COALESCE(ma.url, '') <> '' OR COALESCE(ma.storage_path, '') <> '')
+           AND (
+                ma.post_id = $1::uuid
+             OR ma.task_id = $2::text
+             OR ma.task_id = (
+                    SELECT p.metadata->>'pipeline_task_id' FROM posts p WHERE p.id = $1::uuid
+                )
+             OR ma.post_id IN (
+                    SELECT p.id FROM posts p WHERE p.metadata->>'pipeline_task_id' = $2::text
+                )
+           )
+         ORDER BY ma.created_at DESC NULLS LAST
+        """,
+        post_id,
+        task_id,
+    )
+    base = (site_config.get("storage_public_url", "") or "").rstrip("/")
+    cdn_version = site_config.get("podcast_cdn_version", "v2")
+    media: dict[str, str | None] = {}
+    for row in rows:  # newest first, so the newest approved asset wins
+        medium = row["type"]
+        media.setdefault(medium, None)
+        if media[medium] is None and row["approval"] == "approved":
+            media[medium] = _feed_url(
+                medium, row["post_id"], row["url"],
+                base=base, cdn_version=cdn_version,
+            )
+    return media
+
+
+def _feed_url(
+    medium: str, post_id: str | None, url: str | None, *, base: str, cdn_version: str,
+) -> str | None:
+    """The URL the RSS feed gives an approved asset: its stamped ``url``, else
+    the delivery key under ``base``. ``None`` when neither can be formed."""
+    if url:
+        return url
+    if not base or not post_id:
+        return None
+    if medium == "podcast":
+        return f"{base}/{podcast_episode_key(post_id, cdn_version)}"
+    return f"{base}/{video_episode_key(post_id)}"

@@ -1,9 +1,10 @@
 """Tests for ``services.media_feed_rebuild``.
 
 Shared, non-fatal helper that rebuilds a media RSS feed on R2 from the
-worker's feed route. ``media_approval_service.decide`` calls it on approve so
-an approval reaches Apple/Spotify/the video feed immediately (media is
-approved AFTER publish, when the publish-time R2 rebuild already ran).
+worker's feed route. ``media_approval_service.decide`` calls it after every
+decision, so an approve (the item joins the feed) or a reject of an approved
+item (it leaves) reaches Apple/Spotify/the video feed immediately, rather than
+waiting for the next event-coupled trigger or reconciliation cycle.
 """
 from __future__ import annotations
 
@@ -73,9 +74,10 @@ async def test_rebuild_feed_for_medium_video_short_is_noop() -> None:
 # ---------------------------------------------------------------------------
 
 
-def _mock_httpx_client(feed_text: str) -> MagicMock:
+def _mock_httpx_client(feed_text: str, status_code: int = 200) -> MagicMock:
     resp = MagicMock()
     resp.text = feed_text
+    resp.status_code = status_code
     client = MagicMock()
     client.get = AsyncMock(return_value=resp)
     client.__aenter__ = AsyncMock(return_value=client)
@@ -90,6 +92,7 @@ async def test_rebuild_podcast_feed_fetches_route_and_uploads_r2_key() -> None:
     upload = AsyncMock(return_value="https://r2.test/podcast/feed.xml")
     r2 = MagicMock()
     r2.upload_to_r2 = upload
+    r2.get_object_text = AsyncMock(return_value=None)  # nothing published yet
     with patch("httpx.AsyncClient", return_value=client), patch(
         "poindexter.services.r2_upload_service.R2UploadService", return_value=r2
     ):
@@ -107,6 +110,7 @@ async def test_rebuild_video_feed_fetches_route_and_uploads_r2_key() -> None:
     upload = AsyncMock(return_value="https://r2.test/video/feed.xml")
     r2 = MagicMock()
     r2.upload_to_r2 = upload
+    r2.get_object_text = AsyncMock(return_value=None)  # nothing published yet
     with patch("httpx.AsyncClient", return_value=client), patch(
         "poindexter.services.r2_upload_service.R2UploadService", return_value=r2
     ):
@@ -126,6 +130,51 @@ async def test_rebuild_is_non_fatal_on_error() -> None:
 
 
 @pytest.mark.asyncio
+async def test_unreachable_worker_warning_names_the_cause(caplog) -> None:
+    """``str()`` of an httpx timeout is empty, so the old ``%s`` warning read
+    ``could not render /api/podcast/feed.xml: `` with no cause at all (in prod
+    on 2026-09-10 and 09-27). The warning now names the exception type."""
+    import logging
+
+    import httpx
+
+    sc = _site_config()
+    client = _mock_httpx_client("")
+    client.get = AsyncMock(side_effect=httpx.ReadTimeout(""))
+    with patch("httpx.AsyncClient", return_value=client), caplog.at_level(
+        logging.WARNING, logger="poindexter.services.media_feed_rebuild",
+    ):
+        await media_feed_rebuild.rebuild_podcast_feed(sc)
+    assert any(
+        "could not render /api/podcast/feed.xml: ReadTimeout" in r.message
+        for r in caplog.records
+    )
+
+
+@pytest.mark.asyncio
+async def test_rebuild_never_uploads_a_non_2xx_body() -> None:
+    """THE bug this change fixes for the event-driven rebuild path.
+
+    A 503 (storage_public_url unset) or 500 (site_url missing) body is not a
+    feed. Uploading it as podcast/feed.xml would publish an error page to
+    Apple/Spotify. The rebuild must skip the upload entirely, the same as an
+    unreachable worker.
+    """
+    sc = _site_config()
+    client = _mock_httpx_client(
+        '{"detail": "storage_public_url not configured"}', status_code=503,
+    )
+    upload = AsyncMock(return_value="https://r2.test/podcast/feed.xml")
+    r2 = MagicMock()
+    r2.upload_to_r2 = upload
+    with patch("httpx.AsyncClient", return_value=client), patch(
+        "poindexter.services.r2_upload_service.R2UploadService", return_value=r2
+    ):
+        await media_feed_rebuild.rebuild_podcast_feed(sc)
+    upload.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_rebuild_is_non_fatal_when_the_upload_fails(
     tmp_path, monkeypatch, caplog,
 ) -> None:
@@ -141,6 +190,7 @@ async def test_rebuild_is_non_fatal_when_the_upload_fails(
     client = _mock_httpx_client("<rss>podcast</rss>")
     r2 = MagicMock()
     r2.upload_to_r2 = AsyncMock(side_effect=OSError("bucket unreachable"))
+    r2.get_object_text = AsyncMock(return_value=None)  # nothing published yet
     with patch("httpx.AsyncClient", return_value=client), patch(
         "poindexter.services.r2_upload_service.R2UploadService", return_value=r2
     ), caplog.at_level(logging.WARNING, logger="poindexter.services.media_feed_rebuild"):
@@ -152,6 +202,52 @@ async def test_rebuild_is_non_fatal_when_the_upload_fails(
         "podcast feed upload failed (non-fatal)" in r.message for r in caplog.records
     )
     assert list(tmp_path.iterdir()) == []
+
+
+# ---------------------------------------------------------------------------
+# rebuild_{podcast,video}_feed — shrink guard shared with reconcile_feed
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_rebuild_refuses_a_would_shrink_render() -> None:
+    """THE new guard (2026-09-27): an event-driven rebuild firing during a DB
+    blip must not ship an empty feed to Apple/Spotify just because it fired at
+    publish/approve/dispatch time instead of the 15-minute reconcile loop —
+    same asymmetric guard as ``reconcile_feed``, now applied here too."""
+    sc = _site_config()
+    cp, rp, upload = _patch_transport(rendered=_feed(0), published=_feed(100))
+    finding = MagicMock()
+    with cp, rp, patch("poindexter.utils.findings.emit_finding", new=finding):
+        await media_feed_rebuild.rebuild_podcast_feed(sc)
+    upload.assert_not_awaited()
+    finding.assert_called_once()
+    assert finding.call_args.kwargs["kind"] == "media_feed_render_collapse"
+    assert finding.call_args.kwargs["source"] == "media_feed_rebuild"
+
+
+@pytest.mark.asyncio
+async def test_rebuild_still_publishes_an_ordinary_update() -> None:
+    """The guard must not block a normal rebuild — growth still uploads
+    exactly like before the guard existed."""
+    sc = _site_config()
+    cp, rp, upload = _patch_transport(rendered=_feed(101), published=_feed(100))
+    with cp, rp:
+        await media_feed_rebuild.rebuild_podcast_feed(sc)
+    upload.assert_awaited_once()
+    assert upload.await_args.args[1] == "podcast/feed.xml"
+
+
+@pytest.mark.asyncio
+async def test_rebuild_allows_a_shrink_within_tolerance() -> None:
+    """An operator un-publishing one post is a legitimate shrink on this path
+    too — the guard must not wedge the feed for ordinary edits."""
+    sc = _site_config()
+    cp, rp, upload = _patch_transport(rendered=_feed(99), published=_feed(100))
+    with cp, rp:
+        await media_feed_rebuild.rebuild_video_feed(sc)
+    upload.assert_awaited_once()
+    assert upload.await_args.args[1] == "video/feed.xml"
 
 
 # ---------------------------------------------------------------------------
@@ -200,8 +296,15 @@ def test_count_feed_items_ignores_itunes_prefixed_tags() -> None:
 # ---------------------------------------------------------------------------
 
 
-def _patch_transport(rendered: str | None, published: str | None):
+def _patch_transport(
+    rendered: str | None, published: str | None, *, rendered_status: int = 200,
+):
     """Patch the rendered-feed GET + the authoritative R2 read/write.
+
+    ``rendered=None`` simulates a totally unreachable worker (the GET itself
+    raises). ``rendered_status`` != 2xx simulates a worker that answered but
+    with an error status — ``rendered`` is then the error body (e.g. an
+    HTTPException's JSON detail), which the real fetch discards.
 
     Returns ``(context_manager_factory, upload_mock)``.
     """
@@ -213,7 +316,10 @@ def _patch_transport(rendered: str | None, published: str | None):
     if rendered is None:
         client_patch = patch("httpx.AsyncClient", side_effect=RuntimeError("worker down"))
     else:
-        client_patch = patch("httpx.AsyncClient", return_value=_mock_httpx_client(rendered))
+        client_patch = patch(
+            "httpx.AsyncClient",
+            return_value=_mock_httpx_client(rendered, status_code=rendered_status),
+        )
 
     return client_patch, patch(
         "poindexter.services.r2_upload_service.R2UploadService", return_value=r2
@@ -323,6 +429,57 @@ async def test_reconcile_never_clobbers_when_render_fails() -> None:
         res = await media_feed_rebuild.reconcile_feed(sc, "podcast")
     assert res.healed is False
     assert res.error is not None
+    # Unreachable is not the same failure as a non-2xx response — no status
+    # code to report, and (per test_reconcile_is_non_fatal_on_unexpected_error
+    # and the emit_finding call sites below) this must not be escalated.
+    assert res.status_code is None
+    assert res.refused is False
+    upload.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_reconcile_refuses_and_reports_a_non_2xx_render() -> None:
+    """THE bug this change fixes for the convergence loop.
+
+    A 503 (storage_public_url unset) or a 500 (site_url missing/unhandled
+    error) is not a render, even though the body may still be non-empty JSON.
+    Uploading it would publish an error body to Apple/Spotify as the feed.
+    Unlike an unreachable worker, this DOES set status_code/refused, so the
+    job escalates it (see test_media_feed_reconciliation_job.py) rather than
+    silently reporting "unreachable".
+    """
+    sc = _site_config()
+    cp, rp, upload = _patch_transport(
+        rendered='{"detail": "storage_public_url not configured"}',
+        published=_feed(100),
+        rendered_status=503,
+    )
+    with cp, rp:
+        res = await media_feed_rebuild.reconcile_feed(sc, "podcast")
+    assert res.refused is True
+    assert res.healed is False
+    assert res.status_code == 503
+    assert res.error is not None and "503" in res.error
+    # The currently-published count is still surfaced for the finding body,
+    # even though there was no valid render to compare it against.
+    assert res.published_items == 100
+    assert res.rendered_items == 0
+    upload.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_reconcile_non_2xx_reports_zero_published_when_object_absent() -> None:
+    """A fresh install with no published object yet AND a broken route — the
+    published-item count in the escalation must not explode on a missing key."""
+    sc = _site_config()
+    cp, rp, upload = _patch_transport(
+        rendered="Internal Server Error", published=None, rendered_status=500,
+    )
+    with cp, rp:
+        res = await media_feed_rebuild.reconcile_feed(sc, "video")
+    assert res.refused is True
+    assert res.status_code == 500
+    assert res.published_items == 0
     upload.assert_not_awaited()
 
 
@@ -342,6 +499,9 @@ async def test_reconcile_refuses_to_publish_an_empty_feed_over_a_full_one() -> N
     assert res.refused is True
     assert res.healed is False
     assert (res.rendered_items, res.published_items) == (0, 100)
+    # A shrink refusal is a 2xx render, just one the guard distrusts — unlike
+    # a non-2xx refusal, there's no HTTP status to report.
+    assert res.status_code is None
     upload.assert_not_awaited()
 
 

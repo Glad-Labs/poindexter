@@ -1,14 +1,18 @@
 """Rebuild — and reconcile — a media RSS feed on R2 from the worker's feed route.
 
 Shared, idempotent + non-fatal helpers. Media (podcast / video) is approved
-*after* the post publishes, but the R2 copy of a feed is only rebuilt at
-publish time (``publish_service``) — so between publish and approval the feed
-is stale and an approval never propagates until some *later* publish. That's
-the mechanism behind the 2026-05-27→06-13 feed freeze recurring even once
-assets were seeded.
+*after* the post publishes, so an approval alone never rebuilds the feed —
+before the 2026-06-14 fix below, the R2 copy was only ever rebuilt at *publish*
+time (from ``publish_service``, since retired — see the trigger list further
+down), leaving the feed stale between publish and approval until some
+*later*, unrelated publish happened to refresh it. That was the mechanism
+behind the 2026-05-27→06-13 feed freeze recurring even once assets were
+seeded.
 
-``media_approval_service.decide`` calls :func:`rebuild_feed_for_medium` on
-approve so the approval reaches Apple / Spotify / the video feed immediately.
+``media_approval_service.decide`` calls :func:`rebuild_feed_for_medium` after
+every decision, so an approve reaches Apple / Spotify / the video feed
+immediately and so does a reject of an already-approved item, which takes it
+back out (poindexter#1088: until 2026-09-28 only approvals rebuilt).
 
 Lifted from ``services.jobs.podcast_distribute._rebuild_feed`` (#689) and
 generalized to podcast + video so there's one rebuild seam, not three copies
@@ -19,12 +23,17 @@ generalized to podcast + video so there's one rebuild seam, not three copies
 Every rebuild trigger is a discrete event, and every one of them swallows its
 own failures:
 
-- ``publish_service`` — fires at publish, *before* the medium is approved, so
-  it can never include the post it fired for.
 - ``decide()`` — only when the caller threads a ``site_config`` through.
 - ``podcast_distribute`` Pass 3 — only when that cycle delivered a *new*
   approved-and-undispatched asset; an already-dispatched one never re-fires.
 - ``media_distribute`` (video) — historically fired nothing at all.
+
+(``publish_service`` used to be a fourth trigger — fired at publish, *before*
+the medium is approved, so it could never include the post it fired for
+anyway. Its tail was retired 2026-09-25: it was unreachable from the default
+approve→stage→promote flow and had done no work in prod in 30+ days. See
+``jobs/podcast_distribute.py`` / ``jobs/media_distribute.py`` for who owns
+podcast/video delivery now.)
 
 Miss one and the published feed stays wrong until an unrelated later event
 happens to rebuild it. On 2026-07-18 the podcast feed on R2 held **71**
@@ -43,6 +52,51 @@ off Apple/Spotify — turning a staleness bug into an outage. So the loop is
 deliberately asymmetric: it will grow a feed freely, but refuses to shrink one
 by more than ``media_feed_reconcile_max_shrink`` items and escalates instead
 (``feedback_self_heal_not_suppress`` — self-heal, but never self-harm).
+
+## Non-2xx renders are not renders
+
+A feed route can also answer with a non-2xx status instead of a zero-item
+feed: ``_r2_url_or_503`` (both routes) 503s when ``storage_public_url`` is
+unset, and ``_site_url``/``site_config.require("site_url")`` raises when
+``site_url`` is missing, which the app's generic exception handler turns into
+a 500. Neither is XML. :func:`_fetch_rendered_feed` checks the status code and
+never hands a non-2xx body to a caller as if it were a render — every caller
+used to upload that error body to R2 as the feed itself, whatever it happened
+to contain (an HTTPException's JSON detail, or a 500 handler's JSON envelope).
+
+The two callers diverge on purpose. The event-coupled rebuilds
+(:func:`rebuild_podcast_feed` / :func:`rebuild_video_feed`) just skip the
+upload, same as an unreachable worker — they already swallow every failure
+silently, and the reconciler is the backstop that notices. :func:`reconcile_feed`
+does not stay quiet: a non-2xx response means the route itself is broken (not
+merely stale), which is strictly more actionable than "nothing changed," so it
+refuses to publish and reports it through the same escalation path as a
+collapsed render (``media_feed_render_collapse``) rather than being swallowed
+as "unreachable." An unreachable worker still reports nothing safe to publish
+without a finding — that case hasn't changed, because a worker that is briefly
+unreachable during a restart is not itself an operator-actionable signal the
+way a misconfigured route is.
+
+**The four event-driven rebuilds share the shrink guard too** (2026-09-27) —
+they all funnel through :func:`_rebuild_feed`, so the check lives once and
+every caller inherits it with no call-site changes. It was deliberately
+deferred when the non-2xx-render fix above landed
+(``fix/media-feed-refuse-non-2xx-render``, 2026-09-25) on the reasoning that
+:func:`reconcile_feed` already bounds a bad-empty-render's visible exposure to
+its 15-minute cycle and self-heals it without paging. Reassessed: those four
+callers are the ones that can put a fresh empty render in front of subscribers
+at publish/approve/dispatch time — Apple/Spotify poll the R2 object directly,
+so a gap there is not merely internal staleness — and closing it costs one
+extra authenticated R2 ``GetObject`` per publish/approve/dispatch event. That
+read is accepted: these are low-frequency content events (posts/episodes
+publish or get approved a handful of times a day), never a per-request hot
+path, unlike :func:`reconcile_feed`'s own unconditional read every 15 minutes.
+A refusal on this path emits the same ``media_feed_render_collapse`` finding
+:mod:`media_feed_reconciliation` does, so both mechanisms collapse onto one
+Telegram-routed alert instead of a second policy for the identical failure.
+Unlike the non-2xx case just above, the event-driven path does NOT get its own
+non-2xx escalation — that asymmetry (also deliberate) is documented on
+:func:`_rebuild_feed` itself.
 """
 from __future__ import annotations
 
@@ -52,6 +106,8 @@ import re
 import tempfile
 from dataclasses import dataclass
 from typing import Any
+
+from poindexter.utils.exception_format import describe_exception
 
 logger = logging.getLogger(__name__)
 
@@ -91,9 +147,12 @@ class FeedReconcileResult:
     """Outcome of one :func:`reconcile_feed` pass.
 
     ``drifted`` means published != rendered. ``healed`` means we republished.
-    ``refused`` means we found drift but declined to publish it because the
-    render would have shrunk the feed past the guard — the interesting state,
-    since it points at the *renderer* being broken rather than the feed.
+    ``refused`` means we declined to publish for one of two reasons, both
+    pointing at the *renderer* being broken rather than the published feed:
+    the render would have shrunk the feed past the guard, or the feed route
+    answered with a non-2xx status instead of a render. ``status_code`` is
+    set only for the second case (``None`` for a shrink refusal, and for
+    every non-refused outcome) — the caller uses it to tell the two apart.
     """
 
     medium: str
@@ -103,6 +162,7 @@ class FeedReconcileResult:
     healed: bool
     refused: bool = False
     error: str | None = None
+    status_code: int | None = None
 
 
 def _normalize_for_compare(xml: str | None) -> str:
@@ -137,9 +197,27 @@ def count_feed_items(xml: str | None) -> int:
     return len(_ITEM_RE.findall(xml))
 
 
-async def _fetch_rendered_feed(site_config: Any, route: str) -> str | None:
+@dataclass(frozen=True)
+class _FeedFetch:
+    """Outcome of one GET against a worker feed route.
+
+    ``status_code`` is ``None`` only when the request itself never completed
+    (connection refused, timeout, DNS failure, ...) — the worker is
+    unreachable, and there is nothing to distinguish beyond that. Any other
+    value means the route answered: ``body`` is the response text on 2xx,
+    and ``None`` on every other status, so a non-2xx body (an HTTPException's
+    JSON detail, a 500 handler's error envelope) can never be mistaken for a
+    render by a caller that only checks ``body is None``.
+    """
+
+    body: str | None
+    status_code: int | None
+
+
+async def _fetch_rendered_feed(site_config: Any, route: str) -> _FeedFetch:
     """GET ``{internal_api_base_url}{route}`` — the feed as the DB currently
-    defines it. Returns ``None`` when the worker is unreachable."""
+    defines it. ``body`` is ``None`` on an unreachable worker OR a non-2xx
+    response; ``status_code`` tells the caller which."""
     try:
         import httpx
 
@@ -150,12 +228,20 @@ async def _fetch_rendered_feed(site_config: Any, route: str) -> str | None:
             timeout=httpx.Timeout(30.0, connect=5.0)
         ) as client:
             feed = await client.get(f"{api_base}{route}", timeout=30)
-        return feed.text
+        if not (200 <= feed.status_code < 300):
+            logger.warning(
+                "[MEDIA_FEED_REBUILD] %s returned HTTP %d instead of a "
+                "render — refusing to treat the body as feed content: %s",
+                route, feed.status_code, feed.text[:300],
+            )
+            return _FeedFetch(body=None, status_code=feed.status_code)
+        return _FeedFetch(body=feed.text, status_code=feed.status_code)
     except Exception as exc:  # noqa: BLE001 — caller decides; never raise upward
         logger.warning(
-            "[MEDIA_FEED_REBUILD] could not render %s: %s", route, exc,
+            "[MEDIA_FEED_REBUILD] could not render %s: %s",
+            route, describe_exception(exc),
         )
-        return None
+        return _FeedFetch(body=None, status_code=None)
 
 
 async def _upload_feed(
@@ -183,7 +269,8 @@ async def _upload_feed(
                 pass
     except Exception as exc:  # noqa: BLE001 — feed upload is non-fatal
         logger.warning(
-            "[MEDIA_FEED_REBUILD] %s feed upload failed (non-fatal): %s", label, exc,
+            "[MEDIA_FEED_REBUILD] %s feed upload failed (non-fatal): %s",
+            label, describe_exception(exc),
         )
         return False
 
@@ -201,7 +288,8 @@ async def _read_published_feed(site_config: Any, r2_path: str) -> str | None:
         return await R2UploadService(site_config=site_config).get_object_text(r2_path)
     except Exception as exc:  # noqa: BLE001 — absent object is a valid answer
         logger.warning(
-            "[MEDIA_FEED_REBUILD] could not read published %s: %s", r2_path, exc,
+            "[MEDIA_FEED_REBUILD] could not read published %s: %s",
+            r2_path, describe_exception(exc),
         )
         return None
 
@@ -216,18 +304,101 @@ def _max_shrink(site_config: Any) -> int:
         return _DEFAULT_MAX_SHRINK
 
 
+def _shrink_guard_verdict(
+    site_config: Any, *, published_items: int, rendered_items: int,
+) -> tuple[bool, int, int]:
+    """Would publishing ``rendered_items`` over ``published_items`` shrink the
+    feed past ``media_feed_reconcile_max_shrink``?
+
+    Returns ``(refuse, shrink, limit)``. The one predicate behind the guard,
+    shared by :func:`reconcile_feed` and :func:`_rebuild_feed` so both paths
+    agree on what counts as a collapse rather than carrying two copies that
+    could drift apart.
+    """
+    limit = _max_shrink(site_config)
+    shrink = published_items - rendered_items
+    refuse = published_items > 0 and shrink > limit
+    return refuse, shrink, limit
+
+
+def _emit_render_collapse_finding(
+    *, source: str, label: str, rendered_items: int, published_items: int,
+    shrink: int, limit: int,
+) -> None:
+    """Escalate a refused shrink. Same ``kind`` :mod:`media_feed_reconciliation`
+    uses for its own refusals, so both collapse onto the one Telegram-routed
+    finding policy instead of a second policy for the identical failure mode.
+    """
+    from poindexter.utils.findings import emit_finding
+
+    emit_finding(
+        source=source,
+        kind="media_feed_render_collapse",
+        severity="error",
+        title=f"{label} feed render collapsed — republish REFUSED",
+        body=(
+            f"Rendering the {label} feed produced {rendered_items} episodes "
+            f"against {published_items} currently published. That shrink "
+            f"({shrink}) exceeds media_feed_reconcile_max_shrink ({limit}), so "
+            f"the published feed was left untouched — publishing this render "
+            f"would have removed episodes from Apple/Spotify.\n\n"
+            f"The feed route returns a valid *empty* feed when its database "
+            f"query fails, so the likeliest cause is the renderer or the "
+            f"database, not missing episodes."
+        ),
+        dedup_key=f"media_feed_render_collapse:{label}",
+        extra={
+            "medium": label,
+            "published_items": published_items,
+            "rendered_items": rendered_items,
+        },
+    )
+
+
 async def _rebuild_feed(
     site_config: Any, *, route: str, r2_path: str, label: str,
 ) -> None:
     """Render ``route`` → upload the body to R2 ``r2_path``.
 
-    Non-fatal: any failure (worker unreachable, R2 unconfigured, upload error)
-    is logged and swallowed — the rebuild is additive self-healing, never part
-    of the approval transaction.
+    Non-fatal: any failure (worker unreachable, non-2xx route, R2
+    unconfigured, upload error) is logged and swallowed — the rebuild is
+    additive self-healing, never part of the approval transaction. Unlike
+    :func:`reconcile_feed`, a non-2xx response here is not escalated with a
+    finding of its own; the reconciler is the backstop that notices and
+    reports a route that stays broken.
+
+    Shares :func:`reconcile_feed`'s shrink guard (module docstring, "The
+    shrink guard") — see there for why the extra ``GetObject`` read is
+    accepted on this path.
     """
-    body = await _fetch_rendered_feed(site_config, route)
-    if body is None:
+    fetch = await _fetch_rendered_feed(site_config, route)
+    if fetch.body is None:
         return
+    body = fetch.body
+
+    published = await _read_published_feed(site_config, r2_path)
+    rendered_items = count_feed_items(body)
+    published_items = count_feed_items(published)
+    refuse, shrink, limit = _shrink_guard_verdict(
+        site_config, published_items=published_items, rendered_items=rendered_items,
+    )
+    if refuse:
+        logger.error(
+            "[MEDIA_FEED_REBUILD] REFUSING to publish %s feed: render has %d "
+            "items vs %d published (shrink %d > limit %d). The renderer is "
+            "the likely fault — published feed left untouched.",
+            label, rendered_items, published_items, shrink, limit,
+        )
+        _emit_render_collapse_finding(
+            source="media_feed_rebuild",
+            label=label,
+            rendered_items=rendered_items,
+            published_items=published_items,
+            shrink=shrink,
+            limit=limit,
+        )
+        return
+
     await _upload_feed(site_config, body, r2_path=r2_path, label=label)
 
 
@@ -248,7 +419,11 @@ async def rebuild_video_feed(site_config: Any) -> None:
 
 
 async def rebuild_feed_for_medium(site_config: Any, medium: str) -> None:
-    """Rebuild the R2 RSS feed that surfaces an approved ``medium``.
+    """Rebuild the R2 RSS feed that surfaces ``medium``.
+
+    Called after an approve (the item joins the feed) and after a reject
+    (an already-approved item leaves it). Either way the render is the
+    DB's current truth, under the shrink guard every rebuild shares.
 
     - ``podcast`` → podcast feed
     - ``video`` → video feed (long-form RSS)
@@ -267,13 +442,23 @@ async def reconcile_feed(site_config: Any, medium: str) -> FeedReconcileResult:
 
     Renders the feed, reads the published object, and republishes when they
     differ — so the feed self-corrects regardless of which event-coupled
-    rebuild was missed. Two refusals keep the loop safe:
+    rebuild was missed. Three refusals keep the loop safe:
 
-    - a render we couldn't obtain is never published (nothing to converge on);
+    - a render we couldn't obtain at all (worker unreachable) is never
+      published — there's nothing to converge on, and this does NOT emit a
+      finding: a briefly unreachable worker isn't itself an operator-actionable
+      signal, and the next cycle tries again;
+    - a render whose route answered but with a non-2xx status is never
+      published either. Unlike the unreachable case, this DOES escalate — the
+      route itself is broken (``storage_public_url``/``site_url`` unset, or an
+      unhandled error), which is strictly more actionable than "nothing
+      changed" — reported through the same finding a collapsed render uses
+      (``media_feed_render_collapse``);
     - a render that would shrink the feed past ``media_feed_reconcile_max_shrink``
       is never published, because the likeliest cause is a broken renderer (the
       feed route returns a valid *empty* feed when its DB query fails), not 90
-      episodes genuinely disappearing.
+      episodes genuinely disappearing. Also escalated as
+      ``media_feed_render_collapse``.
 
     Never raises for operational failures — the caller is a scheduled watchdog.
     An unknown ``medium`` *does* raise: that's a programming error, and failing
@@ -287,13 +472,33 @@ async def reconcile_feed(site_config: Any, medium: str) -> FeedReconcileResult:
         )
 
     try:
-        rendered = await _fetch_rendered_feed(site_config, spec.route)
-        if rendered is None:
+        fetch = await _fetch_rendered_feed(site_config, spec.route)
+
+        if fetch.status_code is not None and fetch.body is None:
+            published = await _read_published_feed(site_config, spec.r2_path)
+            published_items = count_feed_items(published)
+            logger.error(
+                "[MEDIA_FEED_RECONCILE] %s route returned HTTP %d instead of "
+                "a render — refusing to publish; %d item(s) remain published.",
+                spec.label, fetch.status_code, published_items,
+            )
+            return FeedReconcileResult(
+                medium=medium, rendered_items=0, published_items=published_items,
+                drifted=False, healed=False, refused=True,
+                status_code=fetch.status_code,
+                error=(
+                    f"feed route returned HTTP {fetch.status_code} instead of "
+                    f"a render — refused to publish"
+                ),
+            )
+
+        if fetch.body is None:
             return FeedReconcileResult(
                 medium=medium, rendered_items=0, published_items=0,
                 drifted=False, healed=False,
                 error="feed route unreachable — nothing safe to publish",
             )
+        rendered = fetch.body
 
         published = await _read_published_feed(site_config, spec.r2_path)
         rendered_items = count_feed_items(rendered)
@@ -311,9 +516,10 @@ async def reconcile_feed(site_config: Any, medium: str) -> FeedReconcileResult:
                 published_items=published_items, drifted=False, healed=False,
             )
 
-        shrink = published_items - rendered_items
-        limit = _max_shrink(site_config)
-        if published_items > 0 and shrink > limit:
+        refuse, shrink, limit = _shrink_guard_verdict(
+            site_config, published_items=published_items, rendered_items=rendered_items,
+        )
+        if refuse:
             logger.error(
                 "[MEDIA_FEED_RECONCILE] REFUSING to publish %s feed: render has "
                 "%d items vs %d published (shrink %d > limit %d). The renderer "
@@ -347,11 +553,11 @@ async def reconcile_feed(site_config: Any, medium: str) -> FeedReconcileResult:
     except Exception as exc:  # noqa: BLE001 — a watchdog never crashes its cycle
         logger.warning(
             "[MEDIA_FEED_RECONCILE] %s reconcile failed (non-fatal): %s",
-            medium, exc,
+            medium, describe_exception(exc),
         )
         return FeedReconcileResult(
             medium=medium, rendered_items=0, published_items=0,
-            drifted=False, healed=False, error=str(exc),
+            drifted=False, healed=False, error=describe_exception(exc),
         )
 
 
