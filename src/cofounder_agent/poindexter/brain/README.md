@@ -92,7 +92,7 @@ The guards above catch a hang _after_ it happens. The cheaper win is not
 freezing the loop in the first place. The daemon awaits **every probe
 sequentially on one event loop** (`run_cycle` → `await run_*_probe(pool)`), so a
 _synchronous_ blocking call executed directly inside an `async def` freezes the
-entire watchdog for its whole duration — a `docker restart` (30 s) or a
+entire watchdog for its whole duration — a `docker restart` (up to 90 s) or a
 `time.sleep(120)` retry wait is enough to stall the heartbeat and trip the
 brain's own stale detector.
 
@@ -108,13 +108,23 @@ The rule: **inside an `async def`, never call a blocking primitive directly.**
 
 `docker_utils.restart_container` is the brain's shared `docker restart`: it runs
 `docker inspect` first (a container missing mid-recreate comes back
-`RESTART_MISSING`, not restarted), waits
+`RESTART_MISSING`, not restarted; one that started less than
+`app_settings.brain_docker_restart_min_uptime_seconds` ago, by docker's own
+`State.StartedAt`, comes back `RESTART_RECENTLY_STARTED`, because a second
+restart lands mid-startup), waits
 `app_settings.brain_docker_restart_timeout_seconds` (the worker's stop grace
 alone is 75 s), and returns a `ContainerRestart` instead of raising. What an
-outcome means (a notice, a page, silence) stays with the caller. A ratchet in
-`tests/unit/brain/test_docker_utils_restart.py` fails on any new module that
-shells out `docker restart` itself; the seven probe-owned restarts that predate
-the helper are listed there until they move over.
+outcome means (a notice, a page, silence) stays with the caller, and every
+caller names `RESTART_RECENTLY_STARTED`, so it never lands in a catch-all
+failure branch. A probe that restarts what it watches takes it as a `restart_fn`
+seam typed `docker_utils.RestartFn` and awaits `restart_fn(container, pool=pool)`:
+the pool is how the timeout and the window are read. There is no `force` on the
+seam: only an operator's console restart passes `force=True` to skip the guard.
+Its tests stub the seam with `tests/unit/brain/_restart_fakes.restart_stub`,
+which is awaitable; a sync `lambda c: (True, "")` from the old `(ok, msg)` seam
+fails when awaited. Ratchets in `tests/unit/brain/test_docker_utils_restart.py`
+fail if any module other than `docker_utils` shells out `docker restart`
+itself, or calls the helper without naming `RESTART_RECENTLY_STARTED`.
 
 For an injectable wait seam (`sleep_fn`), default it to `asyncio.sleep` and
 `await` it — mirror `alert_dispatcher.py`, not the pre-2026-07 watch probes that
@@ -125,6 +135,12 @@ stays as-is.
 Enforced by [`scripts/ci/brain_async_safety_lint.py`](../../../../scripts/ci/brain_async_safety_lint.py)
 — a fail-on-any AST scan (`Popen`, sync helpers, and lambdas are exempt; escape
 hatch `# async-safety-ok: <reason>`).
+
+Exempt means trusted, not checked. The lint cannot tell that an injected sync
+seam such as `container_exists_fn(container)` is called straight from an
+`async def`, so that passes. Wrap every blocking seam call in
+`await asyncio.to_thread(...)` yourself. `docker_port_forward_probe` ran its
+inspect, HTTP and socket checks on the loop until 2026-09-28.
 
 ## Operator URL probe
 
@@ -300,5 +316,6 @@ named `poindexter.brain.probes`.
 | `seed_loader.py`         | Loads `seed_app_settings.json` defaults on first boot              |
 | `seed_app_settings.json` | Default `app_settings` rows shipped with the brain daemon          |
 | `docker_utils.py`        | URL localizing + `restart_container`, the shared docker restart    |
+| `sentry_scrub.py`        | Credential scrubber that every `sentry_sdk.init` wires in          |
 | `Dockerfile`             | Container image for `poindexter-brain-daemon`                      |
 | `hallucination-check/`   | Reference data (PyPI top-500, stdlib modules, Ollama models, etc.) |

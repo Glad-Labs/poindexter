@@ -2,6 +2,66 @@
 
 ## Unreleased
 
+## [0.150.0](https://github.com/Glad-Labs/poindexter/compare/v0.149.1...v0.150.0) (2026-09-28)
+
+
+### Features
+
+* **firefighter:** restart_host_service, so PoindexterOllamaDown self-heals before it pages ([#4158](https://github.com/Glad-Labs/poindexter/issues/4158))
+* **research:** wire ResearchQualityService into the live research path ([#4140](https://github.com/Glad-Labs/poindexter/issues/4140))
+* **storefront:** make the field guide a Pro perk with a free waitlist ([#4115](https://github.com/Glad-Labs/poindexter/issues/4115))
+
+
+### Bug Fixes
+
+* **alerts:** daily spend rules fire on spend alone, not muted by the approval queue ([#4168](https://github.com/Glad-Labs/poindexter/issues/4168))
+* **alerts:** page on PoindexterOllamaDown (critical), measured first ([#4139](https://github.com/Glad-Labs/poindexter/issues/4139))
+* **brain:** close two gaps found verifying the scheduled-CI watchdog in prod ([#4112](https://github.com/Glad-Labs/poindexter/issues/4112))
+* **brain:** container_health_watch reads the summaries it is actually given ([#4167](https://github.com/Glad-Labs/poindexter/issues/4167))
+* **brain:** cost_freshness reports its own staleness, not via spend rules ([#4150](https://github.com/Glad-Labs/poindexter/issues/4150))
+* **brain:** count every probe's failure in the cycle-end tally ([#4143](https://github.com/Glad-Labs/poindexter/issues/4143))
+* **brain:** drop the AppContainer seam the brain image could never build ([#4155](https://github.com/Glad-Labs/poindexter/issues/4155))
+* **brain:** give every probe a page/notice severity, most default off ([#4110](https://github.com/Glad-Labs/poindexter/issues/4110))
+* **brain:** page only through the brain's own notifier ([#4171](https://github.com/Glad-Labs/poindexter/issues/4171))
+* **brain:** page when scheduled_workflows is set but unusable ([#4151](https://github.com/Glad-Labs/poindexter/issues/4151))
+* **brain:** persist probe failure counts and self-heal cooldowns across restarts ([#4149](https://github.com/Glad-Labs/poindexter/issues/4149))
+* **brain:** persist probe last-run times so a restart doesn't re-fire every probe ([#4116](https://github.com/Glad-Labs/poindexter/issues/4116))
+* **brain:** restart containers through one shared helper with the DB timeout ([#4164](https://github.com/Glad-Labs/poindexter/issues/4164))
+* **brain:** stop unit tests paging the real operator notifier ([#4084](https://github.com/Glad-Labs/poindexter/issues/4084))
+* **ci:** phantom-read lint fails on stale baseline and allowlist entries ([#4109](https://github.com/Glad-Labs/poindexter/issues/4109))
+* **ci:** recover runs already queued for dead self-hosted runners ([#4106](https://github.com/Glad-Labs/poindexter/issues/4106))
+* **cli:** run the host poindexter CLI from the deploy clone, not the working checkout ([#4163](https://github.com/Glad-Labs/poindexter/issues/4163))
+* **deploy:** never name, recreate or gate a rebuilt service that is not running ([#4169](https://github.com/Glad-Labs/poindexter/issues/4169))
+* **deploy:** rebuild every Dockerfile.worker service, and see them in the coverage test ([#4144](https://github.com/Glad-Labs/poindexter/issues/4144))
+* **deploy:** recreate only what compose-apply left on the old image (6a-bis) ([#4153](https://github.com/Glad-Labs/poindexter/issues/4153))
+* **deploy:** skip the bounce for containers already on the tree, reset or not ([#4160](https://github.com/Glad-Labs/poindexter/issues/4160))
+* **e2e:** author spec finds post cards, and requires them for the known author ([#4159](https://github.com/Glad-Labs/poindexter/issues/4159))
+* **gpu:** a VRAM-squat finding states what the verifier saw, not a verdict ([#4107](https://github.com/Glad-Labs/poindexter/issues/4107))
+* **gpu:** report a fall in free VRAM as a fall, not "freed -20.6 GB" ([#4141](https://github.com/Glad-Labs/poindexter/issues/4141))
+* **image-service:** stop image_service importing torch, and finish removing the diffusers fallback ([#4157](https://github.com/Glad-Labs/poindexter/issues/4157))
+* **media:** confirm a delivered podcast is gone with the bucket, not the public URL ([#4138](https://github.com/Glad-Labs/poindexter/issues/4138))
+* **media:** extend feed shrink guard to event-driven rebuilds ([#4108](https://github.com/Glad-Labs/poindexter/issues/4108))
+* **media:** put approved videos in the bucket so the video feed's enclosures resolve ([#4117](https://github.com/Glad-Labs/poindexter/issues/4117))
+* **media:** read preview media from media_assets; drop the post-keyed podcast list ([#4161](https://github.com/Glad-Labs/poindexter/issues/4161))
+* **media:** rebuild the RSS feed when a decision rejects an approved item ([#4148](https://github.com/Glad-Labs/poindexter/issues/4148))
+* **media:** refuse to publish a feed route's non-2xx body as its RSS feed ([#4082](https://github.com/Glad-Labs/poindexter/issues/4082))
+* **postiz:** pin postiz-app v2.24.0 to stop the mastra_ai_spans column-slot leak ([#4166](https://github.com/Glad-Labs/poindexter/issues/4166))
+* **pro:** make every Pro description match what ships; stage a story-first launch ([#4102](https://github.com/Glad-Labs/poindexter/issues/4102))
+* **qa:** an attribution subject can't cross a sentence break or be a pronoun ([#4076](https://github.com/Glad-Labs/poindexter/issues/4076))
+* **qa:** self_claim's self-reference gate accepts plural system nouns ([#4075](https://github.com/Glad-Labs/poindexter/issues/4075))
+* **research:** curate research_tier2_domains: drop user-content platforms, add authoritative .org hosts ([#4152](https://github.com/Glad-Labs/poindexter/issues/4152))
+* **settings:** only code reads stamp last_read_at, and every process flushes them ([#4165](https://github.com/Glad-Labs/poindexter/issues/4165))
+* **settings:** retire the orphaned rate_limit_video_generate_per_ip setting ([#4154](https://github.com/Glad-Labs/poindexter/issues/4154))
+* **settings:** seed the four research_*_weight scoring tunables ([#4113](https://github.com/Glad-Labs/poindexter/issues/4113))
+* **settings:** stamp last_read_at for settings read inside Prefect flow runs ([#756](https://github.com/Glad-Labs/poindexter/issues/756)) ([#4136](https://github.com/Glad-Labs/poindexter/issues/4136))
+* **video:** remove the /api/video/episodes routes broken since the task-keyed cutover ([#4137](https://github.com/Glad-Labs/poindexter/issues/4137))
+
+
+### Code Refactoring
+
+* **llm:** retire the vestigial ollama/ prefix strips, and say why the rest stay ([#4162](https://github.com/Glad-Labs/poindexter/issues/4162))
+* **publish:** retire the dead 11e media-upload tail ([#4086](https://github.com/Glad-Labs/poindexter/issues/4086))
+
 ## [0.149.1](https://github.com/Glad-Labs/poindexter/compare/v0.149.0...v0.149.1) (2026-09-27)
 
 

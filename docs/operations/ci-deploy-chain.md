@@ -90,11 +90,20 @@ If you see a notification that Vercel deploy failed:
 1. **Check the Vercel dashboard** — the deploy runs directly from
    the `glad-labs-stack` repo via Vercel's GitHub integration, not
    via a GitHub Actions workflow.
-2. **Common build failure:** `next.config.js` rejects localhost
-   URLs in production. Set `SKIP_ENV_VALIDATION=true` in Vercel
-   env vars, or ensure `NEXT_PUBLIC_API_BASE_URL` is set to a
-   real URL (or left empty for static-only builds).
-3. **If tests fail locally:** reproduce with
+2. **A `CANCELED` deploy is a skip, not a failure.** The
+   `ignoreCommand` in `web/public-site/vercel.json` runs
+   `git diff --quiet HEAD^ HEAD -- :/web/public-site …` and skips the
+   build when a commit touches nothing the site is built from; Vercel
+   lists that as `CANCELED`. The command needs `.git`, so
+   `web/public-site/.vercelignore` must never list it: while it did,
+   every production deploy ERRORed (glad-labs-stack#2338).
+3. **The build needs no backend URL.** The site reads the R2 static
+   export and never calls the worker, which has no public ingress.
+   `next.config.js` used to require `NEXT_PUBLIC_API_BASE_URL` for
+   production builds (`SKIP_ENV_VALIDATION` bypassed its localhost
+   check). That check is gone, and neither variable does anything if a
+   Vercel env still sets it.
+4. **If tests fail locally:** reproduce with
    `docker exec poindexter-worker python -m pytest tests/unit/ -q`.
    Frontend: `cd web/public-site && npm run test`.
 
@@ -108,6 +117,50 @@ aren't available in the worker container). See the `skipif`
 decorators in `test_database_service.py` and
 `test_sentry_integration.py`.
 
+## Which test trees CI runs
+
+`test-backend` runs pytest once per directory, from two trees.
+`scripts/ci/unit_test_dirs_lint.py` (a step of `test-backend`, and of
+`lint-main` on pushes to main) fails when a `test_*.py` in either is named by
+no pytest step that can fail the job:
+
+| Tree                                                                           | Its steps run from    | Pytest config                        | `$COV` |
+| ------------------------------------------------------------------------------ | --------------------- | ------------------------------------ | ------ |
+| `src/cofounder_agent/tests/unit/`                                              | `src/cofounder_agent` | `src/cofounder_agent/pyproject.toml` | yes    |
+| `tests/` at the repo root (today `tests/scripts/`, the image bake-off harness) | the repo root         | the root `pyproject.toml`            | no     |
+
+Run the root tree by hand with `python -m pytest tests/ -q` from the repo
+root, in any env that has pytest and Pillow (the backend poetry env does).
+
+Why the second tree is listed at all: nothing ran it from 2026-07-13, when it
+was added, until 2026-09-28, and three of its eleven tests were red from
+2026-07-17. `BakeoffModel` had gained a required `revision` field, and
+fixtures that built it positionally shifted every later argument by one. The
+lint read only the `src/cofounder_agent` tree, and running it by hand failed
+first: the root pytest config passed `--load-dotenv`, which no installed
+plugin provides, so pytest exited 4 (`unrecognized arguments`) before it
+collected a test. Three things now keep it honest:
+
+- **The lint holds both trees to one rule**, and a tree named in its `SUITES`
+  must exist and hold a test file (a lint that read nothing has not passed).
+  Adding a third tree means adding it to `SUITES` and giving it a step; a tree
+  the lint does not name is invisible to it. When a directory has no step, the
+  lint prints the step to paste.
+- **The root step carries no `$COV`.** `$COV` is empty on PRs and set on the
+  nightly, whose `--cov-fail-under=1` measures the `src/cofounder_agent`
+  packages. Nothing under `tests/` imports them, so the run reads 0% and fails
+  with every test green. A `$COV` there would pass every PR and fail the
+  nightly, so `test_unit_test_dirs_lint.py` pins its absence.
+- **`^tests/` is in the `detect-changes` pattern.** A path under the root tree
+  starts with `tests/`, so neither `^src/cofounder_agent/` nor `^scripts/`
+  matched it, and a PR that edited only a test there skipped every pytest
+  step. `test_ci_runs_when_its_inputs_change.py` derives the trees from the
+  pytest steps and fails when a test file in one of them would not trigger.
+
+Still outside this lint: `scripts/test_*.py`, `mcp-server-voice/tests/` and
+the pytest suites CI runs through other workflows (`mcp-server-tests.yml`,
+`integration-db.yml`, `benchmarks.yml`).
+
 ## Key files
 
 - `.github/workflows/unit-tests.yml` — backend pytest, exposed as the
@@ -115,10 +168,20 @@ decorators in `test_database_service.py` and
   required checks; a `detect-changes` step short-circuits the
   expensive pytest steps on docs-only changes while still reporting
   green (a required check must always report — see "CI minutes / cost
-  discipline" below). No deploy step.
+  discipline" below). No deploy step. Which test trees it runs, and the
+  lint that keeps that list complete: "Which test trees CI runs" above.
 - `.github/workflows/migrations-smoke.yml` — applies every migration
   against a clean Postgres + pgvector. Another branch-protection
-  required check; fires on every PR + push to main.
+  required check; fires on every PR + push to main. Because it has no
+  changed-paths gate it also carries the static, no-DB lints that must
+  see every PR, including `module_launch_paths_lint.py`. That lint
+  resolves every `python -m` launch string that names a backend module
+  (compose `command:`, Dockerfile `CMD`, shell launchers, units,
+  runbooks, docstrings) against the tree, and refuses the flat roots
+  poindexter#1046 retired. An interpreter resolves `-m` only at launch,
+  so a stale one fails at container start and nowhere earlier: four
+  voice launch strings kept the flat spelling behind the parked `voice`
+  profile until 2026-09-28.
 - `.github/workflows/mcp-server-tests.yml` — runs the `mcp-server/`
   pytest suite (its own `uv` venv) as the `mcp-server-tests` status
   check, the **third** branch-protection required check. mcp-server
@@ -137,6 +200,11 @@ decorators in `test_database_service.py` and
 - `.github/workflows/security.yml` / `grafana-panels-lint.yml` —
   non-required scans: gitleaks / trivy / sbom + path-specific lints,
   and the paths-gated Grafana panel lint, respectively.
+- `.github/workflows/python-lint.yml` — three Python gates, no `paths:`
+  filter. `backend-lint` (full ruff rule set over the backend) and
+  `syntax-check` (ruff E9 over every `.py` in the repo) are required.
+  `type-check` is the mypy ratchet described in the next section.
+  It's non-required until it has a run history.
 - `.github/workflows/rerank-import-guard.yml` — non-required, paths-gated
   to `src/cofounder_agent/{pyproject.toml,poetry.lock}`. Installs
   `--extras rerank` and imports the real cross-encoder stack
@@ -225,9 +293,83 @@ decorators in `test_database_service.py` and
   `test-backend` check runs the full backend suite (several thousand
   cases; the exact count drifts as agents add tests, so it is not
   pinned here).
-- `web/public-site/next.config.js` — has a `validateEnv` check that
-  rejects localhost URLs in production. `SKIP_ENV_VALIDATION=true`
-  bypasses for local dev.
+
+## Type checking: the mypy ratchet
+
+Until 2026-09-28 no workflow ran mypy. `npm run type:check` existed and
+nothing enforced it, so type errors landed silently. The first full run
+reported **74 errors in 33 files** (907 source files checked). That is
+too many to fix before gating, and a zero-tolerance gate would never
+have gone green. So mypy is gated the way bandit and semgrep are: the
+existing errors are grandfathered, only a **net-new** error fails, and
+nothing files an issue.
+
+- **What runs.** The `type-check` job runs `scripts/ci/mypy_lint.py`
+  against `scripts/ci/mypy_baseline.json`, keyed per file per mypy
+  error code: `{"src/.../alert_sync.py": {"assignment": 6, ...}}`. There
+  are no line numbers, so an edit above an old error doesn't churn the
+  baseline. Keying per code means a new `[arg-type]` can't ride in
+  behind a fixed `[assignment]` in the same file.
+- **When it fails.** It prints each file and code over its baseline and
+  lists every current error of that code in that file. At least one of
+  them is new, but a count can't say which. Fix it. If it's a false
+  positive, suppress it at its line with
+  `# type: ignore[<code>]  # <why>`, scoped to the one code. A bare
+  `# type: ignore` hides every code on the line, including the next real
+  one.
+- **When you fix errors.** The lint stays green and lists the entries
+  now below baseline. Lock the win in with
+  `python scripts/ci/mypy_lint.py --update-baseline`. That flag only
+  lowers counts and drops entries. It refuses when the tree has an
+  error the baseline doesn't allow.
+- **When growth is legitimate**, for a file move (its errors reappear
+  under a new key) or a mypy or typed-dependency bump that changes what
+  mypy reports, use `--update-baseline --allow-growth`, and say which
+  in the commit message. The baseline ships in the public mirror, so a
+  file the mirror strips must never enter it. Fix or `type: ignore` an
+  error there instead.
+- **Run it in the backend's environment.** mypy runs as
+  `sys.executable -m mypy`, so the interpreter you launch the lint with
+  is the environment it checks. Locally that's
+  `npm run type:check:ratchet`, or the backend venv's `python`. Measured
+  on the same tree:
+
+  | environment                                                         | result                                                                                                                                                                |
+  | ------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+  | backend env (`poetry install --no-root --extras "pipeline qa rag"`) | 74 errors in 33 files. A developer venv and a CI-faithful venv agree line for line.                                                                                   |
+  | mypy alone                                                          | 203 errors in 68 files. 130 are `Class cannot subclass "BaseModel" (has type "Any")`, because every missing library is `Any`, and 2 of the 74 real errors go missing. |
+
+  So the job installs `poetry.lock` with the same extras as
+  `unit-tests.yml` (a test derives them from there). It installs into its
+  **own in-project venv** (`POETRY_VIRTUALENVS_CREATE` /
+  `POETRY_VIRTUALENVS_IN_PROJECT`), not the runner's interpreter. A
+  self-hosted runner keeps one interpreter across jobs, and another job
+  adds torch and sentence-transformers to it, which would change what
+  mypy sees from run to run. Cost: about a minute on the self-hosted
+  runners. A cold mypy run is ~30 s, and on a hosted runner the install
+  adds ~30 s more.
+
+- **A run that didn't complete is a failure, never a pass.** That covers
+  mypy exit 2 (a syntax error, a module found twice, a crash), a
+  non-zero exit with nothing parseable, and an `error:` line without a
+  location or an error code. It also covers a parsed error count that
+  disagrees with mypy's own `Found N errors in M files` line, which is
+  what turns a change in mypy's output format into a red job instead of
+  a quiet undercount. The job also fails when mypy checked fewer than
+  450 files (`lib_scan_floor`). `tests/unit/scripts/test_mypy_lint.py`
+  runs the real mypy on a four-file tree, so the parser is checked
+  against what the installed mypy actually prints.
+- **One config.** The repo-root `pyproject.toml` `[tool.mypy]` is the
+  only one, and it's what `npm run type:check` and the lint both use.
+  The package's `src/cofounder_agent/pyproject.toml` used to carry a
+  stricter table that nothing invoked. mypy's config discovery picked
+  it up for any bare `mypy` run from that directory, where it stopped on
+  package-base errors. Forced past those, it reported 663 errors (427
+  `no-untyped-call`, 63 `unreachable`, 100 import errors) to the root
+  config's 74. It's gone, and a test fails if one comes back. Tightening
+  strictness is a separate decision: make it in the root config and
+  re-baseline with `--allow-growth` in the same PR. For scale,
+  `warn_unreachable` alone adds 62 errors.
 
 ## CI minutes / cost discipline
 
@@ -523,6 +665,47 @@ permanently stale. Public-side CI (test-backend, migrations-smoke,
 mcp-server-tests, Mintlify Deployment, link-rot) still has to pass on
 the resulting commit.
 
+### The mirror runs every lint step for real, on the stripped tree
+
+On the mirror, `unit-tests` degrades pytest to `--collect-only` (the
+`$PYTEST` env in `unit-tests.yml`). Every `python scripts/ci/<lint>.py` step
+still runs for real, against a tree the sync has already stripped. A lint
+whose verdict depends on which files exist can therefore disagree with itself
+between the two repositories. Nothing gates on the mirror's result, so a red
+run there just stays red. That happened from 2026-09-20 to 2026-09-28.
+`comment_reference_lint` read every comment citing a stripped file as a dead
+reference. `settings_phantom_read_lint` read an allowlist entry whose only
+reader is stripped as stale. The first failing step ended the job, so none of
+the lint steps after it ran on the mirror in that time.
+
+Three rules came out of it:
+
+- **A lint that must behave differently on the mirror asks
+  `scripts/ci/lib_public_mirror.py`.** It compares `GITHUB_REPOSITORY` with
+  the mirror's name. That is the only repository name the sync's `org/name`
+  byte rewrite leaves unchanged; a check against the source repository's name
+  is inverted by it. A local run is strict. `comment_reference_lint` uses it
+  to count, not fail, references to paths absent from the mirror's tree, and
+  refuses `--update-baseline` there.
+- **No lint may ship a stripped file's name.** That rules out allowlist
+  entries, baseline keys and reason strings alike, because the name is the
+  disclosure. Fix the finding in the stripped file, or make the stripped
+  file comply; do not list it.
+- **The source repository simulates the mirror before merge.** A stack-only
+  unit test (the sync strips it) copies the tracked tree into a scratch
+  repository and runs `scripts/sync-to-github.sh` there, with a local bare
+  repository as its `github` remote. It then runs every lint step the
+  post-sync workflows would run on the mirror. It fails if any of them fails,
+  or if a `scripts/ci/*.json` baseline names a stripped file. A job guarded by
+  `github.repository != 'Glad-Labs/poindexter'` is skipped there, as Actions
+  skips it. A script that cannot run from a plain checkout (a live Postgres, a
+  downloaded binary) declares `# mirror-tree-exempt: <reason>` in its own
+  source. The test runs in `test-backend`'s scripts step, a required check,
+  so a change that would turn the mirror red cannot merge green.
+
+To reproduce one lint's mirror behaviour locally, run it with
+`GITHUB_REPOSITORY=Glad-Labs/poindexter` set.
+
 ### When the mirror sync fails, it files ONE issue and closes it itself
 
 The sync workflow opens a GitHub issue on `glad-labs-stack` when it goes
@@ -747,16 +930,18 @@ Deploying the canary itself requires a brain image rebuild
 
 ## The ops-session wrapper is a third deploy surface
 
-"Deployed" means five surfaces across three trees on this host, each with its
-own sync mechanism:
+"Deployed" means several surfaces across three trees on this host, each with
+its own sync mechanism:
 
-| Surface                                           | Tree                                                                              | Synced by                                                                                                                                   |
-| ------------------------------------------------- | --------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
-| Public site                                       | Vercel build of `glad-labs-stack`                                                 | Vercel, on push to `main`                                                                                                                   |
-| Worker / brain / pipeline containers              | `~/.poindexter/deploy/glad-labs-stack`                                            | `deploy-checkout-sync.sh` (10-min timer; `reset --hard` + `clean -fd`)                                                                      |
-| claude.ai phone connector (`poindexter-mcp-http`) | `~/.poindexter/deploy/glad-labs-stack` (`mcp-server/` + its in-clone `.venv`)     | same `deploy-checkout-sync.sh` pass (2026-08-16): unit restart on `mcp-server/**`, `uv sync` on lockfile change                             |
-| Host `poindexter` CLI                             | `~/.poindexter/deploy/glad-labs-stack`, via the editable `~/.poindexter/cli-venv` | code: nothing to sync (each call imports the clone); deps: `poetry sync` on lockfile change, by the launcher and the same pass (2026-09-28) |
-| Ops-session wrapper + shared payload              | `~/glad-labs-website` (the working checkout)                                      | `run-session.sh`'s own ff-only pre-flight (2026-08-15)                                                                                      |
+| Surface                                              | Tree                                                                                                       | Synced by                                                                                                                                   |
+| ---------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
+| Public site                                          | Vercel build of `glad-labs-stack`                                                                          | Vercel, on push to `main`                                                                                                                   |
+| Worker / brain / pipeline containers                 | `~/.poindexter/deploy/glad-labs-stack`                                                                     | `deploy-checkout-sync.sh` (10-min timer; `reset --hard` + `clean -fd`)                                                                      |
+| claude.ai phone connector (`poindexter-mcp-http`)    | `~/.poindexter/deploy/glad-labs-stack` (`mcp-server/` + its in-clone `.venv`)                              | same `deploy-checkout-sync.sh` pass (2026-08-16): unit restart on `mcp-server/**`, `uv sync` on lockfile change                             |
+| Host `poindexter` CLI                                | `~/.poindexter/deploy/glad-labs-stack`, via the editable `~/.poindexter/cli-venv`                          | code: nothing to sync (each call imports the clone); deps: `poetry sync` on lockfile change, by the launcher and the same pass (2026-09-28) |
+| Ops-session wrapper + shared payload                 | `~/glad-labs-website` (the working checkout)                                                               | `run-session.sh`'s own ff-only pre-flight (2026-08-15)                                                                                      |
+| The deploy driver itself (`deploy-checkout-sync.sh`) | `~/.poindexter/deploy/glad-labs-stack`, run through the installed launcher in `~/.poindexter/deploy-sync/` | itself: every fire runs the clone's committed copy, with a last-known-good copy for a broken merge (2026-09-28)                             |
+| Docker watchdog (`docker-watchdog.sh`)               | `~/.poindexter/deploy/glad-labs-stack`                                                                     | the deploy pass; the timer reads the clone's current copy every fire (2026-09-28)                                                           |
 
 The ops-session row was the gap: the systemd session units exec `run-session.sh`
 out of the **working checkout**, and until 2026-08-15 nothing auto-updated it —
@@ -811,9 +996,14 @@ at the working checkout:
   path — systemd's PATH lacks `~/.local/bin`, so the script probes the
   standard install dirs).
 
-Unit-template changes for the connector remain manual, same as the session
-units: copy the rendered template to `/etc/systemd/system`, then
-`sudo systemctl daemon-reload && sudo systemctl restart poindexter-mcp-http`.
+Unit-template changes for the connector stayed manual until 2026-09-28 (copy the
+rendered template to `/etc/systemd/system`, then `sudo systemctl daemon-reload &&
+sudo systemctl restart poindexter-mcp-http`), like the session units'. Since
+Glad-Labs/poindexter#4232, `install-deploy-sync.sh` re-renders the unit
+onto the clone when the host already has it, and restarts it only when a
+non-comment line changed; see
+[Install and operate](#the-deploy-driver-runs-the-deploy-clone-with-a-last-known-good-fallback)
+below. The session units' template is still the manual one.
 
 ## The host CLI is a fifth surface, and it runs the deploy clone
 
@@ -916,11 +1106,290 @@ The working checkout's own poetry venv is untouched. It is still the one to run
 tests with, and its `bin/poindexter` still runs the working tree's CLI when that
 is what you want.
 
-**Activation caveat.** Step 10's call sites live in `deploy-checkout-sync.sh`.
-The unit runs that script out of the working checkout on purpose (see the unit
-file: a broken merge must not brick the syncer that would fix it), so the
-pre-warm starts only once that checkout has been fast-forwarded. The launcher's
-own `--ensure` does not wait for that; it covers the gap.
+**Step 10's call sites deploy themselves too.** They live in
+`deploy-checkout-sync.sh`, which the unit ran out of the working checkout until
+the next section's change, so the pre-warm first had to wait for that checkout
+to be fast-forwarded. The driver now runs from the deploy clone like everything
+else here. The CLI launcher's own `--ensure` never depended on either.
+
+## The deploy driver runs the deploy clone, with a last-known-good fallback
+
+`deploy-checkout-sync.sh` keeps every other surface above current, and until
+2026-09-28 it was the one that went stale itself (Glad-Labs/poindexter#4172).
+`poindexter-deploy-sync.service` ran it out of the operator's **working
+checkout**. The unit said that was deliberate, so a broken merge could not
+brick the syncer that would fix it. But the only thing that ever advanced that
+tree was `run-session.sh`'s ff-only pre-flight, which correctly skips a dirty
+checkout. It logged `checkout sync skipped: … has uncommitted tracked changes`
+on 34 ops-session runs in a row. On 2026-09-28 the checkout was 148 commits
+behind, and four merged driver fixes were not running: #4144 (rebuild every
+`Dockerfile.worker` service), #3984 (`start-stack.sh` stdout is data), and
+#4001 and #4085, the guards that stop a deploy from bouncing the worker through
+a media render. The driver changed 21 times in the 30 days to 2026-09-28, so
+the lag was never a rare case.
+
+Running it straight from the deploy clone would have been the obvious fix, and
+the unit's concern was real. The driver is what moves the clone. A merged driver
+that dies before its `git fetch` and `reset` would never receive the commit that
+fixes it, and the deploy path would stop until someone reset the clone by hand.
+
+**How it works now.**
+
+- The unit execs `~/.poindexter/deploy-sync/deploy-sync-launcher.sh`, an
+  **installed copy** of `scripts/linux/deploy-sync-launcher.sh`, outside every
+  git tree. It is a copy and never a symlink, because it is the one piece a
+  merge must not be able to break.
+- Each fire, the launcher stages the deploy clone's **committed** driver
+  (`HEAD:scripts/linux/deploy-checkout-sync.sh`) into
+  `~/.poindexter/deploy-sync/candidate.sh` and runs that. It stages the file so
+  the pass's own `reset --hard` never changes the bytes being executed, and so
+  a promotion keeps exactly the bytes that ran. A merged driver change therefore
+  runs on the next fire, with no pull anywhere.
+- It keeps `~/.poindexter/deploy-sync/last-known-good.sh`, the last copy that
+  completed a clean pass, with its provenance in `last-known-good.meta`. When
+  the merged copy is identical, which is the steady state, there is one run and
+  nothing to judge. When it differs, the launcher judges the run by what it did
+  to the clone, not by what it reported. The run "reached origin" if it fetched
+  during its run (`FETCH_HEAD` rewritten and naming a commit; a failed fetch
+  empties it) and the clone's `HEAD` is what it fetched.
+
+| The merged copy…                                             | What happens                                                                                                                                                                                  |
+| ------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| exits 0 and reached origin                                   | **promoted**: its staged bytes become the last-known-good copy                                                                                                                                |
+| exits 0, fetched, but left the clone behind                  | a **deferral** (busy stack). Trusted, judged again next fire                                                                                                                                  |
+| fails after reaching origin (e.g. an image rebuild failed)   | no promotion and **no fallback**: the clone is current, so a fix still arrives                                                                                                                |
+| fails `bash -n`, is missing, or dies or hangs before syncing | if origin answers (`git ls-remote`), the **last-known-good copy runs in the same fire**. It fetches and resets onto whatever fixed the merged copy, which is promoted on its first clean pass |
+| fails before syncing while origin does not answer            | no fallback, because neither copy could reach it. The next fire retries                                                                                                                       |
+
+Every driver run gets `SYNC_DRIVER_TIMEOUT_SEC` (900 s, the unit's old per-pass
+budget), so a hang is killed and judged like any other failure. The unit's
+`TimeoutStartSec` is 1920 s, enough for a fire that runs both copies.
+
+**It is never silent.** The launcher passes `DEPLOY_SYNC_DRIVER` (`merged` or
+`last-known-good`; unset means a direct run, `direct`), the source commit, and
+its reason for a fallback. The driver writes them into
+`deploy-checkout-sync.status.json` (`driver`, `driverCommit`, and the reason in
+`detail`) and into its `deploy_sync_run` heartbeat. The brain's `deploy_sync`
+probe raises **`deploy_sync_driver_fallback`** (warning, Discord) whenever the
+newest heartbeat came from the last-known-good copy. That matters because a
+fallback pass reports `deployed` like any other: a quiet fallback would be the
+original failure again, with merged driver code not running and nothing saying
+so. The launcher's own decisions go into `deploy-checkout-sync.log` tagged
+`[launcher]`.
+
+**Why these rules.**
+
+- **A deferral never triggers the fallback.** The merged driver's busy guard is
+  the newer one. Falling back would let an older guard reset the clone and
+  bounce the worker through a render the newer guard saw, which is exactly what
+  #4001 and #4085 exist to stop.
+- **Promotion needs evidence that the run fetched.** Otherwise a merged driver
+  that exits 0 immediately would be promoted whenever the clone happened to be
+  current already, and the fallback would then be a copy that does nothing.
+- **The bytes that ran are promoted, not the clone's copy after the pass.** The
+  pass may reset the clone onto a newer driver, and that one has not run yet.
+- **No quarantine.** A merged copy that failed is tried again every fire rather
+  than skipped until it changes. A transient failure (a git lock, a blip) must
+  not strand a good driver behind the old one, and a copy that is really broken
+  usually fails fast.
+- **The seed is the driver this host already ran.** `install-deploy-sync.sh`
+  seeds the last-known-good copy from the unit's previous `ExecStart` and
+  never from the clone, because a fallback identical to the copy being judged
+  could rescue nothing.
+
+**Not covered, so nobody over-trusts it.**
+
+- A merged driver that exits 0 without ever moving the clone (a busy guard that
+  is always busy, a skipped reset) looks exactly like a deferral from the
+  launcher. The brain's `branch_drift_probe` pages when the clone falls behind
+  origin/main.
+- The launcher itself does not self-update. That is deliberate: it is the
+  bootstrap. When the clone's copy differs, every pass logs
+  `launcher out of date` and adds it to the status detail, and `--report` says
+  so. Re-run the installer, as for the unit files.
+- It is no harder to tamper with than what the driver already ran. Until
+  stack#4186 the worker, pipeline-bot and prefect-worker containers mounted
+  the whole `~/.poindexter` read-write at `/root/.poindexter` (a legacy
+  mount). That covered `deploy-sync/` and the deploy clone, whose
+  `start-stack.sh`, health gate and identity check the driver executes on
+  every pass. That mount is gone, and
+  `scripts/ci/compose_poindexter_home_mount_lint.py` fails CI if any service
+  mounts `deploy-sync/`, `cli-venv/`, `bootstrap.toml` or the whole directory
+  again (see
+  [worker-container-filesystem.md](../architecture/worker-container-filesystem.md#never-the-whole-directory)).
+  Three containers can still write into the deploy clone (checked with
+  `docker inspect` 2026-09-28). The brain mounts the whole clone for the
+  migration-drift self-heal, and it holds the Docker socket anyway. Grafana
+  mounts `infrastructure/grafana/provisioning` and the worker mounts its
+  `alerting/` subdirectory. Both are bare `./` mounts, which resolve inside
+  the clone because compose runs from it. The host executes nothing in either
+  directory.
+
+**The other host units.** The docker watchdog moved to the deploy clone in the
+same change. Its timer reads the script on every fire, so a merged fix runs
+after one deploy pass. It needs no last-known-good copy because it does not
+deploy itself: the deploy sync delivers its fixes, and that sync is the part
+protected against a broken merge. It also gained its first tests
+(`test_docker_watchdog.py`).
+
+**Long-running host daemons are restarted when their files change**
+(Glad-Labs/poindexter#4188). A process reads its code once, at start, so
+running it from the deploy clone only updates the files it will load next
+time; a launcher buys it nothing. `poindexter-recovery-agent` already ran from
+the clone and still ran pre-#4158 code a day after that merge, because nothing
+restarted it. `poindexter-gpu-scraper` ran from the working checkout, so it ran
+whatever that tree held when it started. The scraper now runs the clone too,
+and step 8b of the deploy pass restarts either unit when a file it loads at
+start changed:
+
+| Path (regex)                                             | Unit                                |
+| -------------------------------------------------------- | ----------------------------------- |
+| `^scripts/gpu-scraper\.py$`                              | `poindexter-gpu-scraper.service`    |
+| `^src/cofounder_agent/poindexter/brain/bootstrap\.py$`   | `poindexter-gpu-scraper.service`    |
+| `^src/cofounder_agent/poindexter/(brain/)?__init__\.py$` | `poindexter-gpu-scraper.service`    |
+| `^scripts/recovery-agent\.py$`                           | `poindexter-recovery-agent.service` |
+
+The scraper imports `poindexter.brain.bootstrap` once, to resolve its DSN, and
+the two package `__init__` files run on the way. The table is `HOST_DAEMON_MAP`
+in the driver. `test_deploy_checkout_sync_host_daemons.py` loads each daemon's
+module level and fails when a repo file it loaded has no entry, so the table
+cannot fall behind a new import.
+
+How the step behaves, and why:
+
+- **Fail-soft.** A failed restart (no passwordless sudo, say) adds a note to
+  the status detail, like the host CLI step, and never withholds the deploy
+  marker. The connector step does withhold it, but on a host without the sudo
+  grant a withheld marker would turn every pass into `error`.
+- **Its own record, not the marker.** Each unit's record,
+  `~/.poindexter/deploy-host-daemons/<unit>`, names the tree the unit runs, and
+  the diff starts there. The marker moves on even when a restart failed, so a
+  diff from the marker would drop the change for good. The step also runs on
+  no-change passes, which is how a missed restart is retried, within one timer
+  period. `--status` prints each record.
+- **Once per tree.** A pass that retries some other failed step finds the
+  record already on HEAD and restarts nothing.
+- **Left alone:** a unit that is not installed (`LoadState`), that is not
+  running (`systemctl restart` would start it), or whose process started after
+  the clone reached HEAD (the installer restarted it, or the host rebooted).
+- **Not run from this clone:** a restart would reload the other tree's code and
+  prove nothing, so the unit is noted on every pass until `install-deploy-sync.sh`
+  re-renders it. The installer renders the scraper, and the recovery agent where
+  the host has it.
+- **Mid-action:** a restart kills the unit's whole cgroup, so a unit with more
+  than its main process in it waits for the next pass. The recovery agent runs
+  its compose reapply as a fire-and-forget child and waits on
+  `sudo systemctl restart` for host units, and killing either mid-way can
+  strand containers or cut a recovery short.
+- **No record yet** (the first pass with this step) is unknown, and unknown
+  restarts once, as the container bounce does for a missing record.
+- A restart onto broken code is caught downstream, not here:
+  `PoindexterSystemdUnitRestartLooping` pages a `poindexter-*` unit stuck in
+  `activating` for 10 minutes.
+
+The deploy-sync user needs root or passwordless sudo for these restarts, the
+same posture as the connector's. A narrow grant:
+
+```text
+<user> ALL=(root) NOPASSWD: /usr/bin/systemctl restart poindexter-gpu-scraper.service, /usr/bin/systemctl restart poindexter-recovery-agent.service
+```
+
+**These units still run the working checkout** (audited 2026-09-28):
+
+| Unit                                 | Shape                                    | Why it has not moved                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| ------------------------------------ | ---------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `poindexter-session@` (ops sessions) | oneshot                                  | By design; see the previous section. It is stale while the tree is dirty.                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| `ollama-primary`                     | daemon: the wrapper execs `ollama serve` | The scraper's shape, but a restart unloads the resident model (an 18-22 GB re-read) and cuts every in-flight LLM call, so a deploy-time restart would need the busy guard the container bounce uses. Moving it is a decision about when Ollama may restart, not a path change. The recovery agent and the firefighter's `restart_host_service` restart it by unit name either way.                                                                                                                                                                |
+| `ollama-vision`                      | daemon: the wrapper execs `ollama serve` | As above, and it holds the QA judge resident (`OLLAMA_KEEP_ALIVE=-1`), which a restart evicts for a 10-40 s reload. Wrapper edits have also been staged and run from the working checkout ahead of their merge (a staged `ollama-vision.sh` sat there on 2026-09-28), so moving it changes that workflow too.                                                                                                                                                                                                                                     |
+| `poindexter-dr-backup{,-hourly}`     | oneshot timers                           | Mechanically the watchdog's shape: each fire reads the script, which is self-contained and resolves every path from `$HOME` and `DR_*`, so moving `ExecStart` would not change what gets backed up. Not moved, because the units carry per-host config (`DR_*`, `RequiresMountsFor=`) that this installer's render would overwrite, and whether disaster recovery takes merges unattended is the operator's call. Both timers are disabled while Tier 3 is parked ([backups.md](backups.md), 2026-08-27); re-arming them is the moment to decide. |
+
+**Install and operate.**
+
+```bash
+# one-time, and again after any change to the launcher or to a unit template it renders
+bash ~/.poindexter/deploy/glad-labs-stack/scripts/linux/install-deploy-sync.sh
+# which copy runs, what the last-known-good copy is, recent launcher decisions
+bash ~/.poindexter/deploy-sync/deploy-sync-launcher.sh --report
+# the driver's --status, which includes that report
+bash ~/.poindexter/deploy-sync/deploy-sync-launcher.sh --status
+```
+
+The installer copies the launcher, seeds the last-known-good copy, renders both
+units (`User=` and `ExecStart=`; the repo templates ship generic
+`/home/poindexter` paths), reloads and restarts both timers, then runs one pass
+through the launcher and prints its report (`--no-start` skips the pass). Run
+it as your login: it calls `sudo` itself for `/etc/systemd/system`.
+
+It renders `poindexter-gpu-scraper.service` onto the clone as well (`User=`,
+`WorkingDirectory=`, `ExecStart=`). On a host that already had the unit, it
+`try-restart`s it, so a running scraper moves onto the clone at once and a
+stopped one stays stopped. On a host that did not, it installs the unit without
+enabling it: `gpu_metrics` is optional, and the scraper needs host
+`python3-asyncpg` and `python3-httpx`. Until the installer has run, the deploy
+pass notes on every pass that the scraper does not run from the deploy clone.
+
+**It also refreshes the connector's and the recovery agent's units, on a host
+that already has them** (Glad-Labs/poindexter#4232).
+`poindexter-mcp-http.service` and `poindexter-recovery-agent.service` run from
+the clone too, but their templates used to reach a host only by a hand render.
+The installer renders the same three directives (`User=`, `WorkingDirectory=`,
+`ExecStart=`; the connector's on `mcp-server/` and its in-clone `.venv`), keeps
+every other template line, reloads and `try-restart`s. It never installs or
+enables either unit, because each needs host setup it must not guess at: a uv
+venv in the clone for the connector, and a bootstrap token plus the sudoers
+grant for the agent. A host that lacks one gets a one-line note. Install it by
+hand first (the template's header says how, and so does
+[self-healing.md](self-healing.md) for the agent), then let the installer keep
+it on the template.
+
+- **A restart only follows a change to what systemd would run.** A unit whose
+  non-comment lines changed is `try-restart`ed after the reload, so a running
+  one picks up the new file and a stopped one stays stopped. One that differs
+  only in comments, which is what most template edits are (#4188 and #4218 both
+  were), is rewritten without a restart, and an identical one is left alone. A
+  restart drops the connector's open sessions and kills a recovery action the
+  agent has in flight, the thing step 8b waits for, so a re-run must not bounce
+  either for nothing. On the operator host at #4232 both installed units matched
+  their templates apart from comments, so the first refresh restarts neither.
+  When a restart does follow, run the installer at a quiet moment: unlike step
+  8b, it does not wait for the agent to be idle.
+- **Host-specific values go in a drop-in.** The connector's template carries four
+  `Environment=` lines (`POINDEXTER_API_URL`, `OLLAMA_URL`,
+  `POINDEXTER_MCP_HTTP_HOST`, `POINDEXTER_MCP_HTTP_PORT`). The installer replaces
+  every line of the installed file except the three directives with the
+  template's, so a value that differs on one host belongs in
+  `sudo systemctl edit poindexter-mcp-http.service`, which writes
+  `/etc/systemd/system/poindexter-mcp-http.service.d/override.conf`. systemd
+  reads a drop-in after the main file, so a same-named `Environment=` there wins,
+  and the installer never touches a `.service.d/` directory, so the value
+  survives every refresh. Carrying the installed file's `Environment=` lines
+  into the render was rejected: a merge cannot tell a deliberate local value from
+  a stale template default, so a default that changed in the template would never
+  reach a host that still had the old one. Nothing is lost silently, though: when
+  the installed unit differs from the template beyond those directives, the
+  installer prints the lines it replaces. (Leave `POINDEXTER_MCP_HTTP_PORT`
+  alone unless you also set the brain's `mcp_http_probe_base_url`; the probe
+  defaults to `:8004`.)
+- **The connector waits for its venv.** While the clone has no executable
+  `mcp-server/.venv/bin/python`, the connector's unit is left exactly as it was
+  and the installer prints the `uv sync --directory <clone>/mcp-server` that
+  builds it. Moving `ExecStart` onto a missing interpreter and restarting would
+  take a working connector down until the deploy pass's own `uv sync`. Re-run
+  after building it.
+- **A missing file refuses, before anything is written.** A host that has one of
+  these units needs its template in the clone, and for the agent
+  `scripts/recovery-agent.py`. A clone that lacks them does not block a host
+  that never ran the units.
+
+To back the driver launcher out, point the deploy-sync unit's `ExecStart` at a
+checkout's driver again. The driver behaves the same when run directly (its
+status says `driver: direct`):
+
+```bash
+sudo sed -i "s|^ExecStart=.*|ExecStart=$HOME/glad-labs-website/scripts/linux/deploy-checkout-sync.sh|" \
+  /etc/systemd/system/poindexter-deploy-sync.service
+sudo systemctl daemon-reload
+```
 
 ## Automatic rollback: the post-deploy health gate
 
@@ -928,19 +1397,25 @@ Since 2026-09-13 the deploy sync does not walk away from an image it rebuilt.
 `scripts/linux/deploy_health_gate.py` (stdlib, system `python3`) runs in two
 halves around the rebuild:
 
-1. **snapshot** — before `start-stack.sh build`, record each rebuilt service's
-   running container, image ref and image id (`~/.poindexter/deploy-gate-snapshot.json`).
-2. **verify** — after compose-apply (and after the bind-mount bounce), poll each
+1. **snapshot**: before `start-stack.sh build`, record each rebuilt service's
+   running container, image ref, image id and platform manifest, and **tag the
+   image it runs as `<repository>:rollback-<service>`**. The snapshot file
+   (`~/.poindexter/deploy-gate-snapshot.json`) records that tag as
+   `rollback_ref`.
+2. **verify**: after compose-apply (and after the bind-mount bounce), poll each
    unit until it is `healthy` (or, for services without a healthcheck, `running`
-   for `deploy_health_gate_settle_seconds`). A definitive failure —
-   `restarting`, `exited`/`dead`, `unhealthy`, or a `RestartCount` of 2+ on the
-   fresh container — triggers, for rebuilt services with a snapshot and
-   `deploy_rollback_on_unhealthy=true`: `docker tag <old id> <image ref>` and a
-   `--force-recreate` of that one service, so the container is back on the
-   image it ran before. Either way a **critical** `alert_events` row carries
-   the failed container's last 20 log lines (the traceback), so the page names
-   the cause. A timeout without a verdict pages **warning** and does not roll
-   back — a slow worker start is not a broken image.
+   for `deploy_health_gate_settle_seconds`). A definitive failure triggers the
+   rollback. That means `restarting`, `exited`/`dead`, `unhealthy`, or a
+   `RestartCount` of 2+ on the fresh container, and it applies to rebuilt
+   services with a rollback image when `deploy_rollback_on_unhealthy=true`.
+   The gate checks the rollback tag still names what the snapshot saw, runs
+   `docker tag <repository>:rollback-<service> <image ref>` and a
+   `--force-recreate` of that one service, then checks the new container runs
+   exactly the preserved platform manifest. Only then does it count as rolled
+   back. Either way a **critical** `alert_events` row carries the failed
+   container's last 20 log lines (the traceback), so the page names the cause.
+   A timeout without a verdict pages **warning** and does not roll back. A slow
+   worker start is not a broken image.
 
 A rolled-back service's sha is written to `~/.poindexter/deploy-rolled-back-sha`
 and that service is **not rebuilt again at that sha**; the fix must merge as a
@@ -956,6 +1431,80 @@ Why: the sync rebuilt `chatterbox` on a merged change, recreated it, logged
 "Pipeline now running …", and the container died on `ModuleNotFoundError` 507
 times over eight hours. Nothing between "build succeeded" and "a downstream
 probe noticed" had looked at the container.
+
+**The gate and the game-mode re-park look only at the stack's own containers.**
+Both find a service's container by its compose service label, which every
+compose project on the host carries, and `docker ps` lists the newest first.
+Throwaway projects from worktrees reuse the stack's service names. On
+2026-09-28 a `seedorder-repro` project, run from the consumer compose file,
+left exited `brain-daemon` and `worker` containers newer than the stack's.
+Unscoped, the next brain rebuild would have snapshotted that container. It
+could have gated it too, reading `exited` as a failed deploy and rolling the
+stack's brain back over it. And the recreate check read "2 containers" as
+"recreate to be safe". The re-park (step 6c) has the same lookup: it would
+stop another project's running sidecar and leave the stack's GPU sidecars warm
+for the rest of the game. So each pass asks compose for the stack's project
+name, once and on first use
+(`start-stack.sh config --format json --no-interpolate`, which prints no
+environment values). It passes it to `snapshot`, `recreate-plan` and `verify`
+as `--project`, and every container lookup filters on
+`com.docker.compose.project`. If the name cannot be resolved, the pass logs
+`[WARN] could not resolve the stack's compose project` and those lookups run
+unscoped, as before.
+
+**Why the rollback target is a tag, not an image id.** Until 2026-09-28 the
+snapshot recorded the running image's id and the rollback re-tagged that id.
+On this host that never worked. Docker 29 with the containerd image store
+deletes the old image record as the build moves the tag, even while a container
+still runs it, so `docker image inspect <old id>` and `docker tag <old id> …`
+answer "No such image". Every rollback from 09-13 to 09-28 would have failed
+with `rollback FAILED (docker tag failed: … No such image …)` and left the
+broken image in service. Nothing noticed, because none fired (`grep "ROLLED
+BACK"` over the deploy logs finds nothing), and the unit tests' fake answered
+every `docker tag` with success. A tag taken before the build keeps the record,
+and with it the content, through the build. This was measured on a throwaway
+compose project, and the fix was verified there end to end: a broken build
+rolled back, and the container ran the pre-build content again.
+
+How the snapshot picks what to keep:
+
+- The source is the image the container was created from, when that record
+  still exists. Often it does not, even before this build. A rebuild that
+  changed nothing mints a new image id around the same platform manifest,
+  compose rightly leaves the container on the old one, and that record is
+  gone. The image ref then names the same content, so it is tagged instead.
+- The new tag is read back and recorded only if it names exactly the platform
+  manifest the container runs. If no image holds that content any more (a build
+  that compose-apply never applied), there is no rollback image. The gate then
+  pages without rolling back rather than restoring something else.
+- **Every pass logs one line per rebuilt service** saying what a failed gate
+  could roll back to. A service it cannot roll back logs
+  `[WARN] health gate: no rollback image for <svc>: <why>`, before the build
+  rather than at the moment a rollback is needed.
+- There is **one tag per service**, and every snapshot moves it. `docker tag`
+  over an existing tag leaves the old image behind untagged, so the snapshot
+  then deletes the image the tag held before. It does this only when no tag
+  names that image and no container uses it, and never with force. Nothing
+  accumulates. Each service keeps at most one previous image, until its next
+  rebuild. The tag is per service rather than per image because services share
+  image refs (`backup-daily`/`-hourly`/`-offsite` all run `poindexter-backup`)
+  and need not all run the same build.
+- A rollback leaves the failed build as an untagged (dangling) image, in case
+  you want to inspect it. `docker image prune` removes it.
+
+**Rolling a baked image back by hand** (for example after a problem the gate's
+window did not catch, or when `deploy_rollback_on_unhealthy=false`). A page
+that leaves a rebuilt service on the broken build (rollback disabled or failed,
+or no verdict in time) prints these commands with the names filled in:
+
+```bash
+# what each rebuilt service ran before its last rebuild
+docker image ls --filter 'reference=*:rollback-*'
+docker tag glad-labs-website-brain-daemon:rollback-brain-daemon glad-labs-website-brain-daemon
+bash ~/.poindexter/deploy/glad-labs-stack/scripts/start-stack.sh up -d --no-build --force-recreate brain-daemon
+```
+
+The next rebuild of that service (a new commit) moves it forward again.
 
 ## Fast rollback (pin deploy clone to a known-good SHA)
 
@@ -985,21 +1534,26 @@ git -C ~/.poindexter/deploy/glad-labs-stack rev-parse --short HEAD
 the clone and restarting the containers immediately loads the old code without
 any CI run. The claude.ai connector runs from the same clone — if the bad
 change touched `mcp-server/`, also
-`sudo systemctl restart poindexter-mcp-http` after pinning. The 10-minute `deploy-checkout-sync.ps1` task will try to advance
-the clone again on its next cycle — stop the scheduled task while the incident
-is live:
+`sudo systemctl restart poindexter-mcp-http` after pinning. The 10-minute
+deploy sync will try to advance the clone again on its next fire. Its launcher
+runs the pinned commit's driver, which fetches and resets straight back to
+origin/main, so stop the timer while the incident is live:
 
-```powershell
+```bash
 # Suspend automated sync while you're pinned
-Disable-ScheduledTask -TaskName 'Poindexter-DeployCheckoutSync'
+sudo systemctl stop poindexter-deploy-sync.timer
 
 # Re-enable once the revert commit has merged and you're ready to roll forward
-Enable-ScheduledTask -TaskName 'Poindexter-DeployCheckoutSync'
+sudo systemctl start poindexter-deploy-sync.timer
 ```
 
+On the retired Windows host the same step was
+`Disable-ScheduledTask -TaskName 'Poindexter-DeployCheckoutSync'`, and
+`Enable-ScheduledTask` to resume.
+
 **Follow-up:** file a `git revert` PR as the durable fix. Re-enable the
-scheduled task only after the revert has merged and CI is green — otherwise
-the sync will overwrite your pin on the next cycle.
+timer only after the revert has merged and CI is green — otherwise the sync
+will overwrite your pin on the next cycle.
 
 > **poindexter-prefect-worker** is not pinned by `docker restart`. Each Prefect
 > flow spawns a fresh subprocess that re-imports `/app`; to pin the Prefect

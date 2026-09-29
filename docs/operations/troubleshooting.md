@@ -184,6 +184,43 @@ The fallback (gemma3:27b) works cleanly. No task is lost. But every primary crit
 
 ---
 
+## Boot warning: `Ollama model validation warning at startup: Missing (not installed)`
+
+**Symptom.** The worker logs this at startup and sends it to the operator channel:
+
+```
+[model_validator] MISSING: key='<key>' references model '<name>' which is not installed in Ollama
+[model_validator] **Ollama model validation warning at startup:**
+Missing (not installed): <name>
+```
+
+A clean boot logs `All N configured model(s) validated OK` instead.
+
+**What it checks.** `StartupManager._validate_ollama_model_settings` (`src/cofounder_agent/poindexter/utils/startup_manager.py`) reads every `app_settings` key ending in `_model` and looks each Ollama model up in `GET <ollama_base_url>/api/tags`. Many `*_model` keys configure other backends, so it classifies each value first, in this order (poindexter#941):
+
+1. **Sentinels** (`auto`, `default`, `none`) and empty values are skipped.
+2. **A value containing `/` names its own namespace.** `ollama/…` and `ollama_chat/…` are both Ollama: the second prefix is the `/api/chat` endpoint on the same server, which tool-calling pins need. These values are checked with the prefix removed. Any other namespace is skipped: another provider (`anthropic/…`) or a HuggingFace repo (`cross-encoder/ms-marco-MiniLM-L-6-v2`).
+3. **A weights-file suffix** (`.safetensors`, `.ckpt`, `.gguf`, `.pt`, `.pth`, `.bin`) names a checkpoint on a sidecar's disk, so the value is skipped.
+4. **A `<key>_revision` row** pins the key to a HuggingFace commit (poindexter#879), so its value is a Hub model. That is how `topic_dedup_embedding_model` = `all-MiniLM-L6-v2` is skipped.
+5. **Any other bare value is ambiguous**: `all-MiniLM-L6-v2` looks like an Ollama tag. So the key decides. Keys in `_NON_OLLAMA_MODEL_KEYS` (in that file) or in the `ollama_model_validation_skip_keys` setting are skipped, and every other key is checked.
+
+**Real miss or a misclassified key?** Find the code that reads the key:
+
+```bash
+grep -rn "'<key>'" src/cofounder_agent/poindexter
+```
+
+If the value ends up at Ollama, the model really is missing. That covers `dispatch_complete` and `dispatch_embed` (LiteLLM gives a bare name the `ollama/` prefix), `ollama_chat_text`, and the Ollama provider. Run `ollama pull <name>` or point the key at an installed model. If the value goes to another backend, such as sentence-transformers, a sidecar or a cloud SDK, the key is misclassified.
+
+**Fixing a misclassified key.**
+
+- On one install, today: `poindexter settings set ollama_model_validation_skip_keys "<key>,<other_key>"`. The list is comma-separated and read at boot.
+- In code, when the key ships in a seed: add it to `_NON_OLLAMA_MODEL_KEYS` with a one-line comment naming its backend. `TestSeededModelKeysAreClassified` in `tests/unit/services/test_ollama_model_validator.py` requires this decision (poindexter#1098). It takes every seeded `*_model` value that only its key can classify from all three seed sources, and fails until each key is in `_NON_OLLAMA_MODEL_KEYS` or in the test's `_BARE_OLLAMA_KEYS` (bare values that really are Ollama tags, each with its reader). It also fails on stale entries in either list.
+
+A value that says it is Ollama (`ollama/…`, `ollama_chat/…`) is always checked, whatever its key: failing to report a model that really is missing is worse than one false alarm. Until poindexter#1098, `ollama_chat/` counted as a foreign provider, so a missing model behind a pin like `console_chat_model` was never reported.
+
+---
+
 ## Approval queue is full, pipeline stops generating new content
 
 **Symptom.** You queue a new content task with `topic: "auto"` and get an error "No fresh topics found" or the executor logs `[THROTTLE] Approval queue full (3/3) — skipping generation`. No new content is being produced even though the pipeline looks healthy.
@@ -206,6 +243,92 @@ UPDATE app_settings SET value='5' WHERE key='max_approval_queue';
 ```
 
 The cap is read fresh on each executor poll, so no restart needed.
+
+---
+
+## The "Preview:" link in an approval message does not open
+
+**Symptom.** The awaiting-approval Discord/Telegram message (or the Title link
+on the Grafana "Posts Awaiting Your Approval" panel) points at a page that
+times out on your phone.
+
+**Root cause.** The link's base is `app_settings.preview_base_url`, or, when
+that is empty, `http://{operator_service_host}:8002`. A value holding a tailnet
+IP dies when the node re-registers. That happened in the Pop!_OS migration and
+went unnoticed for about ten weeks, because the URL probe had `preview_base_url`
+in its mute list.
+
+**Fix.** Use the MagicDNS name; it follows the node:
+
+```bash
+poindexter settings set preview_base_url http://<host>.<tailnet>.ts.net:8002 --category infrastructure
+curl -s -o /dev/null -w '%{http_code}\n' http://<host>.<tailnet>.ts.net:8002/api/health
+```
+
+(Pass `--category`: without it `settings set` resets the row's category to
+`general` until the worker's next boot re-files it.) The brain's operator URL
+probe checks this link every 15 minutes through the tailnet resolver, so a dead
+value now pages. See
+[../architecture/preview-links.md](../architecture/preview-links.md).
+
+---
+
+## `qa_rail_degraded` with `rail=rendered_preview`
+
+**Symptom.** A Discord finding "rendered_preview rail could not run", and the
+worker log shows `[qa.vision] rendered-preview leg produced no verdict`.
+
+**Root cause.** `qa_preview_screenshot_enabled` is on, but the rendered-preview
+leg got no verdict. The finding's reason names which step failed:
+
+- `screenshot of the rendered draft failed: …`: chromium in the
+  prefect-worker (`playwright install chromium` missing, a crash, or out of
+  memory);
+- `qa_preview_vision_model is not set`: set it, or turn the leg off;
+- `vision model … returned no text` / `unparseable vision verdict`: the judge
+  model (see the `[VISION_QA]` lines for the dispatch-level cause). If that line
+  says `exceed_context_size_error` (HTTP 400, "request (N tokens) exceeds the
+  available context size"), the tiles no longer fit the judge's context: lower
+  `qa_preview_max_tiles`, or raise `pinned_llm_endpoint_num_ctx` after checking
+  the judge GPU's VRAM headroom. The judge rejects an oversized request; it does
+  not truncate one.
+
+The leg renders the draft in-process and fetches no URL, so a URL or DNS
+problem is never the cause here. The draft still goes through every other
+rail. See
+[../architecture/preview-links.md](../architecture/preview-links.md).
+
+**A `[PREVIEW_QA] qa_preview_max_tiles=N does not fit the judge's … context`
+warning** is the guard doing its job, not a fault. The leg sent fewer tiles than
+configured (10 at most on the 16,384-token judge, at 1280×1024 per tile). The
+verdict is still produced. Change the cap or the context to make the warning
+stop.
+
+**The verdict lists `Image failed to load: "<alt>" …` or `Content spills N px past
+the right edge`.** Those two are measured by the browser, not judged by the model,
+so they are true whatever the judge thought. A failed image means the `<img>` URL
+does not serve an image: open the draft's HTML, or the tile the verdict names, and
+check the URL: the object it names does not exist (eight drafts from late August
+and early September point at `/images/screenshots/…` objects that 404 now).
+Chromium blocks the HTML error page it gets back
+(`net::ERR_BLOCKED_BY_ORB`), which is why `naturalWidth` is 0. Overflow means
+something on the page is wider than the viewport: usually a table, a code block, or
+a long bare URL. Neither is a judge or a tile-budget problem, so do not change the
+model or the tile settings for them.
+
+**The verdict says `sampled N tiles of a Mpx page`.** The draft is taller than
+`qa_preview_max_tiles` tiles can cover at `qa_preview_min_scale`, so the judge saw
+an even spread of it with gaps rather than every row. A 1280 px wide page in the
+default config is whole up to about 22,700 px.
+
+**The judge seems to read only some of the tiles.** Ollama silently drops every
+second image of a multi-image message. `LiteLLMProvider` prevents that by sending
+one image per message over `/api/chat`. If a caller does not go through the
+provider (a script posting to `:11435` directly), send one image per message
+yourself. Do not change a model's prefix to `ollama_chat/` in a `*_model` setting
+to get this: the pin map is keyed on the exact resolved name and the call would
+load the judge on the wrong GPU
+([model-endpoint-routing.md](model-endpoint-routing.md)).
 
 ---
 
@@ -671,6 +794,23 @@ FROM media_assets GROUP BY type;
 - `object store not configured …`: one of `storage_endpoint`, `storage_bucket`, `storage_access_key`, or `storage_secret_key` (secret) is empty, or `boto3` is missing from the worker image.
 - `HEAD … failed: …` with a 403: the access key lost read access to the bucket.
 - Any other `HEAD … failed`: the S3 endpoint itself (network, 5xx). Check it before assuming data loss.
+- `local stat <key> under <folder> failed …`: `storage_provider=local` and the folder can't be read. On the consumer stack it is the `poindexter-site` volume; check it is mounted on both `worker` and `prefect-worker`.
+
+---
+
+## `/site/` says "The local site is off", or a published post never shows up there
+
+**Symptom.** `http://localhost:8002/site/` returns a 404 that reads "The local site is off", or the page loads but a post you published is missing or has broken images.
+
+**Checks, in order.**
+
+1. `poindexter settings get storage_provider` must print `local`. An install that had a bucket configured before local mode existed was pinned to `s3` on upgrade on purpose; switch with `poindexter settings set storage_provider local`.
+2. Worker logs: `[STORAGE] Stored locally: <url>` means the write worked. `[STORAGE] Local write failed for <key> under <folder>` means the folder isn't writable by the worker (uid 1001). On the consumer stack the folder is the `poindexter-site` named volume, which `Dockerfile.worker` creates owned by `appuser`. A host bind mount put there instead starts out root-owned.
+3. Images missing but text present: the volume isn't mounted on `prefect-worker`. Images are stored during the flow run, so they land in that container's own filesystem, which the worker can't see.
+4. Nothing exported at all and a `require("site_url")` error at publish: `site_url` is empty. On the Docker stacks the brain's seed fills it; where no brain runs, the worker fills it at boot in local mode (`{api_url}/site`). In `s3` mode, set it to your real site.
+5. Post links or images pointing at `http://localhost:3000`: an install seeded before local mode existed got the brain's old placeholder, which is Grafana's port on the consumer stack. Run `poindexter settings set site_url http://localhost:8002/site` (and `public_site_url` the same), then publish again or rebuild the export.
+
+Design and limits: [local-storage-provider.md](../architecture/local-storage-provider.md).
 
 ---
 
@@ -1145,6 +1285,33 @@ services.integrations.secret_resolver WARNING - resolve_secret: row 'discord_ops
 **Fix.** Restore the `set_site_config` / `get_site_config` pair in `services/integrations/shared_context.py`, wire `main.py`'s lifespan (via `services/di_wiring.py::wire_site_config_modules`) to call `set_site_config(_site_cfg)` after `_site_cfg.load(pool)` returns, and confirm the regression test at `tests/unit/services/integrations/test_shared_context_site_config.py` (which exercises the real import path, not a mock) passes. The previous pin in `test_operator_notify_site_config_fallback.py` mocked over `_resolve_site_config` itself, so the broken import never tripped — keep that test for the no-clobber invariant, but the new test is the one that guards this class of regression.
 
 **Related.** PR #514 (2026-05-20) introduced the original missing-import; the 2026-05-26 fix branch restored the wiring + added the test.
+
+---
+
+## `poindexter-pipeline-bot` is `Up (healthy)` but never answers on Telegram
+
+**Symptom.** The container is `Up … (healthy)`, but `/health`, `/tasks` and the other commands get no reply in Telegram. `docker logs poindexter-pipeline-bot` shows one message and nothing after it:
+
+```
+[BOT] Telegram is not configured (unset: telegram_bot_token, telegram_chat_id); idling until it is:
+[BOT]   poindexter settings set telegram_bot_token <token> --secret
+[BOT]   poindexter settings set telegram_chat_id <chat id>
+```
+
+**Root cause.** Telegram is optional, and a fresh install has neither setting: `poindexter setup` writes neither. The bot waits for them instead of exiting, so an install without Telegram costs nothing and never restart-loops. Before poindexter#1118 it exited with status 1 here, and the container's `restart: unless-stopped` restarted it every few seconds, so `docker ps` showed `Restarting (1)` and the log repeated `ERROR: telegram_bot_token not in app_settings.` If you still see that, the container is running an older `scripts/telegram-bot.py`: update the checkout and `docker restart poindexter-pipeline-bot`.
+
+**Fix.** Set both settings, using the token from @BotFather and the id of the chat you will message the bot from:
+
+```bash
+poindexter settings set telegram_bot_token <token> --secret
+poindexter settings set telegram_chat_id <chat id>
+```
+
+The bot re-reads `app_settings` every 30 seconds, so there is no restart to do. The log then reads `Telegram settings found; starting.` and `Listening for commands from chat <id>`. A blank or whitespace-only value counts as unset, and when only one of the two is set the message names the other.
+
+The commands call the worker API as the `scripts` OAuth client, which a fresh install does not have. If the bot answers with an error pointing at `poindexter auth migrate-scripts`, run that once.
+
+**Related.** poindexter#1118. The bot's restart policy has to stay `unless-stopped`, with no compose profile and the `pgrep` healthcheck, for the waiting to work; `tests/unit/scripts/test_pipeline_bot_compose_contract.py` pins all three and says why.
 
 ---
 

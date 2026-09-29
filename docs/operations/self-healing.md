@@ -404,7 +404,7 @@ three, each wrapping a primitive the brain already owns:
 
 | `action_name`          | Params                    | Does                                                                                                                                                                                                                                                                                                                                      |
 | ---------------------- | ------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `restart_container`    | `{"container": "<name>"}` | `docker restart <name>` (inspect-then-restart, `brain_docker_restart_timeout_seconds`) via `brain_daemon.docker_restart_container`. Refuses the restart denylist — see Safety guardrails.                                                                                                                                                 |
+| `restart_container`    | `{"container": "<name>"}` | `docker restart <name>` (inspect-then-restart, `brain_docker_restart_timeout_seconds`) via `brain_daemon.docker_restart_container`. Refuses the restart denylist, and a container that started moments ago (`skipped`) — see Safety guardrails.                                                                                           |
 | `restart_host_service` | `{"service": "ollama"}`   | Restarts an allowlisted host systemd unit through the host Recovery Agent (`ollama` is `ollama-primary.service`), the same POST the probe path makes. Only after the brain has asked the service itself and got no answer. **Rules-only**: never offered to the LLM long-tail. See [Host services](#host-services--restart_host_service). |
 | `run_auto_remediate`   | _(none)_                  | Re-runs `brain_daemon.auto_remediate` — the stuck-`in_progress` / stale-`awaiting_approval` `pipeline_tasks` sweep.                                                                                                                                                                                                                       |
 
@@ -547,7 +547,9 @@ second-guessing). The worker has no docker.sock, so it can't act directly:
 2. `poindexter/brain/service_restart.py`'s own poll loop (`service_restart_loop`, ~10s
    cadence, mirrors `alert_dispatch_loop`) claims pending rows with
    `FOR UPDATE SKIP LOCKED` and calls `docker_restart_container` — the same
-   function the `restart_container` remediation action above uses.
+   function the `restart_container` remediation action above uses. An
+   operator's row passes `force=True`, so it skips the recently-started guard
+   too (below).
 3. The row's `status`/`detail` are written back; the console polls
    `GET /api/services/restart/{id}` and reports the real outcome.
 4. Either way, an `audit_log` row (`event_type='service_restart_completed'`)
@@ -583,6 +585,18 @@ and a `service_restart_skipped` audit row; never bounce blind. Master switch:
 `gpu_exporter_metrics_url`. Enqueue also dedups: an open (pending/claimed)
 intent for the same container is handed back (`deduped: true`) instead of a
 second row being inserted.
+
+**A second guard on the same rows: recently started (2026-09-28).**
+`docker_restart_container` refuses a container that has been running for less
+than `brain_docker_restart_min_uptime_seconds`, because a second restart lands
+mid-startup ([the restart knobs](#core-service-monitor--degraded-vs-down-monitor_services)).
+Whether a row meets it follows the same line as the footprint guard. An
+operator's row (the console button, MCP, the CLI, console chat) passes
+`force=True` and skips it, since a human clicking Restart is not the brain
+second-guessing itself. A `gpu_vram_reclaim` row is automated, so it meets it.
+One the guard refuses closes `done` with a `skipped —` detail and a
+`service_restart_skipped` audit row, as a footprint skip does: handled, not
+failed. The ladder asks again on its own cooldown if the card is still short.
 
 For the same reason — any death between claim and finalize orphans a row —
 each poll first sweeps `claimed` rows older than 10 minutes to `failed` with an
@@ -632,6 +646,18 @@ the container on a guess is worse than reporting it.
   names both containers as never-choose, which suppresses most picks at the
   source — the executor guard is the backstop for the rest.
 
+- **Recently started: a second restart lands mid-startup.** `restart_container`
+  refuses a container that has been running for less than
+  `brain_docker_restart_min_uptime_seconds` (default `120`; see
+  [the restart knobs](#core-service-monitor--degraded-vs-down-monitor_services)).
+  Docker's own start time is the clock, so a restart by deploy-sync, compose or
+  another brain path counts as well as the firefighter's own. The refusal is
+  `skipped`, not `failed`, and like the denylist it is non-`ok`, so the alert
+  **pages** now with the container's age in the reason. It is not held for a
+  verify of a restart that never ran, and the audit row does not credit the
+  firefighter with a fix. The breaker and the rate cap count the row as they do
+  any `remediation_action`. The firefighter never forces past the guard: an
+  automated caller does not get to.
 - **Host services: allowlisted, and only when down.** `restart_host_service`
   restarts only the services in `host_services.HOST_SERVICES` (today `ollama`,
   hardcoded, each with its own is-it-down check), and only after the brain has
@@ -1103,8 +1129,11 @@ Install (deploy clone on `origin/main`):
 
 ```bash
 sudo install -m 644 ~/.poindexter/deploy/glad-labs-stack/infrastructure/systemd/poindexter-recovery-agent.service /etc/systemd/system/
-# edit User= / paths for your login, then:
-sudo systemctl daemon-reload && sudo systemctl enable --now poindexter-recovery-agent
+# render User= / WorkingDirectory= / ExecStart= for your login. The installer only
+# refreshes a unit that is already installed, so it comes after the copy above
+# (or edit those three lines by hand and run `sudo systemctl daemon-reload`):
+bash ~/.poindexter/deploy/glad-labs-stack/scripts/linux/install-deploy-sync.sh --no-start
+sudo systemctl enable --now poindexter-recovery-agent
 curl -s http://localhost:9841/healthz   # → 200
 ```
 
@@ -1115,6 +1144,24 @@ posture as docker-watchdog's `systemctl restart docker`):
 # /etc/sudoers.d/poindexter-recovery  (visudo -cf before installing)
 <user> ALL=(root) NOPASSWD: /usr/bin/systemctl restart ollama-primary.service, /usr/bin/systemctl restart poindexter-mcp-http.service
 ```
+
+The agent reads `scripts/recovery-agent.py` once, at start, so running from the
+deploy clone keeps only the file current. The deploy pass restarts the agent
+when that file changes, and holds the restart while an action is in flight
+(step 8b, see [ci-deploy-chain.md](ci-deploy-chain.md)). When the deploy-sync
+timer runs as this same user, add
+`/usr/bin/systemctl restart poindexter-recovery-agent.service` to the grant;
+without it the pass notes the missed restart and retries it every pass.
+
+Once the unit is installed, `install-deploy-sync.sh` keeps it on its template
+(stack#4232): it re-renders `User=`, `WorkingDirectory=` and `ExecStart=` onto the
+deploy clone, and `try-restart`s the agent only when a non-comment line changed.
+It never installs or enables the agent, which needs the token and the grant above.
+Unlike step 8b it does not wait out a recovery action already in flight, and a
+restart kills one, so run it when the brain is quiet. A value that is specific to
+this host belongs in a drop-in (`sudo systemctl edit poindexter-recovery-agent.service`),
+which the installer never touches. Details, and why the installed file's own lines
+are not preserved, are in [ci-deploy-chain.md](ci-deploy-chain.md).
 
 Then point the brain at it: `poindexter settings set mcp_http_probe_recovery_url
 http://host.docker.internal:9841/recover` (the token is already shared via
@@ -1221,45 +1268,118 @@ twice in one night, cancelling an in-flight media render):
   missing, the call raised, or the service has no container mapping.
 
 Related knob: `brain_docker_restart_timeout_seconds` (default 90) bounds the
-`docker restart` subprocess on every path that goes through the brain's
-shared restart implementation, `docker_utils.restart_container`
-(`poindexter/brain/docker_utils.py`):
+`docker restart` subprocess on every path the brain restarts a container
+through. All of them go through one implementation,
+`docker_utils.restart_container` (`poindexter/brain/docker_utils.py`):
 
 - `restart_service`, this monitor's heal;
 - `docker_restart_container`, the firefighter's `restart_container` action
   and console restart requests (see [The action registry](#the-action-registry));
 - the `health_probes` `REMEDIATIONS` self-heal (`worker_error_rate`,
   `stuck_tasks` and `public_site` restart the worker; `grafana_datasources`
-  restarts Grafana).
+  restarts Grafana);
+- the probes that restart what they watch, each through a `restart_fn` seam
+  typed `docker_utils.RestartFn` that it calls with the pool:
+  `migration_drift_probe` (the worker), `backup_watcher`,
+  `offsite_backup_watch`, `auto_embed_watch`, `postiz_queue_watch`,
+  `docker_port_forward_probe`, `sidecar_ram_watch` and `comfyui_ram_watch`.
 
 `docker restart` waits out the container's `stop_grace_period` before it
 kills and starts it, and the worker's is 75 s, so the timeout must exceed the
 longest grace of anything these paths restart. The old hardcoded 30 s here
 was shorter than the worker's graceful stop (~30-45 s), so every worker heal
 paged a misleading "Restart failed: timed out" while dockerd completed the
-restart fine (2026-08-15). The knob fixed `restart_service` only: until the
+restart fine (2026-08-15). The knob fixed `restart_service` only. Until the
 shared helper (2026-09-28) the firefighter and console path still waited a
-hardcoded 30 s and the self-heal 60 s, both under the worker's grace. A
-restart that does outlive the timeout still fails, and says so: "did not
-return within Ns … dockerd may still complete it".
+hardcoded 30 s and the self-heal 60 s, both under the worker's grace. The
+probes kept their own 30 s or 60 s until they moved onto the helper too, and
+`migration_drift_probe` restarted the worker on 30 s and paged critical
+("FAILED to restart") when it ran out. A restart that does outlive the
+timeout still fails, and says so: "did not return within Ns … dockerd may
+still complete it". Moving the probes onto the knob also raises their worst
+case: a hung restart now holds a probe for up to 10 s of inspect plus the
+knob, where it used to be 30 s or 60 s. The cycle watchdog,
+`brain_cycle_timeout_seconds`, is 240 s.
 
-The helper runs the `docker inspect` pre-check for all three. Only docker's
-own "no such container" counts as the compose recreate window:
-`restart_service` and the self-heal then skip quietly (the self-heal's
-cooldown, stamped before the attempt, still stands, which keeps its next
-attempt off the freshly recreated container), and the firefighter gets
-`(False, "container … not found (likely mid-recreate)")`. A docker daemon the
-brain cannot reach fails the inspect too. `restart_service` used to skip that
-as "mid-recreate"; now it pages as a failed restart.
+Second knob: `brain_docker_restart_min_uptime_seconds` (default `120`; `0` turns
+it off) is how long a container must have been running before the brain
+restarts it again. Several of the paths above can restart the same container,
+usually the worker, in one 5-minute cycle: `worker_error_rate`, `stuck_tasks`
+and `public_site` each restart it on their own cooldown, `migration_drift_probe`
+and `restart_service` restart it too, and deploy-sync restarts it when the
+deploy clone's HEAD advances. The worker takes 40-90 s to come back, so a
+second restart lands mid-startup and kills it. The `docker inspect` that checks
+the container exists also reads docker's own `State.StartedAt`, and a container
+that has been `running` for less than the window comes back as
+`RESTART_RECENTLY_STARTED` without being restarted. Docker's timestamp counts
+every restart, whoever made it: deploy-sync, compose and the restart policy as
+well as the brain's own paths, which a record kept inside the brain would miss.
 
-Not on the helper yet: seven probe-owned restarts with their own timeouts —
-`migration_drift_probe` (the worker, hardcoded 30 s), `backup_watcher`,
-`auto_embed_watch`, `offsite_backup_watch` and `docker_port_forward_probe`
-(30 s), `postiz_queue_watch` and `ram_recycle_common` (60 s). All but
-`migration_drift_probe` restart sidecars on docker's default 10 s grace. The
-ratchet in `tests/unit/brain/test_docker_utils_restart.py` fails if a brain
-module adds its own `docker restart`, or if one of these seven moves onto the
-helper without leaving the list.
+- **Only a `running` container is guarded.** One that is exited, restarting or
+  created is not mid-startup, and it is the one that needs the restart. A
+  container its restart policy keeps restarting is guarded whenever it is caught
+  `running`; the loop itself is `container_restart_loop_probe`'s to page.
+- **A guard that cannot decide restarts.** A `StartedAt` the helper cannot read,
+  or one in the future because the clock stepped, restarts the container anyway
+  and logs a WARNING. The guard is a safety net, and it must not stand between the
+  brain and a wedged container. An unusable knob value falls back to the default
+  the same way, so a typo does not switch the guard off. Only `0` does.
+- **An operator's restart is forced.** `force=True` skips the guard, and only
+  the console queue passes it, for a row an operator asked for. Every
+  automated caller meets the guard: the `RestartFn` seam the probes take does not
+  carry `force`, and the firefighter never passes it.
+- **It sees a restart that has started, not one that is still stopping.**
+  `StartedAt` moves when the start phase completes, and the stop phase of a
+  restart can run for the container's whole grace period (the worker's is 75 s).
+  So the guard covers the case it was written for: the cycle's monitor, heals and
+  probes run one after another, and each waits for its restart to return. It
+  cannot cover two brain tasks restarting the same container at the same instant.
+  The main cycle, the alert dispatcher and the console queue are separate tasks.
+- **Keep it under the 300 s brain cycle.** Over it, a restart the brain made
+  itself would also hold off the next cycle's heal.
+
+The helper runs the `docker inspect` pre-check for every caller, and two answers
+to it mean the container was not restarted. **Missing** (`RESTART_MISSING`) is
+docker's own "no such container", which is the compose recreate window
+(`docker compose up --force-recreate` leaves the name unbound for a second or
+two). Only that wording counts: a docker daemon the brain cannot reach fails the
+inspect too, and that is an error, not a window. **Recently started**
+(`RESTART_RECENTLY_STARTED`) is the guard above. Neither is a failed restart.
+Each caller decides what it means, and every caller names both, because a
+catch-all failure branch would page (`restart_service`, the self-heal,
+`migration_drift_probe`) or record a failed action (the firefighter) for a
+restart that was declined on purpose. A ratchet at the end of this section fails
+a caller that does not name `RESTART_RECENTLY_STARTED`.
+
+**What a restart that was not attempted means**, per caller. The monitor, the
+self-heal and the probes page or notify on neither outcome, and none of them
+waits or re-checks, because there is no restart to verify and the next cycle
+checks the container as it then is. The firefighter and the console queue report
+through their audit rows instead, and the firefighter's engine pages the alert
+itself, as it does for any action that did not run:
+
+| Caller                                                                             | Missing mid-recreate                                                                                                                                                                                                                                                    | Started moments ago                                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| ---------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `restart_service` (this monitor's heal)                                            | Skipped quietly; an INFO log.                                                                                                                                                                                                                                           | Skipped quietly; an INFO log. Nothing is lost by waiting: the window is shorter than a cycle, so a service still down on the next pass is restarted. Not a heal (no notice) and not a failure (no page). The critical-alert path above is separate and still pages.                                                                                                                                                                                              |
+| `health_probes` self-heal                                                          | Skipped quietly. The cooldown, stamped before the attempt, still stands and keeps its next attempt off the freshly recreated container.                                                                                                                                 | Skipped quietly, and the cooldown stands the same way. The three worker heals each have their own cooldown, so one bad cycle used to run all three back to back; now the first restarts it and the other two stand down. A `restart_multiple` heal is quiet only when every container was missing or recent.                                                                                                                                                     |
+| Firefighter `restart_container`                                                    | `failed`, with `container … not found (likely mid-recreate)`; the engine pages now.                                                                                                                                                                                     | `skipped`, with the container's age in the detail. Non-`ok`, so the engine pages now, as it does for a denylist refusal. The audit row says `skipped`, not `failed`. See Safety guardrails.                                                                                                                                                                                                                                                                      |
+| Console restart request (`service_restart`)                                        | The row closes `failed` with the same detail.                                                                                                                                                                                                                           | An operator's row is forced, so the guard never applies. A `gpu_vram_reclaim` row meets it and closes `done` with a `skipped —` detail and a `service_restart_skipped` audit row.                                                                                                                                                                                                                                                                                |
+| `migration_drift_probe`                                                            | No "FAILED to restart" page and no health wait: the replacement applies pending migrations at boot. It uses one of `migration_drift_recover_max_attempts`, so a worker that stays missing ends at the exhaustion page. Audited `probe.migration_drift_recover_skipped`. | No page and no health wait: a second restart would kill the worker while it boots, and applying migrations is what its boot does. It uses one attempt too, so a worker that keeps being restarted under the probe still ends at the exhaustion page. Status `recover_worker_recently_started`, audited `probe.migration_drift_recover_skipped` with `restart_status` and `uptime_seconds`.                                                                       |
+| `backup_watcher`, `offsite_backup_watch`, `auto_embed_watch`, `postiz_queue_watch` | No retry-delay wait and no re-check. It uses one retry, so a container that stays missing still escalates (the offsite tier critical, as before). Status `container_missing`, audited `probe.<watch>_restart_skipped`.                                                  | The same, with status `container_recently_started`. It uses one retry, so the guard holds a restart off but cannot postpone the escalation for a container that keeps being restarted under the watch. That matters most for the offsite tier, whose critical alert is its only page. The audit row carries `restart_status` and `uptime_seconds`. The Postiz watch counts an unreachable API as wedged, so a Postiz still starting up is the case this catches. |
+| `docker_port_forward_probe`                                                        | No cap slot, no failed-recovery count, no alert: the replacement gets a fresh forward. A container that stays gone is the existence check's `unwatched`. Audited `docker_port_forward_container_missing`.                                                               | No cap slot, no failed-recovery count, no alert: its forward is at most seconds old. A forward that is still stuck once the window has cleared meets the ordinary cap and give-up. Audited `docker_port_forward_container_recently_started`.                                                                                                                                                                                                                     |
+| `sidecar_ram_watch`, `comfyui_ram_watch`                                           | Neither a recycle nor a failure: no finding and no cooldown stamp. The replacement's new process returns the memory anyway.                                                                                                                                             | Neither a recycle nor a failure: no finding and no cooldown stamp. A footprint this soon after a start is what the process loaded, not growth, so a recycle would return nothing the start did not. Status `container_recently_started`.                                                                                                                                                                                                                         |
+
+Every other outcome keeps each caller's own handling. A failed or timed-out
+restart is still `migration_drift_probe`'s critical page. The four watches and
+the port-forward probe write a restart-failed audit row, with a warning notify
+only when the docker CLI is missing. The RAM recycles emit their
+`sidecar_ram_recycle_failed` or `comfyui_ram_recycle_failed` finding. A docker
+daemon the brain cannot reach used to be skipped by `restart_service` as
+"mid-recreate"; now it pages as a failed restart.
+
+The ratchets in `tests/unit/brain/test_docker_utils_restart.py` fail if any
+other brain module runs `docker restart` itself, or calls the helper (or one of
+its seams) without naming `RESTART_RECENTLY_STARTED`.
 
 ## Liveness probes
 
@@ -1883,12 +2003,84 @@ by the deadmans-switch on `brain.cycle_heartbeat`. So the brain probe is the sol
 sufficient reclaim path. See `project_prefect_concurrency_zombie_stall` for the
 full incident write-up.
 
+## Data-feed freshness — an unusable feed list pages
+
+`poindexter/brain/data_freshness_probe.py` watches each feed in
+`app_settings.data_freshness_feeds` and emits an edge-triggered
+`data_feed_stale` finding when a feed's newest row is older than its
+`threshold_minutes`. It runs on every brain cycle.
+
+Only two values are quiet. An empty value means the built-in feeds
+(`cost_logs`, `gpu_metrics`, `atom_runs`, `page_views`: the list
+`settings_defaults.py` seeds), and `[]` means no feed. Anything else the probe
+cannot use as written reports `ok=False` and pages once per episode
+(`brain/failure_episode.py`). The episode is kept at attribute
+`failure_episode:_config` under the `data_freshness_probe` entity, apart from
+the per-feed state rows, so no feed name can collide with it:
+
+| What is wrong                                                                                                                                         | What the probe watches meanwhile |
+| ----------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------- |
+| Not valid JSON, or JSON that is not a list                                                                                                            | The built-in feeds               |
+| An entry it has to ignore (see below)                                                                                                                 | The other entries                |
+| A feed Postgres rejects as written: SQLSTATE class 42, e.g. a table or column that does not exist, a column that is not a timestamp, or no permission | The other entries                |
+| Nothing in the list can be checked                                                                                                                    | The built-in feeds               |
+
+An entry is ignored when it:
+
+- is not an object, or has no name;
+- has a `table`, `column` or `filter_column` that is not a lowercase SQL identifier;
+- has a `filter_column` without a `filter_value`, or the reverse;
+- has a `threshold_minutes` that is not a whole number above 0;
+- reuses a name an earlier entry already has.
+
+The page names each entry and why, five at most (the brain log has them all),
+and gives the fix: `poindexter settings set data_freshness_feeds '<json>'`,
+which replaces the whole list. It pages again when:
+
+- the problem changes, meaning an edit moves the JSON error, changes an
+  entry, or leaves no entry that can be checked;
+- the last page reached no channel;
+- `data_freshness_config_failure_repage_hours` (24) pass.
+
+An edit that leaves the problem as it was is not news. One info note follows
+when the list is usable again. A transient query failure (a dropped
+connection, a statement timeout) is not a config problem: the feed is "not
+assessed" that cycle, and the failure is logged.
+
+Because the probe runs every cycle, an unchanged problem is recorded again
+only every `data_freshness_config_recheck_minutes` (60). Recording means the
+WARNING, a `probe.data_freshness_config_failed` audit row, and the reminder
+and undelivered-page checks. The check reads the episode's `last_attempt_at`,
+which `failure_episode` stamps on every recorded failure. A new or changed
+problem is recorded at once, and every cycle still reports it.
+
+Until 2026-09-28 none of this paged:
+
+- a bad entry was dropped with a WARNING every five minutes;
+- a list with no valid entry watched nothing and reported "0 feed(s) checked;
+  all fresh";
+- two entries with one name flapped a finding every cycle;
+- an `Infinity` threshold crashed the probe every cycle;
+- a `filter_column` with no value watched the whole table;
+- a misspelled table stayed "not assessed" forever.
+
+The scheduled-CI watchdog pages an unusable `scheduled_workflows` the same
+way. The two share `poindexter/brain/config_value.py`.
+
+Is the feed list failing right now?
+
+```sql
+SELECT value FROM brain_knowledge
+ WHERE entity = 'data_freshness_probe' AND attribute = 'failure_episode:_config';
+```
+
 ## Settings reference
 
 | Setting                                                       | Default                                    | Meaning                                                                                                                                                                                           |
 | ------------------------------------------------------------- | ------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `brain_restart_consecutive_failures`                          | `2`                                        | Consecutive hard-down monitor cycles before `monitor_services` auto-restarts a local service (degraded never restarts).                                                                           |
-| `brain_docker_restart_timeout_seconds`                        | `90`                                       | Timeout for every `docker restart` via `docker_utils.restart_container` (monitor, firefighter, console, self-heal). Must exceed the longest `stop_grace_period` it restarts (worker: 75 s).       |
+| `brain_docker_restart_timeout_seconds`                        | `90`                                       | Timeout for every brain `docker restart`, all via `docker_utils.restart_container` (monitor, firefighter, console, self-heal, probes). Must exceed the longest `stop_grace_period` (worker 75 s). |
+| `brain_docker_restart_min_uptime_seconds`                     | `120`                                      | Minimum uptime before the brain restarts a container again. A younger one comes back `RESTART_RECENTLY_STARTED`, unless an operator forced the restart from the console. `0` turns it off.        |
 | `compose_drift_host_recover_enabled`                          | `true`                                     | Auto-heal compose drift via the host agent.                                                                                                                                                       |
 | `compose_drift_host_recover_cap_per_window`                   | `3`                                        | Max reapplies before escalating to a page.                                                                                                                                                        |
 | `compose_drift_host_recover_window_minutes`                   | `60`                                       | The rolling window for the cap.                                                                                                                                                                   |
@@ -1921,6 +2113,8 @@ full incident write-up.
 | `ops_firefighter_llm_exclude_regex`                           | `(?i)(ollama\|gpu\|vram\|cuda\|inference)` | Circular-dependency guard — alertnames matching this regex never take the LLM path.                                                                                                               |
 | `ops_firefighter_llm_dry_run`                                 | `true`                                     | The LLM long-tail records each pick (`remediation_dry_run` in `audit_log`) instead of running it. Set `false` to graduate it; see Graduating the long-tail.                                       |
 | `ops_firefighter_llm_verify_intervals`                        | `2`                                        | An LLM action on a probe's alert is verified after this many of the alert's own re-fire intervals, never sooner than `ops_firefighter_verify_after_seconds`.                                      |
+| `data_freshness_config_recheck_minutes`                       | `60`                                       | How often the data-freshness probe records an unchanged problem with `data_freshness_feeds` again (log line, audit row, reminder check). A new or changed problem is recorded at once.            |
+| `data_freshness_config_failure_repage_hours`                  | `24`                                       | Reminder interval while `data_freshness_feeds` stays unusable. `0` = never.                                                                                                                       |
 
 ## Deploying the Recovery Agent
 

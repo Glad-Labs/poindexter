@@ -1,20 +1,33 @@
-"""seed_loader — bootstrap app_settings from the embedded core seed on first boot.
+"""seed_loader — bootstrap app_settings from the embedded core seed on every boot.
 
-When a fresh Poindexter install comes up, the brain daemon runs this before
-anything else. If the `app_settings` table is empty (or the required
-boot-critical keys aren't present), we load the core seed from
-`brain/seed_app_settings.json` using `INSERT ... ON CONFLICT DO NOTHING` so
-any human-applied edits win over the seed.
+The brain daemon runs this at startup, before anything else, and the brain
+container starts before the worker. It upserts every row of
+`brain/seed_app_settings.json`. A missing key is inserted. An empty value is
+refilled, since empty means unconfigured. A non-empty value is left alone, so
+human edits win over the seed. The refill still fires after `poindexter setup`,
+which leaves identity keys like `site_name` and `company_name` empty. Once the
+stack comes up they hold this seed's runnable placeholders.
 
 The core seed is the free-tier starter pack. The Pro tier's tuned seed
 ships through the private `poindexter-pro` repo (GitHub collaborator
 invite, glad-labs-stack#3216) and is applied by that repo's own scripts,
-never by this loader. Operator-specific model pins are applied separately by
-`settings_defaults.apply_operator_model_overrides` from the mirror-stripped
-`services/operator_overrides.py` — see `project-oss-vs-operator-model-defaults`.
+never by this loader. Operator-specific values are applied separately by
+`settings_defaults.apply_operator_overrides` from the mirror-stripped
+`services/operator_overrides.py`. That overlay reads this seed through
+`load_seed_file` and treats a row still holding this seed's value as untuned,
+so the operator's values replace the placeholders. See
+`project-oss-vs-operator-model-defaults`.
 
 This module has no external dependencies beyond asyncpg; it runs inside the
 brain container which ships asyncpg in its image.
+
+It also creates `app_settings` when the table doesn't exist yet. On a fresh
+`docker compose up` that is the normal case: the brain boots before the worker
+has run a single migration, so the table this module creates is the one every
+migration then runs against, and it must be exactly the table
+`0000_baseline.schema.sql` declares (`APP_SETTINGS_DDL`). A narrower one
+restart-looped the worker on every compose-first install until 2026-09-28
+(poindexter#1097).
 """
 
 from __future__ import annotations
@@ -28,9 +41,14 @@ import asyncpg
 
 logger = logging.getLogger(__name__)
 
-# Settings the pipeline needs to even boot. If any of these is missing, the
-# seed is applied even if the table isn't strictly empty. Add to this list
-# only when something genuinely can't start without it.
+# Settings the pipeline needs to even boot. The seed runs in full on every boot
+# regardless (Gitea #236); this list only picks the boot log line, which names
+# any of these found missing or empty. Add to it only when something genuinely
+# can't start without the key, and only a key seed_app_settings.json ships with
+# a non-empty value. The seed can't supply any other, so the brain would report
+# it missing on every boot: qa_overall_score_threshold did exactly that from
+# its retirement (#2281, 2026-07-11) until 2026-09-28, and nothing ever read it.
+# Pinned by tests/unit/services/test_brain_seed_loader.py.
 REQUIRED_KEYS: frozenset[str] = frozenset({
     "site_name",
     "site_url",
@@ -39,7 +57,6 @@ REQUIRED_KEYS: frozenset[str] = frozenset({
     "pipeline_writer_model",
     "pipeline_critic_model",
     "pipeline_fallback_model",
-    "qa_overall_score_threshold",
     "require_human_approval",
 })
 
@@ -99,22 +116,48 @@ async def _missing_required_keys(conn: asyncpg.Connection) -> set[str]:
     return set(REQUIRED_KEYS) - present_with_value
 
 
+# The app_settings table exactly as ``0000_baseline.schema.sql`` declares it.
+# On a compose-first install the brain boots before the worker has run a single
+# migration, so this CREATE is the one that builds the table and the baseline's
+# own ``CREATE TABLE IF NOT EXISTS`` finds it already there. It used to create 8
+# of the 14 columns, and the baseline then died on ``idx_app_settings_is_active``
+# on every such install (poindexter#1097). Column entries are copied from the
+# dump verbatim. ``id`` is ``serial`` because the dump spells the same thing as a
+# separate sequence, default and owner. The primary key and unique key are the
+# ones the dump adds with ALTER TABLE, under the same names. Pinned to the dump by
+# tests/unit/brain/test_seed_loader_app_settings_ddl.py: after a squash that
+# changes app_settings, copy the new entries here.
+APP_SETTINGS_DDL = """
+CREATE TABLE IF NOT EXISTS app_settings (
+    id serial NOT NULL,
+    key character varying(255) NOT NULL,
+    value text DEFAULT ''::text NOT NULL,
+    category character varying(100) DEFAULT 'general'::character varying,
+    description text DEFAULT ''::text,
+    is_secret boolean DEFAULT false,
+    created_at timestamp with time zone DEFAULT now(),
+    updated_at timestamp with time zone DEFAULT now(),
+    is_active boolean DEFAULT true NOT NULL,
+    owner text,
+    value_type text,
+    deprecated boolean DEFAULT false NOT NULL,
+    superseded_by text,
+    last_read_at timestamp with time zone,
+    CONSTRAINT app_settings_value_type_check CHECK ((value_type = ANY (ARRAY['string'::text, 'boolean'::text, 'integer'::text, 'float'::text, 'url'::text, 'model'::text, 'csv'::text, 'json'::text, 'duration'::text]))),
+    CONSTRAINT app_settings_pkey PRIMARY KEY (id),
+    CONSTRAINT app_settings_key_key UNIQUE (key)
+)
+"""
+
+
 async def _ensure_app_settings_table(conn: asyncpg.Connection) -> None:
-    """Create app_settings if it doesn't exist. Matches seed-defaults.sql schema."""
-    await conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS app_settings (
-            id SERIAL PRIMARY KEY,
-            key VARCHAR(255) UNIQUE NOT NULL,
-            value TEXT DEFAULT '',
-            category VARCHAR(100) DEFAULT 'general',
-            description TEXT DEFAULT '',
-            is_secret BOOLEAN DEFAULT false,
-            created_at TIMESTAMPTZ DEFAULT NOW(),
-            updated_at TIMESTAMPTZ DEFAULT NOW()
-        )
-        """
-    )
+    """Create app_settings, in the baseline's shape, if it doesn't exist yet.
+
+    A no-op on any install whose migrations already ran. It does not widen a
+    table an older brain created: the baseline migration converges that one
+    when the worker runs it.
+    """
+    await conn.execute(APP_SETTINGS_DDL)
 
 
 async def seed_app_settings(conn: asyncpg.Connection) -> dict[str, int]:

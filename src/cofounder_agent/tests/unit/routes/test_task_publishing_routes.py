@@ -4,13 +4,15 @@ Unit tests for routes/task_publishing_routes.py.
 Tests cover:
 - POST /{task_id}/approve     — approve_task (happy path, reject via approved=false, 404, invalid status, invalid ID)
 - POST /{task_id}/publish     — publish_task (happy path, 404, non-approved status, invalid ID)
-- POST /{task_id}/generate-image — generate_task_image (invalid source, 404, pexels missing key)
+- POST /{task_id}/generate-image — retired: 410 Gone for every legacy request, Link to
+                                   regen-image / replace-image, no side effects
 - Utility function            — clean_generated_content
 
 Auth and DB are overridden via FastAPI dependency_overrides so no real I/O occurs.
 """
 
 import json
+import re
 import sys
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -706,6 +708,319 @@ class TestApproveTask:
         assert resp.status_code == 200
 
 
+@pytest.mark.unit
+class TestApproveFeaturedImageOverride:
+    """``featured_image_url`` on approve must be the image the post ships with.
+
+    It never was, from 2026-04-03 on (poindexter#1102): the route merged the
+    override into the task's ``result`` and wrote it, then handed
+    ``publish_post_from_task`` the task dict it had read BEFORE that write.
+    Publish built the posts row from that snapshot, so the row got the
+    pipeline's image, and its stage-only / publish backstamp then wrote the
+    snapshot back over ``result``, erasing the override from the task too.
+
+    These run the REAL ``publish_post_from_task`` down to ``create_post``, so
+    they assert what the posts row actually receives. ``PostEditService`` is
+    replaced by a recorder (its own tests live in
+    tests/unit/modules/content), except in the one test that drives the real
+    writer through the route.
+    """
+
+    OLD = "https://cdn.example/pipeline-hero.webp"
+    NEW = "https://cdn.example/operator-pick.webp"
+
+    def _task(self):
+        return _make_task(
+            status="awaiting_approval",
+            content="# My Title\nGreat article body.",
+            result={
+                "content": "# My Title\nGreat article body.",
+                "featured_image_url": self.OLD,
+            },
+            task_metadata={"featured_image_url": self.OLD},
+        )
+
+    def _db(self):
+        """A mock DB the real publish path can run against, up to create_post."""
+        mock_db = make_mock_db()
+        mock_db.get_task = AsyncMock(return_value=self._task())
+        mock_db.create_post = AsyncMock(return_value=MagicMock(id="post-abc"))
+        # publish_service's idempotency guard reads cloud_pool first: no
+        # existing post, so it goes on to create one.
+        mock_db.cloud_pool = AsyncMock()
+        mock_db.cloud_pool.fetchrow = AsyncMock(return_value=None)
+        return mock_db
+
+    @pytest.fixture
+    def edits(self, monkeypatch):
+        """Swap PostEditService for a recorder. Returns the shared call log."""
+        from poindexter.modules.content.post_edit_service import EditResult
+
+        log: list = []
+
+        class FakeEditService:
+            def __init__(self, **kw):
+                log.append(("ctor", kw))
+
+            async def replace_image(self, task_id, **kw):
+                log.append(("replace_image", task_id, kw))
+                return EditResult(task_id, "featured", True, "swapped", new_url=kw["url"])
+
+        monkeypatch.setattr(_pub_mod, "PostEditService", FakeEditService)
+        return log
+
+    def _approve(self, mock_db, *, json_body=None, params=None, platform=None):
+        app = _build_app(mock_db)
+        if platform is not None:
+            app.state.kernel_platform = platform
+        with (
+            patch(
+                "poindexter.services.default_author.get_or_create_default_author",
+                new_callable=AsyncMock,
+                return_value="author-1",
+            ),
+            patch(
+                "poindexter.services.category_resolver.select_category_for_topic",
+                new_callable=AsyncMock,
+                return_value="cat-1",
+            ),
+            patch(
+                "poindexter.services.integrations.operator_notify.notify_operator",
+                new_callable=AsyncMock,
+            ),
+        ):
+            return TestClient(app).post(
+                f"/{VALID_TASK_ID}/approve", json=json_body, params=params,
+            )
+
+    def _created_post(self, mock_db) -> dict:
+        mock_db.create_post.assert_awaited_once()
+        return mock_db.create_post.await_args.args[0]
+
+    def _result_writes(self, mock_db) -> list[dict]:
+        return [
+            json.loads(c.kwargs["result"])
+            for c in mock_db.update_task_status.await_args_list
+            if c.kwargs.get("result")
+        ]
+
+    # -- the post gets the override ------------------------------------------
+
+    def test_override_reaches_the_staged_post(self, edits):
+        """The default approve (stage only) creates the posts row with it."""
+        mock_db = self._db()
+
+        resp = self._approve(
+            mock_db, json_body={"approved": True, "featured_image_url": self.NEW},
+        )
+
+        assert resp.status_code == 200, resp.text
+        post = self._created_post(mock_db)
+        assert post["status"] == "approved"
+        assert post["featured_image_url"] == self.NEW
+        assert post["cover_image_url"] == self.NEW
+
+    def test_override_reaches_the_published_post(self, edits):
+        """auto_publish=true ships the post with it."""
+        mock_db = self._db()
+
+        resp = self._approve(
+            mock_db,
+            json_body={
+                "approved": True,
+                "auto_publish": True,
+                "featured_image_url": self.NEW,
+            },
+        )
+
+        assert resp.status_code == 200, resp.text
+        post = self._created_post(mock_db)
+        assert post["status"] == "published"
+        assert post["featured_image_url"] == self.NEW
+
+    def test_query_param_override_reaches_the_post(self, edits):
+        """The deprecated query-param spelling (#615) behaves the same."""
+        mock_db = self._db()
+
+        resp = self._approve(
+            mock_db, params={"approved": "true", "featured_image_url": self.NEW},
+        )
+
+        assert resp.status_code == 200, resp.text
+        assert self._created_post(mock_db)["featured_image_url"] == self.NEW
+
+    def test_publish_backstamp_keeps_the_override_on_the_task(self, edits):
+        """Publish's stage-only backstamp rewrites the whole ``result`` column
+        from the dict it was handed. Handed the stale snapshot, it wrote the
+        pipeline image back over the override the approve write had stored."""
+        mock_db = self._db()
+
+        self._approve(
+            mock_db, json_body={"approved": True, "featured_image_url": self.NEW},
+        )
+
+        writes = self._result_writes(mock_db)
+        assert len(writes) == 2, "expected the approve write and the backstamp"
+        assert [w["featured_image_url"] for w in writes] == [self.NEW, self.NEW]
+        assert writes[1]["post_id"] == "post-abc", "second write is the backstamp"
+
+    def test_no_override_keeps_the_pipeline_image(self, edits):
+        """Without an override nothing is edited and the post gets the
+        pipeline's image, as before."""
+        mock_db = self._db()
+
+        resp = self._approve(mock_db, json_body={"approved": True})
+
+        assert resp.status_code == 200, resp.text
+        assert self._created_post(mock_db)["featured_image_url"] == self.OLD
+        assert not [e for e in edits if e[0] == "replace_image"]
+
+    def test_blank_override_is_no_override(self, edits):
+        """Whitespace is not an image. It must not blank the hero."""
+        mock_db = self._db()
+
+        resp = self._approve(
+            mock_db, json_body={"approved": True, "featured_image_url": "   "},
+        )
+
+        assert resp.status_code == 200, resp.text
+        assert self._created_post(mock_db)["featured_image_url"] == self.OLD
+        assert not [e for e in edits if e[0] == "replace_image"]
+
+    # -- through the canonical writer ----------------------------------------
+
+    def test_override_goes_through_the_canonical_writer_first(self, edits):
+        """The same writer as POST /replace-image, called with the canonical
+        task id, BEFORE the approval commits, and wired to the kernel's audit
+        handle so the edit is audited like any other image swap."""
+        mock_db = self._db()
+        mock_db.update_task_status = AsyncMock(
+            side_effect=lambda *a, **kw: edits.append(("status", a[1])) or True,
+        )
+        platform = object()
+
+        resp = self._approve(
+            mock_db,
+            json_body={"approved": True, "featured_image_url": self.NEW},
+            platform=platform,
+        )
+
+        assert resp.status_code == 200, resp.text
+        replace = [e for e in edits if e[0] == "replace_image"]
+        assert replace == [
+            ("replace_image", VALID_TASK_ID, {"which": "featured", "url": self.NEW}),
+        ]
+        order = [e[0] for e in edits if e[0] in ("replace_image", "status")]
+        assert order[0] == "replace_image", f"edit must precede the approval: {order}"
+        ctor = next(e[1] for e in edits if e[0] == "ctor")
+        assert ctor["platform"] is platform
+
+    def test_writer_refusal_400s_with_the_task_untouched(self, monkeypatch):
+        """A value the writer refuses stops the approval: 400, status unchanged,
+        no post, no approval recorded."""
+
+        class RefusingEditService:
+            def __init__(self, **kw):
+                pass
+
+            async def replace_image(self, task_id, **kw):
+                raise ValueError(f"no pipeline_versions row for task {task_id}")
+
+        monkeypatch.setattr(_pub_mod, "PostEditService", RefusingEditService)
+        mock_db = self._db()
+
+        resp = self._approve(
+            mock_db, json_body={"approved": True, "featured_image_url": self.NEW},
+        )
+
+        assert resp.status_code == 400
+        assert "no pipeline_versions row" in resp.json()["detail"]
+        mock_db.update_task_status.assert_not_awaited()
+        mock_db.create_post.assert_not_awaited()
+        gate_writes = [
+            c for c in mock_db.pool.execute.await_args_list
+            if "pipeline_gate_history" in c.args[0]
+        ]
+        assert gate_writes == []
+
+    def test_override_is_ignored_on_a_rejection(self, edits, caplog):
+        """Rejecting with an image is contradictory: nothing to put it on.
+        It is dropped out loud, not written onto the rejected task."""
+        mock_db = self._db()
+
+        with caplog.at_level("WARNING"):
+            resp = self._approve(
+                mock_db, json_body={"approved": False, "featured_image_url": self.NEW},
+            )
+
+        assert resp.status_code == 200, resp.text
+        assert not [e for e in edits if e[0] == "replace_image"]
+        (write,) = self._result_writes(mock_db)
+        assert write["featured_image_url"] == self.OLD
+        assert "featured_image_url ignored" in caplog.text
+
+    def test_the_approval_record_names_the_image_and_its_source(self, edits):
+        """The chosen image and image_source ride on the pipeline_gate_history
+        row. image_source had no durable home: the approval block in
+        ``result`` never survives an approve (poindexter#1104)."""
+        mock_db = self._db()
+
+        self._approve(
+            mock_db,
+            json_body={
+                "approved": True,
+                "featured_image_url": self.NEW,
+                "image_source": "pexels",
+            },
+        )
+
+        (gate,) = [
+            c for c in mock_db.pool.execute.await_args_list
+            if "pipeline_gate_history" in c.args[0]
+        ]
+        recorded = json.loads(gate.args[-1])
+        assert recorded["decision"] == "approved"
+        assert recorded["featured_image_url"] == self.NEW
+        assert recorded["image_source"] == "pexels"
+
+    def test_override_runs_the_real_writer(self):
+        """End to end through the real PostEditService: the draft store's
+        featured column, the result/task_metadata mirror and the audit row,
+        which is what POST /replace-image does, and then the post."""
+        mock_db = self._db()
+
+        async def fetchrow(sql, *args):
+            if "FROM pipeline_versions" in sql:
+                return {"content": "body", "version": 3}
+            return None
+
+        mock_db.pool = AsyncMock()
+        mock_db.pool.fetchrow = AsyncMock(side_effect=fetchrow)
+        mock_db.pool.fetch = AsyncMock(return_value=[])  # no posts row before approval
+        platform = MagicMock()
+        platform.audit.write = AsyncMock()
+
+        resp = self._approve(
+            mock_db,
+            json_body={"approved": True, "featured_image_url": self.NEW},
+            platform=platform,
+        )
+
+        assert resp.status_code == 200, resp.text
+        draft_store = [
+            c.args for c in mock_db.pool.execute.await_args_list
+            if c.args[0].startswith("UPDATE pipeline_versions SET featured_image_url")
+        ]
+        assert draft_store == [(draft_store[0][0], self.NEW, VALID_TASK_ID, 3)]
+        mirror = mock_db.update_task.await_args.args[1]
+        assert json.loads(mirror["result"])["featured_image_url"] == self.NEW
+        assert json.loads(mirror["task_metadata"])["featured_image_url"] == self.NEW
+        audit = platform.audit.write.await_args
+        assert audit.args[0] == "post_image_replace"
+        assert audit.kwargs["details"]["url"] == self.NEW
+        assert self._created_post(mock_db)["featured_image_url"] == self.NEW
+
+
 # ===========================================================================
 # POST /{task_id}/publish
 # ===========================================================================
@@ -1158,212 +1473,242 @@ class TestPublishTaskIdempotency:
         assert resp.status_code == 409
 
 
+def _parse_link_header(value: str) -> list[tuple[str, dict[str, str]]]:
+    """Split an RFC 8288 ``Link`` header into ``(target, params)`` pairs, in order.
+
+    httpx's ``Response.links`` keys its result by ``rel``, so two successors
+    sharing ``rel="successor-version"`` would collapse into one there.
+    """
+    out = []
+    for target, params in re.findall(r'<([^>]*)>((?:\s*;\s*[a-z]+="(?:[^"\\]|\\.)*")*)', value):
+        out.append((target, dict(re.findall(r'([a-z]+)="((?:[^"\\]|\\.)*)"', params))))
+    return out
+
+
 @pytest.mark.unit
-class TestGenerateTaskImage:
-    def _post_generate(self, client, task_id=VALID_TASK_ID, body=None):
-        if body is None:
-            body = {"source": "pexels", "topic": "AI Marketing"}
-        return client.post(f"/{task_id}/generate-image", json=body)
+class TestGenerateImageRetired:
+    """``POST /{task_id}/generate-image`` was retired on 2026-09-28.
 
-    def test_task_not_found_returns_404(self):
-        mock_db = make_mock_db()
-        mock_db.get_task = AsyncMock(return_value=None)
+    It answers 410 Gone and points at the two PostEditService routes that
+    replaced its sources: ``regen-image`` for ``source=image_gen`` and
+    ``replace-image`` for ``source=pexels``. The backcompat contract is 410
+    plus a pointer to the replacement, never a 404, because a client that was
+    never updated has to learn where the work went.
+    """
 
-        app = _build_app(mock_db)
-        client = TestClient(app)
-        resp = self._post_generate(client)
+    _URL = f"/{VALID_TASK_ID}/generate-image"
 
-        assert resp.status_code == 404
-        assert "not found" in resp.json()["detail"]
-
-    def test_invalid_source_returns_400(self):
-        mock_db = make_mock_db()
-        task = _make_task()
-        mock_db.get_task = AsyncMock(return_value=task)
-
-        app = _build_app(mock_db)
-        client = TestClient(app)
-        resp = self._post_generate(client, body={"source": "dalle", "topic": "AI"})
-
-        assert resp.status_code == 400
-        assert "Invalid image source" in resp.json()["detail"]
-
-    def test_pexels_missing_api_key_returns_error(self):
-        """When PEXELS_API_KEY is missing, the HTTPException(400) is raised inside the
-        inner try block but caught by the outer except-Exception handler which returns 500.
-        This tests the actual behavior of the code.
-        """
-        mock_db = make_mock_db()
-        task = _make_task()
-        mock_db.get_task = AsyncMock(return_value=task)
-
-        app = _build_app(mock_db)
-        with patch("poindexter.routes.task_publishing_routes.os.getenv", return_value=None):
-            client = TestClient(app)
-            resp = self._post_generate(client)
-
-        # The HTTPException(400) is caught by the broad except-Exception handler
-        # and re-raised as 500 — this is a known code-level issue.
-        assert resp.status_code == 500
-
-    def test_ownership_bypass_in_solo_operator_mode(self):
-        mock_db = make_mock_db()
-        task = _make_task(user_id="someone-else")
-        mock_db.get_task = AsyncMock(return_value=task)
-
-        app = _build_app(mock_db)
-        client = TestClient(app)
-        resp = self._post_generate(client)
-
-        # Solo-operator: token auth bypasses ownership
-        assert resp.status_code in (200, 404, 500)
-
-    def test_pexels_success(self):
-        """Pexels happy path: API returns photos, image URL stored and returned."""
-        mock_db = make_mock_db()
-        task = _make_task()
-        mock_db.get_task = AsyncMock(return_value=task)
-        mock_db.update_task = AsyncMock(return_value=True)
-
-        pexels_response_data = {
-            "photos": [
+    @pytest.mark.parametrize(
+        "body",
+        [
+            pytest.param(None, id="no-body"),
+            pytest.param({}, id="empty-body-was-the-pexels-default"),
+            pytest.param({"source": "pexels", "topic": "AI Marketing", "page": 2}, id="pexels"),
+            pytest.param(
                 {
-                    "src": {
-                        "large": "https://images.pexels.com/photos/123/large.jpg",
-                        "original": "https://images.pexels.com/photos/123/original.jpg",
-                    },
-                    "photographer": "Test Photographer",
-                }
-            ]
-        }
-
-        app = _build_app(mock_db)
-
-        # Build nested async context managers for aiohttp
-        mock_resp = MagicMock()
-        mock_resp.status = 200
-        mock_resp.json = AsyncMock(return_value=pexels_response_data)
-
-        mock_get_ctx = MagicMock()
-        mock_get_ctx.__aenter__ = AsyncMock(return_value=mock_resp)
-        mock_get_ctx.__aexit__ = AsyncMock(return_value=None)
-
-        mock_session = MagicMock()
-        mock_session.get = MagicMock(return_value=mock_get_ctx)
-
-        mock_session_cls = MagicMock()
-        mock_session_cls.return_value.__aenter__ = AsyncMock(return_value=mock_session)
-        mock_session_cls.return_value.__aexit__ = AsyncMock(return_value=None)
-
-        with (
-            patch("poindexter.routes.task_publishing_routes.os.getenv", return_value="test-pexels-key"),
-            patch("aiohttp.ClientSession", mock_session_cls),
-        ):
-            client = TestClient(app)
-            resp = self._post_generate(client)
-
-        assert resp.status_code == 200
-        data = resp.json()
-        assert data["source"] == "pexels"
-        assert "image_url" in data
-        assert data["image_url"] == "https://images.pexels.com/photos/123/large.jpg"
-        mock_db.update_task.assert_called()
-
-    def test_pexels_rate_limit_returns_error(self):
-        """Pexels 429 response: the HTTPException(429) is raised inside the inner try
-        but caught by the outer except-Exception handler, resulting in 500.
-        """
-        mock_db = make_mock_db()
-        task = _make_task()
-        mock_db.get_task = AsyncMock(return_value=task)
-
-        app = _build_app(mock_db)
-
-        mock_resp = MagicMock()
-        mock_resp.status = 429
-
-        mock_get_ctx = MagicMock()
-        mock_get_ctx.__aenter__ = AsyncMock(return_value=mock_resp)
-        mock_get_ctx.__aexit__ = AsyncMock(return_value=None)
-
-        mock_session = MagicMock()
-        mock_session.get = MagicMock(return_value=mock_get_ctx)
-
-        mock_session_cls = MagicMock()
-        mock_session_cls.return_value.__aenter__ = AsyncMock(return_value=mock_session)
-        mock_session_cls.return_value.__aexit__ = AsyncMock(return_value=None)
-
-        with (
-            patch("poindexter.routes.task_publishing_routes.os.getenv", return_value="test-key"),
-            patch("aiohttp.ClientSession", mock_session_cls),
-        ):
-            client = TestClient(app)
-            resp = self._post_generate(client)
-
-        # The HTTPException(429) is caught by the broad except-Exception and re-raised as 500
-        assert resp.status_code == 500
-
-    def test_default_request_body(self):
-        """Endpoint accepts minimal request body with defaults."""
+                    "source": "image_gen",
+                    "topic": "AI Marketing",
+                    "content_summary": "How AI is changing marketing",
+                },
+                id="image_gen",
+            ),
+            pytest.param({"source": "dalle"}, id="unknown-source-was-a-400"),
+            pytest.param({"source": ["x"], "page": "two"}, id="bad-types-were-a-422"),
+        ],
+    )
+    def test_every_legacy_request_gets_410_not_404_or_422(self, body):
+        """Whatever the old client sends, and whether or not the task exists,
+        the answer is the same 410. get_task returning None would have been a
+        404 before, and the malformed bodies a 400 or 422."""
         mock_db = make_mock_db()
         mock_db.get_task = AsyncMock(return_value=None)
+        client = TestClient(_build_app(mock_db))
 
-        app = _build_app(mock_db)
-        client = TestClient(app)
-        # Send empty body — defaults to source="pexels", page=1
-        resp = client.post(f"/{VALID_TASK_ID}/generate-image", json={})
+        resp = client.post(self._URL) if body is None else client.post(self._URL, json=body)
 
-        # Should get 404 (task not found) rather than validation error
-        assert resp.status_code == 404
+        assert resp.status_code == 410, resp.text
+        assert resp.json()["retired"] is True
 
-    def test_pexels_key_read_via_get_secret(self):
-        """Regression: pexels_api_key is stored as a secret (is_secret=true) and
-        excluded from the SiteConfig in-memory cache. The route must use get_secret()
-        so it hits the DB, not get() which always returns None for secret keys.
+    def test_the_410_reads_no_task_renders_nothing_and_writes_nothing(
+        self, monkeypatch, tmp_path,
+    ):
+        """The old route read the task, rendered into ~/Downloads (or called
+        Pexels), then wrote the result back twice. The stub must do none of
+        it."""
+        from poindexter.services.image_service import ImageService
 
-        A SiteConfig where get() returns empty but get_secret() returns the key
-        reproduces the pre-fix failure mode: using get() means no key → 400/500;
-        using get_secret() means the key is found → Pexels call proceeds."""
+        monkeypatch.setenv("HOME", str(tmp_path))
         mock_db = make_mock_db()
-        task = _make_task()
-        mock_db.get_task = AsyncMock(return_value=task)
+        mock_db.get_task = AsyncMock(return_value=_make_task())
         mock_db.update_task = AsyncMock(return_value=True)
+        client = TestClient(_build_app(mock_db))
 
-        app = _build_app(mock_db)
+        with (
+            patch.object(ImageService, "generate_image_result", autospec=True) as render,
+            patch("aiohttp.ClientSession") as pexels_session,
+        ):
+            for source in ("image_gen", "pexels"):
+                resp = client.post(self._URL, json={"source": source, "topic": "AI"})
+                assert resp.status_code == 410, resp.text
 
-        class _SecretAwareCfg:
-            """Simulates a SiteConfig where pexels_api_key is a secret (not in cache)."""
+        mock_db.get_task.assert_not_awaited()
+        mock_db.update_task.assert_not_awaited()
+        render.assert_not_called()
+        pexels_session.assert_not_called()
+        assert not (tmp_path / "Downloads").exists()
 
-            def get(self, key, default=""):
-                return default  # secret excluded from in-memory cache
+    def test_headers_mark_it_deprecated_and_link_both_successors(self):
+        resp = TestClient(_build_app()).post(self._URL, json={"source": "image_gen"})
 
-            async def get_secret(self, key, default=""):
-                return "fake-pexels-key" if key == "pexels_api_key" else default
+        assert resp.headers["Deprecation"] == "true"
+        assert resp.headers["Warning"].startswith('299 - "')
+        assert "generate-image is retired" in resp.headers["Warning"]
+        assert _parse_link_header(resp.headers["Link"]) == [
+            (
+                f"/{VALID_TASK_ID}/regen-image",
+                {"rel": "successor-version", "title": "source=image_gen"},
+            ),
+            (
+                f"/{VALID_TASK_ID}/replace-image",
+                {"rel": "successor-version", "title": "source=pexels"},
+            ),
+        ]
 
-        from poindexter.utils.route_utils import get_site_config_dependency
+    def test_body_names_each_successor_with_its_cli_and_mcp_spelling(self):
+        body = TestClient(_build_app()).post(self._URL, json={}).json()
 
-        app.dependency_overrides[get_site_config_dependency] = lambda: _SecretAwareCfg()
+        assert body["error_code"] == "GONE"
+        assert "regen-image" in body["message"]
+        assert "replace-image" in body["message"]
+        assert body["detail"] == body["message"]
+        assert body["successors"] == [
+            {
+                "method": "POST",
+                "href": f"/{VALID_TASK_ID}/regen-image",
+                "replaces": "source=image_gen",
+                "cli": (
+                    f"poindexter tasks regen-image {VALID_TASK_ID} "
+                    '--which featured --prompt "<prompt>"'
+                ),
+                "mcp_tool": "regen_post_image",
+            },
+            {
+                "method": "POST",
+                "href": f"/{VALID_TASK_ID}/replace-image",
+                "replaces": "source=pexels",
+                "cli": (
+                    f"poindexter tasks replace-image {VALID_TASK_ID} "
+                    "--which featured --url <image-url>"
+                ),
+                "mcp_tool": "replace_post_image",
+            },
+        ]
 
-        pexels_data = {"photos": [{"src": {"large": "https://img.px.com/1.jpg", "original": "..."}, "photographer": "X"}]}
-        mock_resp = MagicMock()
-        mock_resp.status = 200
-        mock_resp.json = AsyncMock(return_value=pexels_data)
-        mock_get_ctx = MagicMock()
-        mock_get_ctx.__aenter__ = AsyncMock(return_value=mock_resp)
-        mock_get_ctx.__aexit__ = AsyncMock(return_value=None)
-        mock_session = MagicMock()
-        mock_session.get = MagicMock(return_value=mock_get_ctx)
-        mock_session_cls = MagicMock()
-        mock_session_cls.return_value.__aenter__ = AsyncMock(return_value=mock_session)
-        mock_session_cls.return_value.__aexit__ = AsyncMock(return_value=None)
+    def test_the_app_error_machinery_passes_the_410_through_intact(self):
+        """In production the app registers its own exception handlers and the
+        request-id middleware. The HTTPException handler rebuilds a response
+        from scratch and drops the exception's headers, which is why the stub
+        returns its 410 instead of raising it. Through that machinery the
+        response keeps its Link and speaks the app's error envelope, with the
+        request ID the middleware assigned."""
+        from middleware.request_id import RequestIDMiddleware
+        from poindexter.utils.exception_handlers import register_exception_handlers
 
-        with patch("aiohttp.ClientSession", mock_session_cls):
-            client = TestClient(app)
-            resp = self._post_generate(client)
+        app = FastAPI()
+        register_exception_handlers(app)
+        app.add_middleware(RequestIDMiddleware)
+        app.include_router(publishing_router, prefix="/api/tasks")
+        app.dependency_overrides[verify_api_token] = lambda: "test-token"
 
-        assert resp.status_code == 200, (
-            "get_secret() should find the pexels key even when get() returns empty"
+        resp = TestClient(app).post(
+            f"/api/tasks{self._URL}", json={}, headers={"X-Request-ID": "probe-123"},
         )
+
+        assert resp.status_code == 410, resp.text
+        assert resp.headers["X-Request-ID"] == "probe-123"
+        body = resp.json()
+        assert body["error_code"] == "GONE"
+        assert body["request_id"] == "probe-123"
+        assert body["retired"] is True
+        assert [target for target, _ in _parse_link_header(resp.headers["Link"])] == [
+            f"/api/tasks/{VALID_TASK_ID}/regen-image",
+            f"/api/tasks/{VALID_TASK_ID}/replace-image",
+        ]
+
+    def test_links_follow_the_prefix_the_router_is_mounted_under(self):
+        """The hrefs come from url_for, not a hardcoded prefix. In the app the
+        router sits under /api/tasks, and the Link has to say so."""
+        app = FastAPI()
+        app.include_router(publishing_router, prefix="/api/tasks")
+        app.dependency_overrides[verify_api_token] = lambda: "test-token"
+
+        resp = TestClient(app).post(f"/api/tasks{self._URL}", json={})
+
+        assert resp.status_code == 410, resp.text
+        assert [target for target, _ in _parse_link_header(resp.headers["Link"])] == [
+            f"/api/tasks/{VALID_TASK_ID}/regen-image",
+            f"/api/tasks/{VALID_TASK_ID}/replace-image",
+        ]
+
+    def test_the_successors_it_names_are_live_routes(self, monkeypatch):
+        """Follow the pointers: each Link target must reach its PostEditService
+        handler. If either route is renamed or removed, url_for raises and the
+        410 itself fails here, so the pointer cannot dangle."""
+        calls: dict = {}
+        client = TestDraftEditingRoutes()._client_with_fake_service(monkeypatch, calls)
+
+        gone = client.post(self._URL, json={"source": "image_gen"})
+        assert gone.status_code == 410, gone.text
+        (regen_href, _), (replace_href, _) = _parse_link_header(gone.headers["Link"])
+
+        regen = client.post(
+            regen_href, json={"which": "featured", "prompt": "a teal server rack"},
+        )
+        assert regen.status_code == 200, regen.text
+        assert calls["regen_image"] == (
+            VALID_TASK_ID, {"which": "featured", "prompt": "a teal server rack"},
+        )
+
+        replace = client.post(
+            replace_href, json={"which": "featured", "url": "https://images.example/1.jpg"},
+        )
+        assert replace.status_code == 200, replace.text
+        assert calls["replace_image"] == (
+            VALID_TASK_ID, {"which": "featured", "url": "https://images.example/1.jpg"},
+        )
+
+    def test_a_crafted_task_id_cannot_inject_a_header(self):
+        """The path parameter arrives decoded, so %0D%0A in the URL is a real
+        CR/LF by the time the handler sees it. It must reach the Link header
+        percent-encoded, not as a line break."""
+        resp = TestClient(_build_app()).post("/abc%0D%0AX-Injected:%201/generate-image")
+
+        assert resp.status_code == 410, resp.text
+        assert "x-injected" not in {name.lower() for name in resp.headers}
+        assert [target for target, _ in _parse_link_header(resp.headers["Link"])] == [
+            "/abc%0D%0AX-Injected%3A%201/regen-image",
+            "/abc%0D%0AX-Injected%3A%201/replace-image",
+        ]
+
+    def test_it_still_requires_auth(self):
+        """Retiring the route must not open an unauthenticated surface: the
+        router-level token check still runs before the 410."""
+        app = FastAPI()
+        app.include_router(publishing_router)
+
+        resp = TestClient(app).post(self._URL, json={})
+
+        assert resp.status_code == 401
+
+    def test_openapi_marks_it_deprecated_and_documents_the_410(self):
+        operation = _build_app().openapi()["paths"]["/{task_id}/generate-image"]["post"]
+
+        assert operation["deprecated"] is True
+        assert "410" in operation["responses"]
+        assert "regen-image" in operation["summary"]
+        assert "replace-image" in operation["summary"]
+        # No request schema: an old client's body is ignored, never validated.
+        assert "requestBody" not in operation
 
 
 # ===========================================================================

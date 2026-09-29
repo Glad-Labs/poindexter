@@ -7,7 +7,7 @@
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![Unit tests](https://github.com/Glad-Labs/poindexter/actions/workflows/unit-tests.yml/badge.svg)](https://github.com/Glad-Labs/poindexter/actions/workflows/unit-tests.yml)
 [![Release](https://img.shields.io/github/v/release/Glad-Labs/poindexter)](https://github.com/Glad-Labs/poindexter/releases)
-[![Tests](https://img.shields.io/badge/tests-20%2C000%2B-brightgreen)](https://github.com/Glad-Labs/poindexter/actions/workflows/unit-tests.yml)
+[![Tests](https://img.shields.io/badge/tests-21%2C000%2B-brightgreen)](https://github.com/Glad-Labs/poindexter/actions/workflows/unit-tests.yml)
 [![Status](https://img.shields.io/badge/status-alpha-orange.svg)](#project-status)
 [![Built by Glad Labs LLC](https://img.shields.io/badge/built_by-Glad_Labs_LLC-blueviolet.svg)](https://www.gladlabs.io)
 
@@ -95,7 +95,7 @@ One engine, eight jobs:
 3. **Writes** long-form posts using local LLMs — or cloud models via the optional LiteLLM plugin
 4. **Reviews** every draft with multi-model adversarial QA (more on that below)
 5. **Validates** against hallucinations — catches fake people, stats, quotes, impossible claims
-6. **Publishes** to any frontend via static JSON export (push-only headless CMS)
+6. **Publishes** to any frontend via static JSON export (push-only headless CMS), or with no cloud account at all to a local folder you read at `localhost:8002/site/`
 7. **Generates** podcast episodes, AI images, and short text-to-video clips (alpha, opt-in)
 8. **Monitors** itself with Grafana dashboards, self-heals via a watchdog daemon, alerts on Telegram/Discord
 
@@ -168,15 +168,15 @@ The content pipeline itself is a declarative LangGraph DAG stored in the databas
 | **Local AI by default**      | Ollama for inference. Your GPU, your data, zero API costs.                                  |
 | **Cloud opt-in**             | LiteLLM provider plugin routes to Anthropic, OpenAI, Groq, OpenRouter — gated by cost guard |
 | **Anti-hallucination**       | 3 independent layers: prompts, multi-model QA, deterministic validator                      |
-| **DB-as-config**             | 2,000+ settings in PostgreSQL. Change with SQL, REST, or CLI. No deploys, no .env sprawl.   |
+| **DB-as-config**             | 2,100+ settings in PostgreSQL. Change with SQL, REST, or CLI. No deploys, no .env sprawl.   |
 | **LangGraph pipelines**      | Declarative DAGs with Postgres checkpointing — resumable mid-run                            |
 | **Multi-modal output**       | Markdown posts, AI images, podcast audio, text-to-video (alpha)                             |
-| **Push-only output**         | Static JSON + RSS + JSON Feed 1.1 to any S3-compatible storage                              |
+| **Push-only output**         | Static JSON + RSS + JSON Feed 1.1 to S3-compatible storage or a local folder (`/site/`)     |
 | **Multi-site**               | One daemon manages N sites. Each site = config row + storage bucket.                        |
 | **Self-healing**             | Watchdog daemon monitors all services, restarts failures, alerts via Telegram/Discord       |
 | **Production observability** | Grafana, Prometheus, Loki, Pyroscope (CPU profiling), Sentry-compatible (GlitchTip)         |
 | **OAuth 2.1 throughout**     | Every consumer (CLI, MCP, scripts) mints scoped JWTs. No static API keys.                   |
-| **20,000+ tests**            | Unit coverage across all services, smoke tests on migrations, link-rot CI                   |
+| **21,000+ tests**            | Unit coverage across all services, smoke tests on migrations, link-rot CI                   |
 
 ## Stack
 
@@ -259,7 +259,7 @@ Built by one person in evening hours, directing AI coding agents (Claude Code) t
 
 - Full content pipeline end-to-end on the author's daily-driver setup (RTX 5090, 64 GB RAM, Pop!\_OS). Single-operator content business publishing daily.
 - 210+ live posts on [gladlabs.io](https://www.gladlabs.io) (380+ posts total, 2,000+ pipeline runs).
-- 20,000+ unit tests passing in CI on every push, plus migrations smoke test and link-rot CI.
+- 21,000+ unit tests passing in CI on every push, plus migrations smoke test and link-rot CI.
 - `poindexter setup` takes a fresh clone to a healthy local stack — no `.env` file, no manual secret wrangling.
 - Live in-place upgrades — schema changes applied to a running instance with zero data loss.
 - Multi-model QA with deterministic validators, an LLM critic chain, and a programmatic anti-hallucination layer.

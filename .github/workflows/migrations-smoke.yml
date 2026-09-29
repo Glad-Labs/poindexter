@@ -124,5 +124,44 @@ jobs:
       - name: Lint compose mounts anchored to deploy root
         run: python scripts/ci/compose_mount_deploy_root_lint.py
 
+      # `python -m <module>` resolves its module only at launch, so a stale path
+      # in a compose command, Dockerfile CMD, shell launcher or runbook fails at
+      # container start and never in CI. poindexter#1046 deleted the flat roots
+      # and four voice launch strings kept `services.voice_agent_livekit`: parked
+      # voice hid it, and un-parking would have crash-looped both containers.
+      # Resolves every `-m poindexter.*` against the tree and refuses a flat
+      # root. Lives here, not in test-backend, because this job has no
+      # changed-paths gate: a compose-only or runbook-only PR is still checked.
+      # Static, no DB. (2026-09-28)
+      - name: Lint python -m launch paths resolve
+        run: python scripts/ci/module_launch_paths_lint.py
+
+      # ~/.poindexter holds bootstrap.toml (the master key) and, on an operator
+      # host, the deploy clone and scripts the HOST executes. worker,
+      # pipeline-bot and prefect-worker mounted the whole directory read-write
+      # at /root/.poindexter until stack#4186, a leftover no code read. This
+      # fails a whole-dir or ancestor mount, a protected entry, or an
+      # undeclared subdirectory, in any compose file. Static, no DB. (2026-09-28)
+      - name: Lint compose mounts of ~/.poindexter
+        run: python scripts/ci/compose_poindexter_home_mount_lint.py
+
       - name: Run migrations against empty database
         run: python scripts/ci/migrations_smoke.py
+
+      # The other real install order. `docker compose up` on an empty volume
+      # starts the brain before the worker (worker depends_on brain-daemon:
+      # service_healthy), and the brain seeds app_settings, creating the table
+      # itself, before any migration runs. That order crashed the baseline on
+      # every fresh compose install for months while the step above stayed
+      # green, because it only ever ran migrations first (poindexter#1097).
+      # Runs the brain's real boot seed on a second empty database, then every
+      # migration, then requires the schema to match the database the step
+      # above migrated, object for object.
+      - name: Run migrations after the brain's boot seed (compose-first order)
+        env:
+          PGPASSWORD: postgres
+        run: |
+          createdb -h localhost -U postgres poindexter_test_brain_first
+          DATABASE_URL=postgres://postgres:postgres@localhost:5432/poindexter_test_brain_first \
+            python scripts/ci/migrations_smoke.py --brain-first \
+              --compare-schema-to postgres://postgres:postgres@localhost:5432/poindexter_test

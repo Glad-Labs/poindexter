@@ -5,6 +5,35 @@
 # Prefect starvation fix, the 2026-07-02 step-independence bug, the redundancy
 # guard). Runs every 10 min via infrastructure/systemd/poindexter-deploy-sync.timer.
 #
+# Where this file runs from (stack#4172). The unit execs the INSTALLED launcher,
+# ~/.poindexter/deploy-sync/deploy-sync-launcher.sh (a copy of
+# scripts/linux/deploy-sync-launcher.sh, outside every git tree), and the
+# launcher runs THIS file as committed in the deploy clone. It stages the file
+# to a copy first, so step 4's reset never changes the bytes that are running.
+# A merged change here therefore runs on the next fire, with no pull anywhere.
+#
+# A broken merge still can't brick the syncer that would deliver its fix. The
+# launcher keeps the last copy that completed a clean pass as
+# ~/.poindexter/deploy-sync/last-known-good.sh. When the merged copy fails
+# `bash -n`, or dies or hangs before it has moved this clone to origin/main,
+# the launcher runs that copy instead, in the same fire. It fetches and resets
+# onto whatever fixed the merged copy, and the fixed copy is promoted on its
+# first clean pass. A deferral, or a failure after the clone moved, never
+# triggers the fallback. The full rules are in the launcher's header.
+#
+# DEPLOY_SYNC_DRIVER tells this file which copy it is: merged, last-known-good,
+# or unset for a direct run (a test, an operator, or a host that never
+# installed the launcher). It goes into every status write and heartbeat, and
+# the brain's deploy_sync probe raises deploy_sync_driver_fallback when a pass
+# ran the last-known-good copy.
+#
+# Until 2026-09-28 the unit ran this file out of the operator's working
+# checkout. Only run-session.sh's ff-only pre-flight ever advanced that tree,
+# and it skips a dirty one; it skipped 34 runs in a row. The checkout sat 148
+# commits behind, with #3984, #4001, #4085 and #4144 merged and not running.
+# #4001 and #4085 are the guards that stop a deploy from bouncing the worker
+# through a media render.
+#
 # One pass:
 #   1. git fetch (always safe — never touches the working tree)
 #   2. behind-check: 0 commits behind -> no-op (fail-safe parse: junk = behind)
@@ -84,11 +113,15 @@
 #      live rebuilt service (6a-bis) is watched until it is healthy — a parked
 #      one is not, since its rollback would start it; a container that comes up
 #      `restarting`/`exited`/`unhealthy` is ROLLED BACK onto the image it ran
-#      before the rebuild (snapshot taken before `build`), a critical alert
-#      carries its last log lines, and the sha is recorded in
-#      deploy-rolled-back-sha so the same broken build is not retried every
-#      10 minutes — the fix must merge as a new commit. Bounced bind-mount
-#      containers are watched too (page only; their rollback is a code revert).
+#      before the rebuild (tagged <repository>:rollback-<service> by the
+#      snapshot taken before `build`, since the build itself deletes the old
+#      image record), a critical alert carries its last log lines, and the sha
+#      is recorded in deploy-rolled-back-sha so the same broken build is not
+#      retried every 10 minutes — the fix must merge as a new commit. Bounced
+#      bind-mount containers are watched too (page only; their rollback is a
+#      code revert). The gate, 6a-bis and the re-park (6c) only ever look at
+#      the stack's own compose project: other projects on the host reuse its
+#      service names.
 #      Chatterbox restarted 507 times behind "Pipeline now running …" before
 #      this existed. Settings: deploy_health_gate_seconds,
 #      deploy_health_gate_settle_seconds, deploy_rollback_on_unhealthy;
@@ -129,9 +162,30 @@
 #      `sudo -n systemctl` (docker-watchdog precedent — the operator user
 #      needs passwordless sudo; see the unit header). Hosts without the unit
 #      installed skip this step; --no-restart leaves the unit alone too.
+#   8b. host daemons (Glad-Labs/poindexter#4188): the other long-running
+#      host systemd services that run code out of THIS clone (gpu-scraper,
+#      recovery agent) read it once, at start, so the clone alone only updates
+#      their files. HOST_DAEMON_MAP maps each file a daemon loads at start to
+#      its unit, and a unit is restarted when one of them changed since the
+#      tree it runs. That tree is the unit's own record,
+#      ~/.poindexter/deploy-host-daemons/<unit>, not the deploy marker, because
+#      this step is FAIL-SOFT like step 10: a missed restart amends the status
+#      detail and never withholds the marker, since on a host without
+#      passwordless sudo a withheld marker would error every pass. With the
+#      marker moving on regardless, a diff from it would drop a missed change
+#      for good, so the step diffs from the record and runs on no-change passes
+#      too; that is how a missed restart is retried. A unit is left alone when
+#      it is not installed (LoadState), not running (restart would START it),
+#      not run from this clone (noted every pass: re-run
+#      install-deploy-sync.sh), or its process started after the clone reached
+#      HEAD. One whose cgroup holds more than its main process is mid-action,
+#      e.g. the recovery agent's fire-and-forget compose reapply, which a
+#      restart would kill, so it waits for the next pass. No record yet means
+#      restart once and record. --no-restart leaves them alone too.
 #   9. step independence: rebuilds, compose-apply, the stranded sweep,
 #      restarts, and the connector sync ALL run even if an earlier one failed;
-#      ANY failure withholds the marker so the pass retries next cycle. A retry
+#      ANY failure withholds the marker so the pass retries next cycle (the
+#      fail-soft steps 8b and 10 excepted). A retry
 #      redoes only what did not complete: the bounce and the connector restart
 #      remember the tree they last finished for (see 7 and 8) and are skipped
 #      while HEAD is unchanged -- restarting a healthy container is NOT a no-op.
@@ -144,18 +198,20 @@
 #      failure), no-change passes included: that is how a failed sync heals.
 #      On a deploy pass it runs LAST, after the marker and status are written.
 #      A lockfile change rebuilds the worker images AND needs this sync, and
-#      the unit kills the whole pass at TimeoutStartSec, so running it any
-#      earlier could cost the marker and trigger a second round of rebuilds and
-#      force-recreates. Its timeout, SYNC_CLI_VENV_TIMEOUT_SEC (300s), plus the
-#      longest pass seen (~400s) stays inside the unit's 900s. A failure never
-#      withholds the marker: PyPI being unreachable is not a failed container
-#      deploy. It amends the status detail instead, and the launcher retries on
-#      the operator's next command. A host that never installed the host CLI
-#      has no venv: the script exits 3 and the step is silent.
+#      the deploy-sync launcher kills the whole pass at SYNC_DRIVER_TIMEOUT_SEC
+#      (900s), so running it any earlier could cost the marker and trigger a
+#      second round of rebuilds and force-recreates. Its timeout,
+#      SYNC_CLI_VENV_TIMEOUT_SEC (300s), plus the longest pass seen (~400s)
+#      stays inside those 900s. A failure never withholds the marker: PyPI
+#      being unreachable is not a failed container deploy. It amends the status
+#      detail instead, and the CLI launcher retries on the operator's next
+#      command. A host that never installed the host CLI has no venv: the
+#      script exits 3 and the step is silent.
 #
 # Marker  : ~/.poindexter/deploy-last-restarted-sha   (outside the clone; a fully clean pass)
 #           ~/.poindexter/deploy-last-bounced-sha     (tree the app containers were last restarted onto)
 #           ~/.poindexter/deploy-last-connector-sha   (tree the connector step last completed for)
+#           ~/.poindexter/deploy-host-daemons/<unit>  (tree each host daemon runs, step 8b)
 # Log     : ~/.poindexter/deploy-checkout-sync.log    (single .1 rotation)
 # Status  : ~/.poindexter/deploy-checkout-sync.status.json
 #   result: deployed | synced-no-change | synced-norestart | baseline-recorded
@@ -188,12 +244,21 @@ APPLY_RETRY_SETTLE_SEC="${SYNC_APPLY_RETRY_SETTLE_SEC:-15}"
 # doesn't include ~/.local/bin, so we probe the standard install dirs).
 MCP_UNIT="${SYNC_MCP_UNIT:-poindexter-mcp-http.service}"
 # Host CLI environment (step 10). The script is read from the CLONE, like the
-# health gate, so its logic deploys itself; only these call sites ride the
-# operator checkout. CLI_ENV_NOTE carries a failure into write_status.
+# health gate. CLI_ENV_NOTE carries a failure into write_status.
 CLI_VENV_SYNC="$DEPLOY_DIR/scripts/linux/cli-venv-sync.sh"
 CLI_VENV_TIMEOUT_SEC="${SYNC_CLI_VENV_TIMEOUT_SEC:-300}"
 CLI_ENV_NOTE=""
 STATUS_AMEND=0
+# Which copy of this file is running, set by the deploy-sync launcher (see
+# "Where this file runs from" above); unset means a direct run. Kind and commit
+# are sanitised because both land in a $$-quoted SQL literal in
+# emit_run_heartbeat. The note is the launcher's reason for a fallback, and
+# write_status appends it to the detail like CLI_ENV_NOTE.
+DRIVER_KIND="$(printf '%s' "${DEPLOY_SYNC_DRIVER:-direct}" | tr -cd 'a-z-')"
+DRIVER_KIND="${DRIVER_KIND:-direct}"
+DRIVER_COMMIT="$(printf '%s' "${DEPLOY_SYNC_DRIVER_COMMIT:-}" | tr -cd '0-9a-f')"
+DRIVER_NOTE="${DEPLOY_SYNC_DRIVER_NOTE:-}"
+DEPLOY_SYNC_LAUNCHER="${POINDEXTER_DEPLOY_SYNC_HOME:-$HOME/.poindexter/deploy-sync}/deploy-sync-launcher.sh"
 
 POINDEXTER_HOME="$HOME/.poindexter"
 LOG_FILE="$POINDEXTER_HOME/deploy-checkout-sync.log"
@@ -206,6 +271,13 @@ MARKER_FILE="$POINDEXTER_HOME/deploy-last-restarted-sha"
 BOUNCE_MARKER_FILE="$POINDEXTER_HOME/deploy-last-bounced-sha"
 CONNECTOR_MARKER_FILE="$POINDEXTER_HOME/deploy-last-connector-sha"
 ROLLBACK_MARKER_FILE="$POINDEXTER_HOME/deploy-rolled-back-sha"
+# Step 8b: one file per host daemon unit, naming the tree that unit runs.
+# HOST_DAEMON_NOTE carries a missed restart into write_status, like
+# CLI_ENV_NOTE. SYNC_CGROUP_ROOT exists for the tests.
+HOST_DAEMON_STATE_DIR="$POINDEXTER_HOME/deploy-host-daemons"
+CGROUP_ROOT="${SYNC_CGROUP_ROOT:-/sys/fs/cgroup}"
+HOST_DAEMON_NOTE=""
+HOST_DAEMON_RESTARTED=""
 GATE_SNAPSHOT_FILE="$POINDEXTER_HOME/deploy-gate-snapshot.json"
 HEALTH_GATE="$DEPLOY_DIR/scripts/linux/deploy_health_gate.py"
 LOG_MAX_BYTES="${POINDEXTER_DEPLOY_LOG_MAX_BYTES:-5242880}"
@@ -217,9 +289,18 @@ for arg in "$@"; do
       echo "deploy clone: $DEPLOY_DIR"
       git -C "$DEPLOY_DIR" rev-parse --short HEAD 2>/dev/null | sed 's/^/  HEAD: /' || echo "  (clone missing)"
       [ -f "$BOUNCE_MARKER_FILE" ] && echo "  containers last bounced onto: $(cut -c1-9 "$BOUNCE_MARKER_FILE")"
+      for f in "$HOST_DAEMON_STATE_DIR"/*; do
+        [ -f "$f" ] && echo "  host daemon $(basename "$f") runs: $(cut -c1-9 "$f")"
+      done
       [ -f "$STATUS_FILE" ] && { echo "  --- last status ---"; cat "$STATUS_FILE"; echo; }
       [ -f "$LOG_FILE" ] && { echo "  --- last 15 log lines ---"; tail -15 "$LOG_FILE"; }
       [ -f "$CLI_VENV_SYNC" ] && { echo "  --- host CLI env ---"; bash "$CLI_VENV_SYNC" --status 2>&1 | sed 's/^/  /'; }
+      echo "  --- deploy driver ---"
+      if [ -f "$DEPLOY_SYNC_LAUNCHER" ]; then
+        bash "$DEPLOY_SYNC_LAUNCHER" --report 2>&1 | sed 's/^/  /'
+      else
+        echo "  no launcher at $DEPLOY_SYNC_LAUNCHER: the unit runs this file straight from a checkout, which only changes when that checkout does. Install it: bash $DEPLOY_DIR/scripts/linux/install-deploy-sync.sh"
+      fi
       exit 0 ;;
     --no-restart) NO_RESTART=1 ;;
     --no-flow-check) NO_FLOW_CHECK=1 ;;
@@ -235,13 +316,16 @@ log() { # log <msg> [LEVEL]
 }
 
 write_status() { # write_status <result> <head> <prev> <restarted-csv> <detail>
-  # Step 10 never changes the result; a failure there rides along in the detail.
+  # Steps 8b and 10 never change the result; a miss there rides along in the
+  # detail. So does the launcher's reason for running the last-known-good copy.
   local detail="${5:-}"
+  [ -n "${DRIVER_NOTE:-}" ] && detail="${detail:+$detail; }$DRIVER_NOTE"
+  [ -n "${HOST_DAEMON_NOTE:-}" ] && detail="${detail:+$detail; }$HOST_DAEMON_NOTE"
   [ -n "${CLI_ENV_NOTE:-}" ] && detail="${detail:+$detail; }$CLI_ENV_NOTE"
-  printf '{"timestamp":"%s","result":"%s","head":"%s","previousHead":"%s","restarted":[%s],"detail":"%s","host":"%s"}\n' \
+  printf '{"timestamp":"%s","result":"%s","head":"%s","previousHead":"%s","restarted":[%s],"detail":"%s","driver":"%s","driverCommit":"%s","host":"%s"}\n' \
     "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$1" "$2" "$3" \
     "$(echo "${4:-}" | sed 's/[^,]\+/"&"/g')" \
-    "$(echo "$detail" | tr '"' "'")" "$(hostname)" > "$STATUS_FILE" 2>/dev/null || true
+    "$(echo "$detail" | tr '"' "'")" "$DRIVER_KIND" "$DRIVER_COMMIT" "$(hostname)" > "$STATUS_FILE" 2>/dev/null || true
   # One heartbeat per pass: step 10's late amendment rewrites only the file.
   [ "$STATUS_AMEND" = "1" ] || emit_run_heartbeat "$1" "$2" "$3" "${4:-}" "$detail"
 }
@@ -274,7 +358,9 @@ emit_run_heartbeat() { # emit_run_heartbeat <result> <head> <prev> <restarted-cs
              jsonb_build_object('result', \$\$${result}\$\$,
                                 'head', \$\$${head}\$\$,
                                 'detail', \$\$${detail}\$\$,
-                                'host', \$\$$(hostname)\$\$),
+                                'host', \$\$$(hostname)\$\$,
+                                'driver', \$\$${DRIVER_KIND}\$\$,
+                                'driver_commit', \$\$${DRIVER_COMMIT}\$\$),
              CASE WHEN \$\$${result}\$\$ = 'error' THEN 'warning' ELSE 'info' END)" \
     >/dev/null 2>&1 || true
 }
@@ -290,7 +376,7 @@ if ! git -C "$DEPLOY_DIR" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
   exit 1
 fi
 
-log "Syncing $DEPLOY_DIR to $SOURCE_REMOTE/$SYNC_BRANCH ..."
+log "Syncing $DEPLOY_DIR to $SOURCE_REMOTE/$SYNC_BRANCH (driver: $DRIVER_KIND${DRIVER_COMMIT:+ from ${DRIVER_COMMIT:0:9}}) ..."
 if ! git -C "$DEPLOY_DIR" fetch "$SOURCE_REMOTE" "$SYNC_BRANCH" --prune >>"$LOG_FILE" 2>&1; then
   log "fetch failed" ERROR; write_status error "" "" "" "git fetch failed"; exit 1
 fi
@@ -413,6 +499,131 @@ sync_host_cli_env() {
   return 0
 }
 
+systemctl_root() { # unit management needs root; `systemctl show` queries do not
+  if [ "$(id -u)" = "0" ]; then systemctl "$@"; else sudo -n systemctl "$@"; fi
+}
+
+# ---- host daemons (step 8b; see header) ---------------------------------------
+# path regex -> host systemd unit, for every repo file a long-running host daemon
+# loads AT START. The scraper resolves its DSN once, by importing
+# poindexter.brain.bootstrap, so that module and the two package __init__ files
+# Python runs to reach it are in its process as much as gpu-scraper.py is.
+# test_deploy_checkout_sync_host_daemons.py loads each daemon's module level and
+# fails when a repo file it loaded has no entry here, so a new import cannot slip
+# past this table.
+declare -A HOST_DAEMON_MAP=(
+  ['^scripts/gpu-scraper\.py$']="poindexter-gpu-scraper.service"
+  ['^src/cofounder_agent/poindexter/brain/bootstrap\.py$']="poindexter-gpu-scraper.service"
+  ['^src/cofounder_agent/poindexter/(brain/)?__init__\.py$']="poindexter-gpu-scraper.service"
+  ['^scripts/recovery-agent\.py$']="poindexter-recovery-agent.service"
+)
+
+host_daemon_note() { # host_daemon_note <text> [LEVEL]: into the status detail, and the log
+  HOST_DAEMON_NOTE="${HOST_DAEMON_NOTE:+$HOST_DAEMON_NOTE; }$1"
+  log "host daemons: $1" "${2:-WARN}"
+}
+
+record_host_daemon() { # record_host_daemon <unit>: it runs HEAD's copy of its files
+  mkdir -p "$HOST_DAEMON_STATE_DIR" 2>/dev/null
+  { printf '%s' "$head_sha" > "$HOST_DAEMON_STATE_DIR/$1"; } 2>/dev/null || true
+}
+
+# Live processes in a unit's cgroup (zombies are not listed there). More than
+# one means the daemon is running a child. Unreadable reads as 0, which never
+# holds a restart back: without the file there is nothing to go on.
+unit_process_count() { # unit_process_count <unit>
+  local cg n=""
+  cg="$(systemctl show -p ControlGroup --value "$1" 2>/dev/null)"
+  [ -n "$cg" ] && n="$(grep -c . "$CGROUP_ROOT$cg/cgroup.procs" 2>/dev/null)"
+  echo "${n:-0}"
+}
+
+# Restart each installed, running host daemon whose start-time files changed
+# since the tree it runs. Never fails the pass: a miss goes into
+# HOST_DAEMON_NOTE, the unit's record stays where it was, and the next pass,
+# no-change passes included, tries again. Restarts land in HOST_DAEMON_RESTARTED.
+sync_host_daemons() {
+  command -v systemctl >/dev/null 2>&1 || return 0
+  local units=() unit="" exec_start="" re="" base="" diff="" changed="" active="" started="" procs=0
+  local clone="${DEPLOY_DIR%/}/"
+  mapfile -t units < <(printf '%s\n' "${HOST_DAEMON_MAP[@]}" | sort -u)
+  for unit in "${units[@]}"; do
+    # Not installed on this host: the unit is the opt-in, as for the connector.
+    [ "$(systemctl show -p LoadState --value "$unit" 2>/dev/null)" = "loaded" ] || continue
+    # A unit that runs another tree would reload THAT tree's code on a restart,
+    # so restarting it here proves nothing. Say so on every pass until the
+    # installer re-renders it onto this clone.
+    exec_start="$(systemctl show -p ExecStart --value "$unit" 2>/dev/null)"
+    case "$exec_start" in
+      *"$clone"*) ;;
+      "") host_daemon_note "could not read $unit's ExecStart; not restarted"
+          continue ;;
+      *) host_daemon_note "$unit does not run from the deploy clone, so merged changes do not reach it; re-run scripts/linux/install-deploy-sync.sh"
+         continue ;;
+    esac
+    base=""
+    [ -f "$HOST_DAEMON_STATE_DIR/$unit" ] && base="$(tr -d '[:space:]' < "$HOST_DAEMON_STATE_DIR/$unit")"
+    [ "$base" = "$head_sha" ] && continue
+    # What is owed: one of its own files changed since the tree it runs. No
+    # record yet, or one git cannot diff from, is unknown, and unknown restarts
+    # (the bounce's rule for a missing record, step 7).
+    changed=""
+    if [ -z "$base" ]; then
+      changed="no record of the tree it runs"
+    elif diff="$(git -C "$DEPLOY_DIR" diff --name-only "$base" "$head_sha" 2>/dev/null)"; then
+      for re in "${!HOST_DAEMON_MAP[@]}"; do
+        [ "${HOST_DAEMON_MAP[$re]}" = "$unit" ] || continue
+        changed="$(grep -E -m1 "$re" <<<"$diff")" && break
+      done
+      [ -n "$changed" ] && changed="$changed changed"
+    else
+      changed="cannot diff from ${base:0:9}"
+    fi
+    if [ -z "$changed" ]; then
+      record_host_daemon "$unit"   # none of its files changed: it already runs HEAD's
+      continue
+    fi
+    active="$(systemctl show -p ActiveState --value "$unit" 2>/dev/null)"
+    case "$active" in
+      active|activating|reloading) ;;
+      "") host_daemon_note "could not read whether $unit is running; not restarted ($changed)"
+          continue ;;
+      *) # `restart` would START it. Stopped or failed, it loads this clone's
+         # code whenever it next starts, so nothing is owed.
+         log "host daemons: $unit is $active; not starting it ($changed)"
+         record_host_daemon "$unit"
+         continue ;;
+    esac
+    # Started after the clone reached this tree (the installer, a reboot,
+    # systemd's own Restart=): it already runs HEAD. Same guard as the bounce;
+    # an unreadable start time never skips.
+    started="$(systemctl show --timestamp=unix -p ExecMainStartTimestamp --value "$unit" 2>/dev/null)"
+    started="${started#@}"
+    if [[ "$started" =~ ^[0-9]+$ ]] && [ "$started" -gt $((tree_since_epoch + SKEW_MARGIN_SEC)) ]; then
+      log "host daemons: $unit started after the clone reached $short_head; not restarting it ($changed)"
+      record_host_daemon "$unit"
+      continue
+    fi
+    # A restart kills the unit's whole cgroup. The recovery agent runs its
+    # compose reapply as a fire-and-forget child and waits on `sudo systemctl
+    # restart` for host units; killing either mid-way is worse than a daemon
+    # that stays on its old code for another ten minutes.
+    procs="$(unit_process_count "$unit")"
+    if [ "$procs" -gt 1 ]; then
+      host_daemon_note "$unit is mid-action ($procs processes); restart held for the next pass ($changed)" INFO
+      continue
+    fi
+    if systemctl_root restart "$unit" >>"$LOG_FILE" 2>&1; then
+      HOST_DAEMON_RESTARTED="${HOST_DAEMON_RESTARTED:+$HOST_DAEMON_RESTARTED,}$unit"
+      record_host_daemon "$unit"
+      log "host daemons: restarted $unit onto $short_head ($changed)"
+    else
+      host_daemon_note "could not restart $unit ($changed): it still runs its previous code, and every pass retries. Without root this needs passwordless sudo for 'systemctl restart $unit'" ERROR
+    fi
+  done
+  return 0
+}
+
 reset_at_epoch=""
 if [ "$need_reset" = "1" ]; then
   wait_for_gap_or_defer "reset ($behind_raw commit(s) behind)"
@@ -470,8 +681,11 @@ if [ -z "$last_deployed" ]; then
 fi
 if [ "$last_deployed" = "$head_sha" ]; then
   log "Containers already on $short_head; nothing to restart."
+  # Step 8b runs here too: its record, not the marker, says what a host daemon
+  # still owes, so this is where a missed restart is retried.
+  sync_host_daemons
   sync_host_cli_env
-  write_status synced-no-change "$head_sha" "" "" ""
+  write_status synced-no-change "$head_sha" "" "$HOST_DAEMON_RESTARTED" ""
   exit 0
 fi
 
@@ -627,10 +841,59 @@ service_state() { # service_state <compose service>
 declare -A state_before=()
 for svc in $rebuild_services; do state_before[$svc]="$(service_state "$svc")"; done
 
+# ---- the stack's compose project, for every container looked up by label ----
+# A container found by its compose SERVICE label alone is found in every project
+# on the host, and `docker ps` lists the newest first. Throwaway projects from
+# worktrees reuse the stack's service names (the consumer compose file): on
+# 2026-09-28 `seedorder-repro` left exited brain-daemon and worker containers
+# newer than the stack's. Unscoped, the next brain rebuild would have
+# snapshotted that container, could have gated it ("exited" = a failed deploy)
+# and rolled the stack's brain back over it, and the recreate check read "2
+# containers" as "recreate to be safe". The game-mode re-park (6c) has the same
+# lookup and would stop the other project's sidecar while leaving the stack's
+# GPU sidecars warm. The name comes from compose itself, through start-stack.sh
+# like every compose call here, not from a second parse of bootstrap.toml.
+# --no-interpolate keeps every environment value (secrets included) out of the
+# output. Resolved once, on first use. Empty = lookups are not project-scoped,
+# as before, and the pass says so.
+compose_project=""; compose_project_resolved=0
+resolve_compose_project() {
+  [ "$compose_project_resolved" = "1" ] && return 0
+  compose_project_resolved=1
+  compose_project="$(bash "$DEPLOY_DIR/scripts/start-stack.sh" config --format json --no-interpolate 2>>"$LOG_FILE" \
+    | python3 -c 'import json, sys; print(json.load(sys.stdin).get("name") or "")' 2>>"$LOG_FILE")"
+  [[ "$compose_project" =~ ^[a-z0-9][a-z0-9_-]*$ ]] || {
+    log "could not resolve the stack's compose project; container lookups by service label are not project-scoped this pass" WARN
+    compose_project=""
+  }
+  return 0
+}
+if [ -n "$rebuild_services" ] && [ -f "$HEALTH_GATE" ]; then resolve_compose_project; fi
+
 gate_pre_ok=0
 if [ -n "$rebuild_services" ] && [ "$NO_GATE" = "0" ] && [ -f "$HEALTH_GATE" ]; then
-  # shellcheck disable=SC2086
-  if python3 "$HEALTH_GATE" snapshot --services $rebuild_services > "$GATE_SNAPSHOT_FILE" 2>>"$LOG_FILE"; then gate_pre_ok=1; else log "health gate: snapshot failed; rollback unavailable this pass" WARN; fi
+  # The snapshot TAGS each running image as <repository>:rollback-<service>.
+  # Recording its id is not enough: under the containerd image store the build
+  # below deletes the old image record as it moves the tag, even while the
+  # container still runs it, so a rollback to an id "restores" nothing. Until
+  # 2026-09-28 that is all the snapshot did, and every rollback would have
+  # failed on "No such image" — unnoticed, because none ever fired. So the
+  # snapshot's per-service notes (its stderr: what a failed gate could roll
+  # back to) are logged on EVERY pass, and one that cannot roll a service back
+  # is a WARN, before the build rather than at the moment a rollback is needed.
+  # `2>&1 >file` in that order on purpose: stdout (the JSON the verify half
+  # reads) goes to the file and stderr (the notes) is captured. Swapped, the
+  # notes would land inside the JSON and the verify half would fail to read it.
+  # shellcheck disable=SC2086,SC2069
+  snap_notes="$(python3 "$HEALTH_GATE" snapshot --project "$compose_project" --services $rebuild_services 2>&1 >"$GATE_SNAPSHOT_FILE")" && gate_pre_ok=1
+  while IFS= read -r note; do
+    case "$note" in
+      "") ;;
+      "no rollback image for "*) log "health gate: $note" WARN ;;
+      *) log "health gate: $note" ;;
+    esac
+  done <<<"$snap_notes"
+  [ "$gate_pre_ok" = "1" ] || log "health gate: snapshot failed; rollback unavailable this pass" WARN
 fi
 if [ -n "$rebuild_services" ]; then
   log "Build inputs changed in $last_short..$short_head; rebuilding: $rebuild_services"
@@ -734,7 +997,7 @@ if [ -n "$live_services" ] && [ "$apply_failed" = "0" ]; then
   if [ -f "$HEALTH_GATE" ]; then
     # shellcheck disable=SC2086
     if ! plan="$(python3 "$HEALTH_GATE" recreate-plan --since "$apply_started_epoch" \
-                   --services $live_services 2>>"$LOG_FILE")"; then
+                   --project "$compose_project" --services $live_services 2>>"$LOG_FILE")"; then
       log "recreate check: could not compare images; recreating every live rebuilt service to be safe" WARN
       plan=""
     fi
@@ -875,7 +1138,7 @@ if [ "$NO_GATE" = "0" ] && [ -f "$HEALTH_GATE" ] && { [ -n "$rebuild_services" ]
   fi
   for c in $(echo "$restarted" | tr ',' ' '); do gate_units="${gate_units:+$gate_units }container:$c"; done
   if [ -n "$gate_units" ]; then
-    gate_args=(verify --sha "$head_sha" --stack-cmd "bash $DEPLOY_DIR/scripts/start-stack.sh")
+    gate_args=(verify --sha "$head_sha" --project "$compose_project" --stack-cmd "bash $DEPLOY_DIR/scripts/start-stack.sh")
     if [ "$gate_pre_ok" = "1" ]; then gate_args+=(--snapshot "$GATE_SNAPSHOT_FILE"); else gate_args+=(--no-rollback); fi
     # shellcheck disable=SC2086
     gate_json="$(python3 "$HEALTH_GATE" "${gate_args[@]}" --services $gate_units 2>>"$LOG_FILE")"; gate_rc=$?
@@ -930,11 +1193,14 @@ game_mode_setting() { # game_mode_setting <key> <default>
 }
 reparked=""; repark_failed=0
 if game_mode_active; then
+  resolve_compose_project
+  proj_filter=(); [ -n "$compose_project" ] && proj_filter=(--filter "label=com.docker.compose.project=${compose_project}")
   prefix="$(game_mode_setting game_mode_container_prefix poindexter-)"
   for svc in $(game_mode_setting game_mode_parked_services "speaches,chatterbox,stable-audio-server,image-gen-server,wan-server,comfyui" | tr ',' ' '); do
     # Resolve by compose service label: container_name isn't always prefix+service
     # (stable-audio-server runs as poindexter-stable-audio).
-    c="$(docker ps -a --filter "label=com.docker.compose.service=${svc}" --format '{{.Names}}' 2>/dev/null | head -n1)"
+    # ${proj_filter[@]+...}: an empty array is an unbound variable under set -u on older bash.
+    c="$(docker ps -a --filter "label=com.docker.compose.service=${svc}" ${proj_filter[@]+"${proj_filter[@]}"} --format '{{.Names}}' 2>/dev/null | head -n1)"
     c="${c:-${prefix}${svc}}"
     [ "$(docker inspect -f '{{.State.Running}}' "$c" 2>/dev/null)" = "true" ] || continue
     if docker stop -t 20 "$c" >>"$LOG_FILE" 2>&1; then
@@ -959,10 +1225,6 @@ mcp_failed=0; mcp_venv_python="$DEPLOY_DIR/mcp-server/.venv/bin/python"
 mcp_unit_loaded() {
   command -v systemctl >/dev/null 2>&1 || return 1
   [ "$(systemctl show -p LoadState --value "$MCP_UNIT" 2>/dev/null)" = "loaded" ]
-}
-
-systemctl_root() { # unit management needs root; queries above do not
-  if [ "$(id -u)" = "0" ]; then systemctl "$@"; else sudo -n systemctl "$@"; fi
 }
 
 # The mcp_changed / mcp_deps_changed flags come from the MARKER-based diff, which
@@ -1012,6 +1274,12 @@ elif [ "$mcp_changed" = "1" ]; then
   log "connector: mcp-server/ changed but $MCP_UNIT is not installed on this host; skipping."
 fi
 
+# ---- host daemons (step 8b) -------------------------------------------------
+# Fail-soft, so it is not part of the outcome below: a miss is in
+# HOST_DAEMON_NOTE, which write_status adds to the detail.
+sync_host_daemons
+[ -n "$HOST_DAEMON_RESTARTED" ] && restarted="${restarted:+$restarted,}$HOST_DAEMON_RESTARTED"
+
 # ---- outcome (step independence: marker only on a fully-clean pass) --------
 if [ "$build_failed" = "0" ] && [ "$apply_failed" = "0" ] && [ "$recreate_failed" = "0" ] && [ "$state_failed" = "0" ] && [ "$restart_failed" = "0" ] && [ "$stranded_failed" = "0" ] && [ "$mcp_failed" = "0" ]; then
   printf '%s' "$head_sha" > "$MARKER_FILE"
@@ -1048,8 +1316,9 @@ fi
 
 # ---- host CLI environment (step 10) ---------------------------------------
 # Last, once the pass is recorded: this step can neither delay a container step
-# nor cost the marker if the unit's TimeoutStartSec cuts it short. A pass with a
-# failed step (exit 1 above) leaves it to the next pass and to the launcher.
+# nor cost the marker if the deploy-sync launcher's per-run timeout cuts it
+# short. A pass with a failed step (exit 1 above) leaves it to the next pass and
+# to the CLI launcher.
 sync_host_cli_env
 if [ -n "$CLI_ENV_NOTE" ]; then
   STATUS_AMEND=1

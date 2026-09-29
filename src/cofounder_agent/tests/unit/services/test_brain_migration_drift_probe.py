@@ -9,15 +9,23 @@ Covers the three required scenarios from the issue:
 Plus assorted edge cases (worker unreachable, restart fails, repeat-cycle
 notification dedupe). All external I/O (asyncpg, urllib, subprocess) is
 mocked — no real ``docker restart`` runs and no test sleeps for real.
+
+The restart goes through ``docker_utils.restart_container``, so ``restart_fn``
+stubs are async and answer with a ``ContainerRestart``
+(``tests/unit/brain/_restart_fakes.py``).
 """
 
 from __future__ import annotations
 
+import json
+import logging
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from poindexter.brain import docker_utils as du
 from poindexter.brain import migration_drift_probe as mdp
+from tests.unit.brain._restart_fakes import RECENT_UPTIME_SECONDS, outcome, restart_stub
 
 
 def _make_pool():
@@ -117,14 +125,12 @@ class TestNoDrift:
         pool.fetchval = AsyncMock(return_value="false")  # auto-recover off
 
         notifies: list[dict] = []
-        restart_calls: list[None] = []
+        restart_calls: list[str] = []
 
         def fake_notify(**kwargs):
             notifies.append(kwargs)
 
-        def fake_restart():
-            restart_calls.append(None)
-            return True, "should not be called"
+        fake_restart = restart_stub(restart_calls)
 
         summary = await mdp.run_migration_drift_probe(
             pool,
@@ -159,7 +165,7 @@ class TestNoDrift:
         await mdp.run_migration_drift_probe(
             pool,
             notify_fn=lambda **k: None,
-            restart_fn=lambda: (True, ""),
+            restart_fn=restart_stub(),
             wait_fn=lambda: (True, {}),
             health_fetcher=lambda: _health_with_drift(0),
         )
@@ -180,14 +186,12 @@ class TestDriftAutoRecoverDisabled:
         pool.fetchval = AsyncMock(return_value="false")  # auto-recover off
 
         notifies: list[dict] = []
-        restart_calls: list[None] = []
+        restart_calls: list[str] = []
 
         def fake_notify(**kwargs):
             notifies.append(kwargs)
 
-        def fake_restart():
-            restart_calls.append(None)
-            return True, "should not be called"
+        fake_restart = restart_stub(restart_calls)
 
         summary = await mdp.run_migration_drift_probe(
             pool,
@@ -222,7 +226,7 @@ class TestDriftAutoRecoverDisabled:
         await mdp.run_migration_drift_probe(
             pool,
             notify_fn=fake_notify,
-            restart_fn=lambda: (True, ""),
+            restart_fn=restart_stub(),
             wait_fn=lambda: (True, {}),
             health_fetcher=lambda: _health_with_drift(2),
         )
@@ -232,7 +236,7 @@ class TestDriftAutoRecoverDisabled:
         await mdp.run_migration_drift_probe(
             pool,
             notify_fn=fake_notify,
-            restart_fn=lambda: (True, ""),
+            restart_fn=restart_stub(),
             wait_fn=lambda: (True, {}),
             health_fetcher=lambda: _health_with_drift(2),
         )
@@ -253,14 +257,14 @@ class TestDriftAutoRecoverDisabled:
         await mdp.run_migration_drift_probe(
             pool,
             notify_fn=fake_notify,
-            restart_fn=lambda: (True, ""),
+            restart_fn=restart_stub(),
             wait_fn=lambda: (True, {}),
             health_fetcher=lambda: _health_with_drift(2),
         )
         await mdp.run_migration_drift_probe(
             pool,
             notify_fn=fake_notify,
-            restart_fn=lambda: (True, ""),
+            restart_fn=restart_stub(),
             wait_fn=lambda: (True, {}),
             health_fetcher=lambda: _health_with_drift(3),
         )
@@ -275,7 +279,7 @@ class TestDriftAutoRecoverDisabled:
         await mdp.run_migration_drift_probe(
             pool,
             notify_fn=lambda **k: None,
-            restart_fn=lambda: (True, ""),
+            restart_fn=restart_stub(),
             wait_fn=lambda: (True, {}),
             health_fetcher=lambda: _health_with_drift(2),
         )
@@ -302,14 +306,12 @@ class TestDriftAutoRecoverEnabled:
         pool.fetchval = _settings_fetchval()  # auto-recover on, sync off
 
         notifies: list[dict] = []
-        restart_calls: list[None] = []
+        restart_calls: list[str] = []
 
         def fake_notify(**kwargs):
             notifies.append(kwargs)
 
-        def fake_restart():
-            restart_calls.append(None)
-            return True, "Restarted"
+        fake_restart = restart_stub(restart_calls)
 
         # First fetch: drift=2. After restart, wait_fn returns the
         # post-restart health with pending=0.
@@ -355,14 +357,12 @@ class TestDriftAutoRecoverEnabled:
         pool.fetchval = _settings_fetchval()
 
         notifies: list[dict] = []
-        restart_calls: list[None] = []
+        restart_calls: list[str] = []
 
         def fake_notify(**kwargs):
             notifies.append(kwargs)
 
-        def fake_restart():
-            restart_calls.append(None)
-            return True, "Restarted"
+        fake_restart = restart_stub(restart_calls)
 
         post_health = _health_with_drift(2)  # still drifting
 
@@ -399,7 +399,10 @@ class TestDriftAutoRecoverEnabled:
         summary = await mdp.run_migration_drift_probe(
             pool,
             notify_fn=fake_notify,
-            restart_fn=lambda: (False, "docker socket permission denied"),
+            restart_fn=restart_stub(
+                status=du.RESTART_FAILED,
+                detail="docker restart failed for poindexter-worker: docker socket permission denied",
+            ),
             wait_fn=fake_wait,
             health_fetcher=lambda: _health_with_drift(1),
         )
@@ -411,6 +414,266 @@ class TestDriftAutoRecoverEnabled:
         assert "docker socket permission denied" in notifies[0]["detail"]
         # wait_fn must NOT be called when restart failed.
         assert wait_calls == []
+
+    @pytest.mark.asyncio
+    async def test_restart_is_awaited_with_the_worker_and_the_pool(self):
+        # The pool is how docker_utils.restart_container reads
+        # app_settings.brain_docker_restart_timeout_seconds; a restart_fn
+        # called without it would fall back to the default.
+        pool = _make_pool()
+        pool.fetchval = _settings_fetchval()
+        restart_fn = restart_stub()
+
+        await mdp.run_migration_drift_probe(
+            pool,
+            notify_fn=lambda **k: None,
+            restart_fn=restart_fn,
+            wait_fn=lambda: (True, _health_with_drift(0)),
+            health_fetcher=lambda: _health_with_drift(1),
+        )
+
+        restart_fn.assert_awaited_once_with(mdp.WORKER_CONTAINER, pool=pool)
+
+    @pytest.mark.asyncio
+    async def test_restart_that_timed_out_pages_like_any_failed_restart(self):
+        # dockerd may still finish a restart that outlived the timeout, but
+        # the probe cannot know that; it pages as before and says so.
+        pool = _make_pool()
+        pool.fetchval = _settings_fetchval()
+        notifies: list[dict] = []
+
+        summary = await mdp.run_migration_drift_probe(
+            pool,
+            notify_fn=lambda **k: notifies.append(k),
+            restart_fn=restart_stub(status=du.RESTART_TIMED_OUT),
+            wait_fn=lambda: (True, _health_with_drift(0)),
+            health_fetcher=lambda: _health_with_drift(1),
+        )
+
+        assert summary["status"] == "recover_restart_failed"
+        assert len(notifies) == 1
+        assert notifies[0]["severity"] == "critical"
+        assert "may still complete it" in notifies[0]["detail"]
+
+
+@pytest.mark.unit
+class TestRecoverWorkerRecentlyStarted:
+    """The worker restarted moments ago (deploy-sync, another brain path's
+    heal, compose), so docker_utils declined to restart it again.
+
+    A second restart would kill it while it is still booting, and applying
+    migrations is what that boot does. So it is neither the "FAILED to
+    restart" page nor a recovery, and there is no health wait: the next cycle
+    re-reads /api/health and sees whether that start cleared the drift.
+    """
+
+    @staticmethod
+    def _recent():
+        return restart_stub(status=du.RESTART_RECENTLY_STARTED)
+
+    @pytest.mark.asyncio
+    async def test_recently_started_worker_is_not_paged_and_skips_the_health_wait(self):
+        pool = _make_pool()
+        pool.fetchval = _settings_fetchval()
+        notifies: list[dict] = []
+        wait_fn = MagicMock(return_value=(True, _health_with_drift(0)))
+
+        summary = await mdp.run_migration_drift_probe(
+            pool,
+            notify_fn=lambda **k: notifies.append(k),
+            restart_fn=self._recent(),
+            wait_fn=wait_fn,
+            health_fetcher=lambda: _health_with_drift(1),
+        )
+
+        assert summary["ok"] is False
+        assert summary["status"] == "recover_worker_recently_started"
+        assert "started" in summary["detail"] and "not restarted" in summary["detail"]
+        assert notifies == []
+        wait_fn.assert_not_called()
+        # No page went out, so the exhaustion page is still free to fire.
+        assert mdp._last_notify_drift_count is None
+
+        events = [
+            call.args[1] for call in pool.execute.call_args_list
+            if "audit_log" in call.args[0]
+        ]
+        assert "probe.migration_drift_recover_skipped" in events
+        assert "probe.migration_drift_recover_failed" not in events
+
+    @pytest.mark.asyncio
+    async def test_the_audit_row_says_why_and_how_long_it_had_been_up(self):
+        pool = _make_pool()
+        pool.fetchval = _settings_fetchval()
+
+        await mdp.run_migration_drift_probe(
+            pool,
+            notify_fn=lambda **k: None,
+            restart_fn=self._recent(),
+            wait_fn=lambda: (True, {}),
+            health_fetcher=lambda: _health_with_drift(1),
+        )
+
+        row = next(
+            json.loads(call.args[3]) for call in pool.execute.call_args_list
+            if "audit_log" in call.args[0]
+            and call.args[1] == "probe.migration_drift_recover_skipped"
+        )
+        assert row["restart_status"] == du.RESTART_RECENTLY_STARTED
+        assert row["uptime_seconds"] == RECENT_UPTIME_SECONDS
+        assert row["attempt"] == 1
+
+    @pytest.mark.asyncio
+    async def test_recently_started_worker_uses_an_attempt_so_it_still_ends_at_the_exhaustion_page(self):
+        """The guard can hold a restart off, but it cannot postpone the
+        exhaustion page for a worker that keeps getting restarted under us."""
+        pool = _make_pool()
+        pool.fetchval = _settings_fetchval(
+            **{mdp.RECOVER_MAX_ATTEMPTS_SETTING_KEY: "1"}
+        )
+        notifies: list[dict] = []
+        kw = {
+            "notify_fn": lambda **k: notifies.append(k),
+            "restart_fn": self._recent(),
+            "wait_fn": lambda: (True, _health_with_drift(1)),
+            "health_fetcher": lambda: _health_with_drift(1),
+        }
+
+        first = await mdp.run_migration_drift_probe(pool, **kw)
+        second = await mdp.run_migration_drift_probe(pool, **kw)
+        third = await mdp.run_migration_drift_probe(pool, **kw)
+
+        assert first["status"] == "recover_worker_recently_started"
+        assert first["attempts"] == 1
+        assert second["status"] == third["status"] == "recover_exhausted"
+        assert len(notifies) == 1
+        assert notifies[0]["severity"] == "critical"
+        assert "UNRESOLVED" in notifies[0]["title"]
+
+    @pytest.mark.asyncio
+    async def test_drift_the_boot_cleared_resets_the_episode(self):
+        # The worker that started moments ago applied the migrations at boot:
+        # the next cycle reads pending=0 and the episode starts over.
+        pool = _make_pool()
+        pool.fetchval = _settings_fetchval()
+
+        await mdp.run_migration_drift_probe(
+            pool,
+            notify_fn=lambda **k: None,
+            restart_fn=self._recent(),
+            wait_fn=lambda: (True, {}),
+            health_fetcher=lambda: _health_with_drift(1),
+        )
+        assert mdp._recover_attempts == 1
+
+        summary = await mdp.run_migration_drift_probe(
+            pool,
+            notify_fn=lambda **k: None,
+            restart_fn=restart_stub(),
+            wait_fn=lambda: (True, {}),
+            health_fetcher=lambda: _health_with_drift(0),
+        )
+
+        assert summary["status"] == "no_drift"
+        assert mdp._recover_attempts == 0
+
+
+@pytest.mark.unit
+class TestRecoverWorkerMissing:
+    """The worker missing mid-recreate (``docker compose up --force-recreate``
+    leaves the name unbound for a second or two).
+
+    Nothing was restarted, and the replacement applies pending migrations at
+    boot, so it is neither the "FAILED to restart" page nor a recovery. Before
+    the shared helper, ``docker restart`` against the missing name failed with
+    "No such container" and paged critical.
+    """
+
+    @staticmethod
+    def _missing():
+        return restart_stub(status=du.RESTART_MISSING)
+
+    @pytest.mark.asyncio
+    async def test_missing_worker_is_not_paged_and_skips_the_health_wait(self):
+        pool = _make_pool()
+        pool.fetchval = _settings_fetchval()
+        notifies: list[dict] = []
+        wait_fn = MagicMock(return_value=(True, _health_with_drift(0)))
+
+        summary = await mdp.run_migration_drift_probe(
+            pool,
+            notify_fn=lambda **k: notifies.append(k),
+            restart_fn=self._missing(),
+            wait_fn=wait_fn,
+            health_fetcher=lambda: _health_with_drift(1),
+        )
+
+        assert summary["ok"] is False
+        assert summary["status"] == "recover_worker_missing"
+        assert "not found (likely mid-recreate)" in summary["detail"]
+        assert notifies == []
+        wait_fn.assert_not_called()
+        # No page went out, so the exhaustion page is still free to fire.
+        assert mdp._last_notify_drift_count is None
+
+        events = [
+            call.args[1] for call in pool.execute.call_args_list
+            if "audit_log" in call.args[0]
+        ]
+        assert "probe.migration_drift_recover_skipped" in events
+        assert "probe.migration_drift_recover_failed" not in events
+
+    @pytest.mark.asyncio
+    async def test_missing_worker_uses_an_attempt_so_it_still_ends_at_the_exhaustion_page(self):
+        pool = _make_pool()
+        pool.fetchval = _settings_fetchval(
+            **{mdp.RECOVER_MAX_ATTEMPTS_SETTING_KEY: "1"}
+        )
+        notifies: list[dict] = []
+        kw = {
+            "notify_fn": lambda **k: notifies.append(k),
+            "restart_fn": self._missing(),
+            "wait_fn": lambda: (True, _health_with_drift(1)),
+            "health_fetcher": lambda: _health_with_drift(1),
+        }
+
+        first = await mdp.run_migration_drift_probe(pool, **kw)
+        second = await mdp.run_migration_drift_probe(pool, **kw)
+        third = await mdp.run_migration_drift_probe(pool, **kw)
+
+        assert first["status"] == "recover_worker_missing"
+        assert first["attempts"] == 1
+        assert second["status"] == third["status"] == "recover_exhausted"
+        assert len(notifies) == 1
+        assert notifies[0]["severity"] == "critical"
+        assert "UNRESOLVED" in notifies[0]["title"]
+
+    @pytest.mark.asyncio
+    async def test_drift_the_recreate_cleared_resets_the_episode(self):
+        # The recreated worker applied the migrations at boot: the next cycle
+        # reads pending=0 and the episode starts over.
+        pool = _make_pool()
+        pool.fetchval = _settings_fetchval()
+
+        await mdp.run_migration_drift_probe(
+            pool,
+            notify_fn=lambda **k: None,
+            restart_fn=self._missing(),
+            wait_fn=lambda: (True, {}),
+            health_fetcher=lambda: _health_with_drift(1),
+        )
+        assert mdp._recover_attempts == 1
+
+        summary = await mdp.run_migration_drift_probe(
+            pool,
+            notify_fn=lambda **k: None,
+            restart_fn=restart_stub(),
+            wait_fn=lambda: (True, {}),
+            health_fetcher=lambda: _health_with_drift(0),
+        )
+
+        assert summary["status"] == "no_drift"
+        assert mdp._recover_attempts == 0
 
     @pytest.mark.asyncio
     async def test_recover_worker_unhealthy_after_restart_escalates(self):
@@ -427,7 +690,7 @@ class TestDriftAutoRecoverEnabled:
         summary = await mdp.run_migration_drift_probe(
             pool,
             notify_fn=fake_notify,
-            restart_fn=lambda: (True, "Restarted"),
+            restart_fn=restart_stub(),
             wait_fn=lambda: (False, {"_error": "Connection refused"}),
             health_fetcher=lambda: _health_with_drift(1),
         )
@@ -454,9 +717,7 @@ class TestRecoverBackoffAndSync:
         def fake_notify(**kwargs):
             notifies.append(kwargs)
 
-        def fake_restart():
-            restart_calls.append(None)
-            return True, "Restarted"
+        fake_restart = restart_stub(restart_calls)
 
         return {
             "notify_fn": fake_notify,
@@ -476,7 +737,7 @@ class TestRecoverBackoffAndSync:
             **{mdp.RECOVER_MAX_ATTEMPTS_SETTING_KEY: "3"}
         )
         notifies: list[dict] = []
-        restart_calls: list[None] = []
+        restart_calls: list[str] = []
         kw = self._persist_kwargs(notifies, restart_calls, pending=1)
 
         statuses = [
@@ -507,7 +768,7 @@ class TestRecoverBackoffAndSync:
             **{mdp.RECOVER_MAX_ATTEMPTS_SETTING_KEY: "1"}
         )
         notifies: list[dict] = []
-        restart_calls: list[None] = []
+        restart_calls: list[str] = []
         kw = self._persist_kwargs(notifies, restart_calls, pending=1)
 
         for _ in range(4):
@@ -548,14 +809,14 @@ class TestRecoverBackoffAndSync:
             order.append(("sync", path))
             return True, "synced"
 
-        def fake_restart():
-            order.append(("restart", None))
-            return True, "Restarted"
+        async def fake_restart(container, *, pool=None):
+            order.append(("restart", container))
+            return outcome(container)
 
         await mdp.run_migration_drift_probe(
             pool,
             notify_fn=lambda **k: None,
-            restart_fn=fake_restart,
+            restart_fn=AsyncMock(side_effect=fake_restart),
             sync_fn=fake_sync,
             wait_fn=lambda: (True, _health_with_drift(0)),  # recovers
             health_fetcher=lambda: _health_with_drift(1),
@@ -573,7 +834,7 @@ class TestRecoverBackoffAndSync:
         await mdp.run_migration_drift_probe(
             pool,
             notify_fn=lambda **k: None,
-            restart_fn=lambda: (True, "Restarted"),
+            restart_fn=restart_stub(),
             sync_fn=lambda p: (sync_calls.append(p) or (True, "")),
             wait_fn=lambda: (True, _health_with_drift(0)),
             health_fetcher=lambda: _health_with_drift(1),
@@ -589,12 +850,12 @@ class TestRecoverBackoffAndSync:
         pool.fetchval = _settings_fetchval(
             **{mdp.AUTO_SYNC_SETTING_KEY: "true"}
         )
-        restart_calls: list[None] = []
+        restart_calls: list[str] = []
 
         await mdp.run_migration_drift_probe(
             pool,
             notify_fn=lambda **k: None,
-            restart_fn=lambda: (restart_calls.append(None) or (True, "Restarted")),
+            restart_fn=restart_stub(restart_calls),
             sync_fn=lambda p: (False, "git reset failed"),
             wait_fn=lambda: (True, _health_with_drift(0)),
             health_fetcher=lambda: _health_with_drift(1),
@@ -603,13 +864,97 @@ class TestRecoverBackoffAndSync:
         assert len(restart_calls) == 1
 
     @pytest.mark.asyncio
+    async def test_sync_failure_is_loud(self, caplog):
+        # Every resync from 2026-08-15 to 2026-09-28 failed on git's
+        # ownership check, and all anyone could have seen was an INFO line
+        # and an info audit row. A failure now logs WARNING, writes a warning
+        # audit row and raises a migration_drift_resync_failed finding
+        # carrying the error and the attempt it cost.
+        pool = _make_pool()
+        pool.fetchval = _settings_fetchval(
+            **{mdp.AUTO_SYNC_SETTING_KEY: "true"}
+        )
+        error = (
+            "/host-deploy is not a git work tree (fatal: detected dubious "
+            "ownership in repository at '/host-deploy'"
+        )
+
+        with caplog.at_level(logging.INFO, logger="brain.migration_drift_probe"):
+            await mdp.run_migration_drift_probe(
+                pool,
+                notify_fn=lambda **k: None,
+                restart_fn=restart_stub(),
+                sync_fn=lambda p: (False, error),
+                wait_fn=lambda: (True, _health_with_drift(0)),
+                health_fetcher=lambda: _health_with_drift(2),
+            )
+
+        assert any(
+            r.levelno == logging.WARNING
+            and "deploy resync ok=False" in r.getMessage()
+            for r in caplog.records
+        )
+        audit = {
+            call.args[1]: call.args[4]
+            for call in pool.execute.call_args_list
+            if "'finding'" not in call.args[0]
+        }
+        assert audit["probe.migration_drift_sync_failed"] == "warning"
+        findings = [
+            json.loads(call.args[2])
+            for call in pool.execute.call_args_list
+            if "'finding'" in call.args[0]
+        ]
+        assert [f["kind"] for f in findings] == [mdp.FINDING_KIND_RESYNC_FAILED]
+        extra = findings[0]["extra"]
+        assert extra["error"] == error
+        assert extra["deploy_path"] == mdp._DEFAULT_DEPLOY_PATH
+        assert (extra["pending"], extra["attempt"], extra["max_attempts"]) == (2, 1, 3)
+        assert findings[0]["dedup_key"] == (
+            f"{mdp.FINDING_KIND_RESYNC_FAILED}:{mdp._DEFAULT_DEPLOY_PATH}"
+        )
+
+    @pytest.mark.asyncio
+    async def test_sync_success_raises_no_finding(self, caplog):
+        # The post-deploy check greps for ``deploy resync ok=True``; a clean
+        # resync stays at INFO with an info audit row and no finding.
+        pool = _make_pool()
+        pool.fetchval = _settings_fetchval(
+            **{mdp.AUTO_SYNC_SETTING_KEY: "true"}
+        )
+
+        with caplog.at_level(logging.INFO, logger="brain.migration_drift_probe"):
+            await mdp.run_migration_drift_probe(
+                pool,
+                notify_fn=lambda **k: None,
+                restart_fn=restart_stub(),
+                sync_fn=lambda p: (True, "reset --hard origin/main + clean -fd → HEAD abc1234"),
+                wait_fn=lambda: (True, _health_with_drift(0)),
+                health_fetcher=lambda: _health_with_drift(1),
+            )
+
+        assert any(
+            r.levelno == logging.INFO
+            and "deploy resync ok=True" in r.getMessage()
+            for r in caplog.records
+        )
+        assert not any(
+            "'finding'" in call.args[0] for call in pool.execute.call_args_list
+        )
+        synced = [
+            call.args[4] for call in pool.execute.call_args_list
+            if call.args[1] == "probe.migration_drift_synced"
+        ]
+        assert synced == ["info"]
+
+    @pytest.mark.asyncio
     async def test_count_change_resets_episode(self):
         # A new migration arriving (pending 1 → 2) is a fresh episode → the
         # attempt counters reset and recovery is attempted immediately again.
         pool = _make_pool()
         pool.fetchval = _settings_fetchval()
         notifies: list[dict] = []
-        restart_calls: list[None] = []
+        restart_calls: list[str] = []
 
         await mdp.run_migration_drift_probe(
             pool, **self._persist_kwargs(notifies, restart_calls, pending=1)
@@ -627,7 +972,7 @@ class TestRecoverBackoffAndSync:
         pool = _make_pool()
         pool.fetchval = _settings_fetchval()
         notifies: list[dict] = []
-        restart_calls: list[None] = []
+        restart_calls: list[str] = []
         persist = self._persist_kwargs(notifies, restart_calls, pending=1)
 
         await mdp.run_migration_drift_probe(pool, **persist)  # attempt 1
@@ -637,7 +982,7 @@ class TestRecoverBackoffAndSync:
         await mdp.run_migration_drift_probe(
             pool,
             notify_fn=lambda **k: None,
-            restart_fn=lambda: (restart_calls.append(None) or (True, "")),
+            restart_fn=restart_stub(restart_calls),
             wait_fn=lambda: (True, {}),
             health_fetcher=lambda: _health_with_drift(0),
         )
@@ -664,12 +1009,12 @@ class TestInflightDefer:
         pool.fetchval = _settings_fetchval(inflight=1)
 
         notifies: list[dict] = []
-        restart_calls: list[None] = []
+        restart_calls: list[str] = []
 
         summary = await mdp.run_migration_drift_probe(
             pool,
             notify_fn=lambda **k: notifies.append(k),
-            restart_fn=lambda: (restart_calls.append(None) or (True, "Restarted")),
+            restart_fn=restart_stub(restart_calls),
             wait_fn=lambda: (True, _health_with_drift(0)),
             health_fetcher=lambda: _health_with_drift(1),
         )
@@ -697,10 +1042,10 @@ class TestInflightDefer:
             inflight=1, **{mdp.MAX_INFLIGHT_DEFERS_SETTING_KEY: "2"}
         )
 
-        restart_calls: list[None] = []
+        restart_calls: list[str] = []
         kw = {
             "notify_fn": lambda **k: None,
-            "restart_fn": lambda: (restart_calls.append(None) or (True, "Restarted")),
+            "restart_fn": restart_stub(restart_calls),
             "wait_fn": lambda: (True, _health_with_drift(0)),  # recovers on restart
             "health_fetcher": lambda: _health_with_drift(1),
         }
@@ -733,11 +1078,11 @@ class TestInflightDefer:
             inflight=3, **{mdp.DEFER_WHILE_INFLIGHT_SETTING_KEY: "false"}
         )
 
-        restart_calls: list[None] = []
+        restart_calls: list[str] = []
         summary = await mdp.run_migration_drift_probe(
             pool,
             notify_fn=lambda **k: None,
-            restart_fn=lambda: (restart_calls.append(None) or (True, "Restarted")),
+            restart_fn=restart_stub(restart_calls),
             wait_fn=lambda: (True, _health_with_drift(0)),
             health_fetcher=lambda: _health_with_drift(1),
         )
@@ -751,11 +1096,11 @@ class TestInflightDefer:
         pool = _make_pool()
         pool.fetchval = _settings_fetchval(inflight=0)
 
-        restart_calls: list[None] = []
+        restart_calls: list[str] = []
         summary = await mdp.run_migration_drift_probe(
             pool,
             notify_fn=lambda **k: None,
-            restart_fn=lambda: (restart_calls.append(None) or (True, "Restarted")),
+            restart_fn=restart_stub(restart_calls),
             wait_fn=lambda: (True, _health_with_drift(0)),
             health_fetcher=lambda: _health_with_drift(1),
         )
@@ -785,14 +1130,12 @@ class TestEdgeCases:
         pool.fetchval = AsyncMock(return_value="false")
 
         notifies: list[dict] = []
-        restart_calls: list[None] = []
+        restart_calls: list[str] = []
 
         def fake_notify(**kwargs):
             notifies.append(kwargs)
 
-        def fake_restart():
-            restart_calls.append(None)
-            return True, ""
+        fake_restart = restart_stub(restart_calls)
 
         summary = await mdp.run_migration_drift_probe(
             pool,
@@ -815,7 +1158,7 @@ class TestEdgeCases:
         summary = await mdp.run_migration_drift_probe(
             pool,
             notify_fn=lambda **k: None,
-            restart_fn=lambda: (True, ""),
+            restart_fn=restart_stub(),
             wait_fn=lambda: (True, {}),
             health_fetcher=lambda: {"status": "healthy", "components": {}},
         )
@@ -833,7 +1176,7 @@ class TestEdgeCases:
         summary = await mdp.run_migration_drift_probe(
             pool,
             notify_fn=lambda **k: None,
-            restart_fn=lambda: (True, ""),
+            restart_fn=restart_stub(),
             wait_fn=lambda: (True, {}),
             health_fetcher=lambda: _health_with_drift(0),
         )
@@ -847,12 +1190,12 @@ class TestEdgeCases:
         pool.fetchval = AsyncMock(return_value=None)
 
         notifies: list[dict] = []
-        restart_calls: list[None] = []
+        restart_calls: list[str] = []
 
         await mdp.run_migration_drift_probe(
             pool,
             notify_fn=lambda **kwargs: notifies.append(kwargs),
-            restart_fn=lambda: (restart_calls.append(None) or (True, "")),
+            restart_fn=restart_stub(restart_calls),
             wait_fn=lambda: (True, {}),
             health_fetcher=lambda: _health_with_drift(1),
         )
@@ -1075,7 +1418,7 @@ class TestNoDriftWithRelkindMismatch:
         summary = await mdp.run_migration_drift_probe(
             pool,
             notify_fn=fake_notify,
-            restart_fn=lambda: (True, ""),
+            restart_fn=restart_stub(),
             wait_fn=lambda: (True, {}),
             health_fetcher=lambda: _health_with_drift(0),
         )
@@ -1108,7 +1451,7 @@ class TestNoDriftWithRelkindMismatch:
         await mdp.run_migration_drift_probe(
             pool,
             notify_fn=lambda **k: notifies.append(k),
-            restart_fn=lambda: (True, ""),
+            restart_fn=restart_stub(),
             wait_fn=lambda: (True, {}),
             health_fetcher=lambda: _health_with_drift(0),
         )
@@ -1130,7 +1473,7 @@ class TestNoDriftWithRelkindMismatch:
         await mdp.run_migration_drift_probe(
             pool,
             notify_fn=lambda **k: None,
-            restart_fn=lambda: (True, ""),
+            restart_fn=restart_stub(),
             wait_fn=lambda: (True, {}),
             health_fetcher=lambda: _health_with_drift(0),
         )

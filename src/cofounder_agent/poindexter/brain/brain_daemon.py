@@ -39,7 +39,7 @@ from typing import Literal
 # Standalone — no imports from the FastAPI codebase
 import asyncpg
 
-from poindexter.brain import cycle_stage, docker_utils
+from poindexter.brain import cycle_stage, docker_utils, sentry_scrub
 from poindexter.brain.alert_sync import sync_alert_rules
 
 # #198: the database URL resolves through the bootstrap helper, so
@@ -638,6 +638,14 @@ async def _init_sentry(pool) -> bool:
         return False
     try:
         environment = await _read_app_setting(pool, "sentry_environment", "production")
+        # Credentials stay out of GlitchTip (poindexter/brain/sentry_scrub.py).
+        # The brain pages through urllib, and the SDK's stdlib integration kept
+        # every Telegram and Discord URL, token included, as a breadcrumb;
+        # send_discord's locals held the webhook URL as well.
+        include_local_variables = sentry_scrub.setting_enabled(
+            await _read_app_setting(pool, "sentry_include_local_variables", "false")
+        )
+        extra_patterns = await _read_app_setting(pool, "sentry_secret_scrub_patterns", "")
         from poindexter import package_version
 
         sentry_sdk.init(
@@ -652,10 +660,22 @@ async def _init_sentry(pool) -> bool:
                 LoggingIntegration(level=logging.INFO, event_level=logging.ERROR),
                 AsyncioIntegration(),
             ],
+            # The list above is the whole list, as in the worker
+            # (services/sentry_integration.py). Left True, the SDK also enabled
+            # asyncpg and httpx here, and their breadcrumbs crowded out the log
+            # lines: 80% of the brain's GlitchTip breadcrumbs were SQL queries,
+            # 8.5% were log lines (14 days to 2026-09-28).
+            auto_enabling_integrations=False,
             traces_sample_rate=0.0,
+            **sentry_scrub.init_options(
+                extra_patterns=extra_patterns,
+                include_local_variables=include_local_variables,
+            ),
         )
         logger.info(
-            "[BRAIN] Sentry initialised (errors → GlitchTip, env=%s)", environment
+            "[BRAIN] Sentry initialised (errors → GlitchTip, env=%s, local variables %s)",
+            environment,
+            "on" if include_local_variables else "off",
         )
         return True
     except Exception as exc:  # noqa: BLE001 — never block boot on telemetry
@@ -1671,8 +1691,10 @@ async def send_followup(
     }
 
 
-async def docker_restart_container(container: str, *, pool=None) -> tuple[bool, str]:
-    """Docker-restart a named container. Returns (ok, detail).
+async def docker_restart_container(
+    container: str, *, pool=None, force: bool = False,
+) -> docker_utils.ContainerRestart:
+    """Docker-restart a named container. Returns the helper's outcome.
 
     Used by the firefighter's ``restart_container`` action and by console
     restart requests (``service_restart``). Silent either way: those callers
@@ -1683,17 +1705,31 @@ async def docker_restart_container(container: str, *, pool=None) -> tuple[bool, 
     containers and notifies): the firefighter needs to restart an *arbitrary*
     container named in a remediation_rules row. Both go through
     ``docker_utils.restart_container``, so both inspect before restarting (a
-    container missing mid-recreate comes back ``(False, "... not found
-    (likely mid-recreate)")``), both wait
+    container missing mid-recreate comes back ``RESTART_MISSING`` with "...
+    not found (likely mid-recreate)"), both wait
     ``app_settings.brain_docker_restart_timeout_seconds`` (read via ``pool``),
     and neither blocks the event loop.
+
+    Both also refuse a container that started less than
+    ``app_settings.brain_docker_restart_min_uptime_seconds`` ago
+    (``RESTART_RECENTLY_STARTED``), so the callers read the status rather than
+    a bare ok: the firefighter records that as ``skipped``, not ``failed``, and
+    the console queue finalizes the row ``done``. ``force=True`` skips the
+    guard. Only the queue passes it, and only for a row an operator asked for.
+    The firefighter is automated, so it never does.
+
+    Not running in docker is a ``RESTART_ERROR`` outcome: nothing here can
+    reach a container.
     """
     if not IS_DOCKER:
-        return (False, "not running in docker; no container-restart path")
-    outcome = await docker_utils.restart_container(container, pool=pool)
+        return docker_utils.ContainerRestart(
+            container, docker_utils.RESTART_ERROR,
+            "not running in docker; no container-restart path", 0,
+        )
+    outcome = await docker_utils.restart_container(container, pool=pool, force=force)
     if outcome.ok:
         logger.info("[BRAIN] firefighter docker-restarted container %s", container)
-    return (outcome.ok, outcome.detail)
+    return outcome
 
 
 async def restart_service(name: str, *, pool=None):
@@ -1729,6 +1765,18 @@ async def restart_service(name: str, *, pool=None):
                     "[BRAIN] container %s not found (likely mid-recreate) — "
                     "skipping auto-restart this cycle", container,
                 )
+            elif outcome.status == docker_utils.RESTART_RECENTLY_STARTED:
+                # Something restarted it moments ago: deploy-sync, another
+                # probe's heal, compose, the restart policy. The worker takes
+                # 40-90 s to come back, so the failed checks that got us here
+                # may be reading its start-up, and restarting it again now
+                # would kill it mid-boot. Nothing is lost by waiting: the next
+                # cycle is longer than the guard window, so it checks again
+                # and restarts if the service is still down. Not a heal and
+                # not a failure, so neither a notice nor a page. The
+                # critical-alert path in monitor_services is separate and
+                # still tells the operator the service is down.
+                logger.info("[BRAIN] %s — skipping auto-restart this cycle", outcome.detail)
             elif outcome.ok:
                 logger.info("[BRAIN] Docker-restarted container %s", container)
                 # A heal that worked is a notice, not a page ("self-heal
@@ -3128,11 +3176,11 @@ async def run_cycle(pool):
     # Generalized data-feed freshness watchdog (2026-07-01 audit).
     # Transition-only findings; the feed list is declarative JSON in
     # app_settings.data_freshness_feeds (cost_logs / gpu_metrics /
-    # atom_runs / page_views / corsair_csv by default) — a dead-man's
-    # switch for DATA, so a producer dying no longer leaves dashboards
-    # silently serving stale numbers. The iCUE corsair_csv sensor feed
-    # (#868) rides this as a filtered feed since 2026-07-02; its
-    # dedicated corsair_feed_probe is retired.
+    # atom_runs / page_views by default; the iCUE corsair_csv feed was
+    # retired 2026-07-28) — a dead-man's switch for DATA, so a producer
+    # dying no longer leaves dashboards silently serving stale numbers. A
+    # feed list it cannot use as written pages once per episode and reports
+    # ok=False — see brain/data_freshness_probe.py.
     if _HAS_DATA_FRESHNESS_PROBE:
         try:
             df_summary = await run_data_freshness_probe(pool)

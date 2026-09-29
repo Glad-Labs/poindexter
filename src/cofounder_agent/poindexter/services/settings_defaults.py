@@ -1564,7 +1564,8 @@ DEFAULTS: dict[str, str] = {
     'gpu_sched_media_max_wait_s': '120',
     # Wait budget (seconds) for operator single-image renders — poindexter#914
     # P2 group 3 (services/image_service.py, behind `poindexter tasks
-    # regen-image` / `add-image` and POST /api/tasks/{id}/generate-image).
+    # regen-image` / `add-image`; POST /api/tasks/{id}/generate-image was a
+    # third caller until it was retired to a 410 on 2026-09-28).
     #
     # Unlike groups 1-2 this caller is not fail-soft in itself: a human asked
     # for the image and is holding an open HTTP request. What bounds it is the
@@ -2375,6 +2376,24 @@ DEFAULTS: dict[str, str] = {
     'qa_preview_pass_threshold': '70',
     'qa_preview_viewport_width': '1280',
     'qa_preview_viewport_height': '1024',
+    # The rendered-preview leg shows the judge the page as TILES of viewport
+    # size (height = qa_preview_viewport_height) instead of one full-page image:
+    # the judge's encoder reads at most ~4.2 MP per image, so a 1280x13141
+    # screenshot reached it at half scale and it reported "placeholder" heroes
+    # and missing images that were on the page (12 of 20 runs on that draft).
+    # max_tiles is a CONTEXT budget, not a taste: each 1280x1024 tile costs the
+    # pinned judge ~1,282 of its 16,384-token context
+    # (services/vision_image_budget.py), so 8 tiles + the prompt use ~13.3k with
+    # the answer reserved. A call past the context is rejected, and
+    # MultiModelQA._clamp_preview_tiles clamps to it. Raise it only together with
+    # pinned_llm_endpoint_num_ctx, after checking the 3090's ~1.8 GB VRAM
+    # headroom. min_scale: a page too tall for max_tiles at native scale is
+    # shrunk to fit, but never below this, so the judge sees every row of a page
+    # up to ~22,700 px at >= 0.6x (16 px text stays >= 9.6 px). 1.0 = never
+    # shrink: sample tiles down the page instead, leaving gaps (4 of 6 real
+    # drafts would be sampled). Test-pinned to multi_model_qa's defaults.
+    'qa_preview_max_tiles': '8',
+    'qa_preview_min_scale': '0.6',
     'qa_vision_max_images': '3',
     # qa.freshness — stale news-take veto (2026-09-15). A draft anchored to a
     # moment (relative-time phrasing) or sourced from a news feed must reach QA
@@ -2844,11 +2863,24 @@ DEFAULTS: dict[str, str] = {
 
     # ----- Image generation -----
     'image_gen_enabled': 'true',
-    # Worker in-process diffusers registry default (services/image_providers).
-    # The live render path is the image-gen HTTP server, which reads the separate
-    # 'image_generation_model' key (seeded in 0000_baseline.seeds.sql); both
-    # point at z_image_turbo as of the 2026-06-19 bake-off. #image-zimage-and-variety.
-    'image_model': 'z_image_turbo',
+    # The model the image-gen HTTP server (scripts/image-gen-server.py) renders.
+    # It must be a key of that server's REGISTRY (sdxl_lightning, sdxl_turbo,
+    # sdxl_base, z_image_turbo). Any other value leaves the server degraded
+    # ("unknown image model"): /generate answers 503 and the pipeline falls back
+    # to Pexels. It is the only image-model setting, and no request can
+    # override it. The worker reads it only to label gpu.lock("image_gen").
+    #
+    # sdxl_lightning matches the brain's free-tier seed, so a `poindexter setup`
+    # install and a `docker compose up` install start on the same model. The
+    # 2026-06-19 bake-off winner, z_image_turbo, needs ~13 GB of VRAM (per the
+    # server's REGISTRY), more than the low end of the consumer stack's
+    # 8-16 GB target. The Glad Labs operator overlay
+    # (services.operator_overrides) restores it on Matt's rig.
+    #
+    # From 2026-08-26 (#3366) to 2026-09-28 this read 'image_gen', copied from
+    # the worker's gpu-label fallback, which is not a REGISTRY name. Held to the
+    # REGISTRY by tests/unit/services/test_image_generation_model_seed.py.
+    'image_generation_model': 'sdxl_lightning',
     # Operator-supplied negative prompt overrides the built-in default.
     # Leave empty to keep "text, words, letters, watermark, face, person, ..."
     # (Ignored by guidance-distilled models like z_image_turbo, which run at
@@ -3685,14 +3717,65 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     # bulk-sender one-click) and it is what shipped in every email between
     # #252 and 2026-09-23; the warning exists so it cannot go quiet again.
     'newsletter_unsubscribe_relay_url': '',
+    # Signup capture (services/newsletter_audience.py). The public signup form
+    # writes into a Resend segment, because the site (Vercel) cannot reach the
+    # worker; SyncNewsletterAudienceJob pulls the segment into
+    # newsletter_subscribers every 15 min. resend_audience_id is that segment's
+    # id (Resend renamed audiences to segments; the id is the same value).
+    # Empty on OSS: a baked-in id would point a fresh install's sync at
+    # another tenant's segment. The operator overlay restores its own.
+    'resend_audience_id': '',
+    # Page cap for the segment pull, 100 contacts per page. Hitting it is
+    # reported (never silently truncated): raise it when the list outgrows it.
+    'newsletter_audience_sync_max_pages': '50',
+    # Daily end-to-end signup canary (ProbeNewsletterSignupJob). Empty = off.
+    # Point it at the site's signup endpoint (e.g.
+    # https://<site>/api/newsletter/subscribe) to prove every day that a
+    # signup reaches the segment the worker syncs. Each run sends one welcome
+    # email to the canary address below, which is why it is opt-in. Two silent
+    # outages of this path (a send-only key; a funnel host that stopped
+    # resolving) are what it exists to catch.
+    'newsletter_signup_canary_url': '',
+    # One of Resend's own test inboxes: accepts mail, never a real reader, no
+    # domain-reputation cost. The sync and the delivery poll both skip it.
+    'newsletter_signup_canary_email': 'delivered+signup-canary@resend.dev',
+    # POSTs per run before the canary counts the endpoint as broken, and the
+    # wait between them. One retry absorbs a cold start or a provider blip.
+    'newsletter_signup_canary_attempts': '2',
+    'newsletter_signup_canary_retry_seconds': '30',
+    # Site error relay (infrastructure/cloudflare/sentry-relay). The public
+    # site's Sentry SDK tunnels error envelopes to that Worker, which queues
+    # them in D1; DrainSentryRelayJob pulls the queue into the local GlitchTip
+    # (glitchtip_base_url). Empty by default: a fresh install has no Worker
+    # deployed, and the job is a no-op until this is set. The bearer lives in
+    # the secret sentry_relay_secret, set alongside it:
+    #   poindexter settings set sentry_relay_secret '<same value as the Worker>' --secret --allow-new
+    'sentry_relay_url': '',
+    # Envelopes per /pending page (the Worker caps a page at 50) and pages
+    # per tick, so one tick forwards at most batch_size x max_batches.
+    'sentry_relay_drain_batch_size': '25',
+    'sentry_relay_drain_max_batches': '20',
     'smtp_host': '',
     'smtp_port': '587',
     'smtp_use_tls': 'true',
 
     # ----- Storage (provider-agnostic S3-compatible: R2 / S3 / B2 / MinIO) -----
+    # Where uploads go: ``local`` writes them to ``storage_local_dir`` and the
+    # worker serves that folder, with a viewer, at ``{api_url}/site/``; ``s3``
+    # sends them to the bucket configured below. ``local`` is the fresh-install
+    # default so the first published post is readable without an account.
+    # Installs that already had an object store configured were pinned to
+    # ``s3`` by migration 20260928_174425, and code reads a missing row as
+    # ``s3``. See docs/architecture/local-storage-provider.md.
+    'storage_provider': 'local',
+    # Folder the ``local`` provider stores objects in. ``~`` expands per
+    # process; inside the worker containers this is the shared
+    # ``poindexter-site`` volume (docker-compose.consumer.yml).
+    'storage_local_dir': '~/.poindexter/site',
     # Public base URL for the object store; consumers append the object
     # key. Replaces the deprecated ``r2_public_url`` (storage_* cutover,
-    # Glad-Labs/poindexter#731).
+    # Glad-Labs/poindexter#731). With storage_provider=local, empty means
+    # "the site URL" (the folder is the site).
     'storage_public_url': '',
     # S3-compatible bucket for media objects. Empty on OSS (operators configure
     # their own bucket); the operator overlay restores Glad Labs' bucket.
@@ -3892,10 +3975,42 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
         '["[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}", "<UUID>"], '
         '["\\\\d+\\\\.\\\\d+s\\\\b", "<DURATION>s"], ["\\\\d{4}-\\\\d{2}-\\\\d{2}T\\\\d{2}:\\\\d{2}:\\\\d{2}(?:\\\\.\\\\d+)?(?:Z|[+-]\\\\d{2}:\\\\d{2})?", "<TS>"]]'
     ),
+    # CSV of sentry-sdk integration identifiers enabled on top of the fixed
+    # core list in SentryIntegration.initialize. The SDK's own auto-enabling is
+    # off: its LangChain and LangGraph integrations import torch, which cost
+    # every Prefect flow run 6 s and +520 MB (2026-09-28). Empty = core only.
+    # 'asyncpg' adds SQL breadcrumbs while chasing a DB fault; the costs of
+    # each candidate are in docs/operations/glitchtip-triage.md. Read at init:
+    # the worker needs a restart, flow runs pick it up on their next run.
+    'sentry_extra_integrations': '',
+    # Ship stack-frame local variables with GlitchTip exceptions. Off: locals
+    # carried the Postgres DSN password, the R2 secret key, API keys, relay
+    # secrets and the chat webhook/bot tokens into GlitchTip (2026-09-28), and
+    # no pattern list knows every secret shape a local can hold. Turn on only
+    # while chasing a bug that needs them; secret-named locals are filtered
+    # whole and the credential patterns run over the rest. Read at init by the
+    # worker, each flow run, the brain and the MCP HTTP server.
+    'sentry_include_local_variables': 'false',
+    # JSON array of extra [regex, replacement] pairs for the credential
+    # scrubber (poindexter/brain/sentry_scrub.py) that runs on every Sentry
+    # breadcrumb, event and transaction. ADDED to its built-in patterns (bot
+    # and webhook URL tokens, secret query values, DSN passwords, bearer
+    # tokens, JWTs, GitHub and sk- keys), never instead of them. Invalid JSON
+    # or regex logs an error and adds nothing. The worker reads it live; the
+    # brain and the MCP HTTP server read it at init.
+    'sentry_secret_scrub_patterns': '[]',
     # GlitchTip org slug the brain triage probe queries — operators set it to
     # the org they created in the GlitchTip first-login setup. Lockstep with
     # the baseline seed; the operator overlay restores the operator's own slug.
     'glitchtip_triage_org_slug': 'poindexter',
+    # Per-project page thresholds for the brain triage probe, as a JSON object
+    # {"<GlitchTip project slug>": <count>}. A project not listed pages at
+    # glitchtip_triage_alert_threshold_count. The worker's own project throws
+    # hundreds of repeats of known transients, so its threshold is high; a
+    # public site's project sees little traffic, and one real error there
+    # (a signup that could not be stored) is worth a page, so an operator
+    # sets it to 1: {"public-site": 1}.
+    'glitchtip_triage_alert_threshold_overrides': '{}',
     'template_runner_progress_streaming': 'true',
     # Defaulted true 2026-05-17 (Glad-Labs/poindexter#412) — the
     # AsyncPostgresSaver wiring has been live on prod since 2026-05-13
@@ -3977,15 +4092,27 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     # DOWN probe result is alerted but NOT counted toward auto-restart — the
     # brain's first cycle after a container recreate can fail on its own DNS.
     'brain_boot_grace_seconds': '120',
-    # Subprocess timeout (seconds) for every brain `docker restart` that goes
-    # through poindexter/brain/docker_utils.restart_container: the monitor's
-    # restart_service heal, the firefighter + console restarts, and the
-    # health_probes self-heal. `docker restart` waits out the container's
-    # stop_grace_period (the worker's is 75 s) before it kills and starts it;
-    # a hardcoded 30 s under that paged a misleading "Restart failed" while
-    # dockerd completed the restart anyway. (2026-08-15; all three paths
-    # share it since 2026-09-28)
+    # Subprocess timeout (seconds) for every brain `docker restart`, all of
+    # which go through poindexter/brain/docker_utils.restart_container: the
+    # monitor's restart_service heal, the firefighter + console restarts, the
+    # health_probes self-heal, and the probes that restart what they watch
+    # (migration drift, backup/offsite/auto-embed/postiz watches, port
+    # forward, the two RAM recycles). `docker restart` waits out the
+    # container's stop_grace_period (the worker's is 75 s) before it kills and
+    # starts it; a hardcoded 30 s under that paged a misleading "Restart
+    # failed" while dockerd completed the restart anyway. (2026-08-15; every
+    # brain restart path shares it since 2026-09-28)
     'brain_docker_restart_timeout_seconds': '90',
+    # Minimum uptime (seconds) before the brain will restart a container: a
+    # container docker reports as running for less than this comes back
+    # RESTART_RECENTLY_STARTED from docker_utils.restart_container and is not
+    # restarted. Several brain paths can restart the same container (usually
+    # the worker) in one 5-minute cycle, and deploy-sync and compose restart it
+    # too; the worker takes 40-90 s to come back, so a second restart kills it
+    # mid-startup. Docker's own State.StartedAt is the clock, so it counts every
+    # restart whoever made it. Console restarts an operator asked for bypass it.
+    # 0 turns it off. Keep it under the 300 s brain cycle. (2026-09-28)
+    'brain_docker_restart_min_uptime_seconds': '120',
 
     # ----- Migration-drift in-flight guard (poindexter/brain/migration_drift_probe.py, #228) -----
     # When true, the migration-drift auto-recover path defers the worker
@@ -4122,6 +4249,24 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     'findings.deploy_sync_failing.fallback': 'discord',
     'findings.deploy_sync_failing.cooldown_minutes': '120',
     'findings.deploy_sync_failing.min_severity': 'warning',
+    # deploy_sync_driver_fallback: the deploy path still moves, but on the
+    # last-known-good copy of the driver, because the merged copy cannot sync
+    # on this host (scripts/linux/deploy-sync-launcher.sh, stack#4172). It
+    # repeats every pass until a fix merges, so it informs rather than pages.
+    'findings.deploy_sync_driver_fallback.delivery': 'discord',
+    'findings.deploy_sync_driver_fallback.fallback': 'discord',
+    'findings.deploy_sync_driver_fallback.cooldown_minutes': '120',
+    'findings.deploy_sync_driver_fallback.min_severity': 'warning',
+    # migration_drift_resync_failed: the migration-drift self-heal could not
+    # reset the deploy checkout, so it restarts the worker without the reset
+    # (poindexter/brain/migration_drift_probe.py). The restart still runs,
+    # and the cause is usually persistent (it was git's ownership check for
+    # six weeks, 12 attempts, logged only at INFO), so it informs once a day
+    # rather than pages.
+    'findings.migration_drift_resync_failed.delivery': 'discord',
+    'findings.migration_drift_resync_failed.fallback': 'discord',
+    'findings.migration_drift_resync_failed.cooldown_minutes': '1440',
+    'findings.migration_drift_resync_failed.min_severity': 'warning',
     # resend_delivery_poll_failed: the newsletter still SENDS when this
     # fires — only the receipt feed is down, so it informs rather than
     # pages. Its predecessor (the unreachable webhook) failed silently for
@@ -4150,6 +4295,43 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     'findings.unsubscribe_relay_poll_failed.fallback': 'discord',
     'findings.unsubscribe_relay_poll_failed.cooldown_minutes': '180',
     'findings.unsubscribe_relay_poll_failed.min_severity': 'warning',
+    # newsletter_audience_sync_failed: signups are still captured in the
+    # Resend segment, but they are not reaching newsletter_subscribers, so
+    # new readers are not mailed until it clears. Informs, does not page.
+    'findings.newsletter_audience_sync_failed.delivery': 'discord',
+    'findings.newsletter_audience_sync_failed.fallback': 'discord',
+    'findings.newsletter_audience_sync_failed.cooldown_minutes': '180',
+    'findings.newsletter_audience_sync_failed.min_severity': 'warning',
+    # newsletter_signup_capture_broken: the daily canary could not sign up
+    # through the public form, so every real signup is failing too. Discord
+    # rather than Telegram (nothing breaks further overnight), cooled to the
+    # canary's own daily cadence. This path failed silently twice before the
+    # canary existed; a declared policy keeps it from failing silently again.
+    'findings.newsletter_signup_capture_broken.delivery': 'discord',
+    'findings.newsletter_signup_capture_broken.fallback': 'discord',
+    'findings.newsletter_signup_capture_broken.cooldown_minutes': '1440',
+    'findings.newsletter_signup_capture_broken.min_severity': 'warning',
+    # sentry_relay_drain_failed: the relay or GlitchTip is unreachable, or the
+    # bearer is missing. Site errors are not lost yet (they wait in D1 for the
+    # Worker's RETENTION_DAYS), but nobody is seeing them.
+    'findings.sentry_relay_drain_failed.delivery': 'discord',
+    'findings.sentry_relay_drain_failed.fallback': 'discord',
+    'findings.sentry_relay_drain_failed.cooldown_minutes': '180',
+    'findings.sentry_relay_drain_failed.min_severity': 'warning',
+    # sentry_relay_envelope_rejected: GlitchTip refused envelopes outright
+    # (wrong key or project), so they were dropped. Usually a DSN that stopped
+    # matching the site's build, which means every later error is dropped too.
+    'findings.sentry_relay_envelope_rejected.delivery': 'discord',
+    'findings.sentry_relay_envelope_rejected.fallback': 'discord',
+    'findings.sentry_relay_envelope_rejected.cooldown_minutes': '360',
+    'findings.sentry_relay_envelope_rejected.min_severity': 'warning',
+    # sentry_relay_envelopes_expired: the Worker pruned envelopes that waited
+    # past its retention window, so the drain was down for days. The errors
+    # are gone; this says how many.
+    'findings.sentry_relay_envelopes_expired.delivery': 'discord',
+    'findings.sentry_relay_envelopes_expired.fallback': 'discord',
+    'findings.sentry_relay_envelopes_expired.cooldown_minutes': '1440',
+    'findings.sentry_relay_envelopes_expired.min_severity': 'warning',
     # retention_backlog: advisory. A policy that runs clean but does not drain
     # is a slow leak, not an outage — Discord, not a page.
     'findings.retention_backlog.delivery': 'discord',
@@ -4488,10 +4670,6 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     'findings.uncategorized_post_autofixed.delivery': 'log_only',
     'findings.broken_external_link_autofixed.delivery': 'log_only',
     'findings.broken_internal_link_autofixed.delivery': 'log_only',
-    'findings.cloud_sync_returned_false.delivery': 'discord',
-    'findings.cloud_sync_returned_false.fallback': 'log_only',
-    'findings.cloud_sync_returned_false.cooldown_minutes': '360',
-    'findings.cloud_sync_returned_false.min_severity': 'warn',
     # SEO Harvest Loop (#763) — routine operator notifications, NOT pages.
     # enqueue_seo_refreshes emits seo_refresh_queued when N refresh tasks are
     # parked at seo_refresh_gate awaiting per-post sign-off; measure_seo_refresh
@@ -4903,6 +5081,15 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
         ' {"name": "page_views", "table": "page_views", "column": "created_at",'
         ' "threshold_minutes": 2880}]'
     ),
+    # When the feed list itself cannot be used as written (not JSON, not a
+    # list, an entry the probe has to ignore, or a feed Postgres rejects), the
+    # probe pages once per episode. Only '' (the built-in feeds) and '[]' (no
+    # feed) are quiet. The probe runs on every brain cycle, so an UNCHANGED
+    # problem is recorded again (log line, audit row, reminder check) only this
+    # often; a new or changed one is recorded at once.
+    'data_freshness_config_recheck_minutes': '60',
+    # ...and the reminder interval while the list stays unusable. 0 = never.
+    'data_freshness_config_failure_repage_hours': '24',
 
     # ----- Scheduled-CI dead-man's switch (2026-08-28) -----
     # poindexter/brain/scheduled_workflow_watch.py. A required check that goes red blocks
@@ -5223,6 +5410,36 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     # late-by-a-whole-cycle is the surprising failure.
     'tap_interval_grace_seconds': '300',
 
+    # Where the memory tap (services/taps/memory.py) reads its three sources.
+    # Each is an app-level fallback for the same-named key in the tap's own
+    # `plugin.tap.memory` config, which wins when both are set; either surface
+    # accepts `__skip__` to turn that source off. The tap reads them through a
+    # non-literal key, which scripts/ci/settings_phantom_read_lint.py cannot
+    # see, so nothing but these seeds keeps them listed for an operator to
+    # find; tests/unit/services/test_settings_defaults.py derives the key set
+    # from the tap's own source so a fourth directory cannot ship unseeded.
+    #
+    # The Claude Code projects tree. Empty means `~/.claude/projects` under the
+    # running user's home, which is also what every reader falls back to, so
+    # the empty default changes nothing. Set it when the tree is mounted
+    # somewhere else (a container, another user's home). The Claude Code
+    # sessions tap reads it too, so one setting keeps the two taps on the same
+    # scopes. Unseeded until 2026-09-28, excused by an ALLOWLIST entry in the
+    # phantom-read lint that took it for an operator-only override.
+    'claude_projects_dir': '',
+    # OpenClaw's workspace memory. Empty means `~/.openclaw/workspace/memory`,
+    # OpenClaw's own location, so an install that has OpenClaw is picked up
+    # and one that lacks it is left alone. OpenClaw is an optional integration
+    # (its SQLite tap is still a registered sample), not a dependency: nothing
+    # here needs it to be installed or running.
+    'openclaw_memory_dir': '',
+    # A directory of shared markdown notes to ingest as the `shared-context`
+    # origin. Empty means the source is OFF. It used to default to one
+    # operator's own checkout folder under the home directory, a path no other
+    # install has, so any machine that did have it ingested that folder into
+    # the RAG corpus unasked.
+    'shared_context_dir': '',
+
     # ----- Misc -----
     'pexels_api_base': 'https://api.pexels.com/v1',
 
@@ -5245,6 +5462,22 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     # transient single-shot misses (fast restart, momentary load) while still
     # catching genuine sustained outages (#1301).
     'mcp_http_probe_min_consecutive_failures': '3',
+
+    # ----- Operator URL probe: tailnet names (poindexter/brain/operator_url_probe.py) -----
+    # The operator's own links (preview_base_url, a MagicDNS
+    # operator_service_host) use tailnet names that only the tailnet's
+    # resolver answers. The brain container resolves with public DNS
+    # (1.1.1.1 / 8.8.8.8), where a *.ts.net name lands on the Tailscale Funnel
+    # ingress, so such a link always failed the probe. Muting it in
+    # operator_url_probe_skip_keys was the only way to stop the pages, and a
+    # mute is blind: the one on preview_base_url hid a dead link for about ten
+    # weeks (found 2026-09-28). A host ending in one of these
+    # CSV suffixes is resolved through this resolver (Tailscale's quad-100,
+    # reachable from containers on a Linux host running tailscaled) and probed
+    # at the address the operator's device reaches. Empty resolver = off, and
+    # every host resolves publicly as before.
+    'operator_url_probe_tailnet_resolver': '100.100.100.100',
+    'operator_url_probe_tailnet_suffixes': '.ts.net',
 
     # ----- Deploy health gate (scripts/linux/deploy_health_gate.py, 2026-09-13) -----
     # After the deploy sync rebuilds an image it waits for the recreated
@@ -5714,8 +5947,6 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     'image_search_query_temperature': '0.4',
     'image_search_query_timeout_seconds': '20',
     'image_ollama_client_timeout_seconds': '30',
-    # GPU-registry label for the image-gen slot (NOT an LLM model name).
-    'image_generation_model': 'image_gen',
     # Writer length window + retry budget (ai_content_generator.py).
     'content_gen_min_word_ratio': '0.9',
     'content_gen_max_word_ratio': '1.1',
@@ -6315,6 +6546,7 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'brain_restart_consecutive_failures': {'owner': 'brain_daemon', 'value_type': 'integer'},
     'brain_boot_grace_seconds': {'owner': 'brain_daemon', 'value_type': 'integer'},
     'brain_docker_restart_timeout_seconds': {'owner': 'brain_daemon', 'value_type': 'integer'},
+    'brain_docker_restart_min_uptime_seconds': {'owner': 'brain_daemon', 'value_type': 'integer'},
 
     # ----- Deprecated keys — emit warning on read (add new ones here) -----
     # nvidia_exporter_url went dead when PR #1827 moved gpu_scheduler onto
@@ -6418,6 +6650,11 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'retention_backlog_row_threshold': {'owner': 'probe_retention_backlog', 'value_type': 'integer'},
     'retention_backlog_blind_after_hours': {'owner': 'probe_retention_backlog', 'value_type': 'integer'},
     'retention_backlog_sample_window_minutes': {'owner': 'probe_retention_backlog', 'value_type': 'integer'},
+    # The operator's preview link base (services/preview_links.py). Seeded
+    # empty by the baseline: unset derives http://{operator_service_host}:8002.
+    'preview_base_url': {'owner': 'preview_links', 'value_type': 'url'},
+    'operator_url_probe_tailnet_resolver': {'owner': 'operator_url_probe', 'value_type': 'string'},
+    'operator_url_probe_tailnet_suffixes': {'owner': 'operator_url_probe', 'value_type': 'csv'},
     'clock_skew_reference_url': {'owner': 'clock_skew_probe', 'value_type': 'url'},
     'clock_skew_renotify_minutes': {'owner': 'clock_skew_probe', 'value_type': 'integer'},
     'clock_skew_sample_retention_days': {'owner': 'clock_skew_probe', 'value_type': 'integer'},
@@ -6469,6 +6706,8 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'data_fabric_pyroscope_url': {'owner': 'pyroscope', 'value_type': 'url'},
     'data_fabric_tempo_url': {'owner': 'tempo', 'value_type': 'url'},
     'data_freshness_feeds': {'owner': 'data_freshness_probe', 'value_type': 'json'},
+    'data_freshness_config_recheck_minutes': {'owner': 'data_freshness_probe', 'value_type': 'integer'},
+    'data_freshness_config_failure_repage_hours': {'owner': 'data_freshness_probe', 'value_type': 'integer'},
     'data_freshness_probe_enabled': {'owner': 'data_freshness_probe', 'value_type': 'boolean'},
     'default_ollama_model': {'value_type': 'model'},
     'development_mode': {'value_type': 'boolean'},
@@ -6555,10 +6794,6 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'findings.broken_link.delivery': {'value_type': 'string'},
     'findings.broken_link.fallback': {'value_type': 'string'},
     'findings.broken_link.min_severity': {'value_type': 'string'},
-    'findings.cloud_sync_returned_false.cooldown_minutes': {'value_type': 'integer'},
-    'findings.cloud_sync_returned_false.delivery': {'value_type': 'string'},
-    'findings.cloud_sync_returned_false.fallback': {'value_type': 'string'},
-    'findings.cloud_sync_returned_false.min_severity': {'value_type': 'string'},
     'findings.db_clock_skew.cooldown_minutes': {'value_type': 'integer'},
     'findings.db_clock_skew.delivery': {'value_type': 'string'},
     'findings.db_clock_skew.fallback': {'value_type': 'string'},
@@ -6716,6 +6951,10 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'flux_schnell_server_url': {'owner': 'flux_schnell'},
     'gate_resume_timeout_seconds': {'owner': 'gate_resume', 'value_type': 'integer'},
     'glitchtip_triage_org_slug': {'owner': 'glitchtip_triage_probe', 'value_type': 'string'},
+    'glitchtip_triage_alert_threshold_overrides': {'owner': 'glitchtip_triage_probe', 'value_type': 'json'},
+    'sentry_relay_url': {'owner': 'sentry_relay', 'value_type': 'url'},
+    'sentry_relay_drain_batch_size': {'owner': 'sentry_relay', 'value_type': 'integer'},
+    'sentry_relay_drain_max_batches': {'owner': 'sentry_relay', 'value_type': 'integer'},
     'google_sitemap_ping_url': {'owner': 'publish_service', 'value_type': 'url'},
     'gpu0_headroom_gb': {'owner': 'gpu_scheduler', 'value_type': 'integer'},
     'ollama_gpu_indexes': {'owner': 'gpu_scheduler', 'value_type': 'string'},
@@ -6751,7 +6990,7 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'image_gen_render_attempts': {'value_type': 'integer'},
     'image_gen_retry_backoff_seconds': {'value_type': 'integer'},
     'image_gen_server_url': {'value_type': 'url'},
-    'image_model': {'value_type': 'model'},
+    'image_generation_model': {'value_type': 'model'},
     'image_negative_prompt': {'value_type': 'string'},
     'media_human_subjects': {'owner': 'media_policy', 'value_type': 'string'},
     'media_style_policy': {'owner': 'media_policy', 'value_type': 'string'},
@@ -6924,6 +7163,14 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'newsletter_enabled': {'value_type': 'boolean'},
     'newsletter_from_name': {'owner': 'newsletter_service'},
     'newsletter_provider': {'owner': 'newsletter_service', 'value_type': 'string'},
+    'resend_audience_id': {'owner': 'newsletter_audience', 'value_type': 'string'},
+    'newsletter_audience_sync_max_pages': {'owner': 'newsletter_audience', 'value_type': 'integer'},
+    # probe_* owner: the operator-URL probe treats this URL as the canary's
+    # TARGET, not an operator surface — a POST-only route would 405 its HEAD.
+    'newsletter_signup_canary_url': {'owner': 'probe_newsletter_signup', 'value_type': 'url'},
+    'newsletter_signup_canary_email': {'owner': 'probe_newsletter_signup', 'value_type': 'string'},
+    'newsletter_signup_canary_attempts': {'owner': 'probe_newsletter_signup', 'value_type': 'integer'},
+    'newsletter_signup_canary_retry_seconds': {'owner': 'probe_newsletter_signup', 'value_type': 'integer'},
     'niche_batch_expires_days': {'owner': 'topic_batch_service', 'value_type': 'integer'},
     'topic_source_rank_weights': {'owner': 'topic_batch_service', 'value_type': 'csv'},
     'topic_demand_wiki_enabled': {'owner': 'entity_demand', 'value_type': 'boolean'},
@@ -7197,7 +7444,10 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'self_consistency_threshold': {'owner': 'self_consistency_rail', 'value_type': 'float'},
     'sentry_drop_exception_types': {'owner': 'sentry_integration', 'value_type': 'string'},
     'sentry_enabled': {'owner': 'sentry_integration', 'value_type': 'boolean'},
+    'sentry_extra_integrations': {'owner': 'sentry_integration', 'value_type': 'csv'},
     'sentry_fingerprint_scrub_patterns': {'owner': 'sentry_integration', 'value_type': 'string'},
+    'sentry_include_local_variables': {'owner': 'sentry_integration', 'value_type': 'boolean'},
+    'sentry_secret_scrub_patterns': {'owner': 'sentry_integration', 'value_type': 'json'},
     'seo.harvest.analyzer_enabled': {'owner': 'run_seo_opportunity_analyzer', 'value_type': 'boolean'},
     'seo.low_ctr.max_ctr': {'owner': 'run_seo_opportunity_analyzer', 'value_type': 'float'},
     'seo.low_ctr.min_impressions': {'owner': 'run_seo_opportunity_analyzer', 'value_type': 'integer'},
@@ -7253,12 +7503,17 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'storage_image_custom_domain': {'owner': 'r2_upload_service'},
     'storage_image_max_height': {'owner': 'r2_upload_service', 'value_type': 'integer'},
     'storage_image_max_width': {'owner': 'r2_upload_service', 'value_type': 'integer'},
+    'storage_provider': {'owner': 'local_site', 'value_type': 'string'},
+    'storage_local_dir': {'owner': 'local_site', 'value_type': 'string'},
     'tap_chunk_max_chars': {'owner': 'runner', 'value_type': 'integer'},
     'tap_dedup_batch_size': {'owner': 'runner', 'value_type': 'integer'},
     'tap_handler_timeout_seconds': {'owner': 'tap_runner', 'value_type': 'integer'},
     'tap_run_timeout_seconds': {'owner': 'runner', 'value_type': 'integer'},
     'tap_interval_enforcement_enabled': {'owner': 'runner', 'value_type': 'boolean'},
     'tap_interval_grace_seconds': {'owner': 'runner', 'value_type': 'integer'},
+    'claude_projects_dir': {'owner': 'memory_tap', 'value_type': 'string'},
+    'openclaw_memory_dir': {'owner': 'memory_tap', 'value_type': 'string'},
+    'shared_context_dir': {'owner': 'memory_tap', 'value_type': 'string'},
     'tap_zero_yield_finding_enabled': {'owner': 'runner', 'value_type': 'boolean'},
     'tap_failure_finding_enabled': {'owner': 'tap_runner', 'value_type': 'boolean'},
     'tap_failure_alert_after_consecutive': {
@@ -7372,7 +7627,6 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'image_search_query_temperature': {'owner': 'image_service', 'value_type': 'float'},
     'image_search_query_timeout_seconds': {'owner': 'image_service', 'value_type': 'integer'},
     'image_ollama_client_timeout_seconds': {'owner': 'image_service', 'value_type': 'integer'},
-    'image_generation_model': {'owner': 'image_service', 'value_type': 'string'},
     'content_gen_min_word_ratio': {'owner': 'ai_content_generator', 'value_type': 'float'},
     'content_gen_max_word_ratio': {'owner': 'ai_content_generator', 'value_type': 'float'},
     'content_gen_max_refinement_attempts': {'owner': 'ai_content_generator', 'value_type': 'integer'},
@@ -7398,6 +7652,8 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'qa_preview_pass_threshold': {'owner': 'multi_model_qa', 'value_type': 'integer'},
     'qa_preview_viewport_width': {'owner': 'multi_model_qa', 'value_type': 'integer'},
     'qa_preview_viewport_height': {'owner': 'multi_model_qa', 'value_type': 'integer'},
+    'qa_preview_max_tiles': {'owner': 'multi_model_qa', 'value_type': 'integer'},
+    'qa_preview_min_scale': {'owner': 'multi_model_qa', 'value_type': 'float'},
     'qa_vision_max_images': {'owner': 'multi_model_qa', 'value_type': 'integer'},
     'qa_web_factcheck_enabled': {'owner': 'multi_model_qa', 'value_type': 'boolean'},
     'research_min_snippet_length': {'owner': 'research_quality_service', 'value_type': 'integer'},
@@ -7569,6 +7825,34 @@ _OPERATOR_OVERLAY_DESC = (
 NICHE_OVERRIDE_COLUMNS: tuple[str, ...] = ("slug", "name", "writer_prompt_override")
 
 
+def _brain_seed_values() -> dict[str, str]:
+    """key -> value that the brain daemon's free-tier seed writes into app_settings.
+
+    Read through ``seed_loader.load_seed_file``, the same reader the brain uses,
+    so the overlay sees exactly the file the brain seeded from.
+
+    On failure this logs a WARNING and returns ``{}``. The overlay then
+    guards on the OSS default alone, so it still applies every override except
+    where a row holds a brain placeholder. That is the pre-2026-09-28
+    behaviour, and it beats raising, which would skip every override. The
+    seed ships inside the package beside ``seed_loader``, so a failure here
+    means a packaging regression.
+    """
+    try:
+        from poindexter.brain.seed_loader import load_seed_file
+
+        rows = load_seed_file()
+    except Exception as exc:  # noqa: BLE001 -- logged at WARNING; see docstring
+        logger.warning(
+            "operator overlay: could not read the brain seed (%s: %s) -- a row "
+            "still holding a brain free-tier placeholder will not be restored",
+            type(exc).__name__,
+            exc,
+        )
+        return {}
+    return {row["key"]: str(row["value"]) for row in rows}
+
+
 async def apply_operator_overrides(pool: Any) -> int:
     """Re-apply Glad Labs operator overrides over the public OSS defaults.
 
@@ -7581,10 +7865,17 @@ async def apply_operator_overrides(pool: Any) -> int:
     operator's branded niches (``OPERATOR_NICHE_OVERRIDES``), whose public seeds
     ship generic slug/name/prompt text.
 
-    A row is overwritten ONLY while it still holds the OSS public default —
+    A row is overwritten ONLY while it still holds a value a seeder wrote —
     i.e. a freshly-seeded or post-reset row — never a value tuned at runtime.
-    For settings the guard is ``app_settings.value = DEFAULTS[key]`` (so a key
-    absent from ``DEFAULTS`` is skipped rather than clobbered); for niches it is
+    For settings the guard is ``app_settings.value = ANY(<seeded values>)``:
+    ``DEFAULTS[key]`` (which ``0000_baseline.seeds.sql`` must match), plus the
+    brain daemon's free-tier seed value when it differs. The brain value is
+    needed because the brain boots before the worker. On an empty DB it is
+    the first writer. After ``poindexter setup`` it still refills any empty
+    value (``seed_loader``'s refill-empty rule). Either way a key like
+    ``site_name`` holds the brain's runnable placeholder, not the empty OSS
+    default, by the time this runs. A key absent from ``DEFAULTS`` is skipped
+    rather than clobbered. For niches the guard is
     ``writer_prompt_override = <the baseline-seeded prompt>`` (pinned to the
     seeds by ``test_operator_overlay.test_niche_override_expect_matches_baseline_seed``).
     So an operator reset reliably restores the operator's values, while live
@@ -7607,12 +7898,17 @@ async def apply_operator_overrides(pool: Any) -> int:
     except ImportError:  # overlay predates niche overrides
         OPERATOR_NICHE_OVERRIDES = ()
     overrides = {**OPERATOR_MODEL_PINS, **OPERATOR_SETTING_OVERRIDES}
+    brain_seed = _brain_seed_values()
     applied = 0
     async with pool.acquire() as conn:
         for key, operator_value in overrides.items():
             oss_default = DEFAULTS.get(key)
             if oss_default is None:
                 continue
+            seeded_values = [oss_default]
+            brain_value = brain_seed.get(key)
+            if brain_value is not None and brain_value != oss_default:
+                seeded_values.append(brain_value)
             applied_key = await conn.fetchval(
                 """
                 INSERT INTO app_settings
@@ -7620,13 +7916,13 @@ async def apply_operator_overrides(pool: Any) -> int:
                 VALUES ($1, $2, $5, $3, FALSE, TRUE, NOW())
                 ON CONFLICT (key) DO UPDATE
                     SET value = EXCLUDED.value, updated_at = NOW()
-                    WHERE app_settings.value = $4
+                    WHERE app_settings.value = ANY($4::text[])
                 RETURNING key
                 """,
                 key,
                 operator_value,
                 _OPERATOR_OVERLAY_DESC,
-                oss_default,
+                seeded_values,
                 resolve_category(key),
             )
             if applied_key is not None:

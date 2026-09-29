@@ -1,5 +1,5 @@
 [tool.poetry]
-# Standalone package for the Poindexter brain daemon.
+# Standalone dependency set for the Poindexter brain daemon's image.
 #
 # Why a separate pyproject.toml from src/cofounder_agent?
 # -------------------------------------------------------
@@ -7,18 +7,21 @@
 # agent) so that a broken worker venv or pyproject can never take the
 # watchdog down with it. The same reasoning applies to dependency management.
 #
-# Operationally, the docker-compose build context for `brain-daemon` is
-# `./brain` (not the repo root), so the brain Dockerfile cannot reach
-# `src/cofounder_agent/pyproject.toml` without widening the build context.
-# Widening the context would defeat the isolation principle and force the
-# brain image to receive the entire worker source tree on every rebuild.
+# Operationally, the `brain-daemon` image builds from the `src/cofounder_agent`
+# context (docker-compose.local.yml, docker-compose.consumer.yml and
+# .github/workflows/docker-build.yml), because the brain is the
+# `poindexter.brain` package and its Dockerfile copies `poindexter/__init__.py`
+# beside `poindexter/brain/`. That context holds the whole worker tree, so the
+# isolation lives in the Dockerfile, not the context: it installs from this
+# pyproject + lockfile, never the worker's, and copies only
+# `poindexter/__init__.py` and `poindexter/brain/` into the image.
 #
 # A small, self-contained pyproject + lockfile keeps:
 #   - the dep set lockable + auditable (closes Glad-Labs/poindexter#173)
 #   - the brain image small (only what it actually imports)
 #   - the boundary explicit (brain != worker)
 name = "poindexter-brain"
-version = "0.149.1"
+version = "0.150.0"
 description = "Poindexter brain daemon — standalone monitor, self-healer, knowledge graph supervisor."
 authors = ["Glad Labs LLC <hello@gladlabs.io>"]
 readme = "README.md"
@@ -42,6 +45,14 @@ httpx = "^0.28"
 # docker-compose.local.yml. Without this the probe silently degrades
 # to "PyYAML missing — skipping" instead of actually checking drift.
 pyyaml = "^6.0"
+
+# DNS client — used by operator_url_probe.py to resolve tailnet (MagicDNS)
+# names through the tailnet's resolver (Tailscale's 100.100.100.100). The
+# container's public resolvers answer a *.ts.net name with the Funnel
+# ingress, so without this every MagicDNS operator link probes as dead.
+# Missing, the probe reports each tailnet URL as unresolvable (loud), and
+# every other URL is probed as before. Same major the worker locks.
+dnspython = "^2.8"
 
 [tool.poetry.group.tracing]
 # Optional OpenTelemetry stack for brain spans -> Tempo. brain/health_probes.py

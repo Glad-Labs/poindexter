@@ -20,13 +20,26 @@ Probe behavior every 5-min cycle:
    a. Always emit a ``probe.migration_drift_detected`` audit event.
    b. If ``migration_drift_auto_recover_enabled = true`` (an
       app_setting that defaults to ``"false"`` for safety in case of bad
-      migrations) — restart ``poindexter-worker`` via ``docker restart``
-      using the Docker socket the brain container already mounts at
-      ``/var/run/docker.sock`` (see docker-compose.local.yml). Then wait
-      up to 60s for the worker to report healthy via /api/health and
-      re-check drift. If it cleared, emit
-      ``probe.migration_drift_recovered`` and stop. If it didn't, escalate
-      via :func:`brain.operator_notifier.notify_operator`.
+      migrations) — when ``migration_drift_auto_sync_enabled`` is also
+      true, first reset the dedicated deploy checkout to origin/main
+      (:func:`_sync_deploy_checkout`; git runs as the checkout's owner, see
+      :func:`_run_git`, and a failure raises a
+      ``migration_drift_resync_failed`` finding). Then restart
+      ``poindexter-worker`` through the brain's shared
+      ``docker_utils.restart_container`` (inspect first, then
+      ``docker restart`` bounded by
+      ``app_settings.brain_docker_restart_timeout_seconds``, which must
+      outlast the worker's 75 s stop grace), using the Docker socket the
+      brain container already mounts at ``/var/run/docker.sock`` (see
+      docker-compose.local.yml). Then wait up to 60s for the worker to
+      report healthy via /api/health and re-check drift. If it cleared,
+      emit ``probe.migration_drift_recovered`` and stop. If it didn't,
+      retry with exponential backoff and page once via
+      :func:`brain.operator_notifier.notify_operator` only after
+      ``migration_drift_recover_max_attempts`` attempts. A worker missing
+      mid-recreate, or restarted moments ago, is not restarted and not
+      paged; see ``run_migration_drift_probe``. The runbook is
+      docs/operations/migration-drift-self-heal.md.
    c. If auto-recover is disabled — fire a single ``notify_operator()``
       so the operator knows there's drift, capped at one per cycle so a
       stuck restart-loop can't blast Telegram.
@@ -49,6 +62,7 @@ import urllib.error
 import urllib.request
 from typing import Any
 
+from poindexter.brain import docker_utils
 from poindexter.brain.docker_utils import localize_url
 from poindexter.brain.operator_notifier import notify_operator
 
@@ -75,6 +89,10 @@ AUTO_RECOVER_SETTING_KEY = "migration_drift_auto_recover_enabled"
 AUTO_SYNC_SETTING_KEY = "migration_drift_auto_sync_enabled"
 DEPLOY_CHECKOUT_PATH_SETTING_KEY = "migration_drift_deploy_checkout_path"
 RECOVER_MAX_ATTEMPTS_SETTING_KEY = "migration_drift_recover_max_attempts"
+
+# Finding kind for a resync that failed. Its delivery policy is the
+# ``findings.migration_drift_resync_failed.*`` block in settings_defaults.py.
+FINDING_KIND_RESYNC_FAILED = "migration_drift_resync_failed"
 
 # In-flight guard (Glad-Labs/poindexter#228). A worker restart mid-content-run
 # orphans a multi-minute ``canonical_blog`` task in status='in_progress' — the
@@ -537,12 +555,16 @@ async def _emit_audit_event(
     *,
     pending: int | None = None,
     extra: dict[str, Any] | None = None,
+    severity: str | None = None,
 ) -> None:
     """Write a row to ``audit_log`` for downstream observability.
 
     Mirrors the schema audit_log_bg uses (event_type, source, details,
     severity) so the brain's audit events show up alongside the
     pipeline's. Best-effort — never raises.
+
+    ``severity`` overrides the default, which is ``warning`` for a
+    ``*detected*`` event and ``info`` for everything else.
     """
     payload: dict[str, Any] = {"detail": detail}
     if pending is not None:
@@ -559,7 +581,7 @@ async def _emit_audit_event(
             event,
             "brain.migration_drift_probe",
             json.dumps(payload),
-            "warning" if "detected" in event else "info",
+            severity or ("warning" if "detected" in event else "info"),
         )
     except Exception as exc:
         # The audit_log table may not exist on a very fresh install, so this
@@ -577,46 +599,135 @@ async def _emit_audit_event(
         )
 
 
-# ---------------------------------------------------------------------------
-# Worker restart
-# ---------------------------------------------------------------------------
+async def _emit_resync_failed_finding(
+    pool,
+    *,
+    deploy_path: str,
+    error: str,
+    pending: int,
+    attempt: int,
+    max_attempts: int,
+) -> None:
+    """Write a ``finding`` row for a deploy-checkout resync that failed.
 
+    The ``probe.migration_drift_sync_failed`` audit row alone reaches no one:
+    every resync from 2026-08-15 to 2026-09-28 failed on git's ownership check,
+    12 attempts, and the only records were that row and an INFO log line.
+    A finding goes through ``findings_alert_router`` under the
+    ``findings.migration_drift_resync_failed.*`` policy (Discord, one a day).
 
-def _restart_worker_container() -> tuple[bool, str]:
-    """Run ``docker restart poindexter-worker``. Returns (ok, message).
-
-    The brain container has /var/run/docker.sock bind-mounted (see
-    docker-compose.local.yml) and the docker CLI installed in its image
-    (see brain/Dockerfile). Never raises — caller handles the bool.
+    The shape matches ``utils/findings.py::emit_finding``, which the brain
+    cannot import: ``details={kind,title,body,dedup_key,extra}`` with the
+    severity on the row. Best-effort — never raises.
     """
+    details = {
+        "kind": FINDING_KIND_RESYNC_FAILED,
+        "title": f"Migration-drift resync of {deploy_path} failed",
+        "body": (
+            f"The migration-drift self-heal could not reset the deploy "
+            f"checkout at {deploy_path} to {_DEPLOY_SYNC_REF}, so recovery "
+            f"attempt {attempt}/{max_attempts} ({pending} migration(s) "
+            f"pending) restarts {WORKER_CONTAINER} without it. A restart "
+            f"alone clears drift only when the host deploy-sync has already "
+            f"moved the checkout. Drift from a stale or polluted checkout "
+            f"stays until the resync works. Error: {error}"
+        ),
+        "dedup_key": f"{FINDING_KIND_RESYNC_FAILED}:{deploy_path}",
+        "extra": {
+            "deploy_path": deploy_path,
+            "error": error,
+            "pending": pending,
+            "attempt": attempt,
+            "max_attempts": max_attempts,
+        },
+    }
     try:
-        kwargs: dict[str, Any] = {
-            "capture_output": True,
-            "text": True,
-            "timeout": 30,
-        }
-        if os.name == "nt":
-            kwargs["creationflags"] = 0x08000000  # CREATE_NO_WINDOW
-        result = subprocess.run(
-            ["docker", "restart", WORKER_CONTAINER],
-            **kwargs,
+        await pool.execute(
+            "INSERT INTO audit_log (event_type, source, details, severity) "
+            "VALUES ('finding', $1, $2::jsonb, 'warning')",
+            "brain.migration_drift_probe",
+            json.dumps(details),
         )
-        if result.returncode == 0:
-            return True, f"Restarted {WORKER_CONTAINER}"
-        return False, (
-            f"docker restart {WORKER_CONTAINER} exit {result.returncode}: "
-            f"{(result.stderr or '').strip()[:200]}"
-        )
-    except FileNotFoundError:
-        return False, "docker CLI not on PATH (brain container missing docker binary?)"
-    except subprocess.TimeoutExpired:
-        return False, f"docker restart {WORKER_CONTAINER} timed out after 30s"
     except Exception as exc:
-        return False, f"docker restart error: {type(exc).__name__}: {str(exc)[:160]}"
+        logger.warning(
+            "[MIGRATION_DRIFT] Could not write finding %s: %s",
+            FINDING_KIND_RESYNC_FAILED, exc,
+        )
+
+
+# ---------------------------------------------------------------------------
+# Recovery steps. The worker restart itself is the brain's shared
+# ``docker_utils.restart_container``.
+# ---------------------------------------------------------------------------
+
+
+def _git_owner_kwargs(deploy_path: str) -> dict[str, Any]:
+    """``subprocess.run`` kwargs that run git as the deploy checkout's owner.
+
+    This applies to one setup, which is prod's. The brain runs as root
+    (``user: "0:0"`` in docker-compose.local.yml, for the docker socket), and
+    /host-deploy is a bind mount owned by the host user (uid 1000). Run as
+    root, a ``reset --hard`` that creates a directory leaves it
+    ``root:root 755`` inside that user's clone. The host deploy-sync runs as
+    that user, so every later reset of its own that writes into the directory
+    fails with ``fatal: Could not reset index file``. Run as the owner, git
+    writes only what the owner could have written.
+
+    HOME and XDG_CONFIG_HOME are dropped from the child's environment. The
+    owner has no home in this container, and git would otherwise warn on
+    every call that it cannot read root's ``/root/.config/git/*``.
+
+    Returns ``{}`` in every other case: a brain that is not root cannot switch
+    users, and a root-owned checkout needs no switch (Docker Desktop presents
+    bind mounts as root-owned). Also ``{}`` when the path cannot be stat'ed, so
+    that git reports the missing path itself.
+    """
+    geteuid = getattr(os, "geteuid", None)  # absent on Windows
+    if geteuid is None or geteuid() != 0:
+        return {}
+    try:
+        st = os.stat(deploy_path)
+    except OSError:
+        return {}
+    if st.st_uid == 0:
+        return {}
+    return {
+        "user": st.st_uid,
+        "group": st.st_gid,
+        "extra_groups": [],
+        "env": {
+            k: v for k, v in os.environ.items()
+            if k not in ("HOME", "XDG_CONFIG_HOME")
+        },
+    }
 
 
 def _run_git(deploy_path: str, *args: str, timeout: int = 60) -> subprocess.CompletedProcess:
-    """Run a git subcommand against the deploy checkout. Raises on failure."""
+    """Run a git subcommand against the deploy checkout.
+
+    Returns the ``CompletedProcess``; the caller checks ``returncode``. Raises
+    what ``subprocess.run`` raises (``FileNotFoundError`` for a missing git,
+    ``TimeoutExpired``).
+
+    git refuses a repository owned by a user other than the one running it
+    ("detected dubious ownership"). Every resync from 2026-08-15 to
+    2026-09-28 failed that way, the brain running as root against the host
+    user's checkout. Two things fix it:
+
+    * ``-c safe.directory=<path>`` trusts exactly this checkout. It is
+      command-line config, so it follows the configured path and trusts
+      nothing else (a ``safe.directory=*`` in the image would trust every
+      repository). The path is resolved first, because older git compares
+      the setting to the resolved working-tree path as written: git 2.43
+      matches neither a trailing slash nor a symlink, where the brain
+      image's 2.47 normalizes both sides.
+    * :func:`_git_owner_kwargs` runs git as the checkout's owner when the
+      brain is root, so what a reset writes stays the owner's.
+
+    With both in place, prod git runs as the owner and never consults
+    ``safe.directory``. ``safe.directory`` covers the callers that cannot
+    switch users: a brain that is not root, or a host-side run.
+    """
     kwargs: dict[str, Any] = {
         "capture_output": True,
         "text": True,
@@ -624,7 +735,12 @@ def _run_git(deploy_path: str, *args: str, timeout: int = 60) -> subprocess.Comp
     }
     if os.name == "nt":
         kwargs["creationflags"] = 0x08000000  # CREATE_NO_WINDOW
-    return subprocess.run(["git", "-C", deploy_path, *args], **kwargs)
+    kwargs.update(_git_owner_kwargs(deploy_path))
+    trusted = os.path.realpath(deploy_path)
+    return subprocess.run(
+        ["git", "-c", f"safe.directory={trusted}", "-C", deploy_path, *args],
+        **kwargs,
+    )
 
 
 def _sync_deploy_checkout(deploy_path: str, ref: str = _DEPLOY_SYNC_REF) -> tuple[bool, str]:
@@ -711,7 +827,7 @@ async def run_migration_drift_probe(
     pool,
     *,
     notify_fn=None,
-    restart_fn=None,
+    restart_fn: docker_utils.RestartFn | None = None,
     wait_fn=None,
     health_fetcher=None,
     sync_fn=None,
@@ -723,9 +839,10 @@ async def run_migration_drift_probe(
         notify_fn: operator notifier callable. Defaults to
             :func:`brain.operator_notifier.notify_operator`. Tests inject
             a stub.
-        restart_fn: docker-restart callable. Defaults to
-            :func:`_restart_worker_container`. Tests inject a stub so
-            no real ``docker restart`` runs.
+        restart_fn: ``async (container, *, pool) -> ContainerRestart``.
+            Defaults to :func:`brain.docker_utils.restart_container`, which
+            reads its timeout through ``pool``. Tests inject a stub so no
+            real ``docker restart`` runs.
         wait_fn: callable that waits for the worker to report healthy.
             Defaults to :func:`_wait_for_worker_healthy`. Tests inject a
             stub.
@@ -744,7 +861,7 @@ async def run_migration_drift_probe(
     global _recover_attempts, _recover_cycles_waited, _inflight_defers
 
     notify_fn = notify_fn or notify_operator
-    restart_fn = restart_fn or _restart_worker_container
+    restart_fn = restart_fn or docker_utils.restart_container
     wait_fn = wait_fn or _wait_for_worker_healthy
     health_fetcher = health_fetcher or _fetch_health
     sync_fn = sync_fn or _sync_deploy_checkout
@@ -1048,14 +1165,18 @@ async def run_migration_drift_probe(
     # Genuine resolution step: resync the dedicated deploy checkout so the
     # restart has correct, un-polluted migration files to apply. Gated by
     # ``migration_drift_auto_sync_enabled`` (default off until the deploy
-    # checkout is wired). Best-effort: a sync failure is audited but we still
-    # restart (a restart alone may suffice; if not, backoff/exhaustion handle it).
+    # checkout is wired). Best-effort: a failed sync does not stop the restart
+    # (a restart alone may suffice; if not, backoff/exhaustion handle it).
+    # A failure is loud: WARNING plus a finding. It used to be INFO plus an
+    # info audit row, and every resync from 2026-08-15 to 2026-09-28 failed
+    # without anyone seeing it.
     if await _read_bool_setting(pool, AUTO_SYNC_SETTING_KEY):
         deploy_path = await _read_str_setting(
             pool, DEPLOY_CHECKOUT_PATH_SETTING_KEY, _DEFAULT_DEPLOY_PATH
         )
         sync_ok, sync_msg = await asyncio.to_thread(sync_fn, deploy_path)
-        logger.info(
+        logger.log(
+            logging.INFO if sync_ok else logging.WARNING,
             "[MIGRATION_DRIFT] deploy resync ok=%s (%s): %s",
             sync_ok, deploy_path, sync_msg,
         )
@@ -1065,13 +1186,83 @@ async def run_migration_drift_probe(
             else "probe.migration_drift_sync_failed",
             f"deploy checkout resync ({deploy_path}): {sync_msg}",
             pending=pending,
+            severity="info" if sync_ok else "warning",
         )
+        if not sync_ok:
+            await _emit_resync_failed_finding(
+                pool,
+                deploy_path=deploy_path,
+                error=sync_msg,
+                pending=pending,
+                attempt=_recover_attempts,
+                max_attempts=max_attempts,
+            )
 
     logger.info(
         "[MIGRATION_DRIFT] Restarting %s to apply migrations", WORKER_CONTAINER,
     )
-    restart_ok, restart_msg = await asyncio.to_thread(restart_fn)
-    if not restart_ok:
+    # Inspects first, refuses a worker that started moments ago, waits
+    # app_settings.brain_docker_restart_timeout_seconds (read through the pool)
+    # and runs off the event loop. The worker's stop grace is 75 s; the
+    # hardcoded 30 s this probe used before could page a restart dockerd went
+    # on to finish.
+    restart = await restart_fn(WORKER_CONTAINER, pool=pool)
+    if restart.status == docker_utils.RESTART_MISSING:
+        # ``docker compose up --force-recreate`` leaves the name unbound for a
+        # second or two while it replaces the container. Nothing was
+        # restarted, but the replacement applies pending migrations at boot
+        # just as a restart would, so this is not the failure page below. The
+        # next cycle re-reads /api/health and sees whether it did. The attempt
+        # still counts, so a worker that keeps going missing ends at the
+        # exhaustion page like any other attempt that did not clear drift.
+        missing_detail = f"{detected_detail} — {restart.detail}; nothing was restarted"
+        logger.info("[MIGRATION_DRIFT] %s", missing_detail)
+        await _emit_audit_event(
+            pool,
+            "probe.migration_drift_recover_skipped",
+            missing_detail,
+            pending=pending,
+            extra={"attempt": _recover_attempts, "restart_status": restart.status},
+        )
+        return {
+            "ok": False,
+            "status": "recover_worker_missing",
+            "detail": missing_detail,
+            "pending": pending,
+            "auto_recover_enabled": True,
+            "attempts": _recover_attempts,
+        }
+    if restart.status == docker_utils.RESTART_RECENTLY_STARTED:
+        # Something restarted the worker moments ago: deploy-sync, another
+        # brain path's heal, compose. A second restart now would kill it while
+        # it is still booting, and applying migrations is what that boot does.
+        # So there is no failure page and no health wait: the next cycle
+        # re-reads /api/health and sees whether that start cleared the drift.
+        # The attempt still counts, as a missing worker's does, so a worker
+        # that keeps getting restarted under us still ends at the exhaustion
+        # page.
+        recent_detail = f"{detected_detail} — {restart.detail}"
+        logger.info("[MIGRATION_DRIFT] %s", recent_detail)
+        await _emit_audit_event(
+            pool,
+            "probe.migration_drift_recover_skipped",
+            recent_detail,
+            pending=pending,
+            extra={
+                "attempt": _recover_attempts,
+                "restart_status": restart.status,
+                "uptime_seconds": restart.uptime_seconds,
+            },
+        )
+        return {
+            "ok": False,
+            "status": "recover_worker_recently_started",
+            "detail": recent_detail,
+            "pending": pending,
+            "auto_recover_enabled": True,
+            "attempts": _recover_attempts,
+        }
+    if not restart.ok:
         # Restart itself failed — escalate immediately. We don't want
         # to silently fall through and pretend recovery worked.
         try:
@@ -1079,7 +1270,7 @@ async def run_migration_drift_probe(
                 title=f"Migration drift auto-recover FAILED to restart {WORKER_CONTAINER}",
                 detail=(
                     f"{detected_detail}\n\n"
-                    f"docker restart failed: {restart_msg}\n\n"
+                    f"The restart did not go through: {restart.detail}\n\n"
                     f"Recommended fix: manually restart {WORKER_CONTAINER} "
                     f"and investigate why the brain container can't reach "
                     f"the docker socket."
@@ -1092,14 +1283,15 @@ async def run_migration_drift_probe(
         await _emit_audit_event(
             pool,
             "probe.migration_drift_recover_failed",
-            f"docker restart failed: {restart_msg}",
+            restart.detail,
             pending=pending,
+            extra={"restart_status": restart.status},
         )
         _last_notify_drift_count = pending
         return {
             "ok": False,
             "status": "recover_restart_failed",
-            "detail": f"{detected_detail} — restart failed: {restart_msg}",
+            "detail": f"{detected_detail} — restart failed: {restart.detail}",
             "pending": pending,
             "auto_recover_enabled": True,
         }

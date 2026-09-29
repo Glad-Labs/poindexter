@@ -2,7 +2,7 @@
 
 > **Auto-generated from live `app_settings` table on 2026-09-28.**  
 > Every runtime-configurable knob in the Poindexter pipeline.
-> 675 active rows across 55 categories. 2 stored encrypted via pgcrypto (`is_secret=true`); 0 additional values redacted as secret-shaped (defense-in-depth); 13 values redacted as operator-specific (Tailnet IPs, financial reality, etc.) so this file is safe to ship to the public OSS mirror.
+> 670 active rows across 55 categories. 2 stored encrypted via pgcrypto (`is_secret=true`); 0 additional values redacted as secret-shaped (defense-in-depth); 13 values redacted as operator-specific (Tailnet IPs, financial reality, etc.) so this file is safe to ship to the public OSS mirror.
 
 > Generated values are example/per-operator. Set yours via `poindexter settings set <key> <value>` (add `--secret` to store the value encrypted with `is_secret=true`).
 
@@ -41,7 +41,7 @@ The worker re-reads on every poll; no restart needed.
 - [experiments](#experiments) (3 keys)
 - [features](#features) (4 keys)
 - [firefighter](#firefighter) (7 keys)
-- [general](#general) (304 keys)
+- [general](#general) (299 keys)
 - [gpu](#gpu) (1 key)
 - [identity](#identity) (16 keys)
 - [image](#image) (2 keys)
@@ -316,10 +316,6 @@ The worker re-reads on every poll; no restart needed.
 | `findings.broken_link.delivery` | `discord` |  |  |
 | `findings.broken_link.fallback` | `log_only` |  |  |
 | `findings.broken_link.min_severity` | `warn` |  |  |
-| `findings.cloud_sync_returned_false.cooldown_minutes` | `360` |  |  |
-| `findings.cloud_sync_returned_false.delivery` | `discord` |  |  |
-| `findings.cloud_sync_returned_false.fallback` | `log_only` |  |  |
-| `findings.cloud_sync_returned_false.min_severity` | `warn` |  |  |
 | `findings.default.cooldown_minutes` | `1440` |  |  |
 | `findings.default.delivery` | `log_only` |  |  |
 | `findings.default.fallback` | `log_only` |  |  |
@@ -370,7 +366,6 @@ The worker re-reads on every poll; no restart needed.
 | `host_home` | `` |  | Host home directory for Docker volume mounts |
 | `image_gen_enabled` | `true` |  | Master toggle for the image-gen featured/inline image pipeline. When false, source_featured_image skips the image-gen... |
 | `image_gen_server_url` | `http://image-gen-server:9836` |  | Image generation server URL (compose service DNS — resolvable container-to-container over the shared network; never a... |
-| `image_model` | `z_image_turbo` |  | Default image generation model (legacy) |
 | `indexnow_ping_url` | `https://api.indexnow.org/indexnow` |  | Auto-seeded by services.settings_defaults (#379) |
 | `internal_api_base_url` | `http://localhost:8002` |  | Base URL for the internal worker API (used for self-calls like the podcast feed regen) |
 | `media_approval_discord_notify_enabled` | `true` |  | Master switch — when true, a Discord ops ping fires when a newly-generated podcast/video/short lands in media_approva... |
@@ -504,7 +499,7 @@ The worker re-reads on every poll; no restart needed.
 | `rag_rerank_model` | `cross-encoder/ms-marco-MiniLM-L-6-v2` |  | Auto-seeded by services.settings_defaults (#379) |
 | `rag_rrf_k` | `60` |  | Auto-seeded by services.settings_defaults (#379) |
 | `rag_source_filter` | `posts` |  | CSV allowlist of embeddings.source_table values RAG retrieval may draw from. Default 'posts' keeps generation grounde... |
-| `resend_audience_id` | `33b1580d-cfda-4428-9890-d52f443b023b` |  |  |
+| `resend_audience_id` | `` |  |  |
 | `restore_test_backup_dir` | `/host-backups/auto` |  |  |
 | `restore_test_critical_tables` | `posts,app_settings,audit_log` |  |  |
 | `restore_test_enabled` | `true` |  |  |

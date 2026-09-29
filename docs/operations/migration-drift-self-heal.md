@@ -3,6 +3,8 @@
 **Issue:** [Glad-Labs/poindexter#228](https://github.com/Glad-Labs/poindexter/issues/228)
 **Probe:** `poindexter/brain/migration_drift_probe.py`
 **Status:** ships **dark** — `migration_drift_auto_sync_enabled` defaults to `false`.
+On in Matt's prod (`migration_drift_auto_recover_enabled` and
+`migration_drift_auto_sync_enabled` both `true`, path `/host-deploy`).
 
 ## What this is
 
@@ -44,9 +46,20 @@ On each 5-minute brain cycle, when drift is detected **and**
      checkout** mounted at `migration_drift_deploy_checkout_path` (default
      `/host-deploy`): `git reset --hard origin/main` + `git clean -fd`. This
      wipes any stray untracked file and advances past a stale checkout, so the
-     restart applies **correct** migration files. Audited as
-     `probe.migration_drift_synced` / `…_sync_failed`.
-   - `docker restart poindexter-worker` (the runner applies migrations on boot).
+     restart applies **correct** migration files. git runs as the checkout's
+     owner (see
+     [Running git on a checkout another user owns](#running-git-on-a-checkout-another-user-owns)).
+     Audited as `probe.migration_drift_synced` (info) /
+     `…_sync_failed` (warning). A failure also logs at WARNING and raises a
+     `migration_drift_resync_failed` finding (Discord, at most one a day per
+     `findings.migration_drift_resync_failed.*`). The restart still runs.
+   - `docker restart poindexter-worker` (the runner applies migrations on boot),
+     through the brain's shared `docker_utils.restart_container`: it inspects
+     first and waits `brain_docker_restart_timeout_seconds` (default 90), which
+     must outlast the worker's 75 s stop grace. The probe used to wait a
+     hardcoded 30 s and could page a restart dockerd went on to finish. It also
+     refuses a worker that started less than
+     `brain_docker_restart_min_uptime_seconds` (default 120) ago; see below.
 5. **Re-check.** Worker healthy + `pending == 0` → audit
    `probe.migration_drift_recovered`, reset counters, done. Drift persists →
    audit `probe.migration_drift_recover_attempt_failed` and let the next cycle's
@@ -54,6 +67,27 @@ On each 5-minute brain cycle, when drift is detected **and**
 
 Restart-process failures and a worker that never comes back healthy still page
 **immediately** — those are genuine infra faults, not "retry might help."
+
+A worker **missing mid-recreate** is neither. `docker compose up
+--force-recreate` leaves the container name unbound for a second or two, so the
+inspect finds nothing and nothing is restarted. The replacement applies pending
+migrations at boot, just as a restart would, so the probe does not page. It
+skips the health wait, audits `probe.migration_drift_recover_skipped`, and lets
+the next cycle re-read drift. The attempt still counts, so a worker that keeps
+going missing ends at the exhaustion page like any other attempt that did not
+clear drift. Before the shared restart helper, `docker restart` hit the missing
+name, failed with "No such container", and paged critical.
+
+A worker that **started moments ago** is not a failed restart either. Something else
+restarted it (deploy-sync when the deploy clone advances, another brain path's
+heal, compose), and it takes 40-90 s to come back, so a second restart now would
+kill it mid-boot, and applying migrations is what that boot does. The helper
+reads docker's own start time in the same inspect and declines, so the probe does
+not page and skips the health wait. It audits `probe.migration_drift_recover_skipped`
+with `restart_status` and `uptime_seconds`, returns status
+`recover_worker_recently_started`, and lets the next cycle re-read drift. The
+attempt counts here too, so the guard can hold a restart off but cannot postpone
+the exhaustion page for a worker that keeps being restarted under the probe.
 
 ### Why a _dedicated_ deploy checkout
 
@@ -63,6 +97,51 @@ or a scheduled agent might have uncommitted work would clobber it, and gating on
 collapses the race: `reset --hard` there is always safe. The network `fetch`
 runs on the host (where git creds live); the in-container probe only resets to
 the already-fetched `origin/main` — local, auth-free, network-free.
+
+### Running git on a checkout another user owns
+
+The brain container runs as root (`user: "0:0"`, for the docker socket), and
+`/host-deploy` is a bind mount of `~/.poindexter/deploy/glad-labs-stack`, which
+the host user owns (uid 1000 on the Pop!_OS box). git refuses a repository
+owned by another user unless it is listed in `safe.directory`:
+
+```
+fatal: detected dubious ownership in repository at '/host-deploy'
+```
+
+The resync worked 35 times from 2026-06-08 to 2026-07-12. On the Windows host,
+Docker Desktop presented the bind mount as root-owned, so root git saw its own
+repository. After the move to Linux the ownership was real, and every attempt
+failed: 12 from 2026-08-15 to 2026-09-28, according to the audit log. The failure
+went to an INFO log line and an info-severity `probe.migration_drift_sync_failed`
+row, so nobody saw it. Each time the probe restarted the worker anyway, and the
+drift cleared only because the host deploy-sync had already moved the clone.
+
+`_run_git` now does two things:
+
+- **`git -c safe.directory=<path>`**, with the configured path resolved first.
+  This trusts exactly that checkout, and it follows
+  `migration_drift_deploy_checkout_path` if the setting changes. A
+  `safe.directory=*` in the image would trust every repository. The path is
+  resolved because older git compares the setting to the resolved working-tree
+  path as written. On the host's git 2.43 a trailing slash or a symlink in the
+  setting does not match. The brain image's git 2.47 normalizes both sides.
+- **Run git as the checkout's owner** when the brain is root and the checkout
+  is not root-owned. It uses the owner's uid and gid, no supplementary groups,
+  and no `HOME` (the owner cannot read root's). `safe.directory` alone would let
+  root git in, and root git leaves root-owned files behind. Reproduced
+  2026-09-28 in a scratch clone: a root `reset --hard` that creates a directory
+  leaves it `root:root 755`. The next host deploy-sync reset that writes into
+  it, which runs as the owner, fails with
+  `fatal: Could not reset index file to revision 'origin/main'`. That would
+  wedge the deploy path.
+
+With both in place, prod git runs as the owner and never consults
+`safe.directory`. That part covers a brain that cannot switch users (not root)
+or a run on the host. `branch_drift_probe` reads `/host-git` with an explicit
+`--git-dir`, and git skips the ownership check for an explicit git dir, so it
+was never affected. Keep it that way. A regression test fails if that read
+switches to `-C`.
 
 ## Settings (seeded dark)
 
@@ -79,6 +158,11 @@ Pre-existing companion knob: `migration_drift_auto_recover_enabled` (the master
 switch for restart-based recovery; also defaults `false`).
 
 ## Cutover (operator steps)
+
+These are the original Windows cutover steps (June 2026). On the Linux host
+the 10-minute sync is the `poindexter-deploy-sync` systemd timer, installed by
+`bash scripts/linux/install-deploy-sync.sh`; see
+[`ci-deploy-chain.md`](ci-deploy-chain.md).
 
 Until these are done, the system is a behavior no-op: an empty `/host-deploy`
 makes the sync step a graceful no-op that falls back to a plain restart, and the
@@ -145,12 +229,24 @@ restore the old sync-only behavior. Source of truth:
 # The deploy checkout is a real work tree at origin/main:
 git -C ~/.poindexter/deploy/glad-labs-stack rev-parse --short HEAD
 
-# Brain sees the mount:
-docker exec poindexter-brain-daemon git -C /host-deploy rev-parse --is-inside-work-tree
+# Brain can run git on the mount, through the probe's own helper, with the
+# identity and trust the resync uses. Read-only. Expect "0 <sha>" and no
+# stderr; "128 … dubious ownership" is the pre-fix failure:
+docker exec poindexter-brain-daemon python -c "from poindexter.brain.migration_drift_probe import _run_git; p = _run_git('/host-deploy', 'rev-parse', '--short', 'HEAD'); print(p.returncode, p.stdout.strip(), p.stderr.strip())"
+
+# Plain `docker exec poindexter-brain-daemon git -C /host-deploy …` still
+# refuses the repo on Linux (root vs the host user). That is expected: only
+# the probe's helper carries the owner identity and the scoped safe.directory.
+
+# Nothing git wrote is root-owned (the brain runs git as the clone's owner):
+find ~/.poindexter/deploy/glad-labs-stack/.git -user root
 
 # Watch the audit trail during/after an episode:
 #   probe.migration_drift_detected → _synced → _recovered   (happy path)
 #   … → _recover_attempt_failed (x N) → _recover_suppressed  (exhausted)
+#   … → _sync_failed + a migration_drift_resync_failed finding (resync broken)
+# The brain log line is "[MIGRATION_DRIFT] deploy resync ok=True|False (…)";
+# ok=False logs at WARNING.
 ```
 
 Query recent probe audits:

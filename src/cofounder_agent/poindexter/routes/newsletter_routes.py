@@ -2,116 +2,79 @@
 Newsletter & Email Campaign Routes
 
 Endpoints for managing email campaign subscriptions and newsletter signups.
+
+The public site does NOT call ``POST /subscribe`` — Vercel cannot reach this
+worker, which has no public ingress. Public signups land in the Resend segment
+and reach ``newsletter_subscribers`` through ``SyncNewsletterAudienceJob``
+(``services/newsletter_audience.py``). This route serves direct API callers.
+
+A signup stores the address and first/last name, the same fields the segment
+sync writes. ``NewsletterSubscribeRequest`` lists the retired fields that older
+callers may still send.
 """
 
 
-import re
-import secrets
-
-import httpx
-from fastapi import APIRouter, Depends, HTTPException, Request, status
-from pydantic import BaseModel, EmailStr
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+from pydantic import BaseModel, EmailStr, Field
 
 from middleware.api_token_auth import verify_api_token
 from poindexter.services.logger_config import get_logger
+from poindexter.services.newsletter_audience import (
+    mint_unsubscribe_token,
+    mirror_signup_to_segment,
+)
 from poindexter.services.site_config import SiteConfig
+from poindexter.utils.deprecation import deprecation_headers
 from poindexter.utils.rate_limiter import limiter
 from poindexter.utils.route_utils import get_database_dependency, get_site_config_dependency
 
 logger = get_logger(__name__)
 
-# Resend audience ids are UUID-shaped tokens; the id rides in a URL path segment.
-_AUDIENCE_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,128}")
-
-# api.resend.com is behind Cloudflare, which 403s ("error code: 1010") on
-# default library User-Agents; a browser-like UA gets through.
-_RESEND_UA = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36"
-)
-
 
 router = APIRouter(prefix="/api/newsletter", tags=["newsletter"])
 
 
-def _mint_unsubscribe_token() -> str:
-    """Per-subscriber unsubscribe credential.
+#: Request fields ``POST /subscribe`` stored until 2026-09-28. Nothing ever read
+#: them, so they are no longer stored and migration 20260928_184647 dropped their
+#: columns (Glad-Labs/poindexter#1109). They stay on the request model so an
+#: older caller that still sends them gets its signup, not a 422, plus a
+#: ``Deprecation`` header that names what was ignored.
+_RETIRED_SUBSCRIBE_FIELDS: tuple[str, ...] = (
+    "company",
+    "interest_categories",
+    "marketing_consent",
+)
 
-    ``secrets.token_urlsafe(32)`` is 43 base64url chars ≈ 256 bits of
-    entropy — generous against guess-and-replay. The endpoint looks up
-    by token, so an attacker has to brute-force a real token-space
-    collision to unsubscribe anyone they don't already have the URL
-    for. Rate-limit + UNIQUE index on the column make that
-    operationally infeasible.
-    """
-    return secrets.token_urlsafe(32)
-
-
-async def _sync_to_resend_audience(
-    site_config: SiteConfig,
-    *,
-    email: str,
-    first_name: str | None,
-    last_name: str | None,
-) -> None:
-    """Best-effort mirror of a subscriber into the Resend audience (broadcasts).
-
-    Reads ``resend_audience_id`` + ``resend_api_key`` from app_settings; if
-    either is unset, the sync is skipped (the ``newsletter_subscribers`` row is
-    the system of record). NEVER raises — a Resend hiccup must not fail a signup.
-    """
-    audience_id = (site_config.get("resend_audience_id", "") or "").strip()
-    if not audience_id:
-        return
-    if not _AUDIENCE_ID_RE.fullmatch(audience_id):
-        # The id is spliced into the Resend URL path (CodeQL py/partial-ssrf
-        # #462). Resend ids are UUID-ish tokens; anything else is a
-        # misconfiguration, not a request we should shape.
-        logger.warning(
-            "[newsletter] resend_audience_id %r is not a plain id token — "
-            "skipping audience sync", audience_id[:40],
-        )
-        return
-    api_key = (await site_config.get_secret("resend_api_key", "")) or ""
-    if not api_key:
-        logger.warning(
-            "[newsletter] resend_audience_id set but resend_api_key missing — "
-            "skipping audience sync"
-        )
-        return
-
-    contact: dict[str, object] = {"email": email, "unsubscribed": False}
-    if first_name:
-        contact["first_name"] = first_name
-    if last_name:
-        contact["last_name"] = last_name
-    try:
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            resp = await client.post(
-                f"https://api.resend.com/audiences/{audience_id}/contacts",
-                headers={"Authorization": f"Bearer {api_key}", "User-Agent": _RESEND_UA},
-                json=contact,
-            )
-        if resp.status_code >= 400:
-            logger.warning(
-                "[newsletter] Resend audience add failed for %s: HTTP %s %s",
-                email, resp.status_code, resp.text[:200],
-            )
-        else:
-            logger.info("[newsletter] synced %s to Resend audience", email)
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("[newsletter] Resend audience add error for %s: %s", email, exc)
+_RETIRED_FIELD_NOTE = (
+    "Retired 2026-09-28: accepted and ignored, never stored. "
+    "Send only email, first_name and last_name."
+)
 
 
 class NewsletterSubscribeRequest(BaseModel):
-    """Newsletter subscription request"""
+    """Newsletter subscription request.
+
+    Only ``email``, ``first_name`` and ``last_name`` are stored. The three
+    deprecated fields keep their old types, so the payloads that validated
+    before still validate and none that failed before now passes. Their values
+    are never read.
+    """
 
     email: EmailStr
     first_name: str | None = None
     last_name: str | None = None
-    company: str | None = None
-    interest_categories: list[str] | None = None  # ["AI", "Technology", "Automation"]
-    marketing_consent: bool = False
+    company: str | None = Field(default=None, deprecated=_RETIRED_FIELD_NOTE)
+    interest_categories: list[str] | None = Field(default=None, deprecated=_RETIRED_FIELD_NOTE)
+    marketing_consent: bool = Field(default=False, deprecated=_RETIRED_FIELD_NOTE)
+
+    def retired_fields_sent(self) -> list[str]:
+        """The retired fields this request set, in declaration order.
+
+        Reads ``model_fields_set``, not the values: an explicit ``null`` or
+        ``false`` is still the old shape, and reading a deprecated field would
+        emit pydantic's ``DeprecationWarning`` for no benefit.
+        """
+        return [name for name in _RETIRED_SUBSCRIBE_FIELDS if name in self.model_fields_set]
 
 
 class NewsletterSubscribeResponse(BaseModel):
@@ -142,11 +105,35 @@ class NewsletterUnsubscribeRequest(BaseModel):
 @limiter.limit("5/minute")
 async def subscribe_to_newsletter(
     request: Request,
+    response: Response,
     payload: NewsletterSubscribeRequest,
     db=Depends(get_database_dependency),
     site_config: SiteConfig = Depends(get_site_config_dependency),
 ):
-    """Subscribe email to newsletter. Used by the public site 'Get Updates' button."""
+    """Subscribe an email directly through the worker API.
+
+    Not the public site's path: its form captures into the Resend segment,
+    which ``SyncNewsletterAudienceJob`` pulls into the same table.
+    """
+    retired = payload.retired_fields_sent()
+    if retired:
+        # Set before any branch, so the already-subscribed reply carries it too.
+        # It depends only on the request, so it reveals nothing about the address.
+        names = ", ".join(retired)
+        logger.warning(
+            "[newsletter] POST /api/newsletter/subscribe ignored retired field(s) %s: "
+            "they are no longer stored. Update the caller to send only email, "
+            "first_name and last_name.",
+            names,
+        )
+        response.headers.update(
+            deprecation_headers(
+                message=(
+                    f"Ignored retired field(s): {names}. Send only email, first_name and last_name."
+                )
+            )
+        )
+
     try:
         # Basic email validation
         if not payload.email or "@" not in payload.email:
@@ -171,32 +158,23 @@ async def subscribe_to_newsletter(
                 message="If this email is not already subscribed, you will receive a confirmation shortly.",
             )
 
-        # Get client IP and user agent
-        client_ip = request.client.host if request.client else None
-        user_agent = request.headers.get("user-agent", "")
-
-        # Prepare interest categories as JSON string
-        interest_str = None
-        if payload.interest_categories:
-            import json
-
-            interest_str = json.dumps(payload.interest_categories)
-
         # Mint a per-subscriber unsubscribe credential. On re-subscribe
         # (the ON CONFLICT branch below) we deliberately rotate the
         # token — re-subscribing semantically begins a new relationship
         # and a fresh credential is the safer default (old link from a
         # prior subscription becomes dead).
-        unsubscribe_token = _mint_unsubscribe_token()
+        unsubscribe_token = mint_unsubscribe_token()
 
-        # Insert new subscriber
+        # Insert new subscriber: the same fields the segment sync writes. The
+        # caller's IP address and user-agent are deliberately not recorded. They
+        # describe whatever called this route (a proxy hop or a server-side
+        # fetch), never the subscriber, and nothing read them
+        # (Glad-Labs/poindexter#1109).
         subscriber_id = await (getattr(db, "cloud_pool", None) or db.pool).fetchval(
             """
             INSERT INTO newsletter_subscribers
-            (email, first_name, last_name, company, interest_categories,
-             ip_address, user_agent, marketing_consent, verified,
-             unsubscribe_token)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+            (email, first_name, last_name, verified, unsubscribe_token)
+            VALUES ($1, $2, $3, $4, $5)
             ON CONFLICT (email) DO UPDATE
             SET unsubscribed_at = NULL,
                 verified = TRUE,
@@ -207,20 +185,16 @@ async def subscribe_to_newsletter(
             payload.email,
             payload.first_name,
             payload.last_name,
-            payload.company,
-            interest_str,
-            client_ip,
-            user_agent,
-            payload.marketing_consent,
-            True,  # Mark as verified immediately on public signup
+            True,  # Verified on signup — no double opt-in (same as the segment sync)
             unsubscribe_token,
         )
 
         logger.info("Newsletter subscriber added: %s (ID: %s)", payload.email, subscriber_id)
 
-        # Best-effort: mirror into the Resend audience for broadcasts. Never
-        # fails the signup — the DB row above is the system of record.
-        await _sync_to_resend_audience(
+        # Best-effort: mirror into the Resend segment so Resend-side tooling
+        # sees every subscriber. Never fails the signup — the DB row above is
+        # the system of record.
+        await mirror_signup_to_segment(
             site_config,
             email=payload.email,
             first_name=payload.first_name,

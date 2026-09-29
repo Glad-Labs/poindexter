@@ -11,9 +11,11 @@ Every service that used to call `os.getenv()` now reads through a
 `SiteConfig` instance: route handlers receive it via FastAPI
 `Depends(get_site_config_dependency)`, services accept it in
 `__init__`, pipeline stages pull it from `context["site_config"]`,
-plugins/taps/sources from `config["_site_config"]`. The instance is
-constructed once in `main.py` lifespan, populated from `app_settings`
-at startup, and attached to `app.state.site_config`.
+plugins/taps/sources from `config["_site_config"]`. The worker's
+instance is constructed once in `main.py`, loaded from `app_settings` by
+the lifespan's `StartupManager` right after migrations (before any
+startup step reads a setting), and shared as
+`app.state.container.site_config`.
 
 Non-secret settings are loaded into an in-memory dict at startup so
 `get()` is sync. Secrets (rows with `is_secret=true`) are deliberately
@@ -91,27 +93,46 @@ for the current inventory, or run
 
 ### Who seeds `app_settings` (fresh install)
 
-Three sources seed the table, all with `INSERT ... ON CONFLICT (key) DO
-NOTHING` — so **first writer wins**, and which one wins depends on the install
-path:
+Three sources seed the table. The baseline and `DEFAULTS` insert with
+`ON CONFLICT (key) DO NOTHING`, so **first writer wins**. The brain seed also
+refills any empty value, since `seed_loader` reads `''` as unconfigured. Which
+one wins depends on the install path:
 
-| source                                    | keys | when                                                                                                               |
-| ----------------------------------------- | ---- | ------------------------------------------------------------------------------------------------------------------ |
-| `poindexter/brain/seed_app_settings.json` | 81   | brain daemon boot, if the table is empty or missing a `REQUIRED_KEYS` value (free-tier profile, `_meta.tier=free`) |
-| `0000_baseline.seeds.sql`                 | ~692 | migration runner, every boot                                                                                       |
-| `settings_defaults.py::DEFAULTS`          | ~734 | `seed_all_defaults`, every boot, after migrations                                                                  |
+| source                                    | keys   | when                                                                                                        |
+| ----------------------------------------- | ------ | ----------------------------------------------------------------------------------------------------------- |
+| `poindexter/brain/seed_app_settings.json` | 80     | brain daemon, every boot: inserts missing keys, refills empty values (free-tier profile, `_meta.tier=free`) |
+| `0000_baseline.seeds.sql`                 | ~680   | migration runner, once per database: the baseline records itself, so later boots skip it                    |
+| `settings_defaults.py::DEFAULTS`          | ~1,560 | `seed_all_defaults`, every boot, after migrations                                                           |
 
 On `docker compose up` against an empty DB the brain seeds first (`worker`
-declares `depends_on: brain-daemon: service_healthy`), giving the precedence
+declares `depends_on: brain-daemon: service_healthy`) and creates `app_settings`
+itself. Until 2026-09-28 that order never completed (poindexter#1097). The brain
+created 8 of the table's 14 columns, the baseline's `CREATE TABLE IF NOT EXISTS`
+kept that narrower table, and the baseline then failed on
+`idx_app_settings_is_active`, so the worker restart-looped on every
+compose-first install. The brain now creates the table the baseline declares,
+and the baseline widens one an older brain left behind. Both orders end with the
+same schema and the same keys (`migrations-smoke` runs both and compares them).
+They differ only in the free-tier caps and quality bars the value-drift lint's
+`TIER_POLICY` lists (`daily_post_limit`, `qa_final_score_threshold`, …), where
+the brain's value lands first and stays, giving the precedence
 `brain > baseline > DEFAULTS`. Via `poindexter setup`, migrations plus
-`seed_all_defaults` run before any container, so the brain seed no-ops and the
-order is `baseline > DEFAULTS`. Either way, for a key the baseline also seeds,
-the `DEFAULTS` value is only reachable if it matches the baseline.
+`seed_all_defaults` run before any container, so the order is
+`baseline > DEFAULTS`. The brain seed does not no-op when the stack then comes
+up. It inserts its brain-only keys and refills every empty value, so identity
+keys the reference seed leaves empty (`site_name`, `company_name`, …) hold its
+runnable placeholders on both paths. Either way, for a key the baseline also
+seeds, the `DEFAULTS` value is only reachable if it matches the baseline.
 `settings_defaults.py` and `0000_baseline.seeds.sql` must therefore agree on
 every overlapping key; `poindexter/brain/seed_app_settings.json` may differ only via the
 declared `TIER_POLICY` allowlist. All three are held consistent by
 `scripts/ci/settings_seed_value_drift_lint.py` (in the `migrations-smoke`
 check).
+
+The operator overlay (`settings_defaults.apply_operator_overrides`, a no-op on
+OSS installs) restores the operator's values over any row still holding a
+seeded value. Its guard accepts `DEFAULTS[key]` or the brain seed's value, and
+never a value tuned at runtime.
 
 A sibling gate, `scripts/ci/settings_phantom_read_lint.py` (in `test-backend`),
 catches the mirror-image bug: a literal `app_settings` key **read** in
@@ -165,6 +186,16 @@ The only env vars `SiteConfig` itself touches:
 - **`load()` query fails** — caught, logged as warning, returns `0`.
   Cache stays empty. Recover by calling `reload(pool)` once the DB
   is back.
+- **A read before `load()`** — resolves from env vars and code defaults,
+  yet `get()` still records the key for `last_read_at`. The stored value
+  looks used and isn't. The worker's `StartupManager._load_site_config`
+  runs right after migrations, ahead of every startup step that reads a
+  setting. Until 2026-09-28 the load ran in `main.py`'s lifespan after all
+  of startup, so every startup read hit this: a stored
+  `enable_image_gen_warmup='true'` did nothing for three months, and the
+  Ollama model validator never saw `ollama_model_validation_skip_keys`.
+  When a stored setting seems to have no effect, check where it is read
+  relative to the load.
 - **`require()` on unset key** — raises
   `RuntimeError("Required setting '<key>' is not configured. Set it
 in app_settings table or as env var <KEY>.")`. This is the "fail

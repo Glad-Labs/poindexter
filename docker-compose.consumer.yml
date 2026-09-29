@@ -399,7 +399,6 @@ services:
       OLLAMA_BASE_URL: "http://host.docker.internal:11434"
       PEXELS_API_KEY: ${PEXELS_API_KEY:-}
       API_BASE_URL: ${API_BASE_URL:-http://localhost:8002}
-      HOST_HOME: ${HOST_HOME:-${USERPROFILE:-/root}}
       API_TOKEN: ${API_TOKEN:?Run 'poindexter setup' — API_TOKEN is generated in bootstrap.toml}
       POINDEXTER_SECRET_KEY: ${POINDEXTER_SECRET_KEY:?Set POINDEXTER_SECRET_KEY in .env (mirror of bootstrap.toml poindexter_secret_key)}
       LOG_TO_FILE: "false"
@@ -438,11 +437,26 @@ services:
       # shot silently falls back to a branded card. Same shape as the #906
       # bug: appuser media mounts added to `worker` but not `prefect-worker`.
       - ${USERPROFILE:-.}/.poindexter/demo-clips:/home/appuser/.poindexter/demo-clips
+      # storage_provider=local (the fresh-install default) publishes the site
+      # here, images + static JSON export + feeds, and the worker serves it at
+      # /site/. A named volume rather than a host bind mount, for two reasons:
+      # it starts out owned by appuser (Docker creates a missing bind-mount
+      # source as root, which the uid-1001 worker can't write into), and it
+      # exposes no part of the host's ~/.poindexter (see the note below).
+      # Keep it named: a bind mount of ~/.poindexter/site would be an undeclared
+      # entry for scripts/ci/compose_poindexter_home_mount_lint.py, which
+      # exempts named volumes. MUST also be on `prefect-worker`: images are
+      # stored during the flow run, the export and the viewer run here. See
+      # docs/architecture/local-storage-provider.md.
+      - poindexter-site:/home/appuser/.poindexter/site
       - ${POINDEXTER_BACKUP_ROOT:-${USERPROFILE:-${HOME}}/.poindexter/backups}:/home/appuser/.poindexter/backups
-      # Legacy /root mount for code paths that still reference /root/.poindexter.
-      - ${USERPROFILE:-.}/.poindexter:/root/.poindexter
+      # Never mount the whole ~/.poindexter, at any container path: it holds
+      # bootstrap.toml (the master key) and, on an operator host, the deploy
+      # clone and scripts the HOST executes. The read-write /root/.poindexter
+      # mount this service, pipeline-bot and prefect-worker used to carry was
+      # read by no code (stack#4186). scripts/ci/compose_poindexter_home_mount_lint.py
+      # fails CI on a whole-dir mount or an undeclared subdirectory.
       - ${USERPROFILE:-.}/Downloads/glad-labs-generated-images:/home/appuser/Downloads/glad-labs-generated-images
-      - ${USERPROFILE:-.}/Downloads/glad-labs-generated-images:/root/Downloads/glad-labs-generated-images
       - ${USERPROFILE:-.}/sensor_logs:/host/sensor_logs:ro
       # Source code — read-only bind mount; restart picks up changes without rebuild.
       - ${POINDEXTER_DEPLOY_ROOT:-.}/src/cofounder_agent:/app:ro
@@ -476,6 +490,14 @@ services:
   # ===========================================
   # Pipeline Telegram bot — phone control surface
   # ===========================================
+  # Optional. With no telegram_bot_token / telegram_chat_id in app_settings (a
+  # fresh install has neither) the bot idles, healthy, and logs what it is
+  # waiting for; it starts by itself once both are set:
+  #   poindexter settings set telegram_bot_token <token> --secret
+  #   poindexter settings set telegram_chat_id <chat id>
+  # Keep `restart: unless-stopped`, no `profiles:` and the pgrep healthcheck.
+  # The idle behaviour depends on all three; test_pipeline_bot_compose_contract.py
+  # says why.
   pipeline-bot:
     build:
       context: ./src/cofounder_agent
@@ -491,7 +513,8 @@ services:
       PYTHONDONTWRITEBYTECODE: "1"
       PYTHONPATH: "/app"
     volumes:
-      - ${USERPROFILE:-.}/.poindexter:/root/.poindexter
+      # No ~/.poindexter mount: the bot and its `/cli` subprocesses take the
+      # DSN and secret key from the env above.
       - ${POINDEXTER_DEPLOY_ROOT:-.}/src/cofounder_agent:/app:ro
       - ${POINDEXTER_DEPLOY_ROOT:-.}/scripts:/opt/scripts:ro
     extra_hosts:
@@ -609,17 +632,17 @@ services:
       # outage, third silent gap). Same value the legacy worker sets.
       DEPLOYMENT_MODE: worker
     volumes:
-      - ${USERPROFILE:-.}/.poindexter:/root/.poindexter
       - ${POINDEXTER_DEPLOY_ROOT:-.}/src/cofounder_agent:/app:ro
       - ${POINDEXTER_DEPLOY_ROOT:-.}/scripts:/opt/scripts:ro
       # Runs as `appuser` (UID 1001): Stage-2 media flows resolve
       # ``~/.poindexter`` to /home/appuser/.poindexter, so media output
       # needs these pinpoint-subdir mounts (mirrors the worker service —
-      # same 2026-05-12 fix; the /root mount alone strands media writes
-      # in the container's ephemeral filesystem). Whole-dir mount is
-      # avoided on purpose: bootstrap.toml must stay out of appuser's
-      # HOME or resolve_database_url reads the host DSN, unreachable
-      # from inside the container.
+      # same 2026-05-12 fix; a whole-dir /root mount alone strands media
+      # writes in the container's ephemeral filesystem). Whole-dir mount is
+      # avoided on purpose, at any path: bootstrap.toml must stay out of
+      # appuser's HOME or resolve_database_url reads the host DSN,
+      # unreachable from inside the container, and this container runs
+      # LLM-driven pipeline code that has no business near the master key.
       - ${USERPROFILE:-.}/.poindexter/podcast:/home/appuser/.poindexter/podcast
       - ${USERPROFILE:-.}/.poindexter/video:/home/appuser/.poindexter/video
       - ${USERPROFILE:-.}/.poindexter/generated-images:/home/appuser/.poindexter/generated-images
@@ -632,6 +655,10 @@ services:
       # shot silently falls back to a branded card. Same shape as the #906
       # bug: appuser media mounts added to `worker` but not `prefect-worker`.
       - ${USERPROFILE:-.}/.poindexter/demo-clips:/home/appuser/.poindexter/demo-clips
+      # Local publishing folder (storage_provider=local). The flow stores post
+      # images here; the worker exports and serves the site from the same
+      # volume. See the matching mount on `worker`.
+      - poindexter-site:/home/appuser/.poindexter/site
     extra_hosts:
       - "host.docker.internal:host-gateway"
     depends_on:
@@ -1092,6 +1119,12 @@ services:
 # stack upgrades. Renaming a volume creates a fresh empty one and orphans
 # the old data — keep these names in sync with the operator stack.
 volumes:
+  # Local publishing folder (storage_provider=local), shared by worker and
+  # prefect-worker and served at /site/. The static JSON export rebuilds from
+  # Postgres; the images stored here do not, so back the volume up if you
+  # want to keep them.
+  poindexter-site:
+    name: poindexter-site
   postgres-local-data:
     name: gladlabs-postgres-local-data
   grafana-data:

@@ -1588,12 +1588,39 @@ def _check_r2_sync(r2_url: str) -> dict:
         return {"ok": False, "detail": f"R2 CDN unreachable: {str(e)[:100]}"}
 
 
-async def probe_r2_connectivity(_pool) -> dict:
-    """Probe: Verify R2 CDN is reachable by fetching the podcast feed."""
-    return await asyncio.to_thread(
-        _check_r2_sync,
-        os.getenv("R2_PUBLIC_URL", "https://pub-1432fdefa18e47ad98f213a8a2bf14d5.r2.dev"),
-    )
+async def probe_r2_connectivity(pool) -> dict:
+    """Probe: Verify the public R2 bucket is reachable by fetching the podcast feed.
+
+    The bucket is ``app_settings.storage_public_url``, the setting the worker
+    builds every public object URL from, so the probe watches the bucket the
+    install actually publishes to. There is deliberately no default. This
+    module ships in the public package, and a literal here made every install
+    probe (and report as its own) one operator's bucket. An install with no
+    public bucket configured reports ``not_configured``, which is not a fault.
+    """
+    try:
+        raw = await pool.fetchval(
+            "SELECT value FROM app_settings WHERE key = $1", "storage_public_url"
+        )
+    except Exception as exc:
+        return {
+            "ok": False,
+            "detail": (
+                "could not read app_settings.storage_public_url: "
+                f"{str(exc)[:160]}"
+            ),
+        }
+    r2_url = str(raw or "").strip().rstrip("/")
+    if not r2_url:
+        return {
+            "ok": True,
+            "status": "not_configured",
+            "detail": (
+                "skipped — app_settings.storage_public_url is unset, so this "
+                "install has no public R2 bucket to probe (not a fault)"
+            ),
+        }
+    return await asyncio.to_thread(_check_r2_sync, r2_url)
 
 
 async def probe_traffic_anomaly(pool) -> dict:
@@ -2318,6 +2345,11 @@ async def _call_agent_recovery(pool, service: str, *, timeout: float = 15.0) -> 
 # bound under the name the self-heal below calls so tests can stub it here.
 _restart_container = docker_utils.restart_container
 
+# Outcomes where the container was neither restarted nor failed to restart, so a
+# self-heal that got nothing else has nothing to report: the container is
+# mid-recreate, or it started too recently to restart again.
+_NOTHING_RESTARTED = (docker_utils.RESTART_MISSING, docker_utils.RESTART_RECENTLY_STARTED)
+
 
 async def _try_remediation(
     probe_name: str, result: dict, notify_fn=None, *, pool=None, info_fn=None,
@@ -2335,6 +2367,12 @@ async def _try_remediation(
     an error-rate probe can still be counting failures from before it. The
     probe's failure has already been reported, and a container that stays
     missing is ``compose_drift_probe``'s to report.
+
+    A container that was restarted moments ago (``RESTART_RECENTLY_STARTED``:
+    another path's heal, deploy-sync, compose) is treated the same way. The
+    restart this heal wanted has effectively happened, the container may still
+    be starting, and a second one would kill it mid-boot. Its cooldown stands
+    too, so the next attempt waits out ``REMEDIATION_COOLDOWN`` from this one.
     """
     failure_state = probe_failure_state.state
     if not failure_state.remediation_due(probe_name, REMEDIATION_COOLDOWN):
@@ -2360,7 +2398,7 @@ async def _try_remediation(
             else list(action["containers"])
         )
         outcomes = [await _restart_container(c, pool=pool) for c in containers]
-        if all(o.status == docker_utils.RESTART_MISSING for o in outcomes):
+        if all(o.status in _NOTHING_RESTARTED for o in outcomes):
             logger.info(
                 "[SELF-HEAL] Skipped remediation for '%s': %s — nothing restarted; "
                 "the next attempt waits out the cooldown",

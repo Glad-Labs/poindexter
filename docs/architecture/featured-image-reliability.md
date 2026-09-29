@@ -15,10 +15,20 @@ node. In order:
 2. **Style** — `_select_style_lru` rotates `app_settings.image_styles`
    least-recently-used, so style stays decoupled from content.
 3. **Prompt** — `_build_image_gen_prompt` asks `inline_image_prompt_model` for
-   one SDXL prompt using the `image.featured_image` skill wording, then
+   one image prompt using the `image.featured_image` skill wording, then
    sanitises the reply (below).
 4. **Render** — `_render_image_gen` POSTs to `image_gen_server_url` under
-   `gpu.lock("image_gen")`, retried `image_gen_render_attempts` times.
+   `gpu.lock("image_gen")`, retried `image_gen_render_attempts` times. The
+   request carries no `steps` or `guidance_scale`. The server's per-model
+   registry sets both. For the two distilled models it has run in production,
+   `z_image_turbo` (9 steps / CFG 0) and Lightning (4 / 0), it pins them
+   whatever a caller sends. `sdxl_base` runs real guidance and keeps a caller's
+   numbers. Every other render path follows the same rule, operator surfaces
+   included (`poindexter tasks regen-image` / `add-image`). The last caller that
+   broke it was `POST /api/tasks/{id}/generate-image`, which sent 50 / 7.5, Stable
+   Diffusion XL base values left over from before the move to Z-Image-Turbo, so
+   a render there ran all 50 steps, ~5.5x the denoise time. It stopped on
+   2026-09-28, and the route was retired to a 410 the same day.
 5. **Upload** — R2, then `posts.featured_image_data` carries the
    reproducibility blob (model, seed, prompt, negative prompt, dimensions).
 
@@ -114,8 +124,11 @@ fallback trades a visible failure for an invisible one.
 ## Backfilling a published post
 
 `poindexter tasks regen-image <task_id> --which featured --prompt "..."` reaches
-published posts: it writes `posts.featured_image_url` and rebuilds the static
-export. Two caveats, both long-standing:
+published posts: it writes `posts.featured_image_url` and `cover_image_url`, and
+rebuilds the static export. It reaches a staged or scheduled post too, which
+then goes live with the new image (see
+[post-editing.md](../operations/post-editing.md#featured-image-edits-after-approval)).
+Two caveats, both long-standing:
 
 - it does **not** bust the Vercel ISR cache — call `trigger_isr_revalidate(<slug>)`
   separately or the page serves the old render indefinitely;
@@ -131,8 +144,8 @@ WHERE status = 'published'
   AND COALESCE(NULLIF(featured_image_url, ''), cover_image_url) IS NULL;
 ```
 
-`cover_image_url` belongs in the check: `lib/posts.ts::getPostImage` falls back
-to it, so a post with only a cover is not missing its hero.
+`cover_image_url` belongs in the check: `lib/posts.ts::postFeaturedImage` falls
+back to it, so a post with only a cover is not missing its hero.
 
 ## Settings
 

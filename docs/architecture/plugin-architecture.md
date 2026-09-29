@@ -158,7 +158,7 @@ memory = "poindexter_tap_memory:MemoryFilesTap"
 openai_compat = "poindexter_llm_openai_compat:OpenAICompatProvider"
 ```
 
-**Import root.** Since Glad-Labs/poindexter#1046 the in-tree plugins live under the `poindexter` package — `poindexter.plugins.*` for the contracts and registry, `poindexter.services.taps.*` / `poindexter.services.llm_providers.*` for the shipped providers — and the in-tree entry points are spelled the same way (`memory = "poindexter.services.taps.memory:MemoryFilesTap"`). External plugins keep their own package names, as in the example above; the flat spellings (`services.x`, `plugins.x`) are compatibility aliases scheduled for removal.
+**Import root.** Since Glad-Labs/poindexter#1046 the in-tree plugins live under the `poindexter` package — `poindexter.plugins.*` for the contracts and registry, `poindexter.services.taps.*` / `poindexter.services.llm_providers.*` for the shipped providers — and the in-tree entry points are spelled the same way (`memory = "poindexter.services.taps.memory:MemoryFilesTap"`). External plugins keep their own package names, as in the example above. The flat spellings (`services.x`, `plugins.x`) were removed in step 5 (2026-09-11) and no longer import.
 
 Poindexter loads them via `importlib.metadata.entry_points(group="poindexter.taps")`. No pkgutil scan, no custom registry, no decorators. This is the same pattern pytest, click, flask use.
 
@@ -250,7 +250,7 @@ One pane of glass (Grafana). No new vendor UIs.
 | Resend                                                                                        | 💰 Kept (free tier 3K/mo)                                | Email                                        |
 | Google Analytics                                                                              | ⚠️ Consider Plausible / Matomo for pure-OSS theme        | Only remaining non-OSS piece                 |
 
-Removed in prior sessions: Anthropic, OpenAI, Google Gemini, Railway, Woodpecker. dlvr.it was retired for Mastodon (which used a direct adapter until distribution moved to Postiz 2026-06-29, GH-36; Bluesky/atproto was also a direct adapter until it was dropped 2026-06-17 to unblock a cryptography CVE fix). The dlvr.it free tier still bridges the RSS feed to LinkedIn today; it remains the intended bridge for X/Twitter if/when the paid subscription is reactivated (the X API itself is $100/mo — not worth it). Sentry is NOT removed — it's still active in the public-site and worker as the error-tracking layer.
+Removed in prior sessions: Anthropic, OpenAI, Google Gemini, Railway, Woodpecker. dlvr.it was retired for Mastodon (which used a direct adapter until distribution moved to Postiz 2026-06-29, GH-36; Bluesky/atproto was also a direct adapter until it was dropped 2026-06-17 to unblock a cryptography CVE fix). The dlvr.it free tier still bridges the RSS feed to LinkedIn today; it remains the intended bridge for X/Twitter if/when the paid subscription is reactivated (the X API itself is $100/mo — not worth it). The Sentry SDK is NOT removed — it is the error-reporting layer, but nothing goes to Sentry's SaaS: the worker reports to a self-hosted GlitchTip, and a public site reaches the same GlitchTip through the `sentry-relay` pull relay ([site-error-relay.md](site-error-relay.md)). Until 2026-09-28 the public site's SDK was never initialized at all.
 
 ## Known gaps (tracked, not blocking)
 
