@@ -436,8 +436,10 @@ SCHEDULER_JOB_LAST_RUN_OK = Gauge(
 # so existing Grafana queries don't break when the old exposer is removed.
 # ---------------------------------------------------------------------------
 
-# asyncpg pool metrics. Labeled by ``pool`` ("cloud"/"local") — legacy emitted
-# the same label values, keep them identical so dashboards keep working.
+# asyncpg pool metrics. Labeled by ``pool``. The one pool is emitted as "cloud",
+# the historical name from when a distinct "local" pool could also exist
+# (retired in Glad-Labs/poindexter#1115); the value is kept so the series and
+# the dashboards that read them stay continuous.
 DB_POOL_SIZE = Gauge(
     "poindexter_db_pool_size",
     "Current number of connections in pool",
@@ -616,6 +618,15 @@ def http_route_label(scope: Mapping[str, Any]) -> str:
 
     Returns ``"unmatched"`` when no route matched (no ``endpoint`` in scope) —
     collapsing 404s / bot path-scans into one series instead of one-per-URL.
+
+    A request handled by a **mounted sub-app** (``StaticFiles``, a raw ASGI app
+    such as the ``/site`` viewer) is labelled ``<mount prefix>/*``. Without
+    this, the "no path params, so the path IS the template" shortcut below
+    returns the raw path for it: Starlette pops the mount's remainder out of
+    ``path_params`` and sets ``endpoint`` to the mounted app, so a mount looks
+    exactly like a static route. Every distinct file or URL under the mount
+    then became its own series, and anyone requesting random paths could grow
+    the registry (and Prometheus) without bound.
     """
     if scope.get("endpoint") is None:
         # No route matched (404, or a raw-ASGI path) — do not let arbitrary
@@ -624,10 +635,39 @@ def http_route_label(scope: Mapping[str, Any]) -> str:
 
     path = scope.get("path") or "/"
     path_params = scope.get("path_params") or {}
+
+    mount = _mount_prefix(scope)
+    if mount:
+        return _template_path(mount, path_params) + "/*"
+
     if not path_params:
         # Static route (e.g. /api/health) — the path IS already the template.
         return path
+    return _template_path(path, path_params)
 
+
+def _mount_prefix(scope: Mapping[str, Any]) -> str:
+    """The prefix of the ``Mount`` that handled this request, or ``""``.
+
+    Starlette sets ``scope['app_root_path']`` only when it routes into a Mount,
+    and extends ``scope['root_path']`` by the matched prefix, so the prefix is
+    what ``root_path`` has beyond ``app_root_path``. Plain routes never carry
+    ``app_root_path``, so a proxy-supplied ``root_path`` (``--root-path``) does
+    not make every route look mounted. Older Starlette without the key falls
+    back to the raw-path behaviour rather than guessing.
+    """
+    if "app_root_path" not in scope:
+        return ""
+    base = scope.get("app_root_path") or ""
+    root = scope.get("root_path") or ""
+    return root[len(base) :] if root.startswith(base) else root
+
+
+def _template_path(path: str, path_params: Mapping[str, Any]) -> str:
+    """Swap each whole segment of ``path`` that equals a captured path-param
+    value for ``{param_name}``."""
+    if not path_params:
+        return path
     # Map each captured value -> its param name, then swap matching segments.
     value_to_name = {
         str(v): name for name, v in path_params.items() if v is not None
@@ -691,10 +731,10 @@ async def refresh_metrics(
     will alert on the endpoint being down.
 
     ``db_service`` is the full ``DatabaseService`` (has ``.tasks``,
-    ``.local_pool``, etc.) — required for metrics that don't live on
-    the cloud pool alone (task counts, per-pool stats). Passed
-    optionally so callers that only hand over a raw ``pool`` keep
-    working; the extra metrics just skip in that case.
+    etc.) — required for metrics that need a delegate module rather
+    than the raw pool (task counts). Passed optionally so callers that
+    only hand over a raw ``pool`` keep working; the extra metrics just
+    skip in that case.
     """
     import time
 
@@ -935,21 +975,15 @@ async def refresh_metrics(
     # Metrics migrated from /api/prometheus (Gitea #269).
     # -----------------------------------------------------------------
 
-    # asyncpg pool stats — per-pool so the label schema matches the
-    # legacy exposer. The cloud pool is the one already passed in; the
-    # local pool (if distinct) is read off db_service.
+    # asyncpg pool stats. There is one pool now (Glad-Labs/poindexter#1115).
+    # It is still emitted under the historical label value "cloud" so the
+    # series, and every dashboard that reads them, stay continuous.
     try:
         if pool is not None:
             DB_POOL_SIZE.labels(pool="cloud").set(pool.get_size())
             DB_POOL_IDLE.labels(pool="cloud").set(pool.get_idle_size())
             DB_POOL_MIN_SIZE.labels(pool="cloud").set(pool.get_min_size())
             DB_POOL_MAX_SIZE.labels(pool="cloud").set(pool.get_max_size())
-        local_pool = getattr(db_service, "local_pool", None) if db_service else None
-        if local_pool is not None and local_pool is not pool:
-            DB_POOL_SIZE.labels(pool="local").set(local_pool.get_size())
-            DB_POOL_IDLE.labels(pool="local").set(local_pool.get_idle_size())
-            DB_POOL_MIN_SIZE.labels(pool="local").set(local_pool.get_min_size())
-            DB_POOL_MAX_SIZE.labels(pool="local").set(local_pool.get_max_size())
     except Exception as e:
         _note_refresh_error("db_pool", e)
 

@@ -2,6 +2,73 @@
 
 ## Unreleased
 
+## [0.151.0](https://github.com/Glad-Labs/poindexter/compare/v0.150.0...v0.151.0) (2026-09-29)
+
+
+### ⚠ BREAKING CHANGES
+
+* **api:** POST /api/tasks/{task_id}/generate-image now answers 410 Gone. For source=image_gen, use POST /api/tasks/{task_id}/regen-image with {"which": "featured", "prompt": ...} (poindexter tasks regen-image, MCP regen_post_image). For source=pexels, use POST /api/tasks/{task_id}/replace-image with {"which": "featured", "url": ...} (poindexter tasks replace-image, MCP replace_post_image).
+
+### Features
+
+* **storage:** publish to a local folder served at /site/ when there is no bucket ([#4203](https://github.com/Glad-Labs/poindexter/issues/4203))
+
+
+### Bug Fixes
+
+* **api:** retire POST /api/tasks/{id}/generate-image to 410 Gone, pointing at regen-image and replace-image ([#4189](https://github.com/Glad-Labs/poindexter/issues/4189))
+* **approve:** make featured_image_url reach the post, and let featured edits reach staged posts ([#4201](https://github.com/Glad-Labs/poindexter/issues/4201))
+* **brain:** don't restart a container that started moments ago ([#4231](https://github.com/Glad-Labs/poindexter/issues/4231))
+* **brain:** drop the retired qa_overall_score_threshold from REQUIRED_KEYS; record [#1097](https://github.com/Glad-Labs/poindexter/issues/1097) in the seed docs ([#4212](https://github.com/Glad-Labs/poindexter/issues/4212))
+* **brain:** let the migration-drift resync run git on the host user's checkout ([#4192](https://github.com/Glad-Labs/poindexter/issues/4192))
+* **brain:** move the seven probe-owned docker restarts onto the shared helper ([#4196](https://github.com/Glad-Labs/poindexter/issues/4196))
+* **brain:** page when data_freshness_feeds is set but unusable ([#4194](https://github.com/Glad-Labs/poindexter/issues/4194))
+* **brain:** probe the bucket in storage_public_url, not a hardcoded host ([#4235](https://github.com/Glad-Labs/poindexter/issues/4235))
+* **brain:** run the port-forward probe's reachability checks off the event loop ([#4214](https://github.com/Glad-Labs/poindexter/issues/4214))
+* **ci:** make the lints correct on the public mirror's stripped tree ([#4202](https://github.com/Glad-Labs/poindexter/issues/4202))
+* **ci:** pin ruff to the poetry.lock version; move the last black/isort/pylint scripts to ruff ([#4227](https://github.com/Glad-Labs/poindexter/issues/4227))
+* **ci:** run the repo-root tests/ tree in CI and hold it to the unit-test-dirs lint ([#4223](https://github.com/Glad-Labs/poindexter/issues/4223))
+* **ci:** stop the mirror sync aborting on the repo name in two systemd unit comments ([#4218](https://github.com/Glad-Labs/poindexter/issues/4218)), closes [#4215](https://github.com/Glad-Labs/poindexter/issues/4215)
+* **compose:** stop mounting the whole ~/.poindexter into worker, pipeline-bot and prefect-worker ([#4198](https://github.com/Glad-Labs/poindexter/issues/4198))
+* **deploy:** let the installer refresh the connector and recovery-agent units, where the host has them ([#4234](https://github.com/Glad-Labs/poindexter/issues/4234)), closes [#4232](https://github.com/Glad-Labs/poindexter/issues/4232)
+* **deploy:** make the health gate's rollback target survive the rebuild ([#4197](https://github.com/Glad-Labs/poindexter/issues/4197))
+* **deploy:** restart host daemons when their files change, and run the GPU scraper from the deploy clone ([#4188](https://github.com/Glad-Labs/poindexter/issues/4188)) ([#4199](https://github.com/Glad-Labs/poindexter/issues/4199))
+* **deploy:** run the merged deploy driver every fire, behind a last-known-good fallback ([#4180](https://github.com/Glad-Labs/poindexter/issues/4180))
+* **deploy:** scope the health gate to the stack's own compose project ([#4219](https://github.com/Glad-Labs/poindexter/issues/4219))
+* **e2e:** aim backend specs at PLAYWRIGHT_API_URL, and fail rather than skip when a configured backend is unusable ([#4205](https://github.com/Glad-Labs/poindexter/issues/4205))
+* **e2e:** tag spec reads its known tag from the live post index and requires its posts ([#4190](https://github.com/Glad-Labs/poindexter/issues/4190))
+* **image-gen:** stop the generate-image route forcing 50 steps on z_image_turbo ([#4174](https://github.com/Glad-Labs/poindexter/issues/4174))
+* **image:** retire the worker's image-model registry and image_model, and seed image_generation_model with a real model ([#4181](https://github.com/Glad-Labs/poindexter/issues/4181))
+* **media:** repair podcast rows the [#884](https://github.com/Glad-Labs/poindexter/issues/884) de-dup left on undelivered renders ([#4185](https://github.com/Glad-Labs/poindexter/issues/4185))
+* **migrations:** converge the app_settings the brain creates first, so a compose-first fresh install migrates ([#4211](https://github.com/Glad-Labs/poindexter/issues/4211))
+* **mypy:** type database_service's resolver pre-binding and narrow the post-write atom ([#4183](https://github.com/Glad-Labs/poindexter/issues/4183))
+* **newsletter:** ask only for email and name; fix the modal's layering, backdrop click and focus ([#4195](https://github.com/Glad-Labs/poindexter/issues/4195))
+* **newsletter:** capture public signups in Resend and pull them home; add a signup canary ([#4177](https://github.com/Glad-Labs/poindexter/issues/4177))
+* **newsletter:** stop storing subscriber fields nothing reads; drop their columns ([#4213](https://github.com/Glad-Labs/poindexter/issues/4213))
+* **observability:** route public-site errors to GlitchTip through a pull relay ([#4204](https://github.com/Glad-Labs/poindexter/issues/4204)), closes [#4182](https://github.com/Glad-Labs/poindexter/issues/4182)
+* **preview:** give the operator's preview link and the QA screenshot their own paths ([#4207](https://github.com/Glad-Labs/poindexter/issues/4207))
+* **public-site:** document every env var the site reads; fail when .env.example drifts ([#4210](https://github.com/Glad-Labs/poindexter/issues/4210))
+* **public-site:** make og-image.jpg the 1200x630 JPEG every page declares ([#4208](https://github.com/Glad-Labs/poindexter/issues/4208))
+* **public-site:** retire NEXT_PUBLIC_API_BASE_URL; the site has no backend URL ([#4184](https://github.com/Glad-Labs/poindexter/issues/4184))
+* **public-site:** stale chunks in next dev, and tsc --noEmit on TypeScript 6 ([#4224](https://github.com/Glad-Labs/poindexter/issues/4224))
+* **qa-vision:** show the rendered-preview judge tiles it can read, deliver every image, and measure what the browser can measure ([#4241](https://github.com/Glad-Labs/poindexter/issues/4241))
+* **scripts:** retire the two stale app_settings seeders the brain replaced, and guard against a third ([#4240](https://github.com/Glad-Labs/poindexter/issues/4240))
+* **sentry:** keep credentials out of GlitchTip — scrub breadcrumbs and events, stop sending stack-frame locals ([#4206](https://github.com/Glad-Labs/poindexter/issues/4206))
+* **sentry:** stop sentry_sdk.init auto-enabling integrations, which imported torch on every flow run ([#4176](https://github.com/Glad-Labs/poindexter/issues/4176))
+* **settings-cli:** stop `settings set` re-filing and blanking the rows it updates ([#4221](https://github.com/Glad-Labs/poindexter/issues/4221))
+* **settings:** let the operator overlay restore values over the brain seed's placeholders ([#4187](https://github.com/Glad-Labs/poindexter/issues/4187))
+* **settings:** SettingsService.set and AdminDatabase.set_setting keep what the caller omitted ([#4229](https://github.com/Glad-Labs/poindexter/issues/4229))
+* **stack:** pipeline-bot idles until Telegram is configured instead of restart-looping ([#4242](https://github.com/Glad-Labs/poindexter/issues/4242))
+* **startup:** check ollama_chat/ model pins at boot, and require every seeded bare *_model key to be classified ([#4193](https://github.com/Glad-Labs/poindexter/issues/4193))
+* **startup:** load settings before any startup step reads them ([#4179](https://github.com/Glad-Labs/poindexter/issues/4179))
+* **taps:** make the memory tap's directory settings real; drop its operator default ([#4222](https://github.com/Glad-Labs/poindexter/issues/4222))
+* **voice:** launch the voice agents as poindexter.services.voice_agent_livekit, and fail CI on any python -m path that will not load ([#4191](https://github.com/Glad-Labs/poindexter/issues/4191))
+
+
+### Code Refactoring
+
+* **site:** name the R2 static export bucket in one module ([#4225](https://github.com/Glad-Labs/poindexter/issues/4225))
+
 ## [0.150.0](https://github.com/Glad-Labs/poindexter/compare/v0.149.1...v0.150.0) (2026-09-28)
 
 
