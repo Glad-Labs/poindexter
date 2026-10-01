@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+## [0.151.1](https://github.com/Glad-Labs/poindexter/compare/v0.151.0...v0.151.1) (2026-09-30)
+
+
+### Bug Fixes
+
+* **deps:** bump pyjwt to 2.15.1 and brace-expansion to 5.0.12 for the 2026-09-30 advisories ([#4258](https://github.com/Glad-Labs/poindexter/issues/4258)), closes [#4257](https://github.com/Glad-Labs/poindexter/issues/4257)
+* **quickstart:** make the public quick start produce a post, and prove it in CI ([#4178](https://github.com/Glad-Labs/poindexter/issues/4178))
+* **quickstart:** the first post names a niche, and approve says when it staged nothing ([#4250](https://github.com/Glad-Labs/poindexter/issues/4250))
+
+
+### Code Refactoring
+
+* **db:** retire DatabaseService's dual-pool mode ([#4236](https://github.com/Glad-Labs/poindexter/issues/4236))
+
 ## [0.151.0](https://github.com/Glad-Labs/poindexter/compare/v0.150.0...v0.151.0) (2026-09-29)
 
 
