@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+## [0.152.0](https://github.com/Glad-Labs/poindexter/compare/v0.151.1...v0.152.0) (2026-10-03)
+
+
+### Features
+
+* **topics:** per-niche topic scope — say what a niche covers, and drop what it doesn't ([#4262](https://github.com/Glad-Labs/poindexter/issues/4262))
+
+
+### Bug Fixes
+
+* **backup:** let the volumes tier read volumes other services own, and say tar failed, not pg_dump ([#4259](https://github.com/Glad-Labs/poindexter/issues/4259))
+* **deps:** bump urllib3 2.7.0 -&gt; 2.8.0 (CVE-2026-97687, CVE-2026-97689) ([#4272](https://github.com/Glad-Labs/poindexter/issues/4272))
+* **legal:** describe the newsletter in the privacy policy, and link it from the signup form ([#4230](https://github.com/Glad-Labs/poindexter/issues/4230))
+* **newsletter:** send List-Unsubscribe headers on Resend sends ([#4274](https://github.com/Glad-Labs/poindexter/issues/4274))
+* **security:** drop the hardcoded fallback DSN password; lint for literal DB credentials ([#4277](https://github.com/Glad-Labs/poindexter/issues/4277))
+* **topics:** scope check gets its own model setting, batches of 15, and says why it judged nothing ([#4263](https://github.com/Glad-Labs/poindexter/issues/4263))
+* **vercel:** skip a build only when nothing changed since the last good deploy ([#4275](https://github.com/Glad-Labs/poindexter/issues/4275))
+
 ## [0.151.1](https://github.com/Glad-Labs/poindexter/compare/v0.151.0...v0.151.1) (2026-09-30)
 
 
@@ -4084,7 +4102,7 @@ Discord — not knowledge gates. SUPPORT.md updated to drop the
   - Customer-facing env vars: `GLADLABS_KEY` → `POINDEXTER_KEY`, `GLADLABS_API_URL` → `POINDEXTER_API_URL`, etc. Old names still accepted as a fallback.
   - Prometheus metric prefix: `gladlabs_*` → `poindexter_*` on the worker `/metrics` endpoint.
   - Public GitHub repo: `glad-labs-engine` → `poindexter`.
-  - Local Postgres password rebranded from `gladlabs-brain-local` to `REDACTED` via `ALTER USER poindexter WITH PASSWORD 'REDACTED'` on the live DB. All `.env`, MCP configs, and prompts repo scripts updated to match.
+  - Local Postgres password rebranded to a new `<password>` via `ALTER USER poindexter WITH PASSWORD '<password>'` on the live DB. All `.env`, MCP configs, and prompts repo scripts updated to match.
   - `.env.example`: `glad_labs_dev` → `poindexter_dev` (CREATE DATABASE, DATABASE_URL, DATABASE_NAME), `gladlabs_auth` → `poindexter_auth` in the commented AUTH_COOKIE_NAME example.
   - Hardcoded defaults scrubbed across `brain/health_probes.py`, `brain/brain_daemon.py`, `scripts/daemon.py`, `scripts/regen-featured-images.py`, and `mcp-server/server.py` so a fresh customer install doesn't carry gladlabs-branded defaults (GITEA_USER, GITEA_REPO, GRAFANA_PASSWORD, SITE_URL, LOG_FILE path, R2 bucket, check_health site URL).
 
