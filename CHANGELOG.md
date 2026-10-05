@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## [0.152.1](https://github.com/Glad-Labs/poindexter/compare/v0.152.0...v0.152.1) (2026-10-04)
+
+
+### Bug Fixes
+
+* **glitchtip:** publish the web UI on loopback only ([#4276](https://github.com/Glad-Labs/poindexter/issues/4276))
+
 ## [0.152.0](https://github.com/Glad-Labs/poindexter/compare/v0.151.1...v0.152.0) (2026-10-03)
 
 

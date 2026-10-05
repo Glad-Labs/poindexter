@@ -779,6 +779,14 @@ DEFAULTS: dict[str, str] = {
     # the script earns (operator, 2026-09-23: no limit the render does not
     # need to work). A number >= 0 is an optional GPU budget.
     'video_presenter_shots_max': '-1',
+    # How many S2V chunks (4.8 s each) one presenter shot may span. Every
+    # chunk seam jumps: the next chunk does not continue the previous one's
+    # pose, so the face lurches and the lips miss for about a second (12 of
+    # 12 seams measured, 2026-10-05). 1 = seamless: when a presenter shot's
+    # fitted window is longer than one chunk, the renderer hands the overflow
+    # to the neighbouring b-roll shot and the presenter speaks only what fits.
+    # 0 = uncapped (the pre-2026-10-05 behaviour, multi-chunk with seams).
+    'video_presenter_max_chunks_per_shot': '1',
     # YouTube altered/synthetic-content disclosure: auto = true when the video
     # has a presenter shot and the niche's persona is photoreal; true/false
     # force it for the channel.
@@ -1961,6 +1969,20 @@ DEFAULTS: dict[str, str] = {
     # Charts are deliberately not definable in settings — that would mean
     # operator-authored SQL reachable from an LLM-chosen key.
     'chart_catalog_enabled_keys': '',
+    # A catalog chart that ran on another post within this many days leaves
+    # its slot empty instead of repeating (0 = off). The catalog held one
+    # chart on 2026-10-05, and ten posts in thirty days carried it, three
+    # inside a week. Writer [DATA-CHART:] charts are never held back.
+    'chart_catalog_repeat_cooldown_days': '7',
+    # Writer-authored data charts (services/data_chart.py): the writer may
+    # plot figures the research states, and the chart is drawn only if every
+    # value is found in the research beside its own label. Per-niche
+    # override: niche.<slug>.writer_data_charts_enabled.
+    'writer_data_charts_enabled': 'true',
+    'data_chart_max_points': '10',
+    # How far (characters, either side of a label occurrence) a value may sit
+    # from its label in the research and still count as that label's figure.
+    'data_chart_label_window_chars': '240',
     'plugin.image_provider.chart.scale': '2',
     # Spec width in points; a spec's own `width` wins when present.
     'plugin.image_provider.chart.width': '1200',
@@ -5956,9 +5978,15 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     # Every value below is the exact inline code default at its read site,
     # so seeding is behavior-neutral by construction; the row's existence is
     # what changes (discoverable + tunable without reading source).
-    # Platform prose limits _polish_social_copy trims to (social_poster.py).
+    # Platform limits, in characters as POSTIZ counts them (each & is 5, a
+    # link on X is 23 — social_drafts.postiz_counted_length).
+    # _polish_social_copy trims generated copy to them and edit_draft refuses
+    # a hand edit over them. LinkedIn's 700 is a brevity target, not the
+    # platform's 3000.
     'social_twitter_char_limit': '280',
     'social_linkedin_char_limit': '700',
+    'social_bluesky_char_limit': '300',
+    'social_mastodon_char_limit': '500',
     # LLM token budget for one social-promo generation call.
     'social_poster_max_tokens': '300',
     # Consecutive self-inflicted un-claims before a media piece stops getting
@@ -6210,6 +6238,7 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'generative_video_model': {'owner': 'video', 'value_type': 'model'},
     'video_hero_shots_max': {'owner': 'video', 'value_type': 'integer'},
     'video_presenter_shots_max': {'owner': 'video', 'value_type': 'integer'},
+    'video_presenter_max_chunks_per_shot': {'owner': 'video', 'value_type': 'integer'},
     'youtube_contains_synthetic_media': {'owner': 'video', 'value_type': 'string'},
     'video_thumbnail_enabled': {'owner': 'video_thumbnail', 'value_type': 'boolean'},
     'video_thumbnail_background_order': {'owner': 'video_thumbnail', 'value_type': 'string'},
@@ -7289,6 +7318,10 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'pipeline_writer_unload_grace_seconds': {'owner': 'ollama_unload', 'value_type': 'integer'},
     'pipeline_writer_unload_poll_interval_seconds': {'value_type': 'float'},
     'chart_catalog_enabled_keys': {'owner': 'chart_catalog'},
+    'chart_catalog_repeat_cooldown_days': {'owner': 'chart_catalog', 'value_type': 'float'},
+    'writer_data_charts_enabled': {'owner': 'data_chart', 'value_type': 'boolean'},
+    'data_chart_max_points': {'owner': 'data_chart', 'value_type': 'integer'},
+    'data_chart_label_window_chars': {'owner': 'data_chart', 'value_type': 'integer'},
     'plugin.image_provider.chart.scale': {'owner': 'chart', 'value_type': 'integer'},
     'plugin.image_provider.chart.timeout_ms': {'owner': 'chart', 'value_type': 'integer'},
     'plugin.image_provider.chart.upload_to': {'owner': 'chart'},
@@ -7651,6 +7684,8 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     # ----- Seed-gap audit, 2026-08-26 (see the matching DEFAULTS section) -----
     'social_twitter_char_limit': {'owner': 'social_poster', 'value_type': 'integer'},
     'social_linkedin_char_limit': {'owner': 'social_poster', 'value_type': 'integer'},
+    'social_bluesky_char_limit': {'owner': 'social_poster', 'value_type': 'integer'},
+    'social_mastodon_char_limit': {'owner': 'social_poster', 'value_type': 'integer'},
     'social_poster_max_tokens': {'owner': 'social_poster', 'value_type': 'integer'},
     'media_pipeline_unclaim_max': {'owner': 'dispatch_media_pipeline', 'value_type': 'integer'},
     'podcast_include_intro': {'owner': 'podcast_service', 'value_type': 'boolean'},
