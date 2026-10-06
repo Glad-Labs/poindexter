@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## [0.153.0](https://github.com/Glad-Labs/poindexter/compare/v0.152.1...v0.153.0) (2026-10-05)
+
+
+### Features
+
+* **charts:** let the writer chart figures its sources state, verified number by number ([#4307](https://github.com/Glad-Labs/poindexter/issues/4307))
+
+
+### Bug Fixes
+
+* **social:** count draft length the way Postiz does, and gate edits on it ([#4285](https://github.com/Glad-Labs/poindexter/issues/4285))
+* **video:** keep each presenter shot to one seamless S2V chunk ([#4286](https://github.com/Glad-Labs/poindexter/issues/4286))
+
 ## [0.152.1](https://github.com/Glad-Labs/poindexter/compare/v0.152.0...v0.152.1) (2026-10-04)
 
 
