@@ -3546,6 +3546,13 @@ DEFAULTS: dict[str, str] = {
     # 0.40 (+ the joiner's 2x30ms margins = ~0.46s) matches the measured median
     # of Chatterbox's own sentence pauses, so a chunk seam is inaudible.
     'plugin.tts_provider.chatterbox.chunk_gap_seconds': '0.40',
+    # Early-stop guard: Chatterbox sometimes ends a chunk after its first
+    # sentence and the rest is never spoken (a 2026-10-06 narration lost two
+    # sentences, with no error). A chunk speaking faster than this multiple of
+    # its request's median chars/s is re-generated sentence by sentence, up to
+    # _retries times. Normal chunks measured 0.73-1.23x. 0 disables either.
+    'plugin.tts_provider.chatterbox.truncation_max_rate_ratio': '1.5',
+    'plugin.tts_provider.chatterbox.truncation_retries': '2',
     # Client read-timeout (s). Bake-off sidecars can run CPU-only (no spare
     # VRAM), where a full paragraph takes minutes — well past the 120s default.
     'plugin.tts_provider.chatterbox.timeout_s': '600',
@@ -4119,6 +4126,10 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     # Degraded (503 + {"status": "degraded"}) never restarts regardless.
     # (2026-08-15 api-down investigation)
     'brain_restart_consecutive_failures': '2',
+    # The critical "<service> is DOWN" page waits for the same streak
+    # (2026-10-09): a deploy restart is down for one 5-minute probe at most,
+    # a real outage for two or more. 1 = page on the first failed cycle.
+    'brain_service_down_page_consecutive_failures': '2',
     # poindexter#963: seconds after the brain's own process start during which a
     # DOWN probe result is alerted but NOT counted toward auto-restart — the
     # brain's first cycle after a container recreate can fail on its own DNS.
@@ -5539,6 +5550,17 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     'container_restart_loop_threshold': '3',
     # Reminder cadence while the loop continues; 0 = page once per episode.
     'container_restart_loop_reminder_hours': '1',
+    # Sidecars that end their own process (os._exit(0)) to hand a CUDA context
+    # back and rely on the restart policy: an [IDLE EXIT] timer or a [HARD
+    # UNLOAD] from the video pipeline. Their growth is excused only while the
+    # exit was clean (code 0), the container is running and not unhealthy, and
+    # it restarted at most _max_per_cycle times this cycle. Empty = excuse none;
+    # max 0 = excuse none. 2026-10-06: a render paged "image-gen restart-looping".
+    'container_restart_loop_planned_exit_containers': (
+        'poindexter-image-gen-server,poindexter-wan-server,poindexter-rife,'
+        'poindexter-stable-audio,poindexter-chatterbox'
+    ),
+    'container_restart_loop_planned_exit_max_per_cycle': '10',
     # ----- Container health watch (poindexter/brain/container_health_watch.py) -----
     # Docker restart policies act only when a process EXITS; a container that is
     # alive but failing its healthcheck stays wedged. A container unhealthy this
@@ -6598,6 +6620,7 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
 
     # ----- Brain / service-monitor restart discipline (2026-08-15) -----
     'brain_restart_consecutive_failures': {'owner': 'brain_daemon', 'value_type': 'integer'},
+    'brain_service_down_page_consecutive_failures': {'owner': 'brain_daemon', 'value_type': 'integer'},
     'brain_boot_grace_seconds': {'owner': 'brain_daemon', 'value_type': 'integer'},
     'brain_docker_restart_timeout_seconds': {'owner': 'brain_daemon', 'value_type': 'integer'},
     'brain_docker_restart_min_uptime_seconds': {'owner': 'brain_daemon', 'value_type': 'integer'},
@@ -7151,6 +7174,8 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'container_restart_loop_probe_enabled': {'owner': 'container_restart_loop_probe', 'value_type': 'boolean'},
     'container_restart_loop_reminder_hours': {'owner': 'container_restart_loop_probe', 'value_type': 'integer'},
     'container_restart_loop_threshold': {'owner': 'container_restart_loop_probe', 'value_type': 'integer'},
+    'container_restart_loop_planned_exit_containers': {'owner': 'container_restart_loop_probe', 'value_type': 'string'},
+    'container_restart_loop_planned_exit_max_per_cycle': {'owner': 'container_restart_loop_probe', 'value_type': 'integer'},
     'container_health_watch_enabled': {'owner': 'container_health_watch', 'value_type': 'boolean'},
     'container_health_alert_after_minutes': {'owner': 'container_health_watch', 'value_type': 'float'},
     'container_health_alert_after_overrides': {'owner': 'container_health_watch', 'value_type': 'string'},
@@ -7337,6 +7362,8 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'plugin.llm_provider.gemini.enabled': {'owner': 'gemini', 'value_type': 'boolean'},
     'plugin.tts_provider.chatterbox.atempo': {'owner': 'podcast_service', 'value_type': 'float'},
     'plugin.tts_provider.chatterbox.chunk_gap_seconds': {'owner': 'podcast_service', 'value_type': 'float'},
+    'plugin.tts_provider.chatterbox.truncation_max_rate_ratio': {'owner': 'podcast_service', 'value_type': 'float'},
+    'plugin.tts_provider.chatterbox.truncation_retries': {'owner': 'podcast_service', 'value_type': 'integer'},
     'plugin.tts_provider.chatterbox.audio_prompt_path': {'owner': 'podcast_service'},
     'plugin.tts_provider.chatterbox.base_url': {'value_type': 'url'},
     'plugin.tts_provider.chatterbox.cfg_weight': {'owner': 'podcast_service', 'value_type': 'float'},

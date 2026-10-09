@@ -1,6 +1,6 @@
 [project]
 name = "poindexter"
-version = "0.153.0"
+version = "0.153.1"
 description = "Poindexter™ by Glad Labs — the open-source AI content pipeline: CLI, services, plugins and the brain watchdog, as one package. Built by Glad Labs LLC."
 authors = [{ name = "Glad Labs LLC", email = "hello@gladlabs.io" }]
 # SPDX license — Apache-2.0, matching LICENSE / src/LICENSE.md (poindexter#645).
@@ -129,13 +129,13 @@ transformers = { version = ">=5.16.1", optional = true }
 
 # Additional Required Packages
 structlog = "^26"
-pyjwt = ">=2.12.0,<3.0.0"  # CVE GHSA-752w-5fwx-jx9f fix — pin to safe 2.x series
+pyjwt = ">=2.15.0,<3.0.0"  # CVE GHSA-752w-5fwx-jx9f fix — pin to safe 2.x series
 # redis removed — redis_enabled=false, in-memory TTL cache is sufficient
 diffusers = { version = ">=0.39.0,<0.40", optional = true }
 # `peft` removed — zero imports in tracked code. Was optional ml extra.
 
 # Content Processing
-markdown = "^3.10"
+markdown = "^3.11"
 
 # Utilities
 slowapi = "^0.1.9"
@@ -175,7 +175,7 @@ pyroscope-io = { version = "^1.2.3", optional = true, markers = "sys_platform !=
 # Declare langchain-core explicitly: template_runner.py, pipeline_architect.py,
 # and pipeline_templates/__init__.py all import it directly. It was riding in
 # transitively via langgraph; declaring it lets us own the floor (poindexter#739).
-langchain-core = ">=1.5.1,<2.0"
+langchain-core = ">=1.6.6,<2.0"
 langgraph = ">=1.2.12,<2.0"
 # Explicit floor — langgraph 1.x's resolver allows <5.0.0 but Poetry
 # prefers the older 3.x without prodding. <4.0 has a BaseCache RCE
@@ -192,7 +192,7 @@ langgraph-checkpoint = ">=4.2.0,<5.0"
 # on langgraph-checkpoint>=2.1.2,<5.0 which is a subset of the >=4.0
 # floor we already declare above.
 langgraph-checkpoint-postgres = ">=3.1.2,<4.0"
-psycopg = { version = ">=3.3.5,<4.0", extras = ["binary", "pool"] }
+psycopg = { version = ">=3.3.6,<4.0", extras = ["binary", "pool"] }
 # datasets pinned to ^3.0 to override the legacy 1.1.1 transitive dep
 # pulled in by ragas — 1.1.1 calls `pyarrow.PyExtensionType` which was
 # removed in pyarrow 14, breaking topic_discovery_signals at runtime
@@ -211,7 +211,7 @@ datasets = { version = ">=5.0.0,<6", optional = true }
 # (proxy SSTI — high), GHSA-v4p8-mg3p-g94g (proxy MCP RCE — high).
 # Poindexter doesn't run litellm-proxy; the bump is hygiene + closing
 # the dependabot alerts that landed with the guardrails-ai dep.
-litellm = { version = ">=1.83.7,<2.0", optional = true }
+litellm = { version = ">=1.104.0,<2.0", optional = true }
 
 # Langfuse — same gap as litellm. PR #47 (Langfuse-first prompt manager)
 # and PR #241 (LiteLLM→Langfuse callback) both import langfuse with

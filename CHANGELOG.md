@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+## [0.153.1](https://github.com/Glad-Labs/poindexter/compare/v0.153.0...v0.153.1) (2026-10-08)
+
+
+### Bug Fixes
+
+* **brain:** don't page a restart loop for GPU sidecars that exit on purpose ([#4327](https://github.com/Glad-Labs/poindexter/issues/4327))
+* **brain:** the stuck-flow probe follows the run's own heartbeat, not "the in_progress task" ([#4313](https://github.com/Glad-Labs/poindexter/issues/4313))
+* **deps:** clear the fixable Dependabot alert backlog; scan every lockfile ([#4328](https://github.com/Glad-Labs/poindexter/issues/4328))
+* **security:** publish postgres-local on loopback only ([#4310](https://github.com/Glad-Labs/poindexter/issues/4310))
+* **topics:** pool each internal snippet once, not once per rewording ([#4333](https://github.com/Glad-Labs/poindexter/issues/4333))
+* **topics:** read scope verdicts the judge keys by candidate line ([#4332](https://github.com/Glad-Labs/poindexter/issues/4332))
+* **topics:** remember not-storyworthy verdicts so a snippet is judged once ([#4335](https://github.com/Glad-Labs/poindexter/issues/4335))
+* **video:** one seamless take per presenter shot, and catch TTS chunks that stop early ([#4331](https://github.com/Glad-Labs/poindexter/issues/4331))
+
 ## [0.153.0](https://github.com/Glad-Labs/poindexter/compare/v0.152.1...v0.153.0) (2026-10-05)
 
 
