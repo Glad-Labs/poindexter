@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+## [0.154.0](https://github.com/Glad-Labs/poindexter/compare/v0.153.1...v0.154.0) (2026-10-09)
+
+
+### Features
+
+* **qa:** prototype grounding of first-person claims in our own records (unwired) ([#4339](https://github.com/Glad-Labs/poindexter/issues/4339))
+
+
+### Bug Fixes
+
+* **brain:** page "service is DOWN" only after two consecutive failed probes ([#4343](https://github.com/Glad-Labs/poindexter/issues/4343))
+
 ## [0.153.1](https://github.com/Glad-Labs/poindexter/compare/v0.153.0...v0.153.1) (2026-10-08)
 
 

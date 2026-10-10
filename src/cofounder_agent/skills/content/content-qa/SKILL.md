@@ -71,6 +71,15 @@ metadata:
     - key: qa.featured_image_fanout
       output_format: json
       description: 'Vision judge for the featured-image fan-out (Phase 1): scores ONE candidate image 0-100 against the featured-image brief on adherence, composition, brand fit, artifact-freedom, and absence of legible text. Used by services.image_fanout._score_candidate; highest score across candidates ships.'
+    - key: qa.media.video_topic_match
+      output_format: json
+      description: 'Vision judge for the composed video (media_quality_service._score_video_topic_match): do the sampled stills belong in an article with this title? JSON {score 0-100}.'
+    - key: qa.media.podcast_faithfulness
+      output_format: json
+      description: 'Gate-2 Layer-2 podcast judge (media_quality_service._score_podcast_faithfulness): does the Whisper transcript faithfully represent the source article? JSON {score 0-100, reason}.'
+    - key: qa.media.frame_human_detect
+      output_format: text
+      description: 'Vision yes/no check used by atoms.media_qa: does a rendered video frame contain a photorealistic human? One word.'
 ---
 
 # Content QA skill
@@ -355,6 +364,24 @@ specific article. For each factual claim:
 
 When the SOURCES block is absent, evaluate from your training
 knowledge using the cutoff rubric above.
+
+WHAT IS NOT EVIDENCE OF FABRICATION:
+
+  - A link to one of our own posts (a /posts/... URL). The site adds
+    these after drafting, from the full catalogue of published posts,
+    so they will not all appear in SOURCES. Never reject or lower the
+    score because of an internal link.
+  - A product, version, benchmark or event that SOURCES names, even when
+    you believe it does not exist or has not been released yet. Today's
+    date is later than your training data, and SOURCES is the record.
+    A claim SOURCES supports is grounded, whatever your knowledge says.
+  - One sentence of advice to the reader inside the article ("Ignore
+    the strikethrough", "Confirm the price at checkout"). That is
+    finished prose. This exception is narrow. Text that reasons about
+    the article itself is still a drafting scaffold and an automatic
+    reject: revision notes, a reviewer's or writer's deliberation ("The
+    draft needs...", "I should check...", "Let me restructure..."), an
+    outline of sections still to write.
 
 Output one JSON object. The first character is `{{` and the last
 character is `}}`:
@@ -673,17 +700,51 @@ Decide:
 - "supported": a record describes this same specific event or fact, and
   agrees with every specific the claim states (what was done, to what, and any
   numbers, durations or outcomes).
-- "contradicted": a record describes the same event or fact but disagrees
-  with a specific the claim states.
+- "contradicted": a record describes the same event or fact, at the same
+  point in time, and disagrees with a specific the claim states. A record of
+  what happened LATER (the fix, the change, the next version) does not
+  contradict a claim about what happened before it. A record about a
+  different system, file or event never contradicts the claim.
 - "no_evidence": no record describes this event or fact, or the records cover
   only the topic without the claim's specifics. A related topic is not support.
-- "vague": the claim states nothing a record could confirm or deny (no
-  specific action, object, number or outcome), e.g. "We saw the same thing."
+- "vague": the claim states nothing a record could confirm or deny: a
+  generalisation, summary or opinion with no specific action, object, number
+  or outcome. Examples: "We saw the same thing." "We learned this the
+  expensive way, across three parts of our stack." "That framing matches what
+  we found in practice." Counting areas or lessons is not a specific. Use
+  "vague" for these rather than "no_evidence".
 
 For "supported" and "contradicted", copy the exact words from the deciding
 record into "quote" (up to 30 words, copied character for character) and put
-that record's id in "record". The quote is checked against the record.
+that record's id in "record": the text inside the square brackets, without
+the brackets or the date. The quote is checked against the record.
 
 Return ONLY a JSON object, no other text:
 {{"verdict": "supported" | "contradicted" | "no_evidence" | "vague", "record": "<record id or empty>", "quote": "<exact words from that record or empty>", "missing": "<the specific the records do not back, or empty>"}}
+```
+
+## qa.media.video_topic_match
+
+```text
+You are grading whether a video still belongs in an article titled "{title}". Consider subject, style, and on-topic-ness. Reply with ONLY a JSON object: {{"score": <0-100 integer>}}. 100 = perfectly on-topic, 0 = unrelated.
+```
+
+## qa.media.podcast_faithfulness
+
+```text
+Compare a podcast transcript against the source article it was generated from. Does the episode faithfully represent the article's key claims (no fabrication, no major omission, no contradiction)?
+
+SOURCE ARTICLE:
+{source}
+
+EPISODE TRANSCRIPT:
+{transcript}
+
+Reply with ONLY JSON: {{"score": <0-100 integer>, "reason": "<one sentence>"}}. 100 = fully faithful, 0 = unrelated or fabricated.
+```
+
+## qa.media.frame_human_detect
+
+```text
+Does this video frame contain a PHOTOREALISTIC human face, hands, or body? Stylized illustrations, silhouettes, and cartoon figures do NOT count. Answer with one word: yes or no.
 ```

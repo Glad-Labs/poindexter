@@ -98,6 +98,28 @@ both while still satisfying the required gate honestly instead of by absence
 not talk about us). A fact the record cannot derive is skipped, never guessed.
 **Required since 2026-09-15** (migration `20260915_014128`); the
 poindexter#454 lever demotes it without a deploy.
+
+**Layer 9, record grounding (2026-10-09), is the one LLM call in this rail.**
+An invented anecdote ("we moved the library to a slower PCIe 4 drive and
+noticed nothing") has no structured record to check, so
+`services/self_claim_grounding.py` searches the records of what we actually
+did: work sessions, memory notes and issues, never published posts, and only
+records written before the check. It extracts first-person event sentences
+whose verb belongs to us ("we moved", "our topic source ran", not "the team
+shipped… a pattern we keep running into"), skips disclaimers, asides and
+sentences that link to our own posts, and finds candidate records by vector
+search fused with a keyword pass weighted toward numbers, product names and
+code tokens. A judge (`qa_self_claim_grounding_model`, else
+`pipeline_critic_model`) answers supported / contradicted / no_evidence /
+vague, and code checks it: a decisive verdict must quote words that exist in a
+record it was shown, and a "contradicted" quote must share at least three
+content words with the claim. `qa_self_claim_grounding_mode` is `note` by
+default: unbacked claims are listed in the review feedback for the reviewer,
+and the score and gate are untouched. On 2026-10-09 it caught 4 of 4 invented
+anecdotes and passed 4 of 4 true ones in a labelled draft, and flagged 3 of the
+20 newest published posts (14 of 20 before the precision pass), every one a
+true claim it could not find. That is why it is a note, not a score. Measure
+any change with `scripts/eval_self_claim_grounding.py` first.
 `qa.aggregate` combines them into the gate decision and halts the graph
 on reject. `multi_model_qa.py` stays as the rail library the (other) atoms
 delegate to.
@@ -1610,6 +1632,51 @@ locking addresses; this section is the other half. Diagnose with the _reason_
 field on the `qa_rail_degraded` finding, not the fire count — and measure rail
 presence per PASS (`audit_log.details->'reviews'`), because an advisory rail
 that never ran leaves no trace in the score it was supposed to inform.
+
+### What a judge is shown, and why it must not depend on the model (2026-10-09)
+
+The research corpus is written for the writer. Some of its sections are
+instructions rather than evidence: `EXISTING POSTS ON OUR SITE (link to
+these where relevant)`, `CITATION GUIDANCE`, and `RELATED POSTS WE'VE
+PUBLISHED`. A judge given them reads them as requirements. Qwen3.6-35B,
+trialled as the 3090 judge, rejected three approved drafts because their
+internal links were "not in the provided list" (it is a 5-post sample; the
+links come from the full catalogue) and because the drafts did not cite the
+suggested posts. `research_service.judge_evidence` now removes those sections
+before the critic, DeepEval faithfulness and Ragas see the corpus. It keys on
+the same header constants the renderers use, so a reworded header cannot
+silently fall out of the filter.
+
+The critic's SOURCES block was also capped at a literal 4,000 characters,
+which cut the corpus before its later sources, so a judge read a cited source
+as "not in SOURCES". It is now `qa_review_sources_max_chars` (12,000). The cut
+marker tells the judge that absence below it is not evidence.
+
+`qa.review` gained a "What is not evidence of fabrication" section:
+
+- internal links;
+- anything SOURCES names, even when the judge believes it does not exist
+  yet (the same trial called SPEC CPU2026, the Core Ultra 9 285K and the
+  RTX 5090 "non-existent");
+- one sentence of advice to the reader.
+
+That last exception is deliberately narrow. Its first wording let 2–3 of 8
+"deliberation" fakes through in the critic bakeoff, against 3–5 of 8 on main.
+The narrowed wording scored balanced accuracy 0.75–0.83 (main, same session:
+0.67–0.81), mostly by passing more good posts.
+
+These changes did not make Qwen3.6 a usable critic. It still rejected 8 of 8
+approved drafts on its own beliefs about what exists. A judge whose priors
+override its sources needs a different model, not a better prompt. Treat the
+bakeoff (`poindexter model-eval run --slot critic`) together with a run of
+the real rails on recent approved drafts with their research as the gate for
+any judge change. The bakeoff alone never sees news newer than the model.
+
+Model output is parsed with `utils.json_extract.extract_json_object` rather
+than `json.loads`. Some models fence the object or add a sentence around it,
+including models that honour JSON mode for one request shape and not
+another. The topic-scope verdicts, internal-RAG distillation, self-claim
+grounding and DeepEval's judge wrapper were strict until 2026-10-09.
 
 ### Rewrite loop (legacy — removed in atom-cutover #355)
 
