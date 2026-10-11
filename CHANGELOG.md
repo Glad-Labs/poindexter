@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+## [0.154.1](https://github.com/Glad-Labs/poindexter/compare/v0.154.0...v0.154.1) (2026-10-10)
+
+
+### Bug Fixes
+
+* **qa:** judges see evidence, not writer instructions; tolerant JSON parsing ([#4347](https://github.com/Glad-Labs/poindexter/issues/4347))
+
+
+### Code Refactoring
+
+* **prompts:** prompts live only in SKILL.md packs, no in-code copies ([#4348](https://github.com/Glad-Labs/poindexter/issues/4348))
+
 ## [0.154.0](https://github.com/Glad-Labs/poindexter/compare/v0.153.1...v0.154.0) (2026-10-09)
 
 
