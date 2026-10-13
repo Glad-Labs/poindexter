@@ -906,6 +906,62 @@ DEFAULTS: dict[str, str] = {
         'gestures, natural blinking, lips synchronized with the speech, '
         'locked-off camera, soft key light, sharp focus'
     ),
+    # Cast shots (a screenplay line by a named character, poindexter#1138) act
+    # the line instead of reading it: expression and gesture are wanted, so
+    # they get their own S2V prompt and a quality-only negative. The
+    # 2026-10-12 Dex test used exactly these and produced natural gestures,
+    # a wave, and lip-sync on a cartoon fox.
+    'video_cast_render_prompt': (
+        '{display_name} talks in the scene, expressive face, natural head '
+        'movement and hand gestures that fit the line, lips synchronized with '
+        'the speech, consistent character design'
+    ),
+    'video_cast_negative_prompt': (
+        'static, blurred, distorted face, extra fingers, text, subtitles, '
+        'watermark, low quality, jpeg artifacts, overexposed'
+    ),
+    # Reference-conditioned stills (poindexter#1141, services/reference_frames.py).
+    # Every prompted still of a screenplay video, and each cast shot's
+    # per-scene talking frame, is drawn by an image-EDIT model in ComfyUI with
+    # the cast's portraits as references, so identity and art style come from
+    # one source. The first cartoon renders switched style whenever a character
+    # spoke (talking shots used a fixed portrait from another model). Off, or a
+    # failed render, falls back to the image-gen text path.
+    'video_reference_frames_enabled': 'true',
+    'video_reference_model': 'qwen_image_edit_2511_fp8mixed.safetensors',
+    'video_reference_lora': 'Qwen-Image-Edit-2511-Lightning-4steps-V1.0-bf16.safetensors',
+    'video_reference_text_encoder': 'qwen_2.5_vl_7b_fp8_scaled.safetensors',
+    'video_reference_vae': 'qwen_image_vae.safetensors',
+    'video_reference_steps': '4',
+    'video_reference_cfg': '1.0',
+    'video_reference_shift': '3.1',
+    # FluxKontextMultiReferenceLatentMethod mode; empty = node omitted.
+    'video_reference_latent_method': 'index_timestep_zero',
+    'video_reference_timeout_s': '300',
+    'video_reference_width': '1024',
+    'video_reference_height': '576',
+    # How the edit model is told which reference is whom ({n}, {name},
+    # {references}, {prompt}).
+    'video_reference_name_template': 'Picture {n} is {name}',
+    'video_reference_prompt_template': (
+        "{references}. Draw a new picture with these characters, keeping each "
+        "one's exact design and the art style of the pictures: {prompt}"
+    ),
+    'video_reference_style_only_template': (
+        'Draw a new picture in the exact art style of the reference pictures, '
+        'without the characters shown in them: {prompt}'
+    ),
+    # A cast shot's talking frame ({style}, {name}, {setting}; {delivery} is
+    # also available). Delivery is left out by default so a speaker gets ONE
+    # frame per scene, reused for each of their lines there — the lip-sync
+    # carries each line's expression. With it, every line drew its own frame.
+    # "alone": with only the speaker's portrait as reference, the edit model
+    # drew a generic human listener beside Nova (2026-10-13), which is also a
+    # second mouth for the lip-sync to pick.
+    'story_talking_frame_template': (
+        '{style}, medium close-up of {name} alone in the frame, facing the '
+        'viewer and talking, in {setting}'
+    ),
     # The presenter's OWN negative prompt for the S2V render. The shared Wan
     # negative (video_comfyui_negative_prompt) is tuned for hero i2v clips and
     # PUNISHES stillness — 静态 (static), 静止 (still), 静止不动的画面 (motionless
@@ -2981,6 +3037,45 @@ DEFAULTS: dict[str, str] = {
     'persona.presenter.style_policy': 'photoreal',
     'persona.presenter.enabled': 'true',
     'persona.presenter.render_prompt_suffix': '',
+    # Character sheet (creative studio, poindexter#1135). Empty appearance falls
+    # back to description; personality is read only by the screenplay writer.
+    'persona.presenter.appearance': '',
+    'persona.presenter.personality': '',
+    # Creative studio screenplay writer (poindexter#1136,
+    # services/screenplay.py). Model empty = the local writer resolver.
+    'story_writer_model': '',
+    'story_writer_timeout_seconds': '300',
+    # Spoken words per second, turning a target length into a word budget.
+    'story_speech_words_per_second': '2.5',
+    # Accept a screenplay whose spoken length is within these multiples of the
+    # budget; outside them the writer gets one FIX repair.
+    'story_length_min_ratio': '0.65',
+    'story_length_max_ratio': '1.75',
+    # Gaps the plan does not fill: explainer | story | dialogue | sketch, a
+    # CSV of persona slugs, and a length in seconds.
+    'story_default_format': 'explainer',
+    'story_default_cast': '',
+    'story_default_target_seconds': '90',
+    # Seconds of audio per scene the writer is asked for (target / this).
+    'story_seconds_per_scene': '40',
+    # Dialogue track (poindexter#1137, services/dialogue_audio.py). Narrator
+    # persona slug; empty = the house voice (podcast_tts_voice).
+    'story_default_narrator_persona': '',
+    # Silence between two lines in a scene, at a scene change, and for an
+    # action beat (so the shot showing the action has screen time).
+    'story_dialogue_gap_seconds': '0.35',
+    'story_scene_gap_seconds': '0.8',
+    'story_action_beat_seconds': '1.5',
+    # Screenplay director (poindexter#1138, services/screenplay_director.py).
+    # Longest non-talking shot; shortest shot (slivers merge into a neighbour);
+    # shortest still worth animating; talking-shot cap (-1 = every line by a
+    # character with a portrait is lip-synced, ~4 min of GPU each). Visuals
+    # model empty = the local writer resolver.
+    'story_max_shot_seconds': '6.0',
+    'story_min_shot_seconds': '0.8',
+    'story_min_animated_shot_seconds': '2.5',
+    'story_max_talking_shots': '-1',
+    'story_visuals_model': '',
     # Style suffix appended to every image-gen prompt — niche brand voice.
     # Examples: "cyberpunk, neon accents" (tech), "natural light, botanical" (gardening)
     'image_base_style_prompt': '',
@@ -3568,6 +3663,21 @@ DEFAULTS: dict[str, str] = {
     # _retries times. Normal chunks measured 0.73-1.23x. 0 disables either.
     'plugin.tts_provider.chatterbox.truncation_max_rate_ratio': '1.5',
     'plugin.tts_provider.chatterbox.truncation_retries': '2',
+    # Longest pause kept INSIDE one generated chunk. Chatterbox now and then
+    # generates seconds of dead air mid-chunk (the same spot measured 0.86s /
+    # 3.33s / 0.85s on three takes); longer pauses keep their natural head and
+    # tail and lose the middle. 0.55 sits just above the median natural
+    # sentence pause (0.46s), so only the outliers change. 0 disables.
+    'plugin.tts_provider.chatterbox.max_internal_silence_seconds': '0.55',
+    # Lowercase mid-sentence names before Chatterbox tokenizes them. Its vocab
+    # has no multi-letter capital pieces, so "DeepSeek" is read one capital at a
+    # time and the engine pauses before it as if a sentence began: a 0.4s+
+    # pause landed before a name on 15.7% of renders, 5.3% with the fold
+    # (other boundaries 0.6-0.7% both ways). Acronyms, digit tokens and
+    # sentence starts are untouched. keep_case_words never fold, because their
+    # capital changes the word (August / august). A single "," = no exceptions.
+    'plugin.tts_provider.chatterbox.fold_name_case': 'true',
+    'plugin.tts_provider.chatterbox.keep_case_words': 'August,Polish,Job,Nice,Reading,Mobile',
     # Client read-timeout (s). Bake-off sidecars can run CPU-only (no spare
     # VRAM), where a full paragraph takes minutes — well past the 120s default.
     'plugin.tts_provider.chatterbox.timeout_s': '600',
@@ -3963,10 +4073,19 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     # qa_vision_model at read time (empty = "not separately configured"; a
     # still-empty qa_vision_model then skips the signal, per no-silent-defaults).
     'media.video.topic_match_model': '',
-    # Frames sampled from the composed video for the topic-match check.
-    'media.video.topic_match_frames': '3',
+    # Frames scored for the topic-match check: one vision call per frame, at
+    # the midpoint of an evenly spaced content shot, folded by median.
+    'media.video.topic_match_frames': '5',
+    # Shot sources (CSV) never sampled for topic-match. A presenter shot is the
+    # same avatar in every video, so a frame of it says nothing about whether
+    # the footage fits THIS title.
+    'media.video.topic_match_skip_sources': 'presenter',
     # Below this 0-100 topic-match score → advisory ``video_topic_mismatch``.
-    'media.video.topic_match_min': '50',
+    # 30 is the floor of the judge rubric's "generic imagery" band
+    # (qa.media.video_topic_match): below it the median frame shows a
+    # different subject. Generic B-roll (30-59) is not a mismatch; at the old
+    # 50 every B-roll-heavy video would raise one.
+    'media.video.topic_match_min': '30',
     # Below this mean rendered-shot vision score → advisory
     # ``video_shot_fidelity_low`` (matches video_shot_qa_threshold).
     'media.video.shot_fidelity_min': '60',
@@ -6322,6 +6441,24 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'video_hero_reclaim_wait_s': {'owner': 'video', 'value_type': 'integer'},
     'video_reclaim_reclear_max': {'owner': 'video', 'value_type': 'integer'},
     'video_presenter_render_prompt': {'owner': 'video', 'value_type': 'string'},
+    'video_cast_render_prompt': {'owner': 'video', 'value_type': 'string'},
+    'video_cast_negative_prompt': {'owner': 'video', 'value_type': 'string'},
+    'video_reference_frames_enabled': {'owner': 'reference_frames', 'value_type': 'boolean'},
+    'video_reference_model': {'owner': 'reference_frames', 'value_type': 'string'},
+    'video_reference_lora': {'owner': 'reference_frames', 'value_type': 'string'},
+    'video_reference_text_encoder': {'owner': 'reference_frames', 'value_type': 'string'},
+    'video_reference_vae': {'owner': 'reference_frames', 'value_type': 'string'},
+    'video_reference_steps': {'owner': 'reference_frames', 'value_type': 'integer'},
+    'video_reference_cfg': {'owner': 'reference_frames', 'value_type': 'float'},
+    'video_reference_shift': {'owner': 'reference_frames', 'value_type': 'float'},
+    'video_reference_latent_method': {'owner': 'reference_frames', 'value_type': 'string'},
+    'video_reference_timeout_s': {'owner': 'reference_frames', 'value_type': 'float'},
+    'video_reference_width': {'owner': 'reference_frames', 'value_type': 'integer'},
+    'video_reference_height': {'owner': 'reference_frames', 'value_type': 'integer'},
+    'video_reference_name_template': {'owner': 'reference_frames', 'value_type': 'string'},
+    'video_reference_prompt_template': {'owner': 'reference_frames', 'value_type': 'string'},
+    'video_reference_style_only_template': {'owner': 'reference_frames', 'value_type': 'string'},
+    'story_talking_frame_template': {'owner': 'screenplay_director', 'value_type': 'string'},
     'video_presenter_negative_prompt': {'owner': 'video', 'value_type': 'string'},
     'video_clip_interpolation_enabled': {'owner': 'video', 'value_type': 'boolean'},
     'video_clip_interpolation_engine': {'owner': 'video', 'value_type': 'string'},
@@ -7112,6 +7249,26 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'persona.presenter.style_policy': {'owner': 'media_policy', 'value_type': 'string'},
     'persona.presenter.enabled': {'owner': 'media_policy', 'value_type': 'boolean'},
     'persona.presenter.render_prompt_suffix': {'owner': 'media_policy', 'value_type': 'string'},
+    'persona.presenter.appearance': {'owner': 'media_policy', 'value_type': 'string'},
+    'story_writer_model': {'owner': 'screenplay'},
+    'story_writer_timeout_seconds': {'owner': 'screenplay', 'value_type': 'integer'},
+    'story_speech_words_per_second': {'owner': 'screenplay', 'value_type': 'float'},
+    'story_length_min_ratio': {'owner': 'screenplay', 'value_type': 'float'},
+    'story_length_max_ratio': {'owner': 'screenplay', 'value_type': 'float'},
+    'story_default_format': {'owner': 'screenplay', 'value_type': 'string'},
+    'story_default_cast': {'owner': 'screenplay', 'value_type': 'string'},
+    'story_default_target_seconds': {'owner': 'screenplay', 'value_type': 'float'},
+    'story_seconds_per_scene': {'owner': 'screenplay', 'value_type': 'float'},
+    'story_default_narrator_persona': {'owner': 'dialogue_audio', 'value_type': 'string'},
+    'story_dialogue_gap_seconds': {'owner': 'dialogue_audio', 'value_type': 'float'},
+    'story_scene_gap_seconds': {'owner': 'dialogue_audio', 'value_type': 'float'},
+    'story_action_beat_seconds': {'owner': 'dialogue_audio', 'value_type': 'float'},
+    'story_max_shot_seconds': {'owner': 'screenplay_director', 'value_type': 'float'},
+    'story_min_shot_seconds': {'owner': 'screenplay_director', 'value_type': 'float'},
+    'story_min_animated_shot_seconds': {'owner': 'screenplay_director', 'value_type': 'float'},
+    'story_max_talking_shots': {'owner': 'screenplay_director', 'value_type': 'integer'},
+    'story_visuals_model': {'owner': 'screenplay_director'},
+    'persona.presenter.personality': {'owner': 'media_policy', 'value_type': 'string'},
     'image_fanout_enabled': {'value_type': 'boolean'},
     'image_fanout_candidates': {'value_type': 'string'},
     'image_fanout_priority': {'value_type': 'string'},
@@ -7246,6 +7403,7 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'media.video.topic_match_frames': {'owner': 'media_quality_service', 'value_type': 'integer'},
     'media.video.topic_match_min': {'owner': 'media_quality_service', 'value_type': 'integer'},
     'media.video.topic_match_model': {'owner': 'media_quality_service'},
+    'media.video.topic_match_skip_sources': {'owner': 'media_quality_service', 'value_type': 'string'},
     'media_distribute_max_per_cycle': {'owner': 'media_distribute', 'value_type': 'integer'},
     'video_r2_mirror_enabled': {'owner': 'video_r2_mirror', 'value_type': 'boolean'},
     'video_r2_mirror_recheck_hours': {'owner': 'video_r2_mirror', 'value_type': 'integer'},

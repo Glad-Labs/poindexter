@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+## [0.154.2](https://github.com/Glad-Labs/poindexter/compare/v0.154.1...v0.154.2) (2026-10-12)
+
+
+### Bug Fixes
+
+* **media-qa:** video topic-match per content frame with a rubric; find the shot rows ([#4355](https://github.com/Glad-Labs/poindexter/issues/4355))
+* **retention:** no hardcoded phi4 default for the embeddings-collapse summarizer ([#4354](https://github.com/Glad-Labs/poindexter/issues/4354))
+* **tts:** tighten Chatterbox narration gaps (dead air, names, sentence-final numbers) ([#4346](https://github.com/Glad-Labs/poindexter/issues/4346))
+
 ## [0.154.1](https://github.com/Glad-Labs/poindexter/compare/v0.154.0...v0.154.1) (2026-10-10)
 
 

@@ -2758,6 +2758,128 @@ async def _resolve_demo_clip(
     return str(resolved), duration, ""
 
 
+@dataclass
+class ReferenceContext:
+    """Per-render state for reference-conditioned stills (poindexter#1141).
+
+    ``cast``: the persona slugs of a screenplay video, used as style-only
+    references for a shot that shows nobody. ``portraits`` caches each fetched
+    portrait path. ``card_cleared``: image-gen and Ollama are evicted ONCE per
+    render before the first reference still, not before every one (each hard
+    unload can trigger a sidecar restart).
+    """
+
+    cast: tuple[str, ...] = ()
+    portraits: dict[str, str | None] = field(default_factory=dict)
+    card_cleared: bool = False
+
+
+def _cast_named_in(prompt: str, cast: tuple[str, ...], site_config: Any) -> list[str]:
+    """Cast slugs whose id or display name appears as a word in ``prompt``."""
+    from poindexter.services.persona_service import get_persona
+
+    found: list[str] = []
+    for slug in cast:
+        persona = get_persona(site_config, slug)
+        names = {slug, (getattr(persona, "display_name", "") or "")}
+        for name in (n for n in names if n):
+            if re.search(rf"\b{re.escape(name)}\b", prompt or "", re.IGNORECASE):
+                found.append(slug)
+                break
+    return found
+
+
+def reference_context_for(shot_list: Any) -> ReferenceContext | None:
+    """A screenplay video (``timing="exact"``) draws its stills from its cast's
+    portraits; any other list keeps the text path (``None``). The cast is every
+    character and speaker in the list, in first-appearance order."""
+    if getattr(shot_list, "timing", "fit") != "exact":
+        return None
+    cast: list[str] = []
+    for shot in shot_list.shots:
+        for slug in [*(shot.characters or []), *([shot.speaker] if shot.speaker else [])]:
+            if slug not in cast:
+                cast.append(slug)
+    return ReferenceContext(cast=tuple(cast))
+
+
+async def _reference_portraits(
+    slugs: list[str], ctx: ReferenceContext, *, work_dir: Path,
+    site_config: Any, http_client_factory: Any,
+) -> tuple[list[str], list[str]]:
+    """Local portrait paths + display names for the slugs that have one."""
+    from poindexter.services.persona_service import get_persona
+
+    paths: list[str] = []
+    names: list[str] = []
+    for slug in slugs:
+        persona = get_persona(site_config, slug)
+        if persona is None or not persona.enabled or not persona.has_portrait:
+            continue
+        if slug not in ctx.portraits:
+            ctx.portraits[slug] = await _fetch_presenter_portrait(
+                persona.portrait_url, work_dir / f"reference_{slug}.png", http_client_factory,
+            )
+        if ctx.portraits[slug]:
+            paths.append(str(ctx.portraits[slug]))
+            names.append(persona.display_name or slug)
+    return paths, names
+
+
+async def _render_reference_still(
+    shot: Shot,
+    *,
+    prompt: str,
+    output_path: str,
+    width: int,
+    height: int,
+    ctx: ReferenceContext | None,
+    work_dir: Path,
+    site_config: Any,
+    http_client_factory: Any,
+    speakers: list[str] | None = None,
+) -> bool:
+    """Draw ``output_path`` with the cast's portraits as references.
+
+    References are ``speakers`` when given (a talking frame), else the shot's
+    characters, else the whole cast as style-only references. False means
+    "not drawn": the caller falls back to its text path.
+    """
+    from poindexter.services import reference_frames as rf
+
+    if ctx is None or not rf.enabled(site_config):
+        return False
+    wanted = list(speakers or shot.characters or [])
+    if not speakers:
+        # A cast member the picture NAMES is in it, whether or not the
+        # director listed them: without their portrait the edit model draws a
+        # generic human in their place (2026-10-13: "talking to dex" drew a man).
+        for slug in _cast_named_in(prompt, ctx.cast, site_config):
+            if slug not in wanted:
+                wanted.append(slug)
+    style_only = not wanted
+    paths, names = await _reference_portraits(
+        (wanted or list(ctx.cast))[: rf.MAX_REFERENCES], ctx,
+        work_dir=work_dir, site_config=site_config, http_client_factory=http_client_factory,
+    )
+    if not paths:
+        return False
+    if not ctx.card_cleared:
+        await _clear_image_gen_for_hero(site_config)
+        ctx.card_cleared = True
+    ok, why = await rf.render_reference_frame(
+        prompt=rf.compose_reference_prompt(prompt, names, style_only=style_only, site_config=site_config),
+        reference_paths=paths, output_path=output_path, width=width, height=height,
+        site_config=site_config,
+    )
+    if not ok:
+        logger.warning(
+            "[SHOT_LIST] shot %d reference still failed (%s) — falling back to the text path",
+            shot.idx, why,
+        )
+    return ok
+
+
 async def _render_one_shot(
     shot: Shot,
     *,
@@ -2774,6 +2896,7 @@ async def _render_one_shot(
     niche_slug: str | None = None,
     heartbeat_cb: Any = None,
     presenter_window: tuple[float, float] | None = None,
+    reference_ctx: ReferenceContext | None = None,
 ) -> ShotRenderResult:
     """Produce a clip file for one shot.
 
@@ -2957,7 +3080,15 @@ async def _render_one_shot(
             site_config.get_int("image_render_timeout_seconds", _render_default)
             if site_config is not None else _render_default
         )
-        ok = await _render_image_gen_image(
+        ok = await _render_reference_still(
+            shot, prompt=image_gen_prompt, output_path=clip_path,
+            width=site_config.get_int("video_reference_width", default_int("video_reference_width"))
+            if site_config is not None else default_int("video_reference_width"),
+            height=site_config.get_int("video_reference_height", default_int("video_reference_height"))
+            if site_config is not None else default_int("video_reference_height"),
+            ctx=reference_ctx, work_dir=work_dir, site_config=site_config,
+            http_client_factory=http_client_factory,
+        ) or await _render_image_gen_image(
             prompt=image_gen_prompt,
             output_path=clip_path,
             image_gen_url=image_gen_url,
@@ -2991,6 +3122,7 @@ async def _render_one_shot(
             niche_slug=niche_slug,
             heartbeat_cb=heartbeat_cb,
             narration_window=presenter_window,
+            reference_ctx=reference_ctx,
         )
     if source in ("generative", "wan21"):
         still_result = await _render_hero_still(
@@ -3000,6 +3132,7 @@ async def _render_one_shot(
             site_config=site_config,
             http_client_factory=http_client_factory,
             orientation=orientation,
+            reference_ctx=reference_ctx,
         )
         if not still_result.success or not still_result.clip_path:
             return still_result
@@ -3023,6 +3156,16 @@ async def _render_one_shot(
     )
 
 
+def _is_cast_shot(shot: Shot) -> bool:
+    """A presenter shot that names its ``speaker`` (a screenplay line,
+    poindexter#1135). The niche-presenter rules — the per-video cap, the
+    one-seamless-take tidy, and the niche's presenter availability — are
+    conventions of the blog explainer format. A dialogue is back-to-back
+    talking shots by design, so cast shots are exempt from all three and
+    resolve their own persona at render time."""
+    return shot.source == _PRESENTER_SOURCE and bool(getattr(shot, "speaker", None))
+
+
 def _cap_presenter_shots(
     shots: list[Shot], max_presenter: int, *, available: bool,
 ) -> list[Shot]:
@@ -3030,11 +3173,12 @@ def _cap_presenter_shots(
     enabled persona with a portrait resolves); the rest become
     ``image_kenburns`` carrying the shot's delivery note or intent as the
     prompt — the same downgrade the hero cap applies. A negative cap keeps
-    every presenter shot. Order and other shots are preserved."""
+    every presenter shot. Order and other shots are preserved. Cast shots
+    (``_is_cast_shot``) are neither counted nor downgraded."""
     out: list[Shot] = []
     seen = 0
     for s in shots:
-        if s.source == _PRESENTER_SOURCE:
+        if s.source == _PRESENTER_SOURCE and not _is_cast_shot(s):
             seen += 1
             over = max_presenter >= 0 and seen > max_presenter
             if not available or over:
@@ -3062,6 +3206,10 @@ def _tidy_presenter_sequence(shots: list[Shot], policy: Any) -> list[Shot]:
     )
 
     if sum(1 for s in shots if s.source == _PRESENTER_SOURCE) < 2:
+        return shots
+    if any(_is_cast_shot(s) for s in shots):
+        # A screenplay's talking shots are the dialogue; "no two back to back"
+        # would cut the conversation apart.
         return shots
     dicts = [s.model_dump() for s in shots]
     notes = tidy_presenter_sequence(
@@ -3109,6 +3257,13 @@ def _presenter_window_budget_s(site_config: Any) -> float | None:
     if length <= 0 or fps <= 0:
         return None
     return max(1.0, chunks * length / fps - _PRESENTER_WINDOW_MARGIN_S)
+
+
+def presenter_window_budget_s(site_config: Any) -> float | None:
+    """Public read of the longest seamless talking shot (one S2V chunk by
+    default). The screenplay director plans talking shots to fit it, so the
+    renderer never has to move a cast shot's overflow onto a neighbour."""
+    return _presenter_window_budget_s(site_config)
 
 
 def _presenter_overflow_donor(position: int, sources: list[str]) -> int | None:
@@ -3225,16 +3380,28 @@ def _fit_presenter_to_chunk_budget(
 
 def _compose_presenter_prompt(shot: Shot, persona: Any, site_config: Any) -> str:
     """S2V render prompt: the DB template with the persona's name, then the
-    persona's own suffix, then the shot's delivery note."""
+    persona's own suffix, then the shot's delivery note.
+
+    A cast shot (a screenplay line) uses ``video_cast_render_prompt`` instead:
+    the blog presenter template asks for a still, gesture-free studio read,
+    which is the opposite of an animated character acting a line."""
     template = (
         "{display_name} speaks directly to the camera in a studio, calm and "
         "composed, nearly still, minimal head movement, relaxed shoulders, no hand "
         "gestures, natural blinking, lips synchronized with the speech, "
         "locked-off camera, soft key light, sharp focus"
     )
+    template_key = "video_presenter_render_prompt"
+    if _is_cast_shot(shot):
+        template = (
+            "{display_name} talks in the scene, expressive face, natural head "
+            "movement and hand gestures that fit the line, lips synchronized "
+            "with the speech, consistent character design"
+        )
+        template_key = "video_cast_render_prompt"
     if site_config is not None:
         try:
-            template = str(site_config.get("video_presenter_render_prompt", "") or "").strip() or template
+            template = str(site_config.get(template_key, "") or "").strip() or template
         except Exception:  # noqa: BLE001  # silent-ok: settings read must not
             # decide a render's fate; the code template stands.
             pass
@@ -3249,7 +3416,7 @@ def _compose_presenter_prompt(shot: Shot, persona: Any, site_config: Any) -> str
     return ". ".join(p.rstrip(".") for p in parts) + "."
 
 
-def _presenter_negative_prompt(site_config: Any) -> dict[str, str]:
+def _presenter_negative_prompt(site_config: Any, *, cast: bool = False) -> dict[str, str]:
     """``{"negative_prompt": …}`` for the S2V render, or ``{}`` to inherit the
     shared Wan negative.
 
@@ -3259,11 +3426,16 @@ def _presenter_negative_prompt(site_config: Any) -> dict[str, str]:
     person talking to camera, whom it pushes into head-bobbing and
     exaggerated expressions (operator feedback 2026-09-17). The presenter
     reads its own negative from ``video_presenter_negative_prompt``.
+
+    A cast shot (``cast=True``) is an animated character acting a line, where
+    expression and gesture are wanted, so it reads ``video_cast_negative_prompt``
+    — quality terms only — and an empty one inherits the shared Wan negative.
     """
     if site_config is None:
         return {}
+    key = "video_cast_negative_prompt" if cast else "video_presenter_negative_prompt"
     try:
-        text = str(site_config.get("video_presenter_negative_prompt", "") or "").strip()
+        text = str(site_config.get(key, "") or "").strip()
     except Exception:  # noqa: BLE001
         # silent-ok: a settings read must not decide a render's fate; the
         # provider's shared negative applies.
@@ -3347,9 +3519,11 @@ async def _render_presenter_clip(
     niche_slug: str | None,
     heartbeat_cb: Any = None,
     narration_window: tuple[float, float] | None = None,
+    reference_ctx: ReferenceContext | None = None,
 ) -> ShotRenderResult:
-    """Render a talking-head clip: the niche's persona speaks this shot's
-    narration window through the ComfyUI provider's speech path.
+    """Render a talking-head clip: the shot's ``speaker`` persona (a cast
+    shot), else the niche's persona, speaks this shot's narration window
+    through the ComfyUI provider's speech path.
 
     ``narration_window`` is ``(offset_s, duration_s)`` in the REAL narration
     track — the window the assembled video will play under this shot. The
@@ -3368,16 +3542,29 @@ async def _render_presenter_clip(
     a hard failure would sink a whole video for one shot.
     """
     from poindexter.services.media_subject_policy import resolve_media_policy
-    from poindexter.services.persona_service import resolve_persona_for_niche
+    from poindexter.services.persona_service import get_persona, resolve_persona_for_niche
 
     def _fail(reason: str) -> ShotRenderResult:
         _emit_presenter_fallback_finding(shot=shot, post_id=post_id, reason=reason)
         return ShotRenderResult(idx=shot.idx, source=shot.source, success=False, error=reason)
 
-    policy = resolve_media_policy(site_config, niche_slug)
-    persona = resolve_persona_for_niche(site_config, niche_slug) if policy.presenter_available else None
-    if persona is None or not persona.has_portrait:
-        return _fail("no enabled persona with a portrait is allowed for this niche")
+    if _is_cast_shot(shot):
+        # A screenplay line: the named speaker talks, whatever the niche's
+        # presenter is. The cast is an explicit choice by the plan, so the
+        # niche's presenter availability does not gate it.
+        persona = get_persona(site_config, shot.speaker or "")
+        if persona is None or not persona.enabled:
+            return _fail(f"speaker {shot.speaker!r} is not an enabled persona")
+        if not persona.has_portrait:
+            return _fail(
+                f"speaker {shot.speaker!r} has no portrait — run "
+                f"`poindexter personas portrait {shot.speaker}`"
+            )
+    else:
+        policy = resolve_media_policy(site_config, niche_slug)
+        persona = resolve_persona_for_niche(site_config, niche_slug) if policy.presenter_available else None
+        if persona is None or not persona.has_portrait:
+            return _fail("no enabled persona with a portrait is allowed for this niche")
     if not narration_path or not os.path.exists(narration_path):
         return _fail("narration track missing — a presenter shot lip-syncs to the rendered narration")
     portrait = await _fetch_presenter_portrait(
@@ -3385,6 +3572,28 @@ async def _render_presenter_clip(
     )
     if not portrait:
         return _fail(f"could not fetch the persona portrait {persona.portrait_url}")
+    if _is_cast_shot(shot) and shot.frame_prompt:
+        # The talking frame: the speaker drawn in THIS scene's setting and
+        # style from their portrait, so the lip-synced shot matches the stills
+        # around it instead of cutting back to the portrait's own background
+        # (poindexter#1141). Drawn once per (speaker, frame prompt) — every
+        # line the speaker has in a scene reuses it. The portrait stays the
+        # fallback.
+        import hashlib
+
+        key = hashlib.sha256(shot.frame_prompt.encode("utf-8")).hexdigest()[:10]
+        frame = work_dir / f"talkframe_{persona.slug}_{key}.png"
+        if not frame.exists():
+            fw, fh, _ = _hero_render_dims(orientation, site_config)
+            drawn = await _render_reference_still(
+                shot, prompt=shot.frame_prompt, output_path=str(frame), width=fw, height=fh,
+                ctx=reference_ctx, work_dir=work_dir, site_config=site_config,
+                http_client_factory=http_client_factory, speakers=[persona.slug],
+            )
+            if not drawn and frame.exists():
+                frame.unlink()
+        if frame.exists():
+            portrait = str(frame)
     segment = str(work_dir / f"presenter_{shot.idx}.wav")
     cut_offset = float(shot.narration_offset_s)
     cut_duration = float(shot.duration_s)
@@ -3452,7 +3661,7 @@ async def _render_presenter_clip(
         extra_config={
             "audio_path": segment,
             "audio_duration_s": cut_duration,
-            **_presenter_negative_prompt(site_config),
+            **_presenter_negative_prompt(site_config, cast=_is_cast_shot(shot)),
         },
         provider_override="comfyui",
     )
@@ -3476,6 +3685,7 @@ async def _render_hero_still(
     site_config: Any,
     http_client_factory: Any,
     orientation: str,
+    reference_ctx: ReferenceContext | None = None,
 ) -> ShotRenderResult:
     """Render a hero shot's stylized image-gen INIT still (poindexter#966).
 
@@ -3502,7 +3712,11 @@ async def _render_hero_still(
         site_config.get_int("image_render_timeout_seconds", _render_default)
         if site_config is not None else _render_default
     )
-    still_ok = await _render_image_gen_image(
+    still_ok = await _render_reference_still(
+        shot, prompt=shot.prompt, output_path=still_path, width=hero_w, height=hero_h,
+        ctx=reference_ctx, work_dir=work_dir, site_config=site_config,
+        http_client_factory=http_client_factory,
+    ) or await _render_image_gen_image(
         prompt=shot.prompt,
         output_path=still_path,
         image_gen_url=image_gen_url,
@@ -3756,6 +3970,7 @@ async def _render_pass(
                 site_config=render_kwargs["site_config"],
                 http_client_factory=render_kwargs["http_client_factory"],
                 orientation=render_kwargs["orientation"],
+                reference_ctx=render_kwargs.get("reference_ctx"),
             )
             state = _ShotState(shot=shot, result=result, is_reused=False)
             if result.success and result.clip_path:
@@ -5191,6 +5406,9 @@ async def render_shot_list(
     )
 
     qa = _build_qa_config(site_config)
+    # A screenplay video (timing="exact") draws its stills from the cast's
+    # portraits (poindexter#1141); a blog video keeps the text path untouched.
+    reference_ctx = reference_context_for(shot_list)
     render_kwargs = dict(
         work_dir=work_dir,
         image_gen_url=image_gen_url,
@@ -5202,6 +5420,7 @@ async def render_shot_list(
         narration_path=audio_path or None,
         niche_slug=niche_slug,
         heartbeat_cb=heartbeat_cb,
+        reference_ctx=reference_ctx,
     )
 
     # Two-pass to stop the image-gen↔vision-model GPU thrash: render every shot
@@ -5224,7 +5443,10 @@ async def render_shot_list(
     from poindexter.services.media_subject_policy import resolve_media_policy
 
     _presenter_policy = resolve_media_policy(site_config, niche_slug)
-    n_presenter = sum(1 for _s in capped_shots if _s.source == _PRESENTER_SOURCE)
+    n_presenter = sum(
+        1 for _s in capped_shots
+        if _s.source == _PRESENTER_SOURCE and not _is_cast_shot(_s)
+    )
     if n_presenter and not _presenter_policy.presenter_available:
         emit_finding(
             source="shot_list_renderer",
@@ -5249,6 +5471,12 @@ async def render_shot_list(
     # here it also covers lists stored before that rule (and a reviewer that
     # re-introduced either shape). Never adds a face; keeps the stored idx.
     capped_shots = _tidy_presenter_sequence(capped_shots, _presenter_policy)
+    # Recurring characters: each prompted shot's ``characters`` get their
+    # persona appearance joined into the prompt here, in code, so a cast stays
+    # on-model without the director repeating descriptions (poindexter#1135).
+    from poindexter.services.character_prompt import apply_character_sheets
+
+    capped_shots = apply_character_sheets(capped_shots, site_config)
 
     presenter_window_fn = None
     if narration_fit and audio_path and any(

@@ -1,6 +1,6 @@
 [project]
 name = "poindexter"
-version = "0.154.1"
+version = "0.154.2"
 description = "Poindexter™ by Glad Labs — the open-source AI content pipeline: CLI, services, plugins and the brain watchdog, as one package. Built by Glad Labs LLC."
 authors = [{ name = "Glad Labs LLC", email = "hello@gladlabs.io" }]
 # SPDX license — Apache-2.0, matching LICENSE / src/LICENSE.md (poindexter#645).
@@ -175,7 +175,7 @@ pyroscope-io = { version = "^1.2.3", optional = true, markers = "sys_platform !=
 # Declare langchain-core explicitly: template_runner.py, pipeline_architect.py,
 # and pipeline_templates/__init__.py all import it directly. It was riding in
 # transitively via langgraph; declaring it lets us own the floor (poindexter#739).
-langchain-core = ">=1.6.6,<2.0"
+langchain-core = ">=1.6.9,<2.0"
 langgraph = ">=1.2.12,<2.0"
 # Explicit floor — langgraph 1.x's resolver allows <5.0.0 but Poetry
 # prefers the older 3.x without prodding. <4.0 has a BaseCache RCE
@@ -236,8 +236,8 @@ litellm = { version = ">=1.104.0,<2.0", optional = true }
 # path ever moves. Safe to retire in a fast-follow once re-enabled tracing
 # has soaked. See memory reference_langfuse_serializer_recursion_bug.md +
 # .shared-context/upstream-bug-reports/langfuse-event-serializer-cycle.md.
-langfuse = "^4.13"
-deepeval = { version = "^4.1.5", optional = true }
+langfuse = "^4.15"
+deepeval = { version = "^4.2.8", optional = true }
 # guardrails-ai dropped 2026-05-12 — PyPI quarantined the package after
 # a suspect 0.10.1 release published that day (CVE-2026-45758, malware /
 # supply-chain compromise). It is NOT installable. The two QA rails it
