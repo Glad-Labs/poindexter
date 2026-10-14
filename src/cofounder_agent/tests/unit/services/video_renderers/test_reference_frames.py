@@ -67,18 +67,31 @@ class TestGraph:
             rf.build_reference_graph(prompt="p", references=[], width=8, height=8, seed=1, site_config=_sc())
 
 
+RULE = "never letters or words."
+
+
 class TestPrompt:
     def test_names_each_picture(self):
         text = rf.compose_reference_prompt("at a desk", ["Dex", "Nova"], style_only=False, site_config=_sc())
-        assert text.startswith("Picture 1 is Dex. Picture 2 is Nova.") and text.endswith("at a desk")
+        assert text.startswith("Picture 1 is Dex. Picture 2 is Nova.") and "at a desk Every sign" in text
 
     def test_style_only_keeps_the_characters_out(self):
         text = rf.compose_reference_prompt("an empty server aisle", [], style_only=True, site_config=_sc())
-        assert "without the characters" in text and text.endswith("an empty server aisle")
+        assert "without the characters" in text and text.endswith(RULE)
 
     def test_templates_are_settings(self):
-        sc = _sc(video_reference_name_template="#{n}={name}", video_reference_prompt_template="{references} | {prompt}")
+        sc = _sc(video_reference_name_template="#{n}={name}", video_reference_prompt_template="{references} | {prompt}",
+                 video_reference_text_rule="")
         assert rf.compose_reference_prompt("x", ["Dex"], style_only=False, site_config=sc) == "#1=Dex | x"
+
+    def test_every_picture_is_told_to_keep_writing_out(self):
+        for style_only in (True, False):
+            assert rf.compose_reference_prompt("a neon street", ["Dex"], style_only=style_only,
+                                               site_config=_sc()).endswith(RULE)
+
+    def test_the_place_is_the_picture_after_the_cast(self):
+        text = rf.compose_reference_prompt("Dex talks", ["Dex"], style_only=False, site_config=_sc(), place=True)
+        assert text.startswith("Picture 2 shows the place") and "Picture 1 is Dex" in text
 
     @pytest.mark.asyncio
     async def test_no_reference_on_disk_is_a_clean_miss(self, tmp_path):
@@ -120,6 +133,29 @@ def test_reference_context_only_for_exact_lists_with_the_whole_cast():
     assert slr.reference_context_for(VideoShotList(**base)) is None  # timing defaults to "fit"
     ctx = slr.reference_context_for(VideoShotList(**base, timing="exact"))
     assert ctx.cast == ("nova", "dex", "pip")
+    assert ctx.portrait_urls == {}
+    styled = slr.reference_context_for(
+        VideoShotList(**base, timing="exact", cast_portraits={"dex": "https://cdn/dex-ink.png"}))
+    assert styled.portrait_urls == {"dex": "https://cdn/dex-ink.png"}
+
+
+@pytest.mark.asyncio
+async def test_a_per_piece_portrait_wins_over_the_persona_portrait(monkeypatch, tmp_path):
+    """A reused character redrawn in this piece's style (story.cast_characters)
+    is drawn from that redraw, not from the portrait made for another piece."""
+    fetched: list[str] = []
+
+    async def fetch(url, dest, factory):
+        fetched.append(url)
+        Path(dest).write_bytes(b"PNG")
+        return str(dest)
+
+    monkeypatch.setattr(slr, "_fetch_presenter_portrait", fetch)
+    ctx = slr.ReferenceContext(cast=("dex", "nova"), portrait_urls={"dex": "https://cdn/dex-ink.png"})
+    paths, names = await slr._reference_portraits(
+        ["dex", "nova", "pip"], ctx, work_dir=tmp_path, site_config=_sc(), http_client_factory=None)
+    assert fetched == ["https://cdn/dex-ink.png", "https://cdn/nova.png"]
+    assert names == ["Dex", "Nova"] and len(paths) == 2
 
 
 class TestReferenceStill:
@@ -160,6 +196,26 @@ class TestReferenceStill:
                 _shot(i, characters=["dex"]), prompt="p", output_path=str(tmp_path / f"{i}.png"),
                 width=8, height=8, ctx=ctx, work_dir=tmp_path, site_config=_sc(), http_client_factory=None)
         assert stub_refs["clear"].await_count == 1 and list(ctx.portraits) == ["dex"]
+
+    @pytest.mark.asyncio
+    async def test_the_same_picture_in_one_pass_is_drawn_once(self, stub_refs, tmp_path):
+        """A scene's master shot recurs between lines; it must be one picture,
+        not a new draw each time. A re-roll (its own repair dir) draws fresh."""
+        ctx = slr.ReferenceContext(cast=("dex", "nova"))
+        args = dict(width=8, height=8, ctx=ctx, site_config=_sc(), http_client_factory=None)
+        master = "anime, wide shot of Dex and Nova in a lab"
+        for i in (3, 7):
+            assert await slr._render_reference_still(
+                _shot(i, characters=["dex", "nova"]), prompt=master,
+                output_path=str(tmp_path / f"shot_{i}.png"), work_dir=tmp_path, **args)
+        assert len(stub_refs["calls"]) == 1
+        assert (tmp_path / "shot_7.png").read_bytes() == (tmp_path / "shot_3.png").read_bytes()
+        repair = tmp_path / "repair1"
+        repair.mkdir()
+        await slr._render_reference_still(
+            _shot(7, characters=["dex", "nova"]), prompt=master,
+            output_path=str(repair / "shot_7.png"), work_dir=repair, **args)
+        assert len(stub_refs["calls"]) == 2
 
     @pytest.mark.asyncio
     async def test_no_context_or_disabled_means_text_path(self, stub_refs, tmp_path):
@@ -226,12 +282,136 @@ class TestTalkingFrame:
         assert [Path(p).name for p in stub_refs["calls"][0]["reference_paths"]] == ["reference_nova.png"]
 
 
+class TestTalkingFrameCheck:
+    """A talking frame with anyone but the speaker in it is redrawn (a19363a9:
+    a stranger sat beside Mira through every line of the closing scene)."""
+
+    async def _render(self, monkeypatch, tmp_path, verdicts, **sc):
+        from poindexter.services.video_renderers import shot_vision_qa as svq
+
+        narration = tmp_path / "d.wav"
+        narration.write_bytes(b"WAV")
+        seen = {}
+
+        async def cut(src, dst, **kw):
+            Path(dst).write_bytes(b"WAV")
+            return True
+
+        async def render(**kw):
+            seen.update(kw)
+            Path(kw["output_path"]).write_bytes(b"MP4")
+            return True, ""
+
+        check = AsyncMock(side_effect=verdicts)
+        monkeypatch.setattr(svq, "check_talking_frame", check)
+        monkeypatch.setattr(slr, "_cut_narration_window", cut)
+        monkeypatch.setattr(slr, "_render_generative_clip", render)
+        monkeypatch.setattr(slr, "_reclaim_card_for_presenter", AsyncMock())
+        monkeypatch.setattr(slr, "_live_free_vram_gb", AsyncMock(return_value=30.0))
+        monkeypatch.setattr(slr, "_comfyui_reserved_gb", AsyncMock(return_value=0.0))
+        monkeypatch.setattr(slr, "emit_finding", lambda **kw: None)
+        shot = _shot(0, "presenter", speaker="nova", frame_prompt="anime, Nova talking in a lab")
+        ctx = slr.ReferenceContext(cast=("dex", "nova"), pool=object())
+        res = await slr._render_one_shot(
+            shot, prior_clip=None, work_dir=tmp_path, image_gen_url="", site_config=_sc(**sc),
+            http_client_factory=None, narration_path=str(narration), reference_ctx=ctx)
+        assert res.success
+        return Path(seen["image_path"]).name, check
+
+    @pytest.mark.asyncio
+    async def test_a_rejected_draw_is_redrawn_and_the_good_one_used(self, stub_refs, monkeypatch, tmp_path):
+        from poindexter.services.video_renderers.shot_vision_qa import TalkingFrameVerdict as V
+
+        used, check = await self._render(
+            monkeypatch, tmp_path, [V(ok=False, people=2, reason="a man beside her"), V(ok=True, people=1)])
+        assert used.startswith("talkframe_nova_")
+        assert len(stub_refs["calls"]) == 2
+        assert check.await_args.kwargs["name"] == "Nova"
+
+    @pytest.mark.asyncio
+    async def test_every_draw_rejected_lip_syncs_the_portrait(self, stub_refs, monkeypatch, tmp_path):
+        from poindexter.services.video_renderers.shot_vision_qa import TalkingFrameVerdict as V
+
+        used, _ = await self._render(
+            monkeypatch, tmp_path, [V(ok=False, people=2)] * 2,
+            video_cast_talking_frame_attempts="2")
+        assert used == "presenter_nova.png"
+        assert len(stub_refs["calls"]) == 2
+
+    @pytest.mark.asyncio
+    async def test_a_draw_failed_only_on_writing_beats_the_portrait(self, stub_refs, monkeypatch, tmp_path):
+        """Cinder's frame (2026-10-14) was rejected for a neon sign behind her;
+        with every draw rejected, the portrait put her on a blank card."""
+        from poindexter.services.video_renderers.shot_vision_qa import TalkingFrameVerdict as V
+
+        used, _ = await self._render(
+            monkeypatch, tmp_path,
+            [V(ok=False, people=1, reason="scrambled writing", writing_only=True), V(ok=False, people=2)],
+            video_cast_talking_frame_attempts="2")
+        assert used.startswith("talkframe_nova_") and len(stub_refs["calls"]) == 2
+
+    @pytest.mark.asyncio
+    async def test_a_check_that_cannot_answer_keeps_the_frame(self, stub_refs, monkeypatch, tmp_path):
+        from poindexter.services.video_renderers.shot_vision_qa import TalkingFrameVerdict as V
+
+        used, _ = await self._render(monkeypatch, tmp_path, [V(ok=None, reason="vision call failed")])
+        assert used.startswith("talkframe_nova_")
+        assert len(stub_refs["calls"]) == 1
+
+
+class TestTalkingFrameVerdictParse:
+    def test_one_person_who_is_the_speaker_passes(self):
+        from poindexter.services.video_renderers.shot_vision_qa import _parse_talking_frame
+
+        v = _parse_talking_frame('{"people": 1, "is_character": true, "reason": "Mira alone"}')
+        assert v.ok is True and v.people == 1
+
+    @pytest.mark.parametrize("reply", [
+        '{"people": 2, "is_character": true, "reason": "a man beside her"}',
+        '{"people": 1, "is_character": false, "reason": "a different woman"}',
+        '{"people": 0, "is_character": false}',
+    ])
+    def test_extra_people_or_the_wrong_character_fail(self, reply):
+        from poindexter.services.video_renderers.shot_vision_qa import _parse_talking_frame
+
+        assert _parse_talking_frame(reply).ok is False
+
+    def test_scrambled_writing_alone_is_marked_so(self):
+        from poindexter.services.video_renderers.shot_vision_qa import _parse_talking_frame
+
+        v = _parse_talking_frame('{"people": 1, "is_character": true, "writing_ok": false, "reason": "a sign"}')
+        assert v.ok is False and v.writing_only is True
+        assert _parse_talking_frame('{"people": 2, "is_character": true, "writing_ok": false}').writing_only is False
+
+    def test_the_judge_counts_characters_not_just_people(self):
+        """Bolt, a robot mouse, was counted as 0 people, so every Bolt frame
+        failed and he spoke from his white-background portrait."""
+        from poindexter.services.prompt_manager import get_prompt_manager
+
+        text = get_prompt_manager().get_prompt("qa.talking_frame", name="Bolt", appearance="a chrome mouse robot")
+        assert "robots and creatures" in text and "The speaker counts, whatever they are" in text
+
+    @pytest.mark.parametrize("reply", ["no idea", '{"is_character": true}', '{"people": "one"}'])
+    def test_an_unreadable_reply_is_no_verdict(self, reply):
+        from poindexter.services.video_renderers.shot_vision_qa import _parse_talking_frame
+
+        assert _parse_talking_frame(reply).ok is None
+
+    @pytest.mark.asyncio
+    async def test_no_pool_is_no_verdict(self, tmp_path):
+        from poindexter.services.video_renderers.shot_vision_qa import check_talking_frame
+
+        v = await check_talking_frame(frame_path=str(tmp_path / "f.png"), name="Mira", appearance="",
+                                      site_config=_sc(qa_vision_model="m"), pool=None)
+        assert v.ok is None
+
+
 def test_director_writes_a_talking_frame_per_cast_shot():
     shot = {"speaker": "nova", "delivery": "patient", "setting": "a garage at sunrise"}
     text = sd._talking_frame_prompt(shot, "flat 2D cartoon", _sc())
     # One frame per speaker per scene: the default leaves delivery out.
-    assert text == ("flat 2D cartoon, medium close-up of Nova alone in the frame, facing the viewer "
-                    "and talking, in a garage at sunrise")
+    assert text == ("flat 2D cartoon, head-and-shoulders close-up of Nova alone in the frame, "
+                    "facing the viewer and talking, hands out of frame, in a garage at sunrise")
     custom = sd._talking_frame_prompt(shot, "x", _sc(story_talking_frame_template="{name}/{delivery}"))
     assert custom == "Nova/patient"
 
@@ -248,3 +428,170 @@ def test_unseeded_settings_fall_back_to_the_registered_defaults():
     assert g["50"]["inputs"]["steps"] == int(DEFAULTS["video_reference_steps"])
     assert g["32"]["inputs"]["reference_latents_method"] == DEFAULTS["video_reference_latent_method"]
     assert rf.enabled(SiteConfig(initial_config={})) is True
+
+
+class TestStillCastCheck:
+    """A still with characters must show them and no stranger (a19363a9's
+    re-direct drew a man nobody wrote into a reaction shot)."""
+
+    @pytest.mark.asyncio
+    async def test_a_still_with_a_stranger_is_redrawn(self, stub_refs, monkeypatch, tmp_path):
+        from poindexter.services.video_renderers import shot_vision_qa as svq
+        from poindexter.services.video_renderers.shot_vision_qa import TalkingFrameVerdict as V
+
+        check = AsyncMock(side_effect=[V(ok=False, people=3, reason="a man in a white coat"), V(ok=True, people=2)])
+        monkeypatch.setattr(svq, "check_cast_frame", check)
+        ctx = slr.ReferenceContext(cast=("dex", "nova"), pool=object())
+        ok = await slr._render_reference_still(
+            _shot(4, characters=["nova"]), prompt="nova listening", output_path=str(tmp_path / "s.png"),
+            width=8, height=8, ctx=ctx, work_dir=tmp_path, site_config=_sc(), http_client_factory=None)
+        assert ok and len(stub_refs["calls"]) == 2
+        kw = check.await_args.kwargs
+        assert kw["required"] == [("Nova", "")]
+        assert [n for n, _ in kw["cast"]] == ["Dex", "Nova"]
+
+    @pytest.mark.asyncio
+    async def test_no_pool_or_no_characters_skips_the_check(self, stub_refs, monkeypatch, tmp_path):
+        from poindexter.services.video_renderers import shot_vision_qa as svq
+
+        check = AsyncMock()
+        monkeypatch.setattr(svq, "check_cast_frame", check)
+        args = dict(width=8, height=8, work_dir=tmp_path, site_config=_sc(), http_client_factory=None)
+        await slr._render_reference_still(
+            _shot(1, characters=["nova"]), prompt="p", output_path=str(tmp_path / "a.png"),
+            ctx=slr.ReferenceContext(cast=("nova",)), **args)
+        await slr._render_reference_still(
+            _shot(2), prompt="an empty lab", output_path=str(tmp_path / "b.png"),
+            ctx=slr.ReferenceContext(cast=("nova",), pool=object()), **args)
+        check.assert_not_awaited()
+
+
+class TestCastFrameParse:
+    @pytest.mark.parametrize("reply,ok", [
+        ('{"people": 2, "strangers": 0, "all_present": true}', True),
+        ('{"people": 1, "strangers": 0, "all_present": true}', True),
+        ('{"people": 2, "strangers": 1, "all_present": true}', False),
+        ('{"people": 3, "strangers": 0, "all_present": true}', False),
+        ('{"people": 2, "strangers": 0, "all_present": false}', False),
+        ('{"people": 2, "all_present": true}', None),
+        ("no idea", None),
+    ])
+    def test_verdict(self, reply, ok):
+        from poindexter.services.video_renderers.shot_vision_qa import _parse_cast_frame
+
+        assert _parse_cast_frame(reply, cast_size=2).ok is ok
+
+
+class TestScenePlace:
+    """Backdrop continuity: a scene's establishing picture is the place
+    reference for its other pictures, so close-ups keep one background."""
+
+    @pytest.mark.asyncio
+    async def test_a_close_up_is_drawn_in_its_scenes_place(self, stub_refs, tmp_path):
+        est = Shot(**{**_shot(0, characters=["dex", "nova"]).model_dump(), "scene_id": "s1", "establishing": True,
+                      "prompt": "wide shot of the lab"})
+        close = Shot(**{**_shot(1, characters=["nova"]).model_dump(), "scene_id": "s1"})
+        ctx = slr.ReferenceContext(cast=("dex", "nova"), establishing={"s1": est})
+        await slr._render_reference_still(
+            close, prompt="nova frowns", output_path=str(tmp_path / "c.png"), width=8, height=8,
+            ctx=ctx, work_dir=tmp_path, site_config=_sc(), http_client_factory=None)
+        first, second = stub_refs["calls"]
+        # The establishing picture was drawn first, without a place of its own.
+        assert "shows the place" not in first["prompt"] and first["prompt"].count("wide shot of the lab") == 1
+        assert Path(second["reference_paths"][-1]).name == "place_s1.png"
+        assert second["prompt"].startswith("Picture 2 shows the place")
+        assert ctx.places == {"s1": str(tmp_path / "place_s1.png")}
+        # The establishing shot's own turn reuses that picture instead of drawing again.
+        await slr._render_reference_still(
+            est, prompt=est.prompt, output_path=str(tmp_path / "e.png"), width=8, height=8,
+            ctx=ctx, work_dir=tmp_path, site_config=_sc(), http_client_factory=None)
+        assert len(stub_refs["calls"]) == 2 and (tmp_path / "e.png").exists()
+
+    @pytest.mark.asyncio
+    async def test_no_scene_or_a_full_reference_set_means_no_place(self, stub_refs, tmp_path):
+        ctx = slr.ReferenceContext(cast=("dex", "nova"))
+        await slr._render_reference_still(
+            _shot(characters=["nova"]), prompt="p", output_path=str(tmp_path / "s.png"), width=8, height=8,
+            ctx=ctx, work_dir=tmp_path, site_config=_sc(), http_client_factory=None)
+        assert "shows the place" not in stub_refs["calls"][0]["prompt"]
+
+    def test_the_director_marks_one_establishing_picture_per_scene_master_first(self):
+        shots = [{"source": "image_kenburns", "scene_id": "s1"}, {"source": "image_gen", "scene_id": "s1"},
+                 {"source": "presenter", "scene_id": "s2"}, {"source": "image_kenburns", "scene_id": "s2"},
+                 {"source": "image_gen", "scene_id": "s1"}]
+        plan = [{"kind": "still"}, {"kind": "master"}, {"kind": "talk"}, {"kind": "still"}, {"kind": "master"}]
+        sd._mark_establishing(shots, plan)
+        assert [bool(s.get("establishing")) for s in shots] == [False, True, False, True, False]
+
+
+class TestWritingCheck:
+    def test_scrambled_writing_fails_a_talking_frame_and_a_still(self):
+        from poindexter.services.video_renderers import shot_vision_qa as sq
+
+        frame = sq._parse_talking_frame('{"people": 1, "is_character": true, "writing_ok": false, "reason": "a sign"}')
+        assert frame.ok is False and frame.reason.startswith("scrambled writing")
+        assert sq._parse_talking_frame('{"people": 1, "is_character": true, "reason": "ok"}').ok is True
+        still = sq._parse_cast_frame(
+            '{"people": 2, "strangers": 0, "all_present": true, "writing_ok": false, "reason": "neon RUBY"}', 2)
+        assert still.ok is False
+
+
+class TestCartoonBackfill:
+    """A cartoon's failed shot never becomes stock footage (2026-10-14: the
+    cyberpunk Cinderella cut to real women reading in a bedroom)."""
+
+    @staticmethod
+    def _state(idx, *, ok, clip=None, scene="s1"):
+        shot = Shot(**{**_shot(idx, source="image_gen").model_dump(), "scene_id": scene})
+        res = slr.ShotRenderResult(idx=idx, source="image_gen", success=ok, clip_path=clip,
+                                   error=None if ok else "image-gen 503 CUDA out of memory")
+        return slr._ShotState(shot=shot, result=res, is_reused=False)
+
+    @staticmethod
+    def _kwargs(tmp_path, ctx):
+        return dict(work_dir=tmp_path, image_gen_url="", site_config=None, http_client_factory=None,
+                    pexels_key="KEY", orientation="landscape", post_id="t1", reference_ctx=ctx)
+
+    @pytest.mark.asyncio
+    async def test_a_failed_shot_holds_its_scenes_place_and_never_searches_stock(self, tmp_path, monkeypatch):
+        stock = AsyncMock(return_value=True)
+        monkeypatch.setattr(slr, "_render_pexels_video", stock)
+        monkeypatch.setattr(slr, "emit_finding", lambda **kw: None)
+        place = tmp_path / "place_s1.png"
+        place.write_bytes(b"PNG")
+        ctx = slr.ReferenceContext(cast=("dex",), places={"s1": str(place)})
+        st = self._state(3, ok=False)
+        await slr._backfill_pass([st], render_kwargs=self._kwargs(tmp_path, ctx), site_config=None,
+                                 post_id="t1", width=8, height=8, wordmark="x")
+        assert st.rung == "hold" and st.result.clip_path == str(place) and st.result.duration_s == 3.0
+        assert stock.await_count == 0
+
+    @pytest.mark.asyncio
+    async def test_without_a_place_it_holds_the_picture_before(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(slr, "emit_finding", lambda **kw: None)
+        before = tmp_path / "shot_02.png"
+        before.write_bytes(b"PNG")
+        ctx = slr.ReferenceContext(cast=("dex",))
+        states = [self._state(2, ok=True, clip=str(before), scene="s0"), self._state(3, ok=False)]
+        await slr._backfill_pass(states, render_kwargs=self._kwargs(tmp_path, ctx), site_config=None,
+                                 post_id="t1", width=8, height=8, wordmark="x")
+        assert states[1].rung == "hold" and states[1].result.clip_path == str(before)
+
+    @pytest.mark.asyncio
+    async def test_nothing_to_hold_falls_to_the_card_not_stock(self, tmp_path, monkeypatch):
+        stock = AsyncMock(return_value=True)
+        monkeypatch.setattr(slr, "_render_pexels_video", stock)
+        monkeypatch.setattr(slr, "emit_finding", lambda **kw: None)
+        st = self._state(0, ok=False)
+        await slr._backfill_pass([st], render_kwargs=self._kwargs(tmp_path, slr.ReferenceContext(cast=("dex",))),
+                                 site_config=None, post_id="t1", width=64, height=36, wordmark="x")
+        assert st.rung == "card" and stock.await_count == 0
+
+    @pytest.mark.asyncio
+    async def test_a_shot_of_only_portraitless_characters_is_drawn_in_the_cast_style(self, stub_refs, tmp_path):
+        ctx = slr.ReferenceContext(cast=("dex", "nova"))
+        ok = await slr._render_reference_still(
+            _shot(characters=["pip"]), prompt="pip by the window", output_path=str(tmp_path / "s.png"),
+            width=8, height=8, ctx=ctx, work_dir=tmp_path, site_config=_sc(), http_client_factory=None)
+        call = stub_refs["calls"][0]
+        assert ok and "without the characters" in call["prompt"] and len(call["reference_paths"]) == 2

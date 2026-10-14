@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+## [0.155.0](https://github.com/Glad-Labs/poindexter/compare/v0.154.2...v0.155.0) (2026-10-13)
+
+
+### Features
+
+* **architect:** compose creative video — cast roster + creative chain (creative studio phase 5) ([#4383](https://github.com/Glad-Labs/poindexter/issues/4383))
+* **media:** character sheets + cast-aware shots (creative studio phase 1) ([#4381](https://github.com/Glad-Labs/poindexter/issues/4381))
+* **media:** draw every screenplay frame from the cast's portraits (creative studio phase 7) ([#4385](https://github.com/Glad-Labs/poindexter/issues/4385))
+* **media:** review standalone videos with no blog post (creative studio phase 6a) ([#4389](https://github.com/Glad-Labs/poindexter/issues/4389))
+* **media:** screenplay writer, multi-voice dialogue, screenplay director (creative studio phases 2-4) ([#4382](https://github.com/Glad-Labs/poindexter/issues/4382))
+
+
+### Bug Fixes
+
+* **architect:** creative plans keep the requested style and their dialogue track ([#4387](https://github.com/Glad-Labs/poindexter/issues/4387))
+* **media:** screenplay videos render on their exact timeline (creative studio) ([#4384](https://github.com/Glad-Labs/poindexter/issues/4384))
+
 ## [0.154.2](https://github.com/Glad-Labs/poindexter/compare/v0.154.1...v0.154.2) (2026-10-12)
 
 

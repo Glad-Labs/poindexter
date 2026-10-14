@@ -56,6 +56,7 @@ from poindexter.services.chat_tools import (
     to_openai_tools,
     tool_names_csv,
 )
+from poindexter.services.llm_text import strip_markdown_fence
 from poindexter.services.logger_config import get_logger
 
 logger = get_logger(__name__)
@@ -86,11 +87,7 @@ def _textual_tool_calls(text: str) -> list[dict[str, Any]] | None:
     re-enter the normal per-call machinery (permission gates, repeat guard,
     caps, audit), so this changes robustness, never policy.
     """
-    t = (text or "").strip()
-    if t.startswith("```"):
-        t = t.strip("`").strip()
-        if t.lower().startswith("json"):
-            t = t[4:].strip()
+    t = strip_markdown_fence(text or "")
     if not t or t[0] not in "[{":
         return None
     try:
@@ -178,6 +175,20 @@ def _content_of(message_row: dict[str, Any]) -> str:
         kind = part.get("type")
         if kind == "markdown":
             chunks.append(part.get("text") or "")
+        elif kind == "card" and (part.get("card") or {}).get("kind") == "draft":
+            # A draft card is how the operator and the model name a draft;
+            # without this line the model loses the id after the turn.
+            c = part["card"]
+            chunks.append(
+                f"[{c.get('draft_kind')} draft {str(c.get('draft_id', ''))[:8]} v{c.get('version')}]"
+            )
+        elif kind == "card" and (part.get("card") or {}).get("kind") in ("render", "notes"):
+            # Same for a render: its task id is what revise_render,
+            # review_render, apply_director_notes and package_video take.
+            c = part["card"]
+            what = "render" if c.get("kind") == "render" else "director's notes for render"
+            title = f' "{c.get("title")}"' if c.get("title") else ""
+            chunks.append(f"[{what} {str(c.get('task_id', ''))[:8]}{title}]")
         elif kind == "tool_call":
             # Context tail keeps a one-line trace of past tool activity so the
             # model remembers WHAT it did without re-carrying full results.

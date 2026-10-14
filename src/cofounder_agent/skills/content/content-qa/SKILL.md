@@ -47,6 +47,18 @@ metadata:
     - key: qa.video_shot_quality
       output_format: json
       description: 'Vision-QA: per-shot rendered-frame scoring (video-quality Piece 2 render-check loop). A vision-capable Ollama model rates one frame of an AI shot 0-100 on topic and looks, and labels its large lettering none / readable / garbled; the label caps a garbled frame under the repair threshold. Hero clips are judged on their 1 s frame and on the final frame the compositor holds. Used by services.video_renderers.shot_vision_qa.score_shot_frame.'
+    - key: qa.talking_frame
+      output_format: json
+      description: 'Vision check on a cast talking frame before it is lip-synced: how many people are in the picture, is the main figure the named speaker as their character sheet describes them, and is any writing in it free of scrambled letters? Code accepts the frame only for exactly one person who is the speaker, with no scrambled writing, and otherwise redraws it or falls back to the portrait. Used by services.video_renderers.shot_vision_qa.check_talking_frame.'
+    - key: qa.talking_clip
+      output_format: json
+      description: 'Vision check on a rendered cartoon talking clip, shown as a contact sheet of moments across the take: are the hands intact, is the mouth in proportion while speaking, does the face stay the same character, and did anyone else appear? Code passes a take only when all four hold, re-renders a failing take and keeps whichever has fewer problems. Used by services.video_renderers.shot_vision_qa.check_talking_clip.'
+    - key: qa.director_shot
+      output_format: json
+      description: "Vision check on one shot of a FINISHED cartoon for the director's notes, shown as a contact sheet of moments across the shot: are hands, face and mouth intact, how many strangers, is there garbled writing, does anything move, and does it show what the shot was meant to (the picture prompt, who speaks, the line)? Countable checks plus a one-line note; code turns the failed checks into named flaws. Used by services.director_notes.look_at_shots."
+    - key: qa.cast_frame
+      output_format: json
+      description: "Vision check on a cartoon still drawn from the cast portraits: how many people are in the picture, how many are strangers outside the cartoon's cast, is every character the shot needs there as their sheet describes them, and is any writing in it free of scrambled letters? Code accepts the still only with no strangers, no more people than the cast, everyone required present and no scrambled writing; otherwise it redraws. Used by services.video_renderers.shot_vision_qa.check_cast_frame."
     - key: qa.video_stock_fit
       output_format: json
       description: 'Vision-QA for STOCK footage: does one frame of a Pexels clip fit the video topic and the narration spoken over it? Returns a fit label (fits / loose / off) and a 0-100 score; the label caps the score under the escalation threshold for loose and off. Used by services.video_renderers.shot_vision_qa.score_shot_frame for source=pexels.'
@@ -560,6 +572,125 @@ Score bands:
 
 Output EXACTLY one JSON object, no prose, no code fences:
 {{"fit": "fits|loose|off", "defects": ["<short phrase>", ...], "score": <integer 0-100>, "reason": "<one short sentence>"}}
+```
+
+## qa.talking_frame
+
+```text
+You are checking one picture before it is animated into a talking shot of a
+cartoon. In the shot, one character speaks to the viewer, and the whole shot
+is made from this picture.
+
+THE SPEAKER: {name}, {appearance}
+
+1. CHARACTERS - count every character you can see in the picture: people,
+   and animals, robots and creatures that act like characters, including
+   anyone small, half out of frame, behind glass or in the background.
+   Pictures, posters and screens that show a face count only when the face is
+   as large as the speaker's. The speaker counts, whatever they are.
+
+2. CHARACTER - is the main figure {name} as described above: the same hair,
+   clothing and look?
+
+3. WRITING - look at every sign, screen, label and hologram. Is the picture
+   free of letters and words that are scrambled, half-formed or meaningless?
+   A picture with no writing at all answers true.
+
+Output EXACTLY one JSON object, no prose, no code fences:
+{{"people": <integer>, "is_character": <true or false>, "writing_ok": <true or false>, "reason": "<one short sentence>"}}
+```
+
+## qa.talking_clip
+
+```text
+You are checking a finished talking shot of a cartoon before anyone sees it.
+The picture is a contact sheet: {frames} moments from the same shot, in order,
+left to right and top to bottom. One character speaks in the shot.
+
+THE SPEAKER: {name}, {appearance}
+
+Look at every moment and answer four questions.
+
+1. HANDS - wherever a hand or fingers show, are they whole and natural for this
+   character: the right number of fingers, no melting, smearing, fusing or
+   twisting? Hands out of frame count as intact.
+
+2. MOUTH - while speaking, does the mouth stay in proportion to the face? A
+   mouth opened far wider than speech needs, stretched across the face, or
+   distorted counts as not intact.
+
+3. FACE - does the face stay the same character from moment to moment, without
+   melting, warping or turning into someone else?
+
+4. STRANGERS - how many other characters (people, or animals, robots and
+   creatures that act like characters) appear besides the speaker?
+
+Output EXACTLY one JSON object, no prose, no code fences:
+{{"hands_ok": <true or false>, "mouth_ok": <true or false>, "face_ok": <true or false>, "strangers": <integer>, "reason": "<one short sentence naming what is wrong, or that the take is clean>"}}
+```
+
+## qa.director_shot
+
+```text
+You are the director screening a cartoon, one shot at a time. You are
+watching {cut}. The picture is a contact sheet: {frames} moments from this
+shot, in order, left to right and top to bottom.
+
+WHAT THE SHOT IS MEANT TO SHOW
+Who: {who}
+Picture: {picture}
+Heard over it: {line}
+
+Look at every moment and answer:
+
+1. HANDS - wherever hands or fingers show, are they whole and natural: the
+   right number of fingers, no melting, smearing, fusing or twisting? Hands
+   out of frame count as intact.
+2. FACE - does each face stay the same character from moment to moment,
+   without melting, warping or changing into someone else?
+3. MOUTH - while someone speaks, does the mouth stay in proportion to the
+   face? Answer true when no one is speaking.
+4. STRANGERS - how many other characters (people, or animals, robots and
+   creatures that act like characters) appear who are not
+   the ones named above?
+5. WRITING - is any writing, sign or screen text legible and sensible? Answer
+   true when there is none.
+6. MOVES - does something change across the moments (a character, the camera,
+   the light)? A shot frozen in place answers false.
+7. MATCHES - does it show what the shot is meant to: the right characters,
+   place and action?
+
+Output EXACTLY one JSON object, no prose, no code fences:
+{{"hands_ok": <true or false>, "face_ok": <true or false>, "mouth_ok": <true or false>, "strangers": <integer>, "text_ok": <true or false>, "moves_ok": <true or false>, "matches": <true or false>, "note": "<one short sentence: the most visible problem, or what makes the shot work>"}}
+```
+
+## qa.cast_frame
+
+```text
+You are checking one picture from a cartoon before it goes on screen.
+
+THE CAST - the only characters who exist in this cartoon:
+{cast}
+
+MUST APPEAR in this picture: {required}
+
+1. CHARACTERS - count every character you can see in the picture: people,
+   and animals, robots and creatures that act like characters, including
+   anyone small, half out of frame, behind glass or in the background. Pictures, posters and screens that show a face count only when
+   the face is as large as the characters' faces.
+
+2. STRANGERS - how many of those characters are not one of the cast above, going
+   by the hair, clothing and look described?
+
+3. PRESENT - is every character under MUST APPEAR in the picture, looking as
+   described?
+
+4. WRITING - look at every sign, screen, label and hologram. Is the picture
+   free of letters and words that are scrambled, half-formed or meaningless?
+   A picture with no writing at all answers true.
+
+Output EXACTLY one JSON object, no prose, no code fences:
+{{"people": <integer>, "strangers": <integer>, "all_present": <true or false>, "writing_ok": <true or false>, "reason": "<one short sentence>"}}
 ```
 
 ## qa.deepeval_g_eval_criterion

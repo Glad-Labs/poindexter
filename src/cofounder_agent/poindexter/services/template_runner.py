@@ -570,6 +570,13 @@ class PipelineState(TypedDict, total=False):
     # discipline — undeclared keys are dropped on the graph_def path.
     long_thumbnail_path: str
     long_thumbnail_meta: dict
+    # The Short's YouTube package (2026-10-13): media.package_short writes its
+    # title + description lead and composes its vertical thumbnail;
+    # media.persist stores them with the Short. Same last-value-channel
+    # discipline — undeclared keys are dropped on the graph_def path.
+    short_package: dict
+    short_thumbnail_path: str
+    short_thumbnail_meta: dict
     # ASR caption track + transcript (#676 Plan 5): media.transcribe_narration
     # runs one whisper pass over podcast_audio_path BEFORE the renders and
     # produces these. caption_srt_path is read opportunistically by the render
@@ -600,6 +607,28 @@ class PipelineState(TypedDict, total=False):
     # reason as every channel here — an undeclared key is dropped between
     # nodes on the graph_def path.
     screenplay: dict
+    # story.cast_characters' decisions, read by story.write_screenplay
+    # (cast, narrator) and media.direct_screenplay (style). Without these
+    # declarations the cast would vanish before the writer ran.
+    screenplay_cast: list
+    screenplay_visual_style: str
+    screenplay_narrator: str
+    cast_sheet: dict
+    # Reused characters redrawn in this piece's style (slug -> portrait URL),
+    # read by media.direct_screenplay into the shot list.
+    cast_portraits: dict
+    # story.load_draft's node config: the chat draft (and its cast draft) a
+    # render starts from (creative_drafts phase 3).
+    creative_draft: str
+    cast_draft: str
+    # Chat drafting phase 4: a render revision's source clip cache, and the
+    # media.load_render_revision node config naming it.
+    video_clip_cache_key: str
+    render_source: str
+    shot_list_file: str
+    # Chat drafting phase 8: media.director_notes' outcome (status, note
+    # count); the review itself is stored on the video's asset row.
+    director_notes: dict
     # media.render_dialogue's measured beat timeline (start_s/end_s per line
     # and action beat), read by media.direct_screenplay.
     dialogue_timeline: list

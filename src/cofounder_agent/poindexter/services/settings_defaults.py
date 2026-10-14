@@ -415,6 +415,10 @@ DEFAULTS: dict[str, str] = {
     'postiz_queue_watch_enabled': 'true',
     'postiz_queue_overdue_minutes': '30',
     'postiz_queue_watch_max_retries': '2',
+    # Hours between repeat escalate / crash-loop audit rows while one state
+    # persists (0 = state changes only). It wrote one every 5-min cycle,
+    # 261 in one incident (poindexter#1093).
+    'postiz_queue_watch_reminder_hours': '1',
     'postiz_queue_watch_retry_delay_seconds': '180',
 
     # ComfyUI host-RAM recycle watch (poindexter/brain/comfyui_ram_watch.py) — the render
@@ -618,6 +622,18 @@ DEFAULTS: dict[str, str] = {
     # custom local models (see services/operator_overrides.py). Listed here so
     # the overlay's "only overwrite the OSS default" guard has a value to match.
     'pipeline_architect_model': 'ollama/gemma3:27b',
+    # Settings a plan may override for itself or one step
+    # (services/setting_overrides.py): fnmatch patterns. Overrides live only in
+    # that run's view of the settings and never write app_settings. Deny wins:
+    # models (cost), endpoints, paths and credentials stay out even when an
+    # allow pattern matches them.
+    'architect_setting_overrides_allow': (
+        'story_*, video_cast_*, media_house_style, persona.*.voice_exaggeration, '
+        'persona.*.appearance, persona.*.render_prompt_suffix'
+    ),
+    'architect_setting_overrides_deny': (
+        '*model*, *_url, *_dir, *_prefix, *secret*, *token*, *_key, *password*'
+    ),
     'podcast_script_model': 'ollama/gemma3:27b',
     'preferred_ollama_model': 'gemma3:27b',
     'inline_image_prompt_model': 'ollama/gemma3:27b',  # inline-image prompt-builder (public default; operator overlay pins the custom fine-tune)
@@ -830,7 +846,7 @@ DEFAULTS: dict[str, str] = {
     # Trailing words of the hook drawn in the accent colour.
     'video_thumbnail_accent_words': '1',
     'video_thumbnail_uppercase': 'true',
-    # left | center | bottom (full-bleed backgrounds).
+    # left | center | bottom | top (full-bleed backgrounds; top is the Short's).
     'video_thumbnail_text_position': 'left',
     'video_thumbnail_text_width_pct': '52',
     # right = a person on the right, text beside it; cover = full-bleed.
@@ -856,6 +872,38 @@ DEFAULTS: dict[str, str] = {
     'video_thumbnail_frame_at_s': '5.0',
     # Upload the composed thumbnail with the long-form video.
     'youtube_custom_thumbnail_enabled': 'true',
+    # ----- The Short's YouTube package (services/short_package.py, 2026-10-13) -----
+    # A Short's own title and description lead, written by the director model
+    # AS a title and checked in code (kept whole, numbers from the post,
+    # searchable subject, no describes-the-video opener, not the long title),
+    # at render time so they are reviewed with the Short. Off, or a line that
+    # fails its checks twice = the narration-derived title and opener, as
+    # every Short shipped before.
+    'youtube_short_package_enabled': 'true',
+    # Model for the title and description; empty = video_thumbnail_hook_model,
+    # then video_director_model (the same model the render already has loaded).
+    'youtube_short_package_model': '',
+    'youtube_short_package_temperature': '0.6',
+    'youtube_short_package_max_tokens': '256',
+    'youtube_short_package_timeout_seconds': '90',
+    # Asked of the model; youtube_short_title_max_chars is what code enforces.
+    'youtube_short_title_max_words': '10',
+    # Two sentences. 220 rejected two good leads at 222/224 chars (2026-10-13).
+    'youtube_short_description_max_chars': '300',
+    # The Short's vertical thumbnail: the long thumbnail's hook, colours and
+    # mark on a 9:16 frame, words in the top band (the Shorts player covers
+    # the bottom and right). Reviewed with the Short in the media drawer.
+    'video_short_thumbnail_enabled': 'true',
+    'video_short_thumbnail_background_order': 'featured_image,presenter_portrait,brand',
+    'video_short_thumbnail_width': '1080',
+    'video_short_thumbnail_height': '1920',
+    'video_short_thumbnail_text_position': 'top',
+    'video_short_thumbnail_max_font_px': '150',
+    'video_short_thumbnail_min_font_px': '64',
+    # Upload it with the Short. YouTube takes custom Shorts thumbnails only
+    # from Partner Program channels; elsewhere the upload still succeeds and a
+    # youtube_thumbnail_failed finding says to set this false.
+    'youtube_short_custom_thumbnail_enabled': 'true',
     # Free VRAM the render insists on before starting a chunk; below it the
     # shot falls back rather than OOM-ing the card mid-video.
     # Minimum usable VRAM (free + ComfyUI's reusable pool) before a presenter
@@ -910,15 +958,23 @@ DEFAULTS: dict[str, str] = {
     # the line instead of reading it: expression and gesture are wanted, so
     # they get their own S2V prompt and a quality-only negative. The
     # 2026-10-12 Dex test used exactly these and produced natural gestures,
-    # a wave, and lip-sync on a cartoon fox.
+    # a wave, and lip-sync on a cartoon fox. Asking for gestures and an
+    # "expressive face" was too much on the Red Riding Hood render
+    # (2026-10-13): hands melted mid-gesture and Ruby's mouth opened far wider
+    # than the line needed. Wan reads motion words literally and the positive
+    # prompt dominates (see video_presenter_render_prompt), so the prompt now
+    # asks for a natural delivery with still hands and small mouth shapes, and
+    # the negative names what went wrong. The voice carries the emotion.
     'video_cast_render_prompt': (
-        '{display_name} talks in the scene, expressive face, natural head '
-        'movement and hand gestures that fit the line, lips synchronized with '
-        'the speech, consistent character design'
+        '{display_name} talks in the scene with a natural, lively expression, '
+        'gentle head movement, hands relaxed and still, small natural mouth '
+        'movements synchronized with the speech, consistent character design'
     ),
     'video_cast_negative_prompt': (
-        'static, blurred, distorted face, extra fingers, text, subtitles, '
-        'watermark, low quality, jpeg artifacts, overexposed'
+        'static, blurred, distorted face, hand gestures, waving hands, '
+        'deformed hands, extra fingers, fused fingers, oversized mouth, mouth '
+        'opened too wide, exaggerated expression, text, subtitles, watermark, '
+        'low quality, jpeg artifacts, overexposed'
     ),
     # Reference-conditioned stills (poindexter#1141, services/reference_frames.py).
     # Every prompted still of a screenplay video, and each cast shot's
@@ -951,16 +1007,51 @@ DEFAULTS: dict[str, str] = {
         'Draw a new picture in the exact art style of the reference pictures, '
         'without the characters shown in them: {prompt}'
     ),
+    # A scene's establishing picture rides along as one more reference for
+    # every other picture of that scene, so the close-ups and inserts keep
+    # its background, light and colours ({n} = its picture number).
+    'video_reference_place_template': (
+        'Picture {n} shows the place: draw the new picture in this same place, '
+        'keeping its background, light and colours'
+    ),
+    # Appended to every reference-drawn picture. The edit model writes real
+    # letters wherever a prompt mentions a sign, screen or hologram, and they
+    # come out scrambled (the cyberpunk Cinderella's neon read as nonsense);
+    # its CFG of 1 makes a negative prompt inert, so this says what to draw.
+    'video_reference_text_rule': (
+        'Every sign, screen, label and hologram shows only glowing shapes and '
+        'symbols, never letters or words.'
+    ),
+    # Draws of a cast talking frame before the portrait is lip-synced instead.
+    # Each draw is checked by qa.talking_frame (one person, and the speaker);
+    # a draw is ~20 s of Qwen-Image-Edit against ~6 min for the clip it feeds.
+    # Chat drafting phase 5 (auto-fix slop shots): each finished cartoon
+    # talking clip is checked on a contact sheet of this many moments for
+    # melted hands, a stretched mouth, a warping face or a stranger; a failing
+    # take is re-rendered (a new S2V seed) up to redo_attempts times, within a
+    # per-render redo_budget, keeping the take with fewer problems.
+    'video_cast_clip_check_enabled': 'true',
+    'video_cast_clip_check_frames': '4',
+    'video_cast_clip_redo_attempts': '1',
+    'video_cast_clip_redo_budget': '4',
+    'video_cast_talking_frame_attempts': '3',
+    # Coverage (2026-10-13): a non-talking shot shorter than this is the
+    # scene's master shot, one picture of its cast in its setting drawn once and
+    # reused, instead of a new 1.5 s picture per action-beat pause.
+    'story_min_insert_seconds': '2.5',
+    'story_scene_master_template': 'wide shot of {names} in {setting}, mid-conversation, the whole place in view',
     # A cast shot's talking frame ({style}, {name}, {setting}; {delivery} is
     # also available). Delivery is left out by default so a speaker gets ONE
     # frame per scene, reused for each of their lines there — the lip-sync
     # carries each line's expression. With it, every line drew its own frame.
     # "alone": with only the speaker's portrait as reference, the edit model
     # drew a generic human listener beside Nova (2026-10-13), which is also a
-    # second mouth for the lip-sync to pick.
+    # second mouth for the lip-sync to pick. Head and shoulders, hands out of
+    # frame: S2V animates any hand it can see, and in Red Riding Hood
+    # (2026-10-13) every visible hand turned into the shot's worst artefact.
     'story_talking_frame_template': (
-        '{style}, medium close-up of {name} alone in the frame, facing the '
-        'viewer and talking, in {setting}'
+        '{style}, head-and-shoulders close-up of {name} alone in the frame, '
+        'facing the viewer and talking, hands out of frame, in {setting}'
     ),
     # The presenter's OWN negative prompt for the S2V render. The shared Wan
     # negative (video_comfyui_negative_prompt) is tuned for hero i2v clips and
@@ -1171,6 +1262,15 @@ DEFAULTS: dict[str, str] = {
     'video_comfyui_s2v_cfg': '4.0',
     'video_comfyui_s2v_shift': '8.0',
     'video_comfyui_s2v_sampler': 'uni_pc',
+    # Optional 4-step lightning LoRA for talking heads, the default path of
+    # ComfyUI's own S2V template. Empty = the full 20-step sampler above. Set,
+    # the clip samples at the _lora_steps / _lora_cfg pair instead: 4 forward
+    # passes against 40, where 40 cost 5 min 56 s per 77-frame chunk on the
+    # 5090 (2026-10-13). A filename as ComfyUI sees it in models/loras.
+    'video_comfyui_s2v_lora': '',
+    'video_comfyui_s2v_lora_strength': '1.0',
+    'video_comfyui_s2v_lora_steps': '4',
+    'video_comfyui_s2v_lora_cfg': '1.0',
     'video_comfyui_s2v_length_frames': '77',
     # Each S2V chunk consumes batch_frames = latent_t*4 (80) audio-embed frames
     # at 16 fps = 5.000 s of speech, but the VAE decodes latent_t latents into
@@ -3031,6 +3131,8 @@ DEFAULTS: dict[str, str] = {
     'persona.presenter.voice_provider': 'kokoro',
     'persona.presenter.voice_id': '',
     'persona.presenter.voice_ref_audio_url': '',
+    # Empty = the shared plugin.tts_provider.chatterbox.exaggeration.
+    'persona.presenter.voice_exaggeration': '',
     'persona.presenter.portrait_url': '',
     'persona.presenter.portrait_prompt': '',
     'persona.presenter.portrait_seed': '',
@@ -3058,6 +3160,143 @@ DEFAULTS: dict[str, str] = {
     'story_default_target_seconds': '90',
     # Seconds of audio per scene the writer is asked for (target / this).
     'story_seconds_per_scene': '40',
+    # Per-line emotion (2026-10-13): each screenplay line's intensity moves its
+    # speaker's Chatterbox emotion strength (persona voice_exaggeration, else
+    # the shared plugin.tts_provider.chatterbox.exaggeration) by these offsets,
+    # clamped to min/max. Past about 1.2 Chatterbox garbles words.
+    'story_line_intensity_offsets': 'low=-0.2,medium=0,high=0.2',
+    'story_line_exaggeration_min': '0.25',
+    'story_line_exaggeration_max': '1.2',
+    # Casting (story.cast_characters, poindexter#1134): the step that reads a
+    # request, reuses the characters that fit and designs, draws and voices
+    # the rest. At most this many new characters per piece.
+    'story_cast_max_new': '4',
+    # Chat drafting (services/creative_drafts.py). A draft still "working"
+    # after this many minutes without progress was interrupted (a worker
+    # restart) and reads as failed.
+    'creative_draft_stale_minutes': '45',
+    # Chat drafting phase 6: a cartoon's soundtrack (services/score.py). The
+    # writer plans music per scene and a sound for up to max_sounds action
+    # beats; Stable Audio makes each (music clips up to max_clip_seconds,
+    # looped to fill the scene; sounds up to max_sound_seconds); ffmpeg lays
+    # them on the dialogue timeline. Sounds sit sfx_gain_db above the music so
+    # they read through the soundtrack's attenuation under the dialogue.
+    'story_score_enabled': 'true',
+    'story_score_max_sounds': '6',
+    'story_score_max_clip_seconds': '47',
+    'story_score_max_sound_seconds': '4',
+    'story_score_fade_seconds': '1.5',
+    'story_score_sfx_gain_db': '9',
+    'story_score_music_template': '{prompt}, instrumental music, no vocals, clean mix',
+    'story_score_sound_template': 'sound effect: {prompt}, isolated, no music, no voices',
+    'story_score_dir': '~/.poindexter/video/scores',
+    # Chat drafting phase 4: a screenplay video keeps its shot clips (plus its
+    # dialogue track, captions, shot list, timeline and script) under
+    # <dir>/<task>, so a note re-renders only the shots it changes. Caches
+    # untouched for keep_days are deleted when the next render writes one.
+    'video_clip_cache_enabled': 'true',
+    'video_clip_cache_dir': '~/.poindexter/video/clips',
+    'video_clip_cache_keep_days': '14',
+    # Chat drafting phase 7: a finished cartoon's YouTube package
+    # (services/video_package.py). The writer drafts the title (fits whole in
+    # title_max_chars, never cut), the description, up to max_tags tags, the
+    # thumbnail's words and the shot it shows; the thumbnail is a frame of
+    # that shot in the video_thumbnail_* look, laid out per thumbnail_layout
+    # ('right' = the frame on the right, words on the left; 'cover' = full
+    # bleed behind a scrim).
+    'video_package_title_max_chars': '70',
+    'video_package_description_max_chars': '700',
+    'video_package_max_tags': '12',
+    'video_package_thumbnail_layout': 'right',
+    # Chat drafting phase 8: director's notes (services/director_notes.py).
+    # After a cartoon renders, the vision judge looks at frames_per_shot
+    # moments of each drawn shot (up to max_shots), with the bottom
+    # caption_crop of each frame (the burned-in captions) cut off so the
+    # judge does not read them as writing in the picture, then the writer gives up
+    # to max_notes ranked notes; redo notes feed a render revision. A review
+    # still "working" after stale_minutes was interrupted and reads as failed.
+    'director_notes_enabled': 'true',
+    'director_notes_frames_per_shot': '4',
+    'director_notes_max_shots': '60',
+    'director_notes_max_notes': '8',
+    'director_notes_caption_crop': '0.22',
+    'director_notes_stale_minutes': '45',
+    # Chat drafting phase 9: a storyboard draft's rough cut
+    # (services/rough_cut.py): its stills timed to the voices, scored and
+    # captioned, composed at width x height by the renderer's compositor,
+    # with director's notes on it when notes_enabled.
+    'storyboard_rough_cut_enabled': 'true',
+    'rough_cut_width': '1280',
+    'rough_cut_height': '720',
+    'rough_cut_notes_enabled': 'true',
+    # Chat drafting phase 10: every voiced line is kept under
+    # story_line_cache_dir, keyed by its words, intensity, emotion and voice
+    # (services/dialogue_audio.py), so re-voicing a revised script speaks only
+    # the changed lines. Files untouched for keep_days are deleted.
+    'story_line_cache_enabled': 'true',
+    'story_line_cache_dir': '~/.poindexter/video/lines',
+    'story_line_cache_keep_days': '30',
+    # A cast draft's voice previews load Chatterbox on the render card; below
+    # this much free VRAM, ComfyUI's resident image-edit model is reclaimed first.
+    'story_cast_preview_min_free_gb': '3',
+    # A cast draft draws on the GPU, so it waits while a pipeline task runs a
+    # stage matching one of these SQL LIKE patterns, up to the wait below.
+    'creative_draft_gpu_busy_stages': '%render%, %cast_characters%, %direct_screenplay%, %transcribe%',
+    'creative_draft_gpu_wait_minutes': '180',
+    # Words for the medium, not a look. A creative plan whose art style is only
+    # one of these ("a cartoon") is drawn in the niche's house style instead.
+    'story_style_medium_words': (
+        'cartoon, cartoons, cartoon style, animation, animated, animated cartoon, '
+        'animated video, animated short, animation style, video, short, short film, '
+        'illustration, illustrated, drawing, drawn, art, art style, style'
+    ),
+    # Kokoro voices casting may give a new character, "id: what it sounds
+    # like" separated by ";". The description is all the LLM hears of a voice.
+    'story_voice_catalog': (
+        'af_heart: warm, gentle young woman, American; '
+        'af_bella: bright, expressive young woman, American; '
+        'af_nova: clear, confident woman, American; '
+        'af_sky: soft, airy young woman, American; '
+        'af_sarah: calm, mature woman, American; '
+        'am_puck: playful, quick young man, American; '
+        'am_echo: clear, earnest young man, American; '
+        'am_michael: steady, warm man, American; '
+        'am_fenrir: deep, gravelly man, American; '
+        'am_onyx: low, smooth man, American; '
+        'am_santa: jolly, booming older man, American; '
+        'bf_emma: gentle, kind woman, British; '
+        'bf_isabella: warm, composed woman, British; '
+        'bf_alice: crisp, precise woman, British; '
+        'bm_george: deep, unhurried older man, British; '
+        'bm_lewis: warm, mature man, British; '
+        'bm_daniel: measured, quiet man, British; '
+        'bm_fable: bright, lively young man, British'
+    ),
+    # kokoro = the catalog voice as is. chatterbox = Kokoro reads the
+    # character's sample line and that clip becomes its Chatterbox clone
+    # reference, which can act (the treatment Kai's voice won on 2026-10-13).
+    'story_cast_voice_engine': 'chatterbox',
+    # Where the worker writes those clips, and the same folder as the
+    # chatterbox sidecar sees it (compose mounts tts-voices/cast at both).
+    'story_cast_voice_dir': '/home/appuser/.poindexter/cast-voices',
+    'story_cast_voice_ref_prefix': '/app/voices/cast',
+    # Chatterbox emotion strength for each energy casting can give a voice.
+    # Cast characters are animated, and animation carries a bigger delivery
+    # than a realistic talking head: Matt picked 0.85 for Mira over 0.6 in the
+    # 2026-10-13 audition ("the over the top emotion goes better there"), and
+    # Kai's chosen voice runs at 0.9. Per-line intensity moves these by
+    # story_line_intensity_offsets, clamped to story_line_exaggeration_max.
+    'story_cast_energy_exaggeration': 'low=0.65,medium=0.85,high=1.0',
+    # A new character's portrait: every frame of the piece is drawn from it.
+    # {style} is the cast's art style, {appearance} the character's looks.
+    'story_portrait_template': (
+        '{style}, character portrait of {appearance}, alone, head and shoulders, '
+        'centred, facing the viewer, mouth closed, plain light background, '
+        'no text, no letters, no watermark'
+    ),
+    'story_portrait_size': '1024',
+    # Draws per portrait; each is checked for exactly that one character.
+    'story_portrait_attempts': '3',
     # Dialogue track (poindexter#1137, services/dialogue_audio.py). Narrator
     # persona slug; empty = the house voice (podcast_tts_voice).
     'story_default_narrator_persona': '',
@@ -3311,6 +3550,10 @@ DEFAULTS: dict[str, str] = {
     # drops the tensors, allocated is 0 by construction and cannot detect the
     # multi-GB caching-allocator pool an exit would return.
     'image_gen_hard_unload_min_reserved_mb': '512',
+    # The hard-unload floor when image-gen counts itself with NVML (CUDA context
+    # included). Matches vram_reclaim_min_freed_gb: an exit returning less is
+    # what the GPU scheduler would call freeing nothing.
+    'image_gen_hard_unload_min_process_mb': '1024',
     # OCR text-leakage gate (2026-07-13): scripts/image-gen-server.py OCR-scans
     # every /generate render and retries with a fresh seed when leaked text
     # exceeds max_chars, keeping the best-scoring attempt. Deterministic
@@ -3698,7 +3941,7 @@ DEFAULTS: dict[str, str] = {
         '{"SOC": "security operations", "CRM": "customer relationship management", "SLA": "service level agreement", "KPI": "key performance indicator", "ROI": "return on investment", "MVP": "minimum viable product", "POC": "proof of concept", "EOL": "end of life"}'
     ),
     'tts_pronunciations': (
-        '{"I/O": "I O", "CI/CD": "See Eye See Dee", "DevEx": "dev ex", "DevOps": "dev ops", "GitHub": "git hub", "GitLab": "git lab", "TCP/IP": "TCP IP", "Vue.js": "view J S", "FastAPI": "fast A P I", "GitFlow": "git flow", "GraphQL": "graph Q L", "MongoDB": "mongo D B", "Next.js": "next J S", "Node.js": "node J S", "pgvector": "P G vector", "DevSecOps": "dev sec ops", "WebSocket": "web socket", "JavaScript": "java script", "PostgreSQL": "postgres", "TypeScript": "type script", "VRAM": "Vee RAM", "SRAM": "Ess RAM", "DRAM": "Dee RAM", "PB": "petabyte", "TB": "terabyte", "GB": "gigabyte", "MB": "megabyte", "KB": "kilobyte", "GHz": "gigahertz", "MHz": "megahertz", "kHz": "kilohertz", "Gbps": "gigabits per second", "Mbps": "megabits per second", "Kbps": "kilobits per second", "fps": "frames per second", "OS/2": "OS 2", "e.g.": "for example", "i.e.": "that is", "etc.": "and so on", "vs": "versus", "vs.": "versus", "approx.": "approximately", "incl.": "including", "w/": "with", "w/o": "without", "CI": "See Eye", "GLM": "G L M", "LLM": "L L M", "vLLM": "V L L M", "LiteLLM": "lite L L M", "SDXL": "S D X L", "Phi": "fie", "Kokoro": "ko ko ro", "Qwen": "que-wen", "Ollama": "O llama", "QA": "Q A", "iframe": "I frame"}'
+        '{"I/O": "I O", "CI/CD": "See Eye See Dee", "DevEx": "dev ex", "DevOps": "dev ops", "GitHub": "git hub", "GitLab": "git lab", "TCP/IP": "TCP IP", "Vue.js": "view J S", "FastAPI": "fast A P I", "GitFlow": "git flow", "GraphQL": "graph Q L", "MongoDB": "mongo D B", "Next.js": "next J S", "Node.js": "node J S", "pgvector": "P G vector", "DevSecOps": "dev sec ops", "WebSocket": "web socket", "JavaScript": "java script", "PostgreSQL": "postgres", "TypeScript": "type script", "VRAM": "Vee RAM", "SRAM": "Ess RAM", "DRAM": "Dee RAM", "PB": "petabyte", "TB": "terabyte", "GB": "gigabyte", "MB": "megabyte", "KB": "kilobyte", "GHz": "gigahertz", "MHz": "megahertz", "kHz": "kilohertz", "Gbps": "gigabits per second", "Mbps": "megabits per second", "Kbps": "kilobits per second", "fps": "frames per second", "OS/2": "OS 2", "e.g.": "for example", "i.e.": "that is", "etc.": "and so on", "vs": "versus", "vs.": "versus", "approx.": "approximately", "incl.": "including", "w/": "with", "w/o": "without", "CI": "See Eye", "GLM": "G L M", "OSS": "O S S", "LLM": "L L M", "vLLM": "V L L M", "LiteLLM": "lite L L M", "SDXL": "S D X L", "Phi": "fie", "Kokoro": "ko ko ro", "Qwen": "que-wen", "Ollama": "O llama", "QA": "Q A", "iframe": "I frame"}'
     ),
     # Model-identifier families for the TTS speech normalizer. A CSV of base
     # family names; podcast_service collapses a pin like
@@ -4303,6 +4546,16 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     # to the normal restart — pending migrations matter too, and a wedged
     # 'in_progress' row shouldn't block recovery forever.
     'migration_drift_max_inflight_defers': '6',
+    # A media render is never an in_progress task, so the probe also waits on
+    # the render signals the host deploy sync waits on (brain/stack_busy.py):
+    # a granted advisory lock, a render claim younger than _claim_max_minutes
+    # with no video asset, or a live_activity media heartbeat fresher than
+    # _heartbeat_max_minutes. While one is live the defer budget is
+    # _max_render_defers cycles (~90 min), since a render can outlast 30
+    # (poindexter#1120).
+    'migration_drift_max_render_defers': '18',
+    'migration_drift_render_claim_max_minutes': '90',
+    'migration_drift_render_heartbeat_max_minutes': '3',
     # Auto-sync knobs (#228). Ships dark (auto_sync_enabled=false) until the
     # operator wires up the dedicated deploy checkout + bind-mount. When on, the
     # probe resyncs the checkout (git reset --hard origin/main + clean -fd)
@@ -4415,6 +4668,10 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     # real-time correlation — page it like anomaly (telegram/critical).
     # deploy_sync_stale: merged main is silently not shipping. Nothing else
     # reports it — the sync emits nothing at all when it does not run.
+    # talking_clip_flawed: a cartoon talking shot still showed slop tells after
+    # its redos. The operator reviews every cartoon before it ships, so this
+    # is a record for tuning the redo budget, not a page.
+    'findings.talking_clip_flawed.delivery': 'log_only',
     'findings.deploy_sync_stale.delivery': 'telegram',
     'findings.deploy_sync_stale.fallback': 'discord',
     'findings.deploy_sync_stale.cooldown_minutes': '60',
@@ -5318,6 +5575,16 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     # here (the code defaults in poindexter/brain/scheduled_workflow_watch.py
     # are the backstop).
     'scheduled_workflow_watch_transient_failure_page_hours': '6',
+    # Scheduled runs read per query; the newest is picked by created_at from
+    # the page, since GitHub's order under a status filter flapped (#4325).
+    'scheduled_workflow_watch_runs_per_page': '20',
+    # PR staleness probe: each repeat reminder about the same stale PR waits
+    # this many times longer than the last (12 h, 24 h, 48 h ...), capped at
+    # _max_hours (0 = no cap). 1 = a fixed pr_staleness_dedup_hours window, the
+    # pre-2026-10-14 behaviour that paged about one held PR twice a day for
+    # three weeks (glad-labs-stack#4265).
+    'pr_staleness_dedup_backoff_factor': '2',
+    'pr_staleness_dedup_max_hours': '168',
 
     # ----- DB wall-clock skew probe (2026-07-08 investigation) -----
     # poindexter/brain/clock_skew_probe.py compares postgres clock_timestamp() to an
@@ -5373,7 +5640,8 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     'content_flow_stale_inprogress_minutes': '30',
 
     # ----- Title originality / SEO -----
-    'google_sitemap_ping_url': 'https://www.google.com/ping',
+    # Empty = off. Google retired its sitemap /ping endpoint (404 since 2024).
+    'google_sitemap_ping_url': '',
     'indexnow_key': '',
     'indexnow_ping_url': 'https://api.indexnow.org/indexnow',
     'title_originality_cache_ttl_hours': '24',
@@ -6436,6 +6704,21 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'video_thumbnail_presenter_offset_s': {'owner': 'video_thumbnail', 'value_type': 'float'},
     'video_thumbnail_frame_at_s': {'owner': 'video_thumbnail', 'value_type': 'float'},
     'youtube_custom_thumbnail_enabled': {'owner': 'media_distribute', 'value_type': 'boolean'},
+    'youtube_short_package_enabled': {'owner': 'short_package', 'value_type': 'boolean'},
+    'youtube_short_package_model': {'owner': 'short_package', 'value_type': 'model'},
+    'youtube_short_package_temperature': {'owner': 'short_package', 'value_type': 'float'},
+    'youtube_short_package_max_tokens': {'owner': 'short_package', 'value_type': 'integer'},
+    'youtube_short_package_timeout_seconds': {'owner': 'short_package', 'value_type': 'integer'},
+    'youtube_short_title_max_words': {'owner': 'short_package', 'value_type': 'integer'},
+    'youtube_short_description_max_chars': {'owner': 'short_package', 'value_type': 'integer'},
+    'video_short_thumbnail_enabled': {'owner': 'video_thumbnail', 'value_type': 'boolean'},
+    'video_short_thumbnail_background_order': {'owner': 'video_thumbnail', 'value_type': 'string'},
+    'video_short_thumbnail_width': {'owner': 'video_thumbnail', 'value_type': 'integer'},
+    'video_short_thumbnail_height': {'owner': 'video_thumbnail', 'value_type': 'integer'},
+    'video_short_thumbnail_text_position': {'owner': 'video_thumbnail', 'value_type': 'string'},
+    'video_short_thumbnail_max_font_px': {'owner': 'video_thumbnail', 'value_type': 'integer'},
+    'video_short_thumbnail_min_font_px': {'owner': 'video_thumbnail', 'value_type': 'integer'},
+    'youtube_short_custom_thumbnail_enabled': {'owner': 'media_distribute', 'value_type': 'boolean'},
     'video_presenter_min_free_vram_gb': {'owner': 'video', 'value_type': 'float'},
     'video_presenter_reclaim_wait_s': {'owner': 'video', 'value_type': 'integer'},
     'video_hero_reclaim_wait_s': {'owner': 'video', 'value_type': 'integer'},
@@ -6458,7 +6741,62 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'video_reference_name_template': {'owner': 'reference_frames', 'value_type': 'string'},
     'video_reference_prompt_template': {'owner': 'reference_frames', 'value_type': 'string'},
     'video_reference_style_only_template': {'owner': 'reference_frames', 'value_type': 'string'},
+    'video_reference_place_template': {'owner': 'reference_frames', 'value_type': 'string'},
+    'video_reference_text_rule': {'owner': 'reference_frames', 'value_type': 'string'},
     'story_talking_frame_template': {'owner': 'screenplay_director', 'value_type': 'string'},
+    'story_min_insert_seconds': {'owner': 'screenplay_director', 'value_type': 'float'},
+    'story_scene_master_template': {'owner': 'screenplay_director', 'value_type': 'string'},
+    'story_line_intensity_offsets': {'owner': 'screenplay', 'value_type': 'string'},
+    'story_line_exaggeration_min': {'owner': 'screenplay', 'value_type': 'float'},
+    'story_line_exaggeration_max': {'owner': 'screenplay', 'value_type': 'float'},
+    'story_cast_max_new': {'owner': 'casting', 'value_type': 'integer'},
+    'creative_draft_stale_minutes': {'owner': 'creative_drafts', 'value_type': 'integer'},
+    'story_score_enabled': {'owner': 'score', 'value_type': 'boolean'},
+    'story_score_max_sounds': {'owner': 'score', 'value_type': 'integer'},
+    'story_score_max_clip_seconds': {'owner': 'score', 'value_type': 'float'},
+    'story_score_max_sound_seconds': {'owner': 'score', 'value_type': 'float'},
+    'story_score_fade_seconds': {'owner': 'score', 'value_type': 'float'},
+    'story_score_sfx_gain_db': {'owner': 'score', 'value_type': 'float'},
+    'story_score_music_template': {'owner': 'score', 'value_type': 'string'},
+    'story_score_sound_template': {'owner': 'score', 'value_type': 'string'},
+    'story_score_dir': {'owner': 'score', 'value_type': 'string'},
+    'video_clip_cache_enabled': {'owner': 'clip_cache', 'value_type': 'boolean'},
+    'video_clip_cache_dir': {'owner': 'clip_cache', 'value_type': 'string'},
+    'video_clip_cache_keep_days': {'owner': 'clip_cache', 'value_type': 'float'},
+    'video_package_title_max_chars': {'owner': 'video_package', 'value_type': 'integer'},
+    'video_package_description_max_chars': {'owner': 'video_package', 'value_type': 'integer'},
+    'video_package_max_tags': {'owner': 'video_package', 'value_type': 'integer'},
+    'video_package_thumbnail_layout': {'owner': 'video_package', 'value_type': 'string'},
+    'director_notes_enabled': {'owner': 'director_notes', 'value_type': 'boolean'},
+    'director_notes_frames_per_shot': {'owner': 'director_notes', 'value_type': 'integer'},
+    'director_notes_max_shots': {'owner': 'director_notes', 'value_type': 'integer'},
+    'director_notes_max_notes': {'owner': 'director_notes', 'value_type': 'integer'},
+    'director_notes_caption_crop': {'owner': 'director_notes', 'value_type': 'float'},
+    'director_notes_stale_minutes': {'owner': 'director_notes', 'value_type': 'float'},
+    'storyboard_rough_cut_enabled': {'owner': 'rough_cut', 'value_type': 'boolean'},
+    'rough_cut_width': {'owner': 'rough_cut', 'value_type': 'integer'},
+    'rough_cut_height': {'owner': 'rough_cut', 'value_type': 'integer'},
+    'rough_cut_notes_enabled': {'owner': 'rough_cut', 'value_type': 'boolean'},
+    'story_line_cache_enabled': {'owner': 'dialogue_audio', 'value_type': 'boolean'},
+    'story_line_cache_dir': {'owner': 'dialogue_audio', 'value_type': 'string'},
+    'story_line_cache_keep_days': {'owner': 'dialogue_audio', 'value_type': 'float'},
+    'story_cast_preview_min_free_gb': {'owner': 'casting', 'value_type': 'float'},
+    'creative_draft_gpu_busy_stages': {'owner': 'creative_drafts', 'value_type': 'csv'},
+    'creative_draft_gpu_wait_minutes': {'owner': 'creative_drafts', 'value_type': 'integer'},
+    'story_style_medium_words': {'owner': 'media_policy', 'value_type': 'string'},
+    'story_voice_catalog': {'owner': 'casting', 'value_type': 'string'},
+    'story_cast_voice_engine': {'owner': 'casting', 'value_type': 'string'},
+    'story_cast_voice_dir': {'owner': 'casting', 'value_type': 'string'},
+    'story_cast_voice_ref_prefix': {'owner': 'casting', 'value_type': 'string'},
+    'story_cast_energy_exaggeration': {'owner': 'casting', 'value_type': 'string'},
+    'story_portrait_template': {'owner': 'casting', 'value_type': 'string'},
+    'story_portrait_size': {'owner': 'casting', 'value_type': 'integer'},
+    'story_portrait_attempts': {'owner': 'casting', 'value_type': 'integer'},
+    'video_cast_talking_frame_attempts': {'owner': 'video', 'value_type': 'integer'},
+    'video_cast_clip_check_enabled': {'owner': 'video', 'value_type': 'boolean'},
+    'video_cast_clip_check_frames': {'owner': 'video', 'value_type': 'integer'},
+    'video_cast_clip_redo_attempts': {'owner': 'video', 'value_type': 'integer'},
+    'video_cast_clip_redo_budget': {'owner': 'video', 'value_type': 'integer'},
     'video_presenter_negative_prompt': {'owner': 'video', 'value_type': 'string'},
     'video_clip_interpolation_enabled': {'owner': 'video', 'value_type': 'boolean'},
     'video_clip_interpolation_engine': {'owner': 'video', 'value_type': 'string'},
@@ -6502,6 +6840,10 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'video_comfyui_s2v_model': {'owner': 'video', 'value_type': 'string'},
     'video_comfyui_s2v_audio_encoder': {'owner': 'video', 'value_type': 'string'},
     'video_comfyui_s2v_steps': {'owner': 'video', 'value_type': 'integer'},
+    'video_comfyui_s2v_lora': {'owner': 'video', 'value_type': 'string'},
+    'video_comfyui_s2v_lora_strength': {'owner': 'video', 'value_type': 'float'},
+    'video_comfyui_s2v_lora_steps': {'owner': 'video', 'value_type': 'integer'},
+    'video_comfyui_s2v_lora_cfg': {'owner': 'video', 'value_type': 'float'},
     'video_comfyui_s2v_cfg': {'owner': 'video', 'value_type': 'float'},
     'video_comfyui_s2v_shift': {'owner': 'video', 'value_type': 'float'},
     'video_comfyui_s2v_sampler': {'owner': 'video', 'value_type': 'string'},
@@ -7228,6 +7570,7 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'image_featured_stage_overhead_seconds': {'owner': 'source_featured_image', 'value_type': 'integer'},
     'image_gen_enabled': {'owner': 'source_featured_image', 'value_type': 'boolean'},
     'image_gen_hard_unload_min_reserved_mb': {'value_type': 'integer'},
+    'image_gen_hard_unload_min_process_mb': {'value_type': 'integer'},
     'image_gen_render_attempts': {'value_type': 'integer'},
     'image_gen_retry_backoff_seconds': {'value_type': 'integer'},
     'image_gen_server_url': {'value_type': 'url'},
@@ -7243,6 +7586,7 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'persona.presenter.voice_provider': {'owner': 'media_policy', 'value_type': 'string'},
     'persona.presenter.voice_id': {'owner': 'media_policy', 'value_type': 'string'},
     'persona.presenter.voice_ref_audio_url': {'owner': 'media_policy', 'value_type': 'string'},
+    'persona.presenter.voice_exaggeration': {'owner': 'media_policy', 'value_type': 'string'},
     'persona.presenter.portrait_url': {'owner': 'media_policy', 'value_type': 'string'},
     'persona.presenter.portrait_prompt': {'owner': 'media_policy', 'value_type': 'string'},
     'persona.presenter.portrait_seed': {'owner': 'media_policy', 'value_type': 'string'},
@@ -7421,6 +7765,9 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'media_render_vram_gate_enabled': {'owner': 'media_infra_health', 'value_type': 'boolean'},
     'migration_drift_deploy_checkout_path': {'owner': 'migration_drift_probe', 'value_type': 'string'},
     'migration_drift_max_inflight_defers': {'owner': 'migration_drift_probe', 'value_type': 'integer'},
+    'migration_drift_max_render_defers': {'owner': 'migration_drift_probe', 'value_type': 'integer'},
+    'migration_drift_render_claim_max_minutes': {'owner': 'migration_drift_probe', 'value_type': 'integer'},
+    'migration_drift_render_heartbeat_max_minutes': {'owner': 'migration_drift_probe', 'value_type': 'integer'},
     'migration_drift_recover_max_attempts': {'owner': 'migration_drift_probe', 'value_type': 'integer'},
     'newsletter_batch_delay_seconds': {'owner': 'newsletter_service', 'value_type': 'integer'},
     'newsletter_batch_size': {'owner': 'newsletter_service', 'value_type': 'integer'},
@@ -7510,6 +7857,8 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'owner_name': {'owner': 'podcast_routes'},
     'pexels_api_base': {'value_type': 'url'},
     'pipeline_architect_model': {'owner': 'pipeline_architect', 'value_type': 'model'},
+    'architect_setting_overrides_allow': {'owner': 'setting_overrides', 'value_type': 'csv'},
+    'architect_setting_overrides_deny': {'owner': 'setting_overrides', 'value_type': 'csv'},
     'pipeline_architect_timeout_seconds': {'owner': 'pipeline_architect', 'value_type': 'float'},
     'pipeline_event_stream_types': {'owner': 'pipeline_events_routes'},
     'pipeline_streaming_channel': {'owner': 'pipeline_streaming', 'value_type': 'string'},
@@ -7590,6 +7939,7 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'postiz_queue_overdue_minutes': {'owner': 'postiz_queue_watch', 'value_type': 'integer'},
     'postiz_queue_watch_enabled': {'owner': 'postiz_queue_watch', 'value_type': 'boolean'},
     'postiz_queue_watch_max_retries': {'owner': 'postiz_queue_watch', 'value_type': 'integer'},
+    'postiz_queue_watch_reminder_hours': {'owner': 'postiz_queue_watch', 'value_type': 'integer'},
     'postiz_queue_watch_retry_delay_seconds': {'owner': 'postiz_queue_watch', 'value_type': 'integer'},
     'prefect_content_flow_concurrency': {'owner': 'deploy_content_flow', 'value_type': 'integer'},
     'prefect_stuck_flow_cancelling_threshold_minutes': {'owner': 'prefect_stuck_flow_probe', 'value_type': 'integer'},
@@ -7705,6 +8055,9 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'scheduled_workflow_watch_interval_minutes': {'owner': 'scheduled_workflow_watch', 'value_type': 'integer'},
     'scheduled_workflow_watch_failure_repage_hours': {'owner': 'scheduled_workflow_watch', 'value_type': 'integer'},
     'scheduled_workflow_watch_transient_failure_page_hours': {'owner': 'scheduled_workflow_watch', 'value_type': 'integer'},
+    'scheduled_workflow_watch_runs_per_page': {'owner': 'scheduled_workflow_watch', 'value_type': 'integer'},
+    'pr_staleness_dedup_backoff_factor': {'owner': 'pr_staleness_probe', 'value_type': 'float'},
+    'pr_staleness_dedup_max_hours': {'owner': 'pr_staleness_probe', 'value_type': 'integer'},
     'scheduled_workflows': {'owner': 'scheduled_workflow_watch', 'value_type': 'json'},
     'scheduler_alert_on_job_failure': {'owner': 'scheduler', 'value_type': 'boolean'},
     'scheduler_alert_on_job_overlap': {'owner': 'scheduler', 'value_type': 'boolean'},

@@ -145,10 +145,16 @@ def test_real_registered_atoms_validate_with_defaults():
     gate = real_get("atoms.approval_gate")
     assert gate is not None, "approval_gate atom must be registered"
     spec = {
-        "name": "gate_only",
+        "name": "gate_then_republish",
         "entry": "g",
-        "nodes": [{"id": "g", "atom": "atoms.approval_gate", "config": {"gate_name": "preview"}}],
-        "edges": [{"from": "g", "to": "END"}],
+        "nodes": [
+            {"id": "g", "atom": "atoms.approval_gate", "config": {"gate_name": "preview"}},
+            # The step the gate holds back: a gate with nothing after it is
+            # rejected on its own (_gates_that_gate_nothing).
+            {"id": "pub", "atom": "content.republish_post",
+             "config": {"post_id": "p", "post_slug": "s"}},
+        ],
+        "edges": [{"from": "g", "to": "pub"}, {"from": "pub", "to": "END"}],
     }
     ok, errors = pipeline_architect._validate_spec(spec)
     assert ok is True, errors
@@ -626,3 +632,137 @@ class TestExistingPostIsReadOnly:
         ), result.errors
         assert len(prompts) == 2
         assert "FIX node 'republish': remove it" in prompts[1]
+
+
+class TestExactAtomListIsHeld:
+    """poindexter#1056, ask 3: asked four times for "exactly these 11 atoms",
+    the architect added atoms the operator had left out on three of them.
+    An intent that says "exactly" and names catalog atoms now gets a plan
+    with those atoms and no others."""
+
+    _ASKED = [
+        "content.load_existing_post", "stage.generate_media_scripts",
+        "media.render_narration", "media.persist",
+    ]
+    _INTENT = "Render a video for post 42 using exactly these atoms: " + " -> ".join(_ASKED)
+
+    @staticmethod
+    def _chain(atoms):
+        from poindexter.services.atom_registry import discover
+
+        discover()
+        nodes = [{"id": f"n{i}", "atom": a} for i, a in enumerate(atoms)]
+        edges = [{"from": f"n{i}", "to": f"n{i + 1}"} for i in range(len(atoms) - 1)]
+        edges.append({"from": nodes[-1]["id"], "to": "END"})
+        return _spec(nodes, edges)
+
+    def _errors(self, atoms, intent=None):
+        return pipeline_architect._requested_atom_list_errors(
+            self._chain(atoms), self._INTENT if intent is None else intent
+        )
+
+    def test_the_requested_list_passes(self):
+        assert self._errors(self._ASKED) == []
+
+    def test_an_added_atom_is_refused_by_node(self):
+        """The first measured drift: media.load_scripts slipped in."""
+        errors = self._errors(self._ASKED[:2] + ["media.load_scripts"] + self._ASKED[2:])
+        assert errors == [
+            "FIX node 'n2': remove it. The intent asks for exactly 4 atoms and "
+            "'media.load_scripts' is not one of them; add no atom the intent does not name."
+        ]
+
+    def test_a_dropped_atom_is_asked_back(self):
+        errors = self._errors([a for a in self._ASKED if a != "media.render_narration"])
+        assert len(errors) == 1
+        assert "add a node running 'media.render_narration'" in errors[0]
+
+    def test_without_exactly_named_atoms_are_a_description(self):
+        """'skip media.load_scripts' names an atom it wants left out."""
+        intent = "Render a video for post 42; skip media.load_scripts"
+        assert self._errors(self._ASKED, intent) == []
+
+    def test_exactly_without_atom_names_is_unchecked(self):
+        assert self._errors(self._ASKED, "make exactly one short video for post 42") == []
+
+    def test_a_name_inside_a_longer_name_is_not_a_request(self):
+        """media.qa must not match inside a longer dotted or underscored name."""
+        intent = "exactly content.load_existing_post then media.qa_extra_thing"
+        errors = self._errors(["content.load_existing_post"], intent)
+        assert errors == []
+
+    @pytest.mark.asyncio
+    async def test_compose_applies_the_rule_and_feeds_the_fix_back(self, monkeypatch):
+        import json
+
+        from poindexter.services.site_config import SiteConfig
+
+        drifted = self._chain(self._ASKED + ["media.load_scripts"])
+        prompts: list[str] = []
+
+        async def _fake_ollama(prompt, **_kwargs):
+            prompts.append(prompt)
+            return json.dumps(drifted)
+
+        monkeypatch.setattr(pipeline_architect, "to_catalog_text", lambda: "catalog")
+        monkeypatch.setattr(pipeline_architect, "_ollama_chat_text", _fake_ollama)
+
+        result = await pipeline_architect.compose(
+            self._INTENT,
+            site_config=SiteConfig(initial_config={"pipeline_architect_model": "qwen3:14b"}),
+            max_attempts=2,
+        )
+
+        assert result.ok is False
+        assert any("'media.load_scripts' is not one of them" in e for e in result.errors or [])
+        assert len(prompts) == 2
+        assert "FIX node 'n4': remove it" in prompts[1]
+
+
+class TestGateThatGatesNothing:
+    """2026-10-13: the architect closed a Little Red Riding Hood plan with an
+    approval gate after media.persist, which only fills the media approval
+    queue. The video would have needed approving twice."""
+
+    @staticmethod
+    def _gates(spec):
+        atoms = {n["id"]: n["atom"] for n in spec["nodes"]}
+        return pipeline_architect._gates_that_gate_nothing(spec, atoms)
+
+    def test_a_trailing_gate_is_rejected(self):
+        spec = _spec(
+            [{"id": "persist", "atom": "media.persist"}, {"id": "gate", "atom": "atoms.approval_gate"},
+             {"id": "term", "atom": "atoms.set_task_status"}],
+            [{"from": "persist", "to": "gate"}, {"from": "gate", "to": "term"}, {"from": "term", "to": "END"}],
+        )
+        errors = self._gates(spec)
+        assert len(errors) == 1 and "'gate'" in errors[0] and "guards nothing" in errors[0]
+
+    def test_a_gate_before_the_step_it_holds_back_is_fine(self):
+        spec = _spec(
+            [{"id": "gate", "atom": "atoms.approval_gate"}, {"id": "pub", "atom": "content.republish_post"}],
+            [{"from": "gate", "to": "pub"}, {"from": "pub", "to": "END"}],
+        )
+        assert self._gates(spec) == []
+
+    def test_a_loop_edge_back_does_not_count_as_a_step_after(self):
+        spec = _spec(
+            [{"id": "draft", "atom": "content.generate_draft"}, {"id": "gate", "atom": "atoms.approval_gate"}],
+            [{"from": "draft", "to": "gate"}, {"from": "gate", "to": "draft", "branch": True, "loop": True},
+             {"from": "gate", "to": "END"}],
+        )
+        assert len(self._gates(spec)) == 1
+
+    def test_no_seeded_graph_trips_it(self):
+        from poindexter.services.canonical_blog_spec import CANONICAL_BLOG_GRAPH_DEF
+        from poindexter.services.dev_diary_spec import DEV_DIARY_GRAPH_DEF
+        from poindexter.services.image_rebuild_spec import IMAGE_REBUILD_GRAPH_DEF
+        from poindexter.services.media_pipeline_spec import MEDIA_PIPELINE_GRAPH_DEF
+        from poindexter.services.podcast_pipeline_spec import PODCAST_PIPELINE_GRAPH_DEF
+        from poindexter.services.seo_refresh_spec import SEO_REFRESH_GRAPH_DEF
+
+        graphs = [CANONICAL_BLOG_GRAPH_DEF, DEV_DIARY_GRAPH_DEF, IMAGE_REBUILD_GRAPH_DEF,
+                  MEDIA_PIPELINE_GRAPH_DEF, PODCAST_PIPELINE_GRAPH_DEF, SEO_REFRESH_GRAPH_DEF]
+        gated = [g for g in graphs if any(n["atom"] == "atoms.approval_gate" for n in g["nodes"])]
+        assert gated, "no seeded graph has a gate; this test checks nothing"
+        assert {g.get("name"): self._gates(g) for g in gated} == {g.get("name"): [] for g in gated}

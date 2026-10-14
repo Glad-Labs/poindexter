@@ -61,6 +61,13 @@ class TestRegistryShape:
             # Exempt: its output already lands in the operator's approval
             # inbox — the human gate is downstream (P1 decision).
             "create_post": False,
+            # Exempt for the same reason: a draft's render lands in the media
+            # approval queue (Gate 2), and its card decides it in place.
+            "render_draft": False,
+            # Same: a render revision's new video lands in that queue too.
+            "revise_render": False,
+            # Same: director's notes apply as a render revision.
+            "apply_director_notes": False,
             # Approval-carded (executed only via the operator's click):
             "set_setting": True,
             "restart_service": True,

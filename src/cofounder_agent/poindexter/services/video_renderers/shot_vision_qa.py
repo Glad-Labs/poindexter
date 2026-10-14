@@ -626,16 +626,16 @@ async def _score_stock(
     return worst or ShotQAResult(score=None, reason="stock frames unscoreable")
 
 
-async def _score_image(
+async def _vision_text(
     image_path: str, *, prompt: str, model: str, pool: Any, shot_idx: int,
-) -> ShotQAResult:
-    """One vision call over one image. Fail-soft to ``score=None``."""
+) -> tuple[str | None, str]:
+    """One vision call over one image: ``(reply, "")`` or ``(None, why)``."""
     try:
         with open(image_path, "rb") as fh:
             b64 = base64.b64encode(fh.read()).decode("ascii")
     except Exception as exc:  # noqa: BLE001
         logger.warning("[SHOT_QA] frame read failed for %s: %s", image_path, exc)
-        return ShotQAResult(score=None, reason="frame read failed")
+        return None, "frame read failed"
 
     from poindexter.services.llm_providers.dispatcher import dispatch_complete
 
@@ -666,11 +666,296 @@ async def _score_image(
             "[SHOT_QA] vision call failed for shot %d (non-critical): %s",
             shot_idx, exc,
         )
-        return ShotQAResult(score=None, reason="vision call failed")
-
+        return None, "vision call failed"
     if not text:
-        return ShotQAResult(score=None, reason="empty vision response")
+        return None, "empty vision response"
+    return text, ""
+
+
+async def _score_image(
+    image_path: str, *, prompt: str, model: str, pool: Any, shot_idx: int,
+) -> ShotQAResult:
+    """One vision call over one image. Fail-soft to ``score=None``."""
+    text, why = await _vision_text(
+        image_path, prompt=prompt, model=model, pool=pool, shot_idx=shot_idx,
+    )
+    if text is None:
+        return ShotQAResult(score=None, reason=why)
     return _parse_score(text)
+
+
+@dataclass(frozen=True)
+class TalkingClipVerdict:
+    """Is a rendered talking clip free of the tells that read as AI slop?
+
+    ``ok=None``: could not tell. ``problems`` counts the failed checks (hands,
+    mouth, face, strangers), so two takes of one shot compare on it.
+    """
+
+    ok: bool | None
+    problems: int = 0
+    reason: str = ""
+
+
+def _parse_talking_clip(text: str) -> TalkingClipVerdict:
+    m = re.search(r"\{.*\}", text, re.DOTALL)
+    if not m:
+        return TalkingClipVerdict(ok=None, reason="unparseable vision response")
+    try:
+        parsed = json.loads(m.group(0))
+    except json.JSONDecodeError:
+        return TalkingClipVerdict(ok=None, reason="unparseable vision response")
+    checks = [parsed.get(k) for k in ("hands_ok", "mouth_ok", "face_ok")]
+    strangers = parsed.get("strangers")
+    if any(not isinstance(c, bool) for c in checks) or not isinstance(strangers, int) or isinstance(strangers, bool):
+        return TalkingClipVerdict(ok=None, reason="vision response missing a check")
+    problems = sum(1 for c in checks if c is False) + (1 if strangers > 0 else 0)
+    return TalkingClipVerdict(ok=problems == 0, problems=problems, reason=str(parsed.get("reason", "") or "")[:200])
+
+
+async def talking_clip_sheet(clip_path: str, frames: int, tag: str) -> str | None:
+    """``frames`` moments across a clip tiled into one PNG, in order, or ``None``.
+
+    The tells a talking clip goes wrong with (a hand that melts as it
+    gestures, a mouth that stretches past the face) come and go within the
+    clip, so one frame misses them; one sheet lets a single vision call see
+    the whole take.
+    """
+    duration = await _probe_seconds(clip_path)
+    if not duration:
+        return None
+    n = max(1, frames)
+    return await sheet_at(clip_path, [duration * (i + 0.5) / n for i in range(n)], tag)
+
+
+async def sheet_at(
+    video_path: str, times: list[float], tag: str, *, crop_bottom: float = 0.0,
+) -> str | None:
+    """The frames of ``video_path`` at ``times`` tiled into one PNG, in order, or ``None``.
+
+    ``crop_bottom`` cuts that share of each frame off the bottom first: a
+    finished video's burned-in captions are writing a judge would otherwise
+    read as part of the picture.
+    """
+    import math
+
+    stills = []
+    for i, at in enumerate(times):
+        got = await _frame_at(video_path, max(0.0, at), f"{tag}_{i}")
+        if got:
+            stills.append(got)
+    if not stills:
+        return None
+    cols = math.ceil(math.sqrt(len(stills)))
+    out = os.path.join(tempfile.gettempdir(), f"shotqa_{tag}_sheet_{os.path.basename(video_path)}.png")
+    inputs: list[str] = []
+    for still in stills:
+        inputs += ["-i", still]
+    keep = min(1.0, max(0.5, 1.0 - crop_bottom))
+    height = int(288 * keep) // 2 * 2
+    crop = f"crop=iw:ih*{keep:.3f}:0:0," if keep < 1.0 else ""
+    layout = "|".join(f"{(k % cols) * 512}_{(k // cols) * height}" for k in range(len(stills)))
+    scaled = "".join(f"[{k}:v]{crop}scale=512:{height}[s{k}];" for k in range(len(stills)))
+    joined = "".join(f"[s{k}]" for k in range(len(stills)))
+    graph = f"{scaled}{joined}xstack=inputs={len(stills)}:layout={layout}:fill=black[out]" \
+        if len(stills) > 1 else f"[0:v]{crop}scale=512:{height}[out]"
+    cmd = ["ffmpeg", "-y", "-loglevel", "error", *inputs, "-filter_complex", graph, "-map", "[out]", out]
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *cmd, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+        )
+        await proc.wait()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("[SHOT_QA] contact sheet failed for %s: %s", video_path, exc)
+        return None
+    finally:
+        for still in stills:
+            _remove_quietly(still)
+    return out if os.path.exists(out) and os.path.getsize(out) > 0 else None
+
+
+async def check_talking_clip(
+    *,
+    clip_path: str,
+    name: str,
+    appearance: str,
+    site_config: Any,
+    pool: Any,
+) -> TalkingClipVerdict:
+    """Does a rendered talking clip keep its hands, mouth and face intact, alone?
+
+    Matt on the Red Riding Hood render (2026-10-13): "the hands in the
+    animations are slop" and "Red's mouth is too large at times". A talking
+    frame is checked before animation (``check_talking_frame``), but these
+    tells appear only once the lip-sync moves the picture, so the finished
+    clip is checked too. Countable checks, not a score; fail-soft ``ok=None``.
+    """
+    from poindexter.services.settings_defaults import DEFAULTS
+
+    if site_config is None or pool is None:
+        return TalkingClipVerdict(ok=None, reason="no site_config or pool")
+    model = (site_config.get("qa_vision_model", "") or "").strip()
+    if not model:
+        return TalkingClipVerdict(ok=None, reason="no vision model configured")
+    raw = site_config.get("video_cast_clip_check_frames", None)
+    frames = int(float(raw if raw not in (None, "") else DEFAULTS["video_cast_clip_check_frames"]))
+    sheet = await talking_clip_sheet(clip_path, frames, "talkclip")
+    if sheet is None:
+        return TalkingClipVerdict(ok=None, reason="could not sample the clip")
+
+    from poindexter.services.prompt_manager import get_prompt_manager
+
+    prompt = get_prompt_manager().get_prompt(
+        "qa.talking_clip", name=name, appearance=appearance or name, frames=frames,
+    )
+    text, why = await _vision_text(sheet, prompt=prompt, model=model, pool=pool, shot_idx=-1)
+    if text is None:
+        return TalkingClipVerdict(ok=None, reason=why)
+    return _parse_talking_clip(text)
+
+
+@dataclass
+class TalkingFrameVerdict:
+    """Is this talking frame the speaker, alone? ``ok=None``: could not tell."""
+
+    ok: bool | None
+    people: int | None = None
+    reason: str = ""
+    # Rejected for scrambled writing alone (the right character, alone): a
+    # caller can still prefer this frame to a worse fallback.
+    writing_only: bool = False
+
+
+def _parse_talking_frame(text: str) -> TalkingFrameVerdict:
+    m = re.search(r"\{.*\}", text, re.DOTALL)
+    if not m:
+        return TalkingFrameVerdict(ok=None, reason="unparseable vision response")
+    try:
+        parsed = json.loads(m.group(0))
+    except json.JSONDecodeError:
+        return TalkingFrameVerdict(ok=None, reason="unparseable vision response")
+    people = parsed.get("people")
+    if not isinstance(people, int) or isinstance(people, bool):
+        return TalkingFrameVerdict(ok=None, reason="vision response missing a people count")
+    is_character = parsed.get("is_character")
+    reason = _writing_reason(parsed, str(parsed.get("reason", "") or "")[:200])
+    # Scrambled writing fails the frame; a judge that leaves the question out
+    # is not read as a failure.
+    right = people == 1 and is_character is True
+    ok = right and parsed.get("writing_ok") is not False
+    return TalkingFrameVerdict(ok=ok, people=people, reason=reason, writing_only=right and not ok)
+
+
+def _writing_reason(parsed: dict[str, Any], reason: str) -> str:
+    """Name scrambled writing in the reason, so the log says why a frame was redrawn."""
+    if parsed.get("writing_ok") is False and "writing" not in reason.lower():
+        return f"scrambled writing; {reason}"[:200]
+    return reason
+
+
+def _parse_cast_frame(text: str, cast_size: int) -> TalkingFrameVerdict:
+    """Pass only with no strangers, no more people than the cast, and every
+    required character present. A missing count is no verdict."""
+    m = re.search(r"\{.*\}", text, re.DOTALL)
+    if not m:
+        return TalkingFrameVerdict(ok=None, reason="unparseable vision response")
+    try:
+        parsed = json.loads(m.group(0))
+    except json.JSONDecodeError:
+        return TalkingFrameVerdict(ok=None, reason="unparseable vision response")
+    people, strangers = parsed.get("people"), parsed.get("strangers")
+    for value in (people, strangers):
+        if not isinstance(value, int) or isinstance(value, bool):
+            return TalkingFrameVerdict(ok=None, reason="vision response missing a count")
+    reason = _writing_reason(parsed, str(parsed.get("reason", "") or "")[:200])
+    ok = (
+        strangers == 0 and people <= cast_size and parsed.get("all_present") is True
+        and parsed.get("writing_ok") is not False
+    )
+    return TalkingFrameVerdict(ok=ok, people=people, reason=reason)
+
+
+async def check_cast_frame(
+    *,
+    frame_path: str,
+    required: list[tuple[str, str]],
+    cast: list[tuple[str, str]],
+    site_config: Any,
+    pool: Any,
+) -> TalkingFrameVerdict:
+    """Does this still show the ``required`` characters and nobody outside ``cast``?
+
+    Pairs are ``(name, appearance)``. The stills twin of
+    ``check_talking_frame``. Re-directed with scene coverage, render
+    a19363a9's closing scene drew a reaction shot with a man in a white coat
+    nobody wrote (2026-10-13). The defect is a STRANGER, not another cast
+    member: a reaction shot of Kai with Mira over his shoulder is coverage,
+    and an exact-count rule rejected two such shots in the same run. Same
+    fail-soft contract: ``ok=None`` when nothing can answer.
+    """
+    if not required:
+        return TalkingFrameVerdict(ok=None, reason="no cast to check")
+    if site_config is None or pool is None:
+        return TalkingFrameVerdict(ok=None, reason="no site_config or pool")
+    model = (site_config.get("qa_vision_model", "") or "").strip()
+    if not model:
+        return TalkingFrameVerdict(ok=None, reason="no vision model configured")
+
+    from poindexter.services.prompt_manager import get_prompt_manager
+
+    everyone = list(dict.fromkeys([*cast, *required]))
+    prompt = get_prompt_manager().get_prompt(
+        "qa.cast_frame",
+        cast="\n".join(f"- {name}: {looks or name}" for name, looks in everyone),
+        required=", ".join(name for name, _ in required),
+    )
+    text, why = await _vision_text(
+        frame_path, prompt=prompt, model=model, pool=pool, shot_idx=-1,
+    )
+    if text is None:
+        return TalkingFrameVerdict(ok=None, reason=why)
+    return _parse_cast_frame(text, len(everyone))
+
+
+async def check_talking_frame(
+    *,
+    frame_path: str,
+    name: str,
+    appearance: str,
+    site_config: Any,
+    pool: Any,
+) -> TalkingFrameVerdict:
+    """Does this talking frame show the speaker and nobody else?
+
+    The lip-sync animates whatever the frame holds, for every line the speaker
+    has in the scene, and a talking clip cannot be re-rolled the way a still
+    can. So the frame is judged before the clip is spent on it. On render
+    a19363a9 (2026-10-13) Mira's frame for the closing scene had a stranger
+    beside her (a man in a black shirt lettered with nonsense), though the
+    prompt asked for her alone, and he sat through every one of her lines in
+    that scene.
+
+    A count and a yes/no, not a score: the defect is countable, and a score
+    would blend it with how nice the picture is. Fail-soft: no model, no pool
+    or an unreadable reply returns ``ok=None``, and the caller keeps the frame.
+    """
+    if site_config is None or pool is None:
+        return TalkingFrameVerdict(ok=None, reason="no site_config or pool")
+    model = (site_config.get("qa_vision_model", "") or "").strip()
+    if not model:
+        return TalkingFrameVerdict(ok=None, reason="no vision model configured")
+
+    from poindexter.services.prompt_manager import get_prompt_manager
+
+    prompt = get_prompt_manager().get_prompt(
+        "qa.talking_frame", name=name, appearance=appearance or name,
+    )
+    text, why = await _vision_text(
+        frame_path, prompt=prompt, model=model, pool=pool, shot_idx=-1,
+    )
+    if text is None:
+        return TalkingFrameVerdict(ok=None, reason=why)
+    return _parse_talking_frame(text)
 
 
 def _sc_bool(site_config: Any, key: str, default: bool) -> bool:
@@ -699,4 +984,7 @@ def _remove_quietly(path: str) -> None:
         pass
 
 
-__all__ = ["ShotQAResult", "score_shot_frame", "_extract_video_frame", "_crop_frame"]
+__all__ = [
+    "ShotQAResult", "TalkingFrameVerdict", "check_cast_frame", "check_talking_frame",
+    "score_shot_frame", "_extract_video_frame", "_crop_frame",
+]

@@ -146,10 +146,12 @@ def _resolve_system_prompt(site_config: SiteConfig | None) -> str:
     site_url = (site_config.get("site_url") if site_config else "") or ""
     from poindexter.services.persona_service import cast_roster
     from poindexter.services.prompt_manager import get_prompt_manager
+    from poindexter.services.setting_overrides import overridable_settings_block
 
     return get_prompt_manager().get_prompt(
         _PROMPT_KEY, site_name=site_name, site_url=site_url,
         cast_roster=cast_roster(site_config) if site_config is not None else "(unknown)",
+        overridable_settings=overridable_settings_block(site_config) if site_config is not None else "(none)",
     )
 
 
@@ -304,6 +306,15 @@ async def compose(
             continue
 
         valid, validation_errors = _validate_composed_spec(spec)
+        from poindexter.services.setting_overrides import check_spec_overrides
+
+        override_errors = [
+            *check_spec_overrides(spec, _sc),
+            *_named_cast_errors(spec, intent, _sc),
+            *_requested_atom_list_errors(spec, intent),
+        ]
+        if override_errors:
+            valid, validation_errors = False, [*validation_errors, *override_errors]
         if valid:
             return ArchitectResult(
                 ok=True, spec=spec, raw_response=raw, model_used=model,
@@ -533,6 +544,54 @@ def _unsafe_concurrency_and_orphans(
 # the auto-publish gate, or persist a task whose approval creates a post.
 POST_WRITE_EFFECT = "post_write"
 _EXISTING_POST_ENTRY = "content.load_existing_post"
+
+
+# Atoms that only record or review how the run ended. A gate followed by
+# nothing else has no step that waits on the approval. media.director_notes
+# reviews the video media.persist saved; it acts on nothing an approval holds.
+_BOOKKEEPING_ATOMS = frozenset({"atoms.set_task_status", "media.director_notes"})
+
+
+def _gates_that_gate_nothing(
+    spec: dict[str, Any], node_atoms: dict[str, str],
+) -> list[str]:
+    """An ``atoms.approval_gate`` with no real step after it.
+
+    A gate pauses the run until someone approves, and what it guards is the
+    step after it (``content.republish_post``, ``content.evaluate_auto_publish``).
+    With nothing after it, the approval only lets the run finish. The
+    architect placed one after ``media.persist`` on 2026-10-13, so the video
+    would have been approved twice: once in the media queue that
+    ``media.persist`` fills, and again at a gate that guarded nothing. A plan
+    paused on that second gate was the confusion behind stack#4397.
+    """
+    adjacency: dict[str, list[str]] = {}
+    for e in spec.get("edges") or []:
+        if not isinstance(e, dict) or e.get("loop"):
+            continue
+        src, dst = e.get("from"), e.get("to")
+        if isinstance(src, str) and isinstance(dst, str):
+            adjacency.setdefault(src, []).append(dst)
+    errors: list[str] = []
+    for nid, atom in node_atoms.items():
+        if atom != "atoms.approval_gate":
+            continue
+        seen: set[str] = set()
+        frontier = list(adjacency.get(nid, []))
+        while frontier:
+            nxt = frontier.pop()
+            if nxt in seen or nxt == "END":
+                continue
+            seen.add(nxt)
+            frontier.extend(adjacency.get(nxt, []))
+        if not {node_atoms.get(n, "") for n in seen} - _BOOKKEEPING_ATOMS:
+            errors.append(
+                f"FIX node {nid!r}: this atoms.approval_gate guards nothing, "
+                "because no step after it acts on the approval. Remove it. A "
+                "video plan is reviewed in the approval queue media.persist "
+                "fills; a gate belongs before the step it holds back."
+            )
+    return errors
 
 
 def _post_writes_on_an_existing_post(nodes: Any) -> list[str]:
@@ -810,8 +869,120 @@ def _validate_spec(
     # concurrent fan-out onto a node that declares it cannot be concurrent,
     # and a node nothing reaches. Both wedged a live plan run (2026-09-15).
     errors.extend(_unsafe_concurrency_and_orphans(spec, node_atoms))
+    errors.extend(_gates_that_gate_nothing(spec, node_atoms))
 
     return (not errors), errors
+
+
+_CAST_KEYS = ("screenplay_cast",)
+_NARRATOR_KEYS = ("screenplay_narrator", "dialogue_narrator_persona")
+
+
+def _named_cast_errors(spec: dict[str, Any], intent: str, site_config: Any) -> list[str]:
+    """The characters an intent names are the ones a plan casts.
+
+    The architect swapped Mira for Marta in two of three composes of "Kai and
+    Mira explain VRAM" (2026-10-13): similar names in the roster, and nothing
+    checked the cast against the request. A character named in the intent
+    must be cast or narrate. When the intent names any character, the cast
+    holds only named characters; casting can still design new ones. A
+    narrator the intent does not name is dropped so casting chooses one: a
+    cyberpunk fairytale got the ten-year-old shepherd boy as its narrator
+    when nobody asked for one.
+    """
+    from poindexter.services.persona_service import list_personas
+
+    if site_config is None or not intent:
+        return []
+    named: dict[str, str] = {}
+    for p in list_personas(site_config):
+        if not p.enabled:
+            continue
+        for word in {p.slug, p.display_name}:
+            if word and re.search(rf"\b{re.escape(word)}\b", intent, re.IGNORECASE):
+                named[p.slug] = p.display_name or p.slug
+    cast: set[str] = set()
+    voices: set[str] = set()
+    for node in spec.get("nodes") or []:
+        config = node.get("config") if isinstance(node, dict) else None
+        if not isinstance(config, dict):
+            continue
+        for key in _CAST_KEYS:
+            value = config.get(key)
+            items = value if isinstance(value, list) else str(value or "").split(",")
+            cast |= {str(v).strip().lower() for v in items if str(v).strip()}
+        for key in _NARRATOR_KEYS:
+            if config.get(key):
+                voices.add(str(config[key]).strip().lower())
+    errors: list[str] = []
+    if not named and not voices:
+        return []
+    for slug, name in named.items():
+        if slug not in cast and slug not in voices:
+            errors.append(
+                f'FIX: the intent names {name}; add "{slug}" to screenplay_cast on the '
+                "story.cast_characters or story.write_screenplay node"
+            )
+    roster = {p.slug for p in list_personas(site_config)}
+    for slug in sorted(voices & roster - set(named)):
+        errors.append(
+            f'FIX: the narrator is "{slug}", whom the intent does not name; drop '
+            "screenplay_narrator and dialogue_narrator_persona so casting chooses the narrator"
+        )
+    for slug in sorted(cast & roster - set(named)) if named else []:
+        errors.append(
+            f'FIX: screenplay_cast lists "{slug}", whom the intent does not name; cast '
+            f"the characters it names ({', '.join(sorted(named))}) and drop {slug!r}"
+        )
+    return errors
+
+
+_EXACT_LIST = re.compile(r"\bexactly\b", re.IGNORECASE)
+
+
+def _requested_atom_list_errors(spec: dict[str, Any], intent: str) -> list[str]:
+    """An intent that asks for EXACTLY a list of atoms gets that list.
+
+    poindexter#1056, ask 3: asked four times for "exactly these 11 atoms",
+    the architect added atoms on three of them: ``media.load_scripts`` (which
+    would have overwritten the new scripts), a parallel
+    ``media.render_short_video`` and a rewrite-and-republish tail. A prompt
+    asks; this checks. The rule applies when the intent says "exactly" and
+    names at least one catalog atom by its full name. The plan must then hold
+    every named atom and no other, and each FIX names the node to add or
+    remove so the retry loop repairs it. An intent that names atoms without
+    "exactly" is a description, not a list, and stays unchecked: "skip
+    media.load_scripts" names an atom it wants left out.
+
+    Matches canonical names, so it runs after :func:`_validate_spec` has
+    rewritten the nodes' atoms in place.
+    """
+    if not intent or not _EXACT_LIST.search(intent):
+        return []
+    requested = {
+        m.name
+        for m in list_atoms()
+        if re.search(rf"(?<![\w.]){re.escape(m.name)}(?![\w])", intent)
+    }
+    if not requested:
+        return []
+    planned: dict[str, str] = {}
+    for n in spec.get("nodes") or []:
+        if isinstance(n, dict) and isinstance(n.get("atom"), str):
+            planned.setdefault(n["atom"], str(n.get("id")))
+    errors = [
+        f"FIX node {nid!r}: remove it. The intent asks for exactly "
+        f"{len(requested)} atoms and {atom!r} is not one of them; add no atom "
+        "the intent does not name."
+        for atom, nid in planned.items()
+        if atom not in requested
+    ]
+    errors += [
+        f"FIX: add a node running {atom!r}. The intent names it in the exact "
+        "list of atoms the plan must run."
+        for atom in sorted(requested - planned.keys())
+    ]
+    return errors
 
 
 def _validate_composed_spec(spec: dict[str, Any]) -> tuple[bool, list[str]]:
@@ -1025,12 +1196,21 @@ def build_graph_from_spec(
             # {"gate_name": "draft_gate"}) seeds the atom_input. State
             # values take precedence; config is the fallback/seed.
             node_config = n.get("config") if isinstance(n.get("config"), dict) else None
+            # Plan-wide setting overrides, then this step's (step wins). They
+            # reach the atom as a scoped view of its site_config, never as a
+            # write to app_settings (services/setting_overrides.py).
+            from poindexter.services.setting_overrides import merged_overrides
+
+            step_overrides = merged_overrides(
+                spec.get("setting_overrides"), (node_config or {}).get("setting_overrides"),
+            )
             g.add_node(
                 nid,
                 _span_wrap(
                     _wrap_atom(
                         run_fn, atom_name, nid, record_sink,
                         node_config=node_config,
+                        setting_overrides=step_overrides,
                         on_event=on_event,
                         index=index,
                         total=total_nodes,
@@ -1279,6 +1459,7 @@ def _wrap_atom(
     index: int | None = None,
     total: int | None = None,
     retry_policy: Any = None,
+    setting_overrides: dict[str, str] | None = None,
 ) -> Callable[..., Any]:
     """Wrap a pure atom into the LangGraph node signature with
     record_sink integration so observability matches stage nodes.
@@ -1358,6 +1539,13 @@ def _wrap_atom(
         if node_config:
             for cfg_key, cfg_value in node_config.items():
                 atom_input.setdefault(cfg_key, cfg_value)
+        atom_input.pop("setting_overrides", None)
+        if setting_overrides and atom_input.get("site_config") is not None:
+            from poindexter.services.setting_overrides import apply_overrides
+
+            atom_input["site_config"] = apply_overrides(
+                atom_input["site_config"], setting_overrides, where=node_id,
+            )
         input_keys = sorted(str(k) for k in atom_input.keys())
         task_id = atom_input.get("task_id")
         # node_started — fires before run_fn so a streaming channel shows the

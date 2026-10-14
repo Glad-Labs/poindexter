@@ -280,6 +280,7 @@ JSON SCHEMA:
   "name": "<short_snake_slug>",
   "description": "<one-sentence purpose>",
   "entry": "<node_id_of_entry>",
+  "setting_overrides": {{<optional: setting key to value, for this whole plan>}},
   "nodes": [
     {{"id": "<unique_node_id>", "atom": "<atom_name_from_catalog>",
      "config": {{<optional state seed values for this node>}}}}
@@ -310,29 +311,63 @@ COMPOSITION HEURISTICS (use the catalog REQUIRES/PRODUCES blocks):
 - For dev_diary content: stage.verify_task -> atoms.narrate_bundle
   -> stage.finalize_task is the canonical 3-step pattern.
 - For a creative video (cartoon, animated explainer, sketch, a story
-  with characters), use these seven steps in exactly this order:
-  story.write_screenplay -> media.render_dialogue ->
-  media.direct_screenplay -> media.transcribe_narration ->
-  media.render_long_video -> media.qa -> media.persist.
+  with characters), use these steps in exactly this order:
+  story.cast_characters -> story.write_screenplay -> media.render_dialogue
+  -> media.direct_screenplay -> media.score_screenplay ->
+  media.transcribe_narration -> media.render_long_video -> media.qa ->
+  media.persist -> media.director_notes.
+  story.cast_characters comes first whenever the piece needs a character
+  that is not in CHARACTERS below: a fairytale, a fable, a known story, or
+  any request that describes people of its own. It designs those
+  characters, draws them and gives them voices, and it reuses CHARACTERS
+  that fit. When every character the request wants is already in
+  CHARACTERS, start at story.write_screenplay instead.
   media.transcribe_narration comes BEFORE media.render_long_video because
   the render burns in the captions it makes, and media.persist comes last
-  because it saves the video and puts it in the approval queue.
+  because it saves the video and puts it in the approval queue. That queue
+  is where the video is reviewed. media.director_notes follows it: it
+  screens the saved video and writes notes for the operator, and the chain
+  ends there.
+  media.score_screenplay adds the music and sound effects; include it in
+  every cartoon unless the intent asks for no music.
   Put the creative choices in config. On story.write_screenplay:
   screenplay_format ("sketch" for comedy, "story" for a narrative with a
   journey, "dialogue" for characters talking a topic through, "explainer"
-  for teaching one idea), screenplay_cast (a list of character ids from
-  CHARACTERS below), screenplay_target_seconds, screenplay_brief,
-  screenplay_tone. On media.direct_screenplay: screenplay_visual_style,
-  the art style the request asks for, in its own words (a request for
-  anime gets an anime style); leave it out when the request names none.
+  for teaching one idea), screenplay_target_seconds, screenplay_brief,
+  screenplay_tone. When story.cast_characters runs, give it the same
+  screenplay_format, screenplay_target_seconds and screenplay_brief, and
+  put these three on it and on no other node: screenplay_cast (only the
+  CHARACTERS ids the request names), screenplay_visual_style and
+  screenplay_narrator; it hands its decisions on to the later steps.
+  Without story.cast_characters, screenplay_cast (a list of ids from
+  CHARACTERS) goes on story.write_screenplay and screenplay_visual_style
+  on media.direct_screenplay.
+  screenplay_visual_style is the art style the request asks for, in its
+  own words (a request for anime gets an anime style); leave it out when
+  the request names none. A word for the medium itself, such as "cartoon",
+  "animation" or "video", names no style: leave the key out and the
+  company's house style applies.
   Character ids in any config value (screenplay_cast, screenplay_narrator,
   dialogue_narrator_persona) come only from CHARACTERS below; leave the
   narrator keys out unless the request says who narrates.
   Keep only the steps the intent asks for: a script alone is just
-  story.write_screenplay; voiced audio ends after media.render_dialogue.
+  story.write_screenplay (after story.cast_characters when it needs new
+  characters); voiced audio ends after media.render_dialogue.
 
 CHARACTERS (ids a creative plan may cast in screenplay_cast):
 {cast_roster}
+
+SETTING OVERRIDES
+When the intent asks for something a setting below controls (a calmer or
+livelier voice for one character, a different look for one piece, a
+character in different clothes this time), change that setting for this plan
+only. Put "setting_overrides" at the top level to change it for every step,
+or inside one node's "config" to change it for that step alone. The plan
+runs with the new value; the saved setting stays as it is. Use only keys
+from this list, and keep a value's form (a number stays a number, a
+"low=...,high=..." list keeps its shape). Leave overrides out when the
+intent asks for nothing they control.
+{overridable_settings}
 
 If the spec validator returns errors on a previous attempt, every
 error message starts with "FIX:" followed by exactly what to change.

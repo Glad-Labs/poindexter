@@ -28,6 +28,7 @@ and audited.
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any
@@ -367,14 +368,254 @@ async def _plan_pipeline(
         "topic": plan["topic"],
         "node_count": plan["node_count"],
         "nodes": plan["nodes"],
+        "overrides": plan.get("overrides") or [],
         "state": "draft",
     })
+    changed = plan.get("overrides") or []
+    changes = (
+        " It changes these settings for this plan only: " + "; ".join(changed) + "."
+        if changed else ""
+    )
     return (
         f"Plan ready: {plan['node_count']} steps, cached as "
-        f"{plan['slug']} (plan {plan['plan_id'][:8]}). The plan card shows "
+        f"{plan['slug']} (plan {plan['plan_id'][:8]}).{changes} The plan card shows "
         "the steps — the operator clicks Run pipeline to execute it or "
         "Adjust to refine. Summarize the plan in one sentence and stop."
     )
+
+
+# --- Creative drafts (chat drafting, phase 1) -------------------------------
+
+
+def _story_inputs(
+    *, topic: str, brief: str = "", style: str = "", story_format: str = "",
+    cast: str = "", narrator: str = "", target_seconds: int = 0, tone: str = "",
+    niche_slug: str = "",
+) -> dict[str, Any]:
+    """Tool arguments as the atom input keys casting and the writer read."""
+    inputs: dict[str, Any] = {"topic": topic.strip()}
+    for key, value in (
+        ("screenplay_brief", brief), ("screenplay_visual_style", style),
+        ("screenplay_format", story_format), ("screenplay_cast", cast),
+        ("screenplay_narrator", narrator), ("screenplay_tone", tone), ("niche_slug", niche_slug),
+    ):
+        if str(value or "").strip():
+            inputs[key] = str(value).strip()
+    if target_seconds:
+        inputs["screenplay_target_seconds"] = int(target_seconds)
+    return inputs
+
+
+async def _start_draft(ctx: ChatToolContext, kind: str, inputs: dict[str, Any]) -> str:
+    from poindexter.services import creative_drafts as cd
+
+    try:
+        draft = await cd.start_draft(
+            ctx.pool, kind=kind, request=inputs, site_config=ctx.site_config,
+            conversation_id=ctx.conversation_id or None,
+        )
+    except cd.DraftError as exc:
+        raise ChatToolError(str(exc)) from exc
+    ctx.emitted_cards.append(cd.card(draft))
+    took = {
+        "cast": "a minute or two, longer while a video renders",
+        "storyboard": "a few minutes (it voices the lines, draws every shot, scores them and cuts a rough cut "
+                      "with director's notes), longer while a video renders",
+    }.get(kind, "about a minute")
+    return (
+        f"Started {kind} draft {draft['id'][:8]} (v1). It takes {took}; the draft "
+        "card fills in when it is ready. Tell the operator it is on its way and stop; "
+        "read it later with show_draft."
+    )
+
+
+async def _draft_cast(
+    ctx: ChatToolContext, *, topic: str, brief: str = "", style: str = "",
+    story_format: str = "story", characters: str = "", narrator: str = "",
+    target_seconds: int = 0, niche_slug: str = "",
+) -> str:
+    inputs = _story_inputs(
+        topic=topic, brief=brief, style=style, story_format=story_format, cast=characters,
+        narrator=narrator, target_seconds=target_seconds, niche_slug=niche_slug,
+    )
+    return await _start_draft(ctx, "cast", inputs)
+
+
+async def _draft_screenplay(
+    ctx: ChatToolContext, *, topic: str, cast: str, brief: str = "",
+    story_format: str = "story", narrator: str = "", target_seconds: int = 0, tone: str = "",
+) -> str:
+    inputs = _story_inputs(
+        topic=topic, brief=brief, story_format=story_format, cast=cast,
+        narrator=narrator, target_seconds=target_seconds, tone=tone,
+    )
+    return await _start_draft(ctx, "screenplay", inputs)
+
+
+async def _storyboard_draft(
+    ctx: ChatToolContext, *, screenplay_draft: str, scenes: str = "", cast_draft: str = "",
+    style: str = "", niche_slug: str = "",
+) -> str:
+    inputs: dict[str, Any] = {
+        "screenplay_draft": screenplay_draft.strip(),
+        "scenes": [p.strip() for p in scenes.split(",") if p.strip() and p.strip().lower() != "all"],
+    }
+    for key, value in (("cast_draft", cast_draft), ("style", style), ("niche_slug", niche_slug)):
+        if value.strip():
+            inputs[key] = value.strip()
+    return await _start_draft(ctx, "storyboard", inputs)
+
+
+def _parse_overrides(raw: str) -> dict[str, Any]:
+    if not raw.strip():
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except ValueError as exc:
+        raise ChatToolError(
+            'setting_overrides must be a JSON object, e.g. {"persona.kai.voice_exaggeration": 0.6}'
+        ) from exc
+    if not isinstance(parsed, dict):
+        raise ChatToolError("setting_overrides must be a JSON object of setting key to value")
+    return parsed
+
+
+async def _render_draft(
+    ctx: ChatToolContext, *, draft_id: str, cast_draft: str = "", setting_overrides: str = "",
+    niche_slug: str = "",
+) -> str:
+    from poindexter.services import creative_drafts as cd
+
+    overrides = _parse_overrides(setting_overrides)
+    if not ctx.conversation_id or not ctx.message_id:
+        raise ChatToolError("render_draft runs from a chat conversation")
+    try:
+        run = await cd.start_render(
+            ctx.pool, ctx.db_service, draft_id=draft_id, site_config=ctx.site_config,
+            conversation_id=ctx.conversation_id, message_id=ctx.message_id,
+            cast_draft=cast_draft.strip() or None, setting_overrides=overrides or None,
+            niche_slug=niche_slug.strip() or None,
+        )
+    except cd.DraftError as exc:
+        raise ChatToolError(str(exc)) from exc
+    ctx.linked_task_ids.append(run["task_id"])
+    ctx.emitted_cards.append({
+        "kind": "render", "task_id": run["task_id"], "draft_id": draft_id,
+        "title": run["title"], "overrides": run.get("overrides") or [],
+    })
+    changed = (" with " + "; ".join(run["overrides"])) if run.get("overrides") else ""
+    return (
+        f"Render of {run['title']!r} queued as task {run['task_id'][:8]}{changed}. A render "
+        "takes about an hour or two; the render card shows its progress and plays the "
+        "video when it is done, with Approve / Reject. Say so and stop."
+    )
+
+
+async def _revise_render(
+    ctx: ChatToolContext, *, task_id: str, instruction: str, setting_overrides: str = "",
+) -> str:
+    from poindexter.services import render_revision as rr
+    from poindexter.utils.uuid_prefix import resolve_task_id_prefix
+
+    overrides = _parse_overrides(setting_overrides)
+    if not ctx.conversation_id or not ctx.message_id:
+        raise ChatToolError("revise_render runs from a chat conversation")
+    resolved = await resolve_task_id_prefix(ctx.pool, task_id.strip())
+    try:
+        run = await rr.start_render_revision(
+            ctx.pool, ctx.db_service, task_id=resolved, instruction=instruction,
+            site_config=ctx.site_config, conversation_id=ctx.conversation_id,
+            message_id=ctx.message_id, setting_overrides=overrides or None,
+        )
+    except rr.RevisionError as exc:
+        raise ChatToolError(str(exc)) from exc
+    ctx.linked_task_ids.append(run["task_id"])
+    ctx.emitted_cards.append({
+        "kind": "render", "task_id": run["task_id"], "title": run["title"],
+        "overrides": run.get("overrides") or [], "revises": resolved,
+    })
+    shots = ", ".join(str(i) for i in run["changed"])
+    return (
+        f"Revision queued as task {run['task_id'][:8]}: re-rendering shot(s) {shots} and "
+        "reusing every other shot, so it takes minutes rather than hours. The render card "
+        "plays it when it is done. Say so and stop."
+    )
+
+
+async def _review_render(ctx: ChatToolContext, *, task_id: str, again: bool = False) -> str:
+    from poindexter.services import director_notes as dn
+    from poindexter.utils.uuid_prefix import resolve_task_id_prefix
+
+    resolved = await resolve_task_id_prefix(ctx.pool, task_id.strip())
+    review = await dn.get_review(ctx.pool, task_id=resolved, site_config=ctx.site_config)
+    if review and review.get("status") in ("ready", "working") and not again:
+        ctx.emitted_cards.append({"kind": "notes", "task_id": resolved, "title": review.get("title") or ""})
+        return dn.describe(review)
+    try:
+        await dn.start_review(ctx.pool, task_id=resolved, site_config=ctx.site_config)
+    except dn.ReviewError as exc:
+        raise ChatToolError(str(exc)) from exc
+    ctx.emitted_cards.append({"kind": "notes", "task_id": resolved, "title": ""})
+    return (
+        f"Director's notes for {resolved[:8]} started: the judge looks at every shot, then the "
+        "notes are written (a few minutes). The notes card fills in when they are ready. Say so and stop."
+    )
+
+
+async def _apply_director_notes(ctx: ChatToolContext, *, task_id: str, notes: str) -> str:
+    from poindexter.services import director_notes as dn
+    from poindexter.utils.uuid_prefix import resolve_task_id_prefix
+
+    resolved = await resolve_task_id_prefix(ctx.pool, task_id.strip())
+    review = await dn.get_review(ctx.pool, task_id=resolved, site_config=ctx.site_config)
+    if not review or review.get("status") != "ready":
+        raise ChatToolError("this render has no finished director's notes; run review_render first")
+    raw = notes.strip().lower()
+    if raw in ("", "all"):
+        picks = [int(n["n"]) for n in review.get("notes") or [] if n["kind"] == "redo"]
+    else:
+        try:
+            picks = sorted({int(p) for p in re.split(r"[,\s]+", raw) if p})
+        except ValueError as exc:
+            raise ChatToolError('notes is a list of note numbers ("1, 3") or "all"') from exc
+    if not picks:
+        raise ChatToolError("the review has no redo notes; its other notes are for the script")
+    try:
+        instruction = dn.revision_instruction(review, picks)
+    except dn.ReviewError as exc:
+        raise ChatToolError(str(exc)) from exc
+    return await _revise_render(ctx, task_id=resolved, instruction=instruction)
+
+
+async def _package_video(ctx: ChatToolContext, *, task_id: str) -> str:
+    return await _start_draft(ctx, "package", {"task_id": task_id.strip()})
+
+
+async def _revise_draft(ctx: ChatToolContext, *, draft_id: str, instruction: str, scope: str = "") -> str:
+    from poindexter.services import creative_drafts as cd
+
+    try:
+        draft = await cd.revise_draft(
+            ctx.pool, draft_id, instruction, site_config=ctx.site_config,
+            conversation_id=ctx.conversation_id or None, scope=scope,
+        )
+    except cd.DraftError as exc:
+        raise ChatToolError(str(exc)) from exc
+    ctx.emitted_cards.append(cd.card(draft))
+    return (
+        f"Started {draft['kind']} draft {draft['id'][:8]} v{draft['version']}, revising "
+        f"v{draft['version'] - 1} for: {instruction[:200]}. The new card fills in when "
+        "it is ready. Say so and stop."
+    )
+
+
+async def _show_draft(ctx: ChatToolContext, *, draft_id: str) -> str:
+    from poindexter.services import creative_drafts as cd
+
+    draft = await cd.get_draft(ctx.pool, draft_id, site_config=ctx.site_config)
+    if draft is None:
+        raise ChatToolError(f"No draft {draft_id!r}; use the 8-character id from a draft card.")
+    return cd.describe(draft)
 
 
 # ---------------------------------------------------------------------------
@@ -491,6 +732,179 @@ CHAT_TOOLS: tuple[ChatToolSpec, ...] = (
         parameters=_params({"intent": _STR, "topic": _STR}, ["intent"]),
         tier="read",
         handler=_plan_pipeline,
+    ),
+    ChatToolSpec(
+        name="draft_cast",
+        description=(
+            "Draft the characters for an animated piece: designs them (looks, "
+            "personality, voice), draws each a portrait and voices a sample line, "
+            "WITHOUT saving them. Returns at once; a draft card fills in a minute "
+            "or two later with faces and playable voices, plus Keep / Discard "
+            "buttons. Pass the story as topic; style is the look the operator asks "
+            "for (leave it out for the house style); characters lists existing "
+            "character ids that must be in it."
+        ),
+        parameters=_params(
+            {
+                "topic": _STR, "brief": _STR, "style": _STR, "story_format": _STR,
+                "characters": _STR, "narrator": _STR, "target_seconds": _INT, "niche_slug": _STR,
+            },
+            ["topic"],
+        ),
+        tier="read",
+        handler=_draft_cast,
+    ),
+    ChatToolSpec(
+        name="draft_screenplay",
+        description=(
+            "Draft a short animated screenplay for existing characters (kept cast "
+            "drafts count). Returns at once; a draft card fills in about a minute "
+            "later with the script. cast is a comma-separated list of character "
+            "ids; story_format is story, explainer, dialogue or sketch."
+        ),
+        parameters=_params(
+            {
+                "topic": _STR, "cast": _STR, "brief": _STR, "story_format": _STR,
+                "narrator": _STR, "target_seconds": _INT, "tone": _STR,
+            },
+            ["topic", "cast"],
+        ),
+        tier="read",
+        handler=_draft_screenplay,
+    ),
+    ChatToolSpec(
+        name="storyboard_draft",
+        description=(
+            "Storyboard scenes of a script draft before anything is animated: "
+            "voices the lines and draws a still for every shot, exactly as the "
+            "render will start them, so a shot can be fixed as a picture, "
+            "then cuts them into a rough-cut video with music and captions and "
+            "gives director's notes on it, all before anything is animated. "
+            "screenplay_draft is the script draft's id; scenes is a comma list "
+            "of scene ids or numbers ('2', 's1,s3'; empty = all); cast_draft "
+            "(the cast draft's id) carries the art style. Returns at once; the "
+            "card fills in a few minutes later. A note on it ('shot 3 wider', "
+            "'make the alley darker') goes to revise_draft, which redraws only "
+            "those shots."
+        ),
+        parameters=_params(
+            {"screenplay_draft": _STR, "scenes": _STR, "cast_draft": _STR, "style": _STR, "niche_slug": _STR},
+            ["screenplay_draft"],
+        ),
+        tier="read",
+        handler=_storyboard_draft,
+    ),
+    ChatToolSpec(
+        name="render_draft",
+        description=(
+            "Render a script or storyboard draft into the full video: a "
+            "storyboard renders exactly the shots it shows, a script is voiced "
+            "and directed first. Use it when the operator says to render or make "
+            "the video. cast_draft (a cast draft id) carries the art style; "
+            "setting_overrides is an optional JSON object of creative settings "
+            "for this render only (e.g. a calmer voice). Takes an hour or two; "
+            "the render card tracks it and plays the video with Approve / Reject."
+        ),
+        parameters=_params(
+            {"draft_id": _STR, "cast_draft": _STR, "setting_overrides": _STR, "niche_slug": _STR},
+            ["draft_id"],
+        ),
+        tier="write",
+        handler=_render_draft,
+    ),
+    ChatToolSpec(
+        name="revise_render",
+        description=(
+            "Redo only some shots of a finished cartoon render from the "
+            "operator's note ('redo the shot where Ruby meets the wolf, hands "
+            "lower', 'shot 4 wider'). Every other shot's clip is reused, so it "
+            "takes minutes, not hours. task_id is the render's task id (from its "
+            "render card); setting_overrides is an optional JSON object for this "
+            "revision only. The new video lands in the approval queue."
+        ),
+        parameters=_params(
+            {"task_id": _STR, "instruction": _STR, "setting_overrides": _STR},
+            ["task_id", "instruction"],
+        ),
+        tier="write",
+        handler=_revise_render,
+    ),
+    ChatToolSpec(
+        name="review_render",
+        description=(
+            "Director's notes on a finished cartoon render: the vision judge "
+            "screens every shot (hands, faces, mouths, strangers, garbled "
+            "writing, frozen shots, shots that miss their moment) and the "
+            "writer gives a verdict and ranked notes. Every cartoon render "
+            "gets them automatically; this reads them (or starts them, or "
+            "again=true redoes them). task_id is the render's task id. Use it "
+            "when the operator asks what is wrong with a render or how to "
+            "make it better."
+        ),
+        parameters=_params({"task_id": _STR, "again": {"type": "boolean"}}, ["task_id"]),
+        tier="read",
+        handler=_review_render,
+    ),
+    ChatToolSpec(
+        name="apply_director_notes",
+        description=(
+            "Redo the shots a render's director's notes name: notes is the "
+            "note numbers to apply ('1, 3') or 'all' for every redo note. "
+            "Only redo notes apply; story, pacing and sound notes are for the "
+            "script. Every other shot is reused, so it takes minutes; the new "
+            "video lands in the approval queue."
+        ),
+        parameters=_params({"task_id": _STR, "notes": _STR}, ["task_id", "notes"]),
+        tier="write",
+        handler=_apply_director_notes,
+    ),
+    ChatToolSpec(
+        name="package_video",
+        description=(
+            "Write a finished cartoon's YouTube package: its title, "
+            "description, tags and a thumbnail composed from one of its shots "
+            "with a few words on it. Use it when the operator wants to publish "
+            "or upload a render, or asks for its title or thumbnail. task_id is "
+            "the render's task id (from its render card). Returns at once; a "
+            "draft card fills in about a minute later. A note on it ('punchier "
+            "title', 'use the shot of the prince') goes to revise_draft; the "
+            "card's Publish button is the operator's: it stores the package on "
+            "the video and approves it for upload."
+        ),
+        parameters=_params({"task_id": _STR}, ["task_id"]),
+        tier="read",
+        handler=_package_video,
+    ),
+    ChatToolSpec(
+        name="revise_draft",
+        description=(
+            "Make the next version of a cast, screenplay, storyboard or "
+            "YouTube package draft from the operator's note (e.g. 'make the "
+            "wolf scarier', 'cut scene 2', 'a punchier title'). Untouched parts "
+            "carry over; a cast revision redraws only the characters whose "
+            "looks changed. For a storyboard, scope 'pictures' (the default) "
+            "redraws the shots the note is about, and scope 'story' rewrites "
+            "its script from the note (a story, pacing or sound note) and "
+            "storyboards it again, re-voicing only changed lines and redrawing "
+            "only changed scenes. Returns at once; the new card fills in when ready."
+        ),
+        parameters=_params(
+            {"draft_id": _STR, "instruction": _STR, "scope": {"type": "string", "enum": ["pictures", "story"]}},
+            ["draft_id", "instruction"],
+        ),
+        tier="read",
+        handler=_revise_draft,
+    ),
+    ChatToolSpec(
+        name="show_draft",
+        description=(
+            "Read a draft as text (status, then the characters, the script, "
+            "the shots or the YouTube package) by its 8-character id, to "
+            "discuss or revise it."
+        ),
+        parameters=_params({"draft_id": _STR}, ["draft_id"]),
+        tier="read",
+        handler=_show_draft,
     ),
     ChatToolSpec(
         name="set_setting",

@@ -2028,6 +2028,46 @@ class TestPersonaDrivenEngine:
         assert seen["audio_prompt_path"] == "/app/voices/matt-voice.wav"
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("own,expected", [("0.9", "0.9"), ("", "0.65")])
+    async def test_a_persona_sets_its_own_emotion_strength(self, tmp_path, own, expected):
+        """Kai voices at 0.9 while the shared narrator stays at 0.65; an empty
+        field keeps the shared value."""
+        from poindexter.services.persona_service import get_persona
+        sc = self._matt_sc(**{
+            "persona.matt.voice_exaggeration": own,
+            "plugin.tts_provider.chatterbox.exaggeration": "0.65",
+        })
+        svc = PodcastService(output_dir=tmp_path, site_config=sc)
+        seen = {}
+
+        async def _fake_synthesize(self, text, output_path, *, voice=None, config=None):
+            seen.update(config or {})
+            output_path.write_bytes(b"CLONE")
+            return TTSResult(audio_path=output_path, duration_seconds=3, voice=voice or "default",
+                             file_size_bytes=5, metadata={"engine": "chatterbox"})
+
+        with patch("poindexter.services.tts_providers.chatterbox.ChatterboxTTSProvider.synthesize", new=_fake_synthesize):
+            await svc._generate_with_voice("hello", "default", tmp_path / "m.mp3", persona=get_persona(sc, "matt"))
+        assert str(seen["exaggeration"]) == expected
+
+    @pytest.mark.asyncio
+    async def test_a_line_level_overrides_the_persona_level(self, tmp_path):
+        from poindexter.services.persona_service import get_persona
+        sc = self._matt_sc(**{"persona.matt.voice_exaggeration": "0.9"})
+        svc = PodcastService(output_dir=tmp_path, site_config=sc)
+        seen = {}
+
+        async def _fake_synthesize(self, text, output_path, *, voice=None, config=None):
+            seen.update(config or {})
+            output_path.write_bytes(b"CLONE")
+            return TTSResult(audio_path=output_path, duration_seconds=3, voice=voice or "default",
+                             file_size_bytes=5, metadata={"engine": "chatterbox"})
+
+        with patch("poindexter.services.tts_providers.chatterbox.ChatterboxTTSProvider.synthesize", new=_fake_synthesize):
+            await svc.synthesize_line("hello", get_persona(sc, "matt"), tmp_path / "l.mp3", exaggeration=1.1)
+        assert str(seen["exaggeration"]) == "1.1"
+
+    @pytest.mark.asyncio
     async def test_kokoro_persona_keeps_speaches_even_when_the_global_engine_is_chatterbox(self, tmp_path):
         from poindexter.services.persona_service import get_persona
         sc = self._matt_sc(**{
@@ -2339,3 +2379,28 @@ class TestRedundantInitialismIsDroppedForSpeech:
         sc = SiteConfig(initial_config={"tts_drop_redundant_initialism": "false", "tts_pronunciations": json.dumps({}), "tts_spell_numbers_enabled": "false"})
         out = _normalize_for_speech("large language model (LLM) performance", site_config=sc)
         assert "LLM" in out
+
+
+class TestSeededPronunciations:
+    """Entries in the SHIPPED ``tts_pronunciations`` default, read from DEFAULTS so
+    a test map cannot stand in for what a fresh install actually gets."""
+
+    @staticmethod
+    def _seeded_sc():
+        from poindexter.services.settings_defaults import DEFAULTS
+        from poindexter.services.site_config import SiteConfig
+        return SiteConfig(initial_config={"tts_pronunciations": DEFAULTS["tts_pronunciations"]})
+
+    def test_oss_is_spelled_out_in_every_casing(self):
+        """Scripts write the model name lowercase ("gpt oss"), and Chatterbox's
+        lowercase vocabulary read "oss" as a word: whisper heard "GPT-OS" on 3 of 3
+        renders, "GPT OSS" on 3 of 3 once spelled (2026-10-13)."""
+        out = _normalize_for_speech(
+            "OpenAI shipped gpt oss, then GPT-OSS and gpt-oss again.", site_config=self._seeded_sc(),
+        )
+        assert out.count("O S S") == 3
+        assert "oss" not in out.lower().replace("o s s", "")
+
+    def test_oss_inside_a_word_is_untouched(self):
+        out = _normalize_for_speech("The boss tossed the moss.", site_config=self._seeded_sc())
+        assert out == "The boss tossed the moss."
