@@ -192,15 +192,50 @@ class Shot(BaseModel):
             "lip-sync animates it instead of the fixed portrait (poindexter#1141)"
         ),
     )
+    frame_full_body: bool = Field(
+        False,
+        description=(
+            "Cast shots: the talking frame shows the speaker's body (a medium or wider "
+            "setup), so it is drawn from their model sheet's full-body view"
+        ),
+    )
     # Backdrop continuity (2026-10-14). Optional, so every frozen list still
     # validates. A screenplay shot carries its scene, and one shot per scene is
     # its establishing picture: every other picture of the scene is drawn with
     # it as a "this is the place" reference, so close-ups and inserts keep the
     # same background instead of each inventing its own.
     scene_id: str | None = Field(None, max_length=64, description="The screenplay scene this shot belongs to")
+    location_id: str | None = Field(
+        None, max_length=64,
+        description="The screenplay location this shot is set in; its scenes share one background plate",
+    )
+    palette: str | None = Field(
+        None, max_length=300,
+        description=(
+            "The scene's colour-script entry: its colours and light. A location seen "
+            "in another palette has its plate relit to this one"
+        ),
+    )
     establishing: bool = Field(
         False,
         description="This shot's picture is its scene's place reference for the scene's other pictures",
+    )
+    place_prompt: str | None = Field(
+        None,
+        max_length=1500,
+        description=(
+            "On an establishing shot: the scene's empty background plate (the place with "
+            "nobody in it), drawn once and used as every picture's place reference"
+        ),
+    )
+    frame_url: str | None = Field(
+        None,
+        max_length=1000,
+        description=(
+            "An approved first frame (a storyboard's picture of this shot). The renderer "
+            "starts from it instead of drawing the shot again, so the video keeps the "
+            "storyboard's pictures and backgrounds"
+        ),
     )
 
     @field_validator("characters")
@@ -400,6 +435,14 @@ class VideoShotList(BaseModel):
         default_factory=dict,
         description="Per-piece portrait URL by persona slug, overriding persona.<slug>.portrait_url",
     )
+    # The production design (screenplay_director.design_props): one fixed look
+    # per object the story turns on. Every picture that shows a prop already
+    # carries its look; kept here so a storyboard revision redraws a shot
+    # with the same design as the shots around it.
+    props: list[dict[str, str]] = Field(
+        default_factory=list,
+        description="Prop designs: [{name, look}], one per object the story turns on",
+    )
     director_model: str = Field(..., description="LLM model that produced this shot list")
     director_prompt_version: str = Field(..., description="Prompt version (e.g. 'v1') for traceability")
     director_decided_at: datetime = Field(..., description="When the director produced this output")
@@ -441,7 +484,16 @@ class VideoShotList(BaseModel):
                 streak_src = None
                 streak_count = 0
                 continue
-            key = (s.source, s.speaker if s.source == "presenter" else None)
+            # An animated shot is keyed by its picture: three different
+            # animated moments in a row are a scene in motion, not a repeat
+            # (a cartoon animates every shot, 2026-10-14).
+            key: tuple[str, str | None]
+            if s.source == "presenter":
+                key = (s.source, s.speaker)
+            elif s.source == "generative":
+                key = (s.source, s.prompt)
+            else:
+                key = (s.source, None)
             if key == streak_src:
                 streak_count += 1
                 if streak_count > 2:

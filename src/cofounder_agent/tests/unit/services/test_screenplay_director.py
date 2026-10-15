@@ -34,6 +34,9 @@ def _sc(**extra):
         "story_max_shot_seconds": "6",
         "story_min_shot_seconds": "0.8",
         "story_min_animated_shot_seconds": "2.5",
+        # Pacing tests below are about lines and cutaways; the establishing
+        # wide has its own tests (test_wides.py).
+        "story_establishing_seconds": "0",
     }
     base.update(extra)
     return SiteConfig(initial_config=base)
@@ -74,6 +77,39 @@ def _plan(sc=None, timeline=TIMELINE, screenplay=SCREENPLAY, track=TRACK):
     return sd.assign_sources(sd.plan_shots(screenplay, timeline, track, sc), sc)
 
 
+class TestPacing:
+    """A line a little longer than one talking shot used to leave a 0.1 s
+    cutaway flash (Midnight Patch rough cut, 2026-10-14)."""
+
+    def _talk(self, end, sc=None):
+        timeline = [_line(0, "dex", "A line.", 0.0, end)]
+        screenplay = {**SCREENPLAY, "scenes": [{**SCREENPLAY["scenes"][0], "beats": [
+            {"kind": "line", "speaker": "dex", "text": "A line.", "delivery": ""}]}]}
+        return [(s["kind"], round(s["length"], 2)) for s in _plan(sc, timeline, screenplay, end)]
+
+    def test_a_short_remainder_becomes_a_real_cutaway(self):
+        # 4.8 s line, 4.66 s talking budget: 0.14 s left over.
+        plan = self._talk(4.8)
+        assert plan[0] == ("talk", 3.0) and all(length >= 1.8 for _, length in plan[1:])
+        assert sum(length for _, length in plan) == 4.8
+
+    def test_a_line_that_fits_is_one_shot(self):
+        assert self._talk(4.0) == [("talk", 4.0)]
+
+    def test_the_minimum_is_a_setting(self):
+        plan = self._talk(4.8, _sc(story_min_reaction_seconds="0"))
+        assert plan[0] == ("talk", 4.66)
+
+
+class TestPlacePlate:
+    def test_each_scene_gets_an_empty_plate_on_its_establishing_shot(self):
+        shots = [{"source": "image_gen", "scene_id": "s1"}, {"source": "presenter", "scene_id": "s1"}]
+        plan = [{"kind": "master", "setting": "a rooftop dock"}, {"kind": "talk", "setting": "a rooftop dock"}]
+        sd._mark_establishing(shots, plan, lambda setting: sd._place_prompt(setting, "ink", _sc()))
+        assert shots[0]["place_prompt"] == "ink, the empty place with nobody in it: a rooftop dock, wide view"
+        assert "place_prompt" not in shots[1]
+
+
 class TestTiling:
     def test_shots_tile_the_track_with_no_gap_or_overlap(self):
         plan = _plan()
@@ -100,10 +136,10 @@ class TestTiling:
         plan = _plan()
         by_text = {s["beat_text"]: s for s in plan}
         assert by_text["In the lab."]["characters"] == ["dex", "nova"]  # narrator: the scene's cast
-        # A 1.5 s action beat is too short to establish anything: it is the
-        # scene's master shot, which shows the scene's whole cast.
-        assert by_text["Nova taps the GPU"]["kind"] == "master"
-        assert by_text["Nova taps the GPU"]["characters"] == ["dex", "nova"]
+        # An action is a moment to see, however short: its own shot of the
+        # characters doing it, never the scene's master (2026-10-14).
+        assert by_text["Nova taps the GPU"]["kind"] == "still"
+        assert by_text["Nova taps the GPU"]["characters"] == ["nova"]
         # Pip has no portrait, so Pip cannot be drawn: the line plays over the
         # scene's drawable cast. Putting Pip in the picture sent the still to
         # the text path and, when that failed, to stock footage (2026-10-14).
@@ -135,7 +171,7 @@ class TestSlivers:
             _line(2, "nova", "A long explanation.", 3.3, 6.0),
         ]
         plan = sd.plan_shots(SCREENPLAY, timeline, 6.0, _sc())
-        assert [s["kind"] for s in plan] == ["talk", "master", "talk"]
+        assert [s["kind"] for s in plan] == ["talk", "still", "talk"]
 
 
 class TestSources:
@@ -146,11 +182,23 @@ class TestSources:
         # The third becomes a reaction: whoever listens to dex in the scene.
         assert plan[2]["source"] != "presenter" and plan[2]["characters"] == ["nova"]
 
-    def test_hero_budget_animates_the_longest_stills(self):
-        plan = _plan()
+    def test_a_cartoon_animates_every_non_talking_shot_but_its_wides(self):
+        """Matt, 2026-10-14: a cartoon is animated "start to finish", not still
+        pans; a wide is the exception, a painting the camera moves across
+        (story_wide_motion), unless that is set to "animate"."""
+        plan = _plan(sc=_sc(story_min_animated_shot_seconds="0"))
+        not_talking = [s for s in plan if s["source"] != "presenter"]
+        assert not_talking
+        assert all(s["source"] == "generative" for s in not_talking if s["kind"] != "master")
+        assert all(s["source"] == "image_kenburns" for s in not_talking if s["kind"] == "master")
+        animated = _plan(sc=_sc(story_min_animated_shot_seconds="0", story_wide_motion="animate"))
+        assert all(s["source"] == "generative" for s in animated if s["source"] != "presenter")
+
+    def test_the_cartoon_animation_budget_is_its_own_setting(self):
+        plan = _plan(sc=_sc(story_max_animated_shots="1", story_min_animated_shot_seconds="2.5"))
         eligible = sorted((s["length"] for s in plan if s["kind"] != "talk" and s["length"] >= 2.5), reverse=True)
         animated = sorted((s["length"] for s in plan if s["source"] == "generative"), reverse=True)
-        assert animated == eligible[:2]  # video_hero_shots_max = 2, longest first
+        assert animated == eligible[:1]  # longest first; video_hero_shots_max (2 here) is the blog's
 
     def test_talking_shot_cap(self):
         plan = _plan(sc=_sc(story_max_talking_shots="1"))
@@ -243,7 +291,9 @@ class TestVisuals:
 def test_pack_prompt_renders():
     from poindexter.services.prompt_manager import get_prompt_manager
 
-    text = get_prompt_manager().get_prompt("story.shot_visuals", title="t", logline="l", shot_rows="- id 1: x")
+    text = get_prompt_manager().get_prompt(
+        "story.shot_visuals", title="t", logline="l", shot_rows="- id 1: x", props_block="(none)",
+    )
     assert '{"shots"' in text and "- id 1: x" in text
 
 
@@ -300,12 +350,12 @@ class TestCoverage:
 
     def test_every_master_shot_of_a_scene_is_the_same_picture(self):
         timeline = [
+            # A short narrator line is the scene's master (an action is
+            # always its own shot).
             _line(0, "dex", "Short line.", 0.0, 3.0),
-            {"beat_idx": 1, "scene_id": "s1", "kind": "action", "speaker": None, "text": "dex shrugs",
-             "characters": ["dex"], "start_s": 3.0, "end_s": 4.5},
+            _line(1, "narrator", "Meanwhile.", 3.0, 4.5),
             _line(2, "nova", "A long explanation.", 4.5, 7.5),
-            {"beat_idx": 3, "scene_id": "s1", "kind": "action", "speaker": None, "text": "nova taps",
-             "characters": ["nova"], "start_s": 7.5, "end_s": 9.0},
+            _line(3, "narrator", "Later.", 7.5, 9.0),
             _line(4, "dex", "Short line.", 9.0, 12.0),
         ]
         plan = _plan(timeline=timeline, track=12.0)
@@ -327,7 +377,12 @@ class TestCoverage:
         monkeypatch.setattr("poindexter.services.llm_text.ollama_chat_text", fake_chat)
         monkeypatch.setattr("poindexter.services.llm_text.resolve_local_writer_model",
                             lambda site_config=None: "m")
-        plan = _plan()
+        plan = _plan(timeline=[
+            _line(0, "dex", "Short line.", 0.0, 3.0),
+            _line(1, "narrator", "Meanwhile.", 3.0, 4.5),
+            _line(2, "nova", "A long explanation.", 4.5, 12.0),
+            _line(3, "dex", "Short line.", 12.0, 15.0),
+        ], track=15.0)
         await sd.write_visuals(plan, SCREENPLAY, site_config=_sc())
         rows = [line for line in seen["prompt"].splitlines() if line.startswith("- id ")]
         master_ids = {i for i, s in enumerate(plan) if s["kind"] == "master"}

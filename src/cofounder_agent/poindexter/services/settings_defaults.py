@@ -965,11 +965,18 @@ DEFAULTS: dict[str, str] = {
     # prompt dominates (see video_presenter_render_prompt), so the prompt now
     # asks for a natural delivery with still hands and small mouth shapes, and
     # the negative names what went wrong. The voice carries the emotion.
+    # 2026-10-14 (Midnight Patch): "small natural mouth movements" left a
+    # robot mouse's tiny mouth barely moving (lip-sync misses), and with no
+    # description the model gave his lens eyes pupils that came and went.
+    # A/B on two of his lines: naming his look (video_cast_appearance_template)
+    # held his eyes and antenna steady, and "follow every syllable" moved his
+    # mouth; the negative still rules out an oversized mouth.
     'video_cast_render_prompt': (
         '{display_name} talks in the scene with a natural, lively expression, '
-        'gentle head movement, hands relaxed and still, small natural mouth '
-        'movements synchronized with the speech, consistent character design'
+        'gentle head movement, hands relaxed and still, mouth movements that '
+        'follow every syllable of the speech, consistent character design'
     ),
+    'video_cast_appearance_template': '{display_name} looks exactly as in the picture: {appearance}',
     'video_cast_negative_prompt': (
         'static, blurred, distorted face, hand gestures, waving hands, '
         'deformed hands, extra fingers, fused fingers, oversized mouth, mouth '
@@ -1014,13 +1021,28 @@ DEFAULTS: dict[str, str] = {
         'Picture {n} shows the place: draw the new picture in this same place, '
         'keeping its background, light and colours'
     ),
+    # Added when two or more characters are drawn together. The edit model
+    # carries one character's marks onto another: in the "Midnight Patch"
+    # storyboard (2026-10-14) Mara, a hologram, wore the grease mark from
+    # Cinder's cheek in every shot they shared.
+    # "Appears exactly once": The Battery Drop (2026-10-15) drew two Cinders
+    # beside Bolt in two draws running; with this line, one.
+    'video_reference_identity_rule': (
+        "Each character appears exactly once in the picture, and keeps exactly "
+        "the face, skin, markings and clothes of their own picture; nothing on "
+        "one character appears on another."
+    ),
     # Appended to every reference-drawn picture. The edit model writes real
     # letters wherever a prompt mentions a sign, screen or hologram, and they
     # come out scrambled (the cyberpunk Cinderella's neon read as nonsense);
     # its CFG of 1 makes a negative prompt inert, so this says what to draw.
+    # "Signs show only symbols" was ignored in every neon street (2026-10-14:
+    # every talking-frame draw of the "Midnight Patch" re-cut had legible
+    # signs); a soft-focus background, the look the cast portraits already
+    # have, leaves no letters to read.
     'video_reference_text_rule': (
-        'Every sign, screen, label and hologram shows only glowing shapes and '
-        'symbols, never letters or words.'
+        'The background is softly out of focus, so every sign, screen and '
+        'hologram reads as a blurred glow of colour, with no letters or words.'
     ),
     # Draws of a cast talking frame before the portrait is lip-synced instead.
     # Each draw is checked by qa.talking_frame (one person, and the speaker);
@@ -1046,13 +1068,25 @@ DEFAULTS: dict[str, str] = {
     # carries each line's expression. With it, every line drew its own frame.
     # "alone": with only the speaker's portrait as reference, the edit model
     # drew a generic human listener beside Nova (2026-10-13), which is also a
-    # second mouth for the lip-sync to pick. Head and shoulders, hands out of
-    # frame: S2V animates any hand it can see, and in Red Riding Hood
+    # second mouth for the lip-sync to pick. Head and shoulders, cropped below
+    # them: S2V animates any hand it can see, and in Red Riding Hood
     # (2026-10-13) every visible hand turned into the shot's worst artefact.
-    'story_talking_frame_template': (
-        '{style}, head-and-shoulders close-up of {name} alone in the frame, '
-        'facing the viewer and talking, hands out of frame, in {setting}'
-    ),
+    # The crop is described, never the hands: "hands out of frame" drew hands
+    # reaching up from the bottom edge, human ones even on Bolt, a robot mouse
+    # (Midnight Patch v3, 2026-10-14).
+    # A talking frame is drawn in one of story_talking_framings, rotating per
+    # speaker, so a character's lines are covered from different setups
+    # instead of one portrait over and over (2026-10-14). Each keeps the
+    # speaker alone in the frame: the talking-frame judge rejects anyone else.
+    # {place} is the location's own description: told only "in The hub...",
+    # Signal Glitch's talking frames took the style's "rain-slick streets"
+    # and drew a street (2026-10-15). A framing with full_body draws from the
+    # model sheet's full-body view, not the head-and-shoulders portrait.
+    # Every setup does since The Battery Drop (2026-10-15): Bolt's portrait
+    # shows him in his car, and his portrait-drawn close-ups came out a
+    # dark-faced mouse in a sweater.
+    'story_talking_frame_template': '{style}, {framing}, alone in the frame and talking, in {place}; {setting}',
+    'story_talking_framings': '[{"framing": "head-and-shoulders close-up of {name}, facing the viewer, the picture cropped just below the shoulders", "full_body": true}, {"framing": "medium shot of {name} from the waist up, turned three-quarters to one side", "full_body": true}, {"framing": "medium-wide shot of {name} standing in the scene from the knees up, turned slightly to one side", "full_body": true}]',
     # The presenter's OWN negative prompt for the S2V render. The shared Wan
     # negative (video_comfyui_negative_prompt) is tuned for hero i2v clips and
     # PUNISHES stillness — 静态 (static), 静止 (still), 静止不动的画面 (motionless
@@ -3163,8 +3197,10 @@ DEFAULTS: dict[str, str] = {
     # Per-line emotion (2026-10-13): each screenplay line's intensity moves its
     # speaker's Chatterbox emotion strength (persona voice_exaggeration, else
     # the shared plugin.tts_provider.chatterbox.exaggeration) by these offsets,
-    # clamped to min/max. Past about 1.2 Chatterbox garbles words.
-    'story_line_intensity_offsets': 'low=-0.2,medium=0,high=0.2',
+    # clamped to min/max. Past about 1.2 Chatterbox garbles words. Narrowed to
+    # +-0.1 (2026-10-14): Matt heard 0.9 as too emotional and 0.7 as too flat,
+    # so a line stays within 0.1 of its speaker's level.
+    'story_line_intensity_offsets': 'low=-0.1,medium=0,high=0.1',
     'story_line_exaggeration_min': '0.25',
     'story_line_exaggeration_max': '1.2',
     # Casting (story.cast_characters, poindexter#1134): the step that reads a
@@ -3177,16 +3213,25 @@ DEFAULTS: dict[str, str] = {
     'creative_draft_stale_minutes': '45',
     # Chat drafting phase 6: a cartoon's soundtrack (services/score.py). The
     # writer plans music per scene and a sound for up to max_sounds action
-    # beats; Stable Audio makes each (music clips up to max_clip_seconds,
-    # looped to fill the scene; sounds up to max_sound_seconds); ffmpeg lays
-    # them on the dialogue timeline. Sounds sit sfx_gain_db above the music so
-    # they read through the soundtrack's attenuation under the dialogue.
+    # beats; Stable Audio makes each (music clips of max_clip_seconds, the
+    # steady part crossfaded to fill the scene; sounds up to max_sound_seconds);
+    # ffmpeg lays them on the dialogue timeline. Sounds sit sfx_gain_db (LU)
+    # above the music so they read through the soundtrack's attenuation under
+    # the dialogue.
     'story_score_enabled': 'true',
     'story_score_max_sounds': '6',
     'story_score_max_clip_seconds': '47',
     'story_score_max_sound_seconds': '4',
     'story_score_fade_seconds': '1.5',
     'story_score_sfx_gain_db': '9',
+    # Levels (2026-10-14, "a weird cacophony of sound"): every piece is
+    # loudness-normalized before mixing, music to music_lufs and a sound
+    # effect sfx_gain_db above it; only the first music_keep_fraction of a
+    # generated music clip is used (the rest fades out) and crossfaded into
+    # itself to fill a scene; a limiter holds the mix's peaks at limit (linear).
+    'story_score_music_lufs': '-24',
+    'story_score_music_keep_fraction': '0.6',
+    'story_score_limit': '0.7',
     'story_score_music_template': '{prompt}, instrumental music, no vocals, clean mix',
     'story_score_sound_template': 'sound effect: {prompt}, isolated, no music, no voices',
     'story_score_dir': '~/.poindexter/video/scores',
@@ -3196,7 +3241,103 @@ DEFAULTS: dict[str, str] = {
     # untouched for keep_days are deleted when the next render writes one.
     'video_clip_cache_enabled': 'true',
     'video_clip_cache_dir': '~/.poindexter/video/clips',
+    # A cartoon clip's final frame gets the stills' cast check (strangers,
+    # doubles, everyone present): the quality judge passed Bolt's head
+    # swelling to fill the frame (The Battery Drop, 2026-10-15).
+    'video_clip_cast_check_enabled': 'true',
+    # A cartoon's score (screenplay renders): its level where nobody speaks,
+    # and whether it ducks under the lines. Blog videos keep their -18 dB
+    # bed. The Battery Drop (2026-10-15) carried its score at -18 dB: about
+    # -42 dB in the long silent stretches of a visual piece.
+    'story_score_dbfs': '-6',
+    'story_score_duck': 'true',
     'video_clip_cache_keep_days': '14',
+    # Model sheets (services/model_sheets.py, 2026-10-14): each cast
+    # character's turnaround (front, three-quarter, side) drawn once from the
+    # portrait at width x height, story_turnaround_panels views across.
+    # Stills and wide shots draw the character from ONE view cut out of it
+    # (video_reference_sheet_panel, 0 = front): the whole sheet made the
+    # model draw the character twice. Named by video_reference_sheet_name_template.
+    'story_turnarounds_enabled': 'true',
+    'story_turnaround_template': (
+        "Picture 1 is {name}. Draw a character model sheet of {name}: the same "
+        "character three times side by side on a plain light background, full "
+        "body in a neutral standing pose, facing the viewer, turned "
+        "three-quarters, and in side profile. Keep {name}'s exact design, "
+        "colours and art style from the picture: {appearance}. No labels or "
+        "writing."
+    ),
+    'story_turnaround_width': '1536',
+    'story_turnaround_height': '768',
+    'story_turnaround_panels': '3',
+    'video_reference_sheet_panel': '0',
+    'video_reference_sheet_name_template': "{name}, shown head to toe",
+    # Colour script (2026-10-14): each screenplay scene has a palette, its
+    # colours and light, planned across the story in story.outline. Every
+    # picture of the scene ends with story_palette_template; a location seen
+    # again in another palette has its plate relit from the first one
+    # A cartoon shot's scrambled sign lettering comes from its location's
+    # plate, so the garbled-text cap (video_shot_qa_garbled_text_cap) would
+    # re-roll it for nothing and then replace it with the shot before it held
+    # over: all five wides of Midnight Patch, 2026-10-14. Off: the judge's own
+    # Wides (2026-10-14, Matt: a wide can be a zoom and slow pan across the
+    # scene under the music, and the opening one a landscape that sets the
+    # scene rather than the background the characters stand in). Each scene
+    # opens on a landscape (story_landscape_template, nobody in it, always a
+    # camera move) held story_establishing_seconds (0 = off); the scene's
+    # other wides get a camera move (story_wide_motion "camera") or are
+    # animated ("animate").
+    # No stand-ins in a cartoon (Matt, 2026-10-14: "There should be no
+    # fallbacks in the videos"): a shot that renders nothing is drawn again
+    # up to story_shot_render_attempts more times and otherwise fails the
+    # render; a talking frame keeps its best draw, a shot under the bar its
+    # own best attempt. story_allow_fallbacks brings the old ladder back.
+    'story_allow_fallbacks': 'false',
+    'story_shot_render_attempts': '2',
+    'story_establishing_seconds': '3.0',
+    'story_landscape_template': (
+        "a vast establishing landscape of the world this place sits in, seen "
+        "from far away and high above, where the place itself is only a small "
+        "detail among its surroundings, with nobody in it: {place}"
+    ),
+    'story_wide_motion': 'camera',
+    # score stands for a plate-drawn shot.
+    'video_shot_qa_cap_plate_text': 'false',
+    # (story_relight_template), so the place keeps its buildings.
+    'story_palette_template': 'Colour and light: {palette}.',
+    # A palette longer than this goes back to the writer (check_outline): it
+    # is a phrase about colour and light, not the scene's story. 0 = no limit.
+    'story_palette_max_chars': '160',
+    'story_relight_template': (
+        "Picture 1 is a place. Draw exactly the same place from the same "
+        "viewpoint, with nobody in it: keep every building, object and the art "
+        "style, and change only the colours and light to {palette}."
+    ),
+    # A plate the judge (qa.empty_plate) finds a character in is cleared with
+    # this edit: drawn with the cast portraits as style references, the model
+    # drew a character into the "empty" dock on 3 of 3 draws (2026-10-14).
+    'story_plate_clear_template': (
+        "Picture 1 is a place. Remove every person, animal, robot and character "
+        "from it and fill in the place behind them, so the place is empty. Keep "
+        "everything else exactly the same: the buildings, objects, colours, light "
+        "and art style."
+    ),
+    # Pacing (2026-10-14): a talking shot gives up part of a long line so the
+    # cutaway that plays the rest is at least min_reaction_seconds, never a
+    # 0.1 s flash. The scene's empty background plate is drawn from
+    # place_plate_template ({style}, {setting}) and used as every picture's
+    # place reference, so no character's features end up in the background.
+    'story_min_reaction_seconds': '1.8',
+    'story_place_plate_template': '{style}, the empty place with nobody in it: {setting}, wide view',
+    # Transitions in a screenplay video (a cartoon) and its rough cut: between
+    # two scenes of the story, video_scene_transition ("dissolve",
+    # "fade_black", or "" for a hard cut) over scene_transition_seconds;
+    # between two shots of one scene a quick dissolve over
+    # shot_transition_seconds (0 = a hard cut). Centred on the cut, so the
+    # length and the lip-sync are unchanged. Other videos keep hard cuts.
+    'video_scene_transition': 'dissolve',
+    'video_scene_transition_seconds': '0.6',
+    'video_shot_transition_seconds': '0.2',
     # Chat drafting phase 7: a finished cartoon's YouTube package
     # (services/video_package.py). The writer drafts the title (fits whole in
     # title_max_chars, never cut), the description, up to max_tags tags, the
@@ -3286,7 +3427,9 @@ DEFAULTS: dict[str, str] = {
     # 2026-10-13 audition ("the over the top emotion goes better there"), and
     # Kai's chosen voice runs at 0.9. Per-line intensity moves these by
     # story_line_intensity_offsets, clamped to story_line_exaggeration_max.
-    'story_cast_energy_exaggeration': 'low=0.65,medium=0.85,high=1.0',
+    # Re-centred on 0.8 (2026-10-14): Matt on Bolt at 1.0, "0.9 is too high,
+    # 0.7 too low, maybe 0.8 is the right setting for these cartoon voices".
+    'story_cast_energy_exaggeration': 'low=0.7,medium=0.8,high=0.85',
     # A new character's portrait: every frame of the piece is drawn from it.
     # {style} is the cast's art style, {appearance} the character's looks.
     'story_portrait_template': (
@@ -3301,20 +3444,73 @@ DEFAULTS: dict[str, str] = {
     # persona slug; empty = the house voice (podcast_tts_voice).
     'story_default_narrator_persona': '',
     # Silence between two lines in a scene, at a scene change, and for an
-    # action beat (so the shot showing the action has screen time).
+    # action beat (so the shot showing the action has screen time). 1.5 s
+    # left Midnight Patch's transformation a flash (2026-10-14); 3.0 gives an
+    # Story editor (services/screenplay.edit_screenplay, 2026-10-14): after
+    # the draft, an editor (story.edit_notes; story_editor_model, empty = the
+    # writer's) gives up to story_edit_max_notes notes on a craft checklist and
+    # the writer revises, up to story_edit_rounds rounds (0 = off). A "story"
+    # needs at least story_min_story_seconds (0 = no floor); a shorter one
+    # asked for explicitly is refused with the 'sketch' format suggested.
+    # Rounds stop as soon as the reader follows it and the editor calls it
+    # ready; 2 left "The Boy Who Cried Wolf" with five confusions open.
+    'story_edit_rounds': '4',
+    'story_edit_max_notes': '6',
+    'story_editor_model': '',
+    # The cold read (screenplay.cold_read): a reader given only the lines and
+    # actions tells the story back; what it could not follow becomes the
+    # editor's first notes. Empty = the editor's model.
+    'story_cold_read_model': '',
+    # The continuity check (screenplay.continuity): beats that contradict
+    # what came before; each is a note the editor must address. Empty = the
+    # editor's model.
+    'story_continuity_model': '',
+    # The dialogue pass (screenplay.dialogue_pass): after the editor, the
+    # lines are rewritten for plain speech, voice and jokes; actions, order
+    # and speakers stay. A rewrite growing the words past max_growth x is
+    # refused. Empty model = the editor's.
+    # Who the cartoons are for (Matt, 2026-10-14: all ages): read by the
+    # outline, scene, editor and revision prompts.
+    'story_audience': (
+        "all ages: the peril is real, but no main character dies or is badly hurt, "
+        "and the ending lands its lesson without being grim"
+    ),
+    # The visual format (Matt, 2026-10-15: a visual story, Samurai Jack as
+    # the bar): at most this many spoken lines per minute, each about this
+    # many words (the word budget), and at most this many characters in an
+    # action.
+    'story_visual_max_lines_per_minute': '4',
+    'story_visual_words_per_line': '9',
+    'story_max_characters_per_shot': '2',
+    'story_dialogue_pass_enabled': 'true',
+    'story_dialogue_model': '',
+    'story_dialogue_max_growth': '1.25',
+    # Tales a screenplay may adapt (screenplay_source; Matt, 2026-10-14:
+    # borrow a storyline that already makes sense). Public-domain traditional
+    # tales only: the list is what makes a retelling free to make.
+    'story_source_tales': '["The Tortoise and the Hare", "The Boy Who Cried Wolf", "The Fox and the Grapes", "The Ant and the Grasshopper", "The Lion and the Mouse", "The Town Mouse and the Country Mouse", "The Crow and the Pitcher", "The North Wind and the Sun", "The Goose That Laid the Golden Eggs", "The Dog and Its Reflection", "Hansel and Gretel", "The Elves and the Shoemaker", "Rumpelstiltskin", "The Frog Prince", "The Bremen Town Musicians", "The Golden Goose", "Little Red Riding Hood", "Cinderella", "Puss in Boots", "The Ugly Duckling", "The Emperor\'s New Clothes", "The Steadfast Tin Soldier", "The Princess and the Pea", "The Nightingale", "Jack and the Beanstalk", "The Three Little Pigs", "Goldilocks and the Three Bears", "The Gingerbread Man", "Stone Soup", "The Pied Piper of Hamelin", "The Little Red Hen"]',
+    'story_min_story_seconds': '120',
+    # animated action shot time to play.
     'story_dialogue_gap_seconds': '0.35',
     'story_scene_gap_seconds': '0.8',
-    'story_action_beat_seconds': '1.5',
+    'story_action_beat_seconds': '3.0',
     # Screenplay director (poindexter#1138, services/screenplay_director.py).
     # Longest non-talking shot; shortest shot (slivers merge into a neighbour);
-    # shortest still worth animating; talking-shot cap (-1 = every line by a
-    # character with a portrait is lip-synced, ~4 min of GPU each). Visuals
-    # model empty = the local writer resolver.
+    # shortest non-talking shot that animates (0 = all of them) and how many
+    # animate (-1 = all; a cartoon is animated throughout, 2026-10-14);
+    # talking-shot cap (-1 = every line by a character with a portrait is
+    # lip-synced, ~4 min of GPU each). Visuals model empty = the local writer
+    # resolver.
     'story_max_shot_seconds': '6.0',
     'story_min_shot_seconds': '0.8',
-    'story_min_animated_shot_seconds': '2.5',
+    'story_min_animated_shot_seconds': '0',
+    'story_max_animated_shots': '-1',
     'story_max_talking_shots': '-1',
     'story_visuals_model': '',
+    # Production design: at most this many props (the objects a story turns
+    # on) get one fixed look, carried on every picture that shows them.
+    # 0 turns it off.
+    'story_max_props': '4',
     # Style suffix appended to every image-gen prompt — niche brand voice.
     # Examples: "cyberpunk, neon accents" (tech), "natural light, botanical" (gardening)
     'image_base_style_prompt': '',
@@ -6725,6 +6921,7 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'video_reclaim_reclear_max': {'owner': 'video', 'value_type': 'integer'},
     'video_presenter_render_prompt': {'owner': 'video', 'value_type': 'string'},
     'video_cast_render_prompt': {'owner': 'video', 'value_type': 'string'},
+    'video_cast_appearance_template': {'owner': 'video', 'value_type': 'string'},
     'video_cast_negative_prompt': {'owner': 'video', 'value_type': 'string'},
     'video_reference_frames_enabled': {'owner': 'reference_frames', 'value_type': 'boolean'},
     'video_reference_model': {'owner': 'reference_frames', 'value_type': 'string'},
@@ -6743,7 +6940,23 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'video_reference_style_only_template': {'owner': 'reference_frames', 'value_type': 'string'},
     'video_reference_place_template': {'owner': 'reference_frames', 'value_type': 'string'},
     'video_reference_text_rule': {'owner': 'reference_frames', 'value_type': 'string'},
+    'video_reference_identity_rule': {'owner': 'reference_frames', 'value_type': 'string'},
     'story_talking_frame_template': {'owner': 'screenplay_director', 'value_type': 'string'},
+    'story_edit_rounds': {'owner': 'screenplay', 'value_type': 'integer'},
+    'story_edit_max_notes': {'owner': 'screenplay', 'value_type': 'integer'},
+    'story_editor_model': {'owner': 'screenplay', 'value_type': 'string'},
+    'story_cold_read_model': {'owner': 'screenplay', 'value_type': 'string'},
+    'story_continuity_model': {'owner': 'screenplay', 'value_type': 'string'},
+    'story_audience': {'owner': 'screenplay', 'value_type': 'string'},
+    'story_visual_max_lines_per_minute': {'owner': 'screenplay', 'value_type': 'float'},
+    'story_visual_words_per_line': {'owner': 'screenplay', 'value_type': 'float'},
+    'story_max_characters_per_shot': {'owner': 'screenplay', 'value_type': 'integer'},
+    'story_dialogue_pass_enabled': {'owner': 'screenplay', 'value_type': 'boolean'},
+    'story_dialogue_model': {'owner': 'screenplay', 'value_type': 'string'},
+    'story_dialogue_max_growth': {'owner': 'screenplay', 'value_type': 'float'},
+    'story_source_tales': {'owner': 'screenplay', 'value_type': 'json'},
+    'story_min_story_seconds': {'owner': 'screenplay', 'value_type': 'float'},
+    'story_talking_framings': {'owner': 'screenplay_director', 'value_type': 'json'},
     'story_min_insert_seconds': {'owner': 'screenplay_director', 'value_type': 'float'},
     'story_scene_master_template': {'owner': 'screenplay_director', 'value_type': 'string'},
     'story_line_intensity_offsets': {'owner': 'screenplay', 'value_type': 'string'},
@@ -6757,12 +6970,40 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'story_score_max_sound_seconds': {'owner': 'score', 'value_type': 'float'},
     'story_score_fade_seconds': {'owner': 'score', 'value_type': 'float'},
     'story_score_sfx_gain_db': {'owner': 'score', 'value_type': 'float'},
+    'story_score_music_lufs': {'owner': 'score', 'value_type': 'float'},
+    'story_score_music_keep_fraction': {'owner': 'score', 'value_type': 'float'},
+    'story_score_limit': {'owner': 'score', 'value_type': 'float'},
     'story_score_music_template': {'owner': 'score', 'value_type': 'string'},
     'story_score_sound_template': {'owner': 'score', 'value_type': 'string'},
     'story_score_dir': {'owner': 'score', 'value_type': 'string'},
     'video_clip_cache_enabled': {'owner': 'clip_cache', 'value_type': 'boolean'},
     'video_clip_cache_dir': {'owner': 'clip_cache', 'value_type': 'string'},
+    'video_clip_cast_check_enabled': {'owner': 'shot_list_renderer', 'value_type': 'boolean'},
+    'story_score_dbfs': {'owner': 'shot_list_renderer', 'value_type': 'float'},
+    'story_score_duck': {'owner': 'shot_list_renderer', 'value_type': 'boolean'},
     'video_clip_cache_keep_days': {'owner': 'clip_cache', 'value_type': 'float'},
+    'story_turnarounds_enabled': {'owner': 'model_sheets', 'value_type': 'boolean'},
+    'story_turnaround_template': {'owner': 'model_sheets', 'value_type': 'string'},
+    'story_turnaround_width': {'owner': 'model_sheets', 'value_type': 'integer'},
+    'story_turnaround_height': {'owner': 'model_sheets', 'value_type': 'integer'},
+    'story_turnaround_panels': {'owner': 'model_sheets', 'value_type': 'integer'},
+    'video_reference_sheet_panel': {'owner': 'reference_frames', 'value_type': 'integer'},
+    'video_reference_sheet_name_template': {'owner': 'reference_frames', 'value_type': 'string'},
+    'story_allow_fallbacks': {'owner': 'shot_list_renderer', 'value_type': 'boolean'},
+    'story_shot_render_attempts': {'owner': 'shot_list_renderer', 'value_type': 'integer'},
+    'story_establishing_seconds': {'owner': 'screenplay_director', 'value_type': 'float'},
+    'story_landscape_template': {'owner': 'screenplay_director', 'value_type': 'string'},
+    'story_wide_motion': {'owner': 'screenplay_director', 'value_type': 'string'},
+    'video_shot_qa_cap_plate_text': {'owner': 'shot_vision_qa', 'value_type': 'boolean'},
+    'story_palette_template': {'owner': 'screenplay_director', 'value_type': 'string'},
+    'story_palette_max_chars': {'owner': 'screenplay', 'value_type': 'integer'},
+    'story_relight_template': {'owner': 'shot_list_renderer', 'value_type': 'string'},
+    'story_plate_clear_template': {'owner': 'shot_list_renderer', 'value_type': 'string'},
+    'story_min_reaction_seconds': {'owner': 'screenplay_director', 'value_type': 'float'},
+    'story_place_plate_template': {'owner': 'screenplay_director', 'value_type': 'string'},
+    'video_scene_transition': {'owner': 'shot_list_renderer', 'value_type': 'string'},
+    'video_scene_transition_seconds': {'owner': 'shot_list_renderer', 'value_type': 'float'},
+    'video_shot_transition_seconds': {'owner': 'shot_list_renderer', 'value_type': 'float'},
     'video_package_title_max_chars': {'owner': 'video_package', 'value_type': 'integer'},
     'video_package_description_max_chars': {'owner': 'video_package', 'value_type': 'integer'},
     'video_package_max_tags': {'owner': 'video_package', 'value_type': 'integer'},
@@ -7610,8 +7851,10 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'story_max_shot_seconds': {'owner': 'screenplay_director', 'value_type': 'float'},
     'story_min_shot_seconds': {'owner': 'screenplay_director', 'value_type': 'float'},
     'story_min_animated_shot_seconds': {'owner': 'screenplay_director', 'value_type': 'float'},
+    'story_max_animated_shots': {'owner': 'screenplay_director', 'value_type': 'integer'},
     'story_max_talking_shots': {'owner': 'screenplay_director', 'value_type': 'integer'},
     'story_visuals_model': {'owner': 'screenplay_director'},
+    'story_max_props': {'owner': 'screenplay_director', 'value_type': 'integer'},
     'persona.presenter.personality': {'owner': 'media_policy', 'value_type': 'string'},
     'image_fanout_enabled': {'value_type': 'boolean'},
     'image_fanout_candidates': {'value_type': 'string'},

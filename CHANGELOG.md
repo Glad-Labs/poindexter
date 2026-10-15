@@ -2,6 +2,69 @@
 
 ## Unreleased
 
+## [0.156.0](https://github.com/Glad-Labs/poindexter/compare/v0.155.0...v0.156.0) (2026-10-14)
+
+
+### Features
+
+* **architect:** plans change creative settings for themselves, or one step ([#4407](https://github.com/Glad-Labs/poindexter/issues/4407))
+* **casting:** a new look gets new characters, not restyled old ones ([#4408](https://github.com/Glad-Labs/poindexter/issues/4408))
+* **chat:** a storyboard cuts a scored rough cut with director's notes before anything animates ([#4417](https://github.com/Glad-Labs/poindexter/issues/4417))
+* **chat:** director's notes on every cartoon render, with redo notes the chat applies ([#4416](https://github.com/Glad-Labs/poindexter/issues/4416))
+* **chat:** draft and revise a cast or a script in the console chat ([#4409](https://github.com/Glad-Labs/poindexter/issues/4409))
+* **chat:** redo only the shots a note is about in a finished render ([#4412](https://github.com/Glad-Labs/poindexter/issues/4412))
+* **chat:** render a script or storyboard draft from the chat ([#4411](https://github.com/Glad-Labs/poindexter/issues/4411))
+* **chat:** story notes rewrite the script and redo only the lines and scenes they change ([#4418](https://github.com/Glad-Labs/poindexter/issues/4418))
+* **chat:** storyboard a script draft before anything animates ([#4410](https://github.com/Glad-Labs/poindexter/issues/4410))
+* **chat:** write a cartoon's YouTube package in the chat and publish it from the card ([#4415](https://github.com/Glad-Labs/poindexter/issues/4415))
+* **cli:** poindexter taps create / delete, so adding a topic source needs no SQL ([#4435](https://github.com/Glad-Labs/poindexter/issues/4435))
+* **console:** a Watch button on Gate-2 media rows ([#4396](https://github.com/Glad-Labs/poindexter/issues/4396))
+* **media:** a casting step designs, draws and voices a story's own characters ([#4402](https://github.com/Glad-Labs/poindexter/issues/4402))
+* **media:** a persona can set its own Chatterbox emotion strength ([#4399](https://github.com/Glad-Labs/poindexter/issues/4399))
+* **media:** check each cartoon talking clip for slop and redo failing takes ([#4413](https://github.com/Glad-Labs/poindexter/issues/4413))
+* **media:** reused characters are redrawn in the piece's style, for that piece ([#4406](https://github.com/Glad-Labs/poindexter/issues/4406))
+* **media:** score cartoons with music per scene and sound effects on actions ([#4414](https://github.com/Glad-Labs/poindexter/issues/4414))
+* **media:** screenplays follow a story spine, and each line carries its emotion ([#4401](https://github.com/Glad-Labs/poindexter/issues/4401))
+* **media:** Shorts get their own checked title, description and vertical thumbnail ([#4400](https://github.com/Glad-Labs/poindexter/issues/4400))
+* **media:** upload approved standalone videos to YouTube (creative studio phase 6b) ([#4390](https://github.com/Glad-Labs/poindexter/issues/4390))
+
+
+### Bug Fixes
+
+* **api:** error responses keep the raiser's headers and the request's own id ([#4426](https://github.com/Glad-Labs/poindexter/issues/4426))
+* **approve:** stop writing an approval block into result that never survives ([#4424](https://github.com/Glad-Labs/poindexter/issues/4424))
+* **architect:** a media-only plan finishes completed, not awaiting approval ([#4397](https://github.com/Glad-Labs/poindexter/issues/4397))
+* **architect:** an intent that asks for exactly these atoms gets exactly them ([#4437](https://github.com/Glad-Labs/poindexter/issues/4437))
+* **brain:** back off PR-staleness reminders for a PR that stays open ([#4423](https://github.com/Glad-Labs/poindexter/issues/4423)), closes [#4265](https://github.com/Glad-Labs/poindexter/issues/4265)
+* **brain:** migration-drift auto-recover waits for media renders, not just content tasks ([#4428](https://github.com/Glad-Labs/poindexter/issues/4428))
+* **brain:** postiz_queue_watch stops restarting a backend that crashes at boot ([#4429](https://github.com/Glad-Labs/poindexter/issues/4429))
+* **brain:** the scheduled-CI watch picks the newest run itself, so its verdict stops flapping ([#4421](https://github.com/Glad-Labs/poindexter/issues/4421)), closes [#4325](https://github.com/Glad-Labs/poindexter/issues/4325)
+* **compose:** consumer media mounts use the home, not the checkout, on Linux and macOS ([#4434](https://github.com/Glad-Labs/poindexter/issues/4434))
+* **deploy:** rename containers a dying compose recreate left under &lt;id&gt;_&lt;name&gt; ([#4422](https://github.com/Glad-Labs/poindexter/issues/4422))
+* **image-gen:** count its own VRAM with NVML so the scheduler trusts its declines ([#4392](https://github.com/Glad-Labs/poindexter/issues/4392))
+* **media:** a cartoon never cuts to stock footage, and a voice-only narrator stays off screen ([#4420](https://github.com/Glad-Labs/poindexter/issues/4420))
+* **media:** cartoon pictures keep their scene's background and no scrambled writing ([#4419](https://github.com/Glad-Labs/poindexter/issues/4419))
+* **media:** cartoon stills cover the scene instead of illustrating the line ([#4398](https://github.com/Glad-Labs/poindexter/issues/4398))
+* **media:** check a cast talking frame before lip-syncing it ([#4394](https://github.com/Glad-Labs/poindexter/issues/4394))
+* **media:** no gate that guards nothing; a named look or the house style ([#4403](https://github.com/Glad-Labs/poindexter/issues/4403))
+* **media:** the frame judges count robots and creatures, and a sign is not worth the portrait ([#4444](https://github.com/Glad-Labs/poindexter/issues/4444))
+* **migrations:** narrow plan_convergence's column name, clearing its two mypy errors ([#4430](https://github.com/Glad-Labs/poindexter/issues/4430))
+* **publish:** don't announce a site no search engine can reach, or ping IndexNow without a key ([#4427](https://github.com/Glad-Labs/poindexter/issues/4427))
+* **publish:** the hero's alt text reaches the post, and a swapped hero sheds the old one's description ([#4425](https://github.com/Glad-Labs/poindexter/issues/4425))
+* **tts:** spell OSS out so "gpt oss" is not read as a word ([#4395](https://github.com/Glad-Labs/poindexter/issues/4395))
+
+
+### Performance
+
+* **video:** optional 4-step lightning LoRA for S2V talking heads ([#4393](https://github.com/Glad-Labs/poindexter/issues/4393))
+
+
+### Code Refactoring
+
+* **cloudinary:** one configure_cloudinary for image and video uploads ([#4439](https://github.com/Glad-Labs/poindexter/issues/4439))
+* **content:** drop the dead TopicDecisionGateStage, keep its artifact builder ([#4440](https://github.com/Glad-Labs/poindexter/issues/4440))
+* **llm:** firefighter and chat agent use the shared fence strip ([#4438](https://github.com/Glad-Labs/poindexter/issues/4438))
+
 ## [0.155.0](https://github.com/Glad-Labs/poindexter/compare/v0.154.2...v0.155.0) (2026-10-13)
 
 

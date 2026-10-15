@@ -315,9 +315,10 @@ async def score_shot_frame(
         source=shot.source,
     )
 
+    cap_text = not _text_from_plate(shot, site_config)
     opening = await _score_views(
         image_path, prompt=prompt, model=model, pool=pool, shot_idx=shot.idx,
-        site_config=site_config,
+        site_config=site_config, cap_text=cap_text,
     )
     opening.frame, opening.opening_score = "opening", opening.score
     if opening.score is None or not _judges_final_frame(frame_path, shot, site_config):
@@ -326,7 +327,7 @@ async def score_shot_frame(
         return opening
     final = await _score_final_frame(
         frame_path, opening_image=image_path, prompt=prompt, model=model,
-        pool=pool, shot_idx=shot.idx, site_config=site_config,
+        pool=pool, shot_idx=shot.idx, site_config=site_config, cap_text=cap_text,
     )
     # Worst frame wins, as with the two views of one frame: the viewer sees
     # both, and the final one for longest.
@@ -334,6 +335,22 @@ async def score_shot_frame(
         return opening
     final.opening_score = opening.score
     return final
+
+
+def _text_from_plate(shot: Shot, site_config: Any) -> bool:
+    """True when the shot's scrambled lettering comes from its place, not its draw.
+
+    A cartoon shot is drawn on its location's background plate
+    (``location_id``, else ``scene_id`` on older lists), so lettering on the
+    plate's signs is in every shot of the place, and a re-roll draws it again.
+    Capping such a shot under the threshold spent 5 re-rolls on Midnight Patch
+    that all scored the same 45, then replaced all five wide shots with the
+    close-up before them held over (2026-10-14). The judge's own score
+    stands for these shots unless ``video_shot_qa_cap_plate_text`` is on.
+    """
+    if not (getattr(shot, "location_id", None) or getattr(shot, "scene_id", None)):
+        return False
+    return not _sc_bool(site_config, "video_shot_qa_cap_plate_text", False)
 
 
 def _judges_final_frame(frame_path: str, shot: Shot, site_config: Any) -> bool:
@@ -353,14 +370,17 @@ async def _score_views(
     pool: Any,
     shot_idx: int,
     site_config: Any,
+    cap_text: bool = True,
 ) -> ShotQAResult:
-    """Judge one frame twice, whole and as a 2x centre crop; worst view wins."""
-    full = _cap_garbled_text(
-        await _score_image(
-            image_path, prompt=prompt, model=model, pool=pool, shot_idx=shot_idx,
-        ),
-        site_config,
+    """Judge one frame twice, whole and as a 2x centre crop; worst view wins.
+
+    ``cap_text=False`` keeps the judge's own score for a frame it labels as
+    having garbled text (see ``_text_from_plate``)."""
+    full = await _score_image(
+        image_path, prompt=prompt, model=model, pool=pool, shot_idx=shot_idx,
     )
+    if cap_text:
+        full = _cap_garbled_text(full, site_config)
     if not _sc_bool(site_config, "video_shot_qa_crop_enabled", True):
         return full
     if full.score is None:
@@ -417,6 +437,7 @@ async def _score_final_frame(
     pool: Any,
     shot_idx: int,
     site_config: Any,
+    cap_text: bool = True,
 ) -> ShotQAResult:
     """Judge the clip's last frame: detail collapse first (no model call), then
     the same two views as the opening frame."""
@@ -448,7 +469,7 @@ async def _score_final_frame(
         )
     result = await _score_views(
         last, prompt=prompt, model=model, pool=pool, shot_idx=shot_idx,
-        site_config=site_config,
+        site_config=site_config, cap_text=cap_text,
     )
     if result.score is not None:
         result.reason = f"final frame: {result.reason}"[:200]
@@ -821,12 +842,19 @@ class TalkingFrameVerdict:
     ok: bool | None
     people: int | None = None
     reason: str = ""
-    # Rejected for scrambled writing alone (the right character, alone): a
-    # caller can still prefer this frame to a worse fallback.
-    writing_only: bool = False
 
 
 def _parse_talking_frame(text: str) -> TalkingFrameVerdict:
+    """Pass when the picture is the speaker with no other character in it.
+
+    The judge counts OTHER characters besides the speaker. It used to count
+    "people", and the vision model counted Bolt, a robot mouse, as 0 people
+    however the question was worded (2026-10-14), so every Bolt frame failed
+    the exactly-one rule. A reply in the older shape (``people``) is still
+    read. Scrambled writing is reported in the reason but does not fail the
+    frame: the edit model draws signs into every neon street, and three
+    redraws never removed one.
+    """
     m = re.search(r"\{.*\}", text, re.DOTALL)
     if not m:
         return TalkingFrameVerdict(ok=None, reason="unparseable vision response")
@@ -834,28 +862,38 @@ def _parse_talking_frame(text: str) -> TalkingFrameVerdict:
         parsed = json.loads(m.group(0))
     except json.JSONDecodeError:
         return TalkingFrameVerdict(ok=None, reason="unparseable vision response")
-    people = parsed.get("people")
-    if not isinstance(people, int) or isinstance(people, bool):
-        return TalkingFrameVerdict(ok=None, reason="vision response missing a people count")
+    others, people = parsed.get("others"), parsed.get("people")
+    if isinstance(others, int) and not isinstance(others, bool):
+        people = others + 1
+    elif not isinstance(people, int) or isinstance(people, bool):
+        return TalkingFrameVerdict(ok=None, reason="vision response missing a character count")
     is_character = parsed.get("is_character")
     reason = _writing_reason(parsed, str(parsed.get("reason", "") or "")[:200])
-    # Scrambled writing fails the frame; a judge that leaves the question out
-    # is not read as a failure.
-    right = people == 1 and is_character is True
-    ok = right and parsed.get("writing_ok") is not False
-    return TalkingFrameVerdict(ok=ok, people=people, reason=reason, writing_only=right and not ok)
+    if parsed.get("hands_ok") is False and "hand" not in reason.lower():
+        reason = f"stray hands; {reason}"[:200]
+    # A hand reaching in from the edge is animated by the lip-sync for the
+    # whole line (Midnight Patch v3: human hands under Bolt, a robot mouse).
+    ok = people == 1 and is_character is True and parsed.get("hands_ok") is not False
+    return TalkingFrameVerdict(ok=ok, people=people, reason=reason)
 
 
 def _writing_reason(parsed: dict[str, Any], reason: str) -> str:
-    """Name scrambled writing in the reason, so the log says why a frame was redrawn."""
+    """Name scrambled writing in the reason, so the log shows it."""
     if parsed.get("writing_ok") is False and "writing" not in reason.lower():
         return f"scrambled writing; {reason}"[:200]
     return reason
 
 
 def _parse_cast_frame(text: str, cast_size: int) -> TalkingFrameVerdict:
-    """Pass only with no strangers, no more people than the cast, and every
-    required character present. A missing count is no verdict."""
+    """Pass only with no strangers, no more people than the cast, no cast
+    member drawn twice, and every required character present. A missing
+    count is no verdict.
+
+    ``doubles``: "The Battery Drop" (2026-10-15) drew two Cinders beside Bolt
+    twice in a row. A second Cinder is no stranger, and the judge counted
+    two people for two characters (Bolt, a robot mouse, went uncounted), so
+    the copy passed. A reply without the field is read as before.
+    """
     m = re.search(r"\{.*\}", text, re.DOTALL)
     if not m:
         return TalkingFrameVerdict(ok=None, reason="unparseable vision response")
@@ -867,11 +905,13 @@ def _parse_cast_frame(text: str, cast_size: int) -> TalkingFrameVerdict:
     for value in (people, strangers):
         if not isinstance(value, int) or isinstance(value, bool):
             return TalkingFrameVerdict(ok=None, reason="vision response missing a count")
+    # Scrambled writing is reported, not a reason to redraw (see _parse_talking_frame).
     reason = _writing_reason(parsed, str(parsed.get("reason", "") or "")[:200])
-    ok = (
-        strangers == 0 and people <= cast_size and parsed.get("all_present") is True
-        and parsed.get("writing_ok") is not False
-    )
+    doubles = parsed.get("doubles")
+    doubled = isinstance(doubles, int) and not isinstance(doubles, bool) and doubles > 0
+    if doubled and "cop" not in reason.lower():
+        reason = f"a character drawn twice; {reason}"[:200]
+    ok = strangers == 0 and people <= cast_size and parsed.get("all_present") is True and not doubled
     return TalkingFrameVerdict(ok=ok, people=people, reason=reason)
 
 
@@ -915,6 +955,46 @@ async def check_cast_frame(
     if text is None:
         return TalkingFrameVerdict(ok=None, reason=why)
     return _parse_cast_frame(text, len(everyone))
+
+
+def _parse_empty_plate(text: str) -> TalkingFrameVerdict:
+    """Pass when the judge counts no characters. A missing count is no verdict."""
+    m = re.search(r"\{.*\}", text, re.DOTALL)
+    if not m:
+        return TalkingFrameVerdict(ok=None, reason="unparseable vision response")
+    try:
+        parsed = json.loads(m.group(0))
+    except json.JSONDecodeError:
+        return TalkingFrameVerdict(ok=None, reason="unparseable vision response")
+    count = parsed.get("characters")
+    if not isinstance(count, int) or isinstance(count, bool):
+        return TalkingFrameVerdict(ok=None, reason="vision response missing a count")
+    return TalkingFrameVerdict(ok=count == 0, people=count, reason=str(parsed.get("reason", "") or "")[:200])
+
+
+async def check_empty_plate(*, frame_path: str, site_config: Any, pool: Any) -> TalkingFrameVerdict:
+    """Is this background plate empty, with no character in it?
+
+    A plate is drawn with the cast's portraits as style references, and the
+    edit model drew a character into it although the prompt said nobody was
+    there (Cinder kneeling on the "empty" dock, 2026-10-14). Every picture of
+    the location is then drawn in that plate, so she would be in all of them.
+    Same fail-soft contract: ``ok=None`` when nothing can answer.
+    """
+    if site_config is None or pool is None:
+        return TalkingFrameVerdict(ok=None, reason="no site_config or pool")
+    model = (site_config.get("qa_vision_model", "") or "").strip()
+    if not model:
+        return TalkingFrameVerdict(ok=None, reason="no vision model configured")
+
+    from poindexter.services.prompt_manager import get_prompt_manager
+
+    text, why = await _vision_text(
+        frame_path, prompt=get_prompt_manager().get_prompt("qa.empty_plate"), model=model, pool=pool, shot_idx=-1,
+    )
+    if text is None:
+        return TalkingFrameVerdict(ok=None, reason=why)
+    return _parse_empty_plate(text)
 
 
 async def check_talking_frame(

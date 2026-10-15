@@ -26,6 +26,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import tempfile
 from pathlib import Path
 from typing import Any
@@ -119,6 +120,10 @@ async def _draw(
             )
         if frame.exists():
             return str(frame)
+        if slr._no_fallbacks(ctx, site_config):
+            # No frame could be drawn at all: the shot stays undrawn for the
+            # render to draw, rather than a bare portrait standing in.
+            return None
         # No frame passed its check: the render lip-syncs the portrait.
         url = portraits.get(persona.slug) or persona.portrait_url
         got = await slr._fetch_presenter_portrait(url, work / f"portrait_{shot.idx:02d}.png", None) if url else None
@@ -147,26 +152,81 @@ async def _seed_places(ctx: Any, shot_list: Any, indices: set[int], existing: di
 
     for shot in shot_list.shots:
         url = existing.get(shot.idx)
-        if not (shot.establishing and shot.scene_id and url) or shot.idx in indices:
+        # A scene with an empty plate draws it afresh: seeding the establishing
+        # picture would put its characters back into the place reference.
+        if not (shot.establishing and shot.scene_id and url) or shot.idx in indices or shot.place_prompt:
             continue
+        from poindexter.services.video_renderers.shot_list_renderer import _plate_key
+
+        key = _plate_key(shot)
         try:
             raw = await _download(url, str(work / f"place_src_{shot.idx:02d}"))
             local = str(work / f"place_{shot.idx:02d}.png")
             with Image.open(raw) as img:
                 img.convert("RGB").save(local)
-            ctx.places[str(shot.scene_id)] = local
+            ctx.places[key] = local
         except Exception as exc:  # noqa: BLE001 — without it the scene's place is drawn afresh
             logger.warning("[storyboard] could not fetch the place picture of shot %d: %s", shot.idx, exc)
+
+
+async def _seed_plates(ctx: Any, plates: dict[str, str], work: Path) -> None:
+    """The background plates the storyboard already drew, as the places to draw in."""
+    from PIL import Image
+
+    from poindexter.services.creative_drafts import _download
+
+    for key, url in plates.items():
+        if not url or key in ctx.places:
+            continue
+        try:
+            raw = await _download(url, str(work / f"plate_src_{len(ctx.places):02d}"))
+            local = str(work / f"plate_{len(ctx.places):02d}.png")
+            with Image.open(raw) as img:
+                img.convert("RGB").save(local)
+            ctx.places[key] = local
+        except Exception as exc:  # noqa: BLE001 — without it the plate is drawn afresh
+            logger.warning("[storyboard] could not fetch the plate for %s: %s", key, exc)
+
+
+def colour_script(listing: dict[str, Any], plates: dict[str, str]) -> list[dict[str, Any]]:
+    """The colour script: each scene's palette and its background plate, in story order.
+
+    A studio paints a strip of small keys, one per scene, to see the colour
+    move with the story before anything is animated. Ours is the plates the
+    storyboard drew: each scene's location in its palette. A scene with no
+    palette (an older script) is left out; an empty list means none.
+    """
+    from poindexter.schemas.video_shot_list import VideoShotList
+    from poindexter.services.video_renderers.shot_list_renderer import _place_key, _plate_key
+
+    strip: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for shot in VideoShotList.model_validate(listing).shots:
+        scene = str(shot.scene_id or "")
+        # A scene's opening landscape is drawn on its own, outside the
+        # location's plate (no location_id), so its key is the next shot.
+        if not scene or scene in seen or not shot.palette or not shot.location_id:
+            continue
+        seen.add(scene)
+        strip.append({
+            "scene_id": scene, "location": shot.location_id or "", "palette": shot.palette,
+            "plate_url": plates.get(_plate_key(shot)) or plates.get(_place_key(shot)) or None,
+        })
+    return strip
 
 
 async def _draw_shots(
     listing: dict[str, Any], indices: set[int] | None, *, work: Path, site_config: Any, pool: Any,
     upload_prefix: str, version_tag: str, existing: dict[int, str | None] | None = None,
+    plates: dict[str, str] | None = None,
 ) -> dict[int, str | None]:
     """Draw ``indices`` (all when None) of a shot list; returns idx -> uploaded URL.
 
     ``existing`` is the picture URL of each shot not being redrawn: a scene's
     establishing picture among them stays the scene's place reference.
+    ``plates`` maps a location to its background plate's URL: plates drawn
+    before are reused, and every plate this pass draws is uploaded and added
+    to it, so a revision or a re-storyboard keeps each location's background.
     """
     from poindexter.schemas.video_shot_list import VideoShotList
     from poindexter.services.video_renderers import shot_list_renderer as slr
@@ -175,8 +235,14 @@ async def _draw_shots(
     ctx = slr.reference_context_for(shot_list)
     if ctx is not None:
         ctx.pool = pool
+        from poindexter.services.model_sheets import ensure_turnarounds
+
+        await ensure_turnarounds(list(ctx.cast), site_config=site_config, pool=pool)
+        if plates:
+            await _seed_plates(ctx, plates, work)
         if indices is not None and existing:
             await _seed_places(ctx, shot_list, indices, existing, work)
+    seeded = set(ctx.places) if ctx is not None else set()
     portraits = dict(listing.get("cast_portraits") or {})
     urls: dict[int, str | None] = {}
     for shot in shot_list.shots:
@@ -186,6 +252,12 @@ async def _draw_shots(
         urls[shot.idx] = await _upload(
             local, f"{upload_prefix}/shot_{shot.idx:02d}{version_tag}.png", "image/png", site_config,
         ) if local else None
+    if ctx is not None and plates is not None:
+        for key, local in ctx.places.items():
+            if key in seeded or not os.path.exists(local):
+                continue
+            safe = re.sub(r"[^A-Za-z0-9_-]", "_", key)
+            plates[key] = await _upload(local, f"{upload_prefix}/plate_{safe}{version_tag}.png", "image/png", site_config)
     try:
         from poindexter.services.gpu_scheduler import gpu
 
@@ -251,9 +323,10 @@ async def build_storyboard(
     # The full-quality track too: rendering from this storyboard (phase 3)
     # uses it as the video's sound, so the shots stay timed to it.
     master_url = await _upload(voiced["audio_path"], f"{upload_prefix}/dialogue.wav", "audio/wav", site_config)
+    plates: dict[str, str] = {}
     urls = await _draw_shots(
         listing, None, work=work, site_config=site_config, pool=pool,
-        upload_prefix=upload_prefix, version_tag="",
+        upload_prefix=upload_prefix, version_tag="", plates=plates,
     )
     return {
         "title": screenplay.get("title", ""),
@@ -267,11 +340,13 @@ async def build_storyboard(
         "shot_list": listing,
         "timeline": voiced["timeline"],
         "screenplay": sub,
+        "plates": plates,
+        "colour_script": colour_script(listing, plates),
     }
 
 
-def check_revision(reply: dict[str, Any], known: set[int]) -> list[str]:
-    """FIX lines for a storyboard revision reply."""
+def check_revision(reply: dict[str, Any], known: set[int], cast: set[str] | None = None) -> list[str]:
+    """FIX lines for a storyboard revision reply. ``cast``: who a still's ``visible`` may name."""
     shots = reply.get("shots")
     if not isinstance(shots, list) or not shots:
         return ['FIX: list the shots you change under "shots", at least one']
@@ -287,9 +362,76 @@ def check_revision(reply: dict[str, Any], known: set[int]) -> list[str]:
             continue
         if sid not in known:
             errors.append(f"FIX shot {i}: there is no shot {sid}; use one of {sorted(known)}")
-        if not str(item.get("prompt") or "").strip():
-            errors.append(f'FIX shot {sid}: write the new "prompt"')
+        motion = item.get("motion")
+        if motion is not None and not isinstance(motion, str):
+            errors.append(f'FIX shot {sid}: "motion" is one sentence of text, or is left out')
+        if not str(item.get("prompt") or "").strip() and not str(motion or "").strip():
+            errors.append(f'FIX shot {sid}: write the new "prompt", or a new "motion" for an animated shot')
+        seen = item.get("visible")
+        if seen is not None and (
+            not isinstance(seen, list) or any(str(c).strip().lower() not in (cast or set()) for c in seen)
+        ):
+            errors.append(f'FIX shot {sid}: "visible" lists character ids from {sorted(cast or set())}, or is left out')
     return errors
+
+
+def revision_table(rows: list[dict[str, Any]], drawable: set[int], listing: dict[str, Any]) -> str:
+    """The shot table a revision note is read against; an animated shot shows how it moves."""
+    motions = {
+        s.get("idx"): str(s.get("motion") or "").strip()
+        for s in listing.get("shots") or [] if s.get("source") == "generative"
+    }
+    return "\n".join(
+        f"{r['idx']} | {r['kind']} | {r.get('speaker') or ', '.join(r.get('characters') or []) or '-'} | "
+        f"{r.get('words') or '-'} | {r.get('picture') or ''}"
+        + (f" | moves: {motions[r['idx']]}" if motions.get(r["idx"]) else "")
+        for r in rows if r["idx"] in drawable
+    )
+
+
+def listing_cast(listing: dict[str, Any]) -> set[str]:
+    """Everyone a listing draws, by id."""
+    return {
+        str(c).lower() for shot in listing.get("shots") or []
+        for c in [*(shot.get("characters") or []), shot.get("speaker") or ""] if c
+    }
+
+
+def apply_revision(listing: dict[str, Any], reply: dict[str, Any]) -> tuple[set[int], set[int]]:
+    """Apply a ``story.storyboard_revise`` reply to ``listing`` in place.
+
+    Returns ``(redrawn, changed)``: the shots whose picture changes, and every
+    shot the reply touches. A reply can change only an animated shot's
+    ``motion`` and keep its picture: The Battery Drop's render (2026-10-15)
+    had right pictures whose movement went wrong ("the camera follows the
+    bolt as it falls" ended in two seconds of blur; "lifted quickly" gave
+    Cinder another face by the end), and a revision could only redraw them.
+    """
+    from poindexter.services.screenplay_director import with_props
+
+    props = list(listing.get("props") or [])
+    cast = listing_cast(listing)
+    by_id = {int(str(item["id"])): item for item in reply.get("shots") or []}
+    redrawn: set[int] = set()
+    for shot in listing.get("shots") or []:
+        item = by_id.get(shot.get("idx"))
+        if item is None:
+            continue
+        talking = shot.get("source") == "presenter" and shot.get("speaker")
+        prompt = str(item.get("prompt") or "").strip()
+        if prompt:
+            # A rewritten picture keeps the props' one design.
+            text = prompt if talking else with_props(prompt, props, cast)
+            shot["frame_prompt" if talking else "prompt"] = text[:2000]
+            redrawn.add(shot["idx"])
+        if not talking and isinstance(item.get("visible"), list):
+            # Who the new picture shows: their references are drawn in.
+            shot["characters"] = [str(c).strip().lower() for c in item["visible"]]
+            redrawn.add(shot["idx"])
+        motion = str(item.get("motion") or "").strip()
+        if motion and shot.get("source") == "generative":
+            shot["motion"] = motion[:500]
+    return redrawn, set(by_id) & {s.get("idx") for s in listing.get("shots") or []}
 
 
 async def revise_storyboard(
@@ -309,14 +451,11 @@ async def revise_storyboard(
     listing = json.loads(json.dumps(payload["shot_list"]))
     rows = payload.get("shots") or []
     drawable = {r["idx"] for r in rows if r.get("kind") in (TALKING, STILL)}
-    table = "\n".join(
-        f"{r['idx']} | {r['kind']} | {r.get('speaker') or ', '.join(r.get('characters') or []) or '-'} | "
-        f"{r.get('words') or '-'} | {r.get('picture') or ''}"
-        for r in rows if r["idx"] in drawable
-    )
+    table = revision_table(rows, drawable, listing)
+    cast = listing_cast(listing)
 
     def _check(reply: dict[str, Any]) -> tuple[list[str], list[str]]:
-        return check_revision(reply, drawable), []
+        return check_revision(reply, drawable, cast), []
 
     reply, _ = await _ask_validated(
         "story.storyboard_revise",
@@ -324,23 +463,24 @@ async def revise_storyboard(
         _check, model=_resolve_model(site_config), site_config=site_config, pool=pool,
         task_id=None, what="storyboard revision", phase="story_revise_storyboard",
     )
-    changed: dict[int, str] = {int(s["id"]): str(s["prompt"]).strip() for s in reply["shots"]}
-    for shot in listing.get("shots") or []:
-        if shot.get("idx") in changed:
-            key = "frame_prompt" if shot.get("source") == "presenter" and shot.get("speaker") else "prompt"
-            shot[key] = changed[shot["idx"]][:2000]
+    # A storyboard is pictures: a motion-only change keeps the picture and
+    # rides on the shot list to the render.
+    redrawn, changed = apply_revision(listing, reply)
     version = len(payload.get("revisions") or []) + 2
     before = {r["idx"]: r.get("image_url") for r in rows}
+    plates = dict(payload.get("plates") or {})
     urls = await _draw_shots(
-        listing, set(changed), work=Path(tempfile.mkdtemp(prefix="storyboard-")),
+        listing, redrawn, work=Path(tempfile.mkdtemp(prefix="storyboard-")),
         site_config=site_config, pool=pool, upload_prefix=upload_prefix, version_tag=f"-v{version}",
-        existing=before,
+        existing=before, plates=plates,
     )
     merged = {idx: (urls[idx] if idx in urls else before.get(idx)) for idx in before}
     return {
         **payload,
         "shot_list": listing,
         "shots": _rows(listing, list(payload.get("timeline") or []), merged),
+        "plates": plates,
+        "colour_script": colour_script(listing, plates),
         "revisions": [*(payload.get("revisions") or []), {"note": note[:500], "shots": sorted(changed)}],
     }
 
@@ -460,6 +600,10 @@ async def restory_storyboard(
         sub, list(voiced["timeline"]), float(voiced["duration_s"]),
         site_config=site_config, style=look, pool=pool,
         cast_portraits=dict(old_listing.get("cast_portraits") or {}),
+        # The props keep their design, so a carried-over picture and a redrawn
+        # one show the same object. A listing from before props were designed
+        # (no key) designs them now.
+        props=old_listing.get("props") if "props" in old_listing else None,
     )
     urls, redraw, changed = carry_over(previous, listing, list(voiced["timeline"]), sub)
     mp3 = str(work / "dialogue.mp3")
@@ -469,9 +613,10 @@ async def restory_storyboard(
     master_url = await _upload(
         voiced["audio_path"], f"{upload_prefix}/dialogue-v{version}.wav", "audio/wav", site_config,
     )
+    plates = dict(previous.get("plates") or {})
     drawn = await _draw_shots(
         listing, redraw, work=work, site_config=site_config, pool=pool,
-        upload_prefix=upload_prefix, version_tag=f"-v{version}", existing=urls,
+        upload_prefix=upload_prefix, version_tag=f"-v{version}", existing=urls, plates=plates,
     ) if redraw else {}
     merged = {**urls, **drawn}
     lines = sum(1 for b in voiced["timeline"] if b.get("kind") == "line")
@@ -492,6 +637,8 @@ async def restory_storyboard(
         "shot_list": listing,
         "timeline": voiced["timeline"],
         "screenplay": sub,
+        "plates": plates,
+        "colour_script": colour_script(listing, plates),
         "revisions": [*(previous.get("revisions") or []), {
             "note": note[:500], "story": True, "scenes_changed": changed,
             "shots_drawn": sorted(redraw), "lines_reused": voiced.get("lines_reused", 0),

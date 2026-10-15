@@ -368,18 +368,22 @@ async def render_dialogue(
                     "intensity": intensity, "exaggeration": emotion,
                     "characters": list(scene.get("characters") or []),
                     "start_s": round(t, 3), "end_s": round(t + seconds, 3),
+                    **({"offscreen": True} if beat.get("offscreen") else {}),
                 })
                 t += seconds
                 spoken.append(beat["text"])
                 previous_was_line = True
             elif kind == "action":
                 start = t
-                await _pad(action_s)
+                # The writer's own length for this action (a held moment runs
+                # long), else story_action_beat_seconds.
+                await _pad(float(beat.get("seconds") or action_s))
                 timeline.append({
                     "beat_idx": beat_idx, "scene_id": scene.get("scene_id"),
                     "kind": "action", "speaker": None, "text": beat.get("text", ""),
                     "characters": list(beat.get("characters") or []),
                     "start_s": round(start, 3), "end_s": round(t, 3),
+                    **{k: list(beat[k]) for k in ("enters", "exits") if beat.get(k)},
                 })
                 previous_was_line = False
             beat_idx += 1

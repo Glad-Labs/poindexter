@@ -2667,6 +2667,7 @@ async def _backfill_pass(
 
         house_style = resolve_media_policy(
             site_config, render_kwargs.get("niche_slug")).house_style
+    no_fallbacks = _no_fallbacks(reference_ctx, site_config)
     for st in states:
         if st.result.success and st.result.clip_path:
             continue  # primary / holdover / substitute already filled the slot
@@ -2674,6 +2675,11 @@ async def _backfill_pass(
         # with its own success row, which carries no error, so reading it after
         # the swap would always report an empty reason.
         primary_error = st.result.error or ""
+        if no_fallbacks:
+            # A cartoon takes no stand-in: the shot is drawn again, and one
+            # that cannot be made fails the render (render_shot_list).
+            await _retry_failed_shot(st, render_kwargs=render_kwargs, site_config=site_config)
+            continue
         if reference_ctx is not None:
             held = await _held_picture(st, states, reference_ctx)
             if held:
@@ -2724,7 +2730,44 @@ async def _backfill_pass(
         st.rung = "dropped"
 
 
+async def _retry_failed_shot(st: _ShotState, *, render_kwargs: dict[str, Any], site_config: Any) -> None:
+    """Render a cartoon shot that produced nothing again, up to
+    ``story_shot_render_attempts`` more times; ``st.rung`` ends "retried" or "failed"."""
+    error = st.result.error or "no clip"
+    for attempt in range(1, _shot_render_attempts(site_config) + 1):
+        if st.shot.source in _IMAGE_GEN_FAMILY:
+            await _ready_card_for_escalation(render_kwargs)
+        cand = await _render_one_shot(
+            st.shot, prior_clip=None, attempt=attempt,
+            **_candidate_render_kwargs(render_kwargs, f"retry{attempt}"),
+        )
+        if cand.success and cand.clip_path:
+            logger.info("[SHOT_LIST] shot %d rendered on retry %d (first failure: %s)", st.shot.idx, attempt, error)
+            st.result, st.rung = cand, "retried"
+            return
+        error = cand.error or error
+        logger.warning("[SHOT_LIST] shot %d retry %d failed: %s", st.shot.idx, attempt, error)
+    st.result = ShotRenderResult(idx=st.shot.idx, source=st.shot.source, success=False, error=error)
+    st.rung = "failed"
+
+
 _STILL_SUFFIXES = (".png", ".jpg", ".jpeg", ".webp")
+
+
+def _score_mix(shot_list: Any, site_config: Any) -> dict[str, Any]:
+    """How a screenplay render mixes its score: ``story_score_dbfs``, ducked under the lines.
+
+    A cartoon's score is its soundtrack, not a bed under narration. Other
+    renders keep the compositor's defaults (a constant -18 dB bed).
+    """
+    if getattr(shot_list, "timing", "fit") != "exact" or site_config is None:
+        return {}
+    level = site_config.get("story_score_dbfs", DEFAULTS["story_score_dbfs"])
+    duck = site_config.get("story_score_duck", DEFAULTS["story_score_duck"])
+    return {
+        "soundtrack_dbfs": float(level if level not in (None, "") else DEFAULTS["story_score_dbfs"]),
+        "soundtrack_duck": str(duck).strip().lower() in ("true", "1", "yes", "on"),
+    }
 
 
 async def _held_picture(st: _ShotState, states: list[_ShotState], ctx: ReferenceContext) -> str | None:
@@ -2736,8 +2779,8 @@ async def _held_picture(st: _ShotState, states: list[_ShotState], ctx: Reference
     """
     from poindexter.services.video_renderers.shot_vision_qa import _final_frame
 
-    scene = getattr(st.shot, "scene_id", None)
-    place = ctx.places.get(str(scene)) if scene else None
+    scene = _plate_key(st.shot)
+    place = (ctx.places.get(scene) or _location_plate(ctx, _place_key(st.shot))) if scene else None
     if place and os.path.exists(place):
         return place
     before = [s for s in states if s.shot.idx < st.shot.idx and s.result.success and s.result.clip_path]
@@ -2868,8 +2911,8 @@ def reference_context_for(shot_list: Any) -> ReferenceContext | None:
                 cast.append(slug)
     overrides = getattr(shot_list, "cast_portraits", None) or {}
     establishing = {
-        str(shot.scene_id): shot for shot in shot_list.shots
-        if getattr(shot, "establishing", False) and getattr(shot, "scene_id", None) and shot.prompt
+        _place_key(shot): shot for shot in shot_list.shots
+        if getattr(shot, "establishing", False) and _place_key(shot) and shot.prompt
     }
     return ReferenceContext(
         cast=tuple(cast), portrait_urls={str(k): str(v) for k, v in overrides.items() if v},
@@ -2877,47 +2920,205 @@ def reference_context_for(shot_list: Any) -> ReferenceContext | None:
     )
 
 
+def _place_key(shot: Any) -> str:
+    """The background a shot shares: its location, else its scene (older lists)."""
+    return str(getattr(shot, "location_id", None) or getattr(shot, "scene_id", None) or "")
+
+
+def _plate_key(shot: Any) -> str:
+    """The plate a shot is drawn in: its location in its scene's colour-script palette.
+
+    One location seen in two palettes (the rooftop at dusk, then at midnight)
+    has two plates, the second relit from the first, so the place stays the
+    same and only its colours and light change. Without a palette it is the
+    location's own key.
+    """
+    import hashlib
+
+    place = _place_key(shot)
+    palette = str(getattr(shot, "palette", None) or "").strip().lower()
+    if not place or not palette:
+        return place
+    return f"{place}@{hashlib.sha256(palette.encode('utf-8')).hexdigest()[:8]}"
+
+
+def _location_plate(ctx: ReferenceContext, place: str) -> str | None:
+    """Any plate already drawn for location ``place``, in whichever palette (first drawn wins)."""
+    for key, path in ctx.places.items():
+        if (key == place or key.startswith(f"{place}@")) and os.path.exists(path):
+            return path
+    return None
+
+
+async def _edit_plate(
+    base: str, prompt: str, *, output_path: str, ctx: ReferenceContext, site_config: Any,
+) -> bool:
+    """Redraw the plate ``base`` with the image-edit model, told ``prompt``.
+
+    Used to relight a plate into another palette (``story_relight_template``)
+    and to clear characters out of one (``story_plate_clear_template``); both
+    keep the place itself. ``output_path`` may be ``base``.
+    """
+    from poindexter.services import reference_frames as rf
+    from poindexter.services.settings_defaults import DEFAULTS
+
+    def _dim(key: str) -> int:
+        value = site_config.get(key, None) if site_config is not None else None
+        return int(float(value if value not in (None, "") else DEFAULTS[key]))
+
+    if not ctx.card_cleared:
+        await _clear_image_gen_for_hero(site_config)
+        ctx.card_cleared = True
+    staged = f"{output_path}.edit.png"
+    ok, why = await rf.render_reference_frame(
+        prompt=f"{prompt} {_plate_text('video_reference_text_rule', site_config)}".strip(),
+        reference_paths=[base], output_path=staged,
+        width=_dim("video_reference_width"), height=_dim("video_reference_height"), site_config=site_config,
+    )
+    if not ok or not os.path.exists(staged):
+        logger.warning("[SHOT_LIST] editing plate %s failed: %s", base, why)
+        return False
+    os.replace(staged, output_path)
+    return True
+
+
+def _plate_text(key: str, site_config: Any) -> str:
+    from poindexter.services.settings_defaults import DEFAULTS
+
+    value = site_config.get(key, None) if site_config is not None else None
+    return str(DEFAULTS[key] if value in (None, "") else value).strip()
+
+
+async def _relight_plate(
+    base: str, palette: str, *, output_path: str, ctx: ReferenceContext, site_config: Any,
+) -> bool:
+    """Draw ``base``, a location's plate, again in ``palette`` (``story_relight_template``)."""
+    prompt = _plate_text("story_relight_template", site_config).replace("{palette}", palette.strip().rstrip("."))
+    ok = await _edit_plate(base, prompt, output_path=output_path, ctx=ctx, site_config=site_config)
+    if not ok:
+        logger.warning("[SHOT_LIST] relighting plate %s failed; drawing it afresh", base)
+    return ok
+
+
+async def _empty_the_plate(path: str, key: str, ctx: ReferenceContext, site_config: Any) -> None:
+    """Make sure the plate at ``path`` has nobody in it, clearing out anyone the judge finds.
+
+    The plate is drawn with the cast's portraits as style references, and the
+    edit model drew a character into the "empty" place on every one of three
+    draws (Cinder on the dock, 2026-10-14) although the prompt said nobody was
+    there. Asked to remove them, it cleared the place and kept everything else.
+    So the judge looks (``qa.empty_plate``) and a plate with someone in it is
+    cleared (``story_plate_clear_template``), up to
+    ``video_cast_talking_frame_attempts`` times. Fail-soft: no judge, no pool
+    or a failed clear keeps the plate as drawn.
+    """
+    from poindexter.services.video_renderers.shot_vision_qa import check_empty_plate
+
+    if getattr(ctx, "pool", None) is None:
+        return
+    clear = _plate_text("story_plate_clear_template", site_config)
+    attempts = _talking_frame_attempts(site_config)
+    for attempt in range(1, attempts + 1):
+        verdict = await check_empty_plate(frame_path=path, site_config=site_config, pool=ctx.pool)
+        if verdict.ok is not False:
+            return
+        logger.warning(
+            "[SHOT_LIST] plate %s has %s character(s) in it (check %d/%d): %s; clearing them out",
+            key, verdict.people, attempt, attempts, verdict.reason,
+        )
+        if not clear or not await _edit_plate(path, clear, output_path=path, ctx=ctx, site_config=site_config):
+            return
+    logger.warning("[SHOT_LIST] plate %s still not confirmed empty after %d clears", key, attempts)
+
+
 async def _place_for(
     shot: Shot, ctx: ReferenceContext, *, work_dir: Path, site_config: Any, http_client_factory: Any,
 ) -> str | None:
-    """The drawn picture of ``shot``'s scene establishing shot, drawing it first if need be.
+    """The place reference for ``shot``'s scene, drawing it first if need be.
 
-    ``None`` for the establishing shot itself, a shot with no scene, or a
-    scene whose establishing picture cannot be drawn. Drawn on demand into
-    the same work dir, so when the establishing shot's own turn comes the
-    same picture is reused rather than drawn again.
+    The plate is keyed by location and colour-script palette
+    (:func:`_plate_key`): a location already drawn in another palette is
+    relit from that plate rather than drawn again, so it keeps its buildings.
+
+    A scene whose establishing shot carries ``place_prompt`` gets an empty
+    background plate: the place drawn with nobody in it (style-only
+    references), used by every picture of the scene, the establishing one
+    included. With a character in the reference, the edit model carried their
+    features into the background: Mara's wings were stuck on the buildings
+    behind Cinder and Bolt (2026-10-14). An older list without a plate prompt
+    uses the establishing shot's own picture, drawn ahead of its turn when
+    needed and reused when its turn comes. ``None`` for a shot with no scene,
+    or when nothing can be drawn.
     """
     from poindexter.services.settings_defaults import DEFAULTS
 
-    scene = getattr(shot, "scene_id", None)
-    if not scene or getattr(shot, "establishing", False):
+    scene = _place_key(shot)
+    if not scene:
         return None
-    if scene in ctx.places and os.path.exists(ctx.places[scene]):
-        return ctx.places[scene]
-    est = ctx.establishing.get(str(scene))
-    # Drawn ahead of its turn only as a still: a generative shot's first frame
-    # is drawn at the hero size for the motion model, so it waits for its turn.
-    if est is None or est.source not in ("image_gen", "image_kenburns"):
+    key = _plate_key(shot)
+    est = ctx.establishing.get(scene)
+    plate = str(getattr(est, "place_prompt", "") or "") if est is not None else ""
+    if getattr(shot, "establishing", False) and not plate:
+        return None
+    if key in ctx.places and os.path.exists(ctx.places[key]):
+        return ctx.places[key]
+    # Without a plate, the establishing picture is drawn ahead of its turn
+    # only as a still: a generative shot's first frame is drawn at the hero
+    # size for the motion model, so it waits for its turn.
+    if est is None or (not plate and est.source not in ("image_gen", "image_kenburns")):
         return None
 
     def _dim(key: str) -> int:
         raw = site_config.get(key, None) if site_config is not None else None
         return int(float(raw if raw not in (None, "") else DEFAULTS[key]))
 
-    out = str(work_dir / f"place_{re.sub(r'[^A-Za-z0-9_-]', '_', str(scene))}.png")
+    out = str(work_dir / f"place_{re.sub(r'[^A-Za-z0-9_-]', '_', key)}.png")
+    if plate:
+        palette = str(getattr(shot, "palette", None) or "").strip()
+        base = _location_plate(ctx, scene) if palette else None
+        if base and await _relight_plate(base, palette, output_path=out, ctx=ctx, site_config=site_config):
+            ctx.places[key] = out
+            return out
+        if palette:
+            from poindexter.services.screenplay_director import _with_palette
+
+            plate = _with_palette(plate, palette, site_config, 1500)
+        empty = est.model_copy(update={
+            "characters": [], "speaker": None, "scene_id": None, "location_id": None,
+            "establishing": False, "prompt": plate, "frame_url": None, "palette": None,
+        })
+        drawn = await _render_reference_still(
+            empty, prompt=plate, output_path=out,
+            width=_dim("video_reference_width"), height=_dim("video_reference_height"),
+            ctx=ctx, work_dir=work_dir, site_config=site_config, http_client_factory=http_client_factory,
+        )
+        if drawn:
+            # _render_reference_still has made sure nobody is in it: a plate
+            # with someone in it would put them in every picture of the place.
+            ctx.places[key] = out
+        return out if drawn else None
     drawn = await _render_reference_still(
         est, prompt=est.prompt or "", output_path=out,
         width=_dim("video_reference_width"), height=_dim("video_reference_height"),
         ctx=ctx, work_dir=work_dir, site_config=site_config, http_client_factory=http_client_factory,
     )
-    return ctx.places.get(str(scene)) if drawn else None
+    return ctx.places.get(key) if drawn else None
 
 
 async def _reference_portraits(
     slugs: list[str], ctx: ReferenceContext, *, work_dir: Path,
-    site_config: Any, http_client_factory: Any,
+    site_config: Any, http_client_factory: Any, sheets: bool = False,
 ) -> tuple[list[str], list[str]]:
-    """Local portrait paths + display names for the slugs that have one."""
+    """Local reference paths + the names the prompt calls them, for the slugs that have one.
+
+    ``sheets``: a character with a model sheet (``turnaround_url``) is drawn
+    from one full-body view cut out of it (``model_sheets.crop_sheet_panel``;
+    the whole sheet made the model draw the character more than once), so a
+    wide shot shows the whole costume on-model; the prompt names it with
+    ``video_reference_sheet_name_template``. A character redrawn for
+    this piece (``cast_portraits``) keeps that portrait: its sheet is in
+    another style. Talking close-ups face the viewer and keep the portrait.
+    """
     from poindexter.services.persona_service import get_persona
 
     paths: list[str] = []
@@ -2927,14 +3128,42 @@ async def _reference_portraits(
         url = _portrait_url(persona, ctx) if persona is not None else ""
         if persona is None or not persona.enabled or not url:
             continue
+        name = persona.display_name or slug
+        sheet = str(getattr(persona, "turnaround_url", "") or "")
+        if sheets and sheet and not ctx.portrait_urls.get(slug):
+            key = f"{slug}#sheet"
+            if key not in ctx.portraits:
+                from poindexter.services.model_sheets import crop_sheet_panel, sheet_panel_settings
+
+                whole = await _fetch_presenter_portrait(
+                    sheet, work_dir / f"reference_{slug}_sheet.png", http_client_factory,
+                )
+                panel, panels = sheet_panel_settings(site_config)
+                ctx.portraits[key] = (
+                    crop_sheet_panel(str(whole), str(work_dir / f"reference_{slug}_view.png"),
+                                     panel=panel, panels=panels)
+                    if whole else None
+                )
+            if ctx.portraits[key]:
+                paths.append(str(ctx.portraits[key]))
+                names.append(_sheet_name(name, site_config))
+                continue
         if slug not in ctx.portraits:
             ctx.portraits[slug] = await _fetch_presenter_portrait(
                 url, work_dir / f"reference_{slug}.png", http_client_factory,
             )
         if ctx.portraits[slug]:
             paths.append(str(ctx.portraits[slug]))
-            names.append(persona.display_name or slug)
+            names.append(name)
     return paths, names
+
+
+def _sheet_name(name: str, site_config: Any) -> str:
+    from poindexter.services.settings_defaults import DEFAULTS
+
+    raw = site_config.get("video_reference_sheet_name_template", None) if site_config is not None else None
+    template = str(DEFAULTS["video_reference_sheet_name_template"] if raw in (None, "") else raw)
+    return template.replace("{name}", name)
 
 
 async def _render_reference_still(
@@ -2958,6 +3187,11 @@ async def _render_reference_still(
     """
     from poindexter.services import reference_frames as rf
 
+    if getattr(shot, "frame_url", None) and await _approved_frame(
+        shot, Path(output_path), http_client_factory, width=width, height=height,
+    ):
+        # The storyboard's picture of this shot: the video starts from it.
+        return True
     if ctx is None or not rf.enabled(site_config):
         return False
     wanted = list(speakers or shot.characters or [])
@@ -2983,6 +3217,11 @@ async def _render_reference_still(
     paths, names = await _reference_portraits(
         (wanted or list(ctx.cast))[: rf.MAX_REFERENCES], ctx,
         work_dir=work_dir, site_config=site_config, http_client_factory=http_client_factory,
+        # A still is drawn from the characters' model sheets. A talking frame
+        # (speakers) uses the sheet when its setup says full_body
+        # (story_talking_framings), which every default setup does; one that
+        # does not keeps the front portrait.
+        sheets=bool(wanted) and (not speakers or bool(getattr(shot, "frame_full_body", False))),
     )
     if not paths and wanted and not speakers:
         # Nobody the shot names can be drawn (no portrait): draw it in the
@@ -3037,9 +3276,15 @@ async def _render_reference_still(
         )
     else:
         ctx.drawn[reuse_key] = output_path
-        scene = getattr(shot, "scene_id", None)
-        if getattr(shot, "establishing", False) and scene and str(scene) not in ctx.places:
-            ctx.places[str(scene)] = output_path
+        if not shot.characters and not speakers:
+            # A picture of nobody (a place's plate, a scene's landscape) is
+            # drawn with the cast's portraits as style references, and the
+            # edit model can draw one of them in.
+            await _empty_the_plate(output_path, f"shot {shot.idx}", ctx, site_config)
+        scene = _plate_key(shot)
+        if (getattr(shot, "establishing", False) and scene and scene not in ctx.places
+                and not getattr(shot, "place_prompt", None)):
+            ctx.places[scene] = output_path
     return ok
 
 
@@ -3269,13 +3514,13 @@ async def _render_one_shot(
             if site_config is not None else default_int("video_reference_height"),
             ctx=reference_ctx, work_dir=work_dir, site_config=site_config,
             http_client_factory=http_client_factory,
-        ) or await _render_image_gen_image(
+        ) or (not _no_fallbacks(reference_ctx, site_config) and await _render_image_gen_image(
             prompt=image_gen_prompt,
             output_path=clip_path,
             image_gen_url=image_gen_url,
             http_client_factory=http_client_factory,
             render_timeout=render_timeout,
-        )
+        ))
         if not ok:
             return ShotRenderResult(
                 idx=shot.idx,
@@ -3560,7 +3805,8 @@ def _fit_presenter_to_chunk_budget(
 
 
 def _compose_presenter_prompt(shot: Shot, persona: Any, site_config: Any) -> str:
-    """S2V render prompt: the DB template with the persona's name, then the
+    """S2V render prompt: the DB template with the persona's name, then (a cast
+    shot) the persona's looks (``video_cast_appearance_template``), then the
     persona's own suffix, then the shot's delivery note.
 
     A cast shot (a screenplay line) uses ``video_cast_render_prompt`` instead:
@@ -3574,11 +3820,7 @@ def _compose_presenter_prompt(shot: Shot, persona: Any, site_config: Any) -> str
     )
     template_key = "video_presenter_render_prompt"
     if _is_cast_shot(shot):
-        template = (
-            "{display_name} talks in the scene, expressive face, natural head "
-            "movement and hand gestures that fit the line, lips synchronized "
-            "with the speech, consistent character design"
-        )
+        template = DEFAULTS["video_cast_render_prompt"]
         template_key = "video_cast_render_prompt"
     if site_config is not None:
         try:
@@ -3588,6 +3830,18 @@ def _compose_presenter_prompt(shot: Shot, persona: Any, site_config: Any) -> str
             pass
     name = getattr(persona, "display_name", "") or getattr(persona, "slug", "") or "The presenter"
     parts = [template.replace("{display_name}", name)]
+    appearance = (getattr(persona, "appearance", "") or "").strip()
+    if _is_cast_shot(shot) and appearance:
+        # Named, the character keeps their look: without it the model gave a
+        # robot mouse's lens eyes pupils that came and went (2026-10-14).
+        look = DEFAULTS["video_cast_appearance_template"]
+        if site_config is not None:
+            try:
+                look = str(site_config.get("video_cast_appearance_template", look) or "").strip()
+            except Exception:  # noqa: BLE001  # silent-ok: a settings read must not
+                pass           # decide a render's fate; the default stands.
+        if look:
+            parts.append(look.replace("{display_name}", name).replace("{appearance}", appearance))
     suffix = (getattr(persona, "render_prompt_suffix", "") or "").strip()
     if suffix:
         parts.append(suffix)
@@ -3622,6 +3876,34 @@ def _presenter_negative_prompt(site_config: Any, *, cast: bool = False) -> dict[
         # provider's shared negative applies.
         return {}
     return {"negative_prompt": text} if text else {}
+
+
+async def _approved_frame(
+    shot: Shot, dest: Path, http_client_factory: Any, *, width: int, height: int,
+) -> str | None:
+    """The shot's approved first frame (``frame_url``) at ``width x height``, or ``None``.
+
+    A storyboard's picture of the shot: the render starts from it instead of
+    drawing the shot again, so the cartoon keeps the pictures and backgrounds
+    the operator approved (2026-10-14). Cropped to fill the frame, never
+    stretched. ``None`` (and the shot is drawn as before) when it cannot be had.
+    """
+    url = str(getattr(shot, "frame_url", "") or "")
+    if not url:
+        return None
+    raw = await _fetch_presenter_portrait(url, dest.with_name(f"{dest.stem}_src"), http_client_factory)
+    if not raw:
+        logger.warning("[SHOT_LIST] shot %d: approved frame %s could not be fetched; drawing it", shot.idx, url)
+        return None
+    try:
+        from PIL import Image, ImageOps
+
+        with Image.open(raw) as img:
+            ImageOps.fit(img.convert("RGB"), (int(width), int(height)), method=Image.Resampling.LANCZOS).save(dest)
+    except Exception as exc:  # noqa: BLE001 — an unreadable frame is drawn instead
+        logger.warning("[SHOT_LIST] shot %d: approved frame unreadable (%s); drawing it", shot.idx, exc)
+        return None
+    return str(dest)
 
 
 async def _fetch_presenter_portrait(
@@ -3688,6 +3970,36 @@ def _emit_presenter_fallback_finding(*, shot: Shot, post_id: str, reason: str) -
     )
 
 
+def _no_fallbacks(reference_ctx: Any, site_config: Any) -> bool:
+    """True for a cartoon render: it ships no stand-in for any of its shots.
+
+    Matt, 2026-10-14: "There should be no fallbacks in the videos." A cartoon
+    (a screenplay video drawn from its cast, ``reference_ctx``) had shipped a
+    held-over close-up for each of five wide shots, the bare portrait for a
+    talking frame, a text-to-image still in another style, and stock footage.
+    Instead a shot is redrawn, a talking frame keeps its best draw, a shot
+    under the bar keeps its own best attempt, and a shot that cannot be made
+    at all fails the render, naming it. ``story_allow_fallbacks`` brings the
+    stand-ins back. A blog video keeps its ladder (stock is normal there).
+    """
+    from poindexter.services import reference_frames as rf
+
+    if reference_ctx is None or not rf.enabled(site_config):
+        return False
+    key = "story_allow_fallbacks"
+    raw = DEFAULTS[key] if site_config is None else site_config.get(key, DEFAULTS[key])
+    return str(raw).strip().lower() not in ("1", "true", "yes", "on")
+
+
+def _shot_render_attempts(site_config: Any) -> int:
+    key = "story_shot_render_attempts"
+    try:
+        raw = DEFAULTS[key] if site_config is None else site_config.get(key, DEFAULTS[key])
+        return max(1, int(float(str(raw).strip())))
+    except (TypeError, ValueError):
+        return int(float(DEFAULTS[key]))
+
+
 def _talking_frame_attempts(site_config: Any) -> int:
     key = "video_cast_talking_frame_attempts"
     try:
@@ -3714,20 +4026,17 @@ async def _draw_talking_frame(
     scene, and a talking clip is never re-rolled, so a stranger in the frame
     stays on screen for the whole scene: render a19363a9's closing scene put
     a man nobody wrote beside Mira on all of her lines. Each draw is judged by
-    ``check_talking_frame`` (one character, and the speaker); a rejected draw
-    is redrawn with a fresh seed, up to ``video_cast_talking_frame_attempts``
-    draws. After that the first draw rejected only for scrambled writing is
-    kept, else the caller lip-syncs the portrait. A check that cannot answer
-    keeps the frame, so vision trouble never costs a shot.
+    ``check_talking_frame`` (the speaker, and no other character); a rejected
+    draw is redrawn with a fresh seed, up to ``video_cast_talking_frame_attempts``
+    draws. After that a cartoon keeps the last draw (``_no_fallbacks``): the
+    bare portrait, the old stand-in, put the speaker in front of a blank wall
+    in the middle of the scene. A check that cannot answer keeps the frame,
+    so vision trouble never costs a shot.
     """
     from poindexter.services.video_renderers.shot_vision_qa import check_talking_frame
 
     fw, fh, _ = _hero_render_dims(orientation, site_config)
     attempts = _talking_frame_attempts(site_config)
-    # A draw whose only flaw is scrambled writing (a background sign) is kept
-    # aside: if no draw passes, it still beats the portrait, which puts the
-    # speaker on a blank card with nothing of the scene behind them.
-    spare = frame.with_name(f"{frame.stem}_writing{frame.suffix}")
     for attempt in range(1, attempts + 1):
         drawn = await _render_reference_still(
             shot, prompt=shot.frame_prompt or "", output_path=str(frame), width=fw, height=fh,
@@ -3744,25 +4053,19 @@ async def _draw_talking_frame(
             site_config=site_config, pool=getattr(reference_ctx, "pool", None),
         )
         if verdict.ok is not False:
-            if spare.exists():
-                spare.unlink()
             return
         logger.warning(
             "[SHOT_LIST] talking frame for %s (shot %d) rejected on draw %d/%d: "
             "%s people, %s",
             persona.slug, shot.idx, attempt, attempts, verdict.people, verdict.reason,
         )
-        if verdict.writing_only and not spare.exists():
-            frame.replace(spare)
-        else:
-            frame.unlink()
-    if spare.exists():
-        spare.replace(frame)
-        logger.warning(
-            "[SHOT_LIST] talking frame for %s (shot %d): keeping a draw whose only "
-            "flaw is scrambled writing rather than the portrait", persona.slug, shot.idx,
-        )
-        return
+        if attempt == attempts and _no_fallbacks(reference_ctx, site_config):
+            logger.warning(
+                "[SHOT_LIST] keeping draw %d of the talking frame for %s (shot %d): a "
+                "cartoon takes no stand-in portrait", attempt, persona.slug, shot.idx,
+            )
+            return
+        frame.unlink()
     logger.warning(
         "[SHOT_LIST] no talking frame for %s (shot %d) passed in %d draw(s) — "
         "lip-syncing the portrait instead", persona.slug, shot.idx, attempts,
@@ -3835,7 +4138,14 @@ async def _render_presenter_clip(
     )
     if not portrait:
         return _fail(f"could not fetch the persona portrait {portrait_url}")
-    if _is_cast_shot(shot) and shot.frame_prompt:
+    fw, fh, _ = _hero_render_dims(orientation, site_config)
+    approved = await _approved_frame(
+        shot, work_dir / f"approved_{shot.idx:02d}.png", http_client_factory, width=fw, height=fh,
+    )
+    if approved:
+        # The storyboard's talking frame, as approved: lip-synced as it is.
+        portrait = approved
+    elif _is_cast_shot(shot) and shot.frame_prompt:
         # The talking frame: the speaker drawn in THIS scene's setting and
         # style from their portrait, so the lip-synced shot matches the stills
         # around it instead of cutting back to the portrait's own background
@@ -3976,7 +4286,7 @@ async def _render_hero_still(
         shot, prompt=shot.prompt, output_path=still_path, width=hero_w, height=hero_h,
         ctx=reference_ctx, work_dir=work_dir, site_config=site_config,
         http_client_factory=http_client_factory,
-    ) or await _render_image_gen_image(
+    ) or (not _no_fallbacks(reference_ctx, site_config) and await _render_image_gen_image(
         prompt=shot.prompt,
         output_path=still_path,
         image_gen_url=image_gen_url,
@@ -3984,7 +4294,7 @@ async def _render_hero_still(
         render_timeout=render_timeout,
         width=hero_w,
         height=hero_h,
-    )
+    ))
     if not still_ok:
         return ShotRenderResult(
             idx=shot.idx,
@@ -4416,6 +4726,50 @@ def _merge_repeated_slots(
     return merged
 
 
+def transition_settings(site_config: Any) -> dict[str, Any]:
+    """The cartoon transitions: ``{scene_kind, scene_s, shot_s}`` from settings.
+
+    Between two scenes of the story, ``video_scene_transition`` (``dissolve``,
+    ``fade_black``, or empty for a hard cut) over
+    ``video_scene_transition_seconds``; between two shots of one scene a quick
+    dissolve over ``video_shot_transition_seconds`` (0 = a hard cut). Matt on
+    the Midnight Patch rough cut (2026-10-14): "need to have smoother
+    transitions between scenes and clips".
+    """
+    from poindexter.services.settings_defaults import DEFAULTS
+
+    def _get(key: str) -> str:
+        raw = site_config.get(key, None) if site_config is not None else None
+        return str(DEFAULTS[key] if raw is None or str(raw).strip() == "" else raw)
+
+    def _secs(key: str) -> float:
+        try:
+            return max(0.0, float(_get(key)))
+        except ValueError:
+            return float(DEFAULTS[key])
+
+    return {
+        "scene_kind": _get("video_scene_transition").strip().lower(),
+        "scene_s": _secs("video_scene_transition_seconds"),
+        "shot_s": _secs("video_shot_transition_seconds"),
+    }
+
+
+def transition_into(prev_scene: str | None, scene: str | None, transitions: dict[str, Any] | None) -> tuple[str, float]:
+    """How a shot of story scene ``scene`` comes in after one of ``prev_scene``.
+
+    Only screenplay shots carry a scene, so every other video keeps its hard
+    cuts. ``("", 0.0)`` is a hard cut.
+    """
+    if not transitions or not scene or not prev_scene:
+        return "", 0.0
+    if scene != prev_scene:
+        kind = transitions.get("scene_kind") or ""
+        return (kind, float(transitions.get("scene_s") or 0.0)) if kind else ("", 0.0)
+    seconds = float(transitions.get("shot_s") or 0.0)
+    return ("dissolve", seconds) if seconds > 0 else ("", 0.0)
+
+
 async def _scenes_for_plan(
     scene_plan: list[tuple[int, float]],
     rendered: list[ShotRenderResult],
@@ -4425,6 +4779,7 @@ async def _scenes_for_plan(
     height: int,
     probe: Any = None,
     grab: Any = None,
+    transitions: dict[str, Any] | None = None,
 ) -> list[CompositionScene]:
     """One composition scene per planned slot, with no clip ever looping.
 
@@ -4446,9 +4801,16 @@ async def _scenes_for_plan(
     stills: dict[int, str | None] = {}
     scenes: list[CompositionScene] = []
     continued = 0
+    prev_scene: str | None = None
     for idx, dur in scene_plan:
         result = rendered[idx]
         clip = result.clip_path or ""
+        shot_scene = (
+            getattr(shot_list.shots[idx], "scene_id", None) if 0 <= idx < len(shot_list.shots) else None
+        )
+        kind, seconds = transition_into(prev_scene, shot_scene, transitions)
+        prev_scene = shot_scene or prev_scene
+        first = len(scenes)
         # The compositor cannot see the prompt; we can. A corridor shot zooms
         # to its vanishing point instead of drifting to a corner.
         # ``scene_plan`` may CYCLE indices to stretch a short plan over a long
@@ -4485,6 +4847,7 @@ async def _scenes_for_plan(
                         ken_burns_variant=KEN_BURNS_CENTER,
                     ))
                     continued += 1
+                    _mark_transition(scenes, first, kind, seconds)
                     continue
         scenes.append(CompositionScene(
             clip_path=clip, narration_path=None, duration_s=dur,
@@ -4493,12 +4856,20 @@ async def _scenes_for_plan(
             # the hold only ever covers a remainder.
             hold_last_frame=hold or bool(clip and not _is_still_image(clip)),
         ))
+        _mark_transition(scenes, first, kind, seconds)
     if continued:
         logger.info(
             "[SHOT_LIST] %d clip(s) shorter than their scene play once and "
             "continue on their final frame (no looping)", continued,
         )
     return scenes
+
+
+def _mark_transition(scenes: list[CompositionScene], first: int, kind: str, seconds: float) -> None:
+    """Put the slot's transition on its first scene (never on a continuation still)."""
+    if kind and seconds > 0 and first < len(scenes):
+        scenes[first].transition_in = kind
+        scenes[first].transition_s = seconds
 
 
 def _fitted_shot_window(
@@ -4568,12 +4939,60 @@ def _endcard_fit_target(
     return fit_target, fit_hold, None
 
 
+async def _with_final_cast(
+    result: Any,
+    shot: Shot,
+    clip_path: str,
+    *,
+    qa: _QAConfig,
+    ctx: ReferenceContext | None,
+    site_config: Any,
+) -> Any:
+    """A passing cartoon clip whose last frame is off-cast scores under the line.
+
+    The quality judge grades craft, not who is in the frame: The Battery
+    Drop's render (2026-10-15) passed all 19 shots at 60 or more while Bolt's
+    head swelled to fill the frame by the end of three clips and Cinder ended
+    one with another face. The final frame, the one the compositor holds,
+    gets the stills' cast check (strangers, doubles, everyone present); a
+    failure drops the score just under the threshold, so the shot is re-rolled
+    and, if no re-roll passes, falls back to its still (its opening passed).
+    ``video_clip_cast_check_enabled`` turns it off.
+    """
+    from poindexter.services.video_renderers.shot_vision_qa import _final_frame
+
+    if (
+        ctx is None or result is None or result.score is None or result.score < qa.threshold
+        or not shot.characters or shot.source == "presenter"
+        or str(clip_path).lower().endswith(_STILL_SUFFIXES)
+    ):
+        return result
+    enabled = str(site_config.get("video_clip_cast_check_enabled", DEFAULTS["video_clip_cast_check_enabled"])
+                  if site_config is not None else DEFAULTS["video_clip_cast_check_enabled"])
+    if enabled.strip().lower() not in ("true", "1", "yes", "on"):
+        return result
+    frame = await _final_frame(clip_path)
+    if not frame:
+        return result
+    verdict = await _check_still_cast(frame, list(shot.characters), ctx=ctx, site_config=site_config)
+    if verdict.ok is not False:
+        return result
+    logger.info("[SHOT_QA] shot %d's final frame is off-cast (%s): scored under the line",
+                shot.idx, verdict.reason)
+    result.opening_score = result.score if result.opening_score is None else result.opening_score
+    result.score = min(float(result.score), qa.threshold - 1)
+    result.frame = "final"
+    result.reason = f"final frame off-cast: {verdict.reason}"[:200]
+    return result
+
+
 async def _score_pass(
     states: list[_ShotState],
     *,
     qa: _QAConfig,
     site_config: Any,
     pool: Any,
+    reference_ctx: ReferenceContext | None = None,
 ) -> None:
     """Score every fresh, non-reused clip — vision model resident across the pass.
 
@@ -4587,10 +5006,13 @@ async def _score_pass(
     for st in states:
         if st.is_reused or st.rung == "kept" or not st.result.success or not st.result.clip_path:
             continue
-        st.qa = await score_shot_frame(
-            frame_path=st.result.clip_path, shot=st.shot,
-            site_config=site_config, pool=pool,
-            topic=qa.topic, narration=qa.narration.get(st.shot.idx, ""),
+        st.qa = await _with_final_cast(
+            await score_shot_frame(
+                frame_path=st.result.clip_path, shot=st.shot,
+                site_config=site_config, pool=pool,
+                topic=qa.topic, narration=qa.narration.get(st.shot.idx, ""),
+            ),
+            st.shot, str(st.result.clip_path), qa=qa, ctx=reference_ctx, site_config=site_config,
         )
 
 
@@ -4707,6 +5129,7 @@ async def _repair_pass(
     site_config: Any,
     render_kwargs: dict[str, Any],
     pool: Any,
+    reference_ctx: ReferenceContext | None = None,
 ) -> None:
     """Batched keep-best regeneration for the sub-threshold stochastic shots.
 
@@ -4776,10 +5199,13 @@ async def _repair_pass(
         for st, cand in cands:
             if not (cand.success and cand.clip_path):
                 continue
-            cand_qa = await score_shot_frame(
-                frame_path=cand.clip_path, shot=st.shot,
-                site_config=site_config, pool=pool,
-                topic=qa.topic, narration=qa.narration.get(st.shot.idx, ""),
+            cand_qa = await _with_final_cast(
+                await score_shot_frame(
+                    frame_path=cand.clip_path, shot=st.shot,
+                    site_config=site_config, pool=pool,
+                    topic=qa.topic, narration=qa.narration.get(st.shot.idx, ""),
+                ),
+                st.shot, str(cand.clip_path), qa=qa, ctx=reference_ctx, site_config=site_config,
             )
             # Remembered even when this candidate loses keep-best, so the next
             # re-roll holds the camera either way.
@@ -5364,6 +5790,7 @@ async def _finalize_pass(
     qa: _QAConfig,
     pool: Any,
     post_id: str,
+    keep_own: bool = False,
 ) -> list[ShotRenderResult]:
     """Assign per-shot outcomes, emit findings, and audit — threading the
     post-QA prior clip.
@@ -5410,6 +5837,18 @@ async def _finalize_pass(
             # vision_scorer_unavailable finding so the fail-open is visible.
             qa_outcome = "unscored"
             unscored.append(st)
+        elif st.qa.score < qa.threshold and keep_own:
+            # A cartoon keeps the shot's own best attempt and flags it: a held
+            # over close-up in its place was a different shot (_no_fallbacks).
+            qa_score = st.qa.score
+            _emit_fallback_finding(
+                shot=shot, score=st.qa.score, threshold=qa.threshold, post_id=post_id,
+                title=f"shot {shot.idx} ({shot.source}) kept below threshold",
+                body=(f"shot {shot.idx} scored {st.qa.score:.0f} < {qa.threshold:.0f} after "
+                      f"{st.attempts} regen(s); a cartoon keeps its own best attempt. "
+                      f"reason: {st.qa.reason}"),
+            )
+            qa_outcome = "kept_below"
         elif st.qa.score < qa.threshold:
             qa_score = st.qa.score
             still = _hero_still_fallback(st, qa=qa)
@@ -5779,6 +6218,11 @@ async def render_shot_list(
     reference_ctx = reference_context_for(shot_list)
     if reference_ctx is not None:
         reference_ctx.pool = pool
+        from poindexter.services.model_sheets import ensure_turnarounds
+
+        # Each cast member's model sheet, drawn once (a character the story
+        # has used before already has one).
+        await ensure_turnarounds(list(reference_ctx.cast), site_config=site_config, pool=pool)
     render_kwargs = dict(
         work_dir=work_dir,
         image_gen_url=image_gen_url,
@@ -5806,6 +6250,11 @@ async def render_shot_list(
         site_config.get_int("video_hero_shots_max", 3)
         if site_config is not None else 3
     )
+    if getattr(shot_list, "timing", "fit") == "exact":
+        # A cartoon is animated throughout (Matt, 2026-10-14: "a fully
+        # automated cartoon start to finish", not still pans): its own budget,
+        # -1 = every shot the director animated.
+        max_hero = site_config.get_int("story_max_animated_shots", -1) if site_config is not None else -1
     capped_shots = _cap_hero_shots(list(shot_list.shots), max_hero)
     # Presenter shots: same shape of cap (GPU budget), plus "none at all" when
     # no enabled persona with a portrait is allowed for this niche — the
@@ -5923,11 +6372,11 @@ async def render_shot_list(
             ),
         )
     await _score_pass(
-        states, qa=qa, site_config=site_config, pool=pool,
+        states, qa=qa, site_config=site_config, pool=pool, reference_ctx=reference_ctx,
     )
     await _repair_pass(
         states, qa=qa, site_config=site_config,
-        render_kwargs=render_kwargs, pool=pool,
+        render_kwargs=render_kwargs, pool=pool, reference_ctx=reference_ctx,
     )
     # Topic escalation: in-family retries can't fix a stock query that matched
     # unrelated footage, so a still-off-topic stock shot gets one cross-family
@@ -5947,8 +6396,18 @@ async def render_shot_list(
         await _talking_clip_pass(
             states, render_kwargs=render_kwargs, site_config=site_config, pool=pool, post_id=post_id,
         )
+    no_fallbacks = _no_fallbacks(reference_ctx, site_config)
+    failed = [st for st in states if st.rung == "failed"] if no_fallbacks else []
+    if failed:
+        names = "; ".join(f"shot {st.shot.idx} ({st.shot.source}): {st.result.error}" for st in failed)
+        logger.error("[SHOT_LIST] a cartoon takes no stand-in, and %d shot(s) could not be made: %s", len(failed), names)
+        return ShotListRenderResult(
+            success=False, shots_total=len(shot_list.shots),
+            shots_rendered=sum(1 for st in states if st.result.success),
+            error=f"{len(failed)} shot(s) could not be rendered and a cartoon takes no stand-in: {names}"[:1000],
+        )
     shot_results = await _finalize_pass(
-        states, qa=qa, pool=pool, post_id=post_id,
+        states, qa=qa, pool=pool, post_id=post_id, keep_own=no_fallbacks,
     )
     if clip_cache_dir:
         try:
@@ -6087,6 +6546,7 @@ async def render_shot_list(
             )
     scenes = await _scenes_for_plan(
         scene_plan, rendered, shot_list, width=width, height=height,
+        transitions=transition_settings(site_config),
     )
     if endcard_scene is not None:
         # A SCENE, not a shot: shots_total / shots_carded stay untouched, so
@@ -6095,6 +6555,7 @@ async def render_shot_list(
         scenes.append(endcard_scene)
 
     request = CompositionRequest(
+        **_score_mix(shot_list, site_config),
         scenes=scenes,
         # Full-length narration laid over the WHOLE concat at full volume
         # (#media-render-fixes). The compositor overlays this before mixing
