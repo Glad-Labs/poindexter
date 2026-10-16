@@ -2,6 +2,50 @@
 
 ## Unreleased
 
+## [0.157.0](https://github.com/Glad-Labs/poindexter/compare/v0.156.0...v0.157.0) (2026-10-15)
+
+
+### Features
+
+* **media:** a "visual" story format, told in what the audience sees, filmed like a cinematic animated short ([#4471](https://github.com/Glad-Labs/poindexter/issues/4471))
+* **media:** a cartoon clip whose last frame is off-cast is re-rolled ([#4478](https://github.com/Glad-Labs/poindexter/issues/4478))
+* **media:** a cartoon covers each speaker from different camera setups ([#4463](https://github.com/Glad-Labs/poindexter/issues/4463))
+* **media:** a cartoon ships no stand-in for any of its shots ([#4460](https://github.com/Glad-Labs/poindexter/issues/4460))
+* **media:** a cartoon's score plays up between lines and ducks under them ([#4480](https://github.com/Glad-Labs/poindexter/issues/4480))
+* **media:** a cold read checks a screenplay makes sense, and a screenplay can adapt a public-domain tale ([#4465](https://github.com/Glad-Labs/poindexter/issues/4465))
+* **media:** a colour script, so each cartoon scene is painted in its own light ([#4455](https://github.com/Glad-Labs/poindexter/issues/4455))
+* **media:** a dialogue pass gives a cartoon's lines voice, and its ending must show the change ([#4468](https://github.com/Glad-Labs/poindexter/issues/4468))
+* **media:** a motivation check, all-ages stories, and an adapted tale keeps its causes ([#4469](https://github.com/Glad-Labs/poindexter/issues/4469))
+* **media:** a revision can change how an animated shot moves and keep its picture ([#4479](https://github.com/Glad-Labs/poindexter/issues/4479))
+* **media:** a story editor reviews every screenplay, and a story gets the length to be one ([#4464](https://github.com/Glad-Labs/poindexter/issues/4464))
+* **media:** a storyboard renders from its own approved pictures ([#4452](https://github.com/Glad-Labs/poindexter/issues/4452))
+* **media:** adapted tales are translated into the cast's world, the main event is shown, and continuity is checked ([#4467](https://github.com/Glad-Labs/poindexter/issues/4467))
+* **media:** cartoon model sheets, wide shots drawn from the full-body view ([#4454](https://github.com/Glad-Labs/poindexter/issues/4454))
+* **media:** cartoons animate every shot, and cartoon voices centre on 0.8 ([#4451](https://github.com/Glad-Labs/poindexter/issues/4451))
+* **media:** cartoons dissolve between scenes and soften between shots ([#4448](https://github.com/Glad-Labs/poindexter/issues/4448))
+* **media:** cartoons open each scene on a landscape, wides are camera moves, and plate lettering no longer costs a shot ([#4458](https://github.com/Glad-Labs/poindexter/issues/4458))
+* **media:** characters enter and exit, and are on screen only while in the scene ([#4457](https://github.com/Glad-Labs/poindexter/issues/4457))
+* **media:** every action in a cartoon is its own animated shot, with three seconds to play ([#4462](https://github.com/Glad-Labs/poindexter/issues/4462))
+* **media:** props are designed once and drawn the same in every shot; talking close-ups draw from the model sheet ([#4472](https://github.com/Glad-Labs/poindexter/issues/4472))
+* **media:** reusable locations, one background per place across the story ([#4453](https://github.com/Glad-Labs/poindexter/issues/4453))
+* **media:** the illustrator says who a picture shows, so a close-up on an object draws nobody in ([#4473](https://github.com/Glad-Labs/poindexter/issues/4473))
+
+
+### Bug Fixes
+
+* **media:** a cartoon's lip sync names the character's looks and follows every syllable ([#4459](https://github.com/Glad-Labs/poindexter/issues/4459))
+* **media:** a cast member drawn twice fails the still check, and a shared shot draws each character once ([#4474](https://github.com/Glad-Labs/poindexter/issues/4474))
+* **media:** a colour-script palette names no character and stays one short phrase ([#4456](https://github.com/Glad-Labs/poindexter/issues/4456))
+* **media:** a dissolve after a hard cut no longer fails the whole video join ([#4476](https://github.com/Glad-Labs/poindexter/issues/4476))
+* **media:** a revised motion describes the shot, never the fault the note names ([#4481](https://github.com/Glad-Labs/poindexter/issues/4481))
+* **media:** characters keep their own marks, frames judged by other characters, soft neon backgrounds ([#4446](https://github.com/Glad-Labs/poindexter/issues/4446))
+* **media:** level every score piece, limit the mix, and keep the music from fading out ([#4450](https://github.com/Glad-Labs/poindexter/issues/4450))
+* **media:** no flash cutaways, and each scene's place is an empty plate ([#4449](https://github.com/Glad-Labs/poindexter/issues/4449))
+* **media:** talking frames are drawn in the story's place, from the full body when it shows, and a setting names no one ([#4470](https://github.com/Glad-Labs/poindexter/issues/4470))
+* **media:** the colour script keys each scene from its plate, not its opening landscape ([#4461](https://github.com/Glad-Labs/poindexter/issues/4461))
+* **tests:** the unit suite keeps its clip cache in the temp dir, not the worker's mounted home ([#4477](https://github.com/Glad-Labs/poindexter/issues/4477))
+* **vram_budget:** a cloud model sends no /api/show to Ollama ([#4466](https://github.com/Glad-Labs/poindexter/issues/4466))
+
 ## [0.156.0](https://github.com/Glad-Labs/poindexter/compare/v0.155.0...v0.156.0) (2026-10-14)
 
 

@@ -36,7 +36,7 @@ logger = logging.getLogger(__name__)
 TALKING = "talking"
 STILL = "still"
 FOOTAGE = "footage"
-_STILL_SOURCES = ("image_gen", "image_kenburns", "generative", "wan21")
+_STILL_SOURCES = ("image_gen", "image_kenburns", "generative", "wan21", "keyframes")
 
 
 class StoryboardError(RuntimeError):
@@ -252,6 +252,18 @@ async def _draw_shots(
         urls[shot.idx] = await _upload(
             local, f"{upload_prefix}/shot_{shot.idx:02d}{version_tag}.png", "image/png", site_config,
         ) if local else None
+        if shot.source == "keyframes":
+            # Its second drawing, edited from the first: approved with the
+            # storyboard, so the render joins the two pictures the operator saw.
+            entry = next(x for x in listing["shots"] if x.get("idx") == shot.idx)
+            entry.pop("after_url", None)
+            after = str(work / f"shot_{shot.idx:02d}_after.png")
+            if local and await slr.draw_keyframe_after(
+                shot.model_copy(update={"after_url": None}), before=local, output_path=after, site_config=site_config,
+            ):
+                entry["after_url"] = await _upload(
+                    after, f"{upload_prefix}/shot_{shot.idx:02d}_after{version_tag}.png", "image/png", site_config,
+                )
     if ctx is not None and plates is not None:
         for key, local in ctx.places.items():
             if key in seeded or not os.path.exists(local):
@@ -264,7 +276,29 @@ async def _draw_shots(
         await gpu._unload_comfyui(hard=False)
     except Exception as exc:  # noqa: BLE001  # silent-ok: best effort, logged
         logger.warning("[storyboard] could not free ComfyUI after drawing: %s", exc)
+    _require_pictures(shot_list, urls, site_config)
     return urls
+
+
+def _require_pictures(shot_list: Any, urls: dict[int, str | None], site_config: Any) -> None:
+    """Fail when too many of the pictures this pass drew came back empty.
+
+    The Circuit and the Song (2026-10-15): the image server restarted after
+    shot 2, every later draw was refused, and the storyboard reported ready
+    with 42 of 45 pictures missing. More than story_storyboard_max_missing
+    (a share of the shots drawn) empty is a failure, with the count.
+    """
+    from poindexter.services.settings_defaults import DEFAULTS
+
+    drawable = [shot.idx for shot in shot_list.shots if shot.idx in urls and _kind(shot) in (TALKING, STILL)]
+    missing = [idx for idx in drawable if not urls.get(idx)]
+    raw = site_config.get("story_storyboard_max_missing", None) if site_config is not None else None
+    limit = float(raw if raw not in (None, "") else DEFAULTS["story_storyboard_max_missing"])
+    if drawable and len(missing) / len(drawable) > limit:
+        raise StoryboardError(
+            f"{len(missing)} of {len(drawable)} pictures could not be drawn (shots {missing[:12]}"
+            f"{'...' if len(missing) > 12 else ''}); check the image server and storyboard again",
+        )
 
 
 def _rows(listing: dict[str, Any], timeline: list[dict[str, Any]], urls: dict[int, str | None]) -> list[dict[str, Any]]:
@@ -285,6 +319,8 @@ def _rows(listing: dict[str, Any], timeline: list[dict[str, Any]], urls: dict[in
             "words": _words(timeline, start, end),
             "picture": (shot.frame_prompt if _kind(shot) == TALKING else shot.prompt) or shot.intent or "",
             "image_url": urls.get(shot.idx),
+            **({"after": shot.after_prompt, "after_url": shot.after_url, "transition": shot.transition}
+               if shot.source == "keyframes" else {}),
         })
     return rows
 
@@ -362,11 +398,12 @@ def check_revision(reply: dict[str, Any], known: set[int], cast: set[str] | None
             continue
         if sid not in known:
             errors.append(f"FIX shot {i}: there is no shot {sid}; use one of {sorted(known)}")
-        motion = item.get("motion")
-        if motion is not None and not isinstance(motion, str):
-            errors.append(f'FIX shot {sid}: "motion" is one sentence of text, or is left out')
-        if not str(item.get("prompt") or "").strip() and not str(motion or "").strip():
-            errors.append(f'FIX shot {sid}: write the new "prompt", or a new "motion" for an animated shot')
+        motion, after = item.get("motion"), item.get("after")
+        for field, value in (("motion", motion), ("after", after)):
+            if value is not None and not isinstance(value, str):
+                errors.append(f'FIX shot {sid}: "{field}" is one sentence of text, or is left out')
+        if not any(str(item.get(k) or "").strip() for k in ("prompt", "motion", "after")):
+            errors.append(f'FIX shot {sid}: write the new "prompt", or a new "motion" or "after"')
         seen = item.get("visible")
         if seen is not None and (
             not isinstance(seen, list) or any(str(c).strip().lower() not in (cast or set()) for c in seen)
@@ -381,10 +418,15 @@ def revision_table(rows: list[dict[str, Any]], drawable: set[int], listing: dict
         s.get("idx"): str(s.get("motion") or "").strip()
         for s in listing.get("shots") or [] if s.get("source") == "generative"
     }
+    afters = {
+        s.get("idx"): str(s.get("after_prompt") or "").strip()
+        for s in listing.get("shots") or [] if s.get("source") == "keyframes"
+    }
     return "\n".join(
         f"{r['idx']} | {r['kind']} | {r.get('speaker') or ', '.join(r.get('characters') or []) or '-'} | "
         f"{r.get('words') or '-'} | {r.get('picture') or ''}"
         + (f" | moves: {motions[r['idx']]}" if motions.get(r["idx"]) else "")
+        + (f" | then: {afters[r['idx']]}" if afters.get(r["idx"]) else "")
         for r in rows if r["idx"] in drawable
     )
 
@@ -401,7 +443,9 @@ def apply_revision(listing: dict[str, Any], reply: dict[str, Any]) -> tuple[set[
     """Apply a ``story.storyboard_revise`` reply to ``listing`` in place.
 
     Returns ``(redrawn, changed)``: the shots whose picture changes, and every
-    shot the reply touches. A reply can change only an animated shot's
+    shot the reply touches. A keyframes shot's second drawing changes with
+    ``after`` (The Circuit and the Song, 2026-10-15: an "after" that added a
+    second Cinder could not be fixed by a note). A reply can change only an animated shot's
     ``motion`` and keep its picture: The Battery Drop's render (2026-10-15)
     had right pictures whose movement went wrong ("the camera follows the
     bolt as it falls" ended in two seconds of blur; "lifted quickly" gave
@@ -431,6 +475,13 @@ def apply_revision(listing: dict[str, Any], reply: dict[str, Any]) -> tuple[set[
         motion = str(item.get("motion") or "").strip()
         if motion and shot.get("source") == "generative":
             shot["motion"] = motion[:500]
+        after = str(item.get("after") or "").strip()
+        if after and shot.get("source") == "keyframes":
+            # A new second drawing; the first is redrawn with it, since the
+            # second is an edit of the first.
+            shot["after_prompt"] = with_props(after, props, cast)[:600]
+            shot.pop("after_url", None)
+            redrawn.add(shot["idx"])
     return redrawn, set(by_id) & {s.get("idx") for s in listing.get("shots") or []}
 
 

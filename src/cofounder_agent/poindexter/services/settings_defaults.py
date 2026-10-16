@@ -3249,6 +3249,15 @@ DEFAULTS: dict[str, str] = {
     # and whether it ducks under the lines. Blog videos keep their -18 dB
     # bed. The Battery Drop (2026-10-15) carried its score at -18 dB: about
     # -42 dB in the long silent stretches of a visual piece.
+    # A standing casting rule, one sentence (empty = none). The Glad Labs
+    # studio casts people only (2026-10-15).
+    'story_cast_rule': '',
+    # Each voiced line is heard back (Speaches STT) and voiced again when the
+    # words heard cover less than story_line_min_recall of it (The Battery
+    # Drop, 2026-10-15: "The last one!" squeezed into a 0.4 s mumble).
+    'story_line_check_enabled': 'true',
+    'story_line_min_recall': '0.85',
+    'story_line_check_retries': '2',
     'story_score_dbfs': '-6',
     'story_score_duck': 'true',
     'video_clip_cache_keep_days': '14',
@@ -3507,6 +3516,22 @@ DEFAULTS: dict[str, str] = {
     'story_max_animated_shots': '-1',
     'story_max_talking_shots': '-1',
     'story_visuals_model': '',
+    # A storyboard pass fails when more than this share of the pictures it
+    # drew came back empty (the image server down mid-pass, 2026-10-15).
+    'story_storyboard_max_missing': '0.2',
+    # How a cartoon's action shots move: 'keyframes' (two drawings of the
+    # moment, joined by a dissolve, flicker or cut; nothing generated between
+    # them) or 'animate' (the video model). Matt, 2026-10-15: "every movement
+    # is hallucinated". The second drawing is an edit of the first, worded by
+    # story_keyframe_after_template ({change}). Its last sentence is earned:
+    # "she walks further away" drew a second Cinder walking beside her, and
+    # "the warm room" turned a blue workshop orange (2026-10-15).
+    'story_action_motion': 'keyframes',
+    'story_keyframe_after_template': (
+        'Redraw this exact picture with the same framing, characters, place, light, colours and art style. '
+        'The only change: {change}. Everyone in the picture appears once, as before, and no one is added; '
+        'the light and colours stay exactly as they are.'
+    ),
     # Production design: at most this many props (the objects a story turns
     # on) get one fixed look, carried on every picture that shows them.
     # 0 turns it off.
@@ -6979,6 +7004,10 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'video_clip_cache_enabled': {'owner': 'clip_cache', 'value_type': 'boolean'},
     'video_clip_cache_dir': {'owner': 'clip_cache', 'value_type': 'string'},
     'video_clip_cast_check_enabled': {'owner': 'shot_list_renderer', 'value_type': 'boolean'},
+    'story_cast_rule': {'owner': 'casting', 'value_type': 'string'},
+    'story_line_check_enabled': {'owner': 'dialogue_audio', 'value_type': 'boolean'},
+    'story_line_min_recall': {'owner': 'dialogue_audio', 'value_type': 'float'},
+    'story_line_check_retries': {'owner': 'dialogue_audio', 'value_type': 'integer'},
     'story_score_dbfs': {'owner': 'shot_list_renderer', 'value_type': 'float'},
     'story_score_duck': {'owner': 'shot_list_renderer', 'value_type': 'boolean'},
     'video_clip_cache_keep_days': {'owner': 'clip_cache', 'value_type': 'float'},
@@ -7854,6 +7883,9 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'story_max_animated_shots': {'owner': 'screenplay_director', 'value_type': 'integer'},
     'story_max_talking_shots': {'owner': 'screenplay_director', 'value_type': 'integer'},
     'story_visuals_model': {'owner': 'screenplay_director'},
+    'story_storyboard_max_missing': {'owner': 'storyboard', 'value_type': 'float'},
+    'story_action_motion': {'owner': 'screenplay_director', 'value_type': 'string'},
+    'story_keyframe_after_template': {'owner': 'shot_list_renderer', 'value_type': 'string'},
     'story_max_props': {'owner': 'screenplay_director', 'value_type': 'integer'},
     'persona.presenter.personality': {'owner': 'media_policy', 'value_type': 'string'},
     'image_fanout_enabled': {'value_type': 'boolean'},
