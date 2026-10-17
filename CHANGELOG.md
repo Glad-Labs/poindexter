@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+## [0.158.0](https://github.com/Glad-Labs/poindexter/compare/v0.157.0...v0.158.0) (2026-10-16)
+
+
+### Features
+
+* **media:** a cartoon's action shots are two drawings of the moment, not generated motion ([#4488](https://github.com/Glad-Labs/poindexter/issues/4488))
+* **media:** a revision can redraw a keyframe's second drawing, which adds no one and keeps the light ([#4491](https://github.com/Glad-Labs/poindexter/issues/4491))
+* **media:** a standing casting rule, so a studio can cast people only ([#4487](https://github.com/Glad-Labs/poindexter/issues/4487))
+
+
+### Bug Fixes
+
+* **media:** a sound effect starts on its action's cut, not after its own lead-in silence ([#4486](https://github.com/Glad-Labs/poindexter/issues/4486))
+* **media:** a storyboard that could not draw most of its pictures fails instead of reporting ready ([#4490](https://github.com/Glad-Labs/poindexter/issues/4490))
+* **media:** every voiced line is heard back, and a take that lost words is voiced again ([#4485](https://github.com/Glad-Labs/poindexter/issues/4485))
+* **media:** keyframes moments in a row are a scene in motion, not one source repeated ([#4489](https://github.com/Glad-Labs/poindexter/issues/4489))
+
 ## [0.157.0](https://github.com/Glad-Labs/poindexter/compare/v0.156.0...v0.157.0) (2026-10-15)
 
 
