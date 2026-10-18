@@ -78,6 +78,10 @@ from poindexter.services.media_approval_service import (
     record_pending_standalone,
 )
 from poindexter.services.video_r2_mirror import run_video_r2_mirror
+from poindexter.services.youtube_captions import caption_after_upload
+from poindexter.services.youtube_chapters import chapters_for_upload
+from poindexter.services.youtube_playlists import playlists_after_upload, video_text
+from poindexter.services.youtube_upload_slots import next_upload_slot, record_slot, rfc3339
 from poindexter.utils.exception_format import describe_exception
 from poindexter.utils.findings import emit_finding
 
@@ -554,6 +558,14 @@ async def _dispatch_asset(
         twin_is_short=not shorts,
     )
     tags = _parse_seo_keywords(row.get("seo_keywords") or "")
+    # Chapters for a long video (services/youtube_chapters.py): made from its
+    # transcript before the upload so the first description already has them;
+    # the caption track reuses the same SRT. "" when there are none.
+    chapters = "" if shorts else await chapters_for_upload(
+        pool, site_config, asset_id=row.get("asset_id"),
+        video_path=row.get("storage_path") or "", title=row.get("title") or "",
+        task_id=str(task_id or ""), key_terms=row.get("seo_keywords") or "",
+    )
     description = _build_youtube_description(
         seo_description=row.get("excerpt") or "",
         body=row.get("content") or "",
@@ -563,6 +575,7 @@ async def _dispatch_asset(
         hook=short_lead(package, script) if shorts else "",
         twin_url=twin_url,
         hashtags=hashtags_for_short(tags, site_config=site_config) if shorts else None,
+        chapters=chapters,
     )
     payload = {
         "media_path": row["storage_path"],
@@ -587,6 +600,13 @@ async def _dispatch_asset(
         thumbnail_path = await _fetch_thumbnail_path(pool, task_id, shorts=shorts)
         if thumbnail_path:
             payload["thumbnail_path"] = thumbnail_path
+
+    # Upload slot (services/youtube_upload_slots.py): uploaded now, private
+    # with publishAt, so YouTube makes it public at the next free slot for
+    # this type instead of the moment it was approved. None = public now.
+    publish_at = await next_upload_slot(pool, site_config, shorts=shorts)
+    if publish_at is not None:
+        payload["scheduled_at"] = rfc3339(publish_at)
 
     from poindexter.services.publishing_adapters_db import record_adapter_run
 
@@ -628,11 +648,46 @@ async def _dispatch_asset(
                     platform, _subject(row), shorts, result.get("post_id"),
                 )
                 await _record(True)
+                if publish_at is not None and row.get("asset_id"):
+                    try:
+                        await record_slot(pool, row["asset_id"], publish_at)
+                    except Exception as exc:  # noqa: BLE001 — the upload landed; a lost stamp only risks a shared slot
+                        logger.warning(
+                            "[MEDIA_DISTRIBUTE] slot stamp failed for %s: %s",
+                            row["asset_id"], describe_exception(exc),
+                        )
                 if payload.get("thumbnail_path"):
                     await _record_thumbnail_outcome(
                         pool, task_id=task_id, post_id=_subject(row),
                         video_id=result.get("post_id"),
                         status=str(result.get("thumbnail") or ""),
+                        shorts=shorts,
+                    )
+                if platform == "youtube" and result.get("post_id"):
+                    # The caption track (services/youtube_captions.py): the
+                    # render burns captions into the pixels but YouTube search
+                    # reads only a caption track. Best-effort, never raises.
+                    await caption_after_upload(
+                        pool, site_config,
+                        asset_id=row.get("asset_id"),
+                        video_path=row.get("storage_path") or "",
+                        video_id=str(result.get("post_id")),
+                        subject=_subject(row) or "",
+                        task_id=str(task_id or ""),
+                        shorts=shorts,
+                    )
+                if platform == "youtube" and result.get("post_id"):
+                    # Topic playlists (services/youtube_playlists.py), matched
+                    # on the post's title + SEO keywords and the upload's own
+                    # title. Best-effort, never raises.
+                    await playlists_after_upload(
+                        pool, site_config,
+                        asset_id=row.get("asset_id"),
+                        video_id=str(result.get("post_id")),
+                        text=video_text(
+                            row.get("title") or "", row.get("seo_keywords") or "", payload["title"],
+                        ),
+                        subject=_subject(row) or "",
                         shorts=shorts,
                     )
             else:

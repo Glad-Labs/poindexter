@@ -1296,3 +1296,266 @@ def test_short_package_failures_and_refusals_exit_non_zero(runner, monkeypatch):
     _stub_packages(monkeypatch, [], exc=ValueError("--title/--description need --post naming exactly one Short; 9 matched"))
     res = runner.invoke(_integrations_mod.integrations_group, ["youtube", "short-package", "--title", "x"])
     assert res.exit_code == 1 and "exactly one Short" in res.output
+
+
+# ---------------------------------------------------------------------------
+# youtube performance — the read-only per-video report
+# ---------------------------------------------------------------------------
+
+
+def _stub_performance(monkeypatch, perf):
+    import poindexter.cli._dataplane as dp
+    import poindexter.services.youtube_performance as yp
+
+    calls: list[dict[str, Any]] = []
+
+    async def _channel_performance(_pool, **kw):
+        calls.append(kw)
+        return perf
+
+    def _run_service(factory):
+        import asyncio
+
+        return asyncio.run(factory(object()))
+
+    monkeypatch.setattr(yp, "channel_performance", _channel_performance)
+    monkeypatch.setattr(dp, "run_service", _run_service)
+    return calls
+
+
+def _perf(videos, *, sources=None, terms=None):
+    import datetime as dt
+
+    from poindexter.services.youtube_performance import ChannelPerformance
+
+    return ChannelPerformance(
+        start=dt.date(2026, 9, 20), end=dt.date(2026, 10, 17), videos=videos,
+        sources=sources or {}, search_terms=terms or [],
+    )
+
+
+def _video(**kw):
+    from poindexter.services.youtube_performance import VideoPerformance
+
+    base = dict(video_id="vidA", medium="short", title="A Short", duration_seconds=40.0)
+    base.update(kw)
+    return VideoPerformance(**base)  # type: ignore[arg-type]
+
+
+def test_performance_lists_views_retention_sources_and_terms(runner, monkeypatch):
+    calls = _stub_performance(monkeypatch, _perf(
+        [_video(views=20, watch_minutes=4, subscribers_gained=2, impressions=100, impression_clicks=4)],
+        sources={"Shorts feed": 15, "YouTube search": 5},
+        terms=[("gpu undervolting", 5)],
+    ))
+    res = runner.invoke(_integrations_mod.integrations_group, ["youtube", "performance", "--days", "28"])
+    assert res.exit_code == 0, res.output
+    assert calls == [{"days": 28}]
+    line = next(ln for ln in res.output.splitlines() if ln.startswith("vidA"))
+    # 20 views, 12 s average of a 40 s Short = 30% kept, +2 subs, 4% CTR.
+    assert line.split()[:8] == ["vidA", "short", "20", "12", "30%", "+2", "100", "4%"]
+    assert "short: 1 videos, 20 views (20.0 per video)" in res.output
+    assert "Shorts feed" in res.output and "75%" in res.output
+    assert "gpu undervolting" in res.output
+
+
+def test_performance_says_when_views_have_not_landed_yet(runner, monkeypatch):
+    _stub_performance(monkeypatch, _perf([_video(impressions=50, impression_clicks=1)]))
+    res = runner.invoke(_integrations_mod.integrations_group, ["youtube", "performance"])
+    assert res.exit_code == 0, res.output
+    assert "No views recorded yet" in res.output
+    assert "per video)" not in res.output  # no all-zero per-type summary
+
+
+def test_performance_with_no_rows(runner, monkeypatch):
+    _stub_performance(monkeypatch, _perf([]))
+    res = runner.invoke(_integrations_mod.integrations_group, ["youtube", "performance"])
+    assert res.exit_code == 0, res.output
+    assert "No YouTube rows in this window" in res.output
+
+
+# ---------------------------------------------------------------------------
+# youtube captions — caption tracks for videos already on YouTube
+# ---------------------------------------------------------------------------
+
+
+def _stub_captions(monkeypatch, outcomes):
+    import poindexter.cli._dataplane as dp
+    import poindexter.services.di_wiring as di
+    import poindexter.services.youtube_captions as yc
+
+    calls: list[dict[str, Any]] = []
+
+    async def _backfill(_pool, _sc, **kw):
+        calls.append(kw)
+        return list(outcomes)
+
+    async def _wire(_pool):
+        from poindexter.services.site_config import SiteConfig
+
+        return SiteConfig(), None
+
+    def _run_service(factory):
+        import asyncio
+
+        return asyncio.run(factory(object()))
+
+    monkeypatch.setattr(yc, "backfill_captions", _backfill)
+    monkeypatch.setattr(di, "build_and_wire_subprocess_with_container", _wire)
+    monkeypatch.setattr(dp, "run_service", _run_service)
+    return calls
+
+
+def _caption(**kw: Any):
+    from poindexter.services.youtube_captions import CaptionOutcome
+
+    base = dict(video_id="vidA", medium="short", title="A Short", srt_path="/v/a.srt",
+                action="transcribed — review, then --apply", cues=8)
+    base.update(kw)
+    return CaptionOutcome(**base)  # type: ignore[arg-type]
+
+
+def test_captions_default_is_a_dry_run_that_names_the_files(runner, monkeypatch):
+    calls = _stub_captions(monkeypatch, [_caption()])
+    res = runner.invoke(_integrations_mod.integrations_group, ["youtube", "captions"])
+    assert res.exit_code == 0, res.output
+    assert calls == [{"selector": None, "apply": False, "limit": None}]
+    assert "DRY RUN" in res.output and "nothing sent" in res.output
+    assert "8 cues · /v/a.srt" in res.output
+    assert "re-run with --apply" in res.output
+
+
+def test_captions_apply_passes_through_and_fails_on_a_failure(runner, monkeypatch):
+    calls = _stub_captions(monkeypatch, [_caption(action="failed: quota", failed=True, srt_path="")])
+    res = runner.invoke(
+        _integrations_mod.integrations_group, ["youtube", "captions", "--post", "vidA", "--apply"],
+    )
+    assert calls == [{"selector": "vidA", "apply": True, "limit": None}]
+    assert res.exit_code == 1
+    assert "APPLIED" in res.output and "failed: quota" in res.output
+
+
+# ---------------------------------------------------------------------------
+# youtube playlists — topic playlists for videos already on YouTube
+# ---------------------------------------------------------------------------
+
+
+def _stub_playlists(monkeypatch, outcomes):
+    import poindexter.cli._dataplane as dp
+    import poindexter.services.di_wiring as di
+    import poindexter.services.youtube_playlists as ypl
+
+    calls: list[dict[str, Any]] = []
+
+    async def _backfill(_pool, _sc, **kw):
+        calls.append(kw)
+        return list(outcomes)
+
+    async def _wire(_pool):
+        from poindexter.services.site_config import SiteConfig
+
+        return SiteConfig(), None
+
+    def _run_service(factory):
+        import asyncio
+
+        return asyncio.run(factory(object()))
+
+    monkeypatch.setattr(ypl, "backfill_playlists", _backfill)
+    monkeypatch.setattr(di, "build_and_wire_subprocess_with_container", _wire)
+    monkeypatch.setattr(dp, "run_service", _run_service)
+    return calls
+
+
+def _pl(**kw: Any):
+    from poindexter.services.youtube_playlists import PlaylistOutcome
+
+    base = dict(video_id="vidA", medium="long", title="VRAM budgeting", playlists=["Local AI on Your Own GPU"],
+                action="would add — review, then --apply")
+    base.update(kw)
+    return PlaylistOutcome(**base)  # type: ignore[arg-type]
+
+
+def test_playlists_dry_run_lists_matches_and_unmatched(runner, monkeypatch):
+    calls = _stub_playlists(monkeypatch, [_pl(), _pl(video_id="vidB", title="Cats", playlists=[], action="no playlist matched")])
+    res = runner.invoke(_integrations_mod.integrations_group, ["youtube", "playlists"])
+    assert res.exit_code == 0, res.output
+    assert calls == [{"selector": None, "apply": False, "limit": None}]
+    assert "DRY RUN" in res.output and "Local AI on Your Own GPU" in res.output
+    assert "1 video(s) matched no playlist" in res.output
+    assert "re-run with --apply" in res.output
+
+
+def test_playlists_apply_fails_on_a_failure(runner, monkeypatch):
+    calls = _stub_playlists(monkeypatch, [_pl(action="failed: quota", failed=True)])
+    res = runner.invoke(_integrations_mod.integrations_group, ["youtube", "playlists", "--apply", "--limit", "3"])
+    assert calls == [{"selector": None, "apply": True, "limit": 3}]
+    assert res.exit_code == 1 and "APPLIED" in res.output
+
+
+# ---------------------------------------------------------------------------
+# youtube chapters — chapters for long videos already on YouTube
+# ---------------------------------------------------------------------------
+
+
+def test_chapters_stores_locally_and_names_the_push(runner, monkeypatch):
+    import poindexter.cli._dataplane as dp
+    import poindexter.services.di_wiring as di
+    import poindexter.services.youtube_chapters as ych
+    from poindexter.services.youtube_chapters import ChapterOutcome
+
+    calls: list[dict[str, Any]] = []
+
+    async def _backfill(_pool, _sc, **kw):
+        calls.append(kw)
+        return [ChapterOutcome(video_id="vidA", title="The Gap", chapters="0:00 A\n0:44 B\n1:15 C",
+                               action="stored — push with sync-metadata --apply")]
+
+    async def _wire(_pool):
+        from poindexter.services.site_config import SiteConfig
+
+        return SiteConfig(), None
+
+    def _run_service(factory):
+        import asyncio
+
+        return asyncio.run(factory(object()))
+
+    monkeypatch.setattr(ych, "backfill_chapters", _backfill)
+    monkeypatch.setattr(di, "build_and_wire_subprocess_with_container", _wire)
+    monkeypatch.setattr(dp, "run_service", _run_service)
+    res = runner.invoke(_integrations_mod.integrations_group, ["youtube", "chapters", "--regenerate"])
+    assert res.exit_code == 0, res.output
+    assert calls == [{"selector": None, "regenerate": True, "limit": None}]
+    assert "nothing sent" in res.output and "0:44 B" in res.output
+    assert "sync-metadata --apply" in res.output
+
+
+def test_playlists_shelves_dry_run(runner, monkeypatch):
+    import poindexter.cli._dataplane as dp
+    import poindexter.services.di_wiring as di
+    import poindexter.services.youtube_playlists as ypl
+
+    calls: list[bool] = []
+
+    async def _shelves(_sc, *, apply):
+        calls.append(apply)
+        return True, "ok", {"Local AI on Your Own GPU": "would add", "News": "already shown"}
+
+    async def _wire(_pool):
+        from poindexter.services.site_config import SiteConfig
+
+        return SiteConfig(), None
+
+    def _run_service(factory):
+        import asyncio
+
+        return asyncio.run(factory(object()))
+
+    monkeypatch.setattr(ypl, "sync_shelves", _shelves)
+    monkeypatch.setattr(di, "build_and_wire_subprocess_with_container", _wire)
+    monkeypatch.setattr(dp, "run_service", _run_service)
+    res = runner.invoke(_integrations_mod.integrations_group, ["youtube", "playlists", "--shelves"])
+    assert res.exit_code == 0, res.output
+    assert calls == [False]
+    assert "would add" in res.output and "Re-run with --apply" in res.output

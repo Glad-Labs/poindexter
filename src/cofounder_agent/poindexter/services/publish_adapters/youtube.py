@@ -46,6 +46,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import re
 import time
 from collections.abc import AsyncIterator
 from typing import Any
@@ -82,11 +83,49 @@ _SCOPES = ["https://www.googleapis.com/auth/youtube.upload"]
 _UPDATE_SCOPE = "https://www.googleapis.com/auth/youtube.force-ssl"
 _SCOPES_WITH_UPDATE = [*_SCOPES, _UPDATE_SCOPE]
 
+# A playlist created moments ago 404s for a few seconds; its first insert is
+# retried this many times, waiting BACKOFF * attempt seconds between tries.
+_PLAYLIST_INSERT_ATTEMPTS = 4
+_PLAYLIST_INSERT_BACKOFF_S = 2.0
+
 # Read-only channel analytics, for the ``youtube_reporting`` tap (thumbnail
 # impressions + click-through from the Reporting API). Opt-in for the same
 # reason as the update scope: an install that never measures reach never
 # holds it. ``setup --with-analytics`` requests it.
 _ANALYTICS_SCOPE = "https://www.googleapis.com/auth/yt-analytics.readonly"
+
+
+#: YouTube Data API v3 units per call (developers.google.com/youtube/v3/determine_quota_cost).
+#: The daily allowance is 10,000 and resets at midnight Pacific; an upload is
+#: 1,600 of it, so a backfill that spends the day's quota also blocks uploads.
+QUOTA_UNITS = {
+    "videos.insert": 1600,
+    "videos.list": 1,
+    "videos.update": 50,
+    "thumbnails.set": 50,
+    "captions.list": 50,
+    "captions.insert": 400,
+    "playlists.list": 1,
+    "playlists.insert": 50,
+    "playlistItems.list": 1,
+    "playlistItems.insert": 50,
+    "channelSections.list": 1,
+    "channelSections.insert": 50,
+}
+DAILY_QUOTA_UNITS = 10_000
+
+_QUOTA_EXHAUSTED = re.compile(r"quotaExceeded|dailyLimitExceeded|exceeded your\W.{0,120}?quota", re.IGNORECASE)
+
+
+def is_quota_exhausted(text: Any) -> bool:
+    """True when a Google error says the day's API quota is spent.
+
+    Matched on the message because the reason code is not always present and
+    the human text wraps "quota" in a link (``exceeded your <a ...>quota</a>``).
+    Seen 2026-10-18, when a caption backfill (450 units a video) spent the day
+    and every later call of a playlist backfill failed the same way.
+    """
+    return bool(_QUOTA_EXHAUSTED.search(str(text or "")))
 
 
 def describe_thumbnail_error(exc: Exception) -> str:
@@ -624,6 +663,250 @@ class YouTubePublishAdapter:
         except Exception as exc:  # noqa: BLE001 — the caller reports it per video
             return False, describe_thumbnail_error(exc)
         return True, "set"
+
+    @staticmethod
+    def _set_captions_blocking(
+        *,
+        credentials: Any,
+        video_id: str,
+        srt_path: str,
+        language: str,
+        name: str,
+    ) -> dict[str, Any]:
+        """Add a caption track unless one with this language and name exists.
+
+        ``captions.list`` (50 units) first, so a re-run never stacks a second
+        copy of our track; YouTube's own speech track (``trackKind='asr'``) is
+        ignored. ``captions.insert`` is 400 units and needs the
+        ``youtube.force-ssl`` scope (``setup --with-update``).
+        Returns ``{"id": ..., "existing": bool}``.
+        """
+        from googleapiclient.discovery import build  # type: ignore[import-not-found]
+        from googleapiclient.http import MediaFileUpload  # type: ignore[import-not-found]
+
+        youtube = build("youtube", "v3", credentials=credentials, cache_discovery=False)
+        listed = youtube.captions().list(part="snippet", videoId=video_id).execute()
+        for item in listed.get("items") or []:
+            snip = item.get("snippet") or {}
+            if (
+                str(snip.get("trackKind") or "").lower() != "asr"
+                and str(snip.get("language") or "").lower() == language.lower()
+                and str(snip.get("name") or "") == name
+            ):
+                return {"id": item.get("id"), "existing": True}
+        media = MediaFileUpload(srt_path, mimetype="application/octet-stream", resumable=False)
+        created = youtube.captions().insert(
+            part="snippet",
+            body={"snippet": {"videoId": video_id, "language": language, "name": name, "isDraft": False}},
+            media_body=media,
+        ).execute()
+        return {"id": created.get("id"), "existing": False}
+
+    async def set_captions(
+        self, *, video_id: str, srt_path: str, language: str, name: str, force: bool = False,
+    ) -> tuple[bool, str]:
+        """Attach an SRT caption track to an already-published video.
+
+        Returns ``(ok, detail)``: ``(True, "set")``, ``(True, "already there")``
+        or ``(False, why)``, naming the re-consent command when the token lacks
+        ``youtube.force-ssl``.
+        """
+        if not video_id:
+            return False, "no video id"
+        if not srt_path or not os.path.exists(srt_path):
+            return False, f"caption file missing ({srt_path})"
+        ready, error, secrets = await self._check_gating(force=force)
+        if not ready:
+            return False, str(error or "youtube adapter not ready")
+        credentials = self._build_credentials(secrets)
+        try:
+            result = await asyncio.to_thread(
+                self._set_captions_blocking,
+                credentials=credentials, video_id=video_id, srt_path=srt_path,
+                language=language, name=name,
+            )
+        except Exception as exc:  # noqa: BLE001 — the caller reports it per video
+            if _is_insufficient_scope(exc):
+                return False, (
+                    "the token lacks youtube.force-ssl, which captions need — run "
+                    "`poindexter integrations youtube setup --with-update`. "
+                    f"Google said: {str(exc)[:300]}"
+                )
+            return False, str(exc)[:400]
+        return True, "already there" if result.get("existing") else "set"
+
+    @staticmethod
+    def _add_to_playlists_blocking(
+        *,
+        credentials: Any,
+        video_id: str,
+        playlists: list[tuple[str, str]],
+        privacy: str,
+    ) -> dict[str, str]:
+        """Put the video in each ``(title, description)`` playlist, creating any missing.
+
+        Playlists are found by exact title among the channel's own
+        (``playlists.list mine=true``, 1 unit a page) and created when absent
+        (``playlists.insert``, 50). Membership is checked first
+        (``playlistItems.list`` filtered by ``videoId``, 1), so a re-run never
+        adds the video twice; ``playlistItems.insert`` is 50. Needs
+        ``youtube.force-ssl``. Returns ``{title: "added" | "already in"}``.
+        """
+        from googleapiclient.discovery import build  # type: ignore[import-not-found]
+
+        youtube = build("youtube", "v3", credentials=credentials, cache_discovery=False)
+        existing: dict[str, str] = {}
+        page_token = None
+        while True:
+            kwargs: dict[str, Any] = {"part": "snippet", "mine": True, "maxResults": 50}
+            if page_token:
+                kwargs["pageToken"] = page_token
+            resp = youtube.playlists().list(**kwargs).execute()
+            for item in resp.get("items") or []:
+                title = str((item.get("snippet") or {}).get("title") or "")
+                existing.setdefault(title, str(item.get("id")))
+            page_token = resp.get("nextPageToken")
+            if not page_token:
+                break
+        outcome: dict[str, str] = {}
+        for title, description in playlists:
+            playlist_id = existing.get(title)
+            created_now = False
+            if not playlist_id:
+                created = youtube.playlists().insert(
+                    part="snippet,status",
+                    body={
+                        "snippet": {"title": title[:150], "description": description[:5000]},
+                        "status": {"privacyStatus": privacy},
+                    },
+                ).execute()
+                playlist_id = str(created.get("id"))
+                existing[title] = playlist_id
+                created_now = True
+            # A playlist created a moment ago is empty, and YouTube answers 404
+            # for it for a few seconds (seen live 2026-10-18), so it skips the
+            # membership check and its insert retries a not-found briefly.
+            if not created_now:
+                member = youtube.playlistItems().list(
+                    part="id", playlistId=playlist_id, videoId=video_id, maxResults=1,
+                ).execute()
+                if member.get("items"):
+                    outcome[title] = "already in"
+                    continue
+            body = {"snippet": {"playlistId": playlist_id, "resourceId": {"kind": "youtube#video", "videoId": video_id}}}
+            for attempt in range(_PLAYLIST_INSERT_ATTEMPTS):
+                try:
+                    youtube.playlistItems().insert(part="snippet", body=body).execute()
+                    break
+                except Exception as exc:  # noqa: BLE001 — only a fresh playlist's not-found is retried
+                    if not created_now or "404" not in str(exc) or attempt == _PLAYLIST_INSERT_ATTEMPTS - 1:
+                        raise
+                    time.sleep(_PLAYLIST_INSERT_BACKOFF_S * (attempt + 1))
+            outcome[title] = "added"
+        return outcome
+
+    async def add_to_playlists(
+        self, *, video_id: str, playlists: list[tuple[str, str]], privacy: str = "public", force: bool = False,
+    ) -> tuple[bool, str, dict[str, str]]:
+        """Add an already-published video to playlists by title.
+
+        Returns ``(ok, detail, {title: status})``; ``detail`` names the
+        re-consent command when the token lacks ``youtube.force-ssl``.
+        """
+        if not video_id:
+            return False, "no video id", {}
+        if not playlists:
+            return True, "no playlist matched", {}
+        ready, error, secrets = await self._check_gating(force=force)
+        if not ready:
+            return False, str(error or "youtube adapter not ready"), {}
+        credentials = self._build_credentials(secrets)
+        try:
+            outcome = await asyncio.to_thread(
+                self._add_to_playlists_blocking,
+                credentials=credentials, video_id=video_id, playlists=playlists, privacy=privacy,
+            )
+        except Exception as exc:  # noqa: BLE001 — the caller reports it per video
+            if _is_insufficient_scope(exc):
+                return False, (
+                    "the token lacks youtube.force-ssl, which playlists need — run "
+                    "`poindexter integrations youtube setup --with-update`. "
+                    f"Google said: {str(exc)[:300]}"
+                ), {}
+            return False, str(exc)[:400], {}
+        return True, "ok", outcome
+
+    @staticmethod
+    def _ensure_shelves_blocking(*, credentials: Any, titles: list[str], apply: bool) -> dict[str, str]:
+        """Show each titled playlist as a section (shelf) on the channel home page.
+
+        ``playlists.list`` (1 unit a page) maps titles to ids;
+        ``channelSections.list`` (1) says which playlists already have a
+        section; ``channelSections.insert`` (50) adds a ``singlePlaylist``
+        section for each one that has none, appended after the existing ones.
+        ``apply=False`` only reports. Returns ``{title: "added" |
+        "already shown" | "would add" | "no playlist yet"}``.
+        """
+        from googleapiclient.discovery import build  # type: ignore[import-not-found]
+
+        youtube = build("youtube", "v3", credentials=credentials, cache_discovery=False)
+        ids: dict[str, str] = {}
+        page_token = None
+        while True:
+            kwargs: dict[str, Any] = {"part": "snippet", "mine": True, "maxResults": 50}
+            if page_token:
+                kwargs["pageToken"] = page_token
+            resp = youtube.playlists().list(**kwargs).execute()
+            for item in resp.get("items") or []:
+                ids.setdefault(str((item.get("snippet") or {}).get("title") or ""), str(item.get("id")))
+            page_token = resp.get("nextPageToken")
+            if not page_token:
+                break
+        sections = youtube.channelSections().list(part="contentDetails", mine=True).execute()
+        shown: set[str] = set()
+        for section in sections.get("items") or []:
+            shown.update((section.get("contentDetails") or {}).get("playlists") or [])
+        outcome: dict[str, str] = {}
+        for title in titles:
+            playlist_id = ids.get(title)
+            if not playlist_id:
+                outcome[title] = "no playlist yet"
+            elif playlist_id in shown:
+                outcome[title] = "already shown"
+            elif not apply:
+                outcome[title] = "would add"
+            else:
+                youtube.channelSections().insert(
+                    part="snippet,contentDetails",
+                    body={"snippet": {"type": "singlePlaylist"}, "contentDetails": {"playlists": [playlist_id]}},
+                ).execute()
+                shown.add(playlist_id)
+                outcome[title] = "added"
+        return outcome
+
+    async def ensure_playlist_shelves(
+        self, *, titles: list[str], apply: bool = True, force: bool = False,
+    ) -> tuple[bool, str, dict[str, str]]:
+        """Show these playlists as shelves on the channel page. ``(ok, detail, {title: status})``."""
+        if not titles:
+            return True, "no playlists configured", {}
+        ready, error, secrets = await self._check_gating(force=force)
+        if not ready:
+            return False, str(error or "youtube adapter not ready"), {}
+        credentials = self._build_credentials(secrets)
+        try:
+            outcome = await asyncio.to_thread(
+                self._ensure_shelves_blocking, credentials=credentials, titles=titles, apply=apply,
+            )
+        except Exception as exc:  # noqa: BLE001 — the caller reports it
+            if _is_insufficient_scope(exc):
+                return False, (
+                    "the token lacks youtube.force-ssl, which channel sections need — run "
+                    "`poindexter integrations youtube setup --with-update`. "
+                    f"Google said: {str(exc)[:300]}"
+                ), {}
+            return False, str(exc)[:400], {}
+        return True, "ok", outcome
 
     async def update_metadata(
         self,

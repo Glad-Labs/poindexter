@@ -1006,6 +1006,236 @@ def youtube_thumbnails(
         raise SystemExit(1)
 
 
+@youtube_group.command("captions")
+@click.option(
+    "--post", "selector", default=None,
+    help="One post id, task id or YouTube video id. Default: every video on YouTube without a caption track.",
+)
+@click.option("--limit", default=None, type=int, help="Cap how many videos are processed.")
+@click.option(
+    "--apply", "do_apply", is_flag=True,
+    help=(
+        "Upload each video's STORED caption file to YouTube. Without it, the videos "
+        "are transcribed and the SRT stored next to each for review; nothing is sent."
+    ),
+)
+def youtube_captions(selector: str | None, limit: int | None, do_apply: bool) -> None:
+    """Add caption tracks to videos already on YouTube.
+
+    \b
+    1. Dry run (default): transcribe each uncaptioned video's own audio with
+       the render's caption engine and store <video>.srt beside it.
+    2. --apply: upload exactly those stored files (captions.insert). A track
+       with the same language and name already on a video is left alone.
+
+    New uploads get their captions automatically (youtube_captions_enabled).
+    Needs the youtube.force-ssl scope (`setup --with-update`). Runs in the
+    worker container, which has ffmpeg and reaches the caption engine:
+    `docker exec poindexter-worker python -m poindexter.cli integrations youtube captions`.
+    """
+    from poindexter.cli._dataplane import run_service
+    from poindexter.services.youtube_captions import backfill_captions
+
+    async def _go(pool):
+        from poindexter.services.di_wiring import build_and_wire_subprocess_with_container
+        from poindexter.services.settings_read_telemetry import flush_read_telemetry
+
+        sc, _container = await build_and_wire_subprocess_with_container(pool)
+        try:
+            return await backfill_captions(pool, sc, selector=selector, apply=do_apply, limit=limit)
+        finally:
+            await flush_read_telemetry(pool, sc)
+
+    try:
+        outcomes = run_service(_go)
+    except Exception as exc:
+        click.echo(f"Error: {exc}", err=True)
+        raise SystemExit(1) from exc
+    if not outcomes:
+        click.echo("No video matched." if selector else "No videos on YouTube yet.")
+        return
+    mode = "APPLIED" if do_apply else "DRY RUN — transcribed and stored locally, nothing sent"
+    click.echo(f"YouTube captions — {mode}\n")
+    for o in outcomes:
+        line = f"{o.video_id:<14}{o.medium:<6}{o.action}  {o.title[:55]}"
+        if o.failed:
+            click.secho(line, fg="red")
+        else:
+            click.echo(line)
+        if o.srt_path:
+            click.echo(f"{'':<20}{o.cues} cues · {o.srt_path}")
+    failed = [o for o in outcomes if o.failed]
+    if not do_apply and any(o.srt_path for o in outcomes):
+        from poindexter.services.publish_adapters.youtube import DAILY_QUOTA_UNITS
+        from poindexter.services.youtube_captions import CAPTION_QUOTA_UNITS
+
+        ready = sum(1 for o in outcomes if o.srt_path and not o.failed)
+        click.echo(
+            f"\n--apply would spend about {ready * CAPTION_QUOTA_UNITS:,} of the "
+            f"{DAILY_QUOTA_UNITS:,} daily YouTube API units ({ready} x {CAPTION_QUOTA_UNITS}); "
+            "an upload needs 1,600, so leave room for the day's videos."
+        )
+        click.echo("Review the files above, then re-run with --apply to upload them.")
+    if failed:
+        raise SystemExit(1)
+
+
+@youtube_group.command("playlists")
+@click.option(
+    "--post", "selector", default=None,
+    help="One post id, task id or YouTube video id. Default: every video on YouTube.",
+)
+@click.option("--limit", default=None, type=int, help="Cap how many videos are processed.")
+@click.option(
+    "--apply", "do_apply", is_flag=True,
+    help=(
+        "Add each video to its matched playlists on YouTube, creating any playlist "
+        "that does not exist yet. Without it, the matches are printed and nothing is sent."
+    ),
+)
+@click.option(
+    "--shelves", is_flag=True,
+    help=(
+        "Instead: show each playlist as a shelf on the channel home page (dry run "
+        "lists what would be added; --apply adds them)."
+    ),
+)
+def youtube_playlists(selector: str | None, limit: int | None, do_apply: bool, shelves: bool) -> None:
+    """Put videos already on YouTube into their topic playlists.
+
+    \b
+    The playlists and their keywords are the youtube_playlists setting; a
+    video joins those whose keywords appear in its title or SEO keywords
+    (at most youtube_playlist_max_per_video). New uploads join automatically.
+    1. Dry run (default): print each video's matches.
+    2. --apply: add them, oldest video first. A video already in a playlist
+       is never added twice.
+
+    Needs the youtube.force-ssl scope (`setup --with-update`). Runs in the
+    worker container: `docker exec poindexter-worker python -m poindexter.cli
+    integrations youtube playlists`.
+    """
+    from poindexter.cli._dataplane import run_service
+    from poindexter.services.youtube_playlists import backfill_playlists, sync_shelves
+
+    if shelves:
+        async def _shelves(pool):
+            from poindexter.services.di_wiring import build_and_wire_subprocess_with_container
+            from poindexter.services.settings_read_telemetry import flush_read_telemetry
+
+            sc, _container = await build_and_wire_subprocess_with_container(pool)
+            try:
+                return await sync_shelves(sc, apply=do_apply)
+            finally:
+                await flush_read_telemetry(pool, sc)
+
+        try:
+            ok, detail, outcome = run_service(_shelves)
+        except Exception as exc:
+            click.echo(f"Error: {exc}", err=True)
+            raise SystemExit(1) from exc
+        click.echo(f"Channel page shelves — {'APPLIED' if do_apply else 'DRY RUN — nothing sent'}\n")
+        if not ok:
+            click.secho(detail, fg="red")
+            raise SystemExit(1)
+        for title, status in outcome.items():
+            click.echo(f"  {status:<16}{title}")
+        if not outcome:
+            click.echo(f"  {detail}")
+        if not do_apply and "would add" in outcome.values():
+            click.echo("\nRe-run with --apply to add them.")
+        return
+
+    async def _go(pool):
+        from poindexter.services.di_wiring import build_and_wire_subprocess_with_container
+        from poindexter.services.settings_read_telemetry import flush_read_telemetry
+
+        sc, _container = await build_and_wire_subprocess_with_container(pool)
+        try:
+            return await backfill_playlists(pool, sc, selector=selector, apply=do_apply, limit=limit)
+        finally:
+            await flush_read_telemetry(pool, sc)
+
+    try:
+        outcomes = run_service(_go)
+    except Exception as exc:
+        click.echo(f"Error: {exc}", err=True)
+        raise SystemExit(1) from exc
+    if not outcomes:
+        click.echo("No video matched." if selector else "No videos on YouTube yet.")
+        return
+    mode = "APPLIED" if do_apply else "DRY RUN — nothing sent"
+    click.echo(f"YouTube playlists — {mode}\n")
+    for o in outcomes:
+        line = f"{o.video_id:<14}{o.medium:<6}{o.title[:60]}"
+        click.secho(line, fg="red") if o.failed else click.echo(line)
+        click.echo(f"{'':<20}{' + '.join(o.playlists) or '—'}  ({o.action})")
+    unmatched = [o for o in outcomes if not o.playlists]
+    if unmatched:
+        click.echo(f"\n{len(unmatched)} video(s) matched no playlist; add keywords to youtube_playlists to place them.")
+    if not do_apply and any(o.playlists for o in outcomes):
+        from poindexter.services.publish_adapters.youtube import DAILY_QUOTA_UNITS
+        from poindexter.services.youtube_playlists import estimate_quota_units
+
+        click.echo(
+            f"--apply would spend about {estimate_quota_units(outcomes):,} of the "
+            f"{DAILY_QUOTA_UNITS:,} daily YouTube API units (+50 per playlist created)."
+        )
+        click.echo("Review the matches above, then re-run with --apply.")
+    if any(o.failed for o in outcomes):
+        raise SystemExit(1)
+
+
+@youtube_group.command("chapters")
+@click.option("--post", "selector", default=None, help="One post id or YouTube video id. Default: every long video on YouTube.")
+@click.option("--limit", default=None, type=int, help="Cap how many videos are processed.")
+@click.option("--regenerate", is_flag=True, help="Replace stored chapters with freshly written ones.")
+def youtube_chapters(selector: str | None, limit: int | None, regenerate: bool) -> None:
+    """Write and store chapters for long videos already on YouTube.
+
+    \b
+    A LOCAL write: nothing is sent. The director model splits each video's
+    transcript (its caption SRT) into "M:SS Title" chapters, checked in code
+    and stored on the video's row. Then:
+      sync-metadata --apply   puts them into the descriptions on YouTube.
+    New long uploads get chapters automatically (youtube_chapters_enabled).
+
+    Runs in the worker container, which reaches the model:
+    `docker exec poindexter-worker python -m poindexter.cli integrations youtube chapters`.
+    """
+    from poindexter.cli._dataplane import run_service
+    from poindexter.services.youtube_chapters import backfill_chapters
+
+    async def _go(pool):
+        from poindexter.services.di_wiring import build_and_wire_subprocess_with_container
+        from poindexter.services.settings_read_telemetry import flush_read_telemetry
+
+        sc, _container = await build_and_wire_subprocess_with_container(pool)
+        try:
+            return await backfill_chapters(pool, sc, selector=selector, regenerate=regenerate, limit=limit)
+        finally:
+            await flush_read_telemetry(pool, sc)
+
+    try:
+        outcomes = run_service(_go)
+    except Exception as exc:
+        click.echo(f"Error: {exc}", err=True)
+        raise SystemExit(1) from exc
+    if not outcomes:
+        click.echo("No long video matched." if selector else "No long videos on YouTube yet.")
+        return
+    click.echo("YouTube chapters — stored locally, nothing sent\n")
+    for o in outcomes:
+        line = f"{o.video_id:<14}{o.action}  {o.title[:55]}"
+        click.secho(line, fg="red") if o.failed else click.echo(line)
+        for chapter in (o.chapters or "").splitlines():
+            click.echo(f"{'':<16}{chapter}")
+    if any(o.chapters for o in outcomes):
+        click.echo("\nReview the chapters above, then push them with: poindexter integrations youtube sync-metadata --apply")
+    if any(o.failed for o in outcomes):
+        raise SystemExit(1)
+
+
 @youtube_group.command("short-package")
 @click.option(
     "--post", "selector", default=None,
@@ -1083,6 +1313,69 @@ def youtube_short_package(
         )
     if any(o.failed for o in outcomes):
         raise SystemExit(1)
+
+
+@youtube_group.command("performance")
+@click.option("--days", default=28, show_default=True, type=int, help="Window, ending today.")
+@click.option("--limit", default=25, show_default=True, type=int, help="Videos to list, most viewed first.")
+def youtube_performance(days: int, limit: int) -> None:
+    """How each video is doing: views, watch time, retention, reach, sources.
+
+    \b
+    Read-only, from the three YouTube reporting taps in external_metrics:
+      youtube_activity  views, watch minutes, likes, subscribers;
+      youtube_traffic   where the views came from, and the search terms;
+      youtube_reach     thumbnail impressions and click-through rate.
+    Retention is the average share of a video watched (watch time / views /
+    length); a video the pipeline did not render has no length, so none.
+    YouTube's reports trail by about two days.
+    """
+    from poindexter.cli._dataplane import run_service
+    from poindexter.services.youtube_performance import channel_performance
+
+    try:
+        perf = run_service(lambda pool: channel_performance(pool, days=days))
+    except Exception as exc:
+        click.echo(f"Error: {exc}", err=True)
+        raise SystemExit(1) from exc
+
+    click.echo(f"YouTube, {perf.start} to {perf.end}\n")
+    if not perf.videos:
+        click.echo("No YouTube rows in this window. The reporting taps may not have run yet.")
+        return
+    if not perf.has_activity:
+        click.echo(
+            "No views recorded yet: the youtube_activity tap has not landed a report "
+            "(YouTube writes the first within 48 hours of the job). Reach only below.\n"
+        )
+
+    def pct(value: float | None) -> str:
+        return f"{value * 100:.0f}%" if value is not None else "—"
+
+    click.echo(f"{'video':<12} {'type':<5} {'views':>6} {'avg s':>6} {'kept':>5} {'subs':>5} {'impr':>6} {'ctr':>5}  title")
+    for v in perf.videos[:limit]:
+        avg = v.average_view_seconds
+        click.echo(
+            f"{v.video_id:<12} {v.medium[:5]:<5} {v.views:>6.0f} "
+            f"{(f'{avg:.0f}' if avg is not None else '—'):>6} {pct(v.retention):>5} "
+            f"{v.net_subscribers:>+5.0f} {v.impressions:>6.0f} {pct(v.click_through_rate):>5}  {v.title[:50]}"
+        )
+    by_medium: dict[str, list] = {}
+    for v in perf.videos:
+        by_medium.setdefault(v.medium, []).append(v)
+    click.echo("")
+    for medium, vids in sorted(by_medium.items()) if perf.has_activity else []:
+        views = sum(v.views for v in vids)
+        click.echo(f"{medium}: {len(vids)} videos, {views:.0f} views ({views / len(vids):.1f} per video)")
+    if perf.sources:
+        total = sum(perf.sources.values()) or 1
+        click.echo("\nWhere the views came from:")
+        for name, views in perf.sources.items():
+            click.echo(f"  {name:<30} {views:>6.0f}  {views / total * 100:>3.0f}%")
+    if perf.search_terms:
+        click.echo("\nTop YouTube search terms:")
+        for term, views in perf.search_terms:
+            click.echo(f"  {views:>4.0f}  {term}")
 
 
 @youtube_group.command("sync-metadata")
@@ -1228,4 +1521,11 @@ def youtube_sync_metadata(selector: str | None, limit: int | None, do_apply: boo
         click.echo(f"\nFirst error ({first.video_id}):\n  {first.error}", err=True)
         raise SystemExit(1)
     if not do_apply:
-        click.echo("\nRe-run with --apply to push these to YouTube.")
+        from poindexter.services.publish_adapters.youtube import DAILY_QUOTA_UNITS, QUOTA_UNITS
+
+        per_video = QUOTA_UNITS["videos.list"] + QUOTA_UNITS["videos.update"]
+        click.echo(
+            f"\n--apply would spend about {len(outcomes) * per_video:,} of the "
+            f"{DAILY_QUOTA_UNITS:,} daily YouTube API units ({len(outcomes)} x {per_video})."
+        )
+        click.echo("Re-run with --apply to push these to YouTube.")

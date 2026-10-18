@@ -39,7 +39,7 @@ from poindexter.services.jobs.youtube_payload import (
     short_title_hook,
     twin_watch_url,
 )
-from poindexter.services.publish_adapters.youtube import STATUS_NOT_FOUND
+from poindexter.services.publish_adapters.youtube import STATUS_NOT_FOUND, is_quota_exhausted
 from poindexter.services.short_hook import (
     content_defects,
     first_sentence,
@@ -84,6 +84,8 @@ _TARGETS_SQL = """
            -- Its reviewed package (title + description lead written as such,
            -- 2026-10-13), which wins over the narration when present.
            pkg.youtube_package,
+           -- The long video's chapters (services/youtube_chapters.py, 2026-10-18).
+           chap.chapters,
            -- The pair's other render, only while it is LIVE: the cross-link is
            -- composed from this and recomposed when the twin lands or vanishes.
            twin.external_id AS twin_video_id,
@@ -112,6 +114,13 @@ _TARGETS_SQL = """
               AND pd.medium = 'video_short'
             ORDER BY m.created_at DESC LIMIT 1
       ) pkg ON TRUE
+      LEFT JOIN LATERAL (
+           SELECT m.metadata -> 'youtube_chapters' ->> 'text' AS chapters FROM media_assets m
+            WHERE m.task_id::text = pd.task_id
+              AND m.type = 'video'
+              AND pd.medium = 'video'
+            ORDER BY m.created_at DESC LIMIT 1
+      ) chap ON TRUE
      WHERE pd.target = 'youtube'
        AND pd.status = 'published'
        AND pd.external_id IS NOT NULL
@@ -154,6 +163,12 @@ _MARK_DELETED_SQL = """
        AND external_id = $1
        AND status <> 'deleted'
 """
+
+
+QUOTA_NOT_TRIED = (
+    "not tried — the day's YouTube API quota is used up "
+    "(resets at midnight Pacific); re-run then"
+)
 
 
 @dataclass(frozen=True)
@@ -390,6 +405,7 @@ def _compose(row: dict[str, Any], site_config: Any) -> tuple[str, str, list[str]
         hook=short_lead(package, script) if shorts else "",
         twin_url=twin_url,
         hashtags=hashtags_for_short(tags, site_config=site_config) if shorts else None,
+        chapters="" if shorts else str(row.get("chapters") or ""),
     )
     title = _build_youtube_title(
         row.get("title") or "",
@@ -455,7 +471,16 @@ async def sync_youtube_metadata(
         adapter = YouTubePublishAdapter(site_config=site_config)
 
     outcomes: list[SyncOutcome] = []
+    quota_spent = False
     for row in rows:
+        if quota_spent:
+            # The day's quota is gone: every later update would fail the same
+            # way, and today's uploads need what is left (2026-10-18).
+            outcomes.append(SyncOutcome(
+                video_id=row["video_id"], post_id=row["post_id"], title="",
+                applied=False, error=QUOTA_NOT_TRIED,
+            ))
+            continue
         # Computed BEFORE any repair, so it reports what was stored.
         defects = stored_hook_defects(row, site_config)
         repaired = False
@@ -513,6 +538,7 @@ async def sync_youtube_metadata(
                 "[YOUTUBE_SYNC] update failed for %s: %s",
                 row["video_id"], outcomes[-1].error,
             )
+            quota_spent = is_quota_exhausted(reason)
 
     return outcomes
 

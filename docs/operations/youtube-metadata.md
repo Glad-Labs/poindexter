@@ -2,11 +2,13 @@
 
 ## What each upload carries
 
-| Field       | Long form                                                                                                     | Short                                                                                                                                                                             | Limit enforced                 |
-| ----------- | ------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------ |
-| Title       | `posts.title`                                                                                                 | its reviewed package title (written as a title, checked, kept whole) + `#Shorts`; else the first sentence of its narration                                                        | 100 chars (adapter clamps)     |
-| Description | `posts.excerpt` · tagged back-link (`utm_medium=video`) · "Watch the Short" when live · optional body snippet | its package lead (else its first two sentences) · "Watch the full breakdown" when the long form is live · tagged back-link (`utm_medium=shorts`) · `#Shorts` + N keyword hashtags | 4,800 composed / 5,000 API cap |
-| Tags        | `posts.seo_keywords`, comma-split                                                                             | same                                                                                                                                                                              | 30 tags / 500 joined chars     |
+| Field       | Long form                                                                                                                 | Short                                                                                                                                                                             | Limit enforced                 |
+| ----------- | ------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------ |
+| Title       | `posts.title`                                                                                                             | its reviewed package title (written as a title, checked, kept whole) + `#Shorts`; else the first sentence of its narration                                                        | 100 chars (adapter clamps)     |
+| Description | `posts.excerpt` · tagged back-link (`utm_medium=video`) · "Watch the Short" when live · optional body snippet             | its package lead (else its first two sentences) · "Watch the full breakdown" when the long form is live · tagged back-link (`utm_medium=shorts`) · `#Shorts` + N keyword hashtags | 4,800 composed / 5,000 API cap |
+| Tags        | `posts.seo_keywords`, comma-split                                                                                         | same                                                                                                                                                                              | 30 tags / 500 joined chars     |
+| Captions    | an SRT transcribed from the uploaded video's own audio, attached after the upload (see [Caption tracks](#caption-tracks)) | same                                                                                                                                                                              | one track per language + name  |
+| Chapters    | `M:SS Title` lines from 0:00, written from the video's transcript and checked (see [Chapters](#chapters))                 | none                                                                                                                                                                              | 3 to 8, at least 20 s apart    |
 
 Composed by `services/jobs/youtube_payload.py`, dispatched by
 `services/jobs/media_distribute.py`. The back-link carries
@@ -25,6 +27,31 @@ This default was set 2026-08-31 after auditing the live channel: every one of
 the 12 uploads to that point carried the entire stripped article as one
 4,800-character paragraph, complete with raw markdown, a duplicated opener,
 and a mid-word truncation.
+
+## When an upload goes public: upload slots
+
+Since 2026-10-18 an approved video no longer goes public the moment it is
+approved (`services/youtube_upload_slots.py`). Before, uploads landed at
+whatever hour the approval happened, and daily views spiked on upload days and
+fell to almost nothing between them.
+
+The upload still happens right after approval, but **private with
+`publishAt`**: YouTube's own scheduled publishing makes it public at the next
+free slot for its type, so nothing of ours has to be running at slot time.
+`youtube_upload_slots` lists the times, operator-local (`operator_timezone`):
+`short=12:00,19:00; long=17:00` as seeded. Each upload takes the earliest slot
+at least `youtube_upload_slot_min_lead_minutes` (30) away that no other upload
+of the same type holds, so an evening of approvals spreads over the following
+slots. A type with no times, `youtube_upload_slots_enabled=false`, or no free
+slot within 14 days publishes immediately, as before. The chosen time is stamped
+on `media_assets.metadata.youtube_publish_at`; the YouTube board's "Queued to go
+public" table lists what is waiting. The slot scan is the social scheduler's
+(`social_drafts.next_prime_slot`), so both queues pick slots the same way.
+
+One visible gap: the Short and the long form link to each other once both are
+uploaded, so for the hours between their two slots one of those links opens a
+video that is not public yet. The link is still written at upload time, because
+nothing rewrites descriptions when a video goes public.
 
 ## Editing videos already on the channel
 
@@ -166,11 +193,11 @@ re-consent that named only a new scope used to drop the old ones: running
 grant from Google and requests it again alongside anything new, and it prints
 each scope with the feature it unlocks. `--reset-scopes` narrows on purpose.
 
-| Flag               | Scope added             | Unlocks                                                                                           |
-| ------------------ | ----------------------- | ------------------------------------------------------------------------------------------------- |
-| _(none)_           | `youtube.upload`        | uploads, custom thumbnails                                                                        |
-| `--with-update`    | `youtube.force-ssl`     | `youtube sync-metadata` (`videos.update`)                                                         |
-| `--with-analytics` | `yt-analytics.readonly` | the [`youtube_reach` tap](/docs/integrations/tap_youtube_reporting) (thumbnail impressions + CTR) |
+| Flag               | Scope added             | Unlocks                                                                                                           |
+| ------------------ | ----------------------- | ----------------------------------------------------------------------------------------------------------------- |
+| _(none)_           | `youtube.upload`        | uploads, custom thumbnails                                                                                        |
+| `--with-update`    | `youtube.force-ssl`     | `youtube sync-metadata` (`videos.update`), caption tracks (`captions.insert`)                                     |
+| `--with-analytics` | `yt-analytics.readonly` | the [YouTube reporting taps](/docs/integrations/tap_youtube_reporting): reach, views, watch time, traffic sources |
 
 `poindexter integrations youtube scopes` shows what the stored token holds
 right now. It asks Google with one refresh exchange; it does not read code.
@@ -216,12 +243,149 @@ which the merge satisfies by construction.
 before it tells the operator to re-consent, so a different failure doesn't
 send them down the wrong path.
 
+## Chapters
+
+Since 2026-10-18 a long video's description carries chapters
+(`services/youtube_chapters.py`). YouTube turns `M:SS Title` lines that start at
+0:00 into labelled sections on the progress bar and into "key moments" in
+search, so one video can be found by each part it covers. Before this none
+had them.
+
+Before the upload, the video's own audio is transcribed (the same
+`<video>.srt` the caption track reuses) and the director model
+(`youtube_chapters_model`, else `video_director_model`) proposes the split.
+Code then holds it to the transcript and to YouTube's rules: the first chapter
+is moved to 0:00, every other start is **snapped back to a real cue start** so
+nothing begins at a time nobody speaks, starts must be at least
+`youtube_chapter_min_seconds` (20) apart, 3 to `youtube_chapter_max` (8)
+chapters, titles at most `youtube_chapter_title_max_chars` (60) with no number
+the transcript lacks and no "Chapter 1" labels. One corrective retry
+(`video.chapters_fix`), then no chapters: a wrong list in public is worse than
+none. A Short never gets chapters.
+
+The list is stored on `media_assets.metadata.youtube_chapters` and composed into
+the description at upload and by every `sync-metadata`, so a later re-sync keeps
+it. For videos already up:
+
+```bash
+# Write + store (local, nothing sent), then push them into the descriptions
+docker exec poindexter-worker python -m poindexter.cli integrations youtube chapters
+docker exec poindexter-worker python -m poindexter.cli integrations youtube sync-metadata --post <video id> --apply
+```
+
+First live runs: "The Gap Nobody Names" split into five (0:00 RAG retrieval
+challenges and embedding limits · 0:44 Symmetric vs Asymmetric encoding · …);
+the ASML video into three, because the gap rule kept it from crowding.
+
+## Caption tracks
+
+Since 2026-10-18 every upload also gets a caption track
+(`services/youtube_captions.py`). The render already burns captions into the
+picture, but those are pixels; YouTube search reads only a caption track, and
+YouTube search is one of the channel's two biggest view sources. Until then no
+upload carried one.
+
+Right after a successful upload, `media_distribute` runs one ASR pass over the
+**uploaded file's own audio** (ffmpeg pulls a 16 kHz mono WAV; the engine is
+`video_caption_engine`, Speaches by default), keeps the result as
+`<video>.srt` beside the video, and attaches it with `captions.insert`. Before
+inserting it lists the video's tracks, so a track with the same language and
+name is never added twice (YouTube's own speech track, `trackKind=asr`, does
+not count). The outcome is stamped on the video's
+`media_assets.metadata.youtube_captions` (`set` / `already there` /
+`failed: …`). A failure never fails the upload: it raises
+`youtube_caption_failed` (Discord), and the backfill below retries it.
+
+```bash
+# Videos already on the channel. Dry run: transcribe + store <video>.srt, send nothing
+docker exec poindexter-worker python -m poindexter.cli integrations youtube captions
+# Upload exactly the stored files
+docker exec poindexter-worker python -m poindexter.cli integrations youtube captions --apply
+# One video
+docker exec poindexter-worker python -m poindexter.cli integrations youtube captions --post <video id> --apply
+```
+
+A video whose file is gone from disk is fetched from its stored URL when it
+has one; otherwise it is reported and skipped. Settings:
+`youtube_captions_enabled` (`true`), `youtube_caption_language` (`en`),
+`youtube_caption_track_name` (`English`). `captions.insert` needs the
+`youtube.force-ssl` scope (`setup --with-update`).
+
+The cues are the engine's, so they carry its slips (a Short about TileLang
+came back "tile-line"): the same class of error YouTube's own automatic
+captions make, now under our control and editable as a file.
+
 ## Quota
 
 The YouTube Data API v3 is free; quota is units, not dollars (10,000/day).
 `videos.insert` costs ~1,600 — about 6 uploads/day. `videos.list` costs 1 and
 `videos.update` 50, so a full-channel metadata resync of a few dozen videos is
-quota-trivial next to a single upload.
+quota-trivial next to a single upload. A caption track costs `captions.list`
+50 + `captions.insert` 400, so captioning the whole channel once is a few
+uploads' worth.
+
+**Backfills share the day's quota with uploads.** On 2026-10-18 a caption
+backfill (20 videos x 450 units) spent most of the 10,000, and the playlist
+backfill run straight after it failed on every remaining video with the same
+403, while any upload that day would have failed too. Since then:
+
+- the `captions`, `playlists` and `sync-metadata` dry runs print what `--apply`
+  would spend (`QUOTA_UNITS` in `publish_adapters/youtube.py` holds the
+  per-call costs);
+- every backfill (`captions`, `playlists`, `sync-metadata`, `thumbnails`) stops
+  at the first quota error (`is_quota_exhausted`) and lists the rest as "not
+  tried", so re-running after midnight Pacific picks up where it stopped.
+
+## Topic playlists
+
+Since 2026-10-18 each upload joins its topic playlists
+(`services/youtube_playlists.py`). The channel had none, while "related videos"
+was already its third-biggest view source; a playlist keeps a viewer on the
+next video of the same topic. Post categories cannot do the grouping (27 of the
+first 29 videos were "Technology", all in one niche), so the playlists are the
+`youtube_playlists` setting, a JSON list of `{title, description, keywords}`:
+
+| Playlist (seeded)           | Joins when the title or SEO keywords mention                              |
+| --------------------------- | ------------------------------------------------------------------------- |
+| Local AI on Your Own GPU    | vram, undervolt, local llm / local ai, ollama, quantiz…, rtx, cuda…       |
+| AI Models and Industry News | openai, deepseek, qwen, moonshot, anthropic, gemini, asml, chip…          |
+| Building AI Systems         | rag, embedding, pipeline, schema, docker, lora, training, code, compiler… |
+| Content and Distribution    | content marketing / strategy / distribution, zero click, seo…             |
+
+A video joins every playlist it matches, in list order, at most
+`youtube_playlist_max_per_video` (2). A keyword of three characters or fewer
+must be a whole word (`ci` never matches "circuit"); a longer one matches the
+start of a word (`undervolt` matches "undervolting"). "gpu" and "content" are
+deliberately absent: they put ASML lead times in the local-AI playlist and a
+RAG bug in the content one.
+
+On YouTube a playlist is found by its **exact title** among the channel's own
+and created on first use (`youtube_playlist_privacy`, `public`), so renaming
+one in the setting starts a new playlist. A video already in a playlist is never
+added twice. A just-created playlist answers 404 for a few seconds (seen live),
+so its first insert skips the membership check and retries briefly. The outcome
+is stamped on `media_assets.metadata.youtube_playlists`; a failure never fails
+the upload and raises `youtube_playlist_failed`. Needs `youtube.force-ssl`
+(`setup --with-update`); `playlistItems.insert` and `playlists.insert` are 50
+units each.
+
+```bash
+# Videos already on the channel: dry run prints each video's matches
+docker exec poindexter-worker python -m poindexter.cli integrations youtube playlists
+docker exec poindexter-worker python -m poindexter.cli integrations youtube playlists --apply
+```
+
+**Shelves on the channel page** (2026-10-18). Each playlist is also shown as a
+section on the channel home page, in the order of `youtube_playlists`
+(`youtube_playlist_shelves_enabled`; `channelSections.insert`, 50 units). A
+placement that adds a video checks the shelves afterwards, so a playlist created
+by its first video gets its shelf the same run; one that already has a shelf is
+left alone. The channel had no sections at all before this.
+
+```bash
+docker exec poindexter-worker python -m poindexter.cli integrations youtube playlists --shelves          # dry run
+docker exec poindexter-worker python -m poindexter.cli integrations youtube playlists --shelves --apply
+```
 
 ## Long-form vs Short: titles, descriptions, cross-links
 

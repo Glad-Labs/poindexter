@@ -904,6 +904,57 @@ DEFAULTS: dict[str, str] = {
     # from Partner Program channels; elsewhere the upload still succeeds and a
     # youtube_thumbnail_failed finding says to set this false.
     'youtube_short_custom_thumbnail_enabled': 'true',
+    # Chapters on long videos (services/youtube_chapters.py, 2026-10-18): the
+    # director model splits the video's own transcript into "M:SS Title" lines
+    # from 0:00, which YouTube shows as chapters and as search "key moments".
+    # Code snaps each start to a real transcript cue and holds the list to
+    # YouTube's rules; one corrective retry, then no chapters. Empty model =
+    # video_director_model.
+    'youtube_chapters_enabled': 'true',
+    'youtube_chapters_model': '',
+    'youtube_chapter_min_seconds': '20',
+    'youtube_chapter_max': '8',
+    'youtube_chapter_title_max_chars': '60',
+    'youtube_chapters_temperature': '0.3',
+    'youtube_chapters_max_tokens': '400',
+    'youtube_chapters_timeout_seconds': '120',
+    # Topic playlists (services/youtube_playlists.py, 2026-10-18). Each upload
+    # joins every playlist one of whose keywords is in its title or SEO
+    # keywords (list order, at most youtube_playlist_max_per_video). Keywords of
+    # 3 characters or fewer match whole words; longer ones match a word start.
+    # A playlist is created on YouTube by this exact title on first use, so
+    # renaming one here starts a new playlist. Needs youtube.force-ssl.
+    'youtube_playlists_enabled': 'true',
+    'youtube_playlists': (
+        '[{"title": "Local AI on Your Own GPU", "description": "Running AI models on hardware you own: VRAM, drivers, tuning and what actually fits.", "keywords": ["vram", "undervolt", "local llm", "local ai", "ollama", "quantiz", "rtx", "cuda", "single gpu", "your gpu", "home lab", "homelab"]}, {"title": "AI Models and Industry News", "description": "New models, the labs behind them, and the chips and money underneath.", "keywords": ["openai", "deepseek", "qwen", "moonshot", "kimi", "anthropic", "claude", "gemini", "llama", "gpt", "huawei", "ascend", "asml", "semiconductor", "chip", "ai infrastructure", "big tech"]}, {"title": "Building AI Systems", "description": "How the pieces of a real AI system fit together: retrieval, pipelines, training and the bugs in between.", "keywords": ["rag", "embedding", "vector", "pipeline", "schema", "docker", "lora", "grpo", "training", "agent", "poindexter", "glitchtip", "programming", "compiler", "code"]}, {"title": "Content and Distribution", "description": "Getting technical writing found: search, zero-click, and distribution.", "keywords": ["content marketing", "content strategy", "content distribution", "content amplification", "zero click", "zeroclick", "seo", "click through"]}]'
+    ),
+    'youtube_playlist_max_per_video': '2',
+    'youtube_playlist_privacy': 'public',
+    # Show each playlist as a shelf (section) on the channel home page, in the
+    # order of youtube_playlists (2026-10-18). channelSections.insert, 50 units.
+    'youtube_playlist_shelves_enabled': 'true',
+    # Upload slots (services/youtube_upload_slots.py, 2026-10-18). An approved
+    # video is uploaded right away but private with publishAt, so YouTube makes
+    # it public at the next free slot for its type (operator_timezone), never
+    # two of a type in one slot. A type with no times publishes immediately.
+    # Before this, videos went public whenever they were approved and views
+    # fell to almost nothing between uploads.
+    'youtube_upload_slots_enabled': 'true',
+    'youtube_upload_slots': 'short=12:00,19:00; long=17:00',
+    # A slot must be at least this far ahead: YouTube needs publishAt in the
+    # future, and the upload itself takes minutes.
+    'youtube_upload_slot_min_lead_minutes': '30',
+    # Caption tracks (services/youtube_captions.py, 2026-10-18). After each
+    # YouTube upload the video's own audio is transcribed (video_caption_engine)
+    # and the SRT is attached with captions.insert, which needs the
+    # youtube.force-ssl scope (`setup --with-update`). The render burns captions
+    # into the pixels, but YouTube search reads only a caption track. A failure
+    # never fails the upload; it raises youtube_caption_failed.
+    'youtube_captions_enabled': 'true',
+    # BCP-47 language of the narration, and the track's display name. A track
+    # with this language and name already on the video is never added twice.
+    'youtube_caption_language': 'en',
+    'youtube_caption_track_name': 'English',
     # Free VRAM the render insists on before starting a chunk; below it the
     # shot falls back rather than OOM-ing the card mid-video.
     # Minimum usable VRAM (free + ComfyUI's reusable pool) before a presenter
@@ -2455,6 +2506,25 @@ DEFAULTS: dict[str, str] = {
     # scoring an otherwise-clean draft. Default 5 (was a hard-coded 10): soft
     # nits should nudge the score, not sink a clean post under the QA gate.
     'qa_validator_warning_penalty': '5.0',
+    # Advisory taste review (services/taste_review.py): a judge reads each draft
+    # that reaches awaiting_approval against the operator's own rubric and puts
+    # its verdict in the approval message. Off until a niche is listed AND a
+    # rubric is written (the operator's taste, from their rejection reasons). The
+    # model defaults to the local writer; the 2026-10-17 eval found a local 31B
+    # no better than the score gate, so a stronger model is worth pinning here.
+    'taste_review_niches': '',
+    'taste_review_rubric': '',
+    'taste_review_model': '',
+    'taste_review_recent_titles': '40',
+    'taste_review_max_tokens': '6000',
+    'taste_review_timeout_seconds': '180',
+    # The same rubric one step earlier: topic ideas on a sweep's shortlist are
+    # screened before a draft is written (taste_review.screen_topics), with
+    # verdicts cached per idea for this many days, and dropped ideas replaced
+    # from deeper in the pre-rank for at most this many rounds.
+    'taste_review_screen_topics': 'true',
+    'taste_review_screen_cache_days': '30',
+    'taste_review_screen_max_rounds': '3',
     'title_max_length': '90',
     # Draft excerpt size for the TITLE-GENERATION digest (content.generate_title
     # + seo.generate_all_metadata prompts; excerpt + section-heading skeleton).
@@ -4018,6 +4088,18 @@ DEFAULTS: dict[str, str] = {
     # min_dispatches) take precedence over the global value when set.
     'media.gate2.earned_autonomy_enabled': 'false',
     'media.gate2.earned_autonomy_min_dispatches': '5',
+    # Why a render was rejected (media_approvals.reject_reason, 2026-10-18).
+    # "code=Label" pairs separated by ";". The console shows the labels as
+    # chips on Reject, `poindexter media reject --reason <code>` takes a code,
+    # and media_approval_service.decide refuses a code not listed here. Before
+    # this every rejection was blank, so the media grade (95-100 on most
+    # rejected renders) had nothing to be checked against. Add, rename or drop
+    # codes freely; an old row keeps the code it was given.
+    'media_reject_reasons': (
+        'voice=Voice or narration; visuals=Visuals; captions=Captions or on-screen text; '
+        'hook=Weak opening; pacing=Too long or slow; facts=Wrong or made-up fact; '
+        'title=Title or thumbnail; topic=Not worth a video; other=Other (say in the note)'
+    ),
     'podcast_description': '',
     'podcast_name': '',
     # Podcast distribution assets — empty on OSS; the operator overlay
@@ -5054,6 +5136,14 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     'findings.youtube_thumbnail_failed.fallback': 'log_only',
     'findings.youtube_thumbnail_failed.cooldown_minutes': '360',
     'findings.youtube_thumbnail_failed.min_severity': 'warn',
+    'findings.youtube_playlist_failed.delivery': 'discord',
+    'findings.youtube_playlist_failed.fallback': 'log_only',
+    'findings.youtube_playlist_failed.cooldown_minutes': '360',
+    'findings.youtube_playlist_failed.min_severity': 'warn',
+    'findings.youtube_caption_failed.delivery': 'discord',
+    'findings.youtube_caption_failed.fallback': 'log_only',
+    'findings.youtube_caption_failed.cooldown_minutes': '360',
+    'findings.youtube_caption_failed.min_severity': 'warn',
     # Approved long-form videos whose RSS enclosure can't be put in the bucket
     # because the local render is gone (media_distribute's mirror pass). One
     # finding per newly blocked SET, never per cycle — the rows are parked, so
@@ -6412,8 +6502,11 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
         '"min_models": 3, "min_spread_pct": 25, "cooldown_days": 30, '
         '"new_model_days": 30, "max_topics": 2}}'
     ),
+    # engines: which suggestion feeds to ask — "youtube" (ds=yt) added
+    # 2026-10-18, since YouTube search is a top view source for the channel.
     'plugin.topic_source.search_autocomplete': (
-        '{"enabled": false, "config": {"seeds": [], "seed_from_gsc_clicks": true}}'
+        '{"enabled": false, "config": {"seeds": [], "seed_from_gsc_clicks": true, '
+        '"engines": ["google", "youtube"]}}'
     ),
     'seo.refresh.outcome_measure_after_days': '14',
     # Phase 2b (#763) — cap on refresh tasks auto-enqueued per run. Conservative:
@@ -6940,6 +7033,25 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'video_short_thumbnail_max_font_px': {'owner': 'video_thumbnail', 'value_type': 'integer'},
     'video_short_thumbnail_min_font_px': {'owner': 'video_thumbnail', 'value_type': 'integer'},
     'youtube_short_custom_thumbnail_enabled': {'owner': 'media_distribute', 'value_type': 'boolean'},
+    'youtube_chapters_enabled': {'owner': 'youtube_chapters', 'value_type': 'boolean'},
+    'youtube_chapters_model': {'owner': 'youtube_chapters', 'value_type': 'model'},
+    'youtube_chapter_min_seconds': {'owner': 'youtube_chapters', 'value_type': 'integer'},
+    'youtube_chapter_max': {'owner': 'youtube_chapters', 'value_type': 'integer'},
+    'youtube_chapter_title_max_chars': {'owner': 'youtube_chapters', 'value_type': 'integer'},
+    'youtube_chapters_temperature': {'owner': 'youtube_chapters', 'value_type': 'float'},
+    'youtube_chapters_max_tokens': {'owner': 'youtube_chapters', 'value_type': 'integer'},
+    'youtube_chapters_timeout_seconds': {'owner': 'youtube_chapters', 'value_type': 'integer'},
+    'youtube_playlists_enabled': {'owner': 'youtube_playlists', 'value_type': 'boolean'},
+    'youtube_playlists': {'owner': 'youtube_playlists', 'value_type': 'json'},
+    'youtube_playlist_max_per_video': {'owner': 'youtube_playlists', 'value_type': 'integer'},
+    'youtube_playlist_privacy': {'owner': 'youtube_playlists', 'value_type': 'string'},
+    'youtube_playlist_shelves_enabled': {'owner': 'youtube_playlists', 'value_type': 'boolean'},
+    'youtube_upload_slots_enabled': {'owner': 'youtube_upload_slots', 'value_type': 'boolean'},
+    'youtube_upload_slots': {'owner': 'youtube_upload_slots', 'value_type': 'string'},
+    'youtube_upload_slot_min_lead_minutes': {'owner': 'youtube_upload_slots', 'value_type': 'integer'},
+    'youtube_captions_enabled': {'owner': 'youtube_captions', 'value_type': 'boolean'},
+    'youtube_caption_language': {'owner': 'youtube_captions', 'value_type': 'string'},
+    'youtube_caption_track_name': {'owner': 'youtube_captions', 'value_type': 'string'},
     'video_presenter_min_free_vram_gb': {'owner': 'video', 'value_type': 'float'},
     'video_presenter_reclaim_wait_s': {'owner': 'video', 'value_type': 'integer'},
     'video_hero_reclaim_wait_s': {'owner': 'video', 'value_type': 'integer'},
@@ -8014,6 +8126,7 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'media.cta.video_short': {'value_type': 'string'},
     'media.gate2.earned_autonomy_enabled': {'owner': 'media_approval_service', 'value_type': 'boolean'},
     'media.gate2.earned_autonomy_min_dispatches': {'owner': 'media_approval_service', 'value_type': 'integer'},
+    'media_reject_reasons': {'owner': 'media_approval_service', 'value_type': 'string'},
     'media.layer2.enabled': {'owner': 'media_quality_service', 'value_type': 'boolean'},
     'media.podcast.faithfulness_min': {'owner': 'media_quality_service', 'value_type': 'integer'},
     'media.podcast.faithfulness_model': {'owner': 'media_quality_service'},
@@ -8302,6 +8415,15 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'qa_title_similarity_threshold': {'owner': 'title_generation', 'value_type': 'float'},
     'qa_topic_dedup_hours': {'value_type': 'integer'},
     'qa_validator_warning_penalty': {'owner': 'qa_programmatic', 'value_type': 'float'},
+    'taste_review_niches': {'owner': 'taste_review'},
+    'taste_review_rubric': {'owner': 'taste_review'},
+    'taste_review_model': {'owner': 'taste_review'},
+    'taste_review_recent_titles': {'owner': 'taste_review', 'value_type': 'integer'},
+    'taste_review_max_tokens': {'owner': 'taste_review', 'value_type': 'integer'},
+    'taste_review_timeout_seconds': {'owner': 'taste_review', 'value_type': 'integer'},
+    'taste_review_screen_topics': {'owner': 'taste_review', 'value_type': 'boolean'},
+    'taste_review_screen_cache_days': {'owner': 'taste_review', 'value_type': 'integer'},
+    'taste_review_screen_max_rounds': {'owner': 'taste_review', 'value_type': 'integer'},
     'qa_web_factcheck_match_ratio': {'owner': 'multi_model_qa', 'value_type': 'float'},
     'qa_web_factcheck_max_claims': {'owner': 'multi_model_qa', 'value_type': 'integer'},
     'qa_web_factcheck_min_term_len': {'owner': 'multi_model_qa', 'value_type': 'integer'},

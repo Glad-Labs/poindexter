@@ -44,6 +44,37 @@ def _no_live_video_feed_render(monkeypatch):
     )
 
 
+@pytest.fixture(autouse=True)
+def _no_upload_slot(monkeypatch):
+    """Publish immediately unless a test picks a slot (``md.next_upload_slot``)."""
+    monkeypatch.setattr(md, "next_upload_slot", AsyncMock(return_value=None))
+    monkeypatch.setattr(md, "record_slot", AsyncMock())
+
+
+@pytest.fixture(autouse=True)
+def _no_live_captioning(monkeypatch):
+    """Stub the caption step a successful YouTube upload runs.
+
+    ``caption_after_upload`` runs ffmpeg on the video and calls the caption
+    engine; a unit test must do neither. The tests that assert on it read
+    this stub (``md.caption_after_upload``).
+    """
+    monkeypatch.setattr(md, "caption_after_upload", AsyncMock(return_value="set"))
+
+
+@pytest.fixture(autouse=True)
+def _no_live_playlists(monkeypatch):
+    """Stub the playlist step a successful YouTube upload runs (it calls Google).
+    The tests that assert on it read this stub (``md.playlists_after_upload``)."""
+    monkeypatch.setattr(md, "playlists_after_upload", AsyncMock(return_value="ok"))
+
+
+@pytest.fixture(autouse=True)
+def _no_live_chapters(monkeypatch):
+    """Stub chapter-making (it transcribes and calls the model) before a long upload."""
+    monkeypatch.setattr(md, "chapters_for_upload", AsyncMock(return_value=""))
+
+
 class _FakeTxn:
     """``conn.transaction()`` async-context stand-in (no-op begin/commit)."""
 
@@ -1342,3 +1373,145 @@ def test_approved_undispatched_sql_offers_standalone_videos():
     sql = " ".join(md._APPROVED_UNDISPATCHED_SQL.split())
     assert "UNION ALL" in sql
     assert "WHERE ma.post_id IS NULL AND ma.status = 'approved'" in sql
+
+
+# --------------------------------------------------------------------------
+# Upload slots (2026-10-18): an upload goes public at its slot, not at approval
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_a_slotted_upload_is_scheduled_and_its_slot_stamped():
+    import datetime as dt
+
+    slot = dt.datetime(2026, 10, 18, 16, 0, tzinfo=dt.timezone.utc)
+    md.next_upload_slot.return_value = slot
+    pool = _thumb_pool(None)
+    row = {**_thumb_row(), "asset_id": "a1"}
+    dispatch = AsyncMock(return_value={"success": True, "post_id": "VID9", "url": "u"})
+    with patch("poindexter.services.integrations.registry.dispatch", dispatch), patch(
+        "poindexter.services.integrations.handlers.load_all", lambda: None
+    ):
+        await md._dispatch_asset(pool, _sc(media_pipeline_trigger_enabled="true"), row, shorts=True)
+    assert dispatch.await_args.args[2]["scheduled_at"] == "2026-10-18T16:00:00Z"
+    assert md.next_upload_slot.await_args.kwargs == {"shorts": True}
+    md.record_slot.assert_awaited_once_with(pool, "a1", slot)
+
+
+@pytest.mark.asyncio
+async def test_no_slot_publishes_now_and_stamps_nothing():
+    pool = _thumb_pool(None)
+    dispatch = AsyncMock(return_value={"success": True, "post_id": "VID9", "url": "u"})
+    with patch("poindexter.services.integrations.registry.dispatch", dispatch), patch(
+        "poindexter.services.integrations.handlers.load_all", lambda: None
+    ):
+        await md._dispatch_asset(pool, _sc(media_pipeline_trigger_enabled="true"), {**_thumb_row(), "asset_id": "a1"}, shorts=False)
+    assert "scheduled_at" not in dispatch.await_args.args[2]
+    md.record_slot.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_failed_upload_does_not_hold_the_slot():
+    import datetime as dt
+
+    md.next_upload_slot.return_value = dt.datetime(2026, 10, 18, 16, tzinfo=dt.timezone.utc)
+    pool = _thumb_pool(None)
+    dispatch = AsyncMock(return_value={"success": False, "error": "quota"})
+    with patch("poindexter.services.integrations.registry.dispatch", dispatch), patch(
+        "poindexter.services.integrations.handlers.load_all", lambda: None
+    ):
+        await md._dispatch_asset(pool, _sc(media_pipeline_trigger_enabled="true"), {**_thumb_row(), "asset_id": "a1"}, shorts=True)
+    md.record_slot.assert_not_awaited()
+
+
+# --------------------------------------------------------------------------
+# Caption tracks (2026-10-18): a successful YouTube upload gets its captions
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_a_youtube_upload_gets_its_caption_track(tmp_path):
+    pool = _thumb_pool(None)
+    row = {**_thumb_row(), "asset_id": "a1"}
+    dispatch = AsyncMock(return_value={"success": True, "post_id": "VID9", "url": "u"})
+    with patch("poindexter.services.integrations.registry.dispatch", dispatch), patch(
+        "poindexter.services.integrations.handlers.load_all", lambda: None
+    ):
+        await md._dispatch_asset(pool, _sc(media_pipeline_trigger_enabled="true"), row, shorts=True)
+    md.caption_after_upload.assert_awaited_once()
+    kw = md.caption_after_upload.await_args.kwargs
+    assert kw["asset_id"] == "a1"
+    assert kw["video_id"] == "VID9"
+    assert kw["video_path"] == "/tmp/v.mp4"
+    assert kw["shorts"] is True
+
+
+@pytest.mark.asyncio
+async def test_a_failed_upload_gets_no_captions():
+    pool = _thumb_pool(None)
+    dispatch = AsyncMock(return_value={"success": False, "error": "quota"})
+    with patch("poindexter.services.integrations.registry.dispatch", dispatch), patch(
+        "poindexter.services.integrations.handlers.load_all", lambda: None
+    ):
+        await md._dispatch_asset(pool, _sc(media_pipeline_trigger_enabled="true"), _thumb_row(), shorts=False)
+    md.caption_after_upload.assert_not_awaited()
+
+
+# --------------------------------------------------------------------------
+# Topic playlists (2026-10-18): a successful YouTube upload joins its playlists
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_a_youtube_upload_joins_its_playlists():
+    pool = _thumb_pool(None)
+    row = {**_thumb_row(), "asset_id": "a1", "title": "VRAM budgeting", "seo_keywords": "local llm"}
+    dispatch = AsyncMock(return_value={"success": True, "post_id": "VID9", "url": "u"})
+    with patch("poindexter.services.integrations.registry.dispatch", dispatch), patch(
+        "poindexter.services.integrations.handlers.load_all", lambda: None
+    ):
+        await md._dispatch_asset(pool, _sc(media_pipeline_trigger_enabled="true"), row, shorts=False)
+    md.playlists_after_upload.assert_awaited_once()
+    kw = md.playlists_after_upload.await_args.kwargs
+    assert kw["asset_id"] == "a1" and kw["video_id"] == "VID9"
+    assert "VRAM budgeting" in kw["text"] and "local llm" in kw["text"]
+
+
+@pytest.mark.asyncio
+async def test_a_failed_upload_joins_no_playlist():
+    pool = _thumb_pool(None)
+    dispatch = AsyncMock(return_value={"success": False, "error": "quota"})
+    with patch("poindexter.services.integrations.registry.dispatch", dispatch), patch(
+        "poindexter.services.integrations.handlers.load_all", lambda: None
+    ):
+        await md._dispatch_asset(pool, _sc(media_pipeline_trigger_enabled="true"), _thumb_row(), shorts=False)
+    md.playlists_after_upload.assert_not_awaited()
+
+
+# --------------------------------------------------------------------------
+# Chapters (2026-10-18): a long upload's description carries them, a Short's never
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_a_long_upload_carries_its_chapters():
+    md.chapters_for_upload.return_value = "0:00 A\n0:31 B\n1:05 C"
+    pool = _thumb_pool(None)
+    dispatch = AsyncMock(return_value={"success": True, "post_id": "VID9", "url": "u"})
+    with patch("poindexter.services.integrations.registry.dispatch", dispatch), patch(
+        "poindexter.services.integrations.handlers.load_all", lambda: None
+    ):
+        await md._dispatch_asset(pool, _sc(media_pipeline_trigger_enabled="true"), {**_thumb_row(), "asset_id": "a1"}, shorts=False)
+    assert "Chapters\n0:00 A" in dispatch.await_args.args[2]["description"]
+    assert md.chapters_for_upload.await_args.kwargs["asset_id"] == "a1"
+
+
+@pytest.mark.asyncio
+async def test_a_short_never_asks_for_chapters():
+    pool = _thumb_pool(None)
+    dispatch = AsyncMock(return_value={"success": True, "post_id": "VID9", "url": "u"})
+    with patch("poindexter.services.integrations.registry.dispatch", dispatch), patch(
+        "poindexter.services.integrations.handlers.load_all", lambda: None
+    ):
+        await md._dispatch_asset(pool, _sc(media_pipeline_trigger_enabled="true"), _thumb_row(), shorts=True)
+    md.chapters_for_upload.assert_not_awaited()
