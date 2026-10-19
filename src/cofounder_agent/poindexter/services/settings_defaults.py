@@ -465,6 +465,9 @@ DEFAULTS: dict[str, str] = {
     # poindexter/brain/comfyui_ram_watch.py.
     'comfyui_ram_recycle_watermark_gb': '16',
     'comfyui_ram_recycle_cooldown_minutes': '60',
+    # GPU-lock owners whose hold means ComfyUI is mid-render, so no RAM recycle
+    # (comma-separated; empty = the queue alone decides).
+    'comfyui_ram_recycle_busy_lock_owners': 'video',
 
     # Sidecar host-RAM recycle (2026-08-27 hard-reboot freeze). The comfyui
     # keys above cover ONE container and it was not the one that filled swap;
@@ -890,6 +893,39 @@ DEFAULTS: dict[str, str] = {
     'youtube_short_title_max_words': '10',
     # Two sentences. 220 rejected two good leads at 222/224 chars (2026-10-13).
     'youtube_short_description_max_chars': '300',
+    # ----- News Shorts (services/news_shorts.py, 2026-10-18) -----
+    # A YouTube Short made from one news story, with no blog post behind it.
+    # EnqueueNewsShortsJob queues at most one an hour, up to news_shorts_per_day,
+    # from fresh pooled stories the niche's scope check judges in scope; each
+    # waits for the operator's review in media_approvals. Off by default.
+    'news_shorts_enabled': 'false',
+    'news_shorts_per_day': '1',
+    # Operator-local hour before which nothing is queued, so the day's Short
+    # comes from the day's news.
+    'news_shorts_earliest_hour': '8',
+    # The niche a story is picked for and judged against (its topic_subject).
+    'news_shorts_niche': 'starter-blog',
+    # topic_pool.source values a story may come from (CSV).
+    'news_shorts_sources': 'hackernews,rss',
+    'news_shorts_max_age_hours': '24',
+    # Fresh stories sent to the scope check per pick, best-scored first.
+    'news_shorts_candidate_limit': '20',
+    # The story's page is the script's whole corpus: fewer readable characters
+    # than this and the run stops rather than writing from a headline.
+    'news_shorts_min_source_chars': '800',
+    'news_shorts_source_max_chars': '6000',
+    # Model for the script; empty = video_director_model.
+    'news_shorts_script_model': '',
+    # The upper bound comes from video_short_target_seconds x
+    # media_narration_words_per_second (+15%); this is the floor.
+    'news_shorts_script_min_words': '55',
+    'news_shorts_script_temperature': '0.5',
+    'news_shorts_script_max_tokens': '600',
+    'news_shorts_script_timeout_seconds': '180',
+    # Cosine floor (headline vs post) for linking the most related published
+    # post; 0 = no link. Measured 2026-10-18: a real match 0.649, posts that
+    # only shared a name or a part 0.58-0.61.
+    'news_shorts_related_post_min_similarity': '0.63',
     # The Short's vertical thumbnail: the long thumbnail's hook, colours and
     # mark on a 9:16 frame, words in the top band (the Shorts player covers
     # the bottom and right). Reviewed with the Short in the media drawer.
@@ -941,6 +977,9 @@ DEFAULTS: dict[str, str] = {
     # fell to almost nothing between uploads.
     'youtube_upload_slots_enabled': 'true',
     'youtube_upload_slots': 'short=12:00,19:00; long=17:00',
+    # How far back the gone-public pass looks for videos whose upload slot has
+    # passed, to give each one's twin the cross-link (media_distribute).
+    'youtube_went_public_window_hours': '72',
     # A slot must be at least this far ahead: YouTube needs publishAt in the
     # future, and the upload itself takes minutes.
     'youtube_upload_slot_min_lead_minutes': '30',
@@ -1323,6 +1362,9 @@ DEFAULTS: dict[str, str] = {
     # 960x544 spike render took 644s; leave headroom above the slowest
     # intended regime, because a timeout here falls the hero back to a still.
     'video_comfyui_timeout_s': '900',
+    # Polls (5 s apart) a prompt may be missing from both /history and /queue
+    # before the render fails as lost (the sidecar restarted under it).
+    'video_comfyui_lost_prompt_polls': '3',
     # Cold-boot ready-wait before the first submit (#3102 shape: a booting
     # sidecar must delay the render, not silently degrade it).
     'video_comfyui_ready_wait_s': '90',
@@ -2512,6 +2554,25 @@ DEFAULTS: dict[str, str] = {
     # rubric is written (the operator's taste, from their rejection reasons). The
     # model defaults to the local writer; the 2026-10-17 eval found a local 31B
     # no better than the score gate, so a stronger model is worth pinning here.
+    # Nightly sleep window (scripts/linux/night_sleep.py, a host systemd timer):
+    # suspend at _start, wake by RTC at _wake (operator_timezone), deferring
+    # while work is in flight for at most _defer_limit_minutes. On wake the
+    # GPU containers are checked and the listed backup jobs restarted (their
+    # timers count only awake time). Watchers that measure freshness give a
+    # just-woken box _resume_grace_minutes before calling anything stale.
+    # Off by default: a fresh install has no reason to sleep.
+    'host_sleep_enabled': 'false',
+    'host_sleep_start': '01:00',
+    'host_sleep_wake': '08:00',
+    'host_sleep_defer_limit_minutes': '120',
+    'host_sleep_resume_grace_minutes': '30',
+    'host_sleep_resume_restart_containers': 'poindexter-backup-hourly,poindexter-backup-daily,poindexter-backup-volumes,poindexter-backup-offsite',
+    # After a wake, switch the desktop session's console away and back so the
+    # compositor retakes the displays (COSMIC can fail to on resume).
+    'host_sleep_resume_vt_cycle': 'true',
+    # GPU memory counts as settled before sleep when each card moves by no
+    # more than this between readings (the desktop wobbles by a few dozen MiB).
+    'host_sleep_settle_tolerance_mib': '64',
     'taste_review_niches': '',
     'taste_review_rubric': '',
     'taste_review_model': '',
@@ -4282,8 +4343,24 @@ DEFAULTS: dict[str, str] = {
     # Numbers as words at the TTS boundary: digit forms read right in every
     # probe yet the rendered narration still said "2036.7" for 236.7 and
     # "218" for 2218 — the engine's number parser is context-sensitive.
-    # Money, identifiers glued to letters, versions and times stay digits.
+    # Identifiers glued to letters, versions and times stay digits; money is
+    # spelled by tts_spell_money_enabled below.
     'tts_spell_numbers_enabled': 'true',
+    # Money amounts ("$470,000", "$12.99", "$2.5M") as spoken words (2026-10-18):
+    # with the thousands comma stripped, "$470000" was read "47000 dollars".
+    'tts_spell_money_enabled': 'true',
+    # Four-digit model numbers after these prefixes (CSV, case-sensitive) are read
+    # in pairs: "RTX 5090" -> "RTX fifty ninety", not "five thousand ninety".
+    # "off" disables it.
+    'tts_model_number_prefixes': 'RTX,GTX,RX,GT,MX,Titan,Quadro',
+    # CPU model names read as people say them, after these families (CSV) or a
+    # bare Intel tier: "Core i5 4670K" -> "Core i five forty six seventy K".
+    # Raw, it came out as "E5467R67R5401"; "i9-14900K" was read as a range.
+    # "off" disables it.
+    'tts_cpu_families': 'Core Ultra,Core,Ryzen AI,Ryzen,Threadripper PRO,Threadripper,Xeon,Athlon,Pentium,Celeron,EPYC',
+    # Currency symbol -> [singular, plural, minor-unit plural] (JSON). Empty = the
+    # built-in $ / € / £ map; entries here add to it or replace a symbol's names.
+    'tts_currency_names': '{"$": ["dollar", "dollars", "cents"], "€": ["euro", "euros", "cents"], "£": ["pound", "pounds", "pence"]}',
     # "large language model (LLM)" is a written device; spoken it became
     # "large language model, L L L M". Drop an initialism that follows its
     # own expansion (initials match); standalone acronyms are untouched.
@@ -4409,6 +4486,18 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     'content_type_classifier_model': '',
     # Master switch for the classifier job.
     'classify_content_types_enabled': 'true',
+    # "In brief" summaries (services/post_summaries.py, GeneratePostSummariesJob):
+    # two or three answer-first sentences per published main-feed post, shown at
+    # the top of the post and given to AI answer engines (JSON-LD abstract, the
+    # Markdown version, /llms.txt). Every number must appear in the post; a
+    # summary failing the checks twice is retried after _retry_days. The model
+    # defaults to the local writer.
+    'post_summary_enabled': 'false',
+    'post_summary_model': '',
+    'post_summary_max_chars': '420',
+    'post_summary_max_tokens': '4000',
+    'post_summary_timeout_seconds': '180',
+    'post_summary_retry_days': '7',
     # (mastodon_instance_url removed 2026-06-29 — the legacy direct Mastodon
     #  adapter is retired; Mastodon-via-Postiz uses postiz_integration_id_mastodon.)
 
@@ -7025,6 +7114,21 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'youtube_short_package_timeout_seconds': {'owner': 'short_package', 'value_type': 'integer'},
     'youtube_short_title_max_words': {'owner': 'short_package', 'value_type': 'integer'},
     'youtube_short_description_max_chars': {'owner': 'short_package', 'value_type': 'integer'},
+    'news_shorts_enabled': {'owner': 'news_shorts', 'value_type': 'boolean'},
+    'news_shorts_per_day': {'owner': 'news_shorts', 'value_type': 'integer'},
+    'news_shorts_earliest_hour': {'owner': 'news_shorts', 'value_type': 'integer'},
+    'news_shorts_niche': {'owner': 'news_shorts', 'value_type': 'string'},
+    'news_shorts_sources': {'owner': 'news_shorts', 'value_type': 'csv'},
+    'news_shorts_max_age_hours': {'owner': 'news_shorts', 'value_type': 'integer'},
+    'news_shorts_candidate_limit': {'owner': 'news_shorts', 'value_type': 'integer'},
+    'news_shorts_min_source_chars': {'owner': 'news_shorts', 'value_type': 'integer'},
+    'news_shorts_source_max_chars': {'owner': 'news_shorts', 'value_type': 'integer'},
+    'news_shorts_script_model': {'owner': 'news_shorts', 'value_type': 'model'},
+    'news_shorts_script_min_words': {'owner': 'news_shorts', 'value_type': 'integer'},
+    'news_shorts_script_temperature': {'owner': 'news_shorts', 'value_type': 'float'},
+    'news_shorts_script_max_tokens': {'owner': 'news_shorts', 'value_type': 'integer'},
+    'news_shorts_script_timeout_seconds': {'owner': 'news_shorts', 'value_type': 'integer'},
+    'news_shorts_related_post_min_similarity': {'owner': 'news_shorts', 'value_type': 'float'},
     'video_short_thumbnail_enabled': {'owner': 'video_thumbnail', 'value_type': 'boolean'},
     'video_short_thumbnail_background_order': {'owner': 'video_thumbnail', 'value_type': 'string'},
     'video_short_thumbnail_width': {'owner': 'video_thumbnail', 'value_type': 'integer'},
@@ -7048,6 +7152,7 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'youtube_playlist_shelves_enabled': {'owner': 'youtube_playlists', 'value_type': 'boolean'},
     'youtube_upload_slots_enabled': {'owner': 'youtube_upload_slots', 'value_type': 'boolean'},
     'youtube_upload_slots': {'owner': 'youtube_upload_slots', 'value_type': 'string'},
+    'youtube_went_public_window_hours': {'owner': 'media_distribute', 'value_type': 'integer'},
     'youtube_upload_slot_min_lead_minutes': {'owner': 'youtube_upload_slots', 'value_type': 'integer'},
     'youtube_captions_enabled': {'owner': 'youtube_captions', 'value_type': 'boolean'},
     'youtube_caption_language': {'owner': 'youtube_captions', 'value_type': 'string'},
@@ -7217,6 +7322,7 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'video_comfyui_lora_high': {'owner': 'video', 'value_type': 'string'},
     'video_comfyui_lora_low': {'owner': 'video', 'value_type': 'string'},
     'video_comfyui_timeout_s': {'owner': 'video', 'value_type': 'integer'},
+    'video_comfyui_lost_prompt_polls': {'owner': 'comfyui', 'value_type': 'integer'},
     'video_comfyui_ready_wait_s': {'owner': 'video', 'value_type': 'integer'},
     'video_comfyui_workflow_override_json': {'owner': 'video', 'value_type': 'string'},
     'video_comfyui_s2v_model': {'owner': 'video', 'value_type': 'string'},
@@ -7599,6 +7705,12 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'citation_repoint_multitenant_hosts': {'owner': 'content_reconcile_citations'},
     'citation_strip_unlinked_enabled': {'owner': 'content_reconcile_citations', 'value_type': 'boolean'},
     'classify_content_types_enabled': {'owner': 'classify_content_types', 'value_type': 'boolean'},
+    'post_summary_enabled': {'owner': 'post_summaries', 'value_type': 'boolean'},
+    'post_summary_model': {'owner': 'post_summaries'},
+    'post_summary_max_chars': {'owner': 'post_summaries', 'value_type': 'integer'},
+    'post_summary_max_tokens': {'owner': 'post_summaries', 'value_type': 'integer'},
+    'post_summary_timeout_seconds': {'owner': 'post_summaries', 'value_type': 'integer'},
+    'post_summary_retry_days': {'owner': 'post_summaries', 'value_type': 'integer'},
     'clock_skew_probe_enabled': {'owner': 'clock_skew_probe', 'value_type': 'boolean'},
     'deploy_sync_error_streak_threshold': {'owner': 'deploy_sync_probe', 'value_type': 'integer'},
     'deploy_sync_max_age_minutes': {'owner': 'deploy_sync_probe', 'value_type': 'integer'},
@@ -8415,6 +8527,14 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'qa_title_similarity_threshold': {'owner': 'title_generation', 'value_type': 'float'},
     'qa_topic_dedup_hours': {'value_type': 'integer'},
     'qa_validator_warning_penalty': {'owner': 'qa_programmatic', 'value_type': 'float'},
+    'host_sleep_enabled': {'owner': 'night_sleep', 'value_type': 'boolean'},
+    'host_sleep_start': {'owner': 'night_sleep'},
+    'host_sleep_wake': {'owner': 'night_sleep'},
+    'host_sleep_defer_limit_minutes': {'owner': 'night_sleep', 'value_type': 'integer'},
+    'host_sleep_resume_grace_minutes': {'owner': 'backup_watcher', 'value_type': 'integer'},
+    'host_sleep_resume_restart_containers': {'owner': 'night_sleep'},
+    'host_sleep_resume_vt_cycle': {'owner': 'night_sleep', 'value_type': 'boolean'},
+    'host_sleep_settle_tolerance_mib': {'owner': 'night_sleep', 'value_type': 'integer'},
     'taste_review_niches': {'owner': 'taste_review'},
     'taste_review_rubric': {'owner': 'taste_review'},
     'taste_review_model': {'owner': 'taste_review'},
@@ -8579,6 +8699,10 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'tts_unit_expansions': {'owner': 'podcast_service', 'value_type': 'json'},
     'tts_strip_quotes': {'owner': 'podcast_service', 'value_type': 'boolean'},
     'tts_spell_numbers_enabled': {'owner': 'podcast_service', 'value_type': 'boolean'},
+    'tts_spell_money_enabled': {'owner': 'podcast_service', 'value_type': 'boolean'},
+    'tts_model_number_prefixes': {'owner': 'podcast_service', 'value_type': 'csv'},
+    'tts_cpu_families': {'owner': 'podcast_service', 'value_type': 'csv'},
+    'tts_currency_names': {'owner': 'podcast_service', 'value_type': 'json'},
     'tts_drop_redundant_initialism': {'owner': 'podcast_service', 'value_type': 'boolean'},
     'tts_voice_pool': {'owner': 'podcast_service'},
     'tts_voice_rotation_enabled': {'owner': 'podcast_service', 'value_type': 'boolean'},

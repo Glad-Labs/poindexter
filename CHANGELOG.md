@@ -2,6 +2,29 @@
 
 ## Unreleased
 
+## [0.159.0](https://github.com/Glad-Labs/poindexter/compare/v0.158.1...v0.159.0) (2026-10-18)
+
+
+### Features
+
+* **media:** a media rejection records why ([#4502](https://github.com/Glad-Labs/poindexter/issues/4502))
+* **qa:** an advisory taste review rides in every approval message ([#4500](https://github.com/Glad-Labs/poindexter/issues/4500))
+* **topics:** also take topics from what people type into YouTube search ([#4508](https://github.com/Glad-Labs/poindexter/issues/4508))
+* **topics:** the operator's rubric screens topic ideas before a draft is written ([#4507](https://github.com/Glad-Labs/poindexter/issues/4507))
+* **youtube:** collect views, watch time, retention and search terms, and read them ([#4501](https://github.com/Glad-Labs/poindexter/issues/4501))
+* **youtube:** every upload gets a caption track ([#4503](https://github.com/Glad-Labs/poindexter/issues/4503))
+* **youtube:** long videos carry chapters written from their transcript ([#4509](https://github.com/Glad-Labs/poindexter/issues/4509))
+* **youtube:** show each topic playlist as a shelf on the channel page ([#4512](https://github.com/Glad-Labs/poindexter/issues/4512))
+* **youtube:** uploads go public at set times, not at approval ([#4505](https://github.com/Glad-Labs/poindexter/issues/4505))
+* **youtube:** uploads join their topic playlists ([#4504](https://github.com/Glad-Labs/poindexter/issues/4504))
+
+
+### Bug Fixes
+
+* **topics:** a search-demand suggestion no longer drowns in its own boilerplate ([#4506](https://github.com/Glad-Labs/poindexter/issues/4506))
+* **youtube:** a crowded chapter is dropped, not the whole list; names spelled from key terms ([#4513](https://github.com/Glad-Labs/poindexter/issues/4513))
+* **youtube:** backfills stop at the first quota error and estimate their cost ([#4510](https://github.com/Glad-Labs/poindexter/issues/4510))
+
 ## [0.158.1](https://github.com/Glad-Labs/poindexter/compare/v0.158.0...v0.158.1) (2026-10-17)
 
 

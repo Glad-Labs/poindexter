@@ -735,6 +735,7 @@ def get_core_samples() -> dict[str, list[Any]]:
         ("jobs", "poindexter.services.jobs.check_published_links", "CheckPublishedLinksJob"),
         ("jobs", "poindexter.services.jobs.flag_missing_seo", "FlagMissingSeoJob"),
         ("jobs", "poindexter.services.jobs.fix_missing_seo", "FixMissingSeoJob"),
+        ("jobs", "poindexter.services.jobs.generate_post_summaries", "GeneratePostSummariesJob"),
         ("jobs", "poindexter.services.jobs.detect_duplicate_posts", "DetectDuplicatePostsJob"),
         ("jobs", "poindexter.services.jobs.audit_published_quality", "AuditPublishedQualityJob"),
         ("jobs", "poindexter.services.jobs.fix_broken_internal_links", "FixBrokenInternalLinksJob"),
@@ -1133,6 +1134,10 @@ def get_core_samples() -> dict[str, list[Any]]:
         # posts.metadata->>'pipeline_task_id' seam) and seeds the Gate-2 approval
         # rows. Same dormant master switch (``media_pipeline_trigger_enabled``).
         ("jobs", "poindexter.services.jobs.media_distribute", "MediaDistributeJob"),
+        # News Shorts (services/news_shorts.py, 2026-10-18): hourly, queues at
+        # most one ``news_short`` task (a YouTube Short from one news story, no
+        # blog post) up to news_shorts_per_day. Off behind news_shorts_enabled.
+        ("jobs", "poindexter.services.jobs.enqueue_news_shorts", "EnqueueNewsShortsJob"),
         # Stage-3 podcast lane (#689 deviation — separate isolated graph). The
         # dispatch job runs ``podcast_pipeline`` (render+persist) for Gate-1
         # pieces with a persisted podcast_script; the distribute job links the
