@@ -1,6 +1,6 @@
 [project]
 name = "poindexter"
-version = "0.159.0"
+version = "0.160.0"
 description = "Poindexter™ by Glad Labs — the open-source AI content pipeline: CLI, services, plugins and the brain watchdog, as one package. Built by Glad Labs LLC."
 authors = [{ name = "Glad Labs LLC", email = "hello@gladlabs.io" }]
 # SPDX license — Apache-2.0, matching LICENSE / src/LICENSE.md (poindexter#645).
@@ -55,7 +55,7 @@ asyncpg = "^0.31"
 # google-genai removed — only in legacy llm_client.py (dead code)
 
 # Async/Concurrency
-aiohttp = "^3.9"
+aiohttp = "^3.14"
 httpx = "^0.28"
 # tenacity owns the retry/backoff loop in services/ollama_client.py
 # (see issue Glad-Labs/poindexter#200). Was already pulled in

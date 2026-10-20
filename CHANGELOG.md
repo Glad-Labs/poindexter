@@ -2,6 +2,29 @@
 
 ## Unreleased
 
+## [0.160.0](https://github.com/Glad-Labs/poindexter/compare/v0.159.0...v0.160.0) (2026-10-19)
+
+
+### Features
+
+* **cli:** tasks create --research-file attaches source facts to a task ([#4529](https://github.com/Glad-Labs/poindexter/issues/4529))
+* **content:** every published post gets an answer-first "In brief" summary ([#4528](https://github.com/Glad-Labs/poindexter/issues/4528))
+* **ops:** the box sleeps 01:00-08:00 and wakes itself ([#4520](https://github.com/Glad-Labs/poindexter/issues/4520))
+* **site:** /llms.txt indexes every article for language models ([#4524](https://github.com/Glad-Labs/poindexter/issues/4524))
+* **youtube:** news Shorts — a Short from one news story, no blog post ([#4519](https://github.com/Glad-Labs/poindexter/issues/4519))
+
+
+### Bug Fixes
+
+* **comfyui:** the lost-prompt poll count and the recycler's busy lock owners are settings ([#4518](https://github.com/Glad-Labs/poindexter/issues/4518))
+* **content:** a failed title call no longer ships a section heading ([#4530](https://github.com/Glad-Labs/poindexter/issues/4530))
+* **ops:** night sleep brings the desktop back after a wake ([#4527](https://github.com/Glad-Labs/poindexter/issues/4527))
+* **ops:** night sleep waits for CI jobs and tolerates desktop GPU wobble ([#4548](https://github.com/Glad-Labs/poindexter/issues/4548))
+* **ops:** night sleep waits for the GPUs to settle and suspends through systemd ([#4522](https://github.com/Glad-Labs/poindexter/issues/4522))
+* **tts:** read CPU model names as people say them ([#4526](https://github.com/Glad-Labs/poindexter/issues/4526))
+* **tts:** speak money as words and GPU model numbers in pairs ([#4523](https://github.com/Glad-Labs/poindexter/issues/4523))
+* **youtube:** a scheduled upload's cross-links wait for the slot ([#4525](https://github.com/Glad-Labs/poindexter/issues/4525))
+
 ## [0.159.0](https://github.com/Glad-Labs/poindexter/compare/v0.158.1...v0.159.0) (2026-10-18)
 
 
