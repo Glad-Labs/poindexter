@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+## [0.161.0](https://github.com/Glad-Labs/poindexter/compare/v0.160.0...v0.161.0) (2026-10-20)
+
+
+### Features
+
+* **ci:** film the quick start for the setup-and-operation how-to ([#4531](https://github.com/Glad-Labs/poindexter/issues/4531))
+
+
+### Bug Fixes
+
+* **brain:** a fresh install starts quiet ([#4552](https://github.com/Glad-Labs/poindexter/issues/4552))
+* **ci:** runner healthcheck doesn't fail over during the planned night sleep ([#4562](https://github.com/Glad-Labs/poindexter/issues/4562))
+* **jobs:** link checker reads a URL-as-text Markdown link as one URL ([#4560](https://github.com/Glad-Labs/poindexter/issues/4560))
+* **jobs:** post verifier retries a dropped request and names the error ([#4556](https://github.com/Glad-Labs/poindexter/issues/4556))
+* **ops-sessions:** one failed PR lookup no longer reads as "PR gone" ([#4561](https://github.com/Glad-Labs/poindexter/issues/4561))
+* **ops:** night sleep puts back the GPU power limits a resume resets ([#4566](https://github.com/Glad-Labs/poindexter/issues/4566))
+* **ops:** quiet around the night sleep — no judge reload, no wake-burst pages ([#4559](https://github.com/Glad-Labs/poindexter/issues/4559))
+* **posts:** an edit to a live post reaches the site; posts retitle works ([#4532](https://github.com/Glad-Labs/poindexter/issues/4532))
+* **settings:** a fresh install gives the writer 600 s per call, as prod does ([#4551](https://github.com/Glad-Labs/poindexter/issues/4551))
+
 ## [0.160.0](https://github.com/Glad-Labs/poindexter/compare/v0.159.0...v0.160.0) (2026-10-19)
 
 
