@@ -2,6 +2,37 @@
 
 ## Unreleased
 
+## [0.162.0](https://github.com/Glad-Labs/poindexter/compare/v0.161.0...v0.162.0) (2026-10-28)
+
+
+### Features
+
+* **ci:** the filmed quick start shows each command as it is typed ([#4557](https://github.com/Glad-Labs/poindexter/issues/4557))
+* **cli:** `tasks qa` shows what each QA check said; the how-to films it and the post ([#4573](https://github.com/Glad-Labs/poindexter/issues/4573))
+* **media:** a niche can turn long videos off and keep its Shorts ([#4615](https://github.com/Glad-Labs/poindexter/issues/4615))
+* **news-shorts:** pick the in-scope story with the most concrete hook ([#4616](https://github.com/Glad-Labs/poindexter/issues/4616))
+* **podcast:** count episode downloads from R2 analytics ([#4617](https://github.com/Glad-Labs/poindexter/issues/4617))
+
+
+### Bug Fixes
+
+* **alerts:** atom_runs freshness waits 30h, not 12h ([#4613](https://github.com/Glad-Labs/poindexter/issues/4613))
+* **alerts:** Grafana alert-rule changes actually reach Grafana ([#4589](https://github.com/Glad-Labs/poindexter/issues/4589))
+* **alerts:** hold wake-time findings until the wake is on record ([#4618](https://github.com/Glad-Labs/poindexter/issues/4618))
+* **alerts:** put the Brain Daemon Stale wake fix in the template ([#4588](https://github.com/Glad-Labs/poindexter/issues/4588))
+* **alerts:** quiet the wake-time and stale-threshold pages, fix two retention bugs ([#4583](https://github.com/Glad-Labs/poindexter/issues/4583))
+* **brain:** a surface that worked pages after two failed runs, not one ([#4563](https://github.com/Glad-Labs/poindexter/issues/4563))
+* **deps:** clear the security scan backlog blocking every Dependabot PR ([#4621](https://github.com/Glad-Labs/poindexter/issues/4621))
+* **llm:** surface Ollama done_reason=length on the ollama/ generate route ([#4571](https://github.com/Glad-Labs/poindexter/issues/4571))
+* **pro:** a Lemon Squeezy blip defers to the next poll instead of paging twice ([#4582](https://github.com/Glad-Labs/poindexter/issues/4582))
+* **publish:** a slot publish exports the post to R2 before revalidating ([#4592](https://github.com/Glad-Labs/poindexter/issues/4592))
+* **qa:** a miscounted faithfulness batch is split, not dropped ([#4612](https://github.com/Glad-Labs/poindexter/issues/4612))
+* **qa:** faithfulness no longer asks the judge for one long list ([#4593](https://github.com/Glad-Labs/poindexter/issues/4593))
+* **seo:** fit titles and descriptions instead of cutting them mid-phrase ([#4622](https://github.com/Glad-Labs/poindexter/issues/4622))
+* **tasks:** a body edit re-derives the excerpt and names live social drafts ([#4584](https://github.com/Glad-Labs/poindexter/issues/4584))
+* **topics:** rank candidates by short label, not by UUID ([#4594](https://github.com/Glad-Labs/poindexter/issues/4594))
+* **writer:** cap two-pass draft/revise/expand output; stop quickstart-e2e timeouts ([#4567](https://github.com/Glad-Labs/poindexter/issues/4567))
+
 ## [0.161.0](https://github.com/Glad-Labs/poindexter/compare/v0.160.0...v0.161.0) (2026-10-20)
 
 

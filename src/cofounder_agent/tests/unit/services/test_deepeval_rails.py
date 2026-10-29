@@ -589,3 +589,114 @@ class TestResolveJudgeModel:
             await _de_mod._resolve_judge_model(sc)
             == "ollama/glm-4.7-flash:latest"
         )
+
+
+# ---------------------------------------------------------------------------
+# Faithfulness never asks the judge for one long list (2026-10-25)
+# ---------------------------------------------------------------------------
+
+
+class _FakeFaithfulness:
+    """Stands in for deepeval's FaithfulnessMetric: records each judge call."""
+
+    def __init__(self):
+        self.claims: list[str] = []
+        self.claim_calls: list[str] = []
+        self.verdict_calls: list[list[str]] = []
+        self.short_by = 0
+
+    async def _a_generate_claims(self, actual_output, multimodal):
+        self.claim_calls.append(actual_output)
+        return [line for line in actual_output.split("\n") if line.startswith("C")]
+
+    async def _a_generate_verdicts(self, multimodal):
+        self.verdict_calls.append(list(self.claims))
+        return [f"v:{c}" for c in self.claims][: max(0, len(self.claims) - self.short_by)]
+
+
+@pytest.mark.asyncio
+class TestBatchedFaithfulness:
+    def _metric(self, *, chunk=50, batch=3):
+        from poindexter.services.deepeval_rails import _batched_faithfulness_cls
+
+        return _batched_faithfulness_cls(
+            _FakeFaithfulness, claims_chunk_chars=chunk, verdict_batch=batch
+        )()
+
+    async def test_long_draft_is_split_at_paragraphs_and_deduplicated(self):
+        m = self._metric(chunk=20)
+        draft = "C1 a\nC2 b\n\nC3 c\nC1 a\n\nC4 d"
+        claims = await m._a_generate_claims(draft, False)
+        assert len(m.claim_calls) == 2
+        assert all(len(c) <= 20 for c in m.claim_calls)
+        assert claims == ["C1 a", "C2 b", "C3 c", "C4 d"]
+
+    async def test_short_draft_is_one_call(self):
+        m = self._metric(chunk=1000)
+        await m._a_generate_claims("C1\n\nC2", False)
+        assert m.claim_calls == ["C1\n\nC2"]
+
+    async def test_verdicts_are_asked_in_batches_and_joined_in_order(self):
+        m = self._metric(batch=3)
+        m.claims = [f"C{i}" for i in range(7)]
+        verdicts = await m._a_generate_verdicts(False)
+        assert [len(b) for b in m.verdict_calls] == [3, 3, 1]
+        assert verdicts == [f"v:C{i}" for i in range(7)]
+        assert m.claims == [f"C{i}" for i in range(7)], "the full list is restored"
+
+    async def test_a_batch_that_always_miscounts_splits_down_then_raises(self):
+        m = self._metric(batch=3)
+        m.claims = [f"C{i}" for i in range(5)]
+        m.short_by = 1
+        with pytest.raises(ValueError, match="0 verdicts for 1 claim"):
+            await m._a_generate_verdicts(False)
+        assert [len(b) for b in m.verdict_calls][:3] == [3, 1, 1], (
+            "3 miscounts, split to 1 + 2; the single claim is retried once"
+        )
+        assert m.claims == [f"C{i}" for i in range(5)]
+
+    async def test_a_miscounted_batch_is_split_and_the_halves_kept(self):
+        """The 2026-10-26 shape: 10 claims came back as 9 verdicts, twice."""
+        m = self._metric(batch=4)
+        m.claims = [f"C{i}" for i in range(6)]
+        orig = _FakeFaithfulness._a_generate_verdicts
+
+        async def miscount_full_batches(self, mm):
+            self.short_by = 1 if len(self.claims) == 4 else 0
+            return await orig(self, mm)
+
+        _FakeFaithfulness._a_generate_verdicts = miscount_full_batches
+        try:
+            verdicts = await m._a_generate_verdicts(False)
+        finally:
+            _FakeFaithfulness._a_generate_verdicts = orig
+        assert verdicts == [f"v:C{i}" for i in range(6)]
+        assert [len(b) for b in m.verdict_calls] == [4, 2, 2, 2]
+
+    async def test_a_short_draft_is_count_checked_too(self):
+        m = self._metric(batch=10)
+        m.claims = ["C0", "C1"]
+        assert await m._a_generate_verdicts(False) == ["v:C0", "v:C1"]
+
+    async def test_zero_turns_both_splits_off(self):
+        m = self._metric(chunk=0, batch=0)
+        m.claims = [f"C{i}" for i in range(7)]
+        await m._a_generate_verdicts(False)
+        await m._a_generate_claims("C1\n\n" * 50, False)
+        assert len(m.verdict_calls) == 1 and len(m.claim_calls) == 1
+
+
+def test_split_keeps_an_oversized_paragraph_whole():
+    from poindexter.services.deepeval_rails import _split_paragraphs
+
+    assert _split_paragraphs("x" * 30 + "\n\nshort", 10) == ["x" * 30, "short"]
+
+
+def test_subclass_keeps_the_base_class_name():
+    """deepeval resolves prompt templates by class name; a renamed subclass
+    raised MetricTemplateNotFoundError on the first live run."""
+    from poindexter.services.deepeval_rails import _batched_faithfulness_cls
+
+    cls = _batched_faithfulness_cls(_FakeFaithfulness, claims_chunk_chars=1, verdict_batch=1)
+    assert cls.__name__ == "_FakeFaithfulness"
+    assert issubclass(cls, _FakeFaithfulness)

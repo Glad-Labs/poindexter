@@ -917,6 +917,18 @@ DEFAULTS: dict[str, str] = {
     'news_shorts_max_age_hours': '24',
     # Fresh stories sent to the scope check per pick, best-scored first.
     'news_shorts_candidate_limit': '20',
+    # Among the in-scope stories, the structured model picks the one with the
+    # most concrete hook (a named company or product plus a specific number,
+    # record or incident) instead of taking the best feed score. On 2026-10-27
+    # the top Shorts by views were all of that shape (ASML EUV 108, "16,000
+    # requests" 82, "67% hallucinations" 76) and the abstract ones the worst
+    # (6, 3, 1). Any failure falls back to the best feed score. Each task
+    # records which picker chose it (news_short.picked_by) for comparison.
+    'news_shorts_hook_pick_enabled': 'true',
+    # Model for the pick; empty = the structured-extraction model.
+    'news_shorts_hook_pick_model': '',
+    # In-scope stories offered to the pick, in feed-score order.
+    'news_shorts_hook_pick_max_stories': '8',
     # The story's page is the script's whole corpus: fewer readable characters
     # than this and the run stops rather than writing from a headline.
     'news_shorts_min_source_chars': '800',
@@ -2067,7 +2079,11 @@ DEFAULTS: dict[str, str] = {
     'gpu_sidecar_connect_retries': '5',
 
     'pipeline_idle_probe_enabled': 'true',
-    'pipeline_idle_max_hours': '12',
+    # Longer than the content cadence: topic_auto_resolve picks once a day
+    # (09:00), so a new task arrives about every 24 h by design. At 12 the
+    # probe paged hourly every evening until the next pick (28 pages in the
+    # week to 2026-10-23). 30 = one day plus a 6 h margin.
+    'pipeline_idle_max_hours': '30',
 
     # ----- Model-eval loop (champion–challenger; Plan 1 reranker slice) -----
     # Relative improvement a challenger must beat the champion by to be a
@@ -2578,7 +2594,7 @@ DEFAULTS: dict[str, str] = {
     # and every overdue job fires at once. Non-critical findings of these kinds
     # emitted within the window are recorded, not routed.
     'host_sleep_resume_quiet_minutes': '10',
-    'host_sleep_resume_quiet_kinds': 'job_failure,sentry_relay_drain_failed,affiliate_redirect_unhealthy,pinned_endpoint_cold',
+    'host_sleep_resume_quiet_kinds': 'job_failure,sentry_relay_drain_failed,affiliate_redirect_unhealthy,pinned_endpoint_cold,job_overlap_skipped',
     # After a wake, switch the desktop session's console away and back so the
     # compositor retakes the displays (COSMIC can fail to on resume).
     'host_sleep_resume_vt_cycle': 'true',
@@ -3050,6 +3066,14 @@ DEFAULTS: dict[str, str] = {
     # poindexter#1035: one extra attempt when the thinking judge returns EMPTY
     # content (its reasoning trace consumed the whole budget). 0 disables.
     'deepeval_judge_empty_retries': '1',
+    # Faithfulness on a long draft: the pinned instruct judge loops on a long
+    # list (2026-10-25: 102 claims in, 985+ verdicts out; 179 claims out, 110
+    # unique) and the cut-off JSON lost the rail on 7 of 15 posts in a week.
+    # Claims are extracted per chunk of the draft and judged in batches of
+    # 10 (a batch of 20 still came back one verdict short). 0 disables either
+    # split.
+    'deepeval_faithfulness_claims_chunk_chars': '6000',
+    'deepeval_faithfulness_verdict_batch': '10',
     'non_thinking_model_substrings': '["-instruct"]',
     'enable_writer_self_review': 'true',
     # why: advisory rail, cheap to run, data flows to audit_log for tuning per 2026-05-10 Lane D close-out
@@ -3124,6 +3148,18 @@ DEFAULTS: dict[str, str] = {
     # affiliate_link_clicks every 5 min (mirrors sync_cloudflare_analytics).
     'plugin.job.sync_affiliate_clicks.enabled': 'true',
     'plugin.job.sync_affiliate_clicks.interval_seconds': '300',
+    # Podcast downloads (services/jobs/sync_podcast_downloads.py): R2
+    # GetObject counts per episode per day from Cloudflare's GraphQL
+    # analytics, using cloudflare_analytics_api_token. Fetches are split into
+    # crawler sweeps, platform ingestion of a new episode, and the rest, the
+    # closest first-party sign of a listener (Spotify serves its own copy and
+    # never shows up here).
+    'podcast_downloads_sync_enabled': 'true',
+    'podcast_downloads_lookback_days': '3',
+    'podcast_downloads_initial_lookback_days': '30',
+    'podcast_downloads_ingest_window_hours': '6',
+    # An hour that fetched this many different episodes is a crawler sweep.
+    'podcast_downloads_sweep_min_episodes': '3',
     # Case-insensitive regex marking a /go click as bot traffic at ingest, so
     # affiliate_links.clicks and the Grafana panels count humans only
     # (poindexter#930 — crawlers were 52% of rows). Raw rows are still stored;
@@ -5618,11 +5654,12 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     # Prompt-catalog drift. SyncPromptCatalogToLangfuseJob emits
     # prompt_catalog_drift (dot-free kind — same 3-segment parser note as
     # above) at severity='warn' for orphaned Langfuse names (key gone from the
-    # SKILL.md catalog) and for hand-edited mirror versions it replaced. The
-    # 1440-minute cooldown re-pages at most once per drift-day.
+    # SKILL.md catalog) and for hand-edited mirror versions it replaced.
+    # Weekly: an orphan stays until someone deletes it in Langfuse, so a
+    # daily cooldown repeated the same 25 names every morning.
     'findings.prompt_catalog_drift.delivery': 'discord',
     'findings.prompt_catalog_drift.fallback': 'log_only',
-    'findings.prompt_catalog_drift.cooldown_minutes': '1440',
+    'findings.prompt_catalog_drift.cooldown_minutes': '10080',
     'findings.prompt_catalog_drift.min_severity': 'warn',
     # Stale-sweep + GPU-lock visibility (poindexter#807). NOTE: kinds without
     # a policy already route loud — findings_alert_router deliberately ignores
@@ -5945,6 +5982,9 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     # still covered via Prometheus (node_hwmon_power_watt{chip=~".*1b1c.*"} +
     # the Shelly psu_total_power_watts) rather than by this probe. Keep the
     # entry out: a feed whose producer is retired can only ever report stale.
+    # atom_runs rows come only from pipeline runs, about one a day at ~09:00,
+    # so 720 min paged every evening (~22:00 on 10-24 and 10-25). 1800 still
+    # catches a pipeline that has stopped running.
     'data_freshness_probe_enabled': 'true',
     'data_freshness_feeds': (
         '[{"name": "cost_logs", "table": "cost_logs", "column": "created_at",'
@@ -5952,7 +5992,7 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
         ' {"name": "gpu_metrics", "table": "gpu_metrics", "column": "timestamp",'
         ' "threshold_minutes": 30},'
         ' {"name": "atom_runs", "table": "atom_runs", "column": "created_at",'
-        ' "threshold_minutes": 720},'
+        ' "threshold_minutes": 1800},'
         ' {"name": "page_views", "table": "page_views", "column": "created_at",'
         ' "threshold_minutes": 2880}]'
     ),
@@ -6761,6 +6801,9 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     # "owner/name" of the private deliverable repo buyers are invited to.
     'pro_delivery_github_repo': '',
     'pro_delivery_github_permission': 'pull',
+    # A Lemon Squeezy blip defers to the next 5-minute poll; page only when no
+    # sync has succeeded for this long (jobs/sync_pro_subscriptions.py).
+    'pro_delivery_outage_alert_minutes': '60',
     # Optional Lemon Squeezy filters; empty = every subscription the API
     # key can see counts as Pro.
     'pro_delivery_ls_store_id': '',
@@ -7157,6 +7200,9 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'news_shorts_sources': {'owner': 'news_shorts', 'value_type': 'csv'},
     'news_shorts_max_age_hours': {'owner': 'news_shorts', 'value_type': 'integer'},
     'news_shorts_candidate_limit': {'owner': 'news_shorts', 'value_type': 'integer'},
+    'news_shorts_hook_pick_enabled': {'owner': 'news_shorts', 'value_type': 'boolean'},
+    'news_shorts_hook_pick_model': {'owner': 'news_shorts', 'value_type': 'model'},
+    'news_shorts_hook_pick_max_stories': {'owner': 'news_shorts', 'value_type': 'integer'},
     'news_shorts_min_source_chars': {'owner': 'news_shorts', 'value_type': 'integer'},
     'news_shorts_source_max_chars': {'owner': 'news_shorts', 'value_type': 'integer'},
     'news_shorts_script_model': {'owner': 'news_shorts', 'value_type': 'model'},
@@ -7531,6 +7577,8 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'qa_gate_timeout_seconds': {'owner': 'multi_model_qa', 'value_type': 'integer'},
     'qa_gate_retry_backoff_seconds': {'owner': 'multi_model_qa', 'value_type': 'integer'},
     'deepeval_enabled': {'owner': 'multi_model_qa', 'value_type': 'boolean'},
+    'deepeval_faithfulness_claims_chunk_chars': {'owner': 'deepeval_rails', 'value_type': 'integer'},
+    'deepeval_faithfulness_verdict_batch': {'owner': 'deepeval_rails', 'value_type': 'integer'},
     'deepeval_judge_empty_retries': {'owner': 'deepeval_rails', 'value_type': 'integer'},
     'non_thinking_model_substrings': {'category': 'llm', 'description': 'JSON array of model-name needles that VETO a thinking_model_substrings match: an instruction-tuned sibling of a thinking family (qwen3-vl:30b-a3b-instruct) must not get the reasoning budget or lose JSON mode. Set [] to disable the veto.', 'value_type': 'json', 'owner': 'thinking_models'},
     'guardrails_enabled': {'owner': 'multi_model_qa', 'value_type': 'boolean'},
@@ -8424,6 +8472,11 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'screenshot_topic_keywords': {'owner': 'ai_content_generator'},
     'plugin.job.sync_affiliate_clicks.enabled': {'value_type': 'boolean'},
     'plugin.job.sync_affiliate_clicks.interval_seconds': {'value_type': 'integer'},
+    'podcast_downloads_sync_enabled': {'owner': 'sync_podcast_downloads', 'value_type': 'boolean'},
+    'podcast_downloads_lookback_days': {'owner': 'sync_podcast_downloads', 'value_type': 'integer'},
+    'podcast_downloads_initial_lookback_days': {'owner': 'sync_podcast_downloads', 'value_type': 'integer'},
+    'podcast_downloads_ingest_window_hours': {'owner': 'sync_podcast_downloads', 'value_type': 'integer'},
+    'podcast_downloads_sweep_min_episodes': {'owner': 'sync_podcast_downloads', 'value_type': 'integer'},
     'plugin.llm_provider.gemini.enabled': {'owner': 'gemini', 'value_type': 'boolean'},
     'plugin.tts_provider.chatterbox.atempo': {'owner': 'podcast_service', 'value_type': 'float'},
     'plugin.tts_provider.chatterbox.chunk_gap_seconds': {'owner': 'podcast_service', 'value_type': 'float'},
@@ -8489,6 +8542,7 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'preferred_ollama_model': {'value_type': 'model'},
     'pro_delivery_enabled': {'owner': 'sync_pro_subscriptions', 'value_type': 'boolean'},
     'pro_delivery_github_permission': {'owner': 'sync_pro_subscriptions'},
+    'pro_delivery_outage_alert_minutes': {'owner': 'sync_pro_subscriptions', 'value_type': 'integer'},
     'pro_delivery_github_repo': {'owner': 'sync_pro_subscriptions'},
     'pro_delivery_ls_product_id': {'owner': 'sync_pro_subscriptions'},
     'pro_delivery_ls_store_id': {'owner': 'sync_pro_subscriptions'},

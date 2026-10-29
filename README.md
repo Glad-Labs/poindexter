@@ -70,7 +70,7 @@ Then watch it work:
 - **Grafana** — [localhost:3000](http://localhost:3000), the Pipeline dashboard fills in as stages complete
 - **Terminal** — `poindexter tasks list` for the queue, `docker logs -f poindexter-prefect-worker` for the run itself
 
-The draft lands in your approval queue with its QA scores attached: `poindexter tasks list --status awaiting_approval`. Approve it with `poindexter tasks approve <id>`, publish it with `poindexter tasks publish <id>`, and read it at [localhost:8002/site/](http://localhost:8002/site/): a fresh install publishes to a local folder the worker serves there, so no bucket, account or frontend is needed. That's the loop.
+The draft lands in your approval queue with its QA scores attached: `poindexter tasks list --status awaiting_approval`, and `poindexter tasks qa <id>` shows what each check said. Approve it with `poindexter tasks approve <id>`, publish it with `poindexter tasks publish <id>`, and read it at [localhost:8002/site/](http://localhost:8002/site/): a fresh install publishes to a local folder the worker serves there, so no bucket, account or frontend is needed. That's the loop.
 
 **If the task ends `rejected` instead:** a finished draft that scores under `min_curation_score` (seeded at 75) is turned away before it reaches the queue, and a writer smaller than the default can land there. `poindexter tasks list --status rejected` shows its `Q:` score, and the [troubleshooting guide](https://gladlabs.mintlify.app/docs/operations/troubleshooting) shows how to read the verdict and lower the bar (`poindexter settings set min_curation_score 50`; `0` turns the auto-curator off).
 
@@ -196,7 +196,7 @@ The content pipeline itself is a declarative LangGraph DAG stored in the databas
 | **Local AI by default**      | Ollama for inference. Your GPU, your data, zero API costs.                                  |
 | **Cloud opt-in**             | LiteLLM provider plugin routes to Anthropic, OpenAI, Groq, OpenRouter — gated by cost guard |
 | **Anti-hallucination**       | 3 independent layers: prompts, multi-model QA, deterministic validator                      |
-| **DB-as-config**             | 2,500+ settings in PostgreSQL. Change with SQL, REST, or CLI. No deploys, no .env sprawl.   |
+| **DB-as-config**             | 2,600+ settings in PostgreSQL. Change with SQL, REST, or CLI. No deploys, no .env sprawl.   |
 | **LangGraph pipelines**      | Declarative DAGs with Postgres checkpointing — resumable mid-run                            |
 | **Multi-modal output**       | Markdown posts, AI images, podcast audio, text-to-video (alpha)                             |
 | **Push-only output**         | Static JSON + RSS + JSON Feed 1.1 to S3-compatible storage or a local folder (`/site/`)     |
@@ -286,7 +286,7 @@ Built by one person in evening hours, directing AI coding agents (Claude Code) t
 **What works today**
 
 - Full content pipeline end-to-end on the author's daily-driver setup (RTX 5090, 64 GB RAM, Pop!\_OS). Single-operator content business publishing daily.
-- 220+ live posts on [gladlabs.io](https://www.gladlabs.io) (390+ posts total, 2,000+ pipeline runs).
+- 220+ live posts on [gladlabs.io](https://www.gladlabs.io) (400+ posts total, 2,000+ pipeline runs).
 - 23,000+ unit tests passing in CI on every push, plus migrations smoke test and link-rot CI.
 - `poindexter setup --auto` takes a fresh clone to a healthy local stack — no `.env` file, no manual secret wrangling — and the quick start above runs on a clean GitHub runner every week (with a tiny stand-in model, since a runner has no GPU), failing unless the queued post reaches the approval queue.
 - Live in-place upgrades — schema changes applied to a running instance with zero data loss.
