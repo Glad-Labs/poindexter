@@ -5210,6 +5210,17 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     'findings.sentry_relay_drain_failed.fallback': 'discord',
     'findings.sentry_relay_drain_failed.cooldown_minutes': '180',
     'findings.sentry_relay_drain_failed.min_severity': 'warning',
+    # credential_expiring: a stored API key (a JWT) is within
+    # credential_expiry_warn_days of its exp (warn), or past it (critical).
+    # Repeats daily until the key is replaced.
+    'findings.credential_expiring.delivery': 'discord',
+    'findings.credential_expiring.fallback': 'discord',
+    'findings.credential_expiring.cooldown_minutes': '1440',
+    'findings.credential_expiring.min_severity': 'warn',
+    # Secrets whose JWT exp is checked daily (CSV). The Lemon Squeezy key
+    # expired unannounced on 2026-10-24; an unset key is skipped.
+    'credential_expiry_watch_keys': 'lemon_squeezy_api_key',
+    'credential_expiry_warn_days': '21',
     # sentry_relay_envelope_rejected: GlitchTip refused envelopes outright
     # (wrong key or project), so they were dropped. Usually a DSN that stopped
     # matching the site's build, which means every later error is dropped too.
@@ -6747,6 +6758,11 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     # (147 hits / 145 paths, 2026-07-26, poindexter#973). Window-scoped and
     # backfill-less on purpose: bare UA strings are shared across real humans.
     'beacon_sweep_max_distinct_paths': '25',
+    # Comma-separated referrer hosts whose page_views are flagged as bot across
+    # all history (referrer:blocklist). For referrer spam that forges one
+    # site's homepage onto every hit while staying under both windowed caps.
+    # Empty = pass off. Name a host only after reading its rows.
+    'beacon_bot_referrer_hosts': '',
 
     # --- Distribution attribution (services/distribution_ref.py) ---
     # Every outbound link Poindexter places on another platform carries a
@@ -7764,6 +7780,7 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'auto_embed_watch_max_retries': {'owner': 'auto_embed_watch', 'value_type': 'integer'},
     'auto_embed_watch_retry_delay_seconds': {'owner': 'auto_embed_watch', 'value_type': 'integer'},
     'beacon_bot_flag_enabled': {'owner': 'flag_bot_page_views', 'value_type': 'boolean'},
+    'beacon_bot_referrer_hosts': {'owner': 'flag_bot_page_views', 'value_type': 'string'},
     'beacon_flood_backfill_cap': {'owner': 'flag_bot_page_views', 'value_type': 'integer'},
     'beacon_flood_cap_per_window': {'owner': 'flag_bot_page_views', 'value_type': 'integer'},
     'beacon_flood_window_hours': {'owner': 'flag_bot_page_views', 'value_type': 'integer'},
@@ -8472,6 +8489,8 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'screenshot_topic_keywords': {'owner': 'ai_content_generator'},
     'plugin.job.sync_affiliate_clicks.enabled': {'value_type': 'boolean'},
     'plugin.job.sync_affiliate_clicks.interval_seconds': {'value_type': 'integer'},
+    'credential_expiry_watch_keys': {'owner': 'check_credential_expiry', 'value_type': 'csv'},
+    'credential_expiry_warn_days': {'owner': 'check_credential_expiry', 'value_type': 'integer'},
     'podcast_downloads_sync_enabled': {'owner': 'sync_podcast_downloads', 'value_type': 'boolean'},
     'podcast_downloads_lookback_days': {'owner': 'sync_podcast_downloads', 'value_type': 'integer'},
     'podcast_downloads_initial_lookback_days': {'owner': 'sync_podcast_downloads', 'value_type': 'integer'},
