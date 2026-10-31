@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+## [0.163.0](https://github.com/Glad-Labs/poindexter/compare/v0.162.1...v0.163.0) (2026-10-30)
+
+
+### Features
+
+* **analytics:** flag page views by referrer host blocklist ([#4637](https://github.com/Glad-Labs/poindexter/issues/4637))
+* **ops:** warn before a stored API key expires ([#4639](https://github.com/Glad-Labs/poindexter/issues/4639))
+
+
+### Bug Fixes
+
+* **duplicate-posts:** skip dated series instalments ([#4638](https://github.com/Glad-Labs/poindexter/issues/4638))
+* **quality-audit:** check headings over the whole post, not a 3000-char preview ([#4632](https://github.com/Glad-Labs/poindexter/issues/4632))
+
 ## [0.162.1](https://github.com/Glad-Labs/poindexter/compare/v0.162.0...v0.162.1) (2026-10-29)
 
 
