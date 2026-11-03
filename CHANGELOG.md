@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+## [0.164.0](https://github.com/Glad-Labs/poindexter/compare/v0.163.0...v0.164.0) (2026-11-03)
+
+
+### Features
+
+* **cli:** posts edit-body edits a live post and pushes it to the site ([#4642](https://github.com/Glad-Labs/poindexter/issues/4642))
+* **media:** give news Shorts the same music bed as blog Shorts ([#4644](https://github.com/Glad-Labs/poindexter/issues/4644))
+
+
+### Bug Fixes
+
+* **qa:** don't score hypotheticals or links to our own site as sourced ([#4643](https://github.com/Glad-Labs/poindexter/issues/4643))
+* **qa:** score a markdown table cell only when its own row is attributed ([#4641](https://github.com/Glad-Labs/poindexter/issues/4641))
+
+
+### Performance
+
+* **comfyui:** stop pinning host RAM; cap the container at 24g ([#4647](https://github.com/Glad-Labs/poindexter/issues/4647))
+
 ## [0.163.0](https://github.com/Glad-Labs/poindexter/compare/v0.162.1...v0.163.0) (2026-10-30)
 
 
