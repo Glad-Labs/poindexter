@@ -30,6 +30,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # supply the runtime deps explicitly so the base image's Blackwell torch
 # survives (the Dockerfile.chatterbox lesson: letting pip resolve torch
 # downgraded to a build with no sm_120 kernels).
+# encodec is pinned because the list below is otherwise unpinned and pip may
+# backtrack through it. encodec has three releases, all sdists from 2022, and
+# 0.0.0 is a placeholder whose setup.py opens a requirements.txt it does not
+# ship. On the 2026-12 rebuild a new transitive dependency (accelerated-scan,
+# via x-transformers) started a backtrack that walked encodec 0.1.1 -> 0.1.0 ->
+# 0.0.0 and failed the build with "FileNotFoundError: requirements.txt". With
+# the pin the same list resolves and keeps the base image's torch.
 RUN pip install --no-cache-dir --upgrade pip && \
     pip install --no-cache-dir --no-deps stable-audio-tools && \
     pip install --no-cache-dir \
@@ -56,7 +63,7 @@ RUN pip install --no-cache-dir --upgrade pip && \
     accelerate \
     ema-pytorch \
     einops-exts \
-    encodec \
+    "encodec==0.1.1" \
     laion-clap \
     pywavelets \
     sentencepiece \
