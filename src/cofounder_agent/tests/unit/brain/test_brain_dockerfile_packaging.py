@@ -99,3 +99,22 @@ def test_required_module_labels_point_into_the_package():
     assert not stale, stale
     missing = [lab for lab in labels if not (REPO_ROOT / "src" / "cofounder_agent" / lab).is_file()]
     assert not missing, missing
+
+
+def test_sentry_sdk_is_held_to_the_workers_major():
+    """An unbounded ``sentry-sdk>=2.0`` resolved 3.1.0 on the 2026-12 rebuild.
+    3.x dropped ``include_local_variables``, ``sentry_sdk.init`` raised, and the
+    brain ran untracked. The brain's pin must carry the same upper bound as the
+    worker's caret constraint, derived from pyproject rather than typed here."""
+    pyproject = (REPO_ROOT / "src" / "cofounder_agent" / "pyproject.toml").read_text(encoding="utf-8")
+    worker = re.search(r'^sentry-sdk\s*=\s*\{\s*version\s*=\s*"\^(\d+)\.', pyproject, re.M)
+    assert worker, "worker sentry-sdk caret constraint not found in pyproject.toml"
+    next_major = int(worker.group(1)) + 1
+
+    spec = re.search(r"'sentry-sdk([^']*)'", DOCKERFILE)
+    assert spec, "brain Dockerfile no longer pip-installs sentry-sdk by spec"
+    bounds = [b.strip() for b in spec.group(1).split(",")]
+    assert f"<{next_major}" in bounds, (
+        f"brain sentry-sdk spec {spec.group(0)} must be capped at <{next_major} "
+        "to match the worker's major"
+    )
