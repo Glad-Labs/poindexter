@@ -1221,7 +1221,14 @@ services:
       start_period: 30s
 
   langfuse-minio:
-    image: minio/minio
+    # `minio/minio` is gone from Docker Hub: MinIO stopped publishing community
+    # images, and a fresh pull now fails with "repository does not exist". That
+    # was invisible on a host with the image cached. It surfaced on the
+    # 2026-12 rebuild, where one failed pull aborted `compose pull` for every
+    # service listed with it. Chainguard's build is what upstream Langfuse's
+    # own compose file uses now. Its free tier publishes `latest` only, so
+    # there is no version tag to pin.
+    image: cgr.dev/chainguard/minio:latest
     container_name: poindexter-langfuse-minio
     restart: unless-stopped
     mem_limit: 1g
@@ -1238,16 +1245,18 @@ services:
     # prometheus service (also 9091 on host), leaving MinIO with no Docker
     # network attached on every fresh `docker compose up` (#377). To browse
     # the MinIO console manually, either:
-    #   - `docker exec -it poindexter-langfuse-minio sh` and curl from inside, or
+    #   - `docker exec -it poindexter-langfuse-minio sh` and use `mc` from inside (the image has no curl), or
     #   - re-add a host port mapping on a free port (e.g. 9095:9001) locally.
     volumes:
       - langfuse-minio-data:/data
-    # `mc ready local` (the canonical Langfuse health pattern) needs
-    # an `mc alias set` first — which we don't run in the entrypoint
-    # override above. The image has no wget either. curl IS present;
-    # use it against MinIO's health endpoint.
+    # `mc ready local` is upstream Langfuse's health pattern and the only
+    # option here: the Chainguard image ships `mc` but neither curl nor wget.
+    # It needs no `mc alias set` (the built-in `local` alias is
+    # http://localhost:9000 and the readiness endpoint is unauthenticated).
+    # While the server is down it retries forever instead of exiting, so the
+    # `timeout` below is what turns "not ready" into a failed check.
     healthcheck:
-      test: ["CMD-SHELL", "curl -fsS http://localhost:9000/minio/health/live || exit 1"]
+      test: ["CMD", "mc", "ready", "local"]
       interval: 5s
       timeout: 5s
       retries: 10
