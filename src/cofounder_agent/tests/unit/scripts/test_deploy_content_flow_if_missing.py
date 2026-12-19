@@ -3,7 +3,7 @@
 Prefect is the only dispatcher, and until this flag nothing created its
 ``content_generation/content-generation`` deployment on a fresh install: the
 prefect-worker polled an empty queue and every queued task stayed ``pending``.
-docker-compose.consumer.yml now runs this before ``prefect worker start``.
+Both compose stacks now run this before ``prefect worker start``.
 
 The contract that matters on a LIVE install: ``--if-missing`` changes nothing
 once the deployment exists, so an operator's re-tuned cron / concurrency /
@@ -121,14 +121,22 @@ def test_cli_flag_parses():
     assert dcf._parse_args([]).if_missing is False
 
 
-def test_public_stack_registers_before_polling():
+@pytest.mark.parametrize(
+    "compose_file", ["docker-compose.consumer.yml", "docker-compose.local.yml"],
+)
+def test_every_stack_registers_before_polling(compose_file):
     """The prefect-worker must bootstrap its deployment, then poll.
 
-    Pinned against docker-compose.consumer.yml itself: the fresh-install
-    stack is the one that had no deployment, and the order matters — polling
-    first leaves the worker idle until the next restart.
+    Pinned against the compose files themselves, and the order matters —
+    polling first leaves the worker idle until the next restart. The consumer
+    stack is the fresh-install one that had no deployment. The operator stack
+    is here because a rebuilt host is a fresh install too: the deployment
+    lives in the `prefect` database, which no backup carries, and the
+    2026-12 rebuild came up with a healthy worker and nothing to dispatch.
     """
-    compose = yaml.safe_load((_REPO_ROOT / "docker-compose.consumer.yml").read_text(encoding="utf-8"))
+    if not (_REPO_ROOT / compose_file).is_file():
+        pytest.skip(f"{compose_file} is not in this tree")
+    compose = yaml.safe_load((_REPO_ROOT / compose_file).read_text(encoding="utf-8"))
     command = compose["services"]["prefect-worker"]["command"]
     script = command[-1] if isinstance(command, list) else command
     register = script.find("deploy_content_flow.py --if-missing")

@@ -419,6 +419,15 @@ bash scripts/start-stack.sh
 docker ps --format "table {{.Names}}\t{{.Status}}"
 ```
 
+The Prefect deployment that dispatches content tasks lives in the `prefect`
+database, which no backup carries. The `prefect-worker` container registers it
+on start (`deploy_content_flow.py --if-missing`, then `prefect worker start`),
+so a rebuilt host needs no manual step. Confirm with
+`docker logs poindexter-prefect-worker | head`: the first lines are the
+registration. Before 2026-12-19 only the consumer stack did this, and the
+operator stack came back from a rebuild with a healthy worker and no
+deployment, so nothing would have been dispatched.
+
 ### Step 6 — Restore data
 
 If you have a backup → follow **DB-1** Steps 4-7 from "Drop and recreate the DB."

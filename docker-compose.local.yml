@@ -1064,7 +1064,21 @@ services:
     dns:
       - 1.1.1.1
       - 8.8.8.8
-    command: ["prefect", "worker", "start", "--pool", "content-pool", "--name", "prefect-worker-1", "--type", "process"]
+    # Register the content_generation deployment before polling for it, the
+    # same way docker-compose.consumer.yml does. The deployment lives in the
+    # `prefect` database, which no backup carries: after the 2026-12 rebuild
+    # this stack came up with a healthy worker and zero deployments, so no
+    # `pending` task would ever have been dispatched until someone ran the
+    # script by hand. --if-missing is a no-op once the deployment exists, so a
+    # re-tuned cron / concurrency / pause survives restarts. A failure exits
+    # non-zero on purpose: a visible restart loop, not a worker that never
+    # gets a run.
+    command:
+      - sh
+      - -c
+      - >-
+        python /app/scripts/deploy_content_flow.py --if-missing
+        && exec prefect worker start --pool content-pool --name prefect-worker-1 --type process
     environment:
       # Database lives in the postgres-local container. bootstrap.toml is
       # deliberately NOT mounted (#4186), so this env var is the DSN.
