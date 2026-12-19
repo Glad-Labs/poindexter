@@ -48,9 +48,31 @@ speed — no X server, no systemd, ~9s.
 
 ## Machine-specific facts baked into these files
 
-- LINK hub serials `6FF34787…` (hub 1: 4x QX + LINK ADAPTER) and `D88EC280…`
-  (hub 2: 10 fans + XD6 pump) — in `conky/loop-poll.py`, the device profiles,
-  and `openlinkhub/olh-coolant-temp`.
+- LINK hub serials `6FF34787…` (hub 1: 4x QX + LINK ADAPTER + **XD6 pump on
+  ch 3**) and `D88EC280…` (hub 2: 7x QX + 3x RX). In `conky/loop-poll.py`,
+  `openrgb/sync.py`, the device profiles, and `openlinkhub/olh-coolant-temp`.
+  Layout as re-cabled in the 2026-12 house-fire rebuild; before it the pump sat
+  on hub 2 ch 13 and hub 1's fans were ch 13–15.
+- **Channel ids are not stable.** OpenLinkHub numbers channels by position on
+  the daisy chain, so re-cabling renumbers them. Never key anything on a hub
+  channel id. The coolant probe is found by type (`description == "Pump/Res"`)
+  on either hub, in `olh-coolant-temp` and in `openrgb/sync.py`.
+- **Both fan curves use `sensor=7` (external executable →
+  `/usr/local/bin/olh-coolant-temp`), never `sensor=4` (native temperature
+  probe).** A native probe curve stores a channel id, and OpenLinkHub
+  0.9.1–0.9.7 dereferences it with no nil check (`lsh.go`
+  `updateDeviceSpeed`). A stale id is a SIGSEGV every ~5 s until systemd gives
+  up, and the hubs drop back to their stored iCUE curves. That happened after
+  the rebuild. The bridge fails hot: it prints 46 when it cannot read the pump,
+  which runs fans and pump at 100%.
+- After re-cabling, check every fan and the pump with
+  `curl -s 127.0.0.1:27003/api/devices/<serial>` (each device's `profile`
+  field). Renumbered channels come back on OLH's CPU-keyed `Normal` curve.
+  Reassign them with `POST /api/speed {"deviceId","channelId":-1,"channelIds":[…],"profile":"mattquietext"}`
+  and re-snapshot `openlinkhub/profiles/` from `/opt/OpenLinkHub/database/profiles/`.
+  Otherwise `install.sh` restores the old channel map.
+- Test the coolant lookups with `python3 gladlabs-rig/test_coolant_lookup.py`
+  (stdlib only, no hardware needed).
 - The LINK ADAPTER (hub 1 ch 2) is declared as "6x QX Series Fans" (204 LEDs) —
   it actually drives the 3 case strips + 100-LED PSU-cable strip chain.
 - Thermal palette (everywhere): mint `#00e5d6` → amber `(255,184,51)` → orange

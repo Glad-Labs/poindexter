@@ -1,5 +1,5 @@
 {
-  "sensor": 4,
+  "sensor": 7,
   "zeroRpm": false,
   "profiles": [
     {
@@ -145,10 +145,10 @@
       }
     ]
   },
-  "device": "D88EC280CF680350A725FEFCE85D887D",
+  "device": "/usr/local/bin/olh-coolant-temp",
   "hwmonDevice": "",
   "temperatureInputId": "",
-  "channelId": 13,
+  "channelId": 0,
   "linear": false,
   "gpuIndex": 0,
   "sensorString": "",

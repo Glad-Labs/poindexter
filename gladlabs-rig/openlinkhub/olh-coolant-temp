@@ -1,6 +1,54 @@
-#!/usr/bin/env bash
-# Coolant-temp bridge for OpenLinkHub external-binary sensor profiles (hub 1
-# fans keyed on hub 2's XD-pump coolant probe). Prints 46 on any failure so
-# a broken bridge ramps fans up (fail-hot) instead of idling them under load.
-T=$(curl -s --max-time 2 http://127.0.0.1:27003/api/devices/D88EC280CF680350A725FEFCE85D887D | python3 -c "import json,sys; print(round(float(json.load(sys.stdin)['device']['devices']['13']['temperature']),1))" 2>/dev/null)
-case "$T" in ''|*[!0-9.]*) echo 46 ;; *) echo "$T" ;; esac
+#!/usr/bin/python3 -I
+"""Coolant-temp bridge for OpenLinkHub external-binary sensor profiles.
+
+Both custom fan curves (mattquiet, mattquietext) use sensor=7 (external
+executable) pointed at this script, which prints the loop's coolant
+temperature in degrees C.
+
+The coolant probe is the XD pump/reservoir (description "Pump/Res"). It is
+found by TYPE on either LINK hub, never by a fixed hub+channel: OpenLinkHub
+renumbers channels whenever the daisy chain is re-cabled, and the 2026-12
+house-fire rebuild moved the pump from hub D88E ch13 to hub 6FF3 ch3. Native
+probe profiles (sensor=4) are keyed on a channel id of the hub running the
+curve; OpenLinkHub 0.9.1-0.9.7 dereferences that channel without a nil check
+(lsh.go updateDeviceSpeed), so a stale channel crash-loops the whole daemon.
+That is why no curve uses sensor=4 any more.
+
+Fail-hot: prints 46 on any failure (API down, pump missing, absurd reading),
+which drives fans and pump to 100% instead of idling them under load.
+"""
+import json
+import sys
+import urllib.request
+
+API = "http://127.0.0.1:27003/api/devices/"
+# Hub serials are stable hardware IDs. Most recently seen pump hub first, so
+# the common case costs one request.
+HUBS = (
+    "6FF347875FD0BA5D818DC599838DD666",
+    "D88EC280CF680350A725FEFCE85D887D",
+)
+FAIL_HOT = "46"
+
+
+def coolant_temp():
+    for hub in HUBS:
+        try:
+            with urllib.request.urlopen(API + hub, timeout=1) as resp:
+                devices = json.load(resp)["device"]["devices"]
+        except Exception:
+            continue
+        for dev in devices.values():
+            if dev.get("description") == "Pump/Res" and dev.get("IsTemperatureProbe"):
+                t = float(dev.get("temperature") or 0)
+                if 5.0 < t < 80.0:
+                    return f"{t:.1f}"
+    return None
+
+
+if __name__ == "__main__":
+    try:
+        print(coolant_temp() or FAIL_HOT)
+    except Exception:
+        print(FAIL_HOT)
+    sys.exit(0)

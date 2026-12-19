@@ -20,7 +20,14 @@ import urllib.request
 from openrgb import OpenRGBClient
 from openrgb.utils import RGBColor
 
-OLH_HUB = "http://127.0.0.1:27003/api/devices/D88EC280CF680350A725FEFCE85D887D"
+OLH_API = "http://127.0.0.1:27003/api/devices/"
+# Both iCUE LINK hubs. The coolant probe is the XD pump ("Pump/Res"), found by
+# type on whichever hub carries it: re-cabling renumbers channels, and the
+# 2026-12 rebuild moved the pump from hub D88E ch13 to hub 6FF3 ch3.
+OLH_HUBS = (
+    "6FF347875FD0BA5D818DC599838DD666",
+    "D88EC280CF680350A725FEFCE85D887D",
+)
 TICK_S = 5
 GPU_EVERY = 3  # nvidia-smi every 3rd tick
 
@@ -76,11 +83,18 @@ def ramp(t, lo, hi):
 
 
 def coolant_temp():
-    try:
-        with urllib.request.urlopen(OLH_HUB, timeout=2) as r:
-            return float(json.load(r)["device"]["devices"]["13"]["temperature"])
-    except Exception:
-        return None
+    for hub in OLH_HUBS:
+        try:
+            with urllib.request.urlopen(OLH_API + hub, timeout=2) as r:
+                devices = json.load(r)["device"]["devices"]
+        except Exception:
+            continue
+        for dev in devices.values():
+            if dev.get("description") == "Pump/Res" and dev.get("IsTemperatureProbe"):
+                t = float(dev.get("temperature") or 0)
+                if 5.0 < t < 80.0:
+                    return t
+    return None
 
 
 def dimm_temps():
