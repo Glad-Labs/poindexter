@@ -3,7 +3,9 @@
 **Status:** decided 2026-09-27: **a Pro perk with a free waitlist, not a
 separate product.** An outline and one sample chapter exist (drafted
 2026-09-26). **Nothing here is live.** The storefront page exists but 404s until
-`FIELD_GUIDE_LIVE` is flipped (see "Turning it on").
+`FIELD_GUIDE_LIVE` is flipped (see "Turning it on"). **2026-12-19: the
+waitlist is skipped for now**; the story post's call to action was removed, so
+turning it on also means restoring that paragraph from git history.
 
 ## What it is
 

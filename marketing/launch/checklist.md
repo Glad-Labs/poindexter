@@ -2,27 +2,19 @@
 
 The order to do things in. Times are **your** time; **[Claude]** marks work you
 hand over. [`launch-plan.md`](launch-plan.md) wins if the two disagree. Checked
-against the repo on 2026-10-05. The posts are in `copy/`: 01 story, 02 Show HN,
+against the repo on 2026-12-19. The posts are in `copy/`: 01 story, 02 Show HN,
 03 r/LocalLLaMA, 04 r/selfhosted, 05 FAQ sheet.
 
 **While you work down this list:** one task per night · no new features · no
 income claims in any post.
 
-## 1. Field-guide waitlist — about 30 minutes, optional
+## 1. Field-guide waitlist — skipped for now (2026-12-19)
 
-Skipping it? Delete the bracketed paragraph near the end of `copy/01`.
-
-- [ ] **Set the Pro product ID** on your PC, _before_ making a second product:
-      `poindexter settings set pro_delivery_ls_product_id <id>` (the number in
-      the Pro product's address in the Lemon Squeezy dashboard).
-- [ ] **Create the waitlist product** in Lemon Squeezy: one-time, $0, described
-      as "ships as part of Pro, not sold separately, one email when it's out".
-      Send Claude the buy link.
-- [ ] **[Claude]** switches the page on: sets `LS_FIELD_GUIDE_WAITLIST_URL` and
-      `FIELD_GUIDE_LIVE` in `web/storefront/lib/site.config.js`. You merge the
-      PR.
-- [ ] **Skim the six chapter blurbs** at gladlabs.ai/field-guide for anything
-      untrue.
+Nothing to do. The story post's waitlist paragraph is deleted, `/field-guide`
+stays off, and the Pro product ID only matters once the store sells a second
+product. To turn the waitlist on later, follow "Turning it on" in
+[`marketing/field-guide/README.md`](../field-guide/README.md) and restore the
+paragraph at the end of `copy/01` from git history.
 
 ## 2. Finish prep — launch is the first Tuesday after these are ticked
 
@@ -63,6 +55,6 @@ Parked, not blocking: the README's "kick the tires" config (issue #4100).
       10,000 pageviews.
 - [ ] One dev-diary post a month (**[Claude]** drafts), plus a 15-minute monthly
       scoreboard: stars, traffic, Discussions, newsletter signups, Pro trials
-      started and converted, waitlist signups. First money milestone: about 18
-      monthly Pro subscribers.
+      started and converted. First money milestone: about 18 monthly Pro
+      subscribers.
 - [ ] About 90 days after the sweep, read "Decision rules" in the plan.

@@ -35,6 +35,11 @@ one page, in the order to do things.
 > `demo.gif`) and the README doesn't embed one. The field-guide waitlist page is
 > built but off. The order to finish in is [`checklist.md`](checklist.md).
 
+> **2026-12-19: the field-guide waitlist is skipped for now.** The story post
+> no longer links to it and `/field-guide` stays off, so item 3 of the strategy
+> update below and the waitlist decision rule don't apply unless it is turned
+> on later ("Turning it on" in `marketing/field-guide/README.md`).
+
 ---
 
 ## Strategy update — 2026-09-26
