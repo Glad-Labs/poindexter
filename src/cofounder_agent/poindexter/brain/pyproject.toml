@@ -28,7 +28,7 @@ readme = "README.md"
 package-mode = false
 
 [tool.poetry.dependencies]
-python = ">=3.10,<3.15"
+python = ">=3.11,<3.15"
 
 # Database — required. Brain reads/writes Postgres directly via asyncpg
 # (no SQLAlchemy, no ORM). Pin matches src/cofounder_agent/pyproject.toml
@@ -52,7 +52,7 @@ pyyaml = "^6.0"
 # ingress, so without this every MagicDNS operator link probes as dead.
 # Missing, the probe reports each tailnet URL as unresolvable (loud), and
 # every other URL is probed as before. Same major the worker locks.
-dnspython = "^2.8"
+dnspython = "^2.9.2"
 
 [tool.poetry.group.tracing]
 # Optional OpenTelemetry stack for brain spans -> Tempo. brain/health_probes.py
