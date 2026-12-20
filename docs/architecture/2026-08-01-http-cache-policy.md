@@ -63,9 +63,12 @@ is acceptable and not worth chasing.
 
 (Deploying the reorder surfaced one real instance of that gap: OTel's FastAPI
 span-namer crashed on any partial-match-only request — CORS preflights — and
-500'd it before the middleware stack ran at all. Fixed separately by the shim
-in `services/telemetry.py::_patch_otel_fastapi_partial_match_crash`; the live
-preflight check below is the regression probe for both changes.)
+500'd it before the middleware stack ran at all. Fixed separately, first by a
+shim in `services/telemetry.py` and since the 2026-12 bump to
+opentelemetry-instrumentation-fastapi 0.67 by the instrumentation itself,
+which now flattens included routers; `test_telemetry_preflight_route_name.py`
+holds the behaviour. The live preflight check below is the regression probe
+for both changes.)
 
 ## Why
 
