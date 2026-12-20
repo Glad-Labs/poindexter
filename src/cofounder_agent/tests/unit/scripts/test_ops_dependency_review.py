@@ -155,3 +155,73 @@ def test_labels_are_read_defensively():
     everything for the rest of its run."""
     assert dr.auto_mergeable("deps:(deps): bump asyncpg from 0.30.0 to 0.30.1", None) is True
     assert dr.is_docker_base_bump("deps:(deps): bump asyncpg from 0.30.0 to 0.30.1", [None]) is False
+
+
+# --- main(): what gets reported as merged ---------------------------------
+
+
+class _Proc:
+    def __init__(self, returncode=0, stdout="", stderr=""):
+        self.returncode, self.stdout, self.stderr = returncode, stdout, stderr
+
+
+_CLEAN_REFUSAL = "GraphQL: Pull request Pull request is in clean status (enablePullRequestAutoMerge)"
+
+
+def _run_main(monkeypatch, prs, merge_answers):
+    """Drive main() with a fake gh. merge_answers maps (num, auto?) -> _Proc."""
+    import json
+
+    calls, notes = [], []
+
+    def fake_gh(*args, cwd=None):
+        calls.append(args)
+        if args[:2] == ("pr", "list"):
+            return _Proc(stdout=json.dumps(prs))
+        if args[:2] == ("pr", "merge"):
+            return merge_answers[(int(args[4]), "--auto" in args)]
+        return _Proc()
+
+    monkeypatch.setattr(dr.c, "gh", fake_gh)
+    monkeypatch.setattr(dr.c, "notify_fail", lambda *a: notes.append(a))
+    return dr.main(), calls, notes
+
+
+def _pr(num, mergeable="MERGEABLE"):
+    return {
+        "number": num,
+        "title": "deps:(deps-dev): bump vitest from 5.0.3 to 5.0.4",
+        "createdAt": "2026-01-01T00:00:00Z",
+        "statusCheckRollup": [{"conclusion": "SUCCESS"}],
+        "labels": [],
+        "mergeable": mergeable,
+    }
+
+
+def test_clean_pr_refused_by_auto_merge_is_merged_directly(monkeypatch):
+    rc, calls, notes = _run_main(
+        monkeypatch, [_pr(7)],
+        {(7, True): _Proc(1, stderr=_CLEAN_REFUSAL), (7, False): _Proc(0)},
+    )
+    merges = [a for a in calls if a[:2] == ("pr", "merge")]
+    assert rc == 0 and notes == []
+    assert ["--auto" in a for a in merges] == [True, False]
+
+
+def test_refused_merge_is_reported_not_logged_as_merged(monkeypatch, caplog):
+    import logging
+
+    caplog.set_level(logging.INFO)
+    rc, _calls, notes = _run_main(
+        monkeypatch, [_pr(7), _pr(8)],
+        {(7, True): _Proc(0), (8, True): _Proc(1, stderr="GraphQL: not allowed")},
+    )
+    assert rc == 1
+    assert len(notes) == 1 and "#8" in notes[0][1] and "#7" not in notes[0][1]
+    assert "merged=[7]" in caplog.text and "failed=[8]" in caplog.text
+
+
+def test_conflicting_pr_is_never_sent_to_merge(monkeypatch):
+    rc, calls, notes = _run_main(monkeypatch, [_pr(9, mergeable="CONFLICTING")], {})
+    assert rc == 0 and notes == []
+    assert not [a for a in calls if a[:2] in (("pr", "merge"), ("pr", "review"))]
