@@ -421,7 +421,16 @@ gpu_work_running() {
 # no Prefect flow and no GPU advisory lock to see. A deploy landing in that
 # window restarted the worker and killed a 35-minute render on 2026-08-08
 # 04:32, right after #3079 was meant to have closed exactly this. The
-# render's own claim is the reliable marker: dispatched, no video asset yet.
+# render's own claim is the reliable marker: dispatched, and the asset its
+# lane is owed has not landed yet.
+#
+# "The asset its lane is owed" is the dispatcher's own rule
+# (dispatch_media_pipeline._DONE_TYPE): a long video, unless the post's plan
+# asks for a Short only. This check used to wait for a long video on every
+# task, so a Short-only render (and every News Short) read as still running
+# for the full claim window after it had finished: on 2026-12-20 three merged
+# changes sat undeployed for an hour behind a Short that was already stored.
+# test_stack_busy.py holds this expression to the dispatcher's.
 # Bounded by SYNC_MEDIA_CLAIM_MAX_MIN so a wedged claim cannot block deploys
 # forever (media_reconciliation reaps those separately).
 MEDIA_CLAIM_MAX_MIN="${SYNC_MEDIA_CLAIM_MAX_MIN:-90}"
@@ -433,7 +442,12 @@ media_render_running() {
              WHERE pt.media_pipeline_dispatched_at > NOW() - INTERVAL '${MEDIA_CLAIM_MAX_MIN} minutes'
                AND NOT EXISTS (
                      SELECT 1 FROM media_assets ma
-                      WHERE ma.task_id = pt.task_id AND ma.type = 'video')" 2>/dev/null \
+                      WHERE ma.task_id = pt.task_id
+                        AND ma.type = CASE WHEN COALESCE((SELECT NOT (COALESCE('video_short' = ANY(p.media_to_generate), FALSE)
+                                             AND NOT COALESCE('video' = ANY(p.media_to_generate), FALSE))
+                                           FROM posts p WHERE p.metadata->>'pipeline_task_id' = pt.task_id
+                                           ORDER BY p.created_at DESC LIMIT 1), TRUE)
+                                      THEN 'video' ELSE 'video_short' END)" 2>/dev/null \
       | tr -d '[:space:]')" || return 1
   [ "${n:-0}" -gt 0 ]
 }

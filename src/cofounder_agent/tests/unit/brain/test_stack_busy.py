@@ -38,7 +38,7 @@ def _squash(text: str) -> str:
 # What each bash function looks for, and the same fact in the brain's SQL.
 _SIGNALS = {
     "gpu_work_running": ['locktype="advisory" AND granted'],
-    "media_render_running": ["media_pipeline_dispatched_at", 'ma.type = "video"'],
+    "media_render_running": ["media_pipeline_dispatched_at", "ma.type = CASE WHEN"],
     "media_live_activity_running": ['kind = "media"', "finished_at IS NULL", "updated_at >"],
 }
 
@@ -55,6 +55,26 @@ def test_the_deploy_sync_and_the_brain_check_the_same_render_signals():
         for fact in facts:
             assert fact in bash, f"{name}() no longer checks {fact!r}; update brain/stack_busy.py too"
             assert fact in brain_sql, f"brain/stack_busy.py no longer checks {fact!r} like {name}()"
+
+
+def test_a_render_is_finished_when_the_dispatcher_says_it_is():
+    """Both copies wait for the asset the dispatcher would stop re-dispatching
+    on, not for a long video on every task.
+
+    A Short-only task never produces a long video. Waiting for one read its
+    finished render as in flight for the whole 90-minute claim window, and
+    held every deploy for that long (2026-12-20). The expression is the
+    dispatcher's ``_DONE_TYPE``, derived here rather than typed again.
+    """
+    from poindexter.services.jobs.dispatch_media_pipeline import _DONE_TYPE
+
+    done = _squash(_DONE_TYPE)
+    assert '"video_short"' in done and "media_to_generate" in done
+    script = (_repo_root() / "scripts" / "linux" / "deploy-checkout-sync.sh").read_text()
+    bash = _squash(_bash_function(script, "media_render_running")).replace("( ", "(")
+    brain_sql = _squash(sb.RENDER_SIGNALS_SQL).replace("( ", "(")
+    assert f"ma.type = {done}" in bash, "deploy-checkout-sync.sh disagrees with the dispatcher about when a render is done"
+    assert f"ma.type = {done}" in brain_sql, "brain/stack_busy.py disagrees with the dispatcher about when a render is done"
 
 
 def test_the_window_defaults_match_the_deploy_sync():
