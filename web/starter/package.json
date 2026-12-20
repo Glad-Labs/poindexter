@@ -26,6 +26,9 @@
     "typescript": "^5"
   },
   "overrides": {
+    "@typescript-eslint/typescript-estree": {
+      "minimatch": "^11.0.8"
+    },
     "postcss": "$postcss",
     "postcss-selector-parser": "^7.1.6"
   }
