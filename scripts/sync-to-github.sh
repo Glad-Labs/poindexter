@@ -145,6 +145,7 @@ git rm --cached --quiet scripts/claude-sessions.ps1 2>/dev/null || true       # 
 git rm --cached --quiet scripts/background-services.ps1 2>/dev/null || true   # Windows scheduled-task setup for host daemons gpu-scraper/nvidia-smi-exporter/video-server (Matt's install)
 git rm --cached --quiet scripts/run-claude-session.cmd 2>/dev/null || true    # cmd wrapper for above
 git rm --cached --quiet scripts/kuma_bootstrap.py 2>/dev/null || true         # operator-specific Kuma monitor list (gladlabs.io / Tailscale Funnel), not a reusable template
+git rm --cached --quiet src/cofounder_agent/tests/unit/scripts/test_kuma_bootstrap_socketio.py 2>/dev/null || true  # tests the operator-only script above
 git rm --cached --quiet scripts/glitchtip_audit.py 2>/dev/null || true        # one-shot admin-credential script (operator-only; was accidentally tracked with a hardcoded password default)
 
 # === Operator-specific taps (read from Matt's local Claude / OpenClaw state) ===

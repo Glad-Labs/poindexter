@@ -178,6 +178,7 @@ _STRIP_FILES = (
     "scripts/background-services.ps1",
     "scripts/run-claude-session.cmd",
     "scripts/kuma_bootstrap.py",
+    "src/cofounder_agent/tests/unit/scripts/test_kuma_bootstrap_socketio.py",
     "scripts/settings_defaults_extract.json",
     "scripts/settings_secret_keys.json",
     "src/cofounder_agent/poindexter/services/taps/claude_code_sessions.py",

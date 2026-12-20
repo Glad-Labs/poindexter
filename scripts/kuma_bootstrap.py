@@ -16,6 +16,16 @@ What it does, idempotently:
 
 Re-running is safe — every step checks current state first.
 
+Run it from the host, piped into the worker (the image does not carry
+``scripts/``):
+
+    docker exec -i -w /app poindexter-worker python - < scripts/kuma_bootstrap.py
+
+The worker image does not ship ``python-socketio`` — nothing in the running
+system speaks socket.io, only this recovery script — so the script fetches a
+pinned copy into a temporary directory for the run and removes it on exit
+(see ``_load_socketio``). That needs PyPI reachable from the container.
+
 Created 2026-05-07 to recover from an empty-volume state where the entire
 Kuma database was wiped (0 users / 0 monitors / 0 api_keys). See Telegram
 thread 9289-9290 for the diagnosis.
@@ -24,13 +34,59 @@ thread 9289-9290 for the diagnosis.
 from __future__ import annotations
 
 import asyncio
+import atexit
+import importlib
 import os
 import secrets
+import shutil
+import subprocess  # nosec B404 - runs this interpreter's own pip with a fixed argument list
 import sys
+import tempfile
 from typing import Any
 
 import asyncpg
-import socketio
+
+# Pinned: installed at run time, so no lockfile holds this version and
+# Dependabot does not see it. Bump it here by hand.
+SOCKETIO_REQUIREMENT = "python-socketio[asyncio_client]==5.20.0"
+
+# Bound by _load_socketio() at the top of main(); the worker image has no
+# socket.io client, so a module-level import would make the script unusable
+# in the one container it is written to run in.
+socketio: Any = None
+
+
+def _load_socketio() -> Any:
+    """Return the ``socketio`` module, fetching a pinned copy if it is absent.
+
+    The first run of this script after the 2026-10-31 drive loss died on
+    ``ModuleNotFoundError: No module named 'socketio'`` and the monitors were
+    restored by installing the package by hand. Now the script does that
+    itself: into a temporary directory, removed when the process exits, so
+    the container is left as it was found.
+    """
+    try:
+        return importlib.import_module("socketio")
+    except ModuleNotFoundError:
+        pass
+    target = tempfile.mkdtemp(prefix="kuma-bootstrap-deps-")
+    atexit.register(shutil.rmtree, target, ignore_errors=True)
+    print(f"socketio not installed; fetching {SOCKETIO_REQUIREMENT} into {target}", flush=True)
+    result = subprocess.run(  # nosec B603 - fixed argv, no shell, no outside input
+        [sys.executable, "-m", "pip", "install", "--quiet", "--target", target, SOCKETIO_REQUIREMENT],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if result.returncode != 0:
+        raise SystemExit(
+            f"could not install {SOCKETIO_REQUIREMENT} (pip exit {result.returncode}). "
+            "This script needs PyPI reachable from the container, or the package "
+            f"already installed. pip said: {result.stderr.strip()[-600:]}"
+        )
+    sys.path.insert(0, target)
+    importlib.invalidate_caches()
+    return importlib.import_module("socketio")
 
 KUMA_URL = "http://uptime-kuma:3001"
 ADMIN_USERNAME = "admin"
@@ -220,6 +276,8 @@ async def _emit(sio: socketio.AsyncClient, event: str, *args: Any, timeout: floa
 
 
 async def main() -> int:
+    global socketio
+    socketio = _load_socketio()
     pool = await asyncpg.create_pool(os.environ["DATABASE_URL"], min_size=1, max_size=2)
     sc = None
     try:
@@ -304,7 +362,7 @@ async def main() -> int:
 
         try:
             await asyncio.wait_for(list_event.wait(), timeout=8)
-        except asyncio.TimeoutError:
+        except TimeoutError:
             print("warning: no monitorList push received in 8s — assuming empty", flush=True)
         print(f"existing monitors: {len(existing_monitors)}", flush=True)
 
@@ -369,7 +427,9 @@ async def main() -> int:
         return 0
     finally:
         if sc is not None:
-            from poindexter.services.settings_read_telemetry import flush_read_telemetry  # noqa: WPS433
+            from poindexter.services.settings_read_telemetry import (
+                flush_read_telemetry,  # noqa: WPS433
+            )
 
             # Stamp the settings this run read (read telemetry, poindexter#756).
             await flush_read_telemetry(pool, sc)
