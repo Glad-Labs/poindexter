@@ -2705,6 +2705,20 @@ services:
       PG_USER: ${LOCAL_POSTGRES_USER:-poindexter}
       PG_DATABASE: ${LOCAL_POSTGRES_DB:-poindexter_brain}
       PGPASSWORD: ${LOCAL_POSTGRES_PASSWORD:?Run 'poindexter setup' — LOCAL_POSTGRES_PASSWORD is generated in bootstrap.toml}
+      # Databases outside PG_DATABASE (scripts/backup/run.sh::run_extra_dumps,
+      # scripts/backup-offsite/run.sh::run_extra_db_backups). One entry per
+      # line: label|host|port|user|database|NAME_OF_PASSWORD_ENV_VAR. A host
+      # that does not resolve (postiz-db without the postiz profile) is
+      # skipped. None of these had any backup before 2026-12.
+      BACKUP_EXTRA_PG_TARGETS: >-
+        langfuse|postgres-local|5432|${LOCAL_POSTGRES_USER:-poindexter}|langfuse|PGPASSWORD
+        prefect|postgres-local|5432|${LOCAL_POSTGRES_USER:-poindexter}|prefect|PGPASSWORD
+        glitchtip|glitchtip-db|5432|glitchtip|glitchtip|GLITCHTIP_DB_PASSWORD
+        postiz|postiz-db|5432|postiz|postiz|POSTIZ_DB_PASSWORD
+        postiz-temporal|postiz-db|5432|postiz|temporal|POSTIZ_DB_PASSWORD
+        postiz-temporal-visibility|postiz-db|5432|postiz|temporal_visibility|POSTIZ_DB_PASSWORD
+      GLITCHTIP_DB_PASSWORD: ${GLITCHTIP_DB_PASSWORD:-}
+      POSTIZ_DB_PASSWORD: ${POSTIZ_DB_PASSWORD:-}
       TZ: ${TZ:-UTC}
     volumes:
       # Bind mount (NOT named volume) so backups survive `docker volume
@@ -2796,6 +2810,15 @@ services:
       - tempo-data:/volumes/tempo:ro
       - pyroscope-data:/volumes/pyroscope:ro
       - pgadmin-data:/volumes/pgadmin:ro
+      # Small, hand-configured state that had no backup before 2026-12: lost
+      # with the /data drive, the Uptime Kuma monitors had to be re-entered.
+      # grafana and uptime-kuma are live SQLite files, so a single archive
+      # can catch a write mid-flight; the tier keeps seven.
+      - grafana-data:/volumes/grafana:ro
+      - uptime-kuma-data:/volumes/uptime-kuma:ro
+      - alertmanager-data:/volumes/alertmanager:ro
+      - postiz-uploads:/volumes/postiz-uploads:ro
+      - langfuse-minio-data:/volumes/langfuse-minio:ro
     depends_on:
       postgres-local:
         condition: service_healthy
@@ -2849,6 +2872,20 @@ services:
       PG_USER: ${LOCAL_POSTGRES_USER:-poindexter}
       PG_DATABASE: ${LOCAL_POSTGRES_DB:-poindexter_brain}
       PGPASSWORD: ${LOCAL_POSTGRES_PASSWORD:?Run 'poindexter setup' — LOCAL_POSTGRES_PASSWORD is generated in bootstrap.toml}
+      # Databases outside PG_DATABASE (scripts/backup/run.sh::run_extra_dumps,
+      # scripts/backup-offsite/run.sh::run_extra_db_backups). One entry per
+      # line: label|host|port|user|database|NAME_OF_PASSWORD_ENV_VAR. A host
+      # that does not resolve (postiz-db without the postiz profile) is
+      # skipped. None of these had any backup before 2026-12.
+      BACKUP_EXTRA_PG_TARGETS: >-
+        langfuse|postgres-local|5432|${LOCAL_POSTGRES_USER:-poindexter}|langfuse|PGPASSWORD
+        prefect|postgres-local|5432|${LOCAL_POSTGRES_USER:-poindexter}|prefect|PGPASSWORD
+        glitchtip|glitchtip-db|5432|glitchtip|glitchtip|GLITCHTIP_DB_PASSWORD
+        postiz|postiz-db|5432|postiz|postiz|POSTIZ_DB_PASSWORD
+        postiz-temporal|postiz-db|5432|postiz|temporal|POSTIZ_DB_PASSWORD
+        postiz-temporal-visibility|postiz-db|5432|postiz|temporal_visibility|POSTIZ_DB_PASSWORD
+      GLITCHTIP_DB_PASSWORD: ${GLITCHTIP_DB_PASSWORD:-}
+      POSTIZ_DB_PASSWORD: ${POSTIZ_DB_PASSWORD:-}
       TZ: ${TZ:-UTC}
     env_file:
       # Auto-managed by scripts/start-stack.sh from encrypted app_settings

@@ -455,6 +455,33 @@ curl -s http://localhost:9836/health     # image-gen
 curl -s http://localhost:11434/api/tags  # Ollama
 ```
 
+### Step 8b — Things the 2026-12 rebuild needed that the steps above do not say
+
+Found while rebuilding after the 2026-10-31 drive loss (the old `/data` drive,
+which held every Docker volume, the rendered video and the model caches).
+
+- **Host folders the containers write to.** The worker and Prefect worker run
+  as uid 1001. A folder you recreate as your own user (the video folder, the
+  Hugging Face cache) is not writable by them, and the first render fails at
+  the very end with `Permission denied` after 80 minutes of GPU work. Grant it
+  up front:
+  `setfacl -m u:1001:rwx,d:u:1001:rwx,d:u:1000:rwx <dir>`.
+- **The Prefect deployment.** A restored `poindexter_brain` does not bring the
+  `prefect` database back unless you also restore its dump from
+  `auto/databases/`. Without it the worker has no deployment and nothing is
+  dispatched; `prefect-worker` registers a missing one on start.
+- **The other databases and small volumes.** Restore GlitchTip, Postiz,
+  Langfuse and Prefect from `auto/databases/`, and Grafana, Uptime Kuma,
+  Alertmanager and the Postiz uploads from `auto/volumes/`
+  ([backups.md](backups.md)). Before 2026-12 none of these were backed up.
+- **Rendered media is not backed up.** A video still waiting for review, and
+  the music bed each task's render reads, exist only in the video folder. A
+  re-render of an older task finds its music bed missing and renders without
+  music (finding `render_input_missing`). Regenerate the bed at the same path
+  first, then re-render.
+- **Model weights re-download.** Ollama models and the sidecar weights are
+  about 100 GB. On a slow link that is most of a day; start it first.
+
 ### Step 9 — Re-pair MCP / OpenClaw / Telegram / Discord
 
 ```bash

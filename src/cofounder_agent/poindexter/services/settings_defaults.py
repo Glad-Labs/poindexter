@@ -312,6 +312,10 @@ DEFAULTS: dict[str, str] = {
     # operator widens it. Distinct from PG_DATABASE, which is the database the
     # runner reads app_settings FROM.
     'offsite_backup_databases': 'poindexter_brain',
+    # Volume archives (the backup-volumes tier, labels under
+    # <backup dir>/volumes) to ship offsite as well, CSV. Empty ships none,
+    # so the multi-GB telemetry volumes stay local unless opted in.
+    'offsite_backup_volume_labels': '',
     'offsite_backup_config_enabled': 'true',
     'offsite_backup_config_paths': '/config/poindexter,/config/claude',
     'offsite_backup_config_excludes': (
@@ -8415,6 +8419,7 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'wan_ip_probe_enabled': {'owner': 'probe_wan_ip_change', 'value_type': 'boolean'},
     'wan_ip_probe_url': {'owner': 'probe_wan_ip_change', 'value_type': 'url'},
     'offsite_backup_config_enabled': {'owner': 'backup', 'value_type': 'boolean'},
+    'offsite_backup_volume_labels': {'owner': 'backup', 'value_type': 'string'},
     'offsite_backup_config_excludes': {'owner': 'backup', 'value_type': 'string'},
     'offsite_backup_config_paths': {'owner': 'backup', 'value_type': 'string'},
     'offsite_backup_enabled': {'value_type': 'boolean'},

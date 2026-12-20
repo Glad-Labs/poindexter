@@ -199,6 +199,86 @@ prune_old_volumes() {
 }
 
 # ---------------------------------------------------------------------------
+# Extra databases (daily tier). The primary dump covers PG_DATABASE only, and
+# the volumes tier never tars a Postgres data dir, so every OTHER database in
+# the stack had no backup at all: the `langfuse` and `prefect` databases on
+# the main server, and the GlitchTip and Postiz servers. After the 2026-10-31
+# drive loss those were rebuilt by hand.
+#
+# BACKUP_EXTRA_PG_TARGETS is set by the compose file (hosts and credentials
+# are compose facts, not settings): whitespace-separated entries of
+#   label|host|port|user|database|NAME_OF_PASSWORD_ENV_VAR
+# Each is dumped to ${BACKUP_DIR}/databases/<label>_<ts>.dump and pruned to
+# backup_daily_retention per label. A separate directory keeps these out of
+# the hourly/daily globs the brain's freshness probe reads.
+#
+# A host that does not resolve is a service this stack does not run (Postiz is
+# profile-gated), so it is skipped, not failed. A host that resolves and
+# cannot be dumped fails the tier.
+# ---------------------------------------------------------------------------
+
+_host_resolves() {
+    getent hosts "$1" >/dev/null 2>&1
+}
+
+run_extra_dumps() {
+    local targets="${BACKUP_EXTRA_PG_TARGETS:-}"
+    if [[ -z "${targets//[[:space:]]/}" ]]; then
+        return 0
+    fi
+    local out_dir="${BACKUP_DIR}/databases"
+    mkdir -p "${out_dir}"
+    local ts; ts=$(date -u +%Y%m%dT%H%M%SZ)
+    local retention; retention=$(read_setting "backup_daily_retention" "${DEFAULT_DAILY_RETENTION}")
+    local overall_rc=0 dumped=0 skipped=0
+    local entry label host port user db pw_var pw tmp final rc
+    for entry in ${targets}; do
+        IFS='|' read -r label host port user db pw_var <<<"${entry}"
+        if [[ -z "${label}" || -z "${host}" || -z "${port}" || -z "${user}" || -z "${db}" || -z "${pw_var}" ]]; then
+            log "FAIL extra database entry '${entry}': expected label|host|port|user|database|PASSWORD_ENV"
+            overall_rc=1
+            continue
+        fi
+        if ! _host_resolves "${host}"; then
+            log "SKIP ${label}: host ${host} does not resolve (service not running in this stack)"
+            skipped=$((skipped + 1))
+            continue
+        fi
+        pw="${!pw_var:-}"
+        if [[ -z "${pw}" ]]; then
+            log "FAIL ${label}: ${host} is up but ${pw_var} is empty, so it cannot be dumped"
+            overall_rc=1
+            continue
+        fi
+        tmp="${out_dir}/.${label}_${ts}.dump.tmp"
+        final="${out_dir}/${label}_${ts}.dump"
+        rc=0
+        PGPASSWORD="${pw}" pg_dump \
+            -h "${host}" -p "${port}" -U "${user}" -d "${db}" \
+            --format=custom --no-owner --no-acl \
+            --file="${tmp}" 2>&1 || rc=$?
+        if [[ "${rc}" -ne 0 || ! -s "${tmp}" ]]; then
+            log "FAIL ${label}: pg_dump of ${db}@${host} exited ${rc}"
+            rm -f -- "${tmp}"
+            overall_rc=1
+            continue
+        fi
+        mv "${tmp}" "${final}"
+        log "OK ${label}: ${db}@${host} -> $(basename "${final}") ($(stat -c%s "${final}") bytes)"
+        dumped=$((dumped + 1))
+        ls -1 "${out_dir}/${label}"_*.dump 2>/dev/null \
+            | sort -r \
+            | tail -n +$((retention + 1)) \
+            | while IFS= read -r f; do
+                log "  deleting ${f}"
+                rm -f -- "${f}"
+            done
+    done
+    log "extra databases: ${dumped} dumped, ${skipped} skipped"
+    return "${overall_rc}"
+}
+
+# ---------------------------------------------------------------------------
 # pg_dump + retention. Uses --format=custom (compressed, restorable via
 # pg_restore in parallel). Atomically renames after dump completes so a
 # partial file from a mid-dump kill never gets prune-promoted.
@@ -263,6 +343,18 @@ tick() {
     if run_dump 2>&1; then
         log "${BACKUP_TIER} dump OK"
         prune_old
+        # After the primary dump and its prune, so a broken side database can
+        # never cost the main one. It alerts for itself.
+        if [[ "${BACKUP_TIER}" == "daily" ]]; then
+            local extra_rc=0
+            run_extra_dumps 2>&1 || extra_rc=$?
+            if [[ "${extra_rc}" -ne 0 ]]; then
+                emit_alert "critical" \
+                    "Backup of the extra databases failed" \
+                    "One or more databases named in BACKUP_EXTRA_PG_TARGETS could not be dumped into ${BACKUP_DIR}/databases. The container log names each as OK, SKIP or FAIL. The ${PG_DATABASE} dump itself succeeded."
+                return "${extra_rc}"
+            fi
+        fi
         return 0
     else
         local rc=$?

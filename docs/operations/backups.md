@@ -165,13 +165,49 @@ tool failed: for `volumes` it names tar and the volumes, not `pg_dump`.
 | `backup_volumes_interval`  | `24h`   | `<N>{s\|m\|h\|d}`                        |
 | `backup_volumes_retention` | `7`     | Kept **per volume label**, independently |
 
-### Known remaining gap
+### Small operator state (2026-12)
 
-GlitchTip's error history lives in its own Postgres (`glitchtip-db-data`), not
-a plain data blob — the same torn-snapshot reasoning that excludes
-`postgres-local-data` from this tier applies to it too. It needs a `pg_dump`
-against GlitchTip's own database, which no tier currently does. Called out
-here rather than silently claimed as covered.
+The six observability volumes were not the whole gap. The 2026-10-31 drive
+loss took every named volume, and four more had no backup: the Uptime Kuma
+monitors had to be re-entered by hand. `backup-volumes` now also archives
+`grafana`, `uptime-kuma`, `alertmanager`, `postiz-uploads` and
+`langfuse-minio`. Grafana and Uptime Kuma keep their state in a live SQLite
+file, so one archive can catch a write mid-flight; the tier keeps seven.
+
+`tests/unit/scripts/test_backup_coverage.py` reads the compose file and fails
+on any named volume that is neither archived here, dumped as a database
+(below), nor listed in that test with the reason it is left out. A new volume
+cannot go unprotected without someone deciding so.
+
+## Extra databases: everything that is not `poindexter_brain`
+
+The hourly and daily tiers dump one database. Four others live in the stack
+and had no backup until 2026-12: `langfuse` and `prefect` on the main
+server, and the GlitchTip and Postiz servers (their data volumes are never
+tarred, for the torn-snapshot reason above).
+
+The `backup-daily` service now dumps each of them after its own dump, into
+`~/.poindexter/backups/auto/databases/<label>_<timestamp>.dump`, pruned per
+label to `backup_daily_retention`. The list is the `BACKUP_EXTRA_PG_TARGETS`
+environment variable in `docker-compose.local.yml`, one entry per database:
+
+```
+label|host|port|user|database|NAME_OF_PASSWORD_ENV_VAR
+```
+
+It lives in the compose file because hosts and credentials are compose facts.
+A host that does not resolve is a service the stack is not running (Postiz
+without `--profile postiz`) and is skipped. A host that resolves and cannot
+be dumped raises `backup_daily_failed`; the main dump has already been
+written and pruned by then.
+
+Restore one:
+
+```bash
+docker exec -i poindexter-glitchtip-db pg_restore \
+    -U glitchtip -d glitchtip --clean --if-exists \
+    < ~/.poindexter/backups/auto/databases/glitchtip_20261220T053017Z.dump
+```
 
 ### Restore
 
@@ -239,6 +275,17 @@ it:
   into `restic backup --stdin` **for each database in
   `offsite_backup_databases`** (CSV, default `poindexter_brain`), stamping an
   `audit_log` heartbeat (`offsite_backup_succeeded`) per database;
+- streams every database in `BACKUP_EXTRA_PG_TARGETS` (the same list the
+  daily tier dumps: `langfuse`, `prefect`, GlitchTip, Postiz) as its own
+  `<label>.dump` lineage. A label already named in `offsite_backup_databases`
+  is skipped, so the two lists cannot write the same stream twice;
+- ships the newest local archive of each volume named in
+  `offsite_backup_volume_labels` (`--tag volumes`, stream
+  `volume-<label>.tar`). The archive is gunzipped on the way in, for the same
+  reason the dump is `-Z0`: restic dedupes an uncompressed tar from one day to
+  the next, while a gzip stream looks entirely new every night. Empty (the
+  default) ships none, so the multi-GB telemetry volumes stay local unless you
+  list them. A listed label with no archive raises a warning;
 - backs up the **config surface** as a second snapshot in the same repo
   (`--tag config`), stamping `offsite_config_backup_succeeded`;
 - **verifies coverage every tick** — that each path in
@@ -481,29 +528,30 @@ machine.
 All Tier 2 tunables are DB-backed (seeded every boot, so they reach
 existing deployments — only the three secrets are written by the wizard):
 
-| Setting                                          | Default                             | Notes                                                                                                                        |
-| ------------------------------------------------ | ----------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
-| `offsite_backup_enabled`                         | `true`                              | Master switch for the runner                                                                                                 |
-| `offsite_backup_interval`                        | `24h`                               | Backup cadence (`<N>{s\|m\|h\|d}`)                                                                                           |
-| `offsite_backup_source_tier`                     | `daily`                             | Snapshot `--tag` only (advisory since the 2026-07 streamed-dump change; the runner dumps live, no longer reads a Tier 1 dir) |
-| `offsite_backup_repository`                      | _(set by wizard)_                   | `s3:https://<endpoint>/<bucket>/<path>`                                                                                      |
-| `offsite_backup_s3_region`                       | _(set by wizard)_                   | SigV4 signing region — required for non-us-east-1 buckets (e.g. B2 `us-east-005`); the wizard derives it from the endpoint   |
-| `offsite_backup_restic_host`                     | `poindexter`                        | Stable `restic backup --host` — container hostnames change on recreate, which would break parent-snapshot selection          |
-| `offsite_backup_restic_image`                    | `restic/restic:0.16.4`              | Pinned restic image (runner + wizard use the same version)                                                                   |
-| `offsite_backup_config_enabled`                  | `true`                              | Master switch for the second (`--tag config`) snapshot — bootstrap.toml + the memory tree (poindexter#889)                   |
-| `offsite_backup_config_paths`                    | `/config/poindexter,/config/claude` | CSV of **in-container** mount points (not host paths); bound read-only by the compose files                                  |
-| `offsite_backup_config_excludes`                 | _(see defaults)_                    | CSV of restic `--exclude` patterns — the derived bulk (dumps, video, images, deploy clone, venvs, logs)                      |
-| `offsite_backup_keep_daily`                      | `7`                                 | Retention (only applied if pruning is enabled)                                                                               |
-| `offsite_backup_keep_weekly`                     | `4`                                 |                                                                                                                              |
-| `offsite_backup_keep_monthly`                    | `6`                                 |                                                                                                                              |
-| `offsite_backup_prune_enabled`                   | `false`                             | Escape hatch — re-enables delete-bearing `forget`/`prune`                                                                    |
-| `offsite_backup_verify_enabled`                  | `true`                              | Weekly `restic check`                                                                                                        |
-| `offsite_backup_verify_interval_hours`           | `168`                               | Verify cadence (168h = weekly)                                                                                               |
-| `offsite_backup_verify_read_data_subset_percent` | `5`                                 | Fraction of pack data re-read each verify (bit-rot scan)                                                                     |
-| `offsite_backup_max_age_hours`                   | `26`                                | Staleness threshold for the brain watch (24h cadence + slack)                                                                |
-| `offsite_backup_watch_enabled`                   | `true`                              | Brain auto-retry watch master switch                                                                                         |
-| `offsite_backup_watch_max_retries`               | `2`                                 | Cumulative restarts across cycles before escalation                                                                          |
-| `offsite_backup_watch_retry_delay_seconds`       | `120`                               | Wait between `docker restart` and the post-restart re-read                                                                   |
+| Setting                                          | Default                             | Notes                                                                                                                                |
+| ------------------------------------------------ | ----------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
+| `offsite_backup_enabled`                         | `true`                              | Master switch for the runner                                                                                                         |
+| `offsite_backup_interval`                        | `24h`                               | Backup cadence (`<N>{s\|m\|h\|d}`)                                                                                                   |
+| `offsite_backup_source_tier`                     | `daily`                             | Snapshot `--tag` only (advisory since the 2026-07 streamed-dump change; the runner dumps live, no longer reads a Tier 1 dir)         |
+| `offsite_backup_repository`                      | _(set by wizard)_                   | `s3:https://<endpoint>/<bucket>/<path>`                                                                                              |
+| `offsite_backup_s3_region`                       | _(set by wizard)_                   | SigV4 signing region — required for non-us-east-1 buckets (e.g. B2 `us-east-005`); the wizard derives it from the endpoint           |
+| `offsite_backup_restic_host`                     | `poindexter`                        | Stable `restic backup --host` — container hostnames change on recreate, which would break parent-snapshot selection                  |
+| `offsite_backup_restic_image`                    | `restic/restic:0.16.4`              | Pinned restic image (runner + wizard use the same version)                                                                           |
+| `offsite_backup_config_enabled`                  | `true`                              | Master switch for the second (`--tag config`) snapshot — bootstrap.toml + the memory tree (poindexter#889)                           |
+| `offsite_backup_config_paths`                    | `/config/poindexter,/config/claude` | CSV of **in-container** mount points (not host paths); bound read-only by the compose files                                          |
+| `offsite_backup_config_excludes`                 | _(see defaults)_                    | CSV of restic `--exclude` patterns — the derived bulk (dumps, video, images, deploy clone, venvs, logs)                              |
+| `offsite_backup_volume_labels`                   | _(empty)_                           | CSV of volume labels under `auto/volumes/` to ship offsite, e.g. `grafana,uptime-kuma,alertmanager,postiz-uploads`. Empty ships none |
+| `offsite_backup_keep_daily`                      | `7`                                 | Retention (only applied if pruning is enabled)                                                                                       |
+| `offsite_backup_keep_weekly`                     | `4`                                 |                                                                                                                                      |
+| `offsite_backup_keep_monthly`                    | `6`                                 |                                                                                                                                      |
+| `offsite_backup_prune_enabled`                   | `false`                             | Escape hatch — re-enables delete-bearing `forget`/`prune`                                                                            |
+| `offsite_backup_verify_enabled`                  | `true`                              | Weekly `restic check`                                                                                                                |
+| `offsite_backup_verify_interval_hours`           | `168`                               | Verify cadence (168h = weekly)                                                                                                       |
+| `offsite_backup_verify_read_data_subset_percent` | `5`                                 | Fraction of pack data re-read each verify (bit-rot scan)                                                                             |
+| `offsite_backup_max_age_hours`                   | `26`                                | Staleness threshold for the brain watch (24h cadence + slack)                                                                        |
+| `offsite_backup_watch_enabled`                   | `true`                              | Brain auto-retry watch master switch                                                                                                 |
+| `offsite_backup_watch_max_retries`               | `2`                                 | Cumulative restarts across cycles before escalation                                                                                  |
+| `offsite_backup_watch_retry_delay_seconds`       | `120`                               | Wait between `docker restart` and the post-restart re-read                                                                           |
 
 The three secrets — `offsite_backup_restic_password`,
 `offsite_backup_s3_access_key_id`, `offsite_backup_s3_secret_access_key` —
