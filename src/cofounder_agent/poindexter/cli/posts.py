@@ -540,6 +540,56 @@ def posts_edit_body(
         )
 
 
+async def _plan_seo_title_backfill() -> list:
+    from poindexter.modules.content.snippet_repair import plan_seo_title_backfill
+
+    pool = await _make_gate_pool()
+    try:
+        return await plan_seo_title_backfill(pool)
+    finally:
+        await close_cli_pool(pool)
+
+
+@posts_group.command("seo-titles")
+@click.option("--apply", "apply_", is_flag=True, help="Write the listed replacements.")
+@click.option("--json", "json_output", is_flag=True)
+def posts_seo_titles(apply_: bool, json_output: bool) -> None:
+    """List live posts whose SEO <title> is over 60 chars, with a replacement.
+
+    The replacement is the search title generated for the post's task, or the
+    title's head at a natural break ("Head: tail" -> "Head"). Until 2026-10-30
+    publish stored the page title here instead. Lists only; --apply writes each
+    change through PATCH /api/posts/{id}, which pushes a published post live.
+    """
+    fixes = _run(_plan_seo_title_backfill())
+    if json_output and not apply_:
+        click.echo(json.dumps([{**f.__dict__, "changes": f.changes} for f in fixes], indent=2))
+        return
+    todo = [f for f in fixes if f.changes]
+    for f in fixes:
+        click.echo(f"{f.post_id[:8]}  {f.slug}  [{f.status}]")
+        click.echo(f"  old ({len(f.old)}): {f.old}")
+        if f.changes:
+            click.echo(f"  new ({len(f.new)}, {f.source}): {f.new}")
+        else:
+            click.secho("  no complete replacement: set one with `posts edit-body --seo-title`", fg="yellow")
+    click.echo(f"{len(fixes)} post(s) over 60 chars; {len(todo)} with a replacement.")
+    if not apply_:
+        if todo:
+            click.echo("(listed only; rerun with --apply to write)")
+        return
+    failed = 0
+    for f in todo:
+        try:
+            _run(_patch_post(f.post_id, {"seo_title": f.new}))
+            click.secho(f"updated {f.slug}", fg="green")
+        except RuntimeError as e:
+            failed += 1
+            click.secho(f"FAILED {f.slug}: {e}", fg="red", err=True)
+    if failed:
+        _exit_error(f"{failed} of {len(todo)} update(s) failed")
+
+
 # ===========================================================================
 # `poindexter post ...` — gate-engine commands (Glad-Labs/poindexter#24)
 # ===========================================================================

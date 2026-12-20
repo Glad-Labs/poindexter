@@ -288,6 +288,28 @@ ships rather than an empty title; only regeneration fixes those.
 Flipping to `body_heading` re-opens the gap — it exists so a bad rollout is one
 setting away from reverting, not as a supported mode.
 
+## The search title must ship too (2026-10-30)
+
+The precedence fix above governs `posts.title`. The `<title>` a search result
+shows comes from `posts.seo_title` (the post page renders
+`post.seo_title || post.title`), and `publish_post_from_task` wrote the page
+title there as well, so the search title `seo.generate_all_metadata` fitted to
+60 characters never reached a page. On 2026-10-30, 43 published posts carried
+a 61-106 character `<title>`, which search results truncate.
+
+`resolve_publish_seo_title` now picks it through
+`snippet_repair.choose_seo_title`: `pipeline_versions.seo_title`, then the
+`task_metadata` copy, each skipped when it is not a complete 20-60 character
+title (brackets closed, not a section label), is the page title cut mid-phrase
+(pre-#4622 drafts carry those), or echoes the topic. With none left the page
+title is used, shortened only at a natural break, and failing that whole:
+long beats cut mid-phrase. The publish log names the source. `poindexter posts
+seo-titles` lists the backlog with the same choice and writes it on `--apply`.
+
+The SEO title is generated from the draft, so a draft retitled with `tasks
+retitle` keeps a search title written for the old one. It still describes the
+article; set a new one with `posts edit-body --seo-title` if it reads wrong.
+
 ## Searchability gate — the title must name a thing (2026-09-07)
 
 Search Console, August 2026 cohort: 18 posts, **3.4 impressions per post in the

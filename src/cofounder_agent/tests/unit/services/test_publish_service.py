@@ -333,11 +333,44 @@ class TestPublishHappyPath:
         assert post_data["status"] == "published"
         assert post_data["seo_description"] == "A great post"
         assert post_data["seo_keywords"] == "ai, ml"
+        # No generated search title on the task: the page title stands in.
+        assert post_data["seo_title"] == "Great Title"
         # featured_image_data — sourced from merged task data when
         # source_featured_image populated it. Empty dict when the
         # task didn't carry the blob (this test). Closes the
         # 2026-05-19 jank-audit dead-seam contract.
         assert post_data["featured_image_data"] == {}
+
+    @pytest.mark.asyncio
+    @patch("poindexter.services.static_export_service.export_post", new_callable=AsyncMock)
+    @patch("poindexter.services.publish_service._should_run_post_publish_hooks", return_value=False)
+    @patch("poindexter.services.publish_service._ping_search_engines", new_callable=AsyncMock)
+    @patch("poindexter.services.publish_service._calculate_scheduled_publish_time", new_callable=AsyncMock, return_value=None)
+    async def test_seo_title_is_the_generated_search_title_not_the_page_title(
+        self, mock_sched, mock_ping, mock_hooks, mock_export,
+    ):
+        """posts.seo_title was the page title until 2026-10-30 (43 live posts
+        at 61-106 chars); the SEO atom's fitted search title was discarded."""
+        long_title = (
+            "Solidigm Will Spend $45 Billion on a US Flash Memory Plant, "
+            "and the Timing Is the Story"
+        )
+        db = _make_db()
+        task = _make_task(
+            content="Body text here.",
+            extra={"title": long_title,
+                   "seo_title": "Solidigm Plans $45 Billion US Flash Memory Plant"},
+        )
+        with _LazyImportContext():
+            result = await publish_post_from_task(
+                db_service=db, task=task, task_id="aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+                publisher="test-user", trigger_revalidation=False, queue_social=False,
+                site_config=_TEST_SC,
+            )
+        assert result.success is True
+        post_data = db.create_post.call_args[0][0]
+        assert post_data["title"] == long_title
+        assert post_data["seo_title"] == "Solidigm Plans $45 Billion US Flash Memory Plant"
 
     @pytest.mark.asyncio
     @patch("poindexter.services.static_export_service.export_post", new_callable=AsyncMock)

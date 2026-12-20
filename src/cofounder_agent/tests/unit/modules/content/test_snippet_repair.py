@@ -89,3 +89,92 @@ async def test_a_post_with_nothing_broken_makes_no_llm_call():
         rep = await sr.plan_repair(post, site_config=MagicMock(), pool=None)
     run.assert_not_awaited()
     assert rep.changes == {} and rep.unfixed == []
+
+
+# --- posts.seo_title at publish, and the backfill (2026-10-30) ---------------
+# publish_post_from_task stored the page title as posts.seo_title, so the
+# search title the SEO atom fitted to 60 chars never reached a page.
+
+LONG = "Solidigm Will Spend $45 Billion on a US Flash Memory Plant, and the Timing Is the Story"
+
+
+def test_a_title_cut_mid_bracket_is_not_usable():
+    assert not sr.usable_title("What Burnout Actually Feels Like (Not What Instagram Tells")
+    assert sr.usable_title("What Burnout Actually Feels Like (Not on Instagram)")
+
+
+def test_a_long_seo_title_is_broken():
+    assert sr.seo_title_is_long(LONG)
+    assert not sr.seo_title_is_long("Solidigm Plans $45 Billion US Flash Memory Plant")
+    assert sr.diagnose({"title": LONG, "seo_title": LONG, "seo_description": "Fine."}) == ["seo_title"]
+
+
+def test_the_generated_search_title_wins():
+    assert sr.choose_seo_title(
+        [("pipeline_versions", "Solidigm Plans $45 Billion US Flash Memory Plant")], title=LONG,
+    ) == ("Solidigm Plans $45 Billion US Flash Memory Plant", "pipeline_versions")
+
+
+@pytest.mark.parametrize("bad", [
+    None, "",
+    "What You'll Learn",                                   # section label
+    "Solidigm Will Spend $45 Billion on a US Flash",       # the page title cut mid-phrase
+    "Solidigm Will Spend $45 Billion on a US Flash Memory Plant, and the Timing",  # over 60
+    "Beyond the Hustle (A Guide to Recognizing",           # unbalanced bracket
+])
+def test_an_unusable_candidate_is_skipped_for_the_next(bad):
+    assert sr.choose_seo_title(
+        [("pipeline_versions", bad), ("task_metadata", "Solidigm's $45 Billion US Flash Memory Plant")],
+        title=LONG,
+    ) == ("Solidigm's $45 Billion US Flash Memory Plant", "task_metadata")
+
+
+def test_a_topic_echo_is_skipped():
+    topic = "Expand coverage of the Insights category with a practical post"
+    assert sr.choose_seo_title(
+        [("pipeline_versions", topic)], title="How We Read Our Own Search Console Data",
+        topic=topic,
+    ) == ("How We Read Our Own Search Console Data", "title")
+
+
+def test_a_short_title_that_is_also_the_topic_is_kept():
+    assert sr.choose_seo_title(
+        [("pipeline_versions", "Local LLM Decode Speed on an RTX 5090")],
+        title="Local LLM Decode Speed on an RTX 5090", topic="Local LLM Decode Speed on an RTX 5090",
+    )[1] == "pipeline_versions"
+
+
+def test_with_no_candidate_the_title_is_cut_only_at_a_natural_break():
+    title = "Why Your Favorite Indie Game Stopped Getting Updates: The Live-Service Trap"
+    assert sr.choose_seo_title([], title=title) == (
+        "Why Your Favorite Indie Game Stopped Getting Updates", "title_head")
+    # No break that leaves a title: the whole title, never a mid-phrase cut.
+    assert sr.choose_seo_title([], title=LONG) == (LONG, "title")
+
+
+class _Pool:
+    def __init__(self, rows):
+        self.rows = rows
+        self.args = None
+
+    async def fetch(self, sql, *args):
+        self.args = args
+        return self.rows
+
+
+@pytest.mark.asyncio
+async def test_backfill_plan_lists_every_long_title_and_writes_nothing():
+    rows = [
+        {"id": "a" * 36, "slug": "solidigm", "status": "published", "title": LONG, "seo_title": LONG,
+         "generated_seo_title": "Solidigm Plans $45 Billion US Flash Memory Plant", "topic": "Solidigm fab"},
+        {"id": "b" * 36, "slug": "no-gen", "status": "published", "title": LONG, "seo_title": LONG,
+         "generated_seo_title": None, "topic": ""},
+    ]
+    pool = _Pool(rows)
+    fixes = await sr.plan_seo_title_backfill(pool)
+    assert pool.args == (list(sr.BACKFILL_STATUSES), sr.TITLE_MAX)
+    assert [(f.slug, f.changes, f.source) for f in fixes] == [
+        ("solidigm", True, "generated"), ("no-gen", False, "title"),
+    ]
+    assert fixes[0].new == "Solidigm Plans $45 Billion US Flash Memory Plant"
+    assert fixes[1].new == fixes[1].old == LONG

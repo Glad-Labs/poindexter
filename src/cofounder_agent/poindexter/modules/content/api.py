@@ -183,6 +183,13 @@ from poindexter.modules.content.quality_service import (
 from poindexter.modules.content.short_hook_repair import repair_short_hook  # noqa: E402
 
 # ---------------------------------------------------------------------------
+# snippet_repair — the publish-time choice of ``posts.seo_title``.
+# ---------------------------------------------------------------------------
+from poindexter.modules.content.snippet_repair import (  # noqa: E402
+    choose_seo_title as choose_seo_title,
+)
+
+# ---------------------------------------------------------------------------
 # topic_decision_artifact
 # ---------------------------------------------------------------------------
 from poindexter.modules.content.topic_decision_artifact import (
@@ -222,6 +229,8 @@ __all__ = [
     "narrate_bundle",
     # short_hook_repair
     "repair_short_hook",
+    # snippet_repair
+    "choose_seo_title",
     # atoms.social_generate_drafts
     "generate_social_drafts",
     # posts_service

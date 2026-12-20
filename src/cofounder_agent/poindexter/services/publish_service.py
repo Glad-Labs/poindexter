@@ -150,6 +150,38 @@ def resolve_canonical_title(
     return ""
 
 
+def resolve_publish_seo_title(
+    task: dict[str, Any] | None,
+    merged: dict[str, Any] | None,
+    post_title: str,
+    topic: str = "",
+) -> tuple[str, str]:
+    """The ``posts.seo_title`` to publish with, and where it came from.
+
+    ``seo.generate_all_metadata`` writes a search title fitted to 60 chars;
+    ``content.persist_task`` stores it on ``pipeline_versions.seo_title``
+    (``task["seo_title"]`` via the ``content_tasks`` view) and in
+    ``task_metadata`` (``merged["seo_title"]``). Until 2026-10-30 publish wrote
+    ``post_title`` here instead, so every page's ``<title>`` was the page title
+    (43 live posts at 61-106 chars) and the generated one was discarded.
+
+    The column is preferred over the metadata copy, matching
+    ``resolve_canonical_title``. A candidate that is not a complete title, is the
+    page title cut mid-phrase, or echoes the topic is skipped; with none left
+    the page title is used, shortened only at a natural break.
+    """
+    from poindexter.modules.content.api import choose_seo_title
+
+    return choose_seo_title(
+        [
+            ("pipeline_versions", (task or {}).get("seo_title")),
+            ("task_metadata", (merged or {}).get("seo_title")),
+        ],
+        title=post_title,
+        topic=topic,
+    )
+
+
 def derive_publish_identity(
     draft_content: str,
     canonical_title: str = "",
@@ -1583,6 +1615,10 @@ async def publish_post_from_task(
     )
 
     logger.info("[publish_service] Post title: %s", post_title)
+    seo_title, seo_title_source = resolve_publish_seo_title(task, merged, post_title, topic)
+    logger.info(
+        "[publish_service] SEO title (%s): %s", seo_title_source, seo_title,
+    )
     logger.info("[publish_service] Content length: %d chars", len(post_content or ""))
 
     # ---------------------------------------------------------------
@@ -1669,7 +1705,7 @@ async def publish_post_from_task(
         "author_id": author_id,
         "category_id": category_id,
         "status": "draft" if draft_mode else _strict_mode_status,
-        "seo_title": post_title,
+        "seo_title": seo_title,
         "seo_description": seo_description,
         "seo_keywords": ", ".join(seo_keywords) if isinstance(seo_keywords, list) else (seo_keywords or ""),
         "metadata": metadata,
