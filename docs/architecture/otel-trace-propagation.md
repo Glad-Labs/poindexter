@@ -37,6 +37,11 @@ backend, so this is opt-in there.
   / `chat` / `embed`), with long prompt attributes truncated to keep span size
   sane (full prompt bodies live in Langfuse via `@observe`).
 - **LLM auto-spans** — `OpenAIInstrumentor`, where the OpenAI SDK path is used.
+- **LiteLLM request spans** — every call through the LiteLLM router gets a
+  `litellm_request` span carrying the `gen_ai.*` attributes (model, token
+  counts, cost), as a child of the `llm.dispatch_complete` /
+  `llm.dispatch_embed` span that made the call. See
+  [LiteLLM logs after the call returns](#litellm-logs-after-the-call-returns).
 - **DB queue (enqueue → claim)** — `tasks_db.add_task` injects the enqueuer's
   W3C carrier into the new row's `pipeline_tasks.trace_context` column; the
   Prefect content-generation flow re-hydrates it at claim time and attaches it
@@ -64,6 +69,34 @@ generations land in Langfuse under the **same** `trace_id` the root span already
 has — the deep-link is just `{langfuse_host}/trace/{trace_id}`, built by
 `plugins.tracing.stamp_langfuse_trace_url`. No Langfuse host configured → the
 attribute is simply absent.
+
+## LiteLLM logs after the call returns
+
+LiteLLM runs its OpenTelemetry callback from a background task, after
+`acompletion` / `aembedding` has already returned to the caller. The task
+inherits the caller's context, so the "active span" it sees is
+`llm.dispatch_complete` or `llm.dispatch_embed`, and that span has ended by the
+time the callback runs.
+
+By default LiteLLM does not create a span of its own when it finds an active
+one; it writes its status and about 58 attributes onto that parent. On an ended
+span the SDK drops every write and logs `Setting attribute on ended span.` once
+per attribute. On prod that was 164,000 warnings in six hours (2026-12-20),
+arriving in bursts with each topic-dedup embedding batch, and none of LiteLLM's
+attributes reached a trace.
+
+`litellm_provider.build_langfuse_otel_callback` therefore sets LiteLLM's
+`USE_OTEL_LITELLM_REQUEST_SPAN=true` whenever it builds the callback. LiteLLM
+then starts a `litellm_request` span parented to the caller's span (an ended
+span is still a valid parent), back-dated to the call's real start and end
+times. The value is forced on, so there is nothing to configure.
+`tests/unit/services/llm_providers/test_litellm_otel_ended_span.py` drives real
+LiteLLM calls through that callback and fails on any write to an ended span.
+
+If the warning comes back, a new caller is holding a span past its `with`
+block: the SDK message carries no stack, so reproduce it with an in-memory
+exporter the way that test does. Do not lower the log level for
+`opentelemetry.sdk.trace`, because each warning is a dropped attribute.
 
 ## Coverage
 
