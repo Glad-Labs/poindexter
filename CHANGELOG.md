@@ -2,6 +2,27 @@
 
 ## Unreleased
 
+## [0.164.1](https://github.com/Glad-Labs/glad-labs-stack/compare/v0.164.0...v0.164.1) (2026-12-20)
+
+
+### Bug Fixes
+
+* **backup:** back up the databases and volumes the drive loss showed were unprotected ([#4705](https://github.com/Glad-Labs/glad-labs-stack/issues/4705)) ([3d704d6](https://github.com/Glad-Labs/glad-labs-stack/commit/3d704d67c1d16ffbe16fd5cc5bebb528e29c278d))
+* **backup:** mirror the rendered video folder to the backup drive ([#4707](https://github.com/Glad-Labs/glad-labs-stack/issues/4707)) ([d41325f](https://github.com/Glad-Labs/glad-labs-stack/commit/d41325f625ace7381c0fa1ffeb6f2c494394be54))
+* **brain:** hold sentry-sdk to the worker's major so a rebuild can't disable error tracking ([#4696](https://github.com/Glad-Labs/glad-labs-stack/issues/4696)) ([7f4b20d](https://github.com/Glad-Labs/glad-labs-stack/commit/7f4b20dc719be225a21d9806cc3f2acaf5cda7d8))
+* **compose:** register the Prefect deployment on the operator stack too ([#4698](https://github.com/Glad-Labs/glad-labs-stack/issues/4698)) ([025f58f](https://github.com/Glad-Labs/glad-labs-stack/commit/025f58f5f525476a195c71fd46bd58de16df7d1b))
+* **compose:** replace the removed minio/minio image with Chainguard's build ([#4694](https://github.com/Glad-Labs/glad-labs-stack/issues/4694)) ([2656b75](https://github.com/Glad-Labs/glad-labs-stack/commit/2656b756872662695c16d4226cae8e7f02f30d20))
+* **deploy:** stop a finished Short-only render from holding deploys for 90 minutes ([#4711](https://github.com/Glad-Labs/glad-labs-stack/issues/4711)) ([2879ffe](https://github.com/Glad-Labs/glad-labs-stack/commit/2879ffe1f9f9d88d78f9e66a298873d9fb485411))
+* **deps:** bump next to 16.4.6 to clear seven cache and image-optimizer advisories ([#4710](https://github.com/Glad-Labs/glad-labs-stack/issues/4710)) ([52646b5](https://github.com/Glad-Labs/glad-labs-stack/commit/52646b5adb930339703e2de666effd35ae780702))
+* **deps:** bump wrangler in the Cloudflare workers to clear the undici and ws alerts ([#4703](https://github.com/Glad-Labs/glad-labs-stack/issues/4703)) ([23ab85f](https://github.com/Glad-Labs/glad-labs-stack/commit/23ab85f97b3e5081db0a15a46f2918fbc6ad97df))
+* **deps:** clear the security backlog that built up while the host was down ([#4699](https://github.com/Glad-Labs/glad-labs-stack/issues/4699)) ([8b692a9](https://github.com/Glad-Labs/glad-labs-stack/commit/8b692a98c7e7d282d3bc848a900f2747191ac0c9))
+* **deps:** move OpenTelemetry to 1.46.2 and drop the preflight workaround it makes obsolete ([#4709](https://github.com/Glad-Labs/glad-labs-stack/issues/4709)) ([9ad581d](https://github.com/Glad-Labs/glad-labs-stack/commit/9ad581dd3998d1bcbdb8f401241c6b685cd8f7a8))
+* **deps:** patch soupsieve, ws and zod for the second batch of security alerts ([#4702](https://github.com/Glad-Labs/glad-labs-stack/issues/4702)) ([6ee246e](https://github.com/Glad-Labs/glad-labs-stack/commit/6ee246eaf28b828c532f6410ec85d1c3de90cb85))
+* **docker:** pin encodec so the stable-audio image builds again ([#4697](https://github.com/Glad-Labs/glad-labs-stack/issues/4697)) ([7947ee1](https://github.com/Glad-Labs/glad-labs-stack/commit/7947ee176e631790aeb54d2b40d20982a9ca4b14))
+* **publish:** store the generated search title as posts.seo_title ([#4646](https://github.com/Glad-Labs/glad-labs-stack/issues/4646)) ([4bbbe85](https://github.com/Glad-Labs/glad-labs-stack/commit/4bbbe85ded9ebd7fec3d726bfe8abcd0ffa1dcc7))
+* **rig:** find the coolant probe by type so a re-cable can't crash OpenLinkHub ([#4692](https://github.com/Glad-Labs/glad-labs-stack/issues/4692)) ([7b87e4a](https://github.com/Glad-Labs/glad-labs-stack/commit/7b87e4a47913349fefe99ce9a468a66487594b66))
+* **scripts:** let the Kuma bootstrap fetch its own socket.io client ([#4708](https://github.com/Glad-Labs/glad-labs-stack/issues/4708)) ([541769e](https://github.com/Glad-Labs/glad-labs-stack/commit/541769e3f0c71667cc800e56d8aa24d7a3913163))
+
 ## [0.164.0](https://github.com/Glad-Labs/glad-labs-stack/compare/v0.163.0...v0.164.0) (2026-11-03)
 
 
