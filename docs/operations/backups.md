@@ -222,6 +222,42 @@ docker run --rm \
     alpine sh -c 'cd /dest && tar xzf /src/grafana_20260925T120000Z.tar.gz'
 ```
 
+## Media mirror: rendered video, thumbnails, music beds
+
+Rendered media lives in a plain host folder (`~/.poindexter/video`), not a
+database or a named volume, and no tier covered it. The 2026-10-31 drive loss
+took all of it. Every video still waiting for review had to be re-rendered,
+and the re-renders first came out without music, because the music bed each
+task's render reads is a file in that same folder.
+
+`backup-media` copies the folder to `~/.poindexter/backups/auto/media/video/`
+every hour (`backup_media_interval`), new and changed files only. It is a
+mirror, not an archive: the files are large, already compressed and never
+change once written, so a nightly tarball would store the whole folder again
+each time.
+
+| Setting                    | Default | Notes                                                                     |
+| -------------------------- | ------- | ------------------------------------------------------------------------- |
+| `backup_media_enabled`     | `true`  | Skip ticks without stopping the loop                                      |
+| `backup_media_interval`    | `1h`    | `<N>{s\|m\|h\|d}`                                                         |
+| `backup_media_orphan_days` | `30`    | A file deleted from the source is removed from the mirror after this long |
+
+A run counts as good only when every source file is in the mirror at the same
+size. A copy that exits 0 but dropped or truncated a file (a full disk) raises
+`backup_media_failed`.
+
+**The mirror protects nothing unless the backup directory is on a different
+physical drive than the video folder.** Check with `df` on both paths. To
+mirror another folder, add a read-only mount under `/media-src/<label>` to the
+`backup-media` service; the script walks whatever it is handed.
+
+Restore is a plain copy back, then ownership for the worker's uid:
+
+```bash
+cp -a ~/.poindexter/backups/auto/media/video/. ~/.poindexter/video/
+setfacl -R -m u:1001:rwx,d:u:1001:rwx ~/.poindexter/video
+```
+
 ## Tier 2 — off-machine (optional, recommended)
 
 Same-drive backups don't survive drive failure, theft, or ransomware.

@@ -474,11 +474,11 @@ which held every Docker volume, the rendered video and the model caches).
   Langfuse and Prefect from `auto/databases/`, and Grafana, Uptime Kuma,
   Alertmanager and the Postiz uploads from `auto/volumes/`
   ([backups.md](backups.md)). Before 2026-12 none of these were backed up.
-- **Rendered media is not backed up.** A video still waiting for review, and
-  the music bed each task's render reads, exist only in the video folder. A
-  re-render of an older task finds its music bed missing and renders without
-  music (finding `render_input_missing`). Regenerate the bed at the same path
-  first, then re-render.
+- **Rendered media.** Restore the video folder from `auto/media/video/`
+  ([backups.md](backups.md)); before 2026-12 it had no backup. If a task's
+  music bed is missing anyway, its re-render finishes without music (finding
+  `render_input_missing`): regenerate the bed at the same path first, then
+  re-render.
 - **Model weights re-download.** Ollama models and the sidecar weights are
   about 100 GB. On a slow link that is most of a day; start it first.
 

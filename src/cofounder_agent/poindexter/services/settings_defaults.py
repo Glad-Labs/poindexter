@@ -2593,7 +2593,7 @@ DEFAULTS: dict[str, str] = {
     'host_sleep_wake': '08:00',
     'host_sleep_defer_limit_minutes': '120',
     'host_sleep_resume_grace_minutes': '30',
-    'host_sleep_resume_restart_containers': 'poindexter-backup-hourly,poindexter-backup-daily,poindexter-backup-volumes,poindexter-backup-offsite',
+    'host_sleep_resume_restart_containers': 'poindexter-backup-hourly,poindexter-backup-daily,poindexter-backup-volumes,poindexter-backup-media,poindexter-backup-offsite',
     # findings_alert_router: right after a wake the network is still coming up
     # and every overdue job fires at once. Non-critical findings of these kinds
     # emitted within the window are recorded, not routed.

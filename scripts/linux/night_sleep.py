@@ -69,7 +69,7 @@ DEFAULTS = {
     "host_sleep_wake": "08:00",
     "host_sleep_defer_limit_minutes": "120",
     "host_sleep_resume_restart_containers": (
-        "poindexter-backup-hourly,poindexter-backup-daily,poindexter-backup-volumes,poindexter-backup-offsite"
+        "poindexter-backup-hourly,poindexter-backup-daily,poindexter-backup-volumes,poindexter-backup-media,poindexter-backup-offsite"
     ),
     "host_sleep_resume_vt_cycle": "true",
     "host_sleep_settle_tolerance_mib": "64",

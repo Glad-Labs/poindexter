@@ -2835,6 +2835,34 @@ services:
       retries: 3
       start_period: 30m
 
+  # Media mirror. Rendered video, thumbnails and the per-task music beds had
+  # no backup: the 2026-10-31 drive loss meant re-rendering every video still
+  # waiting for review. A mirror rather than an archive (see run_media_mirror
+  # in scripts/backup/run.sh). It only protects anything when the backup
+  # directory is on a different physical drive than the source folder.
+  backup-media:
+    image: poindexter-backup:latest
+    container_name: poindexter-backup-media
+    restart: unless-stopped
+    # Host uid: the mirror lands in the host user's backup tree, and the video
+    # folder grants it read access.
+    user: "${POINDEXTER_HOST_UID:-1000}:${POINDEXTER_HOST_GID:-1000}"
+    environment:
+      BACKUP_TIER: media
+      PG_HOST: postgres-local
+      PG_PORT: "5432"
+      PG_USER: ${LOCAL_POSTGRES_USER:-poindexter}
+      PG_DATABASE: ${LOCAL_POSTGRES_DB:-poindexter_brain}
+      PGPASSWORD: ${LOCAL_POSTGRES_PASSWORD:?Run 'poindexter setup' — LOCAL_POSTGRES_PASSWORD is generated in bootstrap.toml}
+      TZ: ${TZ:-UTC}
+    volumes:
+      - ${POINDEXTER_BACKUP_DIR:-${POINDEXTER_BACKUP_ROOT:-${USERPROFILE:-${HOME}}/.poindexter/backups}/auto}:/backups
+      # Sources, read-only, one per label. Add a folder here to mirror it.
+      - ${USERPROFILE:-${HOME}}/.poindexter/video:/media-src/video:ro
+    depends_on:
+      postgres-local:
+        condition: service_healthy
+
   # ===========================================
   # Tier 2 — off-machine backup (poindexter#386). Same image as the Tier 1
   # backup services (restic baked in), but runs scripts/backup-offsite/run.sh:

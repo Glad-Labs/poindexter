@@ -444,3 +444,145 @@ def test_both_tiers_read_the_same_well_formed_target_list():
         for entry in _targets(compose, service):
             assert len(entry) == 6, entry
             assert entry[5] in env, f"{service} does not pass {entry[5]}"
+
+
+# --- media mirror tier ------------------------------------------------------
+
+_MEDIA = (
+    'source "${RUN_SH}"\n'
+    + _STUBS
+    + """
+rc=0
+run_media_mirror || rc=$?
+echo "MIRROR_RC=${rc}"
+if [[ -n "${DO_PRUNE:-}" ]]; then prune_media_orphans; fi
+"""
+)
+
+
+def _media(tmp_path: Path, extra_path: Path | None = None, **env: str):
+    if extra_path is not None:
+        env["PATH"] = f"{extra_path}:{Path(_BASH).parent}"
+    return _bash(
+        _MEDIA, tmp_path, RUN_SH=_RUN_SH.as_posix(),
+        MEDIA_MOUNT_ROOT=(tmp_path / "media-src").as_posix(), **env,
+    )
+
+
+def _write(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content)
+
+
+def test_media_files_are_mirrored_with_their_content(tmp_path):
+    src = tmp_path / "media-src" / "video"
+    _write(src / "task1_short.mp4", "video bytes")
+    _write(src / "task1_ambient.wav", "music bed")
+    _write(src / "sub" / "thumb.jpg", "jpg")
+    result = _media(tmp_path)
+    assert "MIRROR_RC=0" in result.stdout, result.stdout + result.stderr
+    dst = tmp_path / "backups" / "media" / "video"
+    assert (dst / "task1_short.mp4").read_text() == "video bytes"
+    assert (dst / "task1_ambient.wav").read_text() == "music bed"
+    assert (dst / "sub" / "thumb.jpg").read_text() == "jpg"
+    assert "OK video: 3 file(s)" in result.stdout
+
+
+def test_a_second_run_adds_new_files_and_keeps_removed_ones(tmp_path):
+    """Deleting a file from the source must not delete the mirror's copy on
+    the next run. That is the whole point of having it."""
+    src = tmp_path / "media-src" / "video"
+    _write(src / "a.mp4", "a")
+    assert "MIRROR_RC=0" in _media(tmp_path).stdout
+    (src / "a.mp4").unlink()
+    _write(src / "b.mp4", "b")
+    result = _media(tmp_path, DO_PRUNE="1")
+    assert "MIRROR_RC=0" in result.stdout, result.stdout
+    dst = tmp_path / "backups" / "media" / "video"
+    assert (dst / "a.mp4").exists()
+    assert (dst / "b.mp4").exists()
+
+
+def test_no_media_mounts_fails_loudly(tmp_path):
+    (tmp_path / "media-src").mkdir()
+    result = _media(tmp_path)
+    assert "MIRROR_RC=1" in result.stdout
+    assert "no mounts under" in result.stdout
+
+
+def test_a_copy_that_drops_a_file_is_a_failure(tmp_path):
+    """cp exits 0 but a source file did not arrive (the full-disk shape)."""
+    src = tmp_path / "media-src" / "video"
+    _write(src / "a.mp4", "a")
+    fakebin = tmp_path / "fakebin"
+    fakebin.mkdir()
+    stub = fakebin / "cp"
+    stub.write_text("#!/usr/bin/env bash\nexit 0\n")
+    stub.chmod(0o755)
+    result = _media(tmp_path, extra_path=fakebin)
+    assert "MIRROR_RC=1" in result.stdout
+    assert "FAIL video: 1 of 1 source file(s) are missing" in result.stdout
+
+
+def test_a_truncated_copy_is_a_failure(tmp_path):
+    src = tmp_path / "media-src" / "video"
+    _write(src / "a.mp4", "full length content")
+    fakebin = tmp_path / "fakebin"
+    fakebin.mkdir()
+    stub = fakebin / "cp"
+    stub.write_text(
+        '#!/usr/bin/env bash\ndst="${@: -1}"\nprintf x > "${dst}a.mp4"\nexit 0\n'
+    )
+    stub.chmod(0o755)
+    result = _media(tmp_path, extra_path=fakebin)
+    assert "MIRROR_RC=1" in result.stdout, result.stdout
+
+
+def test_orphans_are_pruned_only_once_old_and_gone_from_the_source(tmp_path):
+    import os
+    import time
+
+    src = tmp_path / "media-src" / "video"
+    dst = tmp_path / "backups" / "media" / "video"
+    _write(src / "live_old.mp4", "still in source")
+    _write(dst / "gone_old.mp4", "deleted long ago")
+    _write(dst / "gone_recent.mp4", "deleted yesterday")
+    old = time.time() - 40 * 86400
+    os.utime(src / "live_old.mp4", (old, old))
+    os.utime(dst / "gone_old.mp4", (old, old))
+    result = _media(tmp_path, DO_PRUNE="1", SETTING_backup_media_orphan_days="30")
+    assert "MIRROR_RC=0" in result.stdout, result.stdout + result.stderr
+    assert not (dst / "gone_old.mp4").exists()
+    assert (dst / "gone_recent.mp4").exists()
+    assert (dst / "live_old.mp4").exists()
+    assert "pruned 1 file(s)" in result.stdout
+
+
+def test_a_bad_orphan_setting_prunes_nothing(tmp_path):
+    import os
+    import time
+
+    src = tmp_path / "media-src" / "video"
+    dst = tmp_path / "backups" / "media" / "video"
+    _write(src / "a.mp4", "a")
+    _write(dst / "gone_old.mp4", "x")
+    old = time.time() - 400 * 86400
+    os.utime(dst / "gone_old.mp4", (old, old))
+    result = _media(tmp_path, DO_PRUNE="1", SETTING_backup_media_orphan_days="soon")
+    assert (dst / "gone_old.mp4").exists()
+    assert "keeping every mirrored file" in result.stdout
+
+
+def test_compose_mirrors_the_video_folder_read_only():
+    compose = _compose()
+    svc = compose["services"]["backup-media"]
+    assert svc["environment"]["BACKUP_TIER"] == "media"
+    sources = [m for m in svc["volumes"] if ":/media-src/" in m]
+    assert any(".poindexter/video:/media-src/video:ro" in m for m in sources)
+    assert all(m.endswith(":ro") for m in sources)
+    worker_video = [
+        m for m in compose["services"]["worker"]["volumes"]
+        if isinstance(m, str) and m.endswith(":/home/appuser/.poindexter/video")
+    ]
+    assert worker_video, "worker no longer mounts the video folder at that path"
+    assert worker_video[0].split(":")[0] == sources[0].split(":")[0]
