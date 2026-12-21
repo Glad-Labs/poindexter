@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+## [0.164.2](https://github.com/Glad-Labs/glad-labs-stack/compare/v0.164.1...v0.164.2) (2026-12-21)
+
+
+### Bug Fixes
+
+* **deps:** move glob to 15 and the starter's minimatch to 11 to clear five advisories ([#4719](https://github.com/Glad-Labs/glad-labs-stack/issues/4719)) ([9c24af0](https://github.com/Glad-Labs/glad-labs-stack/commit/9c24af0377c9ab8621d506656ec9394961f26a73))
+* **ops:** stop dependency-review logging refused merges as merged ([#4717](https://github.com/Glad-Labs/glad-labs-stack/issues/4717)) ([1289527](https://github.com/Glad-Labs/glad-labs-stack/commit/1289527bfa67e66ca85ca9edab0fe40a15b306a6))
+* **site:** move the sitemap route off /sitemap.xml so Vercel regenerates it ([#4740](https://github.com/Glad-Labs/glad-labs-stack/issues/4740)) ([2d31368](https://github.com/Glad-Labs/glad-labs-stack/commit/2d31368b6799443e20e6e3c530466c697d5b7e24))
+* **site:** serve the sitemap from a route handler so it refreshes between deploys ([#4721](https://github.com/Glad-Labs/glad-labs-stack/issues/4721)) ([6510755](https://github.com/Glad-Labs/glad-labs-stack/commit/6510755841565d362bbb97130f2259e9e3e10ea6))
+* **tracing:** record Langfuse token usage once per ollama_chat_text call ([#4720](https://github.com/Glad-Labs/glad-labs-stack/issues/4720)) ([25e022a](https://github.com/Glad-Labs/glad-labs-stack/commit/25e022a3adac27563c0486af395cdd78c9ed5255))
+* **tracing:** stop LiteLLM writing LLM attributes onto ended spans ([#4716](https://github.com/Glad-Labs/glad-labs-stack/issues/4716)) ([94178a5](https://github.com/Glad-Labs/glad-labs-stack/commit/94178a5dcb7ba34a1e922001fe7afa45d63bde45))
+
 ## [0.164.1](https://github.com/Glad-Labs/glad-labs-stack/compare/v0.164.0...v0.164.1) (2026-12-20)
 
 
