@@ -98,6 +98,24 @@ block: the SDK message carries no stack, so reproduce it with an in-memory
 exporter the way that test does. Do not lower the log level for
 `opentelemetry.sdk.trace`, because each warning is a dropped attribute.
 
+### One generation holds the token counts
+
+Langfuse reads `litellm_request` as a generation with the call's usage, and it
+sums usage over every generation in a trace. A caller that wraps the call in
+its own `@observe` generation must therefore leave usage off it. Once the
+request span existed, `ollama_chat_text` recorded the same counts a second
+time: all six of its traces between 16:01 and 19:04 UTC on 2026-12-20 held two
+generations with identical usage (3,097 in / 383 out twice on one call).
+
+`LiteLLMProvider.complete` sets `Completion.raw["langfuse_usage_recorded"]`
+(`LANGFUSE_USAGE_RECORDED_KEY` in `plugins/llm_provider.py`) when the Langfuse
+callback is registered, and `ollama_chat_text` skips `usage_details` when it
+sees that marker. A completion without it (another provider, tracing off, the
+direct-httpx fallback) keeps its usage on the `ollama_chat_text` generation,
+which is then the only record. A new `@observe` generation around a dispatch
+should record usage the same way, or not at all: `topic_ranking._ollama_chat_json`
+records none and reads correctly.
+
 ## Coverage
 
 Trace context survives every **HTTP** hop (FastAPI inbound + httpx egress) **and

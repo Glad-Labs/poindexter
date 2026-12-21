@@ -36,6 +36,13 @@ from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from typing import Any, Protocol, runtime_checkable
 
+# ``Completion.raw`` key a provider sets to ``True`` when the call it just made
+# is already in Langfuse as a generation carrying its token counts (LiteLLM's
+# ``litellm_request``). Langfuse sums usage over every generation in a trace,
+# so a caller holding its own ``@observe`` generation around the call must not
+# record the same counts again. Absent means "nothing else recorded it".
+LANGFUSE_USAGE_RECORDED_KEY = "langfuse_usage_recorded"
+
 
 @dataclass
 class Completion:

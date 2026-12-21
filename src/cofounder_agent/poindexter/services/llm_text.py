@@ -56,6 +56,7 @@ logger = logging.getLogger(__name__)
 # the Langfuse UI at http://localhost:3010. This is the HIGHER-LEVEL
 # intent span; ``dispatch_complete`` emits its own lower-level
 # transport span via OpenTelemetry. Both are useful — keep both.
+from poindexter.plugins.llm_provider import LANGFUSE_USAGE_RECORDED_KEY
 from poindexter.services.langfuse_shim import langfuse_context, observe
 
 
@@ -368,6 +369,11 @@ async def ollama_chat_text(
             "output": int(getattr(completion, "completion_tokens", 0) or 0),
         }
         finish_reason = str(getattr(completion, "finish_reason", "") or "")
+        completion_raw = getattr(completion, "raw", None)
+        usage_recorded_elsewhere = (
+            isinstance(completion_raw, dict)
+            and completion_raw.get(LANGFUSE_USAGE_RECORDED_KEY) is True
+        )
     else:
         # Test / bootstrap fallback — direct httpx → local Ollama. Same
         # behavior as before the dispatcher cutover. Used when there's
@@ -403,6 +409,7 @@ async def ollama_chat_text(
             "output": data.get("eval_count") or 0,
         }
         finish_reason = str(data.get("done_reason") or "")
+        usage_recorded_elsewhere = False
 
     if completion_info is not None:
         completion_info.update({
@@ -428,8 +435,14 @@ async def ollama_chat_text(
     output = maybe_unwrap_json(strip_reasoning_artifacts(raw))
     # Stamp output + token counts so the trace surfaces tokens in the
     # Langfuse UI. ``usage_details`` is the v3 schema (Dict[str, int]);
-    # "input"/"output" are the canonical Langfuse generic keys.
-    langfuse_context.update_current_observation(output=output, usage_details=usage_details)
+    # "input"/"output" are the canonical Langfuse generic keys. The counts
+    # are left off when the provider already recorded them on a generation
+    # of its own (LiteLLM's ``litellm_request``): Langfuse sums usage over
+    # every generation in a trace, so a second copy doubles the total.
+    if usage_recorded_elsewhere:
+        langfuse_context.update_current_observation(output=output)
+    else:
+        langfuse_context.update_current_observation(output=output, usage_details=usage_details)
     return output
 
 

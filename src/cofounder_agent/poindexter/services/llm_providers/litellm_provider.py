@@ -103,7 +103,7 @@ import re
 from collections.abc import AsyncIterator
 from typing import Any
 
-from poindexter.plugins.llm_provider import Completion, Token
+from poindexter.plugins.llm_provider import LANGFUSE_USAGE_RECORDED_KEY, Completion, Token
 from poindexter.services.cost_guard import is_local_base_url
 from poindexter.services.llm_providers.coldload_guard import maybe_reclaim_before_coldload
 from poindexter.services.llm_providers.ollama_timings import (
@@ -1429,6 +1429,14 @@ class LiteLLMProvider:
         if decode_ms is not None:
             raw["decode_duration_ms"] = decode_ms
             raw["prefill_duration_ms"] = prefill_ms
+
+        # With the Langfuse callback registered LiteLLM writes this call's
+        # token counts on its own ``litellm_request`` generation. Say so, so a
+        # caller with an ``@observe`` generation around the call leaves usage
+        # off it: Langfuse sums every generation in a trace, and all six
+        # ``ollama_chat_text`` traces checked on 2026-12-20 counted twice.
+        if _LANGFUSE_CALLBACK_REGISTERED:
+            raw[LANGFUSE_USAGE_RECORDED_KEY] = True
 
         return Completion(
             text=text,
