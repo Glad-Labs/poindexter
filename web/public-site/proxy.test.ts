@@ -93,60 +93,56 @@ describe('proxy markdown content negotiation (Cloudflare-safe)', () => {
   });
 });
 
-describe('proxy /robots.txt Content-Signal append', () => {
+/**
+ * The proxy must never fetch its own site.
+ *
+ * From 2026-06 to 2026-12 it built /robots.txt by fetching `request.url` and
+ * appending the Content-Signal line. In production that URL is the public host behind
+ * Cloudflare, and Cloudflare holds a cache lock on a URL while it fills the
+ * cache from the origin: the proxy's fetch for /robots.txt queued behind the
+ * very request that was waiting on it. It hit its 3 s timeout on every request
+ * measured, a bare `catch {}` swallowed that, and production served robots.txt
+ * without the line (lib/robots.ts has the measurements). A test of the append,
+ * with `fetch` mocked, was green all the while. No mock can show a cache lock, so
+ * this pins the cause instead: no path may send a request back to the host it
+ * arrived on.
+ */
+describe('proxy never fetches the site it is serving', () => {
   afterEach(() => jest.restoreAllMocks());
 
-  test('appends the agents-welcome Content-Signal directive', async () => {
-    global.fetch = jest.fn().mockResolvedValue({
-      ok: true,
-      status: 200,
-      text: async () => 'User-Agent: *\nAllow: /',
-      json: async () => ({}),
-    }) as unknown as typeof fetch;
+  const ORIGIN = 'https://www.gladlabs.io';
+  const PATHS = [
+    '/robots.txt',
+    '/sitemap.xml',
+    '/llms.txt',
+    '/',
+    '/about',
+    '/posts/pii-leaks',
+    '/posts/pii-leaks.md',
+  ];
 
-    const res = await proxy(req('https://www.gladlabs.io/robots.txt'));
-    const body = await res.text();
+  test.each(PATHS)('%s', async (path) => {
+    mockFetchOk();
 
-    expect(res.headers.get('content-type')).toMatch(/text\/plain/);
-    // Metadata-route output is preserved…
-    expect(body).toContain('User-Agent: *');
-    // …with the explicit all-welcome declaration appended. gladlabs.io is the
-    // funnel for Poindexter: models training on it and answer engines grounding
-    // on it are distribution, so the site declares yes on all three signals.
-    expect(body).toContain(
-      'Content-Signal: ai-train=yes, search=yes, ai-input=yes'
+    for (const accept of ['*/*', 'text/html', 'text/markdown']) {
+      await proxy(req(`${ORIGIN}${path}`, accept));
+    }
+
+    const fetched = (global.fetch as jest.Mock).mock.calls.map(
+      ([input]) => new URL(String(input)).origin
     );
-
-    // The self-fetch carries the recursion-guard bypass header.
-    const fetchInit = (global.fetch as jest.Mock).mock.calls[0][1];
-    expect(fetchInit.headers['x-proxy-bypass']).toBe('1');
+    expect(fetched).not.toContain(ORIGIN);
   });
 
-  test('bypassed request (proxy self-fetch) passes through untouched', async () => {
+  test('/robots.txt passes straight through to the route that builds it', async () => {
     global.fetch = jest.fn() as unknown as typeof fetch;
 
-    const res = await proxy(
-      new NextRequest('https://www.gladlabs.io/robots.txt', {
-        headers: { accept: '*/*', 'x-proxy-bypass': '1' },
-      })
-    );
+    const res = await proxy(req(`${ORIGIN}/robots.txt`));
 
-    // No re-fetch, no appended body — the metadata route serves it directly.
+    // No fetch of any kind and no body of the proxy's own: the rewrite in
+    // next.config.js hands the path to app/robots-policy.txt/route.ts.
     expect(global.fetch).not.toHaveBeenCalled();
-    expect(res.headers.get('x-markdown-tokens')).toBeNull();
-  });
-
-  test('upstream failure falls through to the unmodified metadata route', async () => {
-    global.fetch = jest
-      .fn()
-      .mockRejectedValue(
-        new Error('edge fetch failed')
-      ) as unknown as typeof fetch;
-
-    const res = await proxy(req('https://www.gladlabs.io/robots.txt'));
-
-    // Never a 5xx from the proxy itself — degraded mode serves robots.txt
-    // without the directive rather than breaking crawler access entirely.
-    expect(res.status).toBe(200);
+    expect(res.headers.get('x-middleware-next')).toBe('1');
+    expect(res.headers.get('content-type')).toBeNull();
   });
 });

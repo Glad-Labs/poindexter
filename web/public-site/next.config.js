@@ -346,8 +346,17 @@ const nextConfig = {
   // whether Next's app/sitemap.ts or a plain route handler, is classified as a
   // metadata route by its name, and Vercel deploys those as static files that
   // are never regenerated (lib/sitemap.ts has the measurements).
+  //
+  // /robots.txt is served by app/robots-policy.txt/route.ts for the same
+  // reason from the other side: Next's robots metadata route cannot carry the
+  // Content-Signal line, and appending it in proxy.ts meant the proxy fetching
+  // this site's own URL, which failed on every production request
+  // (lib/robots.ts has the measurements).
   rewrites: async () => ({
-    beforeFiles: [{ source: '/sitemap.xml', destination: '/urlset.xml' }],
+    beforeFiles: [
+      { source: '/sitemap.xml', destination: '/urlset.xml' },
+      { source: '/robots.txt', destination: '/robots-policy.txt' },
+    ],
   }),
 
   // Redirects for URL structure changes

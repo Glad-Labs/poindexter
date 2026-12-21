@@ -30,7 +30,7 @@ web/public-site/
 │   ├── page.js                  # Homepage
 │   ├── error.tsx                # Error boundary
 │   ├── not-found.tsx            # 404 page
-│   ├── robots.ts                # robots.txt
+│   ├── robots-policy.txt/route.ts # robots.txt, served as /robots.txt by a rewrite
 │   ├── urlset.xml/route.ts      # XML sitemap, served as /sitemap.xml by a rewrite
 │   ├── posts/[slug]/page.tsx    # Post detail (SSG + ISR)
 │   ├── category/[slug]/page.tsx # Category archive

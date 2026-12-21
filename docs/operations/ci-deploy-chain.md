@@ -210,6 +210,13 @@ the pytest suites CI runs through other workflows (`mcp-server-tests.yml`,
   `paths:`-gated to `web/public-site/**`. Non-required. The frontend
   Jest unit run + JS lint are **hook-only**, not run in CI (see the
   workflow header).
+  Its weekly `public-surface` lane runs three read-only specs against
+  production (author pages, tag archives, `/robots.txt`). That lane is
+  the only check that sees the site as deployed, behind Cloudflare:
+  on 2026-12-21 production was found serving `robots.txt` without its
+  Content-Signal line while previews, local builds and the unit tests
+  all showed it. Run it after a deploy with
+  `gh workflow run playwright-e2e.yml -f lane=public-surface`.
 - `.github/workflows/security.yml` / `grafana-panels-lint.yml` —
   non-required scans: gitleaks / trivy / sbom + path-specific lints,
   and the paths-gated Grafana panel lint, respectively.

@@ -25,15 +25,19 @@
 #   - web/public-site/e2e/newsletter-modal.spec.ts (opens the signup modal,
 #     never submits it)
 #   - web/public-site/e2e/post-detail.spec.ts
+#   - web/public-site/e2e/robots.spec.ts (a request for /robots.txt, no page)
 #
 # backend-e2e runs against a site that is already up (SKIP_SERVER_START=true,
 # so no local server is booted):
-#   * public-surface lane: author.spec.ts + tag.spec.ts against production
-#     (https://www.gladlabs.io), read-only. Those pages read the R2 static
-#     export, not the FastAPI backend, so a hosted runner can check them.
+#   * public-surface lane: author.spec.ts + tag.spec.ts + robots.spec.ts
+#     against production (https://www.gladlabs.io), read-only. Those pages
+#     read the R2 static export, not the FastAPI backend, so a hosted runner
+#     can check them. robots.spec.ts is here because production is the only
+#     place its fault showed: robots.txt lost its Content-Signal line behind
+#     Cloudflare while previews and local builds served it (lib/robots.ts).
 #     To check a fix to either spec today instead of on the next Monday:
 #       gh workflow run playwright-e2e.yml --repo Glad-Labs/glad-labs-stack -f lane=public-surface
-#   * full lane: those two plus the six specs that call the FastAPI backend,
+#   * full lane: those three plus the five specs that call the FastAPI backend,
 #     including the write-heavy manual-publish-pipeline. The backend is
 #     Tailnet-only, so this lane is for an operator who has pointed the repo
 #     variables PLAYWRIGHT_TEST_BASE_URL / PLAYWRIGHT_API_URL at a stack this
@@ -85,8 +89,8 @@ on:
     inputs:
       lane:
         description: >-
-          public-surface = the weekly scheduled lane, now (author + tag specs
-          against www.gladlabs.io). full = all eight backend-e2e specs plus
+          public-surface = the weekly scheduled lane, now (author + tag +
+          robots specs against www.gladlabs.io). full = all eight backend-e2e specs plus
           frontend-e2e, against vars.PLAYWRIGHT_TEST_BASE_URL /
           vars.PLAYWRIGHT_API_URL (needs a DEVELOPMENT_MODE stack this runner
           can reach; never production).
@@ -164,6 +168,7 @@ jobs:
           web/public-site/e2e/legal.spec.ts
           web/public-site/e2e/newsletter-modal.spec.ts
           web/public-site/e2e/post-detail.spec.ts
+          web/public-site/e2e/robots.spec.ts
 
       - name: Upload Playwright report
         if: ${{ !cancelled() }}
@@ -216,15 +221,17 @@ jobs:
         # The weekly cron's step, and the default dispatch's: one step, so a
         # dispatch runs the cron's exact command against the cron's exact
         # target. It renders the public prod surface (https://www.gladlabs.io)
-        # — author pages + tag archives, real prod data, no writes. The target
-        # is fixed here rather than read from vars, which only the full lane
-        # consults. ONLY these two specs are viable from a hosted runner: the
+        # — author pages + tag archives + robots.txt, real prod data, no
+        # writes. The target is fixed here rather than read from vars, which
+        # only the full lane consults. ONLY these specs are viable from a
+        # hosted runner: the
         # backend API is Tailnet-only (never publicly exposed), so the
         # API-dependent specs (auth / integration-tests / fixtures-validation)
         # structurally cannot pass here — they sat in this list through 11
         # straight scheduled failures (2026-06-15 → 2026-08-24, 0 green ever)
-        # and belong to the full lane below. Neither spec has a skip-gate, so
-        # an unreachable production fails this step LOUD instead of skipping.
+        # and belong to the full lane below. None of the three has a
+        # skip-gate, so an unreachable production fails this step LOUD instead
+        # of skipping.
         # tag.spec.ts also reads the R2 post index itself, to pick the tag
         # that the most posts carry; a failure to read it fails too.
         if: ${{ env.E2E_LANE == 'public-surface' }}
@@ -235,9 +242,10 @@ jobs:
           --project=chromium
           web/public-site/e2e/author.spec.ts
           web/public-site/e2e/tag.spec.ts
+          web/public-site/e2e/robots.spec.ts
 
       - name: Run full backend-dependent specs (lane=full)
-        # Only a dispatch with lane=full. All seven specs. Point the repo
+        # Only a dispatch with lane=full. All eight specs. Point the repo
         # variables PLAYWRIGHT_TEST_BASE_URL (the site) and PLAYWRIGHT_API_URL
         # (the FastAPI backend) at a stack this runner can reach.
         # Every backend-calling spec (and fixtures.ts's APIClient) takes its
@@ -273,6 +281,7 @@ jobs:
           web/public-site/e2e/integration-tests.spec.ts
           web/public-site/e2e/fixtures-validation.spec.ts
           web/public-site/e2e/tag.spec.ts
+          web/public-site/e2e/robots.spec.ts
 
       - name: Upload Playwright report
         if: ${{ !cancelled() }}

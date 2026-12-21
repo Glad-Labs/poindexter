@@ -2,15 +2,19 @@
 // Runs at the Vercel Edge before any page render.
 //
 // Responsibilities:
-//  1. /robots.txt — append the Content-Signal directive (draft-romm-aipref-
-//     contentsignals) that MetadataRoute.Robots cannot inject itself. The edge
-//     layer fetches the metadata route's output and appends the line so agents
-//     see the full declaration while the Jest unit tests still get a typed
-//     MetadataRoute.Robots object from the module directly.
-//  2. Markdown content negotiation — return text/markdown for blog posts when
+//  1. Markdown content negotiation — return text/markdown for blog posts when
 //     the caller sends `Accept: text/markdown`.
+//  2. 410 Gone for a post whose JSON has been pruned from R2.
 //  3. Inject `Vary: Accept` on all responses so edge caches store separate
 //     entries for markdown vs HTML consumers.
+//
+// The proxy must never fetch the site it is serving. In production that URL is
+// the public host behind Cloudflare, which holds a cache lock on a URL while
+// it fills its cache from the origin, so a fetch for the URL being served
+// queues behind the request that is waiting on it. /robots.txt was built that
+// way until 2026-12 and timed out on every production request measured; it is
+// now a plain route (lib/robots.ts has the measurements, proxy.test.ts the
+// guard). Everything fetched here comes from the R2 bucket (STATIC_URL).
 
 import { NextRequest, NextResponse } from 'next/server';
 import { STATIC_URL } from './lib/static-url';
@@ -31,48 +35,10 @@ const MD_CACHE = 'public, max-age=3600, stale-while-revalidate=86400';
 // explicit 410 Gone so those URLs deindex cleanly. Short TTL so a re-published
 // slug recovers within minutes. (SEO indexing audit, 2026-07-03.)
 const GONE_CACHE = 'public, max-age=300';
-// Header used to prevent infinite recursion when the proxy fetches /robots.txt.
-const PROXY_BYPASS_HEADER = 'x-proxy-bypass';
 
 export async function proxy(request: NextRequest) {
   const { pathname } = request.nextUrl;
   const accept = request.headers.get('accept') ?? '';
-
-  // ── /robots.txt — append Content-Signal ────────────────────────────────
-  if (pathname === '/robots.txt' && !request.headers.has(PROXY_BYPASS_HEADER)) {
-    try {
-      const upstream = await fetch(request.url, {
-        headers: {
-          ...Object.fromEntries(request.headers),
-          [PROXY_BYPASS_HEADER]: '1',
-        },
-        signal: AbortSignal.timeout(3000),
-      });
-      if (upstream.ok) {
-        const text = await upstream.text();
-        const body =
-          text.trimEnd() +
-          '\n\n' +
-          '# Content Signals (https://contentsignals.org/)\n' +
-          '# search=yes — public blog; search-engine indexing is welcome.\n' +
-          '# ai-train=yes — training on this content is welcome. The blog is\n' +
-          '#   the Glad Labs public knowledge base; models knowing it is\n' +
-          '#   distribution, not leakage.\n' +
-          '# ai-input=yes — RAG / grounding welcome; please cite the source.\n' +
-          'Content-Signal: ai-train=yes, search=yes, ai-input=yes\n';
-        return new NextResponse(body, {
-          status: 200,
-          headers: {
-            'Content-Type': 'text/plain; charset=utf-8',
-            'Cache-Control':
-              'public, max-age=3600, stale-while-revalidate=86400',
-          },
-        });
-      }
-    } catch {
-      // Fall through — serve the metadata route's response unmodified.
-    }
-  }
 
   // ── Distinct cacheable markdown URL: /posts/<slug>.md ──────────────────
   const mdMatch = POST_MD_PATH.exec(pathname);
@@ -128,7 +94,6 @@ export async function proxy(request: NextRequest) {
 
 export const config = {
   matcher: [
-    '/robots.txt',
     '/posts/:slug',
     '/((?!_next/static|_next/image|favicon.ico|.*\\.(?:png|jpg|jpeg|gif|svg|ico|webp|avif)).*)',
   ],
