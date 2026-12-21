@@ -1850,6 +1850,11 @@ cycle finish?_ A genuine total freeze stops `heartbeat_loop` too, so both
 signals still fire on a real outage; a recoverable cycle hang no longer
 masquerades as a dead brain. The loop runs alongside `alert_dispatch_loop` and
 is restarted by the same death-watch (`_alert_dispatch_died`) if it ever exits.
+The death-watch ignores a loop that stopped because the shutdown event is set:
+the loops return the moment a container stop arrives, while the main loop is
+still finishing its cycle and runs the watch at the end of it. Until 2026-12-21
+every deploy that recreated the brain mid-cycle paged "loop died … Last error:
+None" for the dispatch, heartbeat and service-restart loops.
 Its cadence + hang-dump config are read **once at startup** — re-reading them on
 the one loop that must survive a wedged DB would re-introduce a DB dependency on
 the liveness path. The end-of-cycle write still happens too, carrying the full
