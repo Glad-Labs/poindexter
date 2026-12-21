@@ -312,6 +312,10 @@ DEFAULTS: dict[str, str] = {
     # operator widens it. Distinct from PG_DATABASE, which is the database the
     # runner reads app_settings FROM.
     'offsite_backup_databases': 'poindexter_brain',
+    # Volume archives (the backup-volumes tier, labels under
+    # <backup dir>/volumes) to ship offsite as well, CSV. Empty ships none,
+    # so the multi-GB telemetry volumes stay local unless opted in.
+    'offsite_backup_volume_labels': '',
     'offsite_backup_config_enabled': 'true',
     'offsite_backup_config_paths': '/config/poindexter,/config/claude',
     'offsite_backup_config_excludes': (
@@ -2589,7 +2593,7 @@ DEFAULTS: dict[str, str] = {
     'host_sleep_wake': '08:00',
     'host_sleep_defer_limit_minutes': '120',
     'host_sleep_resume_grace_minutes': '30',
-    'host_sleep_resume_restart_containers': 'poindexter-backup-hourly,poindexter-backup-daily,poindexter-backup-volumes,poindexter-backup-offsite',
+    'host_sleep_resume_restart_containers': 'poindexter-backup-hourly,poindexter-backup-daily,poindexter-backup-volumes,poindexter-backup-media,poindexter-backup-offsite',
     # findings_alert_router: right after a wake the network is still coming up
     # and every overdue job fires at once. Non-critical findings of these kinds
     # emitted within the window are recorded, not routed.
@@ -8415,6 +8419,7 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'wan_ip_probe_enabled': {'owner': 'probe_wan_ip_change', 'value_type': 'boolean'},
     'wan_ip_probe_url': {'owner': 'probe_wan_ip_change', 'value_type': 'url'},
     'offsite_backup_config_enabled': {'owner': 'backup', 'value_type': 'boolean'},
+    'offsite_backup_volume_labels': {'owner': 'backup', 'value_type': 'string'},
     'offsite_backup_config_excludes': {'owner': 'backup', 'value_type': 'string'},
     'offsite_backup_config_paths': {'owner': 'backup', 'value_type': 'string'},
     'offsite_backup_enabled': {'value_type': 'boolean'},

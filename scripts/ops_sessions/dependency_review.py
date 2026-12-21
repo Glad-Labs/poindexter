@@ -194,13 +194,13 @@ def main() -> int:
         "--search", "is:pr is:open author:app/dependabot",
         # labels: dependabot.yml tags the docker ecosystem 'docker', which is
         # how the base-image hold recognises one (see is_docker_base_bump).
-        "--json", "number,title,createdAt,statusCheckRollup,labels", "--limit", "30",
+        "--json", "number,title,createdAt,statusCheckRollup,labels,mergeable", "--limit", "30",
     )
     if proc.returncode != 0:
         c.notify_fail("dependency-review failed", proc.stderr[:500], "dependency_review")
         return 1
     prs = json.loads(proc.stdout or "[]")
-    merged, skipped = [], []
+    merged, skipped, conflicting, failed = [], [], [], []
     for pr in prs:
         num = pr["number"]
         labels = [lb.get("name", "") for lb in (pr.get("labels") or []) if isinstance(lb, dict)]
@@ -209,11 +209,46 @@ def main() -> int:
                 and older_than_hours(pr["createdAt"], 6)):
             skipped.append(num)
             continue
+        if str(pr.get("mergeable") or "").upper() == "CONFLICTING":
+            # Green checks on a conflicting PR are from before main moved; it
+            # cannot merge until dependabot rebases it, which it does unprompted.
+            conflicting.append(num)
+            continue
         c.gh("pr", "review", "--repo", REPO, str(num), "--approve")
-        c.gh("pr", "merge", "--repo", REPO, str(num), "--squash", "--delete-branch", "--auto")
-        merged.append(num)
-    log.info("merged=%s skipped=%s", merged, skipped)
+        error = merge_pr(num)
+        if error is None:
+            merged.append(num)
+        else:
+            failed.append((num, error))
+    log.info("merged=%s skipped=%s conflicting=%s failed=%s",
+             merged, skipped, conflicting, [num for num, _ in failed])
+    if failed:
+        detail = "\n".join(f"#{num}: {error}" for num, error in failed)
+        c.notify_fail("dependency-review: merge refused", detail[:1500], "dependency_review")
+        return 1
     return 0
+
+
+def merge_pr(num: int) -> str | None:
+    """Squash-merge one PR. Returns ``None`` on success, else gh's error text.
+
+    ``--auto`` is tried first so a PR whose required checks are still settling
+    merges when they finish. GitHub REFUSES to arm auto-merge on a PR that is
+    already mergeable ("Pull request is in clean status"), so that answer means
+    "merge it now" and is retried without ``--auto``. Until 2026-12-20 the
+    result was never read: every PR that reached this call was logged as
+    merged, including the clean ones GitHub had just refused, and they sat open
+    behind a daily "merged=[...]" line.
+    """
+    base = ("pr", "merge", "--repo", REPO, str(num), "--squash", "--delete-branch")
+    proc = c.gh(*base, "--auto")
+    if proc.returncode == 0:
+        return None
+    if "clean status" in (proc.stderr or "").lower():
+        proc = c.gh(*base)
+        if proc.returncode == 0:
+            return None
+    return (proc.stderr or proc.stdout or f"gh exited {proc.returncode}").strip()
 
 
 if __name__ == "__main__":

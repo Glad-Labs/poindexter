@@ -2,6 +2,27 @@
 
 ## Unreleased
 
+## [0.164.1](https://github.com/Glad-Labs/poindexter/compare/v0.164.0...v0.164.1) (2026-12-20)
+
+
+### Bug Fixes
+
+* **backup:** back up the databases and volumes the drive loss showed were unprotected ([#4705](https://github.com/Glad-Labs/poindexter/issues/4705))
+* **backup:** mirror the rendered video folder to the backup drive ([#4707](https://github.com/Glad-Labs/poindexter/issues/4707))
+* **brain:** hold sentry-sdk to the worker's major so a rebuild can't disable error tracking ([#4696](https://github.com/Glad-Labs/poindexter/issues/4696))
+* **compose:** register the Prefect deployment on the operator stack too ([#4698](https://github.com/Glad-Labs/poindexter/issues/4698))
+* **compose:** replace the removed minio/minio image with Chainguard's build ([#4694](https://github.com/Glad-Labs/poindexter/issues/4694))
+* **deploy:** stop a finished Short-only render from holding deploys for 90 minutes ([#4711](https://github.com/Glad-Labs/poindexter/issues/4711))
+* **deps:** bump next to 16.4.6 to clear seven cache and image-optimizer advisories ([#4710](https://github.com/Glad-Labs/poindexter/issues/4710))
+* **deps:** bump wrangler in the Cloudflare workers to clear the undici and ws alerts ([#4703](https://github.com/Glad-Labs/poindexter/issues/4703))
+* **deps:** clear the security backlog that built up while the host was down ([#4699](https://github.com/Glad-Labs/poindexter/issues/4699))
+* **deps:** move OpenTelemetry to 1.46.2 and drop the preflight workaround it makes obsolete ([#4709](https://github.com/Glad-Labs/poindexter/issues/4709))
+* **deps:** patch soupsieve, ws and zod for the second batch of security alerts ([#4702](https://github.com/Glad-Labs/poindexter/issues/4702))
+* **docker:** pin encodec so the stable-audio image builds again ([#4697](https://github.com/Glad-Labs/poindexter/issues/4697))
+* **publish:** store the generated search title as posts.seo_title ([#4646](https://github.com/Glad-Labs/poindexter/issues/4646))
+* **rig:** find the coolant probe by type so a re-cable can't crash OpenLinkHub ([#4692](https://github.com/Glad-Labs/poindexter/issues/4692))
+* **scripts:** let the Kuma bootstrap fetch its own socket.io client ([#4708](https://github.com/Glad-Labs/poindexter/issues/4708))
+
 ## [0.164.0](https://github.com/Glad-Labs/poindexter/compare/v0.163.0...v0.164.0) (2026-11-03)
 
 

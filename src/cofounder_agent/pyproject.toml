@@ -1,6 +1,6 @@
 [project]
 name = "poindexter"
-version = "0.164.0"
+version = "0.164.1"
 description = "Poindexter™ by Glad Labs — the open-source AI content pipeline: CLI, services, plugins and the brain watchdog, as one package. Built by Glad Labs LLC."
 authors = [{ name = "Glad Labs LLC", email = "hello@gladlabs.io" }]
 # SPDX license — Apache-2.0, matching LICENSE / src/LICENSE.md (poindexter#645).
@@ -85,13 +85,13 @@ sentry-sdk = { version = "^2.70.0", extras = ["fastapi"] }
 # Without these the TracerProvider has no exporter and per-request
 # spans never fire, so Tempo shows empty panels even though the
 # worker reports tracing enabled. Closes Glad-Labs/poindexter#505.
-opentelemetry-exporter-otlp = "^1.41"
-opentelemetry-instrumentation-fastapi = "^0.62b0"
+opentelemetry-exporter-otlp = "^1.46"
+opentelemetry-instrumentation-fastapi = "^0.67b0"
 # httpx egress instrumentation — client spans + W3C `traceparent` injection on
 # outbound calls (Ollama / LiteLLM / web research) so trace context survives
 # every HTTP hop and an adopter's own OTLP backend stitches the run into one
 # trace (Glad-Labs/poindexter#1997 Tier 1a).
-opentelemetry-instrumentation-httpx = "^0.62b0"
+opentelemetry-instrumentation-httpx = "^0.67b0"
 
 # Storage & Files
 python-multipart = ">=0.0.31"
@@ -124,7 +124,7 @@ torch = { version = ">=2.14.0,<2.15", source = "pytorch-cpu", optional = true }
 # re-degrades the cross-encoder reranker to passthrough and reopens the CVEs).
 # A dependency re-lock is verified by the rerank-import-guard workflow, which
 # imports the real stack at PR time (mirror of Dockerfile:73's build assertion).
-transformers = { version = ">=5.16.1", optional = true }
+transformers = { version = ">=5.17.0", optional = true }
 # `accelerate` removed — zero imports in tracked code. Was optional ml extra.
 
 # Additional Required Packages
@@ -151,7 +151,7 @@ beautifulsoup4 = "^4.12"
 feedparser = "^6.0"
 boto3 = "^1.42.84"
 cloudinary = "^1.45"
-playwright = { version = "^1.61", optional = true }
+playwright = { version = "^1.66", optional = true }
 mcp = ">=2.3.0,<3"
 pillow = ">=12.2.0"
 apscheduler = "^3.11.3"
@@ -237,7 +237,7 @@ litellm = { version = ">=1.104.0,<2.0", optional = true }
 # has soaked. See memory reference_langfuse_serializer_recursion_bug.md +
 # .shared-context/upstream-bug-reports/langfuse-event-serializer-cycle.md.
 langfuse = "^4.15"
-deepeval = { version = "^4.2.8", optional = true }
+deepeval = { version = "^4.3.7", optional = true }
 # guardrails-ai dropped 2026-05-12 — PyPI quarantined the package after
 # a suspect 0.10.1 release published that day (CVE-2026-45758, malware /
 # supply-chain compromise). It is NOT installable. The two QA rails it
@@ -291,7 +291,7 @@ llama-index-embeddings-ollama = { version = "^0.10.0", optional = true }
 # (the real `from sentence_transformers import CrossEncoder` that rag_engine uses),
 # so a version-skew re-lock fails loud at PR time instead of silently degrading
 # rerank -> passthrough at the next worker-image rebuild.
-sentence-transformers = { version = "^6.0", optional = true }
+sentence-transformers = { version = "^6.3", optional = true }
 # Pinned to match the server-side image (``prefecthq/prefect:3.6.29``)
 # below in docker-compose.local.yml. Client/server version drift kills
 # the work-pool poll path silently: the worker prints a "server is older

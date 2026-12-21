@@ -61,10 +61,15 @@ COPY poindexter/brain/pyproject.toml poindexter/brain/poetry.lock /app/
 # stuck native stack even when the event loop is frozen and faulthandler's own
 # dump hasn't fired yet. Attaching to PID 1 needs CAP_SYS_PTRACE — granted to
 # the brain service in docker-compose*.yml (2026-06-29 hang-diagnosis hardening).
+# sentry-sdk is held to the worker's major (pyproject.toml: ^2.70.0). It was an
+# unbounded `>=2.0` until 2026-12-19: a from-scratch rebuild resolved 3.1.0, which
+# dropped `include_local_variables`, so `sentry_sdk.init` raised and the brain ran
+# with no error tracking behind one WARNING line. A host with the old layer cached
+# never saw it. Move both majors together, with the init options re-checked.
 RUN pip install --no-cache-dir 'poetry==2.2.1' && \
     poetry config virtualenvs.create false && \
     poetry install --no-root --no-interaction --no-ansi && \
-    pip install --no-cache-dir 'pyroscope-io>=0.8.5' 'sentry-sdk>=2.0' 'py-spy>=0.4.0' && \
+    pip install --no-cache-dir 'pyroscope-io>=0.8.5' 'sentry-sdk>=2.70,<3' 'py-spy>=0.4.0' && \
     python -c "import pyroscope; assert hasattr(pyroscope, 'configure'), 'pyroscope wheel missing configure()'; print('[BUILD] pyroscope-io OK — configure available')" && \
     python -c "import sentry_sdk; print('[BUILD] sentry-sdk OK —', sentry_sdk.VERSION)" && \
     py-spy --version && \

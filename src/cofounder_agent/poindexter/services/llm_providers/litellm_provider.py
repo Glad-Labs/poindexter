@@ -103,7 +103,7 @@ import re
 from collections.abc import AsyncIterator
 from typing import Any
 
-from poindexter.plugins.llm_provider import Completion, Token
+from poindexter.plugins.llm_provider import LANGFUSE_USAGE_RECORDED_KEY, Completion, Token
 from poindexter.services.cost_guard import is_local_base_url
 from poindexter.services.llm_providers.coldload_guard import maybe_reclaim_before_coldload
 from poindexter.services.llm_providers.ollama_timings import (
@@ -144,6 +144,55 @@ logger = logging.getLogger(__name__)
 # even if the worker calls ``configure_langfuse_callback`` multiple times
 # (e.g. main.py + CLI re-init paths).
 _LANGFUSE_CALLBACK_REGISTERED = False
+
+
+# LiteLLM's own switch (read from the environment on every logged call) for
+# "write the model / token / cost attributes on a ``litellm_request`` span of
+# your own". See :func:`build_langfuse_otel_callback` for why it must be on.
+LITELLM_REQUEST_SPAN_ENV = "USE_OTEL_LITELLM_REQUEST_SPAN"
+
+
+def build_langfuse_otel_callback(
+    *,
+    host: str,
+    public_key: str,
+    secret_key: str,
+    tracer_provider: Any | None = None,
+) -> Any:
+    """Build LiteLLM's ``OpenTelemetry`` callback pointed at Langfuse.
+
+    Also turns on LiteLLM's request span. LiteLLM logs a call AFTER
+    ``acompletion`` / ``aembedding`` has returned, from a task that inherited
+    the caller's context, so the "active span" it finds there
+    (``llm.dispatch_complete`` / ``llm.dispatch_embed``) has already ended.
+    With the switch off it stamps ``set_status`` plus ~58 attributes onto that
+    closed span: the SDK drops them all and logs ``Setting attribute on ended
+    span.`` once per attribute. That was 164,000 warnings in six hours on prod
+    (2026-12-20), arriving in bursts with each topic-dedup embedding batch,
+    and it meant no LiteLLM attribute ever reached a trace. With the switch on
+    LiteLLM starts a ``litellm_request`` span parented to the caller's span
+    (a closed span is still a valid parent), back-dated to the call's own
+    start and end times, and writes there.
+
+    The value is forced, not defaulted: an inherited ``false`` would bring the
+    flood back with nothing to explain it.
+
+    ``tracer_provider`` is for tests. Production leaves it ``None`` so LiteLLM
+    reuses the process's global provider.
+    """
+    from litellm.integrations.opentelemetry import OpenTelemetry, OpenTelemetryConfig
+
+    os.environ[LITELLM_REQUEST_SPAN_ENV] = "true"
+
+    b64_creds = base64.b64encode(f"{public_key}:{secret_key}".encode()).decode()
+    otel_config = OpenTelemetryConfig(
+        exporter="otlp_http",
+        endpoint=f"{host}/api/public/otel",
+        headers=f"Authorization=Basic {b64_creds}",
+    )
+    if tracer_provider is not None:
+        return OpenTelemetry(config=otel_config, tracer_provider=tracer_provider)
+    return OpenTelemetry(config=otel_config)
 
 
 # Conservative-deny allowlist for the paid-endpoint policy. Anything not
@@ -524,7 +573,7 @@ async def configure_langfuse_callback(site_config: Any) -> bool:
 
     try:
         import litellm
-        from litellm.integrations.opentelemetry import OpenTelemetry, OpenTelemetryConfig
+        import litellm.integrations.opentelemetry  # noqa: F401 - fail here, not in the builder
     except ImportError as exc:
         raise LangfuseConfigError(
             "langfuse_tracing_enabled=true but the litellm package is "
@@ -539,13 +588,9 @@ async def configure_langfuse_callback(site_config: Any) -> bool:
     # in langfuse>=3.0, causing a TypeError on every call. The OTEL path
     # sends standard OTLP spans to Langfuse's /api/public/otel endpoint,
     # which the server has supported since v3.x and is SDK-version-agnostic.
-    b64_creds = base64.b64encode(f"{public_key}:{secret_key}".encode()).decode()
-    otel_config = OpenTelemetryConfig(
-        exporter="otlp_http",
-        endpoint=f"{host}/api/public/otel",
-        headers=f"Authorization=Basic {b64_creds}",
+    otel_callback = build_langfuse_otel_callback(
+        host=host, public_key=public_key, secret_key=secret_key,
     )
-    otel_callback = OpenTelemetry(config=otel_config)
     # Register the CustomLogger INSTANCE in ``litellm.callbacks`` — that is the
     # only list litellm consults for async ``acompletion`` success/failure
     # logging in litellm>=1.85. The pipeline is async-everywhere, so an instance
@@ -1384,6 +1429,14 @@ class LiteLLMProvider:
         if decode_ms is not None:
             raw["decode_duration_ms"] = decode_ms
             raw["prefill_duration_ms"] = prefill_ms
+
+        # With the Langfuse callback registered LiteLLM writes this call's
+        # token counts on its own ``litellm_request`` generation. Say so, so a
+        # caller with an ``@observe`` generation around the call leaves usage
+        # off it: Langfuse sums every generation in a trace, and all six
+        # ``ollama_chat_text`` traces checked on 2026-12-20 counted twice.
+        if _LANGFUSE_CALLBACK_REGISTERED:
+            raw[LANGFUSE_USAGE_RECORDED_KEY] = True
 
         return Completion(
             text=text,

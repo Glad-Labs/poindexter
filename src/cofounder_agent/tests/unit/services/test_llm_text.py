@@ -25,6 +25,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from poindexter.plugins.llm_provider import LANGFUSE_USAGE_RECORDED_KEY
 from poindexter.services.llm_text import (
     maybe_unwrap_json,
     ollama_chat_text,
@@ -622,3 +623,88 @@ class TestStripMarkdownFenceOneLine:
         from poindexter.services.llm_text import strip_markdown_fence
 
         assert strip_markdown_fence(raw) == raw
+
+
+# ---------------------------------------------------------------------------
+# Langfuse usage is recorded once per call
+# ---------------------------------------------------------------------------
+
+
+class TestLangfuseUsageIsRecordedOnce:
+    """Langfuse sums usage over every generation in a trace.
+
+    A call LiteLLM handled already has a ``litellm_request`` generation with
+    the token counts. If ``ollama_chat_text`` records them too, the trace total
+    is doubled: all six ``ollama_chat_text`` traces on prod between 16:01 and
+    19:04 UTC on 2026-12-20 held two generations with identical usage
+    (3097 in / 383 out twice on a claude-sonnet call).
+    """
+
+    @staticmethod
+    def _final_observation_kwargs(langfuse_context: MagicMock) -> dict[str, Any]:
+        return langfuse_context.update_current_observation.call_args_list[-1].kwargs
+
+    async def test_usage_is_left_to_litellm_when_it_recorded_the_call(self):
+        completion = _fake_completion("dispatched")
+        completion.raw = {LANGFUSE_USAGE_RECORDED_KEY: True}
+        dispatch = AsyncMock(return_value=completion)
+        with (
+            patch("poindexter.services.llm_providers.dispatcher.dispatch_complete", dispatch),
+            patch("poindexter.services.llm_text.langfuse_context") as langfuse_context,
+        ):
+            await ollama_chat_text("hi", site_config=_StubSiteConfig(), pool=MagicMock())
+
+        final = self._final_observation_kwargs(langfuse_context)
+        assert final["output"] == "dispatched"
+        assert "usage_details" not in final, (
+            "ollama_chat_text recorded usage for a call LiteLLM already recorded: "
+            "Langfuse will show this trace's tokens twice"
+        )
+
+    @pytest.mark.parametrize("raw", [{}, {LANGFUSE_USAGE_RECORDED_KEY: False}, None])
+    async def test_usage_is_kept_when_no_other_generation_has_it(self, raw):
+        """A non-LiteLLM provider, or LiteLLM with Langfuse off: this is the only record."""
+        completion = _fake_completion("dispatched", prompt_tokens=7, completion_tokens=11)
+        completion.raw = raw
+        dispatch = AsyncMock(return_value=completion)
+        with (
+            patch("poindexter.services.llm_providers.dispatcher.dispatch_complete", dispatch),
+            patch("poindexter.services.llm_text.langfuse_context") as langfuse_context,
+        ):
+            await ollama_chat_text("hi", site_config=_StubSiteConfig(), pool=MagicMock())
+
+        final = self._final_observation_kwargs(langfuse_context)
+        assert final["usage_details"] == {"input": 7, "output": 11}
+
+    async def test_a_completion_without_a_raw_dict_keeps_usage(self):
+        """``_fake_completion`` is a MagicMock: a truthy ``raw.get()`` must not count."""
+        dispatch = AsyncMock(return_value=_fake_completion("dispatched"))
+        with (
+            patch("poindexter.services.llm_providers.dispatcher.dispatch_complete", dispatch),
+            patch("poindexter.services.llm_text.langfuse_context") as langfuse_context,
+        ):
+            await ollama_chat_text("hi", site_config=_StubSiteConfig(), pool=MagicMock())
+
+        assert "usage_details" in self._final_observation_kwargs(langfuse_context)
+
+    async def test_usage_is_kept_on_the_direct_httpx_path(self):
+        """No pool means no LiteLLM, so nothing else records the tokens."""
+        response = MagicMock()
+        response.raise_for_status = MagicMock()
+        response.json.return_value = {
+            "message": {"content": "direct"},
+            "prompt_eval_count": 5,
+            "eval_count": 9,
+        }
+        client = MagicMock()
+        client.post = AsyncMock(return_value=response)
+        client.__aenter__ = AsyncMock(return_value=client)
+        client.__aexit__ = AsyncMock(return_value=None)
+        with (
+            patch("httpx.AsyncClient", return_value=client),
+            patch("poindexter.services.llm_text.langfuse_context") as langfuse_context,
+        ):
+            await ollama_chat_text("hi", site_config=_StubSiteConfig(), pool=None)
+
+        final = self._final_observation_kwargs(langfuse_context)
+        assert final["usage_details"] == {"input": 5, "output": 9}

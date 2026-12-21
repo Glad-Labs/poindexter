@@ -379,6 +379,26 @@ A body edit that leaves the old excerpt in place prints a warning, because
 listings, RSS and social cards show the excerpt. For drafts still awaiting
 approval use `tasks edit-body`, which edits the draft store instead.
 
+### `posts seo-titles`
+
+```bash
+poindexter posts seo-titles           # list only
+poindexter posts seo-titles --json
+poindexter posts seo-titles --apply   # write the listed replacements
+```
+
+Lists published, scheduled and staged posts whose SEO `<title>` is over 60
+characters, each with the replacement publish would pick today: the search
+title `seo.generate_all_metadata` wrote for the post's task, or the title's
+head at a natural break ("Head: tail" becomes "Head"). A generated title is
+skipped when it is not a complete title (20-60 chars, brackets closed, not a
+section label), is the page title cut mid-phrase, or echoes the topic. A post
+with no complete replacement is listed with a pointer to
+`posts edit-body --seo-title`. It calls no model. `--apply` writes each change
+through `PATCH /api/posts/{id}`, so a published post goes live as it is
+written. Until 2026-10-30 publish stored the page title as the SEO title,
+which is the backlog this clears.
+
 ---
 
 ## `settings`

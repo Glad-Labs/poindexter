@@ -243,7 +243,7 @@ jobs:
         # 2026-05-12 (poindexter#404) — added the repo guard to silence
         # the dead-end upload on private.
         if: always() && github.repository == 'Glad-Labs/poindexter'
-        uses: github/codeql-action/upload-sarif@9b3254085494b55a0f7c4c2b3d2d52cc712ce370  # v3.35.4 as of 2026-05-12
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c  # v3.35.4 as of 2026-05-12
         with:
           sarif_file: trivy-fs.sarif
           category: trivy-fs
@@ -371,7 +371,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v4.3.1 as of 2026-05-12
 
       - name: Generate SBOM (CycloneDX)
-        uses: anchore/sbom-action@66cbf4bc1f1c0d2edc94016e65bc221b6bb0ad6c  # v0.24.0 as of 2026-05-12
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56  # v0.24.0 as of 2026-05-12
         with:
           path: .
           format: cyclonedx-json
@@ -379,7 +379,7 @@ jobs:
           artifact-name: sbom-cyclonedx
 
       - name: Scan SBOM with grype (HIGH/CRITICAL gate)
-        uses: anchore/scan-action@27805bf3b4e84b4a5c980df22ed233c00390a439  # v5.3.0 as of 2026-05-12
+        uses: anchore/scan-action@11983a512817154c80a9db660c1a184be7513ed6  # v5.3.0 as of 2026-05-12
         id: grype-scan
         with:
           sbom: sbom.cdx.json
@@ -398,7 +398,7 @@ jobs:
         # Same GHAS gating as trivy-fs above — private repo can't accept
         # SARIF; public mirror can.
         if: always() && steps.grype-scan.outputs.sarif != '' && github.repository == 'Glad-Labs/poindexter'
-        uses: github/codeql-action/upload-sarif@9b3254085494b55a0f7c4c2b3d2d52cc712ce370  # v3.35.4 as of 2026-05-12
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c  # v3.35.4 as of 2026-05-12
         with:
           sarif_file: ${{ steps.grype-scan.outputs.sarif }}
           category: grype-sbom

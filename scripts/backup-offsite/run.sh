@@ -163,6 +163,11 @@ emit_alert() {
 # instead of silently saving a short snapshot.
 run_db_backup() {
     local repo="$1" source_tier="$2" restic_host="$3" db="$4"
+    # Args 5-9 point the dump at another server (run_extra_db_backups). They
+    # default to this runner's own connection, which stays the one that
+    # heartbeats and alerts are written through.
+    local d_host="${5:-${PG_HOST}}" d_port="${6:-${PG_PORT}}" d_user="${7:-${PG_USER}}"
+    local d_pass="${8:-${PGPASSWORD}}" stream="${9:-${db}.dump}"
     log "restic backup (streamed pg_dump -Z0 of ${db}) → ${repo} (host=${restic_host})"
     # Capture rc on the same statement: a fall-through `if` resets $? to 0,
     # which made the 2026-06-23 failure alert claim "rc=0" and return success.
@@ -180,13 +185,13 @@ run_db_backup() {
     # (host, paths) parent selection stays stable across container recreates,
     # the same reason --host is pinned: without both, each recreate logs "no
     # parent snapshot found" and re-ingests the full dump instead of a delta.
-    PGPASSWORD="${PGPASSWORD}" pg_dump \
-        -h "${PG_HOST}" -p "${PG_PORT}" \
-        -U "${PG_USER}" -d "${db}" \
+    PGPASSWORD="${d_pass}" pg_dump \
+        -h "${d_host}" -p "${d_port}" \
+        -U "${d_user}" -d "${db}" \
         --format=custom -Z0 \
         --no-owner --no-acl \
       | restic -r "${repo}" backup --stdin \
-            --stdin-filename "${db}.dump" \
+            --stdin-filename "${stream}" \
             --host "${restic_host}" \
             --tag poindexter --tag "${source_tier}" \
             2>"${err_file}" || rc=$?
@@ -264,6 +269,129 @@ run_backup() {
     fi
     log "offsite backup: all ${#dbs[@]} database(s) OK"
     return 0
+}
+
+# Databases that live outside PG_DATABASE: other databases on the main server
+# (langfuse, prefect) and other servers entirely (GlitchTip, Postiz). Same
+# BACKUP_EXTRA_PG_TARGETS list the daily local tier reads, set by the compose
+# file: whitespace-separated label|host|port|user|database|PASSWORD_ENV_NAME.
+# Each streams as "<label>.dump", its own restic lineage.
+#
+# A label already named in offsite_backup_databases is skipped: both would
+# write "<name>.dump" and split one parent chain across two sources. A host
+# that does not resolve is a service this stack does not run and is skipped.
+# Non-fatal to the tick: each failure alerts for itself via run_db_backup.
+_host_resolves() {
+    getent hosts "$1" >/dev/null 2>&1
+}
+
+run_extra_db_backups() {
+    local repo="$1" source_tier="$2" restic_host="$3"
+    local targets="${BACKUP_EXTRA_PG_TARGETS:-}"
+    if [[ -z "${targets//[[:space:]]/}" ]]; then
+        return 0
+    fi
+    local main_csv
+    main_csv=",$(read_setting offsite_backup_databases "${DEFAULT_DATABASES}"),"
+    local failed=0 shipped=0 skipped=0
+    local entry label host port user db pw_var pw
+    for entry in ${targets}; do
+        IFS='|' read -r label host port user db pw_var <<<"${entry}"
+        if [[ -z "${label}" || -z "${host}" || -z "${port}" || -z "${user}" || -z "${db}" || -z "${pw_var}" ]]; then
+            log "offsite extra database entry '${entry}' is malformed"
+            emit_alert "critical" \
+                "Offsite backup has a malformed extra database entry" \
+                "BACKUP_EXTRA_PG_TARGETS entry '${entry}' is not label|host|port|user|database|PASSWORD_ENV, so that database is not shipped offsite."
+            failed=$((failed + 1))
+            continue
+        fi
+        if [[ "${main_csv}" == *",${label},"* ]]; then
+            log "offsite extra database ${label}: already covered by offsite_backup_databases, skipping"
+            skipped=$((skipped + 1))
+            continue
+        fi
+        if ! _host_resolves "${host}"; then
+            log "offsite extra database ${label}: host ${host} does not resolve (service not running), skipping"
+            skipped=$((skipped + 1))
+            continue
+        fi
+        pw="${!pw_var:-}"
+        if [[ -z "${pw}" ]]; then
+            log "offsite extra database ${label}: ${pw_var} is empty"
+            emit_alert "critical" \
+                "Offsite backup cannot dump ${label}" \
+                "${host} is up but ${pw_var} is empty in the backup-offsite container, so ${label} was not shipped offsite."
+            failed=$((failed + 1))
+            continue
+        fi
+        if run_db_backup "${repo}" "${source_tier}" "${restic_host}" "${db}" \
+                "${host}" "${port}" "${user}" "${pw}" "${label}.dump"; then
+            shipped=$((shipped + 1))
+        else
+            failed=$((failed + 1))
+        fi
+    done
+    log "offsite extra databases: ${shipped} shipped, ${skipped} skipped, ${failed} failed"
+    [[ "${failed}" -eq 0 ]]
+}
+
+# Ship the newest local archive of selected volumes (poindexter#890's
+# volumes tier) offsite. Until this, the volume archives existed only on the
+# same machine as the volumes. Which volumes go is `offsite_backup_volume_labels`
+# (CSV of labels under ${BACKUP_DIR}/volumes; empty = none), so the multi-GB
+# telemetry volumes stay local unless an operator opts them in.
+#
+# The archive is gunzipped into `restic backup --stdin`, for the same reason
+# the database dump is -Z0: restic dedupes and compresses an uncompressed tar
+# day over day, while a gzip stream looks 100% new every night.
+run_volume_backups() {
+    local repo="$1" restic_host="$2"
+    local labels_csv
+    labels_csv=$(read_setting offsite_backup_volume_labels "")
+    if [[ -z "${labels_csv}" ]]; then
+        return 0
+    fi
+    local vol_dir="${BACKUP_DIR}/volumes"
+    local failed=0 shipped=0 label newest rc err_file err_tail
+    while IFS= read -r label; do
+        newest=$(ls -1 "${vol_dir}/${label}"_*.tar.gz 2>/dev/null | sort -r | head -n 1 || true)
+        if [[ -z "${newest}" ]]; then
+            log "offsite volume ${label}: no archive under ${vol_dir}"
+            emit_alert "warning" \
+                "Offsite backup found no archive for volume ${label}" \
+                "offsite_backup_volume_labels names '${label}' but ${vol_dir} holds no ${label}_*.tar.gz. Either the backup-volumes service does not mount that volume, or its tier has not run yet."
+            failed=$((failed + 1))
+            continue
+        fi
+        log "restic backup (volume ${label}, $(basename "${newest}")) → ${repo} (host=${restic_host})"
+        rc=0
+        err_file=$(mktemp)
+        gzip -dc "${newest}" \
+          | restic -r "${repo}" backup --stdin \
+                --stdin-filename "volume-${label}.tar" \
+                --host "${restic_host}" \
+                --tag poindexter --tag volumes \
+                2>"${err_file}" || rc=$?
+        [[ -s "${err_file}" ]] && cat "${err_file}" >&2
+        if [[ "${rc}" -eq 0 ]]; then
+            rm -f "${err_file}"
+            log "offsite volume OK (${label})"
+            shipped=$((shipped + 1))
+            continue
+        fi
+        err_tail=$(tail -c 600 "${err_file}" 2>/dev/null | tr '\n$' ' _')
+        rm -f "${err_file}"
+        log "offsite volume FAILED rc=${rc} (${label})"
+        emit_alert "warning" \
+            "Offsite backup of volume ${label} failed (rc=${rc})" \
+            "gzip -dc ${newest} | restic backup --stdin → ${repo} returned ${rc}. restic stderr: ${err_tail:-<none captured>}"
+        failed=$((failed + 1))
+    done < <(csv_to_lines "${labels_csv}")
+    log "offsite volumes: ${shipped} shipped, ${failed} failed"
+    if [[ "${shipped}" -gt 0 ]]; then
+        emit_heartbeat "offsite_volumes_succeeded" "${shipped} volume archive(s) shipped"
+    fi
+    [[ "${failed}" -eq 0 ]]
 }
 
 # Back up the machine-config surface (bootstrap.toml + the Claude memory
@@ -595,6 +723,10 @@ tick() {
     # sufficient. Each failed database has already alerted for itself.
     run_backup "${repo}" "${source_tier}" "${restic_host}" || true
     if [[ "${BACKUP_ANY_OK}" == "true" ]]; then
+        # Side databases and small volumes. Each failure has alerted for
+        # itself; none may suppress the config tier or the checks below.
+        run_extra_db_backups "${repo}" "${source_tier}" "${restic_host}" || true
+        run_volume_backups "${repo}" "${restic_host}" || true
         # Non-fatal by contract (see run_config_backup) — it returns 0 even on
         # restic failure, so prune/verify still run against a good DB snapshot.
         run_config_backup "${repo}" "${restic_host}"

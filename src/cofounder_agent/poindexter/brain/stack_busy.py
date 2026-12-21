@@ -44,6 +44,12 @@ logger = logging.getLogger(__name__)
 DEFAULT_RENDER_CLAIM_MAX_MINUTES = 90
 DEFAULT_RENDER_HEARTBEAT_MAX_MINUTES = 3
 
+# render_claims waits for the asset the task's lane is owed: a long video,
+# unless the post's plan asks for a Short only. It is the media dispatcher's
+# own rule (dispatch_media_pipeline._DONE_TYPE), written out here because the
+# brain imports nothing from the worker; test_stack_busy.py holds the two
+# together. Waiting for a long video on every task read a finished Short-only
+# render as in flight for the whole claim window.
 RENDER_SIGNALS_SQL = """
 SELECT
   (SELECT count(*) FROM pg_locks
@@ -52,7 +58,12 @@ SELECT
     WHERE pt.media_pipeline_dispatched_at > NOW() - make_interval(mins => $1::int)
       AND NOT EXISTS (
             SELECT 1 FROM media_assets ma
-             WHERE ma.task_id = pt.task_id AND ma.type = 'video')) AS render_claims,
+             WHERE ma.task_id = pt.task_id
+               AND ma.type = CASE WHEN COALESCE((SELECT NOT (COALESCE('video_short' = ANY(p.media_to_generate), FALSE)
+                                    AND NOT COALESCE('video' = ANY(p.media_to_generate), FALSE))
+                                  FROM posts p WHERE p.metadata->>'pipeline_task_id' = pt.task_id
+                                  ORDER BY p.created_at DESC LIMIT 1), TRUE)
+                             THEN 'video' ELSE 'video_short' END)) AS render_claims,
   (SELECT count(*) FROM live_activity
     WHERE kind = 'media'
       AND finished_at IS NULL

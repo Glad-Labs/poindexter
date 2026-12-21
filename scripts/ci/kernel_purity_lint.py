@@ -97,9 +97,11 @@ KERNEL_PURITY_BASELINE: dict[str, int] = {
     # preview screenshot, left with that dead pass on 2026-09-28: qa.vision
     # renders and judges the preview in-graph.)
     "poindexter/services/post_pipeline_actions.py::modules.content.api": 2,
-    # publish_service calls record_post_approve_metrics lazily via the
-    # modules/content/api public seam — same pattern as post_pipeline_actions.
-    "poindexter/services/publish_service.py::modules.content.api": 1,
+    # publish_service reaches the modules/content/api public seam lazily from
+    # two sites, the same pattern as post_pipeline_actions:
+    # record_post_approve_metrics, and choose_seo_title (the search title
+    # stored as posts.seo_title at publish).
+    "poindexter/services/publish_service.py::modules.content.api": 2,
     # research_context calls internal_link_coherence lazily.
     "poindexter/services/research_context.py::modules.content.api": 1,
     # social_drafts.reconcile_missing_drafts calls modules.content.api lazily:

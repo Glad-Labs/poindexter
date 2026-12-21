@@ -21,14 +21,14 @@
 #   - the brain image small (only what it actually imports)
 #   - the boundary explicit (brain != worker)
 name = "poindexter-brain"
-version = "0.164.0"
+version = "0.164.1"
 description = "Poindexter brain daemon — standalone monitor, self-healer, knowledge graph supervisor."
 authors = ["Glad Labs LLC <hello@gladlabs.io>"]
 readme = "README.md"
 package-mode = false
 
 [tool.poetry.dependencies]
-python = ">=3.10,<3.15"
+python = ">=3.11,<3.15"
 
 # Database — required. Brain reads/writes Postgres directly via asyncpg
 # (no SQLAlchemy, no ORM). Pin matches src/cofounder_agent/pyproject.toml
@@ -39,7 +39,7 @@ asyncpg = ">=0.31,<0.33"
 # (Grafana dashboards, Tailscale-routed services, app_settings *_url keys).
 # Without this the probe silently degrades to "httpx dependency missing"
 # for every target. Matches the worker's httpx pin.
-httpx = "^0.28"
+httpx = ">=0.28,<0.30"
 
 # YAML parser — used by compose_drift_probe.py (#213) to read
 # docker-compose.local.yml. Without this the probe silently degrades
@@ -52,7 +52,7 @@ pyyaml = "^6.0"
 # ingress, so without this every MagicDNS operator link probes as dead.
 # Missing, the probe reports each tailnet URL as unresolvable (loud), and
 # every other URL is probed as before. Same major the worker locks.
-dnspython = "^2.8"
+dnspython = "^2.9.2"
 
 [tool.poetry.group.tracing]
 # Optional OpenTelemetry stack for brain spans -> Tempo. brain/health_probes.py

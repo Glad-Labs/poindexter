@@ -246,3 +246,20 @@ def test_derive_publish_identity_sanitizes_harness_suffix():
     )
     assert title == "My Title"
     assert slug == "my-title-abcd1234"
+
+
+# --- resolve_publish_seo_title (2026-10-30) ----------------------------------
+
+
+def test_publish_seo_title_prefers_the_column_then_task_metadata_then_the_title():
+    from poindexter.services.publish_service import resolve_publish_seo_title
+
+    title = "Why Your Favorite Indie Game Stopped Getting Updates: The Live-Service Trap"
+    column = {"seo_title": "Indie Game Updates and the Live-Service Trap"}
+    meta = {"seo_title": "Why Indie Games Stop Getting Updates"}
+    assert resolve_publish_seo_title(column, meta, title) == (
+        "Indie Game Updates and the Live-Service Trap", "pipeline_versions")
+    assert resolve_publish_seo_title({"seo_title": ""}, meta, title) == (
+        "Why Indie Games Stop Getting Updates", "task_metadata")
+    assert resolve_publish_seo_title(None, None, title) == (
+        "Why Your Favorite Indie Game Stopped Getting Updates", "title_head")
