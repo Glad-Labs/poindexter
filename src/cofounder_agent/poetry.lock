@@ -1059,6 +1059,30 @@ files = [
 markers = {main = "platform_system == \"Windows\" or extra == \"pipeline\" or extra == \"rag\" or (extra == \"pipeline\" or extra == \"rag\" or extra == \"qa\") and sys_platform == \"win32\"", dev = "platform_system == \"Windows\" or sys_platform == \"win32\""}
 
 [[package]]
+name = "confident-trace"
+version = "0.1.16"
+description = "OpenTelemetry-first tracing for AI applications"
+optional = true
+python-versions = ">=3.10"
+groups = ["main"]
+markers = "extra == \"qa\""
+files = [
+    {file = "confident_trace-0.1.16-py3-none-any.whl", hash = "sha256:f385449fc8e539729c62670b9856c757c2262770359cdcd1886bf20a010f066d"},
+    {file = "confident_trace-0.1.16.tar.gz", hash = "sha256:391dc5204addb429237ab297bad2c7be3152f1ce6c21ddd3c01c9c892d07b3a1"},
+]
+
+[package.dependencies]
+opentelemetry-api = ">=1.39,<2"
+opentelemetry-exporter-otlp-proto-grpc = ">=1.39,<2"
+opentelemetry-exporter-otlp-proto-http = ">=1.39,<2"
+opentelemetry-instrumentation-asgi = ">=0.60b0,<1"
+opentelemetry-sdk = ">=1.39,<2"
+wrapt = ">=1.17,<3"
+
+[package.extras]
+openai-agents = ["openinference-instrumentation-openai-agents (>=2.2.1,<3)"]
+
+[[package]]
 name = "coolname"
 version = "5.0.0"
 description = "Random name and slug generator"
@@ -1416,20 +1440,21 @@ mcp = ["mcp (>=2.0)"]
 
 [[package]]
 name = "deepeval"
-version = "4.2.8"
+version = "4.3.7"
 description = "The LLM Evaluation Framework"
 optional = true
-python-versions = "<4.0,>=3.9"
+python-versions = "<4.0,>=3.10"
 groups = ["main"]
 markers = "extra == \"qa\""
 files = [
-    {file = "deepeval-4.2.8-py3-none-any.whl", hash = "sha256:1bc6ec6ad9f36427e5578a01b4a2aaa357d7ac51bb0cd726af7315304b0339f8"},
-    {file = "deepeval-4.2.8.tar.gz", hash = "sha256:6c6243a53be3e7fd59cf787310d24bbbc479b34cd48bb72f97c6ad81943596e2"},
+    {file = "deepeval-4.3.7-py3-none-any.whl", hash = "sha256:7d06af2c3ca832ed81409c95c5276c14f8b0d98781662863479cc655684152fa"},
+    {file = "deepeval-4.3.7.tar.gz", hash = "sha256:827fb0a3b8030f3c000ca65c2a3a770aa3a0d9397d534a937589d09db33cf398"},
 ]
 
 [package.dependencies]
 aiohttp = "*"
 click = ">=8.0.0,<8.4.0"
+confident-trace = ">=0.1.14,<0.2.0"
 grpcio = ">=1.67.1,<2.0.0"
 jinja2 = "*"
 nest_asyncio = "*"
@@ -1447,6 +1472,7 @@ pytest-repeat = "*"
 pytest-rerunfailures = "*"
 pytest-xdist = "*"
 python-dotenv = ">=1.1.1,<2.0.0"
+pyyaml = ">=6.0.0"
 questionary = ">=2.0.0,<3.0.0"
 requests = ">=2.31.0,<3.0.0"
 rich = ">=13.6.0,<15.0.0"
@@ -1458,7 +1484,11 @@ typer = ">=0.9,<1.0.0"
 wheel = "*"
 
 [package.extras]
+claude-code = ["claude-agent-sdk"]
+codex = ["openai-codex"]
+cursor = ["cursor-sdk"]
 inspect = ["pyperclip (>=1.8,<2.0)", "textual (>=0.80,<2.0)"]
+red-team-harnesses = ["claude-agent-sdk", "cursor-sdk", "openai-codex"]
 
 [[package]]
 name = "defusedxml"
@@ -10121,4 +10151,4 @@ youtube = ["google-api-python-client", "google-auth", "google-auth-oauthlib", "p
 [metadata]
 lock-version = "2.1"
 python-versions = ">=3.13,<3.14"
-content-hash = "f8ce6bb172c5072b21005ba95d899545f78646de5bc57b4d70bf31ca6831f5e9"
+content-hash = "6629b85dc2d94dee1b5a30d0861ab353e4715bfc2d48bb3f2089eec468221308"
