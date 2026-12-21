@@ -3,10 +3,20 @@ import type { MetadataRoute } from 'next';
 import { SITE_URL } from '@/lib/site.config';
 import { STATIC_URL } from '@/lib/static-url';
 
-// Time-based ISR backstop (1h). On-demand revalidateTag('posts') on publish
-// is primary; this floor keeps the sitemap from going stale indefinitely if
-// a publish path ever skips the on-demand revalidate (poindexter#575).
-export const revalidate = 3600;
+/**
+ * The sitemap's entries and their XML form. Served by
+ * `app/sitemap.xml/route.ts`.
+ *
+ * This is a library plus an ordinary route handler, not Next's `app/sitemap.ts`
+ * metadata file, on purpose. As a metadata file it was built once per deploy
+ * and then never regenerated on Vercel: neither `export const revalidate` nor
+ * the publish-time `revalidateTag('posts')` refreshed it (measured 2026-12-20:
+ * `x-vercel-cache: HIT`, `age: 26198`, every lastmod equal to the build time,
+ * while `/llms.txt`, a route handler with the same settings, answered
+ * `REVALIDATED`). The same build regenerates correctly under `next start`, so
+ * the freeze is in how the platform serves the metadata route. A post
+ * published between deploys stayed out of the sitemap until the next one.
+ */
 
 /**
  * Type definitions for sitemap content
@@ -32,12 +42,8 @@ interface Tag {
 }
 
 /**
- * Dynamic Sitemap Generation for Next.js 15
- *
  * Reads from static JSON on R2/CDN — no API server needed.
- * Automatically indexes all published posts, categories, and tags.
- *
- * Google will crawl this immediately on deployment.
+ * Indexes all published posts, categories, and tags.
  */
 
 async function fetchPublishedContent() {
@@ -95,7 +101,7 @@ async function fetchPublishedContent() {
   return { allPosts, allCategories, allTags };
 }
 
-export default async function sitemap(): Promise<MetadataRoute.Sitemap> {
+export async function buildSitemap(): Promise<MetadataRoute.Sitemap> {
   const baseUrl = SITE_URL;
   const { allPosts, allCategories, allTags } = await fetchPublishedContent();
 
@@ -204,4 +210,40 @@ export default async function sitemap(): Promise<MetadataRoute.Sitemap> {
     ...categoryPages,
     ...tagPages,
   ];
+}
+
+function xmlEscape(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;');
+}
+
+/**
+ * Serialise sitemap entries as a sitemaps.org 0.9 `<urlset>`. An entry whose
+ * date does not parse is written without a `<lastmod>` rather than as
+ * "Invalid Date", which makes a crawler reject the whole file.
+ */
+export function sitemapToXml(entries: MetadataRoute.Sitemap): string {
+  const urls = entries
+    .map((entry) => {
+      const parts = [`<loc>${xmlEscape(entry.url)}</loc>`];
+      if (entry.lastModified) {
+        const date = new Date(entry.lastModified);
+        if (!Number.isNaN(date.getTime())) {
+          parts.push(`<lastmod>${date.toISOString()}</lastmod>`);
+        }
+      }
+      if (entry.changeFrequency) {
+        parts.push(`<changefreq>${entry.changeFrequency}</changefreq>`);
+      }
+      if (typeof entry.priority === 'number') {
+        parts.push(`<priority>${entry.priority}</priority>`);
+      }
+      return `<url>\n${parts.join('\n')}\n</url>`;
+    })
+    .join('\n');
+  return `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${urls}\n</urlset>\n`;
 }

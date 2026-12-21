@@ -303,7 +303,7 @@ QA runs as composable `qa.*` atoms in `modules/content/atoms/` that delegate to 
 
 ### Frontend (`web/public-site/`)
 
-Next.js 16 app router. On-demand tag-based revalidation: cache tags are declared in `lib/posts.ts` and `revalidateTag('posts')` is fired in `app/api/revalidate/route.js` on publish. Several routes ALSO set `export const revalidate = 3600` as a self-healing ISR backstop — the index (`page.js`), `posts/`, `archive/[page]/`, `sitemap.ts`, and all three RSS feeds (`feed.xml` / `podcast-feed.xml` / `video-feed.xml`). Features:
+Next.js 16 app router. On-demand tag-based revalidation: cache tags are declared in `lib/posts.ts` and `revalidateTag('posts')` is fired in `app/api/revalidate/route.js` on publish. Several routes ALSO set `export const revalidate = 3600` as a self-healing ISR backstop — the index (`page.js`), `posts/`, `archive/[page]/`, `sitemap.xml/route.ts`, and all three RSS feeds (`feed.xml` / `podcast-feed.xml` / `video-feed.xml`). **The sitemap is a route handler over `lib/sitemap.ts`, never Next's `app/sitemap.ts` metadata file:** Vercel served that file unchanged from one deploy to the next (2026-12-20: `age: 26198` with a 1 h `revalidate`, three `revalidateTag('posts')` calls ignored, while `/llms.txt` refreshed), so a post published between deploys was missing from the sitemap. Features:
 
 - Blog posts with internal links, affiliate links, related reading
 - Giscus comments (GitHub Discussions)

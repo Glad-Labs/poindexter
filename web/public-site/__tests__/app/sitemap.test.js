@@ -1,10 +1,13 @@
 /**
+ * @jest-environment node
+ *
  * Sitemap Generation Tests
  *
- * Tests the Next.js sitemap.ts route handler.
+ * Tests lib/sitemap.ts (the entries and their XML) and the
+ * app/sitemap.xml route handler that serves them.
  * Verifies: Static pages, dynamic post/category/tag pages, error fallback
  *
- * sitemap.ts now reads from static JSON on R2/CDN (posts/index.json,
+ * The entries are read from static JSON on R2/CDN (posts/index.json,
  * categories.json, sitemap.json) instead of FastAPI.
  */
 
@@ -33,8 +36,8 @@ afterEach(() => {
 });
 
 async function loadSitemap() {
-  const mod = await import('../../app/sitemap');
-  return mod.default;
+  const mod = await import('../../lib/sitemap');
+  return mod.buildSitemap;
 }
 
 /**
@@ -173,5 +176,95 @@ describe('sitemap() — dev diary exclusion', () => {
     const urls = (await sitemap()).map((e) => e.url);
 
     expect(urls).toContain('https://example.com/posts/no-niche');
+  });
+});
+
+describe('sitemapToXml()', () => {
+  async function loadToXml() {
+    return (await import('../../lib/sitemap')).sitemapToXml;
+  }
+
+  it('writes a sitemaps.org urlset with every field', async () => {
+    const toXml = await loadToXml();
+    const xml = toXml([
+      {
+        url: 'https://example.com/posts/a',
+        lastModified: new Date('2026-12-20T14:00:00Z'),
+        changeFrequency: 'weekly',
+        priority: 0.7,
+      },
+    ]);
+
+    expect(xml.startsWith('<?xml version="1.0" encoding="UTF-8"?>')).toBe(true);
+    expect(xml).toContain(
+      '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">'
+    );
+    expect(xml).toContain('<loc>https://example.com/posts/a</loc>');
+    expect(xml).toContain('<lastmod>2026-12-20T14:00:00.000Z</lastmod>');
+    expect(xml).toContain('<changefreq>weekly</changefreq>');
+    expect(xml).toContain('<priority>0.7</priority>');
+  });
+
+  it('escapes XML metacharacters in a URL', async () => {
+    const toXml = await loadToXml();
+    const xml = toXml([{ url: 'https://example.com/tag/q&a<x>' }]);
+
+    expect(xml).toContain(
+      '<loc>https://example.com/tag/q&amp;a&lt;x&gt;</loc>'
+    );
+  });
+
+  it('omits lastmod for a date that does not parse', async () => {
+    // "Invalid Date" in one <lastmod> makes a crawler reject the whole file.
+    const toXml = await loadToXml();
+    const xml = toXml([
+      { url: 'https://example.com/a', lastModified: new Date('not a date') },
+    ]);
+
+    expect(xml).toContain('<loc>https://example.com/a</loc>');
+    expect(xml).not.toContain('lastmod');
+    expect(xml).not.toContain('Invalid');
+  });
+});
+
+/**
+ * The sitemap is served by a route handler, not Next's `app/sitemap.ts`
+ * metadata file: on Vercel the metadata file was built once per deploy and
+ * never regenerated, so a post published between deploys stayed out of it.
+ */
+describe('GET /sitemap.xml', () => {
+  it('serves the entries as XML with the hourly backstop', async () => {
+    mockStaticJsonFetches({
+      posts: [{ slug: 'first-post', published_at: '2026-12-20T14:00:00Z' }],
+    });
+
+    const route = await import('../../app/sitemap.xml/route');
+    const res = await route.GET();
+    const body = await res.text();
+
+    expect(route.revalidate).toBe(3600);
+    expect(res.status).toBe(200);
+    expect(res.headers.get('Content-Type')).toContain('application/xml');
+    expect(body).toContain('<loc>https://example.com/posts/first-post</loc>');
+    expect(body).toContain('<lastmod>2026-12-20T14:00:00.000Z</lastmod>');
+  });
+
+  it('throws on a fetch failure so the last good sitemap is kept', async () => {
+    global.fetch.mockRejectedValue(new Error('Network error'));
+
+    const route = await import('../../app/sitemap.xml/route');
+    await expect(route.GET()).rejects.toThrow('Network error');
+  });
+
+  it('is not shadowed by a metadata sitemap file', () => {
+    const fs = require('fs');
+    const path = require('path');
+    const appDir = path.join(__dirname, '..', '..', 'app');
+    const shadows = fs
+      .readdirSync(appDir)
+      .filter((name) => /^sitemap\.(ts|tsx|js|jsx|xml)$/.test(name))
+      .filter((name) => fs.statSync(path.join(appDir, name)).isFile());
+
+    expect(shadows).toEqual([]);
   });
 });
