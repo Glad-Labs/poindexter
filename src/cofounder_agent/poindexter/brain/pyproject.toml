@@ -39,7 +39,7 @@ asyncpg = ">=0.31,<0.33"
 # (Grafana dashboards, Tailscale-routed services, app_settings *_url keys).
 # Without this the probe silently degrades to "httpx dependency missing"
 # for every target. Matches the worker's httpx pin.
-httpx = "^0.28"
+httpx = ">=0.28,<0.30"
 
 # YAML parser — used by compose_drift_probe.py (#213) to read
 # docker-compose.local.yml. Without this the probe silently degrades
