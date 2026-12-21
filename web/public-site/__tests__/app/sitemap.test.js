@@ -4,7 +4,7 @@
  * Sitemap Generation Tests
  *
  * Tests lib/sitemap.ts (the entries and their XML) and the
- * app/sitemap.xml route handler that serves them.
+ * app/urlset.xml route handler that serves them as /sitemap.xml.
  * Verifies: Static pages, dynamic post/category/tag pages, error fallback
  *
  * The entries are read from static JSON on R2/CDN (posts/index.json,
@@ -228,9 +228,10 @@ describe('sitemapToXml()', () => {
 });
 
 /**
- * The sitemap is served by a route handler, not Next's `app/sitemap.ts`
- * metadata file: on Vercel the metadata file was built once per deploy and
- * never regenerated, so a post published between deploys stayed out of it.
+ * The sitemap is served by a route handler that is NOT at /sitemap.xml, behind
+ * a rewrite. Next classifies anything at that path as a metadata route, and
+ * Vercel deploys those as static files that never regenerate, so a post
+ * published between deploys stayed out of the sitemap (lib/sitemap.ts).
  */
 describe('GET /sitemap.xml', () => {
   it('serves the entries as XML with the hourly backstop', async () => {
@@ -238,7 +239,7 @@ describe('GET /sitemap.xml', () => {
       posts: [{ slug: 'first-post', published_at: '2026-12-20T14:00:00Z' }],
     });
 
-    const route = await import('../../app/sitemap.xml/route');
+    const route = await import('../../app/urlset.xml/route');
     const res = await route.GET();
     const body = await res.text();
 
@@ -252,18 +253,39 @@ describe('GET /sitemap.xml', () => {
   it('throws on a fetch failure so the last good sitemap is kept', async () => {
     global.fetch.mockRejectedValue(new Error('Network error'));
 
-    const route = await import('../../app/sitemap.xml/route');
+    const route = await import('../../app/urlset.xml/route');
     await expect(route.GET()).rejects.toThrow('Network error');
   });
 
-  it('is not shadowed by a metadata sitemap file', () => {
+  it('is served from a path Next does not treat as a metadata route', () => {
+    // Ask Next itself, so a change to its rule is caught here rather than as
+    // a frozen sitemap in production. `next start` regenerates a metadata
+    // route normally; only the deployed site shows the difference.
+    const {
+      isMetadataRoute,
+    } = require('next/dist/lib/metadata/is-metadata-route');
+
+    expect(isMetadataRoute('/sitemap.xml/route')).toBe(true);
+    expect(isMetadataRoute('/urlset.xml/route')).toBe(false);
+  });
+
+  it('is reachable at /sitemap.xml through the rewrite', async () => {
+    const resolved = require('../../next.config.js').default;
+    const { beforeFiles } = await resolved.rewrites();
+
+    expect(beforeFiles).toContainEqual({
+      source: '/sitemap.xml',
+      destination: '/urlset.xml',
+    });
+  });
+
+  it('has nothing at app/sitemap.* to take the path back', () => {
     const fs = require('fs');
     const path = require('path');
     const appDir = path.join(__dirname, '..', '..', 'app');
     const shadows = fs
       .readdirSync(appDir)
-      .filter((name) => /^sitemap\.(ts|tsx|js|jsx|xml)$/.test(name))
-      .filter((name) => fs.statSync(path.join(appDir, name)).isFile());
+      .filter((name) => /^sitemap\.(ts|tsx|js|jsx|xml)$/.test(name));
 
     expect(shadows).toEqual([]);
   });

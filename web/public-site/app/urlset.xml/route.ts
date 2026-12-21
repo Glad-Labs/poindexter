@@ -1,9 +1,11 @@
 /**
- * /sitemap.xml — every indexable URL on the site (lib/sitemap.ts).
+ * The sitemap, served to the public as /sitemap.xml through the rewrite in
+ * next.config.js (entries and XML in lib/sitemap.ts).
  *
- * A route handler rather than Next's `app/sitemap.ts` metadata file, which
- * Vercel served unchanged from one deploy to the next; lib/sitemap.ts has the
- * measurements.
+ * It must not live at app/sitemap.xml/ or app/sitemap.ts. Next classifies a
+ * route at that path as a metadata route by name, and Vercel deploys metadata
+ * routes as static files: built once per deploy, never regenerated, whatever
+ * `revalidate` says. lib/sitemap.ts has the measurements.
  */
 import { buildSitemap, sitemapToXml } from '@/lib/sitemap';
 

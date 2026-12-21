@@ -31,7 +31,7 @@ web/public-site/
 │   ├── error.tsx                # Error boundary
 │   ├── not-found.tsx            # 404 page
 │   ├── robots.ts                # robots.txt
-│   ├── sitemap.xml/route.ts     # XML sitemap (entries in lib/sitemap.ts)
+│   ├── urlset.xml/route.ts      # XML sitemap, served as /sitemap.xml by a rewrite
 │   ├── posts/[slug]/page.tsx    # Post detail (SSG + ISR)
 │   ├── category/[slug]/page.tsx # Category archive
 │   ├── tag/[slug]/page.tsx      # Tag archive

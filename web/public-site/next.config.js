@@ -342,6 +342,14 @@ const nextConfig = {
     ];
   },
 
+  // /sitemap.xml is served by app/urlset.xml/route.ts. A route AT /sitemap.xml,
+  // whether Next's app/sitemap.ts or a plain route handler, is classified as a
+  // metadata route by its name, and Vercel deploys those as static files that
+  // are never regenerated (lib/sitemap.ts has the measurements).
+  rewrites: async () => ({
+    beforeFiles: [{ source: '/sitemap.xml', destination: '/urlset.xml' }],
+  }),
+
   // Redirects for URL structure changes
   redirects: async () => {
     return [

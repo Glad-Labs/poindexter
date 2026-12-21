@@ -5,17 +5,24 @@ import { STATIC_URL } from '@/lib/static-url';
 
 /**
  * The sitemap's entries and their XML form. Served by
- * `app/sitemap.xml/route.ts`.
+ * `app/urlset.xml/route.ts`, which next.config.js rewrites `/sitemap.xml` to.
  *
- * This is a library plus an ordinary route handler, not Next's `app/sitemap.ts`
- * metadata file, on purpose. As a metadata file it was built once per deploy
- * and then never regenerated on Vercel: neither `export const revalidate` nor
- * the publish-time `revalidateTag('posts')` refreshed it (measured 2026-12-20:
- * `x-vercel-cache: HIT`, `age: 26198`, every lastmod equal to the build time,
- * while `/llms.txt`, a route handler with the same settings, answered
- * `REVALIDATED`). The same build regenerates correctly under `next start`, so
- * the freeze is in how the platform serves the metadata route. A post
- * published between deploys stayed out of the sitemap until the next one.
+ * The route is deliberately NOT at `/sitemap.xml`. Next decides what is a
+ * metadata route from the path alone (`isMetadataRoute('/sitemap.xml/route')`
+ * is true for a plain route handler as much as for `app/sitemap.ts`), and
+ * Vercel deploys a metadata route as a static file. It is built once per
+ * deploy and never regenerated: `export const revalidate` and the publish-time
+ * `revalidateTag('posts')` are both ignored, so a post published between
+ * deploys stayed out of the sitemap until the next one.
+ *
+ * Measured on Vercel, 2026-12-20/21. As `app/sitemap.ts`: `age: 26198` against
+ * a one-hour revalidate, three revalidateTag calls ignored. Moved to a route
+ * handler at the same path (stack#4721): still build-time content two hours
+ * on, served with `content-disposition: inline; filename="sitemap.xml"` like
+ * the static robots.txt. A preview with a 60 s revalidate then ran the same
+ * handler at `/sitemap.xml`, at `/urlset.xml` and behind a rewrite: only the
+ * first stayed frozen. `next start` regenerates all three, so a local build
+ * cannot show this.
  */
 
 /**
