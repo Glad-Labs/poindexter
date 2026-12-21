@@ -72,7 +72,7 @@
     "husky": "^9.1.7",
     "lint-staged": "^17.7.0",
     "markdownlint-cli": "^0.50.1",
-    "next": "^16.4.6",
+    "next": "^16.5.3",
     "playwright": "^1.66.1",
     "prettier": "^3.10.3",
     "react": "^19.3.1",
@@ -105,7 +105,7 @@
     }
   },
   "dependencies": {
-    "@vercel/speed-insights": "^2.0.0"
+    "@vercel/speed-insights": "^2.1.1"
   },
   "optionalDependencies": {
     "@rollup/rollup-linux-x64-gnu": "^4.65.1",
