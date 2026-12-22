@@ -446,14 +446,27 @@ def _should_page_cycle_failure(
     return consecutive_failures >= threshold and consecutive_failures % threshold == 0
 
 
-def _alert_dispatch_died(task) -> tuple[bool, BaseException | None]:
-    """Whether the alert-dispatch task has died unexpectedly.
+def _alert_dispatch_died(
+    task, *, shutting_down: bool = False,
+) -> tuple[bool, BaseException | None]:
+    """Whether a background loop task has died unexpectedly.
 
-    The dispatch loop is supposed to run until shutdown. A task that is ``done``
-    while the daemon is still running has died — either by raising or by
-    returning early — and the Grafana→Telegram delivery path is dark. Returns
-    ``(died, exc)``; a task cancelled at shutdown is NOT a death.
+    The loops (alert dispatch, liveness heartbeat, service restart) are
+    supposed to run until shutdown. A task that is ``done`` while the daemon is
+    still running has died — either by raising or by returning early — and its
+    path is dark. Returns ``(died, exc)``; a task cancelled at shutdown is NOT
+    a death.
+
+    ``shutting_down`` is the shutdown event's state at the time of the check.
+    Every loop returns as soon as that event is set, but the main loop may
+    still be finishing the cycle the signal landed in, and it runs these checks
+    at the end of that cycle. Without this flag a container stop (every deploy
+    that rebuilds the brain image) paged "loop died ... Last error: None" for
+    each loop and restarted loops that stopped again at once (2026-12-21: three
+    pages, two critical, from one deploy recreate).
     """
+    if shutting_down:
+        return (False, None)  # the loop obeyed the shutdown signal
     if task is None or not task.done():
         return (False, None)
     try:
@@ -3833,7 +3846,9 @@ async def main(db_url: str):
         # Grafana/AlertManager → Telegram delivery path is dark while the brain
         # still looks healthy (heartbeat fresh). Page out-of-band and restart.
         if not one_shot:
-            died, dispatch_exc = _alert_dispatch_died(alert_dispatch_task)
+            died, dispatch_exc = _alert_dispatch_died(
+                alert_dispatch_task, shutting_down=shutdown.is_set(),
+            )
             if died:
                 logger.error(
                     "[BRAIN] alert_dispatch_loop died (exc=%r) — restarting",
@@ -3860,7 +3875,9 @@ async def main(db_url: str):
         # and would fire a false "brain is down" even though the loop is fine.
         # (_alert_dispatch_died is generic done-and-raised detection.)
         if not one_shot:
-            hb_died, hb_exc = _alert_dispatch_died(heartbeat_task)
+            hb_died, hb_exc = _alert_dispatch_died(
+                heartbeat_task, shutting_down=shutdown.is_set(),
+            )
             if hb_died:
                 logger.error(
                     "[BRAIN] heartbeat_loop died (exc=%r) — restarting",
@@ -3895,7 +3912,9 @@ async def main(db_url: str):
         # Lower severity than the two above: a stuck restart is an
         # operator-visible inconvenience, not a dark alerting/liveness path.
         if not one_shot:
-            sr_died, sr_exc = _alert_dispatch_died(service_restart_task)
+            sr_died, sr_exc = _alert_dispatch_died(
+                service_restart_task, shutting_down=shutdown.is_set(),
+            )
             if sr_died:
                 logger.error(
                     "[BRAIN] service_restart_loop died (exc=%r) — restarting",

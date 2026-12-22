@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+## [0.164.2](https://github.com/Glad-Labs/poindexter/compare/v0.164.1...v0.164.2) (2026-12-21)
+
+
+### Bug Fixes
+
+* **deps:** move glob to 15 and the starter's minimatch to 11 to clear five advisories ([#4719](https://github.com/Glad-Labs/poindexter/issues/4719))
+* **ops:** stop dependency-review logging refused merges as merged ([#4717](https://github.com/Glad-Labs/poindexter/issues/4717))
+* **site:** move the sitemap route off /sitemap.xml so Vercel regenerates it ([#4740](https://github.com/Glad-Labs/poindexter/issues/4740))
+* **site:** serve the sitemap from a route handler so it refreshes between deploys ([#4721](https://github.com/Glad-Labs/poindexter/issues/4721))
+* **tracing:** record Langfuse token usage once per ollama_chat_text call ([#4720](https://github.com/Glad-Labs/poindexter/issues/4720))
+* **tracing:** stop LiteLLM writing LLM attributes onto ended spans ([#4716](https://github.com/Glad-Labs/poindexter/issues/4716))
+
 ## [0.164.1](https://github.com/Glad-Labs/poindexter/compare/v0.164.0...v0.164.1) (2026-12-20)
 
 

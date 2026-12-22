@@ -114,6 +114,15 @@ jobs:
   # for auto-embed, the exporter script for gpu-exporter) because a COPY that
   # ships the wrong tree still builds green. voice-bot is deliberately not built
   # here: its pytorch base is a multi-GB pull for a feature that is parked.
+  #
+  # backup joined 2026-12-21. This workflow triggers on ANY Dockerfile, but it
+  # builds a fixed list, so a PR that changed only scripts/Dockerfile.backup got
+  # four green "build" checks for four other images. Dependabot's alpine 3.24 ->
+  # 3.25 bump (#4739) was green that way while `apk add postgresql16-client`
+  # failed on 3.25, which no longer ships it. The image would have stopped
+  # building at the next deploy pass, and with it every backup tier.
+  # tests/unit/scripts/test_docker_build_covers_compose_images.py now fails when
+  # a compose service builds a Dockerfile this workflow does not.
   build-sidecars:
     if: github.repository != 'Glad-Labs/poindexter'
     runs-on: ubuntu-latest
@@ -121,16 +130,32 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        image: [auto-embed, gpu-exporter]
+        image: [auto-embed, gpu-exporter, backup]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v4.3.1 as of 2026-05-12
         with:
           fetch-depth: 1
       - name: Build ${{ matrix.image }} image
         run: docker build -f scripts/Dockerfile.${{ matrix.image }} -t poindexter-${{ matrix.image }}:ci .
-      - name: Import smoke inside the image
+      - name: Smoke inside the image
         run: |
           case "${{ matrix.image }}" in
+            backup)
+              # The tools every tier calls, and both entrypoints parse. Run as
+              # the image's own non-root user, the way compose runs it.
+              docker run --rm --entrypoint bash poindexter-backup:ci -c '
+          set -euo pipefail
+          pg_dump --version
+          pg_restore --version
+          psql --version
+          restic version
+          tar --version | head -1
+          bash -n /app/run.sh
+          bash -n /app/run-offsite.sh
+          test -x /app/run.sh && test -x /app/run-offsite.sh
+          test -w "$RESTIC_CACHE_DIR"
+          echo "backup: tools present, both entrypoints parse"
+          ' ;;
             auto-embed)
               docker run --rm --entrypoint python -e DATABASE_URL=postgresql://x:y@localhost:1/z \
                 poindexter-auto-embed:ci -c '

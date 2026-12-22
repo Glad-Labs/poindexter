@@ -12,7 +12,7 @@ from fastapi import APIRouter, Depends, Query, Request
 from middleware.api_token_auth import verify_api_token
 from poindexter.services.logger_config import get_logger
 from poindexter.services.logs_read import read_logs
-from poindexter.utils.route_utils import get_site_config_dependency
+from poindexter.utils.route_utils import get_site_config_dependency, upstream_unreachable
 
 logger = get_logger(__name__)
 
@@ -36,23 +36,20 @@ async def list_logs(
 ) -> dict[str, Any]:
     loki_url = site_config.get("data_fabric_loki_url", "http://loki:3100")
     client = getattr(request.app.state, "http_client", None)
-    if client is not None:
-        return await read_logs(
-            client,
-            loki_url=loki_url,
-            query=query,
-            service=service,
-            level=level,
-            since=since,
-            limit=limit,
-        )
-    async with httpx.AsyncClient() as c:
-        return await read_logs(
-            c,
-            loki_url=loki_url,
-            query=query,
-            service=service,
-            level=level,
-            since=since,
-            limit=limit,
-        )
+    kwargs = {
+        "loki_url": loki_url,
+        "query": query,
+        "service": service,
+        "level": level,
+        "since": since,
+        "limit": limit,
+    }
+    try:
+        if client is not None:
+            return await read_logs(client, **kwargs)
+        async with httpx.AsyncClient() as c:
+            return await read_logs(c, **kwargs)
+    except httpx.TransportError as e:
+        # Loki did not answer. That is a gateway fault for the console to
+        # show, not an unhandled error in this worker.
+        raise upstream_unreachable("Loki", e) from e

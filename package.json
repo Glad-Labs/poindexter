@@ -1,6 +1,6 @@
 {
   "name": "poindexter-monorepo",
-  "version": "0.164.1",
+  "version": "0.164.2",
   "private": true,
   "description": "Poindexter — AI content pipeline with autonomous agents. Built by Glad Labs LLC.",
   "license": "Apache-2.0",
@@ -72,7 +72,7 @@
     "husky": "^9.1.7",
     "lint-staged": "^17.7.0",
     "markdownlint-cli": "^0.50.1",
-    "next": "^16.4.6",
+    "next": "^16.5.3",
     "playwright": "^1.66.1",
     "prettier": "^3.10.3",
     "react": "^19.3.1",
@@ -92,6 +92,7 @@
     "minimatch": ">=9.0.7",
     "test-exclude": "^7.0.1",
     "shell-quote": "^1.11.0",
+    "parse5": "^8.1.1",
     "markdownlint-cli": {
       "js-yaml": "^5.4.1",
       "markdown-it": "^14.3.1",
@@ -105,10 +106,6 @@
     }
   },
   "dependencies": {
-    "@vercel/speed-insights": "^2.0.0"
-  },
-  "optionalDependencies": {
-    "@rollup/rollup-linux-x64-gnu": "^4.65.1",
-    "@rollup/rollup-linux-x64-musl": "^4.65.1"
+    "@vercel/speed-insights": "^2.1.1"
   }
 }

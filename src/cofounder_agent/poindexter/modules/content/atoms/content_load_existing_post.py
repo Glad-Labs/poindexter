@@ -59,11 +59,18 @@ _POST_SQL = """
 SELECT id, title, slug, content, seo_title, seo_description, seo_keywords, tag_ids
   FROM posts WHERE id = $1::uuid
 """
+# A post can hold two rows: the page-level one (target_query = '') and one for
+# a search query. The row this run is FOR is the one the enqueue job just
+# parked at 'queued' — one active refresh per post, so there is exactly one.
+# Ordering on gap_score alone would pick the page-level row whenever its score
+# is the higher one; the run would then optimize toward no query and stamp the
+# wrong row as refreshed. gap_score still breaks the tie for a task created by
+# hand against an 'open' row.
 _OPP_SQL = """
 SELECT id, target_query, current_position, ctr
   FROM seo_opportunities
  WHERE post_id = $1::uuid
- ORDER BY gap_score DESC
+ ORDER BY (status = 'queued') DESC, gap_score DESC
  LIMIT 1
 """
 

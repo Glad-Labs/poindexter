@@ -169,7 +169,7 @@
             "type": "grafana-postgresql-datasource",
             "uid": "local-brain-db"
           },
-          "rawSql": "SELECT slug, tier, current_position, impressions, ctr, gap_score FROM seo_opportunities WHERE status = 'open' ORDER BY gap_score DESC LIMIT 50"
+          "rawSql": "SELECT slug, NULLIF(target_query, '') AS target_query, tier, current_position, impressions, ctr, gap_score FROM seo_opportunities WHERE status = 'open' ORDER BY gap_score DESC LIMIT 50"
         }
       ]
     },
@@ -284,7 +284,7 @@
             "type": "grafana-postgresql-datasource",
             "uid": "local-brain-db"
           },
-          "rawSql": "SELECT slug, baseline_position, outcome_position, (baseline_position - outcome_position) AS position_gain, baseline_ctr, outcome_ctr, (outcome_ctr - baseline_ctr) AS ctr_gain, refreshed_at, outcome_measured_at FROM seo_opportunities WHERE outcome_measured_at IS NOT NULL ORDER BY outcome_measured_at DESC LIMIT 50"
+          "rawSql": "SELECT slug, NULLIF(target_query, '') AS target_query, baseline_position, outcome_position, (baseline_position - outcome_position) AS position_gain, baseline_ctr, outcome_ctr, (outcome_ctr - baseline_ctr) AS ctr_gain, refreshed_at, outcome_measured_at FROM seo_opportunities WHERE outcome_measured_at IS NOT NULL ORDER BY outcome_measured_at DESC LIMIT 50"
         }
       ]
     },

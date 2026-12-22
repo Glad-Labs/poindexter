@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -92,3 +93,21 @@ def test_requires_auth():
     app, _ = _build_app(authed=False)
     res = TestClient(app).get("/api/traces")
     assert res.status_code == 401
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("exc", "status"),
+    [
+        (httpx.ConnectTimeout("http://pk:hunter2@langfuse-web:3000 timed out"), 504),
+        (httpx.ConnectError("connection refused"), 502),
+    ],
+    ids=["connect-timeout", "refused"],
+)
+def test_an_unreachable_langfuse_is_a_gateway_error_that_names_langfuse(exc, status):
+    app, _sc = _build_app()
+    with patch("poindexter.routes.traces_routes.read_traces", new=AsyncMock(side_effect=exc)):
+        res = TestClient(app).get("/api/traces")
+    assert res.status_code == status
+    assert "Langfuse" in res.json()["detail"]
+    assert "hunter2" not in res.text

@@ -18,7 +18,7 @@ web/starter/
 │   ├── posts/[slug]/page.tsx  # single-post view with OG metadata
 │   ├── about/page.tsx         # placeholder about page
 │   ├── not-found.tsx          # 404
-│   └── globals.css            # article prose defaults
+│   └── globals.css            # brand theme (@theme) + article prose defaults
 ├── components/
 │   ├── SiteHeader.tsx         # nav seam — your logo goes here
 │   ├── SiteFooter.tsx
@@ -26,12 +26,12 @@ web/starter/
 ├── lib/
 │   └── api.ts                 # typed wrapper around /api/posts
 ├── next.config.js
-├── tailwind.config.js
+├── postcss.config.js
 ├── package.json
 └── .env.example
 ```
 
-16 files, no extra dependencies, one env var to configure.
+A handful of files, no extra dependencies, one env var to configure.
 
 ---
 
@@ -63,12 +63,17 @@ OG defaults) and replace "Your Site Name" in `components/SiteHeader.tsx`.
 
 ### 2. Brand (colors, fonts)
 
-Edit `tailwind.config.js` — the `colors.brand` block is where your
-palette goes. Defaults are neutral greys + a generic blue accent so
-nothing accidentally ships looking like someone else's brand.
+Edit the `@theme` block at the top of `app/globals.css`. The
+`--color-brand*` variables are where your palette goes, and each one
+becomes a utility (`bg-brand`, `text-brand-muted`, `border-brand-accent`).
+Defaults are neutral greys + a generic blue accent so nothing
+accidentally ships looking like someone else's brand.
 
 For fonts, add a `<link>` tag in `app/layout.tsx` (or use `next/font`)
-and update the `fontFamily.sans` stack in `tailwind.config.js`.
+and update `--font-sans` in the same block.
+
+This is Tailwind CSS 4, which reads its theme from CSS. There is no
+`tailwind.config.js`.
 
 ### 3. Layout
 

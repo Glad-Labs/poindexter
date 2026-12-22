@@ -89,6 +89,47 @@ class TestAlertDispatchDied:
         died, exc = bd._alert_dispatch_died(_FakeTask(done=True, cancelled=True))
         assert died is False and exc is None
 
+    def test_task_that_returned_at_shutdown_is_not_dead(self):
+        """Every loop returns once the shutdown event is set. The main loop
+        runs this check at the end of the cycle the signal landed in, so a
+        clean return then is the loop obeying, not dying (2026-12-21: one
+        deploy recreate paged three "loop died ... Last error: None")."""
+        died, exc = bd._alert_dispatch_died(
+            _FakeTask(done=True, exc=None), shutting_down=True,
+        )
+        assert died is False and exc is None
+
+    def test_task_that_raised_at_shutdown_is_not_dead(self):
+        """The daemon is exiting; restarting a loop now would only start one
+        that stops again at once."""
+        died, exc = bd._alert_dispatch_died(
+            _FakeTask(done=True, exc=RuntimeError("pool closed")),
+            shutting_down=True,
+        )
+        assert died is False and exc is None
+
+    def test_every_main_loop_check_passes_the_shutdown_state(self):
+        """Derived from the source, so a loop added later cannot forget it:
+        each ``_alert_dispatch_died`` call in the daemon must pass
+        ``shutting_down=shutdown.is_set()``."""
+        import ast
+        import inspect
+
+        tree = ast.parse(inspect.getsource(bd))
+        calls = [
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "_alert_dispatch_died"
+        ]
+        assert len(calls) >= 3, "expected the dispatch, heartbeat and restart checks"
+        for call in calls:
+            passed = {kw.arg: ast.unparse(kw.value) for kw in call.keywords}
+            assert passed.get("shutting_down") == "shutdown.is_set()", (
+                f"line {call.lineno}: watchdog check must pass "
+                "shutting_down=shutdown.is_set()"
+            )
+
 
 @pytest.mark.unit
 class TestPageOperatorFailsafe:
