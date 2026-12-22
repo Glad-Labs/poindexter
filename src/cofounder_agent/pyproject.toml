@@ -371,7 +371,7 @@ bandit = "^1.7"
 pre-commit = ">=4.6.2,<5"
 
 # Development Tools
-ipython = "^9.16"
+ipython = "^9.19"
 
 [project.scripts]
 # Plain `poindexter <command>` CLI (no `python -m` required).
