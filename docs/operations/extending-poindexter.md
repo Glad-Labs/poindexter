@@ -17,7 +17,7 @@ This guide is prescriptive. If you want design rationale, read
 
 | I want to...                                              | Add a...               | Protocol                                                                   | Example                                                |
 | --------------------------------------------------------- | ---------------------- | -------------------------------------------------------------------------- | ------------------------------------------------------ |
-| Run a new step in the content pipeline                    | **Stage**              | `plugins/stage.py::Stage`                                                  | `modules/content/stages/writer_self_review.py`         |
+| Run a new step in the content pipeline                    | **Stage**              | `plugins/stage.py::Stage`                                                  | `modules/content/stages/url_validation.py`             |
 | Score a draft against a new quality rule                  | **Reviewer**           | `plugins/stage.py::Reviewer`                                               | `modules/content/content_validator.py`                 |
 | Publish rendered media to a new platform                  | **Publishing handler** | `services/integrations/registry.py` (`@register_handler("publishing", …)`) | `services/integrations/handlers/publishing_youtube.py` |
 | Generate media (image / audio / video) from a new engine  | **Provider**           | `plugins/stage.py::Provider`                                               | `services/image_providers/image_gen.py` (in-progress)  |
