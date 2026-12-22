@@ -868,17 +868,85 @@ async def probe_research_service(pool) -> dict:
         return {"ok": False, "detail": str(e)[:200]}
 
 
-async def probe_image_search(_pool) -> dict:
-    """Probe: Check Pexels image search is available (env var or API)."""
-    import os
-    pexels_key = os.getenv("PEXELS_API_KEY", "")
-    if pexels_key:
-        return {"ok": True, "detail": "Pexels API key configured (env)"}
-    # No env var — check if API endpoint works with a test query
-    ok, result = await asyncio.to_thread(_http_json, f"{API_URL}/api/health", timeout=5)
-    if not ok:
-        return {"ok": True, "detail": "Pexels key not set but not critical — using fallback images"}
-    return {"ok": True, "detail": "Pexels key not set — image search will use fallback"}
+PEXELS_KEY_SETTING = "pexels_api_key"
+PEXELS_BASE_SETTING = "pexels_api_base"
+PEXELS_DEFAULT_BASE = "https://api.pexels.com/v1"
+
+
+def _check_pexels_search_sync(api_base: str, api_key: str) -> dict:
+    """Sync helper: one real one-result Pexels search with the stored key."""
+    if not api_base.startswith(("http://", "https://")):
+        return {"ok": False, "detail": f"{PEXELS_BASE_SETTING} is not an http(s) URL, so Pexels was not asked"}
+    req = urllib.request.Request(
+        f"{api_base.rstrip('/')}/search?query=computer&per_page=1",
+        headers={"Authorization": api_key, "User-Agent": "brain-probe"},
+    )
+    try:
+        resp = urllib.request.urlopen(req, timeout=10)  # nosec B310 - scheme checked above
+        photos = json.loads(resp.read()).get("photos") or []
+    except urllib.error.HTTPError as e:
+        hint = (
+            f" - Pexels rejected the key in {PEXELS_KEY_SETTING}"
+            if e.code in (401, 403) else ""
+        )
+        return {"ok": False, "detail": f"Pexels search answered HTTP {e.code}{hint}"}
+    except Exception as e:
+        return {"ok": False, "detail": f"Pexels search failed: {str(e)[:120]}"}
+    if not photos:
+        return {"ok": False, "detail": "Pexels search answered 200 with no photos for a common query"}
+    return {"ok": True, "detail": "Pexels search returned a photo with the stored key"}
+
+
+async def probe_image_search(pool) -> dict:
+    """Probe: the stored Pexels key still gets a photo from a real search.
+
+    Until 2026-12-22 this looked only for a ``PEXELS_API_KEY`` environment
+    variable, which compose gives the worker and not the brain, never read the
+    ``app_settings`` secret the pipeline uses, and returned ok on every
+    branch. It reported "Pexels key not set" while the key was set, and a
+    revoked key would have shown as healthy.
+
+    The key is resolved the way the worker resolves it: the ``app_settings``
+    secret, then the environment variable. Pexels is optional (stock photos
+    behind generated images), so an install with no key passes and says the
+    check was skipped. A key that is set has to work.
+    """
+    api_key = (
+        (await _read_app_setting(pool, PEXELS_KEY_SETTING, "")).strip()
+        or os.getenv(PEXELS_KEY_SETTING.upper(), "").strip()
+    )
+    if not api_key:
+        # The reader returns "" for an empty row and for a failed decrypt
+        # alike. Only the first is "not configured".
+        try:
+            stored = bool(await pool.fetchval(
+                "SELECT COALESCE(value, '') <> '' FROM app_settings WHERE key = $1",
+                PEXELS_KEY_SETTING,
+            ))
+        except Exception as e:
+            return {"ok": False, "detail": f"could not read {PEXELS_KEY_SETTING}: {str(e)[:120]}"}
+        if stored:
+            return {
+                "ok": False,
+                "configured": True,
+                "detail": (
+                    f"{PEXELS_KEY_SETTING} holds a value the brain could not decrypt, "
+                    "so Pexels was not asked"
+                ),
+            }
+        return {
+            "ok": True,
+            "configured": False,
+            "detail": (
+                f"no Pexels key in app_settings ({PEXELS_KEY_SETTING}) or the brain's "
+                "environment, so the search was not tried; Pexels is optional"
+            ),
+        }
+    api_base = (
+        await _read_app_setting(pool, PEXELS_BASE_SETTING, PEXELS_DEFAULT_BASE)
+    ).strip() or PEXELS_DEFAULT_BASE
+    result = await asyncio.to_thread(_check_pexels_search_sync, api_base, api_key)
+    return {**result, "configured": True}
 
 
 def _check_grafana_datasources_sync(grafana_url: str, grafana_user: str, grafana_pass: str) -> dict:
