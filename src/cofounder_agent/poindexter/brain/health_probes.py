@@ -2523,6 +2523,8 @@ async def _call_agent_recovery(pool, service: str, *, timeout: float = 15.0) -> 
 
     if not recovery_url or not recovery_token:
         return False, "recovery agent URL/token not configured in app_settings"
+    # Stored in its container form; `poindexter doctor --fix` runs this on the host.
+    recovery_url = docker_utils.hostside_url(recovery_url)
 
     if httpx is None:
         return False, "httpx not installed in brain image"

@@ -458,3 +458,105 @@ def test_exit_code_brain_stale_is_critical():
 
     rep = _report([_c("db_ping", "stale")], brain_stale=True)
     assert _exit_code(rep) == 2
+
+
+# ---------------------------------------------------------------------------
+# One check's own freshness. A retired probe's last verdict is not a pass.
+# ---------------------------------------------------------------------------
+
+_DAY = 86400.0
+
+
+@pytest.mark.asyncio
+async def test_a_retired_probes_old_ok_is_stale_not_ok(monkeypatch):
+    # 2026-12-22: `scheduled_tasks` sat under OK from a row written on
+    # 2026-08-09, the day that probe was deleted. The brain-level freshness
+    # check looks at the NEWEST row, so one live probe kept it quiet.
+    monkeypatch.setattr(doctor, "_load_remediation_keys", lambda: frozenset())
+    pool = _FakePool(
+        probe_rows=[
+            _probe_row("db_ping", {"ok": True, "detail": "responsive"}),
+            _probe_row(
+                "scheduled_tasks",
+                {"ok": True, "detail": "recovery agent URL/token unset"},
+                age_seconds=135 * _DAY,
+            ),
+        ],
+        newest_signal=_fresh_signal(),
+    )
+    report = await run_doctor(pool)
+    by_name = {c.name: c for c in report.checks}
+    assert report.brain_stale is False
+    assert by_name["db_ping"].status == "ok"
+    stale = by_name["scheduled_tasks"]
+    assert stale.status == "stale"
+    assert "no result for 135 days" in stale.detail
+    assert "last said ok: recovery agent URL/token unset" in stale.detail
+
+
+@pytest.mark.asyncio
+async def test_an_old_failure_is_stale_and_does_not_suppress_todays_results(monkeypatch):
+    # A months-old db_ping failure must not be read as a live root.
+    monkeypatch.setattr(doctor, "_load_remediation_keys", lambda: frozenset())
+    pool = _FakePool(
+        probe_rows=[
+            _probe_row("db_ping", {"ok": False, "detail": "timeout"}, age_seconds=90 * _DAY),
+            _probe_row("cost_freshness", {"ok": False, "severity": "warning", "detail": "old"}),
+        ],
+        newest_signal=_fresh_signal(),
+    )
+    report = await run_doctor(pool)
+    by_name = {c.name: c for c in report.checks}
+    assert by_name["db_ping"].status == "stale"
+    assert by_name["cost_freshness"].status == "warn"   # not "suppressed"
+    assert by_name["cost_freshness"].root is None
+
+
+@pytest.mark.asyncio
+async def test_a_slow_probes_recent_result_is_not_stale(monkeypatch):
+    # The slowest probes run every 6 hours; a 7-hour-old result is current.
+    monkeypatch.setattr(doctor, "_load_remediation_keys", lambda: frozenset())
+    pool = _FakePool(
+        probe_rows=[_probe_row("publish_rate", {"ok": True, "detail": "1 post"}, age_seconds=7 * 3600)],
+        newest_signal=_fresh_signal(),
+    )
+    report = await run_doctor(pool)
+    assert report.checks[0].status == "ok"
+
+
+@pytest.mark.asyncio
+async def test_the_check_age_limit_is_a_setting(monkeypatch):
+    monkeypatch.setattr(doctor, "_load_remediation_keys", lambda: frozenset())
+    pool = _FakePool(
+        probe_rows=[_probe_row("publish_rate", {"ok": True, "detail": "1 post"}, age_seconds=7 * 3600)],
+        newest_signal=_fresh_signal(),
+        settings={"doctor_check_max_age_hours": "6"},
+    )
+    report = await run_doctor(pool)
+    assert report.checks[0].status == "stale"
+    assert "no result for 7 hours" in report.checks[0].detail
+
+
+def test_default_age_limit_is_longer_than_the_slowest_probe_schedule():
+    # Derived from the brain's own schedule table: if a probe is ever given a
+    # schedule longer than the limit, every one of its results would read stale.
+    from poindexter.brain.health_probes import PROBE_SCHEDULES
+
+    slowest = max(PROBE_SCHEDULES.values())
+    assert doctor._DEFAULT_CHECK_MAX_AGE_HOURS * 3600 >= 2 * slowest
+
+
+# ---------------------------------------------------------------------------
+# The seam to the brain's self-heals, unmocked.
+# ---------------------------------------------------------------------------
+
+
+def test_remediation_keys_come_from_the_real_brain_map():
+    # Every other test here replaces _load_remediation_keys, which is how a
+    # flat `from health_probes import REMEDIATIONS` survived the package move
+    # for three months and returned an empty set: no check was ever fixable.
+    from poindexter.brain.health_probes import REMEDIATIONS
+
+    keys = doctor._load_remediation_keys()
+    assert keys == frozenset(REMEDIATIONS)
+    assert keys, "the brain has self-heals; an empty set means the import failed"

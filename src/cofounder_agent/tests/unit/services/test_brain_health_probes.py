@@ -2093,6 +2093,34 @@ class TestCallAgentRecovery:
         call_kwargs = mock_client.post.call_args
         assert call_kwargs.kwargs.get("json", {}).get("service") == "ollama"
 
+    @pytest.mark.parametrize(
+        "in_docker,expected",
+        [
+            (True, "http://host.docker.internal:9841/recover"),
+            # `poindexter doctor --fix` runs this on the host, where the
+            # container's name for the host does not resolve.
+            (False, "http://127.0.0.1:9841/recover"),
+        ],
+    )
+    async def test_agent_address_follows_where_the_code_runs(self, in_docker, expected):
+        pool = _make_pool()
+        _configured = AsyncMock(side_effect=["http://host.docker.internal:9841/recover", "tok"])
+        mock_response = MagicMock()
+        mock_response.status_code = 200
+        mock_client = AsyncMock()
+        mock_client.post = AsyncMock(return_value=mock_response)
+        fake_httpx = MagicMock()
+        fake_httpx.AsyncClient.return_value.__aenter__ = AsyncMock(return_value=mock_client)
+        fake_httpx.AsyncClient.return_value.__aexit__ = AsyncMock(return_value=False)
+
+        with patch.object(hp, "_read_app_setting", new=_configured), \
+             patch.object(hp, "httpx", fake_httpx), \
+             patch.object(docker_utils, "IN_DOCKER", in_docker):
+            ok, _ = await hp._call_agent_recovery(pool, "ollama")
+
+        assert ok is True
+        assert mock_client.post.call_args.args[0] == expected
+
     async def test_agent_500_returns_false(self):
         pool = _make_pool()
         _configured = AsyncMock(side_effect=["http://host.docker.internal:9841/recover", "tok"])

@@ -63,6 +63,21 @@ def localize_url(url: str) -> str:
     )
 
 
+def hostside_url(url: str) -> str:
+    """The inverse of :func:`localize_url`, for brain code run on the host.
+
+    Some ``app_settings`` URLs are stored in their container form because the
+    brain container is their everyday reader (the recovery agent's is
+    ``http://host.docker.internal:9841/recover``). That name does not resolve
+    on the host, where ``poindexter doctor --fix`` runs the same self-heal.
+
+    No-op inside Docker.
+    """
+    if not url or IN_DOCKER:
+        return url
+    return url.replace("://host.docker.internal:", "://127.0.0.1:")
+
+
 async def resolve_url(
     pool_or_conn,
     *app_setting_keys: str,

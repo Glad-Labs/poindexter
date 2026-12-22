@@ -163,6 +163,12 @@ _DEFAULT_WEIGHTS: dict[str, float] = {
 _DEFAULT_CYCLE_SECONDS = 300
 _DEFAULT_STALE_MULTIPLIER = 2.0
 
+# One check's own freshness. The slowest probe runs every 6 hours, so a result
+# older than a day was not written by anything still running. The brain-level
+# check above cannot see this: it looks at the NEWEST row, and one live probe
+# keeps it fresh while a retired probe's last verdict sits there for months.
+_DEFAULT_CHECK_MAX_AGE_HOURS = 24.0
+
 # Correlation: this many INDEPENDENT (non-suppressed) degraded subsystems at
 # once flips the systemic flag ("not a local blip").
 _DEFAULT_SYSTEMIC_THRESHOLD = 3
@@ -306,10 +312,10 @@ def _load_remediation_keys() -> frozenset[str]:
     helpers; this is only used to flag which checks *could* be fixed.
     """
     try:
-        from health_probes import REMEDIATIONS  # type: ignore[import-not-found]
+        from poindexter.brain.health_probes import REMEDIATIONS
 
         return frozenset(REMEDIATIONS.keys())
-    except Exception:  # noqa: BLE001 — brain not on path is fine
+    except ImportError:
         # silent-ok: this module has no logger and imports nothing beyond
         # stdlib/dataclasses by design — `poindexter doctor` is itself a
         # diagnostic tool that must keep working in stripped/minimal
@@ -347,6 +353,33 @@ def apply_root_cause(checks: list[CheckResult]) -> list[CheckResult]:
                 check.status = "suppressed"
                 check.root = dep
                 break
+    return checks
+
+
+def _format_age(seconds: float) -> str:
+    hours = seconds / 3600
+    return f"{hours / 24:.0f} days" if hours >= 48 else f"{hours:.0f} hours"
+
+
+def mark_stale_checks(
+    checks: list[CheckResult], *, max_age_seconds: float,
+) -> list[CheckResult]:
+    """Mark each check whose own result is older than ``max_age_seconds`` stale.
+
+    A probe that was retired, or that stopped running, leaves its last verdict
+    in ``brain_knowledge`` for good. On 2026-12-22 the report listed
+    ``scheduled_tasks`` under OK from a row written 2026-08-09, the day that
+    probe was deleted. An old "ok" is not a pass, and an old "fail" is not a
+    failure: the check says how old the result is and what it last said.
+    """
+    for check in checks:
+        if check.age_seconds > max_age_seconds:
+            last = f"{check.status}: {check.detail}" if check.detail else check.status
+            check.status = "stale"
+            check.detail = (
+                f"no result for {_format_age(check.age_seconds)}; the probe was "
+                f"retired or has stopped running (last said {last})"
+            )
     return checks
 
 
@@ -419,6 +452,7 @@ async def _load_tunables(pool: Any) -> dict[str, Any]:
         "doctor_systemic_threshold",
         "doctor_cycle_seconds",
         "doctor_stale_multiplier",
+        "doctor_check_max_age_hours",
     ]
     rows = await pool.fetch(
         "SELECT key, value FROM app_settings WHERE key = ANY($1::text[])",
@@ -453,6 +487,9 @@ async def _load_tunables(pool: Any) -> dict[str, Any]:
         ),
         "cycle_seconds": _i("doctor_cycle_seconds", _DEFAULT_CYCLE_SECONDS),
         "stale_multiplier": _f("doctor_stale_multiplier", _DEFAULT_STALE_MULTIPLIER),
+        "check_max_age_hours": _f(
+            "doctor_check_max_age_hours", _DEFAULT_CHECK_MAX_AGE_HOURS
+        ),
     }
 
 
@@ -503,6 +540,11 @@ async def run_doctor(pool: Any) -> DoctorReport:
             ),
         )
     else:
+        # Before root-cause grouping: a months-old failure must not be read as
+        # a live root that suppresses today's results.
+        mark_stale_checks(
+            checks, max_age_seconds=tunables["check_max_age_hours"] * 3600,
+        )
         apply_root_cause(checks)
 
     computed = score(checks, weights=tunables["weights"])
@@ -544,6 +586,7 @@ __all__ = [
     "load_check_results",
     "apply_root_cause",
     "mark_all_stale",
+    "mark_stale_checks",
     "score",
     "correlate",
     "run_doctor",
