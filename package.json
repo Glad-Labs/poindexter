@@ -92,6 +92,7 @@
     "minimatch": ">=9.0.7",
     "test-exclude": "^7.0.1",
     "shell-quote": "^1.11.0",
+    "parse5": "^8.1.1",
     "markdownlint-cli": {
       "js-yaml": "^5.4.1",
       "markdown-it": "^14.3.1",
