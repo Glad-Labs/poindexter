@@ -113,6 +113,15 @@ project pages on its first event. A malformed map falls back to the global
 threshold, so an override can only move a project's threshold, never silence
 it.
 
+Because the first event pages, an error that is not the site's is expensive.
+Some browsers inject their own scripts into every page, and those scripts
+throw: on 2026-12-22 Brave for iOS reported `Can't find variable: __firefox__`
+twice from its reader-mode script, with no frame from the site's bundle. The
+browser SDK drops these with `ignoreErrors: BROWSER_INJECTED_ERRORS`
+(`web/public-site/lib/sentry-options.ts`). Add a pattern there only for an
+error that was reported and traced to the browser, with the evidence beside
+it; the server and edge runtimes never get the list.
+
 ## Failure modes
 
 | Symptom                          | Where it shows         | Usual cause                                               |

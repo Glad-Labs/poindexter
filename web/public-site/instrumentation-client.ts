@@ -7,6 +7,7 @@
 import * as Sentry from '@sentry/nextjs';
 
 import {
+  BROWSER_INJECTED_ERRORS,
   baseSentryOptions,
   sentryRelayEnabled,
   withoutSessionTracking,
@@ -22,5 +23,6 @@ if (sentryRelayEnabled(relay)) {
   Sentry.init({
     ...baseSentryOptions(relay),
     integrations: withoutSessionTracking,
+    ignoreErrors: BROWSER_INJECTED_ERRORS,
   });
 }

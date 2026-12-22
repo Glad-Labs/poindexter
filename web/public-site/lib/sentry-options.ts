@@ -40,6 +40,23 @@ export function baseSentryOptions({ dsn, tunnel }: SentryRelayEnv) {
 }
 
 /**
+ * Errors thrown by scripts the reader's browser injects into the page, not by
+ * the site. Passed as the browser SDK's `ignoreErrors`, which drops an event
+ * whose message matches.
+ *
+ * Add a pattern only for an error that was actually reported and traced to
+ * the browser, with the evidence beside it. The public-site project pages on
+ * its first event, so each of these cost a page for nothing.
+ *
+ * - `__firefox__`: Firefox for iOS, and Brave for iOS which is built on it,
+ *   inject reader-mode scripts that reference `window.__firefox__`. Reported
+ *   2026-12-22 from Brave on an iPhone as "Can't find variable: __firefox__"
+ *   and "undefined is not an object (evaluating 'window.__firefox__.reader')",
+ *   both in the page's "global code" with no frame from the site's bundle.
+ */
+export const BROWSER_INJECTED_ERRORS: RegExp[] = [/__firefox__/];
+
+/**
  * Drop the browser SDK's BrowserSession integration, which sends a session
  * envelope on every page view. Used as the `integrations` callback.
  */
