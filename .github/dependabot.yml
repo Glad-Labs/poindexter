@@ -426,6 +426,18 @@ updates:
       # describe, after a local `docker compose build`.
       - dependency-name: 'pytorch/pytorch'
         versions: ['>= 2.10']
+      # alpine 3.25 dropped `postgresql16-client`, so scripts/Dockerfile.backup
+      # no longer builds on it (#4739, green in CI because nothing built that
+      # image until docker-build.yml gained it the same day). Do not answer
+      # that with `postgresql17-client`: every Postgres server in the stack is
+      # 16, restores run the server's own pg_restore, and pg_restore 16 refuses
+      # a pg_dump 17 archive ("unsupported version (1.16) in file header",
+      # measured 2026-12-21). The backups would keep running and stop being
+      # restorable. Lift this in the change that moves the servers to a newer
+      # Postgres, together with the client package;
+      # test_backup_pg_client_matches_server.py holds the two together.
+      - dependency-name: 'alpine'
+        versions: ['>= 3.25']
     labels:
       - 'dependencies'
       - 'docker'

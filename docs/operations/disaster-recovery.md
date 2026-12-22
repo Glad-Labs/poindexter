@@ -83,6 +83,24 @@ pg_restore --list ~/.poindexter/backups/poindexter-db-<TIMESTAMP>.dump | head -2
 # If pg_restore errors, the backup is corrupt — try the next-oldest one.
 ```
 
+One error does not mean a corrupt dump: `unsupported version (1.16) in file
+header`. That is a `pg_restore` older than the `pg_dump` that wrote the file.
+List it with the server's own copy, which is also the one Step 5 restores with:
+
+```bash
+docker exec -i poindexter-postgres-local pg_restore --list \
+  < ~/.poindexter/backups/poindexter-db-<TIMESTAMP>.dump | head -20
+```
+
+If the server's copy refuses it too, the backup image's client has moved ahead
+of the server. The image (`scripts/Dockerfile.backup`) installs
+`postgresqlNN-client`, and `NN` has to equal the Postgres major of every server
+it dumps: a newer `pg_dump` still takes a dump every hour and reports healthy,
+and writes archives the server cannot read back.
+`tests/unit/scripts/test_backup_pg_client_matches_server.py` fails on a
+mismatch. Read such a dump with a `pg_restore` of the newer major (for
+example `docker run --rm -i postgres:17-alpine pg_restore --list < file`).
+
 ### Step 4 — Drop and recreate the DB
 
 ```bash
