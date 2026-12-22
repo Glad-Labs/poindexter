@@ -80,7 +80,7 @@ jobs:
 
             - name: "\U0001F4E6 Run Release Please"
               id: release
-              uses: googleapis/release-please-action@551209b7dd10cb61b2fbcdce28aa097d1e689759 # v5.0.3
+              uses: googleapis/release-please-action@27f1e904f8f8f51ba798e71484ab92895a74d0dc # v5.0.4
               with:
                   # App-minted token (NOT GITHUB_TOKEN) — required so the
                   # opened PR triggers downstream workflows (especially
