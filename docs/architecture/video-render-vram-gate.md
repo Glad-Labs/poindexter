@@ -152,6 +152,26 @@ The per-clip pre-hero unload above turned out to need the render order #907 orig
 
 This closes the ~7 GB image-gen slice of the deficit. The remaining ~8.6 GB stuck in WSL2's `vmwp`/`vmmemWSL` (stale Docker GPU retention that outlives any container restart) needs a host-side `wsl --shutdown` + Docker Desktop restart — that's the idle-only WSL reset below.
 
+### The still phase reclaims through the ladder too (2026-12-22)
+
+`_clear_wan_for_stills` clears the card before a render's stills. It named two
+sidecars itself, wan and ComfyUI, which is the per-caller lever list the ladder
+exists to replace, and it missed the same one the ladder once did. A news Short
+generates its music bed immediately before the render, and Stable Audio keeps
+about 11 GB on the card after it finishes. image-gen needs about 18 GB of the
+32 GB card, so its load failed with `CUDA out of memory` and every
+image-gen-family shot shipped as a substitute: 4 of the 4 news Shorts rendered
+on 2026-12-20 and 12-21, and 10 of 29 in October. Per-process VRAM from
+Prometheus at one failure: stable-audio 10,968 MiB, image-gen 17,904 MiB,
+117 MiB free.
+
+It now calls `reclaim_render_vram(include_ollama=False, exclude=("image-gen",),
+soft=("comfyui",))`. image-gen is excluded because the stills are about to use
+it, ComfyUI stays a soft `/free`, and Ollama is left to the eviction the render
+already runs before this point. `test_stills_reclaim_ladder.py` derives the
+rung set from the scheduler, so a rung added to the ladder is covered here the
+day it lands.
+
 ### The reclaim is not free — two guards (2026-07-28)
 
 A hard unload costs image-gen a cold start plus a lazy model reload, and **any `/generate` landing in that window fails**. On the article path a failed render used to silently become a stock photo, so an over-eager reclaim degrades blog images to buy VRAM for a video render that may never happen. Two guards keep that trade honest:

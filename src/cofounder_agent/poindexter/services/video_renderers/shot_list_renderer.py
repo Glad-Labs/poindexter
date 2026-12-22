@@ -1384,6 +1384,12 @@ async def _clip_has_motion(
         return True
 
 
+# The pre-still reclaim keeps the sidecar the stills are about to use, and
+# asks ComfyUI to drop its models without ever queueing it for a restart.
+_STILLS_RECLAIM_EXCLUDE: tuple[str, ...] = ("image-gen",)
+_STILLS_RECLAIM_SOFT: tuple[str, ...] = ("comfyui",)
+
+
 async def _clear_wan_for_stills(shots: list[Shot], site_config: Any) -> None:
     """Hard-unload wan before the still phase when this render has image-gen
     work (the between-lanes half of poindexter#966).
@@ -1398,6 +1404,23 @@ async def _clear_wan_for_stills(shots: list[Shot], site_config: Any) -> None:
     nothing — the wan-server declines the exit (``nothing_to_reclaim``,
     stack#2984) below its reserved floor, so the common wan-cold case costs
     one HTTP round-trip.
+
+    Since 2026-12-22 this runs the scheduler's shared reclaim ladder rather
+    than naming wan and ComfyUI itself. The two-name list missed Stable Audio:
+    a news Short generates its music bed immediately before this render, and
+    that server keeps ~11 GB on the card after it finishes. image-gen needs
+    ~18 GB of a 32 GB card, so its load died with ``CUDA out of memory`` and
+    every image-gen-family shot substituted, on 4 of the 4 news Shorts rendered
+    12-20 and 12-21 (10 of 29 in October). Per-process VRAM at one failure:
+    stable-audio 10,968 MiB, image-gen 17,904 MiB, 117 MiB free. The ladder's
+    own docstring warns that a per-caller lever list is how stable-audio went
+    unreachable once before (poindexter#999).
+
+    ``image-gen`` is excluded because the stills are about to use it; ComfyUI
+    stays soft (``/free``, never a restart) as before; Ollama is left to the
+    eviction the render already runs before this point. Each rung declines
+    while its sidecar is busy and costs one HTTP round-trip when it holds
+    nothing.
 
     Skipped entirely when the list has no image-gen-family work (an
     all-pexels/holdover list doesn't need image-gen at all), and gated by the
@@ -1423,17 +1446,16 @@ async def _clear_wan_for_stills(shots: list[Shot], site_config: Any) -> None:
     try:
         from poindexter.services.gpu_scheduler import gpu
 
-        await gpu._unload_wan(hard=True)
-        # ComfyUI holds its loaded models the same way between renders; its
-        # /free is decline-gated (no-ops while a render is queued and costs
-        # one HTTP round-trip when already empty), so calling both
-        # unconditionally is cheaper than threading provider selection here.
-        await gpu._unload_comfyui()
+        await gpu.reclaim_render_vram(
+            include_ollama=False,
+            exclude=_STILLS_RECLAIM_EXCLUDE,
+            soft=_STILLS_RECLAIM_SOFT,
+        )
     except Exception as exc:  # noqa: BLE001  # silent-ok: reclaim is an
         # optimisation, not a precondition — a failure here reverts to the
         # pre-fix odds, never blocks the render.
         logger.warning(
-            "[SHOT_LIST] wan pre-still unload failed (%s) — rendering anyway",
+            "[SHOT_LIST] pre-still VRAM reclaim failed (%s) — rendering anyway",
             describe_exception(exc),
         )
 

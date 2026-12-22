@@ -2016,7 +2016,10 @@ class TestRenderPassHeroOrdering:
         wan_unload.assert_awaited_once_with(hard=True)
         # The comfyui rung clears alongside wan (2026-08-15) — it holds its
         # loaded experts the same way and its /free declines when busy/absent.
-        comfyui_unload.assert_awaited_once_with()
+        # Since 2026-12-22 both go through the shared ladder, which spells the
+        # soft rung ``hard=False``; the full rung set is pinned in
+        # test_stills_reclaim_ladder.py.
+        comfyui_unload.assert_awaited_once_with(hard=False)
 
     @pytest.mark.asyncio
     async def test_render_pass_skips_wan_clear_without_image_gen_work(self, tmp_path):
