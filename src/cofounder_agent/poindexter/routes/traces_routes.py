@@ -12,7 +12,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from middleware.api_token_auth import verify_api_token
 from poindexter.services.logger_config import get_logger
 from poindexter.services.traces_read import LangfuseNotConfigured, read_traces
-from poindexter.utils.route_utils import get_site_config_dependency
+from poindexter.utils.route_utils import get_site_config_dependency, upstream_unreachable
 
 logger = get_logger(__name__)
 
@@ -66,3 +66,5 @@ async def list_traces(
             )
     except LangfuseNotConfigured as e:
         raise HTTPException(status_code=503, detail=str(e)) from e
+    except httpx.TransportError as e:
+        raise upstream_unreachable("Langfuse", e) from e

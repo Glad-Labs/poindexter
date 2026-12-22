@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -59,3 +60,25 @@ def test_clamps_limit_via_query_validation():
     app = _build_app()
     res = TestClient(app).get("/api/logs?limit=99999")
     assert res.status_code == 422  # Query(le=1000) rejects out-of-range
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("exc", "status"),
+    [
+        (httpx.ConnectTimeout("http://user:hunter2@loki:3100 timed out"), 504),
+        (httpx.ReadTimeout(""), 504),
+        (httpx.ConnectError("connection refused"), 502),
+    ],
+    ids=["connect-timeout", "read-timeout", "refused"],
+)
+def test_an_unreachable_loki_is_a_gateway_error_that_names_loki(exc, status):
+    # Production 2026-12-21: Loki did not answer and this route let the
+    # ConnectTimeout escape, which reached the console as a 400.
+    app = _build_app()
+    with patch("poindexter.routes.logs_routes.read_logs", new=AsyncMock(side_effect=exc)):
+        res = TestClient(app).get("/api/logs")
+    assert res.status_code == status
+    assert "Loki" in res.json()["detail"]
+    assert type(exc).__name__ in res.json()["detail"]
+    assert "hunter2" not in res.text

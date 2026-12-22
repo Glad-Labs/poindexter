@@ -21,7 +21,7 @@ Found in: content_routes, task_routes, subtask_routes, bulk_task_routes, setting
 
 from typing import Any
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, HTTPException, Request
 
 from poindexter.services.logger_config import get_logger
 from poindexter.services.site_config import SiteConfig
@@ -108,6 +108,23 @@ class ServiceContainer:
 
 # Single global instance
 _services = ServiceContainer()
+
+
+def upstream_unreachable(upstream: str, exc: Exception) -> HTTPException:
+    """The ``HTTPException`` for a proxy route whose upstream did not answer.
+
+    504 when the upstream timed out, 502 for any other transport failure
+    (refused, reset, DNS). The detail names the upstream and the exception
+    type and nothing else: an exception's message can carry a URL with
+    credentials in it.
+    """
+    import httpx
+
+    code = 504 if isinstance(exc, httpx.TimeoutException) else 502
+    return HTTPException(
+        status_code=code,
+        detail=f"{upstream} did not answer the worker ({type(exc).__name__})",
+    )
 
 
 def get_services() -> ServiceContainer:

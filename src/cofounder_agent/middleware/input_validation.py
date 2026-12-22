@@ -10,6 +10,7 @@ from collections.abc import Callable
 
 from fastapi import HTTPException, Request, status
 from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.requests import ClientDisconnect
 from starlette.responses import JSONResponse, Response
 
 from poindexter.services.logger_config import get_logger
@@ -72,16 +73,24 @@ class InputValidationMiddleware(BaseHTTPMiddleware):
         # dispatches a non-skip handler.
         path = request.scope["path"]
 
+        # Skip validation for WebSocket connections (upgrade requests).
+        # WebSocket handshakes use the HTTP Upgrade mechanism.
+        if request.headers.get("upgrade", "").lower() == "websocket":
+            return await call_next(request)
+
+        # Skip validation for certain paths
+        if path in self.SKIP_VALIDATION_PATHS:
+            return await call_next(request)
+
+        # Only the validation steps sit inside the ``try``. The route runs
+        # after it, outside. Until 2026-12-22 ``call_next`` was inside too, so
+        # this middleware answered for every exception a route raised: an
+        # upstream ``ConnectTimeout`` in ``/api/logs`` came back as
+        # ``400 Invalid request: ConnectTimeout`` under the log line "Request
+        # validation middleware error", and a route's own ``ValueError`` had
+        # its message sent to the caller as the 400's ``detail``. A server
+        # fault must reach ``utils/exception_handlers.py`` and be a 500.
         try:
-            # Skip validation for WebSocket connections (upgrade requests)
-            # WebSocket handshakes use the HTTP Upgrade mechanism
-            if request.headers.get("upgrade", "").lower() == "websocket":
-                return await call_next(request)
-
-            # Skip validation for certain paths
-            if path in self.SKIP_VALIDATION_PATHS:
-                return await call_next(request)
-
             # Validate request headers
             self._validate_headers(request)
 
@@ -92,14 +101,14 @@ class InputValidationMiddleware(BaseHTTPMiddleware):
             # Validate URL path and query parameters
             self._validate_url(request)
 
-            # Process request
-            response = await call_next(request)
-
-            return response
-
         except HTTPException:
             # Re-raise HTTP exceptions
             raise
+        except ClientDisconnect:
+            # The caller hung up while the body was being read. Nobody is
+            # left to answer and nothing is wrong on this side.
+            logger.info(f"Client disconnected before the request body arrived: {path}")
+            return Response(status_code=status.HTTP_400_BAD_REQUEST)
         except ValueError as e:
             # Return 400 for validation errors
             logger.warning(f"Request validation error: {e!s}", exc_info=True)
@@ -108,9 +117,9 @@ class InputValidationMiddleware(BaseHTTPMiddleware):
                 content={"detail": str(e)},
             )
         except Exception as e:
-            # Log unexpected errors — pure logging, not a security boundary,
-            # so request.url.path is fine here (it is, however, attacker-controlled
-            # content, so do not interpret the value for any control-flow purpose).
+            # A validation step itself failed in a way it does not expect.
+            # ``path`` is attacker-controlled content: logged, never
+            # interpreted.
             logger.error(
                 f"Request validation middleware error for {path}: {type(e).__name__}: {e!s}",
                 exc_info=True,
@@ -119,6 +128,8 @@ class InputValidationMiddleware(BaseHTTPMiddleware):
                 status_code=status.HTTP_400_BAD_REQUEST,
                 content={"detail": f"Invalid request: {type(e).__name__}"},
             )
+
+        return await call_next(request)
 
     def _validate_headers(self, request: Request) -> None:
         """Validate request headers"""
