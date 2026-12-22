@@ -177,7 +177,15 @@ test('gpu() survives a single-GPU host and an empty Prometheus', async () => {
   assert.equal(one.gpus.length, 1, 'one card in, one card out');
   assert.equal(one.util, 42);
 
-  // Prometheus returns nothing at all → mock fallback, no throw, no cards.
+  // A metric family Prometheus did not return is null on that card, never
+  // the demo seed's reading.
+  assert.equal(one.temp, null);
+  assert.equal(one.power, null);
+
+  // Prometheus returns nothing at all → no throw, no cards, and every
+  // reading NULL. This used to assert `typeof none.util === 'number'`: the
+  // live adapter fell back to the mock seed field by field, so an exporter
+  // outage drew the demo's "71% · 67° · 412 W" as the card's state.
   const { api: api2 } = loadApiWithRecorder(
     () => ({ payload: { data: { result: [] } } }),
     {},
@@ -185,6 +193,21 @@ test('gpu() survives a single-GPU host and an empty Prometheus', async () => {
   );
   const none = await api2.gpu();
   assert.equal(none.gpus.length, 0);
-  assert.equal(typeof none.util, 'number', 'falls back to a number');
+  for (const k of [
+    'util',
+    'temp',
+    'power',
+    'powerMax',
+    'vramUsed',
+    'vramTotal',
+    'fan',
+    'clock',
+    'clockMax',
+  ]) {
+    assert.equal(none[k], null, `${k} is null when nothing was read`);
+  }
   assert.ok(Array.isArray(none.procs));
+  // No history is invented either: app.jsx appends one real sample per poll.
+  assert.equal(none.utilHist, undefined);
+  assert.equal(none.tempHist, undefined);
 });

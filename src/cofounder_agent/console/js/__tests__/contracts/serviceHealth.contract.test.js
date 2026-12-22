@@ -51,6 +51,19 @@ test('serviceHealth issues the 4 cAdvisor queries + /api/health, no throw on emp
   );
   // Merge over mock().services must not throw; host rows render neutral.
   assert.ok(Array.isArray(out), 'serviceHealth returns an array of rows');
+  // The roster rows double as the mock dataset. With every source empty, no
+  // row may carry the seed's readings: a host row (cAdvisor cannot see it)
+  // used to keep the seed's cpu / mem / uptime / metric in live mode.
+  assert.ok(out.length > 10, 'roster rows are present');
+  for (const row of out) {
+    assert.equal(row.cpu, null, `${row.name}: cpu not measured`);
+    assert.equal(row.mem, null, `${row.name}: mem not measured`);
+    assert.equal(row.uptime, '—', `${row.name}: uptime not measured`);
+    assert.notEqual(row.status, 'ok', `${row.name}: nothing vouches for it`);
+  }
+  const ollama = out.find((r) => r.name === 'ollama');
+  assert.ok(ollama && ollama.host, 'the host-process row is still listed');
+  assert.equal(ollama.metric, 'host · not scraped');
 });
 
 test('gpu issues the 8 nvidia_gpu_* scalar queries, no throw on empty', async () => {
@@ -72,9 +85,9 @@ test('gpu issues the 8 nvidia_gpu_* scalar queries, no throw on empty', async ()
     'nvidia_gpu_clock_graphics_mhz',
   ].forEach((metric) => assert.ok(q.includes(metric), `gpu queries ${metric}`));
   assert.equal(
-    typeof out.util,
-    'number',
-    'gpu util falls back to a number on empty'
+    out.util,
+    null,
+    'gpu util is null on empty (never the mock seed reading)'
   );
   assert.ok(
     Array.isArray(out.procs),

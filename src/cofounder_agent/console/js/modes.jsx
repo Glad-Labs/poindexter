@@ -29,7 +29,10 @@ const FEED_ACTOR = {
   social: 'social poster',
 };
 
-function FeedMode({ inbox, feed, filter, setFilter, onOpen, A }) {
+function FeedMode({ inbox, feed, filter, setFilter, onOpen, A, loads }) {
+  // Same rule as the Action Inbox: an inbox read that has never loaded is
+  // named, so an empty "needs action" list is not taken for a clear one.
+  const missing = (loads || []).filter(([, r]) => window.PXR.unloaded(r));
   const chips = [
     ['all', 'All'],
     ['action', 'Needs action'],
@@ -62,6 +65,17 @@ function FeedMode({ inbox, feed, filter, setFilter, onOpen, A }) {
         </div>
       </div>
 
+      {showAction && missing.length > 0 && (
+        <NoData
+          compact
+          res={missing[0][1]}
+          label={
+            'Needs-action items not loaded: ' +
+            missing.map(([l]) => l).join(', ') +
+            '.'
+          }
+        />
+      )}
       {showAction &&
         inbox.map((it) => (
           <article key={it.id} className={`fcard fcard--act fcard--${it.kind}`}>
@@ -236,7 +250,7 @@ function FeedMode({ inbox, feed, filter, setFilter, onOpen, A }) {
           </article>
         ))}
 
-      {showAction && inbox.length === 0 && (
+      {showAction && inbox.length === 0 && missing.length === 0 && (
         <div
           className="empty"
           style={{
@@ -312,6 +326,7 @@ const {
 
 function SystemMap({
   services,
+  servicesFresh,
   gpu,
   gpuQueue,
   gpuQueueAvailable,
@@ -468,6 +483,15 @@ function SystemMap({
         );
       })}
 
+      {window.PXR.unloaded(servicesFresh) && (
+        <div
+          className="map-hint"
+          style={{ top: 12, bottom: 'auto', color: 'var(--gl-amber)' }}
+        >
+          {window.PXR.noDataText(servicesFresh).title} · SERVICE NODES HIDDEN
+          UNTIL SERVICE HEALTH LOADS
+        </div>
+      )}
       <div className="map-hint">
         CLICK A NODE TO INSPECT · ANIMATED EDGES = LIVE DATA FLOW
       </div>
@@ -504,11 +528,27 @@ function WallDisplay({
   clock,
   sysState,
   revenue,
+  loads,
 }) {
+  // `kpis` is the same array the console strip renders: the seed in mock, the
+  // live projection in live, where a value is a number or '—' (unread). This
+  // view used to be handed the raw seed in both modes and printed its
+  // published count, quality and spend "of $50 budget" on the wall.
+  const live = window.PX.api.isLive();
   const get = (id) => kpis.find((k) => k.id === id) || {};
+  const num = (v) => typeof v === 'number' && Number.isFinite(v);
+  const L = loads || {};
+  const un = (r) => window.PXR.unloaded(r);
+  const inboxMissing = (L.inbox || []).filter(([, r]) => un(r));
+  const inboxUnknown =
+    inboxMissing.length > 0 && inboxMissing.length === (L.inbox || []).length;
+  const tasksUnknown = un(L.tasks);
+  const servicesUnknown = un(L.services);
   const inFlight = pipeline.tasks.filter((t) => t.status === 'run').length;
   const down = services.filter((s) => s.status === 'err');
   const top = inbox[0];
+  const spend = get('spend');
+  const failed = get('failed').value;
   // Live: today. Mock: the simulated PX.now epoch, so the zero-backend
   // demo stays coherent with its feed timestamps instead of mixing a real
   // date into mock data. Recomputed on every App render (≤30s via the
@@ -519,37 +559,48 @@ function WallDisplay({
 
   const cells = [
     {
+      // No console revenue read in live (revenue is null) → '—', not "$0".
       label: 'Revenue MTD',
-      val: '$' + (revenue ? revenue.month.toLocaleString() : '0'),
-      foot: 'this month',
-      tone: 'mint',
+      val: revenue ? '$' + revenue.month.toLocaleString() : '—',
+      foot: revenue ? 'this month' : 'no console read · see Grafana',
+      tone: revenue ? 'mint' : '',
     },
     {
       label: 'Published 30d',
-      val: get('published').value,
-      foot: '+6 vs prev',
+      val: dash(get('published').value),
+      // The mock's "+6 vs prev" is a seed figure; live uses the KPI's own.
+      foot: live ? get('published').deltaLabel || '' : '+6 vs prev',
       tone: '',
     },
     {
-      label: 'Avg Quality 7d',
-      val: get('quality').value,
+      label: live ? 'Avg Quality 30d' : 'Avg Quality 7d',
+      val: dash(get('quality').value),
       foot: 'target ≥ 80',
-      tone: 'mint',
+      tone: num(get('quality').value) ? 'mint' : '',
     },
     {
       label: 'GPU Util',
-      val: gpu.util,
-      unit: '%',
-      foot: `${gpu.temp}°C · ${gpu.power}W`,
+      val: dash(gpu.util),
+      unit: gpu.util == null ? '' : '%',
+      foot:
+        gpu.util == null && gpu.temp == null
+          ? 'no reading'
+          : `${dash(gpu.temp)}°C · ${dash(gpu.power)}W`,
       tone: gpu.util > 90 ? 'amber' : '',
     },
     {
       label: 'Spend MTD',
-      val: '$' + get('spend').value.toFixed(2),
-      foot: 'of $50 budget',
+      val: num(spend.value) ? '$' + spend.value.toFixed(2) : '—',
+      // Live: the budget read's own cap ("$N budget"), never a typed-in $50.
+      foot: live ? spend.deltaLabel || '' : 'of $50 budget',
       tone: '',
     },
-    { label: 'In Flight', val: inFlight, foot: 'pipeline tasks', tone: '' },
+    {
+      label: 'In Flight',
+      val: tasksUnknown ? '—' : inFlight,
+      foot: 'pipeline tasks',
+      tone: '',
+    },
     {
       // queueDepth (brain_queue) has no HTTP route — null in live → honest '—'.
       label: 'Embed Queue',
@@ -560,15 +611,25 @@ function WallDisplay({
           : brain.queueDepth > 15
             ? 'behind'
             : 'nominal',
-      tone: brain.queueDepth > 15 ? 'amber' : 'mint',
+      tone:
+        brain.queueDepth == null
+          ? ''
+          : brain.queueDepth > 15
+            ? 'amber'
+            : 'mint',
     },
     {
       label: 'Failed 24h',
-      val: get('failed').value,
+      val: dash(failed),
       foot: 'tasks',
-      tone: get('failed').value > 0 ? 'red' : 'mint',
+      tone: !num(failed) ? '' : failed > 0 ? 'red' : 'mint',
     },
   ];
+  // The big verdict. sysState[1] carries the live "no data" wording (NOT
+  // SIGNED IN / NO DATA YET) from app.jsx; anything else keeps the three
+  // classic verdicts.
+  const noVerdict =
+    sysState[1] === 'NOT SIGNED IN' || sysState[1] === 'NO DATA YET';
 
   return (
     <div className="wall">
@@ -578,18 +639,22 @@ function WallDisplay({
             // POINDEXTER · SYSTEM STATUS
           </div>
           <div className={`wall__status-big ${sysState[0]}`}>
-            {sysState[0] === 'ok'
-              ? '✓ NOMINAL'
-              : sysState[0] === 'warn'
-                ? '⚠ ATTENTION'
-                : '✕ DEGRADED'}
+            {noVerdict
+              ? '— ' + sysState[1]
+              : sysState[0] === 'ok'
+                ? '✓ NOMINAL'
+                : sysState[0] === 'warn'
+                  ? '⚠ ATTENTION'
+                  : '✕ DEGRADED'}
           </div>
           <div className="wall__status-sub">
             {down.length > 0
               ? `${down.map((s) => s.name).join(', ')} down · `
               : ''}
-            {services.filter((s) => s.status === 'ok').length}/{services.length}{' '}
-            services healthy · {inbox.length} open items
+            {servicesUnknown
+              ? 'service health not loaded'
+              : `${services.filter((s) => s.status === 'ok').length}/${services.length} services healthy`}{' '}
+            · {inboxUnknown ? 'inbox not loaded' : `${inbox.length} open items`}
           </div>
         </div>
         <div className="wall__clock">
@@ -615,9 +680,17 @@ function WallDisplay({
         </div>
       </div>
 
-      <div className={`wall__attention ${top ? '' : 'ok'}`}>
+      <div
+        className={`wall__attention ${top || inboxMissing.length ? '' : 'ok'}`}
+      >
         <span className="wall__attention-glyph" aria-hidden="true">
-          {top ? (top.kind === 'fail' ? '✕' : '⚠') : '✓'}
+          {top
+            ? top.kind === 'fail'
+              ? '✕'
+              : '⚠'
+            : inboxMissing.length
+              ? '—'
+              : '✓'}
         </span>
         <div className="wall__attention-txt">
           {top ? (
@@ -626,6 +699,15 @@ function WallDisplay({
               <div className="wall__attention-sub">
                 {FEED_ACTOR[top.kind]} · {FEED_VERB[top.kind]} · {top.age} ·{' '}
                 {inbox.length - 1} more in queue
+              </div>
+            </>
+          ) : inboxMissing.length ? (
+            <>
+              <div className="wall__attention-title">
+                {window.PXR.noDataText(inboxMissing[0][1]).title}
+              </div>
+              <div className="wall__attention-sub">
+                Inbox not loaded: {inboxMissing.map(([l]) => l).join(', ')}
               </div>
             </>
           ) : (

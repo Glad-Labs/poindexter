@@ -116,3 +116,157 @@ test('ConnectionState store: reportHealth drives getState + notifies subscribers
   unsub();
   ConnectionState.reportHealth(false); // no throw after unsubscribe
 });
+
+// ── Never-loaded state, load bookkeeping, refresh signal ──────────────────
+// (2026-12-22: live panels showed the demo seed, then would have shown empty
+// lists reading "0 findings" / "inbox zero", for reads that never happened.)
+const {
+  neverLoaded,
+  describeNoData,
+  loadsReducer,
+  LOADS_INIT,
+  loadOf,
+  Refresh,
+  signInGate,
+} = require('../reliability.js');
+
+test('neverLoaded: a live resource with no load yet', () => {
+  assert.equal(neverLoaded(RESOURCE_INIT, true), true);
+  const errored = resourceReducer(RESOURCE_INIT, {
+    type: 'error',
+    error: new Error('boom'),
+  });
+  assert.equal(neverLoaded(errored, true), true, 'a failed first read too');
+});
+
+test('neverLoaded: false once it has loaded, even if it later errors', () => {
+  let s = resourceReducer(RESOURCE_INIT, {
+    type: 'success',
+    data: { a: 1 },
+    at: 1000,
+  });
+  assert.equal(neverLoaded(s, true), false);
+  s = resourceReducer(s, { type: 'error', error: new Error('blip') });
+  assert.equal(neverLoaded(s, true), false, 'stale, not never-loaded');
+});
+
+test('neverLoaded: never true in mock, or with no resource', () => {
+  assert.equal(neverLoaded(RESOURCE_INIT, false), false);
+  assert.equal(neverLoaded(null, true), false);
+  assert.equal(neverLoaded(undefined, true), false);
+});
+
+test('describeNoData: signed-out outranks the per-read error', () => {
+  const res = { lastUpdatedAt: null, error: new Error('GET /x → 500') };
+  assert.match(
+    describeNoData(res, { status: 'missing' }).title,
+    /NOT SIGNED IN/
+  );
+  assert.match(
+    describeNoData(res, { status: 'missing' }).detail,
+    /App Settings → Connection/
+  );
+  assert.match(
+    describeNoData(res, { status: 'rejected' }).title,
+    /CREDENTIALS REJECTED/
+  );
+});
+
+test('describeNoData: a failed read names its own error; no error = loading', () => {
+  const failed = { lastUpdatedAt: null, error: new Error('GET /x → 500') };
+  const d = describeNoData(failed, { status: 'ok' });
+  assert.match(d.title, /LOAD FAILED/);
+  assert.equal(d.detail, 'GET /x → 500');
+  assert.match(
+    describeNoData(RESOURCE_INIT, { status: 'ok' }).title,
+    /LOADING/
+  );
+  // No auth state at all (windowless caller) must not throw.
+  assert.match(describeNoData(RESOURCE_INIT, null).title, /LOADING/);
+});
+
+test('describeNoData never returns a number', () => {
+  for (const auth of ['missing', 'rejected', 'ok', 'unverified']) {
+    for (const res of [
+      RESOURCE_INIT,
+      { lastUpdatedAt: null, error: new Error('x') },
+    ]) {
+      const d = describeNoData(res, { status: auth });
+      assert.doesNotMatch(d.title + ' ' + d.detail, /\d/);
+    }
+  }
+});
+
+test('loadsReducer: per-key ok / error, shaped like a resource', () => {
+  let s = LOADS_INIT;
+  assert.equal(neverLoaded(loadOf(s, 'approvals'), true), true);
+  s = loadsReducer(s, { type: 'error', key: 'approvals', error: 'nope' });
+  assert.equal(loadOf(s, 'approvals').error, 'nope');
+  assert.equal(neverLoaded(loadOf(s, 'approvals'), true), true);
+  s = loadsReducer(s, { type: 'ok', key: 'approvals', at: 42 });
+  assert.equal(loadOf(s, 'approvals').lastUpdatedAt, 42);
+  assert.equal(loadOf(s, 'approvals').error, null);
+  // A later failure keeps "has loaded": it is stale, not never-loaded.
+  s = loadsReducer(s, { type: 'error', key: 'approvals', error: 'blip' });
+  assert.equal(neverLoaded(loadOf(s, 'approvals'), true), false);
+  // Keys are independent.
+  assert.equal(neverLoaded(loadOf(s, 'tasks'), true), true);
+});
+
+// Fold a sequence of auth statuses through the gate from a starting state;
+// returns the statuses at which a refetch fired.
+function refetchesAt(start, statuses) {
+  let blocked = signInGate(false, { status: start })[0];
+  const fired = [];
+  statuses.forEach((status, i) => {
+    const [b, go] = signInGate(blocked, { status });
+    blocked = b;
+    if (go) fired.push(i);
+  });
+  return fired;
+}
+
+test('signInGate: saving credentials (blocked → unverified → ok) refetches once', () => {
+  // The real sequence in the browser, and the one a previous-vs-next
+  // comparison missed: setClient() moves missing → unverified before the
+  // mint moves it to ok.
+  assert.deepEqual(refetchesAt('missing', ['unverified', 'ok']), [1]);
+  assert.deepEqual(refetchesAt('rejected', ['unverified', 'ok']), [1]);
+  // A wrong client first, then the right one.
+  assert.deepEqual(
+    refetchesAt('missing', ['unverified', 'rejected', 'unverified', 'ok']),
+    [3]
+  );
+  // Directly blocked → ok (credentials fixed server-side, next mint works).
+  assert.deepEqual(refetchesAt('rejected', ['ok']), [0]);
+});
+
+test('signInGate: the ordinary first mint, and staying signed in, do not refetch', () => {
+  assert.deepEqual(refetchesAt('unverified', ['ok']), []);
+  assert.deepEqual(
+    refetchesAt('unverified', ['ok', 'ok', 'unverified', 'ok']),
+    []
+  );
+  // Spent by the first ok: a second ok does not refetch again.
+  assert.deepEqual(refetchesAt('missing', ['unverified', 'ok', 'ok']), [1]);
+  // Blocked again later, then signed in again → once more.
+  assert.deepEqual(
+    refetchesAt('missing', ['ok', 'rejected', 'unverified', 'ok']),
+    [0, 3]
+  );
+  // Never while still blocked, and a missing state never throws.
+  assert.deepEqual(refetchesAt('missing', ['rejected', 'missing']), []);
+  assert.deepEqual(signInGate(true, null), [true, false]);
+});
+
+test('Refresh: bump advances the epoch and notifies until unsubscribed', () => {
+  const start = Refresh.get();
+  const seen = [];
+  const off = Refresh.subscribe((e) => seen.push(e));
+  Refresh.bump();
+  assert.equal(Refresh.get(), start + 1);
+  off();
+  Refresh.bump();
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0], start + 1);
+});

@@ -3304,7 +3304,125 @@
     },
   };
 
+  // ── Live-mode bases ─────────────────────────────────────────
+  // Everything above is the MOCK seed: a demo dataset for the
+  // window.PX_API_LIVE=false page seam and the windowless test harness. It is
+  // never an acceptable render in front of an operator (feedback_no_dummy_data),
+  // and it used to reach one anyway: app.jsx initialised its state from the
+  // seed and fell back to it (`xR.data || PX.x`) whenever a live read had not
+  // loaded, so a browser with no saved credentials showed two fake posts
+  // awaiting approval, a fake failed task and "CLOUD SPEND $11.42" as if they
+  // were the stack (2026-12-22).
+  //
+  // PX.base(key) is the one place the UI may ask for a starting value. In mock
+  // mode it returns the seed. In live mode it returns the shape below: the
+  // keys the UI reads, with nothing measured in them. Lists are empty and
+  // there is NO number anywhere (a test walks every leaf), so a panel renders
+  // a dash and never a zero that reads as a reading. A key with no entry here throws, so a new seed cannot be wired
+  // into a live view without deciding what its empty state is.
+  //
+  // Two entries keep CONFIG from the seed, not data: pipeline.stages is the
+  // graph_def node -> block map (pinned to the real spec by
+  // tests/unit/console/test_console_stage_map_covers_graph_def.py), and kpis
+  // keeps each tile's id + label.
+  const LIVE_EMPTY = {
+    inbox: () => [],
+    services: () => [],
+    gpu: () => ({
+      name: '',
+      driver: '',
+      util: null,
+      temp: null,
+      power: null,
+      powerMax: null,
+      vramUsed: null,
+      vramTotal: null,
+      fan: null,
+      clock: null,
+      clockMax: null,
+      gpus: [],
+      procs: [],
+      utilHist: [],
+      tempHist: [],
+    }),
+    pipeline: () => ({
+      stages: pipeline.stages.map((s) => ({
+        name: s.name,
+        nodes: s.nodes.slice(),
+        count: null,
+        state: '',
+      })),
+      perDay: [],
+      successRate: null,
+      avgCompletion: null,
+      tasks: [],
+    }),
+    brain: () => ({
+      totalEmbeddings: null,
+      model: null,
+      dim: null,
+      queueDepth: null,
+      lastCycle: null,
+      bySource: [],
+      byWriter: [],
+      growth: [],
+      decisions: [],
+      recent: [],
+    }),
+    cost: () => ({
+      monthToDate: null,
+      budget: null,
+      projected: null,
+      dailyBurn: null,
+      percentUsed: null,
+      status: null,
+      alerts: [],
+      byModel: [],
+      daily: [],
+      electricityUsdMonth: null,
+      electricitySource: 'none',
+      electricityCoveragePct: null,
+    }),
+    kpis: () =>
+      kpis.map((k) => ({
+        id: k.id,
+        label: k.label,
+        value: '—',
+        unit: '',
+        tone: '',
+        delta: null,
+        deltaLabel: '',
+        spark: [],
+      })),
+    media: () => ({ queue: [] }),
+    topics: () => ({ items: [] }),
+    findings: () => ({ findings: [], counts: {} }),
+    schedule: () => ({ rows: [], count: null }),
+    seo: () => ({ queue: [], refreshes: [], by_status: [] }),
+    logs: () => ({ lines: [] }),
+    traces: () => ({ traces: [] }),
+    activity: () => ({}),
+    // No console read exists for either (no /api/revenue route; QA gate
+    // config and pass rates live in qa_gates / audit_log). null tells the
+    // panel to say so instead of drawing the demo numbers.
+    qa: () => null,
+    revenue: () => null,
+  };
+  const isLiveNow = () =>
+    !!(window.PX && window.PX.api && window.PX.api.isLive());
+  function base(key) {
+    if (!Object.prototype.hasOwnProperty.call(LIVE_EMPTY, key))
+      throw new Error(
+        `PX.base: "${key}" has no live-empty shape (add one to LIVE_EMPTY in data.js)`
+      );
+    return isLiveNow() ? LIVE_EMPTY[key]() : window.PX[key];
+  }
+
   window.PX = {
+    base,
+    // Seed keys PX.base() serves, for the tests that prove none of them
+    // reaches a live render.
+    baseKeys: Object.keys(LIVE_EMPTY),
     now,
     hhmmss,
     wallDate,

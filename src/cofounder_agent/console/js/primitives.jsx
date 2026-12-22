@@ -139,7 +139,14 @@ function ArcGauge({
   warnAt = 0.75,
   dangerAt = 0.9,
 }) {
-  const pct = Math.max(0, Math.min(1, value / max));
+  // A missing reading draws a dash and an empty dial; a reading with no known
+  // ceiling draws the number and an empty dial. Neither becomes 0 (null / max
+  // is 0 in JS), which would read as a measurement.
+  const known = Number.isFinite(value);
+  const pct =
+    known && Number.isFinite(max) && max > 0
+      ? Math.max(0, Math.min(1, value / max))
+      : 0;
   const auto =
     pct >= dangerAt
       ? 'var(--gl-red)'
@@ -203,8 +210,8 @@ function ArcGauge({
           fill="var(--gl-text)"
           style={{ fontVariantNumeric: 'tabular-nums' }}
         >
-          {value}
-          {unit && (
+          {known ? value : '—'}
+          {known && unit && (
             <tspan fontSize="11" fill="var(--gl-text-muted)">
               {unit}
             </tspan>
@@ -217,8 +224,10 @@ function ArcGauge({
 }
 
 /* ─── Mini bar chart ────────────────────────────────────────── */
-function MiniBars({ data, color = 'amber', labels, height = 90 }) {
-  const max = Math.max(...data) || 1;
+function MiniBars({ data: raw, color = 'amber', labels, height = 90 }) {
+  const data = Array.isArray(raw) ? raw : [];
+  // Math.max() of nothing is -Infinity, which made every bar height NaN%.
+  const max = (data.length ? Math.max(...data) : 0) || 1;
   return (
     <div>
       <div className="barchart" style={{ height }}>
@@ -243,7 +252,9 @@ function MiniBars({ data, color = 'amber', labels, height = 90 }) {
 
 /* ─── Meter bar ─────────────────────────────────────────────── */
 function Meter({ value, max = 100, color = '' }) {
-  const pct = Math.max(0, Math.min(100, (value / max) * 100));
+  const raw = (value / max) * 100;
+  // Unknown value or ceiling → an empty bar, not a NaN% width.
+  const pct = Number.isFinite(raw) ? Math.max(0, Math.min(100, raw)) : 0;
   return (
     <div className="meter">
       <div className={`meter__fill ${color}`} style={{ width: pct + '%' }} />
@@ -293,6 +304,12 @@ function useToasts() {
 }
 
 /* ─── Panel wrapper ─────────────────────────────────────────── */
+/* `fresh` is a polled resource and draws the freshness badge. `load` is the
+   same shape for panels fed by a hand-rolled effect (no badge). While either
+   has never loaded in live mode the panel has nothing true to show, so the
+   body is the no-data notice and the meta + action are dropped: a header
+   reading "0 CONTAINERS · 0 DOWN" or a Detail button onto an empty record
+   would be the same false claim in a smaller font. */
 function Panel({
   icon,
   title,
@@ -302,9 +319,30 @@ function Panel({
   accent,
   flush,
   fresh,
+  load,
   children,
   style,
 }) {
+  const pending = [fresh, load].find((r) => window.PXR.unloaded(r));
+  if (pending) {
+    return (
+      <section
+        className={`panel ${accent === 'amber' ? 'panel--amber' : ''}`}
+        style={style}
+      >
+        <header className="panel__head">
+          <span className="panel__title">
+            {icon && <Icon name={icon} size={14} className="panel__ico" />}
+            {title}
+          </span>
+          <span className="panel__spacer" />
+        </header>
+        <div className="panel__body panel__body--flush">
+          <NoData res={pending} />
+        </div>
+      </section>
+    );
+  }
   return (
     <section
       className={`panel ${accent === 'amber' ? 'panel--amber' : ''}`}
@@ -362,6 +400,79 @@ function Freshness({ lastUpdatedAt, stale }) {
   );
 }
 
+/* ─── "No live data" notice ─────────────────────────────────── */
+/* The body of anything whose live read has never loaded. It never shows a
+   number, and its wording comes from PXR.noDataText so every panel names the
+   same cause (not signed in / credentials rejected / this read failed /
+   still loading). `res` is the resource or load record; `label` overrides
+   the detail line for a surface with no read at all. */
+function NoData({ res, label, compact }) {
+  const t = window.PXR.noDataText(res);
+  return (
+    <div
+      className="empty empty--nodata"
+      style={compact ? { padding: '10px 12px', textAlign: 'left' } : undefined}
+    >
+      {!compact && (
+        <span className="glyph" aria-hidden="true">
+          —
+        </span>
+      )}
+      <div className="empty__title">{t.title}</div>
+      <div>{label || t.detail}</div>
+    </div>
+  );
+}
+
+/* A surface the console has NO read for yet (as opposed to one whose read
+   has not loaded). Says where the real numbers are instead of drawing any. */
+function NoSource({ children }) {
+  return (
+    <div className="empty empty--nodata">
+      <span className="glyph" aria-hidden="true">
+        —
+      </span>
+      <div className="empty__title">NO LIVE SOURCE YET</div>
+      <div>{children}</div>
+    </div>
+  );
+}
+
+/* '—' for a value the stack has not reported; otherwise fmt(value). */
+function dash(v, fmt) {
+  if (v == null || (typeof v === 'number' && !Number.isFinite(v))) return '—';
+  return fmt ? fmt(v) : v;
+}
+
+/* ─── Sign-in banner (fixed, unmissable) ────────────────────── */
+/* Live, but this browser cannot make an authed call: no OAuth client saved
+   (a fresh profile, a new device, a rebuilt PC) or POST /token refused it.
+   The state is known synchronously (PX.api.authState), so this is up on the
+   FIRST paint. /api/health is public, so the connection banner below stays
+   quiet in exactly this case, and before this existed the only cue was a
+   small "stale" chip on panels full of demo data (2026-12-22). */
+function AuthBanner({ onOpenSettings }) {
+  const api = window.PX.api;
+  const [auth, setAuth] = useState(api.authState());
+  useEffect(() => api.onAuthChange(setAuth), []);
+  if (!api.isLive()) return null;
+  if (auth.status !== 'missing' && auth.status !== 'rejected') return null;
+  return (
+    <div className="connbanner connbanner--auth" role="alert">
+      <Icon name="alert" size={13} />
+      <span>
+        {auth.status === 'missing'
+          ? 'NOT SIGNED IN — no OAuth client is saved in this browser, so the console cannot read your stack. Nothing below is live until you add one.'
+          : 'SIGN-IN REJECTED — the worker refused the saved OAuth client, so the console cannot read your stack.'}
+        {auth.status === 'rejected' && auth.detail ? ` (${auth.detail})` : ''}
+      </span>
+      <button className="connbanner__btn" onClick={onOpenSettings}>
+        Open App Settings → Connection
+      </button>
+    </div>
+  );
+}
+
 /* ─── Mock-mode banner (fixed, unmissable) ──────────────────── */
 /* Rendered whenever PX.api is in mock mode. Mock is now reachable ONLY via
    the window.PX_API_LIVE=false dev/demo page seam (browsers always boot
@@ -378,8 +489,8 @@ function MockModeBanner() {
     >
       <Icon name="alert" size={13} />
       <span>
-        MOCK DATA — this console is NOT connected to your stack. Every number
-        on this page is fabricated (dev/demo seam: window.PX_API_LIVE=false).
+        MOCK DATA — this console is NOT connected to your stack. Every number on
+        this page is fabricated (dev/demo seam: window.PX_API_LIVE=false).
       </span>
     </div>
   );
@@ -418,6 +529,10 @@ Object.assign(window, {
   Panel,
   agoLabel,
   Freshness,
+  NoData,
+  NoSource,
+  dash,
   ConnectionBanner,
   MockModeBanner,
+  AuthBanner,
 });

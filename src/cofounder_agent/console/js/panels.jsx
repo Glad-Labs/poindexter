@@ -97,7 +97,15 @@ function ActionInbox({
   onGateReject,
   filter,
   setFilter,
+  loads,
 }) {
+  // `loads` = [[label, load record], …] for the reads merged into the inbox.
+  // None loaded yet (live) → the no-data notice. Some loaded → the rows we
+  // have, plus a line naming the reads that are missing, and never "inbox
+  // zero", which would vouch for queues nobody fetched.
+  const missing = (loads || []).filter(([, r]) => window.PXR.unloaded(r));
+  const nothingLoaded = missing.length > 0 && missing.length === loads.length;
+  const missingNames = missing.map(([l]) => l).join(', ');
   const counts = items.reduce(
     (a, i) => ((a[i.kind] = (a[i.kind] || 0) + 1), a),
     {}
@@ -123,36 +131,60 @@ function ActionInbox({
           NEEDS YOU
         </span>
         <span className="panel__spacer" />
-        <span className="panel__meta">{items.length} OPEN</span>
+        {!nothingLoaded && (
+          <span className="panel__meta">{items.length} OPEN</span>
+        )}
       </header>
-      <div
-        style={{
-          display: 'flex',
-          gap: 6,
-          padding: '8px 12px',
-          borderBottom: '1px solid var(--gl-hairline)',
-          flexWrap: 'wrap',
-        }}
-      >
-        {chips.map(([id, lbl, n]) => (
-          <button
-            key={id}
-            className={`tag ${filter === id ? 'tag--cyan' : ''}`}
-            style={{
-              cursor: 'pointer',
-              background: filter === id ? 'var(--gl-cyan-bg)' : 'transparent',
-            }}
-            onClick={() => setFilter(id)}
-          >
-            {lbl} · {n}
-          </button>
-        ))}
-      </div>
+      {/* Filter chips carry counts ("Approvals · 0"); with nothing loaded
+          those zeros would be the same unearned claim as "inbox zero". */}
+      {!nothingLoaded && (
+        <div
+          style={{
+            display: 'flex',
+            gap: 6,
+            padding: '8px 12px',
+            borderBottom: '1px solid var(--gl-hairline)',
+            flexWrap: 'wrap',
+          }}
+        >
+          {chips.map(([id, lbl, n]) => (
+            <button
+              key={id}
+              className={`tag ${filter === id ? 'tag--cyan' : ''}`}
+              style={{
+                cursor: 'pointer',
+                background: filter === id ? 'var(--gl-cyan-bg)' : 'transparent',
+              }}
+              onClick={() => setFilter(id)}
+            >
+              {lbl} · {n}
+            </button>
+          ))}
+        </div>
+      )}
       <div
         className="panel__body panel__body--flush"
         style={{ overflowY: 'auto' }}
       >
-        {filtered.length === 0 ? (
+        {!nothingLoaded && missing.length > 0 && filtered.length > 0 && (
+          <NoData
+            compact
+            res={missing[0][1]}
+            label={'Not loaded: ' + missingNames + '. This list is incomplete.'}
+          />
+        )}
+        {nothingLoaded ? (
+          <NoData res={missing[0][1]} />
+        ) : missing.length > 0 && filtered.length === 0 ? (
+          <NoData
+            res={missing[0][1]}
+            label={
+              'Not loaded: ' +
+              missingNames +
+              '. Nothing in the queues that did load.'
+            }
+          />
+        ) : filtered.length === 0 ? (
           <div className="empty">
             <span className="glyph" aria-hidden="true">
               ✓
@@ -388,8 +420,9 @@ function ServiceGrid({ services, onOpen, onRestart, fresh }) {
 // correct on a 1-GPU host. The title no longer hardcodes a model — the real
 // name isn't in nvidia_gpu_*, and asserting one card's model over a rig with
 // two different cards is exactly the fabrication we avoid elsewhere.
-function GpuHud({ gpu, queue, onOpen }) {
+function GpuHud({ gpu, queue, onOpen, load, queueFresh }) {
   const cards = gpu.gpus && gpu.gpus.length ? gpu.gpus : [gpu];
+  const queueUnloaded = window.PXR.unloaded(queueFresh);
   const multi = cards.length > 1;
   const q = queue || { holder: null, holders: [], waiters: [], stats: [] };
   // `holders` is the cross-process list; `holder` is its head, kept for
@@ -406,6 +439,7 @@ function GpuHud({ gpu, queue, onOpen }) {
       }
       meta={gpu.driver ? `DRIVER ${gpu.driver}` : 'LIVE · nvidia_gpu'}
       flush
+      load={load}
       action="Detail"
       onAction={onOpen}
     >
@@ -467,7 +501,12 @@ function GpuHud({ gpu, queue, onOpen }) {
         <div className="section-label" style={{ marginBottom: 2 }}>
           Scheduler
         </div>
-        {holders.length ? (
+        {queueUnloaded ? (
+          <div className="c-dim">
+            {window.PXR.noDataText(queueFresh).title.toLowerCase()} · scheduler
+            queue not read
+          </div>
+        ) : holders.length ? (
           holders.map((h, i) => (
             <div key={i}>
               <span className="c-cyan">HOLDER</span> {h.owner}
@@ -509,13 +548,17 @@ const shortTaskId = (id) => {
   const s = String(id == null ? '' : id);
   return s.includes('-') ? s.slice(0, 8) : s;
 };
-function PipelinePanel({ pipeline, onOpen, onOpenTask, onRetry }) {
+function PipelinePanel({ pipeline, onOpen, onOpenTask, onRetry, load }) {
+  // successRate is a number, or '—'/null when no terminal task is loaded.
+  const rate =
+    typeof pipeline.successRate === 'number' ? pipeline.successRate + '%' : '—';
   return (
     <Panel
       icon="pipeline"
       title="CONTENT PIPELINE"
-      meta={`SUCCESS ${pipeline.successRate}% · AVG ${pipeline.avgCompletion}`}
+      meta={`SUCCESS ${rate} · AVG ${dash(pipeline.avgCompletion)}`}
       flush
+      load={load}
       action="Pipeline detail"
       onAction={onOpen}
     >
@@ -530,7 +573,7 @@ function PipelinePanel({ pipeline, onOpen, onOpenTask, onRetry }) {
               onClick={onOpen}
             >
               <div className="flow__stage-name">{s.name}</div>
-              <div className="flow__stage-count">{s.count}</div>
+              <div className="flow__stage-count">{dash(s.count)}</div>
             </div>
           ))}
         </div>
@@ -601,7 +644,7 @@ function PipelinePanel({ pipeline, onOpen, onOpenTask, onRetry }) {
    Corpus headline (total + by-source) is the real /api/memory/stats read.
    decisions24h / decisions + knowledgeTotal come from /api/brain/stats
    (brain_routes.py). brain_queue was dropped 2026-04-21 — not referenced. */
-function BrainPanel({ brain, onOpen, onEmbed }) {
+function BrainPanel({ brain, onOpen, onEmbed, load }) {
   const decisionsKnown = brain.decisions24h != null;
   const sources = brain.bySource || [];
   const max = sources[0]?.[1] || 1;
@@ -610,8 +653,9 @@ function BrainPanel({ brain, onOpen, onEmbed }) {
     <Panel
       icon="brain"
       title="BRAIN · SEMANTIC MEMORY"
-      meta={`${(brain.totalEmbeddings ?? 0).toLocaleString()} VECTORS`}
+      meta={`${dash(brain.totalEmbeddings, (n) => n.toLocaleString())} VECTORS`}
       flush
+      load={load}
       action="Detail"
       onAction={onOpen}
     >
@@ -637,7 +681,7 @@ function BrainPanel({ brain, onOpen, onEmbed }) {
                 className="mono c-dim"
                 style={{ fontSize: 10, marginTop: 4 }}
               >
-                {brain.decisions7d} past 7d ·{' '}
+                {dash(brain.decisions7d)} past 7d ·{' '}
                 {brain.avgConfidence7d != null
                   ? `avg conf ${brain.avgConfidence7d}`
                   : 'conf n/a'}
@@ -646,7 +690,8 @@ function BrainPanel({ brain, onOpen, onEmbed }) {
                 className="mono c-dim"
                 style={{ fontSize: 10, marginTop: 2 }}
               >
-                knowledge {(brain.knowledgeTotal ?? 0).toLocaleString()} entries
+                knowledge{' '}
+                {dash(brain.knowledgeTotal, (n) => n.toLocaleString())} entries
               </div>
             </>
           ) : (
@@ -725,19 +770,28 @@ function BrainPanel({ brain, onOpen, onEmbed }) {
 
 /* ─── Cost panel ────────────────────────────────────────────── */
 function CostPanel({ cost, onOpen, fresh }) {
+  const live = window.PX.api.isLive();
+  // null when the budget read carried neither a percentage nor both figures.
   const pct =
     cost.percentUsed != null
       ? cost.percentUsed
-      : (cost.monthToDate / cost.budget) * 100;
-  const warn = pct > 80 || cost.status === 'warning';
+      : cost.monthToDate != null && cost.budget
+        ? (cost.monthToDate / cost.budget) * 100
+        : null;
+  const warn = (pct != null && pct > 80) || cost.status === 'warning';
+  const usd = (v, d = 2) => dash(v, (n) => '$' + Number(n).toFixed(d));
   const energyUsd = cost.electricityUsdMonth;
   // The honest cost rows. Infra is $0 (self-hosted); the real levers are LLM/API
   // spend vs cap (the headline) + measured electricity (cost_ledger's real
   // 5-min ledger, not an estimate). `electricityUsdMonth == null` means live
   // mode with no backend read → explicit "backend read pending", never a
   // fabricated number (feedback_no_dummy_data).
+  //
+  // Infra and Agent API are mock-only rows. Both are figures typed into the
+  // seed ("$0/mo", "$0.00/mo · agents paused 2026-06-09"), not reads: the
+  // console has no by-provider cost route, so live mode does not print them.
   const rows = [
-    ['Infra', '$0/mo', cost.infraNote],
+    !live && ['Infra', '$0/mo', cost.infraNote],
     [
       'Energy',
       energyUsd != null ? `$${energyUsd.toFixed(2)}/mo` : '— pending',
@@ -750,20 +804,20 @@ function CostPanel({ cost, onOpen, fresh }) {
     ],
     [
       'Daily burn',
-      `$${(cost.dailyBurn ?? 0).toFixed(2)}/day`,
-      `projected $${cost.projected.toFixed(2)} this month`,
+      cost.dailyBurn != null ? `${usd(cost.dailyBurn)}/day` : '—',
+      `projected ${usd(cost.projected)} this month`,
     ],
-    [
+    !live && [
       'Agent API',
       `$${(cost.agentApiMonth ?? 0).toFixed(2)}/mo`,
       cost.agentApiNote,
     ],
-  ];
+  ].filter(Boolean);
   return (
     <Panel
       icon="cost"
       title="COST CONTROL"
-      meta={`PROJECTED $${cost.projected.toFixed(0)} / $${cost.budget}`}
+      meta={`PROJECTED ${usd(cost.projected, 0)} / ${dash(cost.budget, (b) => '$' + b)}`}
       fresh={fresh}
       flush
       action="Detail"
@@ -779,13 +833,16 @@ function CostPanel({ cost, onOpen, fresh }) {
           }}
         >
           <span className="kpi__value" style={{ fontSize: 30 }}>
-            <span className="unit" style={{ fontSize: 15 }}>
-              $
-            </span>
-            {cost.monthToDate.toFixed(2)}
+            {cost.monthToDate != null && (
+              <span className="unit" style={{ fontSize: 15 }}>
+                $
+              </span>
+            )}
+            {dash(cost.monthToDate, (n) => Number(n).toFixed(2))}
           </span>
           <span className="mono c-dim" style={{ fontSize: 11 }}>
-            LLM/API spend · month · {pct.toFixed(0)}% of cap
+            LLM/API spend · month ·{' '}
+            {pct != null ? `${pct.toFixed(0)}% of cap` : 'cap not reported'}
           </span>
         </div>
         <Meter
@@ -832,11 +889,12 @@ function CostPanel({ cost, onOpen, fresh }) {
 }
 
 /* ─── Audit / live feed ─────────────────────────────────────── */
-function AuditFeed({ lines, onOpen }) {
+function AuditFeed({ lines, onOpen, load }) {
   return (
     <Panel
       icon="audit"
       title="EVENT STREAM"
+      load={load}
       meta={
         <span>
           <span className="live-dot" style={{ marginRight: 6 }} />

@@ -163,14 +163,36 @@ function ConnectionPanel({ onReload }) {
     api.setClient(clientId, clientSecret);
     api.setScope(scope);
     setTest({ state: 'testing', msg: 'Pinging…' });
+    let r;
     try {
-      const r = await api.health();
-      setTest({
-        state: 'ok',
-        msg: r.mode === 'live' ? `Connected · ${r.ms}ms · ${r.base}` : r.detail,
-      });
+      r = await api.health();
     } catch (e) {
       setTest({ state: 'err', msg: String(e.message || e) });
+      return;
+    }
+    if (r.mode !== 'live') {
+      setTest({ state: 'ok', msg: r.detail });
+      return;
+    }
+    // Reachable. Now prove the credentials: /api/health is public, so the
+    // ping alone said "Connected" for a blank or wrong client. verifyAuth()
+    // mints a fresh token; success also clears the sign-in banner and
+    // refetches every panel (PXR.Refresh).
+    try {
+      await api.verifyAuth();
+      setTest({
+        state: 'ok',
+        msg: `Connected · signed in · ${r.ms}ms · ${r.base}`,
+      });
+      onReload();
+    } catch (e) {
+      setTest({
+        state: 'err',
+        msg: `Worker reachable (${r.ms}ms), but sign-in failed — ${String(e.message || e)}`,
+      });
+      // Reload the list too, so the error under this panel is the current
+      // one and not left over from before the credentials changed.
+      onReload();
     }
   };
   const changeSim = (s) => {

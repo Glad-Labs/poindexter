@@ -78,7 +78,11 @@
           </span>
         </div>
 
-        {running.length === 0 ? (
+        {/* Never loaded (live): "nothing running" and "no recent runs" would
+            be verdicts on a board nobody fetched. */}
+        {window.PXR.unloaded(fresh) ? (
+          <NoData res={fresh} />
+        ) : running.length === 0 ? (
           <div className="trace-empty">Nothing running right now.</div>
         ) : (
           <div className="trun-grid">
@@ -109,7 +113,9 @@
         )}
 
         <div className="trace-subhdr">Recently finished</div>
-        {recent.length === 0 ? (
+        {window.PXR.unloaded(fresh) ? (
+          <div className="trace-empty">—</div>
+        ) : recent.length === 0 ? (
           <div className="trace-empty">No recent runs.</div>
         ) : (
           <div className="trun-grid">
@@ -483,6 +489,33 @@
       ) : (
         <span className="c-mint">✓ {st || 'run'}</span>
       );
+
+    // Never loaded (live): the shell below would otherwise describe an empty
+    // record as a run ("✓ run · cost $0.00 · No QA rails ran · decided by the
+    // automated QA gates"). Say there is no data, and keep the way back.
+    if (window.PXR.unloaded(detailR)) {
+      return (
+        <div className="tdeep">
+          <div className="tdeep__hdr">
+            <button
+              className="tdeep__back"
+              onClick={onBack}
+              title="Back to board"
+            >
+              <Icon
+                name="chevron"
+                size={16}
+                style={{ transform: 'rotate(180deg)' }}
+              />
+            </button>
+            <div>
+              <div className="tdeep__topic">{taskId}</div>
+            </div>
+          </div>
+          <NoData res={detailR} />
+        </div>
+      );
+    }
 
     let lastGroup = null;
     return (

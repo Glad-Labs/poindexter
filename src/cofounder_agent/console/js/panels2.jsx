@@ -62,6 +62,7 @@ function SocialPanel({
   onReject,
   onSchedule,
   onUnschedule,
+  load,
 }) {
   const PX = window.PX;
   const [filter, setFilter] = React.useState('all');
@@ -99,6 +100,7 @@ function SocialPanel({
       title="SOCIAL DISTRIBUTION"
       meta={`${pending} PENDING · ${scheduled} QUEUED · ${posted} POSTED · ${failed} FAILED`}
       flush
+      load={load}
     >
       <div
         style={{
@@ -604,6 +606,27 @@ function MemorySearch({ sources }) {
 
 /* ─── Revenue ───────────────────────────────────────────────── */
 function RevenuePanel({ revenue, onOpen }) {
+  // Live passes null: the console has no revenue read. Say so and point at the
+  // board that has one, instead of printing "$0 · PRE-REVENUE" and three zero
+  // counters that nobody fetched.
+  if (!revenue) {
+    return (
+      <Panel icon="pulse" title="REVENUE" flush>
+        <NoSource>
+          The console has no revenue read (no /api/revenue route). Real figures,
+          from <span className="c-cyan">revenue_events</span>, are on the{' '}
+          <a
+            href={window.PX.api.grafanaBase() + '/d/revenue'}
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            Grafana Revenue board
+          </a>
+          .
+        </NoSource>
+      </Panel>
+    );
+  }
   const r = revenue;
   // Pre-revenue until the engine records a real sale. No fabricated figures
   // (feedback_no_dummy_data) — render an honest $0 / "billing not live yet"
@@ -1076,6 +1099,29 @@ function SeoPanel({ seo, fresh }) {
 
 /* ─── QA Rails ──────────────────────────────────────────────── */
 function QAPanel({ qa, onOpen }) {
+  // Live passes null: the console reads neither qa_gates nor per-pass results.
+  // The rail list this used to print in live mode was the seed's hand copy
+  // (13 rails, 2 "hard") and its drawer showed the seed's pass rates.
+  if (!qa) {
+    return (
+      <Panel icon="check" title="QA RAILS · MULTI-MODEL REVIEW" flush>
+        <NoSource>
+          The console has no read for the rail list, which rails gate, or pass
+          rates. See the{' '}
+          <a
+            href={window.PX.api.grafanaBase() + '/d/qa-rails'}
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            Grafana QA Rails board
+          </a>{' '}
+          (from <span className="c-cyan">audit_log · qa_pass_completed</span>)
+          or run <span className="c-cyan">poindexter qa-gates list</span>. The
+          score trend is in History below.
+        </NoSource>
+      </Panel>
+    );
+  }
   const live = window.PX.api.isLive();
   const rails = qa.rails || [];
   const hardCount = rails.filter((r) => r.gate === 'hard').length;
@@ -1615,7 +1661,9 @@ function LogsPanel({ logs, onFilter, service, level, fresh }) {
           LOGS
         </span>
         <span className="panel__spacer" style={{ flex: 1 }} />
-        <span className="panel__meta">{lines.length} lines · Loki</span>
+        {!window.PXR.unloaded(fresh) && (
+          <span className="panel__meta">{lines.length} lines · Loki</span>
+        )}
         {fresh && (
           <Freshness lastUpdatedAt={fresh.lastUpdatedAt} stale={fresh.stale} />
         )}
@@ -1639,7 +1687,9 @@ function LogsPanel({ logs, onFilter, service, level, fresh }) {
           </button>
         ))}
       </div>
-      {lines.length === 0 ? (
+      {window.PXR.unloaded(fresh) ? (
+        <NoData res={fresh} />
+      ) : lines.length === 0 ? (
         <div className="empty">no log lines — adjust filters or check Loki</div>
       ) : (
         <div className="logfeed">
@@ -1670,12 +1720,16 @@ function TracesPanel({ traces, fresh }) {
           LLM TRACES
         </span>
         <span className="panel__spacer" style={{ flex: 1 }} />
-        <span className="panel__meta">{rows.length} · Langfuse</span>
+        {!window.PXR.unloaded(fresh) && (
+          <span className="panel__meta">{rows.length} · Langfuse</span>
+        )}
         {fresh && (
           <Freshness lastUpdatedAt={fresh.lastUpdatedAt} stale={fresh.stale} />
         )}
       </div>
-      {rows.length === 0 ? (
+      {window.PXR.unloaded(fresh) ? (
+        <NoData res={fresh} />
+      ) : rows.length === 0 ? (
         <div className="empty">
           no traces — set langfuse keys or widen the window
         </div>

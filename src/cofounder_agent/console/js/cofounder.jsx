@@ -1272,7 +1272,7 @@ function CfEmpty({ catalog, onPick }) {
       <h2>{catalog ? catalog.persona : 'Cofounder'}</h2>
       <p className="cf-empty__sub">
         Ask in plain language — I act through{' '}
-        {catalog ? catalog.tools.length : 0} tools and never publish without
+        {catalog ? catalog.tools.length : '—'} tools and never publish without
         your sign-off.
       </p>
       {catalog && (
@@ -1522,6 +1522,9 @@ function CofounderMode({ onOpenTask, pushToast }) {
   const [catalog, setCatalog] = React.useState(null);
   const [disabledDetail, setDisabledDetail] = React.useState(null);
   const [convs, setConvs] = React.useState(null); // null = loading
+  // The list read's error, kept so an empty list after a FAILED read says
+  // "not loaded" instead of "none yet" (which vouches for a list nobody got).
+  const [listErr, setListErr] = React.useState(null);
   const [selectedId, setSelectedId] = React.useState(null);
   const [thread, setThread] = React.useState(null);
   const [live, setLive] = React.useState(null); // PXChat turn view while streaming
@@ -1547,6 +1550,7 @@ function CofounderMode({ onOpenTask, pushToast }) {
     return false;
   };
 
+  const epoch = window.PXR.useRefreshEpoch();
   React.useEffect(() => {
     api
       .chatTools()
@@ -1557,13 +1561,19 @@ function CofounderMode({ onOpenTask, pushToast }) {
       });
     api
       .chatList()
-      .then((r) => setConvs(r.conversations || []))
+      .then((r) => {
+        setListErr(null);
+        setConvs(r.conversations || []);
+      })
       .catch((e) => {
         setConvs([]);
+        setListErr(e);
         if (!disabled403(e))
           pushToast(`Chat list failed — ${e.message}`, 'red', '✕');
       });
-  }, []);
+    // Re-run when the console signs in (PXR.Refresh), so the list and the
+    // tool catalog appear without a reload.
+  }, [epoch]);
 
   // Every thread read flows through here, gated by PXChat.readGate with
   // MONOTONIC APPLY semantics (both directions earned by live incidents):
@@ -1799,7 +1809,14 @@ function CofounderMode({ onOpenTask, pushToast }) {
         </div>
         {convs === null && <div className="cf-rail__idle">loading…</div>}
         {convs !== null && convs.length === 0 && (
-          <div className="cf-rail__idle">none yet</div>
+          <div className="cf-rail__idle">
+            {listErr
+              ? window.PXR.noDataText({
+                  lastUpdatedAt: null,
+                  error: listErr,
+                }).title.toLowerCase()
+              : 'none yet'}
+          </div>
         )}
         {(convs || []).map((c) => (
           <div

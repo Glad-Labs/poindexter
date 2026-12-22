@@ -125,14 +125,45 @@
   // Cleared in finally(), so the next mint after success/expiry/failure is fresh.
   let _tokInflight = null;
 
+  // ── Sign-in state ─────────────────────────────────────────
+  // Whether this browser can make an authed call, known WITHOUT waiting for
+  // one to fail:
+  //   missing     no client_id / client_secret saved. True at boot on a fresh
+  //               profile, a new device or a rebuilt PC, so the banner that
+  //               reads this is up on first paint.
+  //   unverified  credentials are saved but no mint has answered yet.
+  //   ok          POST /token accepted them.
+  //   rejected    POST /token refused them (400/401/403). A 429 or a 5xx says
+  //               nothing about the credentials and leaves the state alone.
+  // /api/health needs no auth, so without this a signed-out console reads as
+  // "connected" while every panel has nothing to show.
+  const hasCreds = () => !!(cfg.clientId && cfg.clientSecret);
+  let _auth = { status: hasCreds() ? 'unverified' : 'missing', detail: '' };
+  const _authSubs = new Set();
+  function setAuth(status, detail) {
+    const d = detail || '';
+    if (_auth.status === status && _auth.detail === d) return;
+    _auth = { status, detail: d };
+    _authSubs.forEach((fn) => {
+      try {
+        fn(_auth);
+      } catch (e) {
+        // A broken subscriber must not break the request that reported.
+        console.error('[PX.api] auth subscriber failed', e);
+      }
+    });
+  }
+
   // Mint (or reuse) a client-credentials JWT. Refreshes ~60s before expiry.
   async function getToken() {
     const now = Date.now();
     if (_tok.value && now < _tok.exp - 60_000) return _tok.value;
-    if (!cfg.clientId || !cfg.clientSecret)
+    if (!hasCreds()) {
+      setAuth('missing');
       throw new Error(
         'No OAuth client configured. Set client_id + client_secret in App Settings → Connection.'
       );
+    }
     // A mint is already in flight — ride it instead of starting a second one.
     if (_tokInflight) return _tokInflight;
     _tokInflight = (async () => {
@@ -159,16 +190,29 @@
         res = await postToken();
       }
       if (!res.ok) {
-        const detail = await res.text().catch(() => '');
-        throw new Error(
-          `/token → ${res.status} ${res.statusText} ${detail}`.trim()
-        );
+        const raw = await res.text().catch(() => '');
+        // OAuth errors are {error, error_description}; show the sentence,
+        // not the JSON (this text lands in the sign-in banner).
+        let detail = raw;
+        try {
+          const j = JSON.parse(raw);
+          const d = j && (j.error_description || j.error || j.detail);
+          if (d) detail = typeof d === 'string' ? d : JSON.stringify(d);
+        } catch {
+          // Not JSON — use the raw body text as-is.
+        }
+        const msg =
+          `/token → ${res.status} ${res.statusText}${detail ? ' — ' + detail : ''}`.trim();
+        if (res.status === 400 || res.status === 401 || res.status === 403)
+          setAuth('rejected', msg);
+        throw new Error(msg);
       }
       const j = await res.json();
       _tok = {
         value: j.access_token,
         exp: Date.now() + (Number(j.expires_in) || 3600) * 1000,
       };
+      setAuth('ok');
       return _tok.value;
     })().finally(() => {
       _tokInflight = null;
@@ -733,6 +777,21 @@
       // localStorage. Document the trade-off; rotate via `poindexter auth`.
       LS.setItem('px_client_secret', cfg.clientSecret);
       _tok = { value: '', exp: 0 };
+      setAuth(hasCreds() ? 'unverified' : 'missing');
+    },
+    // Sign-in state (see setAuth above). Mock has nothing to sign in to.
+    authState: () => (cfg.live ? _auth : { status: 'mock', detail: '' }),
+    onAuthChange(fn) {
+      _authSubs.add(fn);
+      return () => _authSubs.delete(fn);
+    },
+    // Prove the saved credentials: drop the cached JWT and mint a fresh one.
+    // Rejects with the /token error; authState() is updated either way.
+    async verifyAuth() {
+      if (!cfg.live) return true;
+      _tok = { value: '', exp: 0 };
+      await getToken();
+      return true;
     },
     setScope(s) {
       cfg.scope = s || '';
@@ -754,8 +813,9 @@
       return cfg.sim;
     },
 
-    // ── health check (Test connection) ──────────────────────
-    // Live: hits the worker. Mock: resolves OK (or fails under sim=error).
+    // ── health check (heartbeat + Test connection) ──────────
+    // Live: hits the worker, unauthenticated. Mock: resolves OK (or fails
+    // under sim=error).
     async health() {
       if (!cfg.live) {
         await wait(cfg.sim === 'slow' ? 1200 : 350);
@@ -768,12 +828,30 @@
         };
       }
       const t0 = performance.now();
-      // Prefer a dedicated health route; fall back to a cheap settings read.
+      // REACHABILITY only, so no token: /api/health is public. It used to go
+      // through http(), which mints a JWT first, so a console with no (or
+      // wrong) credentials failed its heartbeat and, three polls later, said
+      // "Backend unreachable" about a worker that was answering fine. Whether
+      // the credentials work is authState() / verifyAuth().
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), HTTP_TIMEOUT_MS);
+      let res;
       try {
-        await http('GET', '/api/health');
+        res = await fetch((cfg.base || '') + '/api/health', {
+          method: 'GET',
+          signal: ctrl.signal,
+        });
       } catch (e) {
-        await http('GET', '/api/settings?limit=1');
+        if (e && e.name === 'AbortError')
+          throw new Error(
+            `GET /api/health → timed out after ${HTTP_TIMEOUT_MS}ms`
+          );
+        throw e;
+      } finally {
+        clearTimeout(timer);
       }
+      if (!res.ok)
+        throw new Error(`GET /api/health → ${res.status} ${res.statusText}`);
       return {
         ok: true,
         mode: 'live',
@@ -1170,7 +1248,7 @@
           const wr = (s && s.by_writer) || [];
           return {
             totalEmbeddings: (s && s.total) || 0,
-            model: (s && s.embed_model) || 'nomic-embed-text',
+            model: (s && s.embed_model) || null, // unknown beats a guessed name
             dim: (s && s.embed_dim) || null,
             bySource: src.map((r) => [r.key, r.count]),
             byWriter: wr.map((r) => ({
@@ -1615,9 +1693,13 @@
               .then(byName)
               .catch(() => ({})),
           ]);
+          // The unauthenticated probe (PX.api.health): this asks "is the
+          // worker answering", and going through http() made a signed-out
+          // console mark the worker "api unreachable" because the token
+          // mint, not the worker, had failed.
           let workerOk = null;
           try {
-            await http('GET', '/api/health');
+            await PX.api.health();
             workerOk = true;
           } catch (e) {
             workerOk = false;
@@ -1679,10 +1761,24 @@
           // anything cAdvisor reports that the roster doesn't know, synthesized
           // from the container name. A new sidecar now surfaces on its own
           // instead of waiting for someone to notice it's missing.
+          //
+          // CONFIG ONLY: the roster rows double as the mock dataset and carry
+          // demo readings (status, metric, uptime, cpu, mem, probe). Blank
+          // every one before a live row is built from them, so a field this
+          // function fails to overwrite reads unknown. Host rows are the
+          // case that earned this: cAdvisor cannot see them, so ollama's
+          // drawer showed the seed's CPU, memory and uptime in live mode.
+          const rosterConfig = mock().services.map((s) => ({
+            ...s,
+            status: 'off',
+            metric: '',
+            uptime: '—',
+            cpu: null,
+            mem: null,
+            probe: '',
+          }));
           const known = new Set(
-            mock()
-              .services.map((s) => s.container)
-              .filter(Boolean)
+            rosterConfig.map((s) => s.container).filter(Boolean)
           );
           // Host services the roster doesn't declare (a second, vision-pinned
           // Ollama on an install that configured one). Same union idea as the
@@ -1690,9 +1786,7 @@
           // actually exist here, so an install without one gets no row at all
           // rather than a permanently grey placeholder.
           const rosterHostNames = new Set(
-            mock()
-              .services.filter((s) => s.host)
-              .map((s) => s.name)
+            rosterConfig.filter((s) => s.host).map((s) => s.name)
           );
           const discoveredHosts = Object.keys(hostHealth)
             .filter((n) => !rosterHostNames.has(n))
@@ -1705,8 +1799,8 @@
               sub: hostHealth[name].label || 'host process',
               probe: '',
               img: '',
-              cpu: 0,
-              mem: 0,
+              cpu: null,
+              mem: null,
               uptime: '—',
               discovered: true,
             }));
@@ -1722,12 +1816,12 @@
               sub: 'discovered · not in roster',
               probe: '',
               img: '',
-              cpu: 0,
-              mem: 0,
+              cpu: null,
+              mem: null,
               uptime: '—',
               discovered: true,
             }));
-          return [...mock().services, ...discoveredHosts, ...discovered].map(
+          return [...rosterConfig, ...discoveredHosts, ...discovered].map(
             (s) => {
               if (s.host) {
                 // cAdvisor can't see host processes, so this row used to be a
@@ -1808,8 +1902,10 @@
                 metric,
                 img: (a && a.labels.image) || s.img,
                 uptime: fmtUptime(up[s.container]?.value),
-                cpu: cpuV != null ? Math.round(cpuV) : 0,
-                mem: memV != null ? Math.round(memV / 1e6) : 0,
+                // null, not 0: no series means not measured (a stopped
+                // container), and the drawer draws a dash for it.
+                cpu: cpuV != null ? Math.round(cpuV) : null,
+                mem: memV != null ? Math.round(memV / 1e6) : null,
                 probe:
                   status === 'ok'
                     ? 'cAdvisor ✓'
@@ -1927,8 +2023,8 @@
     // the GB the gauges expect. driver/procs/name aren't in nvidia_gpu_* so they
     // are left empty in live rather than carrying mock values (no fabricated
     // data — the panel labels a card by its `gpu` index instead).
-    // utilHist/tempHist seed FLAT at the current real reading; the GPU poll in
-    // app.jsx shifts real samples in each tick.
+    // utilHist/tempHist are not built here: the GPU poll in app.jsx appends one
+    // real sample per tick.
     //
     // GPU scheduler queue (poindexter#914 P0): holder + waiters + rolling
     // hold-duration stats from the worker's GET /api/gpu/queue. Feeds the
@@ -1952,7 +2048,6 @@
     // card's gauges structurally come from that card.
     async gpu() {
       if (!cfg.live) return mock().gpu;
-      const g = mock().gpu;
       const [util, temp, power, powerMax, vu, vt, fan, clock] =
         await Promise.all([
           promVector('nvidia_gpu_utilization_percent').catch(() => []),
@@ -2012,27 +2107,27 @@
       // Top-level scalars stay for back-compat (modes.jsx tile, drawer detail,
       // the sparkline history). They now mean "the lowest-indexed card" as a
       // deliberate choice rather than whatever Prometheus happened to sort first.
+      // A metric Prometheus did not return is null, never the demo seed's
+      // value: this used to fall back to mock().gpu field by field, so an
+      // exporter outage drew "71% · 67° · 412 W" for a card nobody had read.
+      // No history here either. The caller appends one real sample per poll;
+      // the old flat pre-fill drew an hour of readings that were never taken.
       const p = gpus[0] || {};
-      const u = p.util ?? g.util;
-      const t = p.temp ?? g.temp;
+      const orNull = (v) => (v == null ? null : v);
       return {
-        ...g,
         gpus,
         name: '', // model isn't exported — panel falls back to the index label
         driver: '', // not exported by nvidia_gpu_* — don't fabricate a version
         procs: [], // no per-process VRAM series — empty beats fake rows
-        util: u,
-        temp: t,
-        power: p.power ?? g.power,
-        powerMax: p.powerMax ?? g.powerMax,
-        vramUsed: p.vramUsed ?? g.vramUsed,
-        vramTotal: p.vramTotal ?? g.vramTotal,
-        fan: p.fan ?? g.fan,
-        clock: p.clock ?? g.clock,
-        utilHist:
-          p.util != null ? Array(g.utilHist.length).fill(u) : g.utilHist,
-        tempHist:
-          p.temp != null ? Array(g.tempHist.length).fill(t) : g.tempHist,
+        util: orNull(p.util),
+        temp: orNull(p.temp),
+        power: orNull(p.power),
+        powerMax: orNull(p.powerMax),
+        vramUsed: orNull(p.vramUsed),
+        vramTotal: orNull(p.vramTotal),
+        fan: orNull(p.fan),
+        clock: orNull(p.clock),
+        clockMax: null, // no max-clock series is exported
       };
     },
 

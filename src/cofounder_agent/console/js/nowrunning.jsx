@@ -24,6 +24,10 @@
 function NowRunningBand({ activity, fresh, onOpenTask }) {
   const m = window.PX.mapActivity(activity || {}, Date.now());
   const f = window.PX.mapPulseFreshness(fresh);
+  // Live and never loaded: the band has no activity to report, which is not
+  // the same as an idle system. Say "no data" where it would say "idle".
+  const unloaded = window.PXR.unloaded(fresh);
+  const noData = unloaded ? window.PXR.noDataText(fresh) : null;
   const fmtAge = (s) =>
     s == null ? '' : s < 90 ? `${s}s` : `${Math.round(s / 60)}m`;
   const glyph = { ok: '✓', fail: '✕', stale: '⚠' };
@@ -43,8 +47,9 @@ function NowRunningBand({ activity, fresh, onOpenTask }) {
         <span className="nowrun__dot" />
         <span className="nowrun__title">SYSTEM PULSE</span>
         <span className="nowrun__sum">
-          {m.inProduction.length} in production · {m.background.length}{' '}
-          background · {m.trail.length} recent
+          {unloaded
+            ? `${noData.title} · ${noData.detail}`
+            : `${m.inProduction.length} in production · ${m.background.length} background · ${m.trail.length} recent`}
         </span>
         {f.showBadge && (
           <Freshness lastUpdatedAt={f.lastUpdatedAt} stale={f.stale} />
@@ -62,7 +67,9 @@ function NowRunningBand({ activity, fresh, onOpenTask }) {
         <div className="nowrun__col">
           <div className="nowrun__collabel">IN PRODUCTION</div>
           {m.inProduction.length === 0 && (
-            <div className="nowrun__empty">— idle · nothing in production</div>
+            <div className="nowrun__empty">
+              {unloaded ? '— no data yet' : '— idle · nothing in production'}
+            </div>
           )}
           {m.inProduction.map((r) => {
             const media = r.kind === 'media';
@@ -118,7 +125,9 @@ function NowRunningBand({ activity, fresh, onOpenTask }) {
         <div className="nowrun__col">
           <div className="nowrun__collabel">BACKGROUND</div>
           {m.background.length === 0 && (
-            <div className="nowrun__empty">— idle</div>
+            <div className="nowrun__empty">
+              {unloaded ? '— no data yet' : '— idle'}
+            </div>
           )}
           {m.background.map((r) => (
             <div key={r.kind + (r.ref_id || r.title)} className="nowrun__vrow">

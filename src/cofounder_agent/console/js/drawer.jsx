@@ -1486,7 +1486,9 @@ function Drawer({ entity, onClose, actions, schedule, spacingHours }) {
                 }}
               >
                 <span className="c-muted">CPU</span>
-                <span className="c-text tnum">{e.cpu}%</span>
+                <span className="c-text tnum">
+                  {dash(e.cpu, (v) => v + '%')}
+                </span>
               </div>
               <Meter
                 value={e.cpu}
@@ -1505,7 +1507,9 @@ function Drawer({ entity, onClose, actions, schedule, spacingHours }) {
                 }}
               >
                 <span className="c-muted">Memory</span>
-                <span className="c-text tnum">{e.mem} MB</span>
+                <span className="c-text tnum">
+                  {dash(e.mem, (v) => v + ' MB')}
+                </span>
               </div>
               <Meter
                 value={e.mem}
@@ -1547,22 +1551,36 @@ function Drawer({ entity, onClose, actions, schedule, spacingHours }) {
       case 'gpu': {
         const g = e;
         eyebrow = 'HARDWARE';
-        title = `GPU · ${g.name}`;
+        title = `GPU · ${g.name || 'GPU 0'}`;
+        // Live keeps a rolling window of real samples (one per 3 s poll), so
+        // the heading counts them. It used to say "last hour" over the
+        // seed's 26 demo points.
+        const gLive = window.PX.api.isLive();
+        const nHist = (g.utilHist || []).length;
         body = (
           <>
             <div className="section-label">Live telemetry</div>
             <DL
               rows={[
-                ['Utilization', g.util + '%'],
-                ['Temperature', g.temp + '°C'],
-                ['Power', `${g.power} / ${g.powerMax} W`],
-                ['VRAM', `${g.vramUsed} / ${g.vramTotal} GB`],
-                ['Fan', g.fan + '%'],
-                ['Clock', `${g.clock} / ${g.clockMax} MHz`],
-                ['Driver', g.driver],
+                ['Utilization', dash(g.util, (v) => v + '%')],
+                ['Temperature', dash(g.temp, (v) => v + '°C')],
+                ['Power', `${dash(g.power)} / ${dash(g.powerMax)} W`],
+                ['VRAM', `${dash(g.vramUsed)} / ${dash(g.vramTotal)} GB`],
+                ['Fan', dash(g.fan, (v) => v + '%')],
+                [
+                  'Clock',
+                  g.clockMax != null
+                    ? `${dash(g.clock)} / ${g.clockMax} MHz`
+                    : dash(g.clock, (v) => v + ' MHz'),
+                ],
+                ['Driver', g.driver || '— · not exported'],
               ]}
             />
-            <div className="section-label">Utilization · last hour</div>
+            <div className="section-label">
+              {gLive
+                ? `Utilization · last ${nHist} sample${nHist === 1 ? '' : 's'} (3 s apart)`
+                : 'Utilization · last hour'}
+            </div>
             <div
               style={{
                 background: 'var(--gl-surface)',
@@ -1573,7 +1591,12 @@ function Drawer({ entity, onClose, actions, schedule, spacingHours }) {
               <Sparkline data={g.utilHist} color="var(--gl-cyan)" height={64} />
             </div>
             <div className="section-label">VRAM by process</div>
-            {g.procs.map((p) => (
+            {(g.procs || []).length === 0 && (
+              <div className="mono c-dim" style={{ fontSize: 11 }}>
+                — no per-process VRAM series is exported
+              </div>
+            )}
+            {(g.procs || []).map((p) => (
               <div key={p.name} style={{ marginBottom: 9 }}>
                 <div
                   className="mono"
@@ -1690,20 +1713,35 @@ function Drawer({ entity, onClose, actions, schedule, spacingHours }) {
         body = (
           <>
             <div className="section-label">Throughput · last 30 days</div>
-            <div
-              style={{
-                background: 'var(--gl-surface)',
-                padding: 12,
-                border: '1px solid var(--gl-hairline)',
-              }}
-            >
-              <MiniBars
-                data={p.perDay}
-                color="cyan"
-                labels={['30d ago', 'today']}
-                height={90}
-              />
-            </div>
+            {p.perDay && p.perDay.length ? (
+              <div
+                style={{
+                  background: 'var(--gl-surface)',
+                  padding: 12,
+                  border: '1px solid var(--gl-hairline)',
+                }}
+              >
+                <MiniBars
+                  data={p.perDay}
+                  color="cyan"
+                  labels={['30d ago', 'today']}
+                  height={90}
+                />
+              </div>
+            ) : (
+              // Live has no per-day throughput read; this chart used to be
+              // the seed's 30 demo bars in live mode.
+              <div
+                className="mono c-dim"
+                style={{
+                  fontSize: 11,
+                  padding: '10px 12px',
+                  border: '1px dashed var(--gl-hairline)',
+                }}
+              >
+                Per-day throughput — no console read yet
+              </div>
+            )}
             <div className="section-label">Stage distribution</div>
             {p.stages.map((s) => (
               <div key={s.name} style={{ marginBottom: 8 }}>
@@ -1717,11 +1755,11 @@ function Drawer({ entity, onClose, actions, schedule, spacingHours }) {
                   }}
                 >
                   <span className="c-muted">{s.name}</span>
-                  <span className="c-text tnum">{s.count}</span>
+                  <span className="c-text tnum">{dash(s.count)}</span>
                 </div>
                 <Meter
                   value={s.count}
-                  max={Math.max(...p.stages.map((x) => x.count)) || 1}
+                  max={Math.max(...p.stages.map((x) => x.count || 0)) || 1}
                   color={s.state === 'warn' ? 'amber' : ''}
                 />
               </div>
@@ -1729,10 +1767,14 @@ function Drawer({ entity, onClose, actions, schedule, spacingHours }) {
             <div className="section-label">SLO</div>
             <DL
               rows={[
-                ['Success rate', p.successRate + '%'],
-                ['Avg completion', p.avgCompletion],
-                ['Cadence', '0.8 / 1.0 per day'],
-              ]}
+                [
+                  'Success rate',
+                  typeof p.successRate === 'number' ? p.successRate + '%' : '—',
+                ],
+                ['Avg completion', dash(p.avgCompletion)],
+                // A typed-in figure, not a read: mock only.
+                !window.PX.api.isLive() && ['Cadence', '0.8 / 1.0 per day'],
+              ].filter(Boolean)}
             />
           </>
         );
@@ -1860,8 +1902,14 @@ function Drawer({ entity, onClose, actions, schedule, spacingHours }) {
             <div className="section-label">Memory</div>
             <DL
               rows={[
-                ['Total vectors', (b.totalEmbeddings ?? 0).toLocaleString()],
-                ['Model', b.model + (b.dim ? ` · ${b.dim}d` : '')],
+                [
+                  'Total vectors',
+                  dash(b.totalEmbeddings, (n) => n.toLocaleString()),
+                ],
+                [
+                  'Model',
+                  b.model ? b.model + (b.dim ? ` · ${b.dim}d` : '') : '—',
+                ],
                 [
                   'Queue depth',
                   b.queueDepth == null ? '— · no HTTP route' : b.queueDepth,
@@ -1909,6 +1957,8 @@ function Drawer({ entity, onClose, actions, schedule, spacingHours }) {
           </div>
         );
         const energyUsd = c.electricityUsdMonth;
+        const cUsd = (v) => dash(v, (n) => '$' + Number(n).toFixed(2));
+        const cLive = window.PX.api.isLive();
         body = (
           <>
             <div className="section-label">LLM/API spend · 30 days</div>
@@ -1961,31 +2011,39 @@ function Drawer({ entity, onClose, actions, schedule, spacingHours }) {
             <div className="section-label">Budget · spend vs cap</div>
             <DL
               rows={[
-                ['Month to date', '$' + c.monthToDate.toFixed(2)],
-                ['Monthly cap', '$' + c.budget],
-                ['Projected', '$' + c.projected.toFixed(2)],
-                ['Daily burn', '$' + (c.dailyBurn ?? 0).toFixed(2) + '/day'],
+                ['Month to date', cUsd(c.monthToDate)],
+                ['Monthly cap', dash(c.budget, (b) => '$' + b)],
+                ['Projected', cUsd(c.projected)],
+                [
+                  'Daily burn',
+                  c.dailyBurn != null ? cUsd(c.dailyBurn) + '/day' : '—',
+                ],
                 ['Status', c.status || '—'],
               ]}
             />
             <div className="section-label">Infra &amp; energy</div>
             <DL
               rows={[
-                ['Infra', '$0/mo · self-hosted'],
+                // Infra + Agent API are typed-in figures with no read
+                // behind them (no by-provider cost route): mock only.
+                !cLive && ['Infra', '$0/mo · self-hosted'],
                 [
                   'Energy',
                   energyUsd != null
                     ? `$${energyUsd.toFixed(2)}/mo · ${window.PX.api.electricitySourceNote(c.electricitySource, c.electricityCoveragePct)}`
                     : '— pending',
                 ],
-                ['Agent API', '$' + (c.agentApiMonth ?? 0).toFixed(2) + '/mo'],
-              ]}
+                !cLive && [
+                  'Agent API',
+                  '$' + (c.agentApiMonth ?? 0).toFixed(2) + '/mo',
+                ],
+              ].filter(Boolean)}
             />
             <div
               className="mono c-dim"
               style={{ fontSize: 10.5, marginTop: 8 }}
             >
-              {c.agentApiNote}
+              {cLive ? '' : c.agentApiNote}
             </div>
           </>
         );

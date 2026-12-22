@@ -19,8 +19,13 @@ console/
 └── js/               ← React app (in-browser Babel), data, API adapter
 ```
 
-It ships with realistic **mock data** so it runs with zero backend. Flip it to
-**live** from the in-app Connection panel (App Settings → Connection).
+**A browser always boots LIVE.** The mock dataset in `js/data.js` is a
+dev/demo seed: it renders only behind the page seam `window.PX_API_LIVE = false`
+(with a fixed "MOCK DATA" banner) and in the windowless test harness. In live
+mode nothing from the seed is ever drawn. A panel whose read has not loaded says
+so, and a console with no saved credentials says "NOT SIGNED IN" across the top
+from its first paint (see [Live mode never shows the seed](#live-mode-never-shows-the-seed)).
+Sign in from **App Settings → Connection**.
 
 ---
 
@@ -100,12 +105,53 @@ poindexter auth register-client \
    (`PX.api.setClient(id, secret)` under the hood). The adapter mints a JWT from
    `POST /token` and refreshes it automatically; the secret is kept in
    `localStorage`, never sent anywhere but `/token`.
-3. **Test connection** → then toggle **Live** on (`PX.api.setLive(true)`,
-   persisted).
+3. **Test connection.** It checks two things and reports them separately: the
+   worker answers (`GET /api/health`, which needs no token) and the credentials
+   work (`PX.api.verifyAuth()` mints a fresh JWT). A wrong client reads
+   "Worker reachable, but sign-in failed — …", not "Connected". On success the
+   sign-in banner clears and every panel refetches at once; no reload needed.
+
+There is no Live toggle (it was removed after a persisted `px_live='0'` locked a
+phone into the mock simulation): a browser is always live.
 
 Settings then read/write your real `app_settings` table. Most read surfaces are
 already wired (below); anything without a live route renders an explicit
-empty/"not wired" state rather than mock numbers.
+"no live source yet" state rather than mock numbers.
+
+### Live mode never shows the seed
+
+Until 2026-12-22 a live console could draw the mock seed as if it were the
+stack. `app.jsx` initialised its state from the seed and fell back to it
+(`xR.data || PX.x`) whenever a read had not loaded, so a browser with no saved
+OAuth client showed two fake posts awaiting approval, a fake failed task and
+"CLOUD SPEND $11.42", with a small "stale" chip per panel as the only cue. One
+route failing on first load did the same to its own panel.
+
+The rules now, and where each lives:
+
+| Rule                                                                                                                                                                                                                                                                                                | Seam                                                |
+| --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------- |
+| The UI gets a starting value only from `PX.base(key)`: the seed in mock, an **empty shape** in live (lists empty, **no number anywhere**). An unknown key throws.                                                                                                                                   | `js/data.js` (`LIVE_EMPTY`)                         |
+| A resource that has never loaded is `PXR.unloaded(res)`. `<Panel fresh=…>` / `<Panel load=…>` then draws a "NO DATA" notice in place of the body and drops the header meta and Detail action, so no panel reads "0 FINDINGS" or "inbox zero" about a read that never happened.                      | `js/reliability.js`, `js/primitives.jsx` (`NoData`) |
+| The notice names the cause: not signed in, credentials rejected, this read failed (with its error), or still loading.                                                                                                                                                                               | `PXR.describeNoData`                                |
+| Sign-in state is known without a request: `PX.api.authState()` is `missing` at boot when no client is saved, `rejected` when `POST /token` answers 400/401/403 (a 429 or 5xx says nothing about the credentials), `ok` after a mint. `<AuthBanner>` reads it, so the banner is in the first render. | `js/api.js`, `js/primitives.jsx`                    |
+| The heartbeat is reachability only. `PX.api.health()` sends no token, so a signed-out console is not misreported as "Backend unreachable".                                                                                                                                                          | `js/api.js`                                         |
+| The hand-rolled effects (approvals, tasks, memory, social, gates, GPU, events) record their first load in `PXR.loadsReducer`, so their panels follow the same rule.                                                                                                                                 | `js/app.jsx`                                        |
+| Live adapters do not fall back to seed values. `gpu()` returns `null` for a metric Prometheus did not return; `serviceHealth()` blanks the roster's demo readings before building rows.                                                                                                             | `js/api.js`                                         |
+
+Two panels have **no console read at all** and say "NO LIVE SOURCE YET" in live
+mode, with a link to where the numbers are: **QA Rails** (the rail list and
+which rails gate are DB values in `qa_gates`; pass rates are `audit_log` rows)
+and **Revenue** (no `/api/revenue` route; `revenue_events` is on the Grafana
+Revenue board). In mock mode both still draw the seed.
+
+Adding a panel: take its starting value from `PX.base('<key>')` (add the empty
+shape to `LIVE_EMPTY`), pass its resource as `fresh`, and render `null` numbers
+with `dash()`. `js/__tests__/live.noseed.test.js` renders the real console in a
+vm realm (every script `index.html` names, JSX compiled by the vendored Babel,
+effects not run) signed out, signed in with every read failed, and in mock, in
+each top-level view, and fails if any seed string or seed figure is in the
+output.
 
 ---
 
@@ -204,13 +250,13 @@ source task's latest `pipeline_versions` score via the
 `posts.metadata->>'pipeline_task_id'` seam; unscored pre-seam posts are
 excluded, zero scored posts renders `—`), and **failed (24h)** from
 `GET /api/tasks?status=failed` windowed client-side off the failure timestamp
-(a clean day is a real `0`; a failed read is `—`). Mock
-mode keeps the static `PX.kpis`. The Revenue and QA panels are intentionally
-static (documented at their call sites in `app.jsx`): Revenue is
-pre-revenue/billing-gated with no `/api/revenue` read, and QA's rail list is the
-real config already (graduating a rail is a `qa_gates.<rail>.required_to_pass`
-change via `poindexter qa-gates require <rail>` / `… advisory <rail>`, not a
-console edit).
+(a clean day is a real `0`; a failed read is `—`, and so is every tile before
+its read has loaded). Mock mode keeps the static `PX.kpis`. The **Wall** view
+renders this same projection; it used to be handed the raw seed in both modes.
+The Revenue and QA panels have no live read and say so in live mode (see
+[Live mode never shows the seed](#live-mode-never-shows-the-seed)); graduating a
+rail is a `qa_gates.<rail>.required_to_pass` change via
+`poindexter qa-gates require <rail>` / `… advisory <rail>`, not a console edit.
 
 ### Service restarts (#909)
 

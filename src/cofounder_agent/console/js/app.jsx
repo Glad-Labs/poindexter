@@ -29,33 +29,45 @@ const RAIL = [
 
 function App() {
   const PX = window.PX;
-  const [inbox, setInbox] = useS(PX.inbox);
+  // Starting values come from PX.base(), never from the seed directly: in
+  // live mode it returns empty shapes (lists empty, numbers null), so nothing
+  // from data.js can be on screen while — or because — a read has not loaded.
+  // See LIVE_EMPTY in data.js for the incident that earned it.
+  const [inbox, setInbox] = useS(() => PX.base('inbox'));
   const [approved, setApproved] = useS([]); // live: staged tasks, awaiting publish
-  const [gpu, setGpu] = useS(PX.gpu);
-  const [pipeline, setPipeline] = useS(PX.pipeline); // live: real /api/tasks
+  const [gpu, setGpu] = useS(() => PX.base('gpu'));
+  const [pipeline, setPipeline] = useS(() => PX.base('pipeline')); // live: real /api/tasks
+  // Which hand-rolled reads below have ever loaded (PXR.loadsReducer). Their
+  // panels show the no-data notice until then, the same as the polled
+  // resources' panels do via `fresh`.
+  const [loads, dispatchLoad] = React.useReducer(
+    window.PXR.loadsReducer,
+    window.PXR.LOADS_INIT
+  );
+  const loadOk = (key) => dispatchLoad({ type: 'ok', key, at: Date.now() });
+  const loadErr = (key, error) => dispatchLoad({ type: 'error', key, error });
+  const loadOf = (key) => window.PXR.loadOf(loads, key);
+  // Bumped when the console signs in, so every effect below refetches at once.
+  const epoch = window.PXR.useRefreshEpoch();
+  // Sign-in state for the status chip and to keep quiet below: when the
+  // console is signed out, every authed read fails for that one reason and
+  // the banner already says it, so a toast per panel is noise.
+  const [auth, setAuthSt] = useS(() => PX.api.authState());
+  useE(() => PX.api.onAuthChange(setAuthSt), []);
+  const signedOut = auth.status === 'missing' || auth.status === 'rejected';
   // Migrated to usePolledResource (Task 9 — see the "Live poll resources"
   // block below): services, cost, logs, findings, seo, newsletter, traces,
   // media, schedule, topics.
   // Brain state has TWO live writers (memory-stats + brain-activity effects
-  // below), each owning a disjoint slice. Live starts the brain-daemon fields
-  // honest-empty instead of the mock's fabricated rows (feedback_no_dummy_data):
-  // decisions belong to /api/brain/stats from its first resolve; growth /
-  // recent / queueDepth / lastCycle have no HTTP route at all. This one-time
-  // wipe replaces the stub fields the memoryStats mapper used to emit — those
-  // re-blanked `decisions` on every 60s resolve, clobbering the real rows the
-  // 5-min brain-activity effect wrote ("no decisions yet" ~80% of the time).
-  const [brain, setBrain] = useS(() =>
-    PX.api.isLive()
-      ? {
-          ...PX.brain,
-          decisions: [],
-          growth: [],
-          recent: [],
-          queueDepth: null,
-          lastCycle: null,
-        }
-      : PX.brain
-  );
+  // below), each owning a disjoint slice. Live starts wholly empty: the corpus
+  // slice belongs to /api/memory/stats and decisions to /api/brain/stats from
+  // their first resolve; growth / recent / queueDepth / lastCycle have no HTTP
+  // route at all and stay empty. (It used to start from the seed with only
+  // those daemon fields wiped, so the seed's vector counts showed until, or
+  // unless, memory-stats loaded.) The memoryStats mapper must not emit keys
+  // outside its slice — stub fields there once re-blanked `decisions` on every
+  // 60s resolve ("no decisions yet" ~80% of the time).
+  const [brain, setBrain] = useS(() => PX.base('brain'));
   const [social, setSocial] = useS({ drafts: [] }); // live: GET /api/social/drafts
   const [logFilter, setLogFilter] = useS({ service: '', level: '' });
   // live: KPI-strip reads with no home panel — GET /api/posts (published 30d
@@ -102,8 +114,10 @@ function App() {
   );
 
   // ── Live poll resources (Task 9: clean single-state effects migrated onto
-  // usePolledResource). Each derives `x = xR.data || PX.x` and passes `fresh={xR}`
-  // to its panel for the per-panel <Freshness> badge. On a failed poll the hook
+  // usePolledResource). Each derives `x = xR.data || PX.base('x')` and passes
+  // `fresh={xR}` to its panel. Until a resource has loaded, PX.base() is the
+  // empty shape in live mode (the seed only in mock) and the panel draws the
+  // no-data notice off `fresh`. On a failed poll the hook
   // retains last-good data + flips stale (the badge is the signal); the old
   // per-poll error toast is dropped as popup-spam (the global ConnectionBanner
   // covers a full outage). Bespoke effects with transforms / multi-state /
@@ -120,7 +134,7 @@ function App() {
         : Promise.resolve(PX.services),
     { intervalMs: 30_000, key: 'serviceHealth' }
   );
-  const services = servicesR.data || PX.services;
+  const services = servicesR.data || PX.base('services');
 
   // GPU scheduler queue (poindexter#914 P0) — holder + waiters + hold stats
   // for the GPU panel's "holder / waiting" strip. 10s: queue movement is
@@ -138,20 +152,20 @@ function App() {
       if (!PX.api.isLive()) return Promise.resolve(PX.cost);
       return PX.api.budget().then((b) => {
         if (!b) throw new Error('budget: empty read');
-        // Merge the live spend read onto the PX.cost base: static facts
-        // ($0 infra, notes) come from the base; byModel/daily stay empty
-        // until those reads are routed (honest-empty, not mocked).
-        // electricity_* now rides the same budget() read (cost_aggregation_
-        // service surfaces cost_ledger's measured ledger) — real, not
-        // Prometheus-estimated.
+        // Every figure is the budget read's own or null (the panel draws a
+        // dash). This used to spread the seed underneath and fall back to it
+        // field by field, so a budget read missing one field showed the demo
+        // number ($11.42 spent, $50 cap) for it. byModel/daily stay empty
+        // until those reads are routed. electricity_* rides the same
+        // budget() read (cost_aggregation_service surfaces cost_ledger's
+        // measured ledger) — real, not Prometheus-estimated.
         return {
-          ...PX.cost,
-          monthToDate: b.amount_spent ?? PX.cost.monthToDate,
-          budget: b.monthly_budget ?? PX.cost.budget,
-          projected: b.projected_final_cost ?? PX.cost.projected,
-          dailyBurn: b.daily_burn_rate ?? PX.cost.dailyBurn,
-          percentUsed: b.percent_used ?? PX.cost.percentUsed,
-          status: b.status ?? PX.cost.status,
+          monthToDate: b.amount_spent ?? null,
+          budget: b.monthly_budget ?? null,
+          projected: b.projected_final_cost ?? null,
+          dailyBurn: b.daily_burn_rate ?? null,
+          percentUsed: b.percent_used ?? null,
+          status: b.status ?? null,
           alerts: b.alerts ?? [],
           byModel: [],
           daily: [],
@@ -163,7 +177,7 @@ function App() {
     },
     { intervalMs: 5 * 60 * 1000, key: 'budget' }
   );
-  const cost = costR.data || PX.cost;
+  const cost = costR.data || PX.base('cost');
 
   // Logs re-fetch immediately when the service/level filter changes: the filter
   // is encoded in `key`, and usePolledResource re-runs its effect on key change.
@@ -182,19 +196,19 @@ function App() {
     },
     { intervalMs: 10_000, key: `logs:${logFilter.service}:${logFilter.level}` }
   );
-  const logs = logsR.data || PX.logs;
+  const logs = logsR.data || PX.base('logs');
 
   const findingsR = window.PXR.usePolledResource(
     () => (PX.api.isLive() ? PX.api.findings() : Promise.resolve(PX.findings)),
     { intervalMs: 5 * 60 * 1000, key: 'findings' }
   );
-  const findings = findingsR.data || PX.findings;
+  const findings = findingsR.data || PX.base('findings');
 
   const seoR = window.PXR.usePolledResource(
     () => (PX.api.isLive() ? PX.api.seo() : Promise.resolve(PX.seo)),
     { intervalMs: 5 * 60 * 1000, key: 'seo' }
   );
-  const seo = seoR.data || PX.seo;
+  const seo = seoR.data || PX.base('seo');
 
   // newsletter has no mock base (honest-empty null in mock mode, per its
   // isLive-gated original); derive straight off the resource, no `|| PX.x`.
@@ -211,7 +225,7 @@ function App() {
         : Promise.resolve(PX.traces),
     { intervalMs: 60 * 1000, key: 'traces' }
   );
-  const traces = tracesR.data || PX.traces;
+  const traces = tracesR.data || PX.base('traces');
 
   // Task-trace board (front-door): running + recent tasks. 30s cadence like the
   // other observ polls; the deep-dive (TraceDeepDive) owns its own faster poll.
@@ -233,7 +247,7 @@ function App() {
     () => (PX.api.isLive() ? PX.api.activity() : Promise.resolve(PX.activity)),
     { intervalMs: 3000, key: 'activity' }
   );
-  const activity = activityR.data || PX.activity;
+  const activity = activityR.data || PX.base('activity');
 
   // These three poll cleanly but ALSO carry optimistic drawer actions (Gate-2
   // decide / reschedule / topic triage). The poll migrates here; the drawer
@@ -243,13 +257,13 @@ function App() {
     () => (PX.api.isLive() ? PX.api.mediaQueue() : Promise.resolve(PX.media)),
     { intervalMs: 60 * 1000, key: 'media' }
   );
-  const media = mediaR.data || PX.media;
+  const media = mediaR.data || PX.base('media');
 
   const scheduleR = window.PXR.usePolledResource(
     () => (PX.api.isLive() ? PX.api.schedule() : Promise.resolve(PX.schedule)),
     { intervalMs: 60 * 1000, key: 'schedule' }
   );
-  const schedule = scheduleR.data || PX.schedule;
+  const schedule = scheduleR.data || PX.base('schedule');
 
   // app_settings.publish_spacing_hours, for the drawer slot picker's "After
   // queue" preset. Polled hourly rather than per-render — it's a cadence
@@ -271,10 +285,34 @@ function App() {
     },
     { intervalMs: 5 * 60 * 1000, key: 'topics' }
   );
-  const topics = topicsR.data || PX.topics;
+  const topics = topicsR.data || PX.base('topics');
 
   // ── Live simulation (subtle) ──────────────────────────────
   useE(() => {
+    // One real sample per poll, appended to a rolling window. The window
+    // starts EMPTY and fills as samples arrive; it used to start as the
+    // seed's 26 demo points, so the "last hour" sparkline was invented for
+    // its first 78 seconds. A reading Prometheus did not return is skipped,
+    // not pushed as 0.
+    const GPU_HIST = 26;
+    const push = (hist, v) =>
+      v == null ? hist : [...hist, Math.round(v)].slice(-GPU_HIST);
+    const pollGpu = () =>
+      PX.api
+        .gpu()
+        .then((real) => {
+          setGpu((g) => ({
+            ...g,
+            ...real,
+            utilHist: push(g.utilHist, real.util),
+            tempHist: push(g.tempHist, real.temp),
+          }));
+          loadOk('gpu');
+        })
+        .catch((e) => loadErr('gpu', e));
+    // Live: read once now rather than leaving the panel blank for the first
+    // interval.
+    if (PX.api.isLive()) pollGpu();
     const feedTimer = setInterval(() => {
       // Live mode's feed is driven by the real /api/pipeline/events poll
       // (effect below); the random simulator is mock-only.
@@ -302,17 +340,7 @@ function App() {
       // reading into the sparkline history. Mock: subtle local jitter so the
       // gauges feel alive without a backend.
       if (PX.api.isLive()) {
-        PX.api
-          .gpu()
-          .then((real) =>
-            setGpu((g) => ({
-              ...g,
-              ...real,
-              utilHist: [...g.utilHist.slice(1), Math.round(real.util)],
-              tempHist: [...g.tempHist.slice(1), Math.round(real.temp)],
-            }))
-          )
-          .catch(() => {});
+        pollGpu();
         return;
       }
       setGpu((g) => {
@@ -373,6 +401,7 @@ function App() {
       try {
         const lines = await PX.api.pipelineEvents();
         if (!alive || !Array.isArray(lines)) return;
+        loadOk('events');
         const incoming = lines.filter(
           (l) => l && l.id != null && !seen.has(l.id)
         );
@@ -383,7 +412,13 @@ function App() {
           fresh: true,
           key: 'ev' + l.id,
         }));
-        setFeed((f) => [...add, ...f].slice(0, 40));
+        // Skip lines already on screen: a sign-in refetch (epoch) restarts
+        // this effect with an empty `seen`, and the same event must not be
+        // prepended twice.
+        setFeed((f) => {
+          const have = new Set(f.map((x) => x.key));
+          return [...add.filter((l) => !have.has(l.key)), ...f].slice(0, 40);
+        });
         add.forEach((l) =>
           setTimeout(() => {
             if (alive)
@@ -392,8 +427,10 @@ function App() {
               );
           }, 1200)
         );
-      } catch (_e) {
-        /* honest-empty: leave the feed as-is on a transient error */
+      } catch (e) {
+        /* leave the feed as-is on a transient error; the panel says "no
+           data" only if this read has never worked */
+        loadErr('events', e);
       }
     };
     tick();
@@ -402,7 +439,25 @@ function App() {
       alive = false;
       clearInterval(id);
     };
-  }, []);
+  }, [epoch]);
+
+  // A failed-read toast, unless the console is signed out: then every authed
+  // read fails for that one reason and the banner already names it.
+  const signedOutNow = () => {
+    const a = PX.api.authState().status;
+    return a === 'missing' || a === 'rejected';
+  };
+  const failToast = (label, e) => {
+    if (signedOutNow()) return;
+    pushToast(`${label} — ${e.message}`, 'red', '✕');
+  };
+  // The same rule for views that raise their own toasts (Chat): drop an error
+  // toast while signed out. Anything else, and everything once signed in,
+  // goes through untouched.
+  const authQuietToast = (msg, tone, glyph) => {
+    if (tone === 'red' && signedOutNow()) return;
+    pushToast(msg, tone, glyph);
+  };
 
   // ── Live: load real pending approvals into the inbox ──────
   // Task 9 exception (stays a bespoke effect): writes TWO states — it maps the
@@ -425,8 +480,10 @@ function App() {
         setInbox(((pending && pending.items) || []).map(approvalToInbox));
         // GET /api/tasks now returns the canonical {items,…} envelope (poindexter#745).
         setApproved((Array.isArray(appr) ? appr : appr && appr.items) || []);
+        loadOk('approvals');
       } catch (e) {
-        pushToast(`Approvals load failed — ${e.message}`, 'red', '✕');
+        loadErr('approvals', e);
+        failToast('Approvals load failed', e);
       }
     };
     load();
@@ -435,7 +492,7 @@ function App() {
       alive = false;
       clearInterval(timer);
     };
-  }, []);
+  }, [epoch]);
 
   // ── Live: load real tasks into the Pipeline panel ─────────
   // Task 9 exception (stays a bespoke effect): not a plain setState — it maps
@@ -454,8 +511,10 @@ function App() {
         // GET /api/tasks now returns the canonical {items,…} envelope (poindexter#745).
         const rows = ((res && res.items) || []).map(taskToRow);
         setPipeline((p) => withLiveCounts(p, rows));
+        loadOk('tasks');
       } catch (e) {
-        pushToast(`Tasks load failed — ${e.message}`, 'red', '✕');
+        loadErr('tasks', e);
+        failToast('Tasks load failed', e);
       }
     };
     load();
@@ -464,7 +523,7 @@ function App() {
       alive = false;
       clearInterval(timer);
     };
-  }, []);
+  }, [epoch]);
 
   // ── Live: real embedding corpus (GET /api/memory/stats) ───
   // Task 9 exception (stays a bespoke effect): the `brain` state is fed by TWO
@@ -484,8 +543,10 @@ function App() {
         const res = await PX.api.memoryStats();
         if (!alive || !res) return;
         setBrain((prev) => ({ ...prev, ...res }));
+        loadOk('memory');
       } catch (e) {
-        pushToast(`Memory stats load failed — ${e.message}`, 'red', '✕');
+        loadErr('memory', e);
+        failToast('Memory stats load failed', e);
       }
     };
     load();
@@ -494,7 +555,7 @@ function App() {
       alive = false;
       clearInterval(timer);
     };
-  }, []);
+  }, [epoch]);
 
   // ── Live: brain daemon activity (GET /api/brain/stats) ───
   // Task 9 exception (stays a bespoke effect): second writer of the shared
@@ -534,7 +595,7 @@ function App() {
       alive = false;
       clearInterval(timer);
     };
-  }, []);
+  }, [epoch]);
 
   // ── Live: social draft queue (GET /api/social/drafts) ───────
   // Task 9 exception (stays a bespoke effect): writes TWO states — `social` AND
@@ -570,8 +631,10 @@ function App() {
           const nonSocial = prev.filter((i) => i.kind !== 'social');
           return [...nonSocial, ...pendingDrafts.map(draftToInbox)];
         });
+        loadOk('social');
       } catch (e) {
-        pushToast(`Social drafts load failed — ${e.message}`, 'red', '✕');
+        loadErr('social', e);
+        failToast('Social drafts load failed', e);
       }
     };
     load();
@@ -580,7 +643,7 @@ function App() {
       alive = false;
       clearInterval(timer);
     };
-  }, []);
+  }, [epoch]);
 
   // ── Live: graph approval-gate queue (GET /api/gates/pending) ─
   // Task 9 exception (stays a bespoke effect): replace-by-kind merge into the
@@ -603,8 +666,10 @@ function App() {
           const nonGate = prev.filter((i) => i.kind !== 'gate');
           return [...nonGate, ...items.map(gateToInbox)];
         });
+        loadOk('gates');
       } catch (e) {
-        pushToast(`Gate queue load failed — ${e.message}`, 'red', '✕');
+        loadErr('gates', e);
+        failToast('Gate queue load failed', e);
       }
     };
     load();
@@ -613,7 +678,7 @@ function App() {
       alive = false;
       clearInterval(timer);
     };
-  }, []);
+  }, [epoch]);
 
   // ── Live: merge the Gate-2 media queue into the Action Inbox ──
   // `media` (mediaR, above) already polls GET /api/media-approval/pending on
@@ -667,7 +732,7 @@ function App() {
       alive = false;
       clearInterval(timer);
     };
-  }, []);
+  }, [epoch]);
 
   // ── ⌘K command palette ────────────────────────────────────
   useE(() => {
@@ -1589,7 +1654,12 @@ function App() {
     },
   };
 
-  const open = (type, data, extra) => setEntity({ type, data, ...extra });
+  // No record, no drawer: a panel with no live source passes null (QA,
+  // revenue), and a drawer body dereferences its record.
+  const open = (type, data, extra) => {
+    if (data == null) return;
+    setEntity({ type, data, ...extra });
+  };
 
   // ── Command palette commands (built from live state) ──────────────────
   const commands = useMemo(() => {
@@ -1755,7 +1825,29 @@ function App() {
     return cmds;
   }, [inbox, services]);
 
+  // The inbox is merged from four reads. Each entry is [label, load record];
+  // the inbox says "no data" while none has loaded and names any that has
+  // not, so "inbox zero" is only ever said about reads that happened.
+  const inboxLoads = [
+    ['approvals', loadOf('approvals')],
+    ['gates', loadOf('gates')],
+    ['social drafts', loadOf('social')],
+    ['media', mediaR],
+  ];
+
   const sysState = useMemo(() => {
+    // Live, and something this chip summarises has never been read: say so.
+    // "ALL SYSTEMS NOMINAL" over an empty service list and an empty inbox is
+    // a verdict nobody reached. Signed out outranks the rest because it is
+    // the reason for it.
+    if (PX.api.isLive()) {
+      if (signedOut) return ['warn', 'NOT SIGNED IN'];
+      if (
+        window.PXR.unloaded(servicesR) ||
+        window.PXR.unloaded(loadOf('approvals'))
+      )
+        return ['warn', 'NO DATA YET'];
+    }
     if (services.some((s) => s.status === 'err'))
       return [
         'err',
@@ -1764,7 +1856,7 @@ function App() {
     const open = inbox.length;
     if (open > 0) return ['warn', `${open} NEED ATTENTION`];
     return ['ok', 'ALL SYSTEMS NOMINAL'];
-  }, [services, inbox]);
+  }, [services, inbox, signedOut, servicesR.lastUpdatedAt, loads]);
 
   // Overview KPI strip. Mock: the static PX.kpis. Live: project the real reads
   // onto the strip via the pure mapper — spend from the SAME budget()-loaded
@@ -1774,11 +1866,17 @@ function App() {
   // (kpis.js / feedback_no_dummy_data).
   const kpis = useMemo(() => {
     if (!PX.api.isLive()) return PX.kpis;
-    const pendingApproval = inbox.filter((i) => i.kind === 'approve').length;
+    // null (→ '—') until the approvals read has loaded: a 0 from an inbox
+    // nobody has fetched would read "inbox zero".
+    const pendingApproval = window.PXR.unloaded(loadOf('approvals'))
+      ? null
+      : inbox.filter((i) => i.kind === 'approve').length;
     return PX.kpisFromLive(
-      PX.kpis,
+      // Live base: ids + labels only, so no seed value can ride through.
+      PX.base('kpis'),
       {
-        cost,
+        // Unloaded budget → null → the spend tile's '—'.
+        cost: costR.data,
         pendingApproval,
         posts: kpiReads.posts,
         views: kpiReads.views,
@@ -1786,12 +1884,13 @@ function App() {
       },
       Date.now()
     );
-  }, [cost, inbox, kpiReads]);
+  }, [costR.data, inbox, kpiReads, loads]);
 
-  return (
+  // The app grid. The banners are stacked ABOVE it by the .shell wrapper in
+  // the return below (kept as a variable so this block's indentation, and
+  // every open PR touching it, is left alone).
+  const appNode = (
     <div className={`app gl-atmosphere mode-${mode}`}>
-      <MockModeBanner />
-      <ConnectionBanner />
       {/* Rail */}
       <nav className="rail">
         <div className="rail__logo" title="Poindexter">
@@ -1935,6 +2034,7 @@ function App() {
               <div id="sec-overview-inbox">
                 <ActionInbox
                   items={inbox}
+                  loads={inboxLoads}
                   filter={filter}
                   setFilter={setFilter}
                   onOpen={(it) => open('inbox', it)}
@@ -1979,6 +2079,7 @@ function App() {
               <div id="sec-pipeline">
                 <PipelinePanel
                   pipeline={pipeline}
+                  load={loadOf('tasks')}
                   onOpen={() => open('pipeline', pipeline)}
                   onOpenTask={(t) => open('task', t)}
                   onRetry={A.retry}
@@ -1996,6 +2097,7 @@ function App() {
               <div id="sec-social">
                 <SocialPanel
                   social={social}
+                  load={loadOf('social')}
                   onApprove={A.socialApproveDraft}
                   onReject={A.socialRejectDraft}
                   onSchedule={A.socialScheduleDraft}
@@ -2008,7 +2110,9 @@ function App() {
               <div id="sec-gpu">
                 <GpuHud
                   gpu={gpu}
+                  load={loadOf('gpu')}
                   queue={gpuQueue}
+                  queueFresh={gpuQueueR}
                   onOpen={() => open('gpu', gpu)}
                 />
               </div>
@@ -2036,32 +2140,39 @@ function App() {
                 />
               </div>
               <div id="sec-revenue">
-                {/* Intentionally static (raw PX.revenue, no live effect):
-                    pre-revenue, billing gated (project_monetization), and there
-                    is no /api/revenue read. PX.revenue carries live:false so the
-                    panel already renders an honest $0 / "billing not live yet" —
-                    never a fabricated figure. Wire a live effect here when a
-                    revenue route + a first real sale land. */}
+                {/* No live effect: there is no /api/revenue read. Mock shows
+                    the seed's pre-revenue $0. Live gets null and the panel
+                    says "no live source yet" and points at the Grafana
+                    Revenue board: revenue_events has had a real producer
+                    since 2026-09-22, so a hardcoded "$0 · PRE-REVENUE" here
+                    was a figure the console never read. Wire a live effect
+                    when a revenue route lands. */}
                 <RevenuePanel
-                  revenue={PX.revenue}
-                  onOpen={() => open('revenue', PX.revenue)}
+                  revenue={PX.base('revenue')}
+                  onOpen={() => open('revenue', PX.base('revenue'))}
                 />
               </div>
               <div id="sec-brain">
                 <BrainPanel
                   brain={brain}
+                  load={loadOf('memory')}
                   onOpen={() => open('brain', brain)}
                   onEmbed={A.embed}
                 />
               </div>
               <div id="sec-qa">
-                {/* Intentionally static (raw PX.qa, no live effect): the rail
-                    list IS the real current config (modules/content/atoms/qa_*.py
-                    → qa.aggregate) and QAPanel already branches on isLive() for
-                    its meta. Pass/reject rates have no console read surface;
-                    graduating a rail is a qa_gates.<rail>.required_to_pass change,
-                    not a console edit. Wire from qa_gates here if a read lands. */}
-                <QAPanel qa={PX.qa} onOpen={() => open('qa', PX.qa)} />
+                {/* No live effect: the console has no read for qa_gates or for
+                    per-pass results. Mock shows the seed. Live gets null and
+                    the panel says "no live source yet": the seed's rail list
+                    is a hand copy that had drifted (13 rails, 2 marked hard)
+                    from the real graph, and hard-vs-advisory is a DB value
+                    (qa_gates.<rail>.required_to_pass) the console never read.
+                    Its "Quality detail" drawer also showed the seed's pass
+                    rates in live mode. Wire from qa_gates if a read lands. */}
+                <QAPanel
+                  qa={PX.base('qa')}
+                  onOpen={() => open('qa', PX.base('qa'))}
+                />
               </div>
               <div id="sec-seo">
                 <SeoPanel seo={seo} fresh={seoR} />
@@ -2079,6 +2190,7 @@ function App() {
               <div id="sec-audit">
                 <AuditFeed
                   lines={feed}
+                  load={loadOf('events')}
                   onOpen={() =>
                     pushToast('Opening full audit log', 'cyan', '↗')
                   }
@@ -2153,6 +2265,7 @@ function App() {
             <div style={{ marginTop: 20 }}>
               <FeedMode
                 inbox={inbox}
+                loads={inboxLoads}
                 feed={feed}
                 filter={feedFilter}
                 setFilter={setFeedFilter}
@@ -2167,6 +2280,7 @@ function App() {
           <div style={{ padding: 16 }}>
             <SystemMap
               services={services}
+              servicesFresh={servicesR}
               gpu={gpu}
               gpuQueue={gpuQueue}
               // Without this an unreachable /api/gpu/queue is indistinguishable
@@ -2191,13 +2305,13 @@ function App() {
         )}
 
         {mode === 'wall' && (
-          // Wall is an ambient/TV view kept on the static PX.kpis: it has its
-          // own hardcoded scaffolding (deltas, "of $50 budget") and does a
-          // numeric .toFixed on the spend value that the live honest-empty '—'
-          // would throw on. The live, action-first strip is console mode above;
-          // wiring Wall to live is a separate, larger change.
+          // Same `kpis` as the console strip: the seed in mock, the live
+          // projection (with '—' for anything unread) in live. Wall used to
+          // take the raw seed in BOTH modes, so a wall-mounted screen showed
+          // the demo's published count, quality, spend and "of $50 budget"
+          // as the stack's.
           <WallDisplay
-            kpis={PX.kpis}
+            kpis={kpis}
             gpu={gpu}
             pipeline={pipeline}
             brain={brain}
@@ -2205,12 +2319,18 @@ function App() {
             inbox={inbox}
             clock={clock}
             sysState={sysState}
-            revenue={PX.revenue}
+            revenue={PX.base('revenue')}
+            loads={{
+              inbox: inboxLoads,
+              tasks: loadOf('tasks'),
+              services: servicesR,
+              gpu: loadOf('gpu'),
+            }}
           />
         )}
 
         {mode === 'cofounder' && (
-          <CofounderMode onOpenTask={openTrace} pushToast={pushToast} />
+          <CofounderMode onOpenTask={openTrace} pushToast={authQuietToast} />
         )}
 
         {mode === 'settings' && (
@@ -2251,6 +2371,20 @@ function App() {
         spacingHours={spacingHours}
       />
       {toastNode}
+    </div>
+  );
+
+  return (
+    // Banners sit in the page flow above the app grid. They used to be fixed
+    // overlays at top:0, which hid the topbar (mode switch, command palette,
+    // status chip) for as long as one was up, and each hid the other.
+    <div className="shell">
+      <div className="bannerstack">
+        <MockModeBanner />
+        <AuthBanner onOpenSettings={() => setMode('settings')} />
+        <ConnectionBanner />
+      </div>
+      {appNode}
     </div>
   );
 }

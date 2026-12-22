@@ -1843,6 +1843,77 @@ button {
   color: var(--gl-on-amber, #1a1400);
   border-bottom: 1px solid var(--gl-hairline-strong);
 }
+/* Banners sit ABOVE the app grid, in the flow, instead of over it. Each used
+   to be fixed at top:0: one banner hid the topbar (mode switch, command
+   palette, status chip) and a second hid the first. .shell is the column;
+   the app grid takes whatever height the banners leave. */
+.shell {
+  height: 100vh;
+  display: flex;
+  flex-direction: column;
+}
+.shell > .app {
+  flex: 1 1 0;
+  min-height: 0;
+  height: auto;
+}
+.bannerstack {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+}
+/* z-index: auto matters. .connbanner carries z-index 9999 from its days as a
+   fixed overlay, and z-index applies to a flex item even when it is static,
+   so a banner in this stack painted over the drawer's header and swallowed
+   the click on its close button. A banner is page content now; the drawer,
+   scrim, palette and toasts (all fixed, inside .app) go over it. */
+.bannerstack .connbanner {
+  position: static;
+  z-index: auto;
+}
+.empty--nodata a {
+  color: var(--gl-cyan);
+}
+/* Sign-in banner: bigger than the others on purpose, with its own action. */
+.connbanner--auth {
+  /* One row: icon, text (which may wrap inside its own box), button. */
+  flex-wrap: nowrap;
+  padding: 10px 14px;
+  font-size: 13px;
+  font-weight: 600;
+  background: #7c2d12;
+  color: #fff;
+}
+.connbanner--auth > svg,
+.connbanner__btn {
+  flex: none;
+}
+.connbanner--auth > span {
+  min-width: 0;
+}
+.connbanner__btn {
+  font: inherit;
+  font-weight: 700;
+  padding: 4px 10px;
+  color: #7c2d12;
+  background: #fff;
+  border: 0;
+  border-radius: 3px;
+  cursor: pointer;
+}
+.connbanner__btn:hover {
+  background: #fde68a;
+}
+/* "No live data" notice (NoData / NoSource): the dash is neutral, never the
+   mint tick the ordinary empty state uses to mean "nothing wrong". */
+.empty--nodata .glyph {
+  color: var(--gl-text-dim);
+}
+.empty__title {
+  color: var(--gl-amber);
+  letter-spacing: 0.08em;
+  margin-bottom: 4px;
+}
 /* Per-panel freshness badge. Stale = dim + italic + ⚠ icon, never color alone. */
 .freshness {
   font-family: var(--gl-font-mono);
