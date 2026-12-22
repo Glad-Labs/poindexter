@@ -198,6 +198,13 @@ posts' metadata. It feeds the ordinary topic-proposal pipeline
 (`topic_sources/runner.py`), which handles cross-source dedup/ranking the
 same way it already does for every other source.
 
+**In practice it has produced nothing** (0 topics in 1,263 runs to 2026-12-22):
+every query has one of our pages behind it, and the cross-source dedup matches
+the proposal to that page's post. Where the page is a post, the query now goes
+to "Query-targeted refreshes" above instead. The source stays in the tree for
+an install whose queries land on pages that are not posts. Where they all land
+on posts, stop scheduling it with `poindexter taps disable <niche>_gsc_query_gap`.
+
 ### Settings (`app_settings`)
 
 | Key                           | Default | Meaning                                                                                                                       |
@@ -209,6 +216,105 @@ same way it already does for every other source.
 per the standard per-source `TopicSource` convention — no seed row required;
 Python-side defaults apply when the row is absent, same as every other
 topic source.
+
+## Query-targeted refreshes
+
+The page-level analyzer knows a post's total impressions and average position,
+and nothing about which searches produced them. Its rows carry
+`target_query = ''`, so the refresh rewrites title and description toward the
+post's own title. The Search Console tap also lands one row per (page, query,
+day), and until 2026-12-22 the only reader of those was the query-gap topic
+source below. That source ran 1,263 times and produced 0 topics: a query Search
+Console reports always has a page of ours behind it, and the dedup pass matched
+every proposal to that page's post.
+
+The analyzer's second pass
+([`services/seo/query_targets.py`](../../src/cofounder_agent/poindexter/services/seo/query_targets.py))
+reads the same rows and writes one more `seo_opportunities` row per post, for
+the search that post is shown for most without earning the click. Measured on
+2026-12-22 over 90 days of web search:
+
+| Post                 | Query                                   | Impressions | Position | Clicks |
+| -------------------- | --------------------------------------- | ----------- | -------- | ------ |
+| FastAPI              | `fastapi best practices`                | 9,001       | 9.3      | 1      |
+| Context windows      | `128k context window`                   | 302         | 7.2      | 0      |
+| Indie hacker revenue | `how indie hackers actually make money` | 224         | 3.5      | 0      |
+
+Those are page-1 rankings whose snippet nobody picks, which is the case a title
+rewrite can move. A query row is told apart by `target_query <> ''`; it keeps
+the classifier's tier names because the same rule
+(`striking_distance.classify_opportunity`) decides it, with the impression
+floors swapped for the query floor.
+
+What the pass filters, each for something the data showed:
+
+- **Junk.** `8000-6400` (a sum), a repo path, a `site:` operator, a brand
+  search. The filters are the topic source's own
+  (`topic_sources/_filters.is_junk_search_query`, `permutation_clusters`).
+- **Position past `max_position`.** `best gpu for llm` sits at 36. That is a
+  ranking problem and a title does not fix ranking.
+- **Image search.** A title does not win an image impression.
+- **All but one query per post.** A post has one title; the query with the most
+  clicks left on the table is written and the rest are not.
+
+An open query row has no history, so when its query stops qualifying the next
+run deletes it. Rows that were queued, refreshed or dismissed stay.
+
+### How it rides the refresh loop
+
+Same graph, same four atoms, same gate. Four differences:
+
+- **It always waits for sign-off.** `seo_refresh_gate` has graduated (128 clean
+  human approvals, then 23 unattended passes by 2026-12-21), so a page-level
+  refresh now republishes on its own. A query-targeted rewrite retitles a post
+  toward a search phrase and has no track record. Its task therefore carries
+  `graduation_setting =
+seo.refresh.query_targets.auto_publish_after_clean_runs` in its metadata; the
+  gate reads that key in place of the graph's default (task state beats node
+  config) and the key is seeded `0`, which means never. The gate's approval
+  history is shared: approving one counts toward the page-level streak and
+  rejecting one resets it. Because the streak is shared, setting the key to any
+  value at or under the current streak hands the tier over on the next task.
+- **Its own impressions floor** (`seo.query_targets.min_impressions`). One
+  query is a slice of a page's impressions; `seo.refresh.min_impressions`
+  would screen every one out.
+- **A cooldown per post** (`seo.query_targets.post_cooldown_days`). A post's
+  top query drifts, and each drift is a new row.
+- **It is measured against its own query.** The baseline is that query's
+  position and CTR, so the outcome is the query's numbers on the days after the
+  refresh, not the page snapshot. No impressions since is recorded as NULL,
+  never as position 0.
+
+Two rules apply to every row since the same change. A post refreshed inside
+`seo.refresh.outcome_measure_after_days` is skipped, because a second rewrite
+before the first is measured makes both unreadable. And a run picks one row per
+post, the query row first.
+
+`content.load_existing_post` reads the row the enqueue job parked at `queued`.
+It used to take the post's highest `gap_score` row, which with two rows per
+post would be the wrong one whenever the page-level score was higher.
+
+### Settings (`app_settings`)
+
+| Key                                                       | Default | Meaning                                                                |
+| --------------------------------------------------------- | ------- | ---------------------------------------------------------------------- |
+| `seo.query_targets.enabled`                               | `false` | Master switch for the query pass.                                      |
+| `seo.query_targets.window_days`                           | `90`    | Lookback over `external_metrics.date`.                                 |
+| `seo.query_targets.min_impressions`                       | `50`    | Floor on one query's impressions in the window (classify and enqueue). |
+| `seo.query_targets.max_position`                          | `20`    | Worse than this is a ranking problem; skipped.                         |
+| `seo.query_targets.permutation_min_variants`              | `5`     | Reorderings of one token bag that mark machine-generated queries.      |
+| `seo.query_targets.post_cooldown_days`                    | `90`    | Days before the same post may get another query-targeted refresh.      |
+| `seo.refresh.query_targets.auto_publish_after_clean_runs` | `0`     | Graduation threshold for query-targeted tasks. `0` = every one waits.  |
+
+The analyzer's `job_run` metrics carry `query_rows_scanned`, `query_targets`
+and `query_targets_pruned`. A `query_rows_scanned` of 0 with the switch on
+means the tap has stopped landing the query dimension.
+
+**Unproven:** whether a meta rewrite moves these numbers at all. The 15
+page-level refreshes measured to 2026-12-22 moved average position 14.1 → 13.4
+and CTR 0.76% → 0.17%, which is not a result. Those were aimed at the post's
+own title. This tier is the first aimed at a real search, and its outcome rows
+are the test.
 
 ## Status
 
@@ -234,6 +340,7 @@ topic source.
   `seo.refresh.auto_publish_after_clean_runs`, and the gate auto-approves once
   the trailing clean-human-approval streak reaches the threshold (see
   "Approval (and earning autonomy)" above).
-- **Next:** once query data has been live a few weeks, consider feeding real
-  per-query `target_query` values into `seo_opportunities` for sharper
-  `seo_refresh` targeting.
+- **Shipped (2026-12-22, ships inert):** query-targeted refreshes — the
+  analyzer's query pass, the per-tier floor / cooldown / measurement-window
+  guards in the enqueue job, per-query outcome measurement, and the
+  always-sign-off graduation key (see "Query-targeted refreshes" above).

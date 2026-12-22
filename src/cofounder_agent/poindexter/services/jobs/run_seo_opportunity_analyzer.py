@@ -5,6 +5,12 @@ seo_opportunities plus a findings summary. Gated by
 ``seo.harvest.analyzer_enabled`` (default true; the analyzer mutates no
 content). The content-mutating refresh path (Phase 2) gates separately on
 ``seo.refresh.enabled``.
+
+A second, query-level pass (``services/seo/query_targets.py``) runs after the
+page-level one when ``seo.query_targets.enabled`` is on: it writes one row per
+post for the search query that post is shown for without earning the click.
+It fails on its own — a query-pass error is logged and reported in the job's
+metrics, and the page-level result still stands.
 """
 
 from __future__ import annotations
@@ -13,11 +19,17 @@ import logging
 from typing import Any
 
 from poindexter.plugins.job import JobResult
+from poindexter.services.seo.query_targets import (
+    analyze_query_targets,
+    prune_stale_open_targets,
+    query_target_config,
+)
 from poindexter.services.seo.striking_distance import (
     DEFAULT_THRESHOLDS,
     analyze,
     upsert_opportunities,
 )
+from poindexter.services.topic_sources._filters import brand_tokens_from_config
 from poindexter.utils.exception_format import describe_exception
 from poindexter.utils.findings import emit_finding
 
@@ -45,6 +57,45 @@ def _thresholds(sc: Any) -> dict[str, float]:
     for setting_key, th_key in _SETTING_MAP.items():
         th[th_key] = float(sc.get_float(setting_key, DEFAULT_THRESHOLDS[th_key]))
     return th
+
+
+async def _run_query_pass(
+    pool: Any, sc: Any, thresholds: dict[str, float]
+) -> dict[str, int]:
+    """The query-level pass. Returns its counts as job metrics.
+
+    ``query_rows_scanned`` is the number of (post, query) rows read: a zero
+    there with the switch on means the tap has stopped landing the query
+    dimension, which a bare "0 targets" would hide.
+    """
+    if sc is None or not sc.get_bool("seo.query_targets.enabled", False):
+        return {}
+    try:
+        cfg = query_target_config(sc)
+        targets, scanned = await analyze_query_targets(
+            pool, thresholds, cfg, brand_tokens=brand_tokens_from_config(sc)
+        )
+        written = await upsert_opportunities(pool, targets)
+        pruned = await prune_stale_open_targets(pool, targets)
+    except Exception as e:  # noqa: BLE001 — never takes the page-level pass down
+        logger.warning(
+            "[run_seo_opportunity_analyzer] query pass failed (non-fatal): %s",
+            describe_exception(e),
+            exc_info=True,
+        )
+        return {"query_pass_failed": 1}
+    logger.info(
+        "[run_seo_opportunity_analyzer] query pass: %d (post, query) rows -> "
+        "%d target(s) written, %d stale open row(s) removed",
+        scanned,
+        written,
+        pruned,
+    )
+    return {
+        "query_rows_scanned": scanned,
+        "query_targets": written,
+        "query_targets_pruned": pruned,
+    }
 
 
 class RunSeoOpportunityAnalyzerJob:
@@ -100,11 +151,21 @@ class RunSeoOpportunityAnalyzerJob:
                 written,
                 by_tier,
             )
+            query_metrics = await _run_query_pass(pool, sc, thresholds)
+            query_written = query_metrics.get("query_targets", 0)
+            detail = f"{written} opportunities ({by_tier})"
+            if query_metrics.get("query_pass_failed"):
+                detail += "; query pass failed"
+            elif query_metrics:
+                detail += (
+                    f"; {query_written} query target(s) from "
+                    f"{query_metrics['query_rows_scanned']} (post, query) rows"
+                )
             return JobResult(
                 ok=True,
-                detail=f"{written} opportunities ({by_tier})",
-                changes_made=written,
-                metrics=by_tier,
+                detail=detail,
+                changes_made=written + query_written,
+                metrics={**by_tier, **query_metrics},
             )
         except Exception as e:  # noqa: BLE001
             logger.warning(

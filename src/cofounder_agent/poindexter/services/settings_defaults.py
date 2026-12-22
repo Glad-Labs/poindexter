@@ -6705,6 +6705,35 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     # this are dismissed by ExpireStaleSeoRefreshGatesJob and their
     # opportunity rows reopened for a fresh future proposal. 0 disables.
     'seo.refresh.gate_max_parked_days': '14',
+    # ----- Query-targeted refreshes (services/seo/query_targets.py) -----
+    # The analyzer's second pass: one seo_opportunities row per post for the
+    # search query that post is shown for without earning the click, so the
+    # refresh rewrites title + description toward a search people ran instead
+    # of toward the post's own title. Off by default: it needs the Search
+    # Console tap's per-(page, query) rows (seo.query_ingestion.enabled), and
+    # an operator should read the first proposals.
+    'seo.query_targets.enabled': 'false',
+    # Lookback over external_metrics.date, and the floor a single query's
+    # summed impressions must clear in it. One query is a slice of a page's
+    # impressions, so this is lower than the page-level 100. Each proposal
+    # costs a review: at the 5% target CTR, 50 impressions is ~2 clicks.
+    'seo.query_targets.window_days': '90',
+    'seo.query_targets.min_impressions': '50',
+    # Past this average position the post has a ranking problem, which a title
+    # rewrite does not fix.
+    'seo.query_targets.max_position': '20',
+    # Reorderings of one token bag that mark machine-generated queries; same
+    # meaning as the query-gap topic source's permutation_min_variants.
+    'seo.query_targets.permutation_min_variants': '5',
+    # Days before the same post may get another query-targeted refresh. A
+    # post's top query drifts; without this each drift is a new retitle.
+    'seo.query_targets.post_cooldown_days': '90',
+    # The graduation threshold a query-targeted refresh task hands its gate in
+    # place of seo.refresh.auto_publish_after_clean_runs. 0 = every one waits
+    # for sign-off. The streak it is compared with is seo_refresh_gate's own
+    # (page-level approvals included), so any value at or under that streak
+    # takes effect on the next task: raise it only to hand the tier over.
+    'seo.refresh.query_targets.auto_publish_after_clean_runs': '0',
     # Ceiling on one background gate resume (POST /api/gates/pending/…/approve
     # → services.gate_resume). On timeout the graph run is cancelled and the
     # approval rolled back — the task re-parks for review.
@@ -8717,11 +8746,18 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'seo.push_candidate.position_max': {'owner': 'run_seo_opportunity_analyzer', 'value_type': 'integer'},
     'seo.push_candidate.position_min': {'owner': 'run_seo_opportunity_analyzer', 'value_type': 'integer'},
     'seo.query_ingestion.enabled': {'owner': 'gsc_query_gap', 'value_type': 'boolean'},
+    'seo.query_targets.enabled': {'owner': 'run_seo_opportunity_analyzer', 'value_type': 'boolean'},
+    'seo.query_targets.max_position': {'owner': 'run_seo_opportunity_analyzer', 'value_type': 'float'},
+    'seo.query_targets.min_impressions': {'owner': 'run_seo_opportunity_analyzer', 'value_type': 'integer'},
+    'seo.query_targets.permutation_min_variants': {'owner': 'run_seo_opportunity_analyzer', 'value_type': 'integer'},
+    'seo.query_targets.post_cooldown_days': {'owner': 'enqueue_seo_refreshes', 'value_type': 'integer'},
+    'seo.query_targets.window_days': {'owner': 'run_seo_opportunity_analyzer', 'value_type': 'integer'},
     'seo.refresh.enabled': {'owner': 'enqueue_seo_refreshes', 'value_type': 'boolean'},
     'seo.refresh.gate_max_parked_days': {'owner': 'expire_stale_seo_refresh_gates', 'value_type': 'integer'},
     'seo.refresh.max_per_run': {'owner': 'enqueue_seo_refreshes', 'value_type': 'integer'},
     'seo.refresh.min_impressions': {'owner': 'enqueue_seo_refreshes', 'value_type': 'integer'},
     'seo.refresh.outcome_measure_after_days': {'owner': 'measure_seo_refresh_outcomes', 'value_type': 'integer'},
+    'seo.refresh.query_targets.auto_publish_after_clean_runs': {'owner': 'approval_gate', 'value_type': 'integer'},
     'seo.refresh.scope': {'value_type': 'string'},
     'seo.striking_distance.min_impressions': {'owner': 'run_seo_opportunity_analyzer', 'value_type': 'integer'},
     'seo.striking_distance.position_max': {'owner': 'run_seo_opportunity_analyzer', 'value_type': 'integer'},

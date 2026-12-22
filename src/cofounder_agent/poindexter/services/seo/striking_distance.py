@@ -127,7 +127,7 @@ _UPSERT_SQL = """
 INSERT INTO seo_opportunities
     (post_id, slug, target_query, tier, current_position,
      impressions, ctr, gap_score, status, detected_at)
-VALUES ($1, $2, '', $3, $4, $5, $6, $7, 'open', NOW())
+VALUES ($1, $2, $8, $3, $4, $5, $6, $7, 'open', NOW())
 ON CONFLICT (post_id, target_query) DO UPDATE
     SET tier             = EXCLUDED.tier,
         slug             = EXCLUDED.slug,
@@ -145,6 +145,10 @@ ON CONFLICT (post_id, target_query) DO UPDATE
 # status latch (#763): a daily re-upsert must NOT revert a queued/refreshed/
 # dismissed row to 'open' — that would let auto-enqueue re-refresh it forever.
 # Metric columns still refresh every run; only the status is preserved.
+#
+# $8 is target_query: '' for the page-level row this module classifies, the
+# search query itself for a row from services/seo/query_targets.py. One
+# statement for both so the latch cannot drift between them.
 
 
 async def analyze(pool: Any, thresholds: dict[str, float]) -> list[dict[str, Any]]:
@@ -199,6 +203,7 @@ async def upsert_opportunities(pool: Any, opportunities: list[dict[str, Any]]) -
                     o["impressions"],
                     o["ctr"],
                     o["gap_score"],
+                    o.get("target_query") or "",
                 )
                 written += 1
             except Exception as e:  # noqa: BLE001 — one bad row never aborts the run

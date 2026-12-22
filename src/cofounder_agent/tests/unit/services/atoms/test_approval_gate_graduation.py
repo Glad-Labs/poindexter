@@ -271,3 +271,72 @@ class TestGraduationBranch:
         out = await ag.run(_state(conn, threshold="2"))
         assert out.get("_halt") is True
         assert "auto_approved" not in executed_sql(conn)
+
+
+# ---------------------------------------------------------------------------
+# 3. A task can hand the gate a different threshold key
+# ---------------------------------------------------------------------------
+
+
+class TestQueryTargetedRefreshAlwaysPauses:
+    """The seo_refresh gate has graduated; a query-targeted task must still pause.
+
+    Driven through ``_wrap_atom`` with the REAL gate node config from the
+    seo_refresh spec, because the promise depends on three things lining up:
+    the spec seeds ``graduation_setting``, the task's own value beats that
+    seed, and the key it names is at 0.
+    """
+
+    def _gate_node(self):
+        from poindexter.services.pipeline_architect import _wrap_atom
+        from poindexter.services.seo_refresh_spec import SEO_REFRESH_GRAPH_DEF
+
+        gate = next(
+            n for n in SEO_REFRESH_GRAPH_DEF["nodes"] if n["id"] == "refresh_gate"
+        )
+        return _wrap_atom(
+            ag.run, "atoms.approval_gate", "refresh_gate", None,
+            node_config=gate["config"],
+        )
+
+    def _initial_state(self, conn, **extra):
+        from poindexter.services.seo.query_targets import QUERY_GRADUATION_SETTING
+
+        cfg = {
+            "pipeline_gate_seo_refresh_gate": "on",
+            _SETTING: "5",  # the page-level threshold, long since met
+            QUERY_GRADUATION_SETTING: "0",
+        }
+        return {
+            "task_id": "task-123",
+            "database_service": SimpleNamespace(pool=FakePool(conn)),
+            "site_config": _SC(cfg),
+            **extra,
+        }
+
+    def _graduated_streak(self):
+        return FakeConn(fetch_result=[_row(str(i), "approved") for i in range(8)])
+
+    async def test_page_level_task_auto_approves_on_the_earned_streak(self):
+        # The control: same gate, same history, no override.
+        conn = self._graduated_streak()
+        pause = AsyncMock()
+        with patch("poindexter.services.approval_service.pause_at_gate", pause):
+            await self._gate_node()(self._initial_state(conn), None)
+        pause.assert_not_awaited()
+        assert "auto_approved" in executed_sql(conn)
+
+    async def test_query_targeted_task_pauses_on_that_same_streak(self):
+        from poindexter.services.seo.query_targets import QUERY_GRADUATION_SETTING
+
+        conn = self._graduated_streak()
+        pause = AsyncMock()
+        state = self._initial_state(conn, graduation_setting=QUERY_GRADUATION_SETTING)
+        with (
+            patch("poindexter.services.approval_service.pause_at_gate", pause),
+            patch.object(ag, "_notify_critical", AsyncMock()),
+            patch.object(ag, "interrupt", return_value="resumed"),
+        ):
+            await self._gate_node()(state, None)
+        pause.assert_awaited_once()
+        assert "auto_approved" not in executed_sql(conn)

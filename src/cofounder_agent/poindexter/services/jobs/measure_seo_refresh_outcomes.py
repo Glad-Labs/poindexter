@@ -7,6 +7,14 @@ yet, re-reads the latest post_performance snapshot (the LOCAL GSC mirror — no
 Google API call) and records outcome_position / outcome_ctr /
 outcome_measured_at, then emits a finding with the delta vs the pre-refresh
 baseline. This is the empirical proof the harvest loop works.
+
+A query-targeted row (``target_query <> ''``) is measured against its own
+query, not the page. Its baseline is that query's position and CTR, so reading
+the page-level snapshot as the outcome would compare one search to all of
+them. The outcome is the query's metrics on the days after the refresh
+(``services/seo/query_targets.measure_query_since``). When Search Console has
+not shown the post for the query at all since, the row is stamped measured
+with NULL position and CTR: nothing to measure is not a position of zero.
 """
 
 from __future__ import annotations
@@ -15,13 +23,14 @@ import logging
 from typing import Any
 
 from poindexter.plugins.job import JobResult
+from poindexter.services.seo.query_targets import measure_query_since
 from poindexter.utils.exception_format import describe_exception
 from poindexter.utils.findings import emit_finding
 
 logger = logging.getLogger(__name__)
 
 _SELECT_DUE_SQL = """
-SELECT o.id AS opportunity_id, o.post_id, o.slug,
+SELECT o.id AS opportunity_id, o.post_id, o.slug, o.target_query,
        o.baseline_position, o.baseline_ctr, o.refreshed_at
 FROM seo_opportunities o
 WHERE o.status = 'refreshed'
@@ -50,9 +59,9 @@ UPDATE seo_opportunities
 """
 
 
-def _fmt_delta(baseline: Any, outcome: float, lower_is_better: bool) -> str:
+def _fmt_delta(baseline: Any, outcome: float | None, lower_is_better: bool) -> str:
     """Human-readable 'baseline->outcome (improved/flat/regressed)' for findings."""
-    if baseline is None:
+    if baseline is None or outcome is None:
         return "n/a"
     delta = float(baseline) - outcome if lower_is_better else outcome - float(baseline)
     arrow = "improved" if delta > 0 else ("flat" if delta == 0 else "regressed")
@@ -82,28 +91,58 @@ class MeasureSeoRefreshOutcomesJob:
                 due = await conn.fetch(_SELECT_DUE_SQL, after_days)
                 for r in due:
                     try:
-                        perf = await conn.fetchrow(_LATEST_PERF_SQL, r["post_id"])
-                        if perf is None:
-                            continue
-                        impressions = int(perf["impressions"] or 0)
-                        clicks = int(perf["clicks"] or 0)
-                        position = (
-                            float(perf["position"])
-                            if perf["position"] is not None
-                            else None
-                        )
-                        ctr = round(clicks / impressions, 5) if impressions else 0.0
+                        query = r.get("target_query") or ""
+                        position: float | None
+                        ctr: float | None
+                        if query:
+                            since = await measure_query_since(
+                                conn,
+                                slug=r["slug"],
+                                query=query,
+                                since=r["refreshed_at"].date(),
+                            )
+                            position = since["position"] if since else None
+                            ctr = round(since["ctr"], 5) if since else None
+                        else:
+                            perf = await conn.fetchrow(
+                                _LATEST_PERF_SQL, r["post_id"]
+                            )
+                            if perf is None:
+                                continue
+                            impressions = int(perf["impressions"] or 0)
+                            clicks = int(perf["clicks"] or 0)
+                            position = (
+                                float(perf["position"])
+                                if perf["position"] is not None
+                                else None
+                            )
+                            ctr = (
+                                round(clicks / impressions, 5) if impressions else 0.0
+                            )
                         await conn.execute(
                             _WRITE_OUTCOME_SQL,
                             str(r["opportunity_id"]),
                             position,
                             ctr,
                         )
+                        if query and position is None:
+                            measured.append(
+                                {
+                                    "slug": r["slug"],
+                                    "query": query,
+                                    "position": "no impressions since the refresh",
+                                    "ctr": "n/a",
+                                }
+                            )
+                            continue
                         measured.append(
                             {
                                 "slug": r["slug"],
+                                "query": query,
                                 "position": _fmt_delta(
-                                    r["baseline_position"], position or 0.0, True
+                                    r["baseline_position"],
+                                    position if query else (position or 0.0),
+                                    True,
                                 ),
                                 "ctr": _fmt_delta(r["baseline_ctr"], ctr, False),
                             }
@@ -124,7 +163,9 @@ class MeasureSeoRefreshOutcomesJob:
 
         if measured:
             body = "## SEO refresh — outcomes measured\n\n" + "\n".join(
-                f"- **{m['slug']}** — pos {m['position']}, ctr {m['ctr']}"
+                f"- **{m['slug']}**"
+                + (f' for the search "{m["query"]}"' if m["query"] else "")
+                + f" — pos {m['position']}, ctr {m['ctr']}"
                 for m in measured
             )
             emit_finding(
