@@ -1185,14 +1185,34 @@ async def api_health():
                         "[health] task_counts DB read failed (queue-depth "
                         "metrics will read as 0): %s", e,
                     )
+            # Run outcomes over a trailing window. These three counters were
+            # hardcoded to 0 from the Prefect cutover (2026-05-16) until
+            # 2026-12-22, which left the brain's critical worker_error_rate
+            # probe, `poindexter costs` and the MCP status line reading
+            # "nothing processed" whatever the pipeline did. None means the
+            # count could not be read; it is never reported as zero.
+            window_hours = _site_cfg.get_int("worker_error_rate_window_hours", 24)
+            finished: int | None = None
+            failed: int | None = None
+            if database_service:
+                try:
+                    finished, failed = await database_service.tasks.get_run_outcome_counts(
+                        window_hours
+                    )
+                except Exception as e:
+                    logger.warning(
+                        "[health] run-outcome DB read failed (reported as "
+                        "unknown, not zero): %s", e,
+                    )
             health_data["components"]["task_executor"] = {
                 "dispatcher": "prefect",
                 "running": True,  # Prefect deployment is the source of truth
                 "pending_task_count": pending_count,
                 "in_progress_count": in_progress_count,
-                "total_processed": 0,
-                "success_count": 0,
-                "error_count": 0,
+                "window_hours": window_hours,
+                "total_processed": finished,
+                "success_count": None if finished is None or failed is None else finished - failed,
+                "error_count": failed,
             }
         except Exception as e:
             logger.warning("Task queue health check failed: %s", str(e), exc_info=True)

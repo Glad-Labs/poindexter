@@ -6439,6 +6439,11 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     # one brain cycle (~5 min), or sits `restarting` past it, pages critical
     # with its last log lines. 2026-09-13: chatterbox looped 507 times in 8 h
     # and only a downstream probe noticed.
+    # The brain's worker_error_rate probe pages when at least min_failures
+    # pipeline runs failed in the trailing window AND they are more than half
+    # of the runs that finished. The worker's /api/health counts them.
+    'worker_error_rate_window_hours': '24',
+    'worker_error_rate_min_failures': '3',
     'container_restart_loop_probe_enabled': 'true',
     'container_restart_loop_threshold': '3',
     # Reminder cadence while the loop continues; 0 = page once per episode.
@@ -8329,6 +8334,8 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'deploy_health_gate_settle_seconds': {'owner': 'deploy_sync', 'value_type': 'integer'},
     'deploy_rollback_on_unhealthy': {'owner': 'deploy_sync', 'value_type': 'boolean'},
     'container_restart_loop_probe_enabled': {'owner': 'container_restart_loop_probe', 'value_type': 'boolean'},
+    'worker_error_rate_window_hours': {'owner': 'probe_worker_error_rate', 'value_type': 'integer'},
+    'worker_error_rate_min_failures': {'owner': 'probe_worker_error_rate', 'value_type': 'integer'},
     'container_restart_loop_reminder_hours': {'owner': 'container_restart_loop_probe', 'value_type': 'integer'},
     'container_restart_loop_threshold': {'owner': 'container_restart_loop_probe', 'value_type': 'integer'},
     'container_restart_loop_planned_exit_containers': {'owner': 'container_restart_loop_probe', 'value_type': 'string'},

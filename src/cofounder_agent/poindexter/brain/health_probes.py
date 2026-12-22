@@ -1314,13 +1314,33 @@ async def probe_failed_task_spike(pool) -> dict:
         return {"ok": False, "detail": str(e)[:200]}
 
 
-async def probe_worker_error_rate(pool) -> dict:
-    """Probe: Check worker task executor error rate via /api/health.
+WORKER_ERROR_MIN_FAILURES_KEY = "worker_error_rate_min_failures"
+WORKER_ERROR_MIN_FAILURES_DEFAULT = 3
 
-    Catches the case where the worker process is running and healthy
-    but every task silently fails (e.g., 100% error rate).  Runs every
-    5 minutes so a total pipeline outage is detected within 15 minutes
-    (3 consecutive failures → Telegram alert).
+
+async def probe_worker_error_rate(pool) -> dict:
+    """Probe: most pipeline runs in the trailing window failed.
+
+    Catches the case where everything is up and healthy but the runs
+    themselves fail. Reads the worker's ``/api/health``, whose
+    ``task_executor`` block counts runs that reached an outcome over
+    ``worker_error_rate_window_hours``.
+
+    Until 2026-12-22 those counters were hardcoded to 0 (the in-process
+    executor that kept them was deleted in the 2026-05-16 Prefect cutover),
+    so this probe, the only thing that pages a failing pipeline, answered
+    "No tasks processed yet" on every run for seven months.
+
+    It fails when at least ``worker_error_rate_min_failures`` runs failed
+    AND they are more than half of the runs that finished. The floor is why
+    one failed task on a quiet day does not page: in the 150 days to
+    2026-12-22 no day had more than two failures.
+
+    Two different failures, two different responses. A worker that does not
+    answer is restarted by this probe's self-heal. A failing majority is not:
+    runs execute in Prefect flow subprocesses, so restarting the API worker
+    would fix nothing and would repeat every cooldown until the window
+    cleared. That verdict carries ``self_heal: False`` and only pages.
     """
     try:
         ok, data = await asyncio.to_thread(_http_json, f"{API_URL}/api/health")
@@ -1336,29 +1356,53 @@ async def probe_worker_error_rate(pool) -> dict:
         if not running:
             return {"ok": False, "detail": "Task executor is not running"}
 
-        success = executor.get("success_count", 0)
-        errors = executor.get("error_count", 0)
-        total = success + errors
+        total = executor.get("total_processed")
+        errors = executor.get("error_count")
+        window = executor.get("window_hours")
+        if not isinstance(total, int) or not isinstance(errors, int) or not window:
+            # Missing or null counters are "unknown", never "no failures":
+            # an older worker, or one that could not read the task table.
+            return {
+                "ok": False,
+                "self_heal": False,
+                "detail": (
+                    "worker /api/health reports no run counts "
+                    f"(total_processed={total!r}, error_count={errors!r}, "
+                    f"window_hours={window!r}), so the failure rate is unknown"
+                ),
+            }
 
+        try:
+            min_failures = int(
+                await _read_app_setting(
+                    pool, WORKER_ERROR_MIN_FAILURES_KEY, str(WORKER_ERROR_MIN_FAILURES_DEFAULT),
+                )
+            )
+        except (TypeError, ValueError):
+            min_failures = WORKER_ERROR_MIN_FAILURES_DEFAULT
+        min_failures = max(1, min_failures)
+
+        success = total - errors
         if total == 0:
-            return {"ok": True, "detail": "No tasks processed yet", "success": 0, "errors": 0}
+            return {
+                "ok": True, "success": 0, "errors": 0, "total": 0, "window_hours": window,
+                "detail": f"no runs finished in the last {window}h",
+            }
 
         error_rate = errors / total
-        # Critical: >50% error rate with at least 3 tasks processed
-        critical = error_rate > 0.5 and total >= 3
-        # Warning: 100% error rate even with few tasks
-        total_failure = success == 0 and errors > 0
-
+        failing = errors >= min_failures and errors * 2 > total
         return {
-            "ok": not (critical or total_failure),
+            "ok": not failing,
+            "self_heal": False,
             "error_rate": round(error_rate * 100, 1),
             "success": success,
             "errors": errors,
             "total": total,
+            "window_hours": window,
             "detail": (
-                f"{success}✓ {errors}✗ ({error_rate * 100:.0f}% errors)"
-                + (" — CRITICAL: 100% failure" if total_failure else "")
-                + (" — HIGH error rate" if critical and not total_failure else "")
+                f"{errors} of {total} runs failed in the last {window}h "
+                f"({error_rate * 100:.0f}%)"
+                + (" — most runs are failing" if failing else "")
             ),
         }
     except Exception as e:
@@ -2408,6 +2452,10 @@ async def run_health_probes(pool, notify_fn=None, info_fn=None):
         if (
             failure_state.failures.get(name, 0) >= ALERT_AFTER_FAILURES
             and name in REMEDIATIONS
+            # A probe can say its self-heal does not apply to this verdict
+            # (worker_error_rate: a failing majority is not cured by
+            # restarting the API worker).
+            and results.get(name, {}).get("self_heal") is not False
         ):
             await _try_remediation(
                 name, results.get(name, {}), notify_fn, pool=pool, info_fn=info_fn,
