@@ -29,6 +29,20 @@ import {
 import { SITE_NAME, SITE_URL, ADSENSE_SLOT_ID } from '@/lib/site.config';
 import { SITE_IMAGE, siteOgImage } from '@/lib/site-image';
 
+// A bounded lifetime for every copy of this page outside Vercel. Cloudflare
+// sits in front of Vercel, and some responses reach it carrying Next's own
+// `s-maxage`, which is the route's `revalidate`: a year when a route declares
+// none. Measured 2026-12-22: Cloudflare held 64 of the 147 post pages with
+// `s-maxage=31536000`, every one of them a page served through the
+// `/posts/[slug]` fallback (not prebuilt), while the home page, which declares
+// 3600, was held with `s-maxage=3600` and turned over hourly. An edit saved
+// that day reached Vercel and not one reader, and an unpublished post would
+// have stayed up the same way. A direct request to Vercel never shows the
+// header (it answers `max-age=0, must-revalidate`), so check through
+// Cloudflare. On-demand revalidation still refreshes Vercel at once; this is
+// the ceiling on how long any cache in front of it can be wrong.
+export const revalidate = 3600;
+
 // #945: Bounded generateStaticParams — pre-generate recent post pages at build time
 // for faster first-hit latency and better SEO indexing. Long-tail slugs still
 // work via ISR fallback (dynamicParams defaults to true in Next.js 15).

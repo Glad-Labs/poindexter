@@ -16,6 +16,10 @@ const authorProfiles: Record<string, { name: string; bio: string }> = {
   },
 };
 
+// Bounded lifetime for copies of this page in caches in front of Vercel. See
+// the note on `revalidate` in app/posts/[slug]/page.tsx.
+export const revalidate = 3600;
+
 export function generateStaticParams() {
   return Object.keys(authorProfiles)
     .filter((id) => id !== 'default')
