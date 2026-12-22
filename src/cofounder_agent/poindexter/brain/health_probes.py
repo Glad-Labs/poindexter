@@ -1724,12 +1724,24 @@ async def probe_newsletter_health(pool) -> dict:
 
 
 async def probe_embeddings_freshness(pool) -> dict:
-    """Probe: Check embeddings are up to date with published posts."""
+    """Probe: Check embeddings are up to date with published posts.
+
+    ``embedded_posts`` counts PUBLISHED posts that have an embedding. Until
+    2026-12-22 it counted every post with one, whatever its status, against
+    the number published: six embedded rejected and archived posts made the
+    result read "238/232" and would have hidden six missing published posts
+    on top of the three the buffer allows.
+    """
     try:
         row = await pool.fetchrow("""
             SELECT
                 (SELECT COUNT(*) FROM posts WHERE status = 'published') as total_posts,
-                (SELECT COUNT(DISTINCT source_id) FROM embeddings WHERE source_table = 'posts') as embedded_posts,
+                (SELECT COUNT(*) FROM posts
+                  WHERE status = 'published'
+                    AND EXISTS (
+                        SELECT 1 FROM embeddings
+                         WHERE source_table = 'posts' AND source_id = posts.id::text
+                    )) as embedded_posts,
                 (SELECT MAX(created_at) FROM embeddings) as last_embedding
         """)
         total = row["total_posts"] if row else 0
