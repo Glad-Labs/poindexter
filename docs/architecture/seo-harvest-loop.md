@@ -71,7 +71,12 @@ Four linear nodes:
    double-quote artifacts and, on a length-truncated clip, trims any dangling
    trailing connective so a 60-char cut never ends on a stray `&`. On LLM/parse
    failure it **keeps the existing live meta** — a failed refresh must never
-   worsen a published post.
+   worsen a published post. The description is kept to
+   whole sentences within 160 characters (`_seo_common.fit_sentences`): an
+   overlong answer gets one corrective retry, and if that still does not fit the
+   post keeps the description it has. Until 2026-12-22 the overshoot was cut at
+   a word, and 14 of the 29 posts the loop had rewritten carried a description
+   that stopped mid-sentence.
 3. **`atoms.approval_gate`** (`gate_name='seo_refresh_gate'`) — pauses for
    operator sign-off (see below). Its `config.gate_artifact_keys` surface the
    **proposed** `seo_title` / `seo_description` (plus `title` / `post_slug` /
