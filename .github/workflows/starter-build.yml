@@ -1,0 +1,92 @@
+# Build the fork-and-ship starter (web/starter).
+#
+# Until 2026-12-21 no workflow installed, linted or built it, so a dependency
+# PR against web/starter was green without being exercised. Two were open that
+# day, both green:
+#   - tailwindcss 3 -> 4 (#4729): `next build` fails. Tailwind 4 moved its
+#     PostCSS plugin to @tailwindcss/postcss.
+#   - typescript 5 -> 7 (#4728): `npm run lint` exits 2. typescript-eslint
+#     does not support TS 7.
+# The starter is the first thing a new user of the public repo runs, and a
+# template that does not build is found by them, not by us.
+#
+# Path-filtered ON PURPOSE, and therefore NOT a required check: a required
+# check must report on every PR or the PR waits forever (see the note atop
+# python-lint.yml).
+#
+# The build needs no backend. The home page fetches posts at build time and
+# renders its "Cannot load posts" state when nothing answers, so the env var
+# below points at a closed port to keep the build from depending on whatever
+# happens to listen on the runner's :8002.
+name: starter-build
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "web/starter/**"
+      - ".github/workflows/starter-build.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "web/starter/**"
+      - ".github/workflows/starter-build.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  starter-build:
+    # Hosted, not the CI_RUNNER seam: `next build` loads native binaries
+    # (SWC, lightningcss, the Tailwind oxide engine) that want a current
+    # glibc, and the starter ships in the public mirror, where the job is
+    # hosted anyway.
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: web/starter
+    env:
+      NEXT_TELEMETRY_DISABLED: "1"
+      NEXT_PUBLIC_POINDEXTER_API_URL: "http://127.0.0.1:9"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4.3.1 as of 2026-05-12
+
+      - name: Setup Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          cache: "npm"
+          cache-dependency-path: web/starter/package-lock.json
+
+      # web/starter is its own project with its own lockfile, not a workspace
+      # of the root package.json.
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Lint
+        run: npm run lint
+
+      - name: Type-check
+        run: npx tsc --noEmit
+
+      - name: Build
+        run: npm run build
+
+      # A build that emitted no stylesheet, or one without the brand utilities
+      # the components use, still exits 0. That is what a Tailwind setup that
+      # stopped scanning the templates looks like.
+      - name: The stylesheet carries the brand utilities
+        run: |
+          set -euo pipefail
+          css="$(find .next/static -name '*.css' -print0 | xargs -0 -r cat)"
+          test -n "$css" || { echo "no stylesheet was emitted"; exit 1; }
+          for needle in '.bg-brand-surface' '.text-brand-muted' '.text-brand-accent'; do
+            grep -qF -- "$needle" <<<"$css" || { echo "stylesheet is missing $needle"; exit 1; }
+          done
+          echo "stylesheet: ${#css} bytes, brand utilities present"

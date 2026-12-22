@@ -11,16 +11,17 @@ export function PostCard({ post }: { post: Post }) {
   return (
     <Link
       href={`/posts/${post.slug}`}
-      className="group block rounded-lg border border-gray-200 bg-white p-5 transition hover:border-brand hover:shadow-sm"
+      className="group block rounded-lg border border-gray-200 bg-white p-5 transition hover:border-brand hover:shadow-xs"
     >
       {post.featured_image_url ? (
         <div className="-m-5 mb-4 overflow-hidden rounded-t-lg bg-gray-100">
           {/* Using a plain <img> keeps the starter dependency-free. Swap to
               next/image if you want Next's automatic optimization. */}
+          {/* eslint-disable-next-line @next/next/no-img-element -- deliberate, see above */}
           <img
             src={post.featured_image_url}
             alt=""
-            className="aspect-[16/9] w-full object-cover transition group-hover:scale-[1.02]"
+            className="aspect-video w-full object-cover transition group-hover:scale-[1.02]"
             loading="lazy"
           />
         </div>

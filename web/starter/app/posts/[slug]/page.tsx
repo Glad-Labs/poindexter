@@ -42,13 +42,14 @@ export default async function PostPage({ params }: PageProps) {
   return (
     <article className="prose-custom">
       {post.featured_image_url ? (
+        // eslint-disable-next-line @next/next/no-img-element -- plain <img> on purpose, see PostCard.tsx
         <img
           src={post.featured_image_url}
           alt=""
-          className="mb-6 w-full rounded-lg object-cover aspect-[16/9]"
+          className="mb-6 w-full rounded-lg object-cover aspect-video"
         />
       ) : null}
-      <h1 className="!mt-0">{post.title}</h1>
+      <h1 className="mt-0!">{post.title}</h1>
       <div className="mt-2 flex items-center gap-3 text-sm text-brand-muted">
         {post.published_at ? (
           <time dateTime={post.published_at}>

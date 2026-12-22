@@ -72,11 +72,14 @@ someone removes it, so here is each one with the condition that retires it:
 | root `package.json`                             | `micromark-extension-math > katex ^0.18.2`                                 | `micromark-extension-math` 3.1.0 wants `^0.16.0`                                                      | it accepts 0.18 (markdownlint parses math syntax and never renders it, so katex's API change does not reach it) |
 | root `package.json`                             | `@tailwindcss/typography > postcss-selector-parser ^7.1.6`                 | typography 0.5.20 pins `6.0.10`                                                                       | typography moves to 7.x                                                                                         |
 | root `package.json`                             | `parse5: ^8.1.1`                                                           | `jsdom` 26.1.0 (via `jest-environment-jsdom` 30.5.2) wants `^7.2.1`; `@types/jsdom` 21 wants `^7.0.0` | `jest-environment-jsdom` depends on a `jsdom` that asks for parse5 `^8.1.1` (jsdom 31 does)                     |
-| `web/starter/package.json`                      | `postcss-selector-parser: ^7.1.6`                                          | `tailwindcss` 3.4 wants `^6.1.2`, `postcss-nested` `^6.1.1`                                           | the starter moves to Tailwind 4, or Tailwind 3 accepts 7.x                                                      |
 | each `infrastructure/cloudflare/*/package.json` | `sharp: ^0.35.5`                                                           | `miniflare` (via wrangler) pins `0.35.4`                                                              | the wrangler bump that moves miniflare past 0.35.4                                                              |
 
 Check whether a parent has caught up with
 `npm view <parent> dependencies.<pkg>`.
+
+The `web/starter` row (`postcss-selector-parser: ^7.1.6`, blocked by Tailwind
+3.4) was retired on 2026-12-21 when the starter moved to Tailwind 4. Its
+lockfile no longer contains the package at all.
 
 The postcss-selector-parser overrides cross a major version. 7.0.0's one
 breaking change is that inserting nodes while iterating is now safe. Both
