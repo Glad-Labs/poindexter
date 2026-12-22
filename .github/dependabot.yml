@@ -166,6 +166,22 @@ updates:
       prefix: 'deps:'
       include: 'scope'
     rebase-strategy: 'auto'
+    # typescript 7 is held here for the same upstream reason as in the root
+    # block above: typescript-eslint does not support it. Measured 2026-12-21
+    # on #4728 (typescript 5.9.3 -> 7.1.2), which was green in CI because no
+    # workflow builds or lints web/starter: `next build` and `tsc --noEmit`
+    # pass, and `npm run lint` exits 2 with "typescript-eslint does not
+    # support TS 7.0". typescript-eslint 8.77.0 still declares
+    # `typescript: >=4.8.4 <6.1.0`. Lift together with the root hold.
+    #
+    # As the root block records, a `versions:` entry has not held typescript
+    # on its own before. What holds is the command form, registered by
+    # commenting on the PR: `@dependabot ignore typescript major version`.
+    # This entry is the in-repo record; lifting it also needs
+    # `@dependabot unignore typescript` on a dependabot PR for this directory.
+    ignore:
+      - dependency-name: 'typescript'
+        versions: ['>=7.0.0']
     groups:
       web-starter-minor-patch:
         update-types:
@@ -296,6 +312,39 @@ updates:
       prefix: 'deps:'
       include: 'scope'
     rebase-strategy: 'auto'
+    # sentry-sdk 3 is held until the three init sites are migrated together.
+    # It is not a drop-in bump: measured 2026-12-21 against 3.1.0 (#4738),
+    # `sentry_sdk.init` raises TypeError on three options this codebase passes
+    # (`include_local_variables`, `before_send_transaction`,
+    # `profiles_sample_rate`), and `push_scope` is gone (three call sites in
+    # the worker).
+    #
+    # Two of those are the credential scrub (poindexter/brain/sentry_scrub.py,
+    # mirrored in services/sentry_integration.py and mcp-server/http_server.py):
+    #   - `include_local_variables` becomes `data_collection`'s
+    #     `stack_frame_variables`, whose DEFAULT IS TRUE. Until 2026-09-28
+    #     stack-frame locals put the Postgres password and API keys into
+    #     GlitchTip; a migration that only deletes the refused option turns
+    #     that back on.
+    #   - `before_send_transaction` is removed with transaction-based tracing.
+    #     Its replacement `before_send_span` is handed a span, not a
+    #     transaction event, so the scrub has to be re-proven on that shape,
+    #     not renamed.
+    # Also unproven: whether GlitchTip ingests what a 3.x SDK sends for
+    # traces at all.
+    #
+    # A failed init is caught and logged ("Sentry init failed: Unknown
+    # option"), so a half-migrated service keeps running and reports nothing.
+    # Migrate worker, brain and mcp-server in one change, with
+    # tests/unit/brain/test_sentry_scrub_init_sites.py updated to the new
+    # option names, then lift this here and on the /mcp-server block. The
+    # brain has no entry: its sentry-sdk is a `pip install 'sentry-sdk>=2.70,<3'`
+    # in poindexter/brain/Dockerfile, which dependabot does not read, and that
+    # pin moves in the same change. If dependabot opens the PR again anyway,
+    # the command form is what holds: `@dependabot ignore sentry-sdk major version`.
+    ignore:
+      - dependency-name: 'sentry-sdk'
+        versions: ['>=3.0.0']
 
   # ────────────────────────────────────
   # Python — brain daemon (Poetry)
@@ -339,6 +388,10 @@ updates:
       prefix: 'deps:'
       include: 'scope'
     rebase-strategy: 'auto'
+    # sentry-sdk 3 is held: see the note on the /src/cofounder_agent block.
+    ignore:
+      - dependency-name: 'sentry-sdk'
+        versions: ['>=3.0.0']
     groups:
       mcp-server-minor-patch:
         update-types:
