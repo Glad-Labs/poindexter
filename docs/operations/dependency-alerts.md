@@ -110,7 +110,7 @@ It existed because `next` asked for `^0.34.3` and there was no patched 0.34.x.
 Alerts with no patched release stay open rather than being dismissed. A
 dismissed alert never reopens, so dismissing one would also stop Dependabot
 from opening the fix PR on the day a patch ships. The gate ignores them
-through `ignore-unfixed`. As of 2026-10-07:
+through `ignore-unfixed`. As of 2026-12-22:
 
 - **nltk** (high, `src/cofounder_agent/poetry.lock` and
   `mcp-server-voice/uv.lock`). Pulled in by `llama-index-core` and
@@ -121,6 +121,19 @@ through `ignore-unfixed`. As of 2026-10-07:
   attacker-supplied glob pattern.
 - **sprintf-js** (medium, root). Reached through `argparse` in istanbul's
   config loader. Needs an attacker-controlled format string.
+- **orjson** 3.11.9 (critical, high and medium,
+  `src/cofounder_agent/poetry.lock`), published 2026-12-22 with every release
+  through 3.13.0 affected. Pulled in by prefect, langgraph and langsmith; our
+  code never imports it. The critical one (GHSA-x24x-6cph-g679) is a write
+  past the output buffer when the compact serializer closes nested arrays, so
+  the input that matters is the data those libraries serialize: flow-run
+  parameters and graph checkpoints, which this install writes itself from a
+  queue only the operator can add to. Bump it the day a fixed release ships
+  (`poetry update orjson --lock`).
+- **pillow** 13.0.0 (medium, `src/cofounder_agent/poetry.lock` and
+  `mcp-server-voice/uv.lock`), published 2026-12-22. `ImageMath` integer
+  division or modulo by zero raises a hardware exception. Nothing in the repo
+  calls `ImageMath`.
 
 ## Excepted
 
@@ -128,7 +141,7 @@ A fixed advisory whose fix a dependency's own constraint keeps out of reach
 gets a scoped exception in the gates instead of a red weekly run nobody can
 clear. Each one is pinned (a path and an expiry in `.trivyignore.yaml`, the
 exact installed version in `.grype.yaml`), so it lapses when the package
-moves or the date passes. As of 2026-10-28:
+moves or the date passes. As of 2026-12-22:
 
 - **filelock** 3.32.7 (`src/cofounder_agent/poetry.lock`):
   CVE-2026-112940 / GHSA-v4x8-3wr5-3wq8, plus two Windows-only advisories in
@@ -140,6 +153,15 @@ moves or the date passes. As of 2026-10-28:
   pre-commit), grype only: four activation-script advisories. Every fixed
   release needs `packaging>=26.3`, and prefect pins `packaging<26.3`. Remove
   when prefect allows it.
+- **transformers** 5.17.0 (`src/cofounder_agent/poetry.lock`):
+  CVE-2026-145808 / GHSA-p9cj-vqc4-6qf6, a model-pin bypass in
+  `transformers serve`. Fixed in 5.25.0, which needs `huggingface-hub>=2.4.0`;
+  every hub 2.x needs `click>=8.4.2`, and deepeval (through 4.3.7) declares
+  `click<8.4.0`. Nothing here runs `transformers serve`: the package is
+  installed only as sentence-transformers' dependency for the reranker. Remove
+  both entries when deepeval allows click 8.4.2, and move `diffusers` to
+  `>=0.42` in the same change (0.39 caps the hub below 2.0).
+  `mcp-server-voice` is on 5.27.1.
 - **dnspython** 2.8.0 (`src/cofounder_agent/poindexter/brain/poetry.lock`),
   the lock's python<3.13 branch (CVE-2026-114605 in trivy). The brain image runs 3.14 and
   gets 2.9.0. Remove when the brain's python floor moves to 3.13.

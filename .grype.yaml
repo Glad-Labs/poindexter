@@ -39,3 +39,12 @@ ignore:
   # resolves 2.9.0. Remove when the brain's python floor moves to 3.13.
   - vulnerability: GHSA-45c3-73f7-pv4m
     package: {name: dnspython, version: 2.8.0}
+
+  # transformers 5.17.0 in src/cofounder_agent/poetry.lock. The advisory is
+  # in `transformers serve`, which nothing here runs. The fix (5.25.0) needs
+  # huggingface-hub 2.x, which needs click>=8.4.2, and deepeval pins
+  # click<8.4.0. Remove when deepeval allows click 8.4.2.
+  - vulnerability: GHSA-p9cj-vqc4-6qf6  # CVE-2026-145808
+    package: {name: transformers, version: 5.17.0}
+  - vulnerability: CVE-2026-145808
+    package: {name: transformers, version: 5.17.0}

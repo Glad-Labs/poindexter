@@ -51,3 +51,23 @@ vulnerabilities:
       - "src/cofounder_agent/poindexter/brain/poetry.lock"
     expired_at: 2027-01-31
     statement: "unused branch; the brain image (py3.14) installs dnspython 2.9.0"
+
+  # CVE-2026-145808 / GHSA-p9cj-vqc4-6qf6 — `transformers serve` lets a
+  # request load a model other than the one the server was pinned to.
+  #
+  # Fixed in transformers 5.25.0, which needs huggingface-hub>=2.4.0, and
+  # every hub 2.x release needs click>=8.4.2. deepeval (through 4.3.7, the
+  # newest 4.x) declares `click<8.4.0`, so the backend lock cannot reach the
+  # fix (poetry solve checked 2026-12-22). Not reachable here: nothing in
+  # this repo runs `transformers serve`; transformers is installed only as
+  # sentence-transformers' dependency for the cross-encoder reranker.
+  # mcp-server-voice is on 5.27.1 and stays scanned.
+  #
+  # Remove when deepeval allows click 8.4.2 (then `poetry update
+  # transformers huggingface-hub --lock`; diffusers must move to >=0.42 in
+  # the same change, its 0.39 caps the hub below 2.0).
+  - id: CVE-2026-145808
+    paths:
+      - "src/cofounder_agent/poetry.lock"
+    expired_at: 2027-02-28
+    statement: "unreachable (no `transformers serve`); fix blocked by deepeval click<8.4.0"
