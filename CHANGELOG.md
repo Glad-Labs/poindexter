@@ -2,6 +2,28 @@
 
 ## Unreleased
 
+## [0.165.0](https://github.com/Glad-Labs/glad-labs-stack/compare/v0.164.2...v0.165.0) (2026-12-22)
+
+
+### Features
+
+* **seo:** aim refreshes at the search a post is shown for, and hold them for sign-off ([#4771](https://github.com/Glad-Labs/glad-labs-stack/issues/4771)) ([18b868e](https://github.com/Glad-Labs/glad-labs-stack/commit/18b868e5fbde169c527ac6f52df1d6a94cc1f7fd))
+* **starter:** move the starter to Tailwind 4 and build it in CI ([#4751](https://github.com/Glad-Labs/glad-labs-stack/issues/4751)) ([28d1e30](https://github.com/Glad-Labs/glad-labs-stack/commit/28d1e3091e172427511aa27783d3600f34bb417a))
+
+
+### Bug Fixes
+
+* **api:** a route's own exception is a 500, not '400 Invalid request' ([#4764](https://github.com/Glad-Labs/glad-labs-stack/issues/4764)) ([ec5c01b](https://github.com/Glad-Labs/glad-labs-stack/commit/ec5c01b99b569300d987b6c56de11bc1b902b5dd))
+* **backup:** build the backup image in CI and hold its pg_dump to the server's major ([#4749](https://github.com/Glad-Labs/glad-labs-stack/issues/4749)) ([85dbbfe](https://github.com/Glad-Labs/glad-labs-stack/commit/85dbbfe8b6edfb00588be9c3455f48c809ff7de5))
+* **brain:** stop paging 'loop died' for loops that stopped at shutdown ([#4746](https://github.com/Glad-Labs/glad-labs-stack/issues/4746)) ([cf549b6](https://github.com/Glad-Labs/glad-labs-stack/commit/cf549b6174f33cd00031596ef3c95aff01422283))
+* **console:** never render the mock seed in live mode; say "not signed in" on first paint ([#4769](https://github.com/Glad-Labs/glad-labs-stack/issues/4769)) ([a76eb0b](https://github.com/Glad-Labs/glad-labs-stack/commit/a76eb0bfaa2ecf10b6f08e570327ea9d4cdef930))
+* **deps:** drop the top-level rollup native pins that no longer do anything ([#4768](https://github.com/Glad-Labs/glad-labs-stack/issues/4768)) ([557bc7d](https://github.com/Glad-Labs/glad-labs-stack/commit/557bc7da5559e34e82b5f07fe75238ec4ac648ae))
+* **deps:** override parse5 to 8.1.1 for the jsdom test environment ([#4748](https://github.com/Glad-Labs/glad-labs-stack/issues/4748)) ([e4d980e](https://github.com/Glad-Labs/glad-labs-stack/commit/e4d980ee783ad295234620b7e3e5ca031c7590c7))
+* **finance:** stop the Mercury poll-stale alert re-paging after every worker restart ([#4763](https://github.com/Glad-Labs/glad-labs-stack/issues/4763)) ([b611335](https://github.com/Glad-Labs/glad-labs-stack/commit/b61133571ff1e267c54542a8c6f030238d87ab1a)), refs [#4713](https://github.com/Glad-Labs/glad-labs-stack/issues/4713)
+* **site:** build robots.txt in one route so production serves the Content-Signal line ([#4747](https://github.com/Glad-Labs/glad-labs-stack/issues/4747)) ([6b51c72](https://github.com/Glad-Labs/glad-labs-stack/commit/6b51c72343bf9479b6416a143e80bd1c60af87af))
+* **site:** give post pages a one-hour lifetime so Cloudflare cannot keep them for a year ([#4770](https://github.com/Glad-Labs/glad-labs-stack/issues/4770)) ([508a416](https://github.com/Glad-Labs/glad-labs-stack/commit/508a4166bdabf1b3a3eff509714142b833e65ae8))
+* **video:** clear Stable Audio before a render's stills so image-gen can load ([#4765](https://github.com/Glad-Labs/glad-labs-stack/issues/4765)) ([1dec6a1](https://github.com/Glad-Labs/glad-labs-stack/commit/1dec6a1a8fa990a989c0c488bee0c173d0aa205b))
+
 ## [0.164.2](https://github.com/Glad-Labs/glad-labs-stack/compare/v0.164.1...v0.164.2) (2026-12-21)
 
 

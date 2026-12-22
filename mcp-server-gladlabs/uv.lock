@@ -251,7 +251,7 @@ wheels = [
 
 [[package]]
 name = "gladlabs-mcp"
-version = "0.164.2"
+version = "0.165.0"
 source = { editable = "." }
 dependencies = [
     { name = "asyncpg" },
