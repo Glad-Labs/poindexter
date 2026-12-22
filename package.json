@@ -107,9 +107,5 @@
   },
   "dependencies": {
     "@vercel/speed-insights": "^2.1.1"
-  },
-  "optionalDependencies": {
-    "@rollup/rollup-linux-x64-gnu": "^4.65.1",
-    "@rollup/rollup-linux-x64-musl": "^4.65.1"
   }
 }
