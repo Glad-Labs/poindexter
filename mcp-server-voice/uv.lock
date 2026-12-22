@@ -1216,7 +1216,7 @@ wheels = [
 
 [[package]]
 name = "livekit"
-version = "1.3.0"
+version = "1.4.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "aiofiles" },
@@ -1224,14 +1224,14 @@ dependencies = [
     { name = "protobuf" },
     { name = "types-protobuf" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/4d/b0/51a0f0726117b3010081951d28a7447c46a856c7693e2894e6045daf74a6/livekit-1.3.0.tar.gz", hash = "sha256:a40a72a20c4a38e6e8ac75695568f862b193c1c5a840a413e37bfa481bf336dc", size = 404618, upload-time = "2026-11-16T20:07:23.201Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/77/30/95598a50f44157241354b21f951d6e7372f84b41cbccaafd0be325469c11/livekit-1.4.0.tar.gz", hash = "sha256:4944a798f268287e6ec44854904f6e16750e04e9c8335d373771c8d21799a535", size = 419048, upload-time = "2026-12-18T16:29:11.652Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/93/a4/d4bc73a07d6cce4031ac06cceb314f1e3bf34e5c38a1c4037312fddb85ee/livekit-1.3.0-py3-none-macosx_10_15_x86_64.whl", hash = "sha256:e855de7277cf78fb0dce9da3e18f4627fce7300accd295581823cd3d78065cf7", size = 10355754, upload-time = "2026-11-16T20:07:09.185Z" },
-    { url = "https://files.pythonhosted.org/packages/65/26/b284e6c7163ec09b40cb720ad8143ce2e6fcdf5032a3a152416433cf9896/livekit-1.3.0-py3-none-macosx_11_0_arm64.whl", hash = "sha256:2028e2c93537142e1aaf19bdce4ee3bf699fc629227ab88375818695a202c7c2", size = 9067076, upload-time = "2026-11-16T20:07:12.442Z" },
-    { url = "https://files.pythonhosted.org/packages/4a/2d/d01010364e83cc9700fd60496221adbcedbe3533adba7c0c979a970ae0d2/livekit-1.3.0-py3-none-manylinux_2_28_aarch64.whl", hash = "sha256:e8e60f88925b812adb06adb73e5e3b1c667c401b019b6213a9bac81e0328b3b3", size = 10151723, upload-time = "2026-11-16T20:07:14.913Z" },
-    { url = "https://files.pythonhosted.org/packages/be/85/0c59fbba7180b4a031f2d74f00daa5df1dc061825532ce59cb6fb5ea2820/livekit-1.3.0-py3-none-manylinux_2_28_x86_64.whl", hash = "sha256:dc369f687b8a7c21e233a622a3c3e333c7c7a44d094472d33a2a422f22137484", size = 11412458, upload-time = "2026-11-16T20:07:17.223Z" },
-    { url = "https://files.pythonhosted.org/packages/04/9f/64e1887d197cda7a3828e2d79dc1210b457090eb8bf9f1815c4f92560200/livekit-1.3.0-py3-none-win_amd64.whl", hash = "sha256:46db69d8adcf94058d5b37c6a24878ba327563d2cb6a8287f7dcddc93b1d2194", size = 10869847, upload-time = "2026-11-16T20:07:19.375Z" },
-    { url = "https://files.pythonhosted.org/packages/d6/c3/605165052aea779f91553d213430e431cd316ee6fd6c5f80c2ad6a02bbb8/livekit-1.3.0-py3-none-win_arm64.whl", hash = "sha256:8e0ae148e53d0c9a493260acbf8361654e5e594b32862c731c731205c7090273", size = 9018849, upload-time = "2026-11-16T20:07:21.438Z" },
+    { url = "https://files.pythonhosted.org/packages/0f/51/d585e46a809a80f28c69489ba2d504dcf06d89ea1b30063b7a25317834a4/livekit-1.4.0-py3-none-macosx_10_15_x86_64.whl", hash = "sha256:aa83c673a31c7a2cdfa3664ba895c6678524f5d62d0bb02d611b4a723b13257c", size = 10432248, upload-time = "2026-12-18T16:28:56.249Z" },
+    { url = "https://files.pythonhosted.org/packages/f8/dd/2b3ec05cd2f71fac0e14ea00b940d730f93f05d3610fa95660fbd5bff42a/livekit-1.4.0-py3-none-macosx_11_0_arm64.whl", hash = "sha256:32016842a8d07df45756869505a934f5730a9d6ad736b7d8af7b10a0ccc23205", size = 9139055, upload-time = "2026-12-18T16:28:59.267Z" },
+    { url = "https://files.pythonhosted.org/packages/7e/e1/a5ee21c00beefc64d1789d8c0cb9999fd8a4b0b1e373593f221e198eb1fd/livekit-1.4.0-py3-none-manylinux_2_28_aarch64.whl", hash = "sha256:8c30ef0f32ecfc9db09721c140583b04b696fcb0863481e81d7efd3ef0928ff7", size = 10232309, upload-time = "2026-12-18T16:29:01.995Z" },
+    { url = "https://files.pythonhosted.org/packages/14/ad/171807e50bd1d36e4589d18f47dd08a407f0a613525da8997a327d0b3dd2/livekit-1.4.0-py3-none-manylinux_2_28_x86_64.whl", hash = "sha256:ee7b808d74800ab0a86537214bf962608091a6b4c14f45ec46b7232dbfdb602d", size = 11489837, upload-time = "2026-12-18T16:29:04.562Z" },
+    { url = "https://files.pythonhosted.org/packages/da/cd/9a49c38bc3d77349d8e989a6ef02162fff3f4aa3bbd3f1cf04552bf7f27c/livekit-1.4.0-py3-none-win_amd64.whl", hash = "sha256:c26a6038277b1b159edd9535ba961d1a133fd6aca2ce8e90a2ece019a7f06b38", size = 10940275, upload-time = "2026-12-18T16:29:07.159Z" },
+    { url = "https://files.pythonhosted.org/packages/e6/b6/52cfd87d66b991223470ab1f4d9db430df759aac793bca72e75a02b40d41/livekit-1.4.0-py3-none-win_arm64.whl", hash = "sha256:0fd7b1f471cdc97b87298840807130502217b87f8e7159490b17ffd70b6b93c8", size = 9088598, upload-time = "2026-12-18T16:29:09.55Z" },
 ]
 
 [[package]]
