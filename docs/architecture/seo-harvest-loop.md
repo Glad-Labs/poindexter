@@ -66,17 +66,20 @@ Four linear nodes:
 2. **`seo.optimize_metadata`** — a query-aware rewrite of `seo_title` +
    `seo_description` for click-through, using the post's `target_query` when
    present (falling back to its topic/primary keyword when not). Reuses the
-   shared `_seo_common` LLM-call-with-retry + fallbacks. The title goes through
-   `_seo_common.clean_title` (the title twin of `clamp_words`): it drops embedded
-   double-quote artifacts and, on a length-truncated clip, trims any dangling
-   trailing connective so a 60-char cut never ends on a stray `&`. On LLM/parse
-   failure it **keeps the existing live meta** — a failed refresh must never
-   worsen a published post. The description is kept to
-   whole sentences within 160 characters (`_seo_common.fit_sentences`): an
-   overlong answer gets one corrective retry, and if that still does not fit the
-   post keeps the description it has. Until 2026-12-22 the overshoot was cut at
-   a word, and 14 of the 29 posts the loop had rewritten carried a description
-   that stopped mid-sentence.
+   shared `_seo_common` LLM-call-with-retry + fallbacks. Neither field is ever cut to
+   length. The title must fit 60 characters whole, or be shortened at a natural
+   break (`_seo_common.fit_title` keeps the head of "Head: tail" when it stands
+   as a title); the description is kept to whole sentences within 160 characters
+   (`_seo_common.fit_sentences`). Whichever field overflows gets one corrective
+   retry, shared when both do, and a field that still does not fit keeps what
+   the post already has. A title that fits still passes through
+   `_seo_common.clean_title`, which at that length only drops embedded
+   double-quote artifacts and trailing stray symbols. On LLM/parse failure the
+   atom **keeps the existing live meta** — a failed refresh must never worsen a
+   published post. Until 2026-12-22 both overshoots were cut at a word: 14 of
+   the 29 posts the loop had rewritten carried a description that stopped
+   mid-sentence, and 11 of those a search title that stopped mid-phrase
+   ("... Why AI Multiplies Bad Engineering as").
 3. **`atoms.approval_gate`** (`gate_name='seo_refresh_gate'`) — pauses for
    operator sign-off (see below). Its `config.gate_artifact_keys` surface the
    **proposed** `seo_title` / `seo_description` (plus `title` / `post_slug` /

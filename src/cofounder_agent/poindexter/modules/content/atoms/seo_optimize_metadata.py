@@ -111,54 +111,73 @@ async def optimize(state: dict[str, Any]) -> tuple[str, str]:
     if parsed is None:
         raise ValueError(f"seo.optimize_metadata: unparseable LLM output: {raw[:160]!r}")
 
-    raw_title = str(parsed.get("title") or "").strip()
+    raw_title = sc.clean_oneline(str(parsed.get("title") or ""))
     raw_desc = sc.clean_oneline(str(parsed.get("description") or ""))
-    title = sc.clean_title(raw_title, 60) if raw_title else (
-        state.get("seo_title") or state.get("title") or ""
-    )
-    return title, await _fit_description(state, raw_desc, prompt_args)
+    return await _fit_meta(state, raw_title, raw_desc, prompt_args)
 
 
-async def _fit_description(
-    state: dict[str, Any], raw_desc: str, prompt_args: dict[str, Any]
-) -> str:
-    """The proposed description as whole sentences within 160 chars, or the live one.
+def _whole_title(raw_title: str) -> str:
+    """``raw_title`` within 60 chars at a natural break, tidied, or ``""``."""
+    fitted = sc.fit_title(raw_title, 60) if raw_title else ""
+    # clean_title on a title that already fits cuts nothing: it only drops
+    # embedded double quotes and trailing stray symbols.
+    return sc.clean_title(fitted, 60) if fitted else ""
 
-    The model overshoots 160 characters about half the time. This atom used to
-    cut the overshoot at a word (``clamp_words``), and on 2026-12-22 14 of the
-    29 posts it had rewritten carried a description that stopped mid-sentence
-    ("... Learn why these gains don't"). The generation path was moved to
-    ``fit_sentences`` on 2026-10-28 for the same fault; this one was missed,
-    and went on re-cutting descriptions that fix had repaired.
 
-    One corrective retry, as ``seo.generate_all_metadata`` does. If that still
-    does not fit, the post keeps the description it has: a refresh must never
-    leave a published post worse than it found it.
+async def _fit_meta(
+    state: dict[str, Any], raw_title: str, raw_desc: str, prompt_args: dict[str, Any]
+) -> tuple[str, str]:
+    """The proposed title and description, each whole, or the live one.
+
+    The model overshoots 160 characters about half the time, and 60 for a title
+    less often. This atom used to cut the overshoot at a word (``clamp_words``
+    / ``clean_title``), and on 2026-12-22 14 of the 29 posts it had rewritten
+    carried a description that stopped mid-sentence ("... Learn why these gains
+    don't"), 11 of them with a search title that stopped mid-phrase as well
+    ("... Why AI Multiplies Bad Engineering as"). The generation path was moved to ``fit_sentences`` /
+    ``fit_title`` on 2026-10-28 for the same fault; this atom was missed, and
+    went on re-cutting what that fix had repaired.
+
+    One corrective retry covering whichever field did not fit, as
+    ``seo.generate_all_metadata`` does. A field that still does not fit keeps
+    what the post has: a refresh must never leave a published post worse than
+    it found it.
     """
-    existing = state.get("seo_description") or ""
-    if not raw_desc:
-        return existing
-    fitted = sc.fit_sentences(raw_desc, 160)
-    if fitted:
-        return fitted
-    try:
-        retry_raw = await sc.run_seo_llm(
-            state,
-            "atoms.seo.optimize_metadata",
-            **prompt_args,
-            max_attempts=1,
-            backoff_s=0.0,
-            prompt_suffix=(
-                f"\n\nYour previous description was {len(raw_desc)} characters, "
-                "which is too long. Return the same JSON with a description of one "
-                "or two complete sentences, at most 155 characters in total."
-            ),
-        )
-        retry = _extract_json(retry_raw) or {}
-        fitted = sc.fit_sentences(str(retry.get("description") or ""), 160)
-    except Exception as exc:  # noqa: BLE001 — the live description covers a failed retry
-        sc.degraded("optimize_metadata_length_retry", exc)
-    return fitted or existing
+    live_title = state.get("seo_title") or state.get("title") or ""
+    live_desc = state.get("seo_description") or ""
+    title_fit = _whole_title(raw_title)
+    desc_fit = sc.fit_sentences(raw_desc, 160) if raw_desc else ""
+    too_long = []
+    if raw_title and not title_fit:
+        too_long.append(f"the title was {len(raw_title)} characters")
+    if raw_desc and not desc_fit:
+        too_long.append(f"the description was {len(raw_desc)} characters")
+    if too_long:
+        retry: dict[str, Any] = {}
+        try:
+            retry_raw = await sc.run_seo_llm(
+                state,
+                "atoms.seo.optimize_metadata",
+                **prompt_args,
+                max_attempts=1,
+                backoff_s=0.0,
+                prompt_suffix=(
+                    "\n\nYour previous answer was too long: " + " and ".join(too_long)
+                    + ". Return the same JSON with a title of at most 60 characters and a "
+                    "description of one or two complete sentences, at most 155 characters "
+                    "in total."
+                ),
+            )
+            retry = _extract_json(retry_raw) or {}
+        except Exception as exc:  # noqa: BLE001 — the live meta covers a failed retry
+            sc.degraded("optimize_metadata_length_retry", exc)
+        if raw_title and not title_fit:
+            title_fit = _whole_title(sc.clean_oneline(str(retry.get("title") or "")))
+        if raw_desc and not desc_fit:
+            desc_fit = sc.fit_sentences(
+                sc.clean_oneline(str(retry.get("description") or "")), 160
+            )
+    return title_fit or live_title, desc_fit or live_desc
 
 
 async def run(state: dict[str, Any]) -> dict[str, Any]:

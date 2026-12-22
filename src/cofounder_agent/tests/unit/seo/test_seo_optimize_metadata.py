@@ -75,10 +75,10 @@ def _llm(monkeypatch, *answers):
     return calls
 
 
-def _json(desc):
+def _json(desc, title="FastAPI Best Practices: 9 Patterns"):
     import json
 
-    return json.dumps({"title": "FastAPI Best Practices: 9 Patterns", "description": desc})
+    return json.dumps({"title": title, "description": desc})
 
 
 @pytest.mark.asyncio
@@ -128,6 +128,100 @@ async def test_no_path_returns_a_fragment(monkeypatch, answers):
     _llm(monkeypatch, *queue)
     out = await atom.run(_state())
     assert re.search(r"[.!?][\"')\]]?$", out["seo_description"]), out["seo_description"]
+
+
+# --------------------------------------------------------------------------
+# A search title is a whole phrase or it is not replaced
+# --------------------------------------------------------------------------
+
+_OK_DESC = "Nine FastAPI best practices with code, from a production backend."
+# 78 characters with no natural break: what the model returns when it echoes
+# the post's own headline. Cut at a word it read "... Bad Engineering as".
+_OVERLONG_TITLE = "Why AI Multiplies Bad Engineering as Fast as It Multiplies Good Engineering Now"
+# 74 characters, but the head before the colon stands as a title on its own.
+_BREAKABLE_TITLE = "The Amplifier Effect: Why AI Multiplies Bad Engineering as Fast as Good"
+
+
+@pytest.mark.asyncio
+async def test_overlong_title_gets_one_retry_and_the_retry_is_used(monkeypatch):
+    calls = _llm(
+        monkeypatch,
+        _json(_OK_DESC, _OVERLONG_TITLE),
+        _json(_OK_DESC, "AI Multiplies Bad Engineering as Fast as Good"),
+    )
+    out = await atom.run(_state())
+    assert out["seo_title"] == "AI Multiplies Bad Engineering as Fast as Good"
+    assert out["seo_description"] == _OK_DESC
+    assert len(calls) == 2
+    assert f"the title was {len(_OVERLONG_TITLE)} characters" in calls[1]["prompt_suffix"]
+    assert "description was" not in calls[1]["prompt_suffix"]  # only what overflowed
+
+
+@pytest.mark.asyncio
+async def test_title_that_never_fits_leaves_the_live_one(monkeypatch):
+    # The fault this guards: refreshed posts carried search titles cut at a
+    # word ("... Bad Engineering as", "... a Software Bet, Not").
+    _llm(monkeypatch, _json(_OK_DESC, _OVERLONG_TITLE), _json(_OK_DESC, _OVERLONG_TITLE))
+    out = await atom.run(_state())
+    assert out["seo_title"] == "Old SEO"
+    assert out["seo_description"] == _OK_DESC  # the description still lands
+
+
+@pytest.mark.asyncio
+async def test_failed_retry_leaves_the_live_title(monkeypatch):
+    _llm(monkeypatch, _json(_OK_DESC, _OVERLONG_TITLE), RuntimeError("ollama down"))
+    out = await atom.run(_state())
+    assert out["seo_title"] == "Old SEO"
+    assert out["seo_description"] == _OK_DESC
+
+
+@pytest.mark.asyncio
+async def test_long_title_with_a_natural_break_keeps_its_head_without_a_retry(monkeypatch):
+    calls = _llm(monkeypatch, _json(_OK_DESC, _BREAKABLE_TITLE))
+    out = await atom.run(_state())
+    assert out["seo_title"] == "The Amplifier Effect"
+    assert len(calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_title_and_description_both_too_long_share_one_retry(monkeypatch):
+    calls = _llm(
+        monkeypatch,
+        _json(_OVERLONG, _OVERLONG_TITLE),
+        _json(_OK_DESC, "AI Multiplies Bad Engineering as Fast as Good"),
+    )
+    out = await atom.run(_state())
+    assert len(calls) == 2
+    assert "the title was" in calls[1]["prompt_suffix"]
+    assert "the description was" in calls[1]["prompt_suffix"]
+    assert out["seo_title"] == "AI Multiplies Bad Engineering as Fast as Good"
+    assert out["seo_description"] == _OK_DESC
+
+
+@pytest.mark.asyncio
+async def test_a_title_that_fits_still_loses_stray_quotes_and_symbols(monkeypatch):
+    _llm(monkeypatch, _json(_OK_DESC, 'FastAPI "Best" Practices: 9 Patterns -'))
+    out = await atom.run(_state())
+    assert out["seo_title"] == "FastAPI Best Practices: 9 Patterns"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "answers",
+    [
+        (_json(_OK_DESC, _OVERLONG_TITLE), _json(_OK_DESC, _OVERLONG_TITLE)),
+        (_json(_OK_DESC, _OVERLONG_TITLE),),
+        (_json(_OVERLONG, _OVERLONG_TITLE), _json(_OVERLONG, _OVERLONG_TITLE)),
+    ],
+)
+async def test_no_path_returns_a_title_cut_at_a_word(monkeypatch, answers):
+    queue = list(answers) + [RuntimeError("no more answers")] * 2
+    _llm(monkeypatch, *queue)
+    out = await atom.run(_state())
+    title = out["seo_title"]
+    assert len(title) <= 60
+    # A word-boundary cut is a strict prefix of what the model wrote.
+    assert not (_OVERLONG_TITLE.startswith(title) and title != _OVERLONG_TITLE), title
 
 
 def test_no_atom_cuts_a_description_at_a_word():
