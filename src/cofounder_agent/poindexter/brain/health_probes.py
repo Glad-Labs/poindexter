@@ -299,6 +299,7 @@ PROBE_SCHEDULES = {
     "research_service": 3600,  # 1 hour
     "image_search": 3600,      # 1 hour
     "grafana_datasources": 300,  # 5 min
+    "grafana_dashboard_links": 1800,  # 30 min — a render that no-opped stays no-opped
     "public_site": 300,          # 5 min
     "disk_space": 3600,          # 1 hour
     "gpu_temperature": 300,      # 5 min — temp can spike fast under image-gen + LLM
@@ -924,6 +925,92 @@ async def probe_grafana_datasources(_pool) -> dict:
     """Probe: Check all Grafana datasources can connect."""
     return await asyncio.to_thread(
         _check_grafana_datasources_sync,
+        os.getenv("GRAFANA_URL", "http://localhost:3000"),
+        os.getenv("GRAFANA_USER", "admin"),
+        os.getenv("GRAFANA_PASSWORD", "admin"),
+    )
+
+
+# The token dashboards ship with where a link needs the host an operator's
+# browser can reach. Grafana does not interpolate it: the container entrypoint
+# rewrites each board into the directory Grafana provisions from.
+DASHBOARD_HOST_PLACEHOLDER = "__POINDEXTER_SERVICE_HOST__"
+
+
+def _check_grafana_dashboard_links_sync(
+    grafana_url: str, grafana_user: str, grafana_pass: str
+) -> dict:
+    """Sync helper: read every dashboard Grafana SERVES and look for a
+    cross-service link that still carries the unrendered host placeholder.
+
+    Asks Grafana's API, not the rendered directory: the question is what an
+    operator's click lands on, and that is whatever Grafana has loaded.
+    """
+    import base64
+
+    auth = base64.b64encode(f"{grafana_user}:{grafana_pass}".encode()).decode()
+    headers = {"Authorization": f"Basic {auth}", "User-Agent": "brain-probe"}
+
+    if not grafana_url.startswith(("http://", "https://")):
+        return {"ok": False, "detail": "GRAFANA_URL is not an http(s) URL, so Grafana was not asked"}
+
+    def _get(path: str):
+        req = urllib.request.Request(f"{grafana_url}{path}", headers=headers)
+        resp = urllib.request.urlopen(req, timeout=10)  # nosec B310 - scheme checked above
+        return json.loads(resp.read())
+
+    try:
+        boards = _get("/api/search?type=dash-db&limit=1000")
+    except Exception as e:
+        return {"ok": False, "detail": f"Grafana unreachable: {str(e)[:100]}"}
+    if not boards:
+        # Zero boards is not a clean result: nothing was checked.
+        return {"ok": False, "detail": "Grafana serves no dashboards, so no link was checked"}
+
+    unrendered: list[str] = []
+    unread: list[str] = []
+    for board in boards:
+        uid = str(board.get("uid") or "")
+        try:
+            served = _get(f"/api/dashboards/uid/{uid}")
+        except Exception as e:
+            unread.append(f"{uid}: {str(e)[:60]}")
+            continue
+        if DASHBOARD_HOST_PLACEHOLDER in json.dumps(served.get("dashboard") or {}):
+            unrendered.append(uid)
+
+    if unrendered:
+        return {
+            "ok": False,
+            "detail": (
+                f"{len(unrendered)} of {len(boards)} dashboard(s) still carry "
+                f"{DASHBOARD_HOST_PLACEHOLDER}, so their cross-service links go to a "
+                f"dead hostname: {', '.join(sorted(unrendered)[:5])}. The Grafana "
+                "entrypoint's render did not run; see docs/architecture/"
+                "grafana-dashboard-links.md"
+            ),
+            "unrendered": sorted(unrendered),
+        }
+    if unread:
+        return {
+            "ok": False,
+            "detail": f"{len(unread)} of {len(boards)} dashboard(s) could not be read: "
+                      f"{'; '.join(unread[:3])}",
+        }
+    return {"ok": True, "detail": f"all {len(boards)} dashboards served with their links rendered"}
+
+
+async def probe_grafana_dashboard_links(_pool) -> dict:
+    """Probe: no dashboard Grafana serves still holds the host placeholder.
+
+    A surviving placeholder means the entrypoint's render silently no-opped.
+    Every board still loads and every panel still draws, so nothing else goes
+    red while each cross-service link points at a hostname that does not
+    exist. Until 2026-12-22 the only check for this lived in an operator
+    shell script that no timer, job or session ran.
+    """
+    return await asyncio.to_thread(
+        _check_grafana_dashboard_links_sync,
         os.getenv("GRAFANA_URL", "http://localhost:3000"),
         os.getenv("GRAFANA_USER", "admin"),
         os.getenv("GRAFANA_PASSWORD", "admin"),
@@ -1974,6 +2061,7 @@ PROBES = {
     "ollama_embedding": probe_ollama_embedding,
     "content_gen": probe_content_gen,
     "grafana_datasources": probe_grafana_datasources,
+    "grafana_dashboard_links": probe_grafana_dashboard_links,
     "public_site": probe_public_site,
     "disk_space": probe_disk_space,
     "gpu_temperature": probe_gpu_temperature,

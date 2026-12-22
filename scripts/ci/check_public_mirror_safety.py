@@ -173,7 +173,6 @@ _STRIP_FILES = (
     "scripts/sync-to-github.sh",
     "scripts/push-everywhere.sh",
     "scripts/install-git-hooks.sh",
-    "scripts/system-health-check.sh",
     "scripts/claude-sessions.ps1",
     "scripts/background-services.ps1",
     "scripts/run-claude-session.cmd",

@@ -140,7 +140,6 @@ git rm --cached --quiet scripts/sync-to-github.sh 2>/dev/null || true        # t
 git rm --cached --quiet scripts/push-everywhere.sh 2>/dev/null || true       # local-dev-only, two-remote push helper
 git rm --cached --quiet scripts/install-git-hooks.sh 2>/dev/null || true     # local-dev-only, sets up the pushe alias
 git rm -r --cached --quiet .githooks/ 2>/dev/null || true                    # the hooks themselves only fire after install-git-hooks.sh runs — paired stripping
-git rm --cached --quiet scripts/system-health-check.sh 2>/dev/null || true   # operator-specific health probes (Matt's install)
 git rm --cached --quiet scripts/claude-sessions.ps1 2>/dev/null || true       # Windows scheduled-task setup for autonomous Claude sessions (Matt's install)
 git rm --cached --quiet scripts/background-services.ps1 2>/dev/null || true   # Windows scheduled-task setup for host daemons gpu-scraper/nvidia-smi-exporter/video-server (Matt's install)
 git rm --cached --quiet scripts/run-claude-session.cmd 2>/dev/null || true    # cmd wrapper for above
