@@ -160,8 +160,13 @@ The DB-sourced alert `FinanceMercuryPollStale` (seeded by migration
 `20260603_000000_seed_finance_poll_observability.py` into
 `app_settings.prometheus.rule.FinanceMercuryPollStale`, rendered into
 `rules/*.yml` by `RenderPrometheusRulesJob`) fires on
-`absent(...) or time() - <gauge> > {threshold.finance_poll_stale_seconds}`.
-Tune the window:
+`absent_over_time(<gauge>[1h]) or time() - max(last_over_time(<gauge>[1h])) > {threshold.finance_poll_stale_seconds}`.
+Both arms read the gauge through a 1 h range and carry no labels. The gauge
+comes from the worker's exporter and blanks on every worker restart; with
+instant reads that hole resolved the alert and re-fired it 15 minutes later
+(10 pages in a day for one unchanged condition, stack#4713). Migration
+`20261222_023947_bridge_finance_poll_stale_rule_over_restarts.py` rewrote the
+seeded expression and leaves an edited one alone. Tune the window:
 
 ```bash
 poindexter settings set prometheus.threshold.finance_poll_stale_seconds 10800   # default 3h

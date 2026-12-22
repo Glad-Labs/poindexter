@@ -22,7 +22,9 @@ boundary and never leaks to the public mirror.
   Unix epoch of the most recent ``finance_poll_runs`` row with
   ``status='ok'``. This is the load-bearing staleness signal: the
   ``FinanceMercuryPollStale`` alert fires on
-  ``time() - <gauge> > finance_poll_stale_seconds``. Deliberately
+  ``time() - <gauge> > finance_poll_stale_seconds``, reading the gauge
+  through a 1 h range so a worker restart's scrape hole does not reset
+  the alert. Deliberately
   CLEARED (absent from exposition) when Mercury is disabled, when there
   has never been a successful poll, or on DB error — same posture as the
   brain dead-man's-switch heartbeat, so ``absent()`` distinguishes
