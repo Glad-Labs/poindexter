@@ -81,7 +81,7 @@ Default room is `poindexter`; default identity for the bot is
 
    (The script prints a JWT — that's the token.)
 
-2. Open <https://meet.livekit.io>, paste:
+2. Open [https://meet.livekit.io](https://meet.livekit.io), paste:
    - LiveKit URL: `ws://<your-tailnet-host>:7880` (or `wss://...` if
      you've put the SFU behind Tailscale Serve / a reverse proxy)
    - Token: the JWT from step 1
@@ -189,7 +189,9 @@ Edit `voice_agent_llm_model`. **Bare Ollama tag — no `ollama/` prefix.**
 Unlike the LiteLLM-routed `*_model` settings, this value reaches Ollama's
 own API, which rejects the prefixed form outright:
 
-    {"error": {"message": "model 'ollama/qwen2.5:7b' not found"}}
+```json
+{ "error": { "message": "model 'ollama/qwen2.5:7b' not found" } }
+```
 
 The agent strips a stray prefix and warns, but the startup model validator
 cannot catch this on its own — it strips `ollama/` before checking, so a
@@ -432,8 +434,10 @@ that follows narration — observed 2026-07-29 as
 required"_. The GPU scheduler's reclaim path (`_attempt_vram_reclaim`) can also
 force it immediately rather than waiting out the timer:
 
-    curl -fsS -X POST http://localhost:8011/unload -d '{}' -H 'Content-Type: application/json'
-    curl -fsS http://localhost:8011/health   # {"model_loaded": false, ...}
+```bash
+curl -fsS -X POST http://localhost:8011/unload -d '{}' -H 'Content-Type: application/json'
+curl -fsS http://localhost:8011/health   # {"model_loaded": false, ...}
+```
 
 `{"hard": true}` additionally exits the process so the CUDA context returns to
 the host; `restart: unless-stopped` brings it back and it lazy-loads on the

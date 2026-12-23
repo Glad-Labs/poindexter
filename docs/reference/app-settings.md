@@ -107,7 +107,7 @@ The worker re-reads on every poll; no restart needed.
 | `backup_daily_interval` | `24h` |  | Cadence between daily dumps. |
 | `backup_daily_retention` | `7` |  | Number of daily dumps to keep. |
 | `backup_hourly_enabled` | `true` |  | When false, the backup-hourly container takes no dumps. Loop keeps running so toggling back on is instant. |
-| `backup_hourly_interval` | `1h` |  | Cadence between hourly dumps. Format: <N>{s\|m\|h\|d}. Read fresh each tick — no restart needed. |
+| `backup_hourly_interval` | `1h` |  | Cadence between hourly dumps. Format: &lt;N&gt;&#123;s\|m\|h\|d&#125;. Read fresh each tick — no restart needed. |
 | `backup_hourly_retention` | `24` |  | Number of hourly dumps to keep. Older dumps are pruned after each successful run. |
 | `backup_watcher_backup_dir` | `/host-backups/auto` |  | Host path the backup containers bind-mount their dumps into. Override when POINDEXTER_BACKUP_DIR points somewhere non... |
 | `backup_watcher_daily_max_age_hours` | `26` |  | Daily tier staleness threshold (mirrors the compose healthcheck slack of 90 min beyond the 24 h cadence). |
@@ -118,13 +118,13 @@ The worker re-reads on every poll; no restart needed.
 | `backup_watcher_retry_delay_seconds` | `120` |  | How long the watcher waits after `docker restart` before re-stat-ing the dump directory. Long enough for postgres rec... |
 | `backup_watcher_sentinel_dir` | `/host-backup-logs` |  | Container path the brain bind-mounts ~/.poindexter/logs into (read-only). brain/backup_watcher.py scans this director... |
 | `offsite_backup_enabled` | `true` |  | Master switch for the off-machine (Tier 2) restic loop. The backup-offsite container stays running but idles when fal... |
-| `offsite_backup_interval` | `24h` |  | Cadence between offsite restic backups. Format <N>{s\|m\|h\|d}. Read fresh each tick. |
+| `offsite_backup_interval` | `24h` |  | Cadence between offsite restic backups. Format &lt;N&gt;&#123;s\|m\|h\|d&#125;. Read fresh each tick. |
 | `offsite_backup_keep_daily` | `7` |  | restic forget --keep-daily (only consulted when offsite_backup_prune_enabled=true). |
 | `offsite_backup_keep_monthly` | `6` |  | restic forget --keep-monthly (only consulted when offsite_backup_prune_enabled=true). |
 | `offsite_backup_keep_weekly` | `4` |  | restic forget --keep-weekly (only consulted when offsite_backup_prune_enabled=true). |
 | `offsite_backup_max_age_hours` | `26` |  | Staleness threshold for the brain offsite_backup_watch probe (daily cadence + 2h slack). |
 | `offsite_backup_prune_enabled` | `false` |  | When false (default) the runner never forget/prunes — keeps an append-only S3 key safe. Enable ONLY with a privileged... |
-| `offsite_backup_repository` | `*(per-operator)*` | per-operator | restic repository URL, e.g. s3:https://s3.us-west-002.backblazeb2.com/<bucket>/<path>. Empty = Tier 2 inert. Set by `... |
+| `offsite_backup_repository` | `*(per-operator)*` | per-operator | restic repository URL, e.g. s3:https://s3.us-west-002.backblazeb2.com/&lt;bucket&gt;/&lt;path&gt;. Empty = Tier 2 inert. Set by `... |
 | `offsite_backup_restic_image` | `restic/restic:0.16.4` |  | Pinned restic image the wizard + brain verify use via `docker run`. Matches the alpine restic baked into the backup i... |
 | `offsite_backup_s3_region` | `` |  | SigV4 signing region for the S3 endpoint (e.g. B2 us-east-005). restic signs with us-east-1 by default, which a non-u... |
 | `offsite_backup_source_tier` | `daily` |  | Which Tier 1 dump subdir under /backups to ship off-machine. |
@@ -186,10 +186,10 @@ The worker re-reads on every poll; no restart needed.
 
 | Key | Default | Classification | Description |
 | --- | --- | --- | --- |
-| `alt_text_budget` | `120` |  | Character budget for inline <img alt="..."> text. The alt generator produces complete sentences within this budget; o... |
+| `alt_text_budget` | `120` |  | Character budget for inline &lt;img alt="..."&gt; text. The alt generator produces complete sentences within this budget; o... |
 | `auto_append_sources_section` | `true` |  | Auto-append ## Sources at finalize if missing |
 | `code_density_check_enabled` | `true` |  | GH-234: enable the code-block density quality gate. When true, tech-tagged posts that ship without enough fenced code... |
-| `code_density_long_post_floor_words` | `300` |  | GH-234: prose word-count threshold above which the line-ratio sub-check kicks in. Per the issue spec, short posts (<3... |
+| `code_density_long_post_floor_words` | `300` |  | GH-234: prose word-count threshold above which the line-ratio sub-check kicks in. Per the issue spec, short posts (&lt;3... |
 | `code_density_min_blocks_per_700w` | `1` |  | GH-234: minimum fenced code blocks expected per 700 prose words in a tech post. The check skips posts under 200 prose... |
 | `code_density_min_line_ratio_pct` | `20` |  | GH-234: minimum percentage of non-empty content lines that must live inside a fenced code block, applied only to post... |
 | `code_density_tag_filter` | `technical,ai,programming,ml,python,ja...` |  | GH-234: comma-separated list of tag/topic tokens that qualify a post as 'tech' for the code-block density rule. Match... |
@@ -481,7 +481,7 @@ The worker re-reads on every poll; no restart needed.
 | `qa_relevance_no_topic_default` | `6.0` |  | Auto-seeded by services.settings_defaults (#379) |
 | `qa_relevance_stuffing_hard_density` | `5.0` |  | Auto-seeded by services.settings_defaults (#379) |
 | `qa_relevance_stuffing_soft_density` | `3.0` |  | Auto-seeded by services.settings_defaults (#379) |
-| `qa_rewrite_max_attempts` | `2` |  | QA rescue cycle: max bounded rewrite passes before a salvageable reject is hard-rejected (write->qa->revise->qa->revi... |
+| `qa_rewrite_max_attempts` | `2` |  | QA rescue cycle: max bounded rewrite passes before a salvageable reject is hard-rejected (write-&gt;qa-&gt;revise-&gt;qa-&gt;revi... |
 | `qa_rewrite_model` | `` |  | Cross-model rescue reviser (qa.rewrite); empty = use the writer model (gemma, resident). Was a larger cross-model rev... |
 | `qa_seo_baseline` | `6.0` |  | Auto-seeded by services.settings_defaults (#379) |
 | `qa_title_originality_enabled` | `true` |  | Auto-seeded by services.settings_defaults (#379) |
@@ -526,7 +526,7 @@ The worker re-reads on every poll; no restart needed.
 | `storage_access_key` | `` |  | S3/R2 access key ID (paired with the storage_secret_key secret). is_secret=false by design — it can't authenticate al... |
 | `storage_bucket` | `` |  |  |
 | `storage_endpoint` | `` |  |  |
-| `storage_public_url` | `` |  | Public base URL for the S3/R2 media bucket (e.g. https://<id>.r2.dev or a CDN domain). Configure via: poindexter sett... |
+| `storage_public_url` | `` |  | Public base URL for the S3/R2 media bucket (e.g. https://&lt;id&gt;.r2.dev or a CDN domain). Configure via: poindexter sett... |
 | `structured_extraction_model` | `ollama/gemma3:27b` |  |  |
 | `topic_dedup_engine` | `content_embedding` |  |  |
 | `topic_discovery_length_distribution` | `` |  | Auto-seeded by services.settings_defaults (#379) |
@@ -615,7 +615,7 @@ The worker re-reads on every poll; no restart needed.
 | `igdb_twitch_client_id` | `` |  | Twitch app client ID for IGDB access. Get it from https://dev.twitch.tv/console/apps. Public — not a secret. Used by ... |
 | `mcp_http_probe_recovery_token` | `*(encrypted)*` | encrypted | Bearer token shared between brain probe and host recovery agent (port 9841). Set to output of: python -c "import secr... |
 | `telegram_cli_audit_logged` | `true` |  | When 'true' (default), every /cli invocation writes one row to the audit_log table (event_type='telegram_cli_invoked'... |
-| `telegram_cli_enabled` | `true` |  | Global kill-switch for the Telegram /cli passthrough. When 'true' (default), '/cli <args>' messages from the configur... |
+| `telegram_cli_enabled` | `true` |  | Global kill-switch for the Telegram /cli passthrough. When 'true' (default), '/cli &lt;args&gt;' messages from the configur... |
 | `telegram_cli_max_output_chars` | `3500` |  | Maximum characters of combined stdout+stderr the Telegram /cli passthrough will reply with. Telegram's hard per-messa... |
 | `telegram_cli_safe_commands` | `post,settings,validators,auth,check_h...` |  | Comma-separated allowlist of top-level poindexter CLI subcommands the Telegram /cli passthrough will execute. The fir... |
 | `telegram_cli_timeout_seconds` | `30` |  | Wall-clock timeout (seconds) for a /cli subprocess. After this many seconds the passthrough kills the process group a... |
@@ -661,7 +661,7 @@ The worker re-reads on every poll; no restart needed.
 
 | Key | Default | Classification | Description |
 | --- | --- | --- | --- |
-| `memory_compression_excerpts_per_bucket` | `12` |  | How many sample rows feed the LLM prompt and land in the {event_type}_excerpts JSONB column for each day-bucket. 12 i... |
+| `memory_compression_excerpts_per_bucket` | `12` |  | How many sample rows feed the LLM prompt and land in the &#123;event_type&#125;_excerpts JSONB column for each day-bucket. 12 i... |
 | `memory_compression_summary_model` | `ollama/phi4:14b` |  | Ollama model used by retention.summarize_to_table for the per-day summary paragraph. Same default as embedding_collap... |
 | `memory_compression_summary_timeout_seconds` | `60` |  | Per-call timeout (seconds) for the LLM summary generation in retention.summarize_to_table. On timeout the handler fal... |
 
@@ -699,8 +699,8 @@ The worker re-reads on every poll; no restart needed.
 | `docker_port_forward_restart_cap_per_window` | `3` |  | Maximum number of times a single container may be restarted within the rolling window. Prevents runaway restart loops... |
 | `docker_port_forward_restart_cap_window_minutes` | `60` |  | Rolling window length in minutes for the per-container restart cap. Default 60 min — combined with the cap of 3 means... |
 | `glitchtip_base_url` | `http://glitchtip-web:8000` |  | Base URL for the GlitchTip API the brain triage probe queries. Default is the compose-internal hostname; brain.docker... |
-| `glitchtip_triage_alert_threshold_count` | `10` |  | Brain triage probe pages via notify_operator() when a GlitchTip issue has count >= this AND matches no entry in glitc... |
-| `glitchtip_triage_auto_resolve_patterns` | `[{"title_pattern": "Error while fetch...` |  | JSONB array of triage rules for the brain GlitchTip probe. Each entry: {title_pattern: <regex>, action: 'resolve' or ... |
+| `glitchtip_triage_alert_threshold_count` | `10` |  | Brain triage probe pages via notify_operator() when a GlitchTip issue has count &gt;= this AND matches no entry in glitc... |
+| `glitchtip_triage_auto_resolve_patterns` | `[{"title_pattern": "Error while fetch...` |  | JSONB array of triage rules for the brain GlitchTip probe. Each entry: &#123;title_pattern: &lt;regex&gt;, action: 'resolve' or ... |
 | `glitchtip_triage_enabled` | `true` |  | Master enable for the brain GlitchTip triage probe. When 'true' (default), the probe runs every cycle (5-min), pulls ... |
 | `glitchtip_triage_org_slug` | `poindexter` |  | GlitchTip organization slug the brain triage probe queries. Set this to the org slug you created in the GlitchTip fir... |
 | `gpu_temperature_high_threshold_c` | `85` |  | GPU core temperature (C) above which the brain `gpu_temperature` probe alerts. many GPUs hard-throttle around 90C; 85... |
@@ -904,7 +904,7 @@ The worker re-reads on every poll; no restart needed.
 | --- | --- | --- | --- |
 | `dev_diary_auto_publish_dry_run` | `false` |  | When true, the auto-publish gate runs in observe-only mode: logs 'would have auto-published Y/N' for each finalize bu... |
 | `dev_diary_auto_publish_max_edit_distance` | `50` |  | Char-level edit distance threshold for the 'clean run' criterion. Default 50 — trivial typo fixes pass; substantive r... |
-| `dev_diary_auto_publish_min_clean_runs` | `3` |  | Trailing N publishes that must have edit_distance < auto_publish_max_edit_distance for the gate to fire. Default 3 — ... |
+| `dev_diary_auto_publish_min_clean_runs` | `3` |  | Trailing N publishes that must have edit_distance &lt; auto_publish_max_edit_distance for the gate to fire. Default 3 — ... |
 | `dev_diary_auto_publish_threshold` | `70` |  | Quality_score floor for dev_diary auto-publish. Default -1 disables the gate entirely. Set to a value 0-100 (e.g. 85)... |
 | `plugin.publish_adapter.youtube.enabled` | `true` |  | Master switch — flip to true ONCE the publish-video stage is wired (PR pending). |
 

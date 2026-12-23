@@ -477,7 +477,7 @@ RuntimeError: CUDA error: no kernel image is available for execution on the devi
 
 The error originates in the UMT5 text encoder forward pass.
 
-**Root cause.** PyTorch base images <2.6 don't ship CUDA kernels for sm_120 (Blackwell, the RTX 5090 family). The image-gen sidecar happens to dodge those kernels but Wan's UMT5 hits them. CUDA 12.8 is the first version with sm_120 support, so the base image needs PyTorch 2.7+ on CUDA 12.8.
+**Root cause.** PyTorch base images &lt;2.6 don't ship CUDA kernels for sm_120 (Blackwell, the RTX 5090 family). The image-gen sidecar happens to dodge those kernels but Wan's UMT5 hits them. CUDA 12.8 is the first version with sm_120 support, so the base image needs PyTorch 2.7+ on CUDA 12.8.
 
 **Fix.** Already applied in `scripts/Dockerfile.wan` — base image is `pytorch/pytorch:2.8.0-cuda12.8-cudnn9-runtime`. If you see this on a fresh `docker build`, confirm the Dockerfile hasn't been reverted to an older base.
 
@@ -1260,7 +1260,7 @@ Until shipped, operator workaround: `poindexter settings set content_validator_w
 
 - Linux: `apt install smartmontools` (or your distro's equivalent)
 - macOS: `brew install smartmontools`
-- Windows: install the smartmontools MSI from <https://www.smartmontools.org/> and make sure the install location is on `PATH` (or set `app_settings.smart_monitor_smartctl_path` to the absolute path of `smartctl.exe`)
+- Windows: install the smartmontools MSI from [https://www.smartmontools.org/](https://www.smartmontools.org/) and make sure the install location is on `PATH` (or set `app_settings.smart_monitor_smartctl_path` to the absolute path of `smartctl.exe`)
 
 Verify the probe is now reading drives by querying `audit_log` for the next probe cycle:
 

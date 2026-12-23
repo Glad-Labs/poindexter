@@ -52,3 +52,10 @@ jobs:
       # a dependency tree is a link checker that breaks for an unrelated reason.
       - name: Check docs navigation + internal links
         run: python scripts/ci/docs_link_rot_lint.py
+
+      # The docs site parses every published page as MDX and serves a 404 for
+      # one that does not parse. On 2026-12-23 ten of 78 pages were dead that
+      # way and nothing here had noticed. Same job on purpose: stdlib only,
+      # about a second, and it reports on every PR.
+      - name: Check every published page parses on the docs site
+        run: python scripts/ci/docs_mdx_safety_lint.py

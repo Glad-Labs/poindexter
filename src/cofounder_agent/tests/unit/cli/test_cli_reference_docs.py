@@ -155,6 +155,27 @@ def test_generated_command_index_is_current():
     )
 
 
+def test_generated_command_index_parses_as_mdx():
+    """The docs site parses pages as MDX. A raw ``<tag>``, ``{`` or an HTML
+    comment outside a code span fails the build of that page, and the site
+    serves a 404 for it: the first version of this page did, because three
+    help lines mention ``<title>``, ``<img>`` and ``<slug>``."""
+    generator = _load_generator()
+    offenders = []
+    for lineno, line in enumerate(generator.render().splitlines(), 1):
+        outside_code = "".join(line.split("`")[0::2])
+        if re.search(r"[<{}]", outside_code):
+            offenders.append(f"{lineno}: {line[:100]}")
+    assert not offenders, "not MDX-safe:\n" + "\n".join(offenders)
+
+
+def test_mdx_safe_leaves_code_spans_alone():
+    generator = _load_generator()
+    assert generator.mdx_safe("the <title> of `<SLUG>` {x}") == (
+        "the &lt;title&gt; of `<SLUG>` &#123;x&#125;"
+    )
+
+
 def test_published_docs_quote_only_commands_that_exist():
     files = _published_pages()
     # A renamed docs.json key or an emptied nav must not read as "all clean".

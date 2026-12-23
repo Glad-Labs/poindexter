@@ -113,7 +113,7 @@ poindexter dev-diary trigger
 
 If the smoke run completes and `cost_logs` records the same
 electricity cost shape as before the cutover (provider='ollama',
-electricity_kwh populated, cost_usd <$0.001), the rollback is clean.
+electricity_kwh populated, cost_usd &lt;$0.001), the rollback is clean.
 
 ## Why a rollback might be needed
 

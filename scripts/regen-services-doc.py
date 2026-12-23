@@ -28,7 +28,11 @@ import re
 import subprocess
 from collections import Counter, OrderedDict
 from importlib.util import module_from_spec, spec_from_file_location
+import sys
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from docs_mdx import mdx_safe  # noqa: E402 — the page is parsed as MDX
 
 _REPO = Path(__file__).resolve().parent.parent
 _PREFIX = "src/cofounder_agent/poindexter/"
@@ -47,7 +51,9 @@ _MAX_SUMMARY = 140
 
 
 def _escape_pipes(s: str) -> str:
-    return s.replace("|", r"\|")
+    # mdx_safe: a docstring that mentions ``<img>`` or ``{x}`` outside
+    # backticks would stop the whole page building on the docs site.
+    return mdx_safe(s.replace("|", r"\|"))
 
 
 def _truncate(s: str, n: int = _MAX_SUMMARY) -> str:

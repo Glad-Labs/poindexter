@@ -175,7 +175,7 @@ the unit suite:
 cd mcp-server-voice && python -m pytest tests/test_livekit_bridge.py -v
 ```
 
-23 tests, runs in <1s, no network or audio. Plus a quick smoke test
+23 tests, runs in &lt;1s, no network or audio. Plus a quick smoke test
 that exercises the full control plane end-to-end against the no-op
 audio plane:
 

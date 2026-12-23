@@ -41,6 +41,9 @@ from pathlib import Path
 # Prepend the backend root so `poindexter.*` resolves regardless of the caller's CWD.
 _REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(_REPO / "src" / "cofounder_agent"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from docs_mdx import mdx_safe  # noqa: E402
+
 
 from poindexter.brain.bootstrap import resolve_database_url  # noqa: E402
 
@@ -391,6 +394,10 @@ async def main() -> None:
             desc = (r["description"] or "").replace("|", r"\|").replace("\n", " ")
             if len(desc) > 120:
                 desc = desc[:117] + "..."
+            # The page is parsed as MDX: a description mentioning ``<N>`` or
+            # ``{...}`` outside backticks would stop it building. Escape after
+            # truncating, which can cut a code span in half.
+            desc = mdx_safe(desc)
             out.append(f"| `{key_esc}` | `{val_esc}` | {cls} | {desc} |")
         out.append("")
 

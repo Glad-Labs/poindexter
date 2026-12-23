@@ -195,7 +195,7 @@ A catalog of every service, atom, and stage in `src/cofounder_agent/poindexter/s
 | `post_pipeline_actions.py` | Post-pipeline side-effects shared by both orchestrators. |
 | `post_summaries.py` | An answer-first "In brief" summary for each published post. |
 | `posts_approval_service.py` | HITL approval-gate service for the ``posts`` table — final-publish gate. |
-| `preview_links.py` | Operator-facing preview links: the one resolver for ``/preview/{token}`` URLs. |
+| `preview_links.py` | Operator-facing preview links: the one resolver for ``/preview/&#123;token&#125;`` URLs. |
 | `preview_page.py` | The rendered-preview page: one renderer for the operator's link and the QA screenshot. |
 | `preview_screenshot.py` | Preview screenshot service |
 | `pro_delivery.py` | Pro subscription delivery — Lemon Squeezy poll → GitHub collaborator sync. |
@@ -454,7 +454,7 @@ A catalog of every service, atom, and stage in `src/cofounder_agent/poindexter/s
 | `findings_alert_router.py` | FindingsAlertRouterJob — bridge ``audit_log`` findings to ``alert_events``. |
 | `findings_daily_digest.py` | FindingsDailyDigestJob — once-a-day Discord summary of findings activity. |
 | `fix_broken_external_links.py` | FixBrokenExternalLinksJob — strip external links returning 404. |
-| `fix_broken_internal_links.py` | FixBrokenInternalLinksJob — strip ``/posts/<slug>`` links to non-published posts. |
+| `fix_broken_internal_links.py` | FixBrokenInternalLinksJob — strip ``/posts/&lt;slug&gt;`` links to non-published posts. |
 | `fix_missing_seo.py` | FixMissingSeoJob — auto-populate missing SEO metadata for published posts. |
 | `fix_uncategorized_posts.py` | FixUncategorizedPostsJob — assign a default category to NULL-category posts. |
 | `flag_bot_page_views.py` | FlagBotPageViewsJob — flag stealth scraper hits in page_views. |
@@ -714,7 +714,7 @@ A catalog of every service, atom, and stage in `src/cofounder_agent/poindexter/s
 | `content_generate_title.py` | content.generate_title — generate the canonical blog post title. |
 | `content_image_rebuild_gate.py` | content.image_rebuild_gate — fail-loud slot gate for the image_rebuild graph. |
 | `content_inject_affiliate_links.py` | content.inject_affiliate_links — inject curated affiliate links into the draft. |
-| `content_inject_images.py` | content.inject_images — replace [IMAGE-N] markers with <img> tags. |
+| `content_inject_images.py` | content.inject_images — replace [IMAGE-N] markers with &lt;img&gt; tags. |
 | `content_llm_reconcile_citations.py` | content.llm_reconcile_citations — grounded-LLM citation repair (#765 follow-up). |
 | `content_load_draft_for_image_rebuild.py` | content.load_draft_for_image_rebuild — hydrate state from an awaiting_approval draft. |
 | `content_load_existing_post.py` | content.load_existing_post — hydrate PipelineState from an existing posts row. |
@@ -803,7 +803,7 @@ A catalog of every service, atom, and stage in `src/cofounder_agent/poindexter/s
 | `generate_seo_metadata.py` | GenerateSeoMetadataStage — stage 4 of the content pipeline. |
 | `generate_video_shot_list.py` | GenerateVideoShotListStage — director output for the post's video. |
 | `quality_evaluation.py` | QualityEvaluationStage — stage 2B of the content pipeline. |
-| `resolve_internal_link_placeholders.py` | ResolveInternalLinkPlaceholdersStage — convert ``[posts/<slug>]`` |
+| `resolve_internal_link_placeholders.py` | ResolveInternalLinkPlaceholdersStage — convert ``[posts/&lt;slug&gt;]`` |
 | `review_video_shot_list.py` | ReviewVideoShotListStage — director self-critique of the video shot list. |
 | `source_featured_image.py` | SourceFeaturedImageStage — stage 3 of the content pipeline. |
 | `url_validation.py` | UrlValidationStage — stage 2B.1 of the content pipeline. |
