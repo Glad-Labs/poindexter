@@ -100,14 +100,14 @@ to pick up changes):
 - `company_name` (default `"My Company"`)
 - `company_founded_date` (default `"2025-01-01"`)
 - `company_founded_year` (default `2025`)
-- `company_age_months` (default `12`) — used by title-year-claim rule
+- `company_age_months` (seeded `6`) — used by title-year-claim rule
 - `company_team_size` (default `1`)
 - `company_founder_name` (default `"Founder"`)
 - `company_products` (default empty, comma-separated)
 
 Severity promotion (GH-91):
 
-- `content_validator_warning_reject_threshold` (default `3`) — when
+- `content_validator_warning_reject_threshold` (seeded `5`) — when
   ANY single warning category exceeds this count, every warning in
   that category is promoted to critical. Set to `0` to disable.
 

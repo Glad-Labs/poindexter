@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """CI lint: every published docs page parses as MDX.
 
-The docs site (Mintlify) parses every page in ``docs.json`` as MDX, ``.md``
-files included. A page that does not parse is not built, and the site serves a
+The docs site (Mintlify) parses every page it builds as MDX, ``.md`` files
+included: everything in ``docs.json`` and every other file under ``docs/`` that
+``.mintignore`` does not exclude. A page that does not parse is not built, and the site serves a
 404 for it. Nothing in this repo noticed: the file exists, its links resolve,
 and the only signal is a reader landing on "page not found".
 
@@ -39,6 +40,7 @@ Carries its own scan floor (``lib_scan_floor``): no pages found is a failure.
 
 from __future__ import annotations
 
+import fnmatch
 import json
 import re
 import sys
@@ -111,8 +113,32 @@ def strip_code(text: str) -> str:
     return body
 
 
-def problems_in(text: str, *, jsx_allowed: bool) -> list[tuple[int, str]]:
+def _line_start_problems(text: str) -> list[tuple[int, str]]:
+    """A line that BEGINS with ``{`` is an expression even inside a code span.
+
+    MDX decides block structure before inline code, so a span that wraps and
+    puts ``{"error": ...}`` at the start of its second line is parsed as a
+    JavaScript expression (``image-ocr-text-gate.md`` was dead this way).
+    Only a fenced block protects it.
+    """
     found: list[tuple[int, str]] = []
+    fence: str | None = None
+    for lineno, line in enumerate(text.split("\n"), 1):
+        m = _FENCE.match(line)
+        if fence is None and m:
+            fence = m.group(1)[0] * 3
+            continue
+        if fence is not None:
+            if line.strip().startswith(fence) and not line.strip().strip(fence[0]):
+                fence = None
+            continue
+        if line.lstrip(" \t>").startswith("{"):
+            found.append((lineno, "line starts with '{' (an expression even inside a wrapped code span; rewrap or fence it)"))
+    return found
+
+
+def problems_in(text: str, *, jsx_allowed: bool) -> list[tuple[int, str]]:
+    found: list[tuple[int, str]] = [] if jsx_allowed else _line_start_problems(text)
     for lineno, line in enumerate(strip_code(text).split("\n"), 1):
         if "<!--" in line:
             found.append((lineno, "HTML comment (MDX has none; use a blockquote)"))
@@ -132,7 +158,35 @@ def problems_in(text: str, *, jsx_allowed: bool) -> list[tuple[int, str]]:
     return found
 
 
+def _mintignored() -> list[str]:
+    path = REPO_ROOT / ".mintignore"
+    if not path.is_file():
+        return []
+    return [
+        line.strip() for line in path.read_text(encoding="utf-8").splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    ]
+
+
+def _is_ignored(relative: str, patterns: list[str]) -> bool:
+    for pattern in patterns:
+        if pattern.endswith("/"):
+            if relative.startswith(pattern):
+                return True
+        elif fnmatch.fnmatch(relative, pattern):
+            return True
+    return False
+
+
 def published_pages() -> list[Path]:
+    """Every page the docs site builds: the navigation, plus every other
+    ``.md`` / ``.mdx`` under ``docs/`` that ``.mintignore`` does not exclude.
+
+    The site serves a page whether or not the navigation lists it (the pages
+    in the navigation link to dozens that are not), so an unlisted page that
+    does not parse is a dead link target. Checked 2026-12-23: 169 files are
+    built, 78 are in the navigation, and six of the other 91 did not parse.
+    """
     nav = json.loads(DOCS_JSON.read_text(encoding="utf-8"))
     names: list[str] = []
 
@@ -155,6 +209,16 @@ def published_pages() -> list[Path]:
             if candidate.is_file():
                 pages.append(candidate)
                 break
+    ignored = _mintignored()
+    seen = set(pages)
+    docs_dir = REPO_ROOT / "docs"
+    if docs_dir.is_dir():
+        for candidate in sorted(docs_dir.rglob("*")):
+            if candidate.suffix not in PAGE_SUFFIXES or candidate in seen:
+                continue
+            if _is_ignored(candidate.relative_to(REPO_ROOT).as_posix(), ignored):
+                continue
+            pages.append(candidate)
     return pages
 
 

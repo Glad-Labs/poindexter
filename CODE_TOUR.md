@@ -29,8 +29,8 @@ What to notice:
 
 ## 2. A QA check that does arithmetic instead of guessing
 
-- [`services/numeric_fidelity.py`](src/cofounder_agent/poindexter/services/numeric_fidelity.py) (478 lines)
-- [`modules/content/atoms/qa_numeric_fidelity.py`](src/cofounder_agent/poindexter/modules/content/atoms/qa_numeric_fidelity.py) (222 lines)
+- [`services/numeric_fidelity.py`](src/cofounder_agent/poindexter/services/numeric_fidelity.py) (526 lines)
+- [`modules/content/atoms/qa_numeric_fidelity.py`](src/cofounder_agent/poindexter/modules/content/atoms/qa_numeric_fidelity.py) (228 lines)
 
 The other anti-hallucination checks are judgements: patterns, or an LLM asked
 whether a draft is faithful. This one is arithmetic. A number the draft
@@ -131,7 +131,7 @@ reviewer tends to open:
 
 | File                                             | Lines  |
 | ------------------------------------------------ | ------ |
-| `services/video_renderers/shot_list_renderer.py` | ~6,700 |
+| `services/video_renderers/shot_list_renderer.py` | ~7,200 |
 | `services/gpu_scheduler.py`                      | ~4,200 |
 | `brain/brain_daemon.py`                          | ~4,000 |
 | `modules/content/multi_model_qa.py`              | ~3,700 |

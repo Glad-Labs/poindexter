@@ -6,7 +6,7 @@ Thanks for your interest in contributing. Poindexter is built by Glad Labs LLC a
 
 1. Fork the repository
 2. Clone your fork: `git clone https://github.com/YOUR_USERNAME/poindexter.git`
-3. Run the bootstrap: `poindexter setup` — this creates `bootstrap.toml` with auto-generated secrets, starts the local Postgres + Grafana, installs dependencies, and pulls the minimum required Ollama models.
+3. Install the CLI and bootstrap: `pip install -e src/cofounder_agent`, then `poindexter setup --auto` — this writes `~/.poindexter/bootstrap.toml` with generated secrets, starts the stack's Postgres, runs the migrations and registers the CLI's OAuth client. It prints the `ollama pull` command for the models the default pipeline calls; it does not pull them. The README quick start has the full sequence.
 4. Bring up the full stack: `bash scripts/start-stack.sh`
 5. Run tests: `cd src/cofounder_agent && poetry run pytest tests/unit/ -q`
 
@@ -25,8 +25,8 @@ Thanks for your interest in contributing. Poindexter is built by Glad Labs LLC a
 
 The public `Glad-Labs/poindexter` repository is a build artifact: it is
 force-rebuilt from a private source-of-truth monorepo on every upstream push,
-so pull requests opened against it are **reviewed but never merged directly**
-(you'll notice Dependabot's PRs close unmerged the same way). The happy path
+so pull requests opened against it are **reviewed but never merged directly**.
+The happy path
 for an accepted PR is:
 
 1. A maintainer reviews your PR here.
@@ -67,7 +67,7 @@ Every PR and every push to `main` runs three automated security gates (see `.git
 - **Trivy** — filesystem CVE scan, fails the build on HIGH / CRITICAL fixed vulnerabilities
 - **syft + grype** — generates a CycloneDX SBOM, scans it for HIGH / CRITICAL CVEs, and uploads the SBOM as a workflow artifact
 
-Dependencies are kept current by Dependabot (`.github/dependabot.yml`) with a weekly PR batch — every ecosystem targets `main`. Patch and minor bumps auto-rebase against `main`; majors wait on human review.
+Dependencies are kept current by Dependabot in the source-of-truth repo, not here (its config is not mirrored, so this repository gets no Dependabot pull requests). Bumps arrive through the mirror sync.
 
 ## What We're Looking For
 

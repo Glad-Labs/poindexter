@@ -1,6 +1,6 @@
 # Security Policy
 
-**Last Updated:** 2026-05-23
+**Last Updated:** 2026-12-23
 
 Poindexter is built by [Glad Labs LLC](https://www.gladlabs.io) and licensed under Apache 2.0. This document covers how to report vulnerabilities, how to handle secrets, and the security architecture of a default Poindexter install.
 
@@ -47,9 +47,9 @@ static API token plumbing left in the codebase; do not look for one.
 ### Provisioning a consumer
 
 `poindexter setup` provisions the initial **CLI** client on fresh
-installs (writes the `client_id` + `client_secret` into
-`~/.poindexter/bootstrap.toml`). Other consumers register their own
-clients via the per-consumer migrate commands:
+installs and stores its `client_id` + `client_secret` encrypted in
+`app_settings` (`cli_oauth_client_id` / `cli_oauth_client_secret`). Other
+consumers register their own clients via the per-consumer migrate commands:
 
 ```bash
 poindexter auth migrate-cli            # CLI (re-provision / rotate)
@@ -61,18 +61,24 @@ poindexter auth migrate-openclaw       # OpenClaw bridge
 ```
 
 Each command inserts (or rotates) the consumer's row in `oauth_clients`
-and pushes the credentials into that consumer's config file
-(`~/.poindexter/bootstrap.toml`, `~/.claude.json`,
-`~/.openclaw/openclaw.json`, etc.) with safe permissions.
+and stores the credentials encrypted in `app_settings`
+(`<consumer>_oauth_client_id` / `_client_secret`). Where a consumer cannot
+read the database, the command also writes or prints what its config file
+needs: `migrate-scripts` writes `~/.poindexter/bootstrap.toml`, and
+`migrate-openclaw` prints an env block to paste into
+`~/.openclaw/openclaw.json`.
 
 ### Minting a JWT
 
 For day-to-day curl tests, mint a JWT via the CLI:
 
 ```bash
-JWT=$(poindexter auth mint-token --client cli)
+JWT=$(poindexter auth mint-token --client-id "<client_id>" --client-secret "<client_secret>")
 curl -H "Authorization: Bearer $JWT" http://localhost:8002/api/health
 ```
+
+The CLI itself needs none of this: every `poindexter` command that talks to
+the API mints its own token from the stored CLI client.
 
 Or hit the token endpoint directly (handy from scripts that already
 have their `client_id` + `client_secret`):
@@ -93,10 +99,12 @@ operator-only routes. Consumer wiring lives in
 
 ### Production-mode enforcement
 
-Production startup validates that `development_mode` is **not** `true`
-in `app_settings` and refuses to boot if it is. Do not flip
-`development_mode=true` in any environment that's reachable from
-outside your machine.
+`development_mode=true` in `app_settings` enables a `dev-token` bypass. The
+worker does not refuse to start with it set; instead the bypass is checked
+on every request and **refused unless the install is positively a
+development environment** (the `environment` setting or the `ENVIRONMENT`
+variable says so). Do not flip `development_mode=true` in any environment
+that's reachable from outside your machine.
 
 ---
 
@@ -107,21 +115,20 @@ outside your machine.
 The following are gitignored and must never appear in commits, public dashboards, or screenshots:
 
 - `oauth_clients.client_secret` rows — per-consumer OAuth credentials (encrypted at rest, but treat the plaintext you copy into config files as a high-value secret)
-- `POINDEXTER_SECRET_KEY` — the encryption key that wraps every other `is_secret=true` row
+- `POINDEXTER_SECRET_KEY` — the encryption key that wraps every other `is_secret=true` row, and also the signing key for the OAuth token endpoint's JWTs
 - `LOCAL_POSTGRES_PASSWORD` — local Postgres password
 - `GRAFANA_PASSWORD`, `PGADMIN_PASSWORD` — admin UI passwords
-- `jwt_secret_key` — JWT signing key for the OAuth token endpoint
 - `revalidate_secret` — Vercel ISR revalidation header
 - `PEXELS_API_KEY` — optional stock-image search key
-- Community-plugin API keys (OpenAI-compat, Anthropic, etc.) if you install
-  paid-provider plugins. The core stack is Ollama-only — paid keys never
-  need to be set for a stock install.
+- Cloud model API keys (Anthropic, OpenAI-compatible, etc.) if you point a
+  `*_model` setting at a cloud model. The default install is Ollama-only —
+  paid keys never need to be set for a stock install.
 - Any cloud `DATABASE_URL` if you connect Poindexter to an external Postgres
 - `SENTRY_DSN` — error tracking endpoint (not strictly secret, but treat it as private)
 
 ### Where secrets live in a default install
 
-- **Bootstrap secrets (infrastructure):** `~/.poindexter/bootstrap.toml` — database URL, the encryption key (`POINDEXTER_SECRET_KEY`), Docker stack passwords, and the initial CLI OAuth `client_id` / `client_secret`. Written once by `poindexter setup` with safe file permissions. Never committed to git.
+- **Bootstrap secrets (infrastructure):** `~/.poindexter/bootstrap.toml` — database URL, the encryption key (`POINDEXTER_SECRET_KEY`), Docker stack passwords, and the shared scripts OAuth client if you ran `migrate-scripts`. Written once by `poindexter setup` with safe file permissions. Never committed to git.
 - **Runtime secrets (API keys, webhooks, OAuth client_secrets for non-CLI consumers):** `app_settings` database table with `is_secret=true`, encrypted at rest via `pgcrypto` under `POINDEXTER_SECRET_KEY`. Read via `site_config.get_secret()` which bypasses the in-memory cache and queries the DB directly on each call.
 - **No `.env` file is used.** The bootstrap.toml + app_settings pattern replaces all env-var-based secret management.
 
@@ -139,9 +146,9 @@ The canonical inventory + per-key rotation procedures live in
 
 1. Immediately rotate the compromised credential at the source (provider dashboard, or `ALTER USER` for Postgres, or `poindexter auth migrate-<consumer>` for an OAuth pair).
 2. For bootstrap secrets: update `~/.poindexter/bootstrap.toml`, then `bash scripts/start-stack.sh down && bash scripts/start-stack.sh`.
-3. For runtime secrets in `app_settings`: `JWT=$(poindexter auth mint-token --client cli); curl -X PUT localhost:8002/api/settings/<key> -H "Authorization: Bearer $JWT" -d '{"value": "<new>"}'`. No restart needed.
-4. Verify with: `JWT=$(poindexter auth mint-token --client cli); curl -H "Authorization: Bearer $JWT" http://localhost:8002/api/health`
-5. Audit recent activity in the database (`audit_log` table) for any actions taken with the leaked credential before rotation. If an OAuth client_secret leaked, also check `oauth_token_issuances` for unexpected mints.
+3. For runtime secrets in `app_settings`: `poindexter settings set <key> "<new>" --secret`. No restart needed.
+4. Verify with any API-backed command, e.g. `poindexter tasks list --limit 1` (it mints a token from the stored CLI client and calls the worker).
+5. Audit recent activity in the database (`audit_log` table) for any actions taken with the leaked credential before rotation. Token mints are not recorded in a table of their own; if an OAuth `client_secret` leaked, revoke the client (`poindexter auth revoke-client --client-id <id>`), which the token endpoint honours immediately, and register a new one.
 
 ---
 
@@ -151,11 +158,11 @@ The default Poindexter install ships with these protections:
 
 - **Input validation:** every request body is validated by FastAPI Pydantic schemas before any business logic runs.
 - **SQL injection prevention:** every query uses parameterized placeholders (`$1, $2, …`). f-string SQL is forbidden by code review and a project-wide grep at lint time.
-- **Rate limiting:** 100 requests/minute per IP by default, configurable via the `app_settings.rate_limit_per_minute` row (DB-first config — no env var).
+- **Rate limiting:** per-route, per-IP limits on the endpoints that are costly or sensitive (the token endpoint, 10/minute by default; triage; topic seeding from a URL; podcast generation), each tunable as an `app_settings.rate_limit_*_per_ip` row. There is no global per-IP limit across all routes; put one in your reverse proxy if the API is reachable from outside.
 - **CORS:** explicit origin whitelist via `allowed_origins` in `app_settings`. No wildcards.
 - **Error responses:** internal stack traces and error details are stripped from HTTP responses and logged server-side only. The client gets a generic `{"error": "internal error"}` plus a request ID for support correlation.
 - **HTTPS:** enforced by your reverse proxy of choice (Caddy, nginx, Cloudflare Tunnel, Tailscale, your hosting provider). Poindexter does not terminate TLS itself.
-- **Container isolation:** every service runs in its own docker container with no privileged escalation, no host network mode, and read-only root filesystems where the underlying image supports it.
+- **Container isolation:** every service runs in its own Docker container on the compose network; none uses host networking. Two containers hold more than ordinary privileges, on purpose: the **brain daemon** runs as root with the host's Docker socket mounted (it restarts unhealthy containers) and `SYS_PTRACE` (hang diagnosis), and **cAdvisor** runs `privileged` to read per-container metrics. Treat access to either as access to the host. Root filesystems are not mounted read-only.
 - **Default-deny posture:** every settings access fails loud if the value is missing rather than silently using a hardcoded fallback. This means a misconfigured deploy crashes early, before it can run with surprising defaults.
 
 ---
@@ -173,7 +180,7 @@ poetry show --outdated
 poetry export | pip-audit
 ```
 
-There are no automated dependency updates in the public repo. Self-hosted installs are responsible for their own update cadence.
+Automated dependency updates (Dependabot) run only in the maintainer's private source repository, from which this repo is mirrored, so bumps arrive here through the mirror rather than as pull requests. The security gates in `.github/workflows/security.yml` (gitleaks, Trivy, SBOM + grype) run in both. Self-hosted installs are responsible for their own update cadence.
 
 ---
 

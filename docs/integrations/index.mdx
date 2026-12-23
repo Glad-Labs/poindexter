@@ -16,7 +16,8 @@ default for every row.
 ## Surfaces
 
 The integrations registry namespaces handlers by surface so the same short
-name can be reused across surfaces. Five surfaces are in flight today.
+name can be reused across surfaces. There are five surfaces; four have
+handlers (15 in all) and the `webhook` surface is served by dedicated routes.
 
 | Surface | Source-of-truth table | Dispatcher | Purpose |
 | --- | --- | --- | --- |
@@ -38,8 +39,15 @@ name can be reused across surfaces. Five surfaces are in flight today.
     - **Lemon Squeezy** → `revenue_events` — `routes/external_webhooks.py` (`POST /api/webhooks/lemon-squeezy`)
     - **Resend** → `subscriber_events` — `routes/external_webhooks.py` (`POST /api/webhooks/resend`)
 
+    These routes only receive anything if the worker is reachable from the
+    internet. On the default self-hosted install it is not, so two of the
+    three have a poll that does the same job without ingress: Lemon Squeezy
+    invoices are pulled by the `sync_pro_subscriptions` job, and Resend
+    delivery results by `sync_resend_delivery`. Alertmanager runs in the same
+    stack and posts to its route directly.
+
     The `webhook` surface stays available for third-party plugin handlers, which
-    register via `services.integrations.register_handler`.
+    register via `poindexter.services.integrations.registry.register_handler`.
   </Accordion>
 
   <Accordion title="outbound surface">
@@ -55,10 +63,11 @@ name can be reused across surfaces. Five surfaces are in flight today.
     Scheduled pulls of external data into Postgres. Taps are scheduled by
     PluginScheduler from rows in `external_taps`.
 
-    - [`tap.builtin_topic_source`](/docs/integrations/tap_builtin_topic_source) — first-party TopicSources (HackerNews, Dev.to, codebase, web_search, knowledge, dev_diary)
+    - [`tap.builtin_topic_source`](/docs/integrations/tap_builtin_topic_source) — first-party TopicSources (HackerNews, Dev.to, web_search, knowledge, RSS, dev_diary and others)
     - [`tap.external_metrics_writer`](/docs/integrations/tap_external_metrics_writer) — write Singer-tap output into `external_metrics`
     - [`tap.singer_subprocess`](/docs/integrations/tap_singer_subprocess) — generic Singer-protocol subprocess runner (GA4, GSC)
-    - [`tap.youtube_reporting`](/docs/integrations/tap_youtube_reporting) — YouTube Reporting API bulk reports (thumbnail impressions + CTR) into `external_metrics`
+    - [`tap.youtube_reporting`](/docs/integrations/tap_youtube_reporting) — YouTube Reporting API bulk reports (activity, traffic sources, thumbnail impressions + CTR) into `external_metrics`
+    - `tap.corsair_csv` — reads a Corsair iCUE sensor CSV export into `sensor_samples` (Windows-era; its job ships disabled; no per-handler doc)
   </Accordion>
 
   <Accordion title="retention surface">
@@ -68,6 +77,9 @@ name can be reused across surfaces. Five surfaces are in flight today.
     - [`retention.ttl_prune`](/docs/integrations/retention_ttl_prune) — drop rows older than the row's `ttl_days`
     - [`retention.downsample`](/docs/integrations/retention_downsample) — aggregate raw rows into a coarser rollup table, then delete the originals
     - `retention.summarize_to_table` — LLM-based summarization of aging rows (handler implemented; doc pending)
+    - `retention.embeddings_collapse` — replace clusters of old vectors with one summary vector each; a cluster whose summary fails is left untouched (doc pending)
+    - `retention.embeddings_orphan_prune` — delete vectors whose source row is gone (doc pending)
+    - `retention.checkpoint_prune` — delete pipeline checkpoints of finished tasks (doc pending)
   </Accordion>
 
   <Accordion title="publishing surface">
@@ -104,7 +116,7 @@ the dispatcher.
     (e.g. `publishing_linkedin.py`) and register it.
 
     ```python
-    from services.integrations.registry import register_handler
+    from poindexter.services.integrations.registry import register_handler
 
     @register_handler("publishing", "linkedin")
     async def linkedin_post(payload, *, site_config, row, pool):

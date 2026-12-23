@@ -217,7 +217,7 @@ The fallback (gemma3:27b) works cleanly. No task is lost. But every primary crit
 
 **Root cause.** Not yet investigated. Leading hypotheses:
 
-1. **Thinking model + max_tokens interaction.** `glm-4.7-5090:latest` is a reasoning model that generates internal thoughts before its visible output. If `qa_thinking_model_max_tokens` (default 1500) is consumed by the thinking phase, the visible response is empty.
+1. **Thinking model + max_tokens interaction.** `glm-4.7-5090:latest` is a reasoning model that generates internal thoughts before its visible output. If `qa_thinking_model_max_tokens` (seeded 8000) is consumed by the thinking phase, the visible response is empty.
 2. **Prompt length.** The QA_PROMPT after today's grounding, date, and new gate additions may exceed the model's usable context window.
 3. **Temperature.** `qa_temperature=0.3` may be suppressing output on a reasoning model.
 

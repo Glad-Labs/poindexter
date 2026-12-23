@@ -394,7 +394,8 @@ pattern, not a separate code path).
   - `scripts/Dockerfile.voice-agent` — one image, two services.
   - The two compose services in `docker-compose.local.yml`.
 
-- The legacy `voice-bot` container (`scripts/discord-voice-bot.py`)
+- The legacy Discord voice bot (`scripts/discord-voice-bot.py`, a host
+  script with no container of its own)
   is **not** replaced. It's a different surface (Discord voice channel
   with slash commands), uses py-cord rather than Pipecat, and stays
   running for the operators who joined the Discord workflow before

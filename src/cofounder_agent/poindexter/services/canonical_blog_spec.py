@@ -238,7 +238,7 @@ CANONICAL_BLOG_GRAPH_DEF: dict[str, Any] = {
         {"from": "qa_web_factcheck", "to": "qa_aggregate"},
         # seo.* collapsed (#734) — single structured call
         {"from": "qa_aggregate", "to": "seo_all_metadata"},
-        # QA rescue cycle (default-on, qa_rewrite_max_attempts=1):
+        # QA rescue cycle (default-on, qa_rewrite_max_attempts=2):
         # qa_aggregate -> qa_rewrite is the conditional branch (taken when
         # qa.aggregate sets _goto="qa_rewrite"); qa_rewrite -> qa_programmatic
         # is the bounded back-edge (loop-flagged so DAG validation permits it).

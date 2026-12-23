@@ -437,7 +437,8 @@ poindexter settings set discord_bot_token "<new-token>" --secret
 
 # 3. Restart Discord bot consumer
 docker restart poindexter-worker
-# If voice bot is separate: docker restart poindexter-voice-bot
+# The Discord voice bot, if you run it, is a host script, not a container:
+# stop and start `python scripts/discord-voice-bot.py`.
 ```
 
 ---
@@ -446,7 +447,7 @@ docker restart poindexter-worker
 
 **Lives in.** `app_settings.discord_voice_bot_token` (encrypted).
 
-**Procedure.** Same as `discord_bot_token` but for the voice-bot Discord application. Restart `poindexter-voice-bot`.
+**Procedure.** Same as `discord_bot_token` but for the voice-bot Discord application. The voice bot is a host script, not a container: stop and start `python scripts/discord-voice-bot.py`. The key has no seeded row; it exists only once you set it.
 
 ---
 

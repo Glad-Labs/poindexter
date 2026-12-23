@@ -9,6 +9,7 @@ alone so it does not cry wolf.
 from __future__ import annotations
 
 import importlib.util
+import json
 from pathlib import Path
 
 import pytest
@@ -58,6 +59,9 @@ def _why(text: str, *, jsx_allowed: bool = False) -> list[str]:
         ("<!-- GENERATED: do not edit -->", "HTML comment"),
         # voice-stt-tts.md:192 — MDX has no indented code blocks
         ('    {"error": {"message": "not found"}}', "brace in prose"),
+        # image-ocr-text-gate.md:177 — a code span that wraps and puts the
+        # brace at the start of its second line is still an expression
+        ('`413` too large; `503\n{"error": "ocr_unavailable"}` the engine failed', "line starts with '{'"),
     ],
 )
 def test_flags_what_killed_a_real_page(text, expected):
@@ -87,9 +91,22 @@ def test_mdx_pages_may_use_jsx_but_not_a_bare_less_than():
     assert "bare '<'" in why[0]
 
 
+def test_pages_outside_the_navigation_are_checked_too():
+    """The site builds every docs file ``.mintignore`` does not exclude, and
+    pages in the navigation link to dozens that are not in it. Six of those
+    were dead when only the navigation was scanned."""
+    names = {p.relative_to(REPO).as_posix() for p in lint.published_pages()}
+    nav = json.loads((REPO / "docs.json").read_text(encoding="utf-8"))
+    assert "docs/architecture/overview.md" in names  # in the navigation
+    assert "docs/operations/game-mode.md" in names  # linked, not in the navigation
+    assert '"docs/operations/game-mode"' not in json.dumps(nav)
+    # ...and what the site is told to skip is skipped here.
+    assert not any(n.startswith("docs/superpowers/") for n in names)
+
+
 def test_every_published_page_is_safe():
     pages = lint.published_pages()
-    assert len(pages) >= 40, f"only {len(pages)} published pages found"
+    assert len(pages) >= 100, f"only {len(pages)} published pages found"
     bad = {
         page.relative_to(REPO).as_posix(): found
         for page in pages

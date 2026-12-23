@@ -50,22 +50,22 @@ Aggregation:
 
 - `qa_validator_weight` (default `0.4`) — programmatic validator weight.
 - `qa_critic_weight` (default `0.6`) — Ollama/Anthropic/Google critic weight.
-- `qa_gate_weight` (default `0.3`) — weight for consistency, vision,
-  web fact-check, URL gates.
-- `qa_final_score_threshold` (default `70`) — approval cut-off.
-- `qa_consistency_veto_threshold` (default `50`) — consistency gate is
+- `qa_gate_weight` (seeded `0`; the code's fallback is `0.3`) — weight for
+  consistency, vision, web fact-check, URL gates.
+- `qa_final_score_threshold` (seeded `80`) — approval cut-off.
+- `qa_consistency_veto_threshold` (seeded `30`) — consistency gate is
   advisory unless its score drops below this.
 - `content_validator_warning_qa_penalty` (default `3` points/warning) —
   per-warning penalty applied to the final aggregated score (GH-91).
 
 Critic + writer:
 
-- `pipeline_critic_model` (default `gemma3:27b`) — primary critic.
-- `qa_fallback_critic_model` (default `gemma3:27b`) — fallback when the
+- `pipeline_critic_model` (default `phi4:14b`) — primary critic.
+- `qa_fallback_critic_model` (default `qwen2.5:32b`) — fallback when the
   primary returns empty or errors.
 - `qa_thinking_model_max_tokens` (default `8000`) — used for thinking
   models like `glm-4.7`, `qwen3:30b`.
-- `qa_standard_max_tokens` (default `1500`) — non-thinking models.
+- `qa_standard_max_tokens` (seeded `4096`) — non-thinking models.
 - `qa_temperature` (default `0.3`) — both critic and gates.
 - `electricity_rate_kwh` — local critic cost telemetry input.
 
@@ -82,9 +82,9 @@ Gates (mostly opt-in):
 - `qa_citation_max_dead_ratio` (default `0.30`).
 - `qa_citation_min_count` (default `0`).
 - `qa_citation_timeout_seconds` (default `8.0`).
-- `qa_vision_check_enabled` (default `false`) — inline image relevance
+- `qa_vision_check_enabled` (seeded `true`) — inline image relevance
   via vision model (~10s/image).
-- `qa_vision_model` (default `qwen3-vl:30b`).
+- `qa_vision_model` (default `qwen3-vl:30b-a3b-instruct`).
 - `qa_vision_max_images` (default `3`).
 - `qa_vision_pass_threshold` (default `60`).
 - `qa_vision_num_predict` (default `1024`) — output-token budget for the
@@ -92,15 +92,15 @@ Gates (mostly opt-in):
 - `qa_vision_thinking_num_predict` (default `8000`) — the larger budget a
   _thinking_ vision model (e.g. `qwen3-vl`) gets so its `<think>` trace does
   not exhaust the budget before the JSON scores are emitted.
-- `qa_preview_screenshot_enabled` (default `false`) — full-page
+- `qa_preview_screenshot_enabled` (seeded `true`) — full-page
   screenshot of the draft's preview page + vision review. `qa.vision` renders
   the in-flight draft in-process (`services.preview_page`) because the served
   `/preview/{token}` page does not exist yet at QA time; see
   [../preview-links.md](../preview-links.md).
-- `qa_preview_vision_model` (default `qwen3-vl:30b`).
+- `qa_preview_vision_model` (default `qwen3-vl:30b-a3b-instruct`).
 - `qa_preview_pass_threshold` (default `70`).
 - `qa_preview_viewport_width/height` (defaults `1280` × `1024`).
-- `qa_gate_max_tokens` / `qa_gate_timeout_seconds` (defaults `600` / `60`).
+- `qa_gate_max_tokens` / `qa_gate_timeout_seconds` (seeded `600` / `240`).
 - `site_url`, `site_domain` — used by URL verifier to distinguish
   external citations from self-links.
 

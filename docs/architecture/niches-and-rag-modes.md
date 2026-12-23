@@ -110,8 +110,9 @@ The sweep:
    goals × the candidate's `decay_factor`. The top
    `niche_top_n_per_pool` (5) of the external pool and of the internal
    pool advance.
-5. **LLM final scoring.** One call returns a JSON `{candidate_id:
-{score, score_breakdown}}` against the niche's weighted goals.
+5. **LLM final scoring.** One call returns a JSON object
+   mapping each `candidate_id` to its `score` and `score_breakdown`, against
+   the niche's weighted goals.
 6. Top `batch_size` candidates land in `topic_candidates` /
    `internal_topic_candidates` and a new `topic_batches` row opens.
 7. The run is logged to `discovery_runs` for observability.

@@ -17,7 +17,6 @@ Two checks, both derived from the click tree rather than a hand-kept list:
 from __future__ import annotations
 
 import importlib.util
-import json
 import re
 from pathlib import Path
 
@@ -82,27 +81,21 @@ def _flags(cmd: click.Command) -> set[str]:
 
 
 def _published_pages() -> list[Path]:
-    nav = json.loads((REPO / "docs.json").read_text(encoding="utf-8"))
-    pages: list[str] = []
-
-    def walk(node):
-        if isinstance(node, str):
-            pages.append(node)
-        elif isinstance(node, list):
-            for item in node:
-                walk(item)
-        elif isinstance(node, dict):
-            for key in ("pages", "groups", "tabs", "navigation", "anchors", "dropdowns"):
-                if key in node:
-                    walk(node[key])
-
-    walk(nav.get("navigation"))
-    files = [REPO / "README.md"]
-    for page in pages:
-        for ext in (".md", ".mdx"):
-            candidate = REPO / f"{page}{ext}"
-            if candidate.is_file():
-                files.append(candidate)
+    """Every page the docs site builds (the navigation plus every other docs
+    file ``.mintignore`` does not exclude, as the MDX-safety lint finds them),
+    and the root-level documents GitHub shows beside the README. SECURITY.md
+    told readers to run ``auth mint-token --client cli`` in three places."""
+    spec = importlib.util.spec_from_file_location(
+        "docs_mdx_safety_lint", REPO / "scripts" / "ci" / "docs_mdx_safety_lint.py",
+    )
+    lint = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(lint)
+    files = [
+        REPO / name
+        for name in ("README.md", "SECURITY.md", "CONTRIBUTING.md", "CODE_TOUR.md")
+        if (REPO / name).is_file()
+    ]
+    files += lint.published_pages()
     return [f for f in files if f.relative_to(REPO).as_posix() not in _GENERATED_FROM_DATA]
 
 

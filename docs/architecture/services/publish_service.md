@@ -72,9 +72,10 @@ All from `app_settings` via `site_config`:
   still sends the ping; setting `indexnow_ping_url=""` disables.
 - `indexnow_ping_url` (default `https://api.indexnow.org/indexnow`) —
   set to `""` to skip IndexNow entirely.
-- `google_sitemap_ping_url` (default `https://www.google.com/ping`) —
-  set to `""` to skip Google sitemap ping.
-- `max_posts_per_day` (default `3`, only when `honor_pacing=True`).
+- `google_sitemap_ping_url` (default empty, so no ping is sent) — Google
+  retired its `/ping` endpoint; set this only to an engine that still takes
+  a sitemap ping.
+- `max_posts_per_day` (seeded `8`, only when `honor_pacing=True`).
 - `publish_spacing_hours` (default `4`, only when `honor_pacing=True`).
 
 Bootstrap-only env var:

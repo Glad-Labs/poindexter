@@ -32,7 +32,7 @@ real product or a related image when one exists.
 **Shot 4's picture** is the story page's lead image (`og:image`), fetched
 through the scraper's SSRF guard, kept only when it is a real picture at least
 `news_shorts_format_story_image_min_width` wide, and shown with the credit the
-page gives it ("Image: Intel"), else "Image: via <site>". It is drawn contained
+page gives it ("Image: Intel"), else "Image: via `<site>`". It is drawn contained
 over a blurred copy of itself, so a landscape press photo is not cropped to a
 sliver. The thing's name is an overlay at the top of the frame, not part of the
 card, because the card moves under it. With no usable picture, one illustration of the object is drawn in the

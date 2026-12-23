@@ -653,12 +653,12 @@ docker exec poindexter-postgres-local psql -U poindexter -d poindexter_brain -c 
   "SELECT key FROM app_settings WHERE is_secret=TRUE AND value=''"
 # Expected: empty after you've re-seeded all the secrets you actually use.
 
-# Trigger a real downstream that uses a secret (e.g. Telegram alert).
-# Mint a fresh JWT for the CLI client first — see `poindexter auth
-# mint-token --client-id <pdx_xxx> --client-secret <secret>`.
-curl -s -X POST http://localhost:8002/api/test/notify-operator \
-  -H "Authorization: Bearer $JWT"
-# Expected: Telegram message arrives.
+# Use a secret against its own service. This decrypts the stored bot token
+# and asks Telegram whose it is; no message is sent. (There is no "send a
+# test alert" endpoint: the next critical page from the brain confirms
+# delivery to your chat.)
+curl -s "https://api.telegram.org/bot$(poindexter settings get telegram_bot_token --reveal 2>/dev/null)/getMe"
+# Expected: {"ok":true,"result":{... "is_bot":true ...}}
 ```
 
 ---

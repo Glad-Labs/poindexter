@@ -173,8 +173,8 @@ CPU-only, so a scan competes with no render for VRAM, and the worker image does
 not grow easyocr + torch. `/scan` is independent of the diffusion pipeline — a
 DEGRADED server can still scan, and a scan neither loads the pipeline nor
 refreshes the idle timer. Status contract: `200` measured; `400` unusable
-request (empty / not an image / bad confidence); `413` too large; `503
-{"error": "ocr_unavailable"}` the OCR engine itself failed. The client
+request (empty / not an image / bad confidence); `413` too large;
+`503` with `{"error": "ocr_unavailable"}` the OCR engine itself failed. The client
 (`ImageGenServerScanBackend`) retries connection errors and bare 502/503/504 —
 the fan-out hard-unloads image-gen right before its ComfyUI renders, so the
 first scan can land mid-restart — but never retries `ocr_unavailable`, a 4xx,

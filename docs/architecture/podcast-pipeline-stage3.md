@@ -410,7 +410,7 @@ in between — two live bugs proved it on the same episode:
   skipped the mix **silently** when the path was empty; an unusable-but-expected
   sting now raises a `podcast_sting_missing` finding.
 - **The episode name was said twice.** `_build_intro` announces
-  "Welcome to {show}. Today's episode: {title}.", and the script model — handed
+  `"Welcome to {show}. Today's episode: {title}."`, and the script model — handed
   `ARTICLE TITLE:` — opened with its own greeting or a bare title echo on 3 of
   the 4 episodes rendered 08-06..08. **Fix:** a prompt rule in
   `skills/content/podcast/SKILL.md` (soft) plus `dedupe_episode_title` (the

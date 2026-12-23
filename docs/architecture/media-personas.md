@@ -82,7 +82,7 @@ configured storage; the previous portrait stays in the bucket.
 persona speaking that shot's narration window. The director learns about it
 from the `{presenter_policy}` section of both director prompts (and both
 review prompts), which `media_subject_policy.resolve_media_policy` fills:
-"PRESENTER AVAILABLE — <name> …" when an enabled persona with a portrait is
+"PRESENTER AVAILABLE — `<name>` …" when an enabled persona with a portrait is
 allowed by the niche's media policy, otherwise "NEVER emit presenter". A
 photoreal persona needs `human_subjects=allow` + `style_policy=any`; a
 stylized one needs people allowed at all.
