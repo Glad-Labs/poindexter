@@ -30,7 +30,7 @@ Then verify inside the worker:
 docker exec poindexter-worker bash -c "head -1 /opt/scripts/db-backup-local.sh | od -c | head -1"
 ```
 
-The output should end in `\n`, not `\r \n`. After the next 12h tick (or a manual `poindexter jobs run db_backup` invocation) GlitchTip should see no new occurrences.
+The output should end in `\n`, not `\r \n`. After the next 12h tick of the `db_backup` job GlitchTip should see no new occurrences. (There is no CLI command to run a single scheduled job on demand.)
 
 **Regression gate.** The `shell-line-endings` job in `.github/workflows/security.yml` runs `scripts/ci/check-shell-line-endings.py` on every PR. It binary-scans every tracked `*.sh` / `*.bash` file and fails the build the moment any of them contain `\r`. Unit tests in `src/cofounder_agent/tests/unit/scripts/test_check_shell_line_endings.py` pin the contract.
 
@@ -520,12 +520,12 @@ FROM media_assets WHERE post_slug='<slug>' AND kind='video' ORDER BY scene_index
 
 ---
 
-## Wan-server up, but pipeline wedges on first GPU stage ("Gaming/external workload detected")
+## Wan-server up, but pipeline wedges on first GPU stage ("External/unowned GPU workload detected")
 
 **Symptom.** `docker ps` shows `poindexter-wan-server` healthy. Worker pipeline starts, hits the first ollama-locked Stage (`script_for_video`, `tts_for_video`, or any blog QA stage) and logs:
 
 ```
-[GPU] Gaming/external workload detected (util=100%) — pausing pipeline
+[GPU] External/unowned GPU workload detected (util=100%) — pausing pipeline
 ```
 
 …repeatedly, never recovering. No actual game running. Reproduces every time wan-server has the model resident in VRAM (~14 GB, idle).
@@ -540,15 +540,15 @@ curl -s http://localhost:9840/health | jq '.status, .vram_used_mb'
 # status=="ready" and vram_used_mb>10000 → confirmed sidecar-VRAM contention
 
 # Confirm gpu_scheduler is the blocker:
-docker logs poindexter-worker 2>&1 | grep "Gaming/external workload"
+docker logs poindexter-worker 2>&1 | grep "External/unowned GPU workload"
 ```
 
 **Fix.** Three options, in order of preference:
 
-1. **Set `gpu_gaming_detection_mode=off`** (the post-`c0c463c0` default). Trusts the in-process GPU lock + each sidecar's own VRAM management. Single command:
+1. **Turn the utilisation wait off** (`gpu_external_workload_wait_enabled=false`, the default). The scheduler then trusts the GPU lock and each sidecar's own VRAM management, and never reads a busy sidecar as a game. Single command:
 
    ```bash
-   poindexter settings set gpu_gaming_detection_mode off
+   poindexter settings set gpu_external_workload_wait_enabled false
    ```
 
 2. **Pre-unload via the runner workaround** (commit `b83706f3`) — `POST /unload` to wan-server before the pipeline starts. Already wired into `scripts/run_video_pipeline_sample.py`; for ad-hoc triggers run:
@@ -559,7 +559,7 @@ docker logs poindexter-worker 2>&1 | grep "Gaming/external workload"
 
 3. **Hard-stop wan-server** — `docker stop poindexter-wan-server` before any blog generation. Heavy-handed; only use when (1) and (2) aren't options.
 
-**Prevention.** Leave `gpu_gaming_detection_mode` on `off` (default) unless you actively game on the box, in which case use `manual` and flip `pipeline_paused_for_gaming` around game sessions. The legacy `auto` threshold mode is preserved but now defaults to 90% (was 30%) so brief inference bursts don't trip it.
+**Prevention.** Leave `gpu_external_workload_wait_enabled` on `false` (default). If you game on the box, claim the GPU explicitly with `poindexter game on` around the session ([game-mode.md](game-mode.md)) instead of having the scheduler guess from utilisation. With the wait on, `gpu_busy_threshold_percent` is the utilisation that counts as an outside workload.
 
 **Related.** Glad-Labs/poindexter#144 (closed by `c0c463c0`); follow-up Glad-Labs/poindexter#160 (cooperative-unload protocol — still open).
 
@@ -788,7 +788,7 @@ curl -s http://localhost:9840/health | jq '.idle_timeout_s'
 
 **Prevention.** Treat `WAN_IDLE_TIMEOUT_S` as a runbook-tuned value, not a default. Rule of thumb: `idle_timeout_s >= max(inter_scene_gap_s) * 1.5`. Track via the `Unloading WanPipeline` log line frequency — if it appears more than once per pipeline run, the timeout is too short.
 
-**Related.** This is the same setting tension flagged in the GPU-contention entry above — long timeout helps render throughput, hurts GPU sharing with ollama/image-gen. The current `gpu_gaming_detection_mode=off` default makes the long-timeout side of the trade-off safe.
+**Related.** This is the same setting tension flagged in the GPU-contention entry above — long timeout helps render throughput, hurts GPU sharing with ollama/image-gen. The `gpu_external_workload_wait_enabled=false` default makes the long-timeout side of the trade-off safe.
 
 ---
 
@@ -1318,7 +1318,7 @@ services.integrations.secret_resolver WARNING - resolve_secret: row 'discord_ops
         FROM app_settings WHERE key = 'discord_ops_webhook_url';"
    ```
 
-   If this returns the Discord URL, the encryption layer is fine. If it raises, the key was rotated and the ciphertext needs re-encryption with the current key (or the operator lost the original key — see `poindexter setup --rotate-secrets`).
+   If this returns the Discord URL, the encryption layer is fine. If it raises, the key was rotated and the ciphertext needs re-encryption with the current key (or the operator lost the original key, in which case the value cannot be recovered: set the secret again with `poindexter settings set <key> <value> --secret`).
 
 4. Grep the worker log for the secret_resolver warning. The presence of "no site_config in scope" pins the DI seam as the broken link, NOT the encryption layer:
    ```bash

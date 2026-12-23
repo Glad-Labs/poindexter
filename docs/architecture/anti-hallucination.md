@@ -754,7 +754,7 @@ independent defects stacked, each only fatal once the gate was load-bearing:
    which aliases to `vision_gate`): a _pass by vacuity_ when there are genuinely
    no inline images, or a _fail-open pass + operator page_ when images were
    present but the model couldn't assess them (operator policy:
-   keep the pipeline moving, alert to fix the model — vision is 1 of 12 rails).
+   keep the pipeline moving, alert to fix the model — vision is 1 of 17 rails).
    Advisory means it satisfies the required-gate presence check without vetoing
    or feeding a fabricated score into the weighted mean.
 

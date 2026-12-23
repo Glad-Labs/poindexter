@@ -87,7 +87,7 @@ Pulled from `app_settings WHERE is_secret = TRUE` plus the two bootstrap secrets
 | `gemini_api_key`                               | `app_settings` (encrypted)                          | Gemini fallback                       | [§ gemini_api_key](#gemini_api_key)                             |
 | `pexels_api_key`                               | `app_settings` (encrypted)                          | Stock image fallback                  | [§ pexels_api_key](#pexels_api_key)                             |
 | `cloudinary_api_key` + `cloudinary_api_secret` | `app_settings` (encrypted)                          | Image CDN                             | [§ cloudinary keys](#cloudinary-keys)                           |
-| `storage_secret_key` + `storage_token`         | `app_settings` (encrypted)                          | S3-compatible object storage (R2)     | [§ storage keys](#storage-keys)                                 |
+| `storage_access_key` + `storage_secret_key`    | `app_settings` (secret key encrypted)               | S3-compatible object storage (R2)     | [§ storage keys](#storage-keys)                                 |
 | `redis_url`                                    | `app_settings` (encrypted)                          | Redis connection (with AUTH password) | [§ redis_url](#redis_url)                                       |
 | `devto_api_key`                                | `app_settings` (encrypted)                          | Dev.to cross-post                     | [§ devto_api_key](#devto_api_key)                               |
 | `notion_api_key`                               | `app_settings` (encrypted)                          | Notion integration                    | [§ notion_api_key](#notion_api_key)                             |
@@ -261,8 +261,13 @@ docker restart poindexter-worker poindexter-brain-daemon
 **Verify.**
 
 ```bash
-# Mint a fresh JWT and hit the worker
-JWT=$(poindexter auth mint-token --client cli)
+# The CLI signs every API call with its own OAuth client, so any
+# API-backed command proves the rotated client works end to end:
+poindexter tasks list --limit 1
+
+# For a raw curl call, mint a JWT from a client's id + secret
+# (`register-client` and the `migrate-*` commands print them once):
+JWT=$(poindexter auth mint-token --client-id "<client_id>" --client-secret "<client_secret>")
 curl -sH "Authorization: Bearer $JWT" http://localhost:8002/api/health \
   -o /dev/null -w "%{http_code}\n"
 # Expected: 200
@@ -306,11 +311,13 @@ docker restart poindexter-worker
 **Verify.**
 
 ```bash
-# Trigger a revalidation against a real post slug
-curl -s -X POST http://localhost:8002/api/revalidate \
-  -H "Authorization: Bearer $(poindexter auth mint-token --client cli)" \
-  -d '{"path": "/posts/<some-slug>"}'
-# Expected: {"revalidated": true}
+# Trigger a revalidation against a real post slug ($JWT minted as shown
+# under "OAuth client secrets" above)
+curl -s -X POST http://localhost:8002/api/revalidate-cache \
+  -H "Authorization: Bearer $JWT" -H "Content-Type: application/json" \
+  -d '{"paths": ["/posts/<some-slug>"]}'
+# Expected: {"success": true, "message": "Cache revalidation successful", ...}
+# A wrong secret shows as "success": false with "status_code": 401.
 
 # Check Vercel logs for the revalidation hit
 vercel logs --follow | grep revalidate
@@ -405,10 +412,11 @@ docker restart poindexter-worker poindexter-brain-daemon
 **Verify.**
 
 ```bash
-# Trigger a test alert to your chat
-curl -s -X POST http://localhost:8002/api/test/notify-operator \
-  -H "Authorization: Bearer $(poindexter auth mint-token --client cli)"
-# Expected: a Telegram message arrives within seconds.
+# Ask Telegram whether the new token is valid (no message is sent):
+curl -s "https://api.telegram.org/bot<new-token>/getMe"
+# Expected: {"ok":true,"result":{... "is_bot":true ...}}
+# There is no "send a test alert" endpoint; the next critical page from the
+# brain confirms delivery to your chat.
 ```
 
 ---
@@ -634,14 +642,14 @@ Keys: `cloudinary_api_key` + `cloudinary_api_secret` (both encrypted).
 
 ### Storage keys
 
-Keys: `storage_secret_key` + `storage_token` (both encrypted). Provider-agnostic — works with R2, S3, B2, MinIO. Old `cloudflare_r2_*` keys are deprecated fallbacks.
+Keys: `storage_access_key` (the access key id, stored plain) + `storage_secret_key` (encrypted). Provider-agnostic — works with R2, S3, B2, MinIO. Old `cloudflare_r2_*` keys are deprecated fallbacks. There is no `storage_token` setting.
 
 **Procedure.**
 
 ```bash
 # 1. At your storage provider (R2/S3/etc.) -> create new access key, deactivate old
-# 2. poindexter settings set storage_secret_key "<new-key>" --secret
-#    poindexter settings set storage_token "<new-token>" --secret
+# 2. poindexter settings set storage_access_key "<new-access-key-id>"
+#    poindexter settings set storage_secret_key "<new-secret-key>" --secret
 # 3. docker restart poindexter-worker
 ```
 

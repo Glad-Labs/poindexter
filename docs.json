@@ -97,7 +97,11 @@
         "groups": [
           {
             "group": "Catalogs",
-            "pages": ["docs/reference/app-settings", "docs/reference/services"]
+            "pages": [
+              "docs/reference/app-settings",
+              "docs/reference/services",
+              "docs/reference/cli-commands"
+            ]
           },
           {
             "group": "Service deep dives",

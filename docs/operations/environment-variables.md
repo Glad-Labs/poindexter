@@ -67,14 +67,14 @@ is no `API_TOKEN` env var.
 
 ## Optional (no default — feature off unless set)
 
-| Variable                             | Feature gated on it                                                                                                                                                                                              |
-| ------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `PEXELS_API_KEY`                     | Fallback stock-photo search when image-gen is unavailable                                                                                                                                                        |
-| `TELEGRAM_BOT_TOKEN`                 | Brain daemon alerts via Telegram                                                                                                                                                                                 |
-| `TELEGRAM_CHAT_ID`                   | Destination chat for Telegram alerts                                                                                                                                                                             |
-| `OPENCLAW_GATEWAY_URL`               | Discord + Telegram bridge via OpenClaw                                                                                                                                                                           |
-| `OPENCLAW_GATEWAY_TOKEN`             | Bearer token for OpenClaw Tools Invoke API                                                                                                                                                                       |
-| `POINDEXTER_MCP_HTTP_TOOL_ALLOWLIST` | Comma-separated tool names exposed by the remote MCP HTTP transport. Unset = expose all 25+ tools. Set to the recommended voice/mobile read-only list when registering a Custom Connector to a phone (see below) |
+| Variable                             | Feature gated on it                                                                                                                                                                                                |
+| ------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `PEXELS_API_KEY`                     | Fallback stock-photo search when image-gen is unavailable                                                                                                                                                          |
+| `TELEGRAM_BOT_TOKEN`                 | Brain daemon alerts via Telegram                                                                                                                                                                                   |
+| `TELEGRAM_CHAT_ID`                   | Destination chat for Telegram alerts                                                                                                                                                                               |
+| `OPENCLAW_GATEWAY_URL`               | Discord + Telegram bridge via OpenClaw                                                                                                                                                                             |
+| `OPENCLAW_GATEWAY_TOKEN`             | Bearer token for OpenClaw Tools Invoke API                                                                                                                                                                         |
+| `POINDEXTER_MCP_HTTP_TOOL_ALLOWLIST` | Comma-separated tool names exposed by the remote MCP HTTP transport. Unset = expose every tool (44). Set to the recommended voice/mobile read-only list when registering a Custom Connector to a phone (see below) |
 
 > **Local Ollama only in the core stack.** Paid-API providers (OpenAI,
 > Anthropic, Google) live in community plugins, never the core. If you

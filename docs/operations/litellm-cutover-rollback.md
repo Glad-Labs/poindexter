@@ -107,8 +107,8 @@ poindexter settings list 2>&1 | findstr "plugin.llm_provider.primary"
 # "OllamaClient" — not "litellm"
 docker compose logs poindexter-worker --tail 200 | findstr -i "provider"
 
-# Run the dev_diary smoke (cheapest end-to-end)
-poindexter dev-diary run --dry-run
+# Run the dev_diary smoke (cheapest end-to-end; this queues a real dev_diary task)
+poindexter dev-diary trigger
 ```
 
 If the smoke run completes and `cost_logs` records the same

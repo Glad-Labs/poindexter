@@ -20,10 +20,10 @@ This job runs on a schedule, scans for OPEN batches with candidates, and:
 
 ## Master switch + safety rails
 
-- **``topic_auto_resolve_enabled``** (default ``false``) — opt-in.
-  Operators who actually want to review candidates manually before they
-  go live keep it off; operators who can't run the CLI flow daily
-  (= Matt) flip it on.
+- **``topic_auto_resolve_enabled``** — seeded ``true`` by the baseline, so
+  a fresh install produces content without anyone ranking batches by hand.
+  With no row at all the job reads it as off. Operators who want to review
+  candidates before they go live set it to ``false``.
 - **Queue full**: respects ``pipeline_throttle.is_queue_full``. Won't
   stuff more tasks behind a full HITL approval gate.
 - **Per-cycle cap**: ``topic_auto_resolve_max_per_cycle`` (default 1)

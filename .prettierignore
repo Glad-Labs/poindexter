@@ -7,6 +7,7 @@
 CHANGELOG.md
 docs/reference/app-settings.md
 docs/reference/services.md
+docs/reference/cli-commands.md
 package-lock.json
 .release-please-manifest.json
 

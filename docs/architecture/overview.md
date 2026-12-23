@@ -142,7 +142,7 @@ LOCKED` and hands them to `content_router_service`. Retry /
    ↓
 7. Provider Protocol invokes the configured LLM (Ollama by default)
    ↓
-8. the 14-node qa.* rail block — 13 rails (qa.programmatic → qa.critic → qa.deepeval → qa.ragas → … → qa.web_factcheck) then qa.aggregate — runs each reviewer; qa.aggregate combines the scores into the gate decision and halts the graph on reject
+8. the qa.* rail block — 17 rails (qa.programmatic → qa.critic → qa.deepeval → qa.ragas → … → qa.web_factcheck) then qa.aggregate, plus the off-chain qa.rewrite rescue node — runs each reviewer; qa.aggregate combines the scores into the gate decision and halts the graph on reject
    ↓
 9. finalize_task writes pipeline_tasks (status=awaiting_approval)
    ↓
@@ -422,7 +422,7 @@ The full schema lives in `services/migrations/0000_baseline.py`. The most operat
 | `pipeline_tasks`        | Content pipeline queue — Prefect claims pending rows.                                |
 | `pipeline_versions`     | Per-task generated content + qa_feedback snapshots.                                  |
 | `atom_runs`             | Per-atom run + outcome for the graph_def pipeline path.                              |
-| `app_settings`          | All runtime config (~1,090 keys, ~68 secret).                                        |
+| `app_settings`          | All runtime config (about 2,600 keys on the reference install, ~70 secret).          |
 | `embeddings`            | pgvector 768-dim vectors (posts / audit / brain / memory / claude_sessions).         |
 | `audit_log`             | Canonical historical record for every pipeline event.                                |
 | `pipeline_gate_history` | HITL gate approvals + regen retries.                                                 |

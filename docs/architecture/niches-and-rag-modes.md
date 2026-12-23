@@ -1,15 +1,21 @@
-# Niches and Writer RAG Modes
+# Niches and the writer
 
-Poindexter 1.0 ships a niche-aware topic-discovery flow and four writer
-RAG modes. The engine no longer assumes an evergreen-tech editorial
-voice — your install is one of many possible niches (real estate,
-fashion, finance, indie game devlog, etc.), and the writer can be
-configured per niche to ground drafts in your own internal corpus
-instead of summarizing external feeds.
+Poindexter discovers topics per **niche** and writes with one two-pass,
+corpus-grounded writer. The engine does not assume an evergreen-tech
+editorial voice: your install is one of many possible niches (real estate,
+fashion, finance, indie game devlog, etc.), each with its own goals,
+sources, topic scope and, optionally, its own writer prompt.
 
-This doc is for operators who want to understand what the new flow does,
-when each writer mode is the right pick, and how to drive it from the
-CLI or MCP. This page is the operator surface only.
+This doc is for operators who want to understand what the flow does and how
+to drive it from the CLI or MCP. This page is the operator surface only.
+
+> **Changed since this page was first written.** It used to describe four
+> writer modes chosen per niche (`TOPIC_ONLY`, `CITATION_BUDGET`,
+> `STORY_SPINE`, `TWO_PASS`). Three were removed on 2026-05-28 along with the
+> `writer_rag_mode` column; every niche now uses the two-pass writer. It also
+> showed a top-level `niche` command group and a `topics discover` command
+> that never shipped under those names. The commands below are the real ones
+> (corrected 2026-12-23).
 
 ## Why this exists
 
@@ -37,9 +43,11 @@ same engine on different editorial voices.
 ### Niche
 
 A row in the `niches` table. One row per audience the operator
-publishes for. Each niche owns its `writer_rag_mode`, `batch_size`,
-`discovery_cadence_minute_floor`, an optional writer prompt override,
-and a list of `target_audience_tags`.
+publishes for. Each niche owns its `batch_size`,
+`discovery_cadence_minute_floor`, an optional writer prompt override, a
+list of `target_audience_tags`, and an optional **topic scope**
+(`topic_subject` plus `topic_exclusions`: what the niche covers and what it
+does not; see [niche-topic-scope.md](niche-topic-scope.md)).
 
 ### Niche goal
 
@@ -83,10 +91,12 @@ week with diminishing weight.
 
 A sweep runs **per niche** and is triggered by either:
 
-- **Reactive trigger** — the previous batch transitioned to `resolved`,
-  and the niche's `discovery_cadence_minute_floor` has elapsed.
-- **Operator on demand** — `poindexter topics discover --niche <slug>`
-  (also subject to the floor; pass `--force` to bypass).
+- **The scheduler** — the `run_niche_topic_sweep` job runs every 30
+  minutes and sweeps each active niche that has no open batch and whose
+  `discovery_cadence_minute_floor` has elapsed.
+- **Operator on demand** — `poindexter topics sweep --niche <slug>`. It is
+  the same call, so the floor and the open-batch check still apply; when
+  it skips it says why. There is no flag to bypass them.
 
 The sweep:
 
@@ -97,13 +107,27 @@ The sweep:
    the 0.7 decay.
 4. **Embedding pre-rank.** Cosine-similarity against a precomputed
    "goal vector" per goal type, weighted-summed across the niche's
-   goals × the candidate's `decay_factor`. Top 10 advance.
+   goals × the candidate's `decay_factor`. The top
+   `niche_top_n_per_pool` (5) of the external pool and of the internal
+   pool advance.
 5. **LLM final scoring.** One call returns a JSON `{candidate_id:
 {score, score_breakdown}}` against the niche's weighted goals.
 6. Top `batch_size` candidates land in `topic_candidates` /
-   `internal_topic_candidates`, a new `topic_batches` row opens, and
-   the existing `topic_decision` gate flags "operator action needed."
+   `internal_topic_candidates` and a new `topic_batches` row opens.
 7. The run is logged to `discovery_runs` for observability.
+
+With a topic scope set and its filter on, out-of-scope candidates are
+dropped before step 4 ([niche-topic-scope.md](niche-topic-scope.md)); demand
+signals then adjust the pre-rank score
+([topic-demand-signals.md](topic-demand-signals.md)).
+
+**What happens to the open batch.** With `topic_auto_resolve_enabled` on
+(the seeded default) the `topic_auto_resolve` job promotes the top-ranked
+candidate to a content task without waiting for you: at most
+`topic_auto_resolve_max_per_cycle` batches per run and one per niche every
+`topic_auto_resolve_niche_cooldown_hours`. With it off, the batch waits for
+`rank-batch` / `resolve-batch`. Either way an unresolved batch expires
+after `niche_batch_expires_days` (7).
 
 ### External-candidate internal grounding (#822)
 
@@ -153,51 +177,14 @@ byte-identical prompt) and scrub fail-closed on the preview. Full design:
 > #820 makes the _internal_ source pick material worth writing; #822 makes
 > _external_ sources bend toward what the operator already knows.
 
-## Writer RAG modes
+## The writer
 
-Set per niche on `niches.writer_rag_mode`. Tasks without a
-`writer_rag_mode` set fall back to the legacy generator, so pre-niche
-pipelines are unchanged.
+Every niche is written by the same two-pass writer
+(`modules/content/atoms/two_pass_writer.py`). A niche changes what the
+writer is told (its `writer_prompt_override`, set with
+`poindexter topics niche set-writer-prompt`), not which writer runs.
 
-### `TOPIC_ONLY`
-
-Writer gets the topic + angle, runs **one** embedding query against
-your corpus, and gets the top-N internal snippets dropped into the
-prompt as background context. Single-pass, no enforcement.
-
-When to use it:
-
-- You want internal grounding without a hard citation contract.
-- The niche is broad enough that any one query covers the surface area.
-- Lowest LLM cost of the four modes.
-
-### `CITATION_BUDGET`
-
-Writer must hit at least N internal citations. The existing
-`content_validator` extends its citation rules to enforce the floor;
-drafts under-budget are rejected before QA.
-
-When to use it:
-
-- You're publishing under an "authority" or "niche-depth" goal where
-  unsupported claims need to be cut.
-- You have enough internal corpus to support N citations on most
-  topics in the niche.
-
-### `STORY_SPINE`
-
-A preprocessing LLM call reads the top 10–15 internal snippets and
-produces a structured outline. The writer then expands the outline.
-
-When to use it:
-
-- Long-form posts where structure matters more than prose density.
-- Topics where internal sources naturally tell a story (decision
-  history, postmortems, journey-style retrospectives).
-
-### `TWO_PASS`
-
-The Glad Labs default and the most expensive mode.
+### How the two passes work
 
 1. **First pass:** internal-context-only draft. No external research
    call. The writer uses only the corpus snippets the retriever
@@ -226,124 +213,116 @@ written, and the `truncated_content` rail rejects it if it ends mid-sentence
 token count as well as `finish_reason`, because LiteLLM's `ollama/` route
 reports `finish_reason="stop"` even when Ollama stopped at `num_predict`.
 
-`TWO_PASS` is implemented as a LangGraph state machine, which gives the
+The writer is implemented as a LangGraph state machine, which gives the
 flow operator-interrupt checkpointing for free — a batch sitting with
 the operator for days resumes cleanly when they come back.
 
-When to use it:
-
-- First-person reporting on something nobody else has covered (your
-  own infrastructure, your own decisions, your own data).
-- Niches where authenticity beats coverage.
-- You can afford the extra LLM passes.
-
 ## CLI
 
-The new operator surface lives under `poindexter topics` and a new
-`poindexter niche` subgroup.
+Everything lives under `poindexter topics`; niche management is the
+`poindexter topics niche` subgroup.
 
 ```bash
-# Trigger a sweep manually (subject to the niche's cadence floor):
-poindexter topics discover --niche starter-blog
+# Trigger a sweep now (the niche's cadence floor still applies):
+poindexter topics sweep --niche starter-blog
 
 # Inspect the current open batch for a niche:
 poindexter topics show-batch --niche starter-blog
 
-# Rank the batch 1..N (operator's call, doesn't have to match system rank):
-poindexter topics rank-batch <batch_id> --order id1,id2,id3,id4,id5
+# Rank the batch, best first (UUIDs, or the sys#N / #N markers show-batch prints):
+poindexter topics rank-batch <batch_id> --order sys#2,sys#1,sys#3
 
 # Optionally rewrite the winner's title or angle:
 poindexter topics edit-winner <batch_id> --topic "New title" --angle "New framing"
 
-# Finalize: marks batch resolved, advances operator_rank=1 to a content_task:
+# Finalize: closes the batch and sends its rank-1 candidate to the pipeline:
 poindexter topics resolve-batch <batch_id>
 
-# Or discard the whole batch and schedule a fresh sweep:
+# Or discard the whole batch so the niche can sweep again:
 poindexter topics reject-batch <batch_id> --reason "all stale"
 ```
 
-Niche management lives under `poindexter niche`:
+Niche management:
 
 ```bash
-poindexter niche list
-poindexter niche show <slug>
-poindexter niche create <slug> --name "..." --writer-rag-mode TWO_PASS
-poindexter niche set-goal <slug> AUTHORITY 30
-poindexter niche enable-source <slug> internal_rag --weight 40
+poindexter topics niche list
+poindexter topics niche show <slug>
+poindexter topics niche create <slug> --name "..."
+poindexter topics niche set-goals <slug> AUTHORITY=60 EDUCATION=40
+poindexter topics niche set-sources <slug> internal_rag=60 web_search=40
+poindexter topics niche set-scope <slug> --subject "what this niche covers"
+poindexter topics niche check-scope <slug>
+poindexter topics niche set-cadence <slug> 1
+poindexter topics niche set-writer-prompt <slug> --file prompt.md
 ```
+
+`set-goals` and `set-sources` **replace** the whole list: a goal or source
+you leave out is removed.
 
 ## MCP
 
-The same surface is exposed as MCP tools so Claude Code (and the voice
-bot) can drive the gate end-to-end:
+The batch surface is exposed as MCP tools so Claude Code can drive it:
 
 - `topics_show_batch`
-- `rank_batch`
-- `edit_winner`
-- `resolve_batch`
-- `reject_batch`
+- `topics_rank_batch`
+- `topics_edit_winner`
+- `topics_resolve_batch`
+- `topics_reject_batch`
 
-All MCP tools are thin wrappers over the same service-layer functions
-the CLI uses. The legacy single-topic `topics_show / topics_approve /
-topics_reject / topics_propose` tools remain available for backwards
-compatibility (operator approve = "advance system rank #1 unedited",
-operator reject = "discard batch").
+They are thin wrappers over the same service functions the CLI uses.
 
 ## Configuring a niche
 
 A minimal configuration: create the niche, set goal weights summing to
-100, enable the sources you want, and pick a writer mode.
+100, give it sources, and say what it covers.
 
 ```bash
-# Create the niche
-poindexter niche create real-estate \
+# Create the niche (it starts active, with no goals or sources)
+poindexter topics niche create real-estate \
   --name "Real Estate Investing" \
-  --writer-rag-mode CITATION_BUDGET \
   --batch-size 5 \
   --cadence-floor 120
 
-# Goal weights (must sum to ~100)
-poindexter niche set-goal real-estate AUTHORITY 40
-poindexter niche set-goal real-estate EDUCATION 30
-poindexter niche set-goal real-estate TRAFFIC   20
-poindexter niche set-goal real-estate REVENUE   10
+# Goal weights (must sum to 100)
+poindexter topics niche set-goals real-estate \
+  AUTHORITY=40 EDUCATION=30 TRAFFIC=20 REVENUE=10
 
-# Enable candidate sources with relative weights
-poindexter niche enable-source real-estate web_search   --weight 40
-poindexter niche enable-source real-estate internal_rag --weight 40
-poindexter niche enable-source real-estate hackernews   --weight  0
-poindexter niche enable-source real-estate devto        --weight  0
-poindexter niche enable-source real-estate knowledge    --weight 20
+# Candidate sources with relative weights (NAME=WEIGHT:off keeps one listed but disabled)
+poindexter topics niche set-sources real-estate \
+  web_search=40 internal_rag=40 knowledge=20
+
+# What the niche is about, so off-subject candidates are dropped
+poindexter topics niche set-scope real-estate \
+  --subject "buying, financing and operating rental property"
 ```
 
 Trigger the first sweep:
 
 ```bash
-poindexter topics discover --niche real-estate --force
+poindexter topics sweep --niche real-estate
 poindexter topics show-batch --niche real-estate
 ```
 
 ## Provenance
 
-Every published post carries a `topic_batch_id` pointer back to the
-batch the topic came from, so you can query `posts → topic_batches →
-topic_candidates` to answer "which batch did this post come from, what
-were the alternatives, and how did they score?"
+The content task a batch produces carries a `topic_batch_id` pointer
+(`pipeline_tasks.topic_batch_id`) back to the batch its topic came from, and
+a post points at its task through `posts.metadata->>'pipeline_task_id'`. So
+`posts → pipeline_tasks → topic_batches → topic_candidates` answers "which
+batch did this post come from, what were the alternatives, and how did they
+score?" A task queued by hand (`poindexter tasks create`) has no batch.
 
 This is the data trail behind any future analytics on which goal
 weights drive your accept rate.
 
 ## Compatibility notes
 
-- Installs are seeded with a `starter-blog` niche pre-configured
-  to `TWO_PASS`, so the new flow is the default out of the box.
-- Tasks created without a `writer_rag_mode` (e.g. via direct
-  `POST /api/tasks` calls that bypass the niche layer) fall back to
-  the legacy generator. Pre-niche pipelines keep working unchanged.
-- Sweeps run **one niche at a time** in v1. Schema is multi-niche
-  ready; the worker is serial.
-- Pipeline gateway caps (max-N tasks awaiting approval) are tracked as
-  a separate concern and out of scope for the niche flow.
+- Installs are seeded with a `starter-blog` niche, so the batch flow is the
+  default out of the box.
+- A task created outside the niche layer (`poindexter tasks create`, or a
+  direct `POST /api/tasks`) skips discovery and runs through the same
+  pipeline and the same writer.
+- The scheduled sweep visits niches one after another, not in parallel.
 
 ## Telling a niche what it covers
 

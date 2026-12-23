@@ -46,19 +46,19 @@ Telegram silent but you SEE a problem?
 
 ## Alert index — alert name to runbook section
 
-These are the active Grafana alert rules in `infrastructure/grafana/provisioning/alerting/alert-rules.yml` (15 rules as of 2026-06-13). Brain daemon also fires a few synthetic alerts directly to Telegram, and host-infrastructure alerts (e.g. disk space) are sourced from Prometheus (`infrastructure/prometheus/alerts/`).
+These are the active Grafana alert rules in `infrastructure/grafana/provisioning/alerting/alert-rules.yml` (12 rules as of 2026-12-23; `GPU Temperature High` and `DB Size Warning` have since moved to Prometheus, as `GpuTemperatureHigh` and `PoindexterBrainDbSizeWarning`, and `GPU Metrics Stale` is a brain data-freshness check). Brain daemon also fires a few synthetic alerts directly to Telegram, and host-infrastructure alerts (e.g. disk space) are sourced from Prometheus (`infrastructure/prometheus/alerts/`).
 
-**No-data posture (Glad-Labs/poindexter#581).** 14 of the 15 rules use `noDataState: Alerting`: every page-worthy rule returns a row in the healthy state (a `count(*)` / `SUM` / `AVG` always does; `GPU Temperature High` reads the latest `gpu_metrics` row), so "no data" can only mean the underlying table/view was renamed or dropped, or the datasource is down — i.e. the rule went blind. Those surface loudly rather than silently resolving green (fail-loud, no silent fallbacks). Query _errors_ (renamed column, dropped table) surface independently via `execErrState`, which is `Error` (or `Alerting`) on every rule — never `OK`. The single exception is **DB Size Warning**, intentionally kept on `noDataState: OK`: it is a non-page-worthy capacity warning whose only no-data condition (datasource unreachable) is already paged by the two critical rules on the same datasource (Worker Offline, Brain Daemon Stale). The posture is pinned by `src/cofounder_agent/tests/unit/infrastructure/test_grafana_alert_no_data_state.py`.
+**No-data posture (Glad-Labs/poindexter#581).** All 12 rules use `noDataState: Alerting`: every rule returns a row in the healthy state (a `count(*)` / `SUM` / `AVG` always does), so "no data" can only mean the underlying table/view was renamed or dropped, or the datasource is down — i.e. the rule went blind. Those surface loudly rather than silently resolving green (fail-loud, no silent fallbacks). Query _errors_ (renamed column, dropped table) surface independently via `execErrState`, which is `Error` (or `Alerting`) on every rule — never `OK`. The posture is pinned by `src/cofounder_agent/tests/unit/infrastructure/test_grafana_alert_no_data_state.py`.
 
 | Alert                          | Severity | Section                                                             |
 | ------------------------------ | -------- | ------------------------------------------------------------------- |
 | Worker Offline                 | critical | [§ Worker Offline](#worker-offline)                                 |
 | Brain Daemon Stale             | critical | [§ Brain Daemon Stale](#brain-daemon-stale)                         |
-| GPU Temperature High           | critical | [§ GPU Temperature High](#gpu-temperature-high)                     |
+| GpuTemperatureHigh (Prom.)     | critical | [§ GPU Temperature High](#gpu-temperature-high)                     |
 | High Error Rate                | critical | [§ High Error Rate](#high-error-rate)                               |
 | Stale Tasks                    | warning  | [§ Stale Tasks](#stale-tasks)                                       |
 | Embedding Sync Lag             | warning  | [§ Embedding Sync Lag](#embedding-sync-lag)                         |
-| DB Size Warning                | warning  | [§ DB Size Warning](#db-size-warning)                               |
+| PoindexterBrainDbSizeWarning   | warning  | [§ DB Size Warning](#db-size-warning)                               |
 | Daily Cost Spike               | warning  | [§ Daily Cost Spike](#daily-cost-spike)                             |
 | Content Quality Drop           | warning  | [§ Content Quality Drop](#content-quality-drop)                     |
 | Traffic Anomaly                | warning  | [§ Traffic Anomaly](#traffic-anomaly)                               |
@@ -67,7 +67,7 @@ These are the active Grafana alert rules in `infrastructure/grafana/provisioning
 | Ollama Unresponsive            | warning  | [§ Ollama Unresponsive](#ollama-unresponsive)                       |
 | PoindexterOllamaDown (Prom.)   | critical | [§ Ollama Unresponsive](#ollama-unresponsive)                       |
 | Zero Published Posts This Week | warning  | [§ Zero Published Posts This Week](#zero-published-posts-this-week) |
-| GPU Metrics Stale              | warning  | [§ GPU Metrics Stale](#gpu-metrics-stale)                           |
+| GPU Metrics Stale (brain)      | warning  | [§ GPU Metrics Stale](#gpu-metrics-stale)                           |
 | Disk Space Low (Prometheus)    | warning  | [§ Disk Space Low](#disk-space-low)                                 |
 | Site DOWN (brain)              | critical | [§ Site DOWN](#site-down)                                           |
 | Wan Server DEGRADED            | warning  | [§ Wan Server DEGRADED](#wan-server-degraded)                       |
@@ -149,7 +149,7 @@ docker restart poindexter-brain-daemon
 
 ## GPU Temperature High
 
-**Means.** The latest `gpu_metrics` row has `temperature > 85°C`. Alert is stable for 5 min.
+**Means.** Prometheus rule `GpuTemperatureHigh`: `nvidia_gpu_temperature_celsius > 85` for 2 minutes (threshold tunable as `prometheus.threshold.*`).
 
 **Triage.**
 
@@ -162,10 +162,13 @@ docker stats --no-stream poindexter-image-gen-server poindexter-wan-server poind
 
 **Fix.**
 
-1. **If it's a runaway pipeline:** pause it.
+1. **If it's a runaway pipeline:** take the GPU away from it.
    ```bash
-   poindexter settings set pipeline_paused true
+   poindexter game on --hours 1    # parks the GPU services and holds pipeline GPU work
+   poindexter game off             # when it has cooled down
    ```
+   There is no `pipeline_paused` setting; nothing reads one. Game mode is the
+   pause for GPU work ([game-mode.md](game-mode.md)).
 2. **If it's an image-gen or Wan render:** stop the in-flight job.
    ```bash
    docker restart poindexter-image-gen-server   # nuclear; cancels any in-flight render
@@ -262,7 +265,7 @@ If the daemon is alive but embeddings still aren't progressing, check Ollama (th
 
 ## DB Size Warning
 
-**Means.** `poindexter_brain` is now > 1 GB.
+**Means.** Prometheus rule `PoindexterBrainDbSizeWarning`: the `poindexter_brain` database is over 5 GB for 5 minutes.
 
 **Triage.**
 
@@ -288,30 +291,36 @@ docker exec poindexter-postgres-local psql -U poindexter -d poindexter_brain -c 
 
 ## Daily Cost Spike
 
-**Means.** `cost_logs` SUM in the last 24h exceeds $5.
+**Means.** Paid API spend in `cost_logs` over the last 24h exceeds $5 (the brain's electricity rows are excluded).
 
 **Triage.**
 
 ```sql
 docker exec poindexter-postgres-local psql -U poindexter -d poindexter_brain -c \
   "SELECT provider, model, SUM(cost_usd) AS spend, COUNT(*) AS calls
-   FROM cost_logs WHERE created_at > NOW() - INTERVAL '24 hours'
+   FROM cost_logs
+   WHERE provider <> 'electricity' AND created_at > NOW() - INTERVAL '24 hours'
    GROUP BY provider, model ORDER BY spend DESC;"
 ```
 
 **Fix.** If a paid provider is spiking:
 
 ```bash
-# Disable the paid model — fallback chain takes over
-poindexter settings set <provider>_enabled false
+# Tighten the hard cap on paid API spend. Once the day's paid total would
+# pass it, every further paid call is refused (CostGuardExhausted).
+poindexter settings set daily_spend_limit_usd 1.0
+poindexter settings get monthly_spend_limit_usd    # the monthly hard cap
 
-# Or tighten the daily budget so cost_guard kills further calls
-poindexter settings set cost_guard_daily_limit_usd 1.0
+# See which steps are pinned to a paid model, and move one back to local
+poindexter settings list --search _model
+poindexter settings set <step>_model ollama/<local-model>
 ```
 
-For the budget to actually enforce, the cost guard must be enabled — verify with `poindexter settings get cost_guard_enabled`.
+The cost guard has no on/off switch: the two caps above are always enforced,
+and they count paid API calls only (local calls log $0; electricity is
+tracked separately against `cost_throttle_daily_budget_usd`).
 
-**Escalation.** $5/day = $150/month. If this is sustained without commensurate revenue, kill the paid provider entirely (`poindexter settings set <provider>_enabled false`) and run on local Ollama only.
+**Escalation.** $5/day = $150/month. If this is sustained without commensurate revenue, move every `*_model` pin back to a local Ollama model.
 
 ---
 
@@ -397,7 +406,7 @@ curl -s http://localhost:8002/api/health | python -m json.tool
 # Is anything blocking new tasks?
 docker exec poindexter-postgres-local psql -U poindexter -d poindexter_brain -c \
   "SELECT key, value FROM app_settings
-   WHERE key IN ('pipeline_paused', 'max_approval_queue', 'pipeline_paused_for_gaming');"
+   WHERE key IN ('max_approval_queue', 'game_mode_until', 'topic_auto_resolve_enabled');"
 
 # Approval queue full?
 docker exec poindexter-postgres-local psql -U poindexter -d poindexter_brain -c \
@@ -406,7 +415,8 @@ docker exec poindexter-postgres-local psql -U poindexter -d poindexter_brain -c 
 
 **Fix.**
 
-- If `pipeline_paused=true` → `poindexter settings set pipeline_paused false`
+- If `game_mode_until` holds a future time, game mode is holding GPU work → `poindexter game off`
+- If `topic_auto_resolve_enabled` is `false`, batches wait for you → `poindexter topics show-batch --niche <slug>` then `resolve-batch`
 - If approval queue is at the cap → drain it (approve / reject pending posts)
 - If worker is healthy and queue is empty but no new tasks fire → topic discovery may be stuck. See `troubleshooting.md` "Topic discovery keeps generating the same rejected topic genre."
 
@@ -667,8 +677,8 @@ Add a section above with the alert name, the meaning, and the fix you applied.
 If you're doing intentional work that will fire alerts (e.g., bringing the worker down for an upgrade):
 
 ```bash
-# Pause the pipeline so it doesn't try to claim tasks during the downtime
-poindexter settings set pipeline_paused true
+# Hold pipeline GPU work for the length of the maintenance (it ends on its own)
+poindexter game on --hours 2
 
 # Mute Grafana alerts via the contact-point silence
 # Open http://localhost:3000/alerting/silences/new (or via tailnet)
@@ -678,7 +688,7 @@ poindexter settings set pipeline_paused true
 After maintenance:
 
 ```bash
-poindexter settings set pipeline_paused false
+poindexter game off
 # Remove the silence in Grafana UI
 ```
 

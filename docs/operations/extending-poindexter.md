@@ -595,7 +595,7 @@ gate-disabled passthrough, skip_if_setting passthrough, enabled-halt
   flag on the setting row — `SiteConfig.get_secret()` redacts values
   from the in-memory cache and logs.
 - **Don't skip tests.** Every Stage / Reviewer / Adapter / Tap / Job /
-  Probe has a unit test. The repo's 10,000+ tests are the moat against
+  Probe has a unit test. The repo's test suite is the moat against
   drift between what the docs promise and what the code does.
 
 ---

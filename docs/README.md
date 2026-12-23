@@ -83,8 +83,8 @@ is in [reference/services.md](reference/services.md).
   end-to-end walkthrough (`poindexter setup`, model pulls, stack startup)
 - [operations/fresh-db-setup.md](operations/fresh-db-setup.md) — verifying
   migrations against an empty Postgres
-- [operations/cli-reference.md](operations/cli-reference.md) — every
-  `poindexter` subcommand
+- [operations/cli-reference.md](operations/cli-reference.md) — the
+  `poindexter` command groups you use most, with worked examples
 - [operations/environment-variables.md](operations/environment-variables.md) —
   the small set of env vars used for Docker bootstrap (everything else
   lives in `app_settings`)
@@ -145,6 +145,9 @@ publishing adapters, webhooks, retention.
   `app_settings` key with default + category + secret classification.
   Auto-generated; rerun `python scripts/regen-app-settings-doc.py`
   to refresh.
+- [reference/cli-commands.md](reference/cli-commands.md) — every
+  `poindexter` command, argument and option. Generated from the CLI;
+  rerun `python scripts/regen-cli-doc.py` in the backend environment.
 - [reference/services.md](reference/services.md) — catalog of every
   service in `src/cofounder_agent/poindexter/services/`, grouped by responsibility
 - [api/index.mdx](api/index.mdx) — REST endpoint inventory
