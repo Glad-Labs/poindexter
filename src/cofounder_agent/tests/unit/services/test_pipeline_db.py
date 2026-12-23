@@ -37,21 +37,6 @@ class TestUpsertTask:
         await pdb.upsert_task("test-123", {"topic": "Test"})
 
 
-class TestUpdateTaskStatus:
-    @pytest.mark.asyncio
-    async def test_update_status(self, pdb, mock_pool):
-        await pdb.update_task_status("test-123", "published")
-        mock_pool.execute.assert_awaited_once()
-        call_args = mock_pool.execute.call_args
-        assert "test-123" in call_args[0]
-        assert "published" in call_args[0]
-
-    @pytest.mark.asyncio
-    async def test_update_status_handles_error(self, pdb, mock_pool):
-        mock_pool.execute = AsyncMock(side_effect=Exception("DB down"))
-        await pdb.update_task_status("test-123", "failed")
-
-
 class TestUpsertVersion:
     @pytest.mark.asyncio
     async def test_upsert_version_calls_execute(self, pdb, mock_pool):

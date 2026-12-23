@@ -111,35 +111,6 @@ class PipelineDB:
         except Exception as e:
             logger.warning("[pipeline_db] upsert_task failed for %s: %s", task_id, e)
 
-    async def update_task_status(
-        self, task_id: str, status: str, **kwargs: Any
-    ) -> None:
-        """Update status and optional fields on pipeline_tasks."""
-        try:
-            await self.pool.execute(
-                """
-                UPDATE pipeline_tasks SET
-                    status = $2,
-                    stage = COALESCE($3, stage),
-                    percentage = COALESCE($4, percentage),
-                    message = COALESCE($5, message),
-                    model_used = COALESCE($6, model_used),
-                    error_message = COALESCE($7, error_message),
-                    updated_at = NOW(),
-                    completed_at = CASE WHEN $2 IN ('published','failed','cancelled','rejected','rejected_final','expired','dismissed') THEN NOW() ELSE completed_at END
-                WHERE task_id = $1
-                """,
-                task_id,
-                status,
-                kwargs.get("stage"),
-                kwargs.get("percentage"),
-                kwargs.get("message"),
-                kwargs.get("model_used"),
-                kwargs.get("error_message"),
-            )
-        except Exception as e:
-            logger.warning("[pipeline_db] update_task_status failed for %s: %s", task_id, e)
-
     # ------------------------------------------------------------------
     # pipeline_versions
     # ------------------------------------------------------------------

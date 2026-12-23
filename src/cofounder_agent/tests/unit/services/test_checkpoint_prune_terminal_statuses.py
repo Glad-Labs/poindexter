@@ -16,10 +16,13 @@ rejected, so it leaves a full-size checkpoint behind. Measured on prod:
 125 threads / ~20k rows across checkpoints + checkpoint_writes +
 checkpoint_blobs sat permanently unreachable.
 
-The invariant is anchored to ``services/pipeline_db.py``, which stamps
-``completed_at`` for exactly the statuses the codebase considers finished.
-That makes this test fail when someone adds a terminal status there without
-teaching the pruner about it — the drift that caused the original bug.
+The invariant is anchored to ``COMPLETED_AT_STATUSES`` in the constraint
+migration (``20260816_021929``), the list the ``content_tasks`` view's redirect
+trigger stamps ``completed_at`` for: the statuses the schema itself treats as
+finished. That makes this test fail when someone adds a terminal status there
+without teaching the pruner about it — the drift that caused the original bug.
+(Until 2026-12-23 it read the same list out of a method in
+``services/pipeline_db.py`` that had no callers and could not run.)
 
 ``rejected_retry`` is the deliberate counter-case: that run goes around again
 and still needs its checkpoint, so pruning it would destroy live state.
@@ -37,7 +40,10 @@ pytestmark = pytest.mark.unit
 
 _ROOT = Path(__file__).resolve().parents[3]
 _SEEDS = _ROOT / "poindexter" / "services" / "migrations" / "0000_baseline.seeds.sql"
-_PIPELINE_DB = _ROOT / "poindexter" / "services" / "pipeline_db.py"
+_CONSTRAINT_MIGRATION = (
+    "poindexter.services.migrations."
+    "20260816_021929_add_expired_and_dismissed_to_pipeline_tasks_status_check"
+)
 
 # Statuses a run can still resume from — pruning these destroys live state.
 _MUST_NOT_PRUNE = (
@@ -64,11 +70,12 @@ def _seed_terminal_statuses() -> list[str]:
 
 
 def _completed_at_statuses() -> set[str]:
-    """Statuses services/pipeline_db.py stamps completed_at for."""
-    text = _PIPELINE_DB.read_text(encoding="utf-8")
-    match = re.search(r"completed_at = CASE WHEN \$2 IN \(([^)]*)\)", text)
-    assert match, "could not locate the completed_at CASE in pipeline_db.py"
-    return set(re.findall(r"'([a-z_]+)'", match.group(1)))
+    """Statuses the schema's view trigger stamps completed_at for."""
+    import importlib
+
+    statuses = set(importlib.import_module(_CONSTRAINT_MIGRATION).COMPLETED_AT_STATUSES)
+    assert statuses, "the constraint migration lists no finished statuses"
+    return statuses
 
 
 def _handler_default() -> list[str]:
@@ -95,7 +102,7 @@ def test_covers_every_completed_at_status(source: str):
     )
     missing = _completed_at_statuses() - configured
     assert not missing, (
-        f"{source} terminal_statuses omits {sorted(missing)} — pipeline_db.py "
+        f"{source} terminal_statuses omits {sorted(missing)} — the schema "
         "treats these as finished, so their checkpoints would never be pruned "
         "by anything, ever (they accumulate silently as deleted=0 successes)"
     )
