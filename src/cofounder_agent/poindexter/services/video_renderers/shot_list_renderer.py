@@ -6403,9 +6403,8 @@ async def render_shot_list(
         post_id: For audit_log + temp-dir naming.
         shot_list: Validated ``VideoShotList`` from
             ``posts.video_shot_list`` (or in-memory).
-        audio_path: Local path to the podcast narration MP3 (ideally
-            the body-only sibling — see
-            ``podcast_service._maybe_generate_narration_sibling``).
+        audio_path: Local path to the video's narration audio, rendered
+            from the video's own script by ``media.render_narration``.
         output_path: Where to write the final MP4.
         image_gen_url: Base URL of the image-gen inference server.
         site_config: DI seam — required for Wan2.1 provider config.

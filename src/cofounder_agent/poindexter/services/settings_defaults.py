@@ -6965,7 +6965,6 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     # Podcast assembly toggles + CDN cache-buster version segment.
     'podcast_include_intro': 'true',
     'podcast_include_outro': 'true',
-    'podcast_video_narration_sibling_enabled': 'true',
     'podcast_cdn_version': 'v2',
     # Pexels search-query build (image_service/pexels provider).
     'image_search_query_max_tokens': '30',
@@ -8945,7 +8944,6 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'media_pipeline_unclaim_max': {'owner': 'dispatch_media_pipeline', 'value_type': 'integer'},
     'podcast_include_intro': {'owner': 'podcast_service', 'value_type': 'boolean'},
     'podcast_include_outro': {'owner': 'podcast_service', 'value_type': 'boolean'},
-    'podcast_video_narration_sibling_enabled': {'owner': 'podcast_service', 'value_type': 'boolean'},
     'podcast_cdn_version': {'owner': 'podcast_distribute', 'value_type': 'string'},
     'image_search_query_max_tokens': {'owner': 'image_service', 'value_type': 'integer'},
     'image_search_query_temperature': {'owner': 'image_service', 'value_type': 'float'},

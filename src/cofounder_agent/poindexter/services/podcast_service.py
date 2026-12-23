@@ -1439,8 +1439,7 @@ def _build_script_fallback(
 
 
 def _build_intro(spoken_title: str, *, site_config: "SiteConfig | None" = None) -> str:
-    """Construct the canonical podcast intro line. Pure function so the
-    sibling ``_unwrap_intro_outro`` can reproduce it for stripping."""
+    """Construct the canonical podcast intro line."""
     _sc = _resolve_site_config(site_config)
     _pname = _sc.get("podcast_name", "the podcast")
     return f"Welcome to {_pname}. Today's episode: {spoken_title}."
@@ -1480,8 +1479,7 @@ def _spoken_domain(domain: str, *, site_config: "SiteConfig | None" = None) -> s
 
 
 def _build_outro(*, site_config: "SiteConfig | None" = None) -> str:
-    """Construct the canonical podcast outro lines. Pure function so the
-    sibling ``_unwrap_intro_outro`` can reproduce it for stripping."""
+    """Construct the canonical podcast outro lines."""
     _sc = _resolve_site_config(site_config)
     _pname = _sc.get("podcast_name", "the podcast")
     _domain_tts = _spoken_domain(_sc.get("site_domain", "our site"), site_config=_sc)
@@ -1677,13 +1675,8 @@ def _wrap_with_intro_outro(
     """Prepend / append intro / outro to the spoken body for the podcast.
 
     Default on — the podcast IS a show, so "Welcome to {name}" makes
-    sense there.
-
-    For the video composer's narration sibling, use
-    ``_unwrap_intro_outro`` (or build the body-only script directly and
-    feed it to a second TTS pass via ``PodcastService.generate_episode``,
-    which writes ``{post_id}-narration.mp3`` alongside the main file when
-    ``podcast_video_narration_sibling_enabled='true'``).
+    sense there. A video never uses this text: its narration is rendered
+    from its own script by ``media.render_narration``.
     """
     _sc = _resolve_site_config(site_config)
     if _sc.get("podcast_include_intro", "true").lower() == "true":
@@ -1700,44 +1693,6 @@ def _wrap_with_intro_outro(
         script_body = f"{script_body}\n\n{outro}"
 
     return script_body
-
-
-def _unwrap_intro_outro(
-    wrapped: str, spoken_title: str, *, site_config: "SiteConfig | None" = None
-) -> str:
-    """Inverse of ``_wrap_with_intro_outro`` — return the body-only
-    script.
-
-    Strips the canonical intro / outro produced by ``_build_intro`` /
-    ``_build_outro`` using exact-prefix / exact-suffix matching. If the
-    expected intro/outro isn't found at the boundary, leaves that side
-    alone (covers pre-existing scripts that were built before the
-    wrapper helper existed, or operator-curated overrides).
-
-    Used by ``PodcastService.generate_episode`` to produce the
-    body-only narration sibling MP3 that the video composer mixes in
-    — keeps the video from opening with "Welcome to {podcast_name}"
-    over a slideshow that isn't framed as a podcast episode.
-    """
-    body = wrapped or ""
-
-    _sc = _resolve_site_config(site_config)
-    if _sc.get("podcast_include_intro", "true").lower() == "true":
-        intro = _build_intro(spoken_title, site_config=_sc)
-        # The wrapper joins with "\n\n" — strip that separator too.
-        if body.startswith(intro + "\n\n"):
-            body = body[len(intro) + 2:]
-        elif body.startswith(intro):
-            body = body[len(intro):].lstrip("\n")
-
-    if _sc.get("podcast_include_outro", "true").lower() == "true":
-        outro = _build_outro(site_config=_sc)
-        if body.endswith("\n\n" + outro):
-            body = body[: -(len(outro) + 2)]
-        elif body.endswith(outro):
-            body = body[: -len(outro)].rstrip("\n")
-
-    return body.strip()
 
 
 def _estimate_duration_from_text(text: str) -> int:
@@ -1804,8 +1759,8 @@ class PodcastService:
 
         Pure render core for the Stage-3 ``podcast.render`` atom — it owns the
         voice-rotation loop over ``_generate_with_voice`` but NONE of the
-        post_id-keyed naming, ``media_assets`` recording, or narration-sibling
-        side effects that ``generate_episode`` layers on top. Voice is chosen
+        post_id-keyed naming or ``media_assets`` recording that
+        ``generate_episode`` layers on top. Voice is chosen
         deterministically from ``key`` (e.g. ``task_id``) so a re-render of the
         same task is stable ("calculated, not generated", #689).
         """
@@ -1932,8 +1887,7 @@ class PodcastService:
 
         # Voice selection honors tts_voice_rotation_enabled (opt-in): off (the
         # default) pins the single podcast_tts_voice; on hash-rotates the pool by
-        # post_id for variety. The narration sibling below reuses selected_voice,
-        # so the video narration follows the same choice.
+        # post_id for variety.
         voice_pool = _resolve_voice_pool(self._site_config)
         selected_voice = _select_voice(self._site_config, post_id)
         # Try selected voice first, then remaining pool voices, then fallbacks
@@ -1945,9 +1899,8 @@ class PodcastService:
 
         # Append the per-medium review CTA (media.cta.podcast) to the MAIN
         # podcast episode only — restoring parity with the Stage-3 podcast.render
-        # path. The video-narration sibling below keeps the plain `script`: video
-        # carries its own media.cta.video ("like & subscribe"), never the
-        # podcast's "rate & review on Spotify/Apple".
+        # path. Video carries its own media.cta.video ("like & subscribe"), never
+        # the podcast's "rate & review on Spotify/Apple".
         episode_script = _append_podcast_cta(script, site_config=self._site_config)
 
         for voice in voices_to_try:
@@ -1978,18 +1931,6 @@ class PodcastService:
                         title=title,
                         seo_description=seo_description,
                         seo_keywords=seo_keywords,
-                    )
-                    # Glad-Labs/glad-labs-stack#649 PR 2 — produce the
-                    # video-narration sibling MP3 alongside the main
-                    # podcast episode. The video composer mixes this in
-                    # so the slideshow doesn't open with "Welcome to
-                    # {podcast_name}". Best-effort: failure here MUST
-                    # NOT take the podcast result down.
-                    await self._maybe_generate_narration_sibling(
-                        post_id=post_id,
-                        script=script,
-                        title=title,
-                        voice=voice,
                     )
                     return result
                 last_error = result.error
@@ -2108,88 +2049,6 @@ class PodcastService:
             ),
             file_size_bytes=output_path.stat().st_size,
         )
-
-    async def _maybe_generate_narration_sibling(
-        self,
-        *,
-        post_id: str,
-        script: str,
-        title: str,
-        voice: str,
-    ) -> None:
-        """Emit ``{post_id}-narration.mp3`` — body-only TTS for the video
-        composer.
-
-        Gated by ``app_settings.podcast_video_narration_sibling_enabled``
-        (default ``true``). The video renderer prefers this file over
-        ``{post_id}.mp3`` when present, so the video narration is the
-        article body without the "Welcome to {name}" intro / "Visit
-        {site} for more" outro.
-
-        Cheap: the TTS engine is local, so this is a second local TTS pass on
-        already-normalized text. Same voice as the main episode to keep
-        the audio identity consistent (the video isn't a different show,
-        just a different framing of the same content).
-
-        Never raises — narration sibling generation failure is non-fatal
-        (the main episode is fine; the video path just falls back to the
-        wrapped MP3 with the leading "Welcome to ...").
-        """
-        try:
-            enabled = (
-                self._site_config.get(
-                    "podcast_video_narration_sibling_enabled", "true",
-                ).lower()
-                == "true"
-            )
-        except Exception:
-            enabled = True
-        if not enabled:
-            return
-
-        try:
-            spoken_title = _normalize_for_speech(
-                title, site_config=self._site_config
-            )
-            body_only = _unwrap_intro_outro(
-                script, spoken_title, site_config=self._site_config
-            )
-            if len(body_only) < 20:
-                logger.debug(
-                    "[PODCAST] narration sibling skipped: body-only "
-                    "script too short (%d chars) — wrapper probably "
-                    "didn't add intro/outro, video will reuse main MP3",
-                    len(body_only),
-                )
-                return
-            sibling_path = self.output_dir / f"{post_id}-narration.mp3"
-            from poindexter.services import tts_service
-            await tts_service.synthesize_speech(
-                body_only,
-                site_config=self._site_config,
-                output_path=str(sibling_path),
-                voice=voice,
-            )
-            if (
-                sibling_path.exists()
-                and sibling_path.stat().st_size > 1000
-            ):
-                logger.info(
-                    "[PODCAST] narration sibling: %s (%d bytes, voice=%s)",
-                    sibling_path.name,
-                    sibling_path.stat().st_size,
-                    voice,
-                )
-            else:
-                logger.warning(
-                    "[PODCAST] narration sibling produced empty file at %s",
-                    sibling_path,
-                )
-        except Exception as exc:  # noqa: BLE001 — never fatal
-            logger.warning(
-                "[PODCAST] narration sibling generation failed (non-fatal): %s",
-                exc,
-            )
 
     async def _record_episode_asset(
         self,
