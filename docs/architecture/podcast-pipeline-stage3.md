@@ -335,6 +335,24 @@ real rows, real HEADs, no writes. It scanned 121 posts, 65 of them with a
 delivered episode. An authenticated HEAD on each of the 65 found every one
 present, in 7.5 s one at a time.
 
+### Sizes the row-stamp never knew (2026-12-23)
+
+The feed takes each `<enclosure length>` from `media_assets.file_size_bytes`.
+`media_reconciliation`'s row-stamp pass learns a file is in the bucket from a
+public HEAD and writes the URL, but never the size. On 2026-12-22 the feed
+listed `length="0"` for 21 of its 100 episodes: every one a row stamped on
+2026-06-03/04, each for a file of about 3 MB that had been in the bucket the
+whole time.
+
+The job now has a pass after the stamp: for each delivered
+(`storage_provider = 'cloudflare_r2'`) podcast row with no size it asks the
+bucket (the authenticated HeadObject the integrity check uses) and writes the
+answer. Oldest first, at most `podcast_size_backfill_cap_per_cycle` (25) a
+cycle, `0` to turn it off. A row whose re-render is waiting for review is
+`local` and is skipped: its file is not the one at the delivery key. The count
+is the job's `sized_podcast` metric. The feed's copy in the bucket follows on
+the next `media_feed_reconciliation` pass.
+
 ## 5. Vocabulary
 
 End-state (shipped #1460): `media_assets.type ∈ {podcast, video, video_short}`;
