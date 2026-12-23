@@ -2670,11 +2670,18 @@ async def _backfill_pass(
     width: int,
     height: int,
     wordmark: str,
+    qa: _QAConfig | None = None,
+    pool: Any = None,
 ) -> None:
     """Fill every shot that produced no clip so the slot is never empty (never
-    drop a shot). Card-only ladder in this task; the cross-family substitute
-    (rung 2) is inserted here in a later change. Sets ``st.rung`` and preserves
-    each shot's ``duration_s`` so the concat still sums to the plan.
+    drop a shot). Sets ``st.rung`` and preserves each shot's ``duration_s`` so
+    the concat still sums to the plan.
+
+    The ladder for a failed AI still, in order: draw it again
+    (``_redraw_failed_still``), stock footage that the vision check accepts
+    (``_substitute_is_on_topic``), the brand card. The first and the check
+    need ``qa``; a caller that passes none gets the stock clip unchecked, as
+    every render did until 2026-12-22.
     """
     card_ok = _card_enabled(site_config)
     work_dir: Path = render_kwargs["work_dir"]
@@ -2715,6 +2722,11 @@ async def _backfill_pass(
                 )
                 continue
         if st.shot.source in _IMAGE_GEN_FAMILY and reference_ctx is None:
+            if await _redraw_failed_still(
+                st, render_kwargs=render_kwargs, site_config=site_config,
+                qa=qa, pool=pool, post_id=post_id, reason=primary_error,
+            ):
+                continue
             sub_path = await _substitute_failed_shot(
                 st.shot,
                 work_dir=work_dir,
@@ -2723,6 +2735,10 @@ async def _backfill_pass(
                 http_client_factory=render_kwargs["http_client_factory"],
                 house_style=house_style,
             )
+            if sub_path and not await _substitute_is_on_topic(
+                st, sub_path, site_config=site_config, qa=qa, pool=pool, post_id=post_id,
+            ):
+                sub_path = None
             if sub_path:
                 st.result = ShotRenderResult(
                     idx=st.shot.idx, source=st.shot.source, success=True,
@@ -2750,6 +2766,128 @@ async def _backfill_pass(
                 )
                 continue
         st.rung = "dropped"
+
+
+def _failed_still_redraw_attempts(site_config: Any) -> int:
+    key = "video_failed_still_redraw_attempts"
+    try:
+        raw = DEFAULTS[key] if site_config is None else site_config.get(key, DEFAULTS[key])
+        return max(0, int(float(str(raw).strip())))
+    except (TypeError, ValueError):
+        return int(float(DEFAULTS[key]))
+
+
+async def _redraw_failed_still(
+    st: _ShotState,
+    *,
+    render_kwargs: dict[str, Any],
+    site_config: Any,
+    qa: _QAConfig | None,
+    pool: Any,
+    post_id: str,
+    reason: str,
+) -> bool:
+    """Draw a failed AI still again before any stand-in takes its slot.
+
+    A still usually fails because image-gen could not load: something else held
+    the card. On the 4 news Shorts rendered 2026-12-20 and 12-21 every AI shot
+    failed that way (Stable Audio held 11 GB, fixed at its source by
+    stack#4765) and 14 of 16 were filled with stock footage built from an
+    illustration prompt. The operator rejected three of the four for "a random
+    shot of a human doing a backflip", "a random shot of traffic" and "a lock on
+    a bridge". The picture the director asked for was one freed card away.
+
+    ``_ready_card_for_escalation`` frees the card and waits for image-gen, the
+    same step the escalation and repair stills take. A hero is drawn again as
+    its still, without the animation: that is minutes of GPU at the end of a
+    render, and a still of the right subject beats stock of the wrong one.
+    Up to ``video_failed_still_redraw_attempts`` tries (0 turns this off). True
+    when the slot is filled.
+    """
+    if qa is None:
+        return False
+    attempts = _failed_still_redraw_attempts(site_config)
+    shot = st.shot
+    if shot.source in _HERO_SOURCES:
+        shot = shot.model_copy(update={"source": "image_kenburns"})
+    for attempt in range(1, attempts + 1):
+        await _ready_card_for_escalation(render_kwargs)
+        cand = await _render_one_shot(
+            shot, prior_clip=None, attempt=attempt,
+            **_candidate_render_kwargs(render_kwargs, f"redraw{attempt}"),
+        )
+        if not (cand.success and cand.clip_path):
+            logger.warning(
+                "[SHOT_LIST] shot %d redraw %d failed: %s", st.shot.idx, attempt, cand.error,
+            )
+            continue
+        st.result, st.rung = cand, "retried"
+        if qa.enabled:
+            # The score pass ran before this one, so score the new picture
+            # here: unscored, the finalize pass would report the vision model
+            # as unavailable.
+            st.qa = await score_shot_frame(
+                frame_path=cand.clip_path, shot=st.shot,
+                site_config=site_config, pool=pool,
+                topic=qa.topic, narration=qa.narration.get(st.shot.idx, ""),
+            )
+        logger.info(
+            "[SHOT_LIST] shot %d drawn on redraw %d (first failure: %s)",
+            st.shot.idx, attempt, reason,
+        )
+        _emit_shot_fallback_finding(shot=st.shot, post_id=post_id, rung="retried", reason=reason)
+        return True
+    return False
+
+
+async def _substitute_is_on_topic(
+    st: _ShotState,
+    clip_path: str,
+    *,
+    site_config: Any,
+    qa: _QAConfig | None,
+    pool: Any,
+    post_id: str,
+) -> bool:
+    """False when the vision check scores a stand-in stock clip under the bar.
+
+    The stand-in's search query is cut from an illustration prompt ("a shipping
+    crate with a glowing holographic lock"), and the stock library matches the
+    words literally. Every other stock clip in a render is scored against its
+    shot; this one shipped unscored, with ``qa_score`` NULL on its audit row.
+    A clip that cannot be scored (model down, QA off) is kept, as elsewhere.
+    A rejected clip leaves the slot to the brand card, which says nothing
+    wrong about the story.
+    """
+    if qa is None or not qa.enabled:
+        return True
+    scored = await score_shot_frame(
+        frame_path=clip_path, shot=st.shot, site_config=site_config, pool=pool,
+        topic=qa.topic, narration=qa.narration.get(st.shot.idx, ""),
+    )
+    if scored.score is None or scored.score >= qa.threshold:
+        return True
+    logger.info(
+        "[SHOT_QA] shot %d stand-in stock clip scored %.0f < %.0f, not used: %s",
+        st.shot.idx, scored.score, qa.threshold, scored.reason,
+    )
+    emit_finding(
+        source="shot_list_renderer", kind="shot_substitute_rejected",
+        title=f"shot {st.shot.idx}: off-topic stand-in stock clip not used",
+        body=(
+            f"shot {st.shot.idx} ({st.shot.source}) failed to render and its "
+            f"stand-in stock clip scored {scored.score:.0f} against threshold "
+            f"{qa.threshold:.0f}, so the slot went to the next rung. "
+            f"reason: {scored.reason}"
+        ),
+        severity="info",
+        dedup_key=f"shot_substitute_rejected:{post_id}:{st.shot.idx}",
+        extra={
+            "shot_idx": st.shot.idx, "source": st.shot.source,
+            "score": scored.score, "threshold": qa.threshold,
+        },
+    )
+    return False
 
 
 async def _retry_failed_shot(st: _ShotState, *, render_kwargs: dict[str, Any], site_config: Any) -> None:
@@ -6533,6 +6671,7 @@ async def render_shot_list(
     await _backfill_pass(
         states, render_kwargs=render_kwargs, site_config=site_config,
         post_id=post_id, width=width, height=height, wordmark=wordmark,
+        qa=qa, pool=pool,
     )
     if getattr(shot_list, "timing", "fit") == "exact":
         await _talking_clip_pass(

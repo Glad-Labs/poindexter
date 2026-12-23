@@ -255,6 +255,51 @@ finalize held each slot over with the previous shot: three 11 s repeats.
   attempt, image-gen's OCR gate rejected all of them, and both shots shipped as
   the previous shot running on for ~20 s.
 
+### A failed still is drawn again, and its stand-in is checked (2026-12-22)
+
+When an AI still fails to render, the fallback pass (`_backfill_pass`) used to
+fetch stock footage straight away, searching Pexels with words cut from the
+illustration prompt, and ship the clip unscored (`qa_score` NULL,
+`qa_outcome='substitute'`). Every other stock clip in a render is scored
+against its shot.
+
+On 2026-12-20 and 12-21 every AI shot of four news Shorts failed because
+image-gen could not load: Stable Audio held 11 GB of the card (fixed at its
+source by stack#4765). 14 of 16 of those shots shipped as stock. The operator
+rejected three of the four Shorts for "a random shot of a human doing a
+backflip", "a random shot of traffic" and "a lock on a bridge". A director
+prompt for "a shipping crate with a glowing holographic lock" becomes a
+literal lock in a stock library.
+
+The ladder for a failed AI still is now:
+
+1. **Draw it again** (`_redraw_failed_still`). The card is freed and image-gen
+   is waited for, the same step the escalation and repair stills take, then
+   the shot renders once more (`video_failed_still_redraw_attempts`, default
+   1; 0 turns it off). A hero is redrawn as its still, without the animation.
+   The new picture is scored in place, and its audit row reads
+   `rung='retried'`.
+2. **Stock footage the vision check accepts** (`_substitute_is_on_topic`). The
+   stand-in is scored like any stock clip. Under `video_shot_qa_threshold` it
+   is not used, and a `shot_substitute_rejected` finding records the score and
+   the judge's reason. A clip that cannot be scored is kept.
+3. **The brand card.**
+
+Read the ladder's health from the audit rows, not from one render:
+
+```sql
+SELECT date_trunc('week', "timestamp")::date AS week,
+       details->>'rung' AS rung, count(*)
+  FROM audit_log
+ WHERE event_type = 'video_shot_rendered'
+ GROUP BY 1, 2 ORDER BY 1, 2;
+```
+
+`substitute` ran at 3 to 8 percent of shots from September to October 2026 and
+at 24 percent in the week of 12-21. A week where `retried` is common means
+image-gen is losing the card at the start of the still phase, and the cause is
+upstream of this ladder.
+
 ### Hero clips are judged on the frame the viewer sees longest (2026-09-25)
 
 A hero clip is ~5 s against a scene of ~11 s, and `_scenes_for_plan` continues

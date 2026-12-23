@@ -1626,6 +1626,12 @@ DEFAULTS: dict[str, str] = {
     # container lazy-loading a 6B checkpoint: /generate 503'd and 7 of 11
     # shots substituted recycled art. 0 disables.
     'video_image_gen_ready_wait_s': '90',
+    # A still that fails to render is drawn again this many times, after the
+    # card is freed, before stock footage or a brand card takes its slot.
+    # 0 turns the redraw off. On 2026-12-20 and 12-21 every AI shot of four
+    # news Shorts failed on a full card and 14 of 16 shipped as stock footage
+    # cut from an illustration prompt; three of the four were rejected for it.
+    'video_failed_still_redraw_attempts': '1',
     # Evict Ollama models before a wan hero render. The media pipeline's own
     # QA/vision calls leave the ~21GB writer resident on keep_alive, which
     # OOM'd wan (~25.3GB at 832x480) on a 32GB card. Reload costs ~20-30s.
@@ -5530,6 +5536,10 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     'findings.caption_retry_recovered.fallback': 'log_only',
     'findings.caption_retry_recovered.cooldown_minutes': '180',
     'findings.caption_retry_recovered.min_severity': 'info',
+    # A failed AI still's stand-in stock clip that the vision check scored
+    # off-topic and the render did not use (2026-12-22). A record of a save,
+    # so it is logged for the Findings board and sent nowhere.
+    'findings.shot_substitute_rejected.delivery': 'log_only',
     # Short-hook outcomes (2026-09-22). 'unrepaired' is the one worth seeing:
     # the title a Shorts viewer reads first is still weak after the gate AND
     # the corrective call, which points at the hook model or the script prompt.
@@ -7517,6 +7527,7 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'media_render_loop_window_hours': {'owner': 'probe_media_render_loop', 'value_type': 'integer'},
     'media_render_loop_min_failures': {'owner': 'probe_media_render_loop', 'value_type': 'integer'},
     'video_image_gen_ready_wait_s': {'owner': 'media_render', 'value_type': 'float'},
+    'video_failed_still_redraw_attempts': {'owner': 'shot_list_renderer', 'value_type': 'integer'},
     'video_hero_evict_ollama': {'owner': 'media_render', 'value_type': 'boolean'},
     'audio_gen_ambient_prompt_template': {'owner': 'media_scripts', 'value_type': 'string'},
     'video_hero_motion_check_enabled': {'owner': 'media_render', 'value_type': 'boolean'},
@@ -8153,6 +8164,7 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'findings.caption_retry_recovered.delivery': {'value_type': 'string'},
     'findings.caption_retry_recovered.fallback': {'value_type': 'string'},
     'findings.caption_retry_recovered.min_severity': {'value_type': 'string'},
+    'findings.shot_substitute_rejected.delivery': {'value_type': 'string'},
     'findings.short_hook_repaired.delivery': {'value_type': 'string'},
     'findings.short_hook_repaired.cooldown_minutes': {'value_type': 'integer'},
     'findings.short_hook_repaired.min_severity': {'value_type': 'string'},
