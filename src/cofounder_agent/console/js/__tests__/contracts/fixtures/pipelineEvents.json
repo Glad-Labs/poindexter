@@ -1,30 +1,887 @@
 {
-  "count": 2,
+  "count": 17,
   "events": [
     {
-      "id": 915347,
-      "timestamp": "2026-10-14T13:12:46.433327+00:00",
-      "event_type": "image_style_picked",
-      "source": "stages.source_featured_image",
-      "task_id": "00ee40a2-ff1c-4a05-af6e-67cf1039cfa6",
+      "id": 1104580,
+      "timestamp": "2026-12-23T14:23:19.373060+00:00",
+      "event_type": "template_completed",
+      "source": "content_router",
+      "task_id": "806019e9-476b-4c15-b26f-35ed50792de2",
       "severity": "info",
       "details": {
-        "style": "dark glassmorphism UI design",
-        "topic": "Top 12 NVIDIA GPUs for AI Training & Inference in 2026"
+        "ok": true,
+        "records": [
+          "stage.verify_task",
+          "content.generate_draft",
+          "content.generate_title",
+          "content.check_title_originality",
+          "content.normalize_draft",
+          "atoms.approval_gate",
+          "content.detect_contradictions",
+          "content.revise_contradictions",
+          "stage.resolve_internal_link_placeholders",
+          "content.reconcile_citations",
+          "content.llm_reconcile_citations",
+          "content.inject_affiliate_links",
+          "stage.quality_evaluation",
+          "stage.url_validation",
+          "content.plan_image_markers",
+          "content.generate_images",
+          "content.inject_images",
+          "stage.source_featured_image",
+          "stage.caption_images",
+          "qa.programmatic",
+          "qa.critic",
+          "qa.deepeval",
+          "qa.ragas",
+          "qa.vision",
+          "qa.topic_delivery",
+          "qa.citations",
+          "qa.numeric_fidelity",
+          "qa.unlinked_attribution",
+          "qa.person_mention",
+          "qa.consistency",
+          "qa.self_consistency",
+          "qa.content_originality",
+          "qa.title_coherence",
+          "qa.self_claim",
+          "qa.freshness",
+          "qa.web_factcheck",
+          "qa.aggregate",
+          "qa.rewrite",
+          "qa.programmatic",
+          "qa.critic",
+          "qa.deepeval",
+          "qa.ragas",
+          "qa.vision",
+          "qa.topic_delivery",
+          "qa.citations",
+          "qa.numeric_fidelity",
+          "qa.unlinked_attribution",
+          "qa.person_mention",
+          "qa.consistency",
+          "qa.self_consistency",
+          "qa.content_originality",
+          "qa.title_coherence",
+          "qa.self_claim",
+          "qa.freshness",
+          "qa.web_factcheck",
+          "qa.aggregate",
+          "qa.rewrite",
+          "qa.programmatic",
+          "qa.critic",
+          "qa.deepeval",
+          "qa.ragas",
+          "qa.vision",
+          "qa.topic_delivery",
+          "qa.citations",
+          "qa.numeric_fidelity",
+          "qa.unlinked_attribution",
+          "qa.person_mention",
+          "qa.consistency",
+          "qa.self_consistency",
+          "qa.content_originality",
+          "qa.title_coherence",
+          "qa.self_claim",
+          "qa.freshness",
+          "qa.web_factcheck",
+          "qa.aggregate",
+          "seo.generate_all_metadata",
+          "stage.generate_media_scripts",
+          "stage.generate_video_shot_list",
+          "stage.review_video_shot_list",
+          "stage.capture_training_data",
+          "content.compile_meta",
+          "content.persist_task",
+          "social.generate_drafts",
+          "content.record_pipeline_version",
+          "atoms.approval_gate",
+          "content.evaluate_auto_publish"
+        ],
+        "template": "canonical_blog",
+        "halted_at": null
       }
     },
     {
-      "id": 915251,
-      "timestamp": "2026-10-14T13:00:05.601242+00:00",
-      "event_type": "task_started",
-      "source": "content_router",
-      "task_id": "00ee40a2-ff1c-4a05-af6e-67cf1039cfa6",
+      "id": 1104579,
+      "timestamp": "2026-12-23T14:23:18.794388+00:00",
+      "event_type": "auto_publish_gate",
+      "source": "content.evaluate_auto_publish",
+      "task_id": "806019e9-476b-4c15-b26f-35ed50792de2",
       "severity": "info",
       "details": {
-        "topic": "Top 12 NVIDIA GPUs for AI Training & Inference in 2026",
+        "reason": "post flagged by QA — operator sign-off required, never auto-publish",
+        "dry_run": true,
+        "threshold": -1,
+        "gate_state": "block_qa_flagged",
+        "would_fire": false,
+        "quality_score": 93,
+        "required_clean_runs": 0,
+        "trailing_clean_runs": 0
+      }
+    },
+    {
+      "id": 1104544,
+      "timestamp": "2026-12-23T14:18:14.661130+00:00",
+      "event_type": "qa_pass_completed",
+      "source": "qa.aggregate",
+      "task_id": "806019e9-476b-4c15-b26f-35ed50792de2",
+      "severity": "warning",
+      "details": {
+        "rescued": true,
+        "reviews": [
+          {
+            "score": 100,
+            "advisory": false,
+            "approved": true,
+            "provider": "programmatic",
+            "reviewer": "programmatic_validator",
+            "not_applicable": false,
+            "feedback_preview": "clean — no fabrication or quality issues"
+          },
+          {
+            "score": 85,
+            "advisory": false,
+            "approved": true,
+            "provider": "ollama",
+            "reviewer": "ollama_critic",
+            "not_applicable": false,
+            "feedback_preview": "The content is clear, engaging, and well-structured, with a strong narrative flow that guides the reader through technical speculation in an accessible way. The writing avoids jargon while maintaining"
+          },
+          {
+            "score": 100,
+            "advisory": true,
+            "approved": true,
+            "provider": "deepeval",
+            "reviewer": "deepeval_brand_fabrication",
+            "not_applicable": false,
+            "feedback_preview": "[advisory] (passed, not required_to_pass) No fabrication patterns matched"
+          },
+          {
+            "score": 100,
+            "advisory": true,
+            "approved": true,
+            "provider": "deepeval",
+            "reviewer": "deepeval_g_eval",
+            "not_applicable": false,
+            "feedback_preview": "[advisory] (passed, not required_to_pass) The output directly addresses the input topic of an AI model decoding handwriting from audio, maintaining logical coherence throughout. It avoids introducing "
+          },
+          {
+            "score": 67.4,
+            "advisory": true,
+            "approved": true,
+            "provider": "deepeval",
+            "reviewer": "deepeval_faithfulness",
+            "not_applicable": false,
+            "feedback_preview": "[advisory] (failed, not required_to_pass) The score is 0.67 because the actual output incorrectly claims the article is speculative and lacks verified evidence, contradicting the retrieval context whi"
+          },
+          {
+            "score": 53.9,
+            "advisory": true,
+            "approved": true,
+            "provider": "ragas",
+            "reviewer": "ragas_eval",
+            "not_applicable": false,
+            "feedback_preview": "[advisory] (failed, not required_to_pass) answer_relevancy=0.67, context_precision=0.00, faithfulness=0.94"
+          },
+          {
+            "score": 79.33,
+            "advisory": true,
+            "approved": true,
+            "provider": "vision_gate",
+            "reviewer": "image_relevance",
+            "not_applicable": false,
+            "feedback_preview": "[advisory] (passed, not required_to_pass) Vision QA avg=82, overall=79. [85] v/images/featured/806019e9-51c292b1.webp: The image visually represents the core concept of the article—decoding handwriti;"
+          },
+          {
+            "score": 95,
+            "advisory": true,
+            "approved": true,
+            "provider": "vision_gate",
+            "reviewer": "rendered_preview",
+            "not_applicable": false,
+            "feedback_preview": "[advisory] (passed, not required_to_pass) Preview screenshot QA: 95/100"
+          },
+          {
+            "score": 35,
+            "advisory": false,
+            "approved": false,
+            "provider": "consistency_gate",
+            "reviewer": "topic_delivery",
+            "not_applicable": false,
+            "feedback_preview": "The article does not deliver on its promised topic because it explicitly states from the outset that it is a speculative analysis and offers no verified evidence of any existing model (including ChatG"
+          },
+          {
+            "score": 0,
+            "advisory": false,
+            "approved": true,
+            "provider": "http_head",
+            "reviewer": "citation_verifier",
+            "not_applicable": true,
+            "feedback_preview": "No external citations to verify, and qa_citation_min_count=0 requires none."
+          },
+          {
+            "score": 0,
+            "advisory": false,
+            "approved": true,
+            "provider": "unlinked_attribution",
+            "reviewer": "unlinked_attribution",
+            "not_applicable": true,
+            "feedback_preview": "Research corpus names no parseable sources — nothing to match the draft's attributions against."
+          },
+          {
+            "score": 95,
+            "advisory": true,
+            "approved": true,
+            "provider": "consistency_gate",
+            "reviewer": "internal_consistency",
+            "not_applicable": false,
+            "feedback_preview": "[advisory] (passed, not required_to_pass) No contradictions found"
+          },
+          {
+            "score": 98.1,
+            "advisory": true,
+            "approved": true,
+            "provider": "self_consistency_gate",
+            "reviewer": "self_consistency",
+            "not_applicable": false,
+            "feedback_preview": "[advisory] (passed, not required_to_pass) self-consistency: mean pairwise cosine=0.981 across 3 samples (threshold=0.55) PASS"
+          },
+          {
+            "score": 26.7,
+            "advisory": true,
+            "approved": true,
+            "provider": "content_originality_gate",
+            "reviewer": "content_originality",
+            "not_applicable": false,
+            "feedback_preview": "[advisory] (passed, not required_to_pass) content original — nearest published post 'when-your-speech-model-memorizes-the-answer-key-no-4ab9b89b' at worst-chunk cosine 0.73"
+          },
+          {
+            "score": 100,
+            "advisory": true,
+            "approved": true,
+            "provider": "title_coherence_gate",
+            "reviewer": "title_coherence",
+            "not_applicable": false,
+            "feedback_preview": "[advisory] (passed, not required_to_pass) [title: 65% of What? Unpacking GPT-6.3 Astra's Handwriting-From-Audio Claim] The article directly addresses the '65%' figure and provides a speculative techni"
+          },
+          {
+            "score": 0,
+            "advisory": false,
+            "approved": true,
+            "provider": "programmatic",
+            "reviewer": "self_claim",
+            "not_applicable": true,
+            "feedback_preview": "Draft discusses this system but asserts nothing falsifiable — no version, path, settings key, quality score, named capability, install spec, biography or conducted-experiment claim to resolve."
+          },
+          {
+            "score": 0,
+            "advisory": false,
+            "approved": true,
+            "provider": "freshness",
+            "reviewer": "freshness",
+            "not_applicable": true,
+            "feedback_preview": "Evergreen draft — no moment-anchoring phrasing and no news-source topic, so there is no staleness to judge."
+          },
+          {
+            "score": 0,
+            "advisory": false,
+            "approved": true,
+            "provider": "web_factcheck",
+            "reviewer": "web_factcheck",
+            "not_applicable": true,
+            "feedback_preview": "Web fact-check: no product/spec claims to verify."
+          }
+        ],
+        "approved": false,
+        "terminal": true,
+        "final_score": 91,
+        "reviewer_count": 18,
+        "schema_version": 1,
+        "gating_rail_count": 8,
+        "qa_all_rail_score": 78.51,
+        "approval_threshold": 80,
+        "advisory_rail_count": 10,
+        "qa_rewrite_attempts": 2
+      }
+    },
+    {
+      "id": 1104543,
+      "timestamp": "2026-12-23T14:18:14.658279+00:00",
+      "event_type": "qa_flagged_surfaced",
+      "source": "qa.aggregate",
+      "task_id": "806019e9-476b-4c15-b26f-35ed50792de2",
+      "severity": "warning",
+      "details": {
+        "attempts": 2,
+        "threshold": 80,
+        "vetoed_by": [
+          "topic_delivery"
+        ],
+        "final_score": 92.67
+      }
+    },
+    {
+      "id": 1104534,
+      "timestamp": "2026-12-23T14:17:15.476897+00:00",
+      "event_type": "ragas_score",
+      "source": "ragas_eval",
+      "task_id": null,
+      "severity": "info",
+      "details": {
+        "score": 0.5391,
+        "topic": "ChatGPT Astra decodes handwriting from audio recording of a person writing — model builds its own audio decoder and nails an unfamiliar writer's sentence",
+        "faithfulness": 0.9437,
+        "metric_count": 3,
+        "answer_relevancy": 0.6737,
+        "context_precision": 0
+      }
+    },
+    {
+      "id": 1104515,
+      "timestamp": "2026-12-23T14:16:00.039096+00:00",
+      "event_type": "qa_pass_completed",
+      "source": "qa.aggregate",
+      "task_id": "806019e9-476b-4c15-b26f-35ed50792de2",
+      "severity": "info",
+      "details": {
+        "rescued": true,
+        "reviews": [
+          {
+            "score": 95,
+            "advisory": false,
+            "approved": true,
+            "provider": "programmatic",
+            "reviewer": "programmatic_validator",
+            "not_applicable": false,
+            "feedback_preview": "clean (no fabrication); 1 warning(s)"
+          },
+          {
+            "score": 45,
+            "advisory": false,
+            "approved": false,
+            "provider": "ollama",
+            "reviewer": "ollama_critic",
+            "not_applicable": false,
+            "feedback_preview": "The content contains a critical error: the article references GPT-6.3 Astra as if it is an existing product, but no such model has been released by OpenAI or any other entity (as of December 2026). Th"
+          },
+          {
+            "score": 100,
+            "advisory": true,
+            "approved": true,
+            "provider": "deepeval",
+            "reviewer": "deepeval_brand_fabrication",
+            "not_applicable": false,
+            "feedback_preview": "[advisory] (passed, not required_to_pass) No fabrication patterns matched"
+          },
+          {
+            "score": 100,
+            "advisory": true,
+            "approved": true,
+            "provider": "deepeval",
+            "reviewer": "deepeval_g_eval",
+            "not_applicable": false,
+            "feedback_preview": "[advisory] (passed, not required_to_pass) The output directly addresses the input topic of ChatGPT Astra decoding handwriting from audio, staying within scope. It maintains logical consistency through"
+          },
+          {
+            "score": 78.9,
+            "advisory": true,
+            "approved": true,
+            "provider": "deepeval",
+            "reviewer": "deepeval_faithfulness",
+            "not_applicable": false,
+            "feedback_preview": "[advisory] (failed, not required_to_pass) The score is 0.79 because the actual output contains multiple contradictions: it misrepresents GPT-6.3 Astra's performance by claiming a specific result not c"
+          },
+          {
+            "score": 33,
+            "advisory": true,
+            "approved": true,
+            "provider": "ragas",
+            "reviewer": "ragas_eval",
+            "not_applicable": false,
+            "feedback_preview": "[advisory] (failed, not required_to_pass) answer_relevancy=0.00, context_precision=0.00, faithfulness=0.99"
+          },
+          {
+            "score": 83,
+            "advisory": true,
+            "approved": true,
+            "provider": "vision_gate",
+            "reviewer": "image_relevance",
+            "not_applicable": false,
+            "feedback_preview": "[advisory] (passed, not required_to_pass) Vision QA avg=85, overall=83. [85] v/images/featured/806019e9-51c292b1.webp: The image depicts a pen writing on paper with a glowing, digital heartbeat line ;"
+          },
+          {
+            "score": 95,
+            "advisory": true,
+            "approved": true,
+            "provider": "vision_gate",
+            "reviewer": "rendered_preview",
+            "not_applicable": false,
+            "feedback_preview": "[advisory] (passed, not required_to_pass) Preview screenshot QA: 95/100"
+          },
+          {
+            "score": 35,
+            "advisory": false,
+            "approved": false,
+            "provider": "consistency_gate",
+            "reviewer": "topic_delivery",
+            "not_applicable": false,
+            "feedback_preview": "The article does not deliver on its promised topic of ChatGPT Astra decoding handwriting from audio. Instead, it critiques and questions the validity of such a claim without confirming or demonstratin"
+          },
+          {
+            "score": 100,
+            "advisory": false,
+            "approved": true,
+            "provider": "http_head",
+            "reviewer": "citation_verifier",
+            "not_applicable": false,
+            "feedback_preview": "All 2 external URL(s) verified alive"
+          },
+          {
+            "score": 0,
+            "advisory": false,
+            "approved": true,
+            "provider": "unlinked_attribution",
+            "reviewer": "unlinked_attribution",
+            "not_applicable": true,
+            "feedback_preview": "Research corpus names no parseable sources — nothing to match the draft's attributions against."
+          },
+          {
+            "score": 95,
+            "advisory": true,
+            "approved": true,
+            "provider": "consistency_gate",
+            "reviewer": "internal_consistency",
+            "not_applicable": false,
+            "feedback_preview": "[advisory] (passed, not required_to_pass) No contradictions found"
+          },
+          {
+            "score": 98.7,
+            "advisory": true,
+            "approved": true,
+            "provider": "self_consistency_gate",
+            "reviewer": "self_consistency",
+            "not_applicable": false,
+            "feedback_preview": "[advisory] (passed, not required_to_pass) self-consistency: mean pairwise cosine=0.987 across 3 samples (threshold=0.55) PASS"
+          },
+          {
+            "score": 26.6,
+            "advisory": true,
+            "approved": true,
+            "provider": "content_originality_gate",
+            "reviewer": "content_originality",
+            "not_applicable": false,
+            "feedback_preview": "[advisory] (passed, not required_to_pass) content original — nearest published post 'when-your-speech-model-memorizes-the-answer-key-no-4ab9b89b' at worst-chunk cosine 0.73"
+          },
+          {
+            "score": 100,
+            "advisory": true,
+            "approved": true,
+            "provider": "title_coherence_gate",
+            "reviewer": "title_coherence",
+            "not_applicable": false,
+            "feedback_preview": "[advisory] (passed, not required_to_pass) [title: 65% of What? Unpacking GPT-6.3 Astra's Handwriting-From-Audio Claim] The article directly analyzes the '65%' figure and investigates the claim that GP"
+          },
+          {
+            "score": 0,
+            "advisory": false,
+            "approved": true,
+            "provider": "programmatic",
+            "reviewer": "self_claim",
+            "not_applicable": true,
+            "feedback_preview": "Draft discusses this system but asserts nothing falsifiable — no version, path, settings key, quality score, named capability, install spec, biography or conducted-experiment claim to resolve."
+          },
+          {
+            "score": 0,
+            "advisory": false,
+            "approved": true,
+            "provider": "freshness",
+            "reviewer": "freshness",
+            "not_applicable": true,
+            "feedback_preview": "Evergreen draft — no moment-anchoring phrasing and no news-source topic, so there is no staleness to judge."
+          },
+          {
+            "score": 0,
+            "advisory": false,
+            "approved": true,
+            "provider": "web_factcheck",
+            "reviewer": "web_factcheck",
+            "not_applicable": true,
+            "feedback_preview": "Web fact-check: no product/spec claims to verify."
+          }
+        ],
+        "approved": false,
+        "terminal": false,
+        "final_score": 76.67,
+        "rescue_attempt": 2,
+        "reviewer_count": 18,
+        "schema_version": 1,
+        "rescue_deferred": true,
+        "gating_rail_count": 8,
+        "qa_all_rail_score": 74.13,
+        "approval_threshold": 80,
+        "advisory_rail_count": 10,
+        "qa_rewrite_attempts": 1
+      }
+    },
+    {
+      "id": 1104514,
+      "timestamp": "2026-12-23T14:16:00.039027+00:00",
+      "event_type": "qa_rescue_scheduled",
+      "source": "qa.aggregate",
+      "task_id": "806019e9-476b-4c15-b26f-35ed50792de2",
+      "severity": "info",
+      "details": {
+        "attempt": 2,
+        "threshold": 80,
+        "vetoed_by": [
+          "ollama_critic",
+          "topic_delivery"
+        ],
+        "final_score": 76.67,
+        "max_attempts": 2
+      }
+    },
+    {
+      "id": 1104500,
+      "timestamp": "2026-12-23T14:13:53.597361+00:00",
+      "event_type": "ragas_score",
+      "source": "ragas_eval",
+      "task_id": null,
+      "severity": "info",
+      "details": {
+        "score": 0.3295,
+        "topic": "ChatGPT Astra decodes handwriting from audio recording of a person writing — model builds its own audio decoder and nails an unfamiliar writer's sentence",
+        "faithfulness": 0.9886,
+        "metric_count": 3,
+        "answer_relevancy": 0,
+        "context_precision": 0
+      }
+    },
+    {
+      "id": 1104492,
+      "timestamp": "2026-12-23T14:12:17.169229+00:00",
+      "event_type": "qa_pass_completed",
+      "source": "qa.aggregate",
+      "task_id": "806019e9-476b-4c15-b26f-35ed50792de2",
+      "severity": "info",
+      "details": {
+        "rescued": false,
+        "reviews": [
+          {
+            "score": 95,
+            "advisory": false,
+            "approved": true,
+            "provider": "programmatic",
+            "reviewer": "programmatic_validator",
+            "not_applicable": false,
+            "feedback_preview": "clean (no fabrication); 1 warning(s)"
+          },
+          {
+            "score": 85,
+            "advisory": false,
+            "approved": true,
+            "provider": "ollama",
+            "reviewer": "ollama_critic",
+            "not_applicable": false,
+            "feedback_preview": "The content is factually accurate based on the provided SOURCES, which include a claim about GPT-6.3 Astra decoding handwriting from audio with a 65% success rate and references to public demonstratio"
+          },
+          {
+            "score": 100,
+            "advisory": true,
+            "approved": true,
+            "provider": "deepeval",
+            "reviewer": "deepeval_brand_fabrication",
+            "not_applicable": false,
+            "feedback_preview": "[advisory] (passed, not required_to_pass) No fabrication patterns matched"
+          },
+          {
+            "score": 100,
+            "advisory": true,
+            "approved": true,
+            "provider": "deepeval",
+            "reviewer": "deepeval_g_eval",
+            "not_applicable": false,
+            "feedback_preview": "[advisory] (passed, not required_to_pass) The output directly addresses the input topic of ChatGPT Astra decoding handwriting from audio, maintaining logical consistency throughout. It avoids introduc"
+          },
+          {
+            "score": 84.8,
+            "advisory": true,
+            "approved": true,
+            "provider": "deepeval",
+            "reviewer": "deepeval_faithfulness",
+            "not_applicable": false,
+            "feedback_preview": "[advisory] (passed, not required_to_pass) The score is 0.85 because there are no significant contradictions; the only noted point clarifies that the retrieval context supports rather than contradicts "
+          },
+          {
+            "score": 57.1,
+            "advisory": true,
+            "approved": true,
+            "provider": "ragas",
+            "reviewer": "ragas_eval",
+            "not_applicable": false,
+            "feedback_preview": "[advisory] (failed, not required_to_pass) answer_relevancy=0.73, context_precision=0.00, faithfulness=0.99"
+          },
+          {
+            "score": 83,
+            "advisory": true,
+            "approved": true,
+            "provider": "vision_gate",
+            "reviewer": "image_relevance",
+            "not_applicable": false,
+            "feedback_preview": "[advisory] (passed, not required_to_pass) Vision QA avg=82, overall=83. [85] v/images/featured/806019e9-51c292b1.webp: The image depicts a pen writing on paper with a glowing, digital heartbeat line ;"
+          },
+          {
+            "score": 95,
+            "advisory": true,
+            "approved": true,
+            "provider": "vision_gate",
+            "reviewer": "rendered_preview",
+            "not_applicable": false,
+            "feedback_preview": "[advisory] (passed, not required_to_pass) Preview screenshot QA: 95/100"
+          },
+          {
+            "score": 35,
+            "advisory": false,
+            "approved": false,
+            "provider": "consistency_gate",
+            "reviewer": "topic_delivery",
+            "not_applicable": false,
+            "feedback_preview": "The article does not deliver on its promised topic of demonstrating or confirming that ChatGPT Astra can decode handwriting from audio. Instead, it functions as a skeptical teardown and methodological"
+          },
+          {
+            "score": 100,
+            "advisory": false,
+            "approved": true,
+            "provider": "http_head",
+            "reviewer": "citation_verifier",
+            "not_applicable": false,
+            "feedback_preview": "All 2 external URL(s) verified alive"
+          },
+          {
+            "score": 0,
+            "advisory": false,
+            "approved": true,
+            "provider": "unlinked_attribution",
+            "reviewer": "unlinked_attribution",
+            "not_applicable": true,
+            "feedback_preview": "Research corpus names no parseable sources — nothing to match the draft's attributions against."
+          },
+          {
+            "score": 95,
+            "advisory": true,
+            "approved": true,
+            "provider": "consistency_gate",
+            "reviewer": "internal_consistency",
+            "not_applicable": false,
+            "feedback_preview": "[advisory] (passed, not required_to_pass) No contradictions found"
+          },
+          {
+            "score": 98,
+            "advisory": true,
+            "approved": true,
+            "provider": "self_consistency_gate",
+            "reviewer": "self_consistency",
+            "not_applicable": false,
+            "feedback_preview": "[advisory] (passed, not required_to_pass) self-consistency: mean pairwise cosine=0.980 across 3 samples (threshold=0.55) PASS"
+          },
+          {
+            "score": 26.7,
+            "advisory": true,
+            "approved": true,
+            "provider": "content_originality_gate",
+            "reviewer": "content_originality",
+            "not_applicable": false,
+            "feedback_preview": "[advisory] (passed, not required_to_pass) content original — nearest published post 'when-your-speech-model-memorizes-the-answer-key-no-4ab9b89b' at worst-chunk cosine 0.73"
+          },
+          {
+            "score": 100,
+            "advisory": true,
+            "approved": true,
+            "provider": "title_coherence_gate",
+            "reviewer": "title_coherence",
+            "not_applicable": false,
+            "feedback_preview": "[advisory] (passed, not required_to_pass) [title: 65% of What? Unpacking GPT-6.3 Astra's Handwriting-From-Audio Claim] The article directly analyzes the specific claim regarding GPT-6.3 Astra's abilit"
+          },
+          {
+            "score": 0,
+            "advisory": false,
+            "approved": true,
+            "provider": "programmatic",
+            "reviewer": "self_claim",
+            "not_applicable": true,
+            "feedback_preview": "Draft discusses this system but asserts nothing falsifiable — no version, path, settings key, quality score, named capability, install spec, biography or conducted-experiment claim to resolve."
+          },
+          {
+            "score": 0,
+            "advisory": false,
+            "approved": true,
+            "provider": "freshness",
+            "reviewer": "freshness",
+            "not_applicable": true,
+            "feedback_preview": "Evergreen draft — no moment-anchoring phrasing and no news-source topic, so there is no staleness to judge."
+          },
+          {
+            "score": 0,
+            "advisory": false,
+            "approved": true,
+            "provider": "web_factcheck",
+            "reviewer": "web_factcheck",
+            "not_applicable": true,
+            "feedback_preview": "Web fact-check: no product/spec claims to verify."
+          }
+        ],
+        "approved": false,
+        "terminal": false,
+        "final_score": 92.67,
+        "rescue_attempt": 1,
+        "reviewer_count": 18,
+        "schema_version": 1,
+        "rescue_deferred": true,
+        "gating_rail_count": 8,
+        "qa_all_rail_score": 82.73,
+        "approval_threshold": 80,
+        "advisory_rail_count": 10,
+        "qa_rewrite_attempts": 0
+      }
+    },
+    {
+      "id": 1104491,
+      "timestamp": "2026-12-23T14:12:17.169155+00:00",
+      "event_type": "qa_rescue_scheduled",
+      "source": "qa.aggregate",
+      "task_id": "806019e9-476b-4c15-b26f-35ed50792de2",
+      "severity": "info",
+      "details": {
+        "attempt": 1,
+        "threshold": 80,
+        "vetoed_by": [
+          "topic_delivery"
+        ],
+        "final_score": 92.67,
+        "max_attempts": 2
+      }
+    },
+    {
+      "id": 1104474,
+      "timestamp": "2026-12-23T14:11:03.458210+00:00",
+      "event_type": "ragas_score",
+      "source": "ragas_eval",
+      "task_id": null,
+      "severity": "info",
+      "details": {
+        "score": 0.5708,
+        "topic": "ChatGPT Astra decodes handwriting from audio recording of a person writing — model builds its own audio decoder and nails an unfamiliar writer's sentence",
+        "faithfulness": 0.9867,
+        "metric_count": 3,
+        "answer_relevancy": 0.7259,
+        "context_precision": 0
+      }
+    },
+    {
+      "id": 1104458,
+      "timestamp": "2026-12-23T14:07:44.998277+00:00",
+      "event_type": "image_ocr_gate_result",
+      "source": "image_gen_server",
+      "task_id": "806019e9-476b-4c15-b26f-35ed50792de2",
+      "severity": "info",
+      "details": {
+        "model": "z_image_turbo",
+        "passed": true,
+        "status": "pass",
+        "attempts": 1,
+        "rejected": false,
+        "threshold": 6,
+        "text_chars": 0,
+        "attempt_scores": [
+          0
+        ]
+      }
+    },
+    {
+      "id": 1104450,
+      "timestamp": "2026-12-23T14:06:45.869457+00:00",
+      "event_type": "image_style_picked",
+      "source": "stages.source_featured_image",
+      "task_id": "806019e9-476b-4c15-b26f-35ed50792de2",
+      "severity": "info",
+      "details": {
+        "style": "dark terminal aesthetic",
+        "topic": "ChatGPT Astra decodes handwriting from audio recording of a person writing — model builds its own audio decoder and nails an unfamiliar writer's sentence"
+      }
+    },
+    {
+      "id": 1104449,
+      "timestamp": "2026-12-23T14:06:44.826003+00:00",
+      "event_type": "image_ocr_gate_result",
+      "source": "image_gen_server",
+      "task_id": "806019e9-476b-4c15-b26f-35ed50792de2",
+      "severity": "info",
+      "details": {
+        "model": "z_image_turbo",
+        "passed": true,
+        "status": "pass",
+        "attempts": 1,
+        "rejected": false,
+        "threshold": 6,
+        "text_chars": 0,
+        "attempt_scores": [
+          0
+        ]
+      }
+    },
+    {
+      "id": 1104448,
+      "timestamp": "2026-12-23T14:06:40.302936+00:00",
+      "event_type": "image_ocr_gate_result",
+      "source": "image_gen_server",
+      "task_id": "806019e9-476b-4c15-b26f-35ed50792de2",
+      "severity": "info",
+      "details": {
+        "model": "z_image_turbo",
+        "passed": true,
+        "status": "pass",
+        "attempts": 1,
+        "rejected": false,
+        "threshold": 6,
+        "text_chars": 0,
+        "attempt_scores": [
+          0
+        ]
+      }
+    },
+    {
+      "id": 1104447,
+      "timestamp": "2026-12-23T14:06:35.328761+00:00",
+      "event_type": "image_ocr_gate_result",
+      "source": "image_gen_server",
+      "task_id": "806019e9-476b-4c15-b26f-35ed50792de2",
+      "severity": "info",
+      "details": {
+        "model": "z_image_turbo",
+        "passed": true,
+        "status": "pass",
+        "attempts": 1,
+        "rejected": false,
+        "threshold": 6,
+        "text_chars": 0,
+        "attempt_scores": [
+          0
+        ]
+      }
+    },
+    {
+      "id": 1104388,
+      "timestamp": "2026-12-23T14:00:04.725346+00:00",
+      "event_type": "task_started",
+      "source": "content_router",
+      "task_id": "806019e9-476b-4c15-b26f-35ed50792de2",
+      "severity": "info",
+      "details": {
+        "topic": "ChatGPT Astra decodes handwriting from audio recording of a person writing — model builds its own au",
         "template_slug": "canonical_blog"
       }
     }
   ],
-  "server_time": "2026-10-14T13:14:31.252347+00:00"
+  "server_time": "2026-12-23T15:26:22.050802+00:00"
 }
