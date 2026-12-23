@@ -2,6 +2,42 @@
 
 ## Unreleased
 
+## [0.166.0](https://github.com/Glad-Labs/glad-labs-stack/compare/v0.165.0...v0.166.0) (2026-12-23)
+
+
+### Features
+
+* **news-shorts:** a fixed show format with cards drawn by code and cuts on the voice ([#4793](https://github.com/Glad-Labs/glad-labs-stack/issues/4793)) ([1cf6206](https://github.com/Glad-Labs/glad-labs-stack/commit/1cf6206498ae605663fdaafa74e0e40ea4e7f600))
+
+
+### Bug Fixes
+
+* **affiliate:** a crawler following link after link is no longer counted as a reader ([#4803](https://github.com/Glad-Labs/glad-labs-stack/issues/4803)) ([5741485](https://github.com/Glad-Labs/glad-labs-stack/commit/574148511041b48a2e6ea16593eacc19329f6f35))
+* **alerts:** the daily cost alert counts paid API calls, not electricity ([#4797](https://github.com/Glad-Labs/glad-labs-stack/issues/4797)) ([c0d65ed](https://github.com/Glad-Labs/glad-labs-stack/commit/c0d65ed5f94264c10729346588e4be0ea2112787))
+* **api:** the worker reports its real version instead of 0.0.0 ([#4781](https://github.com/Glad-Labs/glad-labs-stack/issues/4781)) ([484b844](https://github.com/Glad-Labs/glad-labs-stack/commit/484b844f4c649001a8d47fe2e80708f37bede811))
+* **brain:** the embeddings check counts published posts that have an embedding ([#4784](https://github.com/Glad-Labs/glad-labs-stack/issues/4784)) ([91cf5ea](https://github.com/Glad-Labs/glad-labs-stack/commit/91cf5eacbc222ed8d9f4f6ff1edd8459aba02512))
+* **brain:** the failing-pipeline check reads real run outcomes instead of hardcoded zeros ([#4780](https://github.com/Glad-Labs/glad-labs-stack/issues/4780)) ([e444ea1](https://github.com/Glad-Labs/glad-labs-stack/commit/e444ea1824b78f6a343627408e6a057cf46acab0))
+* **brain:** the image-search check makes a real Pexels search instead of always passing ([#4779](https://github.com/Glad-Labs/glad-labs-stack/issues/4779)) ([395883e](https://github.com/Glad-Labs/glad-labs-stack/commit/395883e81ba452127ab748d5baab5bf479ba40ca))
+* **brain:** the site check looks at the install's own site, not the author's ([#4804](https://github.com/Glad-Labs/glad-labs-stack/issues/4804)) ([494af16](https://github.com/Glad-Labs/glad-labs-stack/commit/494af1633c5eb49d4a34069e4852060473804122))
+* **brain:** the traffic-anomaly check counts human views, not crawler rows ([#4785](https://github.com/Glad-Labs/glad-labs-stack/issues/4785)) ([fc7f84c](https://github.com/Glad-Labs/glad-labs-stack/commit/fc7f84c22db85bbe395b2aace65e6a66350d0015))
+* **cli:** news-short --draft loads the cloud API keys before it calls a model ([#4788](https://github.com/Glad-Labs/glad-labs-stack/issues/4788)) ([d39e157](https://github.com/Glad-Labs/glad-labs-stack/commit/d39e157e3536b20443df0a366b0482a62ed374ff))
+* **deps:** bump domutils to 4.1.2 and postcss-selector-parser to 7.2.1 ([#4805](https://github.com/Glad-Labs/glad-labs-stack/issues/4805)) ([6809a3a](https://github.com/Glad-Labs/glad-labs-stack/commit/6809a3a8629ae86419f807cde5b2a5234db360e8))
+* **devto:** a refused API key stops the job instead of retiring posts ([#4794](https://github.com/Glad-Labs/glad-labs-stack/issues/4794)) ([7d04b5b](https://github.com/Glad-Labs/glad-labs-stack/commit/7d04b5bbf42306a52fac33096dc39f7a9183bd08))
+* **docs:** ten published pages were 404 on the docs site because they did not parse ([#4807](https://github.com/Glad-Labs/glad-labs-stack/issues/4807)) ([883ffc2](https://github.com/Glad-Labs/glad-labs-stack/commit/883ffc2a2b22df99a6a21a55cfcc5aae75761c9b))
+* **doctor:** a retired probe's last verdict reads stale, and --fix can run again ([#4782](https://github.com/Glad-Labs/glad-labs-stack/issues/4782)) ([7b5dc6a](https://github.com/Glad-Labs/glad-labs-stack/commit/7b5dc6a1e4feb1d4b66927d434c9c817cd29adcc))
+* **jobs:** the publish-threshold tuner leaves a switched-off gate off ([#4795](https://github.com/Glad-Labs/glad-labs-stack/issues/4795)) ([1e404c0](https://github.com/Glad-Labs/glad-labs-stack/commit/1e404c0ac5952553e060684f2fe11e81aff055d0))
+* **podcast:** a re-render of a delivered episode waits for review before it replaces it ([#4786](https://github.com/Glad-Labs/glad-labs-stack/issues/4786)) ([38bf4ce](https://github.com/Glad-Labs/glad-labs-stack/commit/38bf4ce79d7791f0d827e07ff0b3dbcc8b0bac53))
+* **podcast:** the feed stops listing a file size of zero for 21 episodes ([#4790](https://github.com/Glad-Labs/glad-labs-stack/issues/4790)) ([e3d4bc3](https://github.com/Glad-Labs/glad-labs-stack/commit/e3d4bc3f89d57cae31e887bbd972455c94172a21))
+* **retention:** a failed summary no longer deletes the rows it was for ([#4796](https://github.com/Glad-Labs/glad-labs-stack/issues/4796)) ([989f5d0](https://github.com/Glad-Labs/glad-labs-stack/commit/989f5d0e0458f1396736ecbefe260615ee1b9d3b))
+* **seo:** a refresh never leaves a post with a description cut off mid-sentence ([#4776](https://github.com/Glad-Labs/glad-labs-stack/issues/4776)) ([da0ba2f](https://github.com/Glad-Labs/glad-labs-stack/commit/da0ba2f30eeef181db09626aa3da4937b3b7bcd2))
+* **seo:** a refresh never leaves a post with a search title cut off mid-phrase ([#4777](https://github.com/Glad-Labs/glad-labs-stack/issues/4777)) ([dd3364f](https://github.com/Glad-Labs/glad-labs-stack/commit/dd3364f0f7b71221cd75477510a617a9c373466c))
+* **site:** four places the public site said something that is not so ([#4809](https://github.com/Glad-Labs/glad-labs-stack/issues/4809)) ([0529c14](https://github.com/Glad-Labs/glad-labs-stack/commit/0529c14dc79a6a7b9f4ad63bf88721435a776663))
+* **site:** say what the site collects, and what "local AI" means here ([#4806](https://github.com/Glad-Labs/glad-labs-stack/issues/4806)) ([5fea83a](https://github.com/Glad-Labs/glad-labs-stack/commit/5fea83a23c92d9c89eb4e52352302a56d736edce))
+* **site:** stop paging on errors thrown by scripts the reader's browser injects ([#4783](https://github.com/Glad-Labs/glad-labs-stack/issues/4783)) ([4a2d9fc](https://github.com/Glad-Labs/glad-labs-stack/commit/4a2d9fc7f154d19564456424e84baa88456794f5))
+* **storefront:** the paid model does more than the writer ([#4810](https://github.com/Glad-Labs/glad-labs-stack/issues/4810)) ([4cc5605](https://github.com/Glad-Labs/glad-labs-stack/commit/4cc5605fd55f5c444c99035b70a341f1aac97925))
+* **tasks:** record when a pipeline run started and finished ([#4787](https://github.com/Glad-Labs/glad-labs-stack/issues/4787)) ([d594664](https://github.com/Glad-Labs/glad-labs-stack/commit/d594664e2f6fddb46d775e6fb7254e66c42337d1))
+* **video:** a failed AI still is drawn again, and its stand-in stock clip is checked ([#4789](https://github.com/Glad-Labs/glad-labs-stack/issues/4789)) ([5a570e5](https://github.com/Glad-Labs/glad-labs-stack/commit/5a570e5f45901012a4886b0e7ca52ab41a75b65e))
+
 ## [0.165.0](https://github.com/Glad-Labs/glad-labs-stack/compare/v0.164.2...v0.165.0) (2026-12-22)
 
 
