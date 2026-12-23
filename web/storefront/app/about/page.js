@@ -82,8 +82,9 @@ export default function AboutPage() {
             <p className="sf-fact__body">
               Every step can run on hardware you own: Ollama, local image
               generation, local speech. Hosted models are opt-in behind a spend
-              cap — our own instance rents one, the writer, for about $10 a
-              month, and runs every other call locally.
+              cap — our own instance rents one, for the writing steps and a
+              taste check, at about $10 a month, and runs everything else
+              locally.
             </p>
           </div>
 

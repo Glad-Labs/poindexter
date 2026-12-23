@@ -54,8 +54,10 @@ the table above the week it ships.
    Don't sell one until it exists.
 5. **"Local by default", never "no paid APIs" about the live system.** The
    engine runs fully local by default, but the seller's own instance rents one
-   hosted model (the writer, about $10 a month) and runs every other call
-   locally. The seed's writer pin is that hosted model, which is one more
+   hosted model (for the writing steps and a taste check, about $10 a month:
+   $8.35 in September 2026, about $11 in October) and runs everything else
+   locally. Not "only the writer": in October the taste checks were about
+   $1.65 of it. The seed's writer pin is that hosted model, which is one more
    reason model pins are held for review.
 6. **No income claims.** The live site does not yet earn meaningful money;
    chapter 13 of the book says so. Nothing may imply that buying Pro produces
