@@ -147,3 +147,9 @@ With no flags it shows the story the job would pick. `--draft` also reads the
 page and writes the checked script, with nothing queued. `--queue` makes the
 task. `--url … --title …` names a story yourself. The command works while
 `news_shorts_enabled` is off.
+
+The script has its own model pin, `news_shorts_script_model`; empty, it uses
+`video_director_model`. A cloud pin works in the pipeline and in this command:
+both load the cloud API keys from `app_settings` before the first call. Until
+2026-12-22 the command did not, so `--draft` failed auth under a cloud pin. The
+shot list stays on `video_director_model` either way.

@@ -1351,6 +1351,13 @@ def youtube_news_short(queue: bool, draft_script: bool, url: str | None, story_t
         from poindexter.services.settings_read_telemetry import flush_read_telemetry
 
         sc, _container = await build_and_wire_subprocess_with_container(pool)
+        # The hook pick and the script may be pinned to a cloud model
+        # (news_shorts_script_model). The pipeline's flow run loads the cloud
+        # keys from app_settings before it dispatches; this command is its own
+        # process, so it loads them too, or --draft fails auth on every call.
+        from poindexter.services.llm_providers.litellm_provider import configure_cloud_api_keys
+
+        await configure_cloud_api_keys(sc)
         try:
             if url is not None:
                 story = news_shorts.NewsStory(pool_id="", source="manual", title=story_title or "", url=url)

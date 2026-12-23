@@ -1559,3 +1559,48 @@ def test_playlists_shelves_dry_run(runner, monkeypatch):
     assert res.exit_code == 0, res.output
     assert calls == [False]
     assert "would add" in res.output and "Re-run with --apply" in res.output
+
+
+def test_news_short_draft_loads_cloud_keys_before_it_calls_a_model(runner, monkeypatch):
+    """A cloud-pinned news_shorts_script_model needs its key in this process:
+    only the pipeline's flow run loaded it, so --draft failed auth (2026-12-22)."""
+    import poindexter.cli._dataplane as dp
+    import poindexter.services.di_wiring as di
+    import poindexter.services.llm_providers.litellm_provider as lp
+    import poindexter.services.settings_read_telemetry as telemetry
+    from poindexter.services import news_shorts
+
+    order: list[str] = []
+    story = news_shorts.NewsStory(pool_id="p1", source="rss", title="A story", url="https://example.com/a")
+
+    async def _wire(_pool):
+        from poindexter.services.site_config import SiteConfig
+
+        return SiteConfig(), None
+
+    async def _keys(_sc):
+        order.append("keys")
+        return []
+
+    async def _pick(_pool, _sc):
+        order.append("pick")
+        return news_shorts.PickResult(story=story, considered=1, in_scope=1)
+
+    async def _draft(_pool, _sc, _story):
+        order.append("draft")
+        return news_shorts.DraftResult(story=story, script="One two three.", source_chars=900)
+
+    async def _flush(_pool, _sc):
+        return None
+
+    monkeypatch.setattr(di, "build_and_wire_subprocess_with_container", _wire)
+    monkeypatch.setattr(lp, "configure_cloud_api_keys", _keys)
+    monkeypatch.setattr(news_shorts, "pick_story", _pick)
+    monkeypatch.setattr(news_shorts, "draft", _draft)
+    monkeypatch.setattr(telemetry, "flush_read_telemetry", _flush)
+    monkeypatch.setattr(dp, "run_service", lambda factory: __import__("asyncio").run(factory(object())))
+
+    res = runner.invoke(_integrations_mod.integrations_group, ["youtube", "news-short", "--draft"])
+    assert res.exit_code == 0, res.output
+    assert order == ["keys", "pick", "draft"]
+    assert "One two three." in res.output
