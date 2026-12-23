@@ -1604,3 +1604,52 @@ def test_news_short_draft_loads_cloud_keys_before_it_calls_a_model(runner, monke
     assert res.exit_code == 0, res.output
     assert order == ["keys", "pick", "draft"]
     assert "One two three." in res.output
+
+
+def test_news_short_format_flag_reaches_the_story_and_the_plan_is_printed(runner, monkeypatch):
+    import poindexter.cli._dataplane as dp
+    import poindexter.services.di_wiring as di
+    import poindexter.services.llm_providers.litellm_provider as lp
+    import poindexter.services.settings_read_telemetry as telemetry
+    from poindexter.services import news_shorts
+
+    story = news_shorts.NewsStory(pool_id="p1", source="rss", title="A story", url="https://example.com/a")
+    drafted_formats: list[str] = []
+
+    async def _wire(_pool):
+        from poindexter.services.site_config import SiteConfig
+
+        return SiteConfig(), None
+
+    async def _none(*_a, **_kw):
+        return []
+
+    async def _pick(_pool, _sc):
+        return news_shorts.PickResult(story=story, considered=1, in_scope=1)
+
+    async def _draft(_pool, _sc, picked):
+        drafted_formats.append(picked.format)
+        return news_shorts.DraftResult(
+            story=picked, script="Six lines.", source_chars=900,
+            shot_list={"shots": [
+                {"idx": 0, "source": "card", "card": {"kind": "number"}, "duration_s": 5.2,
+                 "line": "Intel landed $22 billion.", "overlays": []},
+                {"idx": 1, "source": "presenter", "duration_s": 3.3, "line": "The buyers are three clouds.",
+                 "overlays": [{"kind": "tag", "main": "want 2M+ chips"}]},
+            ]},
+        )
+
+    monkeypatch.setattr(di, "build_and_wire_subprocess_with_container", _wire)
+    monkeypatch.setattr(lp, "configure_cloud_api_keys", _none)
+    monkeypatch.setattr(news_shorts, "pick_story", _pick)
+    monkeypatch.setattr(news_shorts, "draft", _draft)
+    monkeypatch.setattr(telemetry, "flush_read_telemetry", _none)
+    monkeypatch.setattr(dp, "run_service", lambda factory: __import__("asyncio").run(factory(object())))
+
+    res = runner.invoke(
+        _integrations_mod.integrations_group, ["youtube", "news-short", "--draft", "--format", "Number"],
+    )
+    assert res.exit_code == 0, res.output
+    assert drafted_formats == ["number"]
+    assert "1. card number (5.2s)" in res.output and "Intel landed $22 billion." in res.output
+    assert "2. presenter (3.3s)  [want 2M+ chips]" in res.output

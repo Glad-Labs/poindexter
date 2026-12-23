@@ -27,6 +27,7 @@ niche resolution, voice inheritance and the portrait render.
 | `voice_ref_audio_url`                              | Chatterbox clone reference (optional)                                                                                           |
 | `voice_exaggeration`                               | Chatterbox emotion strength for this persona (0-2); empty keeps the shared `plugin.tts_provider.chatterbox.exaggeration`        |
 | `portrait_url`, `portrait_prompt`, `portrait_seed` | The canonical reference still (R2) and how to regenerate it                                                                     |
+| `portrait_url_vertical`                            | The same person framed for a 9:16 frame; empty uses `portrait_url` for every frame shape                                        |
 | `style_policy`                                     | `photoreal` or `stylized`; must agree with the niche media policy                                                               |
 | `enabled`                                          | A disabled persona resolves to none, never to a different one                                                                   |
 | `render_prompt_suffix`                             | Per-persona shaping for the S2V prompt (framing, mood)                                                                          |
@@ -67,6 +68,7 @@ poindexter personas create host --display-name "Host" --voice-id bm_george --sty
 poindexter personas set presenter voice_id bf_emma
 poindexter personas portrait presenter --seed 21         # render + upload, stores portrait_url
 poindexter personas set-portrait presenter ./face.png    # upload an existing still
+poindexter personas set-portrait presenter ./tall.png --vertical   # the portrait for 9:16 frames
 poindexter settings set niche.glad-labs.media.persona presenter
 ```
 
@@ -84,6 +86,15 @@ review prompts), which `media_subject_policy.resolve_media_policy` fills:
 allowed by the niche's media policy, otherwise "NEVER emit presenter". A
 photoreal persona needs `human_subjects=allow` + `style_policy=any`; a
 stylized one needs people allowed at all.
+
+**The portrait sets the framing.** The clip starts from the portrait cropped
+to the frame's shape, about its centre. The presenter's portrait is a wide
+head-and-shoulders picture, and the middle of it in a 9:16 frame is a face
+that fills the screen. `portrait_url_vertical` is the same person drawn for a
+tall frame (head and shoulders to mid-chest, hands out of frame), and a Short
+uses it when it is set (`Persona.portrait_for`). It was made from the wide
+portrait with the image-edit model (`reference_frames.render_reference_frame`,
+one reference), which kept the face, then cropped. Cast shots are unchanged.
 
 Render (`shot_list_renderer._render_presenter_clip`): fetch the portrait →
 cut `[narration_offset_s, +duration_s]` of the narration to mono 16 kHz →

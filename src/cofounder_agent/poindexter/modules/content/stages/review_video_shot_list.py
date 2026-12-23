@@ -227,6 +227,16 @@ class ReviewVideoShotListStage:
         # A Short-only run (a news Short, services/news_shorts.py) has no long
         # list, only the 9:16 one, and that one is still reviewed.
         short = context.get("short_shot_list")
+        from poindexter.services.news_short_format import is_format_list
+
+        if not current and is_format_list(short):
+            # Built by code from a checked form; a reviewer model rewriting it
+            # would trade the cards for its own picks.
+            return StageResult(
+                ok=True,
+                detail="the show format's shot list is not reviewed",
+                metrics={"skipped": True, "format": True},
+            )
         if not current and not short:
             return StageResult(
                 ok=True,

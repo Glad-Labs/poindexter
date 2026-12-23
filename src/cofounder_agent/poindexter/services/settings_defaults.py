@@ -1632,6 +1632,46 @@ DEFAULTS: dict[str, str] = {
     # news Shorts failed on a full card and 14 of 16 shipped as stock footage
     # cut from an illustration prompt; three of the four were rejected for it.
     'video_failed_still_redraw_attempts': '1',
+    # Show-format graphics (services/short_graphics.py): the cards and labels
+    # a format Short's numbers and names are set in. Colours are six-digit hex
+    # (the stylesheet appends alpha); faces must be installed in the image that
+    # renders. Text stays above short_graphics_safe_bottom_pct of the frame's
+    # height: burned-in captions and the Shorts player own the band below it.
+    'short_graphics_ground_color': '#07111f',
+    'short_graphics_ground_color_2': '#0e2036',
+    'short_graphics_accent_color': '#3fe0f0',
+    'short_graphics_number_color': '#ffb547',
+    'short_graphics_text_color': '#f4f8fc',
+    'short_graphics_dim_color': '#8fa6bf',
+    'short_graphics_display_font': 'JetBrains Mono',
+    'short_graphics_body_font': 'Liberation Sans',
+    'short_graphics_safe_bottom_pct': '74',
+    # Seconds an overlay takes to fade in, and how long before its shot ends
+    # it leaves, so a label never flashes across a cut.
+    'short_graphics_overlay_fade_seconds': '0.25',
+    # A card of type stays up this long into the next line, for a reader slower
+    # than the voice. The time comes out of the shot after it, which keeps at
+    # least the second value. 0 cuts exactly on the line.
+    'short_graphics_card_linger_seconds': '1.0',
+    'short_graphics_card_linger_min_next_seconds': '2.5',
+    'short_graphics_overlay_lead_out_seconds': '0.15',
+    # The news Short show format (services/news_short_format.py). '' = a
+    # director model plans each Short's shots, as before. 'number' = every news
+    # Short is made in "The number" format: a form the script model fills in,
+    # checked against the story's page, and a shot list of cards built by code.
+    # One story can opt in on its own with `news-short --queue --format number`.
+    'news_shorts_format': '',
+    # A presenter clip is one take of about 4.8 s, so the two lines the
+    # presenter says are capped in words. The other four are capped too: a card
+    # held for longer than its line is a still frame.
+    'news_shorts_format_presenter_max_words': '9',
+    'news_shorts_format_line_max_words': '16',
+    'news_shorts_format_max_tokens': '3000',
+    'news_shorts_format_timeout_seconds': '180',
+    # Show the story page's own lead picture, with its credit, in "the thing"
+    # slot. Off, or when the page has none this wide, an illustration is drawn.
+    'news_shorts_format_story_image_enabled': 'true',
+    'news_shorts_format_story_image_min_width': '600',
     # Evict Ollama models before a wan hero render. The media pipeline's own
     # QA/vision calls leave the ~21GB writer resident on keep_alive, which
     # OOM'd wan (~25.3GB at 832x480) on a 32GB card. Reload costs ~20-30s.
@@ -3381,6 +3421,9 @@ DEFAULTS: dict[str, str] = {
     # Empty = the shared plugin.tts_provider.chatterbox.exaggeration.
     'persona.presenter.voice_exaggeration': '',
     'persona.presenter.portrait_url': '',
+    # The same person framed for a 9:16 frame (`personas set-portrait --vertical`).
+    # Empty = the one portrait for every frame shape.
+    'persona.presenter.portrait_url_vertical': '',
     'persona.presenter.portrait_prompt': '',
     'persona.presenter.portrait_seed': '',
     'persona.presenter.style_policy': 'photoreal',
@@ -5554,6 +5597,13 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     # off-topic and the render did not use (2026-12-22). A record of a save,
     # so it is logged for the Findings board and sent nowhere.
     'findings.shot_substitute_rejected.delivery': 'log_only',
+    # A news Short asked for in the show format was made the old way instead:
+    # the story did not fit, or the form failed its checks twice. Worth
+    # seeing, since the Short in the review queue will not look like the rest.
+    'findings.news_short_format_unfilled.delivery': 'discord',
+    'findings.news_short_format_unfilled.fallback': 'log_only',
+    'findings.news_short_format_unfilled.cooldown_minutes': '180',
+    'findings.news_short_format_unfilled.min_severity': 'info',
     # Short-hook outcomes (2026-09-22). 'unrepaired' is the one worth seeing:
     # the title a Shorts viewer reads first is still weak after the gate AND
     # the corrective call, which points at the hook model or the script prompt.
@@ -7541,6 +7591,26 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'media_render_loop_min_failures': {'owner': 'probe_media_render_loop', 'value_type': 'integer'},
     'video_image_gen_ready_wait_s': {'owner': 'media_render', 'value_type': 'float'},
     'video_failed_still_redraw_attempts': {'owner': 'shot_list_renderer', 'value_type': 'integer'},
+    'short_graphics_ground_color': {'owner': 'short_graphics', 'value_type': 'string'},
+    'short_graphics_ground_color_2': {'owner': 'short_graphics', 'value_type': 'string'},
+    'short_graphics_accent_color': {'owner': 'short_graphics', 'value_type': 'string'},
+    'short_graphics_number_color': {'owner': 'short_graphics', 'value_type': 'string'},
+    'short_graphics_text_color': {'owner': 'short_graphics', 'value_type': 'string'},
+    'short_graphics_dim_color': {'owner': 'short_graphics', 'value_type': 'string'},
+    'short_graphics_display_font': {'owner': 'short_graphics', 'value_type': 'string'},
+    'short_graphics_body_font': {'owner': 'short_graphics', 'value_type': 'string'},
+    'short_graphics_safe_bottom_pct': {'owner': 'short_graphics', 'value_type': 'float'},
+    'short_graphics_overlay_fade_seconds': {'owner': 'short_graphics', 'value_type': 'float'},
+    'short_graphics_card_linger_seconds': {'owner': 'short_graphics', 'value_type': 'float'},
+    'short_graphics_card_linger_min_next_seconds': {'owner': 'short_graphics', 'value_type': 'float'},
+    'short_graphics_overlay_lead_out_seconds': {'owner': 'short_graphics', 'value_type': 'float'},
+    'news_shorts_format': {'owner': 'news_shorts', 'value_type': 'string'},
+    'news_shorts_format_presenter_max_words': {'owner': 'news_shorts', 'value_type': 'integer'},
+    'news_shorts_format_line_max_words': {'owner': 'news_shorts', 'value_type': 'integer'},
+    'news_shorts_format_max_tokens': {'owner': 'news_shorts', 'value_type': 'integer'},
+    'news_shorts_format_timeout_seconds': {'owner': 'news_shorts', 'value_type': 'integer'},
+    'news_shorts_format_story_image_enabled': {'owner': 'news_shorts', 'value_type': 'boolean'},
+    'news_shorts_format_story_image_min_width': {'owner': 'news_shorts', 'value_type': 'integer'},
     'video_hero_evict_ollama': {'owner': 'media_render', 'value_type': 'boolean'},
     'audio_gen_ambient_prompt_template': {'owner': 'media_scripts', 'value_type': 'string'},
     'video_hero_motion_check_enabled': {'owner': 'media_render', 'value_type': 'boolean'},
@@ -8178,6 +8248,10 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'findings.caption_retry_recovered.fallback': {'value_type': 'string'},
     'findings.caption_retry_recovered.min_severity': {'value_type': 'string'},
     'findings.shot_substitute_rejected.delivery': {'value_type': 'string'},
+    'findings.news_short_format_unfilled.delivery': {'value_type': 'string'},
+    'findings.news_short_format_unfilled.fallback': {'value_type': 'string'},
+    'findings.news_short_format_unfilled.cooldown_minutes': {'value_type': 'integer'},
+    'findings.news_short_format_unfilled.min_severity': {'value_type': 'string'},
     'findings.short_hook_repaired.delivery': {'value_type': 'string'},
     'findings.short_hook_repaired.cooldown_minutes': {'value_type': 'integer'},
     'findings.short_hook_repaired.min_severity': {'value_type': 'string'},
@@ -8249,6 +8323,7 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'persona.presenter.voice_ref_audio_url': {'owner': 'media_policy', 'value_type': 'string'},
     'persona.presenter.voice_exaggeration': {'owner': 'media_policy', 'value_type': 'string'},
     'persona.presenter.portrait_url': {'owner': 'media_policy', 'value_type': 'string'},
+    'persona.presenter.portrait_url_vertical': {'owner': 'media_policy', 'value_type': 'string'},
     'persona.presenter.portrait_prompt': {'owner': 'media_policy', 'value_type': 'string'},
     'persona.presenter.portrait_seed': {'owner': 'media_policy', 'value_type': 'string'},
     'persona.presenter.style_policy': {'owner': 'media_policy', 'value_type': 'string'},

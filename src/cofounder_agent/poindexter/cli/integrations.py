@@ -1326,7 +1326,14 @@ def youtube_short_package(
 )
 @click.option("--url", default=None, help="Use this story instead of picking one from the pool.")
 @click.option("--title", "story_title", default=None, help="The story's headline (with --url).")
-def youtube_news_short(queue: bool, draft_script: bool, url: str | None, story_title: str | None) -> None:
+@click.option(
+    "--format", "show_format", default="",
+    help="Make this Short in a show format ('number'): cards built by code from a checked form. "
+         "Default: the news_shorts_format setting.",
+)
+def youtube_news_short(
+    queue: bool, draft_script: bool, url: str | None, story_title: str | None, show_format: str,
+) -> None:
     """Pick, draft or queue a news Short: a Short from one news story, no blog post.
 
     \b
@@ -1364,6 +1371,8 @@ def youtube_news_short(queue: bool, draft_script: bool, url: str | None, story_t
                 picked = news_shorts.PickResult(story=story, considered=1, in_scope=1)
             else:
                 picked = await news_shorts.pick_story(pool, sc)
+            if picked.story is not None and show_format.strip():
+                picked.story.format = show_format.strip().lower()
             drafted = (
                 await news_shorts.draft(pool, sc, picked.story)
                 if draft_script and picked.story is not None else None
@@ -1407,6 +1416,18 @@ def youtube_news_short(queue: bool, draft_script: bool, url: str | None, story_t
                     + (f", {drafted.note}" if drafted.note else "") + ")"
                 )
                 click.echo(drafted.script)
+                if drafted.format_note:
+                    click.secho(f"\nNot in the show format: {drafted.format_note}", fg="yellow")
+                for shot in (drafted.shot_list or {}).get("shots", []):
+                    card = (shot.get("card") or {}).get("kind") or ""
+                    layers = ", ".join(
+                        str(o.get("main") or o.get("text") or "") for o in shot.get("overlays") or []
+                    )
+                    click.echo(
+                        f"  {shot['idx'] + 1}. {shot['source']}{' ' + card if card else ''}"
+                        f" ({shot['duration_s']:.1f}s){'  [' + layers + ']' if layers else ''}"
+                    )
+                    click.echo(f"     {shot.get('line') or ''}")
             else:
                 click.secho(f"\nNo usable script: {drafted.note}", fg="red")
     if task_id:

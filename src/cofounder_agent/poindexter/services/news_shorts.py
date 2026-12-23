@@ -172,6 +172,9 @@ class NewsStory:
     # picker. Empty on tasks queued before 2026-10-27.
     picked_by: str = ""
     pick_reason: str = ""
+    # The show format this story's Short is made in (services/news_short_format.py),
+    # or "" to follow the ``news_shorts_format`` setting.
+    format: str = ""
 
     def as_metadata(self) -> dict[str, Any]:
         return asdict(self)
@@ -198,6 +201,7 @@ class NewsStory:
             title=title, url=url, summary=str(raw.get("summary") or ""), score=score,
             picked_by=str(raw.get("picked_by") or ""),
             pick_reason=str(raw.get("pick_reason") or ""),
+            format=str(raw.get("format") or ""),
         )
 
 
@@ -619,6 +623,10 @@ class DraftResult:
     source_chars: int = 0
     related_post: dict[str, str] | None = None
     error: str = ""
+    # Set when the story is drafted in a show format: the shot list code built
+    # from the filled-in form, and why not when it fell back to a plain script.
+    shot_list: dict[str, Any] = field(default_factory=dict)
+    format_note: str = ""
 
 
 async def draft(pool: Any, site_config: Any, story: NewsStory) -> DraftResult:
@@ -633,6 +641,18 @@ async def draft(pool: Any, site_config: Any, story: NewsStory) -> DraftResult:
         return out
     out.source_chars = len(found["source_text"])
     out.related_post = found["related_post"]
+    from poindexter.services import news_short_format
+
+    if news_short_format.template_for(site_config, story.format):
+        made = await news_short_format.make(
+            pool=pool, site_config=site_config, title=story.title, url=story.url,
+            source_text=found["source_text"], summary=story.summary, subject=found["subject"],
+            niche_slug=niche_slug(site_config),
+        )
+        if made.script:
+            out.script, out.note, out.shot_list = made.script, made.note, made.shot_list
+            return out
+        out.format_note = made.note
     out.script, out.note = await write_script(
         pool=pool, site_config=site_config, story=story,
         source_text=found["source_text"], subject=found["subject"],

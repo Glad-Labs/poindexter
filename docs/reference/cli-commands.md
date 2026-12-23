@@ -190,7 +190,7 @@ Operator-side setup for external integrations (YouTube, LinkedIn, etc.). Each su
 | --- | --- | --- |
 | `poindexter integrations youtube captions` | Add caption tracks to videos already on YouTube. | `--post` `--limit` `--apply` |
 | `poindexter integrations youtube chapters` | Write and store chapters for long videos already on YouTube. | `--post` `--limit` `--regenerate` |
-| `poindexter integrations youtube news-short` | Pick, draft or queue a news Short: a Short from one news story, no blog post. | `--queue` `--draft` `--url` `--title` |
+| `poindexter integrations youtube news-short` | Pick, draft or queue a news Short: a Short from one news story, no blog post. | `--queue` `--draft` `--url` `--title` `--format` |
 | `poindexter integrations youtube performance` | How each video is doing: views, watch time, retention, reach, sources. | `--days` `--limit` |
 | `poindexter integrations youtube playlists` | Put videos already on YouTube into their topic playlists. | `--post` `--limit` `--apply` `--shelves` |
 | `poindexter integrations youtube scopes` | Show which scopes the stored YouTube token actually holds. |  |
@@ -272,7 +272,7 @@ Presenter personas — a face bound to a voice (persona.&lt;slug&gt;.* settings)
 | `poindexter personas list` | List every persona that has at least one key. | `--json` |
 | `poindexter personas portrait <SLUG>` | Render a reference portrait through the image service, upload it, and | `--seed` `--prompt` `--out-dir` |
 | `poindexter personas set <SLUG> <FIELD> <VALUE>` | Set one field (validated): voice_id, style_policy, enabled, ... |  |
-| `poindexter personas set-portrait <SLUG> <FILE>` | Upload an existing still as the persona's portrait. |  |
+| `poindexter personas set-portrait <SLUG> <FILE>` | Upload an existing still as the persona's portrait. | `--vertical` |
 | `poindexter personas show <SLUG>` | Show one persona as JSON. |  |
 
 ## `pipeline`

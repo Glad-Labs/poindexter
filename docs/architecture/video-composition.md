@@ -300,6 +300,73 @@ at 24 percent in the week of 12-21. A week where `retried` is common means
 image-gen is losing the card at the start of the still phase, and the cause is
 upstream of this ladder.
 
+### Cards, overlays and cuts on the voice (2026-12-22)
+
+A news Short's best material is its numbers, and an image model cannot set
+type. Three renderer capabilities let a shot list put checked text on screen.
+None of them changes a list that does not use them.
+
+**A `card` shot is drawn by code.** `Shot.card` is a spec, `{kind, ...}`, and
+`services/short_graphics.py` lays it out as HTML and captures it with the
+chromium the worker already ships, the way thumbnails and charts are made.
+
+| Card kind | Shows                                                                |
+| --------- | -------------------------------------------------------------------- |
+| `number`  | One figure, its label, a kicker and the source line                  |
+| `compare` | Two or three quantities as bars on one scale                         |
+| `catch`   | Up to two bars and three short facts                                 |
+| `photo`   | A real picture, contained over a blurred copy of itself, with credit |
+
+`clean_spec` is the one place a spec is checked. A field over its length limit
+is refused, not cut: a clipped figure is a different claim. A card that cannot
+be drawn fails its shot and the fallback ladder fills the slot. A `photo` card
+whose picture cannot be had is drawn from the shot's `prompt` as an
+illustrated still. Cards are not sent to the vision judge (audit rows read
+`qa_outcome='code_drawn'`): it reads set type as garbled text in an AI image.
+Cards of type hold still. A photo card keeps a slow push, straight into its
+centre: a card is a laid-out page, and the usual drift toward a corner slid its
+header out of the frame on the first full render.
+
+**An overlay sits on the timeline, not in a shot.** `Shot.overlays` holds
+transparent graphics (`tag`: a name line and headline, for the presenter;
+`label`: one spec). They are drawn at the frame's size and passed to the
+compositor as `CompositionRequest.overlays`, which lays them over the joined
+picture in one ffmpeg pass before captions are burned. An overlay that names a
+word (`on`) appears as that word is spoken; otherwise a tag or a `name` label
+opens with its shot and the other labels are spaced across it. Text stays above
+`short_graphics_safe_bottom_pct` of the frame, clear of the caption band.
+
+**A list that carries its lines is cut on the voice.** A director plans on an
+estimated timeline and the assembly stretches the plan to the narration in
+proportion, which can land a card a second off its sentence. When every shot
+has a `line`, `_align_shots_to_lines` finds each line's first words in the
+caption track (a timed transcript of the finished narration) and re-times the
+shots to those starts before anything else is timed against the plan,
+presenter windows included. The shots then tile the window the fit targets, so
+the fit moves nothing. A line the transcript heard differently takes its share
+of the words; a result with a shot under 1.2 s is discarded and the plan kept.
+
+A presenter shot is one clip of a fixed length (`presenter_window_budget_s`,
+about 4.7 s). The renderer's usual rule gives a longer line's overflow to the
+shot after, which suits b-roll. In a list cut on its lines the shot after is a
+card made for the next sentence, so `format_shots.cap_windows` has the shot
+_before_ hold instead: the presenter comes in late, on the words then being
+spoken, and every card still lands on its own line. On the first full render
+a 5.2 s line put the next card up 0.6 s early, over the end of her sentence.
+
+**A card of type stays up into the next line.** A line is over the moment the
+voice finishes it, and a slow reader loses the card mid-sentence. So the cut
+after a locked-off card comes `short_graphics_card_linger_seconds` (1.0) late
+and the next line starts under it (`format_shots.linger_windows`). The time
+comes out of the shot after, which keeps at least
+`short_graphics_card_linger_min_next_seconds` (2.5). A card never lingers into
+another card of type, since that one would only be moved along, not shown for
+longer. The linger is applied before the presenter cap, so a presenter who
+follows a card usually fits one clip without the cap moving anything.
+
+Look and timing are `short_graphics_*` settings. The faces must be installed in
+the image that renders: the worker ships JetBrains Mono and Liberation only.
+
 ### Hero clips are judged on the frame the viewer sees longest (2026-09-25)
 
 A hero clip is ~5 s against a scene of ~11 s, and `_scenes_for_plan` continues

@@ -865,6 +865,17 @@ class GenerateVideoShotListStage:
         # plugin's own app_settings config). Every other graph leaves the flag
         # unset and runs exactly as before.
         short_only = bool(context.get("short_only"))
+        from poindexter.services.news_short_format import is_format_list
+
+        if short_only and is_format_list(context.get("short_shot_list")):
+            # A show-format Short arrives with its shot list already built by
+            # code from a checked form (news_short.write_script). A director
+            # model has nothing to plan, and would replace the cards.
+            return StageResult(
+                ok=True,
+                detail="short-only: the show format's shot list is already built",
+                metrics={"skipped": True, "format": True},
+            )
         if not content_text or not title:
             return StageResult(
                 ok=True,

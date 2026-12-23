@@ -3483,8 +3483,13 @@ async def _render_one_shot(
     heartbeat_cb: Any = None,
     presenter_window: tuple[float, float] | None = None,
     reference_ctx: ReferenceContext | None = None,
+    canvas: tuple[int, int] | None = None,
 ) -> ShotRenderResult:
     """Produce a clip file for one shot.
+
+    ``canvas`` is the output frame, ``(width, height)``. Only a ``card`` shot
+    reads it: its graphic is drawn at the frame's own size so the type is not
+    resampled. ``None`` is derived from ``orientation``.
 
     ``narration_path`` / ``niche_slug`` / ``presenter_window`` feed the
     ``presenter`` branch only: a talking-head shot cuts its own window from
@@ -3651,6 +3656,17 @@ async def _render_one_shot(
             clip_path=clip_path, duration_s=duration,
         )
 
+    if source == "card":
+        card = await _render_card_shot(
+            shot, work_dir=work_dir, site_config=site_config,
+            http_client_factory=http_client_factory, orientation=orientation, canvas=canvas,
+        )
+        if card is not None:
+            return card
+        # A photo card whose picture could not be had, with a prompt to draw
+        # instead: the same slot as an illustrated still.
+        source = "image_kenburns"
+
     if source in ("image_gen", "image_kenburns", "keyframes"):
         image_gen_prompt = shot.prompt if shot.prompt else (shot.query or "")
         if not image_gen_prompt:
@@ -3745,6 +3761,215 @@ async def _render_one_shot(
         success=False,
         error=f"unknown source {source!r}",
     )
+
+
+def _canvas_for(orientation: str, canvas: tuple[int, int] | None) -> tuple[int, int]:
+    if canvas and canvas[0] > 0 and canvas[1] > 0:
+        return int(canvas[0]), int(canvas[1])
+    return (1080, 1920) if orientation == "portrait" else (1920, 1080)
+
+
+async def _render_card_shot(
+    shot: Shot,
+    *,
+    work_dir: Path,
+    site_config: Any,
+    http_client_factory: Any,
+    orientation: str,
+    canvas: tuple[int, int] | None,
+) -> ShotRenderResult | None:
+    """Draw a ``card`` shot's graphic (``services/short_graphics.py``).
+
+    A failed result sends the slot down the fallback ladder like any other
+    source. ``None`` is returned in one case only: a ``photo`` card whose
+    picture could not be had while the shot carries a ``prompt``, so the
+    caller draws that prompt as a still instead.
+    """
+    from poindexter.services import short_graphics as sg
+
+    def _failed(error: str) -> ShotRenderResult:
+        return ShotRenderResult(idx=shot.idx, source="card", success=False, error=error)
+
+    try:
+        spec = sg.clean_spec(shot.card)
+    except sg.GraphicSpecError as exc:
+        return _failed(f"card spec refused: {exc}")
+    if spec["kind"] == "photo":
+        source_image = spec["image_path"] or spec["image_url"]
+        ext = os.path.splitext(source_image.split("?", 1)[0])[1].lower()
+        local = await _fetch_presenter_portrait(
+            source_image,
+            work_dir / f"shot_{shot.idx:02d}_photo{ext if ext in ('.jpg', '.jpeg', '.png', '.webp') else '.jpg'}",
+            http_client_factory,
+        )
+        if not local:
+            if shot.prompt:
+                logger.info(
+                    "[SHOT_LIST] shot %d: photo card's picture could not be had; drawing its prompt",
+                    shot.idx,
+                )
+                return None
+            return _failed("photo card's picture could not be had")
+        spec = {**spec, "image_path": local}
+    width, height = _canvas_for(orientation, canvas)
+    out = str(work_dir / f"shot_{shot.idx:02d}_card.png")
+    drawn = await sg.render_graphics(
+        [sg.GraphicJob(spec, out)], width=width, height=height, style=sg.style_from_settings(site_config),
+    )
+    if not drawn[0]:
+        return _failed(f"{spec['kind']} card was not drawn")
+    return ShotRenderResult(
+        idx=shot.idx, source="card", success=True, clip_path=out, duration_s=shot.duration_s,
+    )
+
+
+def _is_locked_off(shot: Any) -> bool:
+    """A card of type and bars holds still: a drift across a number reads as a
+    mistake. A photo card keeps a slow push, into its centre (see
+    ``_scenes_for_plan``): a drift toward a corner slid the card's header off
+    the top of the frame."""
+    if getattr(shot, "source", "") != "card":
+        return False
+    return str((getattr(shot, "card", None) or {}).get("kind") or "") != "photo"
+
+
+async def _align_shots_to_lines(
+    shots: list[Shot],
+    *,
+    audio_path: str | None,
+    caption_path: str | None,
+    site_config: Any,
+    endcard_cta_text: str,
+    narration_fit_hold_s: float | None,
+) -> list[Shot]:
+    """Cut a format shot list on the voice (``format_shots.align_to_lines``).
+
+    Applies only when every shot carries its ``line`` and the narration has a
+    caption track. The shots come back with the offsets and durations at which
+    each line is really spoken, tiling the same window the assembly fits to,
+    so that fit then has nothing to move. Anything missing keeps the plan.
+    """
+    from poindexter.services.video_renderers import format_shots
+
+    if not shots or not audio_path or any(not (s.line or "").strip() for s in shots):
+        return shots
+    cues = _read_caption_cues(caption_path)
+    narration_dur = await _probe_duration_s(audio_path)
+    if not cues or not narration_dur:
+        return shots
+    content_end, _hold, _plan = _endcard_fit_target(
+        narration_dur, site_config=site_config, caption_path=caption_path,
+        endcard_cta_text=endcard_cta_text, narration_fit_hold_s=narration_fit_hold_s,
+    )
+    windows = format_shots.align_to_lines([s.line or "" for s in shots], cues, content_end)
+    if windows is None:
+        logger.info("[SHOT_LIST] format lines could not be placed on the narration; keeping planned durations")
+        return shots
+    def _seconds(key: str) -> float:
+        try:
+            raw = DEFAULTS[key] if site_config is None else site_config.get(key, DEFAULTS[key])
+            return max(0.0, float(raw))
+        except (TypeError, ValueError):
+            return float(DEFAULTS[key])
+
+    lingered = format_shots.linger_windows(
+        windows, [_is_locked_off(s) for s in shots],
+        _seconds("short_graphics_card_linger_seconds"),
+        _seconds("short_graphics_card_linger_min_next_seconds"),
+    )
+    if lingered != windows:
+        logger.info(
+            "[SHOT_LIST] cards hold into the next line: %s",
+            ", ".join(
+                f"shot {s.idx} +{new[1] - old[1]:.1f}s"
+                for s, old, new in zip(shots, windows, lingered, strict=True) if new[1] > old[1]
+            ),
+        )
+        windows = lingered
+    budget = _presenter_window_budget_s(site_config)
+    if budget:
+        fitted = format_shots.cap_windows(
+            windows, [s.source == _PRESENTER_SOURCE for s in shots], budget,
+        )
+        late = [
+            f"shot {s.idx} by {new[0] - old[0]:.2f}s"
+            for s, old, new in zip(shots, windows, fitted, strict=True) if new[0] > old[0]
+        ]
+        if late:
+            logger.info(
+                "[SHOT_LIST] presenter line longer than one clip (%.2fs): %s comes in late, "
+                "the shot before holds", budget, ", ".join(late),
+            )
+        windows = fitted
+    logger.info(
+        "[SHOT_LIST] %d shots cut on their lines: %s", len(shots),
+        ", ".join(f"{start:.1f}+{dur:.1f}" for start, dur in windows),
+    )
+    return [
+        s.model_copy(update={"narration_offset_s": start, "duration_s": dur})
+        for s, (start, dur) in zip(shots, windows, strict=True)
+    ]
+
+
+async def _timed_overlays(
+    shots: list[Shot],
+    scene_plan: list[tuple[int, float]],
+    rendered: list[ShotRenderResult],
+    *,
+    caption_path: str | None,
+    work_dir: Path,
+    site_config: Any,
+    width: int,
+    height: int,
+) -> list[Any]:
+    """The cut's overlays as ``CompositionOverlay`` rows, drawn and timed.
+
+    Each shot's ``overlays`` are placed in its window of the fitted plan
+    (``format_shots.schedule_overlays``) and drawn at the frame's size. One
+    that cannot be drawn is left out; the cut is never held up for a label.
+    """
+    from poindexter.plugins.media_compositor import CompositionOverlay
+    from poindexter.services import short_graphics as sg
+    from poindexter.services.video_renderers import format_shots
+
+    by_idx = {s.idx: s for s in shots}
+    windows = format_shots.shot_windows(scene_plan, [r.idx for r in rendered])
+    planned = []
+    for idx, (start, duration) in windows.items():
+        specs = []
+        for raw in getattr(by_idx.get(idx), "overlays", None) or []:
+            try:
+                specs.append(sg.clean_spec(raw))
+            except sg.GraphicSpecError as exc:
+                logger.warning("[SHOT_LIST] shot %d: overlay left out: %s", idx, exc)
+        if specs:
+            planned.append((specs, start, duration))
+    if not planned:
+        return []
+
+    def _num(key: str) -> float:
+        try:
+            raw = DEFAULTS[key] if site_config is None else site_config.get(key, DEFAULTS[key])
+            return max(0.0, float(raw))
+        except (TypeError, ValueError):
+            return float(DEFAULTS[key])
+
+    timed = format_shots.schedule_overlays(
+        planned, _read_caption_cues(caption_path),
+        lead_out_s=_num("short_graphics_overlay_lead_out_seconds"),
+    )
+    jobs = [sg.GraphicJob(t.spec, str(work_dir / f"overlay_{i:02d}.png")) for i, t in enumerate(timed)]
+    drawn = await sg.render_graphics(
+        jobs, width=width, height=height, style=sg.style_from_settings(site_config),
+    )
+    fade = _num("short_graphics_overlay_fade_seconds")
+    out = [
+        CompositionOverlay(path=job.output_path, start_s=t.start_s, end_s=t.end_s, fade_s=fade)
+        for job, t, ok in zip(jobs, timed, drawn, strict=True) if ok
+    ]
+    if len(out) < len(timed):
+        logger.warning("[SHOT_LIST] %d of %d overlay(s) were not drawn", len(timed) - len(out), len(timed))
+    return out
 
 
 def _is_cast_shot(shot: Shot) -> bool:
@@ -4412,7 +4637,9 @@ async def _render_presenter_clip(
             return _fail("no enabled persona with a portrait is allowed for this niche")
     if not narration_path or not os.path.exists(narration_path):
         return _fail("narration track missing — a presenter shot lip-syncs to the rendered narration")
-    portrait_url = _portrait_url(persona, reference_ctx) if _is_cast_shot(shot) else persona.portrait_url
+    portrait_url = (
+        _portrait_url(persona, reference_ctx) if _is_cast_shot(shot) else persona.portrait_for(orientation)
+    )
     portrait = await _fetch_presenter_portrait(
         portrait_url, work_dir / f"presenter_{persona.slug}.png", http_client_factory,
     )
@@ -5099,6 +5326,10 @@ async def _scenes_for_plan(
             str(getattr(shot_list.shots[idx], "prompt", "") or "")
             if 0 <= idx < len(shot_list.shots) else ""
         )
+        if result.source == "card":
+            # A card is a laid-out page, not a picture with a subject: the
+            # only move that keeps its layout is straight in.
+            variant = KEN_BURNS_CENTER
         # A presenter clip covers its speech in whole S2V chunks capped by
         # video_comfyui_s2v_max_chunks, so it can run a little short of the
         # fitted scene; a face that jumps back to its first frame mid-sentence
@@ -5132,6 +5363,9 @@ async def _scenes_for_plan(
         scenes.append(CompositionScene(
             clip_path=clip, narration_path=None, duration_s=dur,
             ken_burns_variant=variant,
+            ken_burns=False if result.source == "card" and _is_locked_off(
+                shot_list.shots[idx] if 0 <= idx < len(shot_list.shots) else None
+            ) else None,
             # Never loop. For a clip longer than its slot ``-t`` trims it, so
             # the hold only ever covers a remainder.
             hold_last_frame=hold or bool(clip and not _is_still_image(clip)),
@@ -5285,6 +5519,11 @@ async def _score_pass(
         return
     for st in states:
         if st.is_reused or st.rung == "kept" or not st.result.success or not st.result.clip_path:
+            continue
+        if st.result.source == "card":
+            # Drawn by code from checked text: there is no picture for a vision
+            # judge to find off-topic, and it reads a card's type as "garbled
+            # text in an AI image".
             continue
         st.qa = await _with_final_cast(
             await score_shot_frame(
@@ -6111,6 +6350,9 @@ async def _finalize_pass(
                 qa_outcome = "skipped_reused"
         elif not qa.enabled or not result.success or not result.clip_path:
             pass  # accept the render verbatim — no QA verdict to apply
+        elif result.source == "card":
+            # Skipped by design in the score pass, not "could not score".
+            qa_outcome = "code_drawn"
         elif st.qa is None or st.qa.score is None:
             # Could not score (no model / infra down / unparseable) → accept,
             # don't penalise — but stamp the outcome + collect for the
@@ -6514,6 +6756,7 @@ async def render_shot_list(
         niche_slug=niche_slug,
         heartbeat_cb=heartbeat_cb,
         reference_ctx=reference_ctx,
+        canvas=(width, height),
     )
 
     # Two-pass to stop the image-gen↔vision-model GPU thrash: render every shot
@@ -6575,6 +6818,15 @@ async def render_shot_list(
     from poindexter.services.character_prompt import apply_character_sheets
 
     capped_shots = apply_character_sheets(capped_shots, site_config)
+    if narration_fit:
+        # A show-format list carries its narration line by line: cut on the
+        # voice before anything is timed against the plan (presenter windows
+        # included).
+        capped_shots = await _align_shots_to_lines(
+            capped_shots, audio_path=audio_path, caption_path=caption_path,
+            site_config=site_config, endcard_cta_text=endcard_cta_text,
+            narration_fit_hold_s=narration_fit_hold_s,
+        )
 
     presenter_window_fn = None
     if narration_fit and audio_path and any(
@@ -6834,9 +7086,15 @@ async def render_shot_list(
         # fallback failure.
         scenes.append(endcard_scene)
 
+    overlays = await _timed_overlays(
+        [st.shot for st in states], scene_plan, rendered,
+        caption_path=caption_path, work_dir=work_dir, site_config=site_config,
+        width=width, height=height,
+    )
     request = CompositionRequest(
         **_score_mix(shot_list, site_config),
         scenes=scenes,
+        overlays=overlays,
         # Full-length narration laid over the WHOLE concat at full volume
         # (#media-render-fixes). The compositor overlays this before mixing
         # the ambient bed UNDER it, so the voiceover spans every scene
