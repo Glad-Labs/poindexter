@@ -100,7 +100,7 @@ subreddit)`** (poindexter#833). Finalize re-runs (preview_gate regen loops,
   prefers the **last sentence boundary** that fits and only falls back to a
   word-boundary cut when no whole sentence fits — an overrunning draft loses
   its final sentence whole instead of shipping a mid-clause fragment
-  ("…larger memories automatically create <URL>", the 2026-08-26
+  ("…larger memories automatically create `<URL>`", the 2026-08-26
   truncated-drafts report). Wrapping straight quotes the model adds are
   stripped before counting. The prompts also hand the model the prose budget
   explicitly (`{url_chars}` / `{prose_budget}`): slugged URLs run ~90 chars —

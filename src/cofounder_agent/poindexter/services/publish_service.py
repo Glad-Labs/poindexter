@@ -1427,31 +1427,13 @@ def _queue_embed(
 # ``publish_post_from_task`` is retained as a deprecated no-op for backcompat.
 
 
-def _queue_devto_crosspost(
-    db_service, background_tasks, post_id: str, site_config: SiteConfig
-) -> None:
-    """Phase 9b — queue Dev.to cross-posting (best-effort)."""
-    try:
-        from poindexter.services.devto_service import DevToCrossPostService
-
-        # Thread the lifespan-bound site_config so the DevTo crosspost can read
-        # site_url for the canonical URL; without it the service falls back to a
-        # fresh empty SiteConfig and crashes on .require("site_url") — observed
-        # during the 2026-05-17 auto-publish stress test.
-        devto_svc = DevToCrossPostService(
-            db_service.pool,
-            site_config=site_config,
-        )
-        if background_tasks:
-            background_tasks.add_task(devto_svc.cross_post_by_post_id, post_id)
-        else:
-            _spawn_background(
-                devto_svc.cross_post_by_post_id(post_id),
-                name=f"devto_crosspost({post_id})",
-            )
-        logger.info("[DEVTO] Queued cross-post for post %s", post_id)
-    except Exception as e:
-        logger.warning("[DEVTO] Cross-posting setup failed (non-fatal): %s", e)
+# NOTE: ``_queue_devto_crosspost`` and the two inline Dev.to calls in the
+# re-trigger and publish-now paths were removed 2026-12-23. They called
+# ``cross_post_by_post_id`` on every post, with none of the content-type or
+# quality checks ``CrosspostToDevtoJob`` applies, so a post the gate would have
+# held was syndicated the moment it was published by hand (20 of the 60 posts
+# sent from 2026-07-15 to 2026-09-28 scored under the floor). The job is now
+# the only thing that cross-posts; it picks a new post up within four hours.
 
 
 async def _revalidate_isr(slug: str, site_config: SiteConfig) -> bool:
@@ -1844,9 +1826,10 @@ async def publish_post_from_task(
     # ---------------------------------------------------------------
 
     # ---------------------------------------------------------------
-    # 9b. Queue Dev.to cross-posting (fire-and-forget) — phase 9b
+    # 9b. Dev.to — owned by CrosspostToDevtoJob (content-type + quality
+    #     gate), not fired on publish. See the note where
+    #     ``_queue_devto_crosspost`` used to be.
     # ---------------------------------------------------------------
-    _queue_devto_crosspost(db_service, background_tasks, post_id, _sc)
 
     # ---------------------------------------------------------------
     # 9c. Backfill post_id on social_post_drafts (best-effort)
@@ -1962,7 +1945,7 @@ async def fire_post_distribution_hooks(
     *,
     site_config: SiteConfig,
 ) -> dict[str, Any]:
-    """Re-fire the distribution hooks (social/devto/podcast/video/short/RSS)
+    """Re-fire the distribution hooks (social/podcast/video/short/RSS)
     for a post whose approval gates have just cleared.
 
     Reads the post + the writer task it came from, then fans out the
@@ -2085,17 +2068,8 @@ async def fire_post_distribution_hooks(
     #    (Postiz drafts → per-post approval). The legacy on-publish distribute
     #    path was removed 2026-06-29; nothing to re-fire here on gate-clear.
 
-    # 2. Dev.to
-    try:
-        from poindexter.services.devto_service import DevToCrossPostService
-        devto_svc = DevToCrossPostService(pool, site_config=_sc)
-        _spawn_background(
-            devto_svc.cross_post_by_post_id(post_id),
-            name=f"devto_crosspost({post_id})",
-        )
-        fired["hooks"].append("devto")
-    except Exception as e:
-        logger.warning("[DEVTO] Failed in re-trigger (non-fatal): %s", e)
+    # 2. Dev.to — owned by CrosspostToDevtoJob, which applies the
+    #    content-type and quality gate; nothing to re-fire here.
 
     # 3. Search engine pings
     try:
@@ -2134,7 +2108,7 @@ async def fire_post_distribution_hooks(
     # rendered by the media.* atoms, and distributed by
     # services/jobs/media_distribute.py — with services/jobs/media_reconciliation.py
     # as the DB/R2 drift watchdog that backfills anything that slipped through.
-    # This re-trigger path now only re-fires distribution (social/devto/static/RSS).
+    # This re-trigger path now only re-fires distribution (social/static/RSS).
 
     logger.info(
         "[publish_service] Re-fired %d distribution hook(s) for post %s: %s",
@@ -2247,16 +2221,8 @@ async def publish_now(
     # (Postiz drafts → per-post approval); not triggered on publish_now.
     # Legacy on-publish distribute path removed 2026-06-29.
 
-    try:
-        from poindexter.services.devto_service import DevToCrossPostService
-        devto_svc = DevToCrossPostService(pool, site_config=_sc)
-        _spawn_background(
-            devto_svc.cross_post_by_post_id(post_id),
-            name=f"devto_crosspost({post_id})",
-        )
-        fired["hooks"].append("devto")
-    except Exception as e:
-        logger.warning("[DEVTO] publish_now devto failed (non-fatal): %s", e)
+    # Dev.to — owned by CrosspostToDevtoJob (content-type + quality gate);
+    # not fired on publish_now.
 
     try:
         site_url = _sc.require("site_url")

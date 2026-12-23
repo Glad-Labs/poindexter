@@ -138,19 +138,22 @@ def test_named_status_sets_are_valid():
         )
 
 
-def test_completed_at_twins_agree():
-    """services/pipeline_db.py's completed_at CASE and the content_tasks
-    view trigger (owned by the constraint migration) must stamp the same
-    statuses — drift here means completed_at depends on which write path
-    a status change took."""
+def test_the_view_trigger_stamps_only_statuses_the_constraint_allows():
+    """The ``content_tasks`` view's redirect trigger (owned by the constraint
+    migration) stamps ``completed_at`` for a fixed list of statuses. Every one
+    must be a status the constraint allows, and the rendered trigger must
+    carry exactly that list.
+
+    This used to compare the list with a second copy in
+    ``services/pipeline_db.py::update_task_status``. That method had no
+    callers and could not run on Postgres (``inconsistent types deduced for
+    parameter $2``, swallowed as a warning), so the "twin" it guarded was a
+    statement that never executed. It was removed on 2026-12-23. Since
+    migration ``20261223_004220`` the run-times trigger on ``pipeline_tasks``
+    is what decides when a run finished, for every write path.
+    """
     mig = importlib.import_module(_MIGRATION)
 
-    text = (_ROOT / "poindexter" / "services" / "pipeline_db.py").read_text(encoding="utf-8")
-    m = re.search(r"completed_at = CASE WHEN \$2 IN \(([^)]*)\)", text)
-    assert m, "could not locate the completed_at CASE in pipeline_db.py"
-    pipeline_db_set = set(re.findall(r"'([a-z_]+)'", m.group(1)))
-
-    assert pipeline_db_set == set(mig.COMPLETED_AT_STATUSES)
     assert set(mig.COMPLETED_AT_STATUSES) <= set(mig.PIPELINE_TASK_STATUSES)
 
     rendered = mig._redirect_trigger_sql(mig.COMPLETED_AT_STATUSES)
@@ -158,3 +161,11 @@ def test_completed_at_twins_agree():
     assert case and set(re.findall(r"'([a-z_]+)'", case.group(1))) == set(
         mig.COMPLETED_AT_STATUSES
     )
+
+
+def test_pipeline_db_has_no_second_status_writer():
+    """``TasksDatabase.update_task_status`` is the status writer. A second one
+    on ``PipelineDB`` is how a broken copy sat unnoticed behind mocked tests."""
+    from poindexter.services.pipeline_db import PipelineDB
+
+    assert not hasattr(PipelineDB, "update_task_status")

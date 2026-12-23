@@ -87,7 +87,7 @@ Pulled from `app_settings WHERE is_secret = TRUE` plus the two bootstrap secrets
 | `gemini_api_key`                               | `app_settings` (encrypted)                          | Gemini fallback                       | [§ gemini_api_key](#gemini_api_key)                             |
 | `pexels_api_key`                               | `app_settings` (encrypted)                          | Stock image fallback                  | [§ pexels_api_key](#pexels_api_key)                             |
 | `cloudinary_api_key` + `cloudinary_api_secret` | `app_settings` (encrypted)                          | Image CDN                             | [§ cloudinary keys](#cloudinary-keys)                           |
-| `storage_secret_key` + `storage_token`         | `app_settings` (encrypted)                          | S3-compatible object storage (R2)     | [§ storage keys](#storage-keys)                                 |
+| `storage_access_key` + `storage_secret_key`    | `app_settings` (secret key encrypted)               | S3-compatible object storage (R2)     | [§ storage keys](#storage-keys)                                 |
 | `redis_url`                                    | `app_settings` (encrypted)                          | Redis connection (with AUTH password) | [§ redis_url](#redis_url)                                       |
 | `devto_api_key`                                | `app_settings` (encrypted)                          | Dev.to cross-post                     | [§ devto_api_key](#devto_api_key)                               |
 | `notion_api_key`                               | `app_settings` (encrypted)                          | Notion integration                    | [§ notion_api_key](#notion_api_key)                             |
@@ -261,8 +261,13 @@ docker restart poindexter-worker poindexter-brain-daemon
 **Verify.**
 
 ```bash
-# Mint a fresh JWT and hit the worker
-JWT=$(poindexter auth mint-token --client cli)
+# The CLI signs every API call with its own OAuth client, so any
+# API-backed command proves the rotated client works end to end:
+poindexter tasks list --limit 1
+
+# For a raw curl call, mint a JWT from a client's id + secret
+# (`register-client` and the `migrate-*` commands print them once):
+JWT=$(poindexter auth mint-token --client-id "<client_id>" --client-secret "<client_secret>")
 curl -sH "Authorization: Bearer $JWT" http://localhost:8002/api/health \
   -o /dev/null -w "%{http_code}\n"
 # Expected: 200
@@ -306,11 +311,13 @@ docker restart poindexter-worker
 **Verify.**
 
 ```bash
-# Trigger a revalidation against a real post slug
-curl -s -X POST http://localhost:8002/api/revalidate \
-  -H "Authorization: Bearer $(poindexter auth mint-token --client cli)" \
-  -d '{"path": "/posts/<some-slug>"}'
-# Expected: {"revalidated": true}
+# Trigger a revalidation against a real post slug ($JWT minted as shown
+# under "OAuth client secrets" above)
+curl -s -X POST http://localhost:8002/api/revalidate-cache \
+  -H "Authorization: Bearer $JWT" -H "Content-Type: application/json" \
+  -d '{"paths": ["/posts/<some-slug>"]}'
+# Expected: {"success": true, "message": "Cache revalidation successful", ...}
+# A wrong secret shows as "success": false with "status_code": 401.
 
 # Check Vercel logs for the revalidation hit
 vercel logs --follow | grep revalidate
@@ -405,10 +412,11 @@ docker restart poindexter-worker poindexter-brain-daemon
 **Verify.**
 
 ```bash
-# Trigger a test alert to your chat
-curl -s -X POST http://localhost:8002/api/test/notify-operator \
-  -H "Authorization: Bearer $(poindexter auth mint-token --client cli)"
-# Expected: a Telegram message arrives within seconds.
+# Ask Telegram whether the new token is valid (no message is sent):
+curl -s "https://api.telegram.org/bot<new-token>/getMe"
+# Expected: {"ok":true,"result":{... "is_bot":true ...}}
+# There is no "send a test alert" endpoint; the next critical page from the
+# brain confirms delivery to your chat.
 ```
 
 ---
@@ -429,7 +437,8 @@ poindexter settings set discord_bot_token "<new-token>" --secret
 
 # 3. Restart Discord bot consumer
 docker restart poindexter-worker
-# If voice bot is separate: docker restart poindexter-voice-bot
+# The Discord voice bot, if you run it, is a host script, not a container:
+# stop and start `python scripts/discord-voice-bot.py`.
 ```
 
 ---
@@ -438,7 +447,7 @@ docker restart poindexter-worker
 
 **Lives in.** `app_settings.discord_voice_bot_token` (encrypted).
 
-**Procedure.** Same as `discord_bot_token` but for the voice-bot Discord application. Restart `poindexter-voice-bot`.
+**Procedure.** Same as `discord_bot_token` but for the voice-bot Discord application. The voice bot is a host script, not a container: stop and start `python scripts/discord-voice-bot.py`. The key has no seeded row; it exists only once you set it.
 
 ---
 
@@ -634,14 +643,14 @@ Keys: `cloudinary_api_key` + `cloudinary_api_secret` (both encrypted).
 
 ### Storage keys
 
-Keys: `storage_secret_key` + `storage_token` (both encrypted). Provider-agnostic — works with R2, S3, B2, MinIO. Old `cloudflare_r2_*` keys are deprecated fallbacks.
+Keys: `storage_access_key` (the access key id, stored plain) + `storage_secret_key` (encrypted). Provider-agnostic — works with R2, S3, B2, MinIO. Old `cloudflare_r2_*` keys are deprecated fallbacks. There is no `storage_token` setting.
 
 **Procedure.**
 
 ```bash
 # 1. At your storage provider (R2/S3/etc.) -> create new access key, deactivate old
-# 2. poindexter settings set storage_secret_key "<new-key>" --secret
-#    poindexter settings set storage_token "<new-token>" --secret
+# 2. poindexter settings set storage_access_key "<new-access-key-id>"
+#    poindexter settings set storage_secret_key "<new-secret-key>" --secret
 # 3. docker restart poindexter-worker
 ```
 
@@ -672,6 +681,15 @@ docker exec poindexter-prefect-redis redis-cli CONFIG SET requirepass "<new-pass
 ### `devto_api_key`
 
 **Procedure.** https://dev.to/settings/extensions → API Keys → Generate new. Generic flow.
+
+**How a dead key shows.** `crosspost_to_devto` fails (`ok=False`, detail
+"Dev.to refused devto_api_key (HTTP 401)") the first time it has a post to
+send, and the scheduler files a `job_failure` finding. No post is marked, so
+everything eligible is sent once the key is replaced. Before 2026-12-23 a
+refused key counted as a rejection of the post: the key that died on
+2026-09-29 retired 20 posts (`metadata.devto_status = 'gave_up'`,
+`devto_last_http_status = '401'`) behind a job that reported success. A key
+is only tried when a post is eligible, so a quiet week does not prove it works.
 
 ---
 

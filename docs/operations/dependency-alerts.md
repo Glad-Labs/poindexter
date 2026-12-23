@@ -163,7 +163,7 @@ moves or the date passes. As of 2026-12-22:
   `>=0.42` in the same change (0.39 caps the hub below 2.0).
   `mcp-server-voice` is on 5.27.1.
 - **dnspython** 2.8.0 (`src/cofounder_agent/poindexter/brain/poetry.lock`),
-  the lock's python<3.13 branch (CVE-2026-114605 in trivy). The brain image runs 3.14 and
+  the lock's python&lt;3.13 branch (CVE-2026-114605 in trivy). The brain image runs 3.14 and
   gets 2.9.0. Remove when the brain's python floor moves to 3.13.
 
 Dismiss an alert only when its manifest no longer exists (reason

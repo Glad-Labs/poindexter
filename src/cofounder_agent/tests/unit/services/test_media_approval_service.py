@@ -315,7 +315,9 @@ async def test_decide_reject_rebuilds_matching_feed(
             mock_db, _DECIDE_POST, medium,
             approved=False, decided_by="operator:cli", site_config=sc,
         )
-    assert mock_db.fetchrow.call_args.args[3] == "rejected"
+    # The decision is the first statement. A podcast reject is followed by a
+    # second one that restores a delivered episode whose re-render was held.
+    assert mock_db.fetchrow.call_args_list[0].args[3] == "rejected"
     rebuild.assert_awaited_once()
     assert rebuild.await_args.kwargs["r2_path"] == r2_path
 
@@ -1633,3 +1635,44 @@ def test_the_console_mock_reasons_match_the_seeded_setting():
     mock = re.findall(r"\{ code: '([a-z_]+)', label: '([^']+)' \}", block)
     seeded = media_approval_service.parse_reject_reasons(DEFAULTS["media_reject_reasons"])
     assert mock == seeded
+
+
+@pytest.mark.parametrize(
+    ("medium", "approved", "restores"),
+    [
+        ("podcast", False, True),
+        ("podcast", True, False),     # an approve never restores
+        ("video", False, False),      # only podcast re-renders are held
+        ("video_short", False, False),
+    ],
+)
+async def test_only_a_podcast_reject_restores_a_held_delivered_episode(
+    mock_db: MagicMock, medium: str, approved: bool, restores: bool,
+) -> None:
+    """Rejecting a held re-render rejects the new file, not the episode
+    (services/podcast_rerender.py, Glad-Labs/poindexter#1090)."""
+    from poindexter.services import podcast_rerender
+
+    mock_db.fetchrow.return_value = {"status": "approved" if approved else "rejected"}
+    with patch.object(podcast_rerender, "restore_delivered", new=AsyncMock()) as restore:
+        await media_approval_service.decide(
+            mock_db, _DECIDE_POST, medium, approved=approved, decided_by="operator:cli",
+        )
+    if restores:
+        restore.assert_awaited_once_with(mock_db, _DECIDE_POST)
+    else:
+        restore.assert_not_awaited()
+
+
+async def test_a_failed_restore_is_not_swallowed(mock_db: MagicMock) -> None:
+    """A restore that fails leaves a delivered episode marked rejected, so
+    the operator's surface has to hear about it."""
+    from poindexter.services import podcast_rerender
+
+    mock_db.fetchrow.return_value = {"status": "rejected"}
+    with patch.object(
+        podcast_rerender, "restore_delivered", new=AsyncMock(side_effect=RuntimeError("db gone")),
+    ), pytest.raises(RuntimeError, match="db gone"):
+        await media_approval_service.decide(
+            mock_db, _DECIDE_POST, "podcast", approved=False, decided_by="operator:cli",
+        )

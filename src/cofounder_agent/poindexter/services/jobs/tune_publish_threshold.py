@@ -22,6 +22,17 @@ Current state → adjustment:
 Adjustments are clamped to ``[min_threshold, max_threshold]``. Each
 change is logged to ``audit_log`` as a ``threshold_auto_tuned`` event.
 
+## The gate being off is not a threshold
+
+``auto_publish_threshold = 0`` (the shipped default, and prod's value) means
+the global auto-publish gate is OFF. The job does nothing in that state. It
+used to treat 0 as a number: any non-zero nudge was clamped up to
+``min_threshold``, so its first adjustment would have written 50 and switched
+the gate on, with only ``require_human_approval`` left behind it. It never
+fired (0 ``threshold_auto_tuned`` rows in 430 runs to 2026-12-23), because
+the fail rate never passed 30% in a week with ten scored tasks. An outage
+week would have done it.
+
 ## Config (``plugin.job.tune_publish_threshold``)
 
 - ``config.window_days`` (default 7) — lookback for stats
@@ -70,6 +81,22 @@ def _compute_adjustment(
     return 0, "no change needed"
 
 
+def _parse_threshold(raw: Any) -> int | None:
+    """``auto_publish_threshold`` as an int; a missing or blank row is 0 (off).
+
+    None means the stored value is not a number. The caller refuses to tune
+    rather than guess: the old ``int(raw) if raw else 75`` read a missing row
+    as a live threshold of 75.
+    """
+    text = str(raw).strip() if raw is not None else ""
+    if not text:
+        return 0
+    try:
+        return int(float(text))
+    except ValueError:
+        return None
+
+
 class TunePublishThresholdJob:
     name = "tune_publish_threshold"
     description = "Auto-adjust auto_publish_threshold based on 7-day pass/fail rates"
@@ -82,6 +109,43 @@ class TunePublishThresholdJob:
         step = int(config.get("step", 3))
         min_threshold = int(config.get("min_threshold", 50))
         max_threshold = int(config.get("max_threshold", 90))
+
+        # ``auto_publish_threshold`` at 0 (or unset) is not a low threshold,
+        # it is the global auto-publish gate switched OFF. Read it first and
+        # leave it alone: the clamp below would otherwise turn any nudge of 0
+        # into ``min_threshold``, switching the gate on at 50.
+        try:
+            async with pool.acquire() as conn:
+                current_raw = await conn.fetchval(
+                    "SELECT value FROM app_settings WHERE key = 'auto_publish_threshold'"
+                )
+        except Exception as e:
+            logger.exception("TunePublishThresholdJob: current-threshold fetch failed: %s", describe_exception(e))
+            return JobResult(
+                ok=False,
+                detail=f"current-threshold fetch failed: {describe_exception(e)}",
+                changes_made=0,
+            )
+        current_threshold = _parse_threshold(current_raw)
+        if current_threshold is None:
+            return JobResult(
+                ok=False,
+                detail=(
+                    f"auto_publish_threshold is not a number ({current_raw!r}) — "
+                    "not tuning it"
+                ),
+                changes_made=0,
+            )
+        if current_threshold <= 0:
+            return JobResult(
+                ok=True,
+                detail=(
+                    "auto_publish_threshold is 0 — the global auto-publish gate "
+                    "is off, nothing to tune"
+                ),
+                changes_made=0,
+                metrics={"gate_off": 1, "current_threshold": 0},
+            )
 
         try:
             async with pool.acquire() as conn:
@@ -117,20 +181,6 @@ class TunePublishThresholdJob:
         avg_score = float(stats["avg_score"] or 0)
         pass_rate = published / total * 100 if total else 0.0
         fail_rate = failed / total * 100 if total else 0.0
-
-        try:
-            async with pool.acquire() as conn:
-                current_raw = await conn.fetchval(
-                    "SELECT value FROM app_settings WHERE key = 'auto_publish_threshold'"
-                )
-        except Exception as e:
-            logger.exception("TunePublishThresholdJob: current-threshold fetch failed: %s", describe_exception(e))
-            return JobResult(
-                ok=False,
-                detail=f"current-threshold fetch failed: {describe_exception(e)}",
-                changes_made=0,
-            )
-        current_threshold = int(current_raw) if current_raw else 75
 
         adjustment, reason = _compute_adjustment(
             fail_rate=fail_rate,

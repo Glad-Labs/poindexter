@@ -175,18 +175,59 @@ class TestRun:
         assert result.changes_made == 0
         conn.execute.assert_not_awaited()
 
+    @pytest.mark.parametrize("stored", ["0", "0.0", "", None, " 0 "])
     @pytest.mark.asyncio
-    async def test_default_current_threshold_when_absent(self):
-        """If the app_settings row is missing, default to 75."""
+    async def test_a_disabled_gate_is_left_off(self, stored):
+        """``auto_publish_threshold`` 0 / unset is the global gate switched
+        OFF. With the worst stats (60% failures) the old code computed
+        0 - 3, clamped it up to 50 and WROTE it: the tuner turned
+        auto-publish on."""
         pool, conn = _make_pool(
             stats_row={
-                "total": 30, "published": 10, "failed": 18, "rejected": 2, "avg_score": 68,
+                "total": 20, "published": 6, "failed": 12, "rejected": 2,
+                "avg_score": 60.0,
             },
-            current_threshold=None,  # fetchval returns None
+            current_threshold=stored,
         )
-        job = TunePublishThresholdJob()
-        result = await job.run(pool, {})
+        result = await TunePublishThresholdJob().run(pool, {})
+
+        assert result.ok is True
+        assert result.changes_made == 0
+        assert "off" in result.detail
+        assert result.metrics == {"gate_off": 1, "current_threshold": 0}
+        conn.execute.assert_not_awaited()
+        # It does not even read the stats: there is nothing to tune.
+        conn.fetchrow.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_an_unparseable_threshold_is_not_tuned(self):
+        pool, conn = _make_pool(
+            stats_row={
+                "total": 20, "published": 6, "failed": 12, "rejected": 2,
+                "avg_score": 60.0,
+            },
+            current_threshold="seventy",
+        )
+        result = await TunePublishThresholdJob().run(pool, {})
+
+        assert result.ok is False
+        assert "not a number" in result.detail
+        conn.execute.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_a_decimal_threshold_is_read(self):
+        pool, conn = _make_pool(
+            stats_row={
+                "total": 20, "published": 6, "failed": 12, "rejected": 2,
+                "avg_score": 60.0,
+            },
+            current_threshold="75.0",
+        )
+        result = await TunePublishThresholdJob().run(pool, {})
+
+        assert result.ok is True
         assert result.metrics["current_threshold"] == 75
+        assert result.metrics["new_threshold"] == 72
 
     @pytest.mark.asyncio
     async def test_custom_min_threshold_respected(self):

@@ -62,6 +62,31 @@ DEVTO_STATUS_POSTED = "posted"
 DEVTO_STATUS_GAVE_UP = "gave_up"
 DEVTO_STATUS_ALREADY_EXISTS = "already_exists"
 
+# HTTP statuses that say the *credential* was refused, not the article. They
+# are true of every post until the key is replaced, so they must never be
+# written onto a post: from 2026-09-29 to 2026-12-23 a dead key answered 401
+# and 20 posts in a row were marked ``gave_up`` for good, one per run, while
+# the job reported success.
+DEVTO_AUTH_FAILURE_STATUSES = frozenset({401, 403})
+
+
+class DevToAuthError(RuntimeError):
+    """Dev.to refused the API key (HTTP 401 / 403).
+
+    Raised by :meth:`DevToCrossPostService.cross_post_by_post_id` instead of
+    marking the post, so the caller can stop the batch and fail loudly. The
+    post's metadata is left untouched and it is tried again once the key
+    works.
+    """
+
+    def __init__(self, http_status: int | None, error: str | None) -> None:
+        self.http_status = http_status
+        self.error = (error or "")[:500]
+        super().__init__(
+            f"Dev.to refused the API key (HTTP {http_status}): {self.error}"
+        )
+
+
 # The exact dev.to error message for a canonical-URL collision. Match
 # is case-insensitive so future capitalization tweaks on Dev.to's side
 # don't break dedup. Substring match (not equality) so the trailing
@@ -81,7 +106,9 @@ class CrossPostResult:
     for the next tick.
     """
 
-    status: Literal["posted", "already_exists", "gave_up", "transient", "skipped"]
+    status: Literal[
+        "posted", "already_exists", "gave_up", "auth_failed", "transient", "skipped",
+    ]
     url: str | None = None
     article_id: str | None = None
     http_status: int | None = None
@@ -305,10 +332,14 @@ class DevToCrossPostService:
               "Canonical url has already been taken" — the post IS on
               Dev.to, just not from this run. Treated as
               success-at-destination so the cron stops looping (#404).
-            - ``status='gave_up'`` — Dev.to rejected the request with
-              a 4xx that retrying won't fix (e.g. 415, 401, or a
-              generic 422 with a different message). Callers should
-              mark the post as gave_up so the cron stops re-submitting.
+            - ``status='gave_up'`` — Dev.to rejected the ARTICLE with
+              a 4xx that retrying won't fix (e.g. 415, or a generic 422
+              with a different message). Callers should mark the post
+              as gave_up so the cron stops re-submitting.
+            - ``status='auth_failed'`` — Dev.to refused the API KEY
+              (401 / 403). Nothing about the post is wrong, so callers
+              must not mark it; every other post would fail the same
+              way until the key is replaced.
             - ``status='transient'`` — 5xx / network error. Safe (and
               expected) to retry on the next tick.
 
@@ -440,12 +471,28 @@ class DevToCrossPostService:
                             error=devto_error_msg[:500],
                         )
 
-                # 4xx (other than rate-limit and the canonical-URL 422
-                # handled above) is a permanent reject — 415 unsupported
-                # media, 401 bad key, generic 422 validation error, etc.
-                # Don't keep hammering Dev.to. 429 is rate-limit
-                # (transient); everything else 4xx we treat as terminal
-                # so the cron stops looping.
+                # 401 / 403 refuse the key, not the article. Report it
+                # as its own outcome so no post is marked for it.
+                if resp.status_code in DEVTO_AUTH_FAILURE_STATUSES:
+                    error_text = resp.text[:500]
+                    logger.warning(
+                        "[DEVTO] API refused the key (HTTP %d); the post is "
+                        "left unmarked: %s",
+                        resp.status_code,
+                        error_text,
+                    )
+                    return CrossPostResult(
+                        status="auth_failed",
+                        http_status=resp.status_code,
+                        error=error_text,
+                    )
+
+                # Any other 4xx (rate-limit and the canonical-URL 422
+                # handled above aside) is a permanent reject of this
+                # article — 415 unsupported media, generic 422 validation
+                # error, etc. Don't keep hammering Dev.to. 429 is
+                # rate-limit (transient); everything else 4xx we treat as
+                # terminal so the cron stops looping.
                 if 400 <= resp.status_code < 500 and resp.status_code != 429:
                     error_text = resp.text[:500]
                     logger.warning(
@@ -490,8 +537,12 @@ class DevToCrossPostService:
           not a rejection). The post IS on Dev.to; this run just
           didn't put it there. Returns the canonical URL so callers
           count it as success (#404).
-        - On a permanent Dev.to rejection (other 4xx — 415, 401,
-          generic 422 with a different message) —
+        - On a refused API key (401 / 403) — nothing is written and
+          :class:`DevToAuthError` is raised: the fault is the key's,
+          and marking the post would retire it for a reason that has
+          nothing to do with it.
+        - On a permanent Dev.to rejection (other 4xx — 415, generic
+          422 with a different message) —
           ``devto_status='gave_up'`` plus ``devto_last_error`` /
           ``devto_last_http_status`` for operator visibility. This
           is what stops the every-tick retry loop seeded in #397.
@@ -570,6 +621,9 @@ class DevToCrossPostService:
                 post_id,
             )
             return canonical_url
+
+        if result.status == "auth_failed":
+            raise DevToAuthError(result.http_status, result.error)
 
         if result.status == "gave_up":
             # Permanent reject — the most common case is 422

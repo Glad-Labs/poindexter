@@ -2093,6 +2093,34 @@ class TestCallAgentRecovery:
         call_kwargs = mock_client.post.call_args
         assert call_kwargs.kwargs.get("json", {}).get("service") == "ollama"
 
+    @pytest.mark.parametrize(
+        "in_docker,expected",
+        [
+            (True, "http://host.docker.internal:9841/recover"),
+            # `poindexter doctor --fix` runs this on the host, where the
+            # container's name for the host does not resolve.
+            (False, "http://127.0.0.1:9841/recover"),
+        ],
+    )
+    async def test_agent_address_follows_where_the_code_runs(self, in_docker, expected):
+        pool = _make_pool()
+        _configured = AsyncMock(side_effect=["http://host.docker.internal:9841/recover", "tok"])
+        mock_response = MagicMock()
+        mock_response.status_code = 200
+        mock_client = AsyncMock()
+        mock_client.post = AsyncMock(return_value=mock_response)
+        fake_httpx = MagicMock()
+        fake_httpx.AsyncClient.return_value.__aenter__ = AsyncMock(return_value=mock_client)
+        fake_httpx.AsyncClient.return_value.__aexit__ = AsyncMock(return_value=False)
+
+        with patch.object(hp, "_read_app_setting", new=_configured), \
+             patch.object(hp, "httpx", fake_httpx), \
+             patch.object(docker_utils, "IN_DOCKER", in_docker):
+            ok, _ = await hp._call_agent_recovery(pool, "ollama")
+
+        assert ok is True
+        assert mock_client.post.call_args.args[0] == expected
+
     async def test_agent_500_returns_false(self):
         pool = _make_pool()
         _configured = AsyncMock(side_effect=["http://host.docker.internal:9841/recover", "tok"])
@@ -2255,6 +2283,19 @@ class TestProbeTrafficAnomaly:
         query = p.fetchrow.call_args.args[0]
         assert "INTERVAL '24 hours'" in query
         assert "date_trunc" not in query
+
+    async def test_counts_human_views_not_raw_rows(self):
+        """Both sides of the comparison read the human view. On raw rows a
+        crawler's on-and-off days set the baseline, and a day it stays away
+        reads as a collapse (79% "drop" on 2026-12-22 with human views in
+        their usual range)."""
+        import re
+
+        p = _make_pool()
+        p.fetchrow.return_value = {"last_24h": 250, "daily_avg": 300.0}
+        await hp.probe_traffic_anomaly(p)
+        query = p.fetchrow.call_args.args[0]
+        assert re.findall(r"FROM\s+(\w+)", query) == ["page_views_human", "page_views_human"]
 
     async def test_normal_traffic_no_anomaly(self):
         r = await self._run(last_24h=280, daily_avg=300.0)

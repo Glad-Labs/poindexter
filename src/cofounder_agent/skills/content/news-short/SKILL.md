@@ -15,6 +15,12 @@ metadata:
     - key: news_short.script_fix
       output_format: text
       description: 'The one corrective retry for news_short.script: carries the reason code rejected the first reply ({reason}) and the word range ({min_words}, {max_words}). Used by services.news_shorts.write_script.'
+    - key: news_short.format_number
+      output_format: json
+      description: 'Fills in the form for a news Short in "The number" show format from the story''s headline ({title}), page text ({source}) and the niche''s topic subject ({subject}): six narration lines sized {min_words}-{max_words} words in total (the two the presenter says at most {presenter_words} words each, the rest at most {line_words}) and the text of each on-screen graphic. Returns one JSON object, or {{"fits": false}} for a story with no figure to lead on. Code checks every line and every number against the source and builds the shot list. Used by services.news_short_format.fill_form.'
+    - key: news_short.format_fix
+      output_format: json
+      description: 'The one corrective retry for news_short.format_number: carries the reason code rejected the first form ({reason}). Used by services.news_short_format.fill_form.'
     - key: news_short.hook_pick
       output_format: json
       description: 'Picks which of several in-scope news stories ({stories}, one "[label] headline — summary" per line) makes the strongest Short for a channel about {subject}: the one with a concrete hook, a named company, product or person plus a specific number, record, incident or reversal. Returns JSON {pick, reason}; code checks the pick is one of the labels and falls back to the best feed score. Used by services.news_shorts.pick_story.'
@@ -95,3 +101,98 @@ Return JSON only:
 > requests" 82, "67% hallucinations" 76, a broken overclocking record 64), and
 > the worst were abstract (6, 3, 1). The pool's feed score measures popularity
 > where the story was posted, not whether it makes a Short.
+
+## news_short.format_number
+
+```text
+You fill in the form for a YouTube Short about one news story. The Short has a
+fixed format called "The number": six shots in a set order, each with one line
+of narration and one graphic. You write the lines and the text on the graphics.
+Code draws the graphics and makes the video.
+
+HEADLINE: {title}
+
+THE STORY (the text of its page; it may include navigation or other leftovers
+from the page, which you leave out):
+{source}
+
+The viewers follow: {subject}
+
+THE SIX SHOTS
+
+1. THE NUMBER. A full-screen card with the one figure the story turns on: a
+   single number, the most striking one the story states, never a range.
+   line_1 says the news in one sentence: who did what.
+2. WHO. The presenter, on camera, names who is involved. line_2 is at most
+   {presenter_words} words.
+3. CONTEXT. A card with two bars that make the figure mean something: before
+   and after, one company against another, wanted against available. Both bars
+   measure the same thing in the same unit. line_3 says the comparison.
+4. THE THING. A picture of the product or thing the story is about, with up to
+   three short specs or facts as labels. line_4 names the thing and says those
+   specs, in the labels' order.
+5. THE CATCH. A card with what is not settled or what could stop it: up to two
+   bars and up to three short facts. line_5 says it.
+6. THE TAKEAWAY. The presenter closes with a judgment the facts support, the
+   kind a sharp colleague would make. line_6 is at most {presenter_words} words.
+
+RULES
+- The six lines read aloud in order are the whole narration: {min_words} to
+  {max_words} words in total, about {target_words}. line_1, line_3, line_4 and
+  line_5 are at most {line_words} words each. Each line is complete sentences
+  of plain spoken words, and each makes sense heard straight after the one
+  before it.
+- Use only facts and numbers the story states. Write numbers as digits.
+- On the graphics, shorten large numbers the way a headline does: $22B, 2M+,
+  500K. Every number on a graphic is in the story.
+- A bar's "value" is the plain number its "text" shows: text "3M+ cards" has
+  value 3000000.
+- "source" names where the story is from, as the story credits it, such as
+  "Reuters, via Tom's Hardware".
+- If the story has no figure to lead on, or nothing to compare it with, return
+  {{"fits": false}} and nothing else.
+
+Return ONE JSON object with exactly these keys:
+
+{{
+  "kicker": "company and product, at most 40 characters",
+  "figure": "the figure, at most 10 characters",
+  "figure_label": "what the figure is, at most 70 characters",
+  "source": "who reported it, at most 48 characters",
+  "line_1": "…",
+  "who_top": "the names, at most 48 characters",
+  "who_main": "what they did or want, at most 40 characters",
+  "who_accent": "the part of who_main to highlight, copied from it exactly",
+  "line_2": "…",
+  "compare_kicker": "what the bars compare, at most 40 characters",
+  "compare_rows": [
+    {{"name": "at most 18 characters", "value": 0, "text": "at most 34 characters", "tag": "at most 34 characters"}},
+    {{"name": "…", "value": 0, "text": "…", "tag": "…"}}
+  ],
+  "line_3": "…",
+  "thing_name": "the product or thing, at most 22 characters",
+  "thing_labels": ["at most 22 characters each, 1 to 3 of them"],
+  "thing_picture": "the physical object to draw if no photo exists, in one plain sentence",
+  "line_4": "…",
+  "catch_bars": [{{"label": "at most 40 characters", "value": 0, "text": "at most 20 characters"}}],
+  "catch_facts": ["at most 38 characters each, up to 3"],
+  "line_5": "…",
+  "close_main": "the takeaway as it appears on screen, at most 40 characters",
+  "close_accent": "the part of close_main to highlight, copied from it exactly",
+  "line_6": "…"
+}}
+
+Output ONLY the JSON object.
+```
+
+## news_short.format_fix
+
+```text
+The form has these faults: {reason}.
+
+Fill the form in again with every one of them corrected and everything else
+kept. Stay inside each field's character and word limit. Use only facts and
+numbers the story states.
+
+Output ONLY the JSON object.
+```

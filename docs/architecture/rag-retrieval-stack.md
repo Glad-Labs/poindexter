@@ -206,7 +206,7 @@ against the identical cases, `--persist` writes to `audit_log`
 `poindexter.memory.MemoryClient.search` embeds the query once via
 Ollama, then issues a single `SELECT ... ORDER BY embedding <=> $1::vector`
 against the `embeddings` table. The path is ~50 lines of SQL +
-glue, runs in <30ms locally for the typical 5–10 result limit, and
+glue, runs in &lt;30ms locally for the typical 5–10 result limit, and
 has zero framework cost.
 
 This is what every production query has used since the embedding

@@ -18,7 +18,8 @@ human/JSON rendering, exit codes, ``--fix`` wiring).
 Exit codes (scriptable):
 
 * ``0`` healthy — no warn/fail;
-* ``1`` degraded — at least one warn/fail (but no root down, not systemic);
+* ``1`` degraded — at least one warn/fail, or a check with a stale result
+  (but no root down, not systemic);
 * ``2`` critical — a ROOT check failed OR the report is systemic.
 """
 
@@ -64,22 +65,30 @@ async def _make_pool():
 # ---------------------------------------------------------------------------
 
 
-def _apply_fixes(report: DoctorReport) -> list[tuple[str, bool, str]]:
+async def _apply_fixes(report: DoctorReport, pool) -> list[tuple[str, bool, str]]:
     """Run the brain remediation for each fixable ``fail`` check.
 
     Returns ``(check_name, ok, message)`` per attempted fix. Reuses the
-    SAME helpers the brain's self-healing loop uses — ``REMEDIATIONS`` (the
-    probe-name -> action map) and ``_restart_container`` (the docker-restart
-    primitive) — so the CLI's ``--fix`` is bit-for-bit the action the brain
-    would have taken, not a re-implementation that could drift.
+    SAME pieces the brain's self-healing loop uses: ``REMEDIATIONS`` (the
+    probe-name -> action map), ``docker_utils.restart_container`` (the one
+    restart primitive, with its just-started guard and its timeout from
+    ``app_settings``) and ``_call_agent_recovery`` (the host recovery agent,
+    for Ollama), so ``--fix`` takes the action the brain would have taken,
+    not a re-implementation that could drift.
+
+    From the package move (2026-09-10) to 2026-12-22 this imported a flat
+    ``health_probes`` module and a ``_restart_container`` helper, neither of
+    which it could use any more, so ``--fix`` could do nothing and no check
+    was ever marked fixable. It also had no branch for ``recover_via_agent``.
 
     Only ``fail`` checks with a ``remediation`` key are touched. ``warn`` /
     ``suppressed`` / ``stale`` are left alone (a suppressed symptom is fixed
     by fixing its root; warns aren't urgent enough to auto-restart).
     """
     try:
-        from health_probes import REMEDIATIONS, _restart_container
-    except Exception as e:  # noqa: BLE001
+        from poindexter.brain.docker_utils import restart_container
+        from poindexter.brain.health_probes import REMEDIATIONS, _call_agent_recovery
+    except ImportError as e:
         return [("(import)", False, f"brain health_probes not importable: {e}")]
 
     results: list[tuple[str, bool, str]] = []
@@ -91,16 +100,19 @@ def _apply_fixes(report: DoctorReport) -> list[tuple[str, bool, str]]:
             results.append((check.name, False, "no REMEDIATIONS entry"))
             continue
         if action.get("type") == "restart_container":
-            ok, msg = _restart_container(action["container"])
-            results.append((check.name, ok, msg))
+            outcome = await restart_container(action["container"], pool=pool)
+            results.append((check.name, outcome.ok, outcome.detail))
         elif action.get("type") == "restart_multiple":
             msgs = []
             any_ok = False
             for container in action.get("containers", []):
-                c_ok, c_msg = _restart_container(container)
-                any_ok = any_ok or c_ok
-                msgs.append(c_msg)
+                outcome = await restart_container(container, pool=pool)
+                any_ok = any_ok or outcome.ok
+                msgs.append(outcome.detail)
             results.append((check.name, any_ok, "; ".join(msgs)))
+        elif action.get("type") == "recover_via_agent":
+            ok, msg = await _call_agent_recovery(pool, action["service"])
+            results.append((check.name, ok, msg))
         else:
             results.append(
                 (check.name, False, f"unsupported action type {action.get('type')!r}")
@@ -179,7 +191,8 @@ def _exit_code(report: DoctorReport) -> int:
     ``2`` critical — a ROOT failed, OR the report is systemic, OR the brain
     is stale (a stale brain means we can't see the real state — treat as
     critical so a cron noticing exit 2 pages).
-    ``1`` degraded — any warn/fail otherwise.
+    ``1`` degraded — any warn/fail otherwise, or a check whose own result
+    has gone stale (a probe that stopped reporting is not a pass).
     ``0`` healthy.
     """
     if report.brain_stale or report.systemic:
@@ -188,7 +201,7 @@ def _exit_code(report: DoctorReport) -> int:
         if check.status == "fail" and check.name in ROOTS:
             return 2
     for check in report.checks:
-        if check.status in ("fail", "warn"):
+        if check.status in ("fail", "warn", "stale"):
             return 1
     return 0
 
@@ -225,7 +238,7 @@ def doctor_command(json_output: bool, fix: bool) -> None:
         try:
             report = await run_doctor(pool)
             if fix:
-                fixes = _apply_fixes(report)
+                fixes = await _apply_fixes(report, pool)
                 if not json_output:
                     if fixes:
                         click.secho("Remediations attempted:", fg="cyan", bold=True)

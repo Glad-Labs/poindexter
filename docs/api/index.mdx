@@ -6,7 +6,7 @@ description: "REST endpoints exposed by the Poindexter worker — base URL, auth
 <Info>
 **Base URL:** `http://localhost:8002` (local worker — the only supported deployment today).
 **Status:** Alpha. Surface area is broad but not contractually stable across releases.
-**Last updated:** 2026-09-28.
+**Last updated:** 2026-12-23.
 </Info>
 
 ## Jump to a group
@@ -119,17 +119,34 @@ curl http://localhost:8002/api/health
 ```json
 {
   "status": "healthy",
-  "service": "cofounder-agent",
-  "version": "0.5.0",
-  "timestamp": "2026-05-23T10:30:00Z",
+  "service": "poindexter",
+  "version": "0.165.0",
+  "timestamp": "2026-12-23T06:54:38Z",
   "components": {
     "database": "healthy",
-    "connection_pool": { "size": 5, "idle": 5 }
+    "connection_pool": { "size": 3, "idle": 3, "min_size": 5, "max_size": 60 },
+    "task_executor": {
+      "dispatcher": "prefect",
+      "running": true,
+      "pending_task_count": 0,
+      "in_progress_count": 0,
+      "window_hours": 24,
+      "total_processed": 10,
+      "success_count": 10,
+      "error_count": 0
+    },
+    "migrations": { "applied": 525, "pending": 0, "pending_files": [] },
+    "llm_resilience": { "…": "…" },
+    "ollama_resilience": { "…": "…" },
+    "gpu": { "…": "…" }
   }
 }
 ```
 
-(`services/task_executor.py` was deleted 2026-05-16 in the Prefect Stage 4 cutover; dispatch is now Prefect-native and there is no `task_executor` component in the health payload.)
+The `task_executor` block keeps its old name, but dispatch is Prefect-native
+(`services/task_executor.py` was deleted 2026-05-16). Its counts are real run
+outcomes over the last `window_hours`: `total_processed` runs that finished,
+of which `error_count` failed.
 
 ---
 
@@ -152,26 +169,35 @@ Create a content task.
 curl -X POST http://localhost:8002/api/tasks \
   -H "Authorization: Bearer $TOKEN" \
   -H "Content-Type: application/json" \
-  -d '{"topic": "Why Docker changed everything", "category": "technology"}'
+  -d '{"topic": "Why Docker changed everything", "niche_slug": "starter-blog"}'
 ```
+
+`niche_slug` names the niche the post belongs to. A task without one runs,
+but its post cannot be published.
 
 The task enters the pipeline automatically: `pending → in_progress →
 awaiting_approval` (or `rejected` if QA fails).
 
 #### POST `/api/tasks/{task_id}/approve`
 
-Approve a task for publishing. Publishes immediately unless
-`publish_at` is set.
+Approve a task. **Approving does not publish.** It moves the task from
+`awaiting_approval` to `approved`; publishing is a separate call
+(`POST /api/tasks/{task_id}/publish`), a scheduled slot (`publish_at`), or an
+explicit `"auto_publish": true` in this request. `task_id` is the task's UUID.
 
 ```bash
-# Publish now
-curl -X POST http://localhost:8002/api/tasks/481/approve \
+# Approve (stage only)
+curl -X POST http://localhost:8002/api/tasks/$TASK_ID/approve \
   -H "Authorization: Bearer $TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"approved": true}'
 
-# Schedule for later
-curl -X POST http://localhost:8002/api/tasks/481/approve \
+# Then publish
+curl -X POST http://localhost:8002/api/tasks/$TASK_ID/publish \
+  -H "Authorization: Bearer $TOKEN"
+
+# Or approve and schedule for later
+curl -X POST http://localhost:8002/api/tasks/$TASK_ID/approve \
   -H "Authorization: Bearer $TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"approved": true, "publish_at": "2026-04-18T13:00:00Z"}'
@@ -182,7 +208,7 @@ curl -X POST http://localhost:8002/api/tasks/481/approve \
 Reject a task with feedback.
 
 ```bash
-curl -X POST http://localhost:8002/api/tasks/481/reject \
+curl -X POST http://localhost:8002/api/tasks/$TASK_ID/reject \
   -H "Authorization: Bearer $TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"feedback": "Off-topic for the brand", "reason": "off-topic"}'

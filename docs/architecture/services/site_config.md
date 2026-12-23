@@ -86,7 +86,7 @@ a seeded `SiteConfig` on an `AppContainer` so container-accessor modules
 
 `SiteConfig` reads from `app_settings`; it doesn't read its own
 settings. The set of keys depends entirely on what's in the table —
-1,242 keys (~68 secret) on prod as of 2026-07. See
+about 2,600 keys (72 secret) on prod as of 2026-12. See
 [`docs/reference/app-settings.md`](../../reference/app-settings.md)
 for the current inventory, or run
 `poindexter settings list` to query the table directly.

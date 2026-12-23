@@ -536,6 +536,74 @@ class TestNicheShow:
         assert "unknown niche" in result.output.lower()
 
 
+class TestNicheCreate:
+    """Two published pages told operators to run a create command that did
+    not exist; the service method had no caller on any surface."""
+
+    def test_creates_the_niche_and_prints_what_to_do_next(self, runner, fake_asyncpg):
+        created = _niche(slug="real-estate", name="Real Estate Investing")
+        created.batch_size = 4
+        created.discovery_cadence_minute_floor = 120
+        ns_cls = MagicMock()
+        ns_cls.return_value.get_by_slug = AsyncMock(return_value=None)
+        ns_cls.return_value.create = AsyncMock(return_value=created)
+
+        with patch("poindexter.services.niche_service.NicheService", ns_cls):
+            result = runner.invoke(topics_group, [
+                "niche", "create", "real-estate",
+                "--name", "Real Estate Investing",
+                "--audience-tag", "investors", "--audience-tag", "landlords",
+                "--batch-size", "4", "--cadence-floor", "120",
+            ])
+
+        assert result.exit_code == 0, result.output
+        ns_cls.return_value.create.assert_awaited_once_with(
+            slug="real-estate", name="Real Estate Investing",
+            target_audience_tags=["investors", "landlords"],
+            batch_size=4, discovery_cadence_minute_floor=120,
+        )
+        assert "created niche real-estate" in result.output
+        # A new niche has no goals or sources, so it discovers nothing yet.
+        for follow_up in ("set-goals real-estate", "set-sources real-estate",
+                          "sweep --niche real-estate"):
+            assert follow_up in result.output
+
+    def test_an_existing_slug_is_refused_without_writing(self, runner, fake_asyncpg):
+        ns_cls = MagicMock()
+        ns_cls.return_value.get_by_slug = AsyncMock(return_value=_niche(slug="hw"))
+        ns_cls.return_value.create = AsyncMock()
+
+        with patch("poindexter.services.niche_service.NicheService", ns_cls):
+            result = runner.invoke(
+                topics_group, ["niche", "create", "hw", "--name", "Hardware"],
+            )
+
+        assert result.exit_code != 0
+        assert "already exists" in result.output
+        ns_cls.return_value.create.assert_not_awaited()
+
+    @pytest.mark.parametrize("slug", ["Real-Estate", "real estate", "-lead", "a/b", "caf\u00e9"])
+    def test_a_slug_that_cannot_be_a_settings_key_is_refused(
+        self, runner, fake_asyncpg, slug,
+    ):
+        ns_cls = MagicMock()
+        ns_cls.return_value.create = AsyncMock()
+
+        with patch("poindexter.services.niche_service.NicheService", ns_cls):
+            result = runner.invoke(
+                topics_group, ["niche", "create", "--name", "X", "--", slug],
+            )
+
+        assert result.exit_code != 0
+        assert "invalid slug" in result.output
+        ns_cls.return_value.create.assert_not_awaited()
+
+    def test_a_name_is_required(self, runner, fake_asyncpg):
+        result = runner.invoke(topics_group, ["niche", "create", "hw"])
+        assert result.exit_code != 0
+        assert "--name" in result.output
+
+
 class TestNicheSetScope:
     """poindexter#1127: ``set-scope`` edits only what its flags name."""
 

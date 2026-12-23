@@ -52,7 +52,9 @@ async def run(state: dict[str, Any]) -> dict[str, Any]:
             max_attempts=ATOM_META.retry.max_attempts,
             backoff_s=ATOM_META.retry.backoff_s,
         )
-        desc = sc.clamp_words(raw, 160) if raw.strip() else ""
+        # Whole sentences or nothing: clamp_words cut at a word and shipped
+        # fragments ("... are built for"). fallback_description covers a miss.
+        desc = sc.fit_sentences(raw, 160) if raw.strip() else ""
         if not desc:
             desc = sc.fallback_description(state)
     except Exception as exc:  # noqa: BLE001 — degrade, never propagate

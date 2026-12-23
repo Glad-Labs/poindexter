@@ -1,186 +1,223 @@
 # Poindexter Database Schema
 
-This document defines the database schema Poindexter runs on. The
-entire system uses PostgreSQL 16 with the pgvector extension through
-asyncpg. There is no ORM — queries are hand-written SQL, and schema
-changes are tracked as migration files in
-`src/cofounder_agent/poindexter/services/migrations/` (the history is squashed
-into `0000_baseline.py`, re-rolled most recently by the Phase F squash
-on 2026-06-22 (which folded the Phase E baseline + 73 post-E migrations
-and retired the `pipeline_tasks.category` column); new migrations use a
-UTC timestamp prefix per poindexter#378).
+Poindexter runs on PostgreSQL 16 with the pgvector extension, through
+asyncpg. There is no ORM: queries are hand-written SQL.
 
-**Last Updated:** 2026-06-22
-**Version:** 0.1.x (alpha)
-**Architecture:** PostgreSQL 16 + pgvector + FastAPI + asyncpg background workers
+**The schema's source of truth is the migrations, not this page.** They live
+in `src/cofounder_agent/poindexter/services/migrations/`: a squashed
+`0000_baseline.py` (with `0000_baseline.schema.sql` and
+`0000_baseline.seeds.sql`, last re-rolled by the Phase G squash on
+2026-07-11) plus the timestamped migrations added since. See
+[migrations](../operations/migrations.md). To see a table as it is on your
+install:
+
+```bash
+docker exec -it poindexter-postgres-local psql -U poindexter -d poindexter_brain -c '\d pipeline_tasks'
+```
+
+This page is a map: what the tables are for, and the real columns of the
+handful you will query most. Column lists were read from the reference
+install on 2026-12-23.
+
+> Before 2026-12-23 this page showed five `CREATE TABLE` statements written
+> by hand. Nineteen of the columns in them did not exist (`pipeline_tasks.title`,
+> `posts.category`, `users.password_hash`, …) and most real columns were
+> missing.
 
 ---
 
-## **PostgreSQL Database Module Overview**
+## Database modules
 
-The system uses a modular database architecture with 6 specialized database modules, each handling domain-specific operations:
-
-1. **UsersDatabase** - User accounts, OAuth, authentication
-2. **TasksDatabase** - Task CRUD, filtering, status management
-3. **ContentDatabase** - Posts, articles, publishing metadata
-4. **AdminDatabase** - Logging, financial tracking, system health
-5. **WritingStyleDatabase** - Writing samples for RAG-based style matching
-6. **EmbeddingsDatabase** - pgvector storage and cosine-similarity search (writer-segregated across `brain`, `audit`, `posts`, `memory`, `claude_sessions`, `issues`, `samples`)
-
-All six are reached through `services/database_service.py::DatabaseService` — callers don't import them directly. See [`../reference/services.md`](../reference/services) for service-level details and [GH-106](https://github.com/Glad-Labs/poindexter/issues/106) for the stale-embedding retention policy.
+Application code reaches the database through
+`services/database_service.py::DatabaseService`, which delegates to
+per-domain modules in the same directory: `tasks_db.py`, `content_db.py`,
+`users_db.py`, `admin_db.py`, `writing_style_db.py`, `embeddings_db.py`,
+`pipeline_db.py`, `qa_gates_db.py` and `publishing_adapters_db.py`. See
+[`../reference/services.md`](../reference/services) for what each does.
 
 ---
 
-## **Core Database Tables**
+## The tables, by area
 
-### 1. `users` Table
+114 tables and 7 views on the reference install. A name in _italics_ is a view.
 
-Stores user accounts and authentication data.
+**Content and publishing.** `posts`, `post_tags`, `post_content_types`, `post_performance`, `published_post_edit_metrics`, `content_revisions`, `categories`, `tags`, `authors`, `quality_evaluations`, `fact_overrides`, `content_validator_rules`, `seo_opportunities`, `pipeline_distributions`
 
-```sql
-CREATE TABLE users (
-    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    username VARCHAR(255) NOT NULL UNIQUE,
-    email VARCHAR(255) NOT NULL UNIQUE,
-    password_hash VARCHAR(500),
-    oauth_provider VARCHAR(50),
-    oauth_id VARCHAR(255),
-    full_name VARCHAR(255),
-    avatar_url TEXT,
-    is_active BOOLEAN DEFAULT TRUE,
-    is_admin BOOLEAN DEFAULT FALSE,
-    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-    CONSTRAINT unique_oauth UNIQUE(oauth_provider, oauth_id)
-);
+**Pipeline.** `pipeline_tasks`, _`content_tasks`_, _`pipeline_tasks_view`_, `pipeline_versions`, `pipeline_templates`, `pipeline_atoms`, `pipeline_gate_history`, `task_status_history`, `task_failure_alerts`, `atom_runs`, `approval_queue`, `checkpoints`, `checkpoint_blobs`, `checkpoint_writes`, `checkpoint_migrations`, `orchestrator_training_data`, `creative_drafts`
 
-CREATE INDEX idx_users_email ON users(email);
-CREATE INDEX idx_users_username ON users(username);
-```
+**Topics and niches.** `niches`, `niche_goals`, `niche_sources`, `topic_pool`, `topic_batches`, `topic_candidates`, `internal_topic_candidates`, `discovery_runs`, `entity_demand_cache`
 
-### 2. `pipeline_tasks` Table
+**Media and distribution.** `media_assets`, `media_approvals`, `social_post_drafts`, `community_post_drafts`, `subreddit_profiles`, `newsletter_subscribers`, `campaign_email_logs`, `subscriber_events`, `affiliate_links`, `affiliate_link_keywords`, `affiliate_link_clicks`, _`affiliate_link_clicks_human`_, `pro_subscriptions`, `revenue_events`, `financial_entries`
 
-Stores the content-generation task queue. The Prefect-orchestrated flow
-(`services/flows/content_generation.py`) claims rows via `SELECT ... FOR
-UPDATE SKIP LOCKED`; each task carries a `template_slug` that picks the
-LangGraph template (`canonical_blog` / `dev_diary`) to run.
+**Configuration and plugins.** `app_settings`, `app_state`, `external_taps`, `tap_run_state`, `retention_policies`, `webhook_endpoints`, `webhook_events`, `publishing_adapters`, `qa_gates`, `alert_rules`, `remediation_rules`, `object_stores`, `skill_catalog`, `job_run_state`, `capability_registry`, `agent_permissions`
 
-```sql
-CREATE TABLE pipeline_tasks (
-    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    user_id UUID REFERENCES users(id) ON DELETE CASCADE,
-    template_slug VARCHAR(100) NOT NULL,  -- canonical_blog / dev_diary / ...
-    title VARCHAR(500) NOT NULL,
-    description TEXT,
-    status VARCHAR(50) NOT NULL DEFAULT 'pending',
-    priority VARCHAR(20) DEFAULT 'medium',
-    task_type VARCHAR(50),
-    niche_slug VARCHAR(100),  -- added 2026-05; supersedes the retired category column (dropped by Phase F squash 2026-06-22)
-    task_metadata JSONB DEFAULT '{}',
-    quality_score FLOAT,
-    auto_cancelled_at TIMESTAMP,
-    started_at TIMESTAMP,
-    completed_at TIMESTAMP,
-    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-);
+**Memory and knowledge.** `embeddings`, `knowledge_edges`, `brain_knowledge`, `brain_decisions`, `brain_decision_summaries`, `decision_log`, `writing_samples`, `operator_notes`
 
-CREATE INDEX idx_pipeline_tasks_user_id ON pipeline_tasks(user_id);
-CREATE INDEX idx_pipeline_tasks_status ON pipeline_tasks(status);
-CREATE INDEX idx_pipeline_tasks_created_at ON pipeline_tasks(created_at DESC);
-CREATE INDEX idx_pipeline_tasks_template_slug ON pipeline_tasks(template_slug);
-```
+**Observability and cost.** `audit_log`, `audit_log_summaries`, `cost_logs`, `electricity_costs`, `alert_events`, `alert_actions`, `alert_dedup_state`, `alert_log`, `page_views`, _`page_views_human`_, `external_metrics`, `model_performance`, `routing_outcomes`, `capability_outcomes`, _`lab_outcomes_v1`_, `experiments`, `experiment_variants`, _`experiment_variant_scorecard_v1`_, `benchmark_results`, `bench_run_results`, `gpu_metrics`, `gpu_metrics_hourly`, `gpu_queue`, `gpu_lease_stats`, `gpu_task_sessions`, `sensor_samples`, `sensor_samples_hourly`, _`sensor_samples_unified`_, `clock_skew_samples`, `live_activity`, `service_restart_requests`
 
-### 3. `posts` Table
-
-Stores published blog posts and the awaiting-approval queue. The
-canonical content table — the older `content` example was never the
-production shape.
-
-```sql
-CREATE TABLE posts (
-    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    title VARCHAR(500) NOT NULL,
-    slug VARCHAR(500) NOT NULL UNIQUE,
-    content TEXT,
-    excerpt VARCHAR(1000),
-    cover_image_url TEXT,
-    featured BOOLEAN DEFAULT FALSE,
-    status VARCHAR(50) DEFAULT 'draft',  -- draft / awaiting_approval / published / archived
-    quality_score FLOAT DEFAULT 0,
-    seo_title VARCHAR(255),
-    seo_description VARCHAR(500),
-    seo_keywords TEXT,
-    author VARCHAR(255),
-    tags TEXT[],
-    category VARCHAR(100),
-    metadata JSONB DEFAULT '{}',  -- metadata->>'pipeline_task_id' is the canonical seam back to the source pipeline_tasks row (backfilled 2026-05-28)
-    view_count INTEGER DEFAULT 0,
-    published_at TIMESTAMP,
-    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-);
-
-CREATE INDEX idx_posts_slug ON posts(slug);
-CREATE INDEX idx_posts_status ON posts(status);
-CREATE INDEX idx_posts_published_at ON posts(published_at DESC);
-```
-
-### 4. `audit_log` Table
-
-Canonical historical record — every significant pipeline transition,
-QA decision, writer-fallback event, etc. lands here. Queried by
-`routes/pipeline_events_routes.py` despite the legacy URL prefix.
-
-```sql
-CREATE TABLE audit_log (
-    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    event_type VARCHAR(100) NOT NULL,
-    user_id UUID REFERENCES users(id),
-    severity VARCHAR(20) DEFAULT 'info',  -- info / warning / error / critical
-    details JSONB DEFAULT '{}',
-    error_message TEXT,
-    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-);
-
-CREATE INDEX idx_audit_log_event_type ON audit_log(event_type);
-CREATE INDEX idx_audit_log_created_at ON audit_log(created_at DESC);
-```
-
-### 5. `writing_samples` Table
-
-Stores user writing samples for RAG-based style matching.
-
-```sql
-CREATE TABLE writing_samples (
-    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    title VARCHAR(500),
-    content TEXT NOT NULL,
-    embedding bytea,
-    style_attributes JSONB,
-    quality_score FLOAT,
-    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-);
-
-CREATE INDEX idx_writing_samples_user_id ON writing_samples(user_id);
-CREATE INDEX idx_writing_samples_created_at ON writing_samples(created_at DESC);
-```
+**Auth, chat and bookkeeping.** `users`, `oauth_clients`, `oauth_authorization_codes`, `jwt_blocklist`, `chat_conversations`, `chat_messages`, `chat_plans`, `chat_approvals`, `chat_task_links`, `schema_migrations`, `module_schema_migrations`
 
 ---
 
-## **API Endpoints Reference**
+## Key tables
 
-All content endpoints are served by the FastAPI backend at `http://localhost:8002`.
-See the live OpenAPI spec at `/api/openapi.json` for the full endpoint catalog.
+### `pipeline_tasks`
 
-Key content routes:
+The content task queue. The Prefect flow (`services/flows/content_generation.py`) claims `pending` rows; `template_slug` picks the graph to run (`canonical_blog`, `dev_diary`, `news_short`, …). `content_tasks` and `pipeline_tasks_view` are views over it. `started_at` and `completed_at` are stamped by a trigger, not by application code.
 
-- **Tasks**: `/api/tasks` (GET, POST, PUT, DELETE)
-- **Content**: `/api/content` (GET, POST, PUT)
-- **Posts**: `/api/posts` (GET, POST, PUT, DELETE)
-- **Categories**: `/api/categories` (GET, POST, PUT, DELETE)
+| Column                            | Type                     | Nullable |
+| --------------------------------- | ------------------------ | -------- |
+| `id`                              | integer                  | no       |
+| `task_id`                         | character varying        | no       |
+| `task_type`                       | character varying        | no       |
+| `topic`                           | character varying        | no       |
+| `status`                          | character varying        | no       |
+| `stage`                           | character varying        | no       |
+| `site_id`                         | uuid                     | yes      |
+| `style`                           | character varying        | yes      |
+| `tone`                            | character varying        | yes      |
+| `target_length`                   | integer                  | yes      |
+| `primary_keyword`                 | character varying        | yes      |
+| `target_audience`                 | character varying        | yes      |
+| `percentage`                      | integer                  | yes      |
+| `message`                         | text                     | yes      |
+| `model_used`                      | character varying        | yes      |
+| `error_message`                   | text                     | yes      |
+| `created_at`                      | timestamp with time zone | no       |
+| `updated_at`                      | timestamp with time zone | no       |
+| `started_at`                      | timestamp with time zone | yes      |
+| `completed_at`                    | timestamp with time zone | yes      |
+| `seed_url`                        | text                     | yes      |
+| `awaiting_gate`                   | character varying        | yes      |
+| `gate_artifact`                   | jsonb                    | no       |
+| `gate_paused_at`                  | timestamp with time zone | yes      |
+| `niche_slug`                      | text                     | yes      |
+| `topic_batch_id`                  | uuid                     | yes      |
+| `template_slug`                   | text                     | yes      |
+| `auto_cancelled_at`               | timestamp with time zone | yes      |
+| `retry_count`                     | integer                  | no       |
+| `media_pipeline_dispatched_at`    | timestamp with time zone | yes      |
+| `podcast_dispatched_at`           | timestamp with time zone | yes      |
+| `media_pipeline_redispatch_count` | integer                  | no       |
+| `last_progress_at`                | timestamp with time zone | yes      |
+| `regen_images_attempts`           | integer                  | no       |
+| `regen_images_pending`            | boolean                  | no       |
+| `regen_text_attempts`             | integer                  | no       |
+| `regen_text_pending`              | boolean                  | no       |
+| `podcast_redispatch_count`        | integer                  | no       |
+| `trace_context`                   | jsonb                    | yes      |
+| `media_pipeline_cap_reset_at`     | timestamp with time zone | yes      |
+| `media_pipeline_unclaim_count`    | integer                  | no       |
+| `media_pipeline_cap_reset_count`  | integer                  | no       |
+| `content_flow_run_id`             | text                     | yes      |
+
+### `posts`
+
+Published posts and drafts awaiting approval. `metadata->>'pipeline_task_id'` is the link back to the task that produced a post.
+
+| Column                | Type                     | Nullable |
+| --------------------- | ------------------------ | -------- |
+| `id`                  | uuid                     | no       |
+| `title`               | text                     | yes      |
+| `slug`                | character varying        | yes      |
+| `status`              | character varying        | yes      |
+| `category_id`         | uuid                     | yes      |
+| `view_count`          | integer                  | yes      |
+| `published_at`        | timestamp with time zone | yes      |
+| `created_at`          | timestamp with time zone | yes      |
+| `updated_at`          | timestamp with time zone | yes      |
+| `site_id`             | uuid                     | yes      |
+| `seo_description`     | character varying        | yes      |
+| `seo_keywords`        | character varying        | yes      |
+| `cover_image_url`     | character varying        | yes      |
+| `created_by`          | character varying        | yes      |
+| `updated_by`          | character varying        | yes      |
+| `content`             | text                     | yes      |
+| `excerpt`             | text                     | yes      |
+| `seo_title`           | character varying        | yes      |
+| `featured_image_url`  | character varying        | yes      |
+| `featured_image_data` | jsonb                    | yes      |
+| `metadata`            | jsonb                    | yes      |
+| `author`              | character varying        | yes      |
+| `reading_time`        | integer                  | yes      |
+| `word_count`          | integer                  | yes      |
+| `author_id`           | uuid                     | yes      |
+| `tag_ids`             | ARRAY                    | yes      |
+| `preview_token`       | text                     | yes      |
+| `distributed_at`      | timestamp with time zone | yes      |
+| `awaiting_gate`       | character varying        | yes      |
+| `gate_artifact`       | jsonb                    | no       |
+| `gate_paused_at`      | timestamp with time zone | yes      |
+| `media_to_generate`   | ARRAY                    | no       |
+| `cli_idempotency_key` | text                     | yes      |
+| `video_shot_list`     | jsonb                    | yes      |
+
+### `app_settings`
+
+All runtime configuration. `is_secret` rows are encrypted and are read with `get_secret`, never from the settings cache.
+
+| Column          | Type                     | Nullable |
+| --------------- | ------------------------ | -------- |
+| `id`            | integer                  | no       |
+| `key`           | character varying        | no       |
+| `value`         | text                     | no       |
+| `category`      | character varying        | yes      |
+| `description`   | text                     | yes      |
+| `is_secret`     | boolean                  | yes      |
+| `created_at`    | timestamp with time zone | yes      |
+| `updated_at`    | timestamp with time zone | yes      |
+| `is_active`     | boolean                  | no       |
+| `owner`         | text                     | yes      |
+| `value_type`    | text                     | yes      |
+| `deprecated`    | boolean                  | no       |
+| `superseded_by` | text                     | yes      |
+| `last_read_at`  | timestamp with time zone | yes      |
+
+### `audit_log`
+
+The historical record: pipeline transitions, QA verdicts, findings and job runs. The time column is `timestamp`.
+
+| Column       | Type                     | Nullable |
+| ------------ | ------------------------ | -------- |
+| `id`         | bigint                   | no       |
+| `timestamp`  | timestamp with time zone | yes      |
+| `event_type` | character varying        | no       |
+| `source`     | text                     | no       |
+| `task_id`    | character varying        | yes      |
+| `details`    | jsonb                    | yes      |
+| `severity`   | character varying        | yes      |
+
+### `embeddings`
+
+pgvector storage for semantic search, keyed by `(source_table, source_id)`. `chunk_text` is what retrieval reads; `text_preview` is a short display slice.
+
+| Column            | Type                     | Nullable |
+| ----------------- | ------------------------ | -------- |
+| `id`              | bigint                   | no       |
+| `source_table`    | character varying        | no       |
+| `source_id`       | character varying        | no       |
+| `content_hash`    | character varying        | no       |
+| `chunk_index`     | integer                  | yes      |
+| `text_preview`    | character varying        | no       |
+| `embedding_model` | character varying        | no       |
+| `embedding`       | USER-DEFINED             | no       |
+| `metadata`        | jsonb                    | yes      |
+| `created_at`      | timestamp with time zone | yes      |
+| `updated_at`      | timestamp with time zone | yes      |
+| `writer`          | character varying        | yes      |
+| `origin_path`     | text                     | yes      |
+| `is_summary`      | boolean                  | no       |
+| `chunk_text`      | text                     | yes      |
+| `text_search`     | tsvector                 | yes      |
+
+---
+
+## API
+
+The HTTP routes over these tables are documented in the
+[API reference](../api/index). The OpenAPI document is served at
+`/api/openapi.json` on a development worker; a production worker does not
+serve it.
 
 ---
 

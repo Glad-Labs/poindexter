@@ -345,7 +345,10 @@ services:
       LOCAL_POSTGRES_DB: ${LOCAL_POSTGRES_DB:-poindexter_brain}
       API_URL: "http://worker:8002"
       WORKER_API_URL: "http://worker:8002"
-      SITE_URL: ${SITE_URL:-https://www.gladlabs.io}
+      # Empty by default: the brain reads the install's own
+      # app_settings.site_url. This used to default to the author's site,
+      # which made every install poll it.
+      SITE_URL: ${SITE_URL:-}
       OLLAMA_URL: "http://host.docker.internal:11434"
       GRAFANA_URL: "http://grafana:3000"
       GRAFANA_PASSWORD: ${GRAFANA_PASSWORD:?Run 'poindexter setup' — GRAFANA_PASSWORD is generated in bootstrap.toml}

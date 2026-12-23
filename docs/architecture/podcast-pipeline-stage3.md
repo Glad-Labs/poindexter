@@ -335,6 +335,24 @@ real rows, real HEADs, no writes. It scanned 121 posts, 65 of them with a
 delivered episode. An authenticated HEAD on each of the 65 found every one
 present, in 7.5 s one at a time.
 
+### Sizes the row-stamp never knew (2026-12-23)
+
+The feed takes each `<enclosure length>` from `media_assets.file_size_bytes`.
+`media_reconciliation`'s row-stamp pass learns a file is in the bucket from a
+public HEAD and writes the URL, but never the size. On 2026-12-22 the feed
+listed `length="0"` for 21 of its 100 episodes: every one a row stamped on
+2026-06-03/04, each for a file of about 3 MB that had been in the bucket the
+whole time.
+
+The job now has a pass after the stamp: for each delivered
+(`storage_provider = 'cloudflare_r2'`) podcast row with no size it asks the
+bucket (the authenticated HeadObject the integrity check uses) and writes the
+answer. Oldest first, at most `podcast_size_backfill_cap_per_cycle` (25) a
+cycle, `0` to turn it off. A row whose re-render is waiting for review is
+`local` and is skipped: its file is not the one at the delivery key. The count
+is the job's `sized_podcast` metric. The feed's copy in the bucket follows on
+the next `media_feed_reconciliation` pass.
+
 ## 5. Vocabulary
 
 End-state (shipped #1460): `media_assets.type ∈ {podcast, video, video_short}`;
@@ -392,7 +410,7 @@ in between — two live bugs proved it on the same episode:
   skipped the mix **silently** when the path was empty; an unusable-but-expected
   sting now raises a `podcast_sting_missing` finding.
 - **The episode name was said twice.** `_build_intro` announces
-  "Welcome to {show}. Today's episode: {title}.", and the script model — handed
+  `"Welcome to {show}. Today's episode: {title}."`, and the script model — handed
   `ARTICLE TITLE:` — opened with its own greeting or a bare title echo on 3 of
   the 4 episodes rendered 08-06..08. **Fix:** a prompt rule in
   `skills/content/podcast/SKILL.md` (soft) plus `dedupe_episode_title` (the
@@ -672,6 +690,54 @@ Contract tests: `test_media_asset_recorder` (podcast `ON CONFLICT` shape),
 `tests/integration_db/test_dedup_podcast_media_asset` (unique guard blocks a 2nd
 row; recorder upsert is idempotent against the real index; migration de-dups +
 backs up losers). Closes [Glad-Labs/poindexter#884](https://github.com/Glad-Labs/poindexter/issues/884).
+
+## 12b. Re-rendering a delivered episode (2026-12-22, poindexter#1090)
+
+A post holds one podcast `media_assets` row and one `media_approvals` row.
+Rendering an episode again (`POST /api/podcast/generate/{post_id}`, or any
+caller of `PodcastService.generate_episode` for a post whose episode is already
+out) used to overwrite that row with the new file's size and duration and blank
+its `url`, while the approval stayed approved and dispatched. Nothing delivered
+the new file, so the feed served the old audio under the new file's `length`
+and `itunes:duration`. On 2026-09-28, 21 of 25 such episodes had a bucket
+object whose size disagreed with their row. The rows were repaired that day
+(`scripts/repair_podcast_rows_to_delivered.py`); the path that produced them
+stayed open.
+
+The rule: **a re-render goes back through review, and the delivered episode is
+not replaced until that review passes.** `services/podcast_rerender.py` holds
+it:
+
+| Step              | What happens                                                                                                                                                                                              |
+| ----------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Render recorded   | The delivered facts (`url`, size, duration, `storage_provider`, `dispatched_at`) are copied into `media_assets.metadata['delivered']` first. Then the row takes the new file's facts, with `url` empty.   |
+| Sent to review    | The approval goes back to `pending`, its grade is cleared so the new file is graded, and the operator is pinged. The asset's `storage_provider` becomes `local`.                                          |
+| While it waits    | The feed lists the episode from the copy, whatever the approval status. The bucket still holds the delivered file, so the feed and the bucket agree, and a slow review leaves no gap in Apple or Spotify. |
+| Approved          | Nothing changes for listeners until `podcast_distribute` uploads the new file to the same key. That write stamps the row and drops the copy.                                                              |
+| Rejected          | `media_approval_service.decide` restores the row from the copy and returns the approval to approved and dispatched. The operator rejected the new file, not the episode.                                  |
+| Re-rendered again | The first copy is kept. It describes the bucket, and the bucket has not changed.                                                                                                                          |
+
+Three consequences worth knowing:
+
+- **Every render recorded on this path is sent to review**, including a first
+  one. `podcast_distribute` seeds approvals too, but only while
+  `podcast_pipeline_trigger_enabled` is on, and it never reopens an approval
+  that was already decided. A rejected episode that is re-rendered therefore
+  returns to the queue.
+- **If the copy cannot be taken, the render is not recorded.** Recording it
+  would reproduce the fault. The audio file is still on disk.
+- **A rejected re-render does not show on the "Why media was rejected" panel.**
+  That panel counts rows whose status is `rejected`, and this row goes back to
+  `approved`. The rejection stays readable on the row (`decided_by`, `notes`,
+  `reject_reason`) with the note "re-render rejected; delivered episode kept".
+
+`storage_provider = 'local'` on a held row is what keeps the bucket watchdog
+(§ Delivered-episode integrity) from treating the unreviewed file as the
+delivered one and re-uploading it if the bucket object went missing.
+
+The feed's episode query is the module constant `_FEED_EPISODES_SQL` in
+`routes/podcast_routes.py`. `tests/integration_db/test_podcast_rerender_sql.py`
+runs it, the real upsert and every statement above on real Postgres.
 
 ## 13. How a podcast is graded (2026-09-18)
 

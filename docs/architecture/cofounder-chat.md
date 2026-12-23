@@ -124,7 +124,7 @@ double clicks and replays get `already_resolved`), executes the stored call
 via the same registry handler on approve, stamps the card + appends a
 `system` message with the real outcome, and audits
 `chat_approval_resolved`. `agent_permissions`
-(`console_chat`/<tool>/`execute`) is the override lane: `allowed=false`
+(`console_chat/<tool>/execute`) is the override lane: `allowed=false`
 forbids; `allowed=true, requires_approval=false` runs inline; indeterminate
 checks fail closed to the card. The post-lifecycle buttons on completion
 cards (Approve/Reject/Publish) reuse the console's existing task endpoints

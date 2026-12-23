@@ -167,6 +167,38 @@ class TestPortrait:
                 await ps.upload_portrait(persona, str(f), site_config=_presenter())
 
 
+    @pytest.mark.asyncio
+    async def test_a_vertical_portrait_is_stored_beside_the_main_one(self, tmp_path):
+        f = tmp_path / "tall.png"
+        f.write_bytes(b"PNG")
+        uploader = MagicMock()
+        uploader.upload_to_r2 = AsyncMock(return_value="https://cdn/personas/presenter-vertical.png")
+        with patch("poindexter.services.r2_upload_service.R2UploadService", return_value=uploader):
+            await ps.upload_portrait(ps.Persona(slug="presenter"), str(f), site_config=_presenter(), vertical=True)
+            await ps.upload_portrait(ps.Persona(slug="presenter"), str(f), site_config=_presenter())
+        keys = [c.args[1] for c in uploader.upload_to_r2.await_args_list]
+        assert keys == ["personas/presenter-vertical.png", "personas/presenter.png"]
+
+
+class TestPortraitForTheFrame:
+    def test_a_tall_frame_takes_the_vertical_portrait_when_there_is_one(self):
+        sc = _presenter(**{
+            "persona.presenter.portrait_url": "https://cdn/wide.webp",
+            "persona.presenter.portrait_url_vertical": "https://cdn/tall.png",
+        })
+        p = ps.get_persona(sc, "presenter")
+        assert p.portrait_for("portrait") == "https://cdn/tall.png"
+        assert p.portrait_for("landscape") == "https://cdn/wide.webp"
+
+    def test_without_one_every_frame_takes_the_main_portrait(self):
+        p = ps.get_persona(_presenter(**{"persona.presenter.portrait_url": "https://cdn/wide.webp"}), "presenter")
+        assert p.portrait_for("portrait") == p.portrait_for("landscape") == "https://cdn/wide.webp"
+        # A vertical picture alone is not a portrait: wide frames would have none.
+        only_tall = ps.get_persona(
+            _presenter(**{"persona.presenter.portrait_url_vertical": "https://cdn/tall.png"}), "presenter")
+        assert only_tall.has_portrait is False
+
+
 class TestVoiceExaggeration:
     def test_parsed_as_a_number_or_none(self):
         from poindexter.services import persona_service as ps

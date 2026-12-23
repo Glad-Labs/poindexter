@@ -83,3 +83,67 @@ async def test_finalize_fails_when_nothing_was_rendered():
     with patch("poindexter.services.news_shorts.mark_standalone", AsyncMock(return_value=[])):
         with pytest.raises(RuntimeError, match="no rendered video_short"):
             await news_short_finalize.run(_state(news_short=STORY))
+
+
+# --- show format (services/news_short_format.py) ---------------------------
+
+
+@pytest.mark.asyncio
+async def test_a_story_in_a_show_format_leaves_with_its_shot_list():
+    from poindexter.services.news_short_format import FormatResult
+
+    story = {**STORY, "source_text": "page", "subject": "AI", "format": "number"}
+    made = FormatResult(script="six lines", shot_list={"director_model": "format:m", "shots": []})
+    with patch("poindexter.services.news_short_format.make", AsyncMock(return_value=made)) as make, \
+         patch("poindexter.services.news_shorts.write_script", AsyncMock()) as write:
+        out = await news_short_write_script.run(_state(news_short=story))
+    assert out == {
+        "short_summary_script": "six lines", "podcast_script": "",
+        "short_shot_list": {"director_model": "format:m", "shots": []},
+    }
+    assert make.call_args.kwargs["niche_slug"] == "starter-blog"
+    assert make.call_args.kwargs["task_id"] == "t1"
+    assert make.call_args.kwargs["image_dir"].endswith("video")
+    write.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_a_story_the_format_cannot_take_is_written_the_plain_way_and_says_so():
+    from poindexter.services.news_short_format import FormatResult
+
+    story = {**STORY, "source_text": "page", "format": "number"}
+    seen: list[dict] = []
+    with patch("poindexter.services.news_short_format.make",
+               AsyncMock(return_value=FormatResult(note="the story does not fit the format"))), \
+         patch("poindexter.services.news_shorts.write_script", AsyncMock(return_value=("plain script", ""))), \
+         patch("poindexter.utils.findings.emit_finding", lambda **kw: seen.append(kw)):
+        out = await news_short_write_script.run(_state(news_short=story))
+    assert out == {"short_summary_script": "plain script", "podcast_script": ""}
+    assert [f["kind"] for f in seen] == ["news_short_format_unfilled"]
+    assert "does not fit" in seen[0]["body"] and seen[0]["extra"]["template"] == "number"
+
+
+@pytest.mark.asyncio
+async def test_with_no_format_named_the_form_is_never_asked_for():
+    story = {**STORY, "source_text": "page"}
+    with patch("poindexter.services.news_short_format.make", AsyncMock()) as make, \
+         patch("poindexter.services.news_shorts.write_script", AsyncMock(return_value=("plain", ""))):
+        await news_short_write_script.run(_state(news_short=story))
+    make.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_the_director_and_reviewer_leave_a_formats_shot_list_alone():
+    from poindexter.modules.content.stages.generate_video_shot_list import (
+        GenerateVideoShotListStage,
+    )
+    from poindexter.modules.content.stages.review_video_shot_list import ReviewVideoShotListStage
+
+    built = {"director_model": "format:anthropic/claude-x", "shots": [{"idx": 0}]}
+    context = {"title": "t", "content": "page", "short_only": True, "short_shot_list": built,
+               "short_summary_script": "six lines", "task_id": "t1"}
+    planned = await GenerateVideoShotListStage().execute(dict(context), {})
+    reviewed = await ReviewVideoShotListStage().execute(dict(context), {})
+    for result in (planned, reviewed):
+        assert result.ok and result.metrics == {"skipped": True, "format": True}
+        assert not (result.context_updates or {}).get("short_shot_list")

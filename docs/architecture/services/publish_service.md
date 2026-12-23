@@ -22,7 +22,7 @@ promote and tail exits — fan out a list of fire-and-forget side
 effects.
 
 Side effects (each gated by feature toggles or local-mode checks):
-embed into pgvector, cross-post to Dev.to, ISR
+embed into pgvector, ISR
 revalidation on Vercel, static JSON export to R2, IndexNow + Google
 sitemap pings, newsletter blast, operator notification. Podcast/video
 generation, delivery to R2, and RSS feed rebuilds are NOT done here —
@@ -72,15 +72,16 @@ All from `app_settings` via `site_config`:
   still sends the ping; setting `indexnow_ping_url=""` disables.
 - `indexnow_ping_url` (default `https://api.indexnow.org/indexnow`) —
   set to `""` to skip IndexNow entirely.
-- `google_sitemap_ping_url` (default `https://www.google.com/ping`) —
-  set to `""` to skip Google sitemap ping.
-- `max_posts_per_day` (default `3`, only when `honor_pacing=True`).
+- `google_sitemap_ping_url` (default empty, so no ping is sent) — Google
+  retired its `/ping` endpoint; set this only to an engine that still takes
+  a sitemap ping.
+- `max_posts_per_day` (seeded `8`, only when `honor_pacing=True`).
 - `publish_spacing_hours` (default `4`, only when `honor_pacing=True`).
 
 Bootstrap-only env var:
 
 - `DEPLOYMENT_MODE` — `"worker"` flips on the local-mode side effects
-  (pgvector embed, Dev.to cross-post, newsletter); `"coordinator"` (the
+  (pgvector embed, newsletter); `"coordinator"` (the
   default) skips them all. Read directly from the environment rather
   than via `site_config`, deliberately, so the check is consistent
   with how `main.py` decides which mode to start in. See
@@ -110,7 +111,10 @@ Bootstrap-only env var:
   - Cloudflare R2 / S3 (`upload_to_r2`, via `static_export_service` for
     the post's JSON — NOT for podcast/video, which this file no longer
     touches; see "What it does" above)
-  - Dev.to (`DevToCrossPostService`)
+  - Dev.to is NOT sent from here. Until 2026-12-23 three publish seams
+    called `DevToCrossPostService.cross_post_by_post_id` on every post,
+    skipping the content-type and quality gate. `CrosspostToDevtoJob`
+    (every 4 hours) is now the only sender.
   - Media distribution — podcast delivery via
     `services/jobs/podcast_distribute.py`, video/YouTube/Postiz via the
     `publishing_adapters` surface (`services/jobs/media_distribute.py`)

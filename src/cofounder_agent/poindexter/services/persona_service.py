@@ -50,6 +50,7 @@ FIELDS: tuple[str, ...] = (
     "voice_ref_audio_url",
     "voice_exaggeration",
     "portrait_url",
+    "portrait_url_vertical",
     "portrait_prompt",
     "portrait_seed",
     "style_policy",
@@ -84,6 +85,11 @@ class Persona:
     # in the 2026-10-13 audition) where the house narrator stays at 0.65.
     voice_exaggeration: float | None = None
     portrait_url: str = ""
+    # The same person framed for a tall (9:16) frame. A talking clip starts
+    # from the portrait cropped to the frame's shape, and the middle of a wide
+    # head-and-shoulders picture is a face that fills the screen. Empty = the
+    # one portrait is used for every frame shape.
+    portrait_url_vertical: str = ""
     portrait_prompt: str = ""
     portrait_seed: int | None = None
     style_policy: str = "photoreal"
@@ -105,6 +111,12 @@ class Persona:
     @property
     def has_portrait(self) -> bool:
         return bool(self.portrait_url)
+
+    def portrait_for(self, orientation: str) -> str:
+        """The portrait a talking clip in a frame of this shape starts from."""
+        if orientation == "portrait" and self.portrait_url_vertical:
+            return self.portrait_url_vertical
+        return self.portrait_url
 
     @property
     def visual_description(self) -> str:
@@ -194,6 +206,7 @@ def _parse(slug: str, raw: dict[str, str]) -> Persona:
         voice_ref_audio_url=(raw.get("voice_ref_audio_url") or "").strip(),
         voice_exaggeration=exaggeration,
         portrait_url=(raw.get("portrait_url") or "").strip(),
+        portrait_url_vertical=(raw.get("portrait_url_vertical") or "").strip(),
         portrait_prompt=raw.get("portrait_prompt", "") or "",
         portrait_seed=seed,
         style_policy=(raw.get("style_policy") or "photoreal").strip() or "photoreal",
@@ -364,19 +377,24 @@ async def upsert_persona(
     return stored
 
 
-def _portrait_key(slug: str, seed: int | None) -> str:
+def _portrait_key(slug: str, seed: int | None, *, vertical: bool = False) -> str:
     tag = f"-{seed}" if seed is not None else ""
-    return f"personas/{slug}{tag}.png"
+    return f"personas/{slug}{tag}{'-vertical' if vertical else ''}.png"
 
 
-async def upload_portrait(persona: Persona, local_path: str, *, site_config: Any) -> str:
-    """Upload an existing portrait file for ``persona``; returns its public URL."""
+async def upload_portrait(
+    persona: Persona, local_path: str, *, site_config: Any, vertical: bool = False,
+) -> str:
+    """Upload an existing portrait file for ``persona``; returns its public URL.
+
+    ``vertical`` stores it beside the main portrait under its own name, as the
+    picture for tall frames (``portrait_url_vertical``)."""
     if not os.path.exists(local_path):
         raise PersonaError(f"portrait file not found: {local_path}")
     from poindexter.services.r2_upload_service import R2UploadService
 
     url = await R2UploadService(site_config=site_config).upload_to_r2(
-        local_path, _portrait_key(persona.slug, persona.portrait_seed), "image/png",
+        local_path, _portrait_key(persona.slug, persona.portrait_seed, vertical=vertical), "image/png",
     )
     if not url:
         raise PersonaError(

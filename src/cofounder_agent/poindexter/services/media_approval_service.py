@@ -743,6 +743,17 @@ async def decide(
         f" (reason: {reject_reason})" if reject_reason else "",
     )
 
+    # Rejecting a re-render of a delivered podcast episode rejects the new
+    # file, not the episode: the row goes back to the delivered facts and the
+    # approval to approved-and-dispatched (services/podcast_rerender.py). The
+    # rejection stays readable in decided_by / notes / reject_reason. Not
+    # swallowed: a failed restore would leave the delivered episode marked
+    # rejected, and the caller has to know.
+    if medium == "podcast" and not approved:
+        from poindexter.services import podcast_rerender
+
+        await podcast_rerender.restore_delivered(db, str(post_id))
+
     # Propagate the decision to the published feed now, in both directions
     # (see the docstring for why a reject needs it as much as an approve).
     #

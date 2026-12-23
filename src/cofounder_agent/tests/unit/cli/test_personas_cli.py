@@ -84,6 +84,21 @@ def test_create_writes_the_field_family(harness):
     assert {"persona.host.display_name", "persona.host.voice_id", "persona.host.style_policy", "persona.host.enabled"} <= keys
 
 
+def test_set_portrait_vertical_writes_its_own_field(harness, tmp_path):
+    _sc, settings = harness
+    still = tmp_path / "tall.png"
+    still.write_bytes(b"PNG")
+    upload = AsyncMock(return_value="https://cdn/personas/presenter-vertical.png")
+    with patch.object(cli.ps, "upload_portrait", upload):
+        out = CliRunner().invoke(cli.personas_group, ["set-portrait", "presenter", str(still), "--vertical"])
+    assert out.exit_code == 0, out.output
+    assert upload.await_args.kwargs["vertical"] is True
+    written = {c.args[0]: c.args[1] for c in settings.set.await_args_list}
+    # The wide portrait is left as it is.
+    assert written == {"persona.presenter.portrait_url_vertical": "https://cdn/personas/presenter-vertical.png"}
+    assert "portrait_url_vertical = https://cdn/" in out.output
+
+
 def test_portrait_stores_url_prompt_and_seed(harness):
     _sc, settings = harness
     with patch.object(cli.ps, "render_portrait", AsyncMock(return_value=("https://cdn/p.png", "Editorial photograph…", "/tmp/p.png"))):

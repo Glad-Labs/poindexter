@@ -1,6 +1,6 @@
 # Poindexter CLI Reference
 
-**Last Updated:** 2026-09-28
+**Last Updated:** 2026-12-23
 
 The `poindexter` command is installed as a console script when you
 `pip install -e src/cofounder_agent`. It's the primary operator
@@ -17,8 +17,10 @@ interface for everything you'd otherwise do by hand with `psql` or
 > checkout that has fallen behind `main` quietly runs old behaviour. See
 > [the host CLI surface](ci-deploy-chain.md#the-host-cli-is-a-fifth-surface-and-it-runs-the-deploy-clone).
 
-All commands take `--help` for inline documentation. This page is the
-consolidated reference.
+All commands take `--help` for inline documentation. This page explains the
+groups you will use most. The complete list (every command, argument and
+option, generated from the CLI itself) is the
+[CLI command index](../reference/cli-commands.md).
 
 ---
 
@@ -36,7 +38,7 @@ consolidated reference.
 | `pro`         | Operate the Pro delivery chain — subscription status, reconcile sync, GitHub access link/unlink                        |
 | `newsletter`  | Newsletter signup path — pull the Resend signup segment into `newsletter_subscribers`, run the signup canary           |
 | `schedule`    | Scheduled-publish queue (batch/list/show/shift/clear/at) + publish-approval gate (approve/reject/pending/show-pending) |
-| `topics`      | Topic-decision approval queue (list/show/approve/reject/propose)                                                       |
+| `topics`      | Topic discovery — sweep a niche, rank/resolve/reject its batch, and manage niches (goals, sources, scope)              |
 | `gates`       | HITL pipeline gates — approve/reject/pending/show + list/set toggles                                                   |
 | `migrate`     | Schema migration runner (status / up / down)                                                                           |
 | `game`        | Claim the GPU for a bounded window — parks GPU services, pauses pipeline GPU work ([game-mode.md](game-mode.md))       |
@@ -617,176 +619,99 @@ poindexter newsletter canary --json
 
 ## `topics`
 
-Operator interface for the topic-decision approval queue
-([Glad-Labs/poindexter#146][issue-146]). When
-`pipeline_gate_topic_decision = on`, anticipation_engine output and
-manual proposals both land in the same queue rather than auto-running.
-Drain the queue at your own pace.
+Operator commands for topic discovery. Topics are found per **niche**, in
+**batches**: a sweep collects candidates from the niche's sources, ranks them
+against the niche's goals, and opens one batch (`batch_size` candidates). One
+candidate from the batch becomes a content task.
 
-[issue-146]: https://github.com/Glad-Labs/poindexter/issues/146
+Sweeps run on their own (`run_niche_topic_sweep`, every 30 minutes, subject to
+the niche's cadence floor and to there being no batch already open). What
+happens to an open batch depends on `topic_auto_resolve_enabled`:
 
-The gate is **opt-in**. Enable it with:
+- **`true`** (the seeded default): the `topic_auto_resolve` job promotes the
+  top-ranked candidate, at most `topic_auto_resolve_max_per_cycle` batches per
+  run and one per niche every `topic_auto_resolve_niche_cooldown_hours`. You
+  can still re-rank or reject a batch before it fires.
+- **`false`**: batches wait for you. Use the commands below.
 
-```bash
-poindexter gates set topic_decision on
-```
+A batch nobody resolves expires after `niche_batch_expires_days` (7).
 
-`poindexter gates list` shows two groups: the **DEFAULT PUBLISH GATE**
-— the always-on `awaiting_approval` per-post sign-off that actually holds
-every post, with its live pending count and the global auto-publish posture
-(`auto_publish_threshold`, `require_human_approval`, and any armed niches) —
-and the **CONFIGURABLE GATES** table, each toggleable gate with its `STATE`
-(`enabled`/`disabled`), `WIRED INTO` (where it fires, e.g. `canonical_blog`,
-`seo_refresh`, `scheduled_publisher`), and `PENDING` count. `--json` emits the
-full rows (a superset of the table, including each gate's `mechanism`:
-`graph-node` / `imperative-hold` / `default`).
+See [Niches and the writer](../architecture/niches-and-rag-modes.md) for how a
+sweep ranks, and the [operator guide](niche-topic-discovery-operator-guide.md)
+for the day-to-day flow.
 
-With `topic_decision` off, manual `topics propose` calls land at
-`status='pending'` and the worker runs them end-to-end exactly like
-auto-discovered topics — the gate is purely additive.
+### `topics sweep --niche <slug>`
 
-### `topics list [--source NAME] [--json]`
+Run a discovery sweep now. It is the same call the scheduled job makes, so the
+cadence floor and the open-batch check still apply; when it skips, it prints
+why.
 
-Show every topic currently paused at `topic_decision`. Oldest-first so
-you work the queue chronologically.
+### `topics show-batch --niche <slug>`
 
-```bash
-poindexter topics list                      # all pending
-poindexter topics list --source manual      # only your hand-typed ones
-poindexter topics list --source anticipation_engine
-poindexter topics list --json | jq '.[].task_id'
-```
+Show the niche's open batch: each candidate with its system rank (`sys#N`),
+your rank if you set one (`#N`), score and title.
 
-Output columns: `TASK_ID` (first 8 chars of UUID), `AGE` (relative —
-`5m`, `2h`, `1d`), `SOURCE`, `TOPIC`. Empty queues exit zero with a
-friendly message — that's a normal state, not an error.
+### `topics rank-batch <batch_id> --order A,B,C`
 
-### `topics show <task_id> [--json]`
+Set your own order, best first. Each entry is a candidate UUID, a `sys#N`
+marker or a `#N` marker, exactly as `show-batch` prints them.
 
-Pretty-print the full artifact for one queued topic. The artifact
-shape:
+### `topics edit-winner <batch_id> [--topic TEXT] [--angle TEXT]`
 
-```json
-{
-  "topic": "...",
-  "primary_keyword": "...",
-  "tags": ["...", ...],
-  "category_suggestion": "...",
-  "source": "anticipation_engine" | "manual" | "...",
-  "research_summary": "<= ~200 words, omitted if research hasn't run yet>",
-  "score_signals": {
-    "novelty": <float|null>,
-    "internal_link_potential": <float|null>,
-    "category_balance": <string|float|null>
-  }
-}
-```
+Rewrite the title or angle of the rank-1 candidate before it is resolved.
 
-### `topics approve <task_id> [--feedback TEXT] [--json]`
+### `topics resolve-batch <batch_id>`
 
-Approve a queued topic — flips it to `pending` and resumes the
-pipeline.
+Close the batch and send its rank-1 candidate to the pipeline as a content
+task.
+
+### `topics reject-batch <batch_id> [--reason TEXT]`
+
+Discard the batch. Its candidates go back to the pool and the niche is free to
+sweep again.
+
+### `topics niche …`
+
+| Command                                               | What it does                                                                     |
+| ----------------------------------------------------- | -------------------------------------------------------------------------------- |
+| `topics niche list`                                   | List active niches.                                                              |
+| `topics niche show <slug>`                            | Print a niche's goals, sources, scope and batch settings as JSON.                |
+| `topics niche create <slug> --name "..."`             | Create a niche (`--batch-size`, `--cadence-floor`, repeatable `--audience-tag`). |
+| `topics niche set-goals <slug> GOAL=WEIGHT ...`       | Replace the ranking goals; weights sum to 100.                                   |
+| `topics niche set-sources <slug> NAME=WEIGHT[:off] …` | Replace the source weights; a source not listed is removed.                      |
+| `topics niche set-scope <slug> --subject "..."`       | Say what the niche covers (`--exclude`, `--no-filter`, `--clear`).               |
+| `topics niche check-scope <slug>`                     | Judge the current topic pool against the scope. Read-only.                       |
+| `topics niche set-cadence <slug> <posts/day>`         | Per-niche override of the cadence SLO the brain checks.                          |
+| `topics niche set-writer-prompt <slug> --file PATH`   | Set a writer prompt override for the niche (`--clear` removes it).               |
+
+### Worked example
 
 ```bash
-poindexter topics approve abcd1234-5678-...
-poindexter topics approve abcd1234 --feedback "great angle for hardware niche"
+$ poindexter topics niche create real-estate --name "Real Estate Investing" --cadence-floor 120
+$ poindexter topics niche set-goals real-estate AUTHORITY=40 EDUCATION=30 TRAFFIC=20 REVENUE=10
+$ poindexter topics niche set-sources real-estate web_search=50 internal_rag=50
+$ poindexter topics niche set-scope real-estate --subject "buying and operating rental property"
+
+$ poindexter topics sweep --niche real-estate
+$ poindexter topics show-batch --niche real-estate
+$ poindexter topics rank-batch <batch_id> --order sys#2,sys#1,sys#3
+$ poindexter topics resolve-batch <batch_id>
 ```
 
-Alias for `poindexter gates approve <task_id> --gate topic_decision` with
-the gate name asserted explicitly so a misrouted task fails loudly.
+### Queueing one topic by hand
 
-### `topics reject <task_id> [--reason TEXT] [--json]`
+To put a specific topic straight into the pipeline, skipping discovery, use
+[`tasks create`](#tasks-create-topic). There is no `topics propose`.
 
-Reject a queued topic — flips it to `dismissed` (the topic-decision
-gate's reject status) and ends the task.
+### Topics held at a gate
 
-```bash
-poindexter topics reject abcd1234 --reason "off-brand for the gaming category"
-```
+A task paused at a pipeline gate (any gate, including a topic gate when one is
+enabled) is handled with the `gates` group, not `topics`: `gates pending`,
+`gates show <task_id>`, `gates approve <task_id>`, `gates reject <task_id>`.
 
-### `topics propose --topic "..." [flags]`
-
-Manually inject a topic into the queue. Lands the same way an
-anticipation_engine auto-proposal would — at
-`awaiting_gate='topic_decision'` when the gate is on, otherwise at
-`status='pending'`.
-
-```bash
-poindexter topics propose --topic "Why custom water cooling beats AIOs in 2026" \
-  --keyword "custom water cooling" \
-  --tags pc-hardware,cooling \
-  --category hardware
-```
-
-Flags:
-
-- `--topic TEXT` (required) — non-empty topic string.
-- `--keyword TEXT` — primary SEO keyword. Falls back to the first tag.
-- `--tags A,B,C` — comma-separated tag list.
-- `--category SLUG` — category hint (`hardware`, `ai-ml`, `gaming`).
-- `--source LABEL` — origin label recorded on the artifact (default
-  `manual`); use this to tag queue items by sub-source if you've got
-  several injection paths feeding `topics propose`.
-- `--target-length N` — target word count for the eventual draft
-  (default `1500`).
-- `--style` / `--tone` — pipeline parameters (defaults
-  `technical` / `professional`).
-- `--json` — machine-readable output.
-
-Refuses to propose past `topic_discovery_max_pending` (default `50`)
-when the gate is enabled — drain pending topics first. Empty topic
-text exits non-zero rather than silently inserting a junk row.
-
-### Worked example — drain the queue
-
-```bash
-$ poindexter topics list
-Topic-decision queue (4 pending):
-
-  TASK_ID    AGE    SOURCE                 TOPIC
-  abcd1234   2h     anticipation_engine    Why local LLMs won 2026
-  bcde2345   1h     manual                 Liquid cooling for inference rigs
-  cdef3456   30m    anticipation_engine    AMD Ryzen X3D vs Threadripper
-  defa4567   5m     manual                 Off-brand merchandise news
-
-$ poindexter topics show defa4567
-Task defa4567-...
-  paused_at      2026-04-26T12:00:00+00:00
-  age            5m
-  status         in_progress
-
-  topic              Off-brand merchandise news
-  primary_keyword    merchandise
-  tags               news, merch
-  source             manual
-  ...
-
-$ poindexter topics approve abcd1234 --feedback "good angle"
-Approved topic for task abcd1234 — pipeline resumed.
-
-$ poindexter topics approve bcde2345
-Approved topic for task bcde2345 — pipeline resumed.
-
-$ poindexter topics approve cdef3456
-Approved topic for task cdef3456 — pipeline resumed.
-
-$ poindexter topics reject defa4567 --reason "off-brand, news/merch"
-Rejected topic for task defa4567 → status='dismissed'.
-```
-
-### Telegram-side flow
-
-When a topic lands in the queue, the operator gets a Telegram message
-(if `telegram_ops` is configured in `webhook_endpoints`) with the
-artifact summary. The reply path mirrors the CLI:
-
-- `/approve_topic <task_id>` — equivalent to `topics approve`.
-- `/reject_topic <task_id> [reason]` — equivalent to `topics reject`.
-
-The Telegram bot is OpenClaw, which calls into the same
-`mcp-server-gladlabs` `topics_approve` / `topics_reject` tools the
-CLI uses. Single source of truth: `services.approval_service` /
-`services.topic_proposal_service`.
+> Before 2026-12-23 this section documented `topics list`, `show`, `approve`,
+> `reject` and `propose`. Those belonged to the single-topic proposal queue
+> that the batch flow replaced; the commands no longer exist.
 
 ---
 

@@ -74,20 +74,17 @@ def _auto_secret(var_name: str, default_value: str) -> str:
 
 
 def _read_pyproject_version() -> str:
-    """Read version from pyproject.toml as fallback when APP_VERSION env var is not set."""
-    try:
-        # In Docker: /app/pyproject.toml, locally: src/cofounder_agent/pyproject.toml
-        config_dir = os.path.dirname(os.path.abspath(__file__))
-        pyproject_path = os.path.join(config_dir, "..", "pyproject.toml")
-        if os.path.exists(pyproject_path):
-            with open(pyproject_path) as f:
-                for line in f:
-                    if line.strip().startswith("version"):
-                        # Parse: version = "3.0.55"
-                        return line.split("=", 1)[1].strip().strip('"')
-    except Exception:
-        pass
-    return "0.0.0"
+    """The version this tree ships as, when ``APP_VERSION`` is not set.
+
+    Delegates to :func:`poindexter.package_version`, the one reader of the
+    manifest. This function used to open ``<this dir>/../pyproject.toml``
+    itself; when the package moved under ``poindexter/`` (2026-09-10) that
+    path stopped existing and ``/api/health``, ``/`` and the OpenAPI document
+    reported ``0.0.0`` until 2026-12-22, behind a bare ``except: pass``.
+    """
+    from poindexter import package_version
+
+    return package_version()
 
 
 def get_config() -> Config:

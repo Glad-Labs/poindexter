@@ -1326,7 +1326,7 @@ class TestFirePostDistributionHooks:
 
     @pytest.mark.asyncio
     @patch("poindexter.services.publish_service._should_run_post_publish_hooks", return_value=False)
-    async def test_happy_path_flips_status_and_fires_devto(self, _hooks):
+    async def test_happy_path_flips_status_and_leaves_devto_to_the_job(self, _hooks):
         from poindexter.services.publish_service import fire_post_distribution_hooks
         post_row = _make_post_row()
         pool, _conn = _make_pool_for_fire(post_row, pending_gates=False, status_flip=True)
@@ -1357,7 +1357,9 @@ class TestFirePostDistributionHooks:
         # social distribution moved to the social.generate_drafts atom (Postiz);
         # gate-clear no longer re-fires it (legacy path removed 2026-06-29).
         assert "social" not in result["hooks"]
-        assert "devto" in result["hooks"]
+        # Dev.to is the cross-post job's to send (content-type + quality
+        # gate); no publish seam fires it.
+        assert "devto" not in result["hooks"]
         assert "static_export" in result["hooks"]
         assert "isr_revalidate" in result["hooks"]
         # search_engines hook also fires (uses site_config.require)
@@ -1391,10 +1393,12 @@ class TestFirePostDistributionHooks:
         assert "status_flipped" not in result
         assert "static_export" not in result["hooks"]
         assert "isr_revalidate" not in result["hooks"]
-        # devto still fires — it's outside the UPDATE-1 branch. social moved to
+        # The other hooks still fire — they're outside the UPDATE-1 branch. social moved to
         # the social.generate_drafts atom (Postiz) — no longer a gate-clear hook.
         assert "social" not in result["hooks"]
-        assert "devto" in result["hooks"]
+        # Dev.to is the cross-post job's to send (content-type + quality
+        # gate); no publish seam fires it.
+        assert "devto" not in result["hooks"]
 
     @pytest.mark.asyncio
     @patch("poindexter.services.publish_service._should_run_post_publish_hooks", return_value=True)
@@ -1428,7 +1432,9 @@ class TestFirePostDistributionHooks:
         # Distribution still fires (only media-gen was removed). social moved to
         # the social.generate_drafts atom (Postiz) — no longer a gate-clear hook.
         assert "social" not in result["hooks"]
-        assert "devto" in result["hooks"]
+        # Dev.to is the cross-post job's to send (content-type + quality
+        # gate); no publish seam fires it.
+        assert "devto" not in result["hooks"]
 
     @pytest.mark.asyncio
     @patch("poindexter.services.publish_service._should_run_post_publish_hooks", return_value=False)
@@ -1731,3 +1737,22 @@ class TestUploadMediaToR2BgRetired:
             c.kwargs.get("name", "") for c in mock_spawn.call_args_list
         )
         assert "upload_media_r2" not in spawn_names
+
+
+class TestPublishSeamsNeverCrossPostToDevto:
+    """Dev.to has one sender: ``CrosspostToDevtoJob``, behind its gate."""
+
+    def test_publish_service_does_not_reach_the_devto_service(self):
+        # The three publish seams used to call ``cross_post_by_post_id`` on
+        # every post, skipping the job's content-type and quality checks. A
+        # source check, because each seam swallowed its own errors and no
+        # behavioural test can tell "did not call" from "called and failed".
+        import inspect
+
+        from poindexter.services import publish_service
+
+        source = inspect.getsource(publish_service)
+        assert "DevToCrossPostService" not in source
+        assert "cross_post_by_post_id" not in source.replace(
+            "``cross_post_by_post_id``", ""
+        )

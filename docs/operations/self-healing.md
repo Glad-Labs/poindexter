@@ -64,6 +64,19 @@ there instead (`alert_dispatcher._channels_for`; see
 | `BROKEN POSTS — …`                                                                                                           | `post_performance_probe.probe_post_performance` — classified `warning`                        | Discord |
 | `grafana_api_token has been empty …`                                                                                         | `alert_sync`, after 4, 8, 16 … empty cycles, never more than ~24 h apart                      | Discord |
 
+**`worker_error_rate` pages a failing pipeline, and from 2026-05-16 to
+2026-12-22 it could not.** It reads the `task_executor` block of the worker's
+`/api/health`. The in-process executor that kept those counters was deleted in
+the Prefect cutover and the endpoint went on reporting them as literal zeros,
+so the probe answered "No tasks processed yet" on every run, as did
+`poindexter costs` and the MCP status line. The endpoint now counts runs that
+reached an outcome over `worker_error_rate_window_hours` (24) from
+`pipeline_tasks` (`TasksDatabase.get_run_outcome_counts`; a QA rejection is an
+outcome, not a failure), and reports "unknown" rather than zero when it cannot
+read them. The probe fails when at least `worker_error_rate_min_failures` (3)
+runs failed and they are more than half of those that finished. The floor is
+there because no day in the 150 before had more than two failures.
+
 **Probe severity is a small allowlist, not a full map.**
 `poindexter/brain/probe_severity.py`'s `PROBE_DEFAULT_SEVERITY` names only
 the probes whose failure is a genuine outage or blinds the monitoring:
@@ -1277,7 +1290,11 @@ through. All of them go through one implementation,
   and console restart requests (see [The action registry](#the-action-registry));
 - the `health_probes` `REMEDIATIONS` self-heal (`worker_error_rate`,
   `stuck_tasks` and `public_site` restart the worker; `grafana_datasources`
-  restarts Grafana);
+  restarts Grafana). A probe result can decline its self-heal with
+  `"self_heal": False`. `worker_error_rate` does so when its verdict is "most
+  runs are failing": runs execute in Prefect flow subprocesses, so restarting
+  the API worker would fix nothing and would repeat every cooldown until the
+  window cleared. It still restarts a worker that does not answer;
 - the probes that restart what they watch, each through a `restart_fn` seam
   typed `docker_utils.RestartFn` that it calls with the pool:
   `migration_drift_probe` (the worker), `backup_watcher`,

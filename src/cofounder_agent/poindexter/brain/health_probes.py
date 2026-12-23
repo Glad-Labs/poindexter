@@ -299,6 +299,7 @@ PROBE_SCHEDULES = {
     "research_service": 3600,  # 1 hour
     "image_search": 3600,      # 1 hour
     "grafana_datasources": 300,  # 5 min
+    "grafana_dashboard_links": 1800,  # 30 min — a render that no-opped stays no-opped
     "public_site": 300,          # 5 min
     "disk_space": 3600,          # 1 hour
     "gpu_temperature": 300,      # 5 min — temp can spike fast under image-gen + LLM
@@ -867,17 +868,85 @@ async def probe_research_service(pool) -> dict:
         return {"ok": False, "detail": str(e)[:200]}
 
 
-async def probe_image_search(_pool) -> dict:
-    """Probe: Check Pexels image search is available (env var or API)."""
-    import os
-    pexels_key = os.getenv("PEXELS_API_KEY", "")
-    if pexels_key:
-        return {"ok": True, "detail": "Pexels API key configured (env)"}
-    # No env var — check if API endpoint works with a test query
-    ok, result = await asyncio.to_thread(_http_json, f"{API_URL}/api/health", timeout=5)
-    if not ok:
-        return {"ok": True, "detail": "Pexels key not set but not critical — using fallback images"}
-    return {"ok": True, "detail": "Pexels key not set — image search will use fallback"}
+PEXELS_KEY_SETTING = "pexels_api_key"
+PEXELS_BASE_SETTING = "pexels_api_base"
+PEXELS_DEFAULT_BASE = "https://api.pexels.com/v1"
+
+
+def _check_pexels_search_sync(api_base: str, api_key: str) -> dict:
+    """Sync helper: one real one-result Pexels search with the stored key."""
+    if not api_base.startswith(("http://", "https://")):
+        return {"ok": False, "detail": f"{PEXELS_BASE_SETTING} is not an http(s) URL, so Pexels was not asked"}
+    req = urllib.request.Request(
+        f"{api_base.rstrip('/')}/search?query=computer&per_page=1",
+        headers={"Authorization": api_key, "User-Agent": "brain-probe"},
+    )
+    try:
+        resp = urllib.request.urlopen(req, timeout=10)  # nosec B310 - scheme checked above
+        photos = json.loads(resp.read()).get("photos") or []
+    except urllib.error.HTTPError as e:
+        hint = (
+            f" - Pexels rejected the key in {PEXELS_KEY_SETTING}"
+            if e.code in (401, 403) else ""
+        )
+        return {"ok": False, "detail": f"Pexels search answered HTTP {e.code}{hint}"}
+    except Exception as e:
+        return {"ok": False, "detail": f"Pexels search failed: {str(e)[:120]}"}
+    if not photos:
+        return {"ok": False, "detail": "Pexels search answered 200 with no photos for a common query"}
+    return {"ok": True, "detail": "Pexels search returned a photo with the stored key"}
+
+
+async def probe_image_search(pool) -> dict:
+    """Probe: the stored Pexels key still gets a photo from a real search.
+
+    Until 2026-12-22 this looked only for a ``PEXELS_API_KEY`` environment
+    variable, which compose gives the worker and not the brain, never read the
+    ``app_settings`` secret the pipeline uses, and returned ok on every
+    branch. It reported "Pexels key not set" while the key was set, and a
+    revoked key would have shown as healthy.
+
+    The key is resolved the way the worker resolves it: the ``app_settings``
+    secret, then the environment variable. Pexels is optional (stock photos
+    behind generated images), so an install with no key passes and says the
+    check was skipped. A key that is set has to work.
+    """
+    api_key = (
+        (await _read_app_setting(pool, PEXELS_KEY_SETTING, "")).strip()
+        or os.getenv(PEXELS_KEY_SETTING.upper(), "").strip()
+    )
+    if not api_key:
+        # The reader returns "" for an empty row and for a failed decrypt
+        # alike. Only the first is "not configured".
+        try:
+            stored = bool(await pool.fetchval(
+                "SELECT COALESCE(value, '') <> '' FROM app_settings WHERE key = $1",
+                PEXELS_KEY_SETTING,
+            ))
+        except Exception as e:
+            return {"ok": False, "detail": f"could not read {PEXELS_KEY_SETTING}: {str(e)[:120]}"}
+        if stored:
+            return {
+                "ok": False,
+                "configured": True,
+                "detail": (
+                    f"{PEXELS_KEY_SETTING} holds a value the brain could not decrypt, "
+                    "so Pexels was not asked"
+                ),
+            }
+        return {
+            "ok": True,
+            "configured": False,
+            "detail": (
+                f"no Pexels key in app_settings ({PEXELS_KEY_SETTING}) or the brain's "
+                "environment, so the search was not tried; Pexels is optional"
+            ),
+        }
+    api_base = (
+        await _read_app_setting(pool, PEXELS_BASE_SETTING, PEXELS_DEFAULT_BASE)
+    ).strip() or PEXELS_DEFAULT_BASE
+    result = await asyncio.to_thread(_check_pexels_search_sync, api_base, api_key)
+    return {**result, "configured": True}
 
 
 def _check_grafana_datasources_sync(grafana_url: str, grafana_user: str, grafana_pass: str) -> dict:
@@ -930,10 +999,132 @@ async def probe_grafana_datasources(_pool) -> dict:
     )
 
 
-async def probe_public_site(_pool) -> dict:
+# The token dashboards ship with where a link needs the host an operator's
+# browser can reach. Grafana does not interpolate it: the container entrypoint
+# rewrites each board into the directory Grafana provisions from.
+DASHBOARD_HOST_PLACEHOLDER = "__POINDEXTER_SERVICE_HOST__"
+
+
+def _check_grafana_dashboard_links_sync(
+    grafana_url: str, grafana_user: str, grafana_pass: str
+) -> dict:
+    """Sync helper: read every dashboard Grafana SERVES and look for a
+    cross-service link that still carries the unrendered host placeholder.
+
+    Asks Grafana's API, not the rendered directory: the question is what an
+    operator's click lands on, and that is whatever Grafana has loaded.
+    """
+    import base64
+
+    auth = base64.b64encode(f"{grafana_user}:{grafana_pass}".encode()).decode()
+    headers = {"Authorization": f"Basic {auth}", "User-Agent": "brain-probe"}
+
+    if not grafana_url.startswith(("http://", "https://")):
+        return {"ok": False, "detail": "GRAFANA_URL is not an http(s) URL, so Grafana was not asked"}
+
+    def _get(path: str):
+        req = urllib.request.Request(f"{grafana_url}{path}", headers=headers)
+        resp = urllib.request.urlopen(req, timeout=10)  # nosec B310 - scheme checked above
+        return json.loads(resp.read())
+
+    try:
+        boards = _get("/api/search?type=dash-db&limit=1000")
+    except Exception as e:
+        return {"ok": False, "detail": f"Grafana unreachable: {str(e)[:100]}"}
+    if not boards:
+        # Zero boards is not a clean result: nothing was checked.
+        return {"ok": False, "detail": "Grafana serves no dashboards, so no link was checked"}
+
+    unrendered: list[str] = []
+    unread: list[str] = []
+    for board in boards:
+        uid = str(board.get("uid") or "")
+        try:
+            served = _get(f"/api/dashboards/uid/{uid}")
+        except Exception as e:
+            unread.append(f"{uid}: {str(e)[:60]}")
+            continue
+        if DASHBOARD_HOST_PLACEHOLDER in json.dumps(served.get("dashboard") or {}):
+            unrendered.append(uid)
+
+    if unrendered:
+        return {
+            "ok": False,
+            "detail": (
+                f"{len(unrendered)} of {len(boards)} dashboard(s) still carry "
+                f"{DASHBOARD_HOST_PLACEHOLDER}, so their cross-service links go to a "
+                f"dead hostname: {', '.join(sorted(unrendered)[:5])}. The Grafana "
+                "entrypoint's render did not run; see docs/architecture/"
+                "grafana-dashboard-links.md"
+            ),
+            "unrendered": sorted(unrendered),
+        }
+    if unread:
+        return {
+            "ok": False,
+            "detail": f"{len(unread)} of {len(boards)} dashboard(s) could not be read: "
+                      f"{'; '.join(unread[:3])}",
+        }
+    return {"ok": True, "detail": f"all {len(boards)} dashboards served with their links rendered"}
+
+
+async def probe_grafana_dashboard_links(_pool) -> dict:
+    """Probe: no dashboard Grafana serves still holds the host placeholder.
+
+    A surviving placeholder means the entrypoint's render silently no-opped.
+    Every board still loads and every panel still draws, so nothing else goes
+    red while each cross-service link points at a hostname that does not
+    exist. Until 2026-12-22 the only check for this lived in an operator
+    shell script that no timer, job or session ran.
+    """
+    return await asyncio.to_thread(
+        _check_grafana_dashboard_links_sync,
+        os.getenv("GRAFANA_URL", "http://localhost:3000"),
+        os.getenv("GRAFANA_USER", "admin"),
+        os.getenv("GRAFANA_PASSWORD", "admin"),
+    )
+
+
+SITE_URL_SETTING = "site_url"
+STORAGE_PROVIDER_SETTING = "storage_provider"
+
+
+async def _public_site_target(pool) -> tuple[str, str]:
+    """``(url, why_not)``: the site to check, or why there is nothing to check.
+
+    The install's own ``app_settings.site_url`` wins; the ``SITE_URL`` env var
+    is only a fallback for a database that cannot be read. Until 2026-12-23
+    this probe read the env var alone, and the public compose file defaulted
+    it to the author's site: every install polled ``www.gladlabs.io`` every
+    five minutes, reported that site's post count as its own health, and
+    restarted its own worker (the remediation below) whenever that site did
+    not answer.
+
+    An install on local storage has no remote site: the worker serves
+    ``/site/`` itself, and the worker has its own check.
+    """
+    try:
+        url = (await _read_app_setting(pool, SITE_URL_SETTING, "")).strip()
+        provider = (await _read_app_setting(pool, STORAGE_PROVIDER_SETTING, "")).strip().lower()
+    except Exception:  # noqa: BLE001 — fall back to the env var; an unreadable DB has its own probe
+        url, provider = "", ""
+    if not url:
+        url = os.getenv("SITE_URL", "").strip()
+    if not url:
+        return "", "site_url is not set — no public site to check"
+    if provider == "local":
+        return "", "local storage: the worker serves the site and has its own check"
+    return url.rstrip("/"), ""
+
+
+async def probe_public_site(pool) -> dict:
     """Probe: Check the public site returns content (not just 200)."""
     try:
-        site_url = os.getenv("SITE_URL", "http://localhost:3000")
+        site_url, why_not = await _public_site_target(pool)
+        if not site_url:
+            # Nothing to check is not a fault, and never a reason to restart
+            # the worker.
+            return {"ok": True, "detail": why_not, "self_heal": False}
         ok, data = await asyncio.to_thread(_http_json, f"{site_url}/api/posts?limit=1", timeout=10)
         if not ok:
             return {"ok": False, "detail": f"API unreachable: {data.get('error', 'unknown')}"}
@@ -1159,13 +1350,33 @@ async def probe_failed_task_spike(pool) -> dict:
         return {"ok": False, "detail": str(e)[:200]}
 
 
-async def probe_worker_error_rate(pool) -> dict:
-    """Probe: Check worker task executor error rate via /api/health.
+WORKER_ERROR_MIN_FAILURES_KEY = "worker_error_rate_min_failures"
+WORKER_ERROR_MIN_FAILURES_DEFAULT = 3
 
-    Catches the case where the worker process is running and healthy
-    but every task silently fails (e.g., 100% error rate).  Runs every
-    5 minutes so a total pipeline outage is detected within 15 minutes
-    (3 consecutive failures → Telegram alert).
+
+async def probe_worker_error_rate(pool) -> dict:
+    """Probe: most pipeline runs in the trailing window failed.
+
+    Catches the case where everything is up and healthy but the runs
+    themselves fail. Reads the worker's ``/api/health``, whose
+    ``task_executor`` block counts runs that reached an outcome over
+    ``worker_error_rate_window_hours``.
+
+    Until 2026-12-22 those counters were hardcoded to 0 (the in-process
+    executor that kept them was deleted in the 2026-05-16 Prefect cutover),
+    so this probe, the only thing that pages a failing pipeline, answered
+    "No tasks processed yet" on every run for seven months.
+
+    It fails when at least ``worker_error_rate_min_failures`` runs failed
+    AND they are more than half of the runs that finished. The floor is why
+    one failed task on a quiet day does not page: in the 150 days to
+    2026-12-22 no day had more than two failures.
+
+    Two different failures, two different responses. A worker that does not
+    answer is restarted by this probe's self-heal. A failing majority is not:
+    runs execute in Prefect flow subprocesses, so restarting the API worker
+    would fix nothing and would repeat every cooldown until the window
+    cleared. That verdict carries ``self_heal: False`` and only pages.
     """
     try:
         ok, data = await asyncio.to_thread(_http_json, f"{API_URL}/api/health")
@@ -1181,29 +1392,53 @@ async def probe_worker_error_rate(pool) -> dict:
         if not running:
             return {"ok": False, "detail": "Task executor is not running"}
 
-        success = executor.get("success_count", 0)
-        errors = executor.get("error_count", 0)
-        total = success + errors
+        total = executor.get("total_processed")
+        errors = executor.get("error_count")
+        window = executor.get("window_hours")
+        if not isinstance(total, int) or not isinstance(errors, int) or not window:
+            # Missing or null counters are "unknown", never "no failures":
+            # an older worker, or one that could not read the task table.
+            return {
+                "ok": False,
+                "self_heal": False,
+                "detail": (
+                    "worker /api/health reports no run counts "
+                    f"(total_processed={total!r}, error_count={errors!r}, "
+                    f"window_hours={window!r}), so the failure rate is unknown"
+                ),
+            }
 
+        try:
+            min_failures = int(
+                await _read_app_setting(
+                    pool, WORKER_ERROR_MIN_FAILURES_KEY, str(WORKER_ERROR_MIN_FAILURES_DEFAULT),
+                )
+            )
+        except (TypeError, ValueError):
+            min_failures = WORKER_ERROR_MIN_FAILURES_DEFAULT
+        min_failures = max(1, min_failures)
+
+        success = total - errors
         if total == 0:
-            return {"ok": True, "detail": "No tasks processed yet", "success": 0, "errors": 0}
+            return {
+                "ok": True, "success": 0, "errors": 0, "total": 0, "window_hours": window,
+                "detail": f"no runs finished in the last {window}h",
+            }
 
         error_rate = errors / total
-        # Critical: >50% error rate with at least 3 tasks processed
-        critical = error_rate > 0.5 and total >= 3
-        # Warning: 100% error rate even with few tasks
-        total_failure = success == 0 and errors > 0
-
+        failing = errors >= min_failures and errors * 2 > total
         return {
-            "ok": not (critical or total_failure),
+            "ok": not failing,
+            "self_heal": False,
             "error_rate": round(error_rate * 100, 1),
             "success": success,
             "errors": errors,
             "total": total,
+            "window_hours": window,
             "detail": (
-                f"{success}✓ {errors}✗ ({error_rate * 100:.0f}% errors)"
-                + (" — CRITICAL: 100% failure" if total_failure else "")
-                + (" — HIGH error rate" if critical and not total_failure else "")
+                f"{errors} of {total} runs failed in the last {window}h "
+                f"({error_rate * 100:.0f}%)"
+                + (" — most runs are failing" if failing else "")
             ),
         }
     except Exception as e:
@@ -1525,12 +1760,24 @@ async def probe_newsletter_health(pool) -> dict:
 
 
 async def probe_embeddings_freshness(pool) -> dict:
-    """Probe: Check embeddings are up to date with published posts."""
+    """Probe: Check embeddings are up to date with published posts.
+
+    ``embedded_posts`` counts PUBLISHED posts that have an embedding. Until
+    2026-12-22 it counted every post with one, whatever its status, against
+    the number published: six embedded rejected and archived posts made the
+    result read "238/232" and would have hidden six missing published posts
+    on top of the three the buffer allows.
+    """
     try:
         row = await pool.fetchrow("""
             SELECT
                 (SELECT COUNT(*) FROM posts WHERE status = 'published') as total_posts,
-                (SELECT COUNT(DISTINCT source_id) FROM embeddings WHERE source_table = 'posts') as embedded_posts,
+                (SELECT COUNT(*) FROM posts
+                  WHERE status = 'published'
+                    AND EXISTS (
+                        SELECT 1 FROM embeddings
+                         WHERE source_table = 'posts' AND source_id = posts.id::text
+                    )) as embedded_posts,
                 (SELECT MAX(created_at) FROM embeddings) as last_embedding
         """)
         total = row["total_posts"] if row else 0
@@ -1633,13 +1880,23 @@ async def probe_traffic_anomaly(pool) -> dict:
     landed in the 00:00-06:00 UTC hours). poindexter#1301 fixed a
     different false positive here (a low-traffic minimum-baseline floor)
     but left this time-of-day bias live.
+
+    Reads ``page_views_human`` (``is_bot = false``), not the raw table. A
+    relative-drop check on raw rows measures the crawlers: one that visits
+    ~100 pages every other day sets the 7-day average, and each day it stays
+    away reads as a collapse. The Grafana traffic-anomaly alert was moved to
+    the human view for this on 2026-07-25 (113 false fires in a month); this
+    probe was its unfixed twin until 2026-12-22, when it reported a 79% drop
+    on a day human views were inside their usual range. Whether rows are
+    arriving at all is a different question, and the capture-dead alert
+    answers it from the raw table.
     """
     try:
         row = await pool.fetchrow("""
             SELECT
-                (SELECT COUNT(*) FROM page_views
+                (SELECT COUNT(*) FROM page_views_human
                  WHERE created_at >= NOW() - INTERVAL '24 hours') as last_24h,
-                (SELECT COUNT(*) / 7.0 FROM page_views
+                (SELECT COUNT(*) / 7.0 FROM page_views_human
                  WHERE created_at >= NOW() - INTERVAL '7 days') as daily_avg
         """)
         last_24h = row["last_24h"] if row else 0
@@ -1974,6 +2231,7 @@ PROBES = {
     "ollama_embedding": probe_ollama_embedding,
     "content_gen": probe_content_gen,
     "grafana_datasources": probe_grafana_datasources,
+    "grafana_dashboard_links": probe_grafana_dashboard_links,
     "public_site": probe_public_site,
     "disk_space": probe_disk_space,
     "gpu_temperature": probe_gpu_temperature,
@@ -2252,6 +2510,10 @@ async def run_health_probes(pool, notify_fn=None, info_fn=None):
         if (
             failure_state.failures.get(name, 0) >= ALERT_AFTER_FAILURES
             and name in REMEDIATIONS
+            # A probe can say its self-heal does not apply to this verdict
+            # (worker_error_rate: a failing majority is not cured by
+            # restarting the API worker).
+            and results.get(name, {}).get("self_heal") is not False
         ):
             await _try_remediation(
                 name, results.get(name, {}), notify_fn, pool=pool, info_fn=info_fn,
@@ -2319,6 +2581,8 @@ async def _call_agent_recovery(pool, service: str, *, timeout: float = 15.0) -> 
 
     if not recovery_url or not recovery_token:
         return False, "recovery agent URL/token not configured in app_settings"
+    # Stored in its container form; `poindexter doctor --fix` runs this on the host.
+    recovery_url = docker_utils.hostside_url(recovery_url)
 
     if httpx is None:
         return False, "httpx not installed in brain image"

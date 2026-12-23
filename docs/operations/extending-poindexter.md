@@ -108,9 +108,11 @@ after the `qa.*` rail block, before `finalize_task`:
 {"from": "my_stage", "to": "generate_seo_metadata"},
 ```
 
-Then re-seed the active row via a new migration that bumps the
-`pipeline_templates.version` for slug `canonical_blog` (model it on
-`20260602_023250_seed_canonical_blog_graph_def.py`). `TemplateRunner`
+Then re-seed the active row via a new migration built on
+`services/graph_def_reseed.apply_reseeds`, which bumps the
+`pipeline_templates.version` for slug `canonical_blog` and declares the
+graph signature it brings the row to (see
+[migrations.md](migrations.md), "Reseed a `graph_def`"). `TemplateRunner`
 picks up the new spec on the next run when `pipeline_use_graph_def=true`
 (the prod default); `build_graph_from_spec` validates `requires`/`produces`
 reachability at seed time, so a node whose inputs no upstream node
@@ -595,7 +597,7 @@ gate-disabled passthrough, skip_if_setting passthrough, enabled-halt
   flag on the setting row — `SiteConfig.get_secret()` redacts values
   from the in-memory cache and logs.
 - **Don't skip tests.** Every Stage / Reviewer / Adapter / Tap / Job /
-  Probe has a unit test. The repo's 10,000+ tests are the moat against
+  Probe has a unit test. The repo's test suite is the moat against
   drift between what the docs promise and what the code does.
 
 ---

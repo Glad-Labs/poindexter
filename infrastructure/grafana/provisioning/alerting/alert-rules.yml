@@ -184,6 +184,14 @@ groups:
         # `COALESCE(SUM(...),0)` always returns a row when healthy; no-data
         # means `cost_logs` was renamed/dropped or the datasource is down.
         # A blind cost alarm is worse than a noisy one — surface it. #581.
+        #
+        # `provider <> 'electricity'`: cost_logs also holds the brain's
+        # 5-minute wall-power rows, which carry a real cost_usd. This rule is
+        # about paid API calls ("runaway API calls" below), and until
+        # 2026-12-23 it summed both: electricity was $1.16 of the $2.73 it
+        # saw in 24h, so it would have fired at $3.84 of API spend, not at
+        # the threshold. Same filter docs/architecture/cost-logs-model-identity.md
+        # prescribes for any dollars view.
         noDataState: Alerting
         execErrState: Error
         labels:
@@ -199,7 +207,7 @@ groups:
               from: 86400
               to: 0
             model:
-              rawSql: "SELECT COALESCE(SUM(cost_usd), 0) as daily_cost FROM cost_logs WHERE created_at > NOW() - INTERVAL '24 hours'"
+              rawSql: "SELECT COALESCE(SUM(cost_usd), 0) as daily_cost FROM cost_logs WHERE provider <> 'electricity' AND created_at > NOW() - INTERVAL '24 hours'"
               format: table
               editorMode: code
           - refId: B

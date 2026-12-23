@@ -759,6 +759,56 @@ def _build_burn_captions_cmd(
     return cmd
 
 
+def _build_overlay_cmd(
+    *,
+    binary: str,
+    video_in: str,
+    overlays: list[Any],
+    fps: int,
+    encoder: str,
+    preset: str,
+    crf: int,
+    loglevel: str,
+    output_path: str,
+) -> list[str]:
+    """Lay timed transparent PNGs over the picture; audio is copied.
+
+    Each overlay is a looped still input that fades in at its start and is
+    shown only between its start and end (``enable``), chained in list order
+    so a later one draws over an earlier one. ``shortest=1`` ends the output
+    with the video: a looped still never ends on its own.
+    """
+    cmd: list[str] = [binary, "-loglevel", loglevel, "-y", "-i", video_in]
+    for ov in overlays:
+        cmd.extend(["-loop", "1", "-framerate", str(int(fps)), "-i", str(ov.path)])
+    parts: list[str] = []
+    last = "0:v"
+    for i, ov in enumerate(overlays, start=1):
+        start = max(0.0, float(ov.start_s))
+        end = max(start, float(ov.end_s))
+        fade = max(0.0, float(ov.fade_s))
+        layer = f"[{i}:v]format=rgba"
+        if fade > 0:
+            layer += f",fade=t=in:st={start:.3f}:d={fade:.3f}:alpha=1"
+        parts.append(f"{layer}[o{i}]")
+        parts.append(
+            f"[{last}][o{i}]overlay=0:0:shortest=1:enable='between(t,{start:.3f},{end:.3f})'[v{i}]"
+        )
+        last = f"v{i}"
+    cmd.extend([
+        "-filter_complex", ";".join(parts),
+        "-map", f"[{last}]",
+        "-map", "0:a?",
+        "-c:v", encoder,
+        "-pix_fmt", "yuv420p",
+        "-preset", preset,
+        "-crf", str(crf),
+        "-c:a", "copy",
+        output_path,
+    ])
+    return cmd
+
+
 def _run_blocking(cmd: list[str]) -> tuple[int, str, str]:
     """Synchronous subprocess wrapper, separated for ``to_thread`` use.
 
@@ -1192,6 +1242,29 @@ class FFmpegLocalCompositor:
                         error = f"soundtrack mix failed (rc={rc}): {ffmpeg_log_tail or '(no stderr)'}"
                     else:
                         stage_in = mixed_path
+
+                # 3.5 Overlays (optional): timed transparent graphics over the
+                # joined picture, under the captions burned next. One that
+                # names a missing file is skipped, never fatal: the cut without
+                # a label beats no cut.
+                live_overlays = [
+                    ov for ov in (request.overlays or [])
+                    if ov.path and os.path.exists(ov.path) and float(ov.end_s) > float(ov.start_s)
+                ]
+                if success and live_overlays:
+                    overlaid_path = os.path.join(tmpdir, "overlaid.mp4")
+                    cmd = _build_overlay_cmd(
+                        binary=binary, video_in=stage_in, overlays=live_overlays,
+                        fps=request.fps, encoder=encoder, preset=preset, crf=crf,
+                        loglevel=loglevel, output_path=overlaid_path,
+                    )
+                    rc, _, err = await asyncio.to_thread(_run_blocking, cmd)
+                    if rc != 0:
+                        success = False
+                        ffmpeg_log_tail = err.strip()[-1000:]
+                        error = f"overlay step failed (rc={rc}): {ffmpeg_log_tail or '(no stderr)'}"
+                    else:
+                        stage_in = overlaid_path
 
                 # 4. Burn captions (optional). When no caption track is
                 # provided this is a no-op and we copy the previous

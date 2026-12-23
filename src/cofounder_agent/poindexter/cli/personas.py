@@ -185,7 +185,11 @@ def personas_portrait(slug: str, seed: int | None, prompt: str | None, out_dir: 
 @personas_group.command("set-portrait")
 @click.argument("slug")
 @click.argument("file", type=click.Path(exists=True, dir_okay=False))
-def personas_set_portrait(slug: str, file: str) -> None:
+@click.option(
+    "--vertical", is_flag=True, default=False,
+    help="Store it as the portrait for tall (9:16) frames; the main portrait is kept for wide ones.",
+)
+def personas_set_portrait(slug: str, file: str, vertical: bool) -> None:
     """Upload an existing still as the persona's portrait."""
 
     async def _run(pool: Any) -> str:
@@ -193,12 +197,13 @@ def personas_set_portrait(slug: str, file: str) -> None:
         persona = ps.get_persona(sc, slug)
         if persona is None:
             raise ps.PersonaError(f"no persona {slug!r} — create it first")
-        url = await ps.upload_portrait(persona, file, site_config=sc)
-        await ps.upsert_persona(_settings_service(pool), slug, {"portrait_url": url})
+        url = await ps.upload_portrait(persona, file, site_config=sc, vertical=vertical)
+        field = "portrait_url_vertical" if vertical else "portrait_url"
+        await ps.upsert_persona(_settings_service(pool), slug, {field: url})
         return url
 
     try:
         url = run_service(_run)
     except ps.PersonaError as e:
         _fail(str(e))
-    click.echo(f"portrait_url = {url}")
+    click.echo(f"{'portrait_url_vertical' if vertical else 'portrait_url'} = {url}")

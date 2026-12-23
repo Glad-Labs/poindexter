@@ -18,7 +18,7 @@ from __future__ import annotations
 import logging
 import re
 from datetime import datetime
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field, ValidationInfo, field_validator, model_validator
 
@@ -39,7 +39,17 @@ ShotSource = Literal[
     "cli_demo",        # Pre-baked recording of the real CLI (see demo_clips)
     "presenter",       # Talking-head clip of the niche's persona speaking this shot's narration (S2V)
     "keyframes",       # Two drawings of a moment (before, after) joined by a dissolve, flicker or cut
+    "card",            # A graphic drawn by code from ``Shot.card`` (services/short_graphics.py)
 ]
+
+# What ``Shot.card`` and ``Shot.overlays`` may be: a full-frame card, or a
+# transparent layer set over a shot. The shapes are checked where they are
+# drawn (``short_graphics.clean_spec``); the kinds are named here so the schema
+# a frozen shot list is re-validated against knows them without importing a
+# service.
+CARD_KINDS: tuple[str, ...] = ("number", "compare", "catch", "photo", "statement")
+OVERLAY_KINDS: tuple[str, ...] = ("tag", "label")
+MAX_OVERLAYS = 6
 
 
 # Retired ``source`` spellings mapped onto their canonical replacements
@@ -260,6 +270,56 @@ class Shot(BaseModel):
         ),
     )
 
+    # Show-format fields (news Short format, 2026-12-22). Optional, so every
+    # frozen shot list still validates. A format is built by code from a
+    # filled-in form, not by a director model: its cards and labels are specs
+    # the renderer draws, and each shot carries the narration line it plays
+    # under so the cut can follow the voice.
+    card: dict[str, Any] | None = Field(
+        None,
+        description=(
+            "On a ``card`` shot: the graphic to draw, ``{kind, ...}`` with kind "
+            "one of CARD_KINDS. Text and numbers only; code draws it"
+        ),
+    )
+    overlays: list[dict[str, Any]] = Field(
+        default_factory=list,
+        max_length=MAX_OVERLAYS,
+        description=(
+            "Transparent graphics laid over this shot in the final cut, each "
+            "``{kind, ...}`` with kind one of OVERLAY_KINDS. ``on`` names the "
+            "spoken word the layer appears at; without it the layer opens the shot"
+        ),
+    )
+    line: str | None = Field(
+        None,
+        max_length=600,
+        description=(
+            "The narration this shot plays under. When every shot has one, the "
+            "renderer cuts on the measured start of each line instead of the "
+            "planned durations"
+        ),
+    )
+
+    @field_validator("card")
+    @classmethod
+    def _validate_card_kind(cls, value: dict[str, Any] | None) -> dict[str, Any] | None:
+        if value is None:
+            return None
+        kind = str(value.get("kind") or "")
+        if kind not in CARD_KINDS:
+            raise ValueError(f"card kind {kind!r} must be one of {CARD_KINDS}")
+        return value
+
+    @field_validator("overlays")
+    @classmethod
+    def _validate_overlay_kinds(cls, value: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        for item in value or []:
+            kind = str((item or {}).get("kind") or "")
+            if kind not in OVERLAY_KINDS:
+                raise ValueError(f"overlay kind {kind!r} must be one of {OVERLAY_KINDS}")
+        return value or []
+
     @field_validator("characters")
     @classmethod
     def _validate_characters_are_slugs(cls, value: list[str]) -> list[str]:
@@ -338,6 +398,13 @@ class Shot(BaseModel):
         """
         if self.source == "keyframes" and not self.after_prompt:
             raise ValueError("source='keyframes' requires an ``after_prompt`` (the second drawing's change)")
+        if self.source == "card":
+            # The graphic is the shot. A ``prompt`` is allowed: it is what a
+            # photo card falls back to drawing when its picture cannot be had.
+            if not self.card:
+                raise ValueError("source='card' requires a ``card`` spec ({kind, ...})")
+            if self.query or self.demo_id:
+                raise ValueError("source='card' must not carry a ``query`` or ``demo_id``")
         if self.source in ("image_gen", "image_kenburns", "wan21", "generative", "keyframes"):
             if not self.prompt:
                 raise ValueError(
@@ -516,6 +583,11 @@ class VideoShotList(BaseModel):
                 key = (s.source, s.speaker)
             elif s.source in ("generative", "keyframes"):
                 key = (s.source, s.prompt)
+            elif s.source == "card":
+                # A card is keyed by what it shows: a number card, then bars,
+                # then a list of facts are three different pictures. The same
+                # kind three times running would be the repeat.
+                key = (s.source, str((s.card or {}).get("kind") or ""))
             else:
                 key = (s.source, None)
             if key == streak_src:

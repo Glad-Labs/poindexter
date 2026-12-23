@@ -142,6 +142,24 @@ gated feed silently excluded them (the approval gate covering every medium).
 - ``config.podcast_cdn_version`` (default ``v2``) — path prefix on R2.
   Mirrors the podcast delivery R2 key (``podcast/{ver}/{post_id}.mp3``,
   spelled once in ``r2_upload_service.podcast_episode_key``).
+- ``config.podcast_size_backfill_cap_per_cycle`` (default 25; ``0`` turns
+  the pass off) — delivered podcast rows with no ``file_size_bytes`` whose
+  size is read from the bucket per cycle. See "Sizes the stamp never knew".
+
+## Sizes the stamp never knew
+
+The row-stamp pass learns a file is in the bucket from a public HEAD and
+writes the URL. It never wrote the size, and the podcast feed takes its
+``<enclosure length>`` from ``file_size_bytes``. On 2026-12-22, 21 of the
+feed's 100 episodes listed ``length="0"``: every one a row this job stamped on
+2026-06-03/04, each for a ~3 MB file that was in the bucket the whole time.
+
+So after stamping, the job asks the bucket (an authenticated HeadObject, the
+same one the integrity check uses) for the size of every delivered podcast row
+that has none, and writes it. It is a pass of the job rather than a one-off
+repair because the stamp can still produce such a row: a freshly stamped
+episode gets its size in the same cycle. A row whose re-render is waiting for
+review is ``local`` (``services/podcast_rerender.py``) and is left alone.
 """
 
 from __future__ import annotations
@@ -362,12 +380,12 @@ class _BucketCheck:
         self.asked = 0
         self.found = 0
 
-    async def has(self, key: str) -> bool | None:
-        """Is ``key`` in the bucket? True / False, or None when it can't say."""
+    async def _ask(self, key: str) -> tuple[bool, int | None]:
+        """``(answered, size)``: ``answered`` is False when the store can't say."""
         self.asked += 1
         async with self._lock:
             if self._r2 is None or self.error is not None:
-                return None
+                return False, None
             try:
                 size = await self._r2.object_size(key)
             except Exception as exc:  # noqa: BLE001 — ObjectStoreUnavailable or not, it can't say
@@ -378,11 +396,26 @@ class _BucketCheck:
                     "whose public HEAD failed stay unverified, not re-delivered",
                     key, self.error,
                 )
-                return None
-        if size is None:
-            return False
-        self.found += 1
-        return True
+                return False, None
+        if size is not None:
+            self.found += 1
+        return True, size
+
+    async def has(self, key: str) -> bool | None:
+        """Is ``key`` in the bucket? True / False, or None when it can't say."""
+        answered, size = await self._ask(key)
+        if not answered:
+            return None
+        return size is not None
+
+    async def size_of(self, key: str) -> int | None:
+        """Bytes of the object at ``key``, or None.
+
+        None covers both "no such key" and "couldn't ask": a caller that only
+        wants a real size to record has nothing to write in either case.
+        """
+        _answered, size = await self._ask(key)
+        return size if size and size > 0 else None
 
 
 class MediaReconciliationJob:
@@ -640,6 +673,12 @@ class MediaReconciliationJob:
                 stamped_total,
             )
 
+        # ---- Sizes the stamp never knew (see module docstring) -----------
+        sized_podcast = await self._backfill_podcast_sizes(
+            pool, bucket, cdn_ver=cdn_ver,
+            cap=max(0, int(config.get("podcast_size_backfill_cap_per_cycle", 25))),
+        )
+
         if not missing_podcast and not missing_video and not redeliver_podcast:
             # Drift fully cleared: reset the change-gate fingerprint so a
             # RECURRENCE of the same drift set re-emits (it's news again).
@@ -656,12 +695,13 @@ class MediaReconciliationJob:
                         if unverified_podcast else ""
                     )
                 ),
-                changes_made=stamped_total,
+                changes_made=stamped_total + sized_podcast,
                 metrics={
                     "scanned": len(rows),
                     "missing_podcast": 0,
                     "missing_video": 0,
                     "stamped_podcast": stamped_podcast,
+                    "sized_podcast": sized_podcast,
                     "r2_lost_podcast": 0,
                     "unverified_podcast": len(unverified_podcast),
                 },
@@ -828,7 +868,7 @@ class MediaReconciliationJob:
                 f"video re-dispatched={redispatched_video}"
             ),
             changes_made=(
-                stamped_total + redispatched_podcast
+                stamped_total + sized_podcast + redispatched_podcast
                 + redelivered_podcast + redispatched_video
             ),
             metrics={
@@ -836,6 +876,7 @@ class MediaReconciliationJob:
                 "missing_podcast": len(missing_podcast),
                 "missing_video": len(missing_video),
                 "stamped_podcast": stamped_podcast,
+                "sized_podcast": sized_podcast,
                 "redispatched_podcast": redispatched_podcast,
                 "podcast_unresolved": podcast_unresolved,
                 "r2_lost_podcast": len(redeliver_podcast),
@@ -989,6 +1030,70 @@ class MediaReconciliationJob:
         row["video_exists"] = False
         row["video_url"] = ""
         return row
+
+    # Delivered podcast rows with no size. ``cloudflare_r2`` is what "delivered"
+    # means on this table; a row held for review is ``local`` and its file is
+    # not the one in the bucket. Oldest first, so a backlog drains in order.
+    _SIZELESS_DELIVERED_PODCAST_SQL = """
+        SELECT mas.id::text AS id, mas.post_id::text AS post_id
+          FROM media_assets mas
+         WHERE mas.type = 'podcast'
+           AND mas.post_id IS NOT NULL
+           AND mas.storage_provider = 'cloudflare_r2'
+           AND COALESCE(mas.file_size_bytes, 0) = 0
+         ORDER BY mas.created_at ASC
+         LIMIT $1
+    """
+
+    _SET_PODCAST_SIZE_SQL = """
+        UPDATE media_assets
+           SET file_size_bytes = $2, updated_at = NOW()
+         WHERE id = $1::uuid
+           AND storage_provider = 'cloudflare_r2'
+           AND COALESCE(file_size_bytes, 0) = 0
+    """
+
+    async def _backfill_podcast_sizes(
+        self, pool: Any, bucket: _BucketCheck, *, cdn_ver: str, cap: int,
+    ) -> int:
+        """Write the bucket's size onto delivered podcast rows that have none.
+
+        Returns how many rows were given a size. Never raises: a missing size
+        is a wrong ``<enclosure length>``, not a reason to fail the cycle. The
+        bucket check stops asking after its first failure, so an unreachable
+        store costs this pass one timeout at most.
+        """
+        if cap <= 0:
+            return 0
+        try:
+            rows = await pool.fetch(self._SIZELESS_DELIVERED_PODCAST_SQL, cap)
+        except Exception as e:  # noqa: BLE001
+            logger.warning(
+                "media_reconciliation: sizeless-podcast query failed: %s",
+                describe_exception(e),
+            )
+            return 0
+        sized = 0
+        for row in rows or []:
+            size = await bucket.size_of(podcast_episode_key(row["post_id"], cdn_ver))
+            if size is None:
+                continue
+            try:
+                await pool.execute(self._SET_PODCAST_SIZE_SQL, row["id"], size)
+            except Exception as e:  # noqa: BLE001 — one row must not end the pass
+                logger.warning(
+                    "media_reconciliation: size write failed for podcast asset %s: %s",
+                    row["id"], describe_exception(e),
+                )
+                continue
+            sized += 1
+        if sized:
+            logger.info(
+                "media_reconciliation: recorded the bucket's size on %d delivered "
+                "podcast row(s) that had none",
+                sized,
+            )
+        return sized
 
     async def _record_media_asset(
         self, pool: Any, *, post_id: str, asset_type: str, url: str,

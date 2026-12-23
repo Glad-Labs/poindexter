@@ -545,8 +545,9 @@ async def test_summary_model_falls_back_to_the_memory_summarizer_setting(monkeyp
 
 
 @pytest.mark.asyncio
-async def test_no_model_anywhere_uses_the_heuristic_and_logs_an_error(monkeypatch, caplog):
-    import logging
+async def test_no_model_anywhere_refuses_to_run_and_deletes_nothing(monkeypatch):
+    """An LLM policy with no model used to fall back to the joined-preview
+    heuristic and delete the raw rows behind it. It now refuses to run."""
     from unittest.mock import AsyncMock
 
     from poindexter.services.integrations.handlers import retention_embeddings_collapse as mod
@@ -557,9 +558,121 @@ async def test_no_model_anywhere_uses_the_heuristic_and_logs_an_error(monkeypatc
     llm_mock = AsyncMock(return_value="an llm summary")
     monkeypatch.setattr(mod, "build_summary_text_via_llm", llm_mock)
 
-    with caplog.at_level(logging.ERROR):
-        result = await mod.embeddings_collapse(None, site_config=None, row=row, pool=pool)
+    with pytest.raises(mod.SummaryUnavailable, match="no summary model"):
+        await mod.embeddings_collapse(None, site_config=None, row=row, pool=pool)
 
     llm_mock.assert_not_awaited()
-    assert result["summarized"] >= 1  # the heuristic still summarizes
-    assert any("no summary model" in r.getMessage() for r in caplog.records)
+    assert pool.inserted == []
+    assert pool.deleted_ids == []
+
+
+def _two_clusters() -> list[dict[str, Any]]:
+    low = [_embedding_row(i, f"low-{i}", _vec("A", jitter=i * 0.001)) for i in range(4)]
+    high = [_embedding_row(10 + i, f"high-{i}", _vec("B", jitter=i * 0.001)) for i in range(4)]
+    return low + high
+
+
+@pytest.mark.asyncio
+async def test_a_failed_summary_deletes_nothing_and_fails_the_policy(monkeypatch):
+    """2026-12-19: the summary model was not installed after a restore. Every
+    call failed, the handler wrote 74 joined-preview rows and DELETED 1,499
+    vectors behind them. No summary must mean no deletion, and the run must
+    fail so the policy's ``last_error`` says why."""
+    from unittest.mock import AsyncMock
+
+    from poindexter.services.integrations.handlers import retention_embeddings_collapse as mod
+
+    pool = FakePool(candidate_rows=_two_clusters())
+    row = _make_row(
+        source_table="claude_sessions", cluster_size=4,
+        summary_provider="ollama", summary_model="ollama/not-installed",
+    )
+    llm_mock = AsyncMock(return_value=None)
+    monkeypatch.setattr(mod, "build_summary_text_via_llm", llm_mock)
+
+    with pytest.raises(mod.SummaryUnavailable, match="Nothing was deleted"):
+        await mod.embeddings_collapse(None, site_config=None, row=row, pool=pool)
+
+    assert llm_mock.await_count == 2
+    assert pool.insert_attempts == 0
+    assert pool.inserted == []
+    assert pool.deleted_ids == []
+
+
+@pytest.mark.asyncio
+async def test_one_failed_summary_leaves_only_that_cluster(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from poindexter.services.integrations.handlers import retention_embeddings_collapse as mod
+
+    pool = FakePool(candidate_rows=_two_clusters())
+    row = _make_row(
+        source_table="claude_sessions", cluster_size=4,
+        summary_provider="ollama", summary_model="ollama/judge",
+    )
+    llm_mock = AsyncMock(side_effect=[None, "a real summary"])
+    monkeypatch.setattr(mod, "build_summary_text_via_llm", llm_mock)
+
+    result = await mod.embeddings_collapse(None, site_config=None, row=row, pool=pool)
+
+    assert result["summarized"] == 1
+    assert result["summary_failures"] == 1
+    assert result["deleted"] == 4
+    assert len(pool.inserted) == 1
+    assert pool.inserted[0]["text_preview"] == "a real summary"
+    # The four deleted rows are one whole cluster; the other is untouched.
+    deleted = set(pool.deleted_ids)
+    assert deleted in ({0, 1, 2, 3}, {10, 11, 12, 13})
+
+
+@pytest.mark.asyncio
+async def test_a_run_stops_after_consecutive_failed_summaries(monkeypatch):
+    """Each failed call waits out the model timeout; a dead model must not
+    cost one timeout per cluster for the whole batch."""
+    from unittest.mock import AsyncMock
+
+    from poindexter.services.integrations.handlers import retention_embeddings_collapse as mod
+
+    def _axis(axis: int, jitter: float) -> list[float]:
+        v = [0.0] * 8
+        v[axis] = 1.0 + jitter
+        return v
+
+    # Six pairs on six different axes: six clusters of two.
+    rows = [
+        _embedding_row(axis * 10 + i, f"axis{axis}-{i}", _axis(axis, i * 0.001))
+        for axis in range(6)
+        for i in range(2)
+    ]
+    pool = FakePool(candidate_rows=rows)
+    row = _make_row(
+        source_table="claude_sessions", cluster_size=2,
+        summary_provider="ollama", summary_model="ollama/down",
+        max_consecutive_summary_failures=2,
+    )
+    llm_mock = AsyncMock(return_value=None)
+    monkeypatch.setattr(mod, "build_summary_text_via_llm", llm_mock)
+
+    with pytest.raises(mod.SummaryUnavailable):
+        await mod.embeddings_collapse(None, site_config=None, row=row, pool=pool)
+
+    assert llm_mock.await_count == 2
+    assert pool.deleted_ids == []
+
+
+@pytest.mark.asyncio
+async def test_the_heuristic_still_runs_when_the_policy_names_it():
+    """``summary_provider=joined_preview`` is an operator choosing the lossy
+    summary; that path is unchanged."""
+    from poindexter.services.integrations.handlers.retention_embeddings_collapse import (
+        embeddings_collapse,
+    )
+
+    pool = FakePool(candidate_rows=_two_clusters())
+    row = _make_row(source_table="claude_sessions", cluster_size=4)
+
+    result = await embeddings_collapse(None, site_config=None, row=row, pool=pool)
+
+    assert result["summarized"] == 2
+    assert result["deleted"] == 8
+    assert result["summary_failures"] == 0

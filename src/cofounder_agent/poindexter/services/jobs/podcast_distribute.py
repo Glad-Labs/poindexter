@@ -116,7 +116,14 @@ _APPROVED_UNDISPATCHED_SQL = """
     LIMIT $1
 """
 
-_STAMP_URL_SQL = "UPDATE media_assets SET url = $1, storage_provider = 'cloudflare_r2', updated_at = NOW() WHERE post_id = $2::uuid AND type = 'podcast'"
+# Delivery replaces what the bucket holds, so the copy of the previous
+# episode's facts (services/podcast_rerender.py) is dropped in the same write
+# that stamps the new one: from here the row describes the delivered file.
+_STAMP_URL_SQL = (
+    "UPDATE media_assets SET url = $1, storage_provider = 'cloudflare_r2', "
+    "metadata = COALESCE(metadata, '{}'::jsonb) - 'delivered', updated_at = NOW() "
+    "WHERE post_id = $2::uuid AND type = 'podcast'"
+)
 
 
 def _max_per_cycle(site_config: Any) -> int:

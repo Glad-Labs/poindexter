@@ -1155,6 +1155,47 @@ class TasksDatabase(DatabaseServiceMixin):
                 approved=0,
             )
 
+    # Every status ``pipeline_tasks_status_check`` allows is in exactly one of
+    # these two tuples; tests/integration_db/test_run_outcome_counts_sql.py
+    # compares them with the live constraint, so a status added to the schema
+    # fails there until someone decides which it is.
+    #
+    # A run that reached an outcome. A QA rejection is the pipeline working.
+    _RUN_OUTCOMES = (
+        "published", "completed", "approved", "awaiting_approval",
+        "rejected", "rejected_retry", "rejected_final", "dismissed", "failed",
+    )
+    # Not an outcome: the run has not finished, or the task was set aside
+    # without one.
+    _NOT_A_RUN_OUTCOME = (
+        "pending", "in_progress", "awaiting_gate",
+        "cancelled", "superseded", "archived", "expired", "dry_run",
+    )
+
+    async def get_run_outcome_counts(self, window_hours: int) -> tuple[int, int]:
+        """``(finished, failed)`` pipeline runs over the trailing window.
+
+        ``finished`` counts every task in ``_RUN_OUTCOMES``; ``failed`` is the
+        ``failed`` subset. A task is dated by ``completed_at``, when its run
+        stopped. The ``pipeline_tasks_stamp_run_times`` trigger sets that for
+        every outcome since 2026-12-23; before then only failures and
+        rejections carried one, so an older row falls back to ``created_at``.
+
+        Raises on a database error: the caller reports "unknown", never a
+        zero that reads as "no failures".
+        """
+        sql = """
+            SELECT COUNT(*) AS finished,
+                   COUNT(*) FILTER (WHERE status = 'failed') AS failed
+              FROM pipeline_tasks
+             WHERE COALESCE(completed_at, created_at)
+                   > NOW() - make_interval(hours => $1::int)
+               AND status = ANY($2::text[])
+        """
+        async with self.pool.acquire() as conn:
+            row = await conn.fetchrow(sql, int(window_hours), list(self._RUN_OUTCOMES))
+        return int(row["finished"]), int(row["failed"])
+
     async def get_queued_tasks(self, limit: int = 5) -> list[TaskResponse]:
         """
         Get top queued/pending tasks from content_tasks.

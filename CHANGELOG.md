@@ -2,6 +2,28 @@
 
 ## Unreleased
 
+## [0.165.0](https://github.com/Glad-Labs/poindexter/compare/v0.164.2...v0.165.0) (2026-12-22)
+
+
+### Features
+
+* **seo:** aim refreshes at the search a post is shown for, and hold them for sign-off ([#4771](https://github.com/Glad-Labs/poindexter/issues/4771))
+* **starter:** move the starter to Tailwind 4 and build it in CI ([#4751](https://github.com/Glad-Labs/poindexter/issues/4751))
+
+
+### Bug Fixes
+
+* **api:** a route's own exception is a 500, not '400 Invalid request' ([#4764](https://github.com/Glad-Labs/poindexter/issues/4764))
+* **backup:** build the backup image in CI and hold its pg_dump to the server's major ([#4749](https://github.com/Glad-Labs/poindexter/issues/4749))
+* **brain:** stop paging 'loop died' for loops that stopped at shutdown ([#4746](https://github.com/Glad-Labs/poindexter/issues/4746))
+* **console:** never render the mock seed in live mode; say "not signed in" on first paint ([#4769](https://github.com/Glad-Labs/poindexter/issues/4769))
+* **deps:** drop the top-level rollup native pins that no longer do anything ([#4768](https://github.com/Glad-Labs/poindexter/issues/4768))
+* **deps:** override parse5 to 8.1.1 for the jsdom test environment ([#4748](https://github.com/Glad-Labs/poindexter/issues/4748))
+* **finance:** stop the Mercury poll-stale alert re-paging after every worker restart ([#4763](https://github.com/Glad-Labs/poindexter/issues/4763)), refs [#4713](https://github.com/Glad-Labs/poindexter/issues/4713)
+* **site:** build robots.txt in one route so production serves the Content-Signal line ([#4747](https://github.com/Glad-Labs/poindexter/issues/4747))
+* **site:** give post pages a one-hour lifetime so Cloudflare cannot keep them for a year ([#4770](https://github.com/Glad-Labs/poindexter/issues/4770))
+* **video:** clear Stable Audio before a render's stills so image-gen can load ([#4765](https://github.com/Glad-Labs/poindexter/issues/4765))
+
 ## [0.164.2](https://github.com/Glad-Labs/poindexter/compare/v0.164.1...v0.164.2) (2026-12-21)
 
 

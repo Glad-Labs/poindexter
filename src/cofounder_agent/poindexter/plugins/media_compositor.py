@@ -107,6 +107,24 @@ class CompositionScene:
 
 
 @dataclass
+class CompositionOverlay:
+    """A transparent image laid over the finished cut for a stretch of it.
+
+    ``path`` is a PNG the size of the output frame, transparent wherever the
+    picture should show through. It is on screen from ``start_s`` to ``end_s``
+    of the final timeline, fading in over ``fade_s``. Used for a format
+    Short's lower thirds and spec labels (``services/short_graphics.py``),
+    which have to sit on the timeline, not on a shot: a label drawn into a
+    still would zoom and drift with it.
+    """
+
+    path: str
+    start_s: float
+    end_s: float
+    fade_s: float = 0.25
+
+
+@dataclass
 class CompositionRequest:
     """Inputs to one composition job. Compositors read this
     dataclass instead of taking a long kwargs list."""
@@ -132,6 +150,9 @@ class CompositionRequest:
     # the music plays at ``soundtrack_dbfs`` where nobody speaks and drops
     # under each line. Off = one constant level, the blog videos' bed.
     soundtrack_duck: bool = False
+    # Laid over the picture after the scenes are joined and before captions
+    # are burned, so captions stay on top. Empty = the cut as before.
+    overlays: list[CompositionOverlay] = field(default_factory=list)
     metadata: dict[str, Any] = field(default_factory=dict)
 
 

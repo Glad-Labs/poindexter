@@ -4,8 +4,20 @@ Mirrors ``SyncCloudflareAnalyticsJob`` (``services/jobs/sync_cloudflare_analytic
 the affiliate-redirect Worker (``infrastructure/cloudflare/affiliate-redirect/``)
 writes one AE data point per ``/go/<code>`` click to the ``affiliate_clicks``
 dataset; this job pulls them via the CF SQL HTTP API every 5 min into
-``affiliate_link_clicks``, then rolls per-code counts up into
-``affiliate_links.clicks``. High-water mark lives in ``app_settings``.
+``affiliate_link_clicks``, flags crawler runs among them, then rolls per-code
+counts up into ``affiliate_links.clicks``. High-water mark lives in
+``app_settings``.
+
+Two bot rules, both recorded in ``is_bot`` / ``bot_reason``:
+
+- per row at insert, from the user agent (``_classify_bot``: ``ua:pattern``,
+  ``ua:missing``);
+- per run after the insert, in the same transaction
+  (``services/affiliate_click_sweep.py``: ``sweep:ua_distinct_codes``): one
+  (user agent, country) following more than
+  ``affiliate_click_sweep_max_distinct_codes`` different links inside
+  ``affiliate_click_sweep_window_hours``. A crawler with a browser's user
+  agent passes the first rule on every row; only the run gives it away.
 
 Config (``plugin.job.sync_affiliate_clicks``):
 - ``enabled`` (default ``true``), ``interval_seconds`` (default 300)
@@ -27,6 +39,10 @@ Settings (``app_settings``, reused from the page-views ingest):
 - ``cloudflare_analytics_api_token`` — secret, ``Account → Account Analytics → Read``.
 - ``affiliate_clicks_last_sync`` — non-secret high-water mark (ISO-8601 UTC),
   upserted by this job (not seeded — the first run uses the lookback window).
+- ``affiliate_click_bot_ua_pattern`` — the per-row user-agent rule.
+- ``affiliate_click_sweep_enabled`` / ``_window_hours`` /
+  ``_max_distinct_codes`` — the run rule. An unusable value fails the run
+  before anything is fetched.
 
 Unlike the always-on page-views ingest, the affiliate feature is opt-in
 (``affiliate_injection_enabled`` defaults ``false``), so a missing CF token on a
@@ -42,6 +58,11 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from poindexter.plugins.job import JobResult
+from poindexter.services.affiliate_click_sweep import (
+    read_sweep_settings,
+    rollup_affiliate_clicks,
+    sweep_affiliate_click_bots,
+)
 from poindexter.services.watermark_cursor import (
     DEFAULT_INGESTION_LAG_SECONDS,
     is_future_cursor,
@@ -211,6 +232,18 @@ class SyncAffiliateClicksJob:
             config.get("ingestion_lag_seconds", DEFAULT_INGESTION_LAG_SECONDS)
         )
 
+        # Read before anything is fetched: a cap that is not a number stops
+        # the run here, with nothing stored and the cursor where it was, so
+        # the next run retries the same rows under a fixed setting.
+        try:
+            sweep = read_sweep_settings(sc.get)
+        except ValueError as e:
+            cause = describe_exception(e)
+            logger.warning("[SYNC_AFFILIATE] sweep settings unusable: %s", cause)
+            return JobResult(
+                ok=False, detail=f"sweep settings unusable: {cause}", changes_made=0
+            )
+
         try:
             import httpx
         except ImportError:
@@ -354,8 +387,10 @@ class SyncAffiliateClicksJob:
         # Insert (dedup) + rollup + advance watermark to the newest ts SEEN.
         # ------------------------------------------------------------------
         try:
-            inserted = 0
+            inserted_ids: list[int] = []
             bot_rows = 0
+            sweep_flagged = 0
+            human_rows = 0
             skipped_bad_ts = 0
             # Newest timestamp this batch SAW — not merely inserted. A row
             # skipped as a replay has been processed just as surely as one we
@@ -410,11 +445,12 @@ class SyncAffiliateClicksJob:
                         is_bot, bot_reason = _classify_bot(
                             c["user_agent"], bot_pattern
                         )
-                        await conn.execute(
+                        new_id = await conn.fetchval(
                             "INSERT INTO affiliate_link_clicks "
                             "(code, post_slug, referrer, country, user_agent, "
                             "created_at, is_bot, bot_reason) "
-                            "VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+                            "VALUES ($1, $2, $3, $4, $5, $6, $7, $8) "
+                            "RETURNING id",
                             c["code"],
                             c["post_slug"],
                             c["referrer"],
@@ -424,15 +460,45 @@ class SyncAffiliateClicksJob:
                             is_bot,
                             bot_reason,
                         )
-                        inserted += 1
+                        inserted_ids.append(new_id)
                         if is_bot:
                             bot_rows += 1
+
+                    # The run rule, in the SAME transaction as the insert: if
+                    # it fails, the rows roll back with it and the cursor
+                    # stays put, so the next run fetches and judges them
+                    # again. Run it apart from the insert and a failure would
+                    # leave these rows counted as people with nothing to ever
+                    # re-read them. It runs on every non-empty batch, not only
+                    # when something was inserted: a batch that was all
+                    # replays can still complete a run after a cap change.
+                    # ``since_utc`` is the batch's own lower bound, so every
+                    # window that a row of this batch can end is read.
+                    if sweep.enabled:
+                        sweep_flagged = await sweep_affiliate_click_bots(
+                            conn,
+                            window_hours=sweep.window_hours,
+                            max_distinct_codes=sweep.max_distinct_codes,
+                            since=since_utc,
+                        )
+                    inserted = len(inserted_ids)
+                    human_rows = inserted - bot_rows
+                    if sweep_flagged and inserted_ids:
+                        # The sweep may have flagged rows of this batch, rows
+                        # stored earlier, or both; ask rather than infer.
+                        human_rows = await conn.fetchval(
+                            "SELECT COUNT(*) FROM affiliate_link_clicks "
+                            "WHERE id = ANY($1::bigint[]) AND is_bot = false",
+                            inserted_ids,
+                        )
 
             # Roll per-code counts into affiliate_links.clicks (deterministic;
             # safe to re-run — it recomputes from affiliate_link_clicks). SQL
             # against the shared tables, never a modules.* import — the kernel
             # job talks to the DB (spinal cord), not module Python (#666).
-            if inserted:
+            # Also when only the sweep changed something: it takes rows OUT of
+            # totals an earlier run already counted.
+            if inserted or sweep_flagged:
                 await self._rollup_clicks(pool)
             # Cap at the ingestion horizon too: AE visibility is not strictly
             # ordered, so a click written just before `max_ts` can surface
@@ -457,14 +523,18 @@ class SyncAffiliateClicksJob:
                 ok=True,
                 detail=(
                     f"synced {inserted} affiliate clicks "
-                    f"({inserted - bot_rows} human, {bot_rows} bot)"
+                    f"({human_rows} human, {inserted - human_rows} bot; "
+                    f"sweep flagged {sweep_flagged})"
                 ),
-                changes_made=inserted,
+                changes_made=inserted or sweep_flagged,
                 metrics={
                     "rows_fetched": len(rows),
                     "rows_inserted": inserted,
-                    "rows_bot": bot_rows,
-                    "rows_human": inserted - bot_rows,
+                    # Of the rows inserted this run, after both bot rules.
+                    "rows_bot": inserted - human_rows,
+                    "rows_human": human_rows,
+                    # Rows the run rule flagged, stored earlier or just now.
+                    "rows_sweep_flagged": sweep_flagged,
                 },
             )
         except Exception as e:
@@ -480,22 +550,11 @@ class SyncAffiliateClicksJob:
         """
         try:
             async with pool.acquire() as conn:
-                # Human rows only (poindexter#930): crawlers were 52% of clicks,
-                # which roughly doubled every per-link total the operator saw.
-                await conn.execute(
-                    "UPDATE affiliate_links a SET clicks = c.n, updated_at = now() "
-                    "FROM (SELECT code, COUNT(*) AS n FROM affiliate_link_clicks_human "
-                    "GROUP BY code) c "
-                    "WHERE a.code = c.code AND a.clicks <> c.n"
-                )
-                # A code whose only clicks were bots has no row in the view at
-                # all, so the UPDATE above can never reach it — zero it here or
-                # it keeps a stale pre-split total forever.
-                await conn.execute(
-                    "UPDATE affiliate_links a SET clicks = 0, updated_at = now() "
-                    "WHERE a.clicks <> 0 AND NOT EXISTS ("
-                    "SELECT 1 FROM affiliate_link_clicks_human h WHERE h.code = a.code)"
-                )
+                # Unflagged rows only (poindexter#930): crawlers were 52% of
+                # clicks, which roughly doubled every per-link total the
+                # operator saw. The statements live beside the sweep so the
+                # all-history backfill rolls up with the same ones.
+                await rollup_affiliate_clicks(conn)
         except Exception as e:  # noqa: BLE001 — rollup is best-effort
             logger.warning("[SYNC_AFFILIATE] click rollup failed: %s", describe_exception(e))
 

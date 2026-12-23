@@ -276,7 +276,7 @@ the pytest suites CI runs through other workflows (`mcp-server-tests.yml`,
 - `.github/workflows/phantom-poindexter-set.yml` — rejects any file that
   uses the bare top-level `set` subcommand form (which does not exist) instead
   of the correct `poindexter settings set <key>`. No path filter (the bad
-  string can appear in any file). Non-required; fast (<2 s).
+  string can appear in any file). Non-required; fast (&lt;2 s).
 - `.github/workflows/sync-claude-md.yml` — daily (06:17 UTC) sync of
   repo-derivable stats in `CLAUDE.md` (file counts, dashboard count,
   latest migration name). Opens a PR on `chore/sync-claude-md` when the

@@ -248,6 +248,9 @@ _PREFIX_RULES_RAW: list[tuple[str, str]] = [
     ("youtube", "media"),
     # A Short from one news story, no post (services/news_shorts.py).
     ("news_short", "media"),
+    # The cards and overlays a format Short's text is set in
+    # (services/short_graphics.py).
+    ("short_graphics", "media"),
     # Media-lane watchdogs + recovery jobs (subsystem-first, like the
     # infra-component probes above): the narration-failure pager, the hero
     # i2v fallback pager, and the two Stage-1 backfill jobs are all knobs on
@@ -340,6 +343,7 @@ _PREFIX_RULES_RAW: list[tuple[str, str]] = [
     ("mcp_http_probe", "self_healing"),
     ("outlet_guard", "self_healing"),
     ("container_restart_loop", "self_healing"),
+    ("worker_error_rate", "self_healing"),
     ("container_health", "self_healing"),
     ("notification", "self_healing"),
     ("anticipation", "self_healing"),

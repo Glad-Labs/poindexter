@@ -106,8 +106,8 @@ the reason.
 
 Callers must branch on `scheduled_for`, never assume the requested
 `publish_at` took effect. The console does this: a committed slot gets a
-cyan "Scheduled — publishes <time>" toast, a null one gets an amber
-"Approved but NOT scheduled — <reason>". `schedule_post` does the same
+cyan "Scheduled — publishes `<time>`" toast, a null one gets an amber
+"Approved but NOT scheduled — `<reason>`". `schedule_post` does the same
 for MCP, relaying `message` verbatim.
 
 Watch the key collision when writing a new caller: on a non-2xx,

@@ -40,7 +40,7 @@ The function is the only public surface — there are no classes or
 helper exports. Other modules call this via
 `services/flows/content_generation.py` (the Prefect-orchestrated
 content pipeline that owns dispatch as of 2026-05-16 Stage 4) or
-`/api/tasks/generate` (HTTP entry).
+`POST /api/tasks` (HTTP entry).
 
 ## Configuration
 

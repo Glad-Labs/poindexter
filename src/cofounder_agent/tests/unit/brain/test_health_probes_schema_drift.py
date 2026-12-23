@@ -115,6 +115,10 @@ _SQL_NOISE = {
     "interval",
     "now",
     "in",
+    "exists",
+    # The ``::text`` cast on ``posts.id`` (a uuid joined to the varchar
+    # ``embeddings.source_id``). No probed table has a column named ``text``.
+    "text",
 }
 
 

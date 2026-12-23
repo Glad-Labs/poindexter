@@ -495,6 +495,72 @@ def niche_show(slug: str) -> None:
     asyncio.run(_impl())
 
 
+_NICHE_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
+
+
+@niche_group.command("create")
+@click.argument("slug")
+@click.option("--name", required=True, help="Display name, e.g. \"Real Estate Investing\".")
+@click.option(
+    "--audience-tag", "audience_tags", multiple=True,
+    help="A target-audience tag. Repeat for several.",
+)
+@click.option(
+    "--batch-size", type=click.IntRange(min=1), default=5, show_default=True,
+    help="Candidates in each topic batch.",
+)
+@click.option(
+    "--cadence-floor", type=click.IntRange(min=1), default=60, show_default=True,
+    help="Minimum minutes between discovery sweeps.",
+)
+def niche_create(
+    slug: str, name: str, audience_tags: tuple[str, ...],
+    batch_size: int, cadence_floor: int,
+) -> None:
+    """Create a niche. It starts active, with no goals or sources.
+
+    The slug is permanent: it is the key in ``niche.<slug>.*`` and
+    ``<slug>_auto_publish_*`` settings. Lowercase letters, digits, ``-`` and
+    ``_`` only.
+
+    A new niche discovers nothing until it has goals and at least one source:
+    follow with ``set-goals``, ``set-sources`` and, usually, ``set-scope``.
+    """
+    if not _NICHE_SLUG_RE.match(slug):
+        raise click.ClickException(
+            f"invalid slug {slug!r}: use lowercase letters, digits, '-' and '_', "
+            "starting with a letter or digit"
+        )
+
+    async def _impl():
+        from poindexter.services.niche_service import NicheService
+
+        pool = await open_cli_pool()
+        try:
+            svc = NicheService(pool)
+            if await svc.get_by_slug(slug):
+                raise click.ClickException(f"niche already exists: {slug}")
+            n = await svc.create(
+                slug=slug, name=name,
+                target_audience_tags=list(audience_tags),
+                batch_size=batch_size,
+                discovery_cadence_minute_floor=cadence_floor,
+            )
+            click.echo(
+                f"created niche {n.slug} ({n.name}): batch size {n.batch_size}, "
+                f"sweep floor {n.discovery_cadence_minute_floor} min"
+            )
+            click.echo("next:")
+            click.echo(f"  poindexter topics niche set-goals {n.slug} AUTHORITY=50 EDUCATION=50")
+            click.echo(f"  poindexter topics niche set-sources {n.slug} hackernews=50 internal_rag=50")
+            click.echo(f"  poindexter topics niche set-scope {n.slug} --subject \"...\"")
+            click.echo(f"  poindexter topics sweep --niche {n.slug}")
+        finally:
+            await close_cli_pool(pool)
+
+    asyncio.run(_impl())
+
+
 @niche_group.command("set-cadence")
 @click.argument("niche")
 @click.argument("target", type=float)

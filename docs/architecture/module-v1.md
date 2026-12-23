@@ -4,7 +4,7 @@
 **Date:** 2026-05-13 (spec) / 2026-05-13 (implementation)
 **Author:** brainstormed with Matt 2026-05-13 16:48 UTC
 **Tracker:** [Glad-Labs/poindexter#490](https://github.com/Glad-Labs/poindexter/issues/490) (umbrella)
-**Supersedes (when implemented):** the informal "module = collection of contributions across 19 entry-point groups" pattern.
+**Supersedes (when implemented):** the informal "module = collection of contributions across 18 entry-point groups" pattern.
 
 ## What shipped 2026-05-13
 
@@ -72,11 +72,12 @@ An audit of `src/cofounder_agent/poindexter/plugins/` on 2026-05-13 found:
 
 - **Plugin registry exists** via setuptools `entry_points()` —
   `plugins/registry.py`, no custom registry code, same mechanism
-  pytest / click / flask use. 19 entry-point groups defined:
+  pytest / click / flask use. 18 entry-point groups defined:
   `taps`, `probes`, `jobs`, `stages`, `reviewers`, `adapters`,
   `providers`, `packs`, `llm_providers`, `topic_sources`,
   `image_providers`, `audio_gen_providers`, `video_providers`,
-  `tts_providers`, `caption_providers`, `publish_adapters`.
+  `tts_providers`, `caption_providers`, `publish_adapters`,
+  `media_compositors`, `modules`.
 - **Plugin Protocol interfaces** are formalised with
   `@runtime_checkable` Protocols in `plugins/{tap,stage,reviewer,
 adapter,probe,job,llm_provider,pack,image_provider,
@@ -93,12 +94,12 @@ media_compositor,publish_adapter,topic_source}.py`. Each has a
   the brain daemon (`poindexter/brain/`).
 - **Operator surface** is in place: a single Telegram bot
   (`poindexter-pipeline-bot` container, 24/7), the MCP server
-  (25 tools), the FastAPI worker, the `poindexter` CLI.
+  (44 tools), the FastAPI worker, the `poindexter` CLI.
 - **Orchestration** is canonical: Prefect, as of the Stage 3
   cutover (2026-05-13).
 - **Declarative data plane** — 5 tables (`external_taps`,
   `retention_policies`, `webhook_endpoints`, `publishing_adapters`,
-  `qa_gates`) feed 14 handlers across 5 surfaces.
+  `qa_gates`) feed 15 handlers across 4 surfaces.
 
 What's missing is the **module-level** layer above these plugin
 groups. A "Content Module" today is implicit — N stages + M

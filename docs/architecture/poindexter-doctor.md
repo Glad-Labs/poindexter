@@ -53,6 +53,16 @@ results are ≤5 min fresh). A `--live` re-run is a documented v1.1 follow-up.
 > results "stale" rather than reporting a falsely-healthy snapshot. This surfaces
 > the #524 dead-man's-switch condition in the doctor view.
 
+> **Per-check freshness:** the brain-level check reads the NEWEST timestamp, so
+> one live probe keeps it quiet. Each check is also judged on its own age: a
+> result older than `doctor_check_max_age_hours` (24; the slowest probe runs
+> every 6 hours) is `stale`, and says how old it is and what it last said. A
+> probe that is retired, or that stops running, leaves its last verdict in
+> `brain_knowledge` for good. On 2026-12-22 the report listed `scheduled_tasks`
+> under OK from a row written 2026-08-09, the day that probe was deleted. A
+> stale check costs no score but makes the exit code `1`, and it is marked
+> before root-cause grouping so an old failure never suppresses today's results.
+
 ### `CheckResult` (borrowed shape)
 
 ```
@@ -108,12 +118,21 @@ have no `depends_on` and surface directly.
   ok / warn / fail / suppressed(root) / stale.
 - `poindexter doctor --json` → the full structured result (LLM/automation
   consumable, per `feedback_design_for_llm_consumers`).
-- **Exit codes:** `0` healthy, `1` degraded (any warn/fail), `2` critical (a root
-  failed or systemic). Scriptable.
+- **Exit codes:** `0` healthy, `1` degraded (any warn/fail, or a check whose own
+  result is stale), `2` critical (a root failed or systemic). Scriptable.
 - `poindexter doctor --fix` → for each `fail` check that has a `REMEDIATIONS`
-  entry, run the existing remediation (reuses `health_probes._try_remediation` /
-  `restart_service`), then re-read and report. Diagnose-only without `--fix`
-  (OpenClaw posture). Customer-facing actions are never auto-fixed.
+  entry, run that action with the brain's own pieces, then re-read and report:
+  `docker_utils.restart_container` for `restart_container` /
+  `restart_multiple` (its just-started guard and DB timeout apply), and
+  `health_probes._call_agent_recovery` for `recover_via_agent` (Ollama, through
+  the host recovery agent; the stored `host.docker.internal` address is
+  rewritten to loopback when the command runs on the host). Diagnose-only
+  without `--fix` (OpenClaw posture). Customer-facing actions are never
+  auto-fixed. From the package move (2026-09-10) to 2026-12-22 `--fix` could do
+  nothing: it imported a flat `health_probes` module that no longer existed and
+  had no branch for `recover_via_agent`. Every test replaced the import seam,
+  so none saw it. `tests/unit/cli/test_doctor_fix.py` now drives the real
+  `REMEDIATIONS` map and fails on an action type `--fix` cannot run.
 
 ### Hybrid LLM hook (deferred to Phase 2, gated on #429)
 

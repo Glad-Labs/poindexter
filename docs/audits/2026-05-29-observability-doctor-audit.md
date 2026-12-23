@@ -170,7 +170,7 @@ absence-of-noise). Grafana rule #11 fires if `brain_decisions` goes stale >15 mi
   work pool `content-pool`, **concurrency=1**. The flow claims one `pending` row per tick
   (FOR UPDATE SKIP LOCKED); empty queue → clean no-op exit. Topic discovery
   (`jobs/topic_discovery_signals.py` → `services/topic_discovery.py`) refills `pending` rows on
-  signals: queue-low (<2 pending), manual trigger, staleness (>6h), rejection-streak.
+  signals: queue-low (&lt;2 pending), manual trigger, staleness (>6h), rejection-streak.
 
 ---
 
