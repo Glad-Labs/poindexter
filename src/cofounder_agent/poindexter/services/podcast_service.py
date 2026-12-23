@@ -2251,8 +2251,27 @@ class PodcastService:
             )
         except Exception:
             engine = "speaches"
+        # A post whose episode is already delivered keeps that episode until
+        # this render has been reviewed (services/podcast_rerender.py). The
+        # delivered facts are copied aside BEFORE the upsert below overwrites
+        # them; if that copy fails the render is not recorded at all, because
+        # recording it would describe a file the feed is not serving.
+        from poindexter.services import podcast_rerender
+
+        held = False
+        if pool is not None:
+            try:
+                held = await podcast_rerender.snapshot_delivered(pool, post_id)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "[PODCAST] could not set the delivered episode aside for %s, "
+                    "so this render was NOT recorded: %s",
+                    post_id, describe_exception(exc),
+                )
+                return
+        asset_id = None
         try:
-            await media_asset_recorder.record_media_asset(
+            asset_id = await media_asset_recorder.record_media_asset(
                 pool=pool,
                 post_id=post_id,
                 asset_type="podcast",
@@ -2278,6 +2297,28 @@ class PodcastService:
             logger.debug(
                 "[PODCAST] media_assets record failed for %s: %s",
                 post_id, exc,
+            )
+        if pool is None:
+            return
+        try:
+            if asset_id is None:
+                # Nothing was recorded, so nothing waits for review: take the
+                # copy back out rather than leave a marker for a render the
+                # row does not describe.
+                if held:
+                    await podcast_rerender.drop_snapshot(pool, post_id)
+                return
+            # Every render recorded here goes in front of the operator. The
+            # delivery job seeds an approval too, but only while the podcast
+            # lane is switched on, and it never reopens one already decided.
+            await podcast_rerender.send_to_review(
+                pool, post_id,
+                file_path=result.file_path or None, site_config=self._site_config,
+            )
+        except Exception as exc:  # noqa: BLE001 — the episode file itself is fine
+            logger.warning(
+                "[PODCAST] could not send the render for %s to review: %s",
+                post_id, describe_exception(exc),
             )
 
     async def synthesize_line(

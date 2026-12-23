@@ -93,6 +93,33 @@ def _rfc2822(dt: datetime) -> str:
 # ---------------------------------------------------------------------------
 
 
+# The episodes the feed lists. A module constant so the statement itself is
+# tested on real Postgres (tests/integration_db/test_podcast_rerender_sql.py):
+# which episodes it lists and what it says about them is the whole feed.
+_FEED_EPISODES_SQL = """
+    SELECT DISTINCT ON (p.id)
+           p.id::text AS post_id, p.title, p.slug, p.excerpt,
+           p.seo_keywords, p.published_at,
+           COALESCE(mas.metadata->'delivered'->>'url', mas.url) AS url,
+           COALESCE(
+               (mas.metadata->'delivered'->>'file_size_bytes')::bigint,
+               mas.file_size_bytes) AS file_size_bytes,
+           COALESCE(
+               (mas.metadata->'delivered'->>'duration_ms')::int,
+               mas.duration_ms) AS duration_ms
+    FROM posts p
+    JOIN media_assets mas
+      ON mas.post_id = p.id AND mas.type = 'podcast'
+    JOIN media_approvals ma
+      ON ma.post_id = p.id
+     AND ma.medium = 'podcast'
+     AND (ma.status = 'approved' OR mas.metadata ? 'delivered')
+    WHERE p.status = 'published'
+      AND 'podcast' = ANY(media_to_generate)
+    ORDER BY p.id, mas.created_at DESC NULLS LAST
+"""
+
+
 @router.get("/feed.xml", response_class=Response)
 async def podcast_feed(
     site_config: Any = Depends(get_site_config_dependency),
@@ -117,30 +144,20 @@ async def podcast_feed(
     #    audio never reaches Apple/Spotify; the fix for a missing episode is to
     #    approve the row, not strip the gate.
     #
+    # A third rule sits on top of gate 2 (services/podcast_rerender.py): a
+    # delivered episode whose re-render is waiting for review carries its
+    # delivered facts in ``metadata['delivered']``. While that key exists the
+    # episode stays listed, whatever the approval status, and is described
+    # from it: the bucket still holds the delivered file, and the row now
+    # describes one nobody has approved.
+    #
     # DISTINCT ON (p.id) collapses multiple podcast assets per post (e.g. a
     # reconciliation row + a pipeline row) to the newest one.
     episodes: list[dict] = []
     if pool:
         try:
             async with pool.acquire() as conn:
-                rows = await conn.fetch(
-                    """
-                    SELECT DISTINCT ON (p.id)
-                           p.id::text AS post_id, p.title, p.slug, p.excerpt,
-                           p.seo_keywords, p.published_at,
-                           mas.url, mas.file_size_bytes, mas.duration_ms
-                    FROM posts p
-                    JOIN media_assets mas
-                      ON mas.post_id = p.id AND mas.type = 'podcast'
-                    JOIN media_approvals ma
-                      ON ma.post_id = p.id
-                     AND ma.medium = 'podcast'
-                     AND ma.status = 'approved'
-                    WHERE p.status = 'published'
-                      AND 'podcast' = ANY(media_to_generate)
-                    ORDER BY p.id, mas.created_at DESC NULLS LAST
-                    """,
-                )
+                rows = await conn.fetch(_FEED_EPISODES_SQL)
                 for r in rows:
                     episodes.append({
                         "post_id": r["post_id"],
@@ -415,6 +432,9 @@ async def generate_episode(
     return {
         "success": True,
         "post_id": post_id,
+        # The render is not live. It waits for Gate-2 review, and an episode
+        # that was already delivered stays in the feed until then.
+        "review": "pending",
         "file_path": result.file_path,
         "duration_seconds": result.duration_seconds,
         "file_size_bytes": result.file_size_bytes,

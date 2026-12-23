@@ -367,9 +367,13 @@ class TestPodcastFeed:
         """
         import inspect
 
-        from poindexter.routes.podcast_routes import podcast_feed
+        from poindexter.routes.podcast_routes import _FEED_EPISODES_SQL, podcast_feed
 
-        source = inspect.getsource(podcast_feed)
+        # The statement is a module constant so it can run on real Postgres
+        # (tests/integration_db/test_podcast_rerender_sql.py, which checks what
+        # it lists). This pins that the route runs that statement and no other.
+        assert "_FEED_EPISODES_SQL" in inspect.getsource(podcast_feed)
+        source = _FEED_EPISODES_SQL
         assert "media_approvals" in source, (
             "RSS feed query must reference media_approvals — see "
             "feedback_human_approval and "
@@ -383,6 +387,10 @@ class TestPodcastFeed:
             "RSS feed query must scope the approval check to the "
             "podcast medium (not video / video_short)."
         )
+        # The one way past status='approved': an episode that WAS approved and
+        # delivered, whose re-render is waiting for review. It is listed from
+        # the copy of its delivered facts (services/podcast_rerender.py).
+        assert "(ma.status = 'approved' OR mas.metadata ? 'delivered')" in " ".join(source.split())
 
 
 # ---------------------------------------------------------------------------
