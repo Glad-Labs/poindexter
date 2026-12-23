@@ -1176,9 +1176,10 @@ class TasksDatabase(DatabaseServiceMixin):
         """``(finished, failed)`` pipeline runs over the trailing window.
 
         ``finished`` counts every task in ``_RUN_OUTCOMES``; ``failed`` is the
-        ``failed`` subset. A failed task is dated by ``completed_at``, which
-        the failure path stamps; the rest by ``created_at``, because nothing
-        stamps ``started_at`` and ``completed_at`` is empty on a success.
+        ``failed`` subset. A task is dated by ``completed_at``, when its run
+        stopped. The ``pipeline_tasks_stamp_run_times`` trigger sets that for
+        every outcome since 2026-12-23; before then only failures and
+        rejections carried one, so an older row falls back to ``created_at``.
 
         Raises on a database error: the caller reports "unknown", never a
         zero that reads as "no failures".
