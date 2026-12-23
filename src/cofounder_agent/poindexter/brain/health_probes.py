@@ -1085,10 +1085,46 @@ async def probe_grafana_dashboard_links(_pool) -> dict:
     )
 
 
-async def probe_public_site(_pool) -> dict:
+SITE_URL_SETTING = "site_url"
+STORAGE_PROVIDER_SETTING = "storage_provider"
+
+
+async def _public_site_target(pool) -> tuple[str, str]:
+    """``(url, why_not)``: the site to check, or why there is nothing to check.
+
+    The install's own ``app_settings.site_url`` wins; the ``SITE_URL`` env var
+    is only a fallback for a database that cannot be read. Until 2026-12-23
+    this probe read the env var alone, and the public compose file defaulted
+    it to the author's site: every install polled ``www.gladlabs.io`` every
+    five minutes, reported that site's post count as its own health, and
+    restarted its own worker (the remediation below) whenever that site did
+    not answer.
+
+    An install on local storage has no remote site: the worker serves
+    ``/site/`` itself, and the worker has its own check.
+    """
+    try:
+        url = (await _read_app_setting(pool, SITE_URL_SETTING, "")).strip()
+        provider = (await _read_app_setting(pool, STORAGE_PROVIDER_SETTING, "")).strip().lower()
+    except Exception:  # noqa: BLE001 — fall back to the env var; an unreadable DB has its own probe
+        url, provider = "", ""
+    if not url:
+        url = os.getenv("SITE_URL", "").strip()
+    if not url:
+        return "", "site_url is not set — no public site to check"
+    if provider == "local":
+        return "", "local storage: the worker serves the site and has its own check"
+    return url.rstrip("/"), ""
+
+
+async def probe_public_site(pool) -> dict:
     """Probe: Check the public site returns content (not just 200)."""
     try:
-        site_url = os.getenv("SITE_URL", "http://localhost:3000")
+        site_url, why_not = await _public_site_target(pool)
+        if not site_url:
+            # Nothing to check is not a fault, and never a reason to restart
+            # the worker.
+            return {"ok": True, "detail": why_not, "self_heal": False}
         ok, data = await asyncio.to_thread(_http_json, f"{site_url}/api/posts?limit=1", timeout=10)
         if not ok:
             return {"ok": False, "detail": f"API unreachable: {data.get('error', 'unknown')}"}

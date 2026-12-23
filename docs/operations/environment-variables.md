@@ -18,8 +18,17 @@
 > the full list of DB-backed settings.
 
 This document enumerates the environment variables consumed by the
-stock `docker-compose.local.yml` deployment. If you're running a
+default stack, `docker-compose.consumer.yml` (what
+`scripts/start-stack.sh` launches on a public clone). If you're running a
 custom configuration, start from this list.
+
+Site identity is **not** an environment variable. `site_name`,
+`company_name`, `site_domain` and `site_url` are `app_settings` rows:
+
+```bash
+poindexter settings set site_name "Your Brand"
+poindexter settings set site_url "https://www.yourbrand.com"
+```
 
 ---
 
@@ -34,7 +43,7 @@ to fail fast with a clear error — no silent fallbacks.
 | ------------------------- | ----------------------------------------- | ------------------ |
 | `LOCAL_POSTGRES_PASSWORD` | Password for the local Postgres superuser | random 32-char hex |
 | `GRAFANA_PASSWORD`        | Grafana admin password                    | random 32-char hex |
-| `PGADMIN_PASSWORD`        | pgAdmin admin password                    | random 32-char hex |
+| `PGADMIN_PASSWORD`        | pgAdmin admin password (full stack only)  | random 32-char hex |
 
 All three are generated automatically by `poindexter setup` on
 first run and written to `~/.poindexter/bootstrap.toml` (safe
@@ -48,22 +57,18 @@ is no `API_TOKEN` env var.
 
 ## Optional (with sensible defaults)
 
-| Variable               | Default                             | Purpose                                                                                                                                                                           |
-| ---------------------- | ----------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `API_BASE_URL`         | `http://localhost:8002`             | Base URL clients use to reach the worker                                                                                                                                          |
-| `COMPANY_NAME`         | `Glad Labs`                         | Publisher name used in generated content's `<author>` tag                                                                                                                         |
-| `DEFAULT_OLLAMA_MODEL` | `auto`                              | Ollama model the router picks when no override                                                                                                                                    |
-| `DEVELOPMENT_MODE`     | `true`                              | Enables dev bypasses (token, CORS). **Never set in prod.**                                                                                                                        |
-| `ENVIRONMENT`          | `production`                        | Log tag — also tagged on GlitchTip events. Sentry SDK is back via self-hosted GlitchTip; `main.py` initialises it when `app_settings.sentry_dsn` is set (provisioned 2026-05-09). |
-| `GRAFANA_USER`         | `admin`                             | Grafana admin username                                                                                                                                                            |
-| `LOCAL_POSTGRES_USER`  | `poindexter`                        | Local Postgres user                                                                                                                                                               |
-| `LOCAL_POSTGRES_DB`    | `poindexter_brain`                  | Local Postgres database name                                                                                                                                                      |
-| `OLLAMA_BASE_URL`      | `http://host.docker.internal:11434` | Where `OllamaClient` reaches Ollama (pipeline generation)                                                                                                                         |
-| `OLLAMA_URL`           | `http://host.docker.internal:11434` | Where `MemoryClient` / `auto-embed.py` reaches Ollama (embeddings). Must be set to the same value as OLLAMA_BASE_URL.                                                             |
-| `PORT`                 | `8002`                              | Worker HTTP port                                                                                                                                                                  |
-| `SITE_DOMAIN`          | `gladlabs.io`                       | The operator's public site domain                                                                                                                                                 |
-| `SITE_NAME`            | `Glad Labs`                         | Site name in feeds + metadata                                                                                                                                                     |
-| `SITE_URL`             | `https://www.gladlabs.io`           | Canonical site URL                                                                                                                                                                |
+| Variable              | Default                             | Purpose                                                                                                                                                                           |
+| --------------------- | ----------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `API_BASE_URL`        | `http://localhost:8002`             | Base URL clients use to reach the worker                                                                                                                                          |
+| `DEVELOPMENT_MODE`    | `false`                             | Enables dev bypasses (token, CORS). **Never set in prod.**                                                                                                                        |
+| `ENVIRONMENT`         | `production`                        | Log tag — also tagged on GlitchTip events. Sentry SDK is back via self-hosted GlitchTip; `main.py` initialises it when `app_settings.sentry_dsn` is set (provisioned 2026-05-09). |
+| `GRAFANA_USER`        | `admin`                             | Grafana admin username                                                                                                                                                            |
+| `LOCAL_POSTGRES_USER` | `poindexter`                        | Local Postgres user                                                                                                                                                               |
+| `LOCAL_POSTGRES_DB`   | `poindexter_brain`                  | Local Postgres database name                                                                                                                                                      |
+| `OLLAMA_BASE_URL`     | `http://host.docker.internal:11434` | Where `OllamaClient` reaches Ollama (pipeline generation)                                                                                                                         |
+| `OLLAMA_URL`          | `http://host.docker.internal:11434` | Where `MemoryClient` / `auto-embed.py` reaches Ollama (embeddings). Must be set to the same value as OLLAMA_BASE_URL.                                                             |
+| `PORT`                | `8002`                              | Worker HTTP port                                                                                                                                                                  |
+| `SITE_URL`            | (empty)                             | Fallback only. The brain checks the site named by `app_settings.site_url`; this is read when the database cannot be.                                                              |
 
 ## Optional (no default — feature off unless set)
 
@@ -72,51 +77,35 @@ is no `API_TOKEN` env var.
 | `PEXELS_API_KEY`                     | Fallback stock-photo search when image-gen is unavailable                                                                                                                                                          |
 | `TELEGRAM_BOT_TOKEN`                 | Brain daemon alerts via Telegram                                                                                                                                                                                   |
 | `TELEGRAM_CHAT_ID`                   | Destination chat for Telegram alerts                                                                                                                                                                               |
-| `OPENCLAW_GATEWAY_URL`               | Discord + Telegram bridge via OpenClaw                                                                                                                                                                             |
-| `OPENCLAW_GATEWAY_TOKEN`             | Bearer token for OpenClaw Tools Invoke API                                                                                                                                                                         |
 | `POINDEXTER_MCP_HTTP_TOOL_ALLOWLIST` | Comma-separated tool names exposed by the remote MCP HTTP transport. Unset = expose every tool (44). Set to the recommended voice/mobile read-only list when registering a Custom Connector to a phone (see below) |
 
-> **Local Ollama only in the core stack.** Paid-API providers (OpenAI,
-> Anthropic, Google) live in community plugins, never the core. If you
-> install one of those plugins, it reads its own keys from `app_settings`
-> at runtime via the settings API — not from env vars.
+> **Local Ollama by default.** The core stack calls nothing paid unless you
+> point a `*_model` setting at a cloud model. The bundled LiteLLM provider
+> can route to Anthropic, OpenAI and others; their API keys are
+> `app_settings` secrets read at runtime, not env vars, and paid calls are
+> capped by `daily_spend_limit_usd` / `monthly_spend_limit_usd`.
 
-## `.env.local` template
+## There is no `.env` file
 
-A fully-populated `.env.local` for a standard local install looks
-like this (the bootstrap script writes something equivalent):
+`poindexter setup` writes `~/.poindexter/bootstrap.toml`, and
+`scripts/start-stack.sh` exports its values as the environment the compose
+file needs. Nothing reads a `.env` or `.env.local`. To override one of the
+optional variables above for a run, export it in the shell that starts the
+stack:
 
-```env
-# ---- Required ----
-# Note: API_TOKEN was removed in Phase 3 (Glad-Labs/poindexter#249).
-# Worker auth is OAuth 2.1 only — `poindexter setup` provisions the
-# initial CLI OAuth client automatically.
-LOCAL_POSTGRES_PASSWORD=REDACTED
-GRAFANA_PASSWORD=REDACTED
-PGADMIN_PASSWORD=REDACTED
-
-# ---- Optional overrides ----
-COMPANY_NAME=Your Brand Here
-SITE_NAME=Your Brand Here
-SITE_DOMAIN=yourbrand.com
-SITE_URL=https://www.yourbrand.com
-
-# ---- Feature flags ----
-DEVELOPMENT_MODE=true
-ENVIRONMENT=production
-PORT=8002
-
-# ---- Optional integrations (leave empty if you don't use them) ----
-PEXELS_API_KEY=
-TELEGRAM_BOT_TOKEN=
-TELEGRAM_CHAT_ID=
+```bash
+ENVIRONMENT=staging bash scripts/start-stack.sh up -d
 ```
+
+(Before 2026-12-23 this section showed a `.env.local` template. It listed
+`COMPANY_NAME`, `SITE_NAME` and `SITE_DOMAIN`, which nothing reads, and set
+`DEVELOPMENT_MODE=true`, which a standard install should never have.)
 
 ## MCP HTTP tool allowlist (`POINDEXTER_MCP_HTTP_TOOL_ALLOWLIST`)
 
 The remote MCP HTTP server (`mcp-server/http_server.py`) exposes the
-same tool registry as the stdio transport — by default that's all 25+
-tools, **including write-capable ones** like `publish_post`,
+same tool registry as the stdio transport — by default that's every
+tool, **including write-capable ones** like `publish_post`,
 `approve_post`, `reject_post`, `set_setting`, and `create_post`.
 
 When you register the HTTP server as a Custom Connector for the mobile
