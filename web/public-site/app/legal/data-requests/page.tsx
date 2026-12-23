@@ -166,8 +166,9 @@ export default function DataRequests() {
           Submit a data request.
         </h2>
         <p className="gl-body gl-body--sm mt-2 mb-6">
-          Form posts to <code>{PRIVACY_EMAIL}</code> — we&apos;ll reply within
-          30 days.
+          Submitting opens your email app with the request addressed to{' '}
+          <code>{PRIVACY_EMAIL}</code>. Send that email and we&apos;ll reply
+          within 30 days. Nothing is sent until you send it.
         </p>
 
         <form
@@ -280,8 +281,8 @@ export default function DataRequests() {
               <span>VERIFICATION REQUIRED</span>
             </p>
             <p className="gl-body gl-body--sm mb-3">
-              We&apos;ll send a verification link to your email address. You
-              must confirm your identity before we process your request.
+              We reply to the address you send from, and may ask you to confirm
+              you control it before we act on the request.
             </p>
             <label className="gl-focus-ring flex items-center gap-2 cursor-pointer">
               <input
@@ -308,7 +309,7 @@ export default function DataRequests() {
             className="gl-mono gl-mono--upper opacity-50 text-center"
             style={{ fontSize: '0.6875rem' }}
           >
-            Handled per GDPR · Confirmation within 24 hours
+            Handled per GDPR · Reply within 30 days
           </p>
         </form>
       </div>

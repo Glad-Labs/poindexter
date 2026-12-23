@@ -329,7 +329,7 @@ export default async function HomePage() {
               href="/dev-diary"
               className="text-[color:var(--gl-cyan)] hover:underline text-sm gl-mono"
             >
-              Read the Dev Diary — daily founder notes from building Glad Labs →
+              Read the Dev Diary — founder notes from building Glad Labs →
             </a>
           </div>
         </section>

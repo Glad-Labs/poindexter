@@ -11,7 +11,7 @@ export const revalidate = 3600;
 
 export const metadata = {
   title: `Referrals — ${SITE_NAME}`,
-  description: `Tools, services, and products ${SITE_NAME} actually uses day to day — with full affiliate disclosure.`,
+  description: `The tools and services ${SITE_NAME} runs on, and products we recommend — with full affiliate disclosure.`,
   alternates: {
     canonical: `${SITE_URL}/referrals`,
   },
@@ -83,9 +83,8 @@ export default async function ReferralsPage() {
             Tools we use. <Display.Accent>Gear we recommend.</Display.Accent>
           </Display>
           <p className="gl-body gl-body--lg mt-6">
-            Everything below is something Glad Labs actually uses day to day —
-            business tools that keep the pipeline running, and products worth
-            recommending to readers.
+            The tools and services are what Glad Labs runs on day to day. The
+            Amazon picks are products we recommend to readers.
           </p>
         </div>
       </section>

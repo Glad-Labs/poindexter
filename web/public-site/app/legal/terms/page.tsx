@@ -15,7 +15,7 @@ export const metadata: Metadata = {
 };
 
 export default function TermsOfService() {
-  const lastUpdated = new Date('2026-04-13').toLocaleDateString('en-US', {
+  const lastUpdated = new Date('2026-12-23').toLocaleDateString('en-US', {
     year: 'numeric',
     month: 'long',
     day: 'numeric',
@@ -95,9 +95,9 @@ export default function TermsOfService() {
       <h2>8. Purchases &amp; Payments</h2>
       <p>
         Some products and subscriptions are available for purchase through{' '}
-        {SITE_NAME}, including digital guides and premium prompt packs. All
-        payments are processed by Lemon Squeezy (Lemon Squeezy LLC), our
-        merchant of record. When you make a purchase:
+        {SITE_NAME}, including the Poindexter Pro subscription. All payments are
+        processed by Lemon Squeezy (Lemon Squeezy LLC), our merchant of record.
+        When you make a purchase:
       </p>
       <ul>
         <li>

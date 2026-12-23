@@ -325,6 +325,20 @@ describe('Legal Pages', () => {
       expect(headings.length).toBeGreaterThan(0);
     });
 
+    it('promises only what a mailto form can do', () => {
+      // The form's action is a mailto: link, so submitting opens the
+      // visitor's email app and nothing else happens. The page used to say
+      // "we'll send a verification link" and "confirmation within 24 hours".
+      const { container } = render(<DataRequests />);
+      const form = container.querySelector('form');
+      expect(form.getAttribute('action')).toMatch(/^mailto:/);
+      const text = container.textContent;
+      expect(text).not.toMatch(/verification link/i);
+      expect(text).not.toMatch(/within 24 hours/i);
+      expect(text).toMatch(/opens your email app/i);
+      expect(text).toMatch(/within\s+30 days/i);
+    });
+
     it('lets a newsletter subscriber name their data', () => {
       // The privacy policy sends subscribers here to have it deleted.
       render(<DataRequests />);
