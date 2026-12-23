@@ -817,6 +817,16 @@ DEFAULTS: dict[str, str] = {
     # to the neighbouring b-roll shot and the presenter speaks only what fits.
     # 0 = uncapped (the pre-2026-10-05 behaviour, multi-chunk with seams).
     'video_presenter_max_chunks_per_shot': '1',
+    # No hands in a presenter shot. Each clip is measured for skin-coloured
+    # area below the portrait's neckline (services/video_renderers/
+    # presenter_hands.py); more than max_skin_pct of that area in any frame is
+    # a hand. One that needs no more than crop_max_pct of the frame cut from
+    # the bottom is cut away; a bigger one is drawn again redraw_attempts
+    # times, then the shot is drawn from the persona's close-up portrait.
+    'video_presenter_hands_check_enabled': 'true',
+    'video_presenter_hands_max_skin_pct': '0.1',
+    'video_presenter_hands_crop_max_pct': '10',
+    'video_presenter_hands_redraw_attempts': '1',
     # YouTube altered/synthetic-content disclosure: auto = true when the video
     # has a presenter shot and the niche's persona is photoreal; true/false
     # force it for the channel.
@@ -5597,6 +5607,9 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     # off-topic and the render did not use (2026-12-22). A record of a save,
     # so it is logged for the Findings board and sent nowhere.
     'findings.shot_substitute_rejected.delivery': 'log_only',
+    # A hand in a presenter shot, and what was done about it. The renderer puts
+    # it right itself, so this is a record, not a page.
+    'findings.presenter_hands_in_frame.delivery': 'log_only',
     # A news Short asked for in the show format was made the old way instead:
     # the story did not fit, or the form failed its checks twice. Worth
     # seeing, since the Short in the review queue will not look like the rest.
@@ -7277,6 +7290,10 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'video_hero_shots_max': {'owner': 'video', 'value_type': 'integer'},
     'video_presenter_shots_max': {'owner': 'video', 'value_type': 'integer'},
     'video_presenter_max_chunks_per_shot': {'owner': 'video', 'value_type': 'integer'},
+    'video_presenter_hands_check_enabled': {'owner': 'video', 'value_type': 'boolean'},
+    'video_presenter_hands_max_skin_pct': {'owner': 'video', 'value_type': 'float'},
+    'video_presenter_hands_crop_max_pct': {'owner': 'video', 'value_type': 'float'},
+    'video_presenter_hands_redraw_attempts': {'owner': 'video', 'value_type': 'integer'},
     'youtube_contains_synthetic_media': {'owner': 'video', 'value_type': 'string'},
     'video_thumbnail_enabled': {'owner': 'video_thumbnail', 'value_type': 'boolean'},
     'video_thumbnail_background_order': {'owner': 'video_thumbnail', 'value_type': 'string'},
@@ -8248,6 +8265,7 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'findings.caption_retry_recovered.fallback': {'value_type': 'string'},
     'findings.caption_retry_recovered.min_severity': {'value_type': 'string'},
     'findings.shot_substitute_rejected.delivery': {'value_type': 'string'},
+    'findings.presenter_hands_in_frame.delivery': {'value_type': 'string'},
     'findings.news_short_format_unfilled.delivery': {'value_type': 'string'},
     'findings.news_short_format_unfilled.fallback': {'value_type': 'string'},
     'findings.news_short_format_unfilled.cooldown_minutes': {'value_type': 'integer'},
