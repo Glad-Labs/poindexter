@@ -924,7 +924,7 @@
       ],
       "title": "Affiliate clicks / day — not flagged vs sent from a site page",
       "type": "timeseries",
-      "description": "Two counts of /go clicks per day, both from affiliate_link_clicks_human. BLUE is every click neither bot rule flagged (the user-agent pattern at insert, and the run rule: one user agent + country following more than affiliate_click_sweep_max_distinct_codes different links inside affiliate_click_sweep_window_hours). It is still mostly not readers: most blue rows carry no referrer, a referrer no browser sends, or the apex host. GREEN is the subset whose referrer is a page of this site (starts with site_url + '/', and is not itself a /go URL). Read GREEN as the ceiling on reader clicks, not a count of them: the page-view beacon does not cover /referrals, so those clicks have no view count to be held against. See docs/architecture/affiliate-click-bot-flag.md."
+      "description": "Two counts of /go clicks per day, both from affiliate_link_clicks_human. BLUE is every click no bot rule flagged: the user-agent pattern at insert, the referrer rule (a referrer no browser sends), and the run rule (one user agent + country following more than affiliate_click_sweep_max_distinct_codes different links inside affiliate_click_sweep_window_hours). It is still mostly not readers: most blue rows carry no referrer at all, which is deliberately not flagged because a link opened from an email arrives the same way. GREEN is the subset whose referrer is a page of this site (starts with site_url + '/', and is not itself a /go URL). Read GREEN as the ceiling on reader clicks, not a count of them: the page-view beacon does not cover /referrals, so those clicks have no view count to be held against. See docs/architecture/affiliate-click-bot-flag.md."
     },
     {
       "datasource": {
@@ -951,7 +951,7 @@
       ],
       "title": "Stored /go clicks by bot rule",
       "type": "table",
-      "description": "Every stored /go click in the window, flagged or not, by the rule that flagged it. Reads the raw affiliate_link_clicks table. ua:pattern / ua:backfill / ua:missing are the per-row user-agent rule; sweep:ua_distinct_codes is the run rule (a crawler with a browser's user agent following link after link). '(not flagged)' is what the other three panels count."
+      "description": "Every stored /go click in the window, flagged or not, by the rule that flagged it. Reads the raw affiliate_link_clicks table. ua:pattern / ua:backfill / ua:missing are the per-row user-agent rule. referrer:no_path / referrer:redirect_url / referrer:blocklist are the referrer rule (the site's bare origin, a /go URL, a host listed in affiliate_click_bot_referrer_hosts). sweep:ua_distinct_codes is the run rule (a crawler with a browser's user agent following link after link). '(not flagged)' is what the other three panels count."
     },
     {
       "datasource": {
@@ -978,7 +978,7 @@
       ],
       "title": "Clicks by link",
       "type": "table",
-      "description": "Clicks per affiliate code that neither bot rule flagged, and how many of those were sent from a page of this site. Sorted by the site-page count, the narrower of the two. A link with a large not_flagged and a from_site_page of 0 is being fetched directly, not clicked on the site."
+      "description": "Clicks per affiliate code that no bot rule flagged, and how many of those were sent from a page of this site. Sorted by the site-page count, the narrower of the two. A link with a large not_flagged and a from_site_page of 0 is being fetched directly, not clicked on the site."
     },
     {
       "datasource": {
@@ -1005,7 +1005,7 @@
       ],
       "title": "Clicks by referrer",
       "type": "table",
-      "description": "Where each unflagged /go click says it came from. 'site page' rows show the path; anything else shows the referrer as sent, because its shape is the evidence: a bare origin with no trailing slash is not something a browser sends, the apex host only redirects, and a /go URL is a redirect naming itself. '(no referrer)' is a direct fetch of the redirect, which a link in an email or feed reader also produces, so it is not flagged. post_slug is set only when the referrer is a /posts/<slug> page, which a handful of rows ever were, so this panel groups by referrer rather than by post."
+      "description": "Where each unflagged /go click says it came from. 'site page' rows show the path; a referrer from elsewhere (a search engine, another site) is shown as sent. '(no referrer)' is a direct fetch of the redirect, which a link in an email or feed reader also produces, so it is not flagged. Referrers no browser sends (the site's bare origin, a /go URL, a listed redirect-only host) are flagged by the referrer rule and counted on the bot-rule panel instead. post_slug is set only when the referrer is a /posts/<slug> page, which a handful of rows ever were, so this panel groups by referrer rather than by post."
     },
     {
       "type": "row",

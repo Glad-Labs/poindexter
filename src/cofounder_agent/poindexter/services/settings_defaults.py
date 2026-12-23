@@ -3246,6 +3246,21 @@ DEFAULTS: dict[str, str] = {
     'affiliate_click_sweep_enabled': 'true',
     'affiliate_click_sweep_window_hours': '24',
     'affiliate_click_sweep_max_distinct_codes': '3',
+    # The referrer rule (services/affiliate_click_referrer_rule.py). After each
+    # ingest, an unflagged click whose referrer is one a browser does not send
+    # is flagged: this site's own origin with no path ('referrer:no_path'; an
+    # origin-only referrer always ends in '/'), or a redirect URL under
+    # affiliate_redirect_base_url ('referrer:redirect_url'; a 302 never renders
+    # a link). Both are derived from site_url, so there is nothing to tune.
+    # A click with NO referrer is never flagged by it.
+    'affiliate_click_referrer_rule_enabled': 'true',
+    # Comma-separated referrer hosts that never render a page, flagged
+    # 'referrer:blocklist' across all history. For a second host that only
+    # redirects to the real one (an apex that 308s to www). Exact host match:
+    # 'www.' is NOT stripped, since the point of listing the apex is that it
+    # is not www. Empty on purpose: whether another host renders pages is a
+    # fact about one install. Name a host only after reading its rows.
+    'affiliate_click_bot_referrer_hosts': '',
     # How often ProbeAffiliateRedirectJob resolves a REAL affiliate code end
     # to end. The cheap unknown-code tier runs every cycle for free; this tier
     # costs exactly one Analytics Engine data point per run, so it is throttled

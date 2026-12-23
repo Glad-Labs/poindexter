@@ -176,11 +176,27 @@ After each ingest, in the same transaction, the job now flags runs: one
 `bot_reason = 'sweep:ua_distinct_codes'`. Three is every link one post can
 carry. A one-off migration applied the same rule to history (1,374 rows).
 
-What is left is still not a count of readers. Rows with no referrer are **not**
-flagged (a link opened from an email arrives the same way), and neither, yet,
-are rows whose referrer no browser sends. So the view also carries
-`from_site_page`: the referrer is a page of this site. Treat that as the
-ceiling on reader clicks. The reasoning, the measured alternatives and what
+#### The referrer rule (2026-12-23)
+
+Some clicks name a "page" that cannot have held a link. After each ingest an
+unflagged click is flagged when its referrer is:
+
+- this site's own origin with no path, e.g. `https://www.gladlabs.io`
+  (`referrer:no_path`; a browser's origin-only referrer always ends in `/`);
+- a redirect URL, e.g. `.../go/<code>` (`referrer:redirect_url`; a 302 never
+  renders);
+- on a host listed in `affiliate_click_bot_referrer_hosts`
+  (`referrer:blocklist`). Glad Labs lists the apex `gladlabs.io`, which only
+  redirects to `www`. Set it with
+  `poindexter settings set affiliate_click_bot_referrer_hosts <host>`; the
+  next ingest that stores a click applies it to history too.
+
+A click with **no** referrer is never flagged by it (a link opened from an
+email arrives the same way).
+
+What is left is still not a count of readers, because of those no-referrer
+rows. So the view also carries `from_site_page`: the referrer is a page of
+this site. Treat that as the ceiling on reader clicks. The reasoning, the measured alternatives and what
 remains ambiguous are in
 [`docs/architecture/affiliate-click-bot-flag.md`](../architecture/affiliate-click-bot-flag.md).
 
@@ -190,13 +206,13 @@ Clicks surface on the **Cost & Analytics** Grafana board under the "Affiliate
 Links — /go clicks" section:
 
 - **Affiliate clicks / day** — two bars per day: every unflagged click (blue)
-  and the ones sent from a page of the site (green). The gap is direct fetches
-  and malformed referrers.
+  and the ones sent from a page of the site (green). The gap is almost all
+  direct fetches with no referrer.
 - **Stored /go clicks by bot rule** — every stored row in the window by
   `bot_reason`, so the size of each rule's catch is visible.
 - **Clicks by link** — per code, both counts, sorted by the site-page one.
-- **Clicks by referrer** — site pages by path; any other referrer as it was
-  sent, because its shape is the evidence.
+- **Clicks by referrer** — site pages by path; a referrer from elsewhere as it
+  was sent.
 
 `post_slug` is set only when the referrer is a `/posts/<slug>` page. A browser
 on the site does send that (the policy is `strict-origin-when-cross-origin`
@@ -225,6 +241,8 @@ from the content itself — there is no separate stored boolean to drift.
 | `affiliate_click_sweep_enabled`                     | `true`        | Whether crawler runs are flagged after each ingest.                            |
 | `affiliate_click_sweep_window_hours`                | `24`          | The window a run is counted in.                                                |
 | `affiliate_click_sweep_max_distinct_codes`          | `3`           | A user agent + country following MORE than this many links is a run.           |
+| `affiliate_click_referrer_rule_enabled`             | `true`        | Whether a referrer no browser sends flags the click.                           |
+| `affiliate_click_bot_referrer_hosts`                | (empty)       | Hosts that never render a page (exact match, `www.` kept). See Bot filtering.  |
 | `affiliate_clicks_last_sync`                        | (unset)       | Job-managed high-water mark — do not hand-edit.                                |
 
 Reused from the page-views ingest: `cloudflare_account_id` (non-secret) and
@@ -253,8 +271,8 @@ CASCADE), keyword, created_at`, `UNIQUE(link_id, keyword)` — one row per
   global: different links CAN share a keyword string.
 - `affiliate_link_clicks` — `id, code, post_slug, referrer, country, user_agent,
 created_at, is_bot, bot_reason`. One row per synced click; `post_slug` is
-  derived from the referrer, and `is_bot` is set at ingest or by the run rule
-  (see Bot filtering).
+  derived from the referrer, and `is_bot` is set at ingest, by the referrer
+  rule or by the run rule (see Bot filtering).
 - `affiliate_link_clicks_human` — view over the above `WHERE is_bot = false`,
   plus `from_site_page` (the referrer is a page of `site_url`). **Read this,
   not the base table**, for anything the operator sees; the base table is for
