@@ -212,7 +212,7 @@ export default function AboutPage() {
                   <li>
                     Podcast (Kokoro TTS) + Video (AI image slideshow + ffmpeg)
                   </li>
-                  <li>FastAPI backend, 11,400+ tests</li>
+                  <li>FastAPI backend, 23,000+ tests</li>
                   <li>Next.js 16 on Vercel + Cloudflare R2 CDN</li>
                 </ul>
               </Card>

@@ -134,7 +134,7 @@ The two numbers should match.
 | `INVALID TIMESTAMP: <file>`                    | Timestamp prefix isn't a real datetime        | Regenerate with `python scripts/new-migration.py "<slug>"`.                               |
 | Migration N raises, N+1 succeeds               | Runner does NOT halt on per-migration failure | Inspect the logged exception. The runner returned `False`; the smoke test exits non-zero. |
 | `applied N — already up-to-date 0 — failed M`  | Same as above; M migrations failed.           | Read the logs above the summary. Each failure has an `exc_info=True` trace.               |
-| `extension "vector" does not exist`            | Wrong Postgres image (vanilla `postgres:16`)  | Use `pgvector/pgvector:pg16` or `pg17`. Migration `0000_base_schema.py` requires it.      |
+| `extension "vector" does not exist`            | Wrong Postgres image (vanilla `postgres:16`)  | Use `pgvector/pgvector:pg16` or `pg17`. Migration `0000_baseline.py` requires it.         |
 
 After step 2 the database should look like:
 

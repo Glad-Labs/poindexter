@@ -249,7 +249,5 @@ threshold of T)`. The original warning categories are still emitted
   feeds the adversarial aggregator.
 - `docs/architecture/services/quality_service.md` — companion scoring
   layer (heuristic + LLM, vs this validator's pure-regex hard rules).
-- `poindexter/brain/hallucination-check/README.md` (if present) — manage the
-  stdlib/PyPI/Ollama and library-topics data files.
 - `feedback_no_silent_defaults` (operator design note)
   — why criticals must hard-block.

@@ -5,7 +5,7 @@
 
 ## Threat model
 
-`POST /api/topics/seed-url` is auth-required, but before this guard
+`POST /api/topics/from-url` is auth-required, but before this guard
 shipped, `services/url_scraper.py` accepted any `http(s)://` URL and
 followed redirects with no IP filter. The route fetched the page,
 extracted title + content, and returned them in the task metadata
@@ -100,7 +100,7 @@ done — leaving it on undoes the entire guard.
 
 ```bash
 poindexter settings set url_scraper_allow_internal_ips true
-# ...do the internal scrape via POST /api/topics/seed-url...
+# ...do the internal scrape via POST /api/topics/from-url...
 poindexter settings set url_scraper_allow_internal_ips false
 ```
 

@@ -37,9 +37,11 @@ content with human oversight**, not "AI content factory" and not
 - **Not a hosted SaaS.** Poindexter runs on your machine. There is no
   managed tier (yet).
 - **Not an "AI co-founder" or general business agent.** It does one
-  thing — blog content — and does it well.
-- **Not multi-tenant.** One operator, one site. Multi-site is possible
-  via config rows but is not a supported deployment model.
+  thing — content: blog posts first, with optional podcast, image and
+  short-video output from the same pipeline.
+- **Not multi-tenant or multi-site.** One operator, one site per
+  install. An install can run several **niches** (each with its own
+  goals, sources and prompt), but they publish to the one site.
 - **Not a CMS.** Poindexter pushes static JSON to any S3-compatible
   storage; the frontend can be anything.
 
@@ -300,27 +302,20 @@ Runtime:
    - Posts relation
    - Color/icon (for UI)
 
-4. **Pages** (`pages` table)
-   - title, slug, content
-   - Featured image
-   - SEO metadata
-   - Visibility settings
-
-5. **Tasks** (`tasks` table)
-   - Title, description, type
-   - Status (pending, in-progress, completed, failed)
-   - Assigned agents
-   - Created/updated timestamps
-   - Result data
+4. **Pipeline tasks** (`pipeline_tasks` table; `content_tasks` is a view over it)
+   - topic, template_slug, niche_slug
+   - Status (pending, in_progress, awaiting_approval, approved, published, rejected, failed, …)
+   - quality_score, started_at / completed_at
+   - The post a task produced points back through `posts.metadata->>'pipeline_task_id'`
 
 **API Endpoints (FastAPI):**
 
 ```bash
-GET  /api/posts                    # List posts
-GET  /api/posts/:id                # Get single post
-POST /api/posts                    # Create post
-PUT  /api/posts/:id                # Update post
-DELETE /api/posts/:id              # Delete post
+GET    /api/posts                  # List posts
+GET    /api/posts/search           # Search posts
+GET    /api/posts/{slug}           # Get single post by slug
+PATCH  /api/posts/{post_id}        # Update post
+DELETE /api/posts/{post_id}        # Delete post
 
 GET  /api/categories               # List categories
 GET  /api/tags                     # List tags
@@ -364,7 +359,7 @@ See [`services/template_runner.md`](services/template_runner) for the runner's i
 #### Main API (`main.py`)
 
 - FastAPI application
-- ~70 REST endpoints (see [API reference](../api/index) for the inventory)
+- About 160 REST endpoints (see [API reference](../api/index) for the ones you will use)
 - Error handling and logging
 - CORS middleware
 - Request/response validation via Pydantic models
@@ -380,9 +375,9 @@ See [`services/template_runner.md`](services/template_runner) for the runner's i
 #### Pipeline Templates + Stages (`services/pipeline_templates/__init__.py` + `modules/content/stages/*`)
 
 - `Stage` protocol: `name: str`, `async def run(context) -> context` — implemented per-stage in `modules/content/stages/`
-- `TemplateRunner` (LangGraph) orchestrates the pipeline — `canonical_blog` from the DB `graph_def` (compiled by `pipeline_architect.build_graph_from_spec`) when `pipeline_use_graph_def=true` (the prod default since #355), `dev_diary` from its in-tree `TEMPLATES` factory. Halts naturally when a node returns a terminal state (e.g. `qa.aggregate` rejecting). The legacy `DEFAULT_STAGE_ORDER` list + `plugins/stage_runner.py` were deleted 2026-05-16 (Lane C Stage 4)
+- `TemplateRunner` (LangGraph) orchestrates the pipeline — `canonical_blog` from the DB `graph_def` (compiled by `pipeline_architect.build_graph_from_spec`) when `pipeline_use_graph_def=true` (the prod default since #355), and `dev_diary` the same way (`services/dev_diary_spec.py`; the hand-coded `TEMPLATES` factories are gone). Halts naturally when a node returns a terminal state (e.g. `qa.aggregate` rejecting). The legacy `DEFAULT_STAGE_ORDER` list + `plugins/stage_runner.py` were deleted 2026-05-16 (Lane C Stage 4)
 - Context dict threads through every stage — the pipeline's shared memory. Live service handles ride in `RunnableConfig.configurable["__services__"]` so they don't serialize into checkpoints (poindexter#382)
-- Adding a new stage = drop a file in `modules/content/stages/`, register it in `plugins/registry.py`, then add it as a node: for `canonical_blog` edit the `graph_def` spec (`services/canonical_blog_spec.py`, re-seeded into `pipeline_templates.graph_def`); for `dev_diary` add it to the `StateGraph` factory in `services/pipeline_templates/__init__.py`
+- Adding a new stage = drop a file in `modules/content/stages/`, register it in `plugins/registry.py`, then add it as a node: edit the graph's `graph_def` spec (`services/canonical_blog_spec.py` or `services/dev_diary_spec.py`) and re-seed `pipeline_templates.graph_def` with a migration ([migrations.md](../operations/migrations.md), "Reseed a `graph_def`")
 
 #### Semantic Memory (`services/embedding_service.py` + pgvector)
 
@@ -395,17 +390,14 @@ See [`services/template_runner.md`](services/template_runner) for the runner's i
 **API Endpoints (Core):**
 
 ```bash
-POST /api/tasks              # Create task
-GET  /api/tasks/:id          # Get task status
-GET  /api/tasks              # List tasks
-PUT  /api/tasks/:id          # Update task
+POST   /api/tasks                  # Create task
+GET    /api/tasks                  # List tasks
+GET    /api/tasks/{task_id}        # Get task status
+DELETE /api/tasks/{task_id}        # Delete task
+POST   /api/tasks/{task_id}/approve   # Approve (also /reject, /unapprove)
 
-POST /api/models/test        # Test model connection
-GET  /api/models             # List available models
-POST /api/models/configure   # Configure model
-
-GET  /api/health             # System health check
-GET  /api/metrics            # Performance metrics
+GET    /api/health                 # System health check
+GET    /api/metrics                # Performance metrics
 ```
 
 ---
