@@ -125,10 +125,10 @@ export default function AboutPage() {
                 My path here didn&apos;t go in a straight line. I grew up around
                 heavy equipment at the family excavation company in Jamestown,
                 Rhode Island — operating machinery, doing septic installs and
-                new-home foundation work. NEIT gave me a B.A.Sc. in Computer
-                Games &amp; Programming Skills (2015) — the degree that taught
-                me to think in systems, state machines, and update loops before
-                I knew that&apos;s also how AI pipelines work.
+                new-home foundation work. NEIT gave me a B.A.Sc. in Game
+                Development &amp; Simulation Programming (2015) — the degree
+                that taught me to think in systems, state machines, and update
+                loops before I knew that&apos;s also how AI pipelines work.
               </p>
 
               <p className="gl-body gl-body--lg">
@@ -169,11 +169,13 @@ export default function AboutPage() {
                   Poindexter
                 </a>{' '}
                 — an open-source autonomous content pipeline I built and run on
-                my own hardware (Ryzen 9 9950X3D + RTX 5090, no cloud LLM
-                dependency). AI agents research, draft, critique, refine, and
-                publish — with quality scoring at every stage. Apache 2.0
-                licensed, every line of code is on GitHub, every config knob
-                lives in a settings table you can read.
+                my own hardware (Ryzen 9 9950X3D + RTX 5090). It can run
+                entirely on local models, with no API costs and no cloud LLM, or
+                hand individual steps to cloud models when you want them. AI
+                agents research, draft, critique, refine, and publish — with
+                quality scoring at every stage. Apache 2.0 licensed, every line
+                of code is on GitHub, every config knob lives in a settings
+                table you can read.
               </p>
 
               <p className="gl-body gl-body--lg">
@@ -206,11 +208,15 @@ export default function AboutPage() {
               <Card accent="cyan">
                 <Card.Meta>THE STACK</Card.Meta>
                 <ul className="gl-body gl-body--sm mt-3 space-y-2 list-none">
-                  <li>Local AI on RTX 5090 via Ollama</li>
+                  <li>
+                    Local AI on an RTX 5090 + RTX 3090 via Ollama, cloud models
+                    optional
+                  </li>
                   <li>Self-hosted: PostgreSQL, Grafana, Prometheus, Loki</li>
                   <li>Content pipeline with quality gate + human approval</li>
                   <li>
-                    Podcast (Kokoro TTS) + Video (AI image slideshow + ffmpeg)
+                    Podcast + video: local TTS, AI stills and clips, cut with
+                    ffmpeg
                   </li>
                   <li>FastAPI backend, 23,000+ tests</li>
                   <li>Next.js 16 on Vercel + Cloudflare R2 CDN</li>
@@ -244,9 +250,9 @@ export default function AboutPage() {
               </Card>
               <Card accent="cyan" className="text-center">
                 <Display as="p" xl>
-                  <Display.Accent>24/7</Display.Accent>
+                  <Display.Accent>1</Display.Accent>
                 </Display>
-                <Card.Meta className="mt-2">AI UPTIME</Card.Meta>
+                <Card.Meta className="mt-2">MACHINE IT RUNS ON</Card.Meta>
               </Card>
             </div>
           </div>

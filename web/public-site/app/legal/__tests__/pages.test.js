@@ -110,6 +110,80 @@ describe('Legal Pages', () => {
       expect(container.querySelector('h1')).toBeInTheDocument();
     });
 
+    // The site records a page view on every article and a click on every
+    // /go/ link, with no consent gate. Until 2026-12-23 the policy's list of
+    // always-active collection named neither. These pin the facts, not the
+    // wording.
+    describe('first-party counters', () => {
+      it('says an article view is recorded, and what the record holds', () => {
+        const { container } = render(<PrivacyPolicy />);
+        const text = sectionNodes(container, /^3\./)
+          .map((n) => n.textContent)
+          .join(' ');
+        expect(text).toMatch(/page-view/i);
+        // What ViewTracker sends and the Cloudflare Worker adds.
+        for (const fact of [/referrer/i, /country/i, /user-agent/i]) {
+          expect(text).toMatch(fact);
+        }
+        expect(text).toMatch(/no cookie/i);
+      });
+
+      it('says a click on a /go/ link is recorded', () => {
+        const { container } = render(<PrivacyPolicy />);
+        const text = sectionNodes(container, /^3\./)
+          .map((n) => n.textContent)
+          .join(' ');
+        expect(text).toMatch(/affiliate link clicks/i);
+        expect(text).toContain('/go/');
+      });
+
+      it('says how long both are kept (section 9)', () => {
+        const { container } = render(<PrivacyPolicy />);
+        const text = sectionNodes(container, /^9\./)
+          .map((n) => n.textContent)
+          .join(' ');
+        expect(text).toMatch(/page-view records.*180 days/i);
+        expect(text).toMatch(/affiliate link click records/i);
+      });
+
+      it('does not deny advertising cookies that consent turns on', () => {
+        // Section 6 said "we do not use third-party advertising or tracking
+        // cookies" while 3.2 said AdSense sets them after opt-in.
+        const { container } = render(<PrivacyPolicy />);
+        const text = sectionNodes(container, /^6\./)
+          .map((n) => n.textContent)
+          .join(' ');
+        expect(text).not.toMatch(/we do not use third-party advertising/i);
+        expect(text).toMatch(/unless you opt in/i);
+      });
+
+      it('still records what the policy describes', () => {
+        // If the beacon or the redirect stops sending one of these, the
+        // policy has to change with it.
+        const repo = path.resolve(__dirname, '../../../../..');
+        const beacon = fs.readFileSync(
+          path.join(
+            repo,
+            'infrastructure/cloudflare/page-views-beacon/src/index.ts'
+          ),
+          'utf8'
+        );
+        const redirect = fs.readFileSync(
+          path.join(
+            repo,
+            'infrastructure/cloudflare/affiliate-redirect/src/index.ts'
+          ),
+          'utf8'
+        );
+        for (const field of ['referrer', 'cf.country', "'user-agent'"]) {
+          expect(beacon).toContain(field);
+        }
+        for (const field of ["'Referer'", 'cf.country', "'user-agent'"]) {
+          expect(redirect).toContain(field);
+        }
+      });
+    });
+
     // These pin the facts the newsletter section has to keep stating, not the
     // wording around them. The policy once said nothing about the newsletter
     // or the provider that sends it.

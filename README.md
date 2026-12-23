@@ -2,7 +2,7 @@
 
 <img src="docs/assets/readme/banner.png" alt="Poindexter — the open-source AI content factory that runs on your PC" width="100%">
 
-**One engine that discovers topics, researches them, writes long-form posts, tears them apart in review, and publishes the survivors — on your GPU, with zero API costs.**
+**One engine that discovers topics, researches them, writes long-form posts, tears them apart in review, and publishes the survivors — on your GPU with zero API costs, or with cloud models for the steps where you want them.**
 
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![Unit tests](https://github.com/Glad-Labs/poindexter/actions/workflows/unit-tests.yml/badge.svg)](https://github.com/Glad-Labs/poindexter/actions/workflows/unit-tests.yml)
@@ -17,7 +17,7 @@
 
 ---
 
-This is not a demo repo. Poindexter™ is the production system behind [gladlabs.io](https://www.gladlabs.io) — 230+ live posts and counting, every one generated, reviewed, and published by this pipeline on a single PC. Here is the operator's actual view of it running:
+This is not a demo repo. Poindexter™ is the production system behind [gladlabs.io](https://www.gladlabs.io) — 230+ live posts and counting, every one generated, reviewed, and published by this pipeline, run from a single PC. Here is the operator's actual view of it running:
 
 <img src="docs/assets/readme/console.gif" alt="Operator console, live: a post mid-pipeline in the system pulse, KPI row, approval inbox with QA verdicts, then the TRACE view and the animated system map" width="100%">
 

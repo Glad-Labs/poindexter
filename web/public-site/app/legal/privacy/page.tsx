@@ -17,7 +17,7 @@ export const metadata: Metadata = {
 };
 
 export default function PrivacyPolicy() {
-  const lastUpdated = new Date('2026-09-28').toLocaleDateString('en-US', {
+  const lastUpdated = new Date('2026-12-23').toLocaleDateString('en-US', {
     year: 'numeric',
     month: 'long',
     day: 'numeric',
@@ -27,12 +27,12 @@ export default function PrivacyPolicy() {
     {
       question: 'How long do you keep my data?',
       answer:
-        'Error reports: 90 days. Server logs: 90 days. If you consent to Google Analytics: 14 months. If you consent to AdSense: up to 30 months. Newsletter: your email address and name are kept while you are subscribed, and after you unsubscribe we keep the address, marked as unsubscribed, so we do not email you again. We do not currently delete newsletter records on a schedule; you can ask us to delete them at any time.',
+        'Error reports: 90 days. Server logs: 90 days. Page-view records: 180 days in our database. Affiliate link click records: not deleted on a schedule today. If you consent to Google Analytics: 14 months. If you consent to AdSense: up to 30 months. Newsletter: your email address and name are kept while you are subscribed, and after you unsubscribe we keep the address, marked as unsubscribed, so we do not email you again. We do not currently delete newsletter records on a schedule; you can ask us to delete them at any time.',
     },
     {
       question: 'What third parties have access to my data?',
       answer:
-        'Always active: Vercel (Hosting), Cloudflare (Error Report Relay), GitHub (Giscus Comments). Error reports themselves go to a tracker we host ourselves. Consent-gated: Google (Analytics & AdSense, only if you opt in). Only if you subscribe to the newsletter: Resend (email delivery), and Cloudflare also runs our unsubscribe page. Each has their own privacy policies.',
+        'Always active: Vercel (Hosting), Cloudflare (Error Report Relay, Page-View Counter, Affiliate Link Redirect), GitHub (Giscus Comments). Error reports themselves go to a tracker we host ourselves. Consent-gated: Google (Analytics & AdSense, only if you opt in). Only if you subscribe to the newsletter: Resend (email delivery), and Cloudflare also runs our unsubscribe page. Each has their own privacy policies.',
     },
     {
       question: 'How do I download my data?',
@@ -119,6 +119,31 @@ export default function PrivacyPolicy() {
             <strong>Server Logs:</strong> Our hosting provider (Vercel)
             automatically logs IP addresses, browser type, and pages visited for
             security and operational purposes.
+          </li>
+          <li>
+            <strong>Page-View Counts:</strong> When you open an article, the
+            page sends one record to a counter we run on Cloudflare: the
+            article&apos;s address, the page that linked you to it (the
+            referrer), a short campaign tag if the link you followed carried
+            one, your country (worked out by Cloudflare), and your
+            browser&apos;s user-agent string. It sets no cookie, stores nothing
+            on your device, and carries no identifier that could link one visit
+            to another. Your IP address is used only to rate-limit requests and
+            is not stored. Our own system copies these records, without the
+            country, into a database we host, to see which articles are read and
+            to filter out crawlers. This does not depend on your cookie choices.
+            Legal basis: Legitimate Interest (Article 6(1)(f)).
+          </li>
+          <li>
+            <strong>Affiliate Link Clicks:</strong> Some links to products go
+            through a redirect on our own domain (addresses beginning{' '}
+            <code>/go/</code>). When you click one, the redirect records which
+            link it was, the page you clicked it on, your country, and your
+            browser&apos;s user-agent string, then sends you to the merchant. It
+            sets no cookie and does not store your IP address. We use these
+            records to count clicks per link. The merchant you arrive at has its
+            own privacy policy. Legal basis: Legitimate Interest (Article
+            6(1)(f)).
           </li>
         </ul>
 
@@ -239,9 +264,10 @@ export default function PrivacyPolicy() {
         <ul>
           <li>
             <strong>Service Providers:</strong> Vercel (hosting), Cloudflare
-            (error report relay, and the newsletter unsubscribe page), GitHub
-            (comments), Resend (newsletter email) — only the data necessary for
-            them to provide their services.
+            (error report relay, the page-view counter, the affiliate link
+            redirect, and the newsletter unsubscribe page), GitHub (comments),
+            Resend (newsletter email) — only the data necessary for them to
+            provide their services.
           </li>
           <li>
             <strong>Google (consent-gated):</strong> If you opt in to analytics
@@ -257,9 +283,10 @@ export default function PrivacyPolicy() {
         <h2>6. Cookies</h2>
         <p>
           We use minimal cookies. Essential cookies are required for the site to
-          function. We do not use third-party advertising or tracking cookies.
-          See our <a href="/legal/cookie-policy">Cookie Policy</a> for full
-          details.
+          function. No third-party advertising or analytics cookies are set
+          unless you opt in; if you do, Google Analytics and Google AdSense set
+          their own (see 3.2). See our{' '}
+          <a href="/legal/cookie-policy">Cookie Policy</a> for full details.
         </p>
 
         <h2>7. Your Privacy Rights</h2>
@@ -326,6 +353,15 @@ export default function PrivacyPolicy() {
             retained for 90 days.
           </li>
           <li>
+            <strong>Page-View Records:</strong> Deleted from our database after
+            180 days. Cloudflare keeps the copy it holds for the period its
+            analytics service sets.
+          </li>
+          <li>
+            <strong>Affiliate Link Click Records:</strong> Not deleted on a
+            schedule today, so they stay until we delete them.
+          </li>
+          <li>
             <strong>Cookie Preferences:</strong> Stored in your browser until
             you clear them.
           </li>
@@ -383,13 +419,16 @@ export default function PrivacyPolicy() {
             <tr>
               <td>Cloudflare Inc</td>
               <td>
-                Error report relay; newsletter unsubscribe page (if you
-                subscribe)
+                Error report relay; page-view counter; affiliate link redirect;
+                newsletter unsubscribe page (if you subscribe)
               </td>
               <td>
-                Error reports: browser info, page address, error data.
-                Unsubscribe page: unsubscribe code, time of request. The IP
-                address is used only to rate-limit requests, not stored
+                Error reports: browser info, page address, error data. Page-view
+                counter: article address, referrer, campaign tag, country, user
+                agent. Affiliate link redirect: link clicked, page it was
+                clicked on, country, user agent. Unsubscribe page: unsubscribe
+                code, time of request. The IP address is used only to rate-limit
+                requests, not stored
               </td>
               <td>
                 <a href="https://www.cloudflare.com/privacypolicy/">
