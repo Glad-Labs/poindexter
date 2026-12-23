@@ -187,6 +187,64 @@ class TestRun:
         assert result.metrics["errors"] == 2
 
     @pytest.mark.asyncio
+    async def test_refused_key_fails_the_job_and_stops_the_batch(self):
+        """A refused key is the job's failure, not the post's: ok=False (so
+        the scheduler pages), and the rest of the batch is not attempted —
+        every one of them would be refused the same way."""
+        from poindexter.services.devto_service import DevToAuthError
+
+        pool, conn = _make_pool([
+            {"id": "p1", "title": "T1", "slug": "first"},
+            {"id": "p2", "title": "T2", "slug": "second"},
+            {"id": "p3", "title": "T3", "slug": "third"},
+        ])
+        conn.fetchval = AsyncMock(return_value=3)
+        svc = _patched_svc(
+            post_return_map={
+                "p1": DevToAuthError(401, '{"error":"unauthorized"}'),
+                "p2": "https://dev.to/g/second",
+                "p3": "https://dev.to/g/third",
+            },
+        )
+        with patch(
+            "poindexter.services.devto_service.DevToCrossPostService",
+            return_value=svc,
+        ):
+            result = await CrosspostToDevtoJob().run(pool, _cfg())
+
+        assert result.ok is False
+        assert "devto_api_key" in result.detail
+        assert "401" in result.detail
+        assert result.changes_made == 0
+        assert result.metrics["auth_failed"] == 1
+        assert result.metrics["posts_attempted"] == 1
+        assert svc.cross_post_by_post_id.await_count == 1
+
+    @pytest.mark.asyncio
+    async def test_refused_key_after_a_success_keeps_the_count(self):
+        from poindexter.services.devto_service import DevToAuthError
+
+        pool, _ = _make_pool([
+            {"id": "p1", "title": "T1", "slug": "first"},
+            {"id": "p2", "title": "T2", "slug": "second"},
+        ])
+        svc = _patched_svc(
+            post_return_map={
+                "p1": "https://dev.to/g/first",
+                "p2": DevToAuthError(403, "forbidden"),
+            },
+        )
+        with patch(
+            "poindexter.services.devto_service.DevToCrossPostService",
+            return_value=svc,
+        ):
+            result = await CrosspostToDevtoJob().run(pool, _cfg())
+
+        assert result.ok is False
+        assert result.changes_made == 1
+        assert result.metrics["posts_attempted"] == 2
+
+    @pytest.mark.asyncio
     async def test_batch_size_passthrough(self):
         pool, conn = _make_pool([])
         svc = _patched_svc()

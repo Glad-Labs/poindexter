@@ -65,7 +65,9 @@ SKILL.md definitions so the classifier's guidance matches the new set.
   filters candidates on `devto_syndicate_content_types` (a CSV allowlist) via a
   `post_content_types` EXISTS, so an operator can syndicate e.g. `ai-ml` +
   `founder-meta` and exclude the rest. A post with no content-type row is
-  fail-closed out (never syndicated). See the job's docstring.
+  fail-closed out (never syndicated). See the job's docstring. The job is the
+  only thing that cross-posts: the publish seams that used to send every post
+  to Dev.to directly, with no gate, were removed 2026-12-23.
 - **Grafana** — a "Content-type distribution" row on the Cost & Analytics board
   (`/d/cost-analytics`): posts-per-label table, labelled-post count, and the
   unlabelled-published backlog (the classifier's remaining work).

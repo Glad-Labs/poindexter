@@ -439,8 +439,8 @@ class TestCrossPostSuccess:
 
     @pytest.mark.asyncio
     async def test_415_unsupported_media_still_gives_up(self):
-        """Other 4xx (415, 401, etc.) must still error loudly — only
-        the canonical-URL 422 is the success-at-destination case."""
+        """Other 4xx about the article (415 etc.) must still error loudly —
+        only the canonical-URL 422 is the success-at-destination case."""
         pool = make_mock_pool(api_key_row={"value": "fake-api-key"})
         svc = DevToCrossPostService(pool, site_config=_TEST_SC)
 
@@ -462,6 +462,33 @@ class TestCrossPostSuccess:
 
         assert result.status == "gave_up"
         assert result.http_status == 415
+
+    @pytest.mark.parametrize("status_code", [401, 403])
+    @pytest.mark.asyncio
+    async def test_refused_key_is_not_a_verdict_on_the_post(self, status_code):
+        """401 / 403 say the KEY was refused. That is true of every post, so
+        it must not come back as ``gave_up`` (which retires the post)."""
+        pool = make_mock_pool(api_key_row={"value": "fake-api-key"})
+        svc = DevToCrossPostService(pool, site_config=_TEST_SC)
+
+        mock_response = MagicMock()
+        mock_response.status_code = status_code
+        mock_response.text = '{"error":"unauthorized","status":401}'
+
+        with patch("poindexter.services.devto_service.httpx.AsyncClient") as MockClient:
+            client = AsyncMock()
+            client.post = AsyncMock(return_value=mock_response)
+            MockClient.return_value.__aenter__ = AsyncMock(return_value=client)
+            MockClient.return_value.__aexit__ = AsyncMock(return_value=False)
+
+            result = await svc.cross_post(
+                title="Test",
+                content_markdown="Content",
+                canonical_url="https://www.gladlabs.io/posts/test",
+            )
+
+        assert result.status == "auth_failed"
+        assert result.http_status == status_code
 
     @pytest.mark.asyncio
     async def test_503_returns_transient(self):
@@ -729,6 +756,42 @@ class TestCrossPostByPostIdDedup:
         # We don't write a fabricated devto_url for already_exists —
         # we don't have the Dev.to article URL, only the canonical.
         assert '"devto_url"' not in patch_json
+
+    @pytest.mark.parametrize("status_code", [401, 403])
+    @pytest.mark.asyncio
+    async def test_refused_key_raises_and_leaves_the_post_unmarked(self, status_code):
+        """A dead key answered 401 from 2026-09-29: each run marked one more
+        post ``gave_up`` for good (20 by 2026-12-23). The post must stay
+        untouched so it is sent once the key works."""
+        from poindexter.services.devto_service import DevToAuthError
+
+        post_id = "55555555-5555-5555-5555-555555555555"
+        post_row = {
+            "id": post_id,
+            "title": "Fine Post",
+            "slug": "fine-post",
+            "content": "Body",
+            "seo_keywords": "",
+            "metadata": {},
+        }
+        pool, executions = self._make_post_pool(post_row=post_row)
+        svc = DevToCrossPostService(pool, site_config=_TEST_SC)
+
+        mock_response = MagicMock()
+        mock_response.status_code = status_code
+        mock_response.text = '{"error":"unauthorized","status":401}'
+
+        with patch("poindexter.services.devto_service.httpx.AsyncClient") as MockClient:
+            client = AsyncMock()
+            client.post = AsyncMock(return_value=mock_response)
+            MockClient.return_value.__aenter__ = AsyncMock(return_value=client)
+            MockClient.return_value.__aexit__ = AsyncMock(return_value=False)
+
+            with pytest.raises(DevToAuthError) as excinfo:
+                await svc.cross_post_by_post_id(post_id)
+
+        assert excinfo.value.http_status == status_code
+        assert not [sql for sql, _ in executions if "UPDATE posts" in sql]
 
     @pytest.mark.asyncio
     async def test_422_other_message_marks_post_gave_up(self):

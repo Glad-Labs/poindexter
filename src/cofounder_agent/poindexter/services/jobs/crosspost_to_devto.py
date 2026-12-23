@@ -12,8 +12,8 @@ loop on a post forever:
 
 - ``metadata->>'devto_url'`` set on 2xx success (existing behavior).
 - ``metadata->>'devto_status' = 'gave_up'`` set after a permanent
-  non-canonical Dev.to rejection (e.g. 415 unsupported media, 401
-  bad key, generic 422 validation error). See
+  non-canonical Dev.to rejection of the article (e.g. 415 unsupported
+  media, generic 422 validation error). See
   ``services/devto_service.py`` for where this is written.
 - ``metadata->>'devto_status' = 'already_exists'`` set after Dev.to
   specifically reports the canonical URL is taken — the article IS
@@ -22,6 +22,17 @@ loop on a post forever:
 
 Transient failures (5xx, 429, network) intentionally leave metadata
 untouched so the next tick retries.
+
+A refused API key (401 / 403) is neither: it says nothing about the post, so
+no post is marked, the batch stops, and the job returns ``ok=False`` so the
+scheduler pages. Until 2026-12-23 a 401 counted as a permanent rejection of
+the post: a key that died on 2026-09-29 retired 20 posts in a row, one per
+run, behind ``ok=True`` and no finding.
+
+This job is the only thing that cross-posts. The three publish seams used to
+call ``cross_post_by_post_id`` directly, with no content-type or quality
+check, so 20 of the 60 posts syndicated from 2026-07-15 to 2026-09-28 scored
+under the floor this job enforces.
 
 ## Config (``plugin.job.crosspost_to_devto``)
 
@@ -149,7 +160,10 @@ class CrosspostToDevtoJob:
     idempotent = True  # dedup on metadata.devto_url — safe to retry
 
     async def run(self, pool: Any, config: dict[str, Any]) -> JobResult:
-        from poindexter.services.devto_service import DevToCrossPostService
+        from poindexter.services.devto_service import (
+            DevToAuthError,
+            DevToCrossPostService,
+        )
 
         batch_size = int(config.get("batch_size", 3))
         file_issue = bool(config.get("file_gitea_issue", False))
@@ -261,6 +275,33 @@ class CrosspostToDevtoJob:
                     )
                 else:
                     errors.append(f"{row['slug']}: no URL returned")
+            except DevToAuthError as e:
+                # The key was refused, which is true of every post, not this
+                # one. Stop here: nothing was marked, and a failed job is what
+                # reaches the operator (the scheduler files ``job_failure``).
+                # The message names no setting on purpose: the vendored
+                # semgrep rule reads a log string with "api key" before a
+                # ``%s`` as a credential being logged. Only the status is.
+                logger.error(
+                    "CrosspostToDevtoJob: Dev.to refused its key with HTTP %s "
+                    "— stopping; %d post(s) left for the next run",
+                    e.http_status, len(rows) - crossposted,
+                )
+                return JobResult(
+                    ok=False,
+                    detail=(
+                        f"Dev.to refused devto_api_key (HTTP {e.http_status}) — "
+                        "replace the key; no post was marked and "
+                        f"{gate_eligible} eligible post(s) are waiting"
+                    ),
+                    changes_made=crossposted,
+                    metrics={
+                        **gate_metrics,
+                        "posts_attempted": rows.index(row) + 1,
+                        "posts_crossposted": crossposted,
+                        "auth_failed": 1,
+                    },
+                )
             except Exception as e:
                 errors.append(f"{row['slug']}: {e}")
 

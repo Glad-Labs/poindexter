@@ -673,6 +673,15 @@ docker exec poindexter-prefect-redis redis-cli CONFIG SET requirepass "<new-pass
 
 **Procedure.** https://dev.to/settings/extensions → API Keys → Generate new. Generic flow.
 
+**How a dead key shows.** `crosspost_to_devto` fails (`ok=False`, detail
+"Dev.to refused devto_api_key (HTTP 401)") the first time it has a post to
+send, and the scheduler files a `job_failure` finding. No post is marked, so
+everything eligible is sent once the key is replaced. Before 2026-12-23 a
+refused key counted as a rejection of the post: the key that died on
+2026-09-29 retired 20 posts (`metadata.devto_status = 'gave_up'`,
+`devto_last_http_status = '401'`) behind a job that reported success. A key
+is only tried when a post is eligible, so a quiet week does not prove it works.
+
 ---
 
 ### `notion_api_key`
