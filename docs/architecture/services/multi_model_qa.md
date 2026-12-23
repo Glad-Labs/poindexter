@@ -13,7 +13,7 @@ verifier, topic-delivery, internal-consistency, image relevance, web
 fact-check, URL verification, rendered-preview screenshot). Each
 reviewer returns a `ReviewerResult`; the aggregator weighs the scores,
 applies validator-warning penalties, and decides `approved=True/False`
-based on a configurable threshold (default `qa_final_score_threshold=70`).
+based on a configurable threshold (seeded `qa_final_score_threshold=80`).
 
 The point is adversarial coverage. Different reviewers have different
 blind spots: regex catches what LLMs miss, a Claude critic catches what
