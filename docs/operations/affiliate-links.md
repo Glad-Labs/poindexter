@@ -133,7 +133,8 @@ README for deploy details). Flow:
    5 min) pulls those points via the CF SQL HTTP API into
    `affiliate_link_clicks`, attributes each to its source post (from the
    referrer's `/posts/<slug>` path), classifies it as bot or human (below),
-   and rolls per-code **human** totals into `affiliate_links.clicks`. It reuses
+   flags crawler runs among the stored rows, and rolls per-code **unflagged**
+   totals into `affiliate_links.clicks`. It reuses
    the page-views ingest credentials
    (`cloudflare_account_id` + secret `cloudflare_analytics_api_token`) and keeps
    its own high-water mark in `affiliate_clicks_last_sync`. Because the feature
@@ -161,14 +162,46 @@ letting a crawler through inflates, and inflation is the failure being fixed.
 An invalid operator regex logs loud and falls back to the built-in pattern
 rather than passing bots through as human.
 
+#### The run rule (2026-12-23)
+
+The pattern judges one row, and a crawler that presents a browser's user agent
+passes it every time. By 2026-12-23 that was most of the table: 1,960 rows
+since 2026-10-01 had passed, and all 19 links were "clicked" every day against
+about 10 human page views a day.
+
+After each ingest, in the same transaction, the job now flags runs: one
+**user agent + country** that followed more than
+`affiliate_click_sweep_max_distinct_codes` (3) different links inside
+`affiliate_click_sweep_window_hours` (24) has the rows of that window marked
+`bot_reason = 'sweep:ua_distinct_codes'`. Three is every link one post can
+carry. A one-off migration applied the same rule to history (1,374 rows).
+
+What is left is still not a count of readers. Rows with no referrer are **not**
+flagged (a link opened from an email arrives the same way), and neither, yet,
+are rows whose referrer no browser sends. So the view also carries
+`from_site_page`: the referrer is a page of this site. Treat that as the
+ceiling on reader clicks. The reasoning, the measured alternatives and what
+remains ambiguous are in
+[`docs/architecture/affiliate-click-bot-flag.md`](../architecture/affiliate-click-bot-flag.md).
+
+#### Reading the panels
+
 Clicks surface on the **Cost & Analytics** Grafana board under the "Affiliate
-Links — /go clicks" section (per-day timeseries, by-link table, and a
-**Clicks by source page** table). That last panel replaced an earlier "Clicks
-by post": `post_slug` is derived from a `/posts/<slug>` referrer, and it stays
-NULL until a published post actually carries an affiliate link — so the panel
-could never populate. Real clicks arrive from `/referrals` and the homepage.
-Once in-post links land, their slugs appear in the same panel as
-`/posts/<slug>` rows.
+Links — /go clicks" section:
+
+- **Affiliate clicks / day** — two bars per day: every unflagged click (blue)
+  and the ones sent from a page of the site (green). The gap is direct fetches
+  and malformed referrers.
+- **Stored /go clicks by bot rule** — every stored row in the window by
+  `bot_reason`, so the size of each rule's catch is visible.
+- **Clicks by link** — per code, both counts, sorted by the site-page one.
+- **Clicks by referrer** — site pages by path; any other referrer as it was
+  sent, because its shape is the evidence.
+
+`post_slug` is set only when the referrer is a `/posts/<slug>` page. A browser
+on the site does send that (the policy is `strict-origin-when-cross-origin`
+and `/go` is same-origin), so a real in-post click is attributable; there have
+been about 15 such rows ever, all for one link.
 
 ## Disclosure banner
 
@@ -189,6 +222,9 @@ from the content itself — there is no separate stored boolean to drift.
 | `plugin.job.sync_affiliate_clicks.enabled`          | `true`        | Whether the click-sync job runs.                                               |
 | `plugin.job.sync_affiliate_clicks.interval_seconds` | `300`         | Click-sync cadence.                                                            |
 | `affiliate_click_bot_ua_pattern`                    | crawler regex | Case-insensitive UA regex marking a click as bot at ingest. See Bot filtering. |
+| `affiliate_click_sweep_enabled`                     | `true`        | Whether crawler runs are flagged after each ingest.                            |
+| `affiliate_click_sweep_window_hours`                | `24`          | The window a run is counted in.                                                |
+| `affiliate_click_sweep_max_distinct_codes`          | `3`           | A user agent + country following MORE than this many links is a run.           |
 | `affiliate_clicks_last_sync`                        | (unset)       | Job-managed high-water mark — do not hand-edit.                                |
 
 Reused from the page-views ingest: `cloudflare_account_id` (non-secret) and
@@ -217,10 +253,12 @@ CASCADE), keyword, created_at`, `UNIQUE(link_id, keyword)` — one row per
   global: different links CAN share a keyword string.
 - `affiliate_link_clicks` — `id, code, post_slug, referrer, country, user_agent,
 created_at, is_bot, bot_reason`. One row per synced click; `post_slug` is
-  derived from the referrer, and `is_bot` is set at ingest (see Bot filtering).
-- `affiliate_link_clicks_human` — view over the above `WHERE is_bot = false`.
-  **Read this, not the base table**, for anything the operator sees; the base
-  table is for forensics and liveness.
+  derived from the referrer, and `is_bot` is set at ingest or by the run rule
+  (see Bot filtering).
+- `affiliate_link_clicks_human` — view over the above `WHERE is_bot = false`,
+  plus `from_site_page` (the referrer is a page of `site_url`). **Read this,
+  not the base table**, for anything the operator sees; the base table is for
+  forensics.
 
 ## Bulk import from a spreadsheet
 

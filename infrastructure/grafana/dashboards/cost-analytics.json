@@ -878,11 +878,27 @@
           },
           "unit": "short"
         },
-        "overrides": []
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "sent from a page of the site"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "fixedColor": "green",
+                  "mode": "fixed"
+                }
+              }
+            ]
+          }
+        ]
       },
       "gridPos": {
         "h": 8,
-        "w": 24,
+        "w": 16,
         "x": 0,
         "y": 89
       },
@@ -892,7 +908,7 @@
           "displayMode": "list"
         },
         "tooltip": {
-          "mode": "single"
+          "mode": "multi"
         }
       },
       "targets": [
@@ -902,13 +918,40 @@
             "uid": "local-brain-db"
           },
           "format": "time_series",
-          "rawSql": "SELECT date_trunc('day', created_at) AS time, COUNT(*) AS clicks FROM affiliate_link_clicks_human WHERE $__timeFilter(created_at) GROUP BY 1 ORDER BY 1",
+          "rawSql": "SELECT date_trunc('day', created_at) AS time, COUNT(*) AS \"not flagged as a bot\", COUNT(*) FILTER (WHERE from_site_page) AS \"sent from a page of the site\" FROM affiliate_link_clicks_human WHERE $__timeFilter(created_at) GROUP BY 1 ORDER BY 1",
           "refId": "A"
         }
       ],
-      "title": "Affiliate clicks / day",
+      "title": "Affiliate clicks / day — not flagged vs sent from a site page",
       "type": "timeseries",
-      "description": "Human /go clicks per day. Reads affiliate_link_clicks_human; crawler traffic (52% of raw rows) is excluded via is_bot."
+      "description": "Two counts of /go clicks per day, both from affiliate_link_clicks_human. BLUE is every click neither bot rule flagged (the user-agent pattern at insert, and the run rule: one user agent + country following more than affiliate_click_sweep_max_distinct_codes different links inside affiliate_click_sweep_window_hours). It is still mostly not readers: most blue rows carry no referrer, a referrer no browser sends, or the apex host. GREEN is the subset whose referrer is a page of this site (starts with site_url + '/', and is not itself a /go URL). Read GREEN as the ceiling on reader clicks, not a count of them: the page-view beacon does not cover /referrals, so those clicks have no view count to be held against. See docs/architecture/affiliate-click-bot-flag.md."
+    },
+    {
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "local-brain-db"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 16,
+        "y": 89
+      },
+      "id": 235,
+      "targets": [
+        {
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "local-brain-db"
+          },
+          "format": "table",
+          "rawSql": "SELECT COALESCE(bot_reason, '(not flagged)') AS rule, COUNT(*) AS clicks FROM affiliate_link_clicks WHERE $__timeFilter(created_at) GROUP BY 1 ORDER BY clicks DESC",
+          "refId": "A"
+        }
+      ],
+      "title": "Stored /go clicks by bot rule",
+      "type": "table",
+      "description": "Every stored /go click in the window, flagged or not, by the rule that flagged it. Reads the raw affiliate_link_clicks table. ua:pattern / ua:backfill / ua:missing are the per-row user-agent rule; sweep:ua_distinct_codes is the run rule (a crawler with a browser's user agent following link after link). '(not flagged)' is what the other three panels count."
     },
     {
       "datasource": {
@@ -929,13 +972,13 @@
             "uid": "local-brain-db"
           },
           "format": "table",
-          "rawSql": "SELECT code, COUNT(*) AS clicks FROM affiliate_link_clicks_human WHERE $__timeFilter(created_at) GROUP BY code ORDER BY clicks DESC",
+          "rawSql": "SELECT code, COUNT(*) AS not_flagged, COUNT(*) FILTER (WHERE from_site_page) AS from_site_page FROM affiliate_link_clicks_human WHERE $__timeFilter(created_at) GROUP BY code ORDER BY from_site_page DESC, not_flagged DESC",
           "refId": "A"
         }
       ],
       "title": "Clicks by link",
       "type": "table",
-      "description": "Human clicks per affiliate code. Reads affiliate_link_clicks_human so per-link totals are not inflated by crawlers."
+      "description": "Clicks per affiliate code that neither bot rule flagged, and how many of those were sent from a page of this site. Sorted by the site-page count, the narrower of the two. A link with a large not_flagged and a from_site_page of 0 is being fetched directly, not clicked on the site."
     },
     {
       "datasource": {
@@ -956,13 +999,13 @@
             "uid": "local-brain-db"
           },
           "format": "table",
-          "rawSql": "SELECT COALESCE(NULLIF(regexp_replace(referrer, '^https?://[^/]+', ''), ''), '(direct)') AS source_page, COUNT(*) AS clicks FROM affiliate_link_clicks_human WHERE $__timeFilter(created_at) GROUP BY 1 ORDER BY clicks DESC LIMIT 25",
+          "rawSql": "SELECT CASE WHEN referrer IS NULL THEN '(no referrer)' WHEN from_site_page THEN regexp_replace(referrer, '^https?://[^/]+', '') ELSE referrer END AS referrer, CASE WHEN referrer IS NULL THEN 'none' WHEN from_site_page THEN 'site page' ELSE 'not a site page' END AS kind, COUNT(*) AS clicks FROM affiliate_link_clicks_human WHERE $__timeFilter(created_at) GROUP BY 1, 2 ORDER BY clicks DESC LIMIT 25",
           "refId": "A"
         }
       ],
-      "title": "Clicks by source page",
+      "title": "Clicks by referrer",
       "type": "table",
-      "description": "Which page sent each human /go click, by referrer path. Replaces 'Clicks by post', which grouped by post_slug and could never populate: post_slug is derived from a /posts/<slug> referrer, and no published post carries an affiliate link yet (poindexter#930). Real traffic comes from /referrals and the homepage. Once in-post links land, their slugs appear here as /posts/<slug> rows."
+      "description": "Where each unflagged /go click says it came from. 'site page' rows show the path; anything else shows the referrer as sent, because its shape is the evidence: a bare origin with no trailing slash is not something a browser sends, the apex host only redirects, and a /go URL is a redirect naming itself. '(no referrer)' is a direct fetch of the redirect, which a link in an email or feed reader also produces, so it is not flagged. post_slug is set only when the referrer is a /posts/<slug> page, which a handful of rows ever were, so this panel groups by referrer rather than by post."
     },
     {
       "type": "row",

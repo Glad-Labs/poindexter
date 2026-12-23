@@ -3177,20 +3177,34 @@ DEFAULTS: dict[str, str] = {
     # this to exclude a newly-spotted crawler without a release. An invalid
     # regex logs loud and falls back to the built-in pattern rather than
     # letting bots through as human.
-    # How often ProbeAffiliateRedirectJob resolves a REAL affiliate code end
-    # to end. The cheap unknown-code tier runs every cycle for free; this tier
-    # costs exactly one Analytics Engine data point per run, so it is throttled
-    # to daily. The resulting click is bot-classified by the pattern below and
-    # never reaches affiliate_link_clicks_human. 0 disables the deep tier.
-    'affiliate_redirect_probe_deep_interval_hours': '24',
-    # Watermark for the above (written by the job; seeded empty so the first
-    # run performs a deep check).
-    'affiliate_redirect_probe_last_deep_check': '',
     'affiliate_click_bot_ua_pattern': (
         r'(bot|crawler|spider|slurp|bingpreview|facebookexternalhit|headless|'
         r'python-requests|python-urllib|curl|wget|scrapy|monitor|uptime|'
         r'preview|fetch|axios|okhttp|go-http-client|java/|libwww)'
     ),
+    # The run rule (services/affiliate_click_sweep.py). The pattern above
+    # judges one row; a crawler with a browser's user agent passes it every
+    # time. After each ingest, one (user agent, country) that followed MORE
+    # than max_distinct_codes different /go links inside window_hours has
+    # those rows flagged 'sweep:ua_distinct_codes'. why 3: it is
+    # affiliate_max_links_per_post, every link one post can carry, so a reader
+    # of one post cannot exceed it; a crawler that renders /referrals follows
+    # all of them. why 24: mirrors beacon_flood_window_hours, and on the
+    # 2026-12-23 data a 1 h window missed 122 of the 1,009 rows a 24 h window
+    # flags (slow crawls). Flags are reversible; see
+    # docs/architecture/affiliate-click-bot-flag.md before raising the cap.
+    'affiliate_click_sweep_enabled': 'true',
+    'affiliate_click_sweep_window_hours': '24',
+    'affiliate_click_sweep_max_distinct_codes': '3',
+    # How often ProbeAffiliateRedirectJob resolves a REAL affiliate code end
+    # to end. The cheap unknown-code tier runs every cycle for free; this tier
+    # costs exactly one Analytics Engine data point per run, so it is throttled
+    # to daily. The resulting click is bot-classified by the pattern above and
+    # never reaches affiliate_link_clicks_human. 0 disables the deep tier.
+    'affiliate_redirect_probe_deep_interval_hours': '24',
+    # Watermark for the above (written by the job; seeded empty so the first
+    # run performs a deep check).
+    'affiliate_redirect_probe_last_deep_check': '',
     # Model pin for the CSV-import keyword/display-text derivation
     # (task.affiliate_derive_keywords). why: empty -> structured_extraction_model
     # (a JSON-reliable instruct model). Local by default.

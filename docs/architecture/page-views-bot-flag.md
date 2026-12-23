@@ -5,6 +5,9 @@
 > write→queryable delay are lost permanently —
 > [analytics-ingestion-lag.md](analytics-ingestion-lag.md).
 
+> Affiliate `/go` clicks have the same split and their own run rule
+> (`sweep:ua_distinct_codes`): [affiliate-click-bot-flag.md](affiliate-click-bot-flag.md).
+
 The first-party beacon (`CF Analytics Engine → sync_cloudflare_analytics →
 page_views`) is inflated by stealth scrapers that present a browser
 `User-Agent` and slip the ingest UA drop-filter. `FlagBotPageViewsJob`
