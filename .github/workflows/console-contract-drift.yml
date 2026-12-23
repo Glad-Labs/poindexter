@@ -97,6 +97,10 @@ jobs:
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "24"
+          # No dependency cache on the self-hosted runners, asked for or not:
+          # setup-node starts one unasked once the root package.json names npm
+          # as its package manager (scripts/ci/ci_runner_seam_lint.py).
+          package-manager-cache: false
 
       # Capture the recorder's EXACT exit code — the branches below key off it.
       # 0 = no drift, 1 = schema drift (artifacts refreshed), 2 = operational

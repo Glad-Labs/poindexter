@@ -161,7 +161,15 @@ jobs:
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "24" # root package.json engines: node >=24.0.0
-          cache: "npm"
+          # Remote npm cache on GitHub-hosted runners only. The self-hosted
+          # runners keep ~/.npm between jobs, so a remote cache adds nothing
+          # there — and saving one archives that whole shared directory
+          # (694 MiB on 2026-12-23) and uploads it at ~1 MiB/s. That upload is
+          # what held every one of these five-second jobs in `Post Setup Node`
+          # until the timeout cancelled it and failed the required gate.
+          # Enforced by scripts/ci/ci_runner_seam_lint.py.
+          cache: ${{ runner.environment == 'github-hosted' && 'npm' || '' }}
+          package-manager-cache: false
           cache-dependency-path: infrastructure/cloudflare/${{ matrix.worker }}/package-lock.json
 
       # The check that was missing: a lockfile npm can't install from fails here.

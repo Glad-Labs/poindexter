@@ -50,6 +50,10 @@ jobs:
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "24" # root package.json engines: node >=24.0.0
+          # No dependency cache on the self-hosted runners, asked for or not:
+          # setup-node starts one unasked once the root package.json names npm
+          # as its package manager (scripts/ci/ci_runner_seam_lint.py).
+          package-manager-cache: false
 
       # No dependency install: the tests use only node:test + Node builtins and
       # read the real api.js off disk, so `npm run test:console` just shells to

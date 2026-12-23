@@ -392,7 +392,13 @@ pinned by `.wslconfig`; that VM is gone, so size against the host directly.)
   way.
 - **Disk creep:** persistent runners accumulate caches. `docker exec
 poindexter-ci-runner-1 df -h` (and `-2`); prune the `gladlabs-ci-runner-*-cache` volumes
-  if needed.
+  if needed. The npm cache is not on that volume: `/root/.npm` lives in the
+  container's own layer (931 MB four days after a recreate, 2026-12-23) and
+  starts empty whenever the runner container is recreated.
+- **A job finishes its steps in seconds, then sits in `Post Setup Node` /
+  `Post Setup Python` until the timeout cancels it:** the step is saving a
+  dependency cache to GitHub. See
+  [No remote dependency cache from the fleet](#no-remote-dependency-cache-from-the-fleet).
 
 ## Extending to another workflow
 
@@ -411,8 +417,67 @@ python scripts/ci/ci_runner_seam_lint.py
 
 It fails if the job declares `services:`/`container:`, uses a known
 Docker-based action, or shells out to `docker` — the three ways a job stops
-being seam-eligible. CI runs it too (security.yml's `action-pins` job), so a
-violation cannot merge.
+being seam-eligible. It also fails if the job would save a dependency cache to
+GitHub from the fleet (next section). CI runs it too (security.yml's
+`action-pins` job), so a violation cannot merge.
+
+### No remote dependency cache from the fleet
+
+`actions/setup-node` and `actions/setup-python` take a `cache:` input that
+restores the package manager's cache directory from GitHub at the start of a
+job and, when the lockfile hash is new, archives and uploads it at the end. On
+a GitHub-hosted VM that is the only warm start a job gets. On these runners it
+is all cost:
+
+- The directories already persist between jobs (`/root/.cache/pip` on the
+  runner's cache volume, `/root/.npm` in the container), so there is nothing
+  to restore.
+- The directory is shared by every job the runner has ever run, so the archive
+  is the union of every project's packages, not this job's. Measured
+  2026-12-23: `/root/.npm` was 931 MB, a 694 MiB archive, saved by a
+  `cloudflare-workers` job whose own install is 116 packages in 2 seconds.
+- The upload leaves over a home uplink: 1.7 MiB/s with the line to itself,
+  about 1 MiB/s typically, 0.2 MiB/s while another job is uploading. 694 MiB
+  needs 7 to 13 minutes.
+
+That is how all five `worker (<name>)` jobs came to pass their real steps in
+five seconds and then be cancelled at their 10-minute timeout, failing the
+required `cloudflare-workers` gate on every PR that touched a Worker. Their
+cache key (the Worker's own lockfile) had never once been saved, because the
+save never finished, so every run was a miss that tried again. The log is easy
+to misread as a refusal: it shows `Sent 0 of 728121406` for nine minutes, then
+`Sent 536870912` (exactly 512 MiB) repeating until the cancel. The uploader
+sends 8 blocks of 64 MiB at once and counts a block when it completes, so that
+is the first 8 blocks landing together and the last 3 still in flight.
+`jest-unit` paid the same 694 MiB on every root-lockfile change (7 to 13 of its
+15 minutes), and the three `cache: pip` jobs a 62 MB one (36 s alone, 287 s
+when it overlapped an npm upload). Those archives also filled the repository's
+10 GB Actions cache allowance (10.3 GiB in 83 caches, 5.4 GiB of it eight
+copies of the npm archive), so GitHub was evicting caches the hosted jobs do
+use.
+
+So a seam job asks for a cache in exactly one spelling, which is on for
+GitHub-hosted runners (the public mirror, forks, a fail-over to
+`ubuntu-latest`) and off here:
+
+```yaml
+- uses: actions/setup-node@<sha>
+  with:
+    node-version: '24'
+    cache: ${{ runner.environment == 'github-hosted' && 'npm' || '' }}
+    package-manager-cache: false
+```
+
+`package-manager-cache: false` is required on every `setup-node` step on the
+seam, with or without `cache:`: the action otherwise starts caching unasked
+the day the root `package.json` names npm in `packageManager` or
+`devEngines`. For `setup-python` the expression is the same with `'pip'`. A
+plain `actions/cache` or `actions/cache/save` step needs
+`if: runner.environment == 'github-hosted'`.
+
+Write the expression as shown. `<condition> && '' || 'npm'` looks equivalent
+and is `'npm'` on every runner, because the empty string is falsy and the
+`||` branch always wins; the lint accepts only the one form.
 
 Two things to check that the lint cannot:
 

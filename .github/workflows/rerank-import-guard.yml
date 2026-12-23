@@ -73,7 +73,11 @@ jobs:
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v5.6.0 as of 2026-05-12
         with:
           python-version: '3.13'
-          cache: 'pip'
+          # Remote pip cache on GitHub-hosted runners only: the self-hosted
+          # runners keep ~/.cache/pip on their cache volume, and saving it
+          # again is an upload over the home uplink on every lockfile change
+          # (scripts/ci/ci_runner_seam_lint.py).
+          cache: ${{ runner.environment == 'github-hosted' && 'pip' || '' }}
 
       - name: Install Poetry
         run: pip install "poetry==2.2.1"
