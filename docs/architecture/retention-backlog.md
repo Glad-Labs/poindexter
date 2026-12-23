@@ -205,6 +205,20 @@ shrinking backlog from a stuck one. Monitoring it needs a trend-based
 invariant ("the eligible pool shrinks pass over pass"), not a count. The
 finding keeps naming it until that exists.
 
+**What it does when the summary model is unavailable (2026-12-23).** A
+cluster whose LLM summary fails or comes back empty is left alone: no summary
+row, no deletion, and the next pass tries it again. A run in which no cluster
+could be summarized raises `SummaryUnavailable`, so the policy's `last_error`
+names the model; a run stops after `max_consecutive_summary_failures` (3)
+clusters in a row rather than waiting out a timeout per cluster. An LLM policy
+with no model configured refuses to run. The joined-preview heuristic (200
+characters of each member) is used only when the policy names it
+(`summary_provider=joined_preview`). Before this, the heuristic was the
+fallback for any LLM failure and the raw rows were deleted behind it: on
+2026-12-19, with the model not yet installed after a restore, one pass wrote
+74 joined-preview rows and deleted 1,499 vectors. `deleted > 0` on that run
+read as a healthy pass.
+
 A `dry_run` policy declares no backlog on purpose: it deletes nothing by
 design, so a backlog is meaningless as a fault signal and would alarm forever.
 

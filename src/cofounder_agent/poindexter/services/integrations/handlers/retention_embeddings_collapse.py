@@ -20,7 +20,11 @@ Config keys (from the ``config`` JSONB column on the retention_policies row):
   instead of clustering everything in one pass. Same pattern as
   ``embeddings_orphan_prune``'s ``batch_size``.
 - ``summary_provider`` (str, default "ollama") — "ollama" calls the local
-  budget-tier model; anything else uses the joined-preview fallback.
+  budget-tier model; anything else (e.g. ``joined_preview``) asks for the
+  joined-preview heuristic by name.
+- ``max_consecutive_summary_failures`` (int, default 3) — with an LLM
+  provider, stop the run after this many clusters in a row came back
+  without a summary (each one waits out ``summary_timeout_s``).
 - ``summary_timeout_s`` (int, default 60) — per-cluster LLM timeout.
 - ``prompt_template`` (str, optional) — per-policy-row summarizer prompt.
   When unset, the ``memory.collapse_old_embeddings.summary`` SKILL.md
@@ -32,6 +36,7 @@ Returns: {
     "source_table": str,
     "clusters":     int,   # clusters that produced a summary
     "batch_size":   int,   # candidate-fetch cap that was in effect
+    "summary_failures": int,  # clusters left alone: no summary, no delete
 }
 
 ## Clustering
@@ -52,8 +57,17 @@ filters already-collapsed summaries out of the candidate query.
 
 When ``summary_provider = "ollama"``, each cluster's preview texts are sent
 to the configured ``summary_model`` for a 3-6 sentence dense factual summary.
-Any LLM failure silently falls back to the joined-preview heuristic (no
-crash, no abort). Prompt resolution order: per-policy-row
+A cluster whose summary call fails or comes back empty is LEFT ALONE: no
+summary row is written and none of its raw rows are deleted, so the next run
+tries it again. If no cluster in a run could be summarized the handler raises
+:class:`SummaryUnavailable`, which the runner records as the policy's
+``last_error``. The same goes for an LLM provider with no model configured.
+
+The joined-preview heuristic keeps 200 characters of each member, so it is
+only used when the policy asks for it by name. Until 2026-12-23 it was also
+the fallback for any LLM failure, and the raw rows were deleted behind it: on
+2026-12-19, with the summary model not yet installed after a restore, one run
+wrote 74 joined-preview rows and deleted 1,499 vectors. Prompt resolution order: per-policy-row
 ``config.prompt_template`` > ``memory.collapse_old_embeddings.summary``
 catalog key (SKILL.md; no in-code copy).
 """
@@ -237,6 +251,10 @@ def _resolve_summary_prompt_template() -> str:
     return get_prompt_manager()._resolve_template_with_meta(_SUMMARY_PROMPT_KEY)[0]
 
 
+class SummaryUnavailable(RuntimeError):
+    """An LLM-summarized policy could not get a summary, so it deleted nothing."""
+
+
 async def build_summary_text_via_llm(
     previews: Sequence[str],
     *,
@@ -256,15 +274,15 @@ async def build_summary_text_via_llm(
     in ``cost_logs`` + Langfuse like every other LLM call — the direct
     OllamaClient path this replaces was one of the last dispatcher
     bypasses. Requires ``pool``; without one the LLM step is skipped
-    (returns ``None``) and callers fall back to the deterministic
-    :func:`build_summary_text`. Never raises.
+    (returns ``None``). Never raises: ``None`` means "no summary", and the
+    caller leaves that cluster's rows in place.
     """
     if not previews:
         return None
     if pool is None:
         logger.warning(
             "[retention.embeddings_collapse] no pool — skipping LLM "
-            "summarization, using joined-preview fallback",
+            "summarization; the cluster is left as it is",
         )
         return None
 
@@ -308,7 +326,7 @@ async def build_summary_text_via_llm(
     except Exception as exc:  # noqa: BLE001
         logger.warning(
             "[retention.embeddings_collapse] LLM summarization failed "
-            "for source=%s (%d members): %s — falling back to joined-preview",
+            "for source=%s (%d members): %s — leaving the cluster as it is",
             source_table, len(pieces), exc,
         )
         return None
@@ -489,7 +507,8 @@ async def embeddings_collapse(
     # ``retention_summarize_to_table`` reads). No model name is written in code:
     # a literal ``phi4:14b`` default here kept this job on phi4 after the memory
     # summarizer moved to the resident 3090 judge (2026-10-09). With neither set,
-    # the summary falls back to the joined-preview heuristic, loudly.
+    # the policy refuses to run: the only summary left would be the
+    # joined-preview heuristic, and the raw rows would be deleted behind it.
     #
     # ``embedding_collapse_summary_model`` was retired 2026-06-24 when the
     # standalone collapse job folded into this handler; installs provisioned
@@ -499,12 +518,17 @@ async def embeddings_collapse(
         or (site_config.get("memory_compression_summary_model", "") if site_config else "")
         or ""
     ).strip()
-    if summary_provider == "ollama" and not summary_model:
-        logger.error(
-            "[retention.embeddings_collapse] no summary model: set the policy's "
-            "summary_model or app_settings.memory_compression_summary_model — "
-            "summaries fall back to the joined-preview heuristic",
+    llm_summaries = summary_provider == "ollama"
+    if llm_summaries and not summary_model:
+        raise SummaryUnavailable(
+            "retention.embeddings_collapse: no summary model — set the policy's "
+            "summary_model or app_settings.memory_compression_summary_model "
+            "(or summary_provider=joined_preview to accept the lossy "
+            "heuristic). Nothing was deleted."
         )
+    max_consecutive_failures = max(
+        1, int(config.get("max_consecutive_summary_failures", 3) or 3)
+    )
 
     # Per-policy-row prompt override; None → the SKILL.md catalog default
     # (memory.collapse_old_embeddings.summary) resolved downstream.
@@ -578,6 +602,7 @@ async def embeddings_collapse(
     dominant_model = max(model_counts.items(), key=lambda kv: kv[1])[0] or "nomic-embed-text"
 
     total_deleted = total_summarized = total_clusters = 0
+    summary_failures = consecutive_failures = 0
 
     for cluster_idx, members in clusters.items():
         if len(members) < 2:
@@ -595,7 +620,7 @@ async def embeddings_collapse(
 
         previews = [m["text_preview"] for m in members]
         summary_text: str | None = None
-        if summary_provider == "ollama" and summary_model:
+        if llm_summaries:
             summary_text = await build_summary_text_via_llm(
                 previews,
                 source_table=source_table,
@@ -604,7 +629,22 @@ async def embeddings_collapse(
                 prompt_template=summary_prompt_template,
                 pool=pool,
             )
-        if not summary_text:
+            if not summary_text:
+                # No summary means no deletion. The rows stay and the next
+                # run tries again; a model that is down is not a reason to
+                # trade 20 vectors for 200 characters of each.
+                summary_failures += 1
+                consecutive_failures += 1
+                if consecutive_failures >= max_consecutive_failures:
+                    logger.error(
+                        "[retention.embeddings_collapse] %s: %d cluster(s) in a "
+                        "row got no summary from %s — stopping this run",
+                        row.get("name"), consecutive_failures, summary_model,
+                    )
+                    break
+                continue
+            consecutive_failures = 0
+        else:
             summary_text = build_summary_text(previews)
 
         metadata = build_summary_metadata(
@@ -641,14 +681,22 @@ async def embeddings_collapse(
 
     logger.info(
         "[retention.embeddings_collapse] %s: summarized=%d deleted=%d clusters=%d "
-        "(candidates=%d, batch_size=%d)",
+        "summary_failures=%d (candidates=%d, batch_size=%d)",
         row.get("name"), total_summarized, total_deleted, total_clusters,
-        len(parsed), batch_size,
+        summary_failures, len(parsed), batch_size,
     )
+    if summary_failures and not total_summarized:
+        raise SummaryUnavailable(
+            f"retention.embeddings_collapse: {summary_model} gave no summary "
+            f"for {summary_failures} cluster(s) of {source_table} and none "
+            "succeeded. Nothing was deleted; check that the model is "
+            "installed and its endpoint is up."
+        )
     return {
         "deleted": total_deleted,
         "summarized": total_summarized,
         "source_table": source_table,
         "clusters": total_clusters,
         "batch_size": batch_size,
+        "summary_failures": summary_failures,
     }
