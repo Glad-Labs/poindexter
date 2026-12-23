@@ -33,10 +33,10 @@ signatures, materialized as `page_views.is_bot`:
 
 ## Two surfaces
 
-| Question             | Reads                               | Consumers                                                                                                                 |
-| -------------------- | ----------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
-| Is the pipe flowing? | raw `page_views`                    | Grafana capture-dead alert, Mission-Control "Page-views received", pipeline funnel `is_viewed`, DB freshness + row-count  |
-| How many readers?    | `page_views_human` (`is_bot=false`) | console `/api/analytics/views`, `posts.view_count`, `lab_outcomes_v1.views_*_post_publish`, Grafana traffic-anomaly alert |
+| Question             | Reads                               | Consumers                                                                                                                                                      |
+| -------------------- | ----------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Is the pipe flowing? | raw `page_views`                    | Grafana capture-dead alert, Mission-Control "Page-views received", pipeline funnel `is_viewed`, DB freshness + row-count                                       |
+| How many readers?    | `page_views_human` (`is_bot=false`) | console `/api/analytics/views`, `posts.view_count`, `lab_outcomes_v1.views_*_post_publish`, Grafana traffic-anomaly alert, the brain's `traffic_anomaly` probe |
 
 A bot hit still proves the URL is live and ingest is fresh, so liveness stays on
 raw. Reader counts move to the human view — and so does the traffic-anomaly
@@ -44,6 +44,14 @@ alert (2026-07-25): it detects _relative drops_, and a bot flood inflates its
 7-day baseline so the flood's retreat reads as a week of phantom drops (113
 false fires 2026-06-26→07-26 while human traffic was flat). Capture-dead keeps
 the raw read and owns the pipe-liveness case.
+
+The brain's `traffic_anomaly` probe is the same comparison and stayed on the raw
+table until 2026-12-22. Two Chrome user agents crawl about 100 distinct pages
+on some days and none on others (bot rows per day, 12-14 to 12-22: 112, 0, 126,
+1, 125, 154, 33, 109, 0), so the raw 7-day average was 101 a day and a day
+without a crawl read as a 79% drop while human views were 10 against 23 a day.
+It reads `page_views_human` now. Any new relative-change check belongs on the
+human view; only "are rows arriving at all" belongs on the raw table.
 
 ## Tunables (`app_settings`)
 

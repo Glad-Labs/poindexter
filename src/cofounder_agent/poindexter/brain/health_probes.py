@@ -1844,13 +1844,23 @@ async def probe_traffic_anomaly(pool) -> dict:
     landed in the 00:00-06:00 UTC hours). poindexter#1301 fixed a
     different false positive here (a low-traffic minimum-baseline floor)
     but left this time-of-day bias live.
+
+    Reads ``page_views_human`` (``is_bot = false``), not the raw table. A
+    relative-drop check on raw rows measures the crawlers: one that visits
+    ~100 pages every other day sets the 7-day average, and each day it stays
+    away reads as a collapse. The Grafana traffic-anomaly alert was moved to
+    the human view for this on 2026-07-25 (113 false fires in a month); this
+    probe was its unfixed twin until 2026-12-22, when it reported a 79% drop
+    on a day human views were inside their usual range. Whether rows are
+    arriving at all is a different question, and the capture-dead alert
+    answers it from the raw table.
     """
     try:
         row = await pool.fetchrow("""
             SELECT
-                (SELECT COUNT(*) FROM page_views
+                (SELECT COUNT(*) FROM page_views_human
                  WHERE created_at >= NOW() - INTERVAL '24 hours') as last_24h,
-                (SELECT COUNT(*) / 7.0 FROM page_views
+                (SELECT COUNT(*) / 7.0 FROM page_views_human
                  WHERE created_at >= NOW() - INTERVAL '7 days') as daily_avg
         """)
         last_24h = row["last_24h"] if row else 0

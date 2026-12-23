@@ -2284,6 +2284,19 @@ class TestProbeTrafficAnomaly:
         assert "INTERVAL '24 hours'" in query
         assert "date_trunc" not in query
 
+    async def test_counts_human_views_not_raw_rows(self):
+        """Both sides of the comparison read the human view. On raw rows a
+        crawler's on-and-off days set the baseline, and a day it stays away
+        reads as a collapse (79% "drop" on 2026-12-22 with human views in
+        their usual range)."""
+        import re
+
+        p = _make_pool()
+        p.fetchrow.return_value = {"last_24h": 250, "daily_avg": 300.0}
+        await hp.probe_traffic_anomaly(p)
+        query = p.fetchrow.call_args.args[0]
+        assert re.findall(r"FROM\s+(\w+)", query) == ["page_views_human", "page_views_human"]
+
     async def test_normal_traffic_no_anomaly(self):
         r = await self._run(last_24h=280, daily_avg=300.0)
         assert r["ok"] is True
