@@ -167,7 +167,8 @@ async def _fetch_authors(pool) -> list[dict]:
 
 # An HTML tag, or one cut off by the length limit that made the excerpt.
 _TAG_RE = _re_markdown.compile(r"<[a-zA-Z/!][^>]*(?:>|$)")
-_MD_LINK_RE = _re_markdown.compile(r"!?\[([^\]]*)\]\([^)]*\)")
+# A markdown link, or one cut off inside its address the same way.
+_MD_LINK_RE = _re_markdown.compile(r"!?\[([^\]]*)\]\([^)]*(?:\)|$)")
 # A bullet at a line start, or one flattened mid-line ("home. - **Gap:** Why").
 # A plain " - " is punctuation and stays.
 _BULLET_RE = _re_markdown.compile(r"(?m)^[ \t]*[-*] |(?<= )[-*] (?=\*\*)")

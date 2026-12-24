@@ -131,6 +131,7 @@ class TestPlainText:
         ("simple code completion.\n* Identify ...", "simple code completion. Identify ..."),
         ("spending \\$1.19 on cloud LLMs", "spending $1.19 on cloud LLMs"),
         ("see [the docs](https://x.example/a) now", "see the docs now"),
+        ("How to leverage [claude-mem](https://github.com/thedotma...", "How to leverage claude-mem"),
     ])
     def test_markup_is_removed(self, raw, shown):
         assert _plain_text(raw) == shown
@@ -139,6 +140,7 @@ class TestPlainText:
         "Latency < 50 ms and x<5 is fine",
         "A read-only cache - and why it lies",
         "Should You use A Single Repository? - Stop Context Switching",
+        "An array [1] (and why) stays",
         "Two GPUs, one PSU: 5 * 3 = 15",
         "snake_case and __init__ survive",
     ])
