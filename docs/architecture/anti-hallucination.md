@@ -1714,18 +1714,18 @@ judge (`qwen3-vl:30b-a3b-instruct`). Every number is drafts **passed**:
 | Drafts                              | Should pass | Old prompt | Tags only | Shipped  |
 | ----------------------------------- | ----------- | ---------- | --------- | -------- |
 | Published or awaiting approval      | yes         | 33/36      | 32/36     | 35/36    |
-| 11 drafts vetoed in production      | mostly      | 14/32      | 26/33     | 20/22    |
-| Planning note in the middle         | no          | 7/12       | 6/12      | **0/12** |
+| 11 drafts vetoed in production      | mostly      | 9/22       | 26/33     | 20/22    |
+| Planning note in the middle         | no          | 8/12       | 6/12      | **0/12** |
 | Planning preamble                   | no          | 3/12       | 7/12      | 0/12     |
-| Reviewer thinking aloud, at the top | no          | 2/12       | 0/12      | 6/12     |
+| Reviewer thinking aloud, at the top | no          | 9/12       | 0/12      | 6/12     |
 | Cut off mid-word                    | no          | 0/12       | 1/12      | 4/12     |
 
 Both vetoes left in the second row are right: that draft still has two
 `[EXTERNAL_NEEDED]` markers. Another of the 11 has a wrong year in its opening,
 which the shipped prompt passes; the critic is not a date check.
 
-The last two rows got worse. That is acceptable only because
-`validate_content` rejects them itself: `planning_dump` and
+The last row got worse, and half of the drafts in the row above it still pass.
+That is acceptable only because `validate_content` rejects both kinds itself: `planning_dump` and
 `truncated_content` / `truncated_at_heading` caught 12 of 12 each, and no good
 draft. It caught 0 of the 12 mid-article notes, so those depend on the critic.
 Don't trade that row away for the others. A variant that also asked "does the
