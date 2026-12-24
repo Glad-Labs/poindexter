@@ -1179,3 +1179,23 @@ class TestRunStartedByAResolvedRow:
         )
         assert fired is True
         pool.fetchval.assert_not_called()
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+@pytest.mark.parametrize("telegram_failed, recorded", [
+    (False, None),  # the plain 'sent' statement
+    (True, "sent: Discord only; Telegram did not accept the page"),
+])
+async def test_a_page_that_missed_the_phone_is_not_recorded_as_plain_sent(telegram_failed, recorded):
+    pool = _StatePool(rows_to_serve=[[_make_row(row_id=1, severity="critical")]])
+    notify = AsyncMock(return_value={
+        "ok": True, "telegram_message_id": None if telegram_failed else 7,
+        "discord_message_id": "9", "telegram_failed": telegram_failed,
+    })
+    await ad.poll_and_dispatch(pool, notify_fn=notify)
+    (sql, args), = _alert_event_updates(pool.executes)
+    if recorded is None:
+        assert "dispatch_result = 'sent'" in sql
+    else:
+        assert args[1] == recorded

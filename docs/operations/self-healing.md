@@ -34,6 +34,14 @@ that bypass the alert dispatcher) through two senders in `brain_daemon.py`:
   `DISCORD_OPS_WEBHOOK_URL` env var) and logs a WARNING when a notice
   reaches no one.
 
+Both try up to `brain_notify_send_attempts` (3) times when the network drops
+the message (connection errors, timeouts, HTTP 429 and 5xx), waiting
+`brain_notify_retry_delay_seconds` (3, doubling) in between. An alert is sent
+once and its repeats are suppressed as duplicates, so before 2026-12-24 one
+dropped connection lost it for good. A critical alert that Discord took and
+Telegram did not is recorded in `alert_events.dispatch_result` as
+`sent: Discord only; Telegram did not accept the page`.
+
 An outage, a probe classified `critical`/`error`, or a self-heal that
 failed or could not run, pages. A self-heal that worked, a recovery, an
 informational or warning heads-up, and a probe classified `warning`/`info`

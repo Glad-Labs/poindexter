@@ -5081,6 +5081,12 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     # restart whoever made it. Console restarts an operator asked for bypass it.
     # 0 turns it off. Keep it under the 300 s brain cycle. (2026-09-28)
     'brain_docker_restart_min_uptime_seconds': '120',
+    # How often the brain tries to deliver one Telegram or Discord message when
+    # the network drops it, and the first wait between tries (it doubles). An
+    # alert is sent once and its repeats are suppressed as duplicates, so a
+    # single failed attempt used to lose it for good. (2026-12-24)
+    'brain_notify_send_attempts': '3',
+    'brain_notify_retry_delay_seconds': '3',
 
     # ----- Migration-drift in-flight guard (poindexter/brain/migration_drift_probe.py, #228) -----
     # When true, the migration-drift auto-recover path defers the worker
@@ -7891,6 +7897,8 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'brain_boot_grace_seconds': {'owner': 'brain_daemon', 'value_type': 'integer'},
     'brain_docker_restart_timeout_seconds': {'owner': 'brain_daemon', 'value_type': 'integer'},
     'brain_docker_restart_min_uptime_seconds': {'owner': 'brain_daemon', 'value_type': 'integer'},
+    'brain_notify_send_attempts': {'owner': 'brain_daemon', 'value_type': 'integer'},
+    'brain_notify_retry_delay_seconds': {'owner': 'brain_daemon', 'value_type': 'integer'},
 
     # ----- Deprecated keys — emit warning on read (add new ones here) -----
     # nvidia_exporter_url went dead when PR #1827 moved gpu_scheduler onto

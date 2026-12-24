@@ -1503,7 +1503,14 @@ async def _dispatch_one(
         else:
             critical = severity.lower() == "critical"
             notify_result = await notify_fn(message, critical=critical)
-        await pool.execute(_MARK_SENT_SQL, row_id)
+        if isinstance(notify_result, dict) and notify_result.get("telegram_failed"):
+            # Delivered, but not to the phone. A bare 'sent' hid that.
+            await pool.execute(
+                _MARK_SENT_DETAIL_SQL, row_id,
+                "sent: Discord only; Telegram did not accept the page",
+            )
+        else:
+            await pool.execute(_MARK_SENT_SQL, row_id)
         summary["sent"] += 1
         # The adapter normalises legacy ``None`` / ``True`` returns to
         # ``None`` here; only the new dict shape (#347 step 5) flows
