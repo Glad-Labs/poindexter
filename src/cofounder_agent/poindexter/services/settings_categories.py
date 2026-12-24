@@ -167,6 +167,7 @@ _PREFIX_RULES_RAW: list[tuple[str, str]] = [
     ("serper", "content"),
     ("igdb", "content"),
     ("research", "content"),
+    ("web_research", "content"),
     ("hn_", "content"),
     ("devto", "content"),
     ("content_originality", "content"),

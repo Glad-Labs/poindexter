@@ -230,6 +230,11 @@ All read at call time through `_web_research_int(key, default)`:
   attempt.
 - `web_research_ddg_retry_attempts` (`3`) / `web_research_ddg_retry_base_delay_ms`
   (`500`): bounded exponential backoff with jitter when DuckDuckGo throttles.
+- `web_research_search_backends`
+  (`duckduckgo,google,grokipedia,mojeek,startpage,wikipedia,yahoo`): the engines
+  the `ddgs` package may ask. It picks among them at random, so "DuckDuckGo" on
+  this page means whichever one answered. Brave is left out: since December 2026
+  its result links are `/go/v1/<token>` paths that only its own page can open.
 
 ## Dependencies
 
@@ -256,6 +261,9 @@ All read at call time through `_web_research_int(key, default)`:
 - **DuckDuckGo throttled / network down**: `_ddg_search` retries with backoff,
   then logs a warning and returns `[]`; `build_context` renders whatever other
   sections it has.
+- **Results with no real URL**: dropped. An answer with nothing else in it is a
+  failed attempt and is retried. Before 2026-12-24 it counted as a success, and
+  two articles were written with no web sources.
 - **DuckDuckGo hangs**: `asyncio.wait_for` aborts after
   `web_research_search_timeout_seconds`.
 - **`ddgs` missing**: `_ddg_search` logs a warning and returns `[]`.

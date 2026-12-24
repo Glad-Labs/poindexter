@@ -28,6 +28,7 @@ lifespan-bound SiteConfig (caller-bridge pattern,
 
 import asyncio
 import random
+from urllib.parse import urlparse
 
 import httpx
 from bs4 import BeautifulSoup
@@ -47,6 +48,25 @@ MAX_CONTENT_CHARS = 2000
 FETCH_TIMEOUT = 10
 # Max concurrent fetches — default only, tunable via app_settings.web_research_max_concurrent.
 MAX_CONCURRENT = 3
+# The ddgs engines to ask — default only, tunable via
+# app_settings.web_research_search_backends. This is ddgs's own "auto" list
+# minus Brave: since December 2026 Brave serves its result links as
+# "/go/v1/<token>", which only its own page script can turn into a URL, so
+# every result it returns is unreadable and uncitable.
+DEFAULT_SEARCH_BACKENDS = "duckduckgo,google,grokipedia,mojeek,startpage,wikipedia,yahoo"
+
+
+class _NoUsableLinksError(Exception):
+    """A search answered, but not one of its results carried a real URL."""
+
+
+def _is_web_url(url: str) -> bool:
+    """True for an absolute http(s) address, the only kind we can read or cite."""
+    try:
+        parts = urlparse(url)
+    except ValueError:
+        return False
+    return parts.scheme in ("http", "https") and bool(parts.netloc)
 
 
 def _failure_hosts(failures: list[str]) -> set[str]:
@@ -58,8 +78,6 @@ def _failure_hosts(failures: list[str]) -> set[str]:
     that is merely ugly still separates two different failures, which a
     constant key does not.
     """
-    from urllib.parse import urlparse
-
     hosts: set[str] = set()
     for entry in failures:
         candidate = str(entry).split(": ", 1)[0].strip()
@@ -182,6 +200,10 @@ class WebResearcher:
         simultaneous bursts so a transient throttle no longer kills research.
         A hard per-attempt timeout still caps each try, and we still degrade
         to ``[]`` after the retry budget.
+
+        Results without an absolute http(s) URL are dropped, and an answer
+        made up only of those counts as a failed attempt: ddgs picks its
+        engine at random, so the retry can land on one that works.
         """
         try:
             from ddgs import DDGS
@@ -190,9 +212,20 @@ class WebResearcher:
             return []
 
         # Run in thread to avoid blocking (ddgs is sync)
+        backends = (
+            self._site_config.get("web_research_search_backends", "") or DEFAULT_SEARCH_BACKENDS
+        )
+
         def _search():
             with DDGS() as ddgs:
-                return list(ddgs.text(query, max_results=num_results))
+                raw = list(ddgs.text(query, max_results=num_results, backend=backends))
+            usable = [r for r in raw if _is_web_url(r.get("href") or r.get("link") or "")]
+            if raw and not usable:
+                sample = str(raw[0].get("href") or raw[0].get("link") or "")[:40]
+                raise _NoUsableLinksError(
+                    f"none of {len(raw)} result(s) had a usable URL (first: {sample!r})"
+                )
+            return usable
 
         loop = asyncio.get_running_loop()
         # Hard cap per attempt: DDG sometimes hangs or rate-limits silently.
@@ -229,12 +262,11 @@ class WebResearcher:
             return [
                 {
                     "title": r.get("title", ""),
-                    "url": r.get("href", r.get("link", "")),
+                    "url": r.get("href") or r.get("link", ""),
                     "snippet": r.get("body", r.get("snippet", "")),
                     "content": "",
                 }
                 for r in raw
-                if r.get("href") or r.get("link")
             ]
 
         logger.warning(

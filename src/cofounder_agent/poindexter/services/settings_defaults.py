@@ -7231,6 +7231,9 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     # parked, but this stays correct for when it's re-enabled).
     'voice_agent_token_refresh_margin_minutes': '5',
 
+    # Search engines the web research asks, by ddgs name. ddgs's own "auto" list
+    # minus brave, whose result links stopped being real URLs in December 2026.
+    'web_research_search_backends': 'duckduckgo,google,grokipedia,mojeek,startpage,wikipedia,yahoo',
 }
 
 
