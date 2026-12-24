@@ -91,6 +91,7 @@ _OK_RESULTS = frozenset({
     "synced-no-change",
     "baseline-recorded",
     "deferred-active-flow",
+    "deferred-image-ready",
 })
 
 

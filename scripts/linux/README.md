@@ -123,7 +123,9 @@ not run emits nothing at all. The second means it is running and cannot
 finish, which the timer will keep retrying on its own, so it informs rather
 than pages. A `deferred-active-flow` pass (the sync waiting out an in-flight
 render instead of restarting a busy worker) counts as **healthy** liveness —
-treating deferral as an error would page every busy evening.
+treating deferral as an error would page every busy evening. So does
+`deferred-image-ready` (the worker image took most of the pass to build; the
+next pass deploys it).
 
 **Don't fast-forward the deploy clone by hand. Run
 `systemctl start poindexter-deploy-sync.service` instead.** A hand

@@ -48,6 +48,21 @@
 #      again before any rebuild/restart on a pass that did NOT reset (clone
 #      already current) — poindexter#1068: that path used to bounce the worker
 #      with no busy check at all.
+#   3b. worker image first (prebuild_worker_image): when the incoming commits
+#      change what Dockerfile.worker installs, build that image from an export
+#      of origin/main BEFORE the clone moves, under a tag nothing runs.
+#      prefect-worker mounts this clone at /app and starts every flow run as a
+#      fresh process, so the clone's code runs on the image's packages from the
+#      moment of the reset. Until 2026-12-24 the reset came first: a commit that
+#      added a package could break content runs started while the image was being
+#      built, or, when the build was cut off, until a later pass finished it.
+#      A build that is cut off or fails now leaves the clone, and with it the
+#      whole stack, on the previous commit. The pass reports `error` (three in
+#      a row reach the operator) and exits 0, because the launcher answers a
+#      non-zero exit short of origin with the last-known-good driver. The build
+#      in step 5 then finds every layer in the cache. A build that used most of
+#      its time ends the pass as deferred-image-ready and the next one deploys.
+#      --no-prebuild skips all of this.
 #   4. git reset --hard origin/main + git clean -fd   (SAFE: dedicated clone,
 #      nothing else ever edits it — never point this at a working checkout)
 #   5. rebuild map: diff (last-deployed..HEAD) -> image-baked services whose
@@ -71,9 +86,12 @@
 #      One that is stopped AND has no image on this host is not built at all:
 #      there is nothing stale to refresh, and its first start builds it.
 #      The build has a time limit INSIDE the pass (build_time_left), so a slow
-#      link costs a failed step and not the whole pass. The services that are
-#      running are built first and the parked ones after them, with what time
-#      is left. A build cut off by the limit is a failed step like any other,
+#      link costs a failed step and not the whole pass. The services that run
+#      this clone's code over the worker image come first and are recreated as
+#      soon as it is built (it is in the cache, see 3b), so their old image is
+#      behind the clone for seconds and not for the length of the brain's build.
+#      Then the other running services, and the parked ones with what time is
+#      left. A build cut off by the limit is a failed step like any other,
 #      with two additions: the services it was building keep running the code
 #      they have (step 7 does not restart them onto a tree whose dependencies
 #      are not in their image yet), and the status and heartbeat say how many
@@ -236,10 +254,10 @@
 # Log     : ~/.poindexter/deploy-checkout-sync.log    (single .1 rotation)
 # Status  : ~/.poindexter/deploy-checkout-sync.status.json
 #   result: deployed | synced-no-change | synced-norestart | baseline-recorded
-#           | deferred-active-flow | error
+#           | deferred-active-flow | deferred-image-ready | error
 #
 # Flags: --status (read-only health view) | --no-restart | --no-flow-check
-#        | --force-flow-reset
+#        | --force-flow-reset | --no-gate | --no-prebuild
 set -uo pipefail
 
 DEPLOY_DIR="${POINDEXTER_DEPLOY_ROOT:-$HOME/.poindexter/deploy/glad-labs-stack}"
@@ -275,6 +293,14 @@ MCP_UNIT="${SYNC_MCP_UNIT:-poindexter-mcp-http.service}"
 PASS_LIMIT_SEC="${SYNC_DRIVER_TIMEOUT_SEC:-900}"
 BUILD_RESERVE_SEC="${SYNC_BUILD_RESERVE_SEC:-300}"
 BUILD_TIMEOUT_SEC="${SYNC_BUILD_TIMEOUT_SEC:-}"
+# Step 3b. The files that make up the worker image's packages (REBUILD_MAP has
+# the same key), and the services that run this clone's code over that image.
+WORKER_CONTEXT="src/cofounder_agent"
+WORKER_IMAGE_INPUTS='^src/cofounder_agent/(pyproject\.toml|poetry\.lock|Dockerfile\.worker)$'
+WORKER_IMAGE_SERVICES="worker prefect-worker pipeline-bot"
+# What the Dockerfile's slow layers read from the build context.
+WORKER_LAYER_FILES=(pyproject.toml poetry.lock docker_build/resumable_downloads.py)
+PREBUILD_IMAGE="poindexter-worker-prebuild"
 # Host CLI environment (step 10). The script is read from the CLONE, like the
 # health gate. CLI_ENV_NOTE carries a failure into write_status.
 CLI_VENV_SYNC="$DEPLOY_DIR/scripts/linux/cli-venv-sync.sh"
@@ -315,7 +341,7 @@ GATE_SNAPSHOT_FILE="$POINDEXTER_HOME/deploy-gate-snapshot.json"
 HEALTH_GATE="$DEPLOY_DIR/scripts/linux/deploy_health_gate.py"
 LOG_MAX_BYTES="${POINDEXTER_DEPLOY_LOG_MAX_BYTES:-5242880}"
 
-NO_RESTART=0; NO_FLOW_CHECK=0; NO_GATE=0
+NO_RESTART=0; NO_FLOW_CHECK=0; NO_GATE=0; NO_PREBUILD=0
 for arg in "$@"; do
   case "$arg" in
     --status)
@@ -337,7 +363,8 @@ for arg in "$@"; do
       exit 0 ;;
     --no-restart) NO_RESTART=1 ;;
     --no-flow-check) NO_FLOW_CHECK=1 ;;
-      --no-gate) NO_GATE=1 ;;
+    --no-gate) NO_GATE=1 ;;
+    --no-prebuild) NO_PREBUILD=1 ;;
     --force-flow-reset) FORCE_FLOW_RESET=1 ;;
   esac
 done
@@ -539,6 +566,78 @@ wait_for_gap_or_defer() { # wait_for_gap_or_defer <what>
   fi
 }
 
+# Seconds an image build may take, for `timeout` (0 = no limit). SECONDS counts
+# from the start of this script, so a pass that waited for a gap has less. A
+# direct run has no launcher over it, hence no limit: that is also the way to
+# push one very slow build through by hand.
+build_time_left() {
+  local left
+  if [ -n "$BUILD_TIMEOUT_SEC" ]; then left="$BUILD_TIMEOUT_SEC"
+  elif [ "$DRIVER_KIND" = "direct" ]; then left=0
+  else
+    left=$(( PASS_LIMIT_SEC - BUILD_RESERVE_SEC - SECONDS ))
+    [ "$left" -ge 60 ] || left=60
+  fi
+  echo "$left"
+}
+count_build_timeout() { # sets build_timeouts: passes in a row, this one included
+  build_timeouts="$(cat "$BUILD_TIMEOUTS_FILE" 2>/dev/null | tr -cd '0-9')"
+  build_timeouts=$(( ${build_timeouts:-0} + 1 ))
+  printf '%s' "$build_timeouts" > "$BUILD_TIMEOUTS_FILE"
+}
+
+# Step 3b (see header). Returns when the clone may move; ends the pass when not.
+prebuild_worker_image() {
+  local current target last tree ctx f limit rc=0 began why
+  if [ "$NO_RESTART" = "1" ] || [ "$NO_PREBUILD" = "1" ]; then return 0; fi
+  current="$(git -C "$DEPLOY_DIR" rev-parse HEAD)"
+  target="$(git -C "$DEPLOY_DIR" rev-parse "$SOURCE_REMOTE/$SYNC_BRANCH")"
+  # From the last clean pass, like the rebuild map: an image an earlier pass
+  # left unfinished is still owed. No marker, or no diff: step 5 builds no
+  # worker image either.
+  last="$(cat "$MARKER_FILE" 2>/dev/null | tr -d '[:space:]')"
+  [ -n "$last" ] || return 0
+  grep -qE "$WORKER_IMAGE_INPUTS" <<<"$(git -C "$DEPLOY_DIR" diff --name-only "$last" "$target" 2>/dev/null)" || return 0
+
+  if ! tree="$(mktemp -d)" || ! git -C "$DEPLOY_DIR" archive "$target" "$WORKER_CONTEXT" 2>>"$LOG_FILE" | tar -x -C "$tree" 2>>"$LOG_FILE"; then
+    # Not a verdict on the image, so not a reason to stop deploying.
+    log "could not export ${target:0:9} to build the worker image ahead of the reset; the clone moves first this pass" WARN
+    [ -n "${tree:-}" ] && rm -rf "$tree"
+    return 0
+  fi
+  ctx="$tree/$WORKER_CONTEXT"
+  # Docker's cache key includes the file mode. The reset rewrites the files that
+  # changed, with this umask, as the export just did; the others keep the mode
+  # they have in the clone. One that differs re-runs the whole install.
+  for f in "${WORKER_LAYER_FILES[@]}"; do
+    if [ -e "$ctx/$f" ] && git -C "$DEPLOY_DIR" diff --quiet "$current" "$target" -- "$WORKER_CONTEXT/$f"; then
+      chmod --reference="$DEPLOY_DIR/$WORKER_CONTEXT/$f" "$ctx/$f" 2>/dev/null || true
+    fi
+  done
+  log "Building the worker image of ${target:0:9} before the clone moves onto it"
+  limit="$(build_time_left)"; began=$SECONDS
+  timeout --kill-after=20 "$limit" docker build -t "$PREBUILD_IMAGE" -f "$ctx/Dockerfile.worker" "$ctx" >>"$LOG_FILE" 2>&1 || rc=$?
+  rm -rf "$tree"
+  case "$rc" in
+    0)
+      if [ "$limit" -gt 0 ] && [ $(( (SECONDS - began) * 2 )) -gt "$limit" ]; then
+        log "The worker image of ${target:0:9} is built, but took $((SECONDS - began))s of this pass; the next pass deploys it."
+        write_status deferred-image-ready "$current" "" "" "worker image of ${target:0:9} built; the next pass deploys it"
+        exit 0
+      fi
+      return 0 ;;
+    124|137)
+      count_build_timeout
+      why="image build out of time, $build_timeouts pass(es) in a row: worker image (downloads are kept, the next pass continues)" ;;
+    *)
+      rm -f "$BUILD_TIMEOUTS_FILE"
+      why="the worker image does not build" ;;
+  esac
+  log "Not moving the clone to ${target:0:9}: $why. The stack stays on ${current:0:9}; retries next cycle." ERROR
+  write_status error "$current" "$last" "" "failed steps: image-rebuild; $why; not deploying ${target:0:9}, whose code needs that image"
+  exit 0
+}
+
 # Step 10 (see header). Never fails the pass: a failure sets CLI_ENV_NOTE, which
 # write_status appends to whatever this pass reports. rc 3 = this host never
 # installed the host CLI.
@@ -682,6 +781,9 @@ sync_host_daemons() {
 
 reset_at_epoch=""
 if [ "$need_reset" = "1" ]; then
+  wait_for_gap_or_defer "reset ($behind_raw commit(s) behind)"
+  prebuild_worker_image
+  # The build can take minutes, and a run may have started meanwhile.
   wait_for_gap_or_defer "reset ($behind_raw commit(s) behind)"
   if ! git -C "$DEPLOY_DIR" reset --hard "$SOURCE_REMOTE/$SYNC_BRANCH" >>"$LOG_FILE" 2>&1; then
     log "reset failed" ERROR; write_status error "" "" "" "git reset --hard failed"; exit 1
@@ -846,21 +948,7 @@ else
 fi
 rebuild_services="$(echo "$rebuild_services" | tr ' ' '\n' | sort -u | grep -v '^$' | tr '\n' ' ' | sed 's/ $//')"
 
-build_failed=0; build_unfinished=""; build_timed_out=""; build_timeouts=0
-# Seconds an image build may take, for `timeout` (0 = no limit). SECONDS counts
-# from the start of this script, so a pass that waited for a gap has less. A
-# direct run has no launcher over it, hence no limit: that is also the way to
-# push one very slow build through by hand.
-build_time_left() {
-  local left
-  if [ -n "$BUILD_TIMEOUT_SEC" ]; then left="$BUILD_TIMEOUT_SEC"
-  elif [ "$DRIVER_KIND" = "direct" ]; then left=0
-  else
-    left=$(( PASS_LIMIT_SEC - BUILD_RESERVE_SEC - SECONDS ))
-    [ "$left" -ge 60 ] || left=60
-  fi
-  echo "$left"
-}
+build_failed=0; build_unfinished=""; build_timed_out=""; build_timeouts=0; build_mounted=""
 # A service rolled back at THIS sha is not rebuilt again — the same image would
 # fail the same gate every 10 minutes. The marker clears itself when HEAD moves.
 gate_skipped=""
@@ -908,6 +996,11 @@ service_state() { # service_state <compose service>
   done <<<"$out"
   echo stopped
 }
+# The recreate check (6a-bis) uses this to tell "this pass recreated it"
+# from "it was already running that image", and "parked before this pass" from
+# "started by this pass and then died".
+# Taken here because the worker-image services are recreated right after their build.
+apply_started_epoch="$(date -u +%s)"
 declare -A state_before=()
 for svc in $rebuild_services; do state_before[$svc]="$(service_state "$svc")"; done
 
@@ -1011,14 +1104,16 @@ if [ -n "$rebuild_services" ]; then
   for svc in $rebuild_services; do
     if [ "${state_before[$svc]:-unknown}" = "stopped" ]; then
       build_parked="${build_parked:+$build_parked }$svc"
+    elif [[ " $WORKER_IMAGE_SERVICES " == *" $svc "* ]]; then
+      build_mounted="${build_mounted:+$build_mounted }$svc"
     else
       build_live="${build_live:+$build_live }$svc"
     fi
   done
-  # Two builds, not one: on 2026-12-23 the parked voice image (a 3.3 GB base
+  # Separate builds, not one: on 2026-12-23 the parked voice image (a 3.3 GB base
   # layer, which docker pulls from the start each time) shared one build with
   # the worker and the brain, and none of them could be deployed until it was done.
-  for group in "$build_live" "$build_parked"; do
+  for group in "$build_mounted" "$build_live" "$build_parked"; do
     [ -n "$group" ] || continue
     if [ -n "$build_timed_out" ]; then
       build_failed=1; build_unfinished="$build_unfinished $group"
@@ -1029,7 +1124,16 @@ if [ -n "$rebuild_services" ]; then
     # shellcheck disable=SC2086 — deliberate word-split of the service list
     timeout --kill-after=20 "$limit" bash "$DEPLOY_DIR/scripts/start-stack.sh" build $group >>"$LOG_FILE" 2>&1 || rc=$?
     case "$rc" in
-      0) ;;
+      0)
+        # Their code moved with the clone, so they do not wait for the other
+        # builds. Only running ones are named; compose-apply below covers a miss.
+        if [ "$group" = "$build_mounted" ]; then
+          swap=""
+          for svc in $group; do [ "${state_before[$svc]}" = "running" ] && swap="${swap:+$swap }$svc"; done
+          # shellcheck disable=SC2086
+          [ -z "$swap" ] || bash "$DEPLOY_DIR/scripts/start-stack.sh" up -d --no-build --no-deps $swap >>"$LOG_FILE" 2>&1 \
+            || log "could not move $swap onto the new image yet; compose-apply tries again" WARN
+        fi ;;
       124|137)
         build_failed=1; build_unfinished="$build_unfinished $group"; build_timed_out="$group"
         log "image build of $group ran out of time after ${limit}s; continuing — marker withheld. Finished downloads are kept, and the next pass continues from them." ERROR ;;
@@ -1040,12 +1144,13 @@ if [ -n "$rebuild_services" ]; then
   done
 fi
 if [ -n "$build_timed_out" ]; then
-  build_timeouts="$(cat "$BUILD_TIMEOUTS_FILE" 2>/dev/null | tr -cd '0-9')"
-  build_timeouts=$(( ${build_timeouts:-0} + 1 ))
-  printf '%s' "$build_timeouts" > "$BUILD_TIMEOUTS_FILE"
+  count_build_timeout
 else
   rm -f "$BUILD_TIMEOUTS_FILE"
 fi
+
+# The tag has done its work: the layers now belong to the deployed image.
+[ -z "$build_mounted" ] || [ "$build_failed" = "1" ] || docker rmi "$PREBUILD_IMAGE" >/dev/null 2>&1 || true
 
 # ---- compose-apply (recreates changed-stanza / freshly-built services) ----
 # Retried once on failure, because the common failure here is a TRANSIENT race,
@@ -1063,10 +1168,6 @@ fi
 # dependency is already recreated and healthy by then), which is exactly what
 # the 10-minutes-later retry was accomplishing, minus the outage in between.
 apply_failed=0
-# The recreate check (6a-bis) uses this to tell "compose-apply recreated it"
-# from "it was already running that image", and "parked before this pass" from
-# "started by this pass and then died".
-apply_started_epoch="$(date -u +%s)"
 for attempt in 1 2; do
   [ "$attempt" = "2" ] && log "Retrying compose-apply once (transient dependency race)..." WARN
   log "Applying compose from clone: start-stack.sh up -d --no-build (attempt $attempt/2)"
