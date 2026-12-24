@@ -49,7 +49,7 @@ per-domain modules in the same directory: `tasks_db.py`, `content_db.py`,
 
 **Media and distribution.** `media_assets`, `media_approvals`, `social_post_drafts`, `community_post_drafts`, `subreddit_profiles`, `newsletter_subscribers`, `campaign_email_logs`, `subscriber_events`, `affiliate_links`, `affiliate_link_keywords`, `affiliate_link_clicks`, _`affiliate_link_clicks_human`_, `pro_subscriptions`, `revenue_events`, `financial_entries`
 
-**Configuration and plugins.** `app_settings`, `app_state`, `external_taps`, `tap_run_state`, `retention_policies`, `webhook_endpoints`, `webhook_events`, `publishing_adapters`, `qa_gates`, `alert_rules`, `remediation_rules`, `object_stores`, `skill_catalog`, `job_run_state`, `capability_registry`, `agent_permissions`
+**Configuration and plugins.** `app_settings`, `app_state`, `external_taps`, `tap_run_state`, `retention_policies`, `webhook_endpoints`, `webhook_events`, `publishing_adapters`, `qa_gates`, `alert_rules`, `remediation_rules`, `object_stores` (unused; storage is configured by the `storage_*` settings), `skill_catalog`, `job_run_state`, `capability_registry`, `agent_permissions`
 
 **Memory and knowledge.** `embeddings`, `knowledge_edges`, `brain_knowledge`, `brain_decisions`, `brain_decision_summaries`, `decision_log`, `writing_samples`, `operator_notes`
 

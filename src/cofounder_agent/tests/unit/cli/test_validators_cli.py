@@ -1,7 +1,6 @@
 """Unit tests for ``poindexter validators`` CLI (Validators CRUD V1).
 
-Mirrors the test pattern in ``tests/unit/services/test_stores_cli.py``:
-mock the asyncpg ``_connect`` boundary so we don't need a live Postgres
+Mock the asyncpg ``_connect`` boundary so we don't need a live Postgres,
 and exercise the click command surface end-to-end.
 
 Subcommands covered:

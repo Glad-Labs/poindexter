@@ -241,6 +241,11 @@ Twelve surfaces. Ranked by leverage (how much new-integration friction disappear
 
 #### 6. Object stores
 
+> **Not adopted.** The table was created, but uploads never moved off the
+> `storage_*` settings, so nothing reads it. `poindexter stores`, which edited
+> it, was removed 2026-12-24. Configure storage with `storage_*`
+> ([local-storage-provider.md](local-storage-provider.md)).
+
 - **Table:** `object_stores`
 - **Surface-specific columns:** `provider` (cloudflare_r2, aws_s3, b2, minio, wasabi), `endpoint_url`, `bucket`, `public_url`, `credentials_ref`, `cache_busting_strategy`
 - **Handlers:** `s3_compatible_uploader` (covers all of them via boto3)
