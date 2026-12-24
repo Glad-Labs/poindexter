@@ -21,7 +21,8 @@ recreate and the gate. Run against the real script with a toy compose (below),
 so "did the pass start it?" is an observable container state, not a recorded
 argv. Contract:
 
-- every rebuilt service is still BUILT;
+- every rebuilt service is still BUILT, except one that is stopped and has no
+  image on this host (``TestAServiceNobodyRunsIsNotBuilt``);
 - a live service the plan says is on the old image is force-recreated (the
   2026-09-22 guarantee);
 - a service stopped before the pass and after compose-apply is never named,
@@ -101,6 +102,11 @@ case "$action" in
   config)  # the compose project the health gate is scoped to
     printf '{"name": "%s"}\n' "${FAKE_COMPOSE_PROJECT-glad-labs-website}"
     exit 0 ;;
+  --profile)  # `--profile '*' config`: every service, for its image name
+    [ "$1" = '*' ] || { echo "no such service: livekit" >&2; exit 1; }
+    [ -n "${CONFIG_FAIL:-}" ] && exit 1
+    echo '{"name": "p", "services": {"voice-agent-livekit": {"image": "voice:latest"}, "voice-agent-claude-code": {"image": "voice:latest"}, "chatterbox": {}}}'
+    exit 0 ;;
   ps)
     case "$*" in *--status=created*) exit 0 ;; esac  # the stranded sweep: nothing stranded
     all=0; svcs=()
@@ -139,6 +145,12 @@ case "${1:-}" in
     case "$(cat "$STATE_DIR/$s" 2>/dev/null)" in running|oneoff) echo true ;; *) echo false ;; esac
     exit 0 ;;
   container) exit 1 ;;
+  image)  # MISSING_IMAGES: not on this host. IMAGE_INSPECT_FAIL: docker broke.
+    [ -n "${IMAGE_INSPECT_FAIL:-}" ] && { echo "Cannot connect to the Docker daemon" >&2; exit 1; }
+    for m in ${MISSING_IMAGES:-}; do
+      [ "$m" = "${@: -1}" ] && { echo "Error response from daemon: No such image: $m" >&2; exit 1; }
+    done
+    exit 0 ;;
 esac
 exit 0
 """
@@ -526,3 +538,51 @@ class TestGateIsScopedToTheStacksProject:
         assert all(" --project  " in c for c in calls), calls
         log = (rig["home"] / ".poindexter" / "deploy-checkout-sync.log").read_text(encoding="utf-8")
         assert "[WARN] could not resolve the stack's compose project" in log
+
+
+class TestAServiceNobodyRunsIsNotBuilt:
+    """2026-12-24: the parked voice agents, with no image on the host, pulled a
+    3.3 GB base at 0.2 MB/s inside the same build call as the worker. Every
+    pass was killed at 900 s, so nothing deployed at all."""
+
+    def test_the_live_services_are_built_without_it(self, tmp_path):
+        rig = _build_rig(tmp_path)
+        _containers(rig, {"worker": "running", "prefect-worker": "running", "pipeline-bot": "running"})
+        _advance_origin(rig, _WORKER_LOCK, _VOICE_DOCKERFILE)
+        proc = _run_sync(rig, MISSING_IMAGES="voice:latest")
+        built = _built(rig)
+        assert {"worker", "prefect-worker", "pipeline-bot"} <= built
+        assert not {"voice-agent-livekit", "voice-agent-claude-code"} & built
+        assert "Not building voice-agent-claude-code voice-agent-livekit" in proc.stdout + proc.stderr
+
+    def test_with_nothing_else_to_build_no_build_runs(self, tmp_path):
+        rig = _build_rig(tmp_path)
+        _advance_origin(rig, _VOICE_DOCKERFILE)
+        _run_sync(rig, MISSING_IMAGES="voice:latest")
+        assert not [e for e in _events(rig) if e.startswith("start-stack build")]
+
+    def test_a_stopped_service_with_an_image_is_still_refreshed(self, tmp_path):
+        rig = _build_rig(tmp_path)
+        _advance_origin(rig, _VOICE_DOCKERFILE)
+        _run_sync(rig)
+        assert {"voice-agent-livekit", "voice-agent-claude-code"} <= _built(rig)
+
+    def test_a_running_service_is_built_whatever_the_image_says(self, tmp_path):
+        rig = _build_rig(tmp_path)
+        _containers(rig, {"voice-agent-livekit": "running"})
+        _advance_origin(rig, _VOICE_DOCKERFILE)
+        _run_sync(rig, MISSING_IMAGES="voice:latest")
+        assert "voice-agent-livekit" in _built(rig)
+
+    @pytest.mark.parametrize("broken", [{"IMAGE_INSPECT_FAIL": "1"}, {"CONFIG_FAIL": "1"}])
+    def test_not_being_able_to_tell_still_builds(self, tmp_path, broken):
+        rig = _build_rig(tmp_path)
+        _advance_origin(rig, _VOICE_DOCKERFILE)
+        _run_sync(rig, MISSING_IMAGES="voice:latest", **broken)
+        assert "voice-agent-livekit" in _built(rig)
+
+    def test_the_default_image_name_is_project_dash_service(self, tmp_path):
+        rig = _build_rig(tmp_path)
+        _advance_origin(rig, _CHATTERBOX_SRC)
+        _run_sync(rig, MISSING_IMAGES="p-chatterbox")
+        assert "chatterbox" not in _built(rig)

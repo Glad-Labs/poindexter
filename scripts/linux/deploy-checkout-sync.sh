@@ -68,6 +68,8 @@
 #      (diff-uncomputable -> defensive brain-daemon rebuild, same as the ps1)
 #      Building never starts anything: a rebuilt service that is not running
 #      (a parked, profile-gated one) is built and left stopped — see 6a-bis.
+#      One that is stopped AND has no image on this host is not built at all:
+#      there is nothing stale to refresh, and its first start builds it.
 #   6. compose-apply: clone's `start-stack.sh up -d --no-build` — recreates
 #      services whose compose STANZA changed, AND every service whose freshly
 #      built image has different CONTENT: compose compares the platform
@@ -862,6 +864,46 @@ service_state() { # service_state <compose service>
 }
 declare -A state_before=()
 for svc in $rebuild_services; do state_before[$svc]="$(service_state "$svc")"; done
+
+# ---- never let a service nobody runs hold up the ones that are running -------
+# Everything below is one `build` call inside the launcher's 900 s budget. On
+# 2026-12-24 a one-line edit to Dockerfile.voice-agent put the parked voice
+# agents in that call on a host with no voice image: their 3.3 GB base layer
+# came down at 0.2 MB/s, every pass was killed at 900 s, and the worker's own
+# rebuild started from nothing each time. Five passes and 50 GB of downloads
+# later nothing had deployed. A stopped service whose image is not here has
+# nothing to refresh, so it is dropped. Anything uncertain is still built.
+#
+# service_image <svc> -> its image reference, or nothing when it can't be read.
+# Only that one field leaves the pipe: the config carries secrets. Every
+# profile is on, because naming one parked service fails when it depends on a
+# service of another profile ("no such service: livekit"), and
+# `config --images <svc>` lists its dependencies' images too.
+service_image() {
+  bash "$DEPLOY_DIR/scripts/start-stack.sh" --profile '*' config --format json 2>>"$LOG_FILE" \
+    | python3 -c 'import json, sys
+c = json.load(sys.stdin); s = c["services"][sys.argv[1]]
+print(s.get("image") or c["name"] + "-" + sys.argv[1])' "$1" 2>/dev/null
+}
+kept=""; not_built=""
+for svc in $rebuild_services; do
+  if [ "${state_before[$svc]}" = "stopped" ]; then
+    img="$(service_image "$svc")"
+    # Only docker saying the image is absent counts; any other failure builds.
+    # `|| true`: inspect exits 1 for an absent image, which is the answer.
+    img_err=""
+    [ -n "$img" ] && img_err="$(docker image inspect "$img" 2>&1 >/dev/null || true)"
+    if [[ "${img_err,,}" == *"no such image"* ]]; then
+      not_built="${not_built:+$not_built }$svc"
+      continue
+    fi
+  fi
+  kept="${kept:+$kept }$svc"
+done
+if [ -n "$not_built" ]; then
+  log "Not building $not_built: stopped, and no image on this host to refresh. To use one, build it first: start-stack.sh build <service>."
+  rebuild_services="$kept"
+fi
 
 # ---- the stack's compose project, for every container looked up by label ----
 # A container found by its compose SERVICE label alone is found in every project
