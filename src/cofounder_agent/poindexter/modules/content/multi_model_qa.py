@@ -445,10 +445,13 @@ def format_qa_feedback_from_reviews(
 
 
 # Appended to the critic's content window when the article is longer than
-# ``qa_review_content_max_chars``. The qa.review prompt teaches the judge the
-# marker's meaning: the article CONTINUES past this point, so the cutoff must
-# never be judged as unfinished content. Before this existed the critic saw a
-# bare ``content[:8000]`` slice — a complete 13K-char draft presented as prose
+# ``qa_review_content_max_chars``. The marker says in full what it means: the
+# article CONTINUES past this point, so the cutoff must never be judged as
+# unfinished content. The qa.review prompt itself must NOT mention it. It did
+# until 2026-12-24, and the judge vetoed short, complete drafts for "ending
+# with" a marker that existed only in its own instructions.
+#
+# Before the marker existed the critic saw a bare ``content[:8000]`` slice — a complete 13K-char draft presented as prose
 # cut mid-word at char 8000, and the judge (correctly, per its own rubric)
 # rejected it as unfinished with the score capped at 25. That artifact, not
 # content quality, drove most "truncation" vetoes of 2026-07/08
@@ -459,6 +462,22 @@ REVIEW_EXCERPT_MARKER = (
     "window; judge only the text shown and do NOT treat this cutoff as an "
     "unfinished or truncated ending]"
 )
+
+
+def quotes_found_in(quotes: Any, content: str) -> list[str]:
+    """The entries of ``quotes`` whose words appear, in order, in ``content``.
+
+    Compares words only, so a quote that lost its ``**`` or changed a curly
+    apostrophe still counts. Anything but a list of strings gives ``[]``.
+    """
+    def words(text: str) -> str:
+        return " " + " ".join(re.findall(r"[^\W_]+", text.lower())) + " "
+
+    haystack = words(content)
+    return [
+        q.strip() for q in (quotes if isinstance(quotes, list) else [])
+        if isinstance(q, str) and words(q).strip() and words(q) in haystack
+    ]
 
 
 def build_review_excerpt(content: str, max_chars: int) -> tuple[str, bool]:
@@ -1520,6 +1539,7 @@ class MultiModelQA:
         content: str,
         topic: str,
         model: str | None = None,
+        research_sources: str | None = None,
     ) -> "ReviewerResult | None":
         """Run ONE critic review and return its verdict — the public seam
         for judge calibration (Glad-Labs/poindexter#985).
@@ -1529,11 +1549,15 @@ class MultiModelQA:
         parse, and score-over-boolean approval rule), so a calibration run
         measures what the pipeline will actually do. ``model`` overrides
         the configured ``pipeline_critic_model`` for candidate-judge
-        scoring; ``None`` uses the live resolution chain. Exported via
+        scoring; ``None`` uses the live resolution chain.
+        ``research_sources`` is the corpus the writer consulted: pass it, or
+        the calibration cannot see a judge mistake SOURCES text for the
+        article. Exported via
         ``modules.content.api`` for the substrate model-eval loop.
         """
         result = await self._review_with_ollama(
             title, content, topic, model_override=model,
+            research_sources=research_sources,
         )
         if result is None:
             return None
@@ -1599,18 +1623,14 @@ class MultiModelQA:
                         "backed by a source cut off here, so absence below this line "
                         "is not evidence of fabrication...]"
                     )
-                sources_block = (
-                    f"---SOURCES (research corpus the writer consulted)---\n"
-                    f"{trimmed}\n"
-                    f"---END SOURCES---\n\n"
-                )
+                sources_block = f"<sources>\n{trimmed}\n</sources>\n\n"
             # Review window (Glad-Labs/poindexter#985). Sized so a normal
             # draft fits WHOLE (p99 observed is ~18K chars ≈ 5K tokens,
             # comfortably inside the 16384-token qa_review context window
             # alongside prompt + sources + output). When content still
             # exceeds it, cut at a paragraph boundary and append the
-            # excerpt marker the qa.review prompt explains — never hand
-            # the judge a bare mid-word slice of a complete article.
+            # self-explaining excerpt marker — never hand the judge a
+            # bare mid-word slice of a complete article.
             max_chars = (
                 self._platform.config.get_int("qa_review_content_max_chars", 24000)
                 if self._platform else 24000
@@ -1724,11 +1744,19 @@ class MultiModelQA:
             # Trust the score over the LLM's boolean — models often say
             # approved=false even with high scores due to minor nitpicks
             approved = score >= 70 or data.get("approved", False)
+            feedback = data.get("feedback", "No feedback")
+            # Quote the leftovers for the rewriter, but only text the article
+            # really holds: until 2026-12-24 this critic vetoed good drafts by
+            # "quoting" its own prompt and the scraped sources.
+            leftovers = quotes_found_in(data.get("leftovers"), content)
+            if leftovers and not approved:
+                quoted = "; ".join(f'"{q}"' for q in leftovers)
+                feedback = f"{feedback} Leftover text to remove: {quoted}"
             review = ReviewerResult(
                 reviewer="ollama_critic",
                 approved=approved,
                 score=score,
-                feedback=data.get("feedback", "No feedback"),
+                feedback=feedback,
                 provider="ollama",
             )
             return review, cost_log

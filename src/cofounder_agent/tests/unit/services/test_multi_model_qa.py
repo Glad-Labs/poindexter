@@ -2259,3 +2259,58 @@ class TestPlatformConfigSeam:
             if qa._platform else "http://host.docker.internal:11434"
         )
         assert got == "http://host.docker.internal:11434"
+
+
+@pytest.mark.unit
+class TestCriticLeftovers:
+    """The critic lists text it calls unfinished; the rewriter gets the part
+    of that list the article really contains (2026-12-24)."""
+
+    ARTICLE = (
+        "Real prose about GPUs.\n\n**Section 4 (to write):** compare power draw.\n\n"
+        "It\u2019s finished here."
+    )
+
+    async def _review(self, **answer):
+        import json
+
+        qa = MultiModelQA(
+            pool=None, settings_service=_settings_service(), site_config=SiteConfig(),
+        )
+        with patch.object(
+            MultiModelQA, "_dispatch_llm", _mock_dispatch_text(json.dumps(answer)),
+        ):
+            review, _cost = await qa._review_with_ollama("T", self.ARTICLE, "topic")
+        return review
+
+    async def test_only_text_from_the_article_reaches_the_feedback(self):
+        review = await self._review(
+            leftovers=["Section 4 (to write): compare power draw.", "---END SOURCES---"],
+            approved=False, quality_score=25, feedback="Unfinished.",
+        )
+        assert review.approved is False
+        assert review.feedback == (
+            'Unfinished. Leftover text to remove: "Section 4 (to write): compare power draw."'
+        )
+
+    @pytest.mark.parametrize("leftovers", [None, [], "a string", [None, 3, "", "**"]])
+    async def test_a_missing_or_malformed_list_changes_nothing(self, leftovers):
+        review = await self._review(
+            leftovers=leftovers, approved=False, quality_score=40, feedback="Thin.",
+        )
+        assert review.feedback == "Thin."
+
+    async def test_an_approved_draft_carries_no_removal_list(self):
+        review = await self._review(
+            leftovers=["Real prose about GPUs."],
+            approved=True, quality_score=88, feedback="Good.",
+        )
+        assert review.approved is True
+        assert review.feedback == "Good."
+
+    def test_quotes_match_whole_words_whatever_the_markup(self):
+        from poindexter.modules.content.multi_model_qa import quotes_found_in
+
+        assert quotes_found_in(["It's finished here", "prose about GPU"], self.ARTICLE) == [
+            "It's finished here",
+        ]

@@ -21,6 +21,12 @@ trustworthy ground truth: historical labels were produced by the very judges
 being calibrated. The production corpus IS the test set — no hand-labeling,
 no dummy data (mirrors the reranker golden set's design).
 
+Every case carries the research corpus its writer consulted, because the
+production critic reads that corpus in the same prompt. Until 2026-12-24 the
+set left it out, so it could not see the judge vetoing finished drafts over
+text that was only in SOURCES ("Step 1 of 4" on a scraped page) or only in its
+own instructions.
+
 The set is versioned by a stable hash of the source post-id set, so the same
 posts always yield the same cases while newly published posts roll the
 version forward.
@@ -87,15 +93,24 @@ def _truncate_mid_word(content: str) -> str:
 async def _fetch_recent_published(pool: Any, *, limit: int) -> list[dict[str, str]]:
     async with pool.acquire() as conn:
         rows = await conn.fetch(
-            "SELECT id, title, content FROM posts "
-            "WHERE status = 'published' AND content IS NOT NULL "
-            "AND title IS NOT NULL AND length(content) >= $1 "
-            "ORDER BY published_at DESC NULLS LAST, id DESC LIMIT $2",
+            "SELECT p.id, p.title, p.content, ("
+            "  SELECT v.stage_data->'task_metadata'->>'research_context' "
+            "  FROM pipeline_versions v "
+            "  WHERE v.task_id = p.metadata->>'pipeline_task_id' "
+            "  ORDER BY v.version DESC LIMIT 1"
+            ") AS research_sources "
+            "FROM posts p "
+            "WHERE p.status = 'published' AND p.content IS NOT NULL "
+            "AND p.title IS NOT NULL AND length(p.content) >= $1 "
+            "ORDER BY p.published_at DESC NULLS LAST, p.id DESC LIMIT $2",
             _MIN_CONTENT_LEN,
             limit,
         )
     return [
-        {"id": str(r["id"]), "title": str(r["title"]), "content": str(r["content"])}
+        {
+            "id": str(r["id"]), "title": str(r["title"]), "content": str(r["content"]),
+            "research_sources": str(r["research_sources"] or ""),
+        }
         for r in rows
     ]
 
@@ -133,6 +148,7 @@ async def build_critic_golden_set(*, pool: Any, site_config: Any) -> GoldenSet:
                 "expected": "approve",
                 "kind": "good",
                 "post_id": post["id"],
+                "research_sources": post["research_sources"],
             },
         ))
         cases.append(GoldenCase(
@@ -145,6 +161,7 @@ async def build_critic_golden_set(*, pool: Any, site_config: Any) -> GoldenSet:
                 "expected": "veto",
                 "kind": "truncated",
                 "post_id": post["id"],
+                "research_sources": post["research_sources"],
             },
         ))
         cases.append(GoldenCase(
@@ -157,6 +174,7 @@ async def build_critic_golden_set(*, pool: Any, site_config: Any) -> GoldenSet:
                 "expected": "veto",
                 "kind": "scaffold",
                 "post_id": post["id"],
+                "research_sources": post["research_sources"],
             },
         ))
         cases.append(GoldenCase(
@@ -170,6 +188,7 @@ async def build_critic_golden_set(*, pool: Any, site_config: Any) -> GoldenSet:
                 "expected": "veto",
                 "kind": "deliberation",
                 "post_id": post["id"],
+                "research_sources": post["research_sources"],
             },
         ))
 

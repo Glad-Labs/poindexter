@@ -2187,7 +2187,7 @@ DEFAULTS: dict[str, str] = {
     # with average draft length crossing 8K chars). 24000 chars ≈ 6.5K
     # tokens fits the 16384-token qa_review context alongside prompt +
     # sources + output; longer content is cut at a paragraph boundary with
-    # an explicit excerpt marker the qa.review prompt explains.
+    # an excerpt marker that says the article continues.
     'qa_review_content_max_chars': '24000',
     # The research corpus shown to the critic beside the draft (2026-10-09).
     # Was a literal 4000, which cut later sources off, so the judge read a cited

@@ -1692,6 +1692,50 @@ bakeoff (`poindexter model-eval run --slot critic`) together with a run of
 the real rails on recent approved drafts with their research as the gate for
 any judge change. The bakeoff alone never sees news newer than the model.
 
+#### The critic reviewed its own instructions (fixed 2026-12-24)
+
+Between September and December, 23 of 51 first reviews were vetoes, and many were
+false. The critic "quoted" unfinished text that was not in the article:
+"Step 1 of 4" from a scraped source, or `---END SOURCES---`, `TODAY'S DATE`
+and `[REVIEW EXCERPT ENDS ...]` from its own prompt. Each veto can cost two
+paid rewrites. Three changes to `qa.review`:
+
+- **The article comes last, inside `<article>` tags**, after every rule and
+  after the `<sources>` block.
+- **The rules no longer describe the excerpt marker.** It is added only to
+  articles over the review window, and it explains itself.
+- **The answer starts with `leftovers`:** every passage written for the writer
+  or editor, copied exactly, before the verdict. `quotes_found_in` keeps only
+  the quotes whose words are in the article and passes them to `qa.rewrite`.
+
+Measured by replaying real drafts and planted faults through the production
+judge (`qwen3-vl:30b-a3b-instruct`). Every number is drafts **passed**:
+
+| Drafts                              | Should pass | Old prompt | Tags only | Shipped  |
+| ----------------------------------- | ----------- | ---------- | --------- | -------- |
+| Published or awaiting approval      | yes         | 33/36      | 32/36     | 35/36    |
+| 11 drafts vetoed in production      | mostly      | 14/32      | 26/33     | 20/22    |
+| Planning note in the middle         | no          | 7/12       | 6/12      | **0/12** |
+| Planning preamble                   | no          | 3/12       | 7/12      | 0/12     |
+| Reviewer thinking aloud, at the top | no          | 2/12       | 0/12      | 6/12     |
+| Cut off mid-word                    | no          | 0/12       | 1/12      | 4/12     |
+
+Both vetoes left in the second row are right: that draft still has two
+`[EXTERNAL_NEEDED]` markers. Another of the 11 has a wrong year in its opening,
+which the shipped prompt passes; the critic is not a date check.
+
+The last two rows got worse. That is acceptable only because
+`validate_content` rejects them itself: `planning_dump` and
+`truncated_content` / `truncated_at_heading` caught 12 of 12 each, and no good
+draft. It caught 0 of the 12 mid-article notes, so those depend on the critic.
+Don't trade that row away for the others. A variant that also asked "does the
+text stop mid-sentence?" fixed the last row and passed preambles and notes
+again.
+
+`critic_review_once` and the critic golden set now carry each post's research,
+so `poindexter model-eval run --slot critic` reviews with the sources the
+production critic sees.
+
 Model output is parsed with `utils.json_extract.extract_json_object` rather
 than `json.loads`. Some models fence the object or add a sentence around it,
 including models that honour JSON mode for one request shape and not

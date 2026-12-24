@@ -39,7 +39,11 @@ def _posts(n: int) -> list[dict]:
     # ending with finished prose so 'good' cases read complete.
     body = ("Sentence about the topic goes here with detail. " * 60).strip()
     return [
-        {"id": f"p{i}", "title": f"Post {i}", "content": body + f" Unique closer {i}."}
+        {
+            "id": f"p{i}", "title": f"Post {i}",
+            "content": body + f" Unique closer {i}.",
+            "research_sources": f"Source text {i}",
+        }
         for i in range(n)
     ]
 
@@ -97,6 +101,20 @@ class TestCriticGoldenSet:
         rows[0]["id"] = "different"
         g3 = await build_critic_golden_set(pool=_FakePool(rows), site_config=_sc(2))
         assert g3.version != g1.version
+
+    async def test_every_case_carries_its_posts_research(self):
+        """The production critic reads SOURCES beside the article; a set without
+        them cannot catch a judge that confuses the two (2026-12-24)."""
+        golden = await build_critic_golden_set(pool=_FakePool(_posts(2)), site_config=_sc(2))
+        for c in nonempty(golden.cases, "golden.cases"):
+            n = c.payload["post_id"].removeprefix("p")
+            assert c.payload["research_sources"] == f"Source text {n}"
+
+    async def test_post_without_stored_research_is_still_a_case(self):
+        rows = _posts(2)
+        rows[0]["research_sources"] = None
+        golden = await build_critic_golden_set(pool=_FakePool(rows), site_config=_sc(2))
+        assert {c.payload["research_sources"] for c in golden.cases} == {"", "Source text 1"}
 
     async def test_too_few_posts_fails_loud(self):
         with pytest.raises(RuntimeError, match="critic golden set"):

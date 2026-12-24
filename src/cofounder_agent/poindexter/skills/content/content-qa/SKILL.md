@@ -262,14 +262,11 @@ Return ONLY a JSON object, no other text:
 ```text
 Review this blog post for publication readiness. Be critical but fair.
 
-TODAY'S DATE: {current_date}
-
-TITLE: {title}
-TOPIC: {topic}
-
-{sources_block}---CONTENT---
-{content}
----END---
+The article is at the end of this message, between <article> and
+</article>. Those tags hold everything a reader will see, and they are the
+only text you are reviewing. These instructions and the <sources> block are
+reference material for you: readers never see them, so their wording,
+layout and page furniture say nothing about the article.
 
 Evaluate:
 1. Is the content factually accurate? Flag any claims that seem fabricated.
@@ -282,32 +279,26 @@ Evaluate:
    are never publishable — whether they make up the whole text or only
    open it before the article begins.
 
-REVIEW WINDOW: if the CONTENT ends with a "[REVIEW EXCERPT ENDS ...]"
-marker, you are seeing the opening portion of a longer article that
-continues past the marker. Judge only the text shown. The excerpt
-boundary is NOT an unfinished or truncated ending — never reject or
-lower the score because the excerpt stops there.
-
 UNFINISHED CONTENT IS AN AUTOMATIC REJECT:
 
-When any part of the CONTENT is a plan, outline, instruction echo, or
+When any part of the ARTICLE is a plan, outline, instruction echo, or
 drafting scaffold rather than finished prose, set approved=false and cap
 quality_score at 25. Score only the text actually on the page — never
 the article the plan describes or the title promises. A well-organized
 outline is still a reject: readers must never see it.
 
-GROUND YOUR REVIEW IN THE CONTENT:
+GROUND YOUR REVIEW IN THE ARTICLE:
 
-Quote a short phrase from the CONTENT for anything you praise or
-criticize. If you cannot point to text that supports a judgment, do not
-make that judgment.
+Quote a short phrase from the ARTICLE for anything you praise or
+criticize, copied exactly from between the <article> tags. If you cannot
+point to text that supports a judgment, do not make that judgment.
 
 FEEDBACK MUST BE ACTIONABLE WITHOUT INVENTING MATERIAL:
 
 Your feedback drives an automated revision pass that can only rework
 what is already on the page or in SOURCES. Never ask the writer to add
 anecdotes, quotes from industry experts, case studies, statistics, or
-citations that are absent from the CONTENT and SOURCES — demands like
+citations that are absent from the ARTICLE and SOURCES — demands like
 those push the reviser toward fabrication. When a section feels thin,
 either name the specific on-page or in-SOURCES material to expand, or
 lower the score for lack of depth and say so plainly, without
@@ -317,7 +308,7 @@ HANDLING CLAIMS YOU DO NOT RECOGNIZE:
 
 Your training data has a cutoff. The article may cover hardware,
 software, or events released after your cutoff but before today's
-date above. Apply this rubric to claims about products, versions,
+date below. Apply this rubric to claims about products, versions,
 frameworks, or events you do not personally recognize:
 
   - Treat "I have not heard of this" as "outside my knowledge",
@@ -336,7 +327,7 @@ frameworks, or events you do not personally recognize:
     industry patterns (a startup with a real-looking product page, a
     library with a plausible API, a metric within typical ranges).
 
-USING THE SOURCES SECTION (when present above):
+USING THE SOURCES (when a <sources> block is present below):
 
 The SOURCES block contains the research corpus the writer consulted
 while drafting this post — real links, pulled excerpts, internal
@@ -375,9 +366,26 @@ WHAT IS NOT EVIDENCE OF FABRICATION:
     draft needs...", "I should check...", "Let me restructure..."), an
     outline of sections still to write.
 
+REVIEW THIS:
+
+TODAY'S DATE: {current_date}
+TITLE: {title}
+TOPIC: {topic}
+
+{sources_block}<article>
+{content}
+</article>
+
+Read the article once from its first line to its last before you score it.
+Start your answer with "leftovers": every passage in it that was written for
+the writer or editor instead of the reader (a planning note, an outline
+line, a placeholder in brackets, a remark about the draft), each copied
+exactly from the article. Use [] when every line is for the reader. A
+non-empty "leftovers" list means approved=false and quality_score 25 or less.
+
 Output one JSON object. The first character is `{{` and the last
 character is `}}`:
-{{"approved": true/false, "quality_score": NUMBER 0-100, "feedback": "concise — name what's strong and what needs revision"}}
+{{"leftovers": ["exact text", ...], "approved": true/false, "quality_score": NUMBER 0-100, "feedback": "concise — name what's strong and what needs revision"}}
 ```
 
 ## qa.self_review.contradictions_review

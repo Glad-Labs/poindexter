@@ -33,7 +33,7 @@ logger = get_logger(__name__)
 
 _SLOT = "pipeline_critic_model"
 
-# (title, content, topic, model) -> ReviewerResult-like (has .approved/.score) | None
+# (title, content, topic, model, research_sources) -> ReviewerResult-like (has .approved/.score) | None
 ReviewFn = Callable[..., Awaitable[Any]]
 
 
@@ -72,9 +72,13 @@ class CriticScorer:
             platform=self._platform,
         )
 
-        async def _review(*, title: str, content: str, topic: str, model: str) -> Any:
+        async def _review(
+            *, title: str, content: str, topic: str, model: str,
+            research_sources: str | None = None,
+        ) -> Any:
             return await qa.critic_review_once(
                 title=title, content=content, topic=topic, model=model,
+                research_sources=research_sources,
             )
 
         return _review
@@ -101,6 +105,7 @@ class CriticScorer:
                     content=str(p.get("content", "")),
                     topic=str(p.get("topic", "")),
                     model=model,
+                    research_sources=p.get("research_sources") or None,
                 )
             except Exception as exc:  # noqa: BLE001 — one bad case must not abort the run
                 logger.warning(
