@@ -24,7 +24,11 @@ from fastapi.testclient import TestClient
 import poindexter.routes.social_routes as social_routes_module
 from middleware.api_token_auth import verify_api_token
 from poindexter.routes.social_routes import router as social_router
-from poindexter.services.social_drafts import SocialDraftPage, SocialDraftRow
+from poindexter.services.social_drafts import (
+    SocialDraftPage,
+    SocialDraftRow,
+    SocialDraftStateError,
+)
 from poindexter.utils.route_utils import get_database_dependency, get_site_config_dependency
 from tests.unit.routes.conftest import make_mock_db
 
@@ -121,7 +125,7 @@ class TestApproveDraftWrongState409:
         assert resp.json()["postiz_post_id"] == "pz-1"
 
     def test_reject_draft_unaffected_returns_200(self, monkeypatch):
-        """reject_draft() has no failure path — must keep returning 200."""
+        """A rejection that went through keeps returning 200."""
         mock_svc = MagicMock()
         mock_svc.reject_draft = AsyncMock(return_value=None)
         monkeypatch.setattr(social_routes_module, "_svc", mock_svc)
@@ -131,6 +135,30 @@ class TestApproveDraftWrongState409:
 
         assert resp.status_code == 200
         assert resp.json() == {"ok": True}
+
+
+@pytest.mark.unit
+class TestRefusedChanges:
+    """The console and the MCP tools only look at the status code, so a refusal
+    answered with 200 reads as done."""
+
+    @pytest.mark.parametrize(
+        ("service_method", "send"),
+        [
+            ("reject_draft", lambda c: c.post("/api/social/drafts/d-1/reject")),
+            ("edit_draft", lambda c: c.patch("/api/social/drafts/d-1", json={"content": "x"})),
+        ],
+    )
+    def test_a_refusal_is_a_409_with_the_reason(self, monkeypatch, service_method, send):
+        mock_svc = MagicMock()
+        refusal = SocialDraftStateError("draft d-1 is posted and cannot be changed")
+        setattr(mock_svc, service_method, AsyncMock(side_effect=refusal))
+        monkeypatch.setattr(social_routes_module, "_svc", mock_svc)
+
+        resp = send(TestClient(_build_social_app()))
+
+        assert resp.status_code == 409
+        assert "is posted" in resp.json()["detail"]
 
 
 @pytest.mark.unit

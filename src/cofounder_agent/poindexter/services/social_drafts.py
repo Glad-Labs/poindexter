@@ -196,6 +196,10 @@ _VARIATION_SELECTORS = (0xFE0E, 0xFE0F)
 _KEYCAP = 0x20E3
 
 
+class SocialDraftStateError(ValueError):
+    """The draft does not exist, or its status rules the change out."""
+
+
 class SocialDraftTooLongError(ValueError):
     """Edited copy that Postiz would refuse as too long for its platform."""
 
@@ -1040,18 +1044,40 @@ class SocialDraftsService:
         }
 
     async def reject_draft(self, draft_id: str, pool: Any) -> None:
-        """Reject a draft (terminal). Also clears any queued slot.
+        """Reject a live draft (terminal). Also clears any queued slot.
 
         Rejecting a *scheduled* draft has to drop ``scheduled_at`` as well —
         a rejected row that keeps a fire time reads as still-queued to the
         console and to anything summarising the upcoming queue.
+
+        A ``posted`` draft is refused: it holds its (task, platform, subreddit)
+        key, and rejecting it would release that key, so a finalize re-run
+        would write the promo again and post it twice. Rejecting a rejected
+        draft changes nothing. Raises ``SocialDraftStateError``.
         """
         async with pool.acquire() as conn:
-            await conn.execute(
+            tag = await conn.execute(
                 "UPDATE social_post_drafts "
-                "SET status = 'rejected', scheduled_at = NULL WHERE id = $1",
-                draft_id,
+                "SET status = 'rejected', scheduled_at = NULL "
+                "WHERE id = $1 AND status = ANY($2::text[])",
+                draft_id, list(_LIVE_STATUSES),
             )
+            if tag == "UPDATE 0":
+                status = await self._draft_status(conn, draft_id)
+                if status != "rejected":
+                    raise SocialDraftStateError(
+                        f"draft {draft_id} is {status} and cannot be rejected"
+                    )
+
+    @staticmethod
+    async def _draft_status(conn: Any, draft_id: str) -> str:
+        """The draft's status; raises ``SocialDraftStateError`` when there is none."""
+        status = await conn.fetchval(
+            "SELECT status FROM social_post_drafts WHERE id = $1", draft_id
+        )
+        if status is None:
+            raise SocialDraftStateError(f"draft {draft_id} not found")
+        return status
 
     async def edit_draft(
         self,
@@ -1068,6 +1094,9 @@ class SocialDraftsService:
         it (``postiz_counted_length``), not by ``len()`` — so an over-limit
         hand edit fails here with the count and the limit, instead of at
         approve time as a bare Postiz 400. Raises ``SocialDraftTooLongError``.
+
+        Only a live draft can be edited: the copy on a posted one is the record
+        of what went out. Raises ``SocialDraftStateError``.
         """
         async with pool.acquire() as conn:
             platform = await conn.fetchval(
@@ -1080,9 +1109,12 @@ class SocialDraftsService:
         if platform_config is not None:
             updates.append(f"platform_config = ${len(args) + 1}")
             args.append(json.dumps(platform_config))
-        sql = f"UPDATE social_post_drafts SET {', '.join(updates)} WHERE id = $1"  # nosec B608 - updates entries are hardcoded column literals with computed placeholder indices; values are bind params
+        args.append(list(_LIVE_STATUSES))
+        sql = f"UPDATE social_post_drafts SET {', '.join(updates)} WHERE id = $1 AND status = ANY(${len(args)}::text[])"  # nosec B608 - updates entries are hardcoded column literals with computed placeholder indices; values are bind params
         async with pool.acquire() as conn:
-            await conn.execute(sql, *args)
+            if await conn.execute(sql, *args) == "UPDATE 0":
+                status = await self._draft_status(conn, draft_id)
+                raise SocialDraftStateError(f"draft {draft_id} is {status} and cannot be edited")
 
     async def list_drafts(
         self,

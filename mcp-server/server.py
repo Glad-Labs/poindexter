@@ -357,10 +357,11 @@ def _api_error(result: dict) -> str:
     to "HTTP 503" and throws the diagnosis away: "inline image #3 not found in
     draft body" (400), the near-duplicate remediation (409), and the render
     failure reason (503 — CUDA OOM, degraded server, GPU busy with a holder
-    ETA; poindexter#1005) all live in ``detail``.
+    ETA; poindexter#1005) all live in ``detail``. The worker's own exception
+    handler renames it to ``message``, so both are read.
     """
     error = result.get("error", "request failed")
-    detail = result.get("detail")
+    detail = result.get("detail") or result.get("message")
     return f"{error} — {detail}" if detail else str(error)
 
 
@@ -447,7 +448,9 @@ async def approve_post(task_id: str) -> str:
     """
     full_id = await _resolve_task_id(task_id)
     result = await _api("POST", f"/api/tasks/{full_id}/approve", {"approved": True})
-    return f"Status: {result.get('status', result.get('error', '?'))}"
+    if result.get("error"):
+        return f"Failed: {_api_error(result)}"
+    return f"Status: {result.get('status', '?')}"
 
 
 @mcp.tool()
@@ -465,7 +468,9 @@ async def approve_and_publish_post(task_id: str) -> str:
         f"/api/tasks/{full_id}/approve",
         {"approved": True, "auto_publish": True},
     )
-    return f"Status: {result.get('status', result.get('error', '?'))}"
+    if result.get("error"):
+        return f"Failed: {_api_error(result)}"
+    return f"Status: {result.get('status', '?')}"
 
 
 @mcp.tool()
@@ -534,8 +539,9 @@ async def reject_post(task_id: str, reason: str = "Rejected by reviewer") -> str
         "feedback": reason,
         "allow_revisions": False,
     })
-    status = result.get("status", result.get("error", "?"))
-    return f"Rejected: {status} — {reason}"
+    if result.get("error"):
+        return f"Not rejected: {_api_error(result)}"
+    return f"Rejected: {result.get('status', '?')} — {reason}"
 
 
 @mcp.tool()
@@ -553,8 +559,9 @@ async def unapprove_post(
         "to": to,
         "feedback": feedback or None,
     })
-    status = result.get("status", result.get("error", "?"))
-    return f"Reverted: {status}"
+    if result.get("error"):
+        return f"Not reverted: {_api_error(result)}"
+    return f"Reverted: {result.get('status', '?')}"
 
 
 @mcp.tool()
@@ -562,7 +569,9 @@ async def publish_post(task_id: str) -> str:
     """Publish an approved content task to the configured site."""
     full_id = await _resolve_task_id(task_id)
     result = await _api("POST", f"/api/tasks/{full_id}/publish")
-    return f"Status: {result.get('status', result.get('error', '?'))}"
+    if result.get("error"):
+        return f"Failed: {_api_error(result)}"
+    return f"Status: {result.get('status', '?')}"
 
 
 @mcp.tool()

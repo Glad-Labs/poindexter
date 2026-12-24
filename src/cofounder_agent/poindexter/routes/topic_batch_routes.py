@@ -177,5 +177,8 @@ async def reject_batch(
 
     bid = _parse_batch_id(batch_id)
     svc = TopicBatchService(pool=db_service.pool, site_config=site_config)
-    await svc.reject_batch(batch_id=bid, reason=body.reason)
+    try:
+        await svc.reject_batch(batch_id=bid, reason=body.reason)
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     return {"ok": True, "batch_id": batch_id}

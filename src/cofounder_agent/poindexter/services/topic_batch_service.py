@@ -1647,22 +1647,41 @@ class TopicBatchService:
         returns the SQL command tag (e.g. ``"UPDATE 1"`` /
         ``"UPDATE 0"``) — we sniff the trailing digit to decide whether
         to fall through.
+
+        Raises ``ValueError``, ranking nothing, when the batch is not open or
+        an id is not one of its candidates.
         """
         async with self._pool.acquire() as conn:
             async with conn.transaction():
+                await self._require_open(conn, batch_id)
                 for rank, cand_id in enumerate(ordered_candidate_ids, start=1):
                     updated = await conn.execute(
                         "UPDATE topic_candidates SET operator_rank = $1 "
                         "WHERE id = $2 AND batch_id = $3",
                         rank, cand_id, batch_id,
                     )
-                    if updated.endswith("0"):
-                        await conn.execute(
+                    if updated == "UPDATE 0":
+                        updated = await conn.execute(
                             "UPDATE internal_topic_candidates "
                             "SET operator_rank = $1 "
                             "WHERE id = $2 AND batch_id = $3",
                             rank, cand_id, batch_id,
                         )
+                    if updated == "UPDATE 0":
+                        raise ValueError(
+                            f"candidate {cand_id} is not in batch {batch_id}; nothing was ranked"
+                        )
+
+    @staticmethod
+    async def _require_open(conn: Any, batch_id: UUID) -> None:
+        """Lock the batch row for this transaction; ``ValueError`` unless it is open."""
+        status = await conn.fetchval(
+            "SELECT status FROM topic_batches WHERE id = $1 FOR UPDATE", batch_id,
+        )
+        if status is None:
+            raise ValueError(f"unknown batch_id: {batch_id}")
+        if status != "open":
+            raise ValueError(f"batch {batch_id} is already {status}")
 
     async def edit_winner(
         self,
@@ -1708,10 +1727,13 @@ class TopicBatchService:
         """Resolve the batch: hand the rank-1 candidate to the content
         pipeline, then mark the batch ``resolved`` + record provenance.
 
-        Raises ``ValueError`` if no operator_rank=1 candidate exists, or if
-        the batch references a niche that no longer exists.
+        Raises ``ValueError`` if no operator_rank=1 candidate exists, if the
+        batch references a niche that no longer exists, or if the batch is not
+        open: resolving one twice queued its article twice.
         """
         view = await self.show_batch(batch_id=batch_id)
+        if view.status != "open":
+            raise ValueError(f"batch {batch_id} is already {view.status}")
         winner = next(
             (c for c in view.candidates if c.operator_rank == 1), None,
         )
@@ -1755,9 +1777,13 @@ class TopicBatchService:
     ) -> None:
         """Reject the batch — flips status to ``expired`` and records
         ``resolved_at`` so the partial unique index frees up the
-        one-open-batch-per-niche slot for the next sweep."""
+        one-open-batch-per-niche slot for the next sweep.
+
+        Raises ``ValueError`` when the batch is not open. A resolved one has a
+        task: expiring it would hand its pool rows out a second time."""
         async with self._pool.acquire() as conn:
             async with conn.transaction():
+                await self._require_open(conn, batch_id)
                 await conn.execute(
                     "UPDATE topic_batches "
                     "SET status = 'expired', resolved_at = NOW() WHERE id = $1",

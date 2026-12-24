@@ -687,6 +687,59 @@ async def test_resolve_batch_raises_when_niche_missing(db_pool, monkeypatch):
     assert status == "open"
 
 
+async def test_a_decided_batch_cannot_be_decided_again(db_pool, monkeypatch):
+    """Resolving twice queued the article twice; rejecting a resolved batch
+    handed its pool rows out again while its task was already running."""
+    _niche, batch_id, ext_ids, _ = await _seed_batch_with_mixed_candidates(
+        db_pool, slug="decided-batch-niche", n_external=2, n_internal=0,
+    )
+    handoffs: list[str] = []
+
+    async def fake_handoff(self, candidate, niche, handoff_batch_id):
+        handoffs.append(candidate.id)
+
+    monkeypatch.setattr(TopicBatchService, "_handoff_to_pipeline", fake_handoff)
+    svc = TopicBatchService(db_pool, site_config=SiteConfig())
+    await svc.rank_batch(batch_id=batch_id, ordered_candidate_ids=ext_ids)
+    await svc.resolve_batch(batch_id=batch_id)
+
+    with pytest.raises(ValueError, match="already resolved"):
+        await svc.resolve_batch(batch_id=batch_id)
+    with pytest.raises(ValueError, match="already resolved"):
+        await svc.reject_batch(batch_id=batch_id, reason="changed my mind")
+    with pytest.raises(ValueError, match="already resolved"):
+        await svc.rank_batch(batch_id=batch_id, ordered_candidate_ids=ext_ids)
+
+    assert handoffs == [ext_ids[0]]
+    assert (await svc.show_batch(batch_id=batch_id)).status == "resolved"
+
+
+async def test_ranking_an_id_from_elsewhere_ranks_nothing(db_pool):
+    """It used to answer "Ranked 2 candidates" having ranked one."""
+    _niche, batch_id, ext_ids, _ = await _seed_batch_with_mixed_candidates(
+        db_pool, slug="rank-stranger-niche", n_external=1, n_internal=0,
+    )
+    svc = TopicBatchService(db_pool, site_config=SiteConfig())
+    stranger = "00000000-0000-4000-8000-00000000dead"
+
+    with pytest.raises(ValueError, match="is not in batch"):
+        await svc.rank_batch(batch_id=batch_id, ordered_candidate_ids=[ext_ids[0], stranger])
+
+    view = await svc.show_batch(batch_id=batch_id)
+    assert [c.operator_rank for c in view.candidates] == [None]
+
+
+async def test_an_unknown_batch_is_an_error(db_pool):
+    from uuid import UUID
+
+    svc = TopicBatchService(db_pool, site_config=SiteConfig())
+    missing = UUID("00000000-0000-4000-8000-00000000dead")
+    with pytest.raises(ValueError, match="unknown batch_id"):
+        await svc.reject_batch(batch_id=missing)
+    with pytest.raises(ValueError, match="unknown batch_id"):
+        await svc.rank_batch(batch_id=missing, ordered_candidate_ids=[])
+
+
 async def test_reject_batch_marks_expired_and_can_re_discover(db_pool):
     """reject_batch flips the batch to expired + frees up the
     one-open-batch-per-niche slot for a future sweep."""
