@@ -123,7 +123,10 @@ export default async function NotFound() {
       >
         <p className="gl-mono gl-mono--upper text-[color:var(--gl-text-muted)] text-xs text-center">
           If you believe this is an error,{' '}
-          <a href={`mailto:${SUPPORT_EMAIL}`} className="gl-mono--accent">
+          <a
+            href={`mailto:${SUPPORT_EMAIL}`}
+            className="gl-mono--accent underline"
+          >
             contact us
           </a>
           .

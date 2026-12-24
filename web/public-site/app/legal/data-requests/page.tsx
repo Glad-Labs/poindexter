@@ -306,7 +306,7 @@ export default function DataRequests() {
           </div>
 
           <p
-            className="gl-mono gl-mono--upper opacity-50 text-center"
+            className="gl-mono gl-mono--upper text-center"
             style={{ fontSize: '0.6875rem' }}
           >
             Handled per GDPR · Reply within 30 days
@@ -354,7 +354,7 @@ export default function DataRequests() {
             📧 <strong>Email:</strong>{' '}
             <a
               href={`mailto:${PRIVACY_EMAIL}`}
-              className="text-[color:var(--gl-cyan)] hover:underline"
+              className="text-[color:var(--gl-cyan)] underline"
             >
               {PRIVACY_EMAIL}
             </a>
@@ -363,7 +363,7 @@ export default function DataRequests() {
             📋 <strong>Privacy Policy questions:</strong>{' '}
             <a
               href="/legal/privacy"
-              className="text-[color:var(--gl-cyan)] hover:underline"
+              className="text-[color:var(--gl-cyan)] underline"
             >
               Read the Privacy Policy
             </a>
@@ -372,7 +372,7 @@ export default function DataRequests() {
             🍪 <strong>Cookie questions:</strong>{' '}
             <a
               href="/legal/cookie-policy"
-              className="text-[color:var(--gl-cyan)] hover:underline"
+              className="text-[color:var(--gl-cyan)] underline"
             >
               Read the Cookie Policy
             </a>

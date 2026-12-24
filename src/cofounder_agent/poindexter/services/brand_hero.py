@@ -43,7 +43,7 @@ BRAND: dict[str, str] = {
     "surface_2": "#182030",
     "text": "#d8e0e8",
     "text_muted": "#7a8a92",
-    "text_dim": "#4e5a62",
+    "text_dim": "#75838c",
     "cyan": "#00e5ff",
     "cyan_dim": "#00b3cc",
     "amber": "#ffb74d",

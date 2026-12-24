@@ -14,7 +14,7 @@
   /* ─── Text ─────────────────────────────────────── */
   --gl-text: #d8e0e8; /* primary cool off-white */
   --gl-text-muted: #7a8a92; /* secondary / metadata / disabled */
-  --gl-text-dim: #4e5a62; /* tertiary — timestamps, captions */
+  --gl-text-dim: #75838c; /* tertiary — timestamps, captions; 4.7:1 on --gl-surface */
 
   /* ─── Accents ─────────────────────────────────────── */
   --gl-cyan: #00e5ff; /* primary interactive — CTAs, active, links */

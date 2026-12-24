@@ -137,7 +137,7 @@ export default function GuidePage() {
 
           <p
             className="gl-body"
-            style={{ marginTop: '1.5rem', opacity: 0.75, maxWidth: '640px' }}
+            style={{ marginTop: '1.5rem', maxWidth: '640px' }}
           >
             Free with the engine, and not what Pro sells: the full pipeline,
             every QA rail, every prompt pack, and every Grafana dashboard. Pro

@@ -456,10 +456,7 @@ export default async function PostPage({
             <div className="gl-log gl-mono--upper mt-10">
               Generated with AI assistance · Reviewed by a human editor ·
               Published by{' '}
-              <a
-                href="https://www.gladlabs.io/about"
-                className="hl hover:underline"
-              >
+              <a href="https://www.gladlabs.io/about" className="hl underline">
                 Glad Labs
               </a>
             </div>

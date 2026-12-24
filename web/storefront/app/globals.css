@@ -336,6 +336,10 @@ svg {
   .sf-rail::before {
     display: none;
   }
+  /* Price above the buy button: side by side, the button ran off a phone. */
+  .sf-pricing {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }
 
 /* ─── Page-reveal animation ─────────────────────────── */
