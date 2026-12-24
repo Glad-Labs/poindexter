@@ -747,13 +747,8 @@ const MEDIUM_TAG = { video: 'cyan', podcast: 'amber', short: 'mint' };
 function MediaPanel({ media, onOpenItem, onApprove, onReject, fresh }) {
   const m = media || {};
   const queue = m.queue || [];
-  // Render-rate KPIs have no read on the media-approval route → '—' in live
-  // (feedback_no_dummy_data); gate2Pending + the queue are the real signals.
-  const dash = (v, suffix = '') => (v == null ? '—' : v + suffix);
-  const meta =
-    m.renderSuccess24h != null
-      ? `RENDER ${m.renderSuccess24h}% · ${m.dispatched} DISPATCHED`
-      : `${m.gate2Pending ?? 0} GATE-2 PENDING`;
+  const dash = (v) => (v == null ? '—' : v);
+  const meta = `${m.gate2Pending ?? 0} GATE-2 PENDING`;
   return (
     <Panel
       icon="play"
@@ -765,20 +760,19 @@ function MediaPanel({ media, onOpenItem, onApprove, onReject, fresh }) {
       <div
         style={{
           display: 'grid',
-          gridTemplateColumns: 'repeat(3,1fr)',
+          gridTemplateColumns: 'repeat(2,1fr)',
           gap: 1,
           background: 'var(--gl-hairline)',
           borderBottom: '1px solid var(--gl-hairline)',
         }}
       >
         {[
-          ['Render OK 24h', dash(m.renderSuccess24h, '%'), ''],
           [
             'Gate-2 pending',
             dash(m.gate2Pending),
             m.gate2Pending > 0 ? 'is-amber' : '',
           ],
-          ['Videos total', dash(m.videosPersisted), ''],
+          ['Oldest waiting', dash(m.oldestAge), ''],
         ].map(([l, v, c]) => (
           <div
             key={l}
@@ -1548,7 +1542,12 @@ function NewsletterPanel({ newsletter, fresh }) {
             : 'Connect live to see campaigns'}
         </div>
       ) : (
-        <div style={{ overflowX: 'auto' }}>
+        <div
+          style={{ overflowX: 'auto' }}
+          tabIndex={0}
+          role="region"
+          aria-label="Newsletter campaigns"
+        >
           <table
             style={{ width: '100%', fontSize: 11, borderCollapse: 'collapse' }}
           >

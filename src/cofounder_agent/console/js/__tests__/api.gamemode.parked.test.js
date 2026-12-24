@@ -27,8 +27,10 @@ const PARKED = [
   'poindexter-wan-server',
 ];
 
-// cAdvisor reports only `present`; everything else looks absent.
-function responder(gameMode, present = []) {
+// cAdvisor reports only `present`; everything else looks absent. The worker is
+// there by default: with no series at all the console reads "no reading", not
+// "down" (api.servicehealth.union.test.js).
+function responder(gameMode, present = ['poindexter-worker']) {
   return ({ url }) => {
     if (url.includes('/api/game-mode/status')) {
       if (gameMode === 'fail') return { status: 500 };

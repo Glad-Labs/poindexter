@@ -28,8 +28,22 @@ function responder(hostServices, opts = {}) {
       return { payload: { services: hostServices, staleness_seconds: 900 } };
     }
     if (url.includes('/api/health')) return { payload: { ok: true } };
-    // No cAdvisor data — container rows aren't what these tests are about.
-    return { payload: { data: { result: [] } } };
+    // No cAdvisor data unless a test asks for some — container rows aren't
+    // what most of these are about.
+    const q = new URL(url, 'http://local').searchParams.get('query') || '';
+    const present = q.startsWith('time() - container_last_seen')
+      ? opts.present || []
+      : [];
+    return {
+      payload: {
+        data: {
+          result: present.map((name) => ({
+            metric: { name },
+            value: [0, '5'],
+          })),
+        },
+      },
+    };
   };
 }
 
@@ -128,13 +142,16 @@ test('host rows are still never given a cAdvisor-derived status', async () => {
 
 test('container rows are untouched by the host-health overlay', async () => {
   const { api } = loadApiWithRecorder(
-    responder({ ollama: { status: 'ok', detail: 'x', age_seconds: 1 } }),
+    responder(
+      { ollama: { status: 'ok', detail: 'x', age_seconds: 1 } },
+      { present: ['poindexter-loki'] }
+    ),
     {},
     OPTS
   );
   const rows = await api.serviceHealth();
   const worker = rows.find((r) => r.container === 'poindexter-worker');
-  // No cAdvisor series in this responder, so the container path still says down.
+  // cAdvisor reports others but not this one, so the container path says down.
   assert.equal(worker.status, 'err');
   assert.equal(worker.metric, 'down');
 });

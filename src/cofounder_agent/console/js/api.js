@@ -1310,9 +1310,8 @@
     // ── media Gate-2 (podcast / video approval, #1343) ──────
     // GET /api/media-approval/pending → {items:[{post_id, medium, title, slug,
     // quality_score, created_at}], total, limit, offset} (canonical envelope,
-    // poindexter#745). gate2Pending (= total) + the queue are real; render-rate
-    // KPIs (renderSuccess24h / dispatched / videosPersisted) have no read here →
-    // null, and the panel shows '—' (feedback_no_dummy_data).
+    // poindexter#745). gate2Pending = total; oldestAge = how long the item that
+    // has waited longest has waited.
     // Live-activity pulse for the NOW RUNNING band: running work + recent trail
     // + per-kind summary. Live → GET /api/activity; mock → PX.activity.
     activity() {
@@ -1333,9 +1332,9 @@
           const rows = (r && r.items) || [];
           return {
             gate2Pending: r && r.total != null ? r.total : rows.length,
-            renderSuccess24h: null,
-            dispatched: null,
-            videosPersisted: null,
+            oldestAge: rows.length
+              ? relAge(rows.map((m) => m.created_at).sort()[0])
+              : null,
             // subject_id is the id every media-approval route takes: the
             // post, or the task of a standalone video with no post
             // (poindexter#1140). It rides as post_id because the drawer and
@@ -1780,6 +1779,10 @@
           const known = new Set(
             rosterConfig.map((s) => s.container).filter(Boolean)
           );
+          // One container missing from the readings is down. ALL of them
+          // missing means the instrument is: Prometheus or cAdvisor did not
+          // answer, and "47 SERVICE DOWN" would be a verdict nobody measured.
+          const noReadings = Object.keys(age).length === 0;
           // Host services the roster doesn't declare (a second, vision-pinned
           // Ollama on an install that configured one). Same union idea as the
           // containers below: the endpoint only reports host services that
@@ -1874,6 +1877,9 @@
                 if (parkedContainers.has(s.container)) {
                   status = 'off';
                   metric = 'parked · game mode';
+                } else if (noReadings) {
+                  status = 'warn';
+                  metric = 'no reading';
                 } else {
                   status = 'err';
                   metric = 'down';
@@ -1900,6 +1906,7 @@
                 ...s,
                 status,
                 metric,
+                unmeasured: noReadings,
                 img: (a && a.labels.image) || s.img,
                 uptime: fmtUptime(up[s.container]?.value),
                 // null, not 0: no series means not measured (a stopped
@@ -1907,13 +1914,15 @@
                 cpu: cpuV != null ? Math.round(cpuV) : null,
                 mem: memV != null ? Math.round(memV / 1e6) : null,
                 probe:
-                  status === 'ok'
-                    ? 'cAdvisor ✓'
-                    : status === 'warn'
-                      ? 'cAdvisor ⚠'
-                      : status === 'off'
-                        ? 'parked ⏸'
-                        : 'absent ✕',
+                  status === 'off'
+                    ? 'parked ⏸'
+                    : noReadings
+                      ? 'cAdvisor: no data'
+                      : status === 'ok'
+                        ? 'cAdvisor ✓'
+                        : status === 'warn'
+                          ? 'cAdvisor ⚠'
+                          : 'absent ✕',
               };
             }
           );

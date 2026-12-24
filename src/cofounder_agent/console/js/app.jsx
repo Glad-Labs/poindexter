@@ -464,8 +464,7 @@ function App() {
   // approvals via approvalToInbox into `inbox` AND sets `approved` from a second
   // list call. One usePolledResource can't own two states, so it stays hand-rolled.
   // In live mode the inbox shows ONLY real /api/tasks/pending-approval rows.
-  // Other inbox kinds (fail/alert/drift/media) stay empty here until their own
-  // phases wire them — we never carry mock rows into a live view.
+  // It replaces only its own rows: social, gates and media have loaders below.
   useE(() => {
     if (!PX.api.isLive()) return;
     let alive = true;
@@ -477,7 +476,12 @@ function App() {
         ]);
         if (!alive) return;
         // pending-approval now returns the canonical {items,…} envelope (poindexter#745).
-        setInbox(((pending && pending.items) || []).map(approvalToInbox));
+        const approvals = ((pending && pending.items) || []).map(
+          approvalToInbox
+        );
+        setInbox((prev) =>
+          window.PXInbox.replaceKind(prev, 'approve', approvals)
+        );
         // GET /api/tasks now returns the canonical {items,…} envelope (poindexter#745).
         setApproved((Array.isArray(appr) ? appr : appr && appr.items) || []);
         loadOk('approvals');
@@ -627,10 +631,13 @@ function App() {
         const pendingDrafts = (res.drafts || []).filter(
           (d) => d.status === 'pending' && d.post_status === 'published'
         );
-        setInbox((prev) => {
-          const nonSocial = prev.filter((i) => i.kind !== 'social');
-          return [...nonSocial, ...pendingDrafts.map(draftToInbox)];
-        });
+        setInbox((prev) =>
+          window.PXInbox.replaceKind(
+            prev,
+            'social',
+            pendingDrafts.map(draftToInbox)
+          )
+        );
         loadOk('social');
       } catch (e) {
         loadErr('social', e);
@@ -662,10 +669,9 @@ function App() {
         const res = await PX.api.gatesPending();
         if (!alive || !res) return;
         const items = (res && res.items) || [];
-        setInbox((prev) => {
-          const nonGate = prev.filter((i) => i.kind !== 'gate');
-          return [...nonGate, ...items.map(gateToInbox)];
-        });
+        setInbox((prev) =>
+          window.PXInbox.replaceKind(prev, 'gate', items.map(gateToInbox))
+        );
         loadOk('gates');
       } catch (e) {
         loadErr('gates', e);
@@ -692,11 +698,10 @@ function App() {
   // own — those handlers don't need to also touch `inbox` directly.
   useE(() => {
     if (!PX.api.isLive()) return;
-    setInbox((prev) => {
-      const nonMedia = prev.filter((i) => i.kind !== 'media');
-      const queue = (media && media.queue) || [];
-      return [...nonMedia, ...queue.map(mediaToInbox)];
-    });
+    const queue = (media && media.queue) || [];
+    setInbox((prev) =>
+      window.PXInbox.replaceKind(prev, 'media', queue.map(mediaToInbox))
+    );
   }, [media]);
 
   // ── Live: KPI strip reads (GET /api/posts + /api/analytics/views +
@@ -1853,6 +1858,8 @@ function App() {
         'err',
         `${services.filter((s) => s.status === 'err').length} SERVICE DOWN`,
       ];
+    // Prometheus did not answer: neither "down" nor "nominal" was measured.
+    if (services.some((s) => s.unmeasured)) return ['warn', 'NO SERVICE DATA'];
     const open = inbox.length;
     if (open > 0) return ['warn', `${open} NEED ATTENTION`];
     return ['ok', 'ALL SYSTEMS NOMINAL'];

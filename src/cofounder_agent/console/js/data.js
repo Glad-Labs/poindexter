@@ -1417,10 +1417,8 @@
 
   // ── Media pipeline — Stage 2 (video + podcast) ──────────────
   const media = {
-    renderSuccess24h: 92,
     gate2Pending: 3,
-    dispatched: 41,
-    videosPersisted: 128,
+    oldestAge: '9h',
     queue: [
       {
         id: 'vid-318',

@@ -112,7 +112,8 @@ test('with nothing discovered the result is exactly the roster', async () => {
 
 test('a Prometheus outage degrades to the roster, it does not empty the page', async () => {
   // Every promVector call is caught → {} upstream, so discovery finds nothing.
-  // The roster must still render (as down), never vanish.
+  // The roster must still render, never vanish, and must not claim a verdict:
+  // no container was measured, so none is "down" and none is "up".
   const { api } = loadApiWithRecorder(() => ({ status: 500 }), {}, OPTS);
   const rows = await api.serviceHealth();
   assert.ok(
@@ -120,6 +121,12 @@ test('a Prometheus outage degrades to the roster, it does not empty the page', a
     'roster still renders when Prometheus is unreachable'
   );
   assert.equal(rows.filter((r) => r.discovered).length, 0);
+  const loki = rows.find((r) => r.container === 'poindexter-loki');
+  assert.equal(loki.status, 'warn');
+  assert.equal(loki.metric, 'no reading');
+  assert.equal(loki.unmeasured, true);
+  assert.equal(rows.filter((r) => r.status === 'err').length, 0);
+  assert.equal(rows.filter((r) => r.status === 'ok').length, 0);
 });
 
 test('a rostered container with no cAdvisor series still reads down', async () => {
@@ -130,6 +137,7 @@ test('a rostered container with no cAdvisor series still reads down', async () =
   const loki = rows.find((r) => r.container === 'poindexter-loki');
   assert.equal(loki.status, 'err');
   assert.equal(loki.metric, 'down');
+  assert.equal(loki.unmeasured, false);
 });
 
 test('host processes are still shown neutral, never faked or discovered', async () => {
