@@ -102,6 +102,54 @@ def test_the_next_build_asks_only_for_the_rest(dest):
     assert dest.read_bytes() == BODY
 
 
+def _dropping(server: FakeServer, drops: int, after: int):
+    """``server.get`` whose first ``drops`` responses end in a dropped connection."""
+    left = [drops]
+
+    def get(url, **kwargs):
+        response = server.get(url, **kwargs)
+        if not left[0]:
+            return response
+        left[0] -= 1
+        whole = response.iter_content
+
+        def cut(size):
+            sent = 0
+            for chunk in whole(size):
+                if sent >= after:
+                    raise ConnectionError("IncompleteRead")
+                sent += len(chunk)
+                yield chunk
+            raise ConnectionError("IncompleteRead")
+
+        response.iter_content = cut
+        return response
+
+    return get
+
+
+def test_a_dropped_connection_is_reopened_in_the_same_build(dest):
+    server = FakeServer()
+    rd.fetch(_dropping(server, drops=2, after=1 << 16), URL, dest, verify)
+    assert dest.read_bytes() == BODY
+    assert len(server.requested) == 3
+    assert server.requested[0] is None
+    assert all(r and r.startswith("bytes=") for r in server.requested[1:])
+
+
+def test_a_connection_that_brings_nothing_fails_the_build(dest):
+    server = FakeServer()
+    with pytest.raises(ConnectionError):
+        rd.fetch(_dropping(server, drops=99, after=0), URL, dest, verify)
+    assert len(server.requested) == 1, "no retry loop against a server that sends nothing"
+
+
+def test_the_errors_requests_raises_are_the_ones_retried():
+    requests = pytest.importorskip("requests")
+    assert issubclass(requests.exceptions.ChunkedEncodingError, OSError)
+    assert issubclass(requests.exceptions.ConnectionError, OSError)
+
+
 def test_a_partial_file_is_never_seen_as_the_finished_one(dest):
     _cut_off_build(FakeServer(), dest)
     assert not dest.exists()

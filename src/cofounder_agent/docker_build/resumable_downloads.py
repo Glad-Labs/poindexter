@@ -77,7 +77,18 @@ def fetch(get: Callable[..., Any], url: str, dest: Path, verify: Callable[[Path]
         fcntl.flock(lock, fcntl.LOCK_EX)
         if dest.exists():
             return  # another build finished it while this one waited
-        _append_rest(get, url, part)
+        while True:
+            have = part.stat().st_size if part.exists() else 0
+            try:
+                _append_rest(get, url, part)
+                break
+            except OSError as exc:  # every requests exception is one
+                # A dropped connection: go on from here, not in the next build.
+                # Only while tries bring bytes, so a refusal still fails at once.
+                got = part.stat().st_size if part.exists() else 0
+                if got <= have:
+                    raise
+                _say(f"{dest.name}: cut off at {got / 1e6:.1f} MB ({type(exc).__name__}), reconnecting")
         if not verify(part):
             # Resuming a bad part would fail the same way in every later build.
             part.unlink(missing_ok=True)
