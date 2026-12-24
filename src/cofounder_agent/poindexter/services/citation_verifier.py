@@ -82,6 +82,12 @@ _BARE_URL_RE = re.compile(
     r"(?<![\[\(<\"'])https?://[^\s)\]>\"']+",
 )
 
+# Fenced blocks (closed or running to the end) and inline code. A URL in a
+# command is something to type, not a source.
+_CODE_RE = re.compile(
+    r"(?ms)^[ \t]*(`{3,}|~{3,})[^\n]*\n.*?(?:^[ \t]*\1[`~]*[ \t]*$|\Z)|(`+)(?!`).+?(?<!`)\2(?!`)"
+)
+
 
 @dataclass
 class CitationIssue:
@@ -132,10 +138,13 @@ def extract_urls(content: str, site_url: str | None = None) -> list[str]:
 
     Skips URLs that point at ``site_url`` (internal links don't need
     HEAD verification — the writer's internal-link allowlist handles
-    those). Dedupes while preserving first-seen order.
+    those). Skips URLs inside code: ``curl http://<server-ip>:8000`` in a
+    setup guide shipped as a listed source on a live post (found 2026-12-24).
+    Dedupes while preserving first-seen order.
     """
     if not content:
         return []
+    content = _CODE_RE.sub(" ", content)
     urls: list[str] = []
     for pattern in (_MD_LINK_RE, _AUTOLINK_RE, _BARE_URL_RE):
         for m in pattern.finditer(content):

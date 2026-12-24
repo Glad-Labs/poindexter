@@ -352,6 +352,17 @@ class TestUnresolvedPlaceholders:
         result = validate_content("Title", content, "tech", site_config=_SC)
         assert not any(i.category == "unresolved_placeholder" for i in result.issues)
 
+    @pytest.mark.parametrize("marker", [
+        "[EXTERNAL_NEEDED: TDP figures for SP8 and SP7 EPYC 9006]",
+        "[EXTERNAL_NEEDED]",
+    ])
+    def test_catches_the_writers_lookup_marker(self, marker):
+        """89cf9aaf (2026-12-22) kept two of these and scored 100 here."""
+        content = f"What we do not know yet:\n\n- {marker}\n"
+        result = validate_content("Title", content, "tech", site_config=_SC)
+        assert not result.passed
+        assert any(i.category == "unresolved_placeholder" for i in result.issues)
+
     def test_unresolved_placeholder_is_critical(self):
         content = "See [posts/llm-workforce-thesis] for context."
         result = validate_content("Title", content, "tech", site_config=_SC)
