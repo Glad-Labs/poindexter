@@ -896,7 +896,7 @@ own: `demo-recorder` with the Dockerfile.worker services, and
 left parked.
 
 **A stopped service with no image on the host is not built at all (2026-12-24).**
-Every rebuild is one `build` call inside the launcher's 900 s budget. A one-line
+Every rebuild shares the launcher's 900 s budget, and was then one `build` call. A one-line
 edit to `scripts/Dockerfile.voice-agent` put the parked voice agents in that call
 on a host that no longer had their image. The 3.3 GB base layer came down at
 0.2 MB/s, every pass was killed at 900 s, and the worker's own rebuild restarted
@@ -1222,7 +1222,9 @@ fixes it, and the deploy path would stop until someone reset the clone by hand.
 
 Every driver run gets `SYNC_DRIVER_TIMEOUT_SEC` (900 s, the unit's old per-pass
 budget), so a hang is killed and judged like any other failure. The unit's
-`TimeoutStartSec` is 1920 s, enough for a fire that runs both copies.
+`TimeoutStartSec` is 1920 s, enough for a fire that runs both copies. An
+image build has its own, shorter limit inside that; see
+[A rebuild that outlives a deploy pass](#a-rebuild-that-outlives-a-deploy-pass).
 
 **It is never silent.** The launcher passes `DEPLOY_SYNC_DRIVER` (`merged` or
 `last-known-good`; unset means a direct run, `direct`), the source commit, and
@@ -1449,6 +1451,93 @@ sudo sed -i "s|^ExecStart=.*|ExecStart=$HOME/glad-labs-website/scripts/linux/dep
   /etc/systemd/system/poindexter-deploy-sync.service
 sudo systemctl daemon-reload
 ```
+
+## A rebuild that outlives a deploy pass
+
+A deploy pass has 900 s (`SYNC_DRIVER_TIMEOUT_SEC` in the launcher). A change to
+`poetry.lock` rebuilds the dependency layer of the worker images, and on a slow
+link that takes longer. On 2026-12-23 five passes in a row were killed inside
+the image build. Every one started its downloads from nothing, no image was
+deployed, not even the ones that were finished, and no status or heartbeat
+was written, so the brain paged `deploy_sync_stale`, "the timer has stopped",
+while the timer was firing every time.
+
+Four things now keep such a rebuild moving and visible.
+
+**1. Finished downloads are kept.** The install steps of `Dockerfile.worker`,
+the coordinator `Dockerfile`, the brain's `Dockerfile` and
+`Dockerfile.voice-agent` mount BuildKit caches:
+
+| Cache id                | Holds                            | Used by                           |
+| ----------------------- | -------------------------------- | --------------------------------- |
+| `poindexter-pypoetry`   | wheels Poetry downloaded         | worker images, coordinator, brain |
+| `poindexter-pip`        | wheels pip downloaded            | brain, voice agent                |
+| `poindexter-playwright` | the Chromium and ffmpeg archives | worker images, coordinator        |
+
+A cache mount lives outside the image and is written as the step runs, so it
+survives a build that is cancelled, where a layer does not. The shared id means
+images building in parallel use one download. It also means a later
+`poetry.lock` change downloads only the packages that changed. The cache used to end
+up in the worker image (1.2 GB of it) and no longer does.
+
+**2. A single large file resumes.** The cache alone would not have been enough.
+Poetry keeps a wheel only once it is complete, and the CPU torch wheel is 196 MB:
+at the 0.1 to 0.16 MB/s of that night it needs 20 to 30 minutes, more than any
+one pass. `docker_build/resumable_downloads.py` runs Poetry and
+`playwright install` with a downloader that writes `<name>.part` in the cache and
+continues it with an HTTP range request. A partial file never has the final name.
+It is renamed only after it matches the lockfile's hash (a wheel) or passes the
+zip checksum (a browser archive), and one that fails the check is thrown away.
+The script is bind-mounted into the step, so it is not in the image.
+
+**3. The build ends before the pass does.** The driver gives the build the
+pass's limit less `SYNC_BUILD_RESERVE_SEC` (300 s), so running out of time is a
+failed step in a pass that still reports, not the end of the pass.
+`SYNC_BUILD_TIMEOUT_SEC` sets the limit outright (0 = none). A driver run by hand,
+without the launcher, has no limit. That is the way to push one very slow build
+through.
+
+- Services that are running are built first, in one build. Parked ones follow
+  with the time that is left, so a parked image cannot hold up the worker or the
+  brain. An image that finished before the cut is tagged and deployed.
+- A container whose image was cut off is **not restarted** in that pass. Its
+  code comes from the clone, which may already import a package only the new
+  image has. It keeps running what it loaded until the image is built.
+- A service whose build did not finish is left out of the health gate, because a
+  rollback would record the commit as not to be rebuilt.
+
+**4. It is reported.** The status file and the `deploy_sync_run` heartbeat read
+`image build out of time, N pass(es) in a row: …`, counted in
+`~/.poindexter/deploy-build-timeouts`. After three failed passes in a row the
+brain raises `deploy_sync_failing` (Discord). A pass that is terminated from
+outside now writes an `error` status too.
+
+Measured on 2026-12-24 through a proxy that limits the rate, with a worker build
+cancelled twice and then left to finish:
+
+| Run | Ended by          | Downloaded | Of that, the torch wheel       |
+| --- | ----------------- | ---------- | ------------------------------ |
+| 1   | cancelled at 75 s | 271 MB     | 4.5 MB                         |
+| 2   | cancelled at 40 s | 113 MB     | 92.8 MB, continuing at 4.8 MB  |
+| 3   | finished          | 589 MB     | 97.6 MB, continuing at 98.8 MB |
+
+Run 3 includes the 354 MB of browser archives, which the first two never reached.
+
+**What this does not cover:**
+
+- **Base image layers do not resume.** Docker pulls a layer from the start each
+  time. The largest is the voice image's 3.3 GB CUDA layer, which needs about
+  5.5 MB/s to fit in the build's 600 s. Those services are parked, and are not
+  built at all on a host without their image. Where the image exists, a slow pull
+  only keeps the marker withheld and the finding open. Pull it by hand with
+  `docker pull` of the image in the `FROM` line of `Dockerfile.voice-agent`,
+  which has no time limit.
+- **The GPU sidecars, auto-embed and the exporters have no cache mount.** Adding
+  one changes their install step and so downloads each of them again in full (12
+  to 15 GB for a GPU sidecar). `test_dockerfile_download_cache.py` lists them in
+  `WITHOUT_THE_MOUNT`. Take one off the list when its dependencies change anyway.
+- `docker builder prune` empties the caches. The next build then downloads
+  everything again, once.
 
 ## Automatic rollback: the post-deploy health gate
 

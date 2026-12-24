@@ -2,6 +2,32 @@
 
 ## Unreleased
 
+## [0.167.0](https://github.com/Glad-Labs/poindexter/compare/v0.166.0...v0.167.0) (2026-12-24)
+
+
+### Features
+
+* **site:** the referrals page reports a page view ([#4820](https://github.com/Glad-Labs/poindexter/issues/4820))
+
+
+### Bug Fixes
+
+* **affiliate:** a click naming a page that cannot hold a link is flagged as a bot ([#4819](https://github.com/Glad-Labs/poindexter/issues/4819))
+* **brain:** a brand-new flow run is not judged by a dead run's leftover task ([#4827](https://github.com/Glad-Labs/poindexter/issues/4827))
+* **ci:** no remote dependency cache from the self-hosted runners ([#4818](https://github.com/Glad-Labs/poindexter/issues/4818))
+* **deploy:** a parked service with no image cannot hold up the live ones ([#4830](https://github.com/Glad-Labs/poindexter/issues/4830))
+* **deps:** ragas 0.4.4 lifts the langchain-community pin ([#4825](https://github.com/Glad-Labs/poindexter/issues/4825))
+* **docs:** one more stated default in the key=value form ([#4817](https://github.com/Glad-Labs/poindexter/issues/4817))
+* **export:** a link cut off mid-address is cleaned from an excerpt too ([#4831](https://github.com/Glad-Labs/poindexter/issues/4831))
+* **grafana:** the referrals views-vs-clicks bars start at zero ([#4826](https://github.com/Glad-Labs/poindexter/issues/4826))
+* **jobs:** dead links in published posts are removed, live ones never are ([#4822](https://github.com/Glad-Labs/poindexter/issues/4822))
+* **migrations:** a migration with nothing to run stops the boot ([#4829](https://github.com/Glad-Labs/poindexter/issues/4829))
+* **package:** the prompt packs ship inside the poindexter package ([#4828](https://github.com/Glad-Labs/poindexter/issues/4828))
+* **pipeline:** a run paused for an outside GPU workload is not a stuck run ([#4821](https://github.com/Glad-Labs/poindexter/issues/4821))
+* **site:** no page scrolls sideways on a phone ([#4823](https://github.com/Glad-Labs/poindexter/issues/4823))
+* **storefront:** the trial button fits a phone, and faint text is readable ([#4824](https://github.com/Glad-Labs/poindexter/issues/4824))
+* **video:** a presenter clip is measured for hands, and one with a hand in it is put right ([#4811](https://github.com/Glad-Labs/poindexter/issues/4811))
+
 ## [0.166.0](https://github.com/Glad-Labs/poindexter/compare/v0.165.0...v0.166.0) (2026-12-23)
 
 

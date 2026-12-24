@@ -70,6 +70,20 @@
 #      (a parked, profile-gated one) is built and left stopped — see 6a-bis.
 #      One that is stopped AND has no image on this host is not built at all:
 #      there is nothing stale to refresh, and its first start builds it.
+#      The build has a time limit INSIDE the pass (build_time_left), so a slow
+#      link costs a failed step and not the whole pass. The services that are
+#      running are built first and the parked ones after them, with what time
+#      is left. A build cut off by the limit is a failed step like any other,
+#      with two additions: the services it was building keep running the code
+#      they have (step 7 does not restart them onto a tree whose dependencies
+#      are not in their image yet), and the status and heartbeat say how many
+#      passes in a row ran out of time. Three in a row reach the operator as
+#      the brain's deploy_sync_failing. The next pass continues the download:
+#      see the cache mounts in the Dockerfiles. Until 2026-12-24 the launcher's
+#      limit was the only one. It killed the pass in mid-build, so nothing was
+#      deployed, not even the images that were done, and nothing was reported.
+#      Five passes in a row went that way on 2026-12-23 while the brain paged
+#      that the timer had stopped.
 #   6. compose-apply: clone's `start-stack.sh up -d --no-build` — recreates
 #      services whose compose STANZA changed, AND every service whose freshly
 #      built image has different CONTENT: compose compares the platform
@@ -218,6 +232,7 @@
 #           ~/.poindexter/deploy-last-bounced-sha     (tree the app containers were last restarted onto)
 #           ~/.poindexter/deploy-last-connector-sha   (tree the connector step last completed for)
 #           ~/.poindexter/deploy-host-daemons/<unit>  (tree each host daemon runs, step 8b)
+#           ~/.poindexter/deploy-build-timeouts       (passes in a row whose image build ran out of time)
 # Log     : ~/.poindexter/deploy-checkout-sync.log    (single .1 rotation)
 # Status  : ~/.poindexter/deploy-checkout-sync.status.json
 #   result: deployed | synced-no-change | synced-norestart | baseline-recorded
@@ -253,6 +268,13 @@ APPLY_RETRY_SETTLE_SEC="${SYNC_APPLY_RETRY_SETTLE_SEC:-15}"
 # the step without config. SYNC_UV_BIN overrides uv discovery (systemd PATH
 # doesn't include ~/.local/bin, so we probe the standard install dirs).
 MCP_UNIT="${SYNC_MCP_UNIT:-poindexter-mcp-http.service}"
+# Image builds (step 5). Under the launcher a pass lives SYNC_DRIVER_TIMEOUT_SEC
+# (the same variable and default as there); the build must leave
+# SYNC_BUILD_RESERVE_SEC of it for compose-apply, the restarts, the health gate
+# and the report. SYNC_BUILD_TIMEOUT_SEC sets the build's limit outright; 0 = none.
+PASS_LIMIT_SEC="${SYNC_DRIVER_TIMEOUT_SEC:-900}"
+BUILD_RESERVE_SEC="${SYNC_BUILD_RESERVE_SEC:-300}"
+BUILD_TIMEOUT_SEC="${SYNC_BUILD_TIMEOUT_SEC:-}"
 # Host CLI environment (step 10). The script is read from the CLONE, like the
 # health gate. CLI_ENV_NOTE carries a failure into write_status.
 CLI_VENV_SYNC="$DEPLOY_DIR/scripts/linux/cli-venv-sync.sh"
@@ -288,6 +310,7 @@ HOST_DAEMON_STATE_DIR="$POINDEXTER_HOME/deploy-host-daemons"
 CGROUP_ROOT="${SYNC_CGROUP_ROOT:-/sys/fs/cgroup}"
 HOST_DAEMON_NOTE=""
 HOST_DAEMON_RESTARTED=""
+BUILD_TIMEOUTS_FILE="$POINDEXTER_HOME/deploy-build-timeouts"
 GATE_SNAPSHOT_FILE="$POINDEXTER_HOME/deploy-gate-snapshot.json"
 HEALTH_GATE="$DEPLOY_DIR/scripts/linux/deploy_health_gate.py"
 LOG_MAX_BYTES="${POINDEXTER_DEPLOY_LOG_MAX_BYTES:-5242880}"
@@ -374,6 +397,15 @@ emit_run_heartbeat() { # emit_run_heartbeat <result> <head> <prev> <restarted-cs
              CASE WHEN \$\$${result}\$\$ = 'error' THEN 'warning' ELSE 'info' END)" \
     >/dev/null 2>&1 || true
 }
+
+# Killed from outside: the launcher's limit on the whole pass, or a stop of the
+# unit. Say so, or the pass leaves no trace and the brain reads the silence as a
+# timer that has stopped. bash runs this once the current child has gone, inside
+# the 30 s the launcher allows before SIGKILL.
+trap 'trap "" TERM
+      log "Pass terminated from outside after ${SECONDS}s (the launcher stops a pass at ${PASS_LIMIT_SEC}s); marker withheld, retries next cycle." ERROR
+      write_status error "${head_sha:-}" "${last_deployed:-}" "" "pass terminated after ${SECONDS}s, before it finished"
+      exit 143' TERM
 
 # single-backup rotation
 if [ -f "$LOG_FILE" ] && [ "$(stat -c%s "$LOG_FILE" 2>/dev/null || echo 0)" -ge "$LOG_MAX_BYTES" ]; then
@@ -814,7 +846,21 @@ else
 fi
 rebuild_services="$(echo "$rebuild_services" | tr ' ' '\n' | sort -u | grep -v '^$' | tr '\n' ' ' | sed 's/ $//')"
 
-build_failed=0
+build_failed=0; build_unfinished=""; build_timed_out=""; build_timeouts=0
+# Seconds an image build may take, for `timeout` (0 = no limit). SECONDS counts
+# from the start of this script, so a pass that waited for a gap has less. A
+# direct run has no launcher over it, hence no limit: that is also the way to
+# push one very slow build through by hand.
+build_time_left() {
+  local left
+  if [ -n "$BUILD_TIMEOUT_SEC" ]; then left="$BUILD_TIMEOUT_SEC"
+  elif [ "$DRIVER_KIND" = "direct" ]; then left=0
+  else
+    left=$(( PASS_LIMIT_SEC - BUILD_RESERVE_SEC - SECONDS ))
+    [ "$left" -ge 60 ] || left=60
+  fi
+  echo "$left"
+}
 # A service rolled back at THIS sha is not rebuilt again — the same image would
 # fail the same gate every 10 minutes. The marker clears itself when HEAD moves.
 gate_skipped=""
@@ -866,7 +912,7 @@ declare -A state_before=()
 for svc in $rebuild_services; do state_before[$svc]="$(service_state "$svc")"; done
 
 # ---- never let a service nobody runs hold up the ones that are running -------
-# Everything below is one `build` call inside the launcher's 900 s budget. On
+# Every rebuild shares the launcher's 900 s budget (one `build` call then). On
 # 2026-12-24 a one-line edit to Dockerfile.voice-agent put the parked voice
 # agents in that call on a host with no voice image: their 3.3 GB base layer
 # came down at 0.2 MB/s, every pass was killed at 900 s, and the worker's own
@@ -961,11 +1007,44 @@ if [ -n "$rebuild_services" ] && [ "$NO_GATE" = "0" ] && [ -f "$HEALTH_GATE" ]; 
 fi
 if [ -n "$rebuild_services" ]; then
   log "Build inputs changed in $last_short..$short_head; rebuilding: $rebuild_services"
-  # shellcheck disable=SC2086 — deliberate word-split of the service list
-  if ! bash "$DEPLOY_DIR/scripts/start-stack.sh" build $rebuild_services >>"$LOG_FILE" 2>&1; then
-    log "image rebuild failed ($rebuild_services); continuing — marker withheld, retries next cycle." ERROR
-    build_failed=1
-  fi
+  build_live=""; build_parked=""
+  for svc in $rebuild_services; do
+    if [ "${state_before[$svc]:-unknown}" = "stopped" ]; then
+      build_parked="${build_parked:+$build_parked }$svc"
+    else
+      build_live="${build_live:+$build_live }$svc"
+    fi
+  done
+  # Two builds, not one: on 2026-12-23 the parked voice image (a 3.3 GB base
+  # layer, which docker pulls from the start each time) shared one build with
+  # the worker and the brain, and none of them could be deployed until it was done.
+  for group in "$build_live" "$build_parked"; do
+    [ -n "$group" ] || continue
+    if [ -n "$build_timed_out" ]; then
+      build_failed=1; build_unfinished="$build_unfinished $group"
+      log "not building $group this pass: the build before it used up the time" WARN
+      continue
+    fi
+    limit="$(build_time_left)"; rc=0
+    # shellcheck disable=SC2086 — deliberate word-split of the service list
+    timeout --kill-after=20 "$limit" bash "$DEPLOY_DIR/scripts/start-stack.sh" build $group >>"$LOG_FILE" 2>&1 || rc=$?
+    case "$rc" in
+      0) ;;
+      124|137)
+        build_failed=1; build_unfinished="$build_unfinished $group"; build_timed_out="$group"
+        log "image build of $group ran out of time after ${limit}s; continuing — marker withheld. Finished downloads are kept, and the next pass continues from them." ERROR ;;
+      *)
+        build_failed=1; build_unfinished="$build_unfinished $group"
+        log "image rebuild failed ($group); continuing — marker withheld, retries next cycle." ERROR ;;
+    esac
+  done
+fi
+if [ -n "$build_timed_out" ]; then
+  build_timeouts="$(cat "$BUILD_TIMEOUTS_FILE" 2>/dev/null | tr -cd '0-9')"
+  build_timeouts=$(( ${build_timeouts:-0} + 1 ))
+  printf '%s' "$build_timeouts" > "$BUILD_TIMEOUTS_FILE"
+else
+  rm -f "$BUILD_TIMEOUTS_FILE"
 fi
 
 # ---- compose-apply (recreates changed-stanza / freshly-built services) ----
@@ -1151,7 +1230,7 @@ fi
 # current `docker restart`ed a container it had itself just recreated, seconds
 # earlier. That hit worker on every such dependency deploy (it is in REBUILD_MAP
 # and in RESTART_CONTAINERS), and pipeline-bot too once stack#4144 mapped it.
-restart_failed=0; restarted=""; skipped=""; bounce_skipped=0
+restart_failed=0; restarted=""; skipped=""; bounce_skipped=0; held=""
 last_bounced="$(cat "$BOUNCE_MARKER_FILE" 2>/dev/null | tr -d '[:space:]')"
 if [ -z "$reset_at_epoch" ] && [ -n "$last_bounced" ] && [ "$last_bounced" = "$head_sha" ]; then
   bounce_skipped=1
@@ -1161,6 +1240,12 @@ for c in "${RESTART_CONTAINERS[@]}"; do
   [ "$bounce_skipped" = "1" ] && break
   if ! docker container inspect "$c" >/dev/null 2>&1; then
     log "  skip '$c' (not present)"; continue
+  fi
+  # Its new image is still downloading, and this tree may import a package only
+  # that image has. It keeps running the code it already loaded until the image
+  # is in, and compose-apply then recreates it.
+  if [[ " $build_timed_out " == *" ${c#poindexter-} "* ]]; then
+    held="${held:+$held }$c"; log "  not restarting '$c': its image build ran out of time" WARN; continue
   fi
   # Empty means no guard (bounce): in $((...)) it would read as epoch 0 and
   # skip every container.
@@ -1179,7 +1264,7 @@ for c in "${RESTART_CONTAINERS[@]}"; do
 done
 # Record the tree the containers are now on -- even if another step of this pass
 # fails and withholds MARKER_FILE, the next pass must not bounce them again.
-[ "$restart_failed" = "0" ] && printf '%s' "$head_sha" > "$BOUNCE_MARKER_FILE"
+[ "$restart_failed" = "0" ] && [ -z "$held" ] && printf '%s' "$head_sha" > "$BOUNCE_MARKER_FILE"
 
 # ---- Grafana alert-rule reload (step 7b) -----------------------------------
 # Grafana reads file-provisioned alert rules only at start or on
@@ -1256,17 +1341,17 @@ done < <(bash "$DEPLOY_DIR/scripts/start-stack.sh" ps --status=created --format 
 gate_result=""; gate_rolled_back=""
 if [ "$NO_GATE" = "0" ] && [ -f "$HEALTH_GATE" ] && { [ -n "$rebuild_services" ] || [ -n "$restarted" ]; }; then
   gate_units=""
-  if [ "$build_failed" = "0" ]; then
-    # Live services only (6a-bis), minus any the plan found parked. A parked
-    # service is not meant to be running: gating it would read "exited" as a
-    # broken image, and the rollback (`up --force-recreate`) would start it.
-    # Liveness is read whether or not compose-apply succeeded, so this holds
-    # on a pass with no plan too. An unreadable one is not gated either.
-    for svc in $live_services; do
-      case " $parked_services " in *" $svc "*) continue ;; esac
-      gate_units="${gate_units:+$gate_units }$svc"
-    done
-  fi
+  # Live services only (6a-bis), minus any the plan found parked. A parked
+  # service is not meant to be running: gating it would read "exited" as a
+  # broken image, and the rollback (`up --force-recreate`) would start it.
+  # Liveness is read whether or not compose-apply succeeded, so this holds
+  # on a pass with no plan too. An unreadable one is not gated either. Nor is
+  # one whose build failed this pass: a rollback would record this sha as not to
+  # be rebuilt for it, and the rebuild is exactly what it still needs.
+  for svc in $live_services; do
+    case " $parked_services $build_unfinished " in *" $svc "*) continue ;; esac
+    gate_units="${gate_units:+$gate_units }$svc"
+  done
   for c in $(echo "$restarted" | tr ',' ' '); do gate_units="${gate_units:+$gate_units }container:$c"; done
   if [ -n "$gate_units" ]; then
     gate_args=(verify --sha "$head_sha" --project "$compose_project" --stack-cmd "bash $DEPLOY_DIR/scripts/start-stack.sh")
@@ -1441,6 +1526,8 @@ else
   [ "$stranded_failed" = "1" ] && steps="${steps}stranded-start "
   [ "$mcp_failed" = "1" ] && steps="${steps}mcp-connector "
   note=""; [ "$bounce_skipped" = "1" ] && note="; restarts skipped: containers already on $short_head"
+  [ -n "$build_timed_out" ] && note="$note; image build out of time, $build_timeouts pass(es) in a row: $build_timed_out (downloads are kept, the next pass continues)"
+  [ -n "$held" ] && note="$note; left on their running code until the image is built: $held"
   log "Deploy pass incomplete (failed: $steps); NOT recording marker — retries next cycle$note." ERROR
   write_status error "$head_sha" "$last_deployed" "$restarted" "failed steps: $steps$note"
   exit 1
