@@ -1346,7 +1346,8 @@ How the step behaves, and why:
   restarts once, as the container bounce does for a missing record.
 - A restart onto broken code is caught downstream, not here:
   `PoindexterSystemdUnitRestartLooping` pages a `poindexter-*` unit stuck in
-  `activating` for 10 minutes.
+  `activating` for 10 minutes. Oneshots are left out, because systemd reports
+  one as `activating` the whole time it runs.
 
 The deploy-sync user needs root or passwordless sudo for these restarts, the
 same posture as the connector's. A narrow grant:

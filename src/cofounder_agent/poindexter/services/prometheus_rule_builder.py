@@ -1114,7 +1114,15 @@ DEFAULT_RULES: dict[str, dict[str, Any]] = {
         # crash-looped for 27 hours in that state (poindexter#1048, restart
         # counter 92) behind a green board. `activating` for 10 minutes is a
         # loop, not a start.
-        "expr": 'node_systemd_unit_state{name=~"poindexter.*",state="activating"} == 1',
+        # Not for oneshots: systemd reports a oneshot as `activating` for as
+        # long as it RUNS, so a deploy pass building images for 15 minutes
+        # paged critical as a crash loop. All six pages this rule sent up to
+        # 2026-12-24 were oneshots at work. A hung deploy pass has its own
+        # alert (deploy_sync_stale); a dead timer is PoindexterSystemdTimerStale.
+        "expr": (
+            'node_systemd_unit_state{name=~"poindexter.*",state="activating",'
+            'type!="oneshot"} == 1'
+        ),
         "for": "10m",
         "severity": "critical",
         "category": "infrastructure",

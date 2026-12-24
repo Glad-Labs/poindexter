@@ -23,7 +23,7 @@ This probe reads ground truth from OUTSIDE the bind-mount:
 
 Alert-only — it NEVER runs git pull/deploy itself (a checkout move can
 clobber WIP or pull breaking changes mid-pipeline). It writes an
-``alert_events`` row pointing at ``pwsh ./scripts/deploy-worker.ps1``.
+``alert_events`` row pointing at the deploy-sync status report.
 
 When the canary itself cannot run, it says so once per failure episode
 (``brain/failure_episode.py``, shared with the PR staleness probe):
@@ -444,8 +444,9 @@ async def _emit_drift_alert(pool: Any, *, repo: str, branch: str, local_head: st
         "description": (
             f"\U0001F7E1 [branch-drift] The running checkout is on '{branch}' "
             f"@ {local_head[:9]}, {behind_txt} origin/main @ {main_sha[:9]}.\n"
-            f"Merged work is NOT deployed. Bring prod to main with:\n"
-            f"    pwsh ./scripts/deploy-worker.ps1"
+            f"Merged work is NOT deployed yet. deploy-sync picks it up every "
+            f"10 minutes unless a render or a build is holding it; see why with:\n"
+            f"    bash ~/.poindexter/deploy-sync/deploy-sync-launcher.sh --report"
         ),
         "local_head": local_head,
         "main_sha": main_sha,
