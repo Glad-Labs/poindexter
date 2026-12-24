@@ -260,6 +260,24 @@ def test_running_is_stuck_progress_past_stall_is_stuck():
     ) is True  # no node progress for 25m ≥ 20m stall → stuck, even under 30m age
 
 
+def test_running_is_stuck_borrowed_stall_never_exceeds_the_runs_own_age():
+    """The in_progress task may be a dead run's leftover. A run cannot have
+    stalled for longer than it has existed."""
+    orphan = {"task_id": "someone-elses", "minutes": 31.0}
+
+    def stuck(age: int, **kw) -> bool:
+        return psfp._running_is_stuck(
+            age_minutes=age, flat_threshold_minutes=30, stall_minutes=20,
+            holder=orphan, running_run_count=1, **kw,
+        )
+
+    assert stuck(0) is False
+    assert stuck(19) is False
+    assert stuck(20) is True  # old enough to have stalled that long itself
+    # Read by the run's own id, the stall is its own: age does not excuse it.
+    assert stuck(0, exact_holder=True) is True
+
+
 def test_running_is_stuck_null_heartbeat_falls_back_to_flat_age():
     holder = {"task_id": "t1", "minutes": None}  # column NULL
     assert psfp._running_is_stuck(
@@ -412,11 +430,11 @@ async def test_running_stuck_via_stall_under_flat_threshold():
 async def test_stall_triggered_title_uses_stall_minutes_not_age():
     """2026-07-12 clarity bug: when the progress-stall rule (not flat age) is
     what flags a RUNNING run as stuck, the page title must show the stall
-    minutes, not the flat age. Live example: age=0 (Prefect reset the state
-    timestamp on an internal retry/resume) while the holder hadn't progressed
-    in 21m (>= the 20m stall threshold) — a title of 'Prefect flow stuck in
-    RUNNING: agile-nyala (0m)' looked like nothing was wrong even though the
-    real 21-minute stall was buried in the detail text."""
+    minutes, not the run's age, because the stall is what tripped the rule.
+
+    The run that prompted it (agile-nyala, 0m old beside a 21m stall) would not
+    be flagged today: a borrowed stall no longer outweighs the run's own age.
+    See ``test_brand_new_run_is_not_blamed_for_a_dead_runs_task``."""
     notify = MagicMock()
     pool = _make_pool(
         setting_values={
@@ -428,7 +446,7 @@ async def test_stall_triggered_title_uses_stall_minutes_not_age():
     )
     client = _MockHttpClient({
         "/flow_runs/filter": _MockResponse(
-            200, json_data=[_run(run_id="r1", name="agile-nyala", minutes_ago=0)],
+            200, json_data=[_run(run_id="r1", name="agile-nyala", minutes_ago=27)],
         ),
     })
     summary = await psfp.run_prefect_stuck_flow_probe(
@@ -438,7 +456,7 @@ async def test_stall_triggered_title_uses_stall_minutes_not_age():
     kwargs = notify.call_args.kwargs
     title = kwargs["title"]
     assert "21m" in title
-    assert "(0m)" not in title
+    assert "27m" not in title
     assert "agile-nyala" in title
 
 
@@ -1800,3 +1818,44 @@ async def test_without_a_run_stamp_the_old_fallback_still_applies():
     )
     assert summary["stuck_count"] == 1
 
+
+# --- a brand-new run beside a dead run's leftover task (2026-12-23) ----------
+#
+# A cancelled run leaves its task in_progress until the stale sweep, 30 min
+# later. The next run has claimed nothing yet, so the probe had no heartbeat of
+# its own to read, took the leftover's, and cancelled steel-chital 0.2 s after
+# it started. 36 runs were cut short like this from June to December.
+
+
+async def _probe_new_run(*, minutes_ago: int, stall: float):
+    notify = MagicMock()
+    pool = _make_pool(
+        setting_values={**_SETTINGS, "prefect_stuck_flow_auto_crash": "true"},
+        inprogress_row={"task_id": "orphan", "last_progress_at": "x", "minutes": stall},
+        run_rows={},  # the new run has claimed nothing
+    )
+    client = _MockHttpClient({
+        "/flow_runs/filter": _MockResponse(
+            200, json_data=[_run(run_id="r2", name="steel-chital", minutes_ago=minutes_ago)],
+        ),
+        "/set_state": _MockResponse(201, json_data={"status": "ACCEPT"}),
+    })
+    return await psfp.run_prefect_stuck_flow_probe(
+        pool, notify_fn=notify, http_client_factory=lambda: client,
+    ), notify
+
+
+@pytest.mark.asyncio
+async def test_brand_new_run_is_not_blamed_for_a_dead_runs_task():
+    summary, notify = await _probe_new_run(minutes_ago=0, stall=31.0)
+    assert summary["stuck_count"] == 0
+    assert summary["cancel_requested_count"] == 0
+    notify.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_a_run_that_claims_nothing_for_the_stall_window_is_still_cancelled():
+    """The guard buys a new run time to claim, not a licence to hang."""
+    summary, _ = await _probe_new_run(minutes_ago=21, stall=52.0)
+    assert summary["stuck_count"] == 1
+    assert summary["cancel_requested_count"] == 1

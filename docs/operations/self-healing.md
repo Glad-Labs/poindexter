@@ -2113,6 +2113,19 @@ not free the slot, and the pipeline stayed halted ~2h until an operator
 force-cancelled. The fix teaches the probe to force-CANCELLED a stuck CANCELLING
 run — the analogue of the RUNNING force-CRASHED path.
 
+**A brand-new run is not judged by a dead run's task (2026-12-23).** A run that
+dies leaves its task `in_progress` until the stale sweep, 30 minutes later
+(`content_flow_stale_inprogress_minutes`). The next run has claimed nothing yet,
+so the probe finds no heartbeat of its own (`content_flow_run_id`) and falls back
+to the `in_progress` row, which is the leftover. It used to take that row's stall
+at face value: `steel-chital` was cancelled in the second it started, for "no
+graph-node progress for 31m". From 2026-06-24 to 2026-12-23 the audit log holds
+36 runs stopped for a stall longer than their own age, out of 228 RUNNING flags;
+30 of them came right after another run had been flagged. A stall read through
+the fallback now counts for no longer than the run has existed, so a run gets the full
+`prefect_stuck_flow_progress_stall_minutes` to claim something. One that never
+does is still cancelled, and a stall on the run's own task is unchanged.
+
 **Prefect-native backstop (considered, deliberately not pursued).** Prefect 3.7's
 `Foreman` service only marks _workers_ offline on stale _worker_ heartbeats — it
 never crashes a flow run — so there is no built-in flow-run zombie-crash to "turn

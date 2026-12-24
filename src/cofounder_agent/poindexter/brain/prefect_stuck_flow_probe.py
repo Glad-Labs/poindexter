@@ -768,13 +768,22 @@ def _running_is_stuck(
 
     ``exact_holder`` means ``holder`` was read by this run's own id
     (:func:`_read_run_progress`), so it maps to the run whatever the run count.
+
+    Without it the holder is only *presumed* to be this run's. A run that has
+    just started has claimed nothing, and the ``in_progress`` row the caller
+    finds is then a dead run's leftover, waiting out the stale sweep. So a
+    borrowed stall counts for no longer than the run has existed. Taking it at
+    face value killed 36 runs, 2026-06-24 → 12-23, for a stall longer than
+    their own age (30 of them right after another run had been flagged).
     """
     holder_minutes = holder.get("minutes") if holder else None
     # Progress-aware when a heartbeat exists AND it unambiguously belongs to
     # this run: read by the run's own id, or the single in_progress holder
     # with exactly one RUNNING run.
-    if holder_minutes is not None and (exact_holder or running_run_count == 1):
+    if holder_minutes is not None and exact_holder:
         return holder_minutes >= stall_minutes
+    if holder_minutes is not None and running_run_count == 1:
+        return min(holder_minutes, age_minutes) >= stall_minutes
     return age_minutes >= flat_threshold_minutes
 
 
