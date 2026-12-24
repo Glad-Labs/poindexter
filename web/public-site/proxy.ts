@@ -77,7 +77,7 @@ export async function proxy(request: NextRequest) {
   if (
     deadCheck &&
     !pathname.endsWith('.md') &&
-    (await postIsGone(deadCheck[1]))
+    (cannotBeASlug(deadCheck[1]) || (await postIsGone(deadCheck[1])))
   ) {
     return goneResponse();
   }
@@ -178,6 +178,15 @@ async function fetchPostJson(
     // Swallow — caller serves the normal HTML page instead.
   }
   return null;
+}
+
+// No post has ever had an address like this, so there is nothing to look up.
+// Slugs are ASCII words and dashes (66 characters at most, 2026-12-24), so an
+// escape or a very long address is a broken or probing client. One with "%25"
+// repeated for 3 kB reached storage, which refused it with something other than
+// a 404, so it fell through to a server error and paged on 2026-12-24.
+export function cannotBeASlug(slug: string): boolean {
+  return slug.includes('%') || slug.length > 200;
 }
 
 // True ONLY when R2 definitively reports the post JSON is missing (HTTP 404).

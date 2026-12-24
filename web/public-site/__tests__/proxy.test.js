@@ -129,3 +129,28 @@ describe('the markdown version leads with the In brief summary', () => {
     expect(md).toContain('> An opening hook.');
   });
 });
+
+describe('proxy() — an address no post could have', () => {
+  it.each([
+    ['an escape', '/posts/some-post%25'],
+    [
+      'an escape repeated for kilobytes',
+      `/posts/some-post%${'25'.repeat(1500)}`,
+    ],
+    ['a very long word', `/posts/${'a'.repeat(201)}`],
+  ])('answers 410 without asking storage: %s', async (_name, path) => {
+    global.fetch.mockResolvedValue({ status: 400 });
+    const res = await proxy(req(path));
+    expect(res.status).toBe(410);
+    expect(global.fetch).not.toHaveBeenCalled();
+  });
+
+  it('still asks storage about an ordinary address', async () => {
+    global.fetch.mockResolvedValue({ status: 200 });
+    const res = await proxy(
+      req('/posts/what-we-shipped----2026-05-08-73677be2')
+    );
+    expect(res.status).not.toBe(410);
+    expect(global.fetch).toHaveBeenCalledTimes(1);
+  });
+});
