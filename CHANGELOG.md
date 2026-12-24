@@ -2,6 +2,32 @@
 
 ## Unreleased
 
+## [0.167.0](https://github.com/Glad-Labs/glad-labs-stack/compare/v0.166.0...v0.167.0) (2026-12-24)
+
+
+### Features
+
+* **site:** the referrals page reports a page view ([#4820](https://github.com/Glad-Labs/glad-labs-stack/issues/4820)) ([adfc610](https://github.com/Glad-Labs/glad-labs-stack/commit/adfc610d732185d99278cee5ae3d5ff39684d459))
+
+
+### Bug Fixes
+
+* **affiliate:** a click naming a page that cannot hold a link is flagged as a bot ([#4819](https://github.com/Glad-Labs/glad-labs-stack/issues/4819)) ([6a868ef](https://github.com/Glad-Labs/glad-labs-stack/commit/6a868ef9b711f7e360ef842103a3717a6e94406c))
+* **brain:** a brand-new flow run is not judged by a dead run's leftover task ([#4827](https://github.com/Glad-Labs/glad-labs-stack/issues/4827)) ([5607748](https://github.com/Glad-Labs/glad-labs-stack/commit/56077484e090f8866e59ca4933bddb7728d37e32))
+* **ci:** no remote dependency cache from the self-hosted runners ([#4818](https://github.com/Glad-Labs/glad-labs-stack/issues/4818)) ([54f052b](https://github.com/Glad-Labs/glad-labs-stack/commit/54f052bcc2a2e423fa6938b7a6718896407ed66f))
+* **deploy:** a parked service with no image cannot hold up the live ones ([#4830](https://github.com/Glad-Labs/glad-labs-stack/issues/4830)) ([8c2f0b2](https://github.com/Glad-Labs/glad-labs-stack/commit/8c2f0b236bc7c7eda633e35c726fa46cba84f06d))
+* **deps:** ragas 0.4.4 lifts the langchain-community pin ([#4825](https://github.com/Glad-Labs/glad-labs-stack/issues/4825)) ([5e6a277](https://github.com/Glad-Labs/glad-labs-stack/commit/5e6a27765eebf8daeeedc6a1ed3b4c9c99ec6f7e))
+* **docs:** one more stated default in the key=value form ([#4817](https://github.com/Glad-Labs/glad-labs-stack/issues/4817)) ([50356b5](https://github.com/Glad-Labs/glad-labs-stack/commit/50356b5dd3082c4b54130ec6a273aecf74a83ae1))
+* **export:** a link cut off mid-address is cleaned from an excerpt too ([#4831](https://github.com/Glad-Labs/glad-labs-stack/issues/4831)) ([7efc4b2](https://github.com/Glad-Labs/glad-labs-stack/commit/7efc4b2578f0943e96d24100b875831d34de85b8))
+* **grafana:** the referrals views-vs-clicks bars start at zero ([#4826](https://github.com/Glad-Labs/glad-labs-stack/issues/4826)) ([ff8f84d](https://github.com/Glad-Labs/glad-labs-stack/commit/ff8f84d9d492d17cd946b83efbb6a12e12ab1015))
+* **jobs:** dead links in published posts are removed, live ones never are ([#4822](https://github.com/Glad-Labs/glad-labs-stack/issues/4822)) ([16241f9](https://github.com/Glad-Labs/glad-labs-stack/commit/16241f940ed8809742c30dd7474189dfb2c787a9))
+* **migrations:** a migration with nothing to run stops the boot ([#4829](https://github.com/Glad-Labs/glad-labs-stack/issues/4829)) ([ad08241](https://github.com/Glad-Labs/glad-labs-stack/commit/ad0824148987bc90699069320eecd6ca82e8ba26))
+* **package:** the prompt packs ship inside the poindexter package ([#4828](https://github.com/Glad-Labs/glad-labs-stack/issues/4828)) ([c7281c6](https://github.com/Glad-Labs/glad-labs-stack/commit/c7281c61fc0700b5937da1a071f50959229371e0))
+* **pipeline:** a run paused for an outside GPU workload is not a stuck run ([#4821](https://github.com/Glad-Labs/glad-labs-stack/issues/4821)) ([e28a011](https://github.com/Glad-Labs/glad-labs-stack/commit/e28a01131c53df31ea5fab0b658a84840e5a4485))
+* **site:** no page scrolls sideways on a phone ([#4823](https://github.com/Glad-Labs/glad-labs-stack/issues/4823)) ([6b6cbfd](https://github.com/Glad-Labs/glad-labs-stack/commit/6b6cbfd8f289a53e2335b8968ea4673bfeab113c))
+* **storefront:** the trial button fits a phone, and faint text is readable ([#4824](https://github.com/Glad-Labs/glad-labs-stack/issues/4824)) ([4d3c99c](https://github.com/Glad-Labs/glad-labs-stack/commit/4d3c99cb4758113d0e4852629de35cce326145e5))
+* **video:** a presenter clip is measured for hands, and one with a hand in it is put right ([#4811](https://github.com/Glad-Labs/glad-labs-stack/issues/4811)) ([42c0f2a](https://github.com/Glad-Labs/glad-labs-stack/commit/42c0f2aa6153996f791c7e81d0c9eb1cf5026a0e))
+
 ## [0.166.0](https://github.com/Glad-Labs/glad-labs-stack/compare/v0.165.0...v0.166.0) (2026-12-23)
 
 
