@@ -50,6 +50,9 @@ async def test_the_package_and_thumbnail_reach_the_state(tmp_path):
     assert out["short_thumbnail_meta"]["hook"] == "H"
     assert pkg.await_args.kwargs["script"] == "The narration."
     assert thumb.await_args.kwargs["hook_text"] == "H" and thumb.await_args.kwargs["niche_slug"] == "glad-labs"
+    # What a Short with no long video has its own hook written from.
+    assert thumb.await_args.kwargs["source_text"] == "The narration."
+    assert thumb.await_args.kwargs["title"] == out["short_package"]["title"]
 
 
 @pytest.mark.asyncio

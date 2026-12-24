@@ -260,10 +260,18 @@ For a transcript holding fraction _k_ of the script, the word-level ratio is
 roughly a third or more of the narration is missing from the audio. That is a
 dropout alarm, not a transcription-accuracy alarm.
 
-A perfect round trip does **not** score 1.0 and should not be expected to. The
-reference is the text TTS received, so acronyms and numbers are spelled out —
-`v l l m` against ASR's `vllm`, `one point one four` against `1 14`. On the
-NCCL narration that accounted for most of the 43 unmatched words.
+A perfect round trip does **not** score 1.0 and should not be expected to: the
+transcript misspells names and coined words.
+
+**Numbers and acronyms are not part of that loss since 2026-12-24.** The
+reference is the text TTS received, so it holds "one hundred fifty five
+thousand" where Whisper writes `155,472`. Those used to be compared as they
+are. A long narration hid the cost (most of the 43 unmatched words on the NCCL
+one), but a 40-second Short with six numbers scored 0.79 on complete audio, and
+its finding said a third of the narration was missing. The transcript now goes
+through the same speech pass first (`_as_spoken`): that Short scores 0.95, and
+its transcript cut by 30% scores 0.80, so the alarm sits where the formula
+above puts it.
 
 ## A chunk that stops early is caught in the sidecar (2026-10-07)
 

@@ -207,6 +207,24 @@ def _normalize(text: str) -> str:
     return re.sub(r"\s+", " ", stripped).strip()
 
 
+def _as_spoken(text: str, site_config: Any) -> str:
+    """``text`` after the pass every narration gets before TTS.
+
+    Both sides of the fidelity check go through it. The voice is handed "one
+    hundred fifty five thousand", and Whisper writes "155,472" back: compared
+    as they are, a short script with a few numbers scored 0.79 on audio with
+    nothing missing (task 217aa4e5, 2026-12-24).
+    """
+    # site_config=None (tests / degraded runs) would fail loud inside the
+    # normalizer's DI seam (#272). TTS could not have normalized without one
+    # either, so the plain text is the right reference there.
+    if site_config is None or not text:
+        return text
+    from poindexter.services.podcast_service import _normalize_for_speech
+
+    return _normalize_for_speech(text, site_config=site_config)
+
+
 def _fidelity_detail(asr_transcript: str, script: str) -> tuple[float, int, int]:
     """``(ratio, words_matched, words_total)`` for ASR vs the voiced script.
 
@@ -224,9 +242,9 @@ def _fidelity_detail(asr_transcript: str, script: str) -> tuple[float, int, int]
       "the WORDS the ASR heard vs the WORDS the writer scripted".
 
     A perfect round trip does NOT score 1.0, and should not be expected to:
-    the reference is the text TTS received, so acronyms and numbers are
-    spelled out ("v l l m", "one point one four") while ASR writes them back
-    fused ("vllm", "1 14"). That costs a few points and is not a fault.
+    ASR misspells names ("Mingey Kat") and guesses at coined words. That
+    costs a few points and is not a fault. Numbers are not part of that loss:
+    the caller spells them out on both sides (:func:`_as_spoken`).
     """
     asr_words = _normalize(asr_transcript).split()
     script_words = _normalize(script).split()
@@ -515,7 +533,9 @@ async def _transcribe_one(
     # Only when both are non-empty — nothing to compare otherwise.
     if asr_transcript and script:
         threshold = _resolve_threshold(site_config)
-        ratio, words_matched, words_total = _fidelity_detail(asr_transcript, script)
+        ratio, words_matched, words_total = _fidelity_detail(
+            _as_spoken(asr_transcript, site_config), script,
+        )
         if ratio < threshold:
             emit_finding(
                 source="media.transcribe_narration",
@@ -529,8 +549,8 @@ async def _transcribe_one(
                     "words matched. At this threshold that means roughly a third "
                     "or more of the narration is absent from the audio, so look "
                     "for a TTS dropout or a truncated render. A few points of "
-                    "loss are normal — the reference is the text TTS received, "
-                    "with acronyms and numbers spelled out. Captions still "
+                    "loss are normal: the transcript misspells names and "
+                    "coined words. Captions still "
                     "burned in; advisory only."
                 ),
                 severity="warn",
@@ -583,16 +603,6 @@ async def run(state: dict[str, Any]) -> dict[str, Any]:
     # names). The fidelity reference must be the text TTS actually received,
     # so the same pass runs here — otherwise a clean-script "CI/CD" diffs
     # against ASR of the spoken "See Eye See Dee" and tanks fidelity.
-    from poindexter.services.podcast_service import _normalize_for_speech
-
-    def _tts_input(text: str) -> str:
-        # site_config=None (tests / degraded runs) would fail-loud inside the
-        # normalizer's DI seam (#272); the un-normalized composed text is the
-        # correct reference there because the TTS boundary can't normalize
-        # without a site_config either.
-        if site_config is None or not text:
-            return text
-        return _normalize_for_speech(text, site_config=site_config)
 
     # A screenplay's dialogue track (media.render_dialogue, which leaves its
     # dialogue_timeline on state) voices its lines and nothing else, so its
@@ -609,13 +619,13 @@ async def run(state: dict[str, Any]) -> dict[str, Any]:
     )
     long_srt = await _transcribe_one(
         audio_path=state.get("long_narration_audio_path") or "",
-        script=_tts_input(long_caption_text),
+        script=_as_spoken(long_caption_text, site_config),
         caption_text=long_caption_text,
         task_id=task_id, label="long", site_config=site_config,
     )
     short_srt = await _transcribe_one(
         audio_path=state.get("short_narration_audio_path") or "",
-        script=_tts_input(short_caption_text),
+        script=_as_spoken(short_caption_text, site_config),
         caption_text=short_caption_text,
         task_id=task_id, label="short", site_config=site_config,
     )

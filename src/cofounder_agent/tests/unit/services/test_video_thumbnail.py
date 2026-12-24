@@ -292,6 +292,8 @@ async def test_recent_hooks_are_the_other_thumbnails_newest_first():
     assert await vt.load_recent_hooks(pool, "t1", 12) == ["STOP THE CRASHES", "Real code"]
     sql, task_id, window = conn.fetch.await_args.args
     assert "task_id::text <> $1" in sql and (task_id, window) == ("t1", 12)
+    # Shorts count too, but a long + Short pair shares one hook: one per task.
+    assert "'video_short_thumbnail'" in sql and "DISTINCT ON (task_id)" in sql
     assert await vt.load_recent_hooks(pool, "t1", 0) == []   # window 0 = rule off, no query
     assert conn.fetch.await_count == 1
 
@@ -471,6 +473,54 @@ async def test_without_a_hook_in_state_the_short_reads_the_stored_one(tmp_path):
         )
     stored.assert_awaited_once()
     assert render.await_args.kwargs["hook"] == "OPUS 5 KILLER?"
+
+
+async def _short_with_no_long_video(tmp_path, *, stored, hook=("CASIO TALKS BACK", ""), **sc):
+    ctx = {"title": "The raw news headline", "summary": "", "featured_image_url": "", "slug": ""}
+    render = AsyncMock(return_value=b"\xff\xd8jpeg")
+    gen = AsyncMock(return_value=hook)
+    with patch.object(vt, "load_post_context", AsyncMock(return_value=ctx)), \
+         patch.object(vt, "load_stored_hook", AsyncMock(return_value=stored)), \
+         patch.object(vt, "load_recent_hooks", AsyncMock(return_value=["BIG BILL"])), \
+         patch.object(vt, "generate_thumbnail_hook", gen), \
+         patch.object(vt, "render_thumbnail_jpeg", render):
+        result = await vt.compose_short_thumbnail(
+            task_id="t", pool=object(), site_config=_SC(**sc), out_path=str(tmp_path / "s.jpg"),
+            title="A Chatbot on a Casio", summary="It fits in 98 KiB.", source_text="The narration.",
+        )
+    return result, gen
+
+
+@pytest.mark.asyncio
+async def test_a_short_with_no_long_video_gets_its_own_hook(tmp_path):
+    """A news Short has no long thumbnail to share a headline with, and 12 of
+    16 stored Short thumbnails were one identical wordless portrait."""
+    result, gen = await _short_with_no_long_video(tmp_path, stored=None)
+    assert result.hook == "CASIO TALKS BACK"
+    assert result.hook_note == "written for this Short (no long video)"
+    kw = gen.await_args.kwargs
+    assert (kw["title"], kw["summary"]) == ("A Chatbot on a Casio", "It fits in 98 KiB.")
+    assert kw["source_text"] == "It fits in 98 KiB. The narration."
+    assert kw["recent_hooks"] == ["BIG BILL"]
+
+
+@pytest.mark.asyncio
+async def test_a_rejected_hook_says_why_and_leaves_the_image_alone(tmp_path):
+    result, _ = await _short_with_no_long_video(
+        tmp_path, stored=None, hook=("", "rejected twice (too long)"),
+    )
+    assert (result.hook, result.hook_note) == ("", "rejected twice (too long)")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stored,sc", [
+    ("", {}),                                          # the long thumbnail ran and has no words
+    (None, {"video_thumbnail_hook_enabled": "false"}),  # hooks are switched off
+])
+async def test_no_hook_is_written_when_the_pair_has_none_or_hooks_are_off(tmp_path, stored, sc):
+    result, gen = await _short_with_no_long_video(tmp_path, stored=stored, **sc)
+    gen.assert_not_awaited()
+    assert result.hook == ""
 
 
 @pytest.mark.asyncio

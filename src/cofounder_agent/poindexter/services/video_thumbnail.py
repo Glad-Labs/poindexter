@@ -710,7 +710,8 @@ async def load_post_context(pool: Any, task_id: str) -> dict[str, str]:
 async def load_recent_hooks(pool: Any, task_id: str, window: int) -> list[str]:
     """Hook text of the ``window`` most recent OTHER thumbnails, newest first.
 
-    Feeds the opener-variety rule. In a backfill each thumbnail stored becomes
+    Feeds the opener-variety rule. A post's long and Short thumbnails share one
+    hook, so each task counts once. In a backfill each thumbnail stored becomes
     "recent" for the next, so a batch diversifies itself.
     """
     if pool is None or window <= 0:
@@ -719,9 +720,14 @@ async def load_recent_hooks(pool: Any, task_id: str, window: int) -> list[str]:
         async with pool.acquire() as conn:
             rows = await conn.fetch(
                 """
-                SELECT metadata->>'hook' AS hook FROM media_assets
-                 WHERE type = 'video_thumbnail' AND task_id::text <> $1
-                   AND COALESCE(metadata->>'hook', '') <> ''
+                SELECT hook FROM (
+                    SELECT DISTINCT ON (task_id) metadata->>'hook' AS hook, created_at
+                      FROM media_assets
+                     WHERE type IN ('video_thumbnail', 'video_short_thumbnail')
+                       AND task_id::text <> $1
+                       AND COALESCE(metadata->>'hook', '') <> ''
+                     ORDER BY task_id, created_at DESC
+                ) one_per_task
                  ORDER BY created_at DESC LIMIT $2
                 """,
                 str(task_id), int(window),
@@ -826,6 +832,9 @@ async def compose_short_thumbnail(
     site_config: Any,
     video_path: str = "",
     hook_text: str | None = None,
+    title: str = "",
+    summary: str = "",
+    source_text: str = "",
     out_path: str | None = None,
     niche_slug: str | None = None,
 ) -> ThumbnailResult | None:
@@ -833,7 +842,11 @@ async def compose_short_thumbnail(
 
     The words are the PAIR's: the long thumbnail's hook (``hook_text``, else
     the stored one), so the Short and the long video share one headline and
-    no second model call is spent. ``video_frame`` here is a frame of the
+    no second model call is spent. A Short with no long video (a news Short)
+    has no headline to share, so one is written for it from ``title``,
+    ``summary`` and ``source_text`` (its narration) under the same checks:
+    without that, every news Short got one identical wordless portrait
+    (12 of 16 stored files, 2026-12-24). ``video_frame`` here is a frame of the
     Short itself, which is already vertical. ``None`` when
     ``video_short_thumbnail_enabled`` is off or chromium fails.
     """
@@ -843,7 +856,18 @@ async def compose_short_thumbnail(
     style = short_style_from_settings(site_config)
     if hook_text is None:
         hook_text = await load_stored_hook(pool, task_id)
-        note = "the long thumbnail's hook" if hook_text else "no long thumbnail hook to reuse"
+        if hook_text is None and _sc_bool(site_config, "video_thumbnail_hook_enabled", True):
+            recent = await load_recent_hooks(
+                pool, task_id, max(0, _sc_int(site_config, "video_thumbnail_hook_opener_window", 12)),
+            )
+            title, summary = title or ctx["title"], summary or ctx["summary"]
+            hook_text, note = await generate_thumbnail_hook(
+                title=title, summary=summary, source_text=f"{summary} {source_text}",
+                site_config=site_config, pool=pool, recent_hooks=recent,
+            )
+            note = note or "written for this Short (no long video)"
+        else:
+            note = "the long thumbnail's hook" if hook_text else "no long thumbnail hook to reuse"
     else:
         note = "the long thumbnail's hook" if hook_text else "the long thumbnail has no hook"
     hook = " ".join((hook_text or "").split())

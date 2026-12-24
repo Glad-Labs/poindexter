@@ -134,9 +134,17 @@ async def _compose_and_store(
     _video_type, thumb_type, suffix = _KIND[shorts]
     task_id = row["task_id"]
     if shorts:
+        # Only a Short with no long video needs these: they are what its own
+        # hook is written from.
+        from poindexter.services.short_package import load_short_context, load_short_package
+
+        package = await load_short_package(pool, task_id)
         result = await compose_short_thumbnail(
             task_id=task_id, pool=pool, site_config=site_config,
             video_path=str(row.get("video_path") or ""), hook_text=hook_text,
+            title=package.title if package else "",
+            summary=package.description if package else "",
+            source_text=(await load_short_context(pool, task_id))["script"],
             niche_slug=row.get("niche_slug") or None,
         )
         if result is None:
