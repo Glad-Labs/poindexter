@@ -239,6 +239,9 @@ def _init_sentry() -> bool:
         from poindexter.brain.bootstrap import (
             resolve_database_url,  # type: ignore[import-not-found]
         )
+        from poindexter.brain.docker_utils import (
+            hostside_service_url,  # type: ignore[import-not-found]
+        )
 
         # No SQL in an adapter (adapter-purity ratchet): the brain's shared
         # app_settings reader owns the query; this only opens a short-lived pool.
@@ -254,6 +257,7 @@ def _init_sentry() -> bool:
             init_options,
             setting_enabled,
         )
+        from poindexter.services.settings_defaults import DEFAULTS  # type: ignore[import-not-found]
 
         async def _read() -> dict[str, str]:
             pool = await asyncpg.create_pool(resolve_database_url(), min_size=1, max_size=1, timeout=5)
@@ -266,6 +270,8 @@ def _init_sentry() -> bool:
                     "environment",
                     "sentry_include_local_variables",
                     "sentry_secret_scrub_patterns",
+                    "glitchtip_base_url",
+                    "glitchtip_host_url",
                 ):
                     out[key] = (await read_app_setting(pool, key)) or ""
                 return out
@@ -276,7 +282,15 @@ def _init_sentry() -> bool:
     except Exception as exc:  # noqa: BLE001 — telemetry must never block the connector
         logger.warning("[mcp-http] Sentry init skipped: settings unreadable (%s: %s)", type(exc).__name__, exc)
         return False
-    dsn = cfg.get("sentry_dsn", "").strip()
+    # The stored DSN names the compose service; this process runs on the host,
+    # where that name does not resolve and every report was dropped.
+    dsn = hostside_service_url(
+        cfg.get("sentry_dsn", "").strip(),
+        cfg.get("glitchtip_base_url", "").strip(),
+        # This reads once, at startup, which on the deploy that adds the key can
+        # be before the worker has seeded it.
+        (cfg.get("glitchtip_host_url") or DEFAULTS["glitchtip_host_url"]).strip(),
+    )
     enabled = (cfg.get("sentry_enabled") or "true").strip().lower() in ("true", "1", "yes")
     if not dsn or not enabled:
         logger.info("[mcp-http] Sentry not configured (sentry_dsn empty or sentry_enabled=false)")

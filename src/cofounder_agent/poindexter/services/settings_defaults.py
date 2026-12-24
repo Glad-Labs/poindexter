@@ -4698,6 +4698,10 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     # wait between them. One retry absorbs a cold start or a provider blip.
     'newsletter_signup_canary_attempts': '2',
     'newsletter_signup_canary_retry_seconds': '30',
+    # Where GlitchTip answers for a process on the host (glitchtip_base_url is
+    # its address inside the compose network). The MCP connector reports its
+    # crashes here. Follows the published port in docker-compose.local.yml.
+    'glitchtip_host_url': 'http://127.0.0.1:8080',
     # Site error relay (infrastructure/cloudflare/sentry-relay). The public
     # site's Sentry SDK tunnels error envelopes to that Worker, which queues
     # them in D1; DrainSentryRelayJob pulls the queue into the local GlitchTip

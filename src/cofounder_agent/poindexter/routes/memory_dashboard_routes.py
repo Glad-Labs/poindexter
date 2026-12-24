@@ -33,8 +33,12 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import HTMLResponse, JSONResponse
 
 from middleware.api_token_auth import verify_api_token
+from poindexter.services.rag_excerpt import excerpt_around_query
 
 logger = logging.getLogger(__name__)
+
+# One line per search hit: enough to decide whether to open it.
+_EXCERPT_CHARS = 200
 
 router = APIRouter(
     tags=["memory-dashboard"],
@@ -201,11 +205,12 @@ async def memory_search_endpoint(
     source_table: str = Query("", description="Optional source_table filter"),
     min_similarity: float = Query(0.3, ge=0.0, le=1.0),
     limit: int = Query(10, ge=1, le=50),
+    include_summaries: bool = Query(True, description="Include collapsed-cluster summary rows"),
     _principal: str = Depends(verify_api_token),
 ) -> JSONResponse:
-    """Thin HTTP wrapper over `MemoryClient.search` for debugging +
-    dashboard use. Not intended as a high-throughput public search API —
-    it opens a fresh MemoryClient per request.
+    """Thin HTTP wrapper over `MemoryClient.search`: the dashboard and the MCP
+    server's memory tools search through it. Not intended as a high-throughput
+    public search API — it opens a fresh MemoryClient per request.
     """
     mem = None
     try:
@@ -216,6 +221,7 @@ async def memory_search_endpoint(
             source_table=source_table or None,
             min_similarity=min_similarity,
             limit=limit,
+            include_summaries=include_summaries,
         )
     except Exception as exc:
         logger.error("memory search failed: %s", exc, exc_info=True)
@@ -239,8 +245,13 @@ async def memory_search_endpoint(
                     "source_table": h.source_table,
                     "source_id": h.source_id,
                     "similarity": round(h.similarity, 4),
+                    "display_similarity": h.display_similarity,
                     "writer": h.writer,
                     "text_preview": h.text_preview,
+                    # The part of the chunk that matched, not its opening.
+                    "excerpt": excerpt_around_query(
+                        h.chunk_text or h.text_preview or "", q, _EXCERPT_CHARS
+                    ),
                     "metadata": h.metadata,
                 }
                 for h in hits

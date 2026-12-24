@@ -6,7 +6,7 @@ DB-dependent endpoints are tested with mocked MemoryClient.
 """
 
 from datetime import datetime, timedelta, timezone
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
@@ -74,3 +74,51 @@ class TestRouteRegistration:
         from poindexter.routes.memory_dashboard_routes import router
         paths = [r.path for r in router.routes]
         assert "/memory" in paths
+
+
+class TestMemorySearchRoute:
+    """The MCP server's memory tools read this response."""
+
+    @pytest.fixture
+    def search(self):
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+
+        from middleware.api_token_auth import verify_api_token
+        from poindexter.memory.client import MemoryHit
+        from poindexter.routes.memory_dashboard_routes import router
+
+        hit = MemoryHit(
+            source_table="memory",
+            source_id="notes/power.md",
+            similarity=-1.12863,
+            text_preview="Filler sentence. " * 5,
+            writer="claude-code",
+            origin_path=None,
+            chunk_text="Filler sentence. " * 100 + "The Shelly plug meters the wall. " + "Tail words. " * 100,
+            display_similarity=0.244,
+        )
+        client = AsyncMock()
+        client.search.return_value = [hit]
+        app = FastAPI()
+        app.include_router(router)
+        app.dependency_overrides[verify_api_token] = lambda: "test"
+        with patch(
+            "poindexter.routes.memory_dashboard_routes._get_memory_client",
+            AsyncMock(return_value=client),
+        ):
+            yield TestClient(app), client
+
+    def test_a_hit_carries_the_matching_text_and_a_readable_score(self, search):
+        http, _ = search
+        (hit,) = http.get("/api/memory/search?q=shelly+plug").json()["hits"]
+        assert hit["similarity"] == -1.1286
+        assert hit["display_similarity"] == 0.244
+        assert "Shelly plug" in hit["excerpt"]
+        assert len(hit["excerpt"]) < 260
+
+    @pytest.mark.parametrize(("query", "expected"), [("", True), ("&include_summaries=false", False)])
+    def test_summaries_can_be_left_out(self, search, query, expected):
+        http, client = search
+        http.get(f"/api/memory/search?q=x{query}")
+        assert client.search.await_args.kwargs["include_summaries"] is expected

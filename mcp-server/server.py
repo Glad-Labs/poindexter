@@ -1003,37 +1003,40 @@ async def search_memory(
             collapsed old embeddings and are usually what you want.
     """
     try:
-        mc = await _get_memory_client()
-        hits = await mc.search(
-            query,
-            source_table=source_filter or None,
-            min_similarity=min_similarity,
-            limit=top_k,
-            include_summaries=include_summaries,
-        )
+        # The worker runs the search, not this process: hybrid retrieval and
+        # reranking need LlamaIndex and a cross-encoder, which this server's
+        # venv does not carry. Searching in-process meant a different, weaker
+        # ranking here than everywhere else.
+        params = urllib.parse.urlencode({
+            "q": query,
+            "source_table": source_filter,
+            "min_similarity": min_similarity,
+            "limit": max(1, min(int(top_k), 50)),
+            "include_summaries": str(bool(include_summaries)).lower(),
+        })
+        # The first search after a worker restart loads the reranker.
+        result = await _api("GET", f"/api/memory/search?{params}", timeout=60.0)
+        if "error" in result:
+            return f"Memory search failed: {_api_error(result)}"
+        hits = result.get("hits") or []
         if not hits:
             return f'No results for "{query}" above similarity threshold {min_similarity}.'
 
-        # Window the one-line preview onto the query rather than head-slicing
-        # it. This tool is a locator — 200 chars per hit, to decide what to
-        # go and read — so those 200 chars should be the part that MATCHED.
-        # A chunk is up to 6000 chars; its opening frequently says nothing
-        # about why it came back.
-        try:
-            from poindexter.services.rag_excerpt import excerpt_around_query as _excerpt
-        except Exception:  # pragma: no cover — services/ optional in CI shape
-            def _excerpt(text: str, _q: str, n: int) -> str:
-                return text[:n]
-
         lines = [f'Memory search: "{query}" ({len(hits)} results)\n']
         for i, hit in enumerate(hits, 1):
-            meta = hit.metadata
-            origin = meta.get("origin", hit.writer or hit.source_table)
+            meta = hit.get("metadata") or {}
+            origin = meta.get("origin", hit.get("writer") or hit["source_table"])
             mtype = meta.get("type", meta.get("state", ""))
-            payload = hit.chunk_text or hit.text_preview or ""
-            preview = _excerpt(payload, query, 200).replace("\n", " ")
+            # ``excerpt`` is the part of the chunk that matched; a worker that
+            # predates it still sends the preview.
+            preview = (hit.get("excerpt") or hit.get("text_preview") or "")[:200].replace("\n", " ")
+            # A reranked hit's ``similarity`` is an unbounded logit; the
+            # display score is the same ranking on a 0-1 scale.
+            score = hit.get("display_similarity")
+            if score is None:
+                score = hit["similarity"]
             lines.append(
-                f"{i}. [{hit.similarity:.4f}] [{hit.source_table}] {hit.source_id}"
+                f"{i}. [{score:.4f}] [{hit['source_table']}] {hit['source_id']}"
                 + (f" (origin={origin}, type={mtype})" if mtype else f" (origin={origin})")
                 + f"\n   {preview}"
             )

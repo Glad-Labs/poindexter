@@ -20,6 +20,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Protocol
+from urllib.parse import urlsplit, urlunsplit
 
 logger = logging.getLogger(__name__)
 
@@ -78,6 +79,28 @@ def hostside_url(url: str) -> str:
     if not url or IN_DOCKER:
         return url
     return url.replace("://host.docker.internal:", "://127.0.0.1:")
+
+
+def hostside_service_url(url: str, internal_base: str, host_base: str) -> str:
+    """Point a compose-network URL at the port that service publishes on the host.
+
+    ``sentry_dsn`` is ``http://<key>@glitchtip-web:8000/1``: a service name only
+    containers resolve, on a port the host sees under another number, so
+    :func:`hostside_url` cannot translate it. When ``url`` is on the same
+    host:port as ``internal_base``, its host:port becomes ``host_base``'s and
+    everything else, credentials included, is kept.
+
+    No-op inside Docker, and for a URL that points anywhere else.
+    """
+    if not url or not internal_base or not host_base or IN_DOCKER:
+        return url
+    parts, internal, host = urlsplit(url), urlsplit(internal_base), urlsplit(host_base)
+    userinfo, at, hostport = parts.netloc.rpartition("@")
+    if not host.netloc or hostport != internal.netloc:
+        return url
+    return urlunsplit(
+        (host.scheme, f"{userinfo}{at}{host.netloc}", parts.path, parts.query, parts.fragment)
+    )
 
 
 async def resolve_url(
