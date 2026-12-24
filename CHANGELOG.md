@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## [0.167.1](https://github.com/Glad-Labs/poindexter/compare/v0.167.0...v0.167.1) (2026-12-24)
+
+
+### Bug Fixes
+
+* **deploy:** an image build cut off by the pass limit keeps its downloads ([#4832](https://github.com/Glad-Labs/poindexter/issues/4832))
+
 ## [0.167.0](https://github.com/Glad-Labs/poindexter/compare/v0.166.0...v0.167.0) (2026-12-24)
 
 

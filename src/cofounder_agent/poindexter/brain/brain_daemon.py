@@ -1306,6 +1306,69 @@ async def _resolve_pool(pool):
     return getattr(holder, "pool", None)
 
 
+# Defaults for app_settings.brain_notify_send_attempts / _retry_delay_seconds.
+NOTIFY_SEND_ATTEMPTS = 3
+NOTIFY_RETRY_DELAY_SECONDS = 3
+_NOTIFY_MAX_WAIT_SECONDS = 30
+
+
+async def _notify_retry_policy(pool) -> tuple[int, int]:
+    """``(attempts, first wait)``. Asked for only after a send has failed.
+
+    A send must not need the database: a database outage is when the page
+    matters most. So a missing, slow or broken pool means the defaults.
+    """
+    async def read(key: str, default: int) -> int:
+        try:
+            raw = await asyncio.wait_for(_read_app_setting(pool, key, str(default)), timeout=5)
+            return max(0, int(str(raw).strip()))
+        except Exception as exc:  # noqa: BLE001 — see above
+            logger.warning("[BRAIN] %s unreadable (%s); using %d", key, type(exc).__name__, default)
+            return default
+
+    if pool is None:
+        return NOTIFY_SEND_ATTEMPTS, NOTIFY_RETRY_DELAY_SECONDS
+    return (
+        max(1, await read("brain_notify_send_attempts", NOTIFY_SEND_ATTEMPTS)),
+        await read("brain_notify_retry_delay_seconds", NOTIFY_RETRY_DELAY_SECONDS),
+    )
+
+
+async def _post_notification(req: urllib.request.Request, *, pool, channel: str):
+    """POST one page or notice, trying again when the network is at fault.
+
+    An alert is marked dispatched after one call here and its repeats are then
+    suppressed as duplicates, so a send lost to a dropped connection was lost
+    for good: six warnings on 2026-12-21, and on 2026-12-23 a page Telegram
+    never got. Retried: connection errors, timeouts, HTTP 429 and 5xx, with a
+    doubling wait. Any other HTTP status is the message or the credentials, and
+    asking again cannot fix that. A retry can deliver the same message twice
+    (the reset may come after it was accepted); that beats not at all.
+    """
+    attempt = 0
+    attempts = delay = None
+    while True:
+        attempt += 1
+        try:
+            # urllib is sync — run in a thread so we don't block the event loop.
+            return await asyncio.to_thread(urllib.request.urlopen, req, timeout=10)
+        except OSError as exc:  # URLError, HTTPError, timeouts and resets are all OSError
+            code = getattr(exc, "code", None)
+            if code is not None and code != 429 and code < 500:
+                raise
+            if attempts is None or delay is None:
+                attempts, delay = await _notify_retry_policy(pool)
+            if attempt >= attempts:
+                raise
+            wait = min(delay, _NOTIFY_MAX_WAIT_SECONDS)
+            logger.warning(
+                "[BRAIN] %s send failed (%s: %s), attempt %d of %d; trying again in %ds",
+                channel, type(exc).__name__, exc, attempt, attempts, wait,
+            )
+        await asyncio.sleep(wait)
+        delay *= 2
+
+
 async def send_telegram(
     message: str,
     *,
@@ -1392,10 +1455,7 @@ async def send_telegram(
             data=payload,
             headers={"Content-Type": "application/json"},
         )
-        # urllib is sync — run in a thread so we don't block the event loop.
-        def _do_post():
-            return urllib.request.urlopen(req, timeout=10)
-        resp = await asyncio.to_thread(_do_post)
+        resp = await _post_notification(req, pool=pool, channel="Telegram")
         if not (200 <= resp.status < 300):
             return None
         # Parse the message_id out of the response so callers can thread
@@ -1505,9 +1565,7 @@ async def send_discord(
                 "User-Agent": "PoinDexterBrain/1.0",
             },
         )
-        def _do_post():
-            return urllib.request.urlopen(req, timeout=10)
-        resp = await asyncio.to_thread(_do_post)
+        resp = await _post_notification(req, pool=pool, channel="Discord")
         if not (200 <= resp.status < 300):
             return None
         # Try to extract message.id when ``?wait=true`` was set. Vanilla
@@ -1630,6 +1688,7 @@ async def notify(message: str, *, pool=None) -> dict[str, object]:
             "telegram_message_id": int | None,
             "discord_message_id": str | None,
             "ok": bool,                     # True iff at least one channel accepted
+            "telegram_failed": bool,        # the page did not reach the phone
         }
 
     Backward compat: the dict is truthy when ``ok=True`` (mappings are
@@ -1652,6 +1711,8 @@ async def notify(message: str, *, pool=None) -> dict[str, object]:
         "telegram_message_id": tg_id if isinstance(tg_id, int) else None,
         "discord_message_id": dc_id if isinstance(dc_id, str) else None,
         "ok": bool(tg_id) or bool(dc_id),
+        # The phone did not ring, even though Discord makes this "ok".
+        "telegram_failed": not tg_id,
     }
 
 

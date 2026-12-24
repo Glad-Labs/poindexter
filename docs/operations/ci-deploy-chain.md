@@ -1346,7 +1346,8 @@ How the step behaves, and why:
   restarts once, as the container bounce does for a missing record.
 - A restart onto broken code is caught downstream, not here:
   `PoindexterSystemdUnitRestartLooping` pages a `poindexter-*` unit stuck in
-  `activating` for 10 minutes.
+  `activating` for 10 minutes. Oneshots are left out, because systemd reports
+  one as `activating` the whole time it runs.
 
 The deploy-sync user needs root or passwordless sudo for these restarts, the
 same posture as the connector's. A narrow grant:
@@ -1485,7 +1486,9 @@ Poetry keeps a wheel only once it is complete, and the CPU torch wheel is 196 MB
 at the 0.1 to 0.16 MB/s of that night it needs 20 to 30 minutes, more than any
 one pass. `docker_build/resumable_downloads.py` runs Poetry and
 `playwright install` with a downloader that writes `<name>.part` in the cache and
-continues it with an HTTP range request. A partial file never has the final name.
+continues it with an HTTP range request. A connection that drops is reopened in the
+same build, for as long as each try brings bytes (on 2026-12-24 one drop at 42 of
+98 MB cost a pass). A partial file never has the final name.
 It is renamed only after it matches the lockfile's hash (a wheel) or passes the
 zip checksum (a browser archive), and one that fails the check is thrown away.
 The script is bind-mounted into the step, so it is not in the image.

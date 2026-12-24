@@ -507,7 +507,7 @@ wheels = [
 
 [[package]]
 name = "poindexter-mcp"
-version = "0.167.0"
+version = "0.167.1"
 source = { editable = "." }
 dependencies = [
     { name = "apscheduler" },

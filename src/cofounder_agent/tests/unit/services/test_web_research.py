@@ -343,6 +343,65 @@ class TestDDGTimeoutPath:
         assert results[1]["snippet"] == "body 2"
 
 
+class TestUnusableSearchLinks:
+    """Brave cloaks its result links as relative ``/go/v1/<token>`` paths.
+
+    On 2026-12-22 and 12-23 all five results for the day's article were such
+    paths, nothing could be fetched, and the writer had no web sources.
+    """
+
+    CLOAKED = {"title": "C", "href": "/go/v1/ASo-3eWcowLkayvT4AGp6cZ0Yjv", "body": "b"}
+    REAL = {"title": "R", "href": "https://real.example/a", "body": "b"}
+
+    async def _search(self, answers, config=None):
+        ddgs = MagicMock()
+        ddgs.text.side_effect = answers
+        cls = MagicMock()
+        cls.return_value.__enter__ = MagicMock(return_value=ddgs)
+        cls.return_value.__exit__ = MagicMock(return_value=False)
+        cfg = {"web_research_ddg_retry_base_delay_ms": "0", **(config or {})}
+        with patch.dict("sys.modules", {"ddgs": MagicMock(DDGS=cls)}):
+            researcher = WebResearcher(site_config=SiteConfig(initial_config=cfg))
+            return await researcher._ddg_search("test", 5), ddgs.text
+
+    @pytest.mark.asyncio
+    async def test_an_answer_of_only_cloaked_links_is_retried(self):
+        results, text = await self._search([[self.CLOAKED] * 5, [self.REAL]])
+        assert [r["url"] for r in results] == ["https://real.example/a"]
+        assert text.call_count == 2
+
+    @pytest.mark.asyncio
+    async def test_cloaked_links_never_reach_the_caller(self):
+        results, text = await self._search([[self.CLOAKED, self.REAL]])
+        assert [r["url"] for r in results] == ["https://real.example/a"]
+        assert text.call_count == 1
+
+    @pytest.mark.asyncio
+    async def test_nothing_usable_after_every_attempt_is_an_empty_result(self):
+        results, text = await self._search([[self.CLOAKED]] * 3)
+        assert results == []
+        assert text.call_count == 3
+
+    @pytest.mark.asyncio
+    async def test_brave_is_not_asked_by_default(self):
+        _, text = await self._search([[self.REAL]])
+        asked = text.call_args.kwargs["backend"].split(",")
+        assert "brave" not in asked and "auto" not in asked and "yahoo" in asked
+
+    @pytest.mark.asyncio
+    async def test_the_engine_list_is_a_setting(self):
+        _, text = await self._search(
+            [[self.REAL]], {"web_research_search_backends": "yahoo,startpage"}
+        )
+        assert text.call_args.kwargs["backend"] == "yahoo,startpage"
+
+    def test_seeded_engine_list_matches_the_code_default(self):
+        from poindexter.services.settings_defaults import DEFAULTS
+        from poindexter.services.web_research import DEFAULT_SEARCH_BACKENDS
+
+        assert DEFAULTS["web_research_search_backends"] == DEFAULT_SEARCH_BACKENDS
+
+
 class TestExtractContentEdgeCases:
     @pytest.mark.asyncio
     async def test_no_article_or_main_or_body_returns_empty(self):
@@ -469,7 +528,7 @@ class TestDDGRetry:
     async def test_transient_failure_is_retried_then_succeeds(self):
         calls = {"n": 0}
 
-        def _flaky(query, max_results):
+        def _flaky(query, max_results, backend):
             calls["n"] += 1
             if calls["n"] == 1:
                 raise RuntimeError("No results found.")

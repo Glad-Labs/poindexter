@@ -719,10 +719,11 @@ async def lifespan(app: FastAPI):
                 )
             )
             if _rerank_on:
-                # Run in background so worker startup isn't blocked on
-                # the 80MB model download (first-ever boot only) +
-                # ~3-5s load. After this completes the rerank cache is
-                # populated in the same process.
+                # In a thread, not only a task: uvicorn opens the port when
+                # the event loop is free, so a blocking load here keeps the
+                # API down until it ends. ~5 s with the weights on disk; on
+                # 2026-12-24 a rebuilt container had to download them over a
+                # slow link and refused connections for minutes.
                 async def _warm_reranker():
                     try:
                         from poindexter.services.rag_engine import (
@@ -737,7 +738,7 @@ async def lifespan(app: FastAPI):
                             async def _aretrieve(self, _qb):
                                 return []
                         inst = cls(inner=_NullInner(), top_k=1, site_config=_site_cfg_for_warm)
-                        inst._get_model()  # forces SentenceTransformer load
+                        await asyncio.to_thread(inst._get_model)
                         logger.info(
                             "[LIFESPAN] Cross-encoder reranker warmed: %s",
                             list(_RERANKER_CACHE.keys()),
