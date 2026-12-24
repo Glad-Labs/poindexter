@@ -59,8 +59,17 @@ COPY pyproject.toml poetry.lock ./
 # through to the imperative _SAMPLES / Module-v1 directory-scan fallback in
 # plugins/registry.py — the same path the worker image (Dockerfile.worker)
 # relies on with --no-root, proven working in production.
-RUN poetry config virtualenvs.create false && \
-    poetry install --no-root --only main --no-interaction --no-ansi --extras "rerank pipeline qa rag"
+#
+# The cache mount and resumable_downloads.py keep what a cancelled build already
+# downloaded: finished wheels, and the finished part of an unfinished one. The
+# deploy pass cancels a build that runs past its time limit, and until 2026-12-24
+# every retry started again from zero (docs/operations/ci-deploy-chain.md, "A
+# rebuild that outlives a deploy pass"). The mount is outside the image. Its id
+# is shared, so images built side by side download a wheel once.
+RUN --mount=type=cache,id=poindexter-pypoetry,target=/root/.cache/pypoetry \
+    --mount=type=bind,source=docker_build/resumable_downloads.py,target=/tmp/resumable_downloads.py \
+    poetry config virtualenvs.create false && \
+    python /tmp/resumable_downloads.py poetry install --no-root --only main --no-interaction --no-ansi --extras "rerank pipeline qa rag"
 
 # Fail-fast verification — confirm the rerank stack landed AND that torch is the
 # CPU build (mirror of the worker image). sentence-transformers is an opt-in
@@ -76,7 +85,10 @@ RUN python -c "import sentence_transformers, torch; assert torch.version.cuda is
 # /root/.cache/ms-playwright/ during build. We skip the OS deps install
 # step (--with-deps would re-pin apt packages) because we already
 # installed the required libs above.
-RUN python -m playwright install chromium
+# The ~330 MB of browser zips resume across builds the same way as the wheels.
+RUN --mount=type=cache,id=poindexter-playwright,target=/var/cache/playwright-mirror \
+    --mount=type=bind,source=docker_build/resumable_downloads.py,target=/tmp/resumable_downloads.py \
+    python /tmp/resumable_downloads.py playwright /var/cache/playwright-mirror chromium
 
 # Copy application code
 COPY . .

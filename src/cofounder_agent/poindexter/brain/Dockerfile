@@ -66,15 +66,24 @@ COPY poindexter/brain/pyproject.toml poindexter/brain/poetry.lock /app/
 # dropped `include_local_variables`, so `sentry_sdk.init` raised and the brain ran
 # with no error tracking behind one WARNING line. A host with the old layer cached
 # never saw it. Move both majors together, with the init options re-checked.
-RUN pip install --no-cache-dir 'poetry==2.2.1' && \
+#
+# The two cache mounts keep finished wheels when the deploy pass cancels this
+# build, so the next pass does not download them again (docs/operations/
+# ci-deploy-chain.md, "A rebuild that outlives a deploy pass"). They are outside
+# the image, so nothing has to be deleted at the end. Do not bring back the
+# `rm -rf /root/.cache/...` that used to close this step: it would empty the
+# cache every image shares. The braces keep `|| true` to the uninstall alone:
+# without them it also turned a failed `poetry install` into a green build.
+RUN --mount=type=cache,id=poindexter-pip,target=/root/.cache/pip \
+    --mount=type=cache,id=poindexter-pypoetry,target=/root/.cache/pypoetry \
+    pip install 'poetry==2.2.1' && \
     poetry config virtualenvs.create false && \
     poetry install --no-root --no-interaction --no-ansi && \
-    pip install --no-cache-dir 'pyroscope-io>=0.8.5' 'sentry-sdk>=2.70,<3' 'py-spy>=0.4.0' && \
+    pip install 'pyroscope-io>=0.8.5' 'sentry-sdk>=2.70,<3' 'py-spy>=0.4.0' && \
     python -c "import pyroscope; assert hasattr(pyroscope, 'configure'), 'pyroscope wheel missing configure()'; print('[BUILD] pyroscope-io OK — configure available')" && \
     python -c "import sentry_sdk; print('[BUILD] sentry-sdk OK —', sentry_sdk.VERSION)" && \
     py-spy --version && \
-    pip uninstall -y poetry poetry-core poetry-plugin-export 2>/dev/null || true && \
-    rm -rf /root/.cache/pip /root/.cache/pypoetry
+    { pip uninstall -y poetry poetry-core poetry-plugin-export 2>/dev/null || true; }
 # The brain is the ``poindexter.brain`` package (Glad-Labs/poindexter#1046). One
 # COPY of the package plus the package root's ``__init__.py``; nothing is copied
 # flat and nothing is mirrored: the container imports exactly what the tests import.

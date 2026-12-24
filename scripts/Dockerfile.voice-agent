@@ -51,7 +51,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # (the install command Matt's been running by hand). Locking explicitly so
 # `docker build` is reproducible, vs `pipecat-ai[silero,whisper,...]`
 # floating to whatever happens to be on PyPI today.
-RUN pip install --no-cache-dir --upgrade pip && pip install --no-cache-dir \
+#
+# The cache mount keeps finished wheels when the deploy pass cancels this build
+# (docs/operations/ci-deploy-chain.md, "A rebuild that outlives a deploy pass").
+RUN --mount=type=cache,id=poindexter-pip,target=/root/.cache/pip \
+    pip install --upgrade pip && pip install \
         "pipecat-ai[silero,whisper,ollama,kokoro,local,webrtc,livekit]" \
         pipecat-ai-small-webrtc-prebuilt \
         sounddevice \

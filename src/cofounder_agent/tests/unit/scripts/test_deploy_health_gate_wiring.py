@@ -22,7 +22,7 @@ def test_gate_script_exists_and_is_referenced():
 def test_snapshot_is_taken_before_the_rebuild_and_verify_runs_after_apply():
     text = _text()
     snap = text.index('"$HEALTH_GATE" snapshot')
-    build = text.index('start-stack.sh" build $rebuild_services')
+    build = text.index('start-stack.sh" build $group')
     apply_ = text.index('start-stack.sh" up -d --no-build')
     verify = text.index('"$HEALTH_GATE" "${gate_args[@]}"')
     assert snap < build < apply_ < verify
@@ -45,7 +45,7 @@ def test_rollback_marker_blocks_a_rebuild_of_the_same_sha():
     text = _text()
     assert 'printf \'%s %s\\n\' "$head_sha" "$gate_rolled_back" > "$ROLLBACK_MARKER_FILE"' in text
     assert 'if [ "$rb_sha" = "$head_sha" ]' in text
-    assert text.index('if [ "$rb_sha" = "$head_sha" ]') < text.index('start-stack.sh" build $rebuild_services')
+    assert text.index('if [ "$rb_sha" = "$head_sha" ]') < text.index('start-stack.sh" build $group')
 
 
 def test_bounced_containers_are_verified_by_name():

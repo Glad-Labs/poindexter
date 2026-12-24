@@ -62,7 +62,7 @@ MAX_AGE_SETTING_KEY = "deploy_sync_max_age_minutes"
 STREAK_SETTING_KEY = "deploy_sync_error_streak_threshold"
 
 # The timer fires every 10 minutes; 35 gives three missed fires plus slack for
-# a long pass (TimeoutStartSec is 900s, and a rebuild pass can legitimately
+# a long pass (the launcher's limit is 900s, and a rebuild pass can legitimately
 # run for several minutes). Tight enough that a frozen timer is caught inside
 # one cycle of the 45-minute outage that motivated this.
 DEFAULT_MAX_AGE_MINUTES = 35
@@ -332,8 +332,10 @@ async def run_deploy_sync_probe(pool: Any) -> dict[str, Any]:
                 f"Most recent details, newest first:\n"
                 + "\n".join(f"- {d or '(none)'}" for d in details_list)
                 + "\n\nCommon causes: DNS/network failure on `git fetch`, a "
-                "dirty deploy clone blocking `git reset --hard`, or a failing "
-                "image build. See `~/.poindexter/deploy-checkout-sync.log`."
+                "dirty deploy clone blocking `git reset --hard`, a failing image "
+                "build, or one that keeps running out of time on a slow link "
+                "(\"image build out of time\" above: finished downloads are kept, "
+                "so it normally catches up by itself). See `~/.poindexter/deploy-checkout-sync.log`."
             ),
             extra={
                 "error_streak": streak_n,
