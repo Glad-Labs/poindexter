@@ -522,7 +522,7 @@ docker ps | grep gpu-scraper   # if containerized
 **Means.** A host volume is running low on free disk space. This is a **Prometheus** alert. (It used to be a Grafana SQL rule, but that rule was mislabeled — it actually queried `pg_database_size`, duplicating [§ DB Size Warning](#db-size-warning) — so it was removed 2026-06-03 and replaced with real host-disk monitoring.) Two thresholds fire:
 
 - **`PoindexterDiskSpaceLow`** (warning) — a filesystem has under 20 GB free for 10 minutes.
-- **`PoindexterDiskSpaceCritical`** (critical) — under 10 GB free for 5 minutes; Postgres writes, Docker pulls, and image generation will start failing.
+- **`PoindexterDiskSpaceCritical`** (critical) — under 10 GB free for 5 minutes; anything writing to that disk will start failing. On `/` or the disk that holds Docker's data, that includes Postgres, Docker pulls and image generation. On another disk (a games library, say) it does not, and pruning Docker frees nothing there: run `sudo du -xh --max-depth=2 <mountpoint> | sort -rh | head` to see what filled it.
 
 Both are **DB-rendered**, not static: they live in `DEFAULT_RULES` in `services/prometheus_rule_builder.py` (not `infrastructure/prometheus/alerts/infrastructure.yml`, which keeps only a pointer comment) so the 20/10 GB thresholds and the total-size filter are tunable via `app_settings` — `prometheus.threshold.disk_free_warning_gb`, `disk_free_critical_gb`, `disk_min_total_gb`. `RenderPrometheusRulesJob` writes them into `rules/*.yml` every 5 minutes.
 
@@ -534,22 +534,21 @@ Source is node_exporter's `node_filesystem_free_bytes`, filtered to `fstype=~"ex
 
 **Triage.**
 
-```powershell
-# Free space per drive (Windows host)
-Get-PSDrive -PSProvider FileSystem | Select-Object Name,Used,Free
+```bash
+# Free space per disk, then what fills the one the alert names
+df -h -x tmpfs -x overlay
+sudo du -xh --max-depth=2 <mountpoint> 2>/dev/null | sort -rh | head -20
 docker system df
 ```
 
-**Fix.** Free up headroom on the named volume:
-
-```powershell
-powershell scripts/docker-prune.ps1   # gentle: prunes dangling images + build cache
-```
+**Fix.** If the named disk holds Docker's data (`docker info -f '{{.DockerRootDir}}'`), the build cache is usually the biggest thing that is safe to drop:
 
 ```bash
-# Heavier hammer (also drops unused volumes — read the warning):
-docker system prune -af --volumes
+docker builder prune -af   # build cache only; the next image build is slower
+docker image prune -af     # images no container uses, including parked services'
 ```
+
+Do **not** reach for `docker system prune --volumes`. It removes stopped containers first, which leaves their volumes unused, and then deletes those volumes: a parked or crashed service loses its data.
 
 Other space to reclaim: clear old local model files, or archive high-churn tables (`cost_logs` / `page_views`). For Postgres-specific growth, see [§ DB Size Warning](#db-size-warning).
 
