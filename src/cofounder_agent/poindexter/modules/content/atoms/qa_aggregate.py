@@ -324,6 +324,10 @@ async def run(state: dict[str, Any]) -> dict[str, Any]:
             severity="info",
             all_rail_score=result.get("qa_all_rail_score"),
         )
+        # The rails ran on this pass too. Counted here because the terminal
+        # block below never sees it: qa.rewrite clears the review channel, so
+        # a rejection that got rewritten was missing from every gate's total.
+        await _bump_gate_counters(state, reviews)
         # Defer: route to qa.rewrite. NO persist, NO _halt. Omit qa_reviews —
         # its operator.add reducer would concat stale+fresh on the terminal
         # pass; the terminal pass populates it once. Pass the counter through
@@ -506,32 +510,7 @@ async def run(state: dict[str, Any]) -> dict[str, Any]:
                 "proceeds without crash protection this run): %s", exc,
             )
 
-    # Bump the qa_gates run counters (total_runs / total_rejections) for
-    # every rail that produced a review. The legacy cross_model_qa stage did
-    # this via MultiModelQA.review() -> record_chain_run; #355 routed QA
-    # through the qa.* atoms, which bypass review(), so the counters froze at
-    # 0 and the operator dashboard showed every gate as last_run_at=NEVER
-    # (poindexter#553). Fire it here so the counters reflect every
-    # qa.aggregate pass (approve and reject). Best-effort — a telemetry
-    # write must never break the pipeline.
-    pool = resolve_pool(state, atom="qa.aggregate")
-    if pool is not None:
-        try:
-            from poindexter.services.qa_gates_db_writer import record_chain_run
-            await record_chain_run(pool, reviews)
-        except Exception as exc:  # noqa: BLE001
-            # WARNING for the same reason as the qa_pass_completed write
-            # below — and this one has already burned us once. When these
-            # counters froze at 0 (poindexter#553, the bug the comment above
-            # describes) the operator dashboard showed every gate as
-            # last_run_at=NEVER, which is indistinguishable from "QA never
-            # ran". A silent regression here reproduces that display exactly.
-            logger.warning(
-                "[qa.aggregate] qa_gates counter update FAILED (%s: %s) — "
-                "gate run/rejection counters are not advancing, so the "
-                "operator dashboard will drift toward last_run_at=NEVER.",
-                type(exc).__name__, exc,
-            )
+    await _bump_gate_counters(state, reviews)
 
     # One audit row per QA pass with the full reviewer breakdown. The
     # legacy MultiModelQA.review() emitted this; #355 bypassed review() so
@@ -551,6 +530,33 @@ async def run(state: dict[str, Any]) -> dict[str, Any]:
     )
 
     return out
+
+
+async def _bump_gate_counters(state: dict[str, Any], reviews: list[Any]) -> None:
+    """Bump qa_gates total_runs / total_rejections for every rail that reviewed.
+
+    Called on every qa.aggregate pass: approve, reject, and a reject deferred
+    to qa.rewrite. The legacy cross_model_qa stage did this via
+    MultiModelQA.review(); #355 routed QA through the qa.* atoms, which bypass
+    review(), so the counters froze at 0 and the dashboard showed every gate as
+    last_run_at=NEVER (poindexter#553). Best-effort — a telemetry write must
+    never break the pipeline.
+    """
+    pool = resolve_pool(state, atom="qa.aggregate")
+    if pool is None:
+        return
+    try:
+        from poindexter.services.qa_gates_db_writer import record_chain_run
+        await record_chain_run(pool, reviews)
+    except Exception as exc:  # noqa: BLE001
+        # WARNING, not debug: a silent failure here shows as last_run_at=NEVER,
+        # which is indistinguishable from "QA never ran".
+        logger.warning(
+            "[qa.aggregate] qa_gates counter update FAILED (%s: %s) — "
+            "gate run/rejection counters are not advancing, so the "
+            "operator dashboard will drift toward last_run_at=NEVER.",
+            type(exc).__name__, exc,
+        )
 
 
 def _emit_qa_pass_event(

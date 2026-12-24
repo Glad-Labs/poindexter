@@ -136,9 +136,12 @@ def _get_embed_model(
 
     from llama_index.embeddings.ollama import OllamaEmbedding
 
+    from poindexter.brain.docker_utils import hostside_url
+
     embed = OllamaEmbedding(
         model_name=model_name,
-        base_url=base_url,
+        # Stored in container form; the host CLI needs the loopback form.
+        base_url=hostside_url(base_url),
         ollama_additional_kwargs=embed_options or {},
     )
     _EMBED_MODEL_CACHE[cache_key] = embed

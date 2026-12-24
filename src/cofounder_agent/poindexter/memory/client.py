@@ -23,6 +23,8 @@ from typing import Any
 import asyncpg
 import httpx
 
+from poindexter.brain.docker_utils import hostside_url
+
 logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
@@ -250,7 +252,7 @@ class MemoryClient:
                 "`poindexter settings set ollama_base_url <url>` "
                 "(DB-first config — no hardcoded default, #198/#368)."
             )
-        return value.rstrip("/")
+        return hostside_url(value.rstrip("/"))
 
     async def close(self) -> None:
         """Close the pool + HTTP client. Safe to call multiple times.

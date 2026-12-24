@@ -103,6 +103,7 @@ import re
 from collections.abc import AsyncIterator
 from typing import Any
 
+from poindexter.brain.docker_utils import hostside_url
 from poindexter.plugins.llm_provider import LANGFUSE_USAGE_RECORDED_KEY, Completion, Token
 from poindexter.services.cost_guard import is_local_base_url
 from poindexter.services.llm_providers.coldload_guard import maybe_reclaim_before_coldload
@@ -1051,11 +1052,15 @@ class LiteLLMProvider:
         override map reads naturally next to the per-step model pins.
         glad-labs-stack#2051: routes eviction-prone models to a
         GPU-pinned second Ollama instance.
+
+        The address is stored in its container form; a call made from the
+        host (the ``poindexter`` CLI) needs the loopback form.
         """
-        return (
+        base = (
             self._model_api_base_overrides.get(resolved_model)
             or self._api_base
         )
+        return hostside_url(base) if base else base
 
     def _api_base_applies(self, resolved_model: str) -> bool:
         """Whether the effective ``api_base`` should be attached to this call.

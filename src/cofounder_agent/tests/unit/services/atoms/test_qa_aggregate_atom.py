@@ -335,6 +335,27 @@ class TestQaAggregateBumpsGateCounters:
         # ...AND the existing reject persistence still happens.
         assert db.update_task_calls[0][1]["status"] == "rejected"
 
+    async def test_a_reject_sent_for_rewrite_is_counted_too(self):
+        """qa.rewrite clears the review channel, so this pass is the only one
+        that ever sees these reviews: until 2026-12-24 every rewritten
+        rejection was missing from the gate totals."""
+        db = _GateDB()
+        out = await qa_aggregate.run({
+            "platform": FakePlatform(),
+            "task_id": "task-rescue",
+            "content": "body.", "title": "T",
+            "database_service": db,
+            "qa_rail_reviews": [
+                {"reviewer": "ollama_critic", "approved": False, "score": 40.0,
+                 "provider": "ollama", "advisory": False, "feedback": "thin"},
+                {"reviewer": "citation_grounding", "approved": False, "score": 88.0,
+                 "provider": "citation_grounding", "advisory": True, "feedback": "x"},
+            ],
+        })
+        assert out["_goto"] == "qa_rewrite"
+        assert _bumped_gates(db) == {"llm_critic", "citation_grounding"}
+        assert db.update_task_calls == [], "a deferred reject is not persisted"
+
     async def test_no_db_service_does_not_raise(self):
         # The counter bump is best-effort: with no database_service the
         # atom must still produce its decision without raising.
