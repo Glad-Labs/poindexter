@@ -14,38 +14,21 @@ handler_name:    builtin_topic_source
 tap_type:        name of the in-repo topic_source plugin
                  (hackernews | devto | web_search | knowledge | codebase)
 target_table:    content_tasks  (advisory — the plugin already knows)
-schedule:        how often to fire (e.g. "every 1 hour")
+schedule:        how often to fire, "every N minutes|hours|days" (the walk
+                 is hourly, so anything shorter runs hourly)
 config:          forwarded to the plugin via the topic_sources runner's
                  PluginConfig.load path. Free-form per-source config.
 enabled:         false until operator flips on
 ```
 
-## Seeded rows (all disabled)
+## Seeded rows
 
-The baseline migration seeds one row per current topic_source plugin with sensible schedules:
-
-| Name         | Schedule       |
-| ------------ | -------------- |
-| `hackernews` | every 1 hour   |
-| `devto`      | every 2 hours  |
-| `web_search` | every 6 hours  |
-| `knowledge`  | every 12 hours |
-| `codebase`   | every 1 day    |
+None. A fresh install has no topic-source row, so nothing is ingested until you
+add one per niche. (Migration `20260907_202228` adds `search_autocomplete` and
+`gsc_query_gap` rows, but only to a niche that already had a `hackernews` tap
+when it ran.)
 
 ## Operator runbook
-
-### Enabling a seeded topic source
-
-```
-poindexter taps enable hackernews
-poindexter taps run hackernews      # optional — fires immediately
-```
-
-Wait for the next scheduler tick and verify `last_run_at` populates:
-
-```
-poindexter taps list
-```
 
 ### Adding a source to a niche
 
@@ -60,18 +43,32 @@ Before writing anything, `taps create` checks that `--type` is a registered
 topic source (the name `tap.builtin_topic_source` dispatches on), that the niche
 exists, and that the name is new. A mistake is refused with the list of valid
 choices, instead of failing on the tap's first run. `--disabled` creates it
-switched off. To change an existing tap use `taps set-config`, `enable` or
-`disable`. `taps delete NAME --yes` removes the row and its run history.
+switched off. To change an existing tap use `taps set-config`,
+`taps set-schedule`, `enable` or `disable`. `taps delete NAME --yes` removes the row and its run history.
 
 If you write a new `services/topic_sources/*.py` plugin, register it under
 `plugins.topic_source`; it is then a valid `--type`. A `plugin.topic_source.<name>`
 row only permits the source. Nothing ingests until a tap row like the one above
 exists.
 
+Test it straight away with `poindexter taps run <name>`, which ignores the
+schedule; `poindexter taps list` shows the last run and how many topics it added.
+
+### Changing how often it runs
+
+```
+poindexter taps set-schedule glad-labs_rss_example "every 1 hour"
+```
+
+The runner walks the taps once an hour and runs each row whose schedule has
+elapsed. A run that fails, or is declined because the GPU is busy, is retried on
+the next walk instead of waiting out the schedule. Setting
+`tap_interval_enforcement_enabled` to `false` runs every tap on every walk.
+
 ### Disabling
 
 ```
-poindexter taps disable hackernews
+poindexter taps disable glad-labs_rss_example
 ```
 
 Immediately effective — no restart.

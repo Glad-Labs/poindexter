@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import time
 from dataclasses import dataclass
 from typing import Any
@@ -50,6 +51,45 @@ _DEFAULT_DEFERRAL_EXCEPTION_TYPES = "GpuBusyError,GpuLockTimeoutError"
 # DB-tunable via app_settings.tap_failure_alert_after_consecutive.
 _DEFAULT_ALERT_AFTER_CONSECUTIVE = 2
 
+# Slack when deciding whether a row's ``schedule`` has elapsed; DB-tunable via
+# app_settings.tap_interval_grace_seconds (shared with services/taps/runner.py,
+# which has the same hourly caller and the same 3599-second problem).
+_DEFAULT_INTERVAL_GRACE_S = 300
+
+_SCHEDULE_RE = re.compile(
+    r"^\s*every\s+(\d+)\s+(second|minute|hour|day)s?\s*$", re.IGNORECASE,
+)
+_UNIT_SECONDS = {"second": 1, "minute": 60, "hour": 3600, "day": 86400}
+
+
+def schedule_interval_seconds(schedule: Any) -> int | None:
+    """Seconds in an ``every N seconds|minutes|hours|days`` schedule, else ``None``."""
+    match = _SCHEDULE_RE.match(str(schedule or ""))
+    if match is None:
+        return None
+    return int(match.group(1)) * _UNIT_SECONDS[match.group(2).lower()] or None
+
+
+def is_row_due(row: dict[str, Any], *, age_seconds: float | None, grace_seconds: int) -> bool:
+    """True when a tap row's own ``schedule`` has elapsed since its last run.
+
+    Runs the row whenever there is no reason to hold it: it never ran, its
+    schedule is blank or not an interval, or its last run did not succeed. A
+    failed or declined run waits for the next walk rather than its whole
+    interval, so a daily tap that met a busy GPU is not dark until tomorrow.
+    """
+    if age_seconds is None or row.get("last_run_status") != "success":
+        return True
+    interval = schedule_interval_seconds(row.get("schedule"))
+    if interval is None:
+        if str(row.get("schedule") or "").strip():
+            logger.warning(
+                "[tap-runner] %s: schedule %r is not 'every N minutes|hours|days'; "
+                "running it on every walk", row.get("name"), row.get("schedule"),
+            )
+        return True
+    return age_seconds >= max(0, interval - max(0, grace_seconds))
+
 
 @dataclass
 class TapResult:
@@ -78,6 +118,8 @@ class RunSummary:
     total_records: int
     total_failed: int
     total_deferred: int = 0
+    # Rows whose own ``schedule`` has not elapsed; not part of ``taps``.
+    total_not_due: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -85,6 +127,7 @@ class RunSummary:
             "total_records": self.total_records,
             "total_failed": self.total_failed,
             "total_deferred": self.total_deferred,
+            "total_not_due": self.total_not_due,
         }
 
 
@@ -180,6 +223,7 @@ async def run_all(
     site_config: Any = None,
     only_names: list[str] | None = None,
     handler_timeout_s: float | None = None,
+    only_due: bool = False,
 ) -> RunSummary:
     """Execute every enabled tap once.
 
@@ -194,6 +238,10 @@ async def run_all(
             that exceeds it is cancelled and recorded as that tap's
             failure — the walk continues to the next row, same per-row
             isolation as any other handler exception.
+        only_due: skip rows whose own ``schedule`` has not elapsed
+            (:func:`is_row_due`). The hourly job sets it; ``poindexter taps
+            run`` and the 5-minute corsair job do not, because both mean
+            "run it now".
 
     Returns a :class:`RunSummary` describing per-tap outcomes.
     """
@@ -222,10 +270,19 @@ async def run_all(
 
     rows = await _load_enabled_taps(pool, only_names)
     results: list[TapResult] = []
-    total_records = total_failed = total_deferred = 0
+    total_records = total_failed = total_deferred = total_not_due = 0
+    grace_s = _DEFAULT_INTERVAL_GRACE_S
+    if site_config is not None:
+        grace_s = int(
+            site_config.get_int("tap_interval_grace_seconds", _DEFAULT_INTERVAL_GRACE_S)
+        )
 
     for row in rows:
         name = row["name"]
+        age_s = row.pop("_age_seconds", None)
+        if only_due and not is_row_due(row, age_seconds=age_s, grace_seconds=grace_s):
+            total_not_due += 1
+            continue
         start = time.perf_counter()
         try:
             dispatch = registry.dispatch(
@@ -319,6 +376,7 @@ async def run_all(
         total_records=total_records,
         total_failed=total_failed,
         total_deferred=total_deferred,
+        total_not_due=total_not_due,
     )
 
 
@@ -331,7 +389,8 @@ async def _load_enabled_taps(
         async with pool.acquire() as conn:
             rows = await conn.fetch(
                 """
-                SELECT * FROM external_taps
+                SELECT *, EXTRACT(EPOCH FROM now() - last_run_at)::float8 AS _age_seconds
+                  FROM external_taps
                  WHERE enabled = TRUE AND name = ANY($1::text[])
               ORDER BY name
                 """,
@@ -341,7 +400,8 @@ async def _load_enabled_taps(
         async with pool.acquire() as conn:
             rows = await conn.fetch(
                 """
-                SELECT * FROM external_taps
+                SELECT *, EXTRACT(EPOCH FROM now() - last_run_at)::float8 AS _age_seconds
+                  FROM external_taps
                  WHERE enabled = TRUE
               ORDER BY name
                 """,

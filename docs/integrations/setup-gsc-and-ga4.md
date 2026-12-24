@@ -10,7 +10,7 @@ End-to-end steps to start populating `external_metrics` from real Google data so
 - Python on your local machine (any 3.10+) — only needed for the one-time OAuth helper
 - Poindexter operator access (DB + CLI)
 
-The seed rows are already in `external_taps` (commit 5f6a4075's follow-up — `gsc_main` and `ga4_main`, both `enabled=false`). The operator runbook is the path from "rows exist" to "data flowing."
+A fresh install has no Search Console or GA4 row in `external_taps`; Step 4 creates `gsc_main` and `ga4_main`.
 
 ---
 
@@ -83,54 +83,94 @@ Verify with `poindexter settings list --search google_oauth`. The two `--secret`
 
 ---
 
-## Step 4 — Update the tap rows with your specifics
+## Step 4 — Create the two tap rows
 
-The two rows shipped with empty placeholders. Update each with your real values.
+**The two OAuth secrets you just stored in Step 3 are referenced by key, never pasted in.** `external_taps.config` is a plain (unencrypted) jsonb column — readable by any SQL session, pgAdmin browse, or DB dump — so the client secret and refresh token go through `config.secret_fields` instead, which `tap.singer_subprocess` resolves via `site_config.get_secret()` immediately before spawning the tap (see `docs/integrations/tap_singer_subprocess.md`). Only the non-secret client id goes in `tap_config` directly.
 
-**The two OAuth secrets you just stored in Step 3 are referenced by key, never pasted in.** `external_taps.config` is a plain (unencrypted) jsonb column — readable by any SQL session, pgAdmin browse, or DB dump — so `client_secret`/`refresh_token` go through `config.secret_fields` instead, which `tap.singer_subprocess` resolves via `site_config.get_secret()` immediately before spawning the tap (see `docs/integrations/tap_singer_subprocess.md`). Only the non-secret `client_id` goes in `tap_config` directly.
+Both rows are created disabled. Change one later with `poindexter taps set-config <name> '{...}'`, which replaces each top-level key you pass (so pass the whole `tap_config` when changing one field of it).
 
 ### GSC
 
 ```sql
-UPDATE external_taps
-   SET config = jsonb_set(
-        jsonb_set(
-          jsonb_set(
-            config,
-            '{tap_config,client_id}',
-            to_jsonb('<your_client_id>'::text)
-          ),
-          '{tap_config,site_urls}',
-          '["https://www.example.com"]'::jsonb
-        ),
-        '{secret_fields}',
-        '{"client_secret": "google_oauth_client_secret", "refresh_token": "google_oauth_refresh_token"}'::jsonb
-      )
- WHERE name = 'gsc_main';
+INSERT INTO external_taps
+  (name, handler_name, tap_type, target_table, record_handler, schedule, enabled, config)
+VALUES (
+  'gsc_main', 'singer_subprocess', 'tap-google-search-console',
+  'external_metrics', 'external_metrics_writer', 'every 6 hours', FALSE,
+  '{
+    "command": "tap-google-search-console",
+    "tap_config": {
+      "client_id": "<your_client_id>",
+      "site_urls": ["https://www.example.com"],
+      "start_date": "2026-04-01T00:00:00Z",
+      "user_agent": "poindexter/1.0"
+    },
+    "secret_fields": {
+      "client_secret": "google_oauth_client_secret",
+      "refresh_token": "google_oauth_refresh_token"
+    },
+    "streams": ["performance_report_date", "performance_report_page", "performance_report_custom"],
+    "field_selection": {"performance_report_custom": ["page", "query"]},
+    "metrics_mapping": {
+      "performance_report_date": {
+        "source": "google_search_console", "date_field": "date",
+        "metric_fields": ["impressions", "clicks", "ctr", "position"],
+        "dimension_fields": ["site_url", "search_type"]
+      },
+      "performance_report_page": {
+        "source": "google_search_console", "date_field": "date", "post_field": "page",
+        "metric_fields": ["impressions", "clicks", "ctr", "position"],
+        "dimension_fields": ["site_url", "search_type"]
+      },
+      "performance_report_custom": {
+        "source": "google_search_console", "date_field": "date", "post_field": "page",
+        "metric_fields": ["impressions", "clicks", "ctr", "position"],
+        "dimension_fields": ["query", "site_url", "search_type"]
+      }
+    },
+    "max_records": 50000,
+    "timeout_seconds": 1800
+  }'::jsonb
+);
 ```
 
 `site_urls` must match an EXACT property URL registered in your GSC account (typically `https://example.com` for domain properties or `https://www.example.com/` with the trailing slash for URL-prefix properties — check at https://search.google.com/search-console).
 
 ### GA4
 
-You'll need your GA4 **property ID** — find it at https://analytics.google.com → Admin → Property → Property details → "Property ID" (a number like `123456789`). Note GA4's tap expects the client id/secret fields named `oauth_client_id`/`oauth_client_secret` rather than GSC's `client_id`/`client_secret`.
+You'll need your GA4 **property ID** — find it at https://analytics.google.com → Admin → Property → Property details → "Property ID" (a number like `123456789`) — and the **account ID** from Admin → Account → Account details. Note GA4's tap expects the client id/secret fields named `oauth_client_id`/`oauth_client_secret` rather than GSC's `client_id`/`client_secret`.
 
 ```sql
-UPDATE external_taps
-   SET config = jsonb_set(
-        jsonb_set(
-          jsonb_set(
-            config,
-            '{tap_config,oauth_client_id}',
-            to_jsonb('<your_client_id>'::text)
-          ),
-          '{tap_config,property_id}',
-          to_jsonb('<your_ga4_property_id>'::text)
-        ),
-        '{secret_fields}',
-        '{"oauth_client_secret": "google_oauth_client_secret", "refresh_token": "google_oauth_refresh_token"}'::jsonb
-      )
- WHERE name = 'ga4_main';
+INSERT INTO external_taps
+  (name, handler_name, tap_type, target_table, record_handler, schedule, enabled, config)
+VALUES (
+  'ga4_main', 'singer_subprocess', 'tap-ga4',
+  'external_metrics', 'external_metrics_writer', 'every 6 hours', FALSE,
+  '{
+    "command": "tap-ga4",
+    "tap_config": {
+      "oauth_client_id": "<your_client_id>",
+      "property_id": "<your_ga4_property_id>",
+      "account_id": "<your_ga4_account_id>",
+      "start_date": "2026-04-01T00:00:00Z",
+      "user_agent": "poindexter/1.0"
+    },
+    "secret_fields": {
+      "oauth_client_secret": "google_oauth_client_secret",
+      "refresh_token": "google_oauth_refresh_token"
+    },
+    "streams": ["page_path_and_screen_class_report"],
+    "metrics_mapping": {
+      "page_path_and_screen_class_report": {
+        "source": "ga4", "date_field": "date", "post_field": "unified_page_path_screen",
+        "metric_fields": ["screen_page_views", "total_users", "new_users", "user_engagement_duration", "event_count"],
+        "dimension_fields": []
+      }
+    },
+    "max_records": 50000,
+    "timeout_seconds": 1800
+  }'::jsonb
+);
 ```
 
 ---
@@ -220,7 +260,7 @@ poindexter taps enable gsc_main
 poindexter taps enable ga4_main
 ```
 
-The schedule is `every 6 hours` for both. Watch the **Integrations & Admin** Grafana dashboard — the `total_records` column on the External taps table will tick up after each run.
+The schedule is `every 6 hours` for both (change it with `poindexter taps set-schedule`); a run that fails is retried on the next hourly walk. Watch the **Integrations & Admin** Grafana dashboard — the `total_records` column on the External taps table will tick up after each run.
 
 ---
 
@@ -239,7 +279,7 @@ The schedule is `every 6 hours` for both. Watch the **Integrations & Admin** Gra
 
 ## Where data lands
 
-`external_metrics` table. The mapping config on each row determines which fields become metric rows vs which become dimensions in the jsonb. For GSC each performance row produces 4 `external_metrics` rows (impressions / clicks / ctr / position); for GA4 each page_metrics row produces 4 (sessions / screenPageViews / engagementRate / userEngagementDuration).
+`external_metrics` table. The mapping config on each row determines which fields become metric rows vs which become dimensions in the jsonb. For GSC each performance row produces 4 `external_metrics` rows (impressions / clicks / ctr / position); for GA4 each page row produces 5 (screen_page_views / total_users / new_users / user_engagement_duration / event_count).
 
 **Writes are idempotent.** Singer taps re-emit their whole backfill window on every run (every 6h), so the writer upserts on the natural key `(source, metric_name, date, slug, dimensions)` — a re-emitted row updates in place (last-write-wins) rather than appending a copy. This lets a metric that finalises over several days (GSC clicks mature over ~3 days) converge on the latest value, and keeps `SUM(metric_value)` aggregates (e.g. `rollup_post_performance`) accurate. The `ux_external_metrics_natural_key` unique index (`NULLS NOT DISTINCT`, so the site-wide `performance_report_date` rows with NULL slug still dedup) is the arbiter — migration `20260704_033500`, which also one-time-deduped the ~382k rows the pre-upsert writer had accumulated.
 

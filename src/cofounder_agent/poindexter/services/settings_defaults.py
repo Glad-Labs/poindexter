@@ -6447,9 +6447,9 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     #
     # The tap stays REGISTERED so authors can still read it and flip this to
     # true to watch a Tap work end-to-end. Note the class declares
-    # `interval_seconds = 0` ("on-demand only; don't auto-schedule") — the
-    # runner does not honour per-tap intervals yet (see
-    # services/jobs/run_taps.py), so `enabled` is the only real switch today.
+    # `interval_seconds = 0` ("on-demand only; don't auto-schedule"), which
+    # the runner reads as "no interval, run every pass" (is_tap_due), so
+    # `enabled` is the only real switch.
     'plugin.tap.hello': '{"enabled": false}',
 
     # Per-tap interval enforcement (poindexter#998). Every Tap declares
@@ -6458,7 +6458,9 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     # every invocation, so a 6-hourly tap ran hourly. Worse, the runner has
     # TWO hourly callers (RunTapsJob in the worker + the auto-embed sidecar),
     # so each tap actually ran twice an hour from two processes. Shared state
-    # in `tap_run_state` is what lets them agree.
+    # in `tap_run_state` is what lets them agree. Since 2026-12-24 the switch
+    # also covers `external_taps`: the hourly RunTapsJob runs a row only when its
+    # own `schedule` has elapsed (services/integrations/tap_runner.py).
     #
     # Kill switch: set false to restore run-everything-every-cycle. Left as a
     # switch rather than a code constant because it changes WHEN every tap

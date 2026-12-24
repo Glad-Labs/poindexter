@@ -78,10 +78,10 @@ Two operator steps:
 
 2. **Enable the YouTube Reporting API** for the OAuth client's Google Cloud project: APIs & Services → Library → "YouTube Reporting API". It is a separate API from the YouTube Data API the uploads use.
 
-**Cadence:** the tap runner (`jobs/run_taps.py`) walks every enabled tap
-hourly and does not honour a row's `schedule` yet, so this row runs hourly.
-Each run lands only reports it has not seen, so the extra runs are cheap, and a
-failing run raises a finding at most once per `findings.tap_failure.cooldown_minutes`.
+**Cadence:** the tap runner (`jobs/run_taps.py`) walks the taps hourly and runs
+a row when its `schedule` has elapsed, so this one runs every 12 hours. A run
+that fails is retried on the next hourly walk. Each run lands only reports it
+has not seen, and a failing run raises a finding at most once per `findings.tap_failure.cooldown_minutes`.
 
 ## Failure posture
 

@@ -7,11 +7,13 @@ fired 2026-05-01 17:26 UTC (manual invocation) and stayed silent for
 ``"every 1 hour"`` etc. but nothing was actually firing the runner
 itself.
 
-This Job sits in the PluginScheduler at hourly cadence and walks every
-enabled tap. The shortest per-tap schedule today is ``hackernews:
-every 1 hour``, so hourly is the right floor; slower taps (e.g.
-``knowledge: every 12 hours``) get woken more often than their row
-asks, which is harmless because the handlers are idempotent.
+This Job sits in the PluginScheduler at hourly cadence and runs every
+enabled tap whose own ``schedule`` has elapsed, so an hour is the floor: a
+row asking for 30 minutes runs hourly, one asking for a day runs daily.
+Until 2026-12-24 it ran every tap on every walk whatever the row said, so
+the daily autocomplete sweep asked Google 24 times a day and the 6-hourly
+Search Console and GA4 pulls ran hourly.
+``tap_interval_enforcement_enabled=false`` restores that.
 
 Idempotent *sequentially* — NOT overlap-safe, hence ``idempotent =
 False`` (the scheduler maps that to apscheduler ``max_instances=1``, so
@@ -21,10 +23,6 @@ a fire whose predecessor is still in flight is skipped, loudly, via the
 wedged internal_rag handlers, the 03:06 fire started anyway, and two
 full tap walks ran concurrently — doubling LLM/embedding load on a GPU
 that was already OOM. One walk at a time; the next tick catches up.
-
-A future refinement would respect each tap's per-row ``schedule`` +
-``last_run_at`` and skip not-yet-due rows inside ``run_all`` — see
-``deletion-candidates.md`` follow-up.
 """
 
 from __future__ import annotations
@@ -40,7 +38,7 @@ logger = logging.getLogger(__name__)
 
 class RunTapsJob:
     name = "run_taps"
-    description = "Walk enabled external_taps rows and invoke each handler"
+    description = "Run each enabled external_taps row whose schedule has elapsed"
     schedule = "every 1 hour"
     # Overlap guard (2026-08-15 incident — see module docstring): re-running
     # is safe, running CONCURRENTLY is not. False → max_instances=1.
@@ -50,8 +48,15 @@ class RunTapsJob:
         from poindexter.services.integrations import tap_runner
 
         site_config = config.get("_site_config")
+        only_due = True
+        if site_config is not None:
+            only_due = bool(
+                site_config.get_bool("tap_interval_enforcement_enabled", True)
+            )
         try:
-            summary = await tap_runner.run_all(pool, site_config=site_config)
+            summary = await tap_runner.run_all(
+                pool, site_config=site_config, only_due=only_due,
+            )
         except Exception as exc:
             logger.exception("RunTapsJob failed: %s", describe_exception(exc))
             return JobResult(ok=False, detail=describe_exception(exc), changes_made=0)
@@ -69,6 +74,9 @@ class RunTapsJob:
                 f"; {summary.total_deferred} deferred "
                 f"({', '.join(deferred_names)})"
             )
+
+        if summary.total_not_due:
+            deferred_note += f"; {summary.total_not_due} not due"
 
         if summary.total_failed:
             failed_names = [t.name for t in summary.taps if not t.ok]

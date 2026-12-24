@@ -58,6 +58,29 @@ def registered_tap_handlers() -> set[str]:
     return {name.split(".", 1)[1] for name in registry.registered_names("tap")}
 
 
+def _valid_schedule(schedule: str) -> str:
+    """The trimmed schedule, or a :class:`TapAdminError` naming the accepted form."""
+    from poindexter.services.integrations.tap_runner import schedule_interval_seconds
+
+    text = (schedule or "").strip()
+    if schedule_interval_seconds(text) is None:
+        raise TapAdminError(
+            f"schedule {schedule!r} must be 'every N minutes', 'every N hours' or "
+            "'every N days' (the walk is hourly, so anything shorter runs hourly)"
+        )
+    return text
+
+
+async def set_schedule(pool: Any, name: str, schedule: str) -> bool:
+    """Change how often tap ``name`` runs. False when there is no such tap."""
+    text = _valid_schedule(schedule)
+    row = await dcs.get_row(pool, _SURFACE, name)
+    if row is None:
+        return False
+    await dcs.upsert_row(pool, _SURFACE, {**row, "schedule": text})
+    return True
+
+
 async def _niche_id(pool: Any, slug: str) -> Any:
     from poindexter.services.niche_service import NicheService, get_known_niche_slugs
 
@@ -111,7 +134,7 @@ async def create_tap(
     if await dcs.get_row(pool, _SURFACE, name) is not None:
         raise TapAdminError(
             f"a tap named {name!r} already exists; change it with "
-            "`poindexter taps set-config` / `enable` / `disable`"
+            "`poindexter taps set-config` / `set-schedule` / `enable` / `disable`"
         )
 
     payload: dict[str, Any] = {
@@ -122,7 +145,7 @@ async def create_tap(
         "enabled": bool(enabled),
     }
     if schedule and schedule.strip():
-        payload["schedule"] = schedule.strip()
+        payload["schedule"] = _valid_schedule(schedule)
     if slug:
         payload["niche_id"] = await _niche_id(pool, slug)
     return await dcs.upsert_row(pool, _SURFACE, payload)
