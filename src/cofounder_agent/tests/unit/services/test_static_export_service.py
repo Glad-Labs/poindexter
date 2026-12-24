@@ -6,7 +6,7 @@ No R2/S3 uploads — those are mocked.
 """
 
 from datetime import datetime, timezone
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -16,11 +16,13 @@ from poindexter.services.static_export_service import (
     _build_sitemap,
     _json_serial,
     _markdown_to_html,
+    _plain_text,
     _post_full,
     _post_summary,
     _to_json,
     export_full_rebuild,
     export_post,
+    reexport_posts,
 )
 
 
@@ -117,6 +119,55 @@ class TestPostSummary:
 
 
 @pytest.mark.unit
+class TestPlainText:
+    """Each input is what a published post actually carried on 2026-12-24."""
+
+    @pytest.mark.parametrize("raw, shown", [
+        ('A queue for solo developers. <img src="https://cdn.example/images/inline/d435...',
+         "A queue for solo developers."),
+        ("70B models at home. - **The Quality Gap:** Why moving", "70B models at home. The Quality Gap: Why moving"),
+        ("a full index on your `users` table for the `cre...", "a full index on your users table for the cre..."),
+        ("**Technical implementation plans | A guide", "Technical implementation plans | A guide"),
+        ("simple code completion.\n* Identify ...", "simple code completion. Identify ..."),
+        ("spending \\$1.19 on cloud LLMs", "spending $1.19 on cloud LLMs"),
+        ("see [the docs](https://x.example/a) now", "see the docs now"),
+    ])
+    def test_markup_is_removed(self, raw, shown):
+        assert _plain_text(raw) == shown
+
+    @pytest.mark.parametrize("text", [
+        "Latency < 50 ms and x<5 is fine",
+        "A read-only cache - and why it lies",
+        "Should You use A Single Repository? - Stop Context Switching",
+        "Two GPUs, one PSU: 5 * 3 = 15",
+        "snake_case and __init__ survive",
+    ])
+    def test_ordinary_text_is_untouched(self, text):
+        assert _plain_text(text) == text
+
+    def test_empty_values_pass_through(self):
+        assert _plain_text(None) is None
+        assert _plain_text("") == ""
+
+    def test_every_one_line_field_is_cleaned(self):
+        post = {**_SAMPLE_POST, "excerpt": "`a`", "seo_title": "**b**", "seo_description": "<b>c</b>", "summary": "`d`"}
+        out = _post_summary(post)
+        assert [out[k] for k in ("excerpt", "seo_title", "seo_description", "summary")] == ["a", "b", "c", "d"]
+
+
+class TestReexportPosts:
+    @pytest.mark.asyncio
+    async def test_one_failure_does_not_stop_the_rest(self):
+        export = AsyncMock(side_effect=[RuntimeError("r2 down"), False, True])
+        with patch("poindexter.services.static_export_service.export_post", export):
+            assert await reexport_posts(MagicMock(), ["a", "b", "c"], site_config=MagicMock()) == 1
+        assert export.await_count == 3
+
+    @pytest.mark.asyncio
+    async def test_no_site_config_exports_nothing(self):
+        assert await reexport_posts(MagicMock(), ["a"], site_config=None) == 0
+
+
 class TestPostFull:
     def test_includes_content(self):
         result = _post_full(_SAMPLE_POST)

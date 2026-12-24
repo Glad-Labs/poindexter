@@ -165,13 +165,37 @@ async def _fetch_authors(pool) -> list[dict]:
     return [dict(r) for r in rows]
 
 
+# An HTML tag, or one cut off by the length limit that made the excerpt.
+_TAG_RE = _re_markdown.compile(r"<[a-zA-Z/!][^>]*(?:>|$)")
+_MD_LINK_RE = _re_markdown.compile(r"!?\[([^\]]*)\]\([^)]*\)")
+# A bullet at a line start, or one flattened mid-line ("home. - **Gap:** Why").
+# A plain " - " is punctuation and stays.
+_BULLET_RE = _re_markdown.compile(r"(?m)^[ \t]*[-*] |(?<= )[-*] (?=\*\*)")
+
+
+def _plain_text(value: str | None) -> str | None:
+    """A one-line field as the reader should see it: no markup.
+
+    Excerpts and search fields are shown as text, so markup in them is printed.
+    Eleven published posts had some on 2026-12-24, one of them a truncated
+    ``<img src="https://…`` in the intro paragraph.
+    """
+    if not value:
+        return value
+    text = _TAG_RE.sub(" ", value)
+    text = _MD_LINK_RE.sub(r"\1", text)
+    text = _BULLET_RE.sub("", text)
+    text = text.replace("**", "").replace("`", "").replace("\\$", "$")
+    return " ".join(text.split())
+
+
 def _post_summary(post: dict) -> dict:
     """Strip content from a post dict for listing responses."""
     return {
         "id": str(post["id"]),
         "title": post["title"],
         "slug": post["slug"],
-        "excerpt": post.get("excerpt"),
+        "excerpt": _plain_text(post.get("excerpt")),
         "featured_image_url": post.get("featured_image_url") or post.get("cover_image_url"),
         "cover_image_url": post.get("cover_image_url"),
         # Vision-generated alt for the featured image (posts.metadata) — the
@@ -180,11 +204,11 @@ def _post_summary(post: dict) -> dict:
         "author_id": str(post["author_id"]) if post.get("author_id") else None,
         "category_id": str(post["category_id"]) if post.get("category_id") else None,
         "status": post.get("status", "published"),
-        "seo_title": post.get("seo_title"),
-        "seo_description": post.get("seo_description"),
+        "seo_title": _plain_text(post.get("seo_title")),
+        "seo_description": _plain_text(post.get("seo_description")),
         "seo_keywords": post.get("seo_keywords"),
         # The answer-first "In brief" summary (services.post_summaries), or None.
-        "summary": post.get("summary") or None,
+        "summary": _plain_text(post.get("summary")) or None,
         "niche_slug": post.get("niche_slug") or "",
         "tags": list(post.get("tags") or []),
         "published_at": post["published_at"].isoformat() if post.get("published_at") else None,
@@ -333,7 +357,7 @@ def _build_json_feed(posts: list[dict], site_url: str, site_title: str) -> dict:
             "id": f"{site_url}/posts/{post['slug']}",
             "url": f"{site_url}/posts/{post['slug']}",
             "title": post["title"],
-            "summary": post.get("excerpt") or post.get("seo_description") or "",
+            "summary": _plain_text(post.get("excerpt")) or _plain_text(post.get("seo_description")) or "",
             "date_published": post["published_at"].isoformat() if post.get("published_at") else None,
             "date_modified": post["updated_at"].isoformat() if post.get("updated_at") else None,
         }
@@ -448,6 +472,28 @@ async def _sweep_orphan_post_jsons(
             await _retire_slug(slug, site_config=site_config)
             retired.append(slug)
     return retired
+
+
+async def reexport_posts(pool, slugs: list[str], *, site_config: SiteConfig | None) -> int:
+    """Push edits made straight to ``posts.content`` out to the site.
+
+    The site reads ``static/posts/<slug>.json``, not the database, so a job
+    that rewrites a published post has to re-export it or readers keep the old
+    text until the next full rebuild. Fail-soft per post: the edit is already
+    saved, and a missed export heals at that rebuild. Returns how many went out.
+    """
+    if site_config is None:
+        return 0
+    exported = 0
+    for slug in slugs:
+        try:
+            if await export_post(pool, slug, site_config=site_config):
+                exported += 1
+            else:
+                logger.warning("[STATIC_EXPORT] re-export of %s was incomplete", slug)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("[STATIC_EXPORT] re-export of %s failed: %r", slug, exc)
+    return exported
 
 
 async def export_post(

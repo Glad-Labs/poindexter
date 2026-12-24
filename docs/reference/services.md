@@ -457,7 +457,7 @@ A catalog of every service, atom, and stage in `src/cofounder_agent/poindexter/s
 | `fanout_candidate_prune.py` | FanoutCandidatePruneJob — age out retained featured-fanout candidate images. |
 | `findings_alert_router.py` | FindingsAlertRouterJob — bridge ``audit_log`` findings to ``alert_events``. |
 | `findings_daily_digest.py` | FindingsDailyDigestJob — once-a-day Discord summary of findings activity. |
-| `fix_broken_external_links.py` | FixBrokenExternalLinksJob — strip external links returning 404. |
+| `fix_broken_external_links.py` | FixBrokenExternalLinksJob — strip external links that are gone. |
 | `fix_broken_internal_links.py` | FixBrokenInternalLinksJob — strip ``/posts/&lt;slug&gt;`` links to non-published posts. |
 | `fix_missing_seo.py` | FixMissingSeoJob — auto-populate missing SEO metadata for published posts. |
 | `fix_uncategorized_posts.py` | FixUncategorizedPostsJob — assign a default category to NULL-category posts. |
