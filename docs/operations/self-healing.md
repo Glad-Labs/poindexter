@@ -2053,17 +2053,55 @@ runs pile up SCHEDULED behind the held slot.
 cycle it queries Prefect for `content_generation` runs in the watched states and
 force-terminalizes genuine zombies so the slot frees:
 
-| Held state   | "stuck" when…                                                                                                      | Reclaim action      | Threshold setting                                                                              |
-| ------------ | ------------------------------------------------------------------------------------------------------------------ | ------------------- | ---------------------------------------------------------------------------------------------- |
-| `RUNNING`    | no graph-node progress (`pipeline_tasks.last_progress_at`) for `progress_stall_minutes`; NULL heartbeat → flat age | force **CRASHED**   | `prefect_stuck_flow_progress_stall_minutes` (20) / `prefect_stuck_flow_threshold_minutes` (30) |
-| `PENDING`    | stranded (worker died between claim and fork) past the PENDING threshold                                           | force **CRASHED**   | `prefect_stuck_flow_pending_threshold_minutes` (5)                                             |
-| `CANCELLING` | cancel requested but worker/process already dead, so `CANCELLING → CANCELLED` never completes, past the threshold  | force **CANCELLED** | `prefect_stuck_flow_cancelling_threshold_minutes` (10)                                         |
+| Held state   | "stuck" when…                                                                                                      | Reclaim action         | Threshold setting                                                                              |
+| ------------ | ------------------------------------------------------------------------------------------------------------------ | ---------------------- | ---------------------------------------------------------------------------------------------- |
+| `RUNNING`    | no graph-node progress (`pipeline_tasks.last_progress_at`) for `progress_stall_minutes`; NULL heartbeat → flat age | request **CANCELLING** | `prefect_stuck_flow_progress_stall_minutes` (20) / `prefect_stuck_flow_threshold_minutes` (30) |
+| `PENDING`    | stranded (worker died between claim and fork) past the PENDING threshold                                           | force **CRASHED**      | `prefect_stuck_flow_pending_threshold_minutes` (5)                                             |
+| `CANCELLING` | cancel requested but worker/process already dead, so `CANCELLING → CANCELLED` never completes, past the threshold  | force **CANCELLED**    | `prefect_stuck_flow_cancelling_threshold_minutes` (10)                                         |
 
 All three are gated by the single `prefect_stuck_flow_auto_crash` master switch
 (default `true`); set it `false` for page-only. The probe also pages a distinct
 `probe.prefect_queue_backlog_detected` signal when overdue SCHEDULED runs pile
 up past `prefect_stuck_flow_queue_depth_threshold` **and** the slot-holder is not
 progressing — the backlog symptom of a genuinely held slot.
+
+**A run waiting for the GPU on purpose is not stuck (2026-12-23).** With
+`gpu_external_workload_wait_enabled` on, `gpu.lock` pauses a run while something
+outside the stack (a game) uses the render card. No graph node starts during the
+pause, so `last_progress_at` stood still and the probe read a healthy run as
+wedged. A news Short went through that twice in one evening:
+
+| Time (UTC) | What happened                                                                          |
+| ---------- | -------------------------------------------------------------------------------------- |
+| 19:55:24   | Script, narration and captions done; the render pauses for the game                    |
+| 20:15:45   | The probe cancels the live run: no node progress for 21 min                            |
+| 20:46:04   | The stale sweep resets the task and clears its checkpoint (`retry_count` 1)            |
+| 20:47:47   | The re-run has paid for the script and narration again, and pauses for the game        |
+| 21:12:16   | The probe cancels it again                                                             |
+| 21:44:04   | The sweep resets it again (`retry_count` 2 of 3); the next attempt finds the card free |
+
+The sweep was right both times: it reads `pipeline_tasks.updated_at`, which the
+run's heartbeat refreshes every `live_activity_heartbeat_seconds` for as long as
+the process lives, pause included. It reset a run that was already dead, 30
+minutes (`content_flow_stale_inprogress_minutes`) after the probe had killed it.
+
+So the heartbeat now also stamps `last_progress_at`, but only while that run
+itself is inside the outside-workload wait (`gpu_scheduler.watch_external_pause`).
+The two signals keep their meaning:
+
+| Run state                      | `updated_at` | `last_progress_at` | Result                                         |
+| ------------------------------ | ------------ | ------------------ | ---------------------------------------------- |
+| Paused for an outside workload | fresh        | fresh              | Left alone; resumes when the card is free      |
+| Hung on anything else          | fresh        | stale              | The probe cancels it, then the sweep resets it |
+| Process dead                   | stale        | stale              | The sweep resets it                            |
+
+One task's pause never vouches for another task in the same process. A pause
+longer than `gpu_external_pause_alert_minutes` (120; `0` = never) raises the
+`gpu_external_pause_long` finding (Discord), again for each further multiple, and
+the task is still not reset. While it waits it holds the only content slot, so
+nothing else dispatches. To hand the card to a game for a known window, use
+[game mode](game-mode.md) instead: it refuses new GPU work rather than parking a
+run.
 
 **Why CANCELLING was added (2026-07-07).** A host/WSL/power event left two runs
 wedged in `CANCELLING` (`qualified-corgi` 62 min, `inscrutable-gharial` 28 min).

@@ -65,8 +65,8 @@ import itertools
 import math
 import time
 import uuid
-from collections.abc import Callable, Collection
-from contextlib import asynccontextmanager
+from collections.abc import Callable, Collection, Iterator
+from contextlib import asynccontextmanager, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -94,6 +94,57 @@ logger = get_logger(__name__)
 # distinct asyncio tasks get distinct context copies — preserving cross-task
 # serialization while making same-chain nesting reentrant.
 _gpu_session_active: ContextVar[bool] = ContextVar("gpu_session_active", default=False)
+
+
+class ExternalPauseWatch:
+    """Whether ONE run is parked in the outside-workload wait right now.
+
+    ``GPUScheduler._wait_for_gaming_clear`` can hold a caller for as long as a
+    game runs, and from outside that is indistinguishable from a hung node:
+    no graph node starts, so ``pipeline_tasks.last_progress_at`` stands still
+    and the brain's stuck-flow probe cancels a healthy run (2026-12-23). The
+    run's heartbeat sidecar opens a watch around the graph and asks it.
+
+    Counted, not a flag: parallel nodes of one run can wait at the same time,
+    and the first to finish must not hide the others.
+    """
+
+    def __init__(self) -> None:
+        self._waiting = 0
+        self._since = 0.0
+
+    def paused_seconds(self) -> float | None:
+        """How long the current pause has lasted, or None when not paused."""
+        return time.monotonic() - self._since if self._waiting else None
+
+    @contextmanager
+    def pausing(self) -> Iterator[None]:
+        if not self._waiting:
+            self._since = time.monotonic()
+        self._waiting += 1
+        try:
+            yield
+        finally:
+            self._waiting -= 1
+
+
+# A ContextVar for the same reason as the reentrancy guard above: the nodes a
+# run spawns inherit it, and another task in this process does not, so one
+# task's pause can never vouch for a different task that really is stuck.
+_external_pause_watch: ContextVar[ExternalPauseWatch | None] = ContextVar(
+    "external_pause_watch", default=None
+)
+
+
+@contextmanager
+def watch_external_pause() -> Iterator[ExternalPauseWatch]:
+    """Watch the outside-workload pauses of everything started in this block."""
+    watch = ExternalPauseWatch()
+    token = _external_pause_watch.set(watch)
+    try:
+        yield watch
+    finally:
+        _external_pause_watch.reset(token)
 
 # Strong references to in-flight gpu_lease_stats capture tasks (P0,
 # poindexter#914). asyncio only weakly references scheduled tasks; without
@@ -343,6 +394,15 @@ def _cfg_float(key: str, default: float) -> float:
     except Exception as exc:
         _emit_cfg_fetch_finding("float", key, default, exc)
         return default
+
+
+def external_pause_alert_seconds() -> float | None:
+    """Pause length past which a run waiting for an outside GPU workload is reported.
+
+    ``gpu_external_pause_alert_minutes``; 0 or less switches the report off.
+    """
+    minutes = _cfg_int("gpu_external_pause_alert_minutes", 120)
+    return minutes * 60.0 if minutes > 0 else None
 
 
 def qa_rail_wait_budget_s() -> float | None:
@@ -3172,15 +3232,19 @@ class GPUScheduler:
             self._gaming_paused_since = time.monotonic()
             logger.info("[GPU] External/unowned GPU workload detected (util=%.0f%%) — pausing pipeline", util)
 
-        # Wait until GPU usage drops for clear_checks consecutive checks
+        # Wait until GPU usage drops for clear_checks consecutive checks. The
+        # watch tells this run's heartbeat that it is waiting on purpose; it is
+        # released on every exit, including a cancelled wait.
+        watch = _external_pause_watch.get()
         clear_count = 0
-        while clear_count < clear_checks:
-            await asyncio.sleep(check_interval)
-            util = await self._get_gpu_utilization()
-            if util is None or util < threshold:
-                clear_count += 1
-            else:
-                clear_count = 0  # Reset — still gaming
+        with watch.pausing() if watch is not None else nullcontext():
+            while clear_count < clear_checks:
+                await asyncio.sleep(check_interval)
+                util = await self._get_gpu_utilization()
+                if util is None or util < threshold:
+                    clear_count += 1
+                else:
+                    clear_count = 0  # Reset — still gaming
 
         pause_duration = time.monotonic() - self._gaming_paused_since
         self._total_gaming_paused_s += pause_duration

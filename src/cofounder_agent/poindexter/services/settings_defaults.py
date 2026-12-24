@@ -1818,6 +1818,13 @@ DEFAULTS: dict[str, str] = {
     # sharing this GPU with a non-stack app (e.g. a game on the same box). Read
     # via _cfg_bool in services/gpu_scheduler.py::_wait_for_gaming_clear.
     'gpu_external_workload_wait_enabled': 'false',
+    # Minutes a pipeline run may stay paused by the wait above before it is
+    # reported (finding gpu_external_pause_long, repeated for each further
+    # multiple). The run is alive and is never reset for it: while it waits,
+    # its heartbeat stamps last_progress_at so the brain's stuck-flow probe
+    # does not cancel it. 120 lets an ordinary game session pass quietly.
+    # 0 switches the report off.
+    'gpu_external_pause_alert_minutes': '120',
     # Game mode (services/game_mode.py) — the operator claims the GPU for a
     # bounded window so the box can be used for something other than
     # inference. Deliberately INDEPENDENT of the flag above: game mode is an
@@ -5797,6 +5804,14 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     'findings.gpu_lock_timeout.fallback': 'log_only',
     'findings.gpu_lock_timeout.cooldown_minutes': '60',
     'findings.gpu_lock_timeout.min_severity': 'warn',
+    # A run paused for an outside GPU workload past
+    # gpu_external_pause_alert_minutes. Discord, not Telegram: the pause is
+    # deliberate and ends by itself. The sender already spaces repeats by that
+    # setting; the cooldown covers several tasks hitting one long session.
+    'findings.gpu_external_pause_long.delivery': 'discord',
+    'findings.gpu_external_pause_long.fallback': 'log_only',
+    'findings.gpu_external_pause_long.cooldown_minutes': '60',
+    'findings.gpu_external_pause_long.min_severity': 'warn',
     # A stage with halts_on_failure=False that timed out or raised — the graph
     # continued and silently discarded everything that stage produced. Routed
     # explicitly because findings.default.delivery is log_only, and log_only is
@@ -8148,6 +8163,10 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'findings.disabled_capabilities.fallback': {'value_type': 'string'},
     'findings.disabled_capabilities.min_severity': {'value_type': 'string'},
     'findings.duplicate_post.delivery': {'value_type': 'string'},
+    'findings.gpu_external_pause_long.cooldown_minutes': {'value_type': 'integer'},
+    'findings.gpu_external_pause_long.delivery': {'value_type': 'string'},
+    'findings.gpu_external_pause_long.fallback': {'value_type': 'string'},
+    'findings.gpu_external_pause_long.min_severity': {'value_type': 'string'},
     'findings.gpu_lock_timeout.cooldown_minutes': {'value_type': 'integer'},
     'findings.gpu_lock_timeout.delivery': {'value_type': 'string'},
     'findings.gpu_lock_timeout.fallback': {'value_type': 'string'},
@@ -8315,6 +8334,7 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'gpu_sidecar_process_pattern': {'owner': 'gpu_registry', 'value_type': 'csv'},
     'gpu_evictable_unattributed_tolerance_gb': {'owner': 'gpu_registry', 'value_type': 'float'},
     'gpu_external_workload_wait_enabled': {'owner': 'gpu_scheduler', 'value_type': 'boolean'},
+    'gpu_external_pause_alert_minutes': {'owner': 'gpu_scheduler', 'value_type': 'integer'},
     'gpu_lock_acquire_timeout_seconds': {'owner': 'gpu_scheduler', 'value_type': 'integer'},
     'gpu_lock_release_timeout_seconds': {'owner': 'gpu_scheduler', 'value_type': 'integer'},
     'gpu_metrics_prometheus_url': {'value_type': 'url'},

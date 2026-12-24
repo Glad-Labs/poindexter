@@ -258,6 +258,17 @@ Pre-existing lock tunables (`gpu_lock_acquire_timeout_seconds`,
 `gpu_lock_release_timeout_seconds`, `gpu_serialize_llm_dispatch`, the
 gaming-detection knobs) are unchanged.
 
+### Pausing for an outside workload
+
+With `gpu_external_workload_wait_enabled` on (default `false`), a new acquire
+waits while the render card stays above `gpu_busy_threshold_percent` and this
+process does not hold the lock. The wait has no time limit. The pipeline run
+tells its own heartbeat that it is paused, so neither the brain's stuck-flow
+probe nor the stale sweep treats it as dead, and a pause past
+`gpu_external_pause_alert_minutes` (default `120`, `0` = never) raises
+`gpu_external_pause_long`. How the two reapers read it:
+[self-healing.md](self-healing.md#prefect-flow-run-zombie-reclaim-concurrency-slot-wedge).
+
 ## Per-task GPU economics (`gpu_task_sessions`)
 
 Every `gpu.lock(...)` that carries a `task_id` writes one `gpu_task_sessions`

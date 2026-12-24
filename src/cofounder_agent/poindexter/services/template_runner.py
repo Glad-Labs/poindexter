@@ -57,7 +57,7 @@ from langgraph.graph import END, StateGraph
 from langgraph.types import Command
 from prometheus_client import Histogram
 
-from poindexter.services import live_activity
+from poindexter.services import gpu_scheduler, live_activity
 from poindexter.services.live_activity_content import content_step_pct
 from poindexter.services.site_config import SiteConfig
 from poindexter.utils.exception_format import describe_exception
@@ -1472,8 +1472,42 @@ def _content_heartbeat_interval_seconds(site_config: Any) -> float:
         return default
 
 
+def _emit_long_external_pause_finding(
+    task_id: str, paused_s: float, bound_s: float
+) -> None:
+    """Report a run that has waited on an outside GPU workload past the bound."""
+    from poindexter.utils.findings import emit_finding
+
+    minutes = paused_s / 60.0
+    emit_finding(
+        source="template_runner",
+        kind="gpu_external_pause_long",
+        title=f"Pipeline paused {minutes:.0f}m for an outside GPU workload",
+        body=(
+            f"Task {task_id} has been waiting {minutes:.0f} minutes for the "
+            "render card to go quiet: something outside the stack (a game, "
+            "for example) keeps it above gpu_busy_threshold_percent. The task "
+            "is alive and was not reset; it resumes by itself when the card is "
+            "free. It holds the only content slot until then. If nothing "
+            "should be using the card, run nvidia-smi on the host to see what "
+            "is."
+        ),
+        severity="warn",
+        dedup_key=f"gpu-external-pause-long:{task_id}",
+        extra={
+            "task_id": task_id,
+            "paused_minutes": round(minutes, 1),
+            "alert_after_minutes": round(bound_s / 60.0, 1),
+        },
+    )
+
+
 async def _pipeline_task_heartbeat_loop(
-    pool: Any, task_id: str, *, interval_seconds: float
+    pool: Any,
+    task_id: str,
+    *,
+    interval_seconds: float,
+    pause_watch: gpu_scheduler.ExternalPauseWatch | None = None,
 ) -> None:
     """Sidecar loop: refresh ``pipeline_tasks.updated_at`` via
     ``TasksDatabase.heartbeat_task`` while the graph runs.
@@ -1487,14 +1521,32 @@ async def _pipeline_task_heartbeat_loop(
     deleted in the 2026-05-16 Prefect cutover (poindexter#410 Stage 4) —
     it went dark. This re-wires it as a sidecar alongside the pre-existing
     ``live_activity`` heartbeat, torn down the same way.
+
+    ``updated_at`` only proves the process is alive, so the brain's stuck-flow
+    probe reads ``last_progress_at`` instead, which moves when a graph node
+    starts. A run parked on purpose for an outside GPU workload starts none, so
+    while ``pause_watch`` says this run is paused the loop stamps that column
+    too. Only then: a run stuck on anything else must keep going quiet. A pause
+    longer than ``gpu_external_pause_alert_minutes`` raises
+    ``gpu_external_pause_long``, again for each further multiple.
     """
     from poindexter.services.tasks_db import TasksDatabase
 
     db = TasksDatabase(pool)
+    bounds_reported = 0
     while True:
         try:
             await asyncio.sleep(interval_seconds)
             await db.heartbeat_task(task_id)
+            paused_s = pause_watch.paused_seconds() if pause_watch else None
+            if paused_s is None:
+                bounds_reported = 0
+                continue
+            await _mark_progress(pool, task_id)
+            bound_s = gpu_scheduler.external_pause_alert_seconds()
+            if bound_s and paused_s // bound_s > bounds_reported:
+                bounds_reported = int(paused_s // bound_s)
+                _emit_long_external_pause_finding(task_id, paused_s, bound_s)
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001
@@ -1528,7 +1580,9 @@ async def _ainvoke_with_content_heartbeat(
 
     A second, independent sidecar (poindexter#757) does the same for
     ``pipeline_tasks.updated_at`` when ``task_id`` is given — see
-    ``_pipeline_task_heartbeat_loop``.
+    ``_pipeline_task_heartbeat_loop``. The graph runs inside
+    ``watch_external_pause`` so that sidecar can tell a deliberate GPU pause of
+    this run from a hang.
     """
     hb = None
     if activity_id is not None:
@@ -1538,14 +1592,18 @@ async def _ainvoke_with_content_heartbeat(
             )
         )
     task_hb = None
-    if task_id:
-        task_hb = asyncio.create_task(
-            _pipeline_task_heartbeat_loop(
-                pool, task_id, interval_seconds=interval_seconds
-            )
-        )
     try:
-        return await compiled.ainvoke(invoke_input, config)
+        with gpu_scheduler.watch_external_pause() as pause_watch:
+            if task_id:
+                task_hb = asyncio.create_task(
+                    _pipeline_task_heartbeat_loop(
+                        pool,
+                        task_id,
+                        interval_seconds=interval_seconds,
+                        pause_watch=pause_watch,
+                    )
+                )
+            return await compiled.ainvoke(invoke_input, config)
     finally:
         if hb is not None:
             hb.cancel()
