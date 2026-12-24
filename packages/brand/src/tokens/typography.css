@@ -111,6 +111,7 @@
   font-size: var(--gl-size-body);
   line-height: var(--gl-leading-relaxed);
   color: var(--gl-text-muted);
+  overflow-wrap: break-word;
 }
 .gl-body--sm {
   font-size: var(--gl-size-body-sm);

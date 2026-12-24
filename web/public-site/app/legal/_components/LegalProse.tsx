@@ -26,7 +26,7 @@ export default function LegalProse({ children }: { children: ReactNode }) {
           prose-ul:my-4 prose-ol:my-4
           prose-code:text-[color:var(--gl-cyan)] prose-code:bg-[color:var(--gl-surface)] prose-code:px-1.5 prose-code:py-0.5 prose-code:rounded-none prose-code:before:content-none prose-code:after:content-none
           prose-hr:border-[color:var(--gl-hairline)]
-          prose-table:my-6
+          prose-table:my-6 prose-table:block prose-table:overflow-x-auto
           prose-th:text-white prose-th:bg-[color:var(--gl-surface)] prose-th:border prose-th:border-[color:var(--gl-hairline-strong)] prose-th:px-3 prose-th:py-2 prose-th:text-left
           prose-td:border prose-td:border-[color:var(--gl-hairline)] prose-td:px-3 prose-td:py-2 prose-td:text-[color:var(--gl-text-muted)]
           prose-blockquote:border-l-[3px] prose-blockquote:border-[color:var(--gl-cyan)] prose-blockquote:bg-[color:var(--gl-surface)] prose-blockquote:text-[color:var(--gl-text-muted)] prose-blockquote:not-italic prose-blockquote:px-4 prose-blockquote:py-2"

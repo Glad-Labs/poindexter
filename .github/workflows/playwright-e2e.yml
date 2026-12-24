@@ -26,6 +26,7 @@
 #     never submits it)
 #   - web/public-site/e2e/post-detail.spec.ts
 #   - web/public-site/e2e/robots.spec.ts (a request for /robots.txt, no page)
+#   - web/public-site/e2e/phone-width.spec.ts (no page scrolls sideways at 375px)
 #
 # backend-e2e runs against a site that is already up (SKIP_SERVER_START=true,
 # so no local server is booted):
@@ -68,6 +69,7 @@ on:
     branches: [main]
     paths:
       - 'web/public-site/**'
+      - 'packages/brand/**'
       - 'playwright.config.ts'
       - 'package.json'
       - 'package-lock.json'
@@ -76,6 +78,7 @@ on:
     branches: [main]
     paths:
       - 'web/public-site/**'
+      - 'packages/brand/**'
       - 'playwright.config.ts'
       - 'package.json'
       - 'package-lock.json'
@@ -167,6 +170,7 @@ jobs:
           web/public-site/e2e/about.spec.ts
           web/public-site/e2e/legal.spec.ts
           web/public-site/e2e/newsletter-modal.spec.ts
+          web/public-site/e2e/phone-width.spec.ts
           web/public-site/e2e/post-detail.spec.ts
           web/public-site/e2e/robots.spec.ts
 

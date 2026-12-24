@@ -108,6 +108,7 @@
 .gl-prose {
   color: var(--gl-text);
   line-height: 1.75;
+  overflow-wrap: break-word; /* a bare URL or long identifier must wrap */
 }
 
 /* Headings */
@@ -222,6 +223,34 @@
   width: 100%;
   height: auto;
   aspect-ratio: auto;
+}
+
+/* Tables — a table can't shrink below its longest words, so on a phone a
+   four-column comparison is wider than the screen. The table scrolls inside
+   itself; without this the whole page scrolled sideways. */
+.gl-prose table {
+  display: block;
+  width: max-content;
+  max-width: 100%;
+  overflow-x: auto;
+  border-collapse: collapse;
+  margin: 1.5rem 0;
+  font-size: 0.9375rem;
+}
+.gl-prose th,
+.gl-prose td {
+  border: 1px solid var(--gl-hairline-strong);
+  padding: 0.5rem 0.75rem;
+  text-align: left;
+  vertical-align: top;
+}
+.gl-prose th {
+  color: #ffffff;
+  background-color: var(--gl-hairline);
+  font-weight: 600;
+}
+.gl-prose td {
+  color: var(--gl-text-muted);
 }
 
 /* Horizontal rule */
