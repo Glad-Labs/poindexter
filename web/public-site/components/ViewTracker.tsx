@@ -3,7 +3,11 @@
 import { useEffect } from 'react';
 
 interface ViewTrackerProps {
-  slug: string;
+  /**
+   * The post's slug. Omit it on a page that is not a post: every reader that
+   * groups by slug treats one as a post, and `path` already names the page.
+   */
+  slug?: string;
 }
 
 /**
@@ -43,7 +47,7 @@ export function readRefSource(search: string): string {
 }
 
 /**
- * ViewTracker — own-analytics beacon. Fires once per post mount and POSTs
+ * ViewTracker — own-analytics beacon. Fires once per page mount and POSTs
  * to a Cloudflare Worker beacon (Analytics Engine), which the backend
  * `sync_cloudflare_analytics` job pulls into the local `page_views` table
  * every 5 minutes.
@@ -56,11 +60,15 @@ export function readRefSource(search: string): string {
  * effectively a no-op in dev too (sendBeacon swallows the 404). Acceptable
  * for dev; production must set `NEXT_PUBLIC_BEACON_URL`.
  *
+ * Mounted on posts and on /referrals. A page added to that list has to be
+ * added to the privacy and cookie policies too; a test in
+ * `app/legal/__tests__/pages.test.js` holds them together.
+ *
  * The component returns null and never blocks render. Failures are
  * fire-and-forget (sendBeacon with fetch fallback) so beacon misfires do
  * not impact reader experience.
  */
-export function ViewTracker({ slug }: ViewTrackerProps) {
+export function ViewTracker({ slug = '' }: ViewTrackerProps) {
   useEffect(() => {
     // Fire once on mount. `path` stays the bare pathname — every downstream
     // consumer (posts.view_count, lab outcomes, the slug joins) keys on it, so

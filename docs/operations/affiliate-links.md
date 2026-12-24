@@ -211,6 +211,9 @@ Links — /go clicks" section:
 - **Stored /go clicks by bot rule** — every stored row in the window by
   `bot_reason`, so the size of each rule's catch is visible.
 - **Clicks by link** — per code, both counts, sorted by the site-page one.
+- **/referrals: page views vs clicks** — human views of that page (the
+  page-view beacon has been on it since 2026-12-24) beside the unflagged clicks
+  that name it as their source.
 - **Clicks by referrer** — site pages by path; a referrer from elsewhere as it
   was sent.
 

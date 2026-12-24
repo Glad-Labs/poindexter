@@ -924,7 +924,7 @@
       ],
       "title": "Affiliate clicks / day — not flagged vs sent from a site page",
       "type": "timeseries",
-      "description": "Two counts of /go clicks per day, both from affiliate_link_clicks_human. BLUE is every click no bot rule flagged: the user-agent pattern at insert, the referrer rule (a referrer no browser sends), and the run rule (one user agent + country following more than affiliate_click_sweep_max_distinct_codes different links inside affiliate_click_sweep_window_hours). It is still mostly not readers: most blue rows carry no referrer at all, which is deliberately not flagged because a link opened from an email arrives the same way. GREEN is the subset whose referrer is a page of this site (starts with site_url + '/', and is not itself a /go URL). Read GREEN as the ceiling on reader clicks, not a count of them: the page-view beacon does not cover /referrals, so those clicks have no view count to be held against. See docs/architecture/affiliate-click-bot-flag.md."
+      "description": "Two counts of /go clicks per day, both from affiliate_link_clicks_human. BLUE is every click no bot rule flagged: the user-agent pattern at insert, the referrer rule (a referrer no browser sends), and the run rule (one user agent + country following more than affiliate_click_sweep_max_distinct_codes different links inside affiliate_click_sweep_window_hours). It is still mostly not readers: most blue rows carry no referrer at all, which is deliberately not flagged because a link opened from an email arrives the same way. GREEN is the subset whose referrer is a page of this site (starts with site_url + '/', and is not itself a /go URL). Read GREEN as the ceiling on reader clicks, not a count of them: the '/referrals: page views vs clicks' panel sets the clicks from that page beside its views. See docs/architecture/affiliate-click-bot-flag.md."
     },
     {
       "datasource": {
@@ -960,7 +960,7 @@
       },
       "gridPos": {
         "h": 8,
-        "w": 12,
+        "w": 8,
         "x": 0,
         "y": 97
       },
@@ -987,8 +987,8 @@
       },
       "gridPos": {
         "h": 8,
-        "w": 12,
-        "x": 12,
+        "w": 8,
+        "x": 8,
         "y": 97
       },
       "id": 204,
@@ -1006,6 +1006,73 @@
       "title": "Clicks by referrer",
       "type": "table",
       "description": "Where each unflagged /go click says it came from. 'site page' rows show the path; a referrer from elsewhere (a search engine, another site) is shown as sent. '(no referrer)' is a direct fetch of the redirect, which a link in an email or feed reader also produces, so it is not flagged. Referrers no browser sends (the site's bare origin, a /go URL, a listed redirect-only host) are flagged by the referrer rule and counted on the bot-rule panel instead. post_slug is set only when the referrer is a /posts/<slug> page, which a handful of rows ever were, so this panel groups by referrer rather than by post."
+    },
+    {
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "local-brain-db"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "fixedColor": "blue",
+            "mode": "fixed"
+          },
+          "custom": {
+            "barAlignment": 0,
+            "drawStyle": "bars",
+            "fillOpacity": 70,
+            "lineWidth": 1
+          },
+          "unit": "short"
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": ".*clicks from /referrals.*"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "fixedColor": "green",
+                  "mode": "fixed"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 16,
+        "y": 97
+      },
+      "id": 236,
+      "options": {
+        "legend": {
+          "displayMode": "list"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "local-brain-db"
+          },
+          "format": "time_series",
+          "rawSql": "SELECT date_trunc('day', created_at) AS time, 'views of /referrals' AS metric, COUNT(*) AS value FROM page_views_human WHERE $__timeFilter(created_at) AND rtrim(path, '/') = '/referrals' GROUP BY 1 UNION ALL SELECT date_trunc('day', created_at), 'clicks from /referrals', COUNT(*) FROM affiliate_link_clicks_human WHERE $__timeFilter(created_at) AND from_site_page AND rtrim(regexp_replace(split_part(split_part(referrer, '?', 1), '#', 1), '^https?://[^/]+', ''), '/') = '/referrals' GROUP BY 1 ORDER BY 1, 2",
+          "refId": "A"
+        }
+      ],
+      "title": "/referrals: page views vs clicks",
+      "type": "timeseries",
+      "description": "Views of /referrals (BLUE, page_views_human) beside the unflagged /go clicks that name it as their source (GREEN). The page-view beacon has been on /referrals since 2026-12-24, so there are no views before that. Clicks with no views mean the client requested the link without the page's script reporting a view: a crawler that does not run it, or a reader whose content blocker stops it. One such day proves nothing; a steady gap points to crawlers. Views and clicks together are consistent with readers but do not prove them: a headless browser runs the script too. One view can produce several clicks. See docs/architecture/affiliate-click-bot-flag.md."
     },
     {
       "type": "row",

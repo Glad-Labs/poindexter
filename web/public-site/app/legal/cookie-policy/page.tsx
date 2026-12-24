@@ -16,7 +16,7 @@ export const metadata: Metadata = {
 };
 
 export default function CookiePolicy() {
-  const lastUpdated = new Date('2026-12-23').toLocaleDateString('en-US', {
+  const lastUpdated = new Date('2026-12-24').toLocaleDateString('en-US', {
     year: 'numeric',
     month: 'long',
     day: 'numeric',
@@ -96,11 +96,11 @@ export default function CookiePolicy() {
         </li>
         <li>
           <strong>Page-view counter and affiliate link redirect</strong> — when
-          you open an article, and when you click a product link that begins{' '}
-          <code>/go/</code>, a record is sent to a counter we run on Cloudflare.
-          Neither sets a cookie or stores anything on your device. What each
-          record holds is in our <a href="/legal/privacy">Privacy Policy</a>,
-          section 3.1.
+          you open an article or our referrals page, and when you click a
+          product link that begins <code>/go/</code>, a record is sent to a
+          counter we run on Cloudflare. Neither sets a cookie or stores anything
+          on your device. What each record holds is in our{' '}
+          <a href="/legal/privacy">Privacy Policy</a>, section 3.1.
         </li>
       </ul>
 

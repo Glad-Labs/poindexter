@@ -47,6 +47,27 @@ function sectionNodes(container, headingRe) {
   return nodes;
 }
 
+// Every file under app/ that renders the page-view beacon, relative to app/.
+function pagesMountingViewTracker() {
+  const root = path.join(__dirname, '..', '..');
+  const found = [];
+  const walk = (dir) => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        if (entry.name !== '__tests__') walk(full);
+      } else if (
+        /\.(js|jsx|ts|tsx)$/.test(entry.name) &&
+        fs.readFileSync(full, 'utf8').includes('<ViewTracker')
+      ) {
+        found.push(path.relative(root, full));
+      }
+    }
+  };
+  walk(root);
+  return found.sort();
+}
+
 const sectionText = (container, headingRe) =>
   sectionNodes(container, headingRe)
     .map((el) => el.textContent)
@@ -126,6 +147,21 @@ describe('Legal Pages', () => {
           expect(text).toMatch(fact);
         }
         expect(text).toMatch(/no cookie/i);
+      });
+
+      it('names every page that counts a view, in both policies', async () => {
+        // ViewTracker is mounted on articles and on /referrals. A page added
+        // to that list has to be added to what we tell visitors.
+        const mounts = pagesMountingViewTracker();
+        expect(mounts).toEqual(['posts/[slug]/page.tsx', 'referrals/page.js']);
+        const privacy = render(<PrivacyPolicy />).container;
+        const section3 = sectionNodes(privacy, /^3\./)
+          .map((n) => n.textContent)
+          .join(' ');
+        expect(section3).toMatch(/open an article or our referrals page/i);
+        const { default: Cookies } = await import('../cookie-policy/page');
+        const cookies = render(<Cookies />).container.textContent;
+        expect(cookies).toMatch(/open an article or our referrals page/i);
       });
 
       it('says a click on a /go/ link is recorded', () => {

@@ -17,7 +17,7 @@ export const metadata: Metadata = {
 };
 
 export default function PrivacyPolicy() {
-  const lastUpdated = new Date('2026-12-23').toLocaleDateString('en-US', {
+  const lastUpdated = new Date('2026-12-24').toLocaleDateString('en-US', {
     year: 'numeric',
     month: 'long',
     day: 'numeric',
@@ -121,17 +121,17 @@ export default function PrivacyPolicy() {
             security and operational purposes.
           </li>
           <li>
-            <strong>Page-View Counts:</strong> When you open an article, the
-            page sends one record to a counter we run on Cloudflare: the
-            article&apos;s address, the page that linked you to it (the
-            referrer), a short campaign tag if the link you followed carried
-            one, your country (worked out by Cloudflare), and your
+            <strong>Page-View Counts:</strong> When you open an article or our
+            referrals page, the page sends one record to a counter we run on
+            Cloudflare: the page&apos;s address, the page that linked you to it
+            (the referrer), a short campaign tag if the link you followed
+            carried one, your country (worked out by Cloudflare), and your
             browser&apos;s user-agent string. It sets no cookie, stores nothing
             on your device, and carries no identifier that could link one visit
             to another. Your IP address is used only to rate-limit requests and
             is not stored. Our own system copies these records, without the
-            country, into a database we host, to see which articles are read and
-            to filter out crawlers. This does not depend on your cookie choices.
+            country, into a database we host, to see which pages are read and to
+            filter out crawlers. This does not depend on your cookie choices.
             Legal basis: Legitimate Interest (Article 6(1)(f)).
           </li>
           <li>
@@ -424,7 +424,7 @@ export default function PrivacyPolicy() {
               </td>
               <td>
                 Error reports: browser info, page address, error data. Page-view
-                counter: article address, referrer, campaign tag, country, user
+                counter: page address, referrer, campaign tag, country, user
                 agent. Affiliate link redirect: link clicked, page it was
                 clicked on, country, user agent. Unsubscribe page: unsubscribe
                 code, time of request. The IP address is used only to rate-limit

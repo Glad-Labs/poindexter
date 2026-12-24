@@ -149,9 +149,16 @@ Read it as a **ceiling on reader clicks, not a count of them**:
   hour as many as 10 different links from 9 different agents. A crawler that
   changes its user agent and country per request is invisible to any rule
   keyed on them.
-- There is nothing to hold them against. The page-view beacon is mounted on
-  post pages only, so `/referrals` has no view count. Mounting it there would
-  give these clicks a denominator.
+- Until 2026-12-24 there was nothing to hold them against: the page-view beacon
+  was mounted on post pages only. It is on `/referrals` now, and the
+  "/referrals: page views vs clicks" panel sets the two side by side. Read it
+  for the steady pattern, not one day:
+  - **Clicks with no views** — the client asked for the link without the
+    page's script reporting a view. That is a crawler that does not run it, or
+    a reader whose content blocker stops it.
+  - **Views and clicks together** — consistent with readers, not proof of
+    them: a headless browser runs the script too. One view can lead to several
+    clicks.
 - The 11 post-referrer rows are all one link, from 10 user agents in 8
   countries.
 

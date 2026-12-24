@@ -688,7 +688,7 @@ async def test_migration_down_restores_the_old_view_and_up_brings_it_back(test_t
 
 
 # --- the panels --------------------------------------------------------------
-# grafana_panels_lint only EXPLAINs a panel's SQL. These run the four affiliate
+# grafana_panels_lint only EXPLAINs a panel's SQL. These run the five affiliate
 # panels against rows whose right answer is known.
 
 # A day no other test writes to, so the panels' per-day totals are this test's.
@@ -777,4 +777,35 @@ async def test_panel_stored_clicks_by_rule_counts_every_row(test_txn) -> None:
     assert {row["rule"]: row["clicks"] for row in rows} == {
         SWEEP_REASON: 4,
         "(not flagged)": 3,
+    }
+
+
+async def test_panel_referrals_sets_views_beside_clicks(test_txn) -> None:
+    """Only /referrals on both sides: a post's view and a click from a post
+    are other pages, and a flagged row on either side is not a reader."""
+    sql = _panel_sql(236)
+    assert await test_txn.fetch(sql) == []
+    r = await _panel_rows(test_txn)  # one unflagged click from /referrals
+    site = "https://sweep-test.example"
+    for i, referrer in enumerate([f"{site}/referrals/", f"{site}/referrals?utm_source=x",
+                                  f"{site}/posts/a-post", f"{site}/referrals-old"]):
+        await r.click(0, PANEL_DAY + timedelta(hours=5 + i), referrer=referrer,
+                      ua=f"Mozilla/5.0 (panel {i} {r.tag}) Firefox/156.0")
+    await r.click(0, PANEL_DAY + timedelta(hours=10), referrer=f"{site}/referrals",
+                  ua=f"crawler {r.tag}", is_bot=True, bot_reason="ua:pattern")
+    for path, slug, is_bot in [
+        ("/referrals", None, False), ("/referrals/", None, False),
+        ("/referrals", None, True), ("/posts/a-post", "a-post", False),
+    ]:
+        await test_txn.execute(
+            "INSERT INTO page_views (path, slug, user_agent, created_at, is_bot) "
+            "VALUES ($1, $2, $3, $4, $5)",
+            path, slug, r.ua, PANEL_DAY + timedelta(hours=1), is_bot,
+        )
+
+    rows = await test_txn.fetch(sql)
+
+    assert {row["metric"]: row["value"] for row in rows} == {
+        "views of /referrals": 2,
+        "clicks from /referrals": 3,
     }

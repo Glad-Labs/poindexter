@@ -1,6 +1,7 @@
 import * as Sentry from '@sentry/nextjs';
 import { Button, Card, Display, Eyebrow } from '@glad-labs/brand';
 import { AffiliateDisclosure } from '../../components/AffiliateDisclosure';
+import { ViewTracker } from '../../components/ViewTracker';
 import { SITE_NAME, SITE_URL } from '@/lib/site.config';
 import { STATIC_URL } from '@/lib/static-url';
 
@@ -75,6 +76,9 @@ export default async function ReferralsPage() {
 
   return (
     <div className="gl-atmosphere min-h-screen">
+      {/* Own-analytics beacon. No slug: this page is not a post. Its view count
+          is what the /go clicks that name it as their source are read against. */}
+      <ViewTracker />
       {/* Hero */}
       <section className="relative pt-20 pb-12 md:pt-32 md:pb-16 px-4 sm:px-6 lg:px-8">
         <div className="container mx-auto max-w-3xl">

@@ -92,6 +92,34 @@ describe('Referrals Page (/referrals)', () => {
     expect(screen.getByText(/nothing published here yet/i)).toBeInTheDocument();
   });
 
+  // The page's own view count: without it, a click that names /referrals as
+  // its source has nothing to be compared with. The page is not a post, so it
+  // must send no slug: a slug here would be counted as a post by every reader
+  // that groups on one.
+  test.each([
+    ['with referrals', mockReferrals],
+    ['when the list is empty', []],
+  ])('counts a page view %s, by path and with no slug', async (_, list) => {
+    global.fetch = jest.fn(() =>
+      Promise.resolve({ ok: true, json: () => Promise.resolve(list) })
+    );
+    window.history.pushState({}, '', '/referrals?utm_source=devto');
+
+    await renderPage();
+
+    // jsdom has no sendBeacon, so the tracker takes its fetch fallback.
+    const beacons = global.fetch.mock.calls.filter(
+      ([, init]) => init?.method === 'POST'
+    );
+    expect(beacons).toHaveLength(1);
+    expect(JSON.parse(beacons[0][1].body)).toEqual({
+      path: '/referrals',
+      slug: '',
+      referrer: '',
+      ref: 'devto',
+    });
+  });
+
   test('handles fetch failure gracefully', async () => {
     global.fetch = jest.fn(() => Promise.reject(new Error('Network error')));
     await renderPage();
