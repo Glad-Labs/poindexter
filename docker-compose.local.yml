@@ -708,6 +708,9 @@ services:
       # whole-dir mount or an undeclared subdirectory. A new media dir goes
       # in that lint's ALLOWED_ENTRIES, with a reason.
       - ${USERPROFILE:-${HOME}}/.poindexter/podcast:/home/appuser/.poindexter/podcast
+      # Search re-ranker and topic-dedup weights. In the container's own layer
+      # every rebuild downloaded them again (2026-12-24).
+      - ${USERPROFILE:-${HOME}}/.cache/huggingface:/home/appuser/.cache/huggingface
       - ${USERPROFILE:-${HOME}}/.poindexter/video:/home/appuser/.poindexter/video
       - ${USERPROFILE:-${HOME}}/.poindexter/generated-images:/home/appuser/.poindexter/generated-images
       - ${USERPROFILE:-${HOME}}/.poindexter/generated-videos:/home/appuser/.poindexter/generated-videos
@@ -1154,6 +1157,9 @@ services:
       # container that runs LLM-driven pipeline code, and the whole dir holds
       # the master key and scripts the host executes.
       - ${USERPROFILE:-${HOME}}/.poindexter/podcast:/home/appuser/.poindexter/podcast
+      # Search re-ranker and topic-dedup weights. In the container's own layer
+      # every rebuild downloaded them again (2026-12-24).
+      - ${USERPROFILE:-${HOME}}/.cache/huggingface:/home/appuser/.cache/huggingface
       - ${USERPROFILE:-${HOME}}/.poindexter/video:/home/appuser/.poindexter/video
       - ${USERPROFILE:-${HOME}}/.poindexter/generated-images:/home/appuser/.poindexter/generated-images
       - ${USERPROFILE:-${HOME}}/.poindexter/generated-videos:/home/appuser/.poindexter/generated-videos

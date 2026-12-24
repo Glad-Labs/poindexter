@@ -40,6 +40,7 @@ from __future__ import annotations
 import asyncio
 import json
 import random
+import threading
 from collections.abc import Iterable
 from contextlib import suppress
 from typing import Any
@@ -668,6 +669,8 @@ def _build_hybrid_retriever_class():
 
 
 _RERANKER_CACHE: dict[str, Any] = {}
+# The model is loaded from threads (boot warm-up, retrieval); one load at a time.
+_RERANKER_LOAD_LOCK = threading.Lock()
 
 
 def _build_rerank_retriever_class():
@@ -771,12 +774,16 @@ def _build_rerank_retriever_class():
             # enabled rail must fail loud, not degrade quietly. The
             # caller in ``_aretrieve`` catches the failure once and
             # logs a clearly-actionable hint about the dep + setting.
-            from sentence_transformers import CrossEncoder
-            logger.info(
-                "[rag/rerank] Loading cross-encoder %s@%s on %s (first call)",
-                name, revision or "main", device,
-            )
-            _RERANKER_CACHE[cache_key] = CrossEncoder(name, device=device, revision=revision)
+            with _RERANKER_LOAD_LOCK:
+                if cache_key not in _RERANKER_CACHE:
+                    from sentence_transformers import CrossEncoder
+                    logger.info(
+                        "[rag/rerank] Loading cross-encoder %s@%s on %s (first call)",
+                        name, revision or "main", device,
+                    )
+                    _RERANKER_CACHE[cache_key] = CrossEncoder(
+                        name, device=device, revision=revision,
+                    )
             return _RERANKER_CACHE[cache_key]
 
         async def _aretrieve(self, query_bundle: QueryBundle) -> list[NodeWithScore]:
@@ -784,7 +791,9 @@ def _build_rerank_retriever_class():
             if not candidates:
                 return []
             try:
-                model = self._get_model()
+                # Off the event loop: a first load reads, and may download, the
+                # weights, and nothing else is served while it blocks the loop.
+                model = await asyncio.to_thread(self._get_model)
             except ImportError as e:
                 # Most common failure mode in the field — operator
                 # flipped rag_rerank_enabled=true but the worker image
@@ -868,7 +877,7 @@ def _build_rerank_retriever_class():
                 for c in candidates
             ]
             try:
-                scores = model.predict(pairs)
+                scores = await asyncio.to_thread(model.predict, pairs)
             except Exception as e:
                 logger.warning(
                     "[rag/rerank] cross-encoder predict failed: %s", e,
