@@ -1,6 +1,45 @@
 {
   "items": [
     {
+      "subject_id": "217aa4e5-9493-4b66-90f8-d935c3a5443e",
+      "post_id": null,
+      "task_id": "217aa4e5-9493-4b66-90f8-d935c3a5443e",
+      "standalone": true,
+      "medium": "video_short",
+      "title": "Tiny 'tsundere' AI chatbot runs natively on Casio graphic calculator — chats at 1 token per second and has no manners, 155K-parameter model refuses to do math",
+      "slug": null,
+      "quality_score": 77.25,
+      "created_at": "2026-12-24T14:54:48.445836Z",
+      "youtube_title": "Casio Calculator Chatbot: A 155,472-parameter tiny model #Shorts",
+      "youtube_description": "Meet Mingaycat, who trained USTM-1 from scratch to run a tsundere chatbot on a Casio calculator. This 155,472-parameter proof of concept uses 98.25 KiB of flash storage and 67.8 KiB of RAM to generate roughly 1 token per second."
+    },
+    {
+      "subject_id": "ded231d2-5a28-4ef5-943f-2b1870b43587",
+      "post_id": null,
+      "task_id": "ded231d2-5a28-4ef5-943f-2b1870b43587",
+      "standalone": true,
+      "medium": "video_short",
+      "title": "Nvidia servers that were 'destroyed in a fire' reportedly turn up in China in great condition",
+      "slug": null,
+      "quality_score": 61,
+      "created_at": "2026-12-24T13:54:48.436103Z",
+      "youtube_title": "Nvidia AI servers smuggled into China via fake fire #Shorts",
+      "youtube_description": "Smugglers used fake fire reports to ship Nvidia AI servers into China by certifying working hardware as scrap. The Information spoke to 5 smugglers, including 2 who detailed this scheme to bypass trade restrictions."
+    },
+    {
+      "subject_id": "b80d939e-055f-407c-8713-e96860aeb006",
+      "post_id": null,
+      "task_id": "b80d939e-055f-407c-8713-e96860aeb006",
+      "standalone": true,
+      "medium": "video_short",
+      "title": "Intel reportedly lands up to $22 billion in Crescent Island AI GPU commitments from Chinese cloud giants",
+      "slug": null,
+      "quality_score": 91,
+      "created_at": "2026-12-23T22:14:48.342012Z",
+      "youtube_title": "Intel AI GPUs: Demand for 2 million units reported #Shorts",
+      "youtube_description": "Intel reportedly saw demand for 2 million Crescent Island D270 GPUs from giants like Alibaba, ByteDance, and Tencent. While this represents over 2 years of output, no firm orders exist and sales could be blocked by the US or China."
+    },
+    {
       "subject_id": "cf1ff825-7212-4723-ae7c-9d6f78ca3d6b",
       "post_id": null,
       "task_id": "cf1ff825-7212-4723-ae7c-9d6f78ca3d6b",
@@ -38,22 +77,9 @@
       "created_at": "2026-12-23T06:22:36.219307Z",
       "youtube_title": "AMD Ryzen AI Max+: Loading 70B Models Locally #Shorts",
       "youtube_description": "AMD's Ryzen AI Max+ leads in unified memory design for local LLMs, enabling you to load massive 70B or 501B models locally. While it offers a quiet Windows-compatible solution, bandwidth limits mean discrete GPUs still outperform it on speed."
-    },
-    {
-      "subject_id": "755d2e46-7961-4a0e-b91f-4ad6a26de9dc",
-      "post_id": null,
-      "task_id": "755d2e46-7961-4a0e-b91f-4ad6a26de9dc",
-      "standalone": true,
-      "medium": "video_short",
-      "title": "Intel reportedly lands up to $22 billion in Crescent Island AI GPU commitments from Chinese cloud giants",
-      "slug": null,
-      "quality_score": 78.6875,
-      "created_at": "2026-12-23T02:22:36.159583Z",
-      "youtube_title": "Intel Crescent Island: $22B in AI chip commitments #Shorts",
-      "youtube_description": "Intel has landed up to $22 billion in AI chip commitments from Chinese cloud giants for its Crescent Island GPU. This 350W accelerator supports 480 GB of memory, but US export rules could still derail the deal for over 2 million units."
     }
   ],
-  "total": 4,
+  "total": 6,
   "limit": 50,
   "offset": 0
 }

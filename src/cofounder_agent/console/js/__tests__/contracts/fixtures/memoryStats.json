@@ -1,94 +1,94 @@
 {
-  "total": 67766,
+  "total": 66899,
   "embed_model": "nomic-embed-text",
   "embed_dim": 768,
   "by_source_table": [
     {
       "key": "brain",
-      "count": 38234,
+      "count": 38512,
       "oldest": "2026-05-28T03:45:36.069057+00:00",
-      "newest": "2026-12-23T14:52:17.275095+00:00",
-      "age_seconds": 2044
+      "newest": "2026-12-24T14:29:41.422324+00:00",
+      "age_seconds": 3015
     },
     {
       "key": "claude_sessions",
-      "count": 21470,
+      "count": 21104,
       "oldest": "2026-05-28T03:43:43.435669+00:00",
-      "newest": "2026-12-23T13:52:02.654552+00:00",
-      "age_seconds": 5659
+      "newest": "2026-12-24T13:29:27.271410+00:00",
+      "age_seconds": 6629
     },
     {
       "key": "audit",
-      "count": 4706,
-      "oldest": "2026-09-24T12:22:03.933376+00:00",
-      "newest": "2026-12-23T14:52:14.001059+00:00",
-      "age_seconds": 2047
+      "count": 3924,
+      "oldest": "2026-09-25T12:12:33.910888+00:00",
+      "newest": "2026-12-24T14:29:38.026438+00:00",
+      "age_seconds": 3018
     },
     {
       "key": "memory",
-      "count": 1474,
+      "count": 1477,
       "oldest": "2026-04-19T01:56:25.889677+00:00",
-      "newest": "2026-12-23T10:50:27.050646+00:00",
-      "age_seconds": 16554
+      "newest": "2026-12-24T14:29:37.434234+00:00",
+      "age_seconds": 3019
     },
     {
       "key": "issues",
       "count": 1468,
       "oldest": "2026-08-07T05:45:45.111106+00:00",
-      "newest": "2026-12-23T06:21:08.218299+00:00",
-      "age_seconds": 32713
+      "newest": "2026-12-24T07:21:32.776290+00:00",
+      "age_seconds": 28703
     },
     {
       "key": "posts",
       "count": 414,
       "oldest": "2026-04-16T17:18:28.368078+00:00",
-      "newest": "2026-12-22T23:21:52.630405+00:00",
-      "age_seconds": 57869
+      "newest": "2026-12-24T06:35:08.476441+00:00",
+      "age_seconds": 31488
     }
   ],
   "by_writer": [
     {
       "key": "brain-daemon",
-      "count": 38196,
+      "count": 38474,
       "oldest": "2026-06-09T19:42:41.200666+00:00",
-      "newest": "2026-12-23T14:52:17.275095+00:00",
-      "age_seconds": 2044,
+      "newest": "2026-12-24T14:29:41.422324+00:00",
+      "age_seconds": 3015,
       "stale_threshold": 21600,
       "stale": false
     },
     {
       "key": "claude-code-sessions",
-      "count": 19749,
-      "oldest": "2026-08-06T06:12:06.313326+00:00",
-      "newest": "2026-12-23T13:52:02.654552+00:00",
-      "age_seconds": 5659,
+      "count": 19309,
+      "oldest": "2026-08-06T06:15:47.476410+00:00",
+      "newest": "2026-12-24T13:29:27.271410+00:00",
+      "age_seconds": 6629,
       "stale_threshold": 21600,
       "stale": false
     },
     {
       "key": "auto-embed",
-      "count": 5120,
+      "count": 4338,
       "oldest": "2026-04-16T17:18:28.368078+00:00",
-      "newest": "2026-12-23T14:52:14.001059+00:00",
-      "age_seconds": 2047,
+      "newest": "2026-12-24T14:29:38.026438+00:00",
+      "age_seconds": 3018,
       "stale_threshold": 21600,
       "stale": false
     },
     {
       "key": "collapse_handler",
-      "count": 1681,
+      "count": 1755,
       "oldest": "2026-07-09T21:09:50.910261+00:00",
-      "newest": "2026-10-18T05:24:04.169077+00:00",
-      "age_seconds": 5738537,
+      "newest": "2026-12-24T11:36:31.303508+00:00",
+      "age_seconds": 13405,
       "stale_threshold": 21600,
-      "stale": true
+      "stale": false
     },
     {
       "key": "claude-code",
-      "count": 1474,
+      "count": 1477,
       "oldest": "2026-04-19T01:56:25.889677+00:00",
-      "newest": "2026-12-23T10:50:27.050646+00:00",
-      "age_seconds": 16554,
+      "newest": "2026-12-24T14:29:37.434234+00:00",
+      "age_seconds": 3019,
       "stale_threshold": 21600,
       "stale": false
     },
@@ -96,8 +96,8 @@
       "key": "github",
       "count": 1468,
       "oldest": "2026-08-07T05:45:45.111106+00:00",
-      "newest": "2026-12-23T06:21:08.218299+00:00",
-      "age_seconds": 32713,
+      "newest": "2026-12-24T07:21:32.776290+00:00",
+      "age_seconds": 28703,
       "stale_threshold": 21600,
       "stale": true
     },
@@ -106,10 +106,10 @@
       "count": 78,
       "oldest": "2026-05-28T03:43:43.435669+00:00",
       "newest": "2026-06-23T19:04:58.030807+00:00",
-      "age_seconds": 15798084,
+      "age_seconds": 15884098,
       "stale_threshold": 31536000,
       "stale": false
     }
   ],
-  "generated_at": "2026-12-23T15:26:22.037184+00:00"
+  "generated_at": "2026-12-24T15:19:56.768525+00:00"
 }
