@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## [0.167.2](https://github.com/Glad-Labs/glad-labs-stack/compare/v0.167.1...v0.167.2) (2026-12-24)
+
+
+### Bug Fixes
+
+* **alerts:** a long deploy build no longer pages as a crash loop ([#4842](https://github.com/Glad-Labs/glad-labs-stack/issues/4842)) ([38f669f](https://github.com/Glad-Labs/glad-labs-stack/commit/38f669fcc59bfc4ebbb5e86313018bb1ae16a894))
+* **brain:** an alert survives a dropped connection ([#4835](https://github.com/Glad-Labs/glad-labs-stack/issues/4835)) ([b1638eb](https://github.com/Glad-Labs/glad-labs-stack/commit/b1638ebab030c756f9dcd2dd3daf65ea562f2ce0))
+* **console:** the inbox keeps every kind of card, and missing readings are not outages ([#4837](https://github.com/Glad-Labs/glad-labs-stack/issues/4837)) ([97f6211](https://github.com/Glad-Labs/glad-labs-stack/commit/97f62118eb8554811b2d15bde77900ef76eea1cf))
+* **deploy:** a dropped image-build download reconnects in the same build ([#4838](https://github.com/Glad-Labs/glad-labs-stack/issues/4838)) ([8537f47](https://github.com/Glad-Labs/glad-labs-stack/commit/8537f47683047f89e425e09b0cc7e86ee5a0b237))
+* **research:** search results without a real link no longer leave an article with no web sources ([#4841](https://github.com/Glad-Labs/glad-labs-stack/issues/4841)) ([ecb7ce6](https://github.com/Glad-Labs/glad-labs-stack/commit/ecb7ce61c85f204711f095ade4f21c4cbb032d0b))
+* **site:** an address no post could have is refused before the storage lookup ([#4836](https://github.com/Glad-Labs/glad-labs-stack/issues/4836)) ([7a06611](https://github.com/Glad-Labs/glad-labs-stack/commit/7a066117c50e0a48994b15e06d0d5dd2b72772db))
+* **worker:** the API answers while the search re-ranker loads ([#4839](https://github.com/Glad-Labs/glad-labs-stack/issues/4839)) ([6b5415c](https://github.com/Glad-Labs/glad-labs-stack/commit/6b5415ce15c7ee2bf786b442d1ff8c0c50e95f74))
+
 ## [0.167.1](https://github.com/Glad-Labs/glad-labs-stack/compare/v0.167.0...v0.167.1) (2026-12-24)
 
 
