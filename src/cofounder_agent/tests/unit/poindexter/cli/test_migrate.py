@@ -256,6 +256,25 @@ class TestMigrateUp:
         assert "0102_a.py" in result.output
         assert "0103_b.py" in result.output
 
+    def test_up_to_reports_a_file_with_nothing_to_run(self, runner, patched_pool_factory):
+        """It was skipped in silence and the command said it succeeded."""
+        import types
+
+        with patch(
+            "poindexter.cli.migrate._list_migration_files",
+            return_value=[Path("0101_empty.py")],
+        ), patch(
+            "poindexter.cli.migrate._fetch_applied", AsyncMock(return_value={}),
+        ), patch(
+            "poindexter.cli.migrate._ensure_migrations_table", AsyncMock(return_value=None),
+        ), patch(
+            "poindexter.cli.migrate._load_migration_module", return_value=types.SimpleNamespace(),
+        ):
+            result = runner.invoke(migrate_group, ["up", "--to", "0103", "--json"])
+
+        assert result.exit_code == 1, result.output
+        assert "0101_empty.py: defines neither" in result.output
+
 
 # ---------------------------------------------------------------------------
 # migrate down

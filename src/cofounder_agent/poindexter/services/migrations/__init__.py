@@ -177,8 +177,13 @@ async def run_migrations(database_service) -> bool:
                 has_run_migration = hasattr(migration_module, "run_migration")
 
                 if not has_up and not has_run_migration:
-                    logger.warning(f"Migration {migration_name} missing up() or run_migration() function — skipping")
-                    continue
+                    # Skipping it would boot on a schema the code does not
+                    # match, with no schema_migrations row to show for it.
+                    raise RuntimeError(
+                        f"migration {migration_name} defines neither up() nor "
+                        "run_migration(), so there is nothing to apply. Add one, "
+                        "or delete the file."
+                    )
 
                 logger.info(f"Applying migration: {migration_name}")
 
