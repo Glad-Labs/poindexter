@@ -32,6 +32,7 @@ from middleware.api_token_auth import verify_api_token
 from poindexter.services.logger_config import get_logger
 from poindexter.services.podcast_service import PODCAST_DIR, PodcastService
 from poindexter.services.r2_upload_service import podcast_episode_key
+from poindexter.utils.plain_text import feed_description
 from poindexter.utils.rate_limiter import _settings_limit, limiter
 from poindexter.utils.route_utils import get_site_config_dependency
 
@@ -98,7 +99,7 @@ def _rfc2822(dt: datetime) -> str:
 # which episodes it lists and what it says about them is the whole feed.
 _FEED_EPISODES_SQL = """
     SELECT DISTINCT ON (p.id)
-           p.id::text AS post_id, p.title, p.slug, p.excerpt,
+           p.id::text AS post_id, p.title, p.slug, p.excerpt, p.seo_description,
            p.seo_keywords, p.published_at,
            COALESCE(mas.metadata->'delivered'->>'url', mas.url) AS url,
            COALESCE(
@@ -163,7 +164,9 @@ async def podcast_feed(
                         "post_id": r["post_id"],
                         "title": r["title"] or "Untitled",
                         "slug": r["slug"] or r["post_id"],
-                        "description": r["excerpt"] or "",
+                        "description": feed_description(
+                            r["title"] or "", r["excerpt"], r["seo_description"],
+                        ),
                         "keywords": r["seo_keywords"] or "",
                         "published_at": r["published_at"],
                         "file_size_bytes": r["file_size_bytes"] or 0,
@@ -275,7 +278,7 @@ def _build_rss_xml(episodes: list[dict], site_config: Any) -> str:
         SubElement(item, "link").text = f"{_site}/posts/{ep['slug']}"
         SubElement(item, "description").text = ep.get("description", "")
         # itunes:summary is what Apple Podcasts / Spotify actually surface
-        # for the episode body; mirror the SEO description.
+        # for the episode body.
         SubElement(
             item, "{http://www.itunes.com/dtds/podcast-1.0.dtd}summary"
         ).text = ep.get("description", "")

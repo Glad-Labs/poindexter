@@ -30,6 +30,7 @@ from fastapi.responses import Response
 
 from poindexter.services.logger_config import get_logger
 from poindexter.services.r2_upload_service import video_episode_key
+from poindexter.utils.plain_text import feed_description
 from poindexter.utils.route_utils import get_site_config_dependency
 
 logger = get_logger(__name__)
@@ -100,7 +101,7 @@ async def video_feed(
                 rows = await conn.fetch(
                     """
                     SELECT DISTINCT ON (p.id)
-                           p.id::text AS post_id, p.title, p.slug, p.excerpt,
+                           p.id::text AS post_id, p.title, p.slug, p.excerpt, p.seo_description,
                            p.published_at, mas.url, mas.file_size_bytes
                     FROM posts p
                     JOIN media_assets mas
@@ -120,7 +121,9 @@ async def video_feed(
                         "post_id": r["post_id"],
                         "title": r["title"] or "Untitled",
                         "slug": r["slug"] or r["post_id"],
-                        "excerpt": r["excerpt"] or "",
+                        "excerpt": feed_description(
+                            r["title"] or "", r["excerpt"], r["seo_description"],
+                        ),
                         "published_at": r["published_at"],
                         "url": r["url"] or "",
                         "file_size_bytes": r["file_size_bytes"] or 0,
