@@ -809,3 +809,18 @@ async def test_panel_referrals_sets_views_beside_clicks(test_txn) -> None:
         "views of /referrals": 2,
         "clicks from /referrals": 3,
     }
+
+
+async def test_panel_referrals_bars_start_at_zero() -> None:
+    """Left to itself Grafana fits the axis to the data, and with one or two
+    clicks a day it started at 0.9: two clicks drew eleven times taller than one."""
+    for parent in Path(__file__).resolve().parents:
+        board = parent / "infrastructure" / "grafana" / "dashboards" / "cost-analytics.json"
+        if board.is_file():
+            break
+    else:
+        pytest.skip("cost-analytics.json is not in this tree")
+    panels = json.loads(board.read_text(encoding="utf-8"))["panels"]
+    (panel,) = [p for p in panels if p.get("id") == 236]
+
+    assert panel["fieldConfig"]["defaults"]["min"] == 0
