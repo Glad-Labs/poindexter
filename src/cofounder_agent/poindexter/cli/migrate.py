@@ -317,6 +317,7 @@ def migrate_up(to_target: str | None, json_output: bool) -> None:
                 has_up = hasattr(module, "up")
                 has_run_migration = hasattr(module, "run_migration")
                 if not has_up and not has_run_migration:
+                    failed.append(f"{f.name}: defines neither up() nor run_migration()")
                     continue
 
                 try:

@@ -96,6 +96,39 @@ uses it when it is set (`Persona.portrait_for`). It was made from the wide
 portrait with the image-edit model (`reference_frames.render_reference_frame`,
 one reference), which kept the face, then cropped. Cast shots are unchanged.
 
+**No hands in the frame.** The operator's rule for the presenter is a talking
+head with no hands, and asking the speech model for none is not enough. Once
+the portrait shows shoulders and chest the model moves the arms it can see:
+of the first seven clips drawn from the head-and-shoulders portrait
+(2026-12-23), four had a hand in them, three as a fingertip at the bottom
+edge and one as a full gesture at chest height. Two clips checked by eye
+beforehand had shown none.
+
+So each clip is measured (`services/video_renderers/presenter_hands.py`). The
+portrait says where the person's skin ends, the neckline; below it the picture
+is clothing, and skin-coloured area that turns up there in any frame is a
+hand. Clean clips read 0.00% of that area; the four with a hand read 0.22% to
+9.4%. More than `video_presenter_hands_max_skin_pct` (0.1) is a hand, and the
+renderer puts it right, taking each step only if the one before left it in:
+
+1. A hand that needs no more than `video_presenter_hands_crop_max_pct` (10) of
+   the frame cut from the bottom is cut away, with the same share off the
+   sides so the picture keeps its shape. No render.
+2. A bigger one is drawn again, `video_presenter_hands_redraw_attempts` (1)
+   times, and measured again.
+3. The shot is drawn from the persona's wide `portrait_url`, which in a tall
+   frame is all face and has no room for a hand.
+4. With no second portrait, the attempt that showed the least is used.
+
+Every hand is recorded as a `presenter_hands_in_frame` finding with what was
+done (log only: the renderer has already dealt with it, except in step 4,
+whose outcome reads "NOT put right"). The check does not judge what it cannot:
+a portrait whose skin reaches the bottom of the frame, or one with no skin
+tone in it, is taken as drawn, and so is a clip whose frames cannot be read.
+It is a colour test, so a costume in a skin tone reads as skin. Cast shots
+are not checked: a character acting a line is meant to gesture.
+`video_presenter_hands_check_enabled=false` turns it off.
+
 Render (`shot_list_renderer._render_presenter_clip`): fetch the portrait →
 cut `[narration_offset_s, +duration_s]` of the narration to mono 16 kHz →
 reclaim image-gen and check `video_presenter_min_free_vram_gb` → call the

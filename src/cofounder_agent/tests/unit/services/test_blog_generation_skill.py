@@ -119,8 +119,8 @@ def _blog_skill_body() -> str:
     from pathlib import Path
 
     p = Path(__file__).resolve()
-    root = next(a for a in p.parents if (a / "skills").is_dir())
-    return (root / "skills/content/blog-generation/SKILL.md").read_text(encoding="utf-8")
+    root = next(a for a in p.parents if (a / "poindexter/skills").is_dir())
+    return (root / "poindexter/skills/content/blog-generation/SKILL.md").read_text(encoding="utf-8")
 
 
 @pytest.mark.unit

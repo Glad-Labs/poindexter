@@ -60,7 +60,7 @@ from pathlib import Path
 # --------------------------------------------------------------------------
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_SKILL = REPO_ROOT / "src/cofounder_agent/skills/content/two-pass-writer/SKILL.md"
+DEFAULT_SKILL = REPO_ROOT / "src/cofounder_agent/poindexter/skills/content/two-pass-writer/SKILL.md"
 PROMPT_KEY = "atoms.two_pass_writer.generate_with_context"
 
 OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://localhost:11434").rstrip("/")

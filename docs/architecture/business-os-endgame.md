@@ -135,10 +135,10 @@ namespaced by pack — `<root>/<pack>/<skill>/SKILL.md`. The two layers have
 different consumers and runtimes, and that difference dictates **where each tree
 physically lives**:
 
-| Layer               | Location                                     | Consumed by                         | Purpose                                                                |
-| ------------------- | -------------------------------------------- | ----------------------------------- | ---------------------------------------------------------------------- |
-| **Operator skills** | repo-root `skills/poindexter/<verb>/`        | the operator agent (Claude)         | _Drive_ the business — wrap the CLI/MCP (approve-post, cost-report, …) |
-| **Pipeline skills** | package `src/cofounder_agent/skills/<pack>/` | the worker's `UnifiedPromptManager` | _Procedure text_ a module's stages use (research, blog-generation, …)  |
+| Layer               | Location                                                | Consumed by                         | Purpose                                                                |
+| ------------------- | ------------------------------------------------------- | ----------------------------------- | ---------------------------------------------------------------------- |
+| **Operator skills** | repo-root `skills/poindexter/<verb>/`                   | the operator agent (Claude)         | _Drive_ the business — wrap the CLI/MCP (approve-post, cost-report, …) |
+| **Pipeline skills** | package `src/cofounder_agent/poindexter/skills/<pack>/` | the worker's `UnifiedPromptManager` | _Procedure text_ a module's stages use (research, blog-generation, …)  |
 
 **Why two locations.** Pipeline skills are loaded by the worker, whose Docker
 image is built `COPY . .` from the **package** (`src/cofounder_agent/` → `/app`).

@@ -2,6 +2,42 @@
 
 ## Unreleased
 
+## [0.166.0](https://github.com/Glad-Labs/poindexter/compare/v0.165.0...v0.166.0) (2026-12-23)
+
+
+### Features
+
+* **news-shorts:** a fixed show format with cards drawn by code and cuts on the voice ([#4793](https://github.com/Glad-Labs/poindexter/issues/4793))
+
+
+### Bug Fixes
+
+* **affiliate:** a crawler following link after link is no longer counted as a reader ([#4803](https://github.com/Glad-Labs/poindexter/issues/4803))
+* **alerts:** the daily cost alert counts paid API calls, not electricity ([#4797](https://github.com/Glad-Labs/poindexter/issues/4797))
+* **api:** the worker reports its real version instead of 0.0.0 ([#4781](https://github.com/Glad-Labs/poindexter/issues/4781))
+* **brain:** the embeddings check counts published posts that have an embedding ([#4784](https://github.com/Glad-Labs/poindexter/issues/4784))
+* **brain:** the failing-pipeline check reads real run outcomes instead of hardcoded zeros ([#4780](https://github.com/Glad-Labs/poindexter/issues/4780))
+* **brain:** the image-search check makes a real Pexels search instead of always passing ([#4779](https://github.com/Glad-Labs/poindexter/issues/4779))
+* **brain:** the site check looks at the install's own site, not the author's ([#4804](https://github.com/Glad-Labs/poindexter/issues/4804))
+* **brain:** the traffic-anomaly check counts human views, not crawler rows ([#4785](https://github.com/Glad-Labs/poindexter/issues/4785))
+* **cli:** news-short --draft loads the cloud API keys before it calls a model ([#4788](https://github.com/Glad-Labs/poindexter/issues/4788))
+* **deps:** bump domutils to 4.1.2 and postcss-selector-parser to 7.2.1 ([#4805](https://github.com/Glad-Labs/poindexter/issues/4805))
+* **devto:** a refused API key stops the job instead of retiring posts ([#4794](https://github.com/Glad-Labs/poindexter/issues/4794))
+* **docs:** ten published pages were 404 on the docs site because they did not parse ([#4807](https://github.com/Glad-Labs/poindexter/issues/4807))
+* **doctor:** a retired probe's last verdict reads stale, and --fix can run again ([#4782](https://github.com/Glad-Labs/poindexter/issues/4782))
+* **jobs:** the publish-threshold tuner leaves a switched-off gate off ([#4795](https://github.com/Glad-Labs/poindexter/issues/4795))
+* **podcast:** a re-render of a delivered episode waits for review before it replaces it ([#4786](https://github.com/Glad-Labs/poindexter/issues/4786))
+* **podcast:** the feed stops listing a file size of zero for 21 episodes ([#4790](https://github.com/Glad-Labs/poindexter/issues/4790))
+* **retention:** a failed summary no longer deletes the rows it was for ([#4796](https://github.com/Glad-Labs/poindexter/issues/4796))
+* **seo:** a refresh never leaves a post with a description cut off mid-sentence ([#4776](https://github.com/Glad-Labs/poindexter/issues/4776))
+* **seo:** a refresh never leaves a post with a search title cut off mid-phrase ([#4777](https://github.com/Glad-Labs/poindexter/issues/4777))
+* **site:** four places the public site said something that is not so ([#4809](https://github.com/Glad-Labs/poindexter/issues/4809))
+* **site:** say what the site collects, and what "local AI" means here ([#4806](https://github.com/Glad-Labs/poindexter/issues/4806))
+* **site:** stop paging on errors thrown by scripts the reader's browser injects ([#4783](https://github.com/Glad-Labs/poindexter/issues/4783))
+* **storefront:** the paid model does more than the writer ([#4810](https://github.com/Glad-Labs/poindexter/issues/4810))
+* **tasks:** record when a pipeline run started and finished ([#4787](https://github.com/Glad-Labs/poindexter/issues/4787))
+* **video:** a failed AI still is drawn again, and its stand-in stock clip is checked ([#4789](https://github.com/Glad-Labs/poindexter/issues/4789))
+
 ## [0.165.0](https://github.com/Glad-Labs/poindexter/compare/v0.164.2...v0.165.0) (2026-12-22)
 
 

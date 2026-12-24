@@ -4459,6 +4459,137 @@ async def _cut_narration_window(
     return proc.returncode == 0 and os.path.exists(dest) and os.path.getsize(dest) > 0
 
 
+@dataclass(frozen=True)
+class _HandsPolicy:
+    enabled: bool
+    max_skin_pct: float
+    crop_max: float
+    redraws: int
+
+
+def _hands_policy(site_config: Any) -> _HandsPolicy:
+    def _raw(key: str) -> str:
+        try:
+            value = DEFAULTS[key] if site_config is None else site_config.get(key, DEFAULTS[key])
+        except Exception:  # noqa: BLE001  # silent-ok: a settings read must not decide a render's fate
+            value = DEFAULTS[key]
+        return str(value if value is not None else DEFAULTS[key]).strip()
+
+    def _num(key: str) -> float:
+        try:
+            return max(0.0, float(_raw(key)))
+        except ValueError:
+            return float(DEFAULTS[key])
+
+    return _HandsPolicy(
+        enabled=_raw("video_presenter_hands_check_enabled").lower() in ("true", "1", "yes", "on"),
+        max_skin_pct=_num("video_presenter_hands_max_skin_pct"),
+        crop_max=min(0.5, _num("video_presenter_hands_crop_max_pct") / 100.0),
+        redraws=int(_num("video_presenter_hands_redraw_attempts")),
+    )
+
+
+async def _keep_hands_out(
+    shot: Shot,
+    clip_path: str,
+    *,
+    portrait: str,
+    draw: Any,
+    close_up_url: str,
+    work_dir: Path,
+    site_config: Any,
+    http_client_factory: Any,
+    post_id: str,
+    width: int,
+    height: int,
+) -> str:
+    """The presenter clip to use: ``clip_path`` if no hand comes into it, else
+    one that has been put right. Always returns a clip that exists.
+
+    The clip is measured (``presenter_hands.probe_clip``). A hand that only
+    reaches the bottom edge is cut away with a slight push in, which costs no
+    render. A bigger one is drawn again, ``video_presenter_hands_redraw_attempts``
+    times. After that the shot is drawn from the persona's close-up portrait
+    where it has one (``close_up_url``): a frame that is all face has no room
+    for a hand. With no close-up, the attempt that showed the least is kept.
+    Each step is taken only when the one before left a hand in, and a clip
+    that cannot be measured is taken as drawn.
+    """
+    from poindexter.services.video_renderers import presenter_hands as ph
+
+    policy = _hands_policy(site_config)
+    if not policy.enabled:
+        return clip_path
+
+    def _hand_in(reading: ph.HandsReading | None) -> ph.HandsReading | None:
+        """The reading when it shows a hand, else None (clean, or not judged)."""
+        if reading is None or not reading.applicable or reading.worst_pct <= policy.max_skin_pct:
+            return None
+        return reading
+
+    def _report(first: ph.HandsReading, outcome: str) -> None:
+        logger.info(
+            "[SHOT_LIST] presenter shot %d: a hand came into the frame (%.2f%% of the area below "
+            "the neckline at %.1fs) — %s", shot.idx, first.worst_pct, first.at_s, outcome,
+        )
+        emit_finding(
+            source="shot_list_renderer",
+            kind="presenter_hands_in_frame",
+            title=f"presenter shot {shot.idx}: a hand came into the frame",
+            body=(
+                f"Shot {shot.idx} of post {post_id}: skin-coloured area appeared below the "
+                f"presenter's neckline ({first.worst_pct:.2f}% of that area, {first.at_s:.1f}s in), "
+                f"which is a hand. Outcome: {outcome}."
+            ),
+            severity="info",
+            dedup_key=f"presenter_hands_in_frame:{post_id}:{shot.idx}",
+            extra={
+                "shot_idx": shot.idx, "post_id": post_id, "worst_pct": first.worst_pct,
+                "at_s": first.at_s, "outcome": outcome,
+            },
+        )
+
+    first = _hand_in(await ph.probe_clip(clip_path, reference_path=portrait))
+    if first is None:
+        return clip_path
+    current, reading = clip_path, first
+    least = (first.worst_pct, clip_path)
+    for attempt in range(policy.redraws + 1):
+        share = reading.crop_needed()
+        if 0.0 < share <= policy.crop_max:
+            cropped = str(work_dir / f"presenter_{shot.idx}_cut{attempt}.mp4")
+            if await ph.crop_bottom(current, cropped, share, width=width, height=height):
+                _report(first, f"the bottom {share * 100:.0f}% of the frame was cut away"
+                        + (f" on redraw {attempt}" if attempt else ""))
+                return cropped
+        if attempt >= policy.redraws:
+            break
+        redrawn = str(work_dir / f"presenter_{shot.idx}_redraw{attempt + 1}.mp4")
+        ok, error = await draw(portrait, redrawn)
+        if not ok:
+            logger.warning("[SHOT_LIST] presenter shot %d: redraw for a hand failed: %s", shot.idx, error)
+            break
+        again = _hand_in(await ph.probe_clip(redrawn, reference_path=portrait))
+        if again is None:
+            _report(first, f"drawn again, clean on redraw {attempt + 1}")
+            return redrawn
+        current, reading = redrawn, again
+        least = min(least, (again.worst_pct, redrawn))
+    if close_up_url:
+        close_up = await _fetch_presenter_portrait(
+            close_up_url, work_dir / f"presenter_closeup_{shot.idx}.png", http_client_factory,
+        )
+        tight = str(work_dir / f"presenter_{shot.idx}_closeup.mp4")
+        if close_up:
+            ok, error = await draw(close_up, tight)
+            if ok:
+                _report(first, "drawn from the close-up portrait instead")
+                return tight
+            logger.warning("[SHOT_LIST] presenter shot %d: close-up draw failed: %s", shot.idx, error)
+    _report(first, f"NOT put right; the attempt that showed the least ({least[0]:.2f}%) is used")
+    return least[1]
+
+
 def _emit_presenter_fallback_finding(*, shot: Shot, post_id: str, reason: str) -> None:
     emit_finding(
         source="shot_list_renderer",
@@ -4725,25 +4856,39 @@ async def _render_presenter_clip(
         )
     width, height, fps = _hero_render_dims(orientation, site_config)
     clip_path = str(work_dir / f"presenter_{shot.idx}.mp4")
-    ok, error = await _render_generative_clip(
-        heartbeat_cb=heartbeat_cb,
-        prompt=_compose_presenter_prompt(shot, persona, site_config),
-        output_path=clip_path,
-        image_path=portrait,
-        duration_s=int(math.ceil(cut_duration)),
-        site_config=site_config,
-        width=width,
-        height=height,
-        fps=fps,
-        extra_config={
-            "audio_path": segment,
-            "audio_duration_s": cut_duration,
-            **_presenter_negative_prompt(site_config, cast=_is_cast_shot(shot)),
-        },
-        provider_override="comfyui",
-    )
+
+    async def _draw(image_path: str, output_path: str) -> tuple[bool, str]:
+        return await _render_generative_clip(
+            heartbeat_cb=heartbeat_cb,
+            prompt=_compose_presenter_prompt(shot, persona, site_config),
+            output_path=output_path,
+            image_path=image_path,
+            duration_s=int(math.ceil(cut_duration)),
+            site_config=site_config,
+            width=width,
+            height=height,
+            fps=fps,
+            extra_config={
+                "audio_path": segment,
+                "audio_duration_s": cut_duration,
+                **_presenter_negative_prompt(site_config, cast=_is_cast_shot(shot)),
+            },
+            provider_override="comfyui",
+        )
+
+    ok, error = await _draw(portrait, clip_path)
     if not ok:
         return _fail(error)
+    if not _is_cast_shot(shot) and not approved:
+        # The niche's presenter reading to camera: no hands in the frame. A
+        # cast shot is a character acting a line, where a gesture is wanted,
+        # and an approved storyboard frame is the operator's own choice.
+        close_up_url = persona.portrait_url if persona.portrait_url != portrait_url else ""
+        clip_path = await _keep_hands_out(
+            shot, clip_path, portrait=portrait, draw=_draw, close_up_url=close_up_url,
+            work_dir=work_dir, site_config=site_config, http_client_factory=http_client_factory,
+            post_id=post_id, width=width, height=height,
+        )
     # Report the DIRECTOR's duration, not the fitted one: the assembly fits
     # every rendered duration to the narration again, and the presenter's
     # fitted window was derived from that same plan — reporting the fitted

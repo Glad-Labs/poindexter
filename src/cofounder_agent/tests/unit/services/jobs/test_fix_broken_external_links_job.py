@@ -139,7 +139,7 @@ class TestRun:
     async def test_no_candidates_returns_ok(self):
         pool, _ = _make_pool([])
         job = FixBrokenExternalLinksJob()
-        result = await job.run(pool, {"file_gitea_issue": False})
+        result = await job.run(pool, {"recheck_delay_seconds": 0, "file_gitea_issue": False})
         assert result.ok is True
         assert result.changes_made == 0
         assert "no published posts" in result.detail
@@ -147,7 +147,7 @@ class TestRun:
     @pytest.mark.asyncio
     async def test_healthy_urls_not_rewritten(self):
         pool, conn = _make_pool([
-            {"id": "p1", "title": "t", "content": "[ok](https://other.com/live)"},
+            {"id": "p1", "slug": "p1", "title": "t", "content": "[ok](https://other.com/live)"},
         ])
         client = _patched_client({"https://other.com/live": 200})
         with patch(
@@ -155,7 +155,7 @@ class TestRun:
             return_value=client,
         ):
             job = FixBrokenExternalLinksJob()
-            result = await job.run(pool, {"file_gitea_issue": False})
+            result = await job.run(pool, {"recheck_delay_seconds": 0, "file_gitea_issue": False})
         assert result.ok is True
         assert result.changes_made == 0
         conn.execute.assert_not_awaited()
@@ -165,6 +165,7 @@ class TestRun:
         pool, conn = _make_pool([
             {
                 "id": "p1",
+                "slug": "p1",
                 "title": "t",
                 "content": "Live [ok](https://other.com/live) + [dead](https://other.com/404)",
             },
@@ -181,7 +182,7 @@ class TestRun:
             new=MagicMock(),
         ) as mock_gitea:
             job = FixBrokenExternalLinksJob()
-            result = await job.run(pool, {})
+            result = await job.run(pool, {"recheck_delay_seconds": 0})
 
         assert result.ok is True
         assert result.changes_made == 1
@@ -195,32 +196,81 @@ class TestRun:
         mock_gitea.assert_called_once()
 
     @pytest.mark.asyncio
-    async def test_unreachable_counts_as_broken(self):
+    async def test_unreachable_is_never_removed(self):
+        """The rewrite is permanent and an exception may be OUR network."""
         import httpx
         pool, conn = _make_pool([
-            {"id": "p1", "title": "t", "content": "[gone](https://dns-fail.example/)"},
+            {"id": "p1", "slug": "p1", "title": "t", "content": "[a](https://a.com/x) [b](https://b.com/y)"},
         ])
         client = _patched_client({
-            "https://dns-fail.example/": httpx.ConnectError("no DNS"),
+            "https://a.com/x": httpx.ConnectError("no DNS"),
+            "https://b.com/y": httpx.ReadTimeout("slow"),
         })
         with patch(
             "poindexter.services.jobs.fix_broken_external_links.httpx.AsyncClient",
             return_value=client,
-        ), patch(
-            "poindexter.services.jobs.fix_broken_external_links.emit_finding",
-            new=MagicMock(),
         ):
-            job = FixBrokenExternalLinksJob()
-            result = await job.run(pool, {})
-        assert result.changes_made == 1
-        conn.execute.assert_awaited_once()
+            result = await FixBrokenExternalLinksJob().run(pool, {"recheck_delay_seconds": 0})
+        assert result.changes_made == 0
+        assert result.metrics["urls_unreachable"] == 2
+        conn.execute.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_a_404_that_recovers_is_not_removed(self):
+        pool, conn = _make_pool([
+            {"id": "p1", "slug": "p1", "title": "t", "content": "[blip](https://a.com/x)"},
+        ])
+        client = _patched_client({})
+        client.get = AsyncMock(side_effect=[_FakeResp(404), _FakeResp(200)])
+        with patch(
+            "poindexter.services.jobs.fix_broken_external_links.httpx.AsyncClient",
+            return_value=client,
+        ):
+            result = await FixBrokenExternalLinksJob().run(pool, {"recheck_delay_seconds": 0})
+        assert client.get.await_count == 2
+        assert result.changes_made == 0
+        conn.execute.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_410_is_removed_from_every_post_and_reexported(self):
+        """A shared URL is fetched once per look, stripped everywhere, and
+        both posts are pushed to the export the site reads."""
+        pool, conn = _make_pool([
+            {"id": "p1", "slug": "one", "title": "t", "content": "[a](https://a.com/gone)"},
+            {"id": "p2", "slug": "two", "title": "t", "content": "see [b](https://a.com/gone)"},
+        ])
+        client = _patched_client({"https://a.com/gone": 410})
+        sc = MagicMock()
+        sc.get.side_effect = lambda k, d=None: d
+        reexport = AsyncMock(return_value=2)
+        with patch(
+            "poindexter.services.jobs.fix_broken_external_links.httpx.AsyncClient",
+            return_value=client,
+        ), patch(
+            "poindexter.services.jobs.fix_broken_external_links.reexport_posts", reexport,
+        ), patch(
+            "poindexter.services.jobs.fix_broken_external_links.emit_finding", MagicMock(),
+        ):
+            result = await FixBrokenExternalLinksJob().run(
+                pool, {"recheck_delay_seconds": 0, "_site_config": sc},
+            )
+        assert client.get.await_count == 2  # one URL, two looks
+        assert [c.args[1] for c in conn.execute.await_args_list] == ["a", "see b"]
+        assert reexport.await_args.args[1] == ["one", "two"]
+        assert result.metrics["posts_exported"] == 2
+
+    @pytest.mark.asyncio
+    async def test_every_post_is_scanned_by_default(self):
+        pool, conn = _make_pool([])
+        await FixBrokenExternalLinksJob().run(pool, {})
+        assert conn.fetch.await_args.args[1] is None  # LIMIT NULL
 
     @pytest.mark.asyncio
     async def test_500_is_not_removed(self):
         """Non-404 server errors (500, 503) should NOT trigger removal —
         transient server issues shouldn't cost us real links."""
         pool, conn = _make_pool([
-            {"id": "p1", "title": "t", "content": "[flaky](https://other.com/err)"},
+            {"id": "p1", "slug": "p1", "title": "t", "content": "[flaky](https://other.com/err)"},
         ])
         client = _patched_client({"https://other.com/err": 500})
         with patch(
@@ -228,7 +278,7 @@ class TestRun:
             return_value=client,
         ):
             job = FixBrokenExternalLinksJob()
-            result = await job.run(pool, {"file_gitea_issue": False})
+            result = await job.run(pool, {"recheck_delay_seconds": 0, "file_gitea_issue": False})
         assert result.changes_made == 0
         conn.execute.assert_not_awaited()
 
@@ -236,7 +286,7 @@ class TestRun:
     async def test_urls_per_post_cap(self):
         # 15 external URLs, cap = 3
         md_urls = " ".join(f"[link{i}](https://ext{i}.com)" for i in range(15))
-        pool, _ = _make_pool([{"id": "p1", "title": "t", "content": md_urls}])
+        pool, _ = _make_pool([{"id": "p1", "slug": "p1", "title": "t", "content": md_urls}])
         client = _patched_client({
             f"https://ext{i}.com": 200 for i in range(15)
         })
@@ -253,7 +303,7 @@ class TestRun:
     @pytest.mark.asyncio
     async def test_gitea_opt_out(self):
         pool, _ = _make_pool([
-            {"id": "p1", "title": "t", "content": "[dead](https://other.com/404)"},
+            {"id": "p1", "slug": "p1", "title": "t", "content": "[dead](https://other.com/404)"},
         ])
         client = _patched_client({"https://other.com/404": 404})
         mock_gitea = MagicMock()
@@ -265,14 +315,14 @@ class TestRun:
             new=mock_gitea,
         ):
             job = FixBrokenExternalLinksJob()
-            await job.run(pool, {"file_gitea_issue": False})
+            await job.run(pool, {"recheck_delay_seconds": 0, "file_gitea_issue": False})
         mock_gitea.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_fetch_failure_returns_not_ok(self):
         pool, _ = _make_pool(fetch_raises=RuntimeError("pool closed"))
         job = FixBrokenExternalLinksJob()
-        result = await job.run(pool, {})
+        result = await job.run(pool, {"recheck_delay_seconds": 0})
         assert result.ok is False
         assert "pool closed" in result.detail
 
@@ -281,8 +331,8 @@ class TestRun:
         """If one post's UPDATE fails, subsequent posts should still be checked."""
         pool, _ = _make_pool(
             [
-                {"id": "p1", "title": "t", "content": "[dead](https://a.com/404)"},
-                {"id": "p2", "title": "t", "content": "[dead](https://b.com/404)"},
+                {"id": "p1", "slug": "p1", "title": "t", "content": "[dead](https://a.com/404)"},
+                {"id": "p2", "slug": "p2", "title": "t", "content": "[dead](https://b.com/404)"},
             ],
             execute_raises=RuntimeError("row locked"),
         )
@@ -298,7 +348,7 @@ class TestRun:
             new=MagicMock(),
         ):
             job = FixBrokenExternalLinksJob()
-            result = await job.run(pool, {"file_gitea_issue": False})
+            result = await job.run(pool, {"recheck_delay_seconds": 0, "file_gitea_issue": False})
         # Both updates failed, so changes_made=0, but the job still completes.
         assert result.ok is True
         assert result.metrics["urls_checked"] == 2
@@ -313,7 +363,7 @@ class TestUserAgent:
     @pytest.mark.asyncio
     async def test_sends_crawler_user_agent_contactless_by_default(self):
         pool, _ = _make_pool([
-            {"id": "p1", "title": "t", "content": "[ok](https://other.com/live)"},
+            {"id": "p1", "slug": "p1", "title": "t", "content": "[ok](https://other.com/live)"},
         ])
         client = _patched_client({"https://other.com/live": 200})
         mock_cls = MagicMock(return_value=client)
@@ -321,7 +371,7 @@ class TestUserAgent:
             "poindexter.services.jobs.fix_broken_external_links.httpx.AsyncClient", mock_cls,
         ):
             job = FixBrokenExternalLinksJob()
-            await job.run(pool, {"file_gitea_issue": False})
+            await job.run(pool, {"recheck_delay_seconds": 0, "file_gitea_issue": False})
 
         ua = mock_cls.call_args.kwargs["headers"]["User-Agent"]
         # No _site_config → contact-less form (OSS leak guard).
@@ -330,7 +380,7 @@ class TestUserAgent:
     @pytest.mark.asyncio
     async def test_user_agent_includes_contact_when_configured(self):
         pool, _ = _make_pool([
-            {"id": "p1", "title": "t", "content": "[ok](https://other.com/live)"},
+            {"id": "p1", "slug": "p1", "title": "t", "content": "[ok](https://other.com/live)"},
         ])
         client = _patched_client({"https://other.com/live": 200})
         sc = MagicMock()
@@ -342,7 +392,7 @@ class TestUserAgent:
             "poindexter.services.jobs.fix_broken_external_links.httpx.AsyncClient", mock_cls,
         ):
             job = FixBrokenExternalLinksJob()
-            await job.run(pool, {"file_gitea_issue": False, "_site_config": sc})
+            await job.run(pool, {"recheck_delay_seconds": 0, "file_gitea_issue": False, "_site_config": sc})
 
         ua = mock_cls.call_args.kwargs["headers"]["User-Agent"]
         assert ua == (

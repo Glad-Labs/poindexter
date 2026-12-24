@@ -42,6 +42,25 @@ from poindexter.services.skill_frontmatter import extract_section, parse_frontma
 _FALLBACK_SITE_CONFIG = SiteConfig()
 
 
+# <pkg>/skills — __file__ is <pkg>/services/prompt_manager.py.
+_PACKAGE_SKILLS_DIR = Path(__file__).resolve().parents[1] / "skills"
+# Where the packs, and anything `poindexter skills import` wrote, lived before
+# they moved into the package. A checkout that imported a pack still has it there.
+_LEGACY_SKILLS_DIR = Path(__file__).resolve().parents[2] / "skills"
+
+
+def _legacy_packs(legacy_dir: Path) -> list[Path]:
+    """Packs left at the pre-move location, with a warning naming the fix."""
+    packs = sorted(legacy_dir.glob("*/*/SKILL.md")) if legacy_dir.is_dir() else []
+    if packs:
+        logger.warning(
+            "[prompt_manager] %d prompt pack(s) still at %s — loaded, but move "
+            "them to %s: the packs live inside the package now",
+            len(packs), legacy_dir, _PACKAGE_SKILLS_DIR,
+        )
+    return packs
+
+
 def _sc() -> SiteConfig:
     """Return the active container's SiteConfig, or the empty fallback.
 
@@ -202,16 +221,12 @@ class UnifiedPromptManager:
     def _initialize_skills(self, skills_dir: "Path | None" = None):
         """Load pipeline prompts from agentskills.io SKILL.md packs.
 
-        Pipeline-skill packs live INSIDE the package at ``<pkg>/skills/``,
-        namespaced by pack: ``skills/<pack>/<skill>/SKILL.md`` (e.g.
-        ``skills/content/research/SKILL.md``). Living inside the package — a
-        sibling of the old ``prompts/`` dir — is what makes them load
-        identically on the host and in the worker container: the Docker image
-        is ``COPY . .`` of the package onto ``/app``, so a package-relative
-        path (``parent.parent``) resolves to ``/app/skills`` in the container
-        and ``src/cofounder_agent/skills`` on the host. (Reaching up to the
-        repo-root ``skills/`` tree crashed in the container — the image never
-        contains the repo root; see business-os-endgame.md.)
+        The packs ship inside the package at ``poindexter/skills/``, namespaced
+        by pack: ``skills/<pack>/<skill>/SKILL.md`` (e.g.
+        ``skills/content/research/SKILL.md``), so an installed wheel, the worker
+        image and a source checkout all find them the same way. Until 2026-12-24
+        they sat beside the package, and ``pip install poindexter`` had no
+        prompts at all (poindexter#1133).
 
         A prompt-bearing skill's frontmatter declares ``metadata.category`` +
         ``metadata.prompts`` (the keys it provides); the body holds one
@@ -227,13 +242,11 @@ class UnifiedPromptManager:
         YAML, so the resolution chain (Langfuse override -> in-memory default)
         is unchanged. See docs/architecture/business-os-endgame.md.
         """
-        # Package-relative default, matching the retired prompts/ loader's
-        # depth: __file__ = <root>/poindexter/services/prompt_manager.py ->
-        # parents[2] = <root>, which is src/cofounder_agent on the host AND /app
-        # in the container; skills/ stayed there when services/ moved under
-        # poindexter/ (poindexter#1046 step 2). ``skills_dir`` overrides it (DI seam).
+        # ``skills_dir`` overrides the default (DI seam).
+        packs: list[Path] = []
         if skills_dir is None:
-            skills_dir = Path(__file__).resolve().parents[2] / "skills"
+            skills_dir = _PACKAGE_SKILLS_DIR
+            packs = _legacy_packs(_LEGACY_SKILLS_DIR)
         if not skills_dir.is_dir():
             # Loud, not silent: every pipeline prompt lives in these packs and
             # code carries no copies (2026-10-09), so a missing directory means
@@ -246,7 +259,9 @@ class UnifiedPromptManager:
             )
             return
 
-        for skill_md in sorted(skills_dir.glob("*/*/SKILL.md")):
+        # Shipped packs last, so they win over an old copy of the same key.
+        packs += sorted(skills_dir.glob("*/*/SKILL.md"))
+        for skill_md in packs:
             try:
                 # One robust parser shared with the importer — a '---' inside a
                 # frontmatter value is NOT mistaken for the closing delimiter.

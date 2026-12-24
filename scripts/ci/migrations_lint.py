@@ -31,8 +31,8 @@ CHECKS
    prefix are a hard fail. Use the timestamp generator instead.
 
 5. **Runner interface** — every file must define ``up()`` OR
-   ``run_migration()``. The runner silently skips files that have
-   neither, which is a foot-gun for new contributors.
+   ``run_migration()``. The runner stops the boot on a file that has
+   neither, so catch it here first.
 
 EXIT CODES
     0 — clean
@@ -150,7 +150,7 @@ def main(argv: list[str] | None = None) -> int:
         if not _has_runner_interface(path):
             errors.append(
                 f"MISSING INTERFACE: {path.name} — must define `up(pool)` or "
-                f"`run_migration(conn)` (the runner silently skips files lacking both)"
+                f"`run_migration(conn)` (the runner stops the boot on a file with neither)"
             )
 
         if kind == "legacy":

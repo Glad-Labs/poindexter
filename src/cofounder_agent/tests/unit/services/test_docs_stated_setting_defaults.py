@@ -48,6 +48,14 @@ _STATED = re.compile(
     re.IGNORECASE,
 )
 
+# The same statement written the other way round: (default `key=70`).
+_STATED_KEY_EQUALS = re.compile(
+    r"(?:defaults?|seeded)[^`\n]{0,25}"
+    r"`(?P<key>[a-z][a-z0-9_.]*)\s*=\s*['\"]?"
+    r"(?P<value>-?\d+(?:\.\d+)?|true|false)['\"]?`",
+    re.IGNORECASE,
+)
+
 _TRUE = {"true", "on"}
 _FALSE = {"false", "off"}
 
@@ -110,6 +118,15 @@ def mismatches(text: str, seeded: dict[str, str]) -> list[tuple[int, str, str, s
             if want is None or said is None or want == said:
                 continue
             found.append((lineno, key, m.group("value"), seeded[key]))
+        for m in _STATED_KEY_EQUALS.finditer(line):
+            key = m.group("key")
+            if key not in seeded:
+                continue
+            want = _canon(seeded[key])
+            said = _canon(m.group("value"))
+            if want is None or said is None or want == said:
+                continue
+            found.append((lineno, key, m.group("value"), seeded[key]))
     return found
 
 
@@ -144,6 +161,9 @@ def test_stated_defaults_match_the_seeds():
          "qa_vision_check_enabled"),
         ("use `qa_gate_timeout_seconds` (default 60s).", "qa_gate_timeout_seconds"),
         ("the `ragas_enabled` (default: off) switch", "ragas_enabled"),
+        # multi_model_qa.md:16, missed by the first pass of this test
+        ("a configurable threshold (default `qa_final_score_threshold=70`).",
+         "qa_final_score_threshold"),
     ],
 )
 def test_the_lines_that_were_wrong_are_caught(line, key):
@@ -161,6 +181,7 @@ def test_the_lines_that_were_wrong_are_caught(line, key):
         "`ragas_enabled` (default on)",
         # the code's fallback, said in words this check does not read
         "`qa_gate_timeout_seconds` (seeded 240; the code falls back to 60)",
+        "a configurable threshold (seeded `qa_final_score_threshold=80`).",
         # a pair of settings with a pair of values is not read
         "- `qa_gate_max_tokens` / `qa_gate_timeout_seconds` (seeded `600` / `240`).",
         # not a seeded setting, and a non-numeric default

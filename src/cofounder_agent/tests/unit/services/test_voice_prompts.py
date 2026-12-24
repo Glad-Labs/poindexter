@@ -5,8 +5,7 @@ share one Claude-bridge TTS system prompt; it lived as two near-identical inline
 literals (differing only in the surface word). This pins:
 
   - both voice keys resolve from skills/voice/agent/SKILL.md,
-  - the inline fallback stays byte-identical to the SKILL.md default (drift),
-  - the fallback logs loud when it fires (self-heal, don't suppress),
+  - a registry failure raises instead of serving an in-code copy,
   - the local-mic / phone overrides are one templated key, not two copies, and
   - the baseline-seeded `voice_agent_system_prompt` keeps its persona preamble
     byte-identical to the skill default while retaining its tool-calling section.
@@ -17,7 +16,6 @@ without the voice runtime's heavy deps.
 
 from __future__ import annotations
 
-import logging
 import re
 from pathlib import Path
 from unittest.mock import patch
@@ -51,23 +49,11 @@ def test_voice_key_registered_from_skill(name, key, _kw):
 
 @pytest.mark.unit
 @pytest.mark.parametrize("name,key,kw", _CASES, ids=_IDS)
-def test_voice_skill_default_matches_inline_fallback(name, key, kw):
-    skill_path = resolve_voice_prompt(key, **kw)
+def test_a_registry_failure_raises_instead_of_serving_a_copy(name, key, kw):
+    assert len(resolve_voice_prompt(key, **kw)) > 100
     with patch(_PATCH_TARGET, side_effect=RuntimeError("registry down")):
-        fallback_path = resolve_voice_prompt(key, **kw)
-    assert skill_path == fallback_path, (
-        f"{name}: voice SKILL.md default and inline fallback have drifted"
-    )
-
-
-@pytest.mark.unit
-def test_voice_fallback_logs_loud_when_registry_down(caplog):
-    with patch(_PATCH_TARGET, side_effect=RuntimeError("registry down")):
-        with caplog.at_level(logging.ERROR):
-            resolve_voice_prompt(EMMA_SYSTEM_KEY)
-    assert any(r.levelno >= logging.ERROR for r in caplog.records), (
-        "voice fallback fired without an ERROR-level log"
-    )
+        with pytest.raises(RuntimeError):
+            resolve_voice_prompt(key, **kw)
 
 
 @pytest.mark.unit
@@ -107,7 +93,7 @@ def _seeded_setting_value(key: str) -> str:
 
 @pytest.mark.unit
 def test_seeded_voice_system_prompt_persona_matches_skill():
-    """The operator's seeded voice prompt and the OSS skill fallback share one
+    """The operator's seeded voice prompt and the OSS skill default share one
     persona. The seed is a *superset* — persona preamble + a tool-calling
     section the skill omits — so pin the preamble byte-identical to the skill
     default (no drift) AND assert the tool section survives, so a future "just

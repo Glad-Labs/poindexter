@@ -204,11 +204,6 @@ def test_every_requested_prompt_key_exists_in_a_pack():
 # Module-level text that looks like an LLM prompt. Each entry is a deliberate,
 # reviewed exception; anything new must go in a SKILL.md pack instead.
 _PROMPT_TEXT_ALLOWLIST = {
-    # The voice agent's container ships only the poindexter package, not
-    # skills/, so these two copies are its only prompts until the packs ship
-    # inside the package (follow-up issue). Voice is parked.
-    ("voice_prompts.py", "_EMMA_SYSTEM_FALLBACK"),
-    ("voice_prompts.py", "_CLAUDE_BRIDGE_TTS_FALLBACK"),
     # Operator overlay: seed values written into niche/settings rows, not prompts
     # read at call time.
     ("operator_overrides.py", "_VOICE_AGENT_SYSTEM_PROMPT"),

@@ -911,7 +911,7 @@ class TestJudgePromptTextRule:
 
         text = (
             Path(__file__).resolve().parents[3]
-            / "skills" / "content" / "content-qa" / "SKILL.md"
+            / "poindexter" / "skills" / "content" / "content-qa" / "SKILL.md"
         ).read_text(encoding="utf-8")
         start = text.index("## qa.featured_image_fanout")
         body = text[start:text.index("```", text.index("```text", start) + 7)]

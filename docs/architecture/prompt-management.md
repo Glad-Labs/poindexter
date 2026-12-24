@@ -4,7 +4,7 @@
 
 ## Where prompts live
 
-The single source of truth for every production prompt is a set of **`SKILL.md` packs** under `src/cofounder_agent/skills/<pack>/<skill>/SKILL.md` — **authoritative at runtime** as of poindexter#825 (2026-07). Resolution:
+The single source of truth for every production prompt is a set of **`SKILL.md` packs** under `src/cofounder_agent/poindexter/skills/<pack>/<skill>/SKILL.md` — **authoritative at runtime** as of poindexter#825 (2026-07). Resolution:
 
 1. **`SKILL.md` pack default** — what ships with the repo (the in-memory default loaded at boot) and what production serves. Edits land via PR + the prompt contract tests.
 2. **Langfuse `production` label** — consulted FIRST only when `app_settings.langfuse_prompt_overrides_enabled='true'` (default `false`). The legacy override layer, kept as an escape hatch for deliberate live prompt experiments. Langfuse itself is otherwise a **read-only mirror** maintained by `SyncPromptCatalogToLangfuseJob` — see [Langfuse as a read-only mirror](#langfuse-as-a-read-only-mirror).
@@ -94,7 +94,7 @@ The contract tests serve two purposes:
 - A missing `skills/` directory logs an error at startup.
 - CI asserts three things: every key the package requests exists in a pack (an AST scan, so a new call site is covered the day it lands); each resolver renders its pack prompt and raises when the registry is down; no module-level prompt text exists in the package beyond a short, reasoned allowlist.
 
-The allowlist is the voice agent (its container ships only the `poindexter` package, not `skills/`), operator-overlay seed values, and eval fixtures. Shipping the packs inside the package would retire the voice exception.
+The allowlist is operator-overlay seed values and eval fixtures. The voice agent had two entries until 2026-12-24, when the packs moved inside the package and its copies were deleted.
 
 ## How callers fetch prompts
 
@@ -145,7 +145,7 @@ TOPIC: {topic}
 \`\`\`
 ```
 
-The loader (`prompt_manager._initialize_skills`) lives _inside_ the package (`<pkg>/skills/`) so a package-relative path resolves identically on the host (`src/cofounder_agent/skills`) and in the worker container (`/app/skills`). Operator _action_ skills (the repo-root `skills/poindexter/` pack that wraps the CLI/MCP) are a different layer — they carry no `metadata.prompts` and are not loaded here.
+The packs live _inside_ the package (`poindexter/skills/`), so an installed wheel, the worker container (`/app/poindexter/skills`) and a source checkout (`src/cofounder_agent/poindexter/skills`) all find them the same way. Until 2026-12-24 they sat beside the package and `pip install poindexter` had no prompts at all (poindexter#1133). A pack still at the old location, such as one `poindexter skills import` wrote there, is loaded with a warning to move it. Operator _action_ skills (the repo-root `skills/poindexter/` pack that wraps the CLI/MCP) are a different layer — they carry no `metadata.prompts` and are not loaded here.
 
 ### Parsing + import-time validation
 

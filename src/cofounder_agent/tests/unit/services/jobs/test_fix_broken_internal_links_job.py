@@ -13,6 +13,8 @@ import pytest
 
 from poindexter.services.jobs.fix_broken_internal_links import (
     FixBrokenInternalLinksJob,
+    _linked_slugs,
+    _own_site_prefix,
     _strip_slug_references,
 )
 
@@ -83,6 +85,52 @@ class TestStripSlugReferences:
         assert _strip_slug_references(content, "old-slug") == "a and b again"
 
 
+    def test_live_list_item_before_a_dead_one_survives(self):
+        content = (
+            '<ul><li><a href="/posts/live">Live</a></li>'
+            '<li><a href="/posts/old-slug">Dead</a></li></ul>'
+        )
+        assert _strip_slug_references(content, "old-slug") == (
+            '<ul><li><a href="/posts/live">Live</a></li></ul>'
+        )
+
+    def test_longer_slug_sharing_the_prefix_is_untouched(self):
+        content = "[a](/posts/old-slug-2)"
+        assert _strip_slug_references(content, "old-slug") == content
+
+
+class TestAbsoluteLinks:
+    """The two links that were live and dead on 2026-12-24."""
+
+    PREFIX = _own_site_prefix("https://www.example-site.io")
+
+    @pytest.mark.parametrize("origin", [
+        "", "https://www.example-site.io", "https://example-site.io", "http://example-site.io",
+    ])
+    @pytest.mark.parametrize("tail", ["", "/", "#part", "?utm_source=x"])
+    def test_every_spelling_of_our_own_link(self, origin, tail):
+        content = f"As in [Zero Trust]({origin}/posts/dead{tail}), small teams can."
+        assert _linked_slugs(content, self.PREFIX) == {"dead"}
+        assert _strip_slug_references(content, "dead", self.PREFIX) == "As in Zero Trust, small teams can."
+
+    def test_related_bullet_drops_whole(self):
+        base = "https://www.example-site.io/posts"
+        content = f"- [One]({base}/one)\n- [Dead: Why]({base}/dead)\n- [Two]({base}/two)"
+        assert _strip_slug_references(content, "dead", self.PREFIX) == (
+            f"- [One]({base}/one)\n- [Two]({base}/two)"
+        )
+
+    def test_another_sites_posts_path_is_not_ours(self):
+        assert _linked_slugs("[hf](https://huggingface.co/posts/abc)", self.PREFIX) == set()
+        assert _linked_slugs("[x](https://notexample-site.io/posts/abc)", self.PREFIX) == set()
+
+    def test_a_path_in_prose_or_code_is_not_a_link(self):
+        assert _linked_slugs("`GET /posts/hello` returns", self.PREFIX) == set()
+
+    def test_no_site_url_means_relative_only(self):
+        assert _own_site_prefix("") == ""
+
+
 class TestContract:
     def test_has_required_attrs(self):
         job = FixBrokenInternalLinksJob()
@@ -109,7 +157,7 @@ class TestRun:
         pool, conn = _make_pool(
             pub_rows=[{"slug": "live-1"}, {"slug": "live-2"}],
             candidate_rows=[
-                {"id": "p1", "title": "t", "content": "[a](/posts/live-1) [b](/posts/live-2)"},
+                {"id": "p1", "slug": "p1", "title": "t", "content": "[a](/posts/live-1) [b](/posts/live-2)"},
             ],
         )
         job = FixBrokenInternalLinksJob()
@@ -126,6 +174,7 @@ class TestRun:
             candidate_rows=[
                 {
                     "id": "p1",
+                    "slug": "p1",
                     "title": "t",
                     "content": "Check [gone](/posts/deleted) and [still](/posts/live).",
                 },
@@ -152,7 +201,7 @@ class TestRun:
         pool, _ = _make_pool(
             pub_rows=[{"slug": "live"}],
             candidate_rows=[
-                {"id": "p1", "title": "t", "content": "[gone](/posts/deleted)"},
+                {"id": "p1", "slug": "p1", "title": "t", "content": "[gone](/posts/deleted)"},
             ],
         )
         job = FixBrokenInternalLinksJob()
@@ -170,8 +219,8 @@ class TestRun:
         pool, _ = _make_pool(
             pub_rows=[{"slug": "live"}],
             candidate_rows=[
-                {"id": "p1", "title": "t", "content": "[x](/posts/deleted)"},
-                {"id": "p2", "title": "t", "content": "[y](/posts/deleted)"},
+                {"id": "p1", "slug": "p1", "title": "t", "content": "[x](/posts/deleted)"},
+                {"id": "p2", "slug": "p2", "title": "t", "content": "[y](/posts/deleted)"},
             ],
             execute_raises=RuntimeError("row locked"),
         )
@@ -199,7 +248,7 @@ class TestRun:
         pool, _ = _make_pool(
             pub_rows=[{"slug": "live"}],
             candidate_rows=[
-                {"id": "p1", "title": "t", "content": None},
+                {"id": "p1", "slug": "p1", "title": "t", "content": None},
             ],
         )
         job = FixBrokenInternalLinksJob()
@@ -207,3 +256,40 @@ class TestRun:
         assert result.ok is True
         # None content has no links to fix.
         assert result.changes_made == 0
+
+    @pytest.mark.asyncio
+    async def test_absolute_dead_link_is_rewritten_and_reexported(self):
+        pool, conn = _make_pool(
+            pub_rows=[{"slug": "live"}],
+            candidate_rows=[
+                {"id": "p1", "slug": "host-post", "title": "t",
+                 "content": "x [gone](https://www.example-site.io/posts/dead) y"},
+            ],
+        )
+        sc = MagicMock()
+        sc.get.side_effect = lambda k, d=None: "https://www.example-site.io" if k == "site_url" else d
+        reexport = AsyncMock(return_value=1)
+        with patch(
+            "poindexter.services.jobs.fix_broken_internal_links.reexport_posts", reexport,
+        ), patch("poindexter.services.jobs.fix_broken_internal_links.emit_finding", MagicMock()):
+            result = await FixBrokenInternalLinksJob().run(pool, {"_site_config": sc})
+        assert conn.execute.await_args.args[1] == "x gone y"
+        assert reexport.await_args.args[1] == ["host-post"]
+        assert result.metrics["links_unresolved"] == 0
+
+    @pytest.mark.asyncio
+    async def test_a_dead_link_it_cannot_strip_is_reported_not_hidden(self):
+        pool, conn = _make_pool(
+            pub_rows=[{"slug": "live"}],
+            candidate_rows=[
+                {"id": "p1", "slug": "p1", "title": "t",
+                 "content": '<a href="/posts/dead"><b>nested</b></a>'},
+            ],
+        )
+        with patch(
+            "poindexter.services.jobs.fix_broken_internal_links.emit_finding", MagicMock(),
+        ) as finding:
+            result = await FixBrokenInternalLinksJob().run(pool, {})
+        conn.execute.assert_not_awaited()
+        assert result.metrics["links_unresolved"] == 1
+        assert finding.call_args.kwargs["kind"] == "broken_link"

@@ -895,6 +895,16 @@ own: `demo-recorder` with the Dockerfile.worker services, and
 `voice-agent-claude-code` with `voice-agent-livekit`. They are rebuilt and
 left parked.
 
+**A stopped service with no image on the host is not built at all (2026-12-24).**
+Every rebuild is one `build` call inside the launcher's 900 s budget. A one-line
+edit to `scripts/Dockerfile.voice-agent` put the parked voice agents in that call
+on a host that no longer had their image. The 3.3 GB base layer came down at
+0.2 MB/s, every pass was killed at 900 s, and the worker's own rebuild restarted
+from nothing each time: nothing deployed until the driver was fixed. The driver
+now drops such a service and logs `Not building <svc>`; if it cannot tell, it
+builds. To un-park one, build it first (`bash scripts/start-stack.sh build
+<service>`), because the deploy applies with `--no-build`.
+
 **Overlapping restarts coalesce instead of stacking.** The sync skips its
 bounce for any container whose current process already started _after_ the
 deploy clone reached the tree being deployed (bind-mounted code ⇒ it is already

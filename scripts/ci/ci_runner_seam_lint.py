@@ -35,8 +35,26 @@ scanner below extracts only the four things the rule needs — ``runs-on``,
 require a general YAML parser. ``check-action-pins.py`` sets the same
 precedent.
 
+**A seam job must not save a dependency cache to GitHub from the fleet.**
+The runners are long-lived containers, so ``~/.npm`` and ``~/.cache/pip``
+already persist between jobs; ``actions/setup-node`` / ``setup-python`` with
+``cache:`` then archives that whole shared directory and uploads it over a
+home uplink. Measured 2026-12-23: ``/root/.npm`` held every project's
+packages (931 MB, a 694 MiB archive) and uploaded at about 1 MiB/s, so each
+five-second ``cloudflare-workers`` job sat in ``Post Setup Node`` until its
+10-minute timeout cancelled it and the required gate failed; ``jest-unit``
+spent 7-13 of its 15 minutes there, and concurrent uploads starved each other
+(a 62 MB pip archive took 287 s). The rule below allows exactly one spelling,
+which keeps the cache on GitHub-hosted runners (the public mirror, forks,
+fail-over) and turns it off on the fleet::
+
+    cache: ${{ runner.environment == 'github-hosted' && 'npm' || '' }}
+
+``setup-node`` also caches unasked when the root ``package.json`` names npm as
+its package manager, so a seam job passes ``package-manager-cache: false``.
+
 Run: ``python scripts/ci/ci_runner_seam_lint.py``
-Exit 0 = clean, 1 = a seam job needs Docker.
+Exit 0 = clean, 1 = a seam job needs Docker or saves a remote cache.
 """
 
 from __future__ import annotations
@@ -142,6 +160,55 @@ def _docker_reasons(job: dict[str, Any]) -> list[str]:
     return reasons
 
 
+# The one accepted way to ask setup-node / setup-python for a cache on the
+# seam. Anchored and exact on purpose: ``A && '' || 'npm'`` reads the same at a
+# glance and evaluates to 'npm' on every runner (an empty string is falsy, so
+# the ``||`` branch always wins).
+_HOSTED_ONLY_CACHE = re.compile(
+    r"^\$\{\{\s*runner\.environment\s*==\s*'github-hosted'\s*&&\s*'[a-z]+'\s*\|\|\s*''\s*\}\}$"
+)
+_HOSTED_ONLY_IF = re.compile(r"runner\.environment\s*==\s*'github-hosted'")
+
+# Saving is the cost (upload over the home uplink). ``actions/cache/restore``
+# only downloads, so it is not listed.
+_CACHE_SAVE_ACTIONS = ("actions/cache", "actions/cache/save")
+
+
+def _remote_cache_reasons(job: dict[str, Any]) -> list[str]:
+    """Every step of this job that would save a cache to GitHub from the fleet.
+
+    Takes the YAML shape of a step (``uses`` / ``with`` / ``if``), which is
+    also what :func:`scan_jobs` puts in ``step_blocks``.
+    """
+    reasons: list[str] = []
+    for step in job.get("step_blocks") or job.get("steps") or []:
+        if not isinstance(step, dict):
+            continue
+        uses = str(step.get("uses") or "").split("@")[0]
+        inputs = step.get("with") if isinstance(step.get("with"), dict) else {}
+        cache = str(inputs.get("cache") or "").strip()
+
+        if uses.startswith("actions/setup-") and cache and not _HOSTED_ONLY_CACHE.match(cache):
+            name = cache if re.fullmatch(r"[a-z]+", cache) else "<manager>"
+            reasons.append(
+                f"{uses} saves a remote cache from the fleet (cache: {cache[:40]}) — write "
+                f"cache: ${{{{ runner.environment == 'github-hosted' && '{name}' || '' }}}}"
+            )
+        if uses == "actions/setup-node":
+            auto = str(inputs.get("package-manager-cache", "")).strip().lower()
+            if auto != "false":
+                reasons.append(
+                    "actions/setup-node without `package-manager-cache: false` — it caches "
+                    "unasked once the root package.json names npm as its package manager"
+                )
+        if uses in _CACHE_SAVE_ACTIONS and not _HOSTED_ONLY_IF.search(str(step.get("if") or "")):
+            reasons.append(
+                f"{uses} saves a remote cache from the fleet — add "
+                "`if: runner.environment == 'github-hosted'` to the step"
+            )
+    return reasons
+
+
 # Bare ``python`` in command position. ``python3`` and ``python -V`` inside a
 # quoted string are not the target; a real invocation at the start of a
 # command is.
@@ -159,12 +226,96 @@ def _indent(line: str) -> int:
     return len(line) - len(line.lstrip())
 
 
+def _scalar(value: str) -> str:
+    """A YAML scalar as written on one line, without quotes or a comment."""
+    value = value.strip()
+    if value[:1] in ("'", '"'):
+        end = value.find(value[0], 1)
+        return value[1:end] if end > 0 else value[1:]
+    return re.sub(r"\s+#.*$", "", value)
+
+
+def _step_blocks(body: list[str], key_indent: int) -> list[dict[str, Any]]:
+    """Each step's ``uses`` / ``if`` / ``with`` inputs, in the shape YAML gives.
+
+    Steps are split on the list-item indent under ``steps:``, and only keys at
+    a step's own indent are read, so a ``run: |`` script that happens to
+    contain ``with:`` or ``cache:`` is never mistaken for an input.
+    """
+    start = next(
+        (
+            i
+            for i, ln in enumerate(body)
+            if _indent(ln) == key_indent and re.match(r"^\s*steps:\s*(?:#.*)?$", ln)
+        ),
+        None,
+    )
+    if start is None:
+        return []
+
+    lines: list[str] = []
+    for ln in body[start + 1 :]:
+        if ln.strip() and not ln.lstrip().startswith("#") and _indent(ln) <= key_indent:
+            break
+        lines.append(ln)
+    items = [ln for ln in lines if ln.lstrip().startswith("- ")]
+    if not items:
+        return []
+    item_indent = min(_indent(ln) for ln in items)
+
+    blocks: list[dict[str, Any]] = []
+    current: list[str] | None = None
+    segments: list[list[str]] = []
+    for ln in lines:
+        if ln.lstrip().startswith("- ") and _indent(ln) == item_indent:
+            current = [ln.replace("-", " ", 1)]  # the first key now sits at its own indent
+            segments.append(current)
+        elif current is not None:
+            current.append(ln)
+
+    for seg in segments:
+        key_at = _indent(seg[0])
+        block: dict[str, Any] = {}
+        for i, ln in enumerate(seg):
+            kv = _KEY_VALUE.match(ln)
+            if not kv or _indent(ln) != key_at or ln.lstrip().startswith("#"):
+                continue
+            key, value = kv.group(2), kv.group(3)
+            if key in ("uses", "if"):
+                if key == "if" and value in ("|", ">", "|-", ">-"):
+                    folded = []
+                    for nxt in seg[i + 1 :]:
+                        if nxt.strip() and _indent(nxt) <= key_at:
+                            break
+                        folded.append(nxt.strip())
+                    value = " ".join(folded)
+                block[key] = _scalar(value) if key == "uses" else value
+            elif key == "with":
+                inputs: dict[str, str] = {}
+                child_at: int | None = None
+                for nxt in seg[i + 1 :]:
+                    if not nxt.strip() or nxt.lstrip().startswith("#"):
+                        continue
+                    if _indent(nxt) <= key_at:
+                        break
+                    if child_at is None:
+                        child_at = _indent(nxt)
+                    child = _KEY_VALUE.match(nxt)
+                    if child and _indent(nxt) == child_at:
+                        inputs[child.group(2)] = _scalar(child.group(3))
+                block["with"] = inputs
+        blocks.append(block)
+    return blocks
+
+
 def scan_jobs(text: str) -> dict[str, dict[str, Any]]:
     """Extract the job fields this lint needs, without a YAML parser.
 
-    Returns ``{job_name: {"runs-on", "services", "container", "steps"}}`` —
-    the same shape :func:`_docker_reasons` takes, so the rule logic is
-    parser-agnostic and unit-testable against plain dicts.
+    Returns ``{job_name: {"runs-on", "services", "container", "steps",
+    "step_blocks"}}`` — the same shape :func:`_docker_reasons` takes, so the
+    rule logic is parser-agnostic and unit-testable against plain dicts.
+    ``step_blocks`` is one entry per step with its ``uses`` / ``if`` / ``with``
+    inputs, for :func:`_remote_cache_reasons`.
 
     Indentation is **inferred, not assumed**. Most workflows here indent jobs
     by 2, but ``release-mirror-to-public.yml`` and ``release-please.yml`` use
@@ -243,6 +394,7 @@ def scan_jobs(text: str) -> dict[str, dict[str, Any]]:
                     collected.append(nxt)
                 job["steps"].append({"run": "\n".join(collected)})
 
+        job["step_blocks"] = _step_blocks(body, key_indent)
         jobs[name] = job
 
     return jobs
@@ -254,6 +406,7 @@ def main() -> int:
         return 0
 
     violations: list[tuple[str, str, list[str]]] = []
+    cache_violations: list[tuple[str, str, list[str]]] = []
     seam_jobs = 0
 
     for path in sorted(_WORKFLOW_DIR.glob("*.yml")):
@@ -264,6 +417,25 @@ def main() -> int:
             reasons = _docker_reasons(job) + _bare_python_reasons(job)
             if reasons:
                 violations.append((path.name, str(job_name), reasons))
+            cache_reasons = _remote_cache_reasons(job)
+            if cache_reasons:
+                cache_violations.append((path.name, str(job_name), cache_reasons))
+
+    if cache_violations:
+        print("[ci-runner-seam] FAIL — these jobs are on the vars.CI_RUNNER seam")
+        print("                 and would save a dependency cache from the fleet:\n")
+        for wf, job, reasons in cache_violations:
+            print(f"  {wf} :: {job}")
+            for reason in reasons:
+                print(f"      - {reason}")
+        print(
+            "\n  The runners keep ~/.npm and ~/.cache/pip between jobs, so a remote\n"
+            "  cache adds nothing there, and saving one uploads the whole shared\n"
+            "  directory over a home uplink (694 MiB at ~1 MiB/s on 2026-12-23,\n"
+            "  which timed out every cloudflare-workers job). Keep the cache for\n"
+            "  GitHub-hosted runners only; see\n"
+            "  docs/operations/self-hosted-ci-runner.md → Extending to another workflow.\n"
+        )
 
     if violations:
         print("[ci-runner-seam] FAIL — these jobs are on the vars.CI_RUNNER seam")
@@ -281,6 +453,7 @@ def main() -> int:
             "  the separate `vars.CI_RUNNER_DOCKER` seam if a daemon-capable\n"
             "  runner is ever provisioned."
         )
+    if violations or cache_violations:
         return 1
 
     print(f"[ci-runner-seam] OK — {seam_jobs} seam job(s), all fleet-compatible.")

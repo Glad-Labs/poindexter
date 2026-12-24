@@ -817,6 +817,16 @@ DEFAULTS: dict[str, str] = {
     # to the neighbouring b-roll shot and the presenter speaks only what fits.
     # 0 = uncapped (the pre-2026-10-05 behaviour, multi-chunk with seams).
     'video_presenter_max_chunks_per_shot': '1',
+    # No hands in a presenter shot. Each clip is measured for skin-coloured
+    # area below the portrait's neckline (services/video_renderers/
+    # presenter_hands.py); more than max_skin_pct of that area in any frame is
+    # a hand. One that needs no more than crop_max_pct of the frame cut from
+    # the bottom is cut away; a bigger one is drawn again redraw_attempts
+    # times, then the shot is drawn from the persona's close-up portrait.
+    'video_presenter_hands_check_enabled': 'true',
+    'video_presenter_hands_max_skin_pct': '0.1',
+    'video_presenter_hands_crop_max_pct': '10',
+    'video_presenter_hands_redraw_attempts': '1',
     # YouTube altered/synthetic-content disclosure: auto = true when the video
     # has a presenter shot and the niche's persona is photoreal; true/false
     # force it for the channel.
@@ -1808,6 +1818,13 @@ DEFAULTS: dict[str, str] = {
     # sharing this GPU with a non-stack app (e.g. a game on the same box). Read
     # via _cfg_bool in services/gpu_scheduler.py::_wait_for_gaming_clear.
     'gpu_external_workload_wait_enabled': 'false',
+    # Minutes a pipeline run may stay paused by the wait above before it is
+    # reported (finding gpu_external_pause_long, repeated for each further
+    # multiple). The run is alive and is never reset for it: while it waits,
+    # its heartbeat stamps last_progress_at so the brain's stuck-flow probe
+    # does not cancel it. 120 lets an ordinary game session pass quietly.
+    # 0 switches the report off.
+    'gpu_external_pause_alert_minutes': '120',
     # Game mode (services/game_mode.py) — the operator claims the GPU for a
     # bounded window so the box can be used for something other than
     # inference. Deliberately INDEPENDENT of the flag above: game mode is an
@@ -3236,6 +3253,21 @@ DEFAULTS: dict[str, str] = {
     'affiliate_click_sweep_enabled': 'true',
     'affiliate_click_sweep_window_hours': '24',
     'affiliate_click_sweep_max_distinct_codes': '3',
+    # The referrer rule (services/affiliate_click_referrer_rule.py). After each
+    # ingest, an unflagged click whose referrer is one a browser does not send
+    # is flagged: this site's own origin with no path ('referrer:no_path'; an
+    # origin-only referrer always ends in '/'), or a redirect URL under
+    # affiliate_redirect_base_url ('referrer:redirect_url'; a 302 never renders
+    # a link). Both are derived from site_url, so there is nothing to tune.
+    # A click with NO referrer is never flagged by it.
+    'affiliate_click_referrer_rule_enabled': 'true',
+    # Comma-separated referrer hosts that never render a page, flagged
+    # 'referrer:blocklist' across all history. For a second host that only
+    # redirects to the real one (an apex that 308s to www). Exact host match:
+    # 'www.' is NOT stripped, since the point of listing the apex is that it
+    # is not www. Empty on purpose: whether another host renders pages is a
+    # fact about one install. Name a host only after reading its rows.
+    'affiliate_click_bot_referrer_hosts': '',
     # How often ProbeAffiliateRedirectJob resolves a REAL affiliate code end
     # to end. The cheap unknown-code tier runs every cycle for free; this tier
     # costs exactly one Analytics Engine data point per run, so it is throttled
@@ -5597,6 +5629,9 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     # off-topic and the render did not use (2026-12-22). A record of a save,
     # so it is logged for the Findings board and sent nowhere.
     'findings.shot_substitute_rejected.delivery': 'log_only',
+    # A hand in a presenter shot, and what was done about it. The renderer puts
+    # it right itself, so this is a record, not a page.
+    'findings.presenter_hands_in_frame.delivery': 'log_only',
     # A news Short asked for in the show format was made the old way instead:
     # the story did not fit, or the form failed its checks twice. Worth
     # seeing, since the Short in the review queue will not look like the rest.
@@ -5769,6 +5804,14 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     'findings.gpu_lock_timeout.fallback': 'log_only',
     'findings.gpu_lock_timeout.cooldown_minutes': '60',
     'findings.gpu_lock_timeout.min_severity': 'warn',
+    # A run paused for an outside GPU workload past
+    # gpu_external_pause_alert_minutes. Discord, not Telegram: the pause is
+    # deliberate and ends by itself. The sender already spaces repeats by that
+    # setting; the cooldown covers several tasks hitting one long session.
+    'findings.gpu_external_pause_long.delivery': 'discord',
+    'findings.gpu_external_pause_long.fallback': 'log_only',
+    'findings.gpu_external_pause_long.cooldown_minutes': '60',
+    'findings.gpu_external_pause_long.min_severity': 'warn',
     # A stage with halts_on_failure=False that timed out or raised — the graph
     # continued and silently discarded everything that stage produced. Routed
     # explicitly because findings.default.delivery is log_only, and log_only is
@@ -7277,6 +7320,10 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'video_hero_shots_max': {'owner': 'video', 'value_type': 'integer'},
     'video_presenter_shots_max': {'owner': 'video', 'value_type': 'integer'},
     'video_presenter_max_chunks_per_shot': {'owner': 'video', 'value_type': 'integer'},
+    'video_presenter_hands_check_enabled': {'owner': 'video', 'value_type': 'boolean'},
+    'video_presenter_hands_max_skin_pct': {'owner': 'video', 'value_type': 'float'},
+    'video_presenter_hands_crop_max_pct': {'owner': 'video', 'value_type': 'float'},
+    'video_presenter_hands_redraw_attempts': {'owner': 'video', 'value_type': 'integer'},
     'youtube_contains_synthetic_media': {'owner': 'video', 'value_type': 'string'},
     'video_thumbnail_enabled': {'owner': 'video_thumbnail', 'value_type': 'boolean'},
     'video_thumbnail_background_order': {'owner': 'video_thumbnail', 'value_type': 'string'},
@@ -8116,6 +8163,10 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'findings.disabled_capabilities.fallback': {'value_type': 'string'},
     'findings.disabled_capabilities.min_severity': {'value_type': 'string'},
     'findings.duplicate_post.delivery': {'value_type': 'string'},
+    'findings.gpu_external_pause_long.cooldown_minutes': {'value_type': 'integer'},
+    'findings.gpu_external_pause_long.delivery': {'value_type': 'string'},
+    'findings.gpu_external_pause_long.fallback': {'value_type': 'string'},
+    'findings.gpu_external_pause_long.min_severity': {'value_type': 'string'},
     'findings.gpu_lock_timeout.cooldown_minutes': {'value_type': 'integer'},
     'findings.gpu_lock_timeout.delivery': {'value_type': 'string'},
     'findings.gpu_lock_timeout.fallback': {'value_type': 'string'},
@@ -8248,6 +8299,7 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'findings.caption_retry_recovered.fallback': {'value_type': 'string'},
     'findings.caption_retry_recovered.min_severity': {'value_type': 'string'},
     'findings.shot_substitute_rejected.delivery': {'value_type': 'string'},
+    'findings.presenter_hands_in_frame.delivery': {'value_type': 'string'},
     'findings.news_short_format_unfilled.delivery': {'value_type': 'string'},
     'findings.news_short_format_unfilled.fallback': {'value_type': 'string'},
     'findings.news_short_format_unfilled.cooldown_minutes': {'value_type': 'integer'},
@@ -8282,6 +8334,7 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'gpu_sidecar_process_pattern': {'owner': 'gpu_registry', 'value_type': 'csv'},
     'gpu_evictable_unattributed_tolerance_gb': {'owner': 'gpu_registry', 'value_type': 'float'},
     'gpu_external_workload_wait_enabled': {'owner': 'gpu_scheduler', 'value_type': 'boolean'},
+    'gpu_external_pause_alert_minutes': {'owner': 'gpu_scheduler', 'value_type': 'integer'},
     'gpu_lock_acquire_timeout_seconds': {'owner': 'gpu_scheduler', 'value_type': 'integer'},
     'gpu_lock_release_timeout_seconds': {'owner': 'gpu_scheduler', 'value_type': 'integer'},
     'gpu_metrics_prometheus_url': {'value_type': 'url'},

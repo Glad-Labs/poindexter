@@ -6,10 +6,8 @@ Tests cover:
 - No migration files returns True
 - Already-applied migrations are skipped
 - New migration is applied and recorded
-- Migration missing up() function is skipped
-- Failed migration continues (does not halt); returns False
-- Multiple migrations — failure in one does not prevent others
-- Outer exception returns False
+- A file with neither up() nor run_migration() stops the run
+- Any failure stops the run (fail closed, #697)
 """
 
 import asyncio
@@ -136,7 +134,9 @@ class TestRunMigrationsNewMigration:
         assert result is True
         mock_module.up.assert_awaited_once_with(pool)
 
-    def test_migration_without_up_function_is_skipped(self):
+    def test_migration_with_nothing_to_run_stops_the_boot(self):
+        """Skipping it booted on a schema the code did not match, and left no
+        schema_migrations row to show for it (poindexter#643)."""
         from poindexter.services.migrations import run_migrations
 
         mock_file = MagicMock(spec=Path)
@@ -157,9 +157,10 @@ class TestRunMigrationsNewMigration:
                 with patch(
                     "poindexter.services.migrations.importlib.util.module_from_spec", return_value=mock_module
                 ):
-                    result = _run(run_migrations(db))
+                    with pytest.raises(RuntimeError, match="0002_no_up.py defines neither"):
+                        _run(run_migrations(db))
 
-        assert result is True  # Skipped is not a failure
+        assert not any("INSERT INTO schema_migrations" in str(c) for c in conn.execute.await_args_list)
 
 
 def _sortable_path_mock(name: str):

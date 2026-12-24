@@ -34,6 +34,17 @@ signatures, materialized as `page_views.is_bot`:
   UA, a referrer host is not shared by unrelated readers, so whole-history
   flagging is safe. Off until a host is named.
 
+## Which pages report a view
+
+`ViewTracker` is mounted on posts and, since 2026-12-24, on `/referrals`. A row
+from a page that is not a post has a `path` and **no `slug`**. Everything that
+groups by post (`posts.view_count`, `post_performance`, `lab_outcomes_v1`, the
+console's top posts) joins on a slug or a `/posts/` path, so those rows cannot
+reach it. Site-wide totals (the console's daily views, the operator digest, the
+traffic-anomaly checks, the untagged share) count every page and now include
+them. A page added to the list must also be added to the privacy and cookie
+policies; `app/legal/__tests__/pages.test.js` fails until it is.
+
 ## Two surfaces
 
 | Question             | Reads                               | Consumers                                                                                                                                                      |

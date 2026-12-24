@@ -8,10 +8,14 @@ dataset; this job pulls them via the CF SQL HTTP API every 5 min into
 counts up into ``affiliate_links.clicks``. High-water mark lives in
 ``app_settings``.
 
-Two bot rules, both recorded in ``is_bot`` / ``bot_reason``:
+Three bot rules, all recorded in ``is_bot`` / ``bot_reason``:
 
 - per row at insert, from the user agent (``_classify_bot``: ``ua:pattern``,
   ``ua:missing``);
+- per row after the insert, from the referrer's shape
+  (``services/affiliate_click_referrer_rule.py``: ``referrer:no_path``,
+  ``referrer:redirect_url``, ``referrer:blocklist``): a referrer no browser
+  sends. A click with no referrer at all is never flagged by it;
 - per run after the insert, in the same transaction
   (``services/affiliate_click_sweep.py``: ``sweep:ua_distinct_codes``): one
   (user agent, country) following more than
@@ -43,6 +47,9 @@ Settings (``app_settings``, reused from the page-views ingest):
 - ``affiliate_click_sweep_enabled`` / ``_window_hours`` /
   ``_max_distinct_codes`` — the run rule. An unusable value fails the run
   before anything is fetched.
+- ``affiliate_click_referrer_rule_enabled`` /
+  ``affiliate_click_bot_referrer_hosts`` — the referrer rule, which also reads
+  ``site_url`` and ``affiliate_redirect_base_url``.
 
 Unlike the always-on page-views ingest, the affiliate feature is opt-in
 (``affiliate_injection_enabled`` defaults ``false``), so a missing CF token on a
@@ -58,6 +65,10 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from poindexter.plugins.job import JobResult
+from poindexter.services.affiliate_click_referrer_rule import (
+    flag_unbrowserlike_referrers,
+    read_referrer_rule_settings,
+)
 from poindexter.services.affiliate_click_sweep import (
     read_sweep_settings,
     rollup_affiliate_clicks,
@@ -244,6 +255,8 @@ class SyncAffiliateClicksJob:
                 ok=False, detail=f"sweep settings unusable: {cause}", changes_made=0
             )
 
+        referrer_rule = read_referrer_rule_settings(sc.get)
+
         try:
             import httpx
         except ImportError:
@@ -390,6 +403,7 @@ class SyncAffiliateClicksJob:
             inserted_ids: list[int] = []
             bot_rows = 0
             sweep_flagged = 0
+            referrer_flagged = 0
             human_rows = 0
             skipped_bad_ts = 0
             # Newest timestamp this batch SAW — not merely inserted. A row
@@ -464,6 +478,18 @@ class SyncAffiliateClicksJob:
                         if is_bot:
                             bot_rows += 1
 
+                    # The referrer rule first, so a row both rules would flag
+                    # records the row-level evidence. It reads every unflagged
+                    # row, not just this batch: a host the operator has just
+                    # listed applies to the rows that made them list it.
+                    if referrer_rule.enabled:
+                        referrer_flagged = await flag_unbrowserlike_referrers(
+                            conn,
+                            site_origin=referrer_rule.site_origin,
+                            redirect_prefix=referrer_rule.redirect_prefix,
+                            blocked_hosts=referrer_rule.blocked_hosts,
+                        )
+
                     # The run rule, in the SAME transaction as the insert: if
                     # it fails, the rows roll back with it and the cursor
                     # stays put, so the next run fetches and judges them
@@ -483,8 +509,8 @@ class SyncAffiliateClicksJob:
                         )
                     inserted = len(inserted_ids)
                     human_rows = inserted - bot_rows
-                    if sweep_flagged and inserted_ids:
-                        # The sweep may have flagged rows of this batch, rows
+                    if (sweep_flagged or referrer_flagged) and inserted_ids:
+                        # Either rule may have flagged rows of this batch, rows
                         # stored earlier, or both; ask rather than infer.
                         human_rows = await conn.fetchval(
                             "SELECT COUNT(*) FROM affiliate_link_clicks "
@@ -496,9 +522,9 @@ class SyncAffiliateClicksJob:
             # safe to re-run — it recomputes from affiliate_link_clicks). SQL
             # against the shared tables, never a modules.* import — the kernel
             # job talks to the DB (spinal cord), not module Python (#666).
-            # Also when only the sweep changed something: it takes rows OUT of
+            # Also when only a rule changed something: it takes rows OUT of
             # totals an earlier run already counted.
-            if inserted or sweep_flagged:
+            if inserted or sweep_flagged or referrer_flagged:
                 await self._rollup_clicks(pool)
             # Cap at the ingestion horizon too: AE visibility is not strictly
             # ordered, so a click written just before `max_ts` can surface
@@ -524,17 +550,20 @@ class SyncAffiliateClicksJob:
                 detail=(
                     f"synced {inserted} affiliate clicks "
                     f"({human_rows} human, {inserted - human_rows} bot; "
-                    f"sweep flagged {sweep_flagged})"
+                    f"sweep flagged {sweep_flagged}, "
+                    f"referrer rule flagged {referrer_flagged})"
                 ),
-                changes_made=inserted or sweep_flagged,
+                changes_made=inserted or sweep_flagged or referrer_flagged,
                 metrics={
                     "rows_fetched": len(rows),
                     "rows_inserted": inserted,
-                    # Of the rows inserted this run, after both bot rules.
+                    # Of the rows inserted this run, after all three bot rules.
                     "rows_bot": inserted - human_rows,
                     "rows_human": human_rows,
                     # Rows the run rule flagged, stored earlier or just now.
                     "rows_sweep_flagged": sweep_flagged,
+                    # Rows the referrer rule flagged, stored earlier or just now.
+                    "rows_referrer_flagged": referrer_flagged,
                 },
             )
         except Exception as e:
