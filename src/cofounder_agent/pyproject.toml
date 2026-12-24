@@ -248,20 +248,10 @@ deepeval = { version = "^4.3.7", optional = true }
 # a NATIVE reimplementation with no third-party dependency, so the
 # capability is preserved with zero supply-chain surface. DO NOT re-add
 # guardrails-ai.
-ragas = { version = ">=0.2,<0.5", optional = true }
-# ragas 0.4.x (0.4.3 is the newest release) hard-imports
-# langchain_community.chat_models.vertexai at `from ragas import evaluate`
-# time while declaring langchain-community="*" — no upper bound. That
-# module was removed in langchain-community 0.4.2, so the pairing
-# ImportErrors and the entire Ragas QA rail dies (0.4.2 rode into the
-# lock with the #1686 langchain CVE re-resolve; deployed workers lost the
-# rail 2026-06-29 → 07-11, surfacing only as misleading "judge or
-# embedding backend likely unreachable" skips). Nothing but ragas pulls
-# langchain-community, so this pin constrains only ragas's own
-# transitive. Lift it when a ragas release drops the vertexai import —
-# tracked in Glad-Labs/poindexter#840 (#839 was the incident, now closed;
-# #840 is the open follow-up that actually lifts the pin).
-langchain-community = { version = ">=0.4,<0.4.2", optional = true }
+# 0.4.4 is the floor: earlier 0.4.x hard-import a langchain-community module
+# that 0.4.2 of that package removed, which took the whole Ragas QA rail down
+# 2026-06-29 → 07-11 (poindexter#839, #840).
+ragas = { version = ">=0.4.4,<0.5", optional = true }
 langchain-ollama = { version = "^1.1.0", optional = true }
 llama-index-core = { version = "^0.14.25", optional = true }
 llama-index-embeddings-ollama = { version = "^0.10.0", optional = true }
@@ -348,7 +338,7 @@ youtube = ["google-auth", "google-auth-oauthlib", "google-api-python-client", "p
 # plugin registry skips an unimportable provider and says so) -- never silently.
 pipeline = ["prefect", "playwright", "litellm"]
 qa = ["deepeval", "ragas", "datasets"]
-rag = ["llama-index-core", "llama-index-embeddings-ollama", "langchain-community", "langchain-ollama"]
+rag = ["llama-index-core", "llama-index-embeddings-ollama", "langchain-ollama"]
 
 [tool.poetry.group.dev.dependencies]
 # Testing
