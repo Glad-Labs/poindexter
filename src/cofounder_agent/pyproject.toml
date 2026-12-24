@@ -18,8 +18,8 @@ dynamic = ["dependencies", "classifiers"]
 
 [tool.poetry]
 # One distribution, one import root (Glad-Labs/poindexter#1046 step 5). main.py,
-# middleware/, tests/ and skills/ beside the package are the worker checkout, not
-# the wheel; the umbrella `cofounder_agent` include that shipped them is gone.
+# middleware/ and tests/ beside the package are the worker checkout, not the
+# wheel (the prompt packs moved into poindexter/skills/, poindexter#1133); the umbrella `cofounder_agent` include that shipped them is gone.
 packages = [{ include = "poindexter", from = "." }]
 # poindexter/brain carries its own container manifest; keep it out of the wheel.
 exclude = ["poindexter/brain/Dockerfile", "poindexter/brain/pyproject.toml", "poindexter/brain/poetry.lock"]

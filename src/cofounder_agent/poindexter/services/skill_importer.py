@@ -36,9 +36,8 @@ _DEFAULT_ALLOWED_LICENSES = [
     "ISC",
 ]
 
-# Skills directory relative to this file: poindexter/services/ -> <root>/skills/
-# (skills/ stayed at the backend root when services/ moved, poindexter#1046 step 2).
-_SKILLS_DIR = Path(__file__).resolve().parents[2] / "skills"
+# <pkg>/skills, beside the shipped packs (poindexter#1133).
+_SKILLS_DIR = Path(__file__).resolve().parents[1] / "skills"
 
 # ---------------------------------------------------------------------------
 # Exceptions

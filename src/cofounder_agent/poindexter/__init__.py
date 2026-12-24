@@ -10,7 +10,7 @@ no stub, one module object per name.
 
 Filesystem note: the package sits at ``src/cofounder_agent/poindexter/`` because
 ``src/cofounder_agent`` is the worker image's build context and the process
-working directory (``main.py``, ``tests/``, ``skills/`` live beside it). The
+working directory (``main.py``, ``tests/`` live beside it). The
 import namespace does not depend on that -- callers always write
 ``from poindexter.services.x import ...``.
 """

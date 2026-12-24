@@ -47,11 +47,11 @@ on:
       # to PyPI") was closed 2026-04-21 on the workflow EXISTING. pypi.org
       # still 404s for the package. Found by the poindexter#1029 follow-on
       # audit. Matched to the tags actually cut so the build at least runs.
-      - "v*.*.*"
+      - 'v*.*.*'
   workflow_dispatch:
     inputs:
       target:
-        description: "Where to publish (testpypi for a dry run, pypi for real)."
+        description: 'Where to publish (testpypi for a dry run, pypi for real).'
         required: true
         default: testpypi
         type: choice
@@ -78,12 +78,12 @@ jobs:
       version: ${{ steps.pkg.outputs.version }}
     steps:
       - name: Check out repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v4.3.1 as of 2026-05-12
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4.3.1 as of 2026-05-12
 
       - name: Set up Python
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v5.6.0 as of 2026-05-12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v5.6.0 as of 2026-05-12
         with:
-          python-version: "3.13"
+          python-version: '3.13'
 
       - name: Install build tooling
         run: |
@@ -121,7 +121,7 @@ jobs:
           echo "Built poindexter $version"
 
       - name: Upload dist as artifact
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v4.6.2 as of 2026-05-12
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v4.6.2 as of 2026-05-12
         with:
           name: poindexter-dist
           path: ${{ steps.src.outputs.dir }}/dist/
@@ -144,12 +144,12 @@ jobs:
     timeout-minutes: 10
     steps:
       - name: Set up Python
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v5.6.0 as of 2026-05-12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v5.6.0 as of 2026-05-12
         with:
-          python-version: "3.13"
+          python-version: '3.13'
 
       - name: Download built distributions
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v4.3.0 as of 2026-05-12
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v4.3.0 as of 2026-05-12
         with:
           name: poindexter-dist
           path: dist/
@@ -172,6 +172,18 @@ jobs:
           importable = [r for r in retired if importlib.machinery.PathFinder.find_spec(r) is not None]
           assert not on_disk and not importable, f"retired flat roots installed: disk={on_disk} importable={importable}"
           print("ok: only poindexter.* is installed;", len(list(site.glob("poindexter/*"))), "entries under poindexter/")
+
+          # The prompt packs ship in the wheel. They sat beside the package until
+          # poindexter#1133, so every release before that installed with no
+          # prompts and passed this job.
+          import string
+          from poindexter.services.prompt_manager import UnifiedPromptManager
+          manager = UnifiedPromptManager()
+          assert len(manager.prompts) >= 40, f"only {len(manager.prompts)} prompts in the installed wheel"
+          for key, entry in manager.prompts.items():
+              fields = {f.split(".")[0].split("[")[0] for _, f, _, _ in string.Formatter().parse(entry["template"]) if f}
+              assert manager.get_prompt(key, **dict.fromkeys(fields, "x")).strip(), key
+          print("ok:", len(manager.prompts), "prompts render from the installed wheel")
           PY
 
   publish-testpypi:
@@ -193,13 +205,13 @@ jobs:
       id-token: write
     steps:
       - name: Download built distributions
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v4.3.0 as of 2026-05-12
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v4.3.0 as of 2026-05-12
         with:
           name: poindexter-dist
           path: dist/
 
       - name: Publish to TestPyPI (OIDC)
-        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086  # v1.14.0 / release/v1 as of 2026-05-12
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.0 / release/v1 as of 2026-05-12
         with:
           repository-url: https://test.pypi.org/legacy/
           packages-dir: dist/
@@ -235,13 +247,13 @@ jobs:
       id-token: write
     steps:
       - name: Download built distributions
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v4.3.0 as of 2026-05-12
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v4.3.0 as of 2026-05-12
         with:
           name: poindexter-dist
           path: dist/
 
       - name: Publish to PyPI (OIDC Trusted Publisher)
-        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086  # v1.14.0 / release/v1 as of 2026-05-12
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.0 / release/v1 as of 2026-05-12
         with:
           packages-dir: dist/
           # skip-existing guards against re-runs trying to upload an

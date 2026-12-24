@@ -13,6 +13,13 @@ See docs/architecture/business-os-endgame.md.
 
 from __future__ import annotations
 
+import logging
+from pathlib import Path
+from unittest.mock import patch
+
+import poindexter
+from poindexter.services import prompt_manager as pm_module
+from poindexter.services import skill_importer
 from poindexter.services.prompt_manager import UnifiedPromptManager
 
 _RESEARCH_KEYS = (
@@ -100,3 +107,49 @@ def test_initialize_skills_loads_skill_with_dash_in_frontmatter(tmp_path) -> Non
 
     assert "dashy.go" in pm.prompts
     assert pm.prompts["dashy.go"]["template"] == "Do {x}.\n"
+
+
+# --- where the packs live (poindexter#1133) ------------------------------------
+
+_PKG = Path(poindexter.__file__).resolve().parent
+
+
+def _pack(root: Path, name: str, key: str, text: str) -> None:
+    folder = root / "imported" / name
+    folder.mkdir(parents=True)
+    (folder / "SKILL.md").write_text(
+        f"---\nname: {name}\ndescription: d\nmetadata:\n  category: utility\n"
+        f"  prompts:\n    - key: {key}\n---\n\n## {key}\n\n```text\n{text}\n```\n",
+        encoding="utf-8",
+    )
+
+
+def test_packs_ship_inside_the_package() -> None:
+    """The wheel is ``poindexter/**`` and nothing else. While the packs sat
+    beside it, ``pip install poindexter`` had no prompts at all."""
+    assert pm_module._PACKAGE_SKILLS_DIR == _PKG / "skills"
+    assert skill_importer._SKILLS_DIR == _PKG / "skills"
+    assert len(list((_PKG / "skills").glob("*/*/SKILL.md"))) >= 20
+
+
+def test_a_pack_at_the_old_location_still_loads_and_says_so(tmp_path, caplog) -> None:
+    """``poindexter skills import`` wrote beside the package before the move."""
+    _pack(tmp_path, "mine", "imported.mine", "hello")
+    with patch.object(pm_module, "_LEGACY_SKILLS_DIR", tmp_path):
+        with caplog.at_level(logging.WARNING):
+            pm = UnifiedPromptManager()
+    assert pm.prompts["imported.mine"]["template"].strip() == "hello"
+    assert "move" in caplog.text and str(tmp_path) in caplog.text
+
+
+def test_a_shipped_prompt_wins_over_an_old_copy(tmp_path) -> None:
+    _pack(tmp_path, "stale", "topic.ranking", "STALE")
+    with patch.object(pm_module, "_LEGACY_SKILLS_DIR", tmp_path):
+        assert "STALE" not in UnifiedPromptManager().prompts["topic.ranking"]["template"]
+
+
+def test_no_old_location_is_silent(tmp_path, caplog) -> None:
+    with patch.object(pm_module, "_LEGACY_SKILLS_DIR", tmp_path / "absent"):
+        with caplog.at_level(logging.WARNING):
+            UnifiedPromptManager()
+    assert "still at" not in caplog.text

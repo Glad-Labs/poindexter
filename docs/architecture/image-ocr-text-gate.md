@@ -10,7 +10,7 @@ and retry have been live since 2026-07-13. **Backend-agnostic since 2026-09-23**
 (`services/image_ocr_gate.py` is now a backcompat re-export).
 
 Generated images must carry **no legible text**. Both
-`src/cofounder_agent/skills/content/blog-generation/SKILL.md` and the operator
+`src/cofounder_agent/poindexter/skills/content/blog-generation/SKILL.md` and the operator
 image policy say so outright, alongside the ban on people, faces and hands.
 This gate is the automated backstop for the text half of that rule.
 

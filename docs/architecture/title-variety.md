@@ -395,8 +395,8 @@ written eight real headlines, and all eight were thrown out:
 Per `feedback_prompts_must_be_db_configurable`, the standing directives are in
 the SKILL.md packs, not in code:
 
-- `seo.generate_title` → `src/cofounder_agent/skills/content/seo-metadata/SKILL.md`
-- `atoms.narrate_bundle.system_prompt` → `src/cofounder_agent/skills/content/atoms/SKILL.md`
+- `seo.generate_title` → `src/cofounder_agent/poindexter/skills/content/seo-metadata/SKILL.md`
+- `atoms.narrate_bundle.system_prompt` → `src/cofounder_agent/poindexter/skills/content/atoms/SKILL.md`
 
 `narrate_bundle` also carries an inline fallback constant used only when the
 prompt registry is unreachable (bootstrap / tests). **The two must be kept in

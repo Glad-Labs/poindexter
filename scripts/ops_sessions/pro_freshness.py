@@ -456,7 +456,7 @@ def notify_info(title: str, detail: str) -> None:
 def main() -> int:
     log = get_logger("pro-freshness")
     stack = _stack_root()
-    skills_root = stack / "src" / "cofounder_agent" / "skills"
+    skills_root = stack / "src" / "cofounder_agent" / "poindexter" / "skills"
     if not skills_root.exists():
         notify_fail(
             "pro-freshness: stack checkout not found",
@@ -501,7 +501,7 @@ def main() -> int:
 
     prompt_entries = build_prompts(skills_root, CLONE_DIR / "prompts")
     manifest = {
-        "generated_from": "src/cofounder_agent/skills/*/*/SKILL.md",
+        "generated_from": "src/cofounder_agent/poindexter/skills/*/*/SKILL.md",
         "mode": "skill-md",
         "generated_at": _dt.datetime.now(_dt.UTC).isoformat(timespec="seconds"),
         "keys": prompt_entries,

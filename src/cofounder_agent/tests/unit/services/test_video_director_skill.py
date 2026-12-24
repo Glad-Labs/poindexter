@@ -296,7 +296,7 @@ def test_review_prompts_carry_the_style_policy_not_a_hardcoded_rotation(key: str
     """
     pm = UnifiedPromptManager()
     text = Path(__file__).resolve().parents[3].joinpath(
-        "skills", "content", "video-director", "SKILL.md"
+        "poindexter", "skills", "content", "video-director", "SKILL.md"
     ).read_text(encoding="utf-8")
     start = text.index(f"## {key}")
     nxt = re.search(r"\n## ", text[start + 3:])
@@ -328,7 +328,7 @@ def test_every_director_template_forbids_words_inside_ai_images(key: str) -> Non
     director illustrated the CTA literally; no template had told it not to.
     Every template that writes or revises AI prompts now says so."""
     text = Path(__file__).resolve().parents[3].joinpath(
-        "skills", "content", "video-director", "SKILL.md"
+        "poindexter", "skills", "content", "video-director", "SKILL.md"
     ).read_text(encoding="utf-8")
     start = text.index(f"## {key}")
     nxt = re.search(r"\n## ", text[start + 3:])
@@ -372,7 +372,7 @@ _CALL_SITE_KWARGS: dict[str, set[str]] = {
 
 def _section(key: str) -> str:
     text = Path(__file__).resolve().parents[3].joinpath(
-        "skills", "content", "video-director", "SKILL.md"
+        "poindexter", "skills", "content", "video-director", "SKILL.md"
     ).read_text(encoding="utf-8")
     start = text.index(f"## {key}")
     nxt = re.search(r"\n## ", text[start + 3:])

@@ -157,7 +157,7 @@ def test_two_pass_prompt_opens_only_the_two_evidence_markers():
     from poindexter import services  # noqa: F401 — locate the package root
 
     skill = (
-        Path(services.__file__).resolve().parents[2]  # src/cofounder_agent (services/ sits under poindexter/)
+        Path(services.__file__).resolve().parents[1]  # the poindexter package
         / "skills" / "content" / "two-pass-writer" / "SKILL.md"
     )
     body = skill.read_text(encoding="utf-8")

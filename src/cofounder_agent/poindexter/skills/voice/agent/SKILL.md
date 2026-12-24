@@ -22,8 +22,7 @@ metadata:
 Two system prompts the Poindexter voice agent uses. `services/voice_agent.py`
 (local-mic / Pipecat) and `services/voice_agent_livekit.py` (phone / LiveKit)
 both resolve these by `key` through `resolve_voice_prompt`, so a Langfuse
-override wins over the bodies below, and the inline fallback in
-`voice_prompts.py` is pinned byte-identical to them by the drift guard.
+override wins over the bodies below. There are no in-code copies.
 
 `voice.emma_system` is the local-LLM persona spoken when the room runs its own
 Ollama model. `voice.claude_bridge_tts` replaces it when the room bridges to

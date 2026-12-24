@@ -63,6 +63,7 @@ RUN pip install --no-cache-dir --upgrade pip && pip install --no-cache-dir \
         livekit \
         livekit-api \
         cryptography \
+        pyyaml \
         "pyroscope-io>=0.8.5"
 
 # Fail-fast verification — confirm the pyroscope-io wheel actually
