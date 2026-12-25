@@ -79,6 +79,7 @@ except ImportError:  # pragma: no cover
 # re-resolve through the import system each call, but pytest patches
 # the package-qualified module — having the reference here pinned to
 # the same module makes the test deterministic across local + CI.
+from poindexter.brain.compose_drift_probe import _read_game_mode_parked
 from poindexter.brain.docker_utils import (
     IN_DOCKER as _IN_DOCKER,  # noqa: F401 -- re-exported so tests can patch it here
 )
@@ -1115,6 +1116,12 @@ def _merge_targets(
     return merged
 
 
+def _is_parked(url: str, parked: set[str]) -> bool:
+    """Whether ``url`` points at a service game mode stopped on purpose."""
+    host = (urlsplit(url).hostname or "").removeprefix("poindexter-")
+    return host in parked
+
+
 async def run_operator_url_probe(
     pool,
     *,
@@ -1151,6 +1158,17 @@ async def run_operator_url_probe(
     # same backend URL can appear in many panels AND as an app_settings
     # key; see _merge_targets for the beacon false-positive root cause.)
     all_targets = _merge_targets(dashboard_targets, appsetting_targets)
+
+    # Services the operator parked for a game are down on purpose. Dropped before
+    # the probe, so the outage doesn't count toward a surface's failed-run
+    # streak and page once the game is over.
+    parked = await _read_game_mode_parked(pool)
+    skipped = [t["surface"] for t in all_targets if _is_parked(t["url"], parked)]
+    if skipped:
+        all_targets = [t for t in all_targets if not _is_parked(t["url"], parked)]
+        logger.info(
+            "[OPERATOR_URL_PROBE] game mode: not checking %s", ", ".join(skipped),
+        )
 
     # ---- 1b) Load per-URL probe overrides --------------------------------
     # See migration 20260510_152609 — operator-visible per-URL config that
@@ -1270,6 +1288,7 @@ async def run_operator_url_probe(
             {"surface": f["surface"], "url": f["url"]} for f in never_reachable
         ],
         "drifted_devices": drift,
+        "game_mode_skipped": skipped,
     }
     logger.info(
         "[OPERATOR_URL_PROBE] Cycle complete: %d/%d URLs failing, %d drifted device(s), %d notifications",
@@ -1297,6 +1316,7 @@ async def run_operator_url_probe(
                 "tailscale_drift_count": summary["tailscale_drift_count"],
                 "notifications_sent": summary["notifications_sent"],
                 "never_reachable": len(never_reachable),
+                "game_mode_skipped": len(skipped),
             }),
             "info",
         )

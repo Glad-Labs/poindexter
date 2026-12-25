@@ -1195,6 +1195,50 @@ class TestShadowedOverrideRegression:
 
 
 @pytest.mark.unit
+class TestGameModeParkedServices:
+    """A service game mode stopped is down on purpose: not probed, not paged."""
+
+    @staticmethod
+    async def _run(tmp_path: Path, until: str) -> tuple[dict, list[str], list[dict]]:
+        pool = _make_pool([
+            {"key": "image_fanout_comfyui_url", "value": "http://comfyui:8188"},
+            {"key": "podcast_tts_base_url", "value": "http://poindexter-speaches:8000/v1"},
+            {"key": "rife_server_url", "value": "http://rife-server:9842"},
+        ])
+        values = {"game_mode_until": until, "game_mode_parked_services": "speaches,comfyui"}
+        pool.fetchval = AsyncMock(side_effect=lambda _query, key: values.get(key))
+        probed: list[str] = []
+
+        async def refused(client, sem, surface, url, override=None, *, tailnet=None):
+            probed.append(url)
+            return {"surface": surface, "url": url, "ok": False, "status": None,
+                    "detail": "ConnectError", "override_applied": False, "override_reason": ""}
+
+        pages: list[dict] = []
+        with patch.object(oup, "_probe_one_url", new=refused), \
+             patch.object(oup, "_run_tailscale_status", return_value=None):
+            summary = await oup.run_operator_url_probe(
+                pool, dashboards_dir=tmp_path, notify_fn=lambda **k: pages.append(k),
+            )
+        return summary, probed, pages
+
+    @pytest.mark.asyncio
+    async def test_parked_services_are_skipped_and_others_still_page(self, tmp_path: Path):
+        summary, probed, pages = await self._run(tmp_path, "2999-01-01T00:00:00+00:00")
+        assert probed == ["http://rife-server:9842"]
+        assert [p["title"] for p in pages] == [
+            "Operator surface unreachable: app_settings.rife_server_url"
+        ]
+        assert len(summary["game_mode_skipped"]) == 2
+
+    @pytest.mark.asyncio
+    async def test_once_the_game_is_over_they_are_checked_again(self, tmp_path: Path):
+        summary, probed, pages = await self._run(tmp_path, "2020-01-01T00:00:00+00:00")
+        assert len(probed) == len(pages) == 3
+        assert summary["game_mode_skipped"] == []
+
+
+@pytest.mark.unit
 class TestDefaultHeadProbeBehavior:
     """``_probe_one_url`` with no override: a bare HEAD that returns 405
     (POST-only surface) is ALIVE without needing a per-URL override.

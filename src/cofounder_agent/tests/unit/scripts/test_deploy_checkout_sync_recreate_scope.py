@@ -77,7 +77,7 @@ def _git(cwd: Path, *args: str) -> str:
 #   - `up` WITH service names starts every one it names, profile or not. That
 #     is the premise under test, verified on compose 5.5.1.
 #   - `up` with NO names is compose-apply. APPLY_STARTS lists the services it
-#     starts (an active-profile service parked by game mode); APPLY_KILLS lists
+#     starts (a stopped service whose profile is active); APPLY_KILLS lists
 #     the ones whose recreated container it leaves dead; APPLY_EXIT fails it.
 #   - `ps <svc>` lists running service containers. `-a` adds stopped AND
 #     one-off containers, exactly as compose does, so a script that asked with
@@ -429,9 +429,9 @@ class TestLiveMeansBeforeOrAfterTheApply:
     """Either checkpoint on its own loses a service."""
 
     def test_a_service_the_apply_started_is_live(self, tmp_path):
-        """"Before" alone would call it parked. chatterbox is parked by game
-        mode, but its profile is active, so compose-apply starts it. It goes to
-        the plan and in front of the gate. Step 6c parks it again afterwards."""
+        """"Before" alone would call it parked. chatterbox was stopped,
+        its profile is active and no game is on, so compose-apply starts it. It
+        goes to the plan and in front of the gate."""
         rig = _build_rig(tmp_path)
         _containers(rig, {"chatterbox": "exited"})
         _advance_origin(rig, _CHATTERBOX_SRC)

@@ -160,15 +160,13 @@
 #      this existed. Settings: deploy_health_gate_seconds,
 #      deploy_health_gate_settle_seconds, deploy_rollback_on_unhealthy;
 #      --no-gate skips it.
-#   6c. game-mode re-park (2026-09-15): `up -d` starts EVERY project service,
-#      including the GPU sidecars the operator parked with `poindexter game on`
-#      (they sit `exited`, which compose reads as "start me"). The brain
-#      re-parks them on its next cycle, but that is up to five minutes of
-#      chatterbox / image-gen / speaches / stable-audio / wan-server warming
-#      back onto the card mid-game. This step reads the same app_settings keys
-#      the brain and CLI read and stops what the apply woke. It runs AFTER the
-#      health gate on purpose: a rebuilt sidecar must come up healthy before it
-#      is parked again, or the gate would roll back a build for being parked.
+#   6c. game-mode re-park (2026-09-15): stops any GPU sidecar that is running
+#      although `poindexter game on` parked it. Since 2026-12-25 step 6 leaves
+#      those out of `up -d` (it only recreates a changed one, without starting
+#      it), so this is a net. It reads the same app_settings keys as the brain
+#      and the CLI, and runs after the health gate. A sidecar rebuilt mid-game
+#      is therefore not gated: it first starts when the game is over, and the
+#      brain's container health watch covers it from there.
 #   7. bounce-on-change: restart the long-lived bind-mount app containers
 #      (worker, pipeline-bot) so changed Python is re-imported. prefect-worker
 #      is deliberately NOT bounced (each flow run is a fresh subprocess that
@@ -1167,11 +1165,55 @@ fi
 # and each pass re-stranded them. A second immediate attempt converges (the
 # dependency is already recreated and healthy by then), which is exactly what
 # the 10-minutes-later retry was accomplishing, minus the outage in between.
+#
+# While the operator is gaming, the services game mode parked are left out of
+# the apply. A plain `up -d` starts every stopped service, so until 2026-12-25
+# each deploy started all of them on the GPU mid-game and step 6c stopped them
+# again about 90 seconds later. They still get their new config and image:
+# `up --no-start` recreates a changed container without running it, and the
+# brain starts it when the game is over. If the list cannot be read the apply
+# runs unnamed, as before, and 6c is the net.
+#
+# Same keys as services/game_mode.py + brain/compose_drift_probe.py; the
+# timestamp compare happens in Postgres (ISO-8601 in bash is not worth getting
+# wrong), NULLIF turns the "off" sentinel '' into no row. Fail-open: an
+# unreachable DB means "not in game mode" — never block a deploy on this.
+game_mode_active() {
+  local active
+  active="$(docker exec poindexter-postgres-local psql -U poindexter -d poindexter_brain -tA \
+      -c "SELECT (NULLIF(value,'')::timestamptz > now())::int FROM app_settings WHERE key='game_mode_until'" 2>/dev/null \
+      | tr -d '[:space:]')" || return 1
+  [ "${active:-0}" = "1" ]
+}
+game_mode_setting() { # game_mode_setting <key> <default>
+  local v
+  v="$(docker exec poindexter-postgres-local psql -U poindexter -d poindexter_brain -tA \
+      -c "SELECT value FROM app_settings WHERE key='$1'" 2>/dev/null | tr -d '[:space:]')"
+  echo "${v:-$2}"
+}
+held_services=""; apply_services=""; held_failed=0
+if game_mode_active; then
+  game_parked=" $(game_mode_setting game_mode_parked_services "speaches,chatterbox,stable-audio-server,image-gen-server,wan-server,comfyui" | tr ',' ' ') "
+  while IFS= read -r svc; do
+    [[ "$svc" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]] || continue  # stdout is data (see the stranded sweep)
+    case "$game_parked" in
+      *" $svc "*) held_services="${held_services:+$held_services }$svc" ;;
+      *) apply_services="${apply_services:+$apply_services }$svc" ;;
+    esac
+  done < <(bash "$DEPLOY_DIR/scripts/start-stack.sh" config --services 2>>"$LOG_FILE" || true)
+  if [ -z "$apply_services" ]; then
+    held_services=""
+    log "game mode active, but the service list could not be read; applying everything, then parking again" WARN
+  elif [ -n "$held_services" ]; then
+    log "game mode active: not starting $held_services"
+  fi
+fi
 apply_failed=0
 for attempt in 1 2; do
   [ "$attempt" = "2" ] && log "Retrying compose-apply once (transient dependency race)..." WARN
   log "Applying compose from clone: start-stack.sh up -d --no-build (attempt $attempt/2)"
-  if bash "$DEPLOY_DIR/scripts/start-stack.sh" up -d --no-build >>"$LOG_FILE" 2>&1; then
+  # shellcheck disable=SC2086 — deliberate word-split of the service list
+  if bash "$DEPLOY_DIR/scripts/start-stack.sh" up -d --no-build $apply_services >>"$LOG_FILE" 2>&1; then
     apply_failed=0
     break
   fi
@@ -1180,6 +1222,14 @@ for attempt in 1 2; do
 done
 [ "$apply_failed" = "1" ] && \
   log "compose-apply failed twice; continuing to container restarts — marker withheld, retries next cycle." ERROR
+
+if [ -n "$held_services" ]; then
+  # shellcheck disable=SC2086
+  bash "$DEPLOY_DIR/scripts/start-stack.sh" up --no-start --no-build --no-deps $held_services >>"$LOG_FILE" 2>&1 || {
+    held_failed=1
+    log "could not update the parked services ($held_services); marker withheld, retries next cycle." ERROR
+  }
+fi
 
 # ---- stranded names (6a-ter) ----
 # compose recreates a container by renaming the old one to `<id>_<name>` while
@@ -1249,7 +1299,7 @@ repair_stranded_names
 # service is live if it was running before this pass touched it, or is running
 # after compose-apply. Either check alone loses one: "after" misses a service
 # compose-apply recreated that then died, which must still be gated; "before"
-# misses a game-mode-parked sidecar the apply started. A service that is
+# misses a stopped service the apply started. A service that is
 # neither is parked (voice). It is never passed to the plan, never named in
 # `up --force-recreate` (which enables its profile and starts it), and never
 # gated below, where "exited" reads as a failed deploy whose rollback starts it.
@@ -1263,6 +1313,11 @@ repair_stranded_names
 recreate_now=""; recreate_failed=0; parked_services=""
 live_services=""; state_unknown=""; state_failed=0
 for svc in $rebuild_services; do
+  case " $held_services " in *" $svc "*)
+    parked_services="${parked_services:+$parked_services }$svc"
+    log "  not recreating $svc: parked by game mode; it starts on the new image when the game is over"
+    continue ;;
+  esac
   before="${state_before[$svc]:-unknown}"; now="(not read)"
   [ "$before" = "running" ] || now="$(service_state "$svc")"
   case "$before/$now" in
@@ -1414,8 +1469,10 @@ fi
 # COMPOSE_PROJECT_NAME the apply did, rather than a second copy of the
 # bootstrap parsing that could drift from it.
 stranded_failed=0; stranded_started=""
-while IFS= read -r c; do
+while IFS=$'\t' read -r c c_service; do
   [ -z "$c" ] && continue
+  # A parked service recreated above is `created` on purpose until the game ends.
+  case " $held_services " in *" ${c_service:-?} "*) continue ;; esac
   # A container name and nothing else. start-stack.sh's stdout is DATA here,
   # but any preamble output that lands on stdout becomes a fake "container":
   # on 2026-09-23 a Grafana host notice (#3976) made every pass run
@@ -1432,7 +1489,7 @@ while IFS= read -r c; do
   else
     stranded_failed=1; log "  FAILED to start stranded '$c'" ERROR
   fi
-done < <(bash "$DEPLOY_DIR/scripts/start-stack.sh" ps --status=created --format '{{.Name}}' 2>/dev/null || true)
+done < <(bash "$DEPLOY_DIR/scripts/start-stack.sh" ps --status=created --format '{{.Name}}	{{.Service}}' 2>/dev/null || true)
 [ -n "$stranded_started" ] && log "Recovered stranded containers: $stranded_started" WARN
 
 # ---- health gate: did what we just rebuilt / restarted actually come up? ----
@@ -1491,23 +1548,8 @@ if [ "$NO_GATE" = "0" ] && [ -f "$IDENTITY_CHECK" ]; then
 fi
 
 # ---- game-mode re-park (step 6c) ------------------------------------------
-# Same keys as services/game_mode.py + brain/compose_drift_probe.py; the
-# timestamp compare happens in Postgres (ISO-8601 in bash is not worth getting
-# wrong), NULLIF turns the "off" sentinel '' into no row. Fail-open: an
-# unreachable DB means "not in game mode" — never block a deploy on this.
-game_mode_active() {
-  local active
-  active="$(docker exec poindexter-postgres-local psql -U poindexter -d poindexter_brain -tA \
-      -c "SELECT (NULLIF(value,'')::timestamptz > now())::int FROM app_settings WHERE key='game_mode_until'" 2>/dev/null \
-      | tr -d '[:space:]')" || return 1
-  [ "${active:-0}" = "1" ]
-}
-game_mode_setting() { # game_mode_setting <key> <default>
-  local v
-  v="$(docker exec poindexter-postgres-local psql -U poindexter -d poindexter_brain -tA \
-      -c "SELECT value FROM app_settings WHERE key='$1'" 2>/dev/null | tr -d '[:space:]')"
-  echo "${v:-$2}"
-}
+# A safety net since 2026-12-25: the apply above no longer starts these, so this
+# only finds one that was running already or that another step started.
 reparked=""; repark_failed=0
 if game_mode_active; then
   resolve_compose_project
@@ -1598,7 +1640,7 @@ sync_host_daemons
 [ -n "$HOST_DAEMON_RESTARTED" ] && restarted="${restarted:+$restarted,}$HOST_DAEMON_RESTARTED"
 
 # ---- outcome (step independence: marker only on a fully-clean pass) --------
-if [ "$build_failed" = "0" ] && [ "$apply_failed" = "0" ] && [ "$recreate_failed" = "0" ] && [ "$state_failed" = "0" ] && [ "$restart_failed" = "0" ] && [ "$stranded_failed" = "0" ] && [ "$mcp_failed" = "0" ]; then
+if [ "$build_failed" = "0" ] && [ "$apply_failed" = "0" ] && [ "$held_failed" = "0" ] && [ "$recreate_failed" = "0" ] && [ "$state_failed" = "0" ] && [ "$restart_failed" = "0" ] && [ "$stranded_failed" = "0" ] && [ "$mcp_failed" = "0" ]; then
   printf '%s' "$head_sha" > "$MARKER_FILE"
   detail=""
   [ -n "$rebuild_services" ] && detail="rebuilt: $rebuild_services"
@@ -1621,6 +1663,7 @@ else
   steps=""
   [ "$build_failed" = "1" ] && steps="${steps}image-rebuild "
   [ "$apply_failed" = "1" ] && steps="${steps}compose-apply "
+  [ "$held_failed" = "1" ] && steps="${steps}parked-services "
   [ "$recreate_failed" = "1" ] && steps="${steps}recreate-rebuilt "
   [ "$state_failed" = "1" ] && steps="${steps}service-state "
   [ "$restart_failed" = "1" ] && steps="${steps}container-restart "

@@ -128,6 +128,22 @@ This does not affect gaming: the display GPU is card 0, and that is the one
 game mode clears. If you genuinely need the second card too, stop
 `ollama-vision.service` by hand; game mode will not override a deliberate pin.
 
+## Deploys during a game
+
+`deploy-checkout-sync.sh` leaves the parked services out of its
+`docker compose up -d`, which would otherwise start every stopped service. A
+parked service whose config or image changed is recreated with `up --no-start`,
+so it is ready on the new version and does not run until the brain starts it
+after the game. Step 6c still stops a parked service it finds running.
+
+Until 2026-12-25 every deploy started all of them on the GPU and stopped them
+again about 90 seconds later. Several merges in one evening meant several of
+those during one game.
+
+One consequence: a GPU service rebuilt during a game skips the deploy's health
+gate, because it is not started. The brain's container health watch covers it
+once it runs.
+
 ## Probes that know about game mode
 
 A parked service is unreachable on purpose, so any probe that live-checks one
@@ -146,6 +162,12 @@ has to read `game_mode_until` or it will page on the operator's own action.
 - `probe_narration_failure` skips its live TTS health check while the engine's
   service is parked, recording `tts_healthy=skipped` so the window can never
   count toward its consecutive-unhealthy streak.
+
+- `operator_url_probe` (the link check) skips an address whose host is a parked
+  service, and counts them as `game_mode_skipped` on its `probe_completed` row.
+  They don't count toward the failed-run streak either. Before 2026-12-25 it
+  sent "Operator surface unreachable" to Discord for ComfyUI and speaches during
+  games.
 
 If you add a probe that reaches a GPU sidecar, check `services.game_mode`
 first (`is_active` + `parked_services`) and return "skipped", not "down".
