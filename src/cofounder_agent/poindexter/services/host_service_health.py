@@ -109,10 +109,41 @@ def classify(
     return "ok" if payload.get("ok") else "err"
 
 
+async def _container_started_at(pool, staleness_seconds: int) -> dict[str, str]:
+    """When each running container last started, as the brain read it from Docker.
+
+    The console's uptime needs this because cAdvisor's
+    ``container_start_time_seconds`` is the CREATION time: a container restarted
+    a minute ago still reads days old there. Empty when the reading is missing,
+    malformed or older than the staleness window, so the console shows a dash
+    rather than an uptime nobody has checked.
+    """
+    row = await pool.fetchrow(
+        """
+        SELECT value, EXTRACT(EPOCH FROM (now() - updated_at)) AS age_s
+        FROM brain_knowledge
+        WHERE entity = $1 AND attribute = $2
+        """,
+        "container_restart_loop",
+        "started_at",
+    )
+    if row is None or row["age_s"] is None or float(row["age_s"]) > staleness_seconds:
+        return {}
+    try:
+        parsed = json.loads(row["value"])
+    except (TypeError, ValueError):
+        logger.warning("host_service_health: container start times are unparseable JSON")
+        return {}
+    if not isinstance(parsed, dict):
+        return {}
+    return {str(k): v for k, v in parsed.items() if isinstance(v, str) and v}
+
+
 async def get_host_service_health(pool, staleness_seconds: int | None = None) -> dict:
     """Current liveness for every host service in ``HOST_SERVICE_PROBES``.
 
-    Returns ``{"services": {<name>: {...}}, "staleness_seconds": N}``.
+    Returns ``{"services": {<name>: {...}}, "container_started_at": {<container>:
+    <ISO time>}, "staleness_seconds": N}``.
 
     A service whose probe ran is always present — a missing probe row reports
     ``unknown`` rather than being omitted, so the caller can tell "not wired"
@@ -172,4 +203,8 @@ async def get_host_service_health(pool, staleness_seconds: int | None = None) ->
             "checked_at": checked_at,
         }
 
-    return {"services": services, "staleness_seconds": staleness_seconds}
+    return {
+        "services": services,
+        "container_started_at": await _container_started_at(pool, staleness_seconds),
+        "staleness_seconds": staleness_seconds,
+    }

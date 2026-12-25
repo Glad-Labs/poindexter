@@ -723,7 +723,7 @@
       "id": 713,
       "title": "Scheduled jobs — freshness + last-run status",
       "type": "table",
-      "description": "Auto-populated for every PluginScheduler job. Healthy = age below the job's expected interval (every-2h jobs sit at 0-7200s, every-60s jobs at 0-90s). Orange highlight = age suggests the loop is dead. ok=0 = ran recently but failed; click the job_name to grep Loki for details. Both targets aggregate by job_name so the merge has one shared key: carrying __name__ through made the join fail silently, yielding 76+76 unjoined rows with an empty Last status column.",
+      "description": "Auto-populated for every PluginScheduler job. Healthy = age below the job's expected interval (every-2h jobs sit at 0-7200s, every-60s jobs at 0-90s). Orange highlight = age suggests the loop is dead. A job that was switched off or removed keeps its last row, so an age of weeks usually means that. ok=0 = ran recently but failed; click the job_name to grep Loki for details. Both targets aggregate by job_name so the merge has one shared key: carrying __name__ through made the join fail silently, yielding 76+76 unjoined rows with an empty Last status column.",
       "datasource": {
         "type": "prometheus",
         "uid": "local-prometheus"
@@ -1748,7 +1748,7 @@
         "type": "prometheus",
         "uid": "local-prometheus"
       },
-      "description": "poindexter_ollama_model_count — number of models Ollama reports. 0 while reachable=1 is the 'up but no models pulled' failure the plain up-check misses — every generation would fail with that state.",
+      "description": "poindexter_ollama_model_count — number of models pulled on the main Ollama, not how many are in memory right now. 0 while reachable=1 is the 'up but no models pulled' failure the plain up-check misses — every generation would fail with that state.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -1804,7 +1804,7 @@
           "refId": "A"
         }
       ],
-      "title": "Ollama models loaded",
+      "title": "Ollama models installed",
       "type": "stat"
     },
     {
@@ -2144,7 +2144,7 @@
       "id": 52,
       "title": "Container Restarts (24h)",
       "type": "bargauge",
-      "description": "Containers that restarted in the last 24h, worst 10 first. Derived from changes() on cadvisor's container_start_time_seconds -- container_restart_count is not a metric anything exposes. Empty means nothing restarted.",
+      "description": "Times each container was restarted in place in the last 24h, worst 10 first, counted from resets of cadvisor's CPU counter. container_start_time_seconds cannot show this: it is the creation time, which a restart never changes. A deploy restarts the worker, so a busy merge day shows there; a container replaced with a new one is not a restart and is not counted. Empty means nothing restarted.",
       "gridPos": {
         "h": 8,
         "w": 24,
@@ -2204,7 +2204,7 @@
             "type": "prometheus",
             "uid": "local-prometheus"
           },
-          "expr": "topk(10, changes(container_start_time_seconds{job=\"cadvisor\",image!=\"\",name!=\"\"}[24h]) > 0)",
+          "expr": "topk(10, sum by (name) (resets(container_cpu_usage_seconds_total{job=\"cadvisor\",name=~\".+\",cpu=\"total\"}[24h])) > 0)",
           "legendFormat": "{{name}}",
           "refId": "A",
           "instant": true,

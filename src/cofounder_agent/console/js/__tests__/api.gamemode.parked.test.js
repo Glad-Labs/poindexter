@@ -128,7 +128,7 @@ test('a parked service that is RUNNING reads normally, not parked', async () => 
   const rs = await rows(ACTIVE, ['poindexter-speaches']);
   const speaches = by(rs, 'poindexter-speaches');
   assert.equal(speaches.status, 'ok');
-  assert.match(speaches.metric, /^up /);
+  assert.match(speaches.metric, /^up\b/);
 });
 
 test('an unreachable game-mode endpoint fails SAFE, not quiet', async () => {

@@ -26,13 +26,18 @@ from poindexter.services.host_service_health import (
 
 
 class _FakePool:
-    def __init__(self, rows: list[dict]):
+    def __init__(self, rows: list[dict], started_at: dict | None = None):
         self._rows = rows
+        self._started_at = started_at
         self.queries: list[tuple] = []
 
     async def fetch(self, sql, *args):
         self.queries.append((sql, args))
         return self._rows
+
+    async def fetchrow(self, sql, *args):
+        self.queries.append((sql, args))
+        return self._started_at
 
 
 def _row(entity: str, payload: dict, age_seconds: float, *, naive: bool = False):
@@ -252,3 +257,30 @@ async def test_a_stale_vision_row_is_stale_not_omitted() -> None:
     )
     out = await get_host_service_health(pool)
     assert out["services"]["ollama-vision"]["status"] == "stale"
+
+
+# ── container start times ─────────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_container_start_times_come_back_while_fresh() -> None:
+    reading = {"poindexter-worker": "2026-12-25T00:20:24.4Z"}
+    pool = _FakePool([], {"value": json.dumps(reading), "age_s": 120})
+    out = await get_host_service_health(pool)
+    assert out["container_started_at"] == reading
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "row",
+    [
+        None,
+        {"value": '{"poindexter-worker": "2026-12-25T00:20:24Z"}', "age_s": DEFAULT_STALENESS_SECONDS + 1},
+        {"value": "{not json", "age_s": 5},
+        {"value": "[1, 2]", "age_s": 5},
+    ],
+    ids=["never written", "brain stopped", "malformed", "not a map"],
+)
+async def test_an_unusable_start_time_reading_is_empty(row) -> None:
+    out = await get_host_service_health(_FakePool([], row))
+    assert out["container_started_at"] == {}

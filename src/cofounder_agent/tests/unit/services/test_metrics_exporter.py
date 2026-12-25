@@ -146,10 +146,17 @@ class TestRefreshMetrics:
         series. Per-window: day and month."""
         from poindexter.services import cost_ledger
         from poindexter.services import metrics_exporter as mx
+        from poindexter.services.site_config import SiteConfig
 
         pool, _ = _make_pool([1, 1_700_000_000.0, 50, 300, 0, 0, 0, 0], [[], []])
 
+        # Without the operator's config the estimate used the built-in
+        # electricity rate and disagreed with the throttle's own total.
+        seen_configs: list = []
+        cfg = SiteConfig(initial_config={"electricity_rate_kwh": "0.2883"})
+
         async def _fake_get_spend(_pool, *, window, strict=False, site_config=None):
+            seen_configs.append(site_config)
             if window == "day":
                 return cost_ledger.SpendBreakdown(
                     api_usd=0.25, electricity_usd=1.0, total_usd=1.25,
@@ -164,8 +171,9 @@ class TestRefreshMetrics:
             cost_ledger, "get_spend", new=_fake_get_spend
         ):
             mock_http_cls.return_value.__aenter__.side_effect = Exception("no ollama")
-            await mx.refresh_metrics(pool, "http://localhost:11434")
+            await mx.refresh_metrics(pool, "http://localhost:11434", site_config=cfg)
 
+        assert len(seen_configs) >= 2 and all(c is cfg for c in seen_configs)
         assert mx.DAILY_SPEND_USD._value.get() == 1.25  # type: ignore[attr-defined]
         assert mx.MONTHLY_SPEND_USD._value.get() == 34.5  # type: ignore[attr-defined]
         assert mx.DAILY_API_SPEND_USD._value.get() == 0.25  # type: ignore[attr-defined]

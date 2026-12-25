@@ -1651,7 +1651,11 @@
     // (keyed by the `name` label) we derive:
     //   status  ← age = time() - container_last_seen (<60s ok · ≥60s stale · absent down)
     //   img     ← the series' `image` label
-    //   uptime  ← time() - container_start_time_seconds
+    //   uptime  ← the brain's `docker inspect` StartedAt (host-health below).
+    //             NOT container_start_time_seconds alone: that is when the
+    //             container was CREATED, so a restart never moves it. It only
+    //             caps the answer for a container recreated since the brain's
+    //             last cycle.
     //   cpu     ← rate(container_cpu_usage_seconds_total[1m]) * 100
     //   mem     ← container_memory_usage_bytes / 1e6 (MB)
     // plus a worker /api/health overlay — the container can be up while FastAPI
@@ -1709,11 +1713,14 @@
           // honest-empty — the host rows fall back to 'not scraped' rather
           // than inventing a status.
           let hostHealth = {};
+          let startedAt = {};
           try {
             const hh = await http('GET', '/api/services/host-health');
             hostHealth = (hh && hh.services) || {};
+            startedAt = (hh && hh.container_started_at) || {};
           } catch (e) {
             hostHealth = {};
+            startedAt = {};
           }
           // Game mode parks the GPU sidecars on purpose. Without this the
           // console rendered five deliberately-stopped containers as five
@@ -1749,6 +1756,15 @@
             const h = Math.floor((secs % 86400) / 3600);
             const m = Math.floor((secs % 3600) / 60);
             return d > 0 ? `${d}d ${h}h` : h > 0 ? `${h}h ${m}m` : `${m}m`;
+          };
+          // Seconds since the container last started; null when the brain has
+          // no fresh reading for it, which renders as a dash.
+          const uptimeSecs = (container) => {
+            const t = Date.parse(startedAt[container]);
+            if (Number.isNaN(t)) return null;
+            const secs = Math.max(0, (Date.now() - t) / 1000);
+            const created = up[container]?.value;
+            return created != null ? Math.min(secs, created) : secs;
           };
           // The data.js roster is curated — display order, ports, subs — but it
           // is NOT the authority on what is RUNNING. This used to `.map()` over
@@ -1886,11 +1902,12 @@
                 }
               } else if (a.value < 60) {
                 status = 'ok';
-                // Show how long it's been UP (container_start_time), not the
+                // Show how long it's been UP (see uptimeSecs), not the
                 // scrape-freshness age — the latter is always ~2-15s and tells
                 // the operator nothing when the service is healthy. Freshness
                 // still drives ok/stale below and the LED, so nothing is lost.
-                metric = 'up ' + fmtUptime(up[s.container]?.value);
+                const secs = uptimeSecs(s.container);
+                metric = secs == null ? 'up' : 'up ' + fmtUptime(secs);
               } else {
                 status = 'warn';
                 // Stale: here the scrape-age IS the point — surface how stale.
@@ -1908,7 +1925,7 @@
                 metric,
                 unmeasured: noReadings,
                 img: (a && a.labels.image) || s.img,
-                uptime: fmtUptime(up[s.container]?.value),
+                uptime: fmtUptime(uptimeSecs(s.container)),
                 // null, not 0: no series means not measured (a stopped
                 // container), and the drawer draws a dash for it.
                 cpu: cpuV != null ? Math.round(cpuV) : null,

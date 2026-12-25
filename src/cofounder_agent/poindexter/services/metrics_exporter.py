@@ -973,13 +973,19 @@ async def refresh_metrics(
     # write invariant it read electricity-only yet was labelled "LLM spend". The
     # per-axis gauges keep that mistake structural to avoid: axis-named surfaces
     # plot api/electricity directly; the blended totals stay for budget alerting.
+    # site_config carries the operator's electricity rate: without it the estimate
+    # used the ledger's built-in rate and disagreed with the throttle's total.
     # strict=True so a DB error surfaces via _note_refresh_error rather than
     # silently reading $0.
     try:
         from poindexter.services.cost_ledger import get_spend
 
-        day = await get_spend(pool, window="day", strict=True)
-        month = await get_spend(pool, window="month", strict=True)
+        day = await get_spend(
+            pool, window="day", strict=True, site_config=site_config
+        )
+        month = await get_spend(
+            pool, window="month", strict=True, site_config=site_config
+        )
         DAILY_SPEND_USD.set(day.total_usd)
         MONTHLY_SPEND_USD.set(month.total_usd)
         DAILY_API_SPEND_USD.set(day.api_usd)

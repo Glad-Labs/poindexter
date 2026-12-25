@@ -2730,7 +2730,7 @@
       "id": 61,
       "type": "stat",
       "title": "Commit vs RAM",
-      "description": "node_memory_Committed_AS_bytes / node_memory_CommitLimit_bytes. Over 100% means committed memory exceeds physical RAM — the host is leaning on swap. Sustained high commit is the structural oversubscription behind the freezes.",
+      "description": "Memory that programs have asked for as a share of physical RAM (node_memory_Committed_AS_bytes / node_memory_MemTotal_bytes). Over 100% means it would not all fit in RAM if it were used, so the rest would go to swap. Sustained high commit is the structural oversubscription behind the freezes.",
       "datasource": {
         "type": "prometheus",
         "uid": "local-prometheus"
@@ -2783,7 +2783,7 @@
             "type": "prometheus",
             "uid": "local-prometheus"
           },
-          "expr": "node_memory_Committed_AS_bytes / node_memory_CommitLimit_bytes * 100",
+          "expr": "node_memory_Committed_AS_bytes / node_memory_MemTotal_bytes * 100",
           "refId": "A"
         }
       ]

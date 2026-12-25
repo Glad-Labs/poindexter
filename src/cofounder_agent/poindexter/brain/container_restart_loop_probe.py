@@ -71,6 +71,8 @@ DOCKER_TIMEOUT_SECONDS = 60
 LOG_TAIL_LINES = 15
 STATE_TTL_DAYS = 14
 NAME_FILTER = "^poindexter-"
+# Read back by services/host_service_health.py for the console's uptime.
+STARTED_AT_ATTRIBUTE = "started_at"
 
 # In-memory episode state, keyed by container name. Persisted counts live in
 # brain_knowledge (attribute ``restarts:<name>``); the alert bookkeeping is
@@ -230,6 +232,30 @@ async def _persist_count(pool: Any, name: str, count: int) -> None:
         logger.warning("[%s] could not persist restart count for %s: %s", PROBE_NAME.upper(), name, exc)
 
 
+async def _persist_started_at(pool: Any, containers: list[dict[str, Any]]) -> None:
+    """Mirror when each RUNNING container last started, for the console.
+
+    cAdvisor cannot answer this: its ``container_start_time_seconds`` is the
+    container's creation time, so a restart in place never moves it. Rewritten
+    whole every cycle, so ``updated_at`` is the age of the reading.
+    """
+    started = {
+        c["name"]: c["started_at"]
+        for c in containers
+        if c.get("name") and c.get("started_at") and c.get("status") == "running"
+    }
+    try:
+        await pool.execute(
+            "INSERT INTO brain_knowledge (entity, attribute, value, confidence, source, expires_at) "
+            "VALUES ($1, $2, $3, 1.0, $4, NOW() + make_interval(days => $5)) "
+            "ON CONFLICT (entity, attribute) DO UPDATE SET value = EXCLUDED.value, "
+            "expires_at = EXCLUDED.expires_at, updated_at = NOW()",
+            ENTITY, STARTED_AT_ATTRIBUTE, json.dumps(started, sort_keys=True), PROBE_NAME, STATE_TTL_DAYS,
+        )
+    except Exception as exc:  # noqa: BLE001 — a display reading must not stop the loop watch
+        logger.warning("[%s] could not persist container start times: %s", PROBE_NAME.upper(), exc)
+
+
 async def _write_alert(pool: Any, *, name: str, status: str, severity: str, title: str, body: str, suffix: str) -> None:
     labels = json.dumps({"probe": PROBE_NAME, "container": name})
     annotations = json.dumps({"summary": title, "description": body})
@@ -309,6 +335,7 @@ async def run_container_restart_loop_probe(pool: Any, *, now: float | None = Non
     containers = await asyncio.to_thread(inspect_stack_containers)
     if containers is None:
         return {"ok": False, "detail": "docker unreachable — restart-loop watch blind this cycle", "looping": [], "checked": 0}
+    await _persist_started_at(pool, containers)
 
     looping: list[str] = []
     planned: list[str] = []

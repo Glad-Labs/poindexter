@@ -147,3 +147,38 @@ test('host processes are still shown neutral, never faked or discovered', async 
   assert.equal(ollama.status, 'off');
   assert.equal(ollama.metric, 'host · not scraped');
 });
+
+// cAdvisor's container_start_time_seconds is the CREATION time. On 2026-12-25 it
+// put 40 of 44 containers' uptime at 5-6 days when Docker had started them 23
+// hours before, so the console reads the brain's `docker inspect` instead.
+function withStartTimes(startedAt) {
+  const prom = promResponder();
+  return (req) =>
+    req.url.includes('/api/services/host-health')
+      ? { payload: { services: {}, container_started_at: startedAt } }
+      : prom(req);
+}
+const agoIso = (secs) => new Date(Date.now() - secs * 1000).toISOString();
+async function workerRow(startedAt) {
+  const { api } = loadApiWithRecorder(withStartTimes(startedAt), {}, OPTS);
+  const rows = await api.serviceHealth();
+  return rows.find((r) => r.container === 'poindexter-worker');
+}
+
+test('uptime counts from the last start, not from creation', async () => {
+  // Created 90000 s (1d 1h) ago per cAdvisor, restarted 2h ago.
+  const row = await workerRow({ 'poindexter-worker': agoIso(7230) });
+  assert.equal(row.uptime, '2h 0m');
+  assert.equal(row.metric, 'up 2h 0m');
+});
+
+test('a container recreated since the last brain cycle is not older than itself', async () => {
+  const row = await workerRow({ 'poindexter-worker': agoIso(500000) });
+  assert.equal(row.uptime, '1d 1h');
+});
+
+test('no start reading shows a dash, never the creation age', async () => {
+  const row = await workerRow({});
+  assert.equal(row.uptime, '\u2014');
+  assert.equal(row.metric, 'up');
+});

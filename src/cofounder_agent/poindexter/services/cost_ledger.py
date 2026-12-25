@@ -17,6 +17,7 @@ can't recur.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from typing import Any, Literal
 
 Window = Literal["day", "month"]
@@ -25,9 +26,22 @@ _WINDOW_SQL = {
     "day": "created_at >= date_trunc('day', NOW())",
     "month": "created_at >= date_trunc('month', NOW())",
 }
-# Expected number of measured samples in a window if the brain wrote one
-# electricity row every gap_minutes; turns a raw count into a coverage %.
-_WINDOW_MINUTES = {"day": 24 * 60, "month": 30 * 24 * 60}
+
+
+def _elapsed_minutes(window: str, now: datetime | None = None) -> float:
+    """Minutes of ``window`` that have passed so far (UTC, like the SQL above).
+
+    Coverage is judged against this, not the whole window. Judged against the
+    whole window, the first hours of every day and the first week of every month
+    could never reach the measured threshold, so each began on an estimate and
+    jumped to the metered figure part way through.
+    """
+    now = now or datetime.now(timezone.utc)
+    start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    if window == "month":
+        start = start.replace(day=1)
+    return (now - start).total_seconds() / 60.0
+
 
 # The single definition of the "paid-API axis": a genuinely-billable row is a
 # non-electricity row. Local inference/media rows are $0 by the P1 write
@@ -134,7 +148,8 @@ async def get_spend(
 
     gap_min = _cfg("electricity_source_gap_minutes", 15.0)
     min_cov = _cfg("electricity_measured_min_coverage_pct", 80.0)
-    expected = max(1.0, _WINDOW_MINUTES[window] / max(1.0, gap_min))
+    # One electricity row every gap_minutes is full coverage.
+    expected = max(1.0, _elapsed_minutes(window) / max(1.0, gap_min))
     coverage = min(100.0, 100.0 * samples / expected)
 
     if coverage >= min_cov and measured > 0:
