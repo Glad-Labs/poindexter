@@ -136,6 +136,11 @@ RECONCILABLE_MEDIA: tuple[str, ...] = tuple(_FEED_SPECS)
 # total on malformed XML where a real parse would raise.
 _ITEM_RE = re.compile(r"<item[\s>/]")
 
+# What identifies an episode to a subscriber: its guid and the file it plays.
+_ITEM_BODY_RE = re.compile(r"<item(?:\s[^>]*)?>(.*?)</item>", re.DOTALL)
+_GUID_RE = re.compile(r"<guid[^>]*>(.*?)</guid>", re.DOTALL)
+_ENCLOSURE_RE = re.compile(r"<enclosure\b[^>]*>")
+
 # Default ceiling on how many items a single reconcile may remove from the
 # published feed before it refuses and escalates. Tunable per operator via
 # ``app_settings.media_feed_reconcile_max_shrink``.
@@ -153,6 +158,11 @@ class FeedReconcileResult:
     answered with a non-2xx status instead of a render. ``status_code`` is
     set only for the second case (``None`` for a shrink refusal, and for
     every non-refused outcome) — the caller uses it to tell the two apart.
+
+    ``same_episodes`` is set on a drift where both feeds carry the same
+    episodes playing the same files, so only the wording around them moved.
+    No rebuild was missed: a post was edited, or a deploy changed how the
+    feed renders text.
     """
 
     medium: str
@@ -163,6 +173,7 @@ class FeedReconcileResult:
     refused: bool = False
     error: str | None = None
     status_code: int | None = None
+    same_episodes: bool = False
 
 
 def _normalize_for_compare(xml: str | None) -> str:
@@ -195,6 +206,27 @@ def count_feed_items(xml: str | None) -> int:
     if not xml:
         return 0
     return len(_ITEM_RE.findall(xml))
+
+
+def _episode_keys(xml: str | None) -> list[tuple[str, str]] | None:
+    """``(guid, enclosure tag)`` per item in feed order, or ``None`` if any
+    item cannot be identified — an unknown must never read as "the same"."""
+    keys: list[tuple[str, str]] = []
+    for body in _ITEM_BODY_RE.findall(xml or ""):
+        guid = _GUID_RE.search(body)
+        enclosure = _ENCLOSURE_RE.search(body)
+        if guid is None or enclosure is None:
+            return None
+        keys.append((guid.group(1).strip(), enclosure.group(0)))
+    if len(keys) != count_feed_items(xml):
+        return None
+    return keys
+
+
+def _same_episodes(rendered: str | None, published: str | None) -> bool:
+    """Do both feeds list the same episodes, in order, playing the same files?"""
+    rendered_keys = _episode_keys(rendered)
+    return bool(rendered_keys) and rendered_keys == _episode_keys(published)
 
 
 @dataclass(frozen=True)
@@ -549,6 +581,7 @@ async def reconcile_feed(site_config: Any, medium: str) -> FeedReconcileResult:
             medium=medium, rendered_items=rendered_items,
             published_items=published_items, drifted=True, healed=healed,
             error=None if healed else "upload failed",
+            same_episodes=_same_episodes(rendered, published),
         )
     except Exception as exc:  # noqa: BLE001 — a watchdog never crashes its cycle
         logger.warning(

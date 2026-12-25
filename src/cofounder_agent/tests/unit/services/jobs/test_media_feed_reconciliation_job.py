@@ -28,11 +28,12 @@ def _result(
     medium: str, *, drifted: bool = False, healed: bool = False,
     refused: bool = False, rendered: int = 100, published: int = 100,
     error: str | None = None, status_code: int | None = None,
+    same_episodes: bool = False,
 ) -> FeedReconcileResult:
     return FeedReconcileResult(
         medium=medium, rendered_items=rendered, published_items=published,
         drifted=drifted, healed=healed, refused=refused, error=error,
-        status_code=status_code,
+        status_code=status_code, same_episodes=same_episodes,
     )
 
 
@@ -124,6 +125,27 @@ async def test_healed_drift_counts_and_emits_a_warn_finding() -> None:
     assert kw["severity"] == "warn"
     # The counts that make the finding actionable must be in the body.
     assert "71" in kw["body"] and "100" in kw["body"]
+
+
+@pytest.mark.asyncio
+async def test_text_only_drift_is_recorded_but_does_not_page() -> None:
+    """2026-12-24: a deploy that cleaned up episode descriptions warned that
+    the feed "listed 100 episodes but 100 are currently eligible" and blamed a
+    missed rebuild. Below ``warn`` the findings router never delivers it."""
+    with patch.object(
+        job_mod, "reconcile_feed",
+        new=AsyncMock(side_effect=lambda sc, m: _result(
+            m, drifted=True, healed=True, same_episodes=True,
+        )),
+    ), patch.object(job_mod, "emit_finding") as finding:
+        res = await _job().run(
+            pool=MagicMock(), config={"_site_config": _site_config()},
+        )
+    assert res.changes_made == 2
+    assert finding.call_count == 2
+    for call in finding.call_args_list:
+        assert call.kwargs["severity"] == "info"
+        assert "No upstream rebuild was missed" in call.kwargs["body"]
 
 
 @pytest.mark.asyncio

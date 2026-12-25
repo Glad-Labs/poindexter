@@ -563,3 +563,45 @@ async def test_reconcile_is_non_fatal_on_unexpected_error() -> None:
         res = await media_feed_rebuild.reconcile_feed(sc, "podcast")
     assert res.healed is False
     assert res.error is not None
+
+
+# ---------------------------------------------------------------------------
+# same_episodes — was an episode missing, or did only its text change?
+# ---------------------------------------------------------------------------
+
+
+def _episodes(*items: tuple[str, str, str]) -> str:
+    return "<rss><channel>" + "".join(
+        f'<item><title>{title}</title><guid isPermaLink="false">{guid}</guid>'
+        f'<enclosure url="{url}" type="audio/mpeg" length="9"/></item>'
+        for guid, url, title in items
+    ) + "</channel></rss>"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("published", "same"),
+    [
+        # Only the wording moved (the 2026-12-24 deploy).
+        (_episodes(("a", "u/a", "old text"), ("b", "u/b", "B")), True),
+        # Equal counts, different episode: a real missed rebuild.
+        (_episodes(("a", "u/a", "A"), ("c", "u/c", "C")), False),
+        # Equal episodes, but one still plays the file it was re-rendered from.
+        (_episodes(("a", "u/a-old", "A"), ("b", "u/b", "B")), False),
+        (_episodes(("a", "u/a", "A")), False),
+        # An item that cannot be identified is never called the same.
+        ("<rss><item><title>A</title></item><item><title>B</title></item></rss>", False),
+        (None, False),
+    ],
+)
+async def test_reconcile_tells_text_changes_from_missing_episodes(
+    published: str | None, same: bool,
+) -> None:
+    rendered = _episodes(("a", "u/a", "A"), ("b", "u/b", "B"))
+    cp, rp, upload = _patch_transport(rendered=rendered, published=published)
+    with cp, rp:
+        res = await media_feed_rebuild.reconcile_feed(_site_config(), "podcast")
+    assert res.drifted is True
+    assert res.healed is True
+    assert res.same_episodes is same
+    upload.assert_awaited_once()
