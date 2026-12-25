@@ -78,7 +78,7 @@
     },
     {
       "key": "affiliate_clicks_last_sync",
-      "value": "2026-12-24T15:10:10.695156+00:00",
+      "value": "2026-12-25T15:15:47.142708+00:00",
       "data_type": "string",
       "category": "cost",
       "environment": "production",
@@ -88,8 +88,8 @@
       "tags": [],
       "id": 941770,
       "created_at": "2026-07-11T23:23:22.616038Z",
-      "updated_at": "2026-12-24T15:15:10.695302Z",
-      "value_preview": "2026-12-24T15:10:10.695156+00:00",
+      "updated_at": "2026-12-25T15:20:47.142834Z",
+      "value_preview": "2026-12-25T15:15:47.142708+00:00",
       "owner": null,
       "value_type": null,
       "deprecated": false,
@@ -287,7 +287,7 @@
     },
     {
       "key": "affiliate_redirect_probe_last_deep_check",
-      "value": "2026-12-24T05:48:42.266469+00:00",
+      "value": "2026-12-25T05:51:20.754176+00:00",
       "data_type": "string",
       "category": "cost",
       "environment": "production",
@@ -297,8 +297,8 @@
       "tags": [],
       "id": 1878541,
       "created_at": "2026-09-01T18:08:26.952173Z",
-      "updated_at": "2026-12-24T05:48:42.266527Z",
-      "value_preview": "2026-12-24T05:48:42.266469+00:00",
+      "updated_at": "2026-12-25T05:51:20.754301Z",
+      "value_preview": "2026-12-25T05:51:20.754176+00:00",
       "owner": "probe_affiliate_redirect",
       "value_type": "string",
       "deprecated": false,
@@ -1901,7 +1901,7 @@
       "superseded_by": null
     }
   ],
-  "total": 2665,
+  "total": 2667,
   "limit": 100,
   "offset": 0
 }

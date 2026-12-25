@@ -1,12 +1,12 @@
 {
-  "count": 33,
+  "count": 41,
   "events": [
     {
-      "id": 1115322,
-      "timestamp": "2026-12-24T14:46:59.440877+00:00",
+      "id": 1126084,
+      "timestamp": "2026-12-25T15:12:10.812544+00:00",
       "event_type": "template_completed",
       "source": "content_router",
-      "task_id": "217aa4e5-9493-4b66-90f8-d935c3a5443e",
+      "task_id": "3a3fff5f-9908-4923-aeec-e8e789053bc7",
       "severity": "info",
       "details": {
         "ok": true,
@@ -31,8 +31,8 @@
       }
     },
     {
-      "id": 1115309,
-      "timestamp": "2026-12-24T14:45:59.764985+00:00",
+      "id": 1126077,
+      "timestamp": "2026-12-25T15:11:07.268569+00:00",
       "event_type": "video_shot_rendered",
       "source": "shot_list_renderer",
       "task_id": null,
@@ -41,17 +41,55 @@
         "rung": "primary",
         "error": null,
         "source": "presenter",
-        "post_id": "217aa4e5-9493-4b66-90f8-d935c3a5443e",
+        "post_id": "3a3fff5f-9908-4923-aeec-e8e789053bc7",
+        "success": true,
+        "qa_score": 92,
+        "shot_idx": 7,
+        "duration_s": 4,
+        "qa_outcome": "accepted"
+      }
+    },
+    {
+      "id": 1126076,
+      "timestamp": "2026-12-25T15:11:07.267424+00:00",
+      "event_type": "video_shot_rendered",
+      "source": "shot_list_renderer",
+      "task_id": null,
+      "severity": "info",
+      "details": {
+        "rung": "primary",
+        "error": null,
+        "source": "generative",
+        "post_id": "3a3fff5f-9908-4923-aeec-e8e789053bc7",
+        "success": true,
+        "qa_score": 92,
+        "shot_idx": 6,
+        "duration_s": 5,
+        "qa_outcome": "accepted"
+      }
+    },
+    {
+      "id": 1126075,
+      "timestamp": "2026-12-25T15:11:07.266385+00:00",
+      "event_type": "video_shot_rendered",
+      "source": "shot_list_renderer",
+      "task_id": null,
+      "severity": "info",
+      "details": {
+        "rung": "primary",
+        "error": null,
+        "source": "pexels",
+        "post_id": "3a3fff5f-9908-4923-aeec-e8e789053bc7",
         "success": true,
         "qa_score": 92,
         "shot_idx": 5,
-        "duration_s": 2.5,
+        "duration_s": 6,
         "qa_outcome": "accepted"
       }
     },
     {
-      "id": 1115308,
-      "timestamp": "2026-12-24T14:45:59.764164+00:00",
+      "id": 1126074,
+      "timestamp": "2026-12-25T15:11:07.265283+00:00",
       "event_type": "video_shot_rendered",
       "source": "shot_list_renderer",
       "task_id": null,
@@ -59,56 +97,18 @@
       "details": {
         "rung": "primary",
         "error": null,
-        "source": "card",
-        "post_id": "217aa4e5-9493-4b66-90f8-d935c3a5443e",
+        "source": "image_kenburns",
+        "post_id": "3a3fff5f-9908-4923-aeec-e8e789053bc7",
         "success": true,
-        "qa_score": null,
+        "qa_score": 92,
         "shot_idx": 4,
-        "duration_s": 6.18,
-        "qa_outcome": "code_drawn"
+        "duration_s": 8.291,
+        "qa_outcome": "accepted"
       }
     },
     {
-      "id": 1115307,
-      "timestamp": "2026-12-24T14:45:59.763281+00:00",
-      "event_type": "video_shot_rendered",
-      "source": "shot_list_renderer",
-      "task_id": null,
-      "severity": "info",
-      "details": {
-        "rung": "primary",
-        "error": null,
-        "source": "card",
-        "post_id": "217aa4e5-9493-4b66-90f8-d935c3a5443e",
-        "success": true,
-        "qa_score": null,
-        "shot_idx": 3,
-        "duration_s": 5,
-        "qa_outcome": "code_drawn"
-      }
-    },
-    {
-      "id": 1115306,
-      "timestamp": "2026-12-24T14:45:59.762400+00:00",
-      "event_type": "video_shot_rendered",
-      "source": "shot_list_renderer",
-      "task_id": null,
-      "severity": "info",
-      "details": {
-        "rung": "primary",
-        "error": null,
-        "source": "card",
-        "post_id": "217aa4e5-9493-4b66-90f8-d935c3a5443e",
-        "success": true,
-        "qa_score": null,
-        "shot_idx": 2,
-        "duration_s": 8.76,
-        "qa_outcome": "code_drawn"
-      }
-    },
-    {
-      "id": 1115305,
-      "timestamp": "2026-12-24T14:45:59.761165+00:00",
+      "id": 1126073,
+      "timestamp": "2026-12-25T15:11:07.264270+00:00",
       "event_type": "video_shot_rendered",
       "source": "shot_list_renderer",
       "task_id": null,
@@ -117,17 +117,17 @@
         "rung": "primary",
         "error": null,
         "source": "presenter",
-        "post_id": "217aa4e5-9493-4b66-90f8-d935c3a5443e",
+        "post_id": "3a3fff5f-9908-4923-aeec-e8e789053bc7",
         "success": true,
         "qa_score": 92,
-        "shot_idx": 1,
-        "duration_s": 3.02,
+        "shot_idx": 3,
+        "duration_s": 4.709,
         "qa_outcome": "accepted"
       }
     },
     {
-      "id": 1115304,
-      "timestamp": "2026-12-24T14:45:59.759499+00:00",
+      "id": 1126072,
+      "timestamp": "2026-12-25T15:11:07.263224+00:00",
       "event_type": "video_shot_rendered",
       "source": "shot_list_renderer",
       "task_id": null,
@@ -135,33 +135,151 @@
       "details": {
         "rung": "primary",
         "error": null,
-        "source": "card",
-        "post_id": "217aa4e5-9493-4b66-90f8-d935c3a5443e",
+        "source": "image_kenburns",
+        "post_id": "3a3fff5f-9908-4923-aeec-e8e789053bc7",
         "success": true,
-        "qa_score": null,
-        "shot_idx": 0,
-        "duration_s": 8.86,
-        "qa_outcome": "code_drawn"
+        "qa_score": 92,
+        "shot_idx": 2,
+        "duration_s": 6,
+        "qa_outcome": "accepted"
       }
     },
     {
-      "id": 1115206,
-      "timestamp": "2026-12-24T14:32:04.537508+00:00",
-      "event_type": "task_started",
-      "source": "content_router",
-      "task_id": "217aa4e5-9493-4b66-90f8-d935c3a5443e",
+      "id": 1126071,
+      "timestamp": "2026-12-25T15:11:07.262070+00:00",
+      "event_type": "video_shot_rendered",
+      "source": "shot_list_renderer",
+      "task_id": null,
       "severity": "info",
       "details": {
-        "topic": "Tiny 'tsundere' AI chatbot runs natively on Casio graphic calculator — chats at 1 token per second a",
+        "rung": "primary",
+        "error": null,
+        "source": "generative",
+        "post_id": "3a3fff5f-9908-4923-aeec-e8e789053bc7",
+        "success": true,
+        "qa_score": 92,
+        "shot_idx": 1,
+        "duration_s": 6.29,
+        "qa_outcome": "accepted"
+      }
+    },
+    {
+      "id": 1126070,
+      "timestamp": "2026-12-25T15:11:07.260480+00:00",
+      "event_type": "video_shot_rendered",
+      "source": "shot_list_renderer",
+      "task_id": null,
+      "severity": "info",
+      "details": {
+        "rung": "primary",
+        "error": null,
+        "source": "presenter",
+        "post_id": "3a3fff5f-9908-4923-aeec-e8e789053bc7",
+        "success": true,
+        "qa_score": 92,
+        "shot_idx": 0,
+        "duration_s": 4.71,
+        "qa_outcome": "accepted"
+      }
+    },
+    {
+      "id": 1125856,
+      "timestamp": "2026-12-25T14:41:24.510225+00:00",
+      "event_type": "image_ocr_gate_result",
+      "source": "image_gen_server",
+      "task_id": null,
+      "severity": "info",
+      "details": {
+        "model": "z_image_turbo",
+        "passed": true,
+        "status": "pass",
+        "attempts": 1,
+        "rejected": false,
+        "threshold": 6,
+        "text_chars": 0,
+        "attempt_scores": [
+          0
+        ]
+      }
+    },
+    {
+      "id": 1125854,
+      "timestamp": "2026-12-25T14:41:21.891951+00:00",
+      "event_type": "image_ocr_gate_result",
+      "source": "image_gen_server",
+      "task_id": null,
+      "severity": "info",
+      "details": {
+        "model": "z_image_turbo",
+        "passed": true,
+        "status": "pass",
+        "attempts": 1,
+        "rejected": false,
+        "threshold": 6,
+        "text_chars": 0,
+        "attempt_scores": [
+          0
+        ]
+      }
+    },
+    {
+      "id": 1125853,
+      "timestamp": "2026-12-25T14:41:17.366500+00:00",
+      "event_type": "image_ocr_gate_result",
+      "source": "image_gen_server",
+      "task_id": null,
+      "severity": "info",
+      "details": {
+        "model": "z_image_turbo",
+        "passed": true,
+        "status": "pass",
+        "attempts": 1,
+        "rejected": false,
+        "threshold": 6,
+        "text_chars": 0,
+        "attempt_scores": [
+          0
+        ]
+      }
+    },
+    {
+      "id": 1125852,
+      "timestamp": "2026-12-25T14:41:12.827197+00:00",
+      "event_type": "image_ocr_gate_result",
+      "source": "image_gen_server",
+      "task_id": null,
+      "severity": "info",
+      "details": {
+        "model": "z_image_turbo",
+        "passed": true,
+        "status": "pass",
+        "attempts": 1,
+        "rejected": false,
+        "threshold": 6,
+        "text_chars": 0,
+        "attempt_scores": [
+          0
+        ]
+      }
+    },
+    {
+      "id": 1125817,
+      "timestamp": "2026-12-25T14:36:40.817706+00:00",
+      "event_type": "task_started",
+      "source": "content_router",
+      "task_id": "3a3fff5f-9908-4923-aeec-e8e789053bc7",
+      "severity": "info",
+      "details": {
+        "topic": "AI lab crams an entire text-to-speech AI into a 2,795-byte QR code — 2.5-bit compression shrinks the",
         "template_slug": "news_short"
       }
     },
     {
-      "id": 1115132,
-      "timestamp": "2026-12-24T14:23:55.597875+00:00",
+      "id": 1125815,
+      "timestamp": "2026-12-25T14:36:25.008976+00:00",
       "event_type": "template_completed",
       "source": "content_router",
-      "task_id": "f596f1cd-da3c-4fe9-ad1e-bde287518705",
+      "task_id": "1e441e7f-3c98-4b57-af29-f54b8a13770d",
       "severity": "info",
       "details": {
         "ok": true,
@@ -222,25 +340,6 @@
           "qa.freshness",
           "qa.web_factcheck",
           "qa.aggregate",
-          "qa.rewrite",
-          "qa.programmatic",
-          "qa.critic",
-          "qa.deepeval",
-          "qa.ragas",
-          "qa.vision",
-          "qa.topic_delivery",
-          "qa.citations",
-          "qa.numeric_fidelity",
-          "qa.unlinked_attribution",
-          "qa.person_mention",
-          "qa.consistency",
-          "qa.self_consistency",
-          "qa.content_originality",
-          "qa.title_coherence",
-          "qa.self_claim",
-          "qa.freshness",
-          "qa.web_factcheck",
-          "qa.aggregate",
           "seo.generate_all_metadata",
           "stage.generate_media_scripts",
           "stage.generate_video_shot_list",
@@ -258,50 +357,53 @@
       }
     },
     {
-      "id": 1115131,
-      "timestamp": "2026-12-24T14:23:55.140920+00:00",
+      "id": 1125813,
+      "timestamp": "2026-12-25T14:36:24.521252+00:00",
       "event_type": "auto_publish_gate",
       "source": "content.evaluate_auto_publish",
-      "task_id": "f596f1cd-da3c-4fe9-ad1e-bde287518705",
+      "task_id": "1e441e7f-3c98-4b57-af29-f54b8a13770d",
       "severity": "info",
       "details": {
-        "reason": "post flagged by QA — operator sign-off required, never auto-publish",
+        "reason": "only 0/5 trailing approves had edit_distance < 50",
         "dry_run": true,
-        "threshold": -1,
-        "gate_state": "block_qa_flagged",
+        "threshold": 85,
+        "gate_state": "block_unclean",
         "would_fire": false,
-        "quality_score": 84,
-        "required_clean_runs": 0,
+        "quality_score": 90,
+        "required_clean_runs": 5,
         "trailing_clean_runs": 0
       }
     },
     {
-      "id": 1115089,
-      "timestamp": "2026-12-24T14:18:05.016282+00:00",
+      "id": 1125751,
+      "timestamp": "2026-12-25T14:29:52.587128+00:00",
       "event_type": "qa_pass_completed",
       "source": "qa.aggregate",
-      "task_id": "f596f1cd-da3c-4fe9-ad1e-bde287518705",
-      "severity": "warning",
+      "task_id": "1e441e7f-3c98-4b57-af29-f54b8a13770d",
+      "severity": "info",
       "details": {
         "rescued": true,
         "reviews": [
           {
-            "score": 85,
+            "score": 65,
             "advisory": false,
             "approved": true,
             "provider": "programmatic",
             "reviewer": "programmatic_validator",
+            "rules_fired": {
+              "hallucinated_reference": 7
+            },
             "not_applicable": false,
-            "feedback_preview": "clean (no fabrication); 3 warning(s)"
+            "feedback_preview": "clean (no fabrication); 7 warning(s)"
           },
           {
-            "score": 45,
+            "score": 85,
             "advisory": false,
-            "approved": false,
+            "approved": true,
             "provider": "ollama",
             "reviewer": "ollama_critic",
             "not_applicable": false,
-            "feedback_preview": "The content is not publishable as finished prose. It contains drafting scaffolds and notes-to-self such as 'Check the current price before you lock the rest of the build' and 'Write down the model you"
+            "feedback_preview": "The article is well-written, technically accurate based on the provided sources, and clearly structured for developers and founders. It effectively explains a niche kernel optimization with engaging a"
           },
           {
             "score": 100,
@@ -319,34 +421,34 @@
             "provider": "deepeval",
             "reviewer": "deepeval_g_eval",
             "not_applicable": false,
-            "feedback_preview": "[advisory] (passed, not required_to_pass) The output directly addresses the topic of building a PC for AI image generation, staying within scope throughout. It maintains logical consistency by connect"
+            "feedback_preview": "[advisory] (passed, not required_to_pass) The output accurately addresses the input topic of a Linux kernel patch that improves performance on AMD Zen 1 to Zen 4 CPUs by removing 67 lines of code. It "
           },
           {
-            "score": 92.6,
+            "score": 58.8,
             "advisory": true,
             "approved": true,
             "provider": "deepeval",
             "reviewer": "deepeval_faithfulness",
             "not_applicable": false,
-            "feedback_preview": "[advisory] (passed, not required_to_pass) The score is 0.93 because there are no significant contradictions; the only noted point is a minor ambiguity regarding non-GPU prices in the AI GPU Value guid"
+            "feedback_preview": "[advisory] (failed, not required_to_pass) The score is 0.59 because the actual output contains multiple contradictions: it incorrectly claims the patch applies to Zen 5 (Ryzen 9 9950X3D) despite the c"
           },
           {
-            "score": 62.9,
+            "score": 67.4,
             "advisory": true,
             "approved": true,
             "provider": "ragas",
             "reviewer": "ragas_eval",
             "not_applicable": false,
-            "feedback_preview": "[advisory] (passed, not required_to_pass) answer_relevancy=0.90, context_precision=0.00, faithfulness=0.99"
+            "feedback_preview": "[advisory] (passed, not required_to_pass) answer_relevancy=0.85, context_precision=0.50; faithfulness skipped (draft over ragas_faithfulness_max_draft_chars)"
           },
           {
-            "score": 84.33,
+            "score": 59,
             "advisory": true,
             "approved": true,
             "provider": "vision_gate",
             "reviewer": "image_relevance",
             "not_applicable": false,
-            "feedback_preview": "[advisory] (passed, not required_to_pass) Vision QA avg=85, overall=84. [95] v/images/featured/f596f1cd-3279026b.webp: The image is a close-up of a golden circuit board module, which visually represe;"
+            "feedback_preview": "[advisory] (passed, not required_to_pass) Vision QA avg=65, overall=59. [75] v/images/featured/1e441e7f-50cd2d9b.webp: The image depicts a semiconductor chip with visible circuitry and connection poi;"
           },
           {
             "score": 95,
@@ -358,13 +460,13 @@
             "feedback_preview": "[advisory] (passed, not required_to_pass) Preview screenshot QA: 95/100"
           },
           {
-            "score": 85,
+            "score": 90,
             "advisory": false,
             "approved": true,
             "provider": "consistency_gate",
             "reviewer": "topic_delivery",
             "not_applicable": false,
-            "feedback_preview": "The article delivers on the promised topic of building a PC for AI image generation by focusing on key components like GPU VRAM, system RAM, storage, and model selection. It provides practical advice,"
+            "feedback_preview": "The article accurately discusses the deletion of 67 lines of Linux code to improve performance on AMD Zen 1–4 CPUs, explaining the technical details, impact of SafeRET mitigation, and performance gain"
           },
           {
             "score": 100,
@@ -373,16 +475,16 @@
             "provider": "http_head",
             "reviewer": "citation_verifier",
             "not_applicable": false,
-            "feedback_preview": "All 1 external URL(s) verified alive"
+            "feedback_preview": "All 3 external URL(s) verified alive"
           },
           {
-            "score": 100,
+            "score": 25,
             "advisory": true,
             "approved": true,
             "provider": "programmatic",
             "reviewer": "numeric_fidelity",
             "not_applicable": false,
-            "feedback_preview": "[advisory] (passed, not required_to_pass) all 1 attributed number(s) reconcile with the research corpus (16 source values)"
+            "feedback_preview": "[advisory] (failed, not required_to_pass) 3 attributed number(s) reconcile with no value in the research corpus (33 source values): - `1,790 GB/s` (/go/asus-rog-astral-nvidia-geforce-rtx) came out at "
           },
           {
             "score": 100,
@@ -394,6 +496,15 @@
             "feedback_preview": "All named-source attributions are linked or corpus-matched"
           },
           {
+            "score": 100,
+            "advisory": true,
+            "approved": true,
+            "provider": "person_mention_gate",
+            "reviewer": "person_mention",
+            "not_applicable": false,
+            "feedback_preview": "[advisory] (passed, not required_to_pass) 3 named person(s) reviewed — all public figures in public capacity, no reputation-site detail attached."
+          },
+          {
             "score": 95,
             "advisory": true,
             "approved": true,
@@ -403,31 +514,31 @@
             "feedback_preview": "[advisory] (passed, not required_to_pass) No contradictions found"
           },
           {
-            "score": 97.8,
+            "score": 97.1,
             "advisory": true,
             "approved": true,
             "provider": "self_consistency_gate",
             "reviewer": "self_consistency",
             "not_applicable": false,
-            "feedback_preview": "[advisory] (passed, not required_to_pass) self-consistency: mean pairwise cosine=0.978 across 3 samples (threshold=0.55) PASS"
+            "feedback_preview": "[advisory] (passed, not required_to_pass) self-consistency: mean pairwise cosine=0.971 across 3 samples (threshold=0.55) PASS"
           },
           {
-            "score": 21.5,
+            "score": 20.7,
             "advisory": true,
             "approved": true,
             "provider": "content_originality_gate",
             "reviewer": "content_originality",
             "not_applicable": false,
-            "feedback_preview": "[advisory] (passed, not required_to_pass) content original — nearest published post 'our-ai-workstation-froze-with-fans-spinning-becaus-b422fbfa' at worst-chunk cosine 0.78"
+            "feedback_preview": "[advisory] (passed, not required_to_pass) content original — nearest published post 'best-nvidia-gpus-for-local-llms-in-2026-ranked-by-dde9c4f9' at worst-chunk cosine 0.79"
           },
           {
-            "score": 95,
+            "score": 100,
             "advisory": true,
             "approved": true,
             "provider": "title_coherence_gate",
             "reviewer": "title_coherence",
             "not_applicable": false,
-            "feedback_preview": "[advisory] (passed, not required_to_pass) [title: Your AI Image Generation PC Build: 8 GB VRAM Runs, but Leans on CPU Offload] The article explicitly discusses GPU VRAM requirements and the performanc"
+            "feedback_preview": "[advisory] (passed, not required_to_pass) [title: Linux 7.5's 67-Line Kernel Deletion: Up to 8% Faster Memory Teardown on AMD Zen ] The article directly discusses the specific Linux kernel patch, the "
           },
           {
             "score": 100,
@@ -448,315 +559,77 @@
             "feedback_preview": "Evergreen draft — no moment-anchoring phrasing and no news-source topic, so there is no staleness to judge."
           },
           {
-            "score": 60,
+            "score": 100,
             "advisory": true,
             "approved": true,
             "provider": "web_factcheck",
             "reviewer": "web_factcheck",
             "not_applicable": false,
-            "feedback_preview": "[advisory] (passed, not required_to_pass) Web fact-check: 0/1 claims verified, 0 contradicted.\n  RTX 5090: no web results found"
+            "feedback_preview": "[advisory] (passed, not required_to_pass) Web fact-check: 2/2 claims verified, 0 contradicted.\n  RTX 3090: VERIFIED (web confirms)\n  RTX 5090: VERIFIED (web confirms)"
           }
         ],
-        "approved": false,
+        "approved": true,
         "terminal": true,
-        "final_score": 83.75,
-        "reviewer_count": 19,
+        "final_score": 90.42,
+        "reviewer_count": 20,
         "schema_version": 1,
         "gating_rail_count": 7,
-        "qa_all_rail_score": 82.48,
+        "qa_all_rail_score": 79.21,
         "approval_threshold": 80,
-        "advisory_rail_count": 12,
-        "qa_rewrite_attempts": 2
-      }
-    },
-    {
-      "id": 1115088,
-      "timestamp": "2026-12-24T14:18:05.013435+00:00",
-      "event_type": "qa_flagged_surfaced",
-      "source": "qa.aggregate",
-      "task_id": "f596f1cd-da3c-4fe9-ad1e-bde287518705",
-      "severity": "warning",
-      "details": {
-        "attempts": 2,
-        "threshold": 80,
-        "vetoed_by": [
-          "ollama_critic"
-        ],
-        "final_score": 83.75
-      }
-    },
-    {
-      "id": 1115079,
-      "timestamp": "2026-12-24T14:16:42.443535+00:00",
-      "event_type": "ragas_score",
-      "source": "ragas_eval",
-      "task_id": null,
-      "severity": "info",
-      "details": {
-        "score": 0.6294,
-        "topic": "Pc Build For Ai Image Generator",
-        "faithfulness": 0.9894,
-        "metric_count": 3,
-        "answer_relevancy": 0.8989,
-        "context_precision": 0
-      }
-    },
-    {
-      "id": 1115064,
-      "timestamp": "2026-12-24T14:15:09.883673+00:00",
-      "event_type": "qa_pass_completed",
-      "source": "qa.aggregate",
-      "task_id": "f596f1cd-da3c-4fe9-ad1e-bde287518705",
-      "severity": "info",
-      "details": {
-        "rescued": true,
-        "reviews": [
-          {
-            "score": 85,
-            "advisory": false,
-            "approved": true,
-            "provider": "programmatic",
-            "reviewer": "programmatic_validator",
-            "not_applicable": false,
-            "feedback_preview": "clean (no fabrication); 3 warning(s)"
-          },
-          {
-            "score": 45,
-            "advisory": false,
-            "approved": false,
-            "provider": "ollama",
-            "reviewer": "ollama_critic",
-            "not_applicable": false,
-            "feedback_preview": "The content contains significant drafting scaffolds and non-publishable material. The text includes internal planning notes such as 'Step 1 of 4' and references to a build recommender that are not par"
-          },
-          {
-            "score": 100,
-            "advisory": true,
-            "approved": true,
-            "provider": "deepeval",
-            "reviewer": "deepeval_brand_fabrication",
-            "not_applicable": false,
-            "feedback_preview": "[advisory] (passed, not required_to_pass) No fabrication patterns matched"
-          },
-          {
-            "score": 100,
-            "advisory": true,
-            "approved": true,
-            "provider": "deepeval",
-            "reviewer": "deepeval_g_eval",
-            "not_applicable": false,
-            "feedback_preview": "[advisory] (passed, not required_to_pass) The output stays within the scope of building a PC for AI image generation, focusing on components like GPU, VRAM, system RAM, storage, and power. It maintain"
-          },
-          {
-            "score": 81.9,
-            "advisory": true,
-            "approved": true,
-            "provider": "deepeval",
-            "reviewer": "deepeval_faithfulness",
-            "not_applicable": false,
-            "feedback_preview": "[advisory] (passed, not required_to_pass) The score is 0.82 because while the retrieval context does not mention rendering images or graphics cards, the actual output's claim about a rendered image sh"
-          },
-          {
-            "score": 62,
-            "advisory": true,
-            "approved": true,
-            "provider": "ragas",
-            "reviewer": "ragas_eval",
-            "not_applicable": false,
-            "feedback_preview": "[advisory] (passed, not required_to_pass) answer_relevancy=0.90, context_precision=0.00, faithfulness=0.96"
-          },
-          {
-            "score": 74.33,
-            "advisory": true,
-            "approved": true,
-            "provider": "vision_gate",
-            "reviewer": "image_relevance",
-            "not_applicable": false,
-            "feedback_preview": "[advisory] (passed, not required_to_pass) Vision QA avg=68, overall=74. [35] v/images/featured/f596f1cd-3279026b.webp: The first image is a close-up of a circuit board, which does not visually repres;"
-          },
-          {
-            "score": 95,
-            "advisory": true,
-            "approved": true,
-            "provider": "vision_gate",
-            "reviewer": "rendered_preview",
-            "not_applicable": false,
-            "feedback_preview": "[advisory] (passed, not required_to_pass) Preview screenshot QA: 95/100"
-          },
-          {
-            "score": 85,
-            "advisory": false,
-            "approved": true,
-            "provider": "consistency_gate",
-            "reviewer": "topic_delivery",
-            "not_applicable": false,
-            "feedback_preview": "The article delivers a focused guide on building a PC for AI image generation, covering key components (GPU, VRAM, system RAM, storage), model selection considerations, and operational best practices."
-          },
-          {
-            "score": 100,
-            "advisory": false,
-            "approved": true,
-            "provider": "http_head",
-            "reviewer": "citation_verifier",
-            "not_applicable": false,
-            "feedback_preview": "All 1 external URL(s) verified alive"
-          },
-          {
-            "score": 100,
-            "advisory": true,
-            "approved": true,
-            "provider": "programmatic",
-            "reviewer": "numeric_fidelity",
-            "not_applicable": false,
-            "feedback_preview": "[advisory] (passed, not required_to_pass) all 1 attributed number(s) reconcile with the research corpus (16 source values)"
-          },
-          {
-            "score": 100,
-            "advisory": false,
-            "approved": true,
-            "provider": "unlinked_attribution",
-            "reviewer": "unlinked_attribution",
-            "not_applicable": false,
-            "feedback_preview": "All named-source attributions are linked or corpus-matched"
-          },
-          {
-            "score": 95,
-            "advisory": true,
-            "approved": true,
-            "provider": "consistency_gate",
-            "reviewer": "internal_consistency",
-            "not_applicable": false,
-            "feedback_preview": "[advisory] (passed, not required_to_pass) No contradictions found"
-          },
-          {
-            "score": 97.4,
-            "advisory": true,
-            "approved": true,
-            "provider": "self_consistency_gate",
-            "reviewer": "self_consistency",
-            "not_applicable": false,
-            "feedback_preview": "[advisory] (passed, not required_to_pass) self-consistency: mean pairwise cosine=0.974 across 3 samples (threshold=0.55) PASS"
-          },
-          {
-            "score": 21.5,
-            "advisory": true,
-            "approved": true,
-            "provider": "content_originality_gate",
-            "reviewer": "content_originality",
-            "not_applicable": false,
-            "feedback_preview": "[advisory] (passed, not required_to_pass) content original — nearest published post 'our-ai-workstation-froze-with-fans-spinning-becaus-b422fbfa' at worst-chunk cosine 0.78"
-          },
-          {
-            "score": 95,
-            "advisory": true,
-            "approved": true,
-            "provider": "title_coherence_gate",
-            "reviewer": "title_coherence",
-            "not_applicable": false,
-            "feedback_preview": "[advisory] (passed, not required_to_pass) [title: Your AI Image Generation PC Build: 8 GB VRAM Runs, but Leans on CPU Offload] The article provides guidance on building an AI image generation PC and s"
-          },
-          {
-            "score": 100,
-            "advisory": false,
-            "approved": true,
-            "provider": "programmatic",
-            "reviewer": "self_claim",
-            "not_applicable": false,
-            "feedback_preview": "Self-claims verified against the running system."
-          },
-          {
-            "score": 0,
-            "advisory": false,
-            "approved": true,
-            "provider": "freshness",
-            "reviewer": "freshness",
-            "not_applicable": true,
-            "feedback_preview": "Evergreen draft — no moment-anchoring phrasing and no news-source topic, so there is no staleness to judge."
-          },
-          {
-            "score": 100,
-            "advisory": true,
-            "approved": true,
-            "provider": "web_factcheck",
-            "reviewer": "web_factcheck",
-            "not_applicable": false,
-            "feedback_preview": "[advisory] (passed, not required_to_pass) Web fact-check: 1/1 claims verified, 0 contradicted.\n  RTX 5090: VERIFIED (web confirms)"
-          }
-        ],
-        "approved": false,
-        "terminal": false,
-        "final_score": 83.75,
-        "rescue_attempt": 2,
-        "reviewer_count": 19,
-        "schema_version": 1,
-        "rescue_deferred": true,
-        "gating_rail_count": 7,
-        "qa_all_rail_score": 81.45,
-        "approval_threshold": 80,
-        "advisory_rail_count": 12,
+        "advisory_rail_count": 13,
         "qa_rewrite_attempts": 1
       }
     },
     {
-      "id": 1115065,
-      "timestamp": "2026-12-24T14:15:09.883602+00:00",
-      "event_type": "qa_rescue_scheduled",
-      "source": "qa.aggregate",
-      "task_id": "f596f1cd-da3c-4fe9-ad1e-bde287518705",
-      "severity": "info",
-      "details": {
-        "attempt": 2,
-        "threshold": 80,
-        "vetoed_by": [
-          "ollama_critic"
-        ],
-        "final_score": 83.75,
-        "max_attempts": 2
-      }
-    },
-    {
-      "id": 1115049,
-      "timestamp": "2026-12-24T14:12:58.467939+00:00",
+      "id": 1125731,
+      "timestamp": "2026-12-25T14:27:27.918340+00:00",
       "event_type": "ragas_score",
       "source": "ragas_eval",
       "task_id": null,
       "severity": "info",
       "details": {
-        "score": 0.6199,
-        "topic": "Pc Build For Ai Image Generator",
-        "faithfulness": 0.9608,
-        "metric_count": 3,
-        "answer_relevancy": 0.8989,
-        "context_precision": 0
+        "score": 0.6744,
+        "topic": "AMD Zen 1 to Zen 4 CPUs to get performance boost after 67 lines of Linux code deleted",
+        "faithfulness": null,
+        "metric_count": 2,
+        "skipped_metrics": [
+          "faithfulness"
+        ],
+        "answer_relevancy": 0.8489,
+        "context_precision": 0.5
       }
     },
     {
-      "id": 1115039,
-      "timestamp": "2026-12-24T14:11:11.628035+00:00",
+      "id": 1125720,
+      "timestamp": "2026-12-25T14:25:34.840142+00:00",
       "event_type": "qa_pass_completed",
       "source": "qa.aggregate",
-      "task_id": "f596f1cd-da3c-4fe9-ad1e-bde287518705",
+      "task_id": "1e441e7f-3c98-4b57-af29-f54b8a13770d",
       "severity": "info",
       "details": {
         "rescued": false,
         "reviews": [
           {
-            "score": 85,
+            "score": 0,
             "advisory": false,
-            "approved": true,
+            "approved": false,
             "provider": "programmatic",
             "reviewer": "programmatic_validator",
+            "rules_fired": {
+              "hallucinated_reference": 8,
+              "unresolved_placeholder": 2
+            },
             "not_applicable": false,
-            "feedback_preview": "clean (no fabrication); 3 warning(s)"
+            "feedback_preview": "2 critical issue(s) — first: Likely hallucinated library/API reference: 'free'. Not found in Python stdlib, top-500 PyPI packages, or known Ollama models."
           },
           {
-            "score": 35,
+            "score": 25,
             "advisory": false,
             "approved": false,
             "provider": "ollama",
             "reviewer": "ollama_critic",
             "not_applicable": false,
-            "feedback_preview": "The content contains drafting scaffolds and notes-to-self that are not publishable prose. For example, the line 'That happened to one of our AI workstations' is followed by an incomplete thought ('It "
+            "feedback_preview": "The article is technically sound but contains two explicit placeholders marked [EXTERNAL_NEEDED], which are drafting scaffolds not meant for readers. These indicate unfinished work and violate the rul"
           },
           {
             "score": 100,
@@ -774,34 +647,34 @@
             "provider": "deepeval",
             "reviewer": "deepeval_g_eval",
             "not_applicable": false,
-            "feedback_preview": "[advisory] (passed, not required_to_pass) The output directly addresses the topic of building a PC for AI image generation, maintaining logical consistency throughout. It avoids introducing unsupporte"
+            "feedback_preview": "[advisory] (passed, not required_to_pass) The output directly addresses the input topic of a Linux kernel patch that improves performance on AMD Zen 1 to Zen 4 CPUs by deleting 67 lines of code. It ma"
           },
           {
-            "score": 78.3,
+            "score": 66.2,
             "advisory": true,
             "approved": true,
             "provider": "deepeval",
             "reviewer": "deepeval_faithfulness",
             "not_applicable": false,
-            "feedback_preview": "[advisory] (failed, not required_to_pass) The score is 0.78 because there are no contradictions between the actual output and the retrieval context, indicating strong faithfulness to the provided info"
+            "feedback_preview": "[advisory] (failed, not required_to_pass) The score is 0.66 because the actual output includes claims about 'Zapping', 'Not affected', a person in silhouette beneath an arched opening with scaffolding"
           },
           {
-            "score": 63.3,
+            "score": 67.4,
             "advisory": true,
             "approved": true,
             "provider": "ragas",
             "reviewer": "ragas_eval",
             "not_applicable": false,
-            "feedback_preview": "[advisory] (passed, not required_to_pass) answer_relevancy=0.90, context_precision=0.00, faithfulness=1.00"
+            "feedback_preview": "[advisory] (passed, not required_to_pass) answer_relevancy=0.85, context_precision=0.50; faithfulness skipped (draft over ragas_faithfulness_max_draft_chars)"
           },
           {
-            "score": 83.33,
+            "score": 39.67,
             "advisory": true,
             "approved": true,
             "provider": "vision_gate",
             "reviewer": "image_relevance",
             "not_applicable": false,
-            "feedback_preview": "[advisory] (passed, not required_to_pass) Vision QA avg=85, overall=83. [85] v/images/featured/f596f1cd-3279026b.webp: The image shows a high-end PC build with a powerful graphics card and liquid coo;"
+            "feedback_preview": "[advisory] (failed, not required_to_pass) Vision QA avg=55, overall=40. [45] v/images/featured/1e441e7f-50cd2d9b.webp: The image shows a close-up of an electronic component, likely a microchip or cir;"
           },
           {
             "score": 95,
@@ -813,13 +686,13 @@
             "feedback_preview": "[advisory] (passed, not required_to_pass) Preview screenshot QA: 95/100"
           },
           {
-            "score": 85,
+            "score": 90,
             "advisory": false,
             "approved": true,
             "provider": "consistency_gate",
             "reviewer": "topic_delivery",
             "not_applicable": false,
-            "feedback_preview": "The article delivers on the topic of building a PC for AI image generation by focusing on key components like GPU VRAM, system RAM, storage, and model selection. It includes practical advice, real-wor"
+            "feedback_preview": "The article accurately discusses the deletion of 67 lines of Linux code to improve performance on AMD Zen 1–4 CPUs, aligning with the numeric promise and named entities. It explains the technical cont"
           },
           {
             "score": 100,
@@ -828,16 +701,16 @@
             "provider": "http_head",
             "reviewer": "citation_verifier",
             "not_applicable": false,
-            "feedback_preview": "All 1 external URL(s) verified alive"
+            "feedback_preview": "All 3 external URL(s) verified alive"
           },
           {
-            "score": 100,
+            "score": 25,
             "advisory": true,
             "approved": true,
             "provider": "programmatic",
             "reviewer": "numeric_fidelity",
             "not_applicable": false,
-            "feedback_preview": "[advisory] (passed, not required_to_pass) all 1 attributed number(s) reconcile with the research corpus (16 source values)"
+            "feedback_preview": "[advisory] (failed, not required_to_pass) 3 attributed number(s) reconcile with no value in the research corpus (33 source values): - `1,790 GB/s` (/go/asus-rog-astral-nvidia-geforce-rtx) came out at "
           },
           {
             "score": 100,
@@ -849,6 +722,15 @@
             "feedback_preview": "All named-source attributions are linked or corpus-matched"
           },
           {
+            "score": 75,
+            "advisory": true,
+            "approved": true,
+            "provider": "person_mention_gate",
+            "reviewer": "person_mention",
+            "not_applicable": false,
+            "feedback_preview": "[advisory] (failed, not required_to_pass) Person mentions to review: names \"Tom\", judged a private individual (confidence 95) — a real person is not colour for a post"
+          },
+          {
             "score": 95,
             "advisory": true,
             "approved": true,
@@ -858,31 +740,31 @@
             "feedback_preview": "[advisory] (passed, not required_to_pass) No contradictions found"
           },
           {
-            "score": 96,
+            "score": 97.6,
             "advisory": true,
             "approved": true,
             "provider": "self_consistency_gate",
             "reviewer": "self_consistency",
             "not_applicable": false,
-            "feedback_preview": "[advisory] (passed, not required_to_pass) self-consistency: mean pairwise cosine=0.960 across 3 samples (threshold=0.55) PASS"
+            "feedback_preview": "[advisory] (passed, not required_to_pass) self-consistency: mean pairwise cosine=0.976 across 3 samples (threshold=0.55) PASS"
           },
           {
-            "score": 21.5,
+            "score": 20.7,
             "advisory": true,
             "approved": true,
             "provider": "content_originality_gate",
             "reviewer": "content_originality",
             "not_applicable": false,
-            "feedback_preview": "[advisory] (passed, not required_to_pass) content original — nearest published post 'our-ai-workstation-froze-with-fans-spinning-becaus-b422fbfa' at worst-chunk cosine 0.78"
+            "feedback_preview": "[advisory] (passed, not required_to_pass) content original — nearest published post 'best-nvidia-gpus-for-local-llms-in-2026-ranked-by-dde9c4f9' at worst-chunk cosine 0.79"
           },
           {
-            "score": 95,
+            "score": 100,
             "advisory": true,
             "approved": true,
             "provider": "title_coherence_gate",
             "reviewer": "title_coherence",
             "not_applicable": false,
-            "feedback_preview": "[advisory] (passed, not required_to_pass) [title: Your AI Image Generation PC Build: 8 GB VRAM Runs, but Leans on CPU Offload] The article explicitly discusses the necessity of VRAM for image generati"
+            "feedback_preview": "[advisory] (passed, not required_to_pass) [title: Linux 7.5's 67-Line Kernel Deletion: Up to 8% Faster Memory Teardown on AMD Zen ] The article directly discusses the specific Linux kernel patch, the "
           },
           {
             "score": 100,
@@ -909,62 +791,66 @@
             "provider": "web_factcheck",
             "reviewer": "web_factcheck",
             "not_applicable": false,
-            "feedback_preview": "[advisory] (passed, not required_to_pass) Web fact-check: 1/1 claims verified, 0 contradicted.\n  RTX 5090: VERIFIED (web confirms)"
+            "feedback_preview": "[advisory] (passed, not required_to_pass) Web fact-check: 2/2 claims verified, 0 contradicted.\n  RTX 3090: VERIFIED (web confirms)\n  RTX 5090: VERIFIED (web confirms)"
           }
         ],
         "approved": false,
         "terminal": false,
-        "final_score": 81.25,
+        "final_score": 64.58,
         "rescue_attempt": 1,
-        "reviewer_count": 19,
+        "reviewer_count": 20,
         "schema_version": 1,
         "rescue_deferred": true,
         "gating_rail_count": 7,
-        "qa_all_rail_score": 80.09,
+        "qa_all_rail_score": 72.62,
         "approval_threshold": 80,
-        "advisory_rail_count": 12,
+        "advisory_rail_count": 13,
         "qa_rewrite_attempts": 0
       }
     },
     {
-      "id": 1115040,
-      "timestamp": "2026-12-24T14:11:11.627972+00:00",
+      "id": 1125721,
+      "timestamp": "2026-12-25T14:25:34.840051+00:00",
       "event_type": "qa_rescue_scheduled",
       "source": "qa.aggregate",
-      "task_id": "f596f1cd-da3c-4fe9-ad1e-bde287518705",
+      "task_id": "1e441e7f-3c98-4b57-af29-f54b8a13770d",
       "severity": "info",
       "details": {
         "attempt": 1,
         "threshold": 80,
         "vetoed_by": [
+          "programmatic_validator",
           "ollama_critic"
         ],
-        "final_score": 81.25,
+        "final_score": 64.58,
         "max_attempts": 2
       }
     },
     {
-      "id": 1115019,
-      "timestamp": "2026-12-24T14:09:48.436731+00:00",
+      "id": 1125710,
+      "timestamp": "2026-12-25T14:23:58.514594+00:00",
       "event_type": "ragas_score",
       "source": "ragas_eval",
       "task_id": null,
       "severity": "info",
       "details": {
-        "score": 0.633,
-        "topic": "Pc Build For Ai Image Generator",
-        "faithfulness": 1,
-        "metric_count": 3,
-        "answer_relevancy": 0.8989,
-        "context_precision": 0
+        "score": 0.6744,
+        "topic": "AMD Zen 1 to Zen 4 CPUs to get performance boost after 67 lines of Linux code deleted",
+        "faithfulness": null,
+        "metric_count": 2,
+        "skipped_metrics": [
+          "faithfulness"
+        ],
+        "answer_relevancy": 0.8489,
+        "context_precision": 0.5
       }
     },
     {
-      "id": 1115002,
-      "timestamp": "2026-12-24T14:06:56.521463+00:00",
+      "id": 1125690,
+      "timestamp": "2026-12-25T14:21:27.799147+00:00",
       "event_type": "image_ocr_gate_result",
       "source": "image_gen_server",
-      "task_id": "f596f1cd-da3c-4fe9-ad1e-bde287518705",
+      "task_id": "1e441e7f-3c98-4b57-af29-f54b8a13770d",
       "severity": "info",
       "details": {
         "model": "z_image_turbo",
@@ -980,23 +866,44 @@
       }
     },
     {
-      "id": 1114995,
-      "timestamp": "2026-12-24T14:06:10.473600+00:00",
+      "id": 1125680,
+      "timestamp": "2026-12-25T14:20:23.474127+00:00",
       "event_type": "image_style_picked",
       "source": "stages.source_featured_image",
-      "task_id": "f596f1cd-da3c-4fe9-ad1e-bde287518705",
+      "task_id": "1e441e7f-3c98-4b57-af29-f54b8a13770d",
       "severity": "info",
       "details": {
-        "style": "dark terminal aesthetic",
-        "topic": "Pc Build For Ai Image Generator"
+        "style": "risograph print style",
+        "topic": "AMD Zen 1 to Zen 4 CPUs to get performance boost after 67 lines of Linux code deleted"
       }
     },
     {
-      "id": 1114994,
-      "timestamp": "2026-12-24T14:06:09.761962+00:00",
+      "id": 1125679,
+      "timestamp": "2026-12-25T14:20:22.669994+00:00",
       "event_type": "image_ocr_gate_result",
       "source": "image_gen_server",
-      "task_id": "f596f1cd-da3c-4fe9-ad1e-bde287518705",
+      "task_id": "1e441e7f-3c98-4b57-af29-f54b8a13770d",
+      "severity": "info",
+      "details": {
+        "model": "z_image_turbo",
+        "passed": true,
+        "status": "pass",
+        "attempts": 2,
+        "rejected": false,
+        "threshold": 6,
+        "text_chars": 0,
+        "attempt_scores": [
+          13,
+          0
+        ]
+      }
+    },
+    {
+      "id": 1125678,
+      "timestamp": "2026-12-25T14:20:13.460603+00:00",
+      "event_type": "image_ocr_gate_result",
+      "source": "image_gen_server",
+      "task_id": "1e441e7f-3c98-4b57-af29-f54b8a13770d",
       "severity": "info",
       "details": {
         "model": "z_image_turbo",
@@ -1012,11 +919,11 @@
       }
     },
     {
-      "id": 1114993,
-      "timestamp": "2026-12-24T14:06:04.795197+00:00",
+      "id": 1125676,
+      "timestamp": "2026-12-25T14:20:08.417049+00:00",
       "event_type": "image_ocr_gate_result",
       "source": "image_gen_server",
-      "task_id": "f596f1cd-da3c-4fe9-ad1e-bde287518705",
+      "task_id": "1e441e7f-3c98-4b57-af29-f54b8a13770d",
       "severity": "info",
       "details": {
         "model": "z_image_turbo",
@@ -1032,43 +939,23 @@
       }
     },
     {
-      "id": 1114992,
-      "timestamp": "2026-12-24T14:05:59.558285+00:00",
-      "event_type": "image_ocr_gate_result",
-      "source": "image_gen_server",
-      "task_id": "f596f1cd-da3c-4fe9-ad1e-bde287518705",
-      "severity": "info",
-      "details": {
-        "model": "z_image_turbo",
-        "passed": true,
-        "status": "pass",
-        "attempts": 1,
-        "rejected": false,
-        "threshold": 6,
-        "text_chars": 0,
-        "attempt_scores": [
-          0
-        ]
-      }
-    },
-    {
-      "id": 1114946,
-      "timestamp": "2026-12-24T14:00:06.318555+00:00",
+      "id": 1125594,
+      "timestamp": "2026-12-25T14:09:36.805273+00:00",
       "event_type": "task_started",
       "source": "content_router",
-      "task_id": "f596f1cd-da3c-4fe9-ad1e-bde287518705",
+      "task_id": "1e441e7f-3c98-4b57-af29-f54b8a13770d",
       "severity": "info",
       "details": {
-        "topic": "Pc Build For Ai Image Generator",
+        "topic": "AMD Zen 1 to Zen 4 CPUs to get performance boost after 67 lines of Linux code deleted",
         "template_slug": "canonical_blog"
       }
     },
     {
-      "id": 1114890,
-      "timestamp": "2026-12-24T13:54:04.940012+00:00",
+      "id": 1125589,
+      "timestamp": "2026-12-25T14:09:24.592070+00:00",
       "event_type": "template_completed",
       "source": "content_router",
-      "task_id": "ded231d2-5a28-4ef5-943f-2b1870b43587",
+      "task_id": "eb8193af-387f-4ea7-b632-0c227594751b",
       "severity": "info",
       "details": {
         "ok": true,
@@ -1093,8 +980,8 @@
       }
     },
     {
-      "id": 1114885,
-      "timestamp": "2026-12-24T13:53:15.109916+00:00",
+      "id": 1125582,
+      "timestamp": "2026-12-25T14:08:31.045780+00:00",
       "event_type": "video_shot_rendered",
       "source": "shot_list_renderer",
       "task_id": null,
@@ -1103,17 +990,17 @@
         "rung": "primary",
         "error": null,
         "source": "presenter",
-        "post_id": "ded231d2-5a28-4ef5-943f-2b1870b43587",
+        "post_id": "eb8193af-387f-4ea7-b632-0c227594751b",
         "success": true,
         "qa_score": 92,
-        "shot_idx": 5,
-        "duration_s": 2.5,
+        "shot_idx": 7,
+        "duration_s": 3.82,
         "qa_outcome": "accepted"
       }
     },
     {
-      "id": 1114884,
-      "timestamp": "2026-12-24T13:53:15.109057+00:00",
+      "id": 1125581,
+      "timestamp": "2026-12-25T14:08:31.044929+00:00",
       "event_type": "video_shot_rendered",
       "source": "shot_list_renderer",
       "task_id": null,
@@ -1121,18 +1008,18 @@
       "details": {
         "rung": "primary",
         "error": null,
-        "source": "card",
-        "post_id": "ded231d2-5a28-4ef5-943f-2b1870b43587",
+        "source": "image_kenburns",
+        "post_id": "eb8193af-387f-4ea7-b632-0c227594751b",
         "success": true,
-        "qa_score": null,
-        "shot_idx": 4,
-        "duration_s": 4.2,
-        "qa_outcome": "code_drawn"
+        "qa_score": 92,
+        "shot_idx": 6,
+        "duration_s": 3.88,
+        "qa_outcome": "regenerated"
       }
     },
     {
-      "id": 1114883,
-      "timestamp": "2026-12-24T13:53:15.108176+00:00",
+      "id": 1125580,
+      "timestamp": "2026-12-25T14:08:31.043992+00:00",
       "event_type": "video_shot_rendered",
       "source": "shot_list_renderer",
       "task_id": null,
@@ -1140,37 +1027,18 @@
       "details": {
         "rung": "primary",
         "error": null,
-        "source": "card",
-        "post_id": "ded231d2-5a28-4ef5-943f-2b1870b43587",
+        "source": "generative",
+        "post_id": "eb8193af-387f-4ea7-b632-0c227594751b",
         "success": true,
-        "qa_score": null,
-        "shot_idx": 3,
-        "duration_s": 4.98,
-        "qa_outcome": "code_drawn"
+        "qa_score": 75,
+        "shot_idx": 5,
+        "duration_s": 4.02,
+        "qa_outcome": "accepted"
       }
     },
     {
-      "id": 1114882,
-      "timestamp": "2026-12-24T13:53:15.107318+00:00",
-      "event_type": "video_shot_rendered",
-      "source": "shot_list_renderer",
-      "task_id": null,
-      "severity": "info",
-      "details": {
-        "rung": "primary",
-        "error": null,
-        "source": "card",
-        "post_id": "ded231d2-5a28-4ef5-943f-2b1870b43587",
-        "success": true,
-        "qa_score": null,
-        "shot_idx": 2,
-        "duration_s": 6.02,
-        "qa_outcome": "code_drawn"
-      }
-    },
-    {
-      "id": 1114881,
-      "timestamp": "2026-12-24T13:53:15.106399+00:00",
+      "id": 1125579,
+      "timestamp": "2026-12-25T14:08:31.043143+00:00",
       "event_type": "video_shot_rendered",
       "source": "shot_list_renderer",
       "task_id": null,
@@ -1179,17 +1047,74 @@
         "rung": "primary",
         "error": null,
         "source": "presenter",
-        "post_id": "ded231d2-5a28-4ef5-943f-2b1870b43587",
+        "post_id": "eb8193af-387f-4ea7-b632-0c227594751b",
+        "success": true,
+        "qa_score": 92,
+        "shot_idx": 4,
+        "duration_s": 3.12,
+        "qa_outcome": "accepted"
+      }
+    },
+    {
+      "id": 1125578,
+      "timestamp": "2026-12-25T14:08:31.042234+00:00",
+      "event_type": "video_shot_rendered",
+      "source": "shot_list_renderer",
+      "task_id": null,
+      "severity": "info",
+      "details": {
+        "rung": "primary",
+        "error": null,
+        "source": "pexels",
+        "post_id": "eb8193af-387f-4ea7-b632-0c227594751b",
+        "success": true,
+        "qa_score": 92,
+        "shot_idx": 3,
+        "duration_s": 4.1,
+        "qa_outcome": "regenerated"
+      }
+    },
+    {
+      "id": 1125577,
+      "timestamp": "2026-12-25T14:08:31.041370+00:00",
+      "event_type": "video_shot_rendered",
+      "source": "shot_list_renderer",
+      "task_id": null,
+      "severity": "info",
+      "details": {
+        "rung": "primary",
+        "error": null,
+        "source": "image_kenburns",
+        "post_id": "eb8193af-387f-4ea7-b632-0c227594751b",
+        "success": true,
+        "qa_score": 92,
+        "shot_idx": 2,
+        "duration_s": 8.1,
+        "qa_outcome": "accepted"
+      }
+    },
+    {
+      "id": 1125576,
+      "timestamp": "2026-12-25T14:08:31.039678+00:00",
+      "event_type": "video_shot_rendered",
+      "source": "shot_list_renderer",
+      "task_id": null,
+      "severity": "info",
+      "details": {
+        "rung": "primary",
+        "error": null,
+        "source": "generative",
+        "post_id": "eb8193af-387f-4ea7-b632-0c227594751b",
         "success": true,
         "qa_score": 92,
         "shot_idx": 1,
-        "duration_s": 2.5,
+        "duration_s": 6.358,
         "qa_outcome": "accepted"
       }
     },
     {
-      "id": 1114880,
-      "timestamp": "2026-12-24T13:53:15.105002+00:00",
+      "id": 1125574,
+      "timestamp": "2026-12-25T14:08:31.038105+00:00",
       "event_type": "video_shot_rendered",
       "source": "shot_list_renderer",
       "task_id": null,
@@ -1197,27 +1122,108 @@
       "details": {
         "rung": "primary",
         "error": null,
-        "source": "card",
-        "post_id": "ded231d2-5a28-4ef5-943f-2b1870b43587",
+        "source": "presenter",
+        "post_id": "eb8193af-387f-4ea7-b632-0c227594751b",
         "success": true,
-        "qa_score": null,
+        "qa_score": 92,
         "shot_idx": 0,
-        "duration_s": 6.74,
-        "qa_outcome": "code_drawn"
+        "duration_s": 4.662,
+        "qa_outcome": "accepted"
       }
     },
     {
-      "id": 1114729,
-      "timestamp": "2026-12-24T13:32:06.247494+00:00",
-      "event_type": "task_started",
-      "source": "content_router",
-      "task_id": "ded231d2-5a28-4ef5-943f-2b1870b43587",
+      "id": 1125573,
+      "timestamp": "2026-12-25T14:08:25.721435+00:00",
+      "event_type": "image_ocr_gate_result",
+      "source": "image_gen_server",
+      "task_id": null,
       "severity": "info",
       "details": {
-        "topic": "Nvidia servers that were 'destroyed in a fire' reportedly turn up in China in great condition",
+        "model": "z_image_turbo",
+        "passed": true,
+        "status": "pass",
+        "attempts": 1,
+        "rejected": false,
+        "threshold": 6,
+        "text_chars": 0,
+        "attempt_scores": [
+          0
+        ]
+      }
+    },
+    {
+      "id": 1125339,
+      "timestamp": "2026-12-25T13:36:12.280654+00:00",
+      "event_type": "image_ocr_gate_result",
+      "source": "image_gen_server",
+      "task_id": null,
+      "severity": "info",
+      "details": {
+        "model": "z_image_turbo",
+        "passed": true,
+        "status": "pass",
+        "attempts": 1,
+        "rejected": false,
+        "threshold": 6,
+        "text_chars": 3,
+        "attempt_scores": [
+          3
+        ]
+      }
+    },
+    {
+      "id": 1125338,
+      "timestamp": "2026-12-25T13:36:09.387949+00:00",
+      "event_type": "image_ocr_gate_result",
+      "source": "image_gen_server",
+      "task_id": null,
+      "severity": "info",
+      "details": {
+        "model": "z_image_turbo",
+        "passed": true,
+        "status": "pass",
+        "attempts": 2,
+        "rejected": false,
+        "threshold": 6,
+        "text_chars": 0,
+        "attempt_scores": [
+          10,
+          0
+        ]
+      }
+    },
+    {
+      "id": 1125337,
+      "timestamp": "2026-12-25T13:36:00.405571+00:00",
+      "event_type": "image_ocr_gate_result",
+      "source": "image_gen_server",
+      "task_id": null,
+      "severity": "info",
+      "details": {
+        "model": "z_image_turbo",
+        "passed": true,
+        "status": "pass",
+        "attempts": 1,
+        "rejected": false,
+        "threshold": 6,
+        "text_chars": 0,
+        "attempt_scores": [
+          0
+        ]
+      }
+    },
+    {
+      "id": 1125303,
+      "timestamp": "2026-12-25T13:32:04.223694+00:00",
+      "event_type": "task_started",
+      "source": "content_router",
+      "task_id": "eb8193af-387f-4ea7-b632-0c227594751b",
+      "severity": "info",
+      "details": {
+        "topic": "Nvidia AI chips hit glut in the wake of fresh US government restrictions",
         "template_slug": "news_short"
       }
     }
   ],
-  "server_time": "2026-12-24T15:19:56.780801+00:00"
+  "server_time": "2026-12-25T15:24:33.965442+00:00"
 }
