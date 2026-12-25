@@ -156,7 +156,7 @@ who clicks the link hits a dead end.
 
 Each cycle the probe walks four sources of operator-facing URLs:
 
-1. **Grafana dashboard links** — every `*.json` in `infrastructure/grafana/dashboards/`, including dashboard-level `links`, panel-level `links`, and `fieldConfig.defaults.links` (data-link drill-downs). Templated URLs containing `${var}` or `$__time` are skipped.
+1. **Grafana dashboard links** — every `*.json` in `infrastructure/grafana/dashboards/`, including dashboard-level `links`, panel-level `links`, and `fieldConfig.defaults.links` (data-link drill-downs). Templated URLs containing `${var}` or `$__time` are skipped. The boards come from the checkout, or in the container from the deploy clone at `/host-deploy`; the `dashboard_links` count on each `probe_completed` audit row says how many were checked. Links within Grafana (`/d/<uid>`) are checked by a unit test instead, because Grafana answers them with its sign-in page whether or not the board exists.
 2. **`system_devices.tailscale_ip`** — DB rows are compared against the live `tailscale status --json` output. Drift is reported with the exact `UPDATE` statement to fix it. If the `tailscale` CLI isn't installed, this step is skipped silently.
 3. **`app_settings` keys ending in `_url`** — `site_url`, `storefront_url`, `oauth_issuer_url`, etc.
 4. **Internal compose URL keys** — a curated list including `prefect_api_url`, `grafana_url`, `loki_url`, `tempo_url`, `prometheus_url`, `ollama_base_url`, `internal_api_base_url`, `openclaw_gateway_url`, `image_gen_server_url`.

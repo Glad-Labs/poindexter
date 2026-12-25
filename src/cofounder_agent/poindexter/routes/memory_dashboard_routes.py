@@ -13,9 +13,10 @@ Three endpoints, same pattern as /pipeline:
 
 Staleness thresholds per writer are resolved from app_settings keys of the
 shape `memory_stale_threshold_seconds_<writer>` (with a global fallback
-`memory_stale_threshold_seconds`, default 21600 = 6 hours). Anything past
-the threshold shows up with a red border and feeds a future
-`memory_sync_stale` audit event (slice 5 of Gitea #192).
+`memory_stale_threshold_seconds`, default 21600 = 6 hours). A writer past its
+threshold shows up in red. The rule is `services/memory_freshness.py`, the one
+`CheckMemoryStalenessJob` alerts on; `age_seconds` is the time since the
+writer's last sign of life, which can be more recent than its newest row.
 
 This is the public-facing dashboard that will ship in the public
 `Glad-Labs/poindexter` repo per the public-naming rule — no gladlabs-brand
@@ -33,6 +34,12 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import HTMLResponse, JSONResponse
 
 from middleware.api_token_auth import verify_api_token
+from poindexter.services.memory_freshness import (
+    WriterRun,
+    last_sign_of_life,
+    load_writer_runs,
+    stale_after_seconds,
+)
 from poindexter.services.rag_excerpt import excerpt_around_query
 
 logger = logging.getLogger(__name__)
@@ -80,12 +87,17 @@ def _seconds_since(ts: datetime | None) -> int | None:
     return int((datetime.now(timezone.utc) - ts).total_seconds())
 
 
-async def _resolve_staleness_threshold(writer: str) -> int:
-    """Look up the staleness threshold for a writer from app_settings.
+_THRESHOLD_KEY = "memory_stale_threshold_seconds"
 
-    Falls back to `memory_stale_threshold_seconds` and then to 6h default.
-    Returns an integer number of seconds.
+
+async def _load_staleness_rules() -> tuple[int, dict[str, int], dict[str, WriterRun]]:
+    """``(default seconds, {writer: its own limit}, {writer: last pass that read it})``.
+
+    The database being out of reach leaves the 6h default and row age alone.
     """
+    default = 6 * 3600
+    explicit: dict[str, int] = {}
+    runs: dict[str, WriterRun] = {}
     # Lazy import to avoid coupling this module to the rest of the worker
     # startup path.
     try:
@@ -98,28 +110,26 @@ async def _resolve_staleness_threshold(writer: str) -> int:
             or ""
         )
         if not dsn:
-            return 6 * 3600
+            return default, explicit, runs
         conn = await asyncpg.connect(dsn)
         try:
-            row = await conn.fetchrow(
-                "SELECT value FROM app_settings WHERE key = $1",
-                f"memory_stale_threshold_seconds_{writer}",
+            rows = await conn.fetch(
+                "SELECT key, value FROM app_settings WHERE starts_with(key, $1)",
+                _THRESHOLD_KEY,
             )
-            if row is None:
-                row = await conn.fetchrow(
-                    "SELECT value FROM app_settings WHERE key = $1",
-                    "memory_stale_threshold_seconds",
-                )
-            if row and row["value"]:
-                try:
-                    return int(row["value"])
-                except (ValueError, TypeError):
-                    pass
+            for row in rows:
+                if not str(row["value"] or "").isdigit():
+                    continue
+                if row["key"] == _THRESHOLD_KEY:
+                    default = int(row["value"])
+                else:
+                    explicit[row["key"].removeprefix(f"{_THRESHOLD_KEY}_")] = int(row["value"])
+            runs = await load_writer_runs(conn)
         finally:
             await conn.close()
     except Exception as exc:
-        logger.debug("Staleness threshold lookup failed (%s) — using 6h default", exc)
-    return 6 * 3600
+        logger.warning("Staleness rules lookup failed (%s); using row age and 6h", exc)
+    return default, explicit, runs
 
 
 @router.get("/api/memory/stats")
@@ -169,10 +179,13 @@ async def memory_stats(
     ]
     by_source_table.sort(key=lambda r: r["count"], reverse=True)
 
+    default, explicit, runs = await _load_staleness_rules()
     by_writer_rows: list[dict[str, Any]] = []
     for key, data in stats["by_writer"].items():
-        threshold = await _resolve_staleness_threshold(key)
-        age = _seconds_since(data["newest"])
+        run = runs.get(key)
+        threshold = stale_after_seconds(explicit.get(key), default, run)
+        newest = data["newest"]
+        age = _seconds_since(last_sign_of_life(newest, run) if newest else None)
         by_writer_rows.append(
             {
                 "key": key,

@@ -8,12 +8,17 @@ All external I/O (httpx, asyncpg, subprocess) is mocked.
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+import yaml
 
+from poindexter.brain import docker_utils, health_probes
 from poindexter.brain import operator_url_probe as oup
+
+_REPO_ROOT = next(p for p in Path(__file__).resolve().parents if (p / "infrastructure/grafana").is_dir())
 
 
 def _make_pool(rows=None):
@@ -63,7 +68,14 @@ def _reset_module_state():
 
 @pytest.mark.unit
 class TestExtractDashboardLinks:
-    def test_pulls_dashboard_level_links(self, tmp_path: Path):
+    @pytest.mark.parametrize(
+        ("in_docker", "grafana"),
+        [(False, "http://localhost:3000"), (True, "http://host.docker.internal:3000")],
+    )
+    def test_pulls_dashboard_level_links(
+        self, tmp_path: Path, monkeypatch, in_docker: bool, grafana: str
+    ):
+        monkeypatch.setattr(docker_utils, "IN_DOCKER", in_docker)
         dash = {
             "title": "Mission Control",
             "links": [
@@ -76,7 +88,7 @@ class TestExtractDashboardLinks:
         out = oup.extract_dashboard_links(tmp_path)
         urls = {item["url"] for item in out}
         assert "http://100.64.0.42:4200" in urls
-        assert "http://localhost:3000" in urls
+        assert grafana in urls
         # Surface includes dashboard title + link title.
         assert any("Mission Control :: Prefect UI" == i["surface"] for i in out)
 
@@ -166,10 +178,86 @@ class TestExtractDashboardLinks:
         out = oup.extract_dashboard_links(tmp_path / "does-not-exist")
         assert out == []
 
+    def test_host_placeholder_becomes_an_address_this_process_can_reach(self, tmp_path: Path):
+        (tmp_path / "d.json").write_text(json.dumps({"title": "D", "links": [
+            {"title": "Prefect", "url": "http://__POINDEXTER_SERVICE_HOST__:4200"},
+        ]}))
+        with patch.object(docker_utils, "IN_DOCKER", True):
+            assert [i["url"] for i in oup.extract_dashboard_links(tmp_path)] == [
+                "http://host.docker.internal:4200"
+            ]
+        with patch.object(docker_utils, "IN_DOCKER", False):
+            assert [i["url"] for i in oup.extract_dashboard_links(tmp_path)] == [
+                "http://localhost:4200"
+            ]
+
+    def test_links_within_grafana_are_not_probed(self, tmp_path: Path):
+        (tmp_path / "d.json").write_text(json.dumps({"title": "D", "links": [
+            {"title": "Board", "url": "/d/mission-control"},
+            {"title": "Loki", "url": "/explore?orgId=1"},
+        ]}))
+        assert oup.extract_dashboard_links(tmp_path) == []
+
+    def test_placeholder_is_the_one_the_sibling_probe_looks_for(self):
+        assert oup._DASHBOARD_HOST_PLACEHOLDER == health_probes.DASHBOARD_HOST_PLACEHOLDER
+
     def test_malformed_json_does_not_raise(self, tmp_path: Path):
         (tmp_path / "broken.json").write_text("{not valid json")
         out = oup.extract_dashboard_links(tmp_path)
         assert out == []  # silently skipped
+
+
+
+@pytest.mark.unit
+class TestFindDashboardsDir:
+    """In the brain container only the deploy clone has the boards. Until
+    2026-12-24 it was not tried, so production checked 0 dashboard links."""
+
+    def test_uses_the_deploy_clone_when_the_image_has_no_boards(self, tmp_path: Path):
+        image_file = tmp_path / "app/poindexter/brain/operator_url_probe.py"
+        boards = tmp_path / "host-deploy/infrastructure/grafana/dashboards"
+        boards.mkdir(parents=True)
+        with patch.object(oup, "__file__", str(image_file)), \
+             patch.object(oup, "_DEPLOY_MOUNT", tmp_path / "host-deploy"):
+            assert oup._find_dashboards_dir() == boards
+
+    def test_none_when_neither_has_them(self, tmp_path: Path):
+        with patch.object(oup, "__file__", str(tmp_path / "app/x.py")), \
+             patch.object(oup, "_DEPLOY_MOUNT", tmp_path / "host-deploy"):
+            assert oup._find_dashboards_dir() is None
+
+    @pytest.mark.parametrize("compose", ["docker-compose.local.yml", "docker-compose.consumer.yml"])
+    def test_both_stacks_mount_the_clone_where_the_probe_looks(self, compose: str):
+        path = _REPO_ROOT / compose
+        if not path.exists():
+            pytest.skip(f"{compose} is not in this tree")
+        volumes = yaml.safe_load(path.read_text())["services"]["brain-daemon"]["volumes"]
+        assert any(str(v).split(":")[-2] == str(oup._DEPLOY_MOUNT) for v in volumes)
+
+
+def _strings(node):
+    if isinstance(node, dict):
+        for v in node.values():
+            yield from _strings(v)
+    elif isinstance(node, list):
+        for v in node:
+            yield from _strings(v)
+    elif isinstance(node, str):
+        yield node
+
+
+@pytest.mark.unit
+def test_every_link_between_boards_names_a_board_that_exists():
+    """The probe skips ``/d/<uid>`` links, so a renamed board is caught here."""
+    files = sorted((_REPO_ROOT / "infrastructure/grafana/dashboards").glob("*.json"))
+    boards = {f.name: json.loads(f.read_text()) for f in files}
+    uids = {b["uid"] for b in boards.values()}
+    links = [
+        (name, uid) for name, b in boards.items() for text in _strings(b)
+        for uid in re.findall(r"(?:^|[\"'(])/d/([A-Za-z0-9_-]+)", text)
+    ]
+    assert links, "found no links between boards: the pattern or the folder is wrong"
+    assert [link for link in links if link[1] not in uids] == []
 
 
 # ---------------------------------------------------------------------------

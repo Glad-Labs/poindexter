@@ -106,6 +106,38 @@ class TestCheckMemoryStalenessJobRun:
         # Cooldown state was persisted.
         pool.execute.assert_awaited_once()
 
+    async def test_writer_whose_source_did_not_change_is_not_stale(self):
+        """No GitHub issue touched for a day: no new row, but the tap read them."""
+        pool = _make_pool()
+        pool.fetch = AsyncMock(return_value=[{
+            "writer": "github", "interval_s": 21600,
+            "last_seen": datetime.now(timezone.utc) - timedelta(hours=7),
+        }])
+        stats = _stats_by_writer({"github": timedelta(hours=30), "openclaw": timedelta(hours=30)})
+        notify_mock = AsyncMock()
+        with patch("poindexter.memory.MemoryClient", _fake_memory_client(stats)), \
+             patch("poindexter.services.integrations.operator_notify.notify_operator", new=notify_mock), \
+             patch("poindexter.services.audit_log.audit_log_bg", new=MagicMock()):
+            result = await CheckMemoryStalenessJob().run(pool, {})
+
+        assert [w["writer"] for w in result.metrics["stale"]] == ["openclaw"]
+
+    async def test_writer_whose_tap_stopped_still_alerts(self):
+        pool = _make_pool()
+        pool.fetch = AsyncMock(return_value=[{
+            "writer": "github", "interval_s": 21600,
+            "last_seen": datetime.now(timezone.utc) - timedelta(hours=13),
+        }])
+        stats = _stats_by_writer({"github": timedelta(hours=30)})
+        notify_mock = AsyncMock()
+        with patch("poindexter.memory.MemoryClient", _fake_memory_client(stats)), \
+             patch("poindexter.services.integrations.operator_notify.notify_operator", new=notify_mock), \
+             patch("poindexter.services.audit_log.audit_log_bg", new=MagicMock()):
+            result = await CheckMemoryStalenessJob().run(pool, {})
+
+        assert result.metrics["stale"][0]["age_seconds"] == pytest.approx(13 * 3600, abs=5)
+        notify_mock.assert_awaited_once()
+
     async def test_cooldown_suppresses_repeat_alert(self):
         now = datetime.now(timezone.utc)
         # We alerted 1 hour ago; default cooldown is 6h → should NOT re-alert.

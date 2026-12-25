@@ -138,6 +138,12 @@ class TapStats:
     # auto-embed.py file handler — carrying the reason here lets the runner
     # entry point surface it into auto-embed.log (feedback_no_silent_defaults).
     failures: list[str] = field(default_factory=list)
+    # The ``embeddings.writer`` of every document this run handled without a
+    # store failure, new or unchanged, and how often the tap is meant to run.
+    # An unchanged source writes no row, so these are the only sign its writer
+    # is alive (``CheckMemoryStalenessJob`` reads them from the heartbeat).
+    writers: set[str] = field(default_factory=set)
+    interval_s: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -150,6 +156,8 @@ class TapStats:
             "duration_s": round(self.duration_s, 3),
             "error": self.error,
             "failures": list(self.failures),
+            "writers": sorted(self.writers),
+            "interval_s": self.interval_s,
         }
 
 
@@ -319,6 +327,15 @@ class RunSummary:
     total_skipped: int = 0
     total_failed: int = 0
     duration_s: float = 0.0
+
+    def writers_seen(self) -> dict[str, int]:
+        """``{embeddings.writer: seconds between runs}`` for every writer whose
+        documents this pass read. See ``services/memory_freshness.py``."""
+        seen: dict[str, int] = {}
+        for tap in self.taps:
+            for writer in tap.writers:
+                seen[writer] = min(seen.get(writer, tap.interval_s), tap.interval_s)
+        return seen
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -544,7 +561,7 @@ async def run_tap(
 
     # Interval gate. Checked AFTER the enabled check so a disabled tap never
     # writes run state, and BEFORE extract() so a not-due tap costs nothing.
-    interval = resolve_interval_seconds(tap, cfg)
+    interval = stats.interval_s = resolve_interval_seconds(tap, cfg)
     if enforce_intervals and not await is_tap_due(
         pool, stats.name, interval, grace_seconds=interval_grace_seconds
     ):
@@ -585,8 +602,10 @@ async def run_tap(
                 continue
             if outcome == "embedded":
                 stats.embedded += 1
+                stats.writers.add(doc.writer)
             elif outcome == "skipped":
                 stats.skipped += 1
+                stats.writers.add(doc.writer)
             else:
                 stats.failed += 1
 

@@ -5,12 +5,15 @@ Tests the helper functions and route structure.
 DB-dependent endpoints are tested with mocked MemoryClient.
 """
 
+import json
 from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, patch
 
 import pytest
 
+from poindexter.routes import memory_dashboard_routes as routes
 from poindexter.routes.memory_dashboard_routes import _iso, _seconds_since
+from poindexter.services.memory_freshness import WriterRun
 
 
 class TestIsoHelper:
@@ -48,13 +51,41 @@ class TestSecondsSince:
         assert result >= 0
 
 
-class TestResolveStalenessThreshold:
+class TestStalenessRules:
     @pytest.mark.asyncio
     async def test_returns_default_when_no_dsn(self):
         with patch.dict("os.environ", {}, clear=True):
-            from poindexter.routes.memory_dashboard_routes import _resolve_staleness_threshold
-            result = await _resolve_staleness_threshold("claude-code")
-            assert result == 6 * 3600  # 6 hours default
+            assert await routes._load_staleness_rules() == (6 * 3600, {}, {})
+
+    @pytest.mark.asyncio
+    async def test_reads_the_default_and_each_writers_own_limit(self):
+        conn = AsyncMock()
+        conn.fetch.side_effect = [
+            [{"key": "memory_stale_threshold_seconds", "value": "7200"},
+             {"key": "memory_stale_threshold_seconds_brain-daemon", "value": "900"},
+             {"key": "memory_stale_threshold_seconds_github", "value": ""}],
+            [],
+        ]
+        with patch.dict("os.environ", {"DATABASE_URL": "postgresql://x"}, clear=True), \
+             patch("asyncpg.connect", AsyncMock(return_value=conn)):
+            assert await routes._load_staleness_rules() == (7200, {"brain-daemon": 900}, {})
+        conn.close.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_unchanged_source_is_not_shown_as_stale(self):
+        """The page and the alert follow the same rule."""
+        now = datetime.now(timezone.utc)
+        rows = {w: {"count": 1, "oldest": now, "newest": now - timedelta(days=2)}
+                for w in ("github", "openclaw")}
+        mem = AsyncMock()
+        mem.stats.return_value = {"by_source_table": {}, "by_writer": rows}
+        rules = (21600, {}, {"github": WriterRun(now - timedelta(hours=7), 21600)})
+        with patch.object(routes, "_get_memory_client", AsyncMock(return_value=mem)), \
+             patch.object(routes, "_load_staleness_rules", AsyncMock(return_value=rules)):
+            body = json.loads((await routes.memory_stats(_principal="t")).body)
+        assert {w["key"]: w["stale"] for w in body["by_writer"]} == {
+            "github": False, "openclaw": True,
+        }
 
 
 class TestRouteRegistration:

@@ -2,9 +2,11 @@
 
 Replaces ``IdleWorker._check_memory_staleness``. Runs every 30 minutes
 by default. For each writer in ``MemoryClient.stats()['by_writer']``
-compares age (now - newest) against a per-writer threshold
+compares the time since its last sign of life (its newest row, or the last
+auto-embed pass that read its documents) against a per-writer threshold
 (``app_settings.memory_stale_threshold_seconds_<writer>``, global
-fallback ``memory_stale_threshold_seconds``, default 6h).
+fallback ``memory_stale_threshold_seconds``, default 6h). The rule is
+``services/memory_freshness.py``, shared with the ``/memory`` page.
 
 When a writer is past threshold AND hasn't been alerted in the last
 ``memory_stale_alert_cooldown_seconds`` (default 6h), we:
@@ -34,6 +36,11 @@ from datetime import datetime, timezone
 from typing import Any
 
 from poindexter.plugins.job import JobResult
+from poindexter.services.memory_freshness import (
+    last_sign_of_life,
+    load_writer_runs,
+    stale_after_seconds,
+)
 from poindexter.services.settings_read_sink import record_read
 from poindexter.utils.exception_format import describe_exception
 
@@ -112,6 +119,7 @@ class CheckMemoryStalenessJob:
             # default window rather than the operator's malformed value.
             pass
 
+        runs = await load_writer_runs(pool)
         stale_writers: list[dict] = []
         alerts_fired: list[str] = []
         new_last_alerts = dict(last_alerts)
@@ -122,16 +130,18 @@ class CheckMemoryStalenessJob:
                 continue
             if hasattr(newest, "tzinfo") and newest.tzinfo is None:
                 newest = newest.replace(tzinfo=timezone.utc)
-            age_seconds = int((now - newest).total_seconds())
+            run = runs.get(writer)
+            age_seconds = int((now - last_sign_of_life(newest, run)).total_seconds())
 
             # Per-writer threshold overrides the global one.
-            per_key = f"memory_stale_threshold_seconds_{writer}"
+            raw = await _get_setting(pool, f"memory_stale_threshold_seconds_{writer}", "")
             try:
-                threshold = int(
-                    await _get_setting(pool, per_key, str(default_threshold)),
-                )
-            except (ValueError, TypeError):
-                threshold = default_threshold
+                explicit = int(raw) if raw else None
+            except ValueError:
+                # silent-ok: a non-numeric override falls back to the default
+                # window, so the writer is still checked.
+                explicit = None
+            threshold = stale_after_seconds(explicit, default_threshold, run)
 
             if age_seconds <= threshold:
                 continue
@@ -189,7 +199,7 @@ class CheckMemoryStalenessJob:
                 from poindexter.services.integrations.operator_notify import notify_operator
                 age_hours = age_seconds / 3600
                 msg = (
-                    f"[MEMORY STALE] writer `{writer}` hasn't been embedded in "
+                    f"[MEMORY STALE] nothing has read or embedded writer `{writer}` in "
                     f"{age_hours:.1f}h (threshold {threshold // 3600}h). "
                     f"{data.get('count', 0)} rows in pgvector, newest={newest.isoformat()}. "
                     f"Check /memory dashboard."

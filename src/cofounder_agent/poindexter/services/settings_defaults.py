@@ -371,6 +371,10 @@ DEFAULTS: dict[str, str] = {
     'auto_embed_watch_enabled': 'true',
     'auto_embed_watch_max_retries': '2',
     'auto_embed_watch_retry_delay_seconds': '120',
+    # Writes only when a retention run has old embeddings to collapse, so a
+    # quiet spell is normal (services/memory_freshness.py). A dead policy is
+    # the retention backlog probe's to report.
+    'memory_stale_threshold_seconds_collapse_handler': '31536000',
 
     # brain branch_drift_probe — minimum commits-behind before prod-is-behind
     # PAGES. A continuously-deploying prod sits perpetually 1-2 commits behind
