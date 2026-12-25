@@ -2,6 +2,42 @@
 
 ## Unreleased
 
+## [0.168.0](https://github.com/Glad-Labs/glad-labs-stack/compare/v0.167.2...v0.168.0) (2026-12-25)
+
+
+### Features
+
+* **monitoring:** the YouTube board shows what people searched for ([#4868](https://github.com/Glad-Labs/glad-labs-stack/issues/4868)) ([6010c37](https://github.com/Glad-Labs/glad-labs-stack/commit/6010c375cc083bb0df6d97b8b963a23a91b47625))
+
+
+### Bug Fixes
+
+* a posted promo can't be rejected, a decided batch can't be decided twice ([#4862](https://github.com/Glad-Labs/glad-labs-stack/issues/4862)) ([04de680](https://github.com/Glad-Labs/glad-labs-stack/commit/04de680e0f56b17e11a34f4047807cc698b20efe))
+* **alerts:** the low-disk alert says how much is free, and fits any disk ([#4848](https://github.com/Glad-Labs/glad-labs-stack/issues/4848)) ([50d9f0f](https://github.com/Glad-Labs/glad-labs-stack/commit/50d9f0fe564399202422cdd2085c5ada46d25400))
+* **content:** a URL in a code example is not a source, and a leftover lookup marker is a reject ([#4849](https://github.com/Glad-Labs/glad-labs-stack/issues/4849)) ([4a663cc](https://github.com/Glad-Labs/glad-labs-stack/commit/4a663cc4491c4f9cacc244ac6307923a448726ad))
+* **deploy:** a deploy no longer starts the GPU services during a game ([#4864](https://github.com/Glad-Labs/glad-labs-stack/issues/4864)) ([73f513e](https://github.com/Glad-Labs/glad-labs-stack/commit/73f513e4d6a471fbf7c381df66de42090e91f0a0))
+* **deploy:** the code waits for the worker image it needs ([#4847](https://github.com/Glad-Labs/glad-labs-stack/issues/4847)) ([cbec513](https://github.com/Glad-Labs/glad-labs-stack/commit/cbec5136fd3862072869a753e59f1b894541d375))
+* **feeds:** a text-only feed change no longer warns of a missed rebuild ([#4873](https://github.com/Glad-Labs/glad-labs-stack/issues/4873)) ([1fd01f5](https://github.com/Glad-Labs/glad-labs-stack/commit/1fd01f52ade6d7873bcad7edfad6ecc079f231ae))
+* **feeds:** podcast and video episodes no longer show markup or '---' as their description ([#4851](https://github.com/Glad-Labs/glad-labs-stack/issues/4851)) ([00e6472](https://github.com/Glad-Labs/glad-labs-stack/commit/00e6472fc45fdb53fe3478afef6d2dff1e792f34))
+* host commands reach the model server; gate totals count rewritten rejects ([#4857](https://github.com/Glad-Labs/glad-labs-stack/issues/4857)) ([25abe07](https://github.com/Glad-Labs/glad-labs-stack/commit/25abe0759e08d714a06f8063cdfef6d6bd428dcc))
+* **mcp:** check_health checks the site, not whatever is on port 3000 ([#4861](https://github.com/Glad-Labs/glad-labs-stack/issues/4861)) ([98b6017](https://github.com/Glad-Labs/glad-labs-stack/commit/98b60173f6b4f3aef579ec251c71b98457f1beea))
+* **mcp:** memory search works again, and the connector's crashes get reported ([#4859](https://github.com/Glad-Labs/glad-labs-stack/issues/4859)) ([87d5885](https://github.com/Glad-Labs/glad-labs-stack/commit/87d5885048ba68437b53d94ee84c8b864c9c9fe3))
+* **monitoring:** article panels count every rejection and name the real writer ([#4867](https://github.com/Glad-Labs/glad-labs-stack/issues/4867)) ([f3ed1c6](https://github.com/Glad-Labs/glad-labs-stack/commit/f3ed1c6bd8898911adf9042d98299ee8f9a41116))
+* **monitoring:** cloud spend excludes electricity; stray secrets get encrypted ([#4865](https://github.com/Glad-Labs/glad-labs-stack/issues/4865)) ([9d8b585](https://github.com/Glad-Labs/glad-labs-stack/commit/9d8b58518f7a35f2e9f2fc39a4be888fa796f772))
+* **monitoring:** dashboard panels that read the wrong process show real numbers ([#4863](https://github.com/Glad-Labs/glad-labs-stack/issues/4863)) ([c21bc58](https://github.com/Glad-Labs/glad-labs-stack/commit/c21bc5851c8f9543af5db09d633f57cbcf924153))
+* **monitoring:** the link check reads the dashboards, and a quiet source is not a dead one ([#4854](https://github.com/Glad-Labs/glad-labs-stack/issues/4854)) ([c104ddb](https://github.com/Glad-Labs/glad-labs-stack/commit/c104ddbfd2ecc1f7000d89755f7bf89c44348558))
+* **monitoring:** uptime, restarts, memory and electricity show real numbers ([#4866](https://github.com/Glad-Labs/glad-labs-stack/issues/4866)) ([584e75f](https://github.com/Glad-Labs/glad-labs-stack/commit/584e75f5d1158d9dec24e68801991d8acf9c4da2))
+* **qa:** the critic reviews the article, not its own instructions ([#4850](https://github.com/Glad-Labs/glad-labs-stack/issues/4850)) ([37ba3cf](https://github.com/Glad-Labs/glad-labs-stack/commit/37ba3cfffce0438ff82fd110a60ac9ddbfa49b08))
+* **retention:** hourly rollups keep every reading they delete ([#4869](https://github.com/Glad-Labs/glad-labs-stack/issues/4869)) ([30d1367](https://github.com/Glad-Labs/glad-labs-stack/commit/30d13674c46b09ccc98865d230b93f141dea5a31))
+* **seo:** a post's Google numbers are counted once ([#4870](https://github.com/Glad-Labs/glad-labs-stack/issues/4870)) ([9da870e](https://github.com/Glad-Labs/glad-labs-stack/commit/9da870ef0dcf684ef99a618844d9eba57862a631))
+* **taps:** a tap runs on its own schedule, not on every hourly walk ([#4856](https://github.com/Glad-Labs/glad-labs-stack/issues/4856)) ([311973c](https://github.com/Glad-Labs/glad-labs-stack/commit/311973cd37319696a57b3cbc04b16502dc0d28c0))
+* **video:** news Shorts get their own thumbnail words; the caption check spells numbers on both sides ([#4852](https://github.com/Glad-Labs/glad-labs-stack/issues/4852)) ([b574fe8](https://github.com/Glad-Labs/glad-labs-stack/commit/b574fe8dc28b39851d2fec367c010ab6b58c500f))
+
+
+### Code Refactoring
+
+* **cli:** remove `poindexter stores`, which controlled nothing ([#4858](https://github.com/Glad-Labs/glad-labs-stack/issues/4858)) ([529ba15](https://github.com/Glad-Labs/glad-labs-stack/commit/529ba15a0bc99f961f6248ca71e0c68980d53b0c))
+
 ## [0.167.2](https://github.com/Glad-Labs/glad-labs-stack/compare/v0.167.1...v0.167.2) (2026-12-24)
 
 
