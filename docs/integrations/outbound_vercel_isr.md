@@ -2,12 +2,14 @@
 
 Triggers Next.js ISR cache revalidation on a Vercel-hosted frontend. Equivalent to calling `trigger_nextjs_revalidation()` from `services.revalidation_service`, but driven by a declarative row.
 
+**Publishing does not use this handler.** It calls `services/revalidation_service.py` directly, configured by the `public_site_url` and `revalidate_secret` settings, so a standard install needs no row here. No row is seeded. Add one to revalidate a second site, or from your own code.
+
 ## Payload
 
 ```python
 {}                                                    # use row defaults
 {"paths": ["/posts/foo"]}                              # selective revalidation
-{"tags": ["post:foo"]}                                 # tag-based revalidation
+{"tags": ["post:foo"]}                                 # tag-based (post:<slug>) revalidation
 {"paths": ["/"], "tags": ["posts"]}                    # both
 ```
 
@@ -34,9 +36,8 @@ config:             {
 ```python
 from poindexter.services.integrations.outbound_dispatcher import deliver
 
-# After publishing a post
 await deliver("vercel_isr",
-              {"paths": [f"/posts/{slug}"], "tags": [f"post:{post_id}"]},
+              {"paths": [f"/posts/{slug}"], "tags": [f"post:{slug}"]},
               db_service=db, site_config=site_config)
 ```
 
@@ -48,9 +49,12 @@ await deliver("vercel_isr",
    - Poindexter: `poindexter settings set revalidate_secret '<paste>' --secret`
    - Next.js `.env`: `REVALIDATE_SECRET=<same value>`
 2. Ensure the Next.js app has a route at `/api/revalidate` that reads `x-revalidate-secret` and calls `revalidatePath()` / `revalidateTag()` accordingly.
-3. Enable the row:
+3. Insert the row:
    ```sql
-   UPDATE webhook_endpoints SET enabled = TRUE WHERE name = 'vercel_isr';
+   INSERT INTO webhook_endpoints
+     (name, direction, handler_name, url, signing_algorithm, secret_key_ref, enabled, config)
+   VALUES ('vercel_isr', 'outbound', 'vercel_isr', 'https://your-site.example.com',
+           'none', 'revalidate_secret', TRUE, '{}'::jsonb);
    ```
 4. Test:
    ```python
@@ -70,11 +74,11 @@ UPDATE webhook_endpoints SET url = 'https://newdomain.example' WHERE name = 'ver
 
 ### Disabling
 
-```sql
-UPDATE webhook_endpoints SET enabled = FALSE WHERE name = 'vercel_isr';
+```bash
+poindexter webhooks disable vercel_isr
 ```
 
-The caller (typically the publish pipeline) should catch `OutboundWebhookError` and log without blocking the publish — the post still lives in the DB, just stale on the cached edge until next SSG/ISR window.
+The caller should catch `OutboundWebhookError` and log it. The page stays stale only until its next revalidation window.
 
 ## Response contract
 
@@ -85,5 +89,5 @@ The caller (typically the publish pipeline) should catch `OutboundWebhookError` 
 
 - Framework overview: [Integrations](/docs/integrations/index)
 - Sibling handler: `outbound.apprise_notify`
-- Legacy call site being migrated: `services.revalidation_service.trigger_nextjs_revalidation`
+- What publishing uses: `services/revalidation_service.py`
 - GH-114 (cache_invalidation_backends — the eventual more-general table for SvelteKit/Nuxt/Cloudflare-purge destinations)

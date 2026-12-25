@@ -10,8 +10,8 @@
 > (hundreds of keys — see [`docs/reference/app-settings.md`](../reference/app-settings) for the full, nightly-regenerated catalog), no redeploy needed.
 >
 > **Preferred path:** run `poindexter setup` once on first install.
-> It writes `~/.poindexter/bootstrap.toml` with 5 bootstrap values
-> (database URL + 4 generated passwords). Then `bash scripts/start-stack.sh`
+> It writes `~/.poindexter/bootstrap.toml` with the database URL and every
+> password and key the stack needs, generated for you. Then `bash scripts/start-stack.sh`
 > reads bootstrap.toml and exports them for Docker. No `.env` file needed.
 >
 > See [reference/app-settings.md](../reference/app-settings) for
@@ -41,11 +41,17 @@ to fail fast with a clear error — no silent fallbacks.
 
 | Variable                  | Purpose                                   | Example            |
 | ------------------------- | ----------------------------------------- | ------------------ |
-| `LOCAL_POSTGRES_PASSWORD` | Password for the local Postgres superuser | random 32-char hex |
-| `GRAFANA_PASSWORD`        | Grafana admin password                    | random 32-char hex |
-| `PGADMIN_PASSWORD`        | pgAdmin admin password (full stack only)  | random 32-char hex |
+| `LOCAL_POSTGRES_PASSWORD` | Password for the local Postgres superuser | random 64-char hex |
+| `GRAFANA_PASSWORD`        | Grafana admin password                    | random 64-char hex |
+| `POINDEXTER_SECRET_KEY`   | Encrypts the secrets in `app_settings`    | random 64-char hex |
+| `POSTIZ_DB_PASSWORD`      | Database password for Postiz              | random 64-char hex |
+| `POSTIZ_JWT_SECRET`       | Signs Postiz logins                       | random 64-char hex |
 
-All three are generated automatically by `poindexter setup` on
+**Back up `POINDEXTER_SECRET_KEY`.** Without it, every encrypted setting in a
+restored database is unreadable. The two Postiz values are needed even if you
+never start Postiz, because Docker Compose reads the whole file.
+
+All of them are generated automatically by `poindexter setup` on
 first run and written to `~/.poindexter/bootstrap.toml` (safe
 permissions, outside the repo). No `.env` file is needed.
 
@@ -67,7 +73,6 @@ is no `API_TOKEN` env var.
 | `LOCAL_POSTGRES_DB`   | `poindexter_brain`                  | Local Postgres database name                                                                                                                                                      |
 | `OLLAMA_BASE_URL`     | `http://host.docker.internal:11434` | Where `OllamaClient` reaches Ollama (pipeline generation)                                                                                                                         |
 | `OLLAMA_URL`          | `http://host.docker.internal:11434` | Where `MemoryClient` / `auto-embed.py` reaches Ollama (embeddings). Must be set to the same value as OLLAMA_BASE_URL.                                                             |
-| `PORT`                | `8002`                              | Worker HTTP port                                                                                                                                                                  |
 | `SITE_URL`            | (empty)                             | Fallback only. The brain checks the site named by `app_settings.site_url`; this is read when the database cannot be.                                                              |
 
 ## Optional (no default — feature off unless set)
@@ -144,20 +149,25 @@ unlisted tools surface as `Unknown tool: <name>` to the client.
 
 ## How the worker actually reads these
 
-The worker resolves configuration in this order:
+`site_config.get(key, default)` resolves a setting in this order:
 
-1. **Environment variable** — for bootstrap-only values (DATABASE_URL,
-   passwords). Read once at startup. Worker API auth uses OAuth JWTs
-   (no env var); see `poindexter auth migrate-cli`.
-2. **`app_settings` table** — for runtime-mutable values (model
-   thresholds, prompt overrides, cost guards, feature flags).
-   Consulted on every call via `site_config.get(key, default)`.
-3. **Hardcoded fallback** — the `_DEFAULTS` dict in
-   `services/site_config.py`. Used only when the DB value is absent
-   AND no env var provides a value.
+1. **The `app_settings` row.** It wins whenever it holds a value. The worker
+   reloads the table every minute.
+2. **The environment variable** of the same name in capitals (`site_url` →
+   `SITE_URL`).
+3. **The default** written at the call site.
 
-Never edit `_DEFAULTS` to change runtime behavior — that requires a
-rebuild. Use the settings API or SQL against `app_settings` instead.
+So an environment variable cannot override a setting that already has a value
+in the table. Change the row instead:
+
+```bash
+poindexter settings set <key> <value>
+```
+
+Secrets go through `get_secret()`, which reads and decrypts the row on every
+call and falls back the same way when it is missing or empty. The database
+address is the one exception to all of this: it comes from `bootstrap.toml` or
+`DATABASE_URL`, because it is needed before the table can be read.
 
 ## Where to go next
 

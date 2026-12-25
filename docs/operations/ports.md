@@ -42,8 +42,8 @@ table first.**
 | Pyroscope           | poindexter-pyroscope        | **4040**  | 4040           | [http://localhost:4040](http://localhost:4040)                                                      |
 | Prefect server      | poindexter-prefect-server   | **4200**  | 4200           | [http://localhost:4200](http://localhost:4200)                                                      |
 | LiveKit signalling  | poindexter-livekit          | **7880**  | 7880           | WebSocket signalling                                                                                |
-| LiveKit RTC TCP     | poindexter-livekit          | **7881**  | 7881           | TCP RTC fallback                                                                                    |
-| LiveKit RTC TCP alt | poindexter-livekit          | **7882**  | 7882           |                                                                                                     |
+| LiveKit RTC TCP     | poindexter-livekit          | **7881**  | 7881           | TCP fallback for clients that cannot use UDP                                                        |
+| LiveKit RTC UDP     | poindexter-livekit          | **7882**  | 7882/udp       | UDP media, the preferred path                                                                       |
 | Speaches (STT/TTS)  | poindexter-speaches         | **8001**  | 8000           | Warm STT + TTS sidecar (OpenAI-compatible)                                                          |
 | Chatterbox (TTS-HQ) | poindexter-chatterbox       | **8011**  | 8000           | Live podcast narration — ResembleAI Chatterbox, voice-cloning (opt-in: `--profile tts-hq`)          |
 | Worker (FastAPI)    | poindexter-worker           | **8002**  | 8002           | [http://localhost:8002](http://localhost:8002)                                                      |
@@ -128,6 +128,10 @@ a wedge that no container could ever see past.
   scrapes it at `host.docker.internal:9199`; the NUT server it reads is the
   host's `upsd` on `127.0.0.1:3493`. See
   [ups-monitoring.md](ups-monitoring.md).
+- Some services run on the host, not in Docker, so the lint cannot see them:
+  Ollama on **11434**, a second Ollama for the vision judge on **11435** (dual-GPU
+  installs), the MCP HTTP server on **8004**, the recovery agent on **9841** and
+  node_exporter on **9100**.
 - Tailscale-routed access doesn't use these ports — it's fronted by
   Tailscale Serve (tailnet-only), configured via the `app_settings.tailscale_*`
   keys. (The `/voice/join` surface moved off the public Funnel to Serve on

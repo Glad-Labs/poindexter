@@ -1311,7 +1311,9 @@ async def api_health():
         # instead so the health endpoint stays the source of truth.
         try:
             from poindexter.services.gpu_scheduler import gpu
-            health_data["components"]["gpu"] = gpu.status
+            # This process only. Renders and content runs hold the GPU from other
+            # containers; GET /api/gpu/queue shows every holder.
+            health_data["components"]["gpu"] = {"scope": "worker_process", **gpu.status}
         except Exception as e:
             logger.warning("GPU scheduler status probe failed: %s", e, exc_info=True)
             health_data["components"]["gpu"] = {

@@ -1,6 +1,6 @@
 # Handler: `tap.external_metrics_writer`
 
-Singer-record consumer for analytics-shaped taps. Maps each Singer RECORD into one row per metric in `external_metrics`. Bound to the `record_handler` column of an `external_taps` row that runs `tap.singer_subprocess`.
+Record consumer for analytics-shaped taps. Maps each record into one row per metric in `external_metrics`. Named in the `record_handler` column of an `external_taps` row: the Singer taps (Search Console, GA4) and the YouTube taps all use it.
 
 ## Mapping config
 
@@ -34,7 +34,7 @@ Lives under `row.config.metrics_mapping`. One key per stream the operator wants 
 | ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `source`           | Goes into `external_metrics.source` (e.g. `google_search_console`, `ga4`, `cloudflare`). Defaults to the stream name.                                               |
 | `date_field`       | Record key holding the ISO date the metric is for. Defaults to `"date"`.                                                                                            |
-| `post_field`       | _Optional._ Record key holding either a `slug` (looked up against `posts` to fill `post_id`) or a `post_id` directly.                                               |
+| `post_field`       | _Optional._ Record key holding a `slug` (looked up against `posts` to fill `post_id`), a `post_id`, or a page URL or path (`/posts/<slug>` is extracted).           |
 | `metric_fields`    | List of record keys to persist. **One `external_metrics` row is inserted per metric_field** — keeps the table schema stable across taps with different metric sets. |
 | `dimension_fields` | List of record keys to bundle into the `dimensions` jsonb column.                                                                                                   |
 
@@ -46,7 +46,11 @@ For each Singer RECORD on a mapped stream:
 INSERT INTO external_metrics
   (source, metric_name, metric_value, dimensions, post_id, slug, date, fetched_at)
 VALUES (...)
+ON CONFLICT (source, metric_name, date, slug, dimensions)
+DO UPDATE SET metric_value = EXCLUDED.metric_value, ...
 ```
+
+Taps re-send a window of past days on every run, so a repeated row updates the stored value instead of adding a copy.
 
 If a record has 4 metrics declared, 4 rows are inserted. The `dimensions` jsonb is identical across the 4 rows, so post-hoc queries can `GROUP BY source, dimensions, date`.
 
@@ -69,4 +73,3 @@ Two reasons:
 
 - Framework overview: [Integrations](/docs/integrations/index)
 - Companion: `tap.singer_subprocess` (the dispatcher that calls this handler)
-- GH-27 (`external_metrics` is one of the 8 feedback-loop tables this populates)

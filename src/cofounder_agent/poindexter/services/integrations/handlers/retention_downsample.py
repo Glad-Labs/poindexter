@@ -23,7 +23,17 @@ The handler:
 
 1. Inserts aggregated rows into ``rollup_table`` for buckets older
    than ``keep_raw_days`` that don't already have a rollup row.
-2. Deletes raw rows older than ``keep_raw_days``.
+2. Deletes the raw rows of those same buckets.
+
+Both steps run in one transaction and stop at the start of the bucket that
+holds ``now() - keep_raw_days``, so **only whole buckets are rolled up**. Until
+2026-12-25 the cutoff fell mid-bucket: a run rolled up the first part of an
+hour, the next run found that hour already present, skipped it (``ON CONFLICT
+DO NOTHING``) and then deleted the rest of it unrecorded. The bucket was also
+always an hour, whatever ``rollup_interval`` said.
+
+``rollup_interval`` is a whole number of seconds, minutes, hours, days or
+weeks, or exactly ``1 month`` / ``1 year``.
 
 The rollup table schema must be created separately by an explicit
 migration — this handler doesn't auto-create. That's intentional:
@@ -63,7 +73,7 @@ logger = logging.getLogger(__name__)
 _IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)?$")
 _ALLOWED_FNS = {"avg", "min", "max", "sum", "count"}
 _INTERVAL_RE = re.compile(
-    r"^\d+\s+(second|minute|hour|day|week|month|year)s?$", re.IGNORECASE
+    r"^(\d+)\s+(second|minute|hour|day|week|month|year)s?$", re.IGNORECASE
 )
 
 
@@ -75,13 +85,25 @@ def _validate_identifier(value: str, field_name: str) -> str:
     return value
 
 
-def _validate_interval(value: str) -> str:
-    if not value or not _INTERVAL_RE.match(value):
+def _parse_interval(value: str) -> tuple[int, str]:
+    """``'30 minutes'`` → ``(30, 'minute')``; anything unsupported raises."""
+    match = _INTERVAL_RE.match(value or "")
+    count, unit = (int(match[1]), match[2].lower()) if match else (0, "")
+    if count < 1 or (unit in ("month", "year") and count != 1):
         raise ValueError(
             f"retention.downsample: invalid rollup_interval={value!r} "
-            "— expected e.g. '1 hour', '30 seconds', '7 days'"
+            "— expected e.g. '1 hour', '30 seconds', '7 days', '1 month'"
         )
-    return value
+    return count, unit
+
+
+def _bucket_start(interval: str, expr: str) -> str:
+    """SQL for the start of the ``interval`` bucket that holds ``expr``."""
+    count, unit = _parse_interval(interval)
+    if count == 1:
+        return f"date_trunc('{unit}', {expr})"
+    # 2001-01-01 is a Monday, so week buckets start on one, as date_trunc's do.
+    return f"date_bin('{count} {unit}', {expr}, '2001-01-01')"
 
 
 def _build_aggregations(rule_aggs: list[dict[str, Any]]) -> tuple[str, str]:
@@ -134,7 +156,7 @@ async def downsample(
     table_name = _validate_identifier(row.get("table_name") or "", "table_name")
     age_column = _validate_identifier(row.get("age_column") or "created_at", "age_column")
     rollup_table = _validate_identifier(rule.get("rollup_table") or "", "rollup_table")
-    interval = _validate_interval(rule.get("rollup_interval") or "")
+    interval = str(rule.get("rollup_interval") or "")
     select_exprs, insert_cols = _build_aggregations(rule.get("aggregations") or [])
 
     raw_groups = rule.get("group_by") or []
@@ -142,17 +164,20 @@ async def downsample(
         raw_groups = []
     group_cols = [_validate_identifier(str(c), "group_by") for c in raw_groups]
     group_csv = ", ".join(group_cols)
+    bucket = _bucket_start(interval, age_column)
+    # now() is fixed for the whole transaction, so both statements below agree.
+    cutoff = _bucket_start(interval, "now() - make_interval(days => $1)")
 
     config = row.get("config") or {}
     if not isinstance(config, dict):
         config = {}
     dry_run = bool(config.get("dry_run", False))
 
-    async with pool.acquire() as conn:
+    async with pool.acquire() as conn, conn.transaction():
         # (1) How many raw rows would we affect?
         count_sql = (
             f"SELECT COUNT(*)::bigint FROM {table_name} "  # nosec B608  # table_name validated by _validate_identifier (regex whitelist)
-            f"WHERE {age_column} < now() - make_interval(days => $1)"
+            f"WHERE {age_column} < {cutoff}"
         )
         raw_count = int(await conn.fetchval(count_sql, keep_raw_days) or 0)
 
@@ -184,14 +209,14 @@ async def downsample(
         if group_csv:
             full_insert = f"bucket_start, {group_csv}, {insert_cols}"
             full_select = (
-                f"date_trunc('hour', {age_column}) AS bucket_start, "
+                f"{bucket} AS bucket_start, "
                 f"{group_csv}, {select_exprs}"
             )
             group_by_clause = f"1, {group_csv}"
             conflict_target = f"(bucket_start, {group_csv})"
         else:
             full_insert = f"bucket_start, {insert_cols}"
-            full_select = f"date_trunc('hour', {age_column}) AS bucket_start, {select_exprs}"
+            full_select = f"{bucket} AS bucket_start, {select_exprs}"
             group_by_clause = "1"
             conflict_target = "(bucket_start)"
 
@@ -201,10 +226,10 @@ async def downsample(
             SELECT
                 {full_select}
               FROM {table_name}
-             WHERE {age_column} < now() - make_interval(days => $1)
+             WHERE {age_column} < {cutoff}
              GROUP BY {group_by_clause}
              ON CONFLICT {conflict_target} DO NOTHING
-        """  # nosec B608  # rollup_table/age_column/table_name/insert_cols/group_csv validated by _validate_identifier; select_exprs built by _build_aggregations against _ALLOWED_FNS whitelist
+        """  # nosec B608  # rollup_table/age_column/table_name/insert_cols/group_csv validated by _validate_identifier; bucket/cutoff built by _bucket_start from a validated interval; select_exprs built by _build_aggregations against _ALLOWED_FNS whitelist
         insert_result = await conn.execute(insert_sql, keep_raw_days)
         try:
             rolled_up = int(insert_result.rsplit(" ", 1)[-1])
@@ -214,7 +239,7 @@ async def downsample(
         # (3) Delete the raw rows we just aggregated.
         delete_sql = (
             f"DELETE FROM {table_name} "  # nosec B608  # table_name validated by _validate_identifier (regex whitelist)
-            f"WHERE {age_column} < now() - make_interval(days => $1)"
+            f"WHERE {age_column} < {cutoff}"
         )
         del_result = await conn.execute(delete_sql, keep_raw_days)
         try:
@@ -237,9 +262,9 @@ async def downsample(
 def downsample_backlog(row: Mapping[str, Any]) -> BacklogQuery | None:
     """Raw rows past ``keep_raw_days`` that the last pass left behind (poindexter#1067).
 
-    The invariant is the rule's own: nothing raw older than ``keep_raw_days``
-    survives a pass, because the handler rolls those rows up and then deletes
-    them. Anchored at the policy's ``last_run_at`` like ``ttl_prune`` — only
+    The invariant is the rule's own: no raw bucket wholly older than
+    ``keep_raw_days`` survives a pass, because the handler rolls those rows up
+    and then deletes them. The bucket the cutoff falls in is kept on purpose. Anchored at the policy's ``last_run_at`` like ``ttl_prune`` — only
     rows that were ALREADY past the window when the pass ran count, so a
     high-inflow table (``gpu_metrics``, ``sensor_samples``) reads ~0 after a
     healthy pass instead of the minutes of inflow since. A rollup that keeps
@@ -256,19 +281,22 @@ def downsample_backlog(row: Mapping[str, Any]) -> BacklogQuery | None:
     keep_raw_days = int(rule["keep_raw_days"])
     table_name = _validate_identifier(row.get("table_name") or "", "table_name")
     age_column = _validate_identifier(row.get("age_column") or "created_at", "age_column")
+    interval = str(rule.get("rollup_interval") or "")
     anchor = run_anchor(row.get("last_run_at"))
     if anchor is not None:
         return BacklogQuery(
             sql=(
                 f"SELECT COUNT(*)::bigint FROM {table_name} "  # nosec B608  # identifiers validated by _validate_identifier
-                f"WHERE {age_column} < $2::timestamptz - make_interval(days => $1)"
+                f"WHERE {age_column} < "
+                + _bucket_start(interval, "$2::timestamptz - make_interval(days => $1)")
             ),
             params=(keep_raw_days, anchor),
         )
     return BacklogQuery(
         sql=(
             f"SELECT COUNT(*)::bigint FROM {table_name} "  # nosec B608  # identifiers validated by _validate_identifier
-            f"WHERE {age_column} < now() - make_interval(days => $1)"
+            f"WHERE {age_column} < "
+            + _bucket_start(interval, "now() - make_interval(days => $1)")
         ),
         params=(keep_raw_days,),
     )

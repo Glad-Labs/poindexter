@@ -1,23 +1,28 @@
 # Handler: `tap.builtin_topic_source`
 
-Adapter that brings the existing in-repo topic_source scrapers (hackernews, devto, web_search, knowledge, codebase) into the declarative `external_taps` model.
+Runs one topic source for one niche and adds what it finds to `topic_pool`.
 
 ## What it does
 
-Delegates to `services.topic_sources.runner.run_all()` (the same runner the scheduler already uses) and filters the summary to the source name specified in `row.tap_type`. The actual topic persistence (dedup, similarity scoring, `content_task` row creation) happens inside the existing plugin — this handler is purely a shape adapter.
+1. Looks up the source named in `row.tap_type` and the niche in `row.niche_id`. A row without a niche, or naming an unknown source, raises.
+2. Calls the source with its `plugin.topic_source.<name>` settings, then the row's own `config` on top, then the niche's details.
+3. Drops topics the niche already covered recently, titles with no real content, and topics that are about this site itself.
+4. Inserts the rest into `topic_pool`. A later batch sweep ranks the pool and turns the best into tasks; this handler creates none.
 
 ## Row configuration
 
 ```
 name:            operator-chosen slug, usually == tap_type
 handler_name:    builtin_topic_source
-tap_type:        name of the in-repo topic_source plugin
-                 (hackernews | devto | web_search | knowledge | codebase)
-target_table:    content_tasks  (advisory — the plugin already knows)
+tap_type:        name of a registered topic source, e.g. hackernews, devto,
+                 rss, web_search, knowledge, search_autocomplete,
+                 internal_rag (`taps create` lists them all)
+niche_id:        the niche the topics are for (required)
+target_table:    topic_pool
 schedule:        how often to fire, "every N minutes|hours|days" (the walk
                  is hourly, so anything shorter runs hourly)
-config:          forwarded to the plugin via the topic_sources runner's
-                 PluginConfig.load path. Free-form per-source config.
+config:          per-source options for this row; they override the
+                 plugin.topic_source.<name> settings
 enabled:         false until operator flips on
 ```
 
@@ -73,22 +78,9 @@ poindexter taps disable glad-labs_rss_example
 
 Immediately effective — no restart.
 
-### Why this adapter exists
-
-The existing topic_source plugin architecture is already declarative-ish (via `plugin.topic_source.<name>` app_settings rows). This adapter just brings the enablement into one table (`external_taps`) so:
-
-1. Grafana can show tap state alongside webhook / retention state.
-2. Operator CLI is uniform (`poindexter taps …` mirrors `webhooks …` and `retention …`).
-3. Future Singer-protocol taps live in the same table — one list of "what is this system ingesting from?".
-
-## Caveats
-
-- **Full-runner invocation:** each handler call invokes `run_all()` and filters to the tap's name. When multiple built-in taps are enabled, each fires its own `run_all()`. The existing runner is idempotent via content_hash dedup, so this is safe but slightly wasteful. Fixing this would require the topic_sources runner to accept a single-source filter — tracked as a follow-up.
-- **No per-source config isolation in v1:** the old `plugin.topic_source.<name>.config` app_settings rows still drive per-source behavior. Moving that config into `external_taps.config` is a follow-up migration.
-
 ## Related
 
 - Framework overview: [Integrations](/docs/integrations/index)
-- Sibling handler: `tap.singer_subprocess` (stub — full external Singer tap support)
-- Existing runner: `services/topic_sources/runner.py`
+- Sibling handler: [`tap.singer_subprocess`](/docs/integrations/tap_singer_subprocess) for external Singer taps
+- Handler: `services/integrations/handlers/tap_builtin_topic_source.py`
 - GH-103 (external taps issue)

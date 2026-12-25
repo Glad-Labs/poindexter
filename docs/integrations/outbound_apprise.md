@@ -18,16 +18,18 @@ The handler reduces any of these to a single body string (first non-empty of `co
 `config.apprise_url` is an [Apprise URL](https://github.com/caronc/apprise/wiki) with optional placeholders, substituted at dispatch time:
 
 - `{secret}` → the value resolved from `secret_key_ref` (an `app_settings` key, decrypted live each call)
-- `{<config-key>}` → any other key in the row's `config` (e.g. `{chat_id}`)
+- `{<name>}` → a key in the row's `config`, else the `app_settings` value of that name (e.g. `{telegram_chat_id}`). A secret setting never resolves this way
 
 The secret stays in `app_settings`; only the non-secret template lives on the row. Rotation works (the secret is resolved per call) and the token never lands in the `config` column.
 
 ## Seeded rows
 
-| Row            | `secret_key_ref`          | `config.apprise_url`          | other config |
-| -------------- | ------------------------- | ----------------------------- | ------------ |
-| `discord_ops`  | `discord_ops_webhook_url` | `{secret}`                    | —            |
-| `telegram_ops` | `telegram_bot_token`      | `tgram://{secret}/{chat_id}/` | `chat_id`    |
+| Row            | `secret_key_ref`          | `config.apprise_url`                   |
+| -------------- | ------------------------- | -------------------------------------- |
+| `discord_ops`  | `discord_ops_webhook_url` | `{secret}`                             |
+| `telegram_ops` | `telegram_bot_token`      | `tgram://{secret}/{telegram_chat_id}/` |
+
+The Telegram chat is the `telegram_chat_id` setting.
 
 Apprise accepts the native Discord webhook URL (`https://discord.com/api/webhooks/<id>/<token>`) directly, so the Discord secret is passed straight through.
 
@@ -83,8 +85,8 @@ Takes effect on the next call — the secret is resolved live each dispatch.
 
 ### Disabling
 
-```sql
-UPDATE webhook_endpoints SET enabled = FALSE WHERE name = 'discord_ops';
+```bash
+poindexter webhooks disable discord_ops
 ```
 
 `deliver()` then raises `OutboundWebhookError`; `notify_operator` treats that as "operator turned this channel off" and moves on.
