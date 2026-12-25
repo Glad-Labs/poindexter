@@ -1443,10 +1443,11 @@ def youtube_performance(days: int, limit: int) -> None:
     """How each video is doing: views, watch time, retention, reach, sources.
 
     \b
-    Read-only, from the three YouTube reporting taps in external_metrics:
+    Read-only, from the YouTube taps in external_metrics:
       youtube_activity  views, watch minutes, likes, subscribers;
-      youtube_traffic   where the views came from, and the search terms;
-      youtube_reach     thumbnail impressions and click-through rate.
+      youtube_traffic   where the views came from;
+      youtube_reach     thumbnail impressions and click-through rate;
+      youtube_search_terms  what people searched for, over its own 90 days.
     Retention is the average share of a video watched (watch time / views /
     length); a video the pipeline did not render has no length, so none.
     YouTube's reports trail by about two days.
@@ -1494,7 +1495,8 @@ def youtube_performance(days: int, limit: int) -> None:
         for name, views in perf.sources.items():
             click.echo(f"  {name:<30} {views:>6.0f}  {views / total * 100:>3.0f}%")
     if perf.search_terms:
-        click.echo("\nTop YouTube search terms:")
+        covers = f" ({perf.search_terms_days} days to {perf.search_terms_end})" if perf.search_terms_end else ""
+        click.echo(f"\nTop YouTube search terms{covers}:")
         for term, views in perf.search_terms:
             click.echo(f"  {views:>4.0f}  {term}")
 

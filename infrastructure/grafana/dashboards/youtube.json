@@ -383,7 +383,7 @@
         "y": 4
       },
       "id": 7,
-      "title": "Daily views \u2014 Shorts vs long",
+      "title": "Daily views — Shorts vs long",
       "type": "timeseries",
       "targets": [
         {
@@ -436,7 +436,7 @@
         "y": 12
       },
       "id": 8,
-      "title": "Per video \u2014 views, retention, reach",
+      "title": "Per video — views, retention, reach",
       "type": "table",
       "targets": [
         {
@@ -510,7 +510,7 @@
         "type": "grafana-postgresql-datasource",
         "uid": "local-brain-db"
       },
-      "description": "What people typed into YouTube search before watching (traffic source 5). The words to put in titles.",
+      "description": "What people typed into YouTube search before watching: the words to put in titles. A daily snapshot of the last 90 days, whatever the time range above. YouTube hides terms with few views, so these cover only part of the search views.",
       "gridPos": {
         "h": 10,
         "w": 12,
@@ -518,7 +518,7 @@
         "y": 24
       },
       "id": 10,
-      "title": "Top YouTube search terms",
+      "title": "Top YouTube search terms (90 days)",
       "type": "table",
       "targets": [
         {
@@ -528,7 +528,7 @@
           },
           "format": "table",
           "rawQuery": true,
-          "rawSql": "SELECT dimensions->>'traffic_source_detail' AS \"Search term\", sum(metric_value)::float AS \"Views\" FROM external_metrics WHERE source = 'youtube_traffic' AND metric_name = 'views' AND $__timeFilter(date) AND dimensions->>'traffic_source_type' = '5' AND coalesce(dimensions->>'traffic_source_detail', '') <> '' GROUP BY 1 ORDER BY 2 DESC, 1 LIMIT 25",
+          "rawSql": "SELECT dimensions->>'term' AS \"Search term\", metric_value::float AS \"Views\" FROM external_metrics WHERE source = 'youtube_search_terms' AND metric_name = 'views' AND date = (SELECT max(date) FROM external_metrics WHERE source = 'youtube_search_terms') ORDER BY 2 DESC, 1 LIMIT 25",
           "refId": "A"
         }
       ],

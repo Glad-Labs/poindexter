@@ -99,7 +99,7 @@ media_compositor,publish_adapter,topic_source}.py`. Each has a
   cutover (2026-05-13).
 - **Declarative data plane** — 5 tables (`external_taps`,
   `retention_policies`, `webhook_endpoints`, `publishing_adapters`,
-  `qa_gates`) feed 15 handlers across 4 surfaces.
+  `qa_gates`) feed 16 handlers across 4 surfaces.
 
 What's missing is the **module-level** layer above these plugin
 groups. A "Content Module" today is implicit — N stages + M

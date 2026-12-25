@@ -9,8 +9,9 @@ per day, which is the number a thumbnail exists to move.
 One row subscribes to one report. Since 2026-10-18 three are seeded:
 ``youtube_reach`` (reach), ``youtube_activity`` (``channel_basic_a3``: views,
 watch time, subscribers) and ``youtube_traffic`` (``channel_traffic_source_a3``:
-traffic sources and search terms), each under its own ``source``.
-``services/youtube_performance.py`` reads all three.
+traffic sources), each under its own ``source``.
+``services/youtube_performance.py`` reads all three. Search terms come from
+``tap.youtube_search_terms``: YouTube leaves them blank in the bulk report.
 
 ## How the Reporting API delivers data
 

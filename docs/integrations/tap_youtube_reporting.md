@@ -6,7 +6,7 @@ Pull YouTube Reporting API bulk reports and land them in `external_metrics`, thr
 | ------------------ | --------------------------- | ------------------ | ------------------------------------------------------------------------------------------ |
 | `youtube_reach`    | `channel_reach_basic_a1`    | `youtube`          | Thumbnail impressions and thumbnail click-through rate.                                    |
 | `youtube_activity` | `channel_basic_a3`          | `youtube_activity` | Views, engaged views, watch minutes, likes, comments, shares, subscribers gained and lost. |
-| `youtube_traffic`  | `channel_traffic_source_a3` | `youtube_traffic`  | Views and watch minutes per traffic source; for YouTube search, the search term.           |
+| `youtube_traffic`  | `channel_traffic_source_a3` | `youtube_traffic`  | Views and watch minutes per traffic source.                                                |
 
 Until 2026-10-18 only `youtube_reach` existed. A Short is mostly watched from the Shorts feed, where a swipe is not a thumbnail impression, so the one number collected missed most of the channel, and nothing read it. The activity and traffic rows close that gap, and [`youtube_performance`](#reading-it) reads all three.
 
@@ -95,7 +95,17 @@ has not seen, and a failing run raises a finding at most once per `findings.tap_
 
 Only additive counts are stored. The reports also carry `average_view_duration_seconds` and `average_view_duration_percentage`, but each is the average of one split row, and summing them across rows gives nonsense. Average view duration is therefore watch minutes × 60 / views, and retention is that over the video's length from `media_assets.duration_ms`. A video the pipeline did not render has no length there, so it has no retention.
 
-`traffic_source_type` is a numeric code (`5` = YouTube search, `7` = suggested videos, `24` = Shorts feed; the full table is in [the dimensions reference](https://developers.google.com/youtube/reporting/v1/reports/dimensions) and in `services/youtube_performance.py::TRAFFIC_SOURCE_NAMES`). For code `5`, `traffic_source_detail` is the search term.
+`traffic_source_type` is a numeric code (`5` = YouTube search, `7` = suggested videos, `24` = Shorts feed; the full table is in [the dimensions reference](https://developers.google.com/youtube/reporting/v1/reports/dimensions) and in `services/youtube_performance.py::TRAFFIC_SOURCE_NAMES`).
+
+## Search terms come from a second handler
+
+Google documents `traffic_source_detail` as the search term for code `5`, but YouTube leaves it blank for this channel: 2,004 search rows by 2026-12-24, none with a term. The YouTube **Analytics** API does return them, for the same token and scope, so the `youtube_search_terms` row runs its own handler, `tap.youtube_search_terms`, every 24 hours. It writes `source='youtube_search_terms'`.
+
+YouTube hides terms with few views, judged over the window you ask for. Measured on this channel: 28 separate days gave 6 terms, and one 12-week window filled all 25 slots. So each run stores one snapshot of the last `window_days` (90), ending `lag_days` (2) ago, with at most `max_terms` (25, YouTube's ceiling).
+
+- **Read the newest snapshot, never a sum.** Each one covers 90 days, so they overlap.
+- **The terms cover part of the search views.** The rest are hidden.
+- The API has its own switch in Google Cloud: APIs & Services → Library → "YouTube Analytics API". A run that finds it off raises with that fix.
 
 ## Reading it
 
@@ -103,7 +113,7 @@ Only additive counts are stored. The reports also carry `average_view_duration_s
 poindexter integrations youtube performance --days 28
 ```
 
-prints, per video, views, average view seconds, the share kept, net subscribers, thumbnail impressions and CTR, then views by type, where the views came from, and the top search terms. The **YouTube** Grafana board (`/d/youtube`) shows the same numbers over the dashboard's time range. Both read through `services/youtube_performance.py` (the board repeats its SQL), so the same rules apply to each.
+prints, per video, views, average view seconds, the share kept, net subscribers, thumbnail impressions and CTR, then views by type, where the views came from, and the top search terms. The **YouTube** Grafana board (`/d/youtube`) shows the same numbers over the dashboard's time range. The search terms carry their own 90-day window, whatever `--days` or the time range says. Both read through `services/youtube_performance.py` (the board repeats its SQL), so the same rules apply to each.
 
 `video_thumbnail_impressions_ctr` is a **fraction**: measured values run 0.005–0.25 (a Short with 293 impressions at 0.0443 is 13 clicks). It is a per-day rate, so a window's CTR weights each day by its impressions rather than averaging the days.
 

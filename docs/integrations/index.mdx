@@ -67,6 +67,7 @@ handlers (15 in all) and the `webhook` surface is served by dedicated routes.
     - [`tap.external_metrics_writer`](/docs/integrations/tap_external_metrics_writer) — write Singer-tap output into `external_metrics`
     - [`tap.singer_subprocess`](/docs/integrations/tap_singer_subprocess) — generic Singer-protocol subprocess runner (GA4, GSC)
     - [`tap.youtube_reporting`](/docs/integrations/tap_youtube_reporting) — YouTube Reporting API bulk reports (activity, traffic sources, thumbnail impressions + CTR) into `external_metrics`
+    - [`tap.youtube_search_terms`](/docs/integrations/tap_youtube_reporting#search-terms-come-from-a-second-handler) — the channel's top YouTube search terms, a daily 90-day snapshot into `external_metrics`
     - `tap.corsair_csv` — reads a Corsair iCUE sensor CSV export into `sensor_samples` (Windows-era; its job ships disabled; no per-handler doc)
   </Accordion>
 

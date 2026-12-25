@@ -1331,6 +1331,8 @@ def _perf(videos, *, sources=None, terms=None):
     return ChannelPerformance(
         start=dt.date(2026, 9, 20), end=dt.date(2026, 10, 17), videos=videos,
         sources=sources or {}, search_terms=terms or [],
+        search_terms_days=90 if terms else None,
+        search_terms_end=dt.date(2026, 10, 15) if terms else None,
     )
 
 
@@ -1357,6 +1359,8 @@ def test_performance_lists_views_retention_sources_and_terms(runner, monkeypatch
     assert "short: 1 videos, 20 views (20.0 per video)" in res.output
     assert "Shorts feed" in res.output and "75%" in res.output
     assert "gpu undervolting" in res.output
+    # The terms cover their own window, so the heading says which.
+    assert "Top YouTube search terms (90 days to 2026-10-15):" in res.output
 
 
 def test_performance_says_when_views_have_not_landed_yet(runner, monkeypatch):
