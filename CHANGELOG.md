@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## [0.167.2](https://github.com/Glad-Labs/poindexter/compare/v0.167.1...v0.167.2) (2026-12-24)
+
+
+### Bug Fixes
+
+* **alerts:** a long deploy build no longer pages as a crash loop ([#4842](https://github.com/Glad-Labs/poindexter/issues/4842))
+* **brain:** an alert survives a dropped connection ([#4835](https://github.com/Glad-Labs/poindexter/issues/4835))
+* **console:** the inbox keeps every kind of card, and missing readings are not outages ([#4837](https://github.com/Glad-Labs/poindexter/issues/4837))
+* **deploy:** a dropped image-build download reconnects in the same build ([#4838](https://github.com/Glad-Labs/poindexter/issues/4838))
+* **research:** search results without a real link no longer leave an article with no web sources ([#4841](https://github.com/Glad-Labs/poindexter/issues/4841))
+* **site:** an address no post could have is refused before the storage lookup ([#4836](https://github.com/Glad-Labs/poindexter/issues/4836))
+* **worker:** the API answers while the search re-ranker loads ([#4839](https://github.com/Glad-Labs/poindexter/issues/4839))
+
 ## [0.167.1](https://github.com/Glad-Labs/poindexter/compare/v0.167.0...v0.167.1) (2026-12-24)
 
 

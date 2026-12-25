@@ -42,7 +42,6 @@ from .settings import settings_group
 from .setup import setup_command
 from .skills import skills_group
 from .social import social_group
-from .stores import stores_group
 from .taps import taps_group
 from .tasks import tasks_group
 from .topics import topics_group
@@ -158,7 +157,6 @@ main.add_command(retention_group, name="retention")
 main.add_command(webhooks_group, name="webhooks")
 main.add_command(qa_gates_group, name="qa-gates")
 main.add_command(alerts_group, name="alerts")
-main.add_command(stores_group, name="stores")
 main.add_command(schedule_group, name="schedule")
 main.add_command(migrate_group, name="migrate")
 

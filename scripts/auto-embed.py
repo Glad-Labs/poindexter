@@ -324,6 +324,9 @@ async def main() -> None:
                     "failed": summary.total_failed,
                     "taps": len(summary.taps),
                     "elapsed_s": round(elapsed, 1),
+                    # This file is mounted and the package is baked into the
+                    # image, so it can run against an older runner for a while.
+                    "writers": getattr(summary, "writers_seen", dict)(),
                 }),
                 "info",
             )

@@ -136,6 +136,7 @@ class TestQaProgrammaticAtom:
         rev = out["qa_rail_reviews"][0]
         assert rev["approved"] is True  # warnings never veto
         assert rev["score"] < 100.0
+        assert rev["rules_fired"] == {"code_block_density": 1}
 
     async def test_advisory_when_operator_demotes(self, monkeypatch):
         """required_to_pass=False → advisory=True (no veto), poindexter#454 lever."""

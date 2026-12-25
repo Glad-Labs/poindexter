@@ -1378,6 +1378,27 @@ class TestDiskAbsentGuards:
         assert "absent(node_filesystem_free_bytes)" in crit_section
 
 
+class TestDiskAlertText:
+    def test_no_rule_prints_gigabytes_with_an_si_prefix(self):
+        """``humanize`` turns 0.0156 into "15.62m", so a full disk read
+        "15.62m GB free" (2026-12-24)."""
+        texts = {
+            name: f"{rule.get('summary', '')} {rule.get('description', '')}"
+            for name, rule in rb.DEFAULT_RULES.items()
+        }
+        assert any('printf "%.1f" }} GB' in t for t in texts.values())
+        assert [n for n, t in texts.items() if "humanize }} GB" in t] == []
+
+    @pytest.mark.parametrize(
+        "name", ["PoindexterDiskSpaceLow", "PoindexterDiskSpaceCritical"]
+    )
+    def test_advice_covers_a_disk_docker_does_not_use(self, name):
+        """/games filled up; the page said Postgres would fail and offered only
+        a Docker prune, neither of which was true of that disk."""
+        text = rb.DEFAULT_RULES[name]["description"]
+        assert "du -xh --max-depth=2 {{ $labels.mountpoint }}" in text
+
+
 class TestThresholdAxisCoherence:
     """Every threshold comparison must measure the quantity its threshold names.
 

@@ -129,8 +129,10 @@ class TestTheLimit:
         recorder.chmod(0o755)
         retry._advance_origin(rig, _LOCK)
         retry._run_sync(rig, **env)
-        [seen] = [int(e.split()[1]) for e in retry._events(rig) if e.startswith("build-limit ")]
-        assert seen in limit
+        # The build ahead of the reset (step 3b), then the ones after it.
+        seen = [int(e.split()[1]) for e in retry._events(rig) if e.startswith("build-limit ")]
+        assert len(seen) >= 2
+        assert set(seen) <= set(limit)
 
 
 def test_a_pass_killed_from_outside_still_reports(tmp_path):

@@ -266,6 +266,11 @@ stayed quiet would hide the upstream regression:
 | `media_feed_drift`           | `warn`   | Discord, 6h  | Feed had drifted and was republished. An upstream rebuild was dropped.                                              |
 | `media_feed_render_collapse` | `error`  | Telegram, 2h | Republish **refused** — either the render collapsed (renderer/DB broken) or the feed route itself returned non-2xx. |
 
+A drift where every episode and its media file already matched, and only the
+text around them moved, records `media_feed_drift` at `info` and is not sent. A
+post edit or a deploy that changes how the feed renders causes it, not a dropped
+rebuild.
+
 The same commit also gave `media_distribute` the podcast lane's long-missing
 `rebuild_video_feed` call after a long-form delivery (shorts excluded — no RSS
 surface). That is defense-in-depth for latency, not correctness: the watchdog is

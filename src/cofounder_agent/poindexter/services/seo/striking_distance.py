@@ -119,7 +119,6 @@ SELECT DISTINCT ON (pp.post_id)
        pp.google_avg_position AS position
 FROM post_performance pp
 JOIN posts p ON p.id = pp.post_id AND p.status = 'published'
-WHERE pp.google_impressions > 0
 ORDER BY pp.post_id, pp.measured_at DESC
 """
 

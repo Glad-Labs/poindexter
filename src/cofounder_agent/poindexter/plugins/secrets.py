@@ -32,7 +32,7 @@ non-secret rows are unaffected.
 
 ## Migration from plaintext
 
-:func:`migrate_plaintext_secrets` runs once on boot: for every
+:func:`migrate_plaintext_secrets` runs on every worker boot (``StartupManager``): for every
 ``is_secret=true`` row whose value does NOT start with the ``enc:v1:``
 sentinel, re-store it encrypted. Idempotent; safe to call on every
 worker boot.
@@ -218,9 +218,8 @@ async def migrate_plaintext_secrets(conn: Any) -> int:
     re-store it encrypted. Idempotent. Returns the number of rows
     migrated.
 
-    Intended as a one-shot on first boot after pgcrypto lands. Safe to
-    call on every subsequent boot — it's a no-op once all rows have
-    the sentinel.
+    Runs on every worker boot. Until 2026-12-25 nothing called it, so two
+    Uptime Kuma credentials a script wrote in the clear stayed that way.
     """
     rows = await conn.fetch(
         "SELECT key, value FROM app_settings WHERE is_secret = TRUE"

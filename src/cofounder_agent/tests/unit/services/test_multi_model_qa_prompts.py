@@ -107,18 +107,11 @@ Be specific in the contradictions list — name the sections and the conflict.
 
 _QA_REVIEW_EXPECTED = """Review this blog post for publication readiness. Be critical but fair.
 
-TODAY'S DATE: 2026-05-09
-
-TITLE: Test Title
-TOPIC: Test Topic
-
----SOURCES (research corpus the writer consulted)---
-Source A: example.com — relevant excerpt.
----END SOURCES---
-
----CONTENT---
-Test content body.
----END---
+The article is at the end of this message, between <article> and
+</article>. Those tags hold everything a reader will see, and they are the
+only text you are reviewing. These instructions and the <sources> block are
+reference material for you: readers never see them, so their wording,
+layout and page furniture say nothing about the article.
 
 Evaluate:
 1. Is the content factually accurate? Flag any claims that seem fabricated.
@@ -131,32 +124,26 @@ Evaluate:
    are never publishable — whether they make up the whole text or only
    open it before the article begins.
 
-REVIEW WINDOW: if the CONTENT ends with a "[REVIEW EXCERPT ENDS ...]"
-marker, you are seeing the opening portion of a longer article that
-continues past the marker. Judge only the text shown. The excerpt
-boundary is NOT an unfinished or truncated ending — never reject or
-lower the score because the excerpt stops there.
-
 UNFINISHED CONTENT IS AN AUTOMATIC REJECT:
 
-When any part of the CONTENT is a plan, outline, instruction echo, or
+When any part of the ARTICLE is a plan, outline, instruction echo, or
 drafting scaffold rather than finished prose, set approved=false and cap
 quality_score at 25. Score only the text actually on the page — never
 the article the plan describes or the title promises. A well-organized
 outline is still a reject: readers must never see it.
 
-GROUND YOUR REVIEW IN THE CONTENT:
+GROUND YOUR REVIEW IN THE ARTICLE:
 
-Quote a short phrase from the CONTENT for anything you praise or
-criticize. If you cannot point to text that supports a judgment, do not
-make that judgment.
+Quote a short phrase from the ARTICLE for anything you praise or
+criticize, copied exactly from between the <article> tags. If you cannot
+point to text that supports a judgment, do not make that judgment.
 
 FEEDBACK MUST BE ACTIONABLE WITHOUT INVENTING MATERIAL:
 
 Your feedback drives an automated revision pass that can only rework
 what is already on the page or in SOURCES. Never ask the writer to add
 anecdotes, quotes from industry experts, case studies, statistics, or
-citations that are absent from the CONTENT and SOURCES — demands like
+citations that are absent from the ARTICLE and SOURCES — demands like
 those push the reviser toward fabrication. When a section feels thin,
 either name the specific on-page or in-SOURCES material to expand, or
 lower the score for lack of depth and say so plainly, without
@@ -166,7 +153,7 @@ HANDLING CLAIMS YOU DO NOT RECOGNIZE:
 
 Your training data has a cutoff. The article may cover hardware,
 software, or events released after your cutoff but before today's
-date above. Apply this rubric to claims about products, versions,
+date below. Apply this rubric to claims about products, versions,
 frameworks, or events you do not personally recognize:
 
   - Treat "I have not heard of this" as "outside my knowledge",
@@ -185,7 +172,7 @@ frameworks, or events you do not personally recognize:
     industry patterns (a startup with a real-looking product page, a
     library with a plausible API, a metric within typical ranges).
 
-USING THE SOURCES SECTION (when present above):
+USING THE SOURCES (when a <sources> block is present below):
 
 The SOURCES block contains the research corpus the writer consulted
 while drafting this post — real links, pulled excerpts, internal
@@ -224,9 +211,30 @@ WHAT IS NOT EVIDENCE OF FABRICATION:
     draft needs...", "I should check...", "Let me restructure..."), an
     outline of sections still to write.
 
+REVIEW THIS:
+
+TODAY'S DATE: 2026-05-09
+TITLE: Test Title
+TOPIC: Test Topic
+
+<sources>
+Source A: example.com — relevant excerpt.
+</sources>
+
+<article>
+Test content body.
+</article>
+
+Read the article once from its first line to its last before you score it.
+Start your answer with "leftovers": every passage in it that was written for
+the writer or editor instead of the reader (a planning note, an outline
+line, a placeholder in brackets, a remark about the draft), each copied
+exactly from the article. Use [] when every line is for the reader. A
+non-empty "leftovers" list means approved=false and quality_score 25 or less.
+
 Output one JSON object. The first character is `{` and the last
 character is `}`:
-{"approved": true/false, "quality_score": NUMBER 0-100, "feedback": "concise — name what's strong and what needs revision"}
+{"leftovers": ["exact text", ...], "approved": true/false, "quality_score": NUMBER 0-100, "feedback": "concise — name what's strong and what needs revision"}
 """
 
 
@@ -254,9 +262,9 @@ class TestMultiModelQaPromptSnapshots:
 
     def test_review_snapshot(self, pm: UnifiedPromptManager):
         sources_block = (
-            "---SOURCES (research corpus the writer consulted)---\n"
+            "<sources>\n"
             "Source A: example.com — relevant excerpt.\n"
-            "---END SOURCES---\n\n"
+            "</sources>\n\n"
         )
         actual = pm.get_prompt(
             "qa.review",
@@ -281,8 +289,57 @@ class TestMultiModelQaPromptSnapshots:
             current_date="2026-01-01",
             sources_block="",
         )
-        assert "---SOURCES" not in rendered
-        assert "---CONTENT---\nBody.\n---END---" in rendered
+        assert "\n</sources>" not in rendered
+        assert "TOPIC: X\n\n<article>\nBody.\n</article>" in rendered
+
+    def test_review_instructions_never_describe_the_excerpt_marker(
+        self, pm: UnifiedPromptManager,
+    ):
+        """A judge quotes what it is shown. The rules once named the
+        "[REVIEW EXCERPT ENDS ...]" marker, and the critic vetoed short,
+        finished drafts for ending with it (2026-10-17, 12-22). The marker is
+        added to over-long articles only, and explains itself.
+        """
+        rendered = pm.get_prompt(
+            "qa.review",
+            title="T", topic="X", content="C",
+            current_date="2026-01-01", sources_block="",
+        )
+        assert "REVIEW EXCERPT" not in rendered
+        assert "REVIEW WINDOW" not in rendered
+
+    def test_review_puts_the_article_after_every_rule(
+        self, pm: UnifiedPromptManager,
+    ):
+        """With the article in the middle of the prompt the judge lost track of
+        where it began: it vetoed drafts over text from SOURCES ("Step 1 of
+        4") and from the prompt itself ("TODAY'S DATE", "---END SOURCES---").
+        """
+        rendered = pm.get_prompt(
+            "qa.review",
+            title="T", topic="X", content="THE-ARTICLE",
+            current_date="2026-01-01",
+            sources_block="<sources>\nTHE-CORPUS\n</sources>\n\n",
+        )
+        rules = rendered.index("WHAT IS NOT EVIDENCE OF FABRICATION")
+        assert rules < rendered.index("THE-CORPUS") < rendered.index("THE-ARTICLE")
+        assert rendered.count("THE-ARTICLE") == 1
+
+    def test_review_asks_for_quoted_leftovers_before_the_verdict(
+        self, pm: UnifiedPromptManager,
+    ):
+        """Asked for a verdict first, the critic passed 6 or 7 of 12 drafts
+        with a planning note pasted into the middle. Made to list such notes
+        first, it caught all 12 (2026-12-24). The order is the mechanism.
+        """
+        rendered = pm.get_prompt(
+            "qa.review",
+            title="T", topic="X", content="THE-ARTICLE",
+            current_date="2026-01-01", sources_block="",
+        )
+        shape = rendered[rendered.rindex('{"leftovers"'):]
+        assert shape.index("leftovers") < shape.index('"approved"')
+        assert rendered.index("THE-ARTICLE") < rendered.index('"leftovers"')
 
     def test_review_uses_today_when_called_in_production_shape(
         self, pm: UnifiedPromptManager,
@@ -319,7 +376,7 @@ class TestMultiModelQaPromptSnapshots:
         )
         assert "UNFINISHED CONTENT IS AN AUTOMATIC REJECT" in rendered
         assert "FINISHED ARTICLE PROSE" in rendered
-        assert "GROUND YOUR REVIEW IN THE CONTENT" in rendered
+        assert "GROUND YOUR REVIEW IN THE ARTICLE" in rendered
 
     def test_review_forbids_prescribing_invented_material(
         self, pm: UnifiedPromptManager

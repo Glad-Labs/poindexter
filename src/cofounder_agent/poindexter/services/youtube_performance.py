@@ -59,10 +59,6 @@ TRAFFIC_SOURCE_NAMES: dict[str, str] = {
     "32": "related in the Shorts player",
 }
 
-#: ``traffic_source_type`` for YouTube search; its ``traffic_source_detail`` is
-#: the search term.
-SEARCH_SOURCE = "5"
-
 
 @dataclass
 class VideoPerformance:
@@ -110,6 +106,9 @@ class ChannelPerformance:
     videos: list[VideoPerformance]
     sources: dict[str, float]
     search_terms: list[tuple[str, float]]
+    #: What the search terms cover: their own window, not start..end.
+    search_terms_days: int | None = None
+    search_terms_end: _dt.date | None = None
 
     @property
     def has_activity(self) -> bool:
@@ -182,15 +181,18 @@ SELECT dimensions->>'video_id' AS video_id,
  GROUP BY 1, 2
 """
 
+# The newest snapshot taken by the end of the window. Each one already covers
+# ``window_days`` days (``tap.youtube_search_terms``), so snapshots are never
+# summed and a report's own ``--days`` does not narrow them.
 _SEARCH_TERMS_SQL = """
-SELECT dimensions->>'traffic_source_detail' AS term, sum(metric_value) AS views
+SELECT dimensions->>'term' AS term, metric_value AS views,
+       date AS snapshot_date, (dimensions->>'window_days')::int AS window_days
   FROM external_metrics
- WHERE source = 'youtube_traffic' AND metric_name = 'views' AND date BETWEEN $1 AND $2
-   AND dimensions->>'traffic_source_type' = $3
-   AND coalesce(dimensions->>'traffic_source_detail', '') <> ''
- GROUP BY 1
+ WHERE source = 'youtube_search_terms' AND metric_name = 'views'
+   AND date = (SELECT max(date) FROM external_metrics
+                WHERE source = 'youtube_search_terms' AND date <= $1)
  ORDER BY 2 DESC, 1
- LIMIT $4
+ LIMIT $2
 """
 
 
@@ -244,7 +246,7 @@ async def channel_performance(
     async with pool.acquire() as conn:
         rows = [dict(r) for r in await conn.fetch(_VIDEOS_SQL, start, end)]
         source_rows = [dict(r) for r in await conn.fetch(_SOURCES_SQL, start, end)]
-        term_rows = await conn.fetch(_SEARCH_TERMS_SQL, start, end, SEARCH_SOURCE, search_terms)
+        term_rows = await conn.fetch(_SEARCH_TERMS_SQL, end, search_terms)
     videos = build_videos(rows, source_rows)
     sources: dict[str, float] = {}
     for s in source_rows:
@@ -256,11 +258,12 @@ async def channel_performance(
         videos=videos,
         sources=dict(sorted(sources.items(), key=lambda kv: -kv[1])),
         search_terms=[(r["term"], _num(r["views"])) for r in term_rows],
+        search_terms_days=term_rows[0]["window_days"] if term_rows else None,
+        search_terms_end=term_rows[0]["snapshot_date"] if term_rows else None,
     )
 
 
 __all__ = [
-    "SEARCH_SOURCE",
     "TRAFFIC_SOURCE_NAMES",
     "ChannelPerformance",
     "VideoPerformance",

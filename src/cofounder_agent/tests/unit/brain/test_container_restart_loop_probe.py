@@ -53,7 +53,7 @@ def _alerts(pool):
 
 def _persisted(pool):
     return {call.args[2].split(":", 1)[1]: int(call.args[3]) for call in pool.execute.call_args_list
-            if "brain_knowledge" in call.args[0]}
+            if "brain_knowledge" in call.args[0] and call.args[2].startswith("restarts:")}
 
 
 async def _run(pool, containers, now, monkeypatch, tail="Traceback ...\nModuleNotFoundError: No module named '_voice_paths'"):
@@ -244,3 +244,16 @@ def test_classify_planned_exit_table():
     assert crl.classify(_c("c", 2), 0, 3, planned_exit_max=10) == "calm"             # under threshold
     assert crl.classify(_c("c", 3, health=None), 0, 3, planned_exit_max=10) == "planned"   # no healthcheck
     assert crl.classify(_c("c", 3, health="starting"), 0, 3, planned_exit_max=10) == "planned"
+
+
+async def test_start_times_are_mirrored_for_the_console(monkeypatch):
+    """The reader keys on this entity/attribute pair; a rename on one side
+    would blank every uptime in the console."""
+    pool = _pool()
+    up = {**_c("poindexter-worker", 0), "started_at": "2026-12-25T00:20:24Z"}
+    parked = {**_c("poindexter-speaches", 0, status="exited"), "started_at": "2026-12-25T00:19:00Z"}
+    await _run(pool, [up, parked], 1000.0, monkeypatch)
+    written = [c.args for c in pool.execute.await_args_list if c.args[2:3] == ("started_at",)]
+    assert len(written) == 1
+    assert written[0][1] == "container_restart_loop"
+    assert json.loads(written[0][3]) == {"poindexter-worker": "2026-12-25T00:20:24Z"}

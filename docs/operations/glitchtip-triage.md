@@ -9,9 +9,11 @@ error tracker: a 364-issue list trains you to ignore the list.
 
 **Access.** Since 2026-10-03 the web UI is published on `127.0.0.1:8080` only,
 so only a browser on the stack's own machine reaches it. Its accounts are
-superusers and the login page used to be open to the whole LAN. Nothing in the
-stack uses the host port: senders and the triage job talk to
-`glitchtip-web:8000` on the compose network. To reach it from another device,
+superusers and the login page used to be open to the whole LAN. Senders and the
+triage job talk to `glitchtip-web:8000` on the compose network. The one sender
+that runs on the host, `poindexter-mcp-http`, cannot resolve that name, so it
+swaps in `glitchtip_host_url` (default `http://127.0.0.1:8080`); until
+2026-12-24 it used the stored address and none of its reports arrived. To reach it from another device,
 tunnel to the host (`ssh -L 8080:127.0.0.1:8080 <host>`) or set
 `GLITCHTIP_BIND_ADDRESS` in the compose environment. Turn on two-factor sign-in
 for every account in its profile settings.

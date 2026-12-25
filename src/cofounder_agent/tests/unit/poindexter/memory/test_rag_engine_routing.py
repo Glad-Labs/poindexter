@@ -106,6 +106,20 @@ class TestSearchRoutingThroughRagEngine:
         rag_mock.assert_not_called()
 
     @pytest.mark.asyncio
+    async def test_leaving_summaries_out_skips_rag_engine(self):
+        """The retriever cannot leave summary rows out, so asking for that has
+        to take the path that can. It used to be ignored."""
+        client = _make_client_with_pool(_FakePoolWithSetting("true"))
+        with patch.object(
+            client, "_search_via_rag_engine", new=AsyncMock(),
+        ) as rag_mock, patch.object(
+            client, "embed", new=AsyncMock(return_value=[0.0] * 768),
+        ):
+            await client.search("query", include_summaries=False, limit=5)
+
+        rag_mock.assert_not_called()
+
+    @pytest.mark.asyncio
     async def test_disabled_skips_rag_engine(self):
         client = _make_client_with_pool(_FakePoolWithSetting("false"))
         with patch.object(

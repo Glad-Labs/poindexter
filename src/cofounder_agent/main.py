@@ -1311,7 +1311,9 @@ async def api_health():
         # instead so the health endpoint stays the source of truth.
         try:
             from poindexter.services.gpu_scheduler import gpu
-            health_data["components"]["gpu"] = gpu.status
+            # This process only. Renders and content runs hold the GPU from other
+            # containers; GET /api/gpu/queue shows every holder.
+            health_data["components"]["gpu"] = {"scope": "worker_process", **gpu.status}
         except Exception as e:
             logger.warning("GPU scheduler status probe failed: %s", e, exc_info=True)
             health_data["components"]["gpu"] = {
@@ -1379,8 +1381,8 @@ async def prometheus_metrics_canonical():
     pool = getattr(db_service, "pool", None) if db_service else None
     # Ollama URL: read from app_settings via app.state.container if wired,
     # else fall back to the module-level _site_cfg (env/defaults only).
+    sc = getattr(getattr(app.state, "container", None), "site_config", None) or _site_cfg
     try:
-        sc = getattr(getattr(app.state, "container", None), "site_config", None) or _site_cfg
         ollama_url = sc.get("ollama_base_url", "http://host.docker.internal:11434")
     except Exception as e:
         # SiteConfig.get is sync and reads from in-memory cache, so this
@@ -1395,7 +1397,7 @@ async def prometheus_metrics_canonical():
             # db_service passed so refresh_metrics can read the local pool
             # and content_tasks counts (Gitea #269 — metrics migrated off
             # /api/prometheus).
-            await refresh_metrics(pool, ollama_url, db_service=db_service)
+            await refresh_metrics(pool, ollama_url, db_service=db_service, site_config=sc)
         except Exception as e:
             # Never fail /metrics — Prometheus will alert on "endpoint down"
             # which is not what we want for a refresh hiccup.

@@ -3,6 +3,8 @@
 Stubs route by SQL fragment: COUNT(*) → measured-sample count, SUM(electricity_kwh)
 → estimate kWh, NOT LIKE 'electricity%' → api $, LIKE 'electricity%' → measured $.
 """
+from datetime import datetime, timezone
+
 import pytest
 
 from poindexter.services import cost_ledger
@@ -184,3 +186,32 @@ async def test_idle_never_exceeds_total():
 
     assert b.idle_electricity_usd <= b.total_usd
     assert b.total_usd - b.idle_electricity_usd >= 0.0
+
+
+# ---------------------------------------------------------------------------
+# Coverage is judged against the part of the window that has passed.
+# ---------------------------------------------------------------------------
+
+
+def test_elapsed_minutes_counts_from_the_window_start():
+    now = datetime(2026, 12, 3, 2, 30, tzinfo=timezone.utc)
+    assert cost_ledger._elapsed_minutes("day", now) == 150
+    assert cost_ledger._elapsed_minutes("month", now) == 2 * 1440 + 150
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("window", ["day", "month"])
+async def test_a_fully_metered_window_reads_measured_from_its_first_hours(monkeypatch, window):
+    """Two hours in, metered every 15 minutes: that is full coverage. Judged
+    against the whole day (96 samples) it read 8% and fell back to an estimate."""
+    monkeypatch.setattr(cost_ledger, "_elapsed_minutes", lambda _w: 120.0)
+    b = await cost_ledger.get_spend(_Pool(measured=0.4, samples=8, est_kwh=1.0), window=window)
+    assert b.electricity_source == "measured"
+    assert b.electricity_usd == 0.4
+
+
+@pytest.mark.asyncio
+async def test_a_half_metered_window_still_falls_back(monkeypatch):
+    monkeypatch.setattr(cost_ledger, "_elapsed_minutes", lambda _w: 120.0)
+    b = await cost_ledger.get_spend(_Pool(measured=0.4, samples=4, est_kwh=1.0), window="day")
+    assert b.electricity_source == "estimated"

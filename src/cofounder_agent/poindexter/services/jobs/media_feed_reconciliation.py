@@ -40,7 +40,12 @@ delivery path can starve it — including ones not written yet
 
 Self-healing silently would hide the upstream regression, so a converged feed
 still emits a ``media_feed_drift`` finding (``warn``) — the same contract
-``media_reconciliation`` uses.
+``media_reconciliation`` uses. The exception is a drift where every episode and
+its media file already matched and only the text around them moved (a post was
+edited, or a deploy changed how the feed renders). No rebuild was missed there,
+so it is recorded at ``info`` and pages nobody. On 2026-12-24 the deploy of
+stack#4851 raised two warnings reading "listed 100 episodes but 100 are
+currently eligible".
 
 A *refused* reconcile emits ``media_feed_render_collapse`` at ``error``. That
 one is not ordinary drift, and it covers two distinct causes, both worse than
@@ -73,6 +78,28 @@ logger = logging.getLogger(__name__)
 
 def _emit_drift_finding(medium: str, res: Any) -> None:
     """Tell the operator the feed had drifted, even though we just fixed it."""
+    if res.same_episodes:
+        emit_finding(
+            source="media_feed_reconciliation",
+            kind="media_feed_drift",
+            severity="info",
+            title=f"{medium} RSS feed text refreshed",
+            body=(
+                f"All {res.rendered_items} episodes in the published {medium} "
+                f"feed and the files they play were already right. Only the "
+                f"text around them had changed, because a post was edited or a "
+                f"deploy changed how the feed is rendered. The feed has been "
+                f"republished. No upstream rebuild was missed."
+            ),
+            dedup_key=f"media_feed_text_refresh:{medium}",
+            extra={
+                "medium": medium,
+                "published_items": res.published_items,
+                "rendered_items": res.rendered_items,
+                "same_episodes": True,
+            },
+        )
+        return
     emit_finding(
         source="media_feed_reconciliation",
         kind="media_feed_drift",
@@ -92,6 +119,7 @@ def _emit_drift_finding(medium: str, res: Any) -> None:
             "medium": medium,
             "published_items": res.published_items,
             "rendered_items": res.rendered_items,
+            "same_episodes": False,
         },
     )
 

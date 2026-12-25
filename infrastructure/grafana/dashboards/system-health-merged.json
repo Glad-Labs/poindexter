@@ -596,7 +596,7 @@
         "type": "grafana-postgresql-datasource",
         "uid": "local-brain-db"
       },
-      "description": "Tasks rejected in the last 24h by a hard veto (citation_verifier / programmatic_validator / topic_delivery). Thresholds are calibrated to the autonomous topic-discovery baseline — expect 5-20/day during normal operation. Red only if the number suggests a regression (a new false-positive class is in play).",
+      "description": "Articles QA threw away in the last 24 hours instead of passing or keeping for review. Normally 0: with qa_flag_instead_of_reject on, a failing article is flagged and still reaches the operator.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -612,11 +612,11 @@
               },
               {
                 "color": "yellow",
-                "value": 30
+                "value": 1
               },
               {
                 "color": "orange",
-                "value": 60
+                "value": 3
               }
             ]
           },
@@ -650,11 +650,11 @@
           },
           "format": "table",
           "rawQuery": true,
-          "rawSql": "SELECT COUNT(*) AS \"Hard rejects (24h)\" FROM content_tasks WHERE created_at > NOW() - INTERVAL '24 hours' AND status = 'rejected' AND (error_message ILIKE '%veto: programmatic_validator%' OR error_message ILIKE '%veto: citation_verifier%' OR error_message ILIKE '%veto: topic_delivery%');",
+          "rawSql": "SELECT COUNT(DISTINCT a.task_id) AS \"QA discards (24h)\" FROM audit_log a WHERE a.event_type = 'qa_pass_completed' AND COALESCE(a.details->>'terminal', 'true') <> 'false' AND NOT COALESCE((a.details->>'approved')::boolean, false) AND a.timestamp > NOW() - INTERVAL '24 hours' AND NOT EXISTS (SELECT 1 FROM audit_log f WHERE f.event_type = 'qa_flagged_surfaced' AND f.task_id = a.task_id AND f.timestamp BETWEEN a.timestamp - INTERVAL '1 hour' AND a.timestamp + INTERVAL '1 hour');",
           "refId": "A"
         }
       ],
-      "title": "Hard rej 24h",
+      "title": "QA discards 24h",
       "type": "stat"
     },
     {
@@ -723,7 +723,7 @@
       "id": 713,
       "title": "Scheduled jobs — freshness + last-run status",
       "type": "table",
-      "description": "Auto-populated for every PluginScheduler job. Healthy = age below the job's expected interval (every-2h jobs sit at 0-7200s, every-60s jobs at 0-90s). Orange highlight = age suggests the loop is dead. ok=0 = ran recently but failed; click the job_name to grep Loki for details. Both targets aggregate by job_name so the merge has one shared key: carrying __name__ through made the join fail silently, yielding 76+76 unjoined rows with an empty Last status column.",
+      "description": "Auto-populated for every PluginScheduler job. Healthy = age below the job's expected interval (every-2h jobs sit at 0-7200s, every-60s jobs at 0-90s). Orange highlight = age suggests the loop is dead. A job that was switched off or removed keeps its last row, so an age of weeks usually means that. ok=0 = ran recently but failed; click the job_name to grep Loki for details. Both targets aggregate by job_name so the merge has one shared key: carrying __name__ through made the join fail silently, yielding 76+76 unjoined rows with an empty Last status column.",
       "datasource": {
         "type": "prometheus",
         "uid": "local-prometheus"
@@ -1586,7 +1586,7 @@
           },
           "format": "table",
           "rawQuery": true,
-          "rawSql": "SELECT published_at AS \"Publish at (UTC)\", slug AS \"Slug\", title AS \"Title\", EXTRACT(EPOCH FROM (published_at - NOW()))::int AS \"In (s)\" FROM posts WHERE status = 'scheduled' AND published_at BETWEEN NOW() AND NOW() + INTERVAL '24 hours' ORDER BY published_at LIMIT 25;",
+          "rawSql": "SELECT published_at AS \"Publish at\", slug AS \"Slug\", title AS \"Title\", EXTRACT(EPOCH FROM (published_at - NOW()))::int AS \"In (s)\" FROM posts WHERE status = 'scheduled' AND published_at BETWEEN NOW() AND NOW() + INTERVAL '24 hours' ORDER BY published_at LIMIT 25;",
           "refId": "A"
         }
       ]
@@ -1647,7 +1647,7 @@
           },
           "format": "table",
           "rawQuery": true,
-          "rawSql": "SELECT left(task_id, 8) AS \"Task\", topic AS \"Topic\", updated_at AS \"Approved at (UTC)\" FROM pipeline_tasks WHERE status = 'approved' ORDER BY updated_at DESC LIMIT 25;",
+          "rawSql": "SELECT left(task_id, 8) AS \"Task\", topic AS \"Topic\", updated_at AS \"Approved at\" FROM pipeline_tasks WHERE status = 'approved' ORDER BY updated_at DESC LIMIT 25;",
           "refId": "A"
         }
       ]
@@ -1748,7 +1748,7 @@
         "type": "prometheus",
         "uid": "local-prometheus"
       },
-      "description": "poindexter_ollama_model_count — number of models Ollama reports. 0 while reachable=1 is the 'up but no models pulled' failure the plain up-check misses — every generation would fail with that state.",
+      "description": "poindexter_ollama_model_count — number of models pulled on the main Ollama, not how many are in memory right now. 0 while reachable=1 is the 'up but no models pulled' failure the plain up-check misses — every generation would fail with that state.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -1804,7 +1804,7 @@
           "refId": "A"
         }
       ],
-      "title": "Ollama models loaded",
+      "title": "Ollama models installed",
       "type": "stat"
     },
     {
@@ -2144,7 +2144,7 @@
       "id": 52,
       "title": "Container Restarts (24h)",
       "type": "bargauge",
-      "description": "Containers that restarted in the last 24h, worst 10 first. Derived from changes() on cadvisor's container_start_time_seconds -- container_restart_count is not a metric anything exposes. Empty means nothing restarted.",
+      "description": "Times each container was restarted in place in the last 24h, worst 10 first, counted from resets of cadvisor's CPU counter. container_start_time_seconds cannot show this: it is the creation time, which a restart never changes. A deploy restarts the worker, so a busy merge day shows there; a container replaced with a new one is not a restart and is not counted. Empty means nothing restarted.",
       "gridPos": {
         "h": 8,
         "w": 24,
@@ -2204,7 +2204,7 @@
             "type": "prometheus",
             "uid": "local-prometheus"
           },
-          "expr": "topk(10, changes(container_start_time_seconds{job=\"cadvisor\",image!=\"\",name!=\"\"}[24h]) > 0)",
+          "expr": "topk(10, sum by (name) (resets(container_cpu_usage_seconds_total{job=\"cadvisor\",name=~\".+\",cpu=\"total\"}[24h])) > 0)",
           "legendFormat": "{{name}}",
           "refId": "A",
           "instant": true,
@@ -2845,7 +2845,7 @@
     {
       "id": 733,
       "title": "Embedding sources — rows and staleness",
-      "description": "Live per-source_table corpus state straight from the embeddings table. 'Stale' is advisory and deliberately generous (>48h) — it flags rot, not a missed beat. Sources with no writer at all (a one-off backfill never made recurring) show here as permanently stale, which is how the 'issues' rows sat untouched since 2026-04-02 without anyone noticing.",
+      "description": "Live per-source_table corpus state straight from the embeddings table. Age counts from the last write, new or refreshed. 'Stale' is advisory and deliberately generous (>48h) — it flags rot, not a missed beat. Sources with no writer at all (a one-off backfill never made recurring) show here as permanently stale, which is how the 'issues' rows sat untouched since 2026-04-02 without anyone noticing.",
       "type": "table",
       "gridPos": {
         "h": 9,
@@ -2931,7 +2931,7 @@
           },
           "format": "table",
           "rawQuery": true,
-          "rawSql": "SELECT source_table,\n       COUNT(*) AS rows,\n       COUNT(DISTINCT source_id) AS distinct_sources,\n       MAX(created_at) AS newest,\n       ROUND(EXTRACT(EPOCH FROM (now() - MAX(created_at)))/3600.0, 1)\n         AS age_hours,\n       CASE WHEN now() - MAX(created_at) > interval '48 hours'\n            THEN 'stale' ELSE 'fresh' END AS state\n  FROM embeddings\n GROUP BY source_table\n ORDER BY age_hours DESC",
+          "rawSql": "SELECT source_table, COUNT(*) AS rows, COUNT(DISTINCT source_id) AS distinct_sources, MAX(updated_at) AS newest, ROUND(EXTRACT(EPOCH FROM (now() - MAX(updated_at)))/3600.0, 1) AS age_hours, CASE WHEN now() - MAX(updated_at) > interval '48 hours' THEN 'stale' ELSE 'fresh' END AS state FROM embeddings GROUP BY source_table ORDER BY age_hours DESC",
           "refId": "A"
         }
       ]

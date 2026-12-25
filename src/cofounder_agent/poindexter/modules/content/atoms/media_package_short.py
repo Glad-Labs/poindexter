@@ -10,7 +10,7 @@ uploads exactly what was stored.
 The work lives in services: ``services/short_package.compose_short_package``
 writes and checks the title and description; ``services/video_thumbnail.
 compose_short_thumbnail`` lays the long thumbnail's hook over a vertical
-frame. This atom only adapts graph state to them.
+frame, or writes one when there is no long video (a news Short). This atom only adapts graph state to them.
 
 Fail-soft: no Short, a feature switched off, or a failure each leave that
 part empty, and the upload falls back to what every Short shipped with before
@@ -109,6 +109,9 @@ async def run(state: dict[str, Any]) -> dict[str, Any]:
         thumb = await compose_short_thumbnail(
             task_id=task_id, pool=pool, site_config=site_config, video_path=video_path,
             hook_text=str(hook) if hook is not None else None,
+            title=str(out["short_package"].get("title") or ""),
+            summary=str(out["short_package"].get("description") or ""),
+            source_text=script if isinstance(script, str) else "",
             niche_slug=str(state.get("niche_slug") or "") or None,
         )
     except Exception as exc:  # noqa: BLE001 — a thumbnail must never cost the Short

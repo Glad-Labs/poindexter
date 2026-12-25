@@ -10,7 +10,6 @@
   "src/cofounder_agent/poindexter/cli/premium.py": 2,
   "src/cofounder_agent/poindexter/cli/settings.py": 2,
   "src/cofounder_agent/poindexter/cli/skills.py": 1,
-  "src/cofounder_agent/poindexter/cli/stores.py": 5,
   "src/cofounder_agent/poindexter/cli/tasks.py": 1,
   "src/cofounder_agent/poindexter/cli/topics.py": 3,
   "src/cofounder_agent/poindexter/cli/validators.py": 7,

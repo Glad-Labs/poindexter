@@ -53,7 +53,7 @@ _WATCHED_CAPABILITIES: list[tuple[str, str]] = [
     ("media_pipeline_trigger_enabled", "Video/media pipeline"),
     ("podcast_pipeline_trigger_enabled", "Podcast pipeline"),
     ("podcast_tts_enabled", "Podcast TTS narration"),
-    ("newsletter_enabled", "Weekly newsletter digest"),
+    ("newsletter_enabled", "Newsletter (one email per post)"),
     ("social_drafts_enabled", "Social draft generation (Postiz)"),
 ]
 

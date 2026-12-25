@@ -4,9 +4,9 @@
 the GPU sidecars ``poindexter game on`` parked (they sit ``exited``, which
 compose reads as "start me"). Live 2026-09-15: the 04:30 deploy woke
 wan-server, speaches and chatterbox mid-game; the brain re-parked them 13 s
-later only because it had just learned to. The deploy must not wake them in
-the first place — or rather, must put back what it woke, after the health
-gate so a rebuilt sidecar still has to come up healthy first.
+later only because it had just learned to. Since 2026-12-25 the apply leaves
+them out (``TestAGameIsNotInterruptedByADeploy`` in the apply tests runs that),
+and this step stops any that is running anyway.
 
 Text-contract tests (the full rig lives in the sibling apply/retry tests): the
 block exists, sits after the health gate, reads the same keys as

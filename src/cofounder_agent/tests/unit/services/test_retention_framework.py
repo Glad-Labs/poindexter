@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 from typing import Any
 
 import pytest
@@ -29,6 +30,9 @@ class _FakeConn:
         if query.strip().upper().startswith("INSERT"):
             return f"INSERT 0 {self._pool.next_insert_count}"
         return "UPDATE 1"
+
+    def transaction(self):
+        return contextlib.nullcontext()
 
     async def fetchval(self, query, *args):
         return self._pool.next_fetchval
@@ -242,6 +246,20 @@ class TestDownsample:
         )
         assert result["rolled_up"] == 24
         assert result["deleted"] == 720
+
+    @pytest.mark.parametrize(("interval", "expected"), [
+        ("1 hour", "date_trunc('hour', ts)"),
+        ("1 days", "date_trunc('day', ts)"),
+        ("1 month", "date_trunc('month', ts)"),
+        ("30 minutes", "date_bin('30 minute', ts, '2001-01-01')"),
+    ])
+    def test_the_bucket_follows_the_interval(self, interval, expected):
+        assert retention_downsample._bucket_start(interval, "ts") == expected
+
+    @pytest.mark.parametrize("interval", ["0 hours", "3 months", "2 years", ""])
+    def test_an_interval_postgres_cannot_bucket_is_refused(self, interval):
+        with pytest.raises(ValueError, match="rollup_interval"):
+            retention_downsample._bucket_start(interval, "ts")
 
     @pytest.mark.asyncio
     async def test_insert_column_list_uses_aliases_only(self):

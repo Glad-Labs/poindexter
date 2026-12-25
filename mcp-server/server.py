@@ -6,7 +6,7 @@ Built by Glad Labs LLC. Connects Claude desktop app directly to the Poindexter p
 - Site monitoring (health checks, post counts)
 - Cost management (budget status)
 - Settings management (read/write app_settings)
-- System status (worker, OpenClaw, GPU)
+- System status (site, worker, GPUs)
 - Semantic memory (pgvector search across all embeddings)
 - Audit log (pipeline event history)
 
@@ -15,18 +15,18 @@ Usage:
     # Or via uvx in Claude desktop config
 """
 
+import asyncio
 import hashlib
 import json
 import logging
 import os
 import subprocess
-import urllib.error
 import urllib.parse
-import urllib.request
 from typing import Any
 from uuid import UUID
 
 import asyncpg
+import httpx
 from mcp.server import MCPServer
 
 # OAuth helper — local mirror of services.auth.oauth_client. See
@@ -357,10 +357,11 @@ def _api_error(result: dict) -> str:
     to "HTTP 503" and throws the diagnosis away: "inline image #3 not found in
     draft body" (400), the near-duplicate remediation (409), and the render
     failure reason (503 — CUDA OOM, degraded server, GPU busy with a holder
-    ETA; poindexter#1005) all live in ``detail``.
+    ETA; poindexter#1005) all live in ``detail``. The worker's own exception
+    handler renames it to ``message``, so both are read.
     """
     error = result.get("error", "request failed")
-    detail = result.get("detail")
+    detail = result.get("detail") or result.get("message")
     return f"{error} — {detail}" if detail else str(error)
 
 
@@ -447,7 +448,9 @@ async def approve_post(task_id: str) -> str:
     """
     full_id = await _resolve_task_id(task_id)
     result = await _api("POST", f"/api/tasks/{full_id}/approve", {"approved": True})
-    return f"Status: {result.get('status', result.get('error', '?'))}"
+    if result.get("error"):
+        return f"Failed: {_api_error(result)}"
+    return f"Status: {result.get('status', '?')}"
 
 
 @mcp.tool()
@@ -465,7 +468,9 @@ async def approve_and_publish_post(task_id: str) -> str:
         f"/api/tasks/{full_id}/approve",
         {"approved": True, "auto_publish": True},
     )
-    return f"Status: {result.get('status', result.get('error', '?'))}"
+    if result.get("error"):
+        return f"Failed: {_api_error(result)}"
+    return f"Status: {result.get('status', '?')}"
 
 
 @mcp.tool()
@@ -534,8 +539,9 @@ async def reject_post(task_id: str, reason: str = "Rejected by reviewer") -> str
         "feedback": reason,
         "allow_revisions": False,
     })
-    status = result.get("status", result.get("error", "?"))
-    return f"Rejected: {status} — {reason}"
+    if result.get("error"):
+        return f"Not rejected: {_api_error(result)}"
+    return f"Rejected: {result.get('status', '?')} — {reason}"
 
 
 @mcp.tool()
@@ -553,8 +559,9 @@ async def unapprove_post(
         "to": to,
         "feedback": feedback or None,
     })
-    status = result.get("status", result.get("error", "?"))
-    return f"Reverted: {status}"
+    if result.get("error"):
+        return f"Not reverted: {_api_error(result)}"
+    return f"Reverted: {result.get('status', '?')}"
 
 
 @mcp.tool()
@@ -562,7 +569,9 @@ async def publish_post(task_id: str) -> str:
     """Publish an approved content task to the configured site."""
     full_id = await _resolve_task_id(task_id)
     result = await _api("POST", f"/api/tasks/{full_id}/publish")
-    return f"Status: {result.get('status', result.get('error', '?'))}"
+    if result.get("error"):
+        return f"Failed: {_api_error(result)}"
+    return f"Status: {result.get('status', '?')}"
 
 
 @mcp.tool()
@@ -791,54 +800,65 @@ def _classify_worker_health(result: dict) -> str:
     )
 
 
+async def _site_check() -> str:
+    """One line on the public site named by ``app_settings.site_url``.
+
+    It used to fetch ``localhost:3000`` unless a ``SITE_URL`` variable was set.
+    On the operator stack that port is Grafana, so the tool answered "200 OK"
+    whatever state the site was in.
+    """
+    site_url = str((await _get_site_config()).get("site_url", "") or "").strip()
+    if not site_url:
+        return "Site: not configured (set site_url)"
+    try:
+        # Cloudflare answers 403 to a library's default User-Agent.
+        async with httpx.AsyncClient(
+            timeout=10, follow_redirects=True, headers={"User-Agent": "poindexter-health"}
+        ) as client:
+            status = (await client.get(site_url)).status_code
+    except Exception as e:  # noqa: BLE001 — a health line reports, it never raises
+        return f"Site: DOWN ({site_url}: {type(e).__name__} {e})".rstrip()
+    return f"Site: {status} OK ({site_url})" if status < 400 else f"Site: DOWN ({site_url}: HTTP {status})"
+
+
+def _gpu_lines(csv: str) -> list[str]:
+    """One line per card from ``nvidia-smi``'s csv, which prints one row each."""
+    lines = []
+    for row in csv.strip().splitlines():
+        vals = [v.strip() for v in row.split(",")]
+        if len(vals) == 5:
+            name, util, temp, used, total = vals
+            lines.append(f"GPU: {name}: {util}% util, {temp}C, {used}/{total} MiB VRAM")
+    return lines or ["GPU: unavailable"]
+
+
 @mcp.tool()
 async def check_health() -> str:
-    """Check the health of all Poindexter systems (site, API, worker, OpenClaw)."""
-    checks = []
-
-    # Site (configurable via SITE_URL; defaults to local Next.js dev server)
-    site_url = os.getenv("SITE_URL", "http://localhost:3000")
-    try:
-        req = urllib.request.Request(site_url)
-        resp = urllib.request.urlopen(req, timeout=10)
-        checks.append(f"Site: {resp.status} OK")
-    except Exception as e:
-        checks.append(f"Site: DOWN ({e})")
+    """Check the health of all Poindexter systems (site, API, worker, GPUs)."""
+    checks = [await _site_check()]
 
     # API
     result = await _api("GET", "/api/health")
     checks.append(f"API: {result.get('status', result.get('error', '?'))}")
 
     # Posts
-    result = await _api("GET", "/api/posts?limit=1")
-    checks.append(f"Posts: {result.get('total', '?')}")
+    posts = await _api("GET", "/api/posts?limit=1")
+    checks.append(f"Posts: {posts.get('total', '?')}")
 
-    # Worker — use the OAuth-aware client so the same auth semantics
-    # apply to the diagnostic probe as to real tool calls. The previous
-    # code hit /api/health without auth via urllib; the worker's
-    # /api/health does require a valid bearer (or, today, the legacy
-    # static one), so going through _api keeps that consistent.
-    worker_health = await _api("GET", "/api/health")
-    checks.append("Worker: " + _classify_worker_health(worker_health))
-
-    # OpenClaw
-    try:
-        urllib.request.urlopen("http://localhost:18789/status", timeout=5)
-        checks.append("OpenClaw: running")
-    except Exception:
-        checks.append("OpenClaw: offline")
+    # Worker — the same /api/health answer, read through the OAuth-aware client
+    # so this diagnostic has the auth semantics of a real tool call.
+    checks.append("Worker: " + _classify_worker_health(result))
 
     # GPU
     try:
-        r = subprocess.run(
-            ["nvidia-smi", "--query-gpu=utilization.gpu,temperature.gpu,memory.used,memory.total",
+        r = await asyncio.to_thread(
+            subprocess.run,
+            ["nvidia-smi", "--query-gpu=name,utilization.gpu,temperature.gpu,memory.used,memory.total",
              "--format=csv,noheader,nounits"],
-            capture_output=True, text=True, timeout=5
+            capture_output=True, text=True, timeout=5,
         )
-        vals = r.stdout.strip().split(", ")
-        if len(vals) >= 4:
-            checks.append(f"GPU: {vals[0]}% util, {vals[1]}C, {vals[2]}/{vals[3]} MiB VRAM")
-    except Exception:
+        checks.extend(_gpu_lines(r.stdout))
+    except Exception:  # noqa: BLE001 — no nvidia-smi on this machine
         checks.append("GPU: unavailable")
 
     return "\n".join(checks)
@@ -1003,37 +1023,40 @@ async def search_memory(
             collapsed old embeddings and are usually what you want.
     """
     try:
-        mc = await _get_memory_client()
-        hits = await mc.search(
-            query,
-            source_table=source_filter or None,
-            min_similarity=min_similarity,
-            limit=top_k,
-            include_summaries=include_summaries,
-        )
+        # The worker runs the search, not this process: hybrid retrieval and
+        # reranking need LlamaIndex and a cross-encoder, which this server's
+        # venv does not carry. Searching in-process meant a different, weaker
+        # ranking here than everywhere else.
+        params = urllib.parse.urlencode({
+            "q": query,
+            "source_table": source_filter,
+            "min_similarity": min_similarity,
+            "limit": max(1, min(int(top_k), 50)),
+            "include_summaries": str(bool(include_summaries)).lower(),
+        })
+        # The first search after a worker restart loads the reranker.
+        result = await _api("GET", f"/api/memory/search?{params}", timeout=60.0)
+        if "error" in result:
+            return f"Memory search failed: {_api_error(result)}"
+        hits = result.get("hits") or []
         if not hits:
             return f'No results for "{query}" above similarity threshold {min_similarity}.'
 
-        # Window the one-line preview onto the query rather than head-slicing
-        # it. This tool is a locator — 200 chars per hit, to decide what to
-        # go and read — so those 200 chars should be the part that MATCHED.
-        # A chunk is up to 6000 chars; its opening frequently says nothing
-        # about why it came back.
-        try:
-            from poindexter.services.rag_excerpt import excerpt_around_query as _excerpt
-        except Exception:  # pragma: no cover — services/ optional in CI shape
-            def _excerpt(text: str, _q: str, n: int) -> str:
-                return text[:n]
-
         lines = [f'Memory search: "{query}" ({len(hits)} results)\n']
         for i, hit in enumerate(hits, 1):
-            meta = hit.metadata
-            origin = meta.get("origin", hit.writer or hit.source_table)
+            meta = hit.get("metadata") or {}
+            origin = meta.get("origin", hit.get("writer") or hit["source_table"])
             mtype = meta.get("type", meta.get("state", ""))
-            payload = hit.chunk_text or hit.text_preview or ""
-            preview = _excerpt(payload, query, 200).replace("\n", " ")
+            # ``excerpt`` is the part of the chunk that matched; a worker that
+            # predates it still sends the preview.
+            preview = (hit.get("excerpt") or hit.get("text_preview") or "")[:200].replace("\n", " ")
+            # A reranked hit's ``similarity`` is an unbounded logit; the
+            # display score is the same ranking on a 0-1 scale.
+            score = hit.get("display_similarity")
+            if score is None:
+                score = hit["similarity"]
             lines.append(
-                f"{i}. [{hit.similarity:.4f}] [{hit.source_table}] {hit.source_id}"
+                f"{i}. [{score:.4f}] [{hit['source_table']}] {hit['source_id']}"
                 + (f" (origin={origin}, type={mtype})" if mtype else f" (origin={origin})")
                 + f"\n   {preview}"
             )

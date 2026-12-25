@@ -5,13 +5,13 @@ Generic TTL-based row deleter. Drops rows from `row.table_name` where `row.age_c
 ## Row configuration
 
 ```
-name:                stable slug, e.g. "embeddings.claude_sessions", "audit_log"
+name:                stable slug, e.g. "embeddings.ttl_prune.audit", "page_views"
 handler_name:        ttl_prune
 table_name:          target PostgreSQL table
 filter_sql:          optional WHERE fragment (null = no extra filtering)
 age_column:          timestamp column to compare against (default: created_at)
 ttl_days:            delete rows older than this many days
-enabled:             false until operator flips on
+enabled:             whether the scheduled run (every 6 hours) includes it
 config.batch_size:   optional (default 10000) — per-batch DELETE LIMIT
 config.dry_run:      optional (default false) — count only, no delete
 ```
@@ -24,18 +24,17 @@ config.dry_run:      optional (default false) — count only, no delete
 
 ## Operator runbook
 
-### Enabling a seeded policy
+### Checking a policy before you change it
 
 ```
-# 1. Verify what would be deleted
-poindexter retention run embeddings.claude_sessions --dry-run
+# 1. Count what it would delete, without deleting
+poindexter retention run page_views --dry-run
 
-# 2. Enable and run
-poindexter retention enable embeddings.claude_sessions
-poindexter retention run embeddings.claude_sessions
+# 2. Run it now
+poindexter retention run page_views
 
-# 3. Check Grafana -> Integrations & Admin -> Retention policies
-#    last_run_deleted should match the dry-run count
+# 3. Grafana -> Integrations & Admin -> Retention policies shows
+#    last_run_deleted
 ```
 
 ### Creating a new policy
@@ -62,15 +61,15 @@ poindexter retention run my_new_policy --dry-run
 poindexter retention enable my_new_policy
 ```
 
-### Seeded policies (all disabled)
+### Seeded policies
 
-| Name                         | Table             | Filter                             | TTL      |
-| ---------------------------- | ----------------- | ---------------------------------- | -------- |
-| `embeddings.claude_sessions` | `embeddings`      | `source_table = 'claude_sessions'` | 30 days  |
-| `embeddings.audit`           | `embeddings`      | `source_table = 'audit'`           | 90 days  |
-| `embeddings.brain`           | `embeddings`      | `source_table = 'brain'`           | 180 days |
-| `audit_log`                  | `audit_log`       | —                                  | 90 days  |
-| `brain_decisions`            | `brain_decisions` | —                                  | 90 days  |
+A fresh install seeds about 20 `ttl_prune` policies, all **enabled**. They cover logs and history tables, with windows from 2 days (`live_activity`) to a year (`cost_logs`, `atom_runs`). List yours, with their windows and last runs:
+
+```
+poindexter retention list
+```
+
+Three share the `embeddings` table and skip summary rows: `embeddings.ttl_prune.audit` (90 days), `embeddings.ttl_prune.claude_sessions` (180) and `embeddings.ttl_prune.brain` (365).
 
 ### Disabling
 
@@ -78,14 +77,10 @@ poindexter retention enable my_new_policy
 poindexter retention disable my_policy
 ```
 
-## Expected outcome
-
-Running the seeded `embeddings.claude_sessions` policy once against the current DB (13,105 total embeddings, 7,095 from claude_sessions, most from the Apr 20 backfill) will delete roughly 6,369 rows — the Apr 20 backfill dump — and leave the ~200/day steady-state untouched.
-
 ## Related
 
 - Framework overview: [Integrations](/docs/integrations/index)
 - Database schema reference: `docs/architecture/database-schema.md`
-- Sibling handlers: `retention.downsample`, `retention.temporal_summarize` (deferred)
+- Sibling handlers: `retention.downsample`, `retention.summarize_to_table`
 - GH-110 (retention framework issue)
 - GH-106 (original embeddings retention issue)

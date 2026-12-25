@@ -7,19 +7,17 @@ have ``google_impressions = 0`` / ``google_clicks = 0`` /
 ``google_avg_position = NULL`` despite ``external_metrics`` carrying
 2,500+ rows of GSC data.
 
-This one-shot UPDATE pass joins ``post_performance`` against
-``external_metrics`` (per-slug, summed over the metric_value field
-filtered by metric_name) and patches the columns in place. After it
-runs once, the regular rollup job keeps new rows accurate.
+This pass fills snapshots that still read 0 impressions from the
+``gsc_page_daily`` view: Search Console reports a day two or three days late,
+so a new post's first snapshots are written before its numbers exist. Each
+snapshot gets the window that ended on the day it was taken. Until 2026-12-25
+every empty snapshot got the CURRENT window, which wrote this month's search
+traffic onto last summer's rows.
 
 ## Config (``plugin.job.backfill_post_performance_gsc``)
 
-- ``config.gsc_window_days`` (default 30) — how far back of GSC data
-  to attribute to each snapshot. 30 matches the rollup job's window.
-  This is intentionally a snapshot of the recent window, not historical
-  per-day attribution — that would require windowing each snapshot's
-  ``measured_at`` against the GSC date column, which is more SQL than
-  the audit's "small fix" intent.
+- ``config.gsc_window_days`` (default 30): days of search data per snapshot.
+  30 matches the rollup job's window.
 - ``config.dry_run`` (default ``false``) — log what would change without
   writing.
 
@@ -65,24 +63,25 @@ class BackfillPostPerformanceGscJob:
                 # report counts (dry_run) and apply the UPDATE. UPDATE FROM
                 # against a CTE is the canonical Postgres pattern for
                 # "patch many rows from a derived table".
+                # Each snapshot gets the window that ended when IT was taken.
                 aggregate_sql = """
                     WITH gsc AS (
                       SELECT
-                        em.slug,
-                        COALESCE(SUM(em.metric_value) FILTER (
-                          WHERE em.metric_name = 'impressions'
-                        ), 0)::int AS google_impressions,
-                        COALESCE(SUM(em.metric_value) FILTER (
-                          WHERE em.metric_name = 'clicks'
-                        ), 0)::int AS google_clicks,
-                        AVG(em.metric_value) FILTER (
-                          WHERE em.metric_name = 'position' AND em.metric_value > 0
-                        ) AS google_avg_position
-                      FROM external_metrics em
-                      WHERE em.source = 'google_search_console'
-                        AND em.date > (NOW() - ($1::int || ' days')::interval)::date
-                        AND em.slug IS NOT NULL
-                      GROUP BY em.slug
+                        s.id,
+                        SUM(g.impressions)::int AS google_impressions,
+                        SUM(g.clicks)::int AS google_clicks,
+                        SUM(g.position * g.impressions)
+                          / NULLIF(SUM(g.impressions)
+                              FILTER (WHERE g.position IS NOT NULL), 0)
+                          AS google_avg_position
+                      FROM post_performance s
+                      JOIN gsc_page_daily g
+                        ON g.slug = s.slug
+                       AND g.date > s.measured_at::date - $1::int
+                       AND g.date <= s.measured_at::date
+                      WHERE COALESCE(s.google_impressions, 0) = 0
+                      GROUP BY s.id
+                      HAVING SUM(g.impressions) > 0
                     )
                 """
                 aggregate_count = await conn.fetchval(
@@ -92,23 +91,11 @@ class BackfillPostPerformanceGscJob:
                 aggregate_count = int(aggregate_count or 0)
 
                 if dry_run:
-                    candidate_count = await conn.fetchval(
-                        aggregate_sql
-                        + """
-                        SELECT COUNT(*)
-                          FROM post_performance pp
-                          JOIN gsc g ON g.slug = pp.slug
-                         WHERE COALESCE(pp.google_impressions, 0) = 0
-                           AND g.google_impressions > 0
-                        """,  # nosec B608  # literal CTE concatenation (aggregate_sql defined line 67), no user input
-                        gsc_window_days,
-                    )
-                    candidate_count = int(candidate_count or 0)
                     return JobResult(
                         ok=True,
                         detail=(
-                            f"DRY-RUN: would patch {candidate_count} post_performance "
-                            f"rows from {aggregate_count} GSC slug aggregates"
+                            f"DRY-RUN: would patch {aggregate_count} "
+                            "post_performance rows"
                         ),
                         changes_made=0,
                     )
@@ -121,9 +108,7 @@ class BackfillPostPerformanceGscJob:
                            google_clicks      = g.google_clicks,
                            google_avg_position = g.google_avg_position
                       FROM gsc g
-                     WHERE pp.slug = g.slug
-                       AND COALESCE(pp.google_impressions, 0) = 0
-                       AND g.google_impressions > 0
+                     WHERE pp.id = g.id
                     """,  # nosec B608  # literal CTE concatenation (aggregate_sql defined line 67), no user input
                     gsc_window_days,
                 )
@@ -136,15 +121,12 @@ class BackfillPostPerformanceGscJob:
 
             logger.info(
                 "[backfill_post_performance_gsc] patched %d post_performance "
-                "rows from %d GSC slug aggregates (window=%dd)",
-                updated, aggregate_count, gsc_window_days,
+                "rows (window=%dd)",
+                updated, gsc_window_days,
             )
             return JobResult(
                 ok=True,
-                detail=(
-                    f"patched {updated} post_performance rows from "
-                    f"{aggregate_count} GSC slug aggregates"
-                ),
+                detail=f"patched {updated} post_performance rows",
                 changes_made=updated,
             )
         except Exception as e:

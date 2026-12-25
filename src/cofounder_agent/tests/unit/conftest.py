@@ -873,7 +873,7 @@ def _reset_singletons_between_tests():
     # plugin registry entry-point cache (lru_cache).
     #
     # GH#311: some service tests stub ``sys.modules["plugins"]`` with a
-    # bare ``types.ModuleType("plugins")`` (e.g. ``test_stores_cli`` to
+    # bare ``types.ModuleType("plugins")`` (e.g. some CLI tests to
     # avoid dragging in apscheduler/etc.). When such a polluter mutates
     # ``sys.modules`` directly (without monkeypatch teardown), the
     # parent ``plugins`` module ends up without a ``registry`` attribute

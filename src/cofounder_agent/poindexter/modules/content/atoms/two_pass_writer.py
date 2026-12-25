@@ -159,6 +159,12 @@ class _State(TypedDict, total=False):
     # TypedDict for type-shape compatibility but never write it.
     pool_thread: str  # lookup key into _POOL_REGISTRY
     draft: str
+    # The model that wrote the first draft, and the one that last rewrote it
+    # (unset when no revise pass ran). Recorded where each call is made: an
+    # experiment's ``writer_model_override`` reaches the revise pass only, so
+    # the override is not the answer to "who wrote this article".
+    draft_model: str
+    revise_model: str
     needs: list[str]
     research_results: list[dict[str, Any]]
     external_lookups: list[dict[str, Any]]
@@ -790,8 +796,10 @@ async def _draft_node(state: _State) -> _State:
             internal_grounding_chars = len(section)
 
     draft_metrics: dict[str, int] = {}
+    draft_model = ""
 
     async def _call_draft() -> str:
+        nonlocal draft_model
         completion_info: dict[str, Any] = {}
         drafted = await generate_with_context(
             topic=state["topic"], angle=state["angle"],
@@ -810,6 +818,7 @@ async def _draft_node(state: _State) -> _State:
             # generate_with_context; this reports whether the cap was hit.
             completion_info=completion_info,
         )
+        draft_model = str(completion_info.get("model") or "")
         return _settle_capped_output(
             drafted, completion_info, phase="draft_generation",
             task_id=state.get("task_id"), site_config=site_config,
@@ -833,6 +842,7 @@ async def _draft_node(state: _State) -> _State:
     return {
         **state,
         "draft": draft,
+        "draft_model": draft_model,
         "internal_grounding_injected": ig_injected,
         "internal_grounding_source_table": ig_source_table,
         "writer_prompt_draft_chars": draft_metrics.get("prompt_chars", 0),
@@ -1149,6 +1159,8 @@ async def _revise_node(state: _State) -> _State:
     # no-override path is byte-identical to before: only one call, no
     # fallback machinery.
     using_override = bool(model_override) and model != default_model
+    # Whose text the draft holds after this pass.
+    wrote_revision = model
     if not using_override:
         # poindexter#691 — default-path empty-revise guard. A reasoning writer
         # model can intermittently return EMPTY content (all tokens spent in
@@ -1173,6 +1185,7 @@ async def _revise_node(state: _State) -> _State:
                 # terminates the loop (instead of re-looping to the cap on the
                 # same markers) and the markers don't leak into the post.
                 new_draft = _NEED_PATTERN.sub("", prior).strip() or prior
+                wrote_revision = state.get("revise_model") or ""
                 if substance == "empty":
                     _emit_empty_revise_kept_prior_finding(model=model)
                 else:
@@ -1197,10 +1210,12 @@ async def _revise_node(state: _State) -> _State:
             # production outage (not an experiment bug) and must surface
             # loudly per ``feedback_no_silent_defaults``.
             new_draft = await _call(default_model)
+            wrote_revision = default_model
 
     return {
         **state,
         "draft": new_draft,
+        "revise_model": wrote_revision,
         "revision_loops": state.get("revision_loops", 0) + 1,
         # Stash on state so run() can surface them on the writer return
         # for the caller stage to forward into capability_outcomes.
@@ -2313,7 +2328,9 @@ async def run(*, topic: str, angle: str, niche_id: UUID | str | None, pool, task
       system. Unset for manual tasks.
     - ``writer_model_override`` — Phase 1 lab harness. When set
       (string), the writer's ``_revise_node`` uses this model exactly
-      instead of resolving from app_settings. Routed via
+      instead of resolving from app_settings. **It reaches the revise pass
+      only**: the first draft and the length expansion always run on
+      ``pipeline_writer_model``, and most drafts need no revise pass. Routed via
       ``_MODEL_OVERRIDE_REGISTRY`` (same per-thread pattern as the
       pool / site_config). None / unset = production default.
       **Fallback (poindexter#574):** if the overridden model is
@@ -2371,6 +2388,10 @@ async def run(*, topic: str, angle: str, niche_id: UUID | str | None, pool, task
             "topic_kind": str(kw.get("topic_kind") or ""),
             "task_id": task_id,
             "target_length": int(kw.get("target_length") or 1200),
+            # Cleared, because a retried task resumes the same checkpoint
+            # thread and would otherwise inherit the last run's reviser.
+            "draft_model": "",
+            "revise_model": "",
             "internal_grounding": (
                 kw.get("internal_grounding")
                 if isinstance(kw.get("internal_grounding"), dict) else {}
@@ -2433,6 +2454,10 @@ async def run(*, topic: str, angle: str, niche_id: UUID | str | None, pool, task
             _emit_dangling_tail_finding(trimmed=dangling_trimmed, task_id=task_id)
         return {
             "draft": _scrub_private_repo_refs(draft_out),
+            # Who wrote it: ``model_used`` drafted, ``revise_model`` rewrote
+            # (None when no revise pass ran).
+            "model_used": final.get("draft_model") or None,
+            "revise_model": final.get("revise_model") or None,
             "snippets_used": final.get("snippets", []),
             "external_lookups": final.get("external_lookups", []),
             "revision_loops": final.get("revision_loops", 0),

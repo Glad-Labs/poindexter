@@ -1432,6 +1432,8 @@ DEFAULT_RULES: dict[str, dict[str, Any]] = {
     # Binary up/down rules (Worker, Postgres, Ollama) remain static because
     # they have no operator-tunable numbers and must fire even when the DB is
     # down (which is when dynamic rendering would fail).
+    # Sizes print with printf, not humanize: humanize adds an SI prefix, so a full
+    # disk read "15.62m GB free" (2026-12-24).
     "PoindexterDiskSpaceLow": {
         "enabled": True,
         "group": "poindexter-infrastructure",
@@ -1455,10 +1457,11 @@ DEFAULT_RULES: dict[str, dict[str, Any]] = {
         "summary": "Host disk {{ $labels.mountpoint }} has under 20 GB free",
         "description": (
             "Filesystem {{ $labels.mountpoint }} on the worker host has "
-            "{{ $value | humanize }} GB free (warning threshold: "
-            "prometheus.threshold.disk_free_warning_gb, default 20 GB). Run "
-            "`docker builder prune -af && docker image prune -af`, clear old "
-            "model files, or archive cost_logs / page_views."
+            "{{ $value | printf \"%.1f\" }} GB free (warning threshold: "
+            "prometheus.threshold.disk_free_warning_gb, default 20 GB). See what "
+            "filled it: `sudo du -xh --max-depth=2 {{ $labels.mountpoint }} | sort "
+            "-rh | head`. If it holds Docker's data, `docker builder prune -af && "
+            "docker image prune -af` frees the most."
         ),
     },
     "PoindexterDiskSpaceCritical": {
@@ -1479,10 +1482,13 @@ DEFAULT_RULES: dict[str, dict[str, Any]] = {
         "summary": "Host disk {{ $labels.mountpoint }} has under 10 GB free — imminent",
         "description": (
             "Filesystem {{ $labels.mountpoint }} on the worker host is down to "
-            "{{ $value | humanize }} GB free. Postgres writes, Docker pulls, "
-            "and image generation will start failing. Free space now: "
-            "`docker builder prune -af && docker image prune -af` (the 2026-07-23 "
-            "root-fill shut Postgres down mid-WAL-redo — act immediately)."
+            "{{ $value | printf \"%.1f\" }} GB free. Programs that write to this disk "
+            "will start failing. If it holds / or Docker's data, that includes "
+            "Postgres (the 2026-07-23 root-fill shut it down mid-WAL-redo), so act "
+            "immediately: `docker builder prune -af && docker image prune -af`. "
+            "On any other disk that command frees nothing: run "
+            "`sudo du -xh --max-depth=2 {{ $labels.mountpoint }} | sort -rh | head` "
+            "to see what filled it."
         ),
     },
     # Brain database capacity warning. Replaces the Grafana-managed SQL alert
@@ -1504,7 +1510,7 @@ DEFAULT_RULES: dict[str, dict[str, Any]] = {
         "category": "infrastructure",
         "summary": "Brain database exceeds 5 GB",
         "description": (
-            "poindexter_brain database size is {{ $value | humanize }} GB "
+            "poindexter_brain database size is {{ $value | printf \"%.1f\" }} GB "
             "(warning threshold: prometheus.threshold.brain_db_size_warning_gb, "
             "default 5 GB). Consider archiving old data or pruning "
             "retention_policies rows (sensor_samples, cost_logs, embeddings)."
@@ -1550,7 +1556,7 @@ DEFAULT_RULES: dict[str, dict[str, Any]] = {
         "category": "infrastructure",
         "summary": "Container {{ $labels.name }} memory high for 30m",
         "description": (
-            "{{ $labels.name }} has held {{ $value | humanize }} GB working set "
+            "{{ $labels.name }} has held {{ $value | printf \"%.1f\" }} GB working set "
             "(non-reclaimable — what the OOM killer counts) for 30 minutes "
             "(warning threshold: "
             "prometheus.threshold.container_memory_warning_gb, default 8 GB). "
@@ -1685,7 +1691,7 @@ DEFAULT_RULES: dict[str, dict[str, Any]] = {
         "description": (
             "Swap free has averaged under "
             "prometheus.threshold.host_memory_swap_free_warning_percent% "
-            "over 2h ({{ $value | humanize }}% free, 2h mean). The host is "
+            "over 2h ({{ $value | printf \"%.1f\" }}% free, 2h mean). The host is "
             "living beyond RAM+swap — dormant model servers (TTS/audio "
             "sidecars) park themselves in swap, and any model-load burst "
             "can tip the box into global-OOM thrash before the acute rules "

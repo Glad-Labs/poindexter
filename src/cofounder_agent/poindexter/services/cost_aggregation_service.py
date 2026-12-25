@@ -28,14 +28,17 @@ class CostAggregationService:
     Cost analytics service using PostgreSQL cost_logs table
     """
 
-    def __init__(self, db_service=None):
+    def __init__(self, db_service=None, site_config=None):
         """
         Initialize cost aggregation service
 
         Args:
             db_service: DatabaseService instance (injected)
+            site_config: SiteConfig supplying the electricity rate and coverage
+                knobs; None uses the ledger's documented defaults.
         """
         self.db = db_service
+        self._site_config = site_config
         # Unset sentinel — NOT a hardcoded budget. The real monthly cap is read
         # per call from app_settings.monthly_spend_limit_usd (the single
         # cost_guard cap); 0.0 means "no budget configured" so get_summary /
@@ -428,7 +431,9 @@ class CostAggregationService:
             # axis (genuinely-paid cloud): monthly_spend_limit_usd is an API
             # cap, electricity has its own throttle ceiling (P3), and the P1
             # write invariant keeps local rows at $0 so the api axis is clean.
-            month = await cost_ledger.get_spend(self.db.pool, window="month")
+            month = await cost_ledger.get_spend(
+                self.db.pool, window="month", site_config=self._site_config
+            )
             amount_spent = month.api_usd
 
             # Calculate days

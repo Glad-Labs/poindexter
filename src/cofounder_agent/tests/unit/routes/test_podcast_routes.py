@@ -294,7 +294,8 @@ class TestPodcastFeed:
                 "post_id": "11111111-1111-1111-1111-111111111111",
                 "title": "Ep One",
                 "slug": "ep-one",
-                "excerpt": "An episode.",
+                "excerpt": "---",
+                "seo_description": "What the episode says about <b>GPUs</b>.",
                 "seo_keywords": "ai,ml",
                 "published_at": datetime(2026, 6, 1, tzinfo=timezone.utc),
                 "url": "https://cdn.example.com/podcast/v2/ep1.mp3",
@@ -316,6 +317,9 @@ class TestPodcastFeed:
         assert "<item>" in resp.text
         assert "Ep One" in resp.text
         assert "https://cdn.example.com/podcast/v2/ep1.mp3" in resp.text
+        # The excerpt is a leftover "---": the search description stands in.
+        assert resp.text.count("What the episode says about GPUs .") == 2
+        assert "---" not in resp.text
 
     def test_feed_sql_filters_on_media_to_generate(self):
         """The RSS feed must only list posts that opted into podcasts.

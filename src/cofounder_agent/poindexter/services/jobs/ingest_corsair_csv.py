@@ -24,10 +24,10 @@ The corsair handler is idempotent (``ON CONFLICT DO NOTHING`` on samples + a
 monotonic byte cursor), so ``RunTapsJob``'s redundant hourly corsair pass just
 finds "no new bytes" and no-ops — the two paths don't fight.
 
-A future ``run_all`` refinement that respects each row's per-row ``schedule``
-(the long-noted TODO in ``run_taps.py``) would subsume this job. Until a second
-high-frequency *local* tap exists, the scoped job is the lower-blast-radius fix
-— it never touches the runner's shared walk.
+``RunTapsJob`` honours each row's ``schedule``, but its walk is hourly, so it
+cannot run this row every 5 minutes. Until a second high-frequency *local* tap
+exists, the scoped job is the lower-blast-radius fix — it never touches the
+runner's shared walk.
 """
 
 from __future__ import annotations

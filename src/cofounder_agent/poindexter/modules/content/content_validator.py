@@ -507,6 +507,10 @@ PLACEHOLDER_MARKER_PATTERNS = [
     r"\[posts?/[a-z0-9_\-]{3,}\](?!\()",
     # Alternative shapes a model might emit when asked for "post-id tokens".
     r"\[POSTS?[_\s\-]?ID[:\-=]\s*[^\]]{1,80}\]",
+    # The two_pass writer's own "look this up" marker. Its revise loop fills or
+    # strips them, but gives up at a cap; one draft kept two and scored 100
+    # here (task 89cf9aaf, 2026-12-22). Only the LLM critic objected.
+    r"\[EXTERNAL_NEEDED\b[^\]]{0,300}\]?",
 ]
 
 # Orphaned attribution fragments (poindexter#532). The writer occasionally
@@ -2291,7 +2295,7 @@ def validate_content(
     if _enabled("unresolved_placeholder"):
         issues.extend(_check_patterns(
             full_text, PLACEHOLDER_MARKER_PATTERNS, "critical", "unresolved_placeholder",
-            "Unresolved internal-link placeholder leaked to content: '{matched}'"
+            "Unresolved writer placeholder leaked to content: '{matched}'"
         ))
 
     # 7b-bis-2. Placeholder citation artifacts (#766) — bracketed labels echoing

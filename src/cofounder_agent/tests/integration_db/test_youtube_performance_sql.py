@@ -8,7 +8,8 @@ Drives the real path end to end: report rows shaped like the CSVs go through
   in the natural key) and are summed;
 - average view duration and retention are derived from the summed counts;
 - thumbnail CTR is weighted by each day's impressions;
-- traffic sources are named, and search terms come from source 5.
+- traffic sources are named;
+- search terms are the newest snapshot alone, because snapshots overlap.
 """
 
 from __future__ import annotations
@@ -111,7 +112,7 @@ async def test_report_rows_read_back_as_per_video_numbers(test_pool):
         })
         await _write(test_pool, "youtube_traffic", {
             **_split("unsubscribed", views=8, engaged_views=8, watch_time_minutes=1),
-            "traffic_source_type": "5", "traffic_source_detail": "itest gpu undervolting",
+            "traffic_source_type": "5", "traffic_source_detail": "",
         })
 
         perf = await yp.channel_performance(
@@ -128,6 +129,44 @@ async def test_report_rows_read_back_as_per_video_numbers(test_pool):
         assert video.impressions == 400
         assert video.click_through_rate == pytest.approx(0.08)
         assert video.sources == {"Shorts feed": 12, "YouTube search": 8}
-        assert ("itest gpu undervolting", 8) in perf.search_terms
     finally:
         await _cleanup(test_pool)
+
+
+async def test_search_terms_are_the_newest_snapshot_in_the_window(test_pool):
+    path = next(
+        (Path(yp.__file__).parent / "migrations").glob("*_add_the_youtube_search_terms_tap_*.py")
+    )
+    spec = importlib.util.spec_from_file_location("yt_terms_migration_itest", path)
+    module = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(module)
+
+    async def snapshot(day: dt.date, **terms: int) -> None:
+        for term, views in terms.items():
+            await external_metrics_writer(
+                {"stream": "search_terms", "record": {
+                    "date": day.isoformat(), "term": term, "window_days": 90,
+                    "views": views, "watch_time_minutes": 1,
+                }},
+                site_config=None, row={"name": module.NAME, "config": module.CONFIG}, pool=test_pool,
+            )
+
+    async def clean() -> None:
+        async with test_pool.acquire() as conn:
+            await conn.execute("DELETE FROM external_metrics WHERE source = 'youtube_search_terms'")
+
+    await clean()
+    try:
+        await snapshot(_DAY, cerebras=7, gone=9)
+        await snapshot(_DAY + dt.timedelta(days=1), cerebras=8, asml=10)
+        await snapshot(_DAY + dt.timedelta(days=30), later=99)
+
+        perf = await yp.channel_performance(test_pool, days=5, end=_DAY + dt.timedelta(days=3))
+        assert perf.search_terms == [("asml", 10), ("cerebras", 8)]
+        assert (perf.search_terms_days, perf.search_terms_end) == (90, _DAY + dt.timedelta(days=1))
+
+        before = await yp.channel_performance(test_pool, days=5, end=_DAY - dt.timedelta(days=1))
+        assert before.search_terms == [] and before.search_terms_end is None
+    finally:
+        await clean()

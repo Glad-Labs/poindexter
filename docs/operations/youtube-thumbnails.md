@@ -103,6 +103,15 @@ It is stored as a `video_short_thumbnail` asset, shown in the media drawer
 above the Short, and uploaded with it by `media_distribute`. The upload
 outcome is stamped on its row the same way as the long one's.
 
+**A Short with no long video gets its own words (2026-12-24).** A news Short
+has no long thumbnail to share a headline with, and no featured image either.
+Until then it got the presenter portrait with no text, so 12 of the 16 Short
+thumbnails on disk were the same file. The hook is now written from the Short's
+own title, description and narration, under the long hook's checks and
+`video_thumbnail_hook_*` settings. If the model's line is rejected twice, the
+thumbnail still carries the image alone and `hook_note` says why. A Short whose
+long thumbnail exists but has no words stays wordless, to match its pair.
+
 **Partner Program only.** YouTube accepts custom Shorts thumbnails only from
 YouTube Partner Program channels (rolled out from July 2026). On a channel
 outside the program the Short still uploads, keeps YouTube's frame, and a

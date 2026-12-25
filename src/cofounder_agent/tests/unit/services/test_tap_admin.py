@@ -107,3 +107,25 @@ async def test_the_real_registries_know_the_sources_prod_runs():
                  "hackernews", "devto", "web_search", "knowledge", "internal_rag"):
         assert name in sources, name
     assert ta.TOPIC_SOURCE_HANDLER in ta.registered_tap_handlers()
+
+
+@pytest.mark.parametrize("schedule", ["0 6 * * *", "hourly", "every 0 hours"])
+async def test_a_schedule_the_runner_cannot_read_is_refused(registries, store, schedule):
+    with pytest.raises(ta.TapAdminError, match="every N hours"):
+        await ta.create_tap(
+            None, name="gsc", tap_type="tap-gsc", handler="singer_subprocess", schedule=schedule,
+        )
+    with pytest.raises(ta.TapAdminError, match="every N hours"):
+        await ta.set_schedule(None, "gsc", schedule)
+    assert store["upserts"] == []
+
+
+async def test_set_schedule_changes_only_the_schedule(store):
+    store["existing"] = {"name": "feed", "schedule": "every 6 hours", "config": {"a": 1}}
+    assert await ta.set_schedule(None, "feed", " every 1 hour ") is True
+    assert store["upserts"] == [{"name": "feed", "schedule": "every 1 hour", "config": {"a": 1}}]
+
+
+async def test_set_schedule_reports_a_missing_tap(store):
+    assert await ta.set_schedule(None, "nope", "every 1 hour") is False
+    assert store["upserts"] == []

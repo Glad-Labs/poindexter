@@ -1112,14 +1112,24 @@ class GenerateContentStage:
             )
 
         draft = result.get("draft") or ""
-        # The atom's writer helpers all call ollama_chat_text with this
-        # model. Falls back to the scheduler label (same resolver) if
-        # the atom doesn't surface model_used.
-        model_used = result.get("model_used") or scheduler_model_label
+        # The model that wrote the first draft, as the atom reports it. The
+        # atom used to report nothing, so this fell back to the scheduler
+        # label — the experiment variant's model — and 40-odd articles that
+        # Claude drafted were stored as written by GLM or Qwen, which only
+        # ever run the revise pass. With no report, name the writer pin (what
+        # drafts), never the variant. Same resolver as before, so a local
+        # model keeps its bare spelling.
+        model_used = resolve_writer_model(
+            model=result.get("model_used"), site_config=site_config,
+        )
+        revise_model = result.get("revise_model")
         metrics: dict[str, Any] = {
             "writer_atom": "atoms.two_pass_writer",
             "snippets_used_count": len(result.get("snippets_used") or []),
-            "models_used_by_phase": {"generate_content": model_used},
+            "models_used_by_phase": {
+                "generate_content": model_used,
+                **({"revise": revise_model} if revise_model else {}),
+            },
             "model_selection_log": {
                 "generate_content": {
                     "preferred": model_used,

@@ -41,7 +41,7 @@ def test_downsample_counts_raw_rows_past_the_window_anchored_at_the_last_run():
     )
     assert isinstance(q, BacklogQuery)
     assert "FROM gpu_metrics" in q.sql
-    assert "timestamp < $2::timestamptz - make_interval(days => $1)" in q.sql
+    assert "timestamp < date_trunc('hour', $2::timestamptz - make_interval(days => $1))" in q.sql
     assert q.params == (30, ran)
 
 
@@ -50,7 +50,7 @@ def test_downsample_without_a_run_falls_back_to_now():
         "downsample",
         {"table_name": "sensor_samples", "age_column": "sampled_at", "downsample_rule": _RULE},
     )
-    assert "sampled_at < now() - make_interval(days => $1)" in q.sql
+    assert "sampled_at < date_trunc('hour', now() - make_interval(days => $1))" in q.sql
     assert q.params == (30,)
 
 

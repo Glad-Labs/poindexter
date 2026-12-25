@@ -174,6 +174,10 @@ needle? — is queryable. This is the empirical proof the loop works and the
 training signal for an eventual successor that learns which refreshes are worth
 doing.
 
+The baseline covers the 30 days before the refresh. The outcome covers only the
+days after it. If Search Console has reported nothing since the refresh (the
+tap is down), the row waits instead of being recorded as unseen.
+
 ## Query-dimension ingestion (#764)
 
 Phase 1 and Phase 2 both work from **page-level** GSC data — `external_metrics`
@@ -195,6 +199,15 @@ fall out for free. Activation is a one-off script
 (`scripts/enable_gsc_query_dimension.py`) run once against the live tap row,
 separate from the code deploy — mirrors how `seo.refresh.enabled` was flipped
 only after explicit operator sign-off in Milestone B.
+
+**The per-query rows repeat the page's impressions.** They sit in
+`external_metrics` under the same slug as the page's own rows, so a plain
+`SUM ... WHERE slug = ...` counts most impressions twice. Read a post's figures
+from the `gsc_page_daily` view (page rows, web search, one row per post per
+day), and weight position by impressions. The post rollup did neither until
+2026-12-25: it stored 19,889 impressions for a month Google counted as 13,235,
+and put a post ranked 13 at 36. Migration `20261225_034018` recomputed the
+stored snapshots, baselines and outcomes.
 
 **Topic-side:** `GscQueryGapSource`
 ([`services/topic_sources/gsc_query_gap.py`](../../src/cofounder_agent/poindexter/services/topic_sources/gsc_query_gap.py))
@@ -290,7 +303,7 @@ seo.refresh.query_targets.auto_publish_after_clean_runs` in its metadata; the
   top query drifts, and each drift is a new row.
 - **It is measured against its own query.** The baseline is that query's
   position and CTR, so the outcome is the query's numbers on the days after the
-  refresh, not the page snapshot. No impressions since is recorded as NULL,
+  refresh, not the page's. No impressions since is recorded as NULL,
   never as position 0.
 
 Two rules apply to every row since the same change. A post refreshed inside
@@ -318,10 +331,10 @@ The analyzer's `job_run` metrics carry `query_rows_scanned`, `query_targets`
 and `query_targets_pruned`. A `query_rows_scanned` of 0 with the switch on
 means the tap has stopped landing the query dimension.
 
-**Unproven:** whether a meta rewrite moves these numbers at all. The 15
-page-level refreshes measured to 2026-12-22 moved average position 14.1 → 13.4
-and CTR 0.76% → 0.17%, which is not a result. Those were aimed at the post's
-own title. This tier is the first aimed at a real search, and its outcome rows
+**Unproven:** whether a meta rewrite moves these numbers at all. Across the 15
+page-level refreshes measured to 2026-12-22, average position went from 9.6 to
+11.2 (3 posts improved) and CTR from 0.15% to 0.22%, on 8 and 18 clicks. That is
+not a result. Those were aimed at the post's own title. This tier is the first aimed at a real search, and its outcome rows
 are the test.
 
 ## Status

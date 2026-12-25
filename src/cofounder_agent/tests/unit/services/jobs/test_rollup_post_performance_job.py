@@ -239,7 +239,7 @@ class TestRollupPostPerformanceJobRun:
         await _insert_test_post(db_pool, slug="rollup-test-gsc")
         # Two impressions rows + one clicks row + two position rows over
         # the past few days. SUM(impressions)=150, SUM(clicks)=12,
-        # AVG(position)=3.5 (3.0 and 4.0 averaged).
+        # position = (3.0 x 100 + 4.0 x 50) / 150, weighted by impressions.
         await _insert_gsc_metric(db_pool, slug="rollup-test-gsc",
                                  metric_name="impressions", metric_value=100, days_ago=2)
         await _insert_gsc_metric(db_pool, slug="rollup-test-gsc",
@@ -266,7 +266,7 @@ class TestRollupPostPerformanceJobRun:
         assert row is not None
         assert row["google_impressions"] == 150
         assert row["google_clicks"] == 12
-        assert row["google_avg_position"] == pytest.approx(3.5, abs=0.01)
+        assert float(row["google_avg_position"]) == pytest.approx(3.33, abs=0.01)
 
     async def test_gsc_window_days_excludes_old_metrics(self, db_pool):
         """gsc_window_days config should clip out external_metrics outside the window."""

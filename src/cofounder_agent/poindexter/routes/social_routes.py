@@ -15,6 +15,7 @@ from poindexter.services.database_service import DatabaseService
 from poindexter.services.social_drafts import (
     SocialDraftRow,
     SocialDraftsService,
+    SocialDraftStateError,
     SocialDraftTooLongError,
 )
 from poindexter.utils.route_utils import get_database_dependency, get_site_config_dependency
@@ -131,7 +132,10 @@ async def reject_draft(
     draft_id: str,
     db_service: DatabaseService = Depends(get_database_dependency),
 ) -> dict[str, Any]:
-    await _svc.reject_draft(draft_id, db_service.pool)
+    try:
+        await _svc.reject_draft(draft_id, db_service.pool)
+    except SocialDraftStateError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     return {"ok": True}
 
 
@@ -147,6 +151,8 @@ async def edit_draft(
             draft_id, body.content, body.platform_config, db_service.pool,
             site_config=site_config,
         )
+    except SocialDraftStateError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except SocialDraftTooLongError as exc:
         # 422, not 409: nothing about the draft's state is wrong, the
         # submitted copy is. The detail carries the count and the limit.

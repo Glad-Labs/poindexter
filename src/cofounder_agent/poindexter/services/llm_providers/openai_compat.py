@@ -41,6 +41,7 @@ from typing import Any
 
 import httpx
 
+from poindexter.brain.docker_utils import hostside_url
 from poindexter.plugins.llm_provider import Completion, Token
 from poindexter.services.cost_guard import is_local_base_url
 
@@ -99,7 +100,7 @@ class OpenAICompatProvider:
             else cfg.get("timeout_seconds", 120)
         )
         return {
-            "base_url": (cfg.get("base_url") or self._default_base_url).rstrip("/"),
+            "base_url": hostside_url(cfg.get("base_url") or self._default_base_url).rstrip("/"),
             "api_key": cfg.get("api_key") or "",
             "timeout": timeout,
             "default_embed_model": cfg.get("default_embed_model", "nomic-embed-text"),

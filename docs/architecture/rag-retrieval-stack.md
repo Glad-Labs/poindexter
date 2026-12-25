@@ -89,11 +89,11 @@ part of the chunk the query matched: lexical term-overlap scoring over sliding
 windows, no model call, deterministic, head-slice fallback when the query has no
 content words or none appear in the chunk. Applied at:
 
-| Call site                                      | Budget setting                         | Default                |
-| ---------------------------------------------- | -------------------------------------- | ---------------------- |
-| Writer snippet block (`_format_snippet_block`) | `writer_rag_context_snippet_max_chars` | `500`                  |
-| Cross-encoder reranker                         | `rag_rerank_max_chars`                 | `2000`                 |
-| MCP `search_memory`, cofounder chat lines      | fixed (200 / 180)                      | locators, not payloads |
+| Call site                                      | Budget setting                         | Default                                                                                                                                                   |
+| ---------------------------------------------- | -------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Writer snippet block (`_format_snippet_block`) | `writer_rag_context_snippet_max_chars` | `500`                                                                                                                                                     |
+| Cross-encoder reranker                         | `rag_rerank_max_chars`                 | `2000`                                                                                                                                                    |
+| MCP `search_memory`, cofounder chat lines      | fixed (200 / 180)                      | locators, not payloads. The MCP tool searches through the worker's `GET /api/memory/search`, because its own venv has neither LlamaIndex nor the reranker |
 
 `rag_rerank_max_chars` defaults to roughly the 512 tokens
 `cross-encoder/ms-marco-MiniLM-L-6-v2` accepts. Past that **the model**

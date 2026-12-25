@@ -937,7 +937,9 @@ success. Each run therefore persists its own proof-of-work:
 - `~/.poindexter/deploy-checkout-sync.status.json` — one machine-readable object
   (`result`, `head`, `previousHead`, `restarted[]`, `timestamp`) for a Grafana
   textfile collector / phone check. `result` ∈ `deployed` | `synced-no-change` |
-  `synced-norestart` | `baseline-recorded` | `flow-gap-skip` | `error`.
+  `synced-norestart` | `baseline-recorded` | `flow-gap-skip` | `error`. The Linux
+  driver writes `deferred-active-flow` for a busy stack and
+  `deferred-image-ready` when the worker image took most of the pass to build.
 
 ```powershell
 pwsh ./scripts/deploy-checkout-sync.ps1 -Status    # task state + clone HEAD + last status + log tail
@@ -1463,7 +1465,7 @@ deployed, not even the ones that were finished, and no status or heartbeat
 was written, so the brain paged `deploy_sync_stale`, "the timer has stopped",
 while the timer was firing every time.
 
-Four things now keep such a rebuild moving and visible.
+Five things now keep such a rebuild moving, visible and harmless.
 
 **1. Finished downloads are kept.** The install steps of `Dockerfile.worker`,
 the coordinator `Dockerfile`, the brain's `Dockerfile` and
@@ -1500,12 +1502,15 @@ failed step in a pass that still reports, not the end of the pass.
 without the launcher, has no limit. That is the way to push one very slow build
 through.
 
-- Services that are running are built first, in one build. Parked ones follow
-  with the time that is left, so a parked image cannot hold up the worker or the
-  brain. An image that finished before the cut is tagged and deployed.
-- A container whose image was cut off is **not restarted** in that pass. Its
-  code comes from the clone, which may already import a package only the new
-  image has. It keeps running what it loaded until the image is built.
+- The services that run the clone's code over the worker image (`worker`,
+  `prefect-worker`, `pipeline-bot`) are built first and recreated straight away.
+  The other running services follow, then the parked ones with the time that is
+  left, so a parked image cannot hold up the worker or the brain. An image that
+  finished before the cut is tagged and deployed.
+- `worker` and `pipeline-bot` are **not restarted** in a pass that cut their
+  image off. They keep running what they loaded until the image is built. This
+  only matters when the clone has already moved; point 5 is what normally
+  prevents that.
 - A service whose build did not finish is left out of the health gate, because a
   rollback would record the commit as not to be rebuilt.
 
@@ -1514,6 +1519,38 @@ through.
 `~/.poindexter/deploy-build-timeouts`. After three failed passes in a row the
 brain raises `deploy_sync_failing` (Discord). A pass that is terminated from
 outside now writes an `error` status too.
+
+**5. The code waits for the image.** `prefect-worker` mounts the clone's
+`src/cofounder_agent` at `/app` and starts every flow run as a fresh process, so
+a run loads whatever the clone holds at that moment, on whatever packages its
+image has. The driver used to reset the clone first and build second. A commit
+that added a package could break every content run started in between, and after
+a build that was cut off, "in between" lasted until a later pass finished it.
+Not restarting the container is no help: there is nothing to hold back.
+
+So when the incoming commits change `pyproject.toml`, `poetry.lock` or
+`Dockerfile.worker`, the pass first builds that image from an export of
+`origin/main`, under a tag nothing runs (`poindexter-worker-prebuild`). The clone
+moves only once the image exists.
+
+- **Cut off or failed:** the clone and every container stay on the previous
+  commit. The pass reports `error` with `not deploying <sha>, whose code needs
+that image`, and the next one tries again. It exits 0, because the launcher
+  answers a non-zero exit short of origin by running the last-known-good driver.
+- **Built, but it took more than half of the build's time:** the pass ends as
+  `deferred-image-ready` and the next one deploys, with the whole pass to do it in.
+- **Built:** the pass waits for a gap again, moves the clone and builds as
+  before. Docker has every slow layer cached by then. Measured with the real
+  worker image: 78 s for the build ahead, 9 s for the compose build after it.
+
+Docker's cache key includes each file's mode, so the export has to have the modes
+the clone will have. An export at 664 against the clone's 644 re-ran the whole
+install. The driver copies the mode of every unchanged input from the clone.
+
+The price is that a worker image that cannot be built holds up **every** deploy,
+the brain's included, until a fix merges or the network is back. To move the
+clone anyway, run
+`bash ~/.poindexter/deploy-sync/deploy-sync-launcher.sh --no-prebuild`.
 
 Measured on 2026-12-24 through a proxy that limits the rate, with a worker build
 cancelled twice and then left to finish:
@@ -1539,6 +1576,13 @@ Run 3 includes the 354 MB of browser archives, which the first two never reached
   one changes their install step and so downloads each of them again in full (12
   to 15 GB for a GPU sidecar). `test_dockerfile_download_cache.py` lists them in
   `WITHOUT_THE_MOUNT`. Take one off the list when its dependencies change anyway.
+- **The clone and the image still differ for a moment.** Between the reset and
+  the recreate lies one cached build. A run that starts in it is on the new code
+  and the old image, and the recreate ends it, as it always has.
+- **Something else can move the clone.** The brain's migration-drift probe, a hand
+  fast-forward and `--no-restart` do not build first. The driver then finds the
+  clone current and builds after the fact.
+- **A health-gate rollback** puts the previous image back under the new code.
 - `docker builder prune` empties the caches. The next build then downloads
   everything again, once.
 

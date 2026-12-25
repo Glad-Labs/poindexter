@@ -835,6 +835,85 @@ async def test_no_override_single_call_no_fallback_machinery(monkeypatch):
 
 
 # ---------------------------------------------------------------------------
+# Who wrote it. An experiment's model reaches the revise pass only, so the
+# article's recorded writer must come from the draft call, not the override.
+# ---------------------------------------------------------------------------
+
+
+def _wire_draft_model(monkeypatch, *, drafts, drafted_by="claude-writer"):
+    """A draft call that reports its model the way generate_with_context does."""
+    _wire_one_revise(monkeypatch)
+    replies = iter(drafts)
+
+    async def fake_draft(*, completion_info=None, **kwargs):
+        if completion_info is not None:
+            completion_info["model"] = drafted_by
+        return next(replies)
+
+    monkeypatch.setattr(
+        "poindexter.modules.content.ai_content_generator.generate_with_context",
+        fake_draft,
+    )
+
+
+_PLAIN_DRAFT = "A finished draft with nothing left to look up. " * 12
+
+
+async def test_an_override_that_never_ran_is_not_the_writer(monkeypatch):
+    """No [EXTERNAL_NEEDED] marker → no revise pass → the variant model wrote
+    nothing, and the draft model is the whole answer."""
+    _wire_draft_model(monkeypatch, drafts=[_PLAIN_DRAFT])
+    revise = AsyncMock(return_value="must not be called")
+    monkeypatch.setattr("poindexter.services.llm_text.ollama_chat_text", revise)
+
+    result = await two_pass.run(
+        topic="t", angle="a", niche_id="n", target_length=20,
+        pool=_fake_pool_with_no_snippets(), site_config=_fake_site_config(),
+        writer_model_override="variant-model:7b",
+    )
+
+    revise.assert_not_awaited()
+    assert result["model_used"] == "claude-writer"
+    assert result["revise_model"] is None
+
+
+async def test_a_revise_pass_is_recorded_beside_the_draft(monkeypatch):
+    _wire_draft_model(monkeypatch, drafts=["Draft [EXTERNAL_NEEDED: a fact] text."])
+    monkeypatch.setattr(
+        "poindexter.services.llm_text.ollama_chat_text",
+        AsyncMock(return_value="Revised by the variant."),
+    )
+
+    result = await two_pass.run(
+        topic="t", angle="a", niche_id="n",
+        pool=_fake_pool_with_no_snippets(), site_config=_fake_site_config(),
+        writer_model_override="variant-model:7b",
+    )
+
+    assert result["model_used"] == "claude-writer"
+    assert result["revise_model"] == "variant-model:7b"
+
+
+async def test_a_failed_variant_is_not_recorded_as_the_reviser(monkeypatch):
+    """The #574 fallback rewrote it, so the fallback is what gets recorded."""
+    _wire_draft_model(monkeypatch, drafts=["Draft [EXTERNAL_NEEDED: a fact] text."])
+
+    async def fake_revise(prompt, *, model=None, **kwargs):
+        return "" if model == "variant-model:7b" else "Revised by the default."
+
+    monkeypatch.setattr("poindexter.services.llm_text.ollama_chat_text", fake_revise)
+    monkeypatch.setattr("poindexter.utils.findings.emit_finding", lambda **kw: None)
+
+    result = await two_pass.run(
+        topic="t", angle="a", niche_id="n",
+        pool=_fake_pool_with_no_snippets(), site_config=_fake_site_config(),
+        writer_model_override="variant-model:7b",
+    )
+
+    assert result["revise_model"] == "glm-4.7-5090:latest"
+
+
+# ---------------------------------------------------------------------------
 # poindexter#691 — default-path empty-revise guard (root cause).
 #
 # A reasoning writer model (e.g. a GLM thinking model) can intermittently

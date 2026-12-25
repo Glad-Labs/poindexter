@@ -82,6 +82,10 @@ if [ "$action" = "up" ]; then
   [ "$n" -le "${UP_FAIL_TIMES:-0}" ] && exit 1
   exit 0
 fi
+if [ "$action $2" = "config --services" ]; then
+  tr ',' '\\n' <<<"${COMPOSE_SERVICES:-}"
+  exit 0
+fi
 if [ "$action" = "config" ]; then  # the compose project the health gate is scoped to
   printf '{"name": "%s"}\n' "${FAKE_COMPOSE_PROJECT-glad-labs-website}"
   exit 0
@@ -235,7 +239,9 @@ def _ups(rig: dict) -> list[str]:
     bug it exists to catch.
     """
     return [
-        e for e in _events(rig) if e.startswith("start-stack up") and "--force-recreate" not in e
+        e
+        for e in _events(rig)
+        if e.startswith("start-stack up -d") and "--force-recreate" not in e
     ]
 
 
@@ -849,7 +855,7 @@ class TestGameModeReparkIsScopedToTheStack(_ScenarioRig):
         _advance_origin(rig, "src/cofounder_agent/poindexter/brain/probe.py")
         proc = self._sync(rig)
         assert proc.returncode == 0, proc.stdout + proc.stderr
-        configs = [e for e in _events(rig) if e.startswith("start-stack config ")]
+        configs = [e for e in _events(rig) if e.startswith("start-stack config --format")]
         assert configs == ["start-stack config --format json --no-interpolate"]
         assert self._stops(rig) == ["docker stop -t 20 poindexter-image-gen-server"]
 
@@ -865,6 +871,96 @@ class TestGameModeReparkIsScopedToTheStack(_ScenarioRig):
         assert self._stops(rig) == ["docker stop -t 20 poindexter-image-gen-server"], (
             "unscoped is the old behaviour, not a reason to skip the re-park"
         )
+
+
+class TestAGameIsNotInterruptedByADeploy(_ScenarioRig):
+    """`up -d` starts every stopped service, so it started the GPU sidecars game
+    mode had parked and step 6c stopped them about 90 s later, on every deploy
+    of the evening. They are now left out of the apply and only recreated."""
+
+    _SERVICES = "auto-embed,brain-daemon,image-gen-server,chatterbox"
+
+    def _parked_rig(self, tmp_path: Path, *, status: str = "exited", game: bool = True) -> dict:
+        scenario = {
+            "containers": {
+                svc: _doc(
+                    f"poindexter-{svc}",
+                    f"glad-labs-website-{svc}",
+                    manifest=_M1,
+                    created=_BEFORE_THE_PASS,
+                    status=status,
+                )
+                for svc in ("image-gen-server", "chatterbox")
+            },
+            "tags": {},
+        }
+        if game:
+            # speaches is parked but not a service here: it must not be named
+            scenario["game_mode"] = {"parked": "speaches,image-gen-server,chatterbox"}
+        return self._rig(tmp_path, scenario)
+
+    @staticmethod
+    def _all_ups(rig: dict) -> list[str]:
+        return [e for e in _events(rig) if e.startswith("start-stack up")]
+
+    def test_the_apply_leaves_the_parked_services_out(self, tmp_path):
+        rig = self._parked_rig(tmp_path)
+        _advance_origin(rig, "docs/note.md")
+        proc = self._sync(rig, COMPOSE_SERVICES=self._SERVICES)
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        assert self._all_ups(rig) == [
+            "start-stack up -d --no-build auto-embed brain-daemon",
+            "start-stack up --no-start --no-build --no-deps image-gen-server chatterbox",
+        ]
+        assert "game mode active: not starting image-gen-server chatterbox" in self._log(rig)
+
+    def test_a_parked_service_rebuilt_mid_game_is_not_started(self, tmp_path):
+        rig = self._parked_rig(tmp_path)
+        _advance_origin(rig, "scripts/tts_sidecars/server.py")
+        proc = self._sync(rig, COMPOSE_SERVICES=self._SERVICES)
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        assert "start-stack build chatterbox" in _events(rig)
+        assert [e for e in self._all_ups(rig) if "chatterbox" in e] == [
+            "start-stack up --no-start --no-build --no-deps image-gen-server chatterbox"
+        ]
+        assert _status(rig)["result"] == "deployed"
+
+    def test_a_parked_service_recreated_mid_game_is_not_swept_up_as_stranded(self, tmp_path):
+        """`up --no-start` leaves it `created`, which the sweep reads as an
+        interrupted recreate and starts."""
+        rig = self._parked_rig(tmp_path)
+        _advance_origin(rig, "docs/note.md")
+        self._sync(
+            rig,
+            COMPOSE_SERVICES=self._SERVICES,
+            STRANDED_NAMES="poindexter-chatterbox\tchatterbox,poindexter-worker\tworker",
+        )
+        assert [e for e in _events(rig) if e.startswith("docker start ")] == [
+            "docker start poindexter-worker"
+        ]
+
+    def test_one_that_is_running_anyway_is_still_stopped(self, tmp_path):
+        rig = self._parked_rig(tmp_path, status="running")
+        _advance_origin(rig, "docs/note.md")
+        self._sync(rig, COMPOSE_SERVICES=self._SERVICES)
+        assert [e for e in _events(rig) if e.startswith("docker stop ")] == [
+            "docker stop -t 20 poindexter-image-gen-server",
+            "docker stop -t 20 poindexter-chatterbox",
+        ]
+
+    def test_an_unreadable_service_list_applies_everything_as_before(self, tmp_path):
+        rig = self._parked_rig(tmp_path)
+        _advance_origin(rig, "docs/note.md")
+        proc = self._sync(rig, COMPOSE_SERVICES="")
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        assert self._all_ups(rig) == ["start-stack up -d --no-build"]
+        assert "the service list could not be read" in self._log(rig)
+
+    def test_outside_a_game_nothing_is_left_out(self, tmp_path):
+        rig = self._parked_rig(tmp_path, game=False)
+        _advance_origin(rig, "docs/note.md")
+        self._sync(rig, COMPOSE_SERVICES=self._SERVICES)
+        assert self._all_ups(rig) == ["start-stack up -d --no-build"]
 
 
 class TestApplyRetry:

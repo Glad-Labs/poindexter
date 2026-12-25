@@ -49,7 +49,7 @@ _NON_TEXT_FIXABLE_PROVIDERS = ("vision_gate", "url_verifier", "http_head", "fres
 def reviewer_to_dict(r: Any) -> dict[str, Any]:
     """Serialize a ReviewerResult (or duck-typed equivalent) to a plain
     dict for the ``qa_rail_reviews`` state channel."""
-    return {
+    out = {
         "reviewer": r.reviewer,
         "approved": bool(r.approved),
         "score": float(r.score),
@@ -58,6 +58,9 @@ def reviewer_to_dict(r: Any) -> dict[str, Any]:
         "advisory": bool(getattr(r, "advisory", False)),
         "not_applicable": bool(getattr(r, "not_applicable", False)),
     }
+    if rules_fired := getattr(r, "rules_fired", None):
+        out["rules_fired"] = dict(rules_fired)
+    return out
 
 
 def not_applicable_review(

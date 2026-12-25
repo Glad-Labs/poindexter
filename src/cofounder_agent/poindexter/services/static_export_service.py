@@ -35,6 +35,7 @@ from typing import Any
 
 from poindexter.services.logger_config import get_logger
 from poindexter.services.site_config import SiteConfig
+from poindexter.utils.plain_text import plain_text
 
 # #272 Phase-2d: the module-level ``site_config`` global + ``set_site_config``
 # setter were removed. ``export_post`` / ``export_full_rebuild`` / ``_upload_json``
@@ -165,38 +166,13 @@ async def _fetch_authors(pool) -> list[dict]:
     return [dict(r) for r in rows]
 
 
-# An HTML tag, or one cut off by the length limit that made the excerpt.
-_TAG_RE = _re_markdown.compile(r"<[a-zA-Z/!][^>]*(?:>|$)")
-# A markdown link, or one cut off inside its address the same way.
-_MD_LINK_RE = _re_markdown.compile(r"!?\[([^\]]*)\]\([^)]*(?:\)|$)")
-# A bullet at a line start, or one flattened mid-line ("home. - **Gap:** Why").
-# A plain " - " is punctuation and stays.
-_BULLET_RE = _re_markdown.compile(r"(?m)^[ \t]*[-*] |(?<= )[-*] (?=\*\*)")
-
-
-def _plain_text(value: str | None) -> str | None:
-    """A one-line field as the reader should see it: no markup.
-
-    Excerpts and search fields are shown as text, so markup in them is printed.
-    Eleven published posts had some on 2026-12-24, one of them a truncated
-    ``<img src="https://…`` in the intro paragraph.
-    """
-    if not value:
-        return value
-    text = _TAG_RE.sub(" ", value)
-    text = _MD_LINK_RE.sub(r"\1", text)
-    text = _BULLET_RE.sub("", text)
-    text = text.replace("**", "").replace("`", "").replace("\\$", "$")
-    return " ".join(text.split())
-
-
 def _post_summary(post: dict) -> dict:
     """Strip content from a post dict for listing responses."""
     return {
         "id": str(post["id"]),
         "title": post["title"],
         "slug": post["slug"],
-        "excerpt": _plain_text(post.get("excerpt")),
+        "excerpt": plain_text(post.get("excerpt")),
         "featured_image_url": post.get("featured_image_url") or post.get("cover_image_url"),
         "cover_image_url": post.get("cover_image_url"),
         # Vision-generated alt for the featured image (posts.metadata) — the
@@ -205,11 +181,11 @@ def _post_summary(post: dict) -> dict:
         "author_id": str(post["author_id"]) if post.get("author_id") else None,
         "category_id": str(post["category_id"]) if post.get("category_id") else None,
         "status": post.get("status", "published"),
-        "seo_title": _plain_text(post.get("seo_title")),
-        "seo_description": _plain_text(post.get("seo_description")),
+        "seo_title": plain_text(post.get("seo_title")),
+        "seo_description": plain_text(post.get("seo_description")),
         "seo_keywords": post.get("seo_keywords"),
         # The answer-first "In brief" summary (services.post_summaries), or None.
-        "summary": _plain_text(post.get("summary")) or None,
+        "summary": plain_text(post.get("summary")) or None,
         "niche_slug": post.get("niche_slug") or "",
         "tags": list(post.get("tags") or []),
         "published_at": post["published_at"].isoformat() if post.get("published_at") else None,
@@ -358,7 +334,7 @@ def _build_json_feed(posts: list[dict], site_url: str, site_title: str) -> dict:
             "id": f"{site_url}/posts/{post['slug']}",
             "url": f"{site_url}/posts/{post['slug']}",
             "title": post["title"],
-            "summary": _plain_text(post.get("excerpt")) or _plain_text(post.get("seo_description")) or "",
+            "summary": plain_text(post.get("excerpt")) or plain_text(post.get("seo_description")) or "",
             "date_published": post["published_at"].isoformat() if post.get("published_at") else None,
             "date_modified": post["updated_at"].isoformat() if post.get("updated_at") else None,
         }

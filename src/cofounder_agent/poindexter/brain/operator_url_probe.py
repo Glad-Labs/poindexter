@@ -79,6 +79,7 @@ except ImportError:  # pragma: no cover
 # re-resolve through the import system each call, but pytest patches
 # the package-qualified module — having the reference here pinned to
 # the same module makes the test deterministic across local + CI.
+from poindexter.brain.compose_drift_probe import _read_game_mode_parked
 from poindexter.brain.docker_utils import (
     IN_DOCKER as _IN_DOCKER,  # noqa: F401 -- re-exported so tests can patch it here
 )
@@ -281,28 +282,29 @@ async def _page_never_reachable(pool) -> bool:
 # oauth_issuer_url, ...).
 URL_KEY_SUFFIX = "_url"
 
-# Default location for Grafana dashboard JSON. Resolved relative to the repo
-# root because the brain daemon usually runs from there. The probe accepts
-# an explicit override (used in tests) so it doesn't depend on cwd.
+# The deploy clone's mount inside the brain container (both compose files).
+_DEPLOY_MOUNT = Path("/host-deploy")
+
+# The token dashboards ship with where a link needs the operator's host; the
+# Grafana entrypoint fills it in. Same token as
+# ``health_probes.DASHBOARD_HOST_PLACEHOLDER`` (a test holds them together).
+_DASHBOARD_HOST_PLACEHOLDER = "__POINDEXTER_SERVICE_HOST__"
 
 
-def _default_dashboards_dir() -> Path:
-    """``infrastructure/grafana/dashboards`` on a host checkout, found by walking
-    up from this file (poindexter/brain/ -> ... -> repo root). A fixed
-    ``parents[N]`` is wrong somewhere by construction: the container image holds
-    only ``/app/poindexter/brain``, so ``parents[4]`` raises IndexError there
-    and took the daemon down at import (caught by the PR-B image smoke,
-    2026-09-10). In the container the directory does not exist and the
-    ``operator_url_probe_dashboards_dir`` setting is what the probe reads."""
-    here = Path(__file__).resolve()
-    for parent in here.parents:
+def _find_dashboards_dir() -> Path | None:
+    """``infrastructure/grafana/dashboards``, or None when this process has none.
+
+    Walks up from this file (a host checkout), then tries the deploy clone. The
+    brain image holds only ``/app/poindexter/brain``, so in the container only
+    the clone has the boards. Until 2026-12-24 the clone was not tried: every
+    production run checked 0 dashboard links and logged one warning.
+    """
+    for parent in (*Path(__file__).resolve().parents, _DEPLOY_MOUNT):
         candidate = parent / "infrastructure" / "grafana" / "dashboards"
         if candidate.is_dir():
             return candidate
-    return here.parents[-1] / "infrastructure" / "grafana" / "dashboards"
+    return None
 
-
-DEFAULT_DASHBOARDS_DIR = _default_dashboards_dir()
 
 # Probe schedule: every 15 minutes per #214's "every ~15 min" guidance.
 PROBE_INTERVAL_SECONDS = 15 * 60
@@ -355,7 +357,15 @@ def extract_dashboard_links(dashboards_dir: Path) -> list[dict[str, str]]:
 
     A "surface" is the operator-readable identifier of where the URL appears,
     e.g. ``"Mission Control :: Prefect UI"``. Skips templated URLs (containing
-    ``${``) so we don't probe ``http://${ip}:4200`` and report it as broken.
+    ``${``) so we don't probe ``http://${ip}:4200`` and report it as broken,
+    and links within Grafana (``/d/<uid>``, ``/explore``): Grafana answers those
+    with its sign-in page whether or not the board exists, so a unit test checks
+    them against the repo's boards instead.
+
+    The host placeholder becomes ``localhost``, then the address this process
+    reaches the host on: the check is whether the service behind the link
+    answers. ``health_probes.probe_grafana_dashboard_links`` checks that Grafana
+    serves the boards with the placeholder filled in.
     """
     if not dashboards_dir.exists():
         logger.warning(
@@ -402,8 +412,9 @@ def extract_dashboard_links(dashboards_dir: Path) -> list[dict[str, str]]:
     deduped: list[dict[str, str]] = []
     seen: set[tuple[str, str]] = set()
     for item in found:
-        if "${" in item["url"] or "$__" in item["url"]:
+        if "${" in item["url"] or "$__" in item["url"] or item["url"].startswith("/"):
             continue
+        item["url"] = _localize(item["url"].replace(_DASHBOARD_HOST_PLACEHOLDER, "localhost"))
         key = (item["surface"], item["url"])
         if key in seen:
             continue
@@ -1105,6 +1116,12 @@ def _merge_targets(
     return merged
 
 
+def _is_parked(url: str, parked: set[str]) -> bool:
+    """Whether ``url`` points at a service game mode stopped on purpose."""
+    host = (urlsplit(url).hostname or "").removeprefix("poindexter-")
+    return host in parked
+
+
 async def run_operator_url_probe(
     pool,
     *,
@@ -1121,11 +1138,15 @@ async def run_operator_url_probe(
     but accepts an injected stub for tests. We cap notifications at 1 per
     surface per cycle so a fully-down stack doesn't blast Telegram.
     """
-    dashboards_dir = dashboards_dir or DEFAULT_DASHBOARDS_DIR
+    dashboards_dir = dashboards_dir or _find_dashboards_dir()
     notify_fn = notify_fn or notify_operator
 
     # ---- 1) Collect all URL targets from the four sources -----------------
-    dashboard_targets = extract_dashboard_links(dashboards_dir)
+    if dashboards_dir is None:
+        logger.info("[OPERATOR_URL_PROBE] No dashboard files here; checking settings URLs only")
+        dashboard_targets = []
+    else:
+        dashboard_targets = extract_dashboard_links(dashboards_dir)
     overrides = await _load_target_overrides(pool)
     appsetting_targets = await collect_app_setting_urls(
         pool, override_keys=frozenset(overrides)
@@ -1137,6 +1158,17 @@ async def run_operator_url_probe(
     # same backend URL can appear in many panels AND as an app_settings
     # key; see _merge_targets for the beacon false-positive root cause.)
     all_targets = _merge_targets(dashboard_targets, appsetting_targets)
+
+    # Services the operator parked for a game are down on purpose. Dropped before
+    # the probe, so the outage doesn't count toward a surface's failed-run
+    # streak and page once the game is over.
+    parked = await _read_game_mode_parked(pool)
+    skipped = [t["surface"] for t in all_targets if _is_parked(t["url"], parked)]
+    if skipped:
+        all_targets = [t for t in all_targets if not _is_parked(t["url"], parked)]
+        logger.info(
+            "[OPERATOR_URL_PROBE] game mode: not checking %s", ", ".join(skipped),
+        )
 
     # ---- 1b) Load per-URL probe overrides --------------------------------
     # See migration 20260510_152609 — operator-visible per-URL config that
@@ -1256,6 +1288,7 @@ async def run_operator_url_probe(
             {"surface": f["surface"], "url": f["url"]} for f in never_reachable
         ],
         "drifted_devices": drift,
+        "game_mode_skipped": skipped,
     }
     logger.info(
         "[OPERATOR_URL_PROBE] Cycle complete: %d/%d URLs failing, %d drifted device(s), %d notifications",
@@ -1277,10 +1310,13 @@ async def run_operator_url_probe(
             "brain.operator_url_probe",
             json.dumps({
                 "total_urls_probed": summary["total_urls_probed"],
+                # 0 means the dashboard half checked nothing.
+                "dashboard_links": len(dashboard_targets),
                 "url_failures": summary["url_failures"],
                 "tailscale_drift_count": summary["tailscale_drift_count"],
                 "notifications_sent": summary["notifications_sent"],
                 "never_reachable": len(never_reachable),
+                "game_mode_skipped": len(skipped),
             }),
             "info",
         )

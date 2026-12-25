@@ -30,123 +30,26 @@ class _SC:
         return self._v.get(key, default)
 
 
-@pytest.mark.asyncio
-async def test_measures_due_rows_and_writes_outcome(monkeypatch):
-    from poindexter.services.jobs import measure_seo_refresh_outcomes as mod
-
-    due = [
-        {
-            "opportunity_id": "opp-1",
-            "post_id": "post-1",
-            "slug": "a",
-            "baseline_position": 8.0,
-            "baseline_ctr": 0.001,
-            "refreshed_at": None,
-        }
-    ]
-    perf = {"impressions": 1000, "clicks": 30, "position": 5.0}
-    writes = []
-
-    class _Conn:
-        async def fetch(self, sql, *args):
-            return due
-
-        async def fetchrow(self, sql, *args):
-            return perf
-
-        async def execute(self, sql, *args):
-            if "UPDATE seo_opportunities" in sql:
-                writes.append(args)
-
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *a):
-            return False
-
-    class _Pool:
-        def acquire(self):
-            return _Conn()
-
-    findings = []
-    monkeypatch.setattr(mod, "emit_finding", lambda **k: findings.append(k))
-
-    job = mod.MeasureSeoRefreshOutcomesJob()
-    res = await job.run(
-        pool=_Pool(),
-        config={"_site_config": _SC({"seo.refresh.outcome_measure_after_days": 14})},
-    )
-    assert res.ok is True
-    assert res.changes_made == 1
-    # outcome_position = 5.0, outcome_ctr = 30/1000 = 0.03
-    assert writes and writes[0][1] == 5.0
-    assert abs(writes[0][2] - 0.03) < 1e-9
-    # 'warn' severity is required for findings_alert_router to route it to
-    # the findings.seo_refresh_outcome.delivery='discord' channel.
-    assert len(findings) == 1
-    assert findings[0]["kind"] == "seo_refresh_outcome"
-    assert findings[0]["severity"] == "warn"
-
-
-@pytest.mark.asyncio
-async def test_skips_post_with_no_perf_snapshot(monkeypatch):
-    from poindexter.services.jobs import measure_seo_refresh_outcomes as mod
-
-    due = [
-        {
-            "opportunity_id": "opp-1",
-            "post_id": "post-1",
-            "slug": "a",
-            "baseline_position": 8.0,
-            "baseline_ctr": 0.001,
-            "refreshed_at": None,
-        }
-    ]
-
-    class _Conn:
-        async def fetch(self, sql, *args):
-            return due
-
-        async def fetchrow(self, sql, *args):
-            return None  # no snapshot
-
-        async def execute(self, sql, *args):
-            raise AssertionError("must not write outcome with no snapshot")
-
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *a):
-            return False
-
-    class _Pool:
-        def acquire(self):
-            return _Conn()
-
-    monkeypatch.setattr(mod, "emit_finding", lambda **k: None)
-    job = mod.MeasureSeoRefreshOutcomesJob()
-    res = await job.run(pool=_Pool(), config={"_site_config": _SC({})})
-    assert res.ok is True
-    assert res.changes_made == 0
-
-
-def _query_due_row():
+def _due_row(query):
     import datetime
 
     return {
         "opportunity_id": "opp-q",
         "post_id": "post-1",
         "slug": "context-windows",
-        "target_query": "128k context window",
+        "target_query": query,
         "baseline_position": 7.2,
         "baseline_ctr": 0.0,
         "refreshed_at": datetime.datetime(2026, 12, 1, 9, 30, tzinfo=datetime.UTC),
     }
 
 
-def _measure_job(monkeypatch, *, since_result):
-    """Run the job over one query-targeted due row; returns (result, writes, findings, calls)."""
+def _measure_job(
+    monkeypatch, *, since_result, query="128k context window", newest="2026-12-20"
+):
+    """Run the job over one due row; returns (result, writes, findings, calls)."""
     import asyncio
+    import datetime
 
     from poindexter.services.jobs import measure_seo_refresh_outcomes as mod
 
@@ -154,12 +57,10 @@ def _measure_job(monkeypatch, *, since_result):
 
     class _Conn:
         async def fetch(self, sql, *args):
-            return [_query_due_row()]
+            return [_due_row(query)]
 
-        async def fetchrow(self, sql, *args):
-            raise AssertionError(
-                "a query-targeted row must not be measured from the page snapshot"
-            )
+        async def fetchval(self, sql, *args):
+            return datetime.date.fromisoformat(newest) if newest else None
 
         async def execute(self, sql, *args):
             if "UPDATE seo_opportunities" in sql:
@@ -179,7 +80,12 @@ def _measure_job(monkeypatch, *, since_result):
         calls.append((slug, query, since))
         return since_result
 
+    async def _page_since(conn, *, slug, since):
+        calls.append((slug, None, since))
+        return since_result
+
     monkeypatch.setattr(mod, "measure_query_since", _since)
+    monkeypatch.setattr(mod, "measure_page_since", _page_since)
     monkeypatch.setattr(mod, "emit_finding", lambda **k: findings.append(k))
     res = asyncio.run(
         mod.MeasureSeoRefreshOutcomesJob().run(pool=_Pool(), config={"_site_config": _SC({})})
@@ -217,3 +123,30 @@ def test_query_row_with_no_impressions_since_is_recorded_as_unknown(monkeypatch)
     assert res.changes_made == 1  # stamped measured, so it is not re-read daily
     assert "no impressions since the refresh" in findings[0]["body"]
     assert "improved" not in findings[0]["body"]
+
+
+def test_page_row_is_measured_on_the_days_after_the_refresh(monkeypatch):
+    import datetime
+
+    res, writes, findings, calls = _measure_job(
+        monkeypatch,
+        query="",
+        since_result={"impressions": 1000, "clicks": 30, "ctr": 0.03, "position": 5.0},
+    )
+    assert calls == [("context-windows", None, datetime.date(2026, 12, 1))]
+    assert writes[0][1:] == (5.0, 0.03)
+    # 'warn' severity is required for findings_alert_router to route it to
+    # the findings.seo_refresh_outcome.delivery='discord' channel.
+    assert (findings[0]["kind"], findings[0]["severity"]) == ("seo_refresh_outcome", "warn")
+
+
+@pytest.mark.parametrize("newest", [None, "2026-11-20", "2026-12-01"])
+@pytest.mark.parametrize("query", ["", "128k context window"])
+def test_a_search_feed_that_is_behind_leaves_the_row_for_later(monkeypatch, newest, query):
+    # The tap was down for seven weeks in November 2026. Measuring then records
+    # "never shown in search" for good, because a measured row is not re-read.
+    res, writes, findings, calls = _measure_job(
+        monkeypatch, since_result=None, query=query, newest=newest
+    )
+    assert res.ok is True
+    assert (writes, findings, calls, res.changes_made) == ([], [], [], 0)

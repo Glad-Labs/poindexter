@@ -34,6 +34,7 @@ async def get_budget_status(
     token: str = Depends(verify_api_token),
     monthly_budget: float | None = Query(None, ge=10, le=10000),
     db_service: DatabaseService = Depends(get_database_dependency),
+    site_config: Any = Depends(get_site_config_dependency),
 ) -> dict[str, Any]:
     """
     Get budget status and alerts for Week 2 dashboard
@@ -53,7 +54,7 @@ async def get_budget_status(
     **Example:** Shows spent $12.50, remaining $137.50, 8.33% used, status: healthy
     """
     try:
-        cost_service = CostAggregationService(db_service=db_service)
+        cost_service = CostAggregationService(db_service=db_service, site_config=site_config)
 
         result = await cost_service.get_budget_status(monthly_budget=monthly_budget)
 

@@ -16,7 +16,6 @@ from poindexter.services.static_export_service import (
     _build_sitemap,
     _json_serial,
     _markdown_to_html,
-    _plain_text,
     _post_full,
     _post_summary,
     _to_json,
@@ -24,6 +23,7 @@ from poindexter.services.static_export_service import (
     export_post,
     reexport_posts,
 )
+from poindexter.utils.plain_text import plain_text
 
 
 def _seeded_sc() -> SiteConfig:
@@ -134,7 +134,7 @@ class TestPlainText:
         ("How to leverage [claude-mem](https://github.com/thedotma...", "How to leverage claude-mem"),
     ])
     def test_markup_is_removed(self, raw, shown):
-        assert _plain_text(raw) == shown
+        assert plain_text(raw) == shown
 
     @pytest.mark.parametrize("text", [
         "Latency < 50 ms and x<5 is fine",
@@ -145,11 +145,11 @@ class TestPlainText:
         "snake_case and __init__ survive",
     ])
     def test_ordinary_text_is_untouched(self, text):
-        assert _plain_text(text) == text
+        assert plain_text(text) == text
 
     def test_empty_values_pass_through(self):
-        assert _plain_text(None) is None
-        assert _plain_text("") == ""
+        assert plain_text(None) is None
+        assert plain_text("") == ""
 
     def test_every_one_line_field_is_cleaned(self):
         post = {**_SAMPLE_POST, "excerpt": "`a`", "seo_title": "**b**", "seo_description": "<b>c</b>", "summary": "`d`"}

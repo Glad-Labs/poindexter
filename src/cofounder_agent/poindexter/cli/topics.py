@@ -312,9 +312,12 @@ def rank_batch(batch_id: UUID, order: str) -> None:
                 svc = TopicBatchService(pool, site_config=container.site_config)
                 view = await svc.show_batch(batch_id=batch_id)
                 ids = _resolve_order_tokens(tokens, view.candidates)
-                await svc.rank_batch(
-                    batch_id=batch_id, ordered_candidate_ids=ids,
-                )
+                try:
+                    await svc.rank_batch(
+                        batch_id=batch_id, ordered_candidate_ids=ids,
+                    )
+                except ValueError as e:
+                    raise click.ClickException(str(e)) from e
                 click.echo(f"Ranked {len(ids)} candidates in batch {batch_id}")
         finally:
             await close_cli_pool(pool)
@@ -373,9 +376,12 @@ def resolve_batch(batch_id: UUID) -> None:
         try:
             # #272 Phase-2d: TopicBatchService requires an explicit site_config.
             async with container_for_cli(pool) as container:
-                await TopicBatchService(
-                    pool, site_config=container.site_config,
-                ).resolve_batch(batch_id=batch_id)
+                try:
+                    await TopicBatchService(
+                        pool, site_config=container.site_config,
+                    ).resolve_batch(batch_id=batch_id)
+                except ValueError as e:
+                    raise click.ClickException(str(e)) from e
                 click.echo(f"Resolved {batch_id}")
         finally:
             await close_cli_pool(pool)
@@ -401,11 +407,14 @@ def reject_batch(batch_id: UUID, reason: str) -> None:
         try:
             # #272 Phase-2d: TopicBatchService requires an explicit site_config.
             async with container_for_cli(pool) as container:
-                await TopicBatchService(
-                    pool, site_config=container.site_config,
-                ).reject_batch(
-                    batch_id=batch_id, reason=reason,
-                )
+                try:
+                    await TopicBatchService(
+                        pool, site_config=container.site_config,
+                    ).reject_batch(
+                        batch_id=batch_id, reason=reason,
+                    )
+                except ValueError as e:
+                    raise click.ClickException(str(e)) from e
                 click.echo(f"Rejected {batch_id}")
         finally:
             await close_cli_pool(pool)

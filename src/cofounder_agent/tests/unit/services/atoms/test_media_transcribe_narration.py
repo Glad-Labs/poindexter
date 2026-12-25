@@ -787,3 +787,36 @@ class TestFidelityIsMeasuredInWords:
     def test_empty_either_side_is_zero_not_a_crash(self):
         assert media_transcribe_narration._fidelity_detail("", self.SCRIPT)[0] == 0.0
         assert media_transcribe_narration._fidelity_detail(self.SCRIPT, "")[0] == 0.0
+
+
+class TestNumbersAreComparedAsSpoken:
+    """TTS gets "one hundred fifty five thousand"; Whisper writes "155,472"."""
+
+    SCRIPT = (
+        "A developer built a 155,472-parameter chatbot. It takes 98.25 KiB of flash "
+        "and about 67.8 KiB of RAM, with 300 million training tokens."
+    )
+    HEARD = (
+        "A developer built a 155,472 parameter chatbot. It takes 98.25 KB of flash "
+        "and about 67.8 KB of RAM with 300 million training tokens."
+    )
+
+    def _ratio(self, heard: str) -> float:
+        from poindexter.services.site_config import SiteConfig
+
+        sc = SiteConfig(initial_config={})
+        spoken = media_transcribe_narration._as_spoken
+        return media_transcribe_narration._fidelity_ratio(
+            spoken(heard, sc), spoken(self.SCRIPT, sc),
+        )
+
+    def test_a_complete_number_heavy_short_passes(self):
+        """Task 217aa4e5 (2026-12-24) scored 0.79 with nothing missing."""
+        assert self._ratio(self.HEARD) > 0.9
+
+    def test_missing_speech_is_still_caught(self):
+        words = self.HEARD.split()
+        assert self._ratio(" ".join(words[: len(words) // 2])) < 0.8
+
+    def test_without_settings_the_text_is_left_alone(self):
+        assert media_transcribe_narration._as_spoken("155,472", None) == "155,472"

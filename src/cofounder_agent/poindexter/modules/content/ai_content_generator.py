@@ -1657,7 +1657,8 @@ async def generate_with_context(
     a model that loops without emitting EOS stops at the budget rather than at
     the request timeout. ``completion_info`` (same side-effect contract as
     ``prompt_metrics``) receives the provider's report, including whether the
-    cap was hit — see ``llm_text.ollama_chat_text``.
+    cap was hit — see ``llm_text.ollama_chat_text`` — plus ``model``, the
+    writer model this call resolved to.
     """
     from poindexter.services.llm_text import ollama_chat_text
 
@@ -1710,6 +1711,11 @@ async def generate_with_context(
     if prompt_metrics is not None:
         prompt_metrics["prompt_chars"] = len(prompt)
         prompt_metrics["snippet_chars"] = len(snippet_block)
+    if completion_info is not None:
+        # The model this draft is dispatched to, resolved here and nowhere
+        # else, so the caller records it instead of guessing (see
+        # ``two_pass_writer`` ``draft_model``).
+        completion_info["model"] = model
     # 2026-06-02 (poindexter#572): switched from ``_ollama_chat_json``
     # (which forces ``format=json`` on Ollama) to the plain-text
     # ``ollama_chat_text`` helper — mirrors the same fix already applied

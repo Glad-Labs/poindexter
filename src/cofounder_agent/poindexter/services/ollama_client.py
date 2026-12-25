@@ -28,6 +28,7 @@ from tenacity import (
     wait_exponential_jitter,
 )
 
+from poindexter.brain.docker_utils import hostside_url
 from poindexter.services.langfuse_shim import langfuse_context, observe
 from poindexter.services.logger_config import get_logger
 from poindexter.services.site_config import SiteConfig
@@ -325,7 +326,9 @@ class OllamaClient:
         # this client's config reads can be routed through it instead of the
         # module global. None keeps the legacy module-global behaviour.
         self._site_config = site_config
-        self.base_url = (base_url or _default_base_url(site_config=site_config)).rstrip("/")
+        self.base_url = hostside_url(
+            base_url or _default_base_url(site_config=site_config)
+        ).rstrip("/")
         self.model = model or _default_model(site_config=site_config)
         # Default timeout is high (600s) because a 70B+ writer model can
         # easily take 3-10 minutes to generate a long blog post on a

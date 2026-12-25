@@ -371,6 +371,10 @@ DEFAULTS: dict[str, str] = {
     'auto_embed_watch_enabled': 'true',
     'auto_embed_watch_max_retries': '2',
     'auto_embed_watch_retry_delay_seconds': '120',
+    # Writes only when a retention run has old embeddings to collapse, so a
+    # quiet spell is normal (services/memory_freshness.py). A dead policy is
+    # the retention backlog probe's to report.
+    'memory_stale_threshold_seconds_collapse_handler': '31536000',
 
     # brain branch_drift_probe — minimum commits-behind before prod-is-behind
     # PAGES. A continuously-deploying prod sits perpetually 1-2 commits behind
@@ -2187,7 +2191,7 @@ DEFAULTS: dict[str, str] = {
     # with average draft length crossing 8K chars). 24000 chars ≈ 6.5K
     # tokens fits the 16384-token qa_review context alongside prompt +
     # sources + output; longer content is cut at a paragraph boundary with
-    # an explicit excerpt marker the qa.review prompt explains.
+    # an excerpt marker that says the article continues.
     'qa_review_content_max_chars': '24000',
     # The research corpus shown to the critic beside the draft (2026-10-09).
     # Was a literal 4000, which cut later sources off, so the judge read a cited
@@ -4698,6 +4702,10 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     # wait between them. One retry absorbs a cold start or a provider blip.
     'newsletter_signup_canary_attempts': '2',
     'newsletter_signup_canary_retry_seconds': '30',
+    # Where GlitchTip answers for a process on the host (glitchtip_base_url is
+    # its address inside the compose network). The MCP connector reports its
+    # crashes here. Follows the published port in docker-compose.local.yml.
+    'glitchtip_host_url': 'http://127.0.0.1:8080',
     # Site error relay (infrastructure/cloudflare/sentry-relay). The public
     # site's Sentry SDK tunnels error envelopes to that Worker, which queues
     # them in D1; DrainSentryRelayJob pulls the queue into the local GlitchTip
@@ -6447,9 +6455,9 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     #
     # The tap stays REGISTERED so authors can still read it and flip this to
     # true to watch a Tap work end-to-end. Note the class declares
-    # `interval_seconds = 0` ("on-demand only; don't auto-schedule") — the
-    # runner does not honour per-tap intervals yet (see
-    # services/jobs/run_taps.py), so `enabled` is the only real switch today.
+    # `interval_seconds = 0` ("on-demand only; don't auto-schedule"), which
+    # the runner reads as "no interval, run every pass" (is_tap_due), so
+    # `enabled` is the only real switch.
     'plugin.tap.hello': '{"enabled": false}',
 
     # Per-tap interval enforcement (poindexter#998). Every Tap declares
@@ -6458,7 +6466,9 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     # every invocation, so a 6-hourly tap ran hourly. Worse, the runner has
     # TWO hourly callers (RunTapsJob in the worker + the auto-embed sidecar),
     # so each tap actually ran twice an hour from two processes. Shared state
-    # in `tap_run_state` is what lets them agree.
+    # in `tap_run_state` is what lets them agree. Since 2026-12-24 the switch
+    # also covers `external_taps`: the hourly RunTapsJob runs a row only when its
+    # own `schedule` has elapsed (services/integrations/tap_runner.py).
     #
     # Kill switch: set false to restore run-everything-every-cycle. Left as a
     # switch rather than a code constant because it changes WHEN every tap

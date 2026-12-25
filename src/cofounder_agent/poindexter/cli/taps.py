@@ -165,6 +165,29 @@ def taps_set_config(name: str, config_json: str, replace: bool) -> None:
     click.echo(json.dumps(merged, indent=2, default=str))
 
 
+@taps_group.command("set-schedule")
+@click.argument("name")
+@click.argument("schedule")
+def taps_set_schedule(name: str, schedule: str) -> None:
+    """Set how often tap NAME runs, e.g. "every 6 hours".
+
+    The runner walks the taps once an hour and runs the ones whose schedule has
+    elapsed, so anything shorter than an hour runs hourly. A tap whose last run
+    failed is retried on the next walk.
+    """
+    from poindexter.services.tap_admin import set_schedule
+
+    try:
+        found = run_service(lambda p: set_schedule(p, name, schedule))
+    except Exception as e:
+        click.echo(f"Error: {e}", err=True)
+        sys.exit(1)
+    if not found:
+        click.echo(f"(no tap named {name!r})", err=True)
+        sys.exit(1)
+    click.secho(f"{name}: {schedule.strip()}", fg="green")
+
+
 @taps_group.command("create")
 @click.argument("name")
 @click.option("--type", "tap_type", required=True,
@@ -184,7 +207,7 @@ def taps_create(
 
     The type must be a registered topic source and the niche a known one,
     checked before anything is written. An existing NAME is refused; change
-    one with set-config / enable / disable.
+    one with set-config / set-schedule / enable / disable.
 
     \b
     Add an RSS feed to a niche:

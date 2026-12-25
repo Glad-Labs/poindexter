@@ -37,7 +37,7 @@ def _golden() -> GoldenSet:
 
 
 def _review_fn(verdict_for):
-    async def _review(*, title, content, topic, model):  # type: ignore[no-untyped-def]
+    async def _review(*, title, content, topic, model, research_sources=None):  # type: ignore[no-untyped-def]
         return verdict_for(title, content)
 
     return _review
@@ -96,7 +96,7 @@ class TestCriticScorer:
     async def test_review_exception_is_one_case_not_the_run(self):
         calls = {"n": 0}
 
-        async def flaky(*, title, content, topic, model):  # type: ignore[no-untyped-def]
+        async def flaky(*, title, content, topic, model, research_sources=None):  # type: ignore[no-untyped-def]
             calls["n"] += 1
             if calls["n"] == 1:
                 raise RuntimeError("boom")

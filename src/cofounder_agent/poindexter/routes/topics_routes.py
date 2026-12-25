@@ -368,9 +368,12 @@ async def rank_batch(
     """Set ``operator_rank`` on the batch's candidates by 1-based position."""
     bid = _parse_batch_id(batch_id)
     service = TopicBatchService(db_service.pool, site_config=site_config)
-    await service.rank_batch(
-        batch_id=bid, ordered_candidate_ids=body.ordered_candidate_ids,
-    )
+    try:
+        await service.rank_batch(
+            batch_id=bid, ordered_candidate_ids=body.ordered_candidate_ids,
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
     return {
         "ok": True,
         "batch_id": str(bid),
@@ -419,7 +422,10 @@ async def reject_batch(
     bid = _parse_batch_id(batch_id)
     reason = body.reason if body else ""
     service = TopicBatchService(db_service.pool, site_config=site_config)
-    await service.reject_batch(batch_id=bid, reason=reason)
+    try:
+        await service.reject_batch(batch_id=bid, reason=reason)
+    except ValueError as e:
+        raise HTTPException(status_code=409, detail=str(e)) from e
     return {"ok": True, "batch_id": str(bid), "status": "expired"}
 
 
