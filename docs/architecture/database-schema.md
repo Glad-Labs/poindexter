@@ -39,7 +39,7 @@ per-domain modules in the same directory: `tasks_db.py`, `content_db.py`,
 
 ## The tables, by area
 
-114 tables and 7 views on the reference install. A name in _italics_ is a view.
+114 tables and 8 views on the reference install. A name in _italics_ is a view.
 
 **Content and publishing.** `posts`, `post_tags`, `post_content_types`, `post_performance`, `published_post_edit_metrics`, `content_revisions`, `categories`, `tags`, `authors`, `quality_evaluations`, `fact_overrides`, `content_validator_rules`, `seo_opportunities`, `pipeline_distributions`
 
@@ -53,7 +53,7 @@ per-domain modules in the same directory: `tasks_db.py`, `content_db.py`,
 
 **Memory and knowledge.** `embeddings`, `knowledge_edges`, `brain_knowledge`, `brain_decisions`, `brain_decision_summaries`, `decision_log`, `writing_samples`, `operator_notes`
 
-**Observability and cost.** `audit_log`, `audit_log_summaries`, `cost_logs`, `electricity_costs`, `alert_events`, `alert_actions`, `alert_dedup_state`, `alert_log`, `page_views`, _`page_views_human`_, `external_metrics`, `model_performance`, `routing_outcomes`, `capability_outcomes`, _`lab_outcomes_v1`_, `experiments`, `experiment_variants`, _`experiment_variant_scorecard_v1`_, `benchmark_results`, `bench_run_results`, `gpu_metrics`, `gpu_metrics_hourly`, `gpu_queue`, `gpu_lease_stats`, `gpu_task_sessions`, `sensor_samples`, `sensor_samples_hourly`, _`sensor_samples_unified`_, `clock_skew_samples`, `live_activity`, `service_restart_requests`
+**Observability and cost.** `audit_log`, `audit_log_summaries`, `cost_logs`, `electricity_costs`, `alert_events`, `alert_actions`, `alert_dedup_state`, `alert_log`, `page_views`, _`page_views_human`_, `external_metrics`, _`gsc_page_daily`_, `model_performance`, `routing_outcomes`, `capability_outcomes`, _`lab_outcomes_v1`_, `experiments`, `experiment_variants`, _`experiment_variant_scorecard_v1`_, `benchmark_results`, `bench_run_results`, `gpu_metrics`, `gpu_metrics_hourly`, `gpu_queue`, `gpu_lease_stats`, `gpu_task_sessions`, `sensor_samples`, `sensor_samples_hourly`, _`sensor_samples_unified`_, `clock_skew_samples`, `live_activity`, `service_restart_requests`
 
 **Auth, chat and bookkeeping.** `users`, `oauth_clients`, `oauth_authorization_codes`, `jwt_blocklist`, `chat_conversations`, `chat_messages`, `chat_plans`, `chat_approvals`, `chat_task_links`, `schema_migrations`, `module_schema_migrations`
 

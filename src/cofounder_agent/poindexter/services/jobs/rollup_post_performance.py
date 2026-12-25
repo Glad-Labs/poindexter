@@ -17,8 +17,8 @@ from the GA4 ``user_engagement_duration`` / ``screen_page_views`` metrics.
 
 Once per cycle, for every published post:
   - Count page_views.slug matches over 1d / 7d / 30d / total windows.
-  - Aggregate GSC impressions/clicks (sum) and position (avg) over the
-    last 30 days from external_metrics.
+  - Aggregate GSC impressions/clicks (sum) and position (weighted by
+    impressions) over the last 30 days from the ``gsc_page_daily`` view.
   - Aggregate GA4 engagement duration / page-views over the same window
     to derive ``avg_time_on_page_seconds``.
   - Insert a new post_performance snapshot row with ``period='snapshot'``
@@ -40,7 +40,16 @@ Retention is bounded by the ``post_performance`` retention_policies row (default
   column convention so the per-row "30 day window" is consistent. The
   same window is reused for GA4 engagement metrics.
 
+The views include bots on purpose. Their one reader is the brain's
+"has this page gone dead" probe, and a crawler's hit proves the page is up as
+well as a person's does. Count readers from ``page_views_human`` instead.
+
 ## GSC-join semantics
+
+GSC numbers come from ``gsc_page_daily``, never from ``external_metrics`` by
+slug: the tap stores each post's impressions once for the page and again split
+by search query, and summing the slug adds the two together (it did until
+2026-12-25).
 
 We aggregate by ``slug`` rather than ``post_id`` because GSC data lands
 with ``post_id`` NULL for any URL the tap couldn't resolve at write time
@@ -99,9 +108,8 @@ class RollupPostPerformanceJob:
                 # slug match handles both "/posts/<slug>" path form and
                 # the raw slug form (some page_view writers use each).
                 #
-                # Glad-Labs/poindexter#27: also LEFT JOIN external_metrics
-                # for GSC enrichment. The CTE shape is per-(slug, metric_name)
-                # so we collapse with FILTER + SUM/AVG. Joining on slug
+                # Glad-Labs/poindexter#27: also LEFT JOIN the GSC figures
+                # (gsc_page_daily: page rows only). Joining on slug
                 # (not post_id) captures GSC rows where the tap wrote
                 # ``post_id=NULL`` because the URL didn't resolve at write
                 # time — the slug column is always populated.
@@ -137,21 +145,16 @@ class RollupPostPerformanceJob:
                     ),
                     gsc AS (
                       SELECT
-                        em.slug,
-                        COALESCE(SUM(em.metric_value) FILTER (
-                          WHERE em.metric_name = 'impressions'
-                        ), 0)::int AS google_impressions,
-                        COALESCE(SUM(em.metric_value) FILTER (
-                          WHERE em.metric_name = 'clicks'
-                        ), 0)::int AS google_clicks,
-                        AVG(em.metric_value) FILTER (
-                          WHERE em.metric_name = 'position' AND em.metric_value > 0
-                        ) AS google_avg_position
-                      FROM external_metrics em
-                      WHERE em.source = 'google_search_console'
-                        AND em.date > (NOW() - ($2::int || ' days')::interval)::date
-                        AND em.slug IS NOT NULL
-                      GROUP BY em.slug
+                        g.slug,
+                        SUM(g.impressions)::int AS google_impressions,
+                        SUM(g.clicks)::int AS google_clicks,
+                        SUM(g.position * g.impressions)
+                          / NULLIF(SUM(g.impressions)
+                              FILTER (WHERE g.position IS NOT NULL), 0)
+                          AS google_avg_position
+                      FROM gsc_page_daily g
+                      WHERE g.date > (NOW() - ($2::int || ' days')::interval)::date
+                      GROUP BY g.slug
                     ),
                     ga4 AS (
                       SELECT
