@@ -14,14 +14,17 @@
       "fieldConfig": {
         "defaults": {
           "color": {
-            "fixedColor": "orange",
-            "mode": "fixed"
+            "mode": "palette-classic"
           },
           "custom": {
             "barAlignment": 0,
             "drawStyle": "bars",
             "fillOpacity": 70,
-            "lineWidth": 1
+            "lineWidth": 1,
+            "stacking": {
+              "group": "A",
+              "mode": "normal"
+            }
           },
           "thresholds": {
             "mode": "absolute",
@@ -42,7 +45,38 @@
           },
           "unit": "currencyUSD"
         },
-        "overrides": []
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "cloud API"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "blue"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "electricity"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "orange"
+                }
+              }
+            ]
+          }
+        ]
       },
       "gridPos": {
         "h": 8,
@@ -56,7 +90,8 @@
           "displayMode": "list"
         },
         "tooltip": {
-          "mode": "single"
+          "mode": "multi",
+          "sort": "none"
         }
       },
       "targets": [
@@ -66,12 +101,13 @@
             "uid": "local-brain-db"
           },
           "format": "time_series",
-          "rawSql": "SELECT date_trunc('day', created_at) as time, SUM(cost_usd) as cost FROM cost_logs WHERE $__timeFilter(created_at) GROUP BY time ORDER BY time",
+          "rawSql": "SELECT date_trunc('day', created_at) AS time, SUM(cost_usd) FILTER (WHERE COALESCE(cost_type, 'inference') NOT LIKE 'electricity%') AS \"cloud API\", SUM(cost_usd) FILTER (WHERE cost_type LIKE 'electricity%') AS \"electricity\" FROM cost_logs WHERE $__timeFilter(created_at) GROUP BY 1 ORDER BY 1",
           "refId": "A"
         }
       ],
-      "title": "Daily Spend",
-      "type": "timeseries"
+      "title": "Daily spend: cloud API vs electricity",
+      "type": "timeseries",
+      "description": "Cloud API is what paid models billed. Electricity is the PC's measured power at the local rate. Only the first counts against the cloud spend cap."
     },
     {
       "datasource": {
@@ -115,8 +151,9 @@
           "refId": "A"
         }
       ],
-      "title": "Avg $/day",
-      "type": "stat"
+      "title": "Avg $/day (API + power)",
+      "type": "stat",
+      "description": "The blended total beside it, divided by the days in the selected time range."
     },
     {
       "datasource": {
@@ -568,7 +605,7 @@
     {
       "id": 20,
       "type": "table",
-      "title": "Quality by Model",
+      "title": "Article quality by writer model",
       "datasource": {
         "type": "grafana-postgresql-datasource",
         "uid": "local-brain-db"
@@ -602,10 +639,11 @@
           },
           "format": "table",
           "rawQuery": true,
-          "rawSql": "SELECT regexp_replace(cl.model, '^ollama(_chat)?/', '') as model, COUNT(*) as tasks, ROUND(AVG(ct.quality_score)::numeric,1) as avg_q, MIN(ct.quality_score) as min_q, MAX(ct.quality_score) as max_q FROM cost_logs cl JOIN pipeline_tasks_view ct ON cl.task_id=ct.task_id::text WHERE ct.quality_score IS NOT NULL AND $__timeFilter(cl.created_at) GROUP BY 1 ORDER BY 3 DESC",
+          "rawSql": "WITH drafted AS (SELECT DISTINCT ON (task_id) task_id, regexp_replace(model, '^ollama(_chat)?/', '') AS writer FROM cost_logs WHERE phase = 'draft_generation' AND success ORDER BY task_id, created_at DESC) SELECT d.writer, COUNT(*) AS articles, ROUND(AVG(t.quality_score)::numeric, 1) AS avg_q, MIN(t.quality_score) AS min_q, MAX(t.quality_score) AS max_q FROM pipeline_tasks_view t JOIN drafted d ON d.task_id = t.task_id::text WHERE t.quality_score IS NOT NULL AND $__timeFilter(t.created_at) GROUP BY 1 ORDER BY 3 DESC",
           "refId": "A"
         }
-      ]
+      ],
+      "description": "QA scores of articles, by the model that wrote the first draft. Counted once per article."
     },
     {
       "id": 21,

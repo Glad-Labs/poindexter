@@ -1480,7 +1480,8 @@
           "rawSql": "SELECT run_started_at AS time, benchmark_name AS metric, mean_seconds * 1000 AS value FROM benchmark_results WHERE $__timeFilter(run_started_at) ORDER BY 1;",
           "refId": "A"
         }
-      ]
+      ],
+      "timeFrom": "30d"
     },
     {
       "id": 240,

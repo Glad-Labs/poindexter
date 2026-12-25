@@ -394,6 +394,15 @@ This shapes four hard constraints on the harness:
    fails, that surfaces loudly — it is a real production outage, not an experiment bug.
    The no-override production path is byte-identical: one call, no fallback machinery.
 
+   **What a `writer_model` variant actually changes (measured 2026-12-24).** Only the
+   revise pass, which runs when the draft carries an `[EXTERNAL_NEEDED: ...]` marker.
+   The first draft and the length expansion always run on `pipeline_writer_model`. Since
+   `writer-voice-rotation` began on 2026-08-28, Claude drafted 83 of 84 articles, so its
+   GLM, Qwen and baseline approval rates compare Claude with itself. Until that day the article's
+   `models_used_by_phase` recorded the variant as the writer too; it now records the
+   drafting model under `generate_content`, and the model that revised (if any) under
+   `revise`. A real writer comparison needs the override applied to the draft call.
+
 2. **Cost guards.** The cost-axis safety: if a variant's
    `avg_cost_per_approved_post` exceeds the niche's baseline by some factor (e.g.,
    3×), an alert fires (no auto-pause yet — Phase 2). The operator sees runaway

@@ -559,3 +559,68 @@ async def test_prompt_size_metrics_absent_when_atom_doesnt_return_them() -> None
         )
 
     assert "writer_prompt_draft_chars" not in metrics
+
+
+# ---------------------------------------------------------------------------
+# The recorded writer is the model that drafted, never the variant's label.
+# ---------------------------------------------------------------------------
+
+
+async def _run_with_variant(atom_result: dict) -> tuple[str, dict]:
+    from poindexter.modules.content.stages.generate_content import GenerateContentStage
+
+    stage = GenerateContentStage()
+    variant = ExperimentVariant(
+        variant_id="00000000-0000-0000-0000-000000000001",
+        variant_label="variant-b",
+        experiment_id="00000000-0000-0000-0000-00000000000a",
+        experiment_key="glad-labs/writer-test",
+        prompt_template_key=None,
+        prompt_template_version=None,
+        writer_model="variant-model:7b",
+        rag_config={},
+    )
+    helpers = "poindexter.modules.content.stages.generate_content.GenerateContentStage"
+    with patch(
+        f"{helpers}._read_writer_prompt_override", new=AsyncMock(return_value=None),
+    ), patch(
+        f"{helpers}._read_context_bundle", new=AsyncMock(return_value=None),
+    ), patch(
+        "poindexter.modules.content.atoms.two_pass_writer.run",
+        new=AsyncMock(return_value=atom_result),
+    ), patch(
+        "poindexter.services.experiment_runner.pick_variant",
+        new=AsyncMock(return_value=variant),
+    ), patch(
+        "poindexter.services.gpu_scheduler.gpu.lock", new=_passthrough_lock,
+    ):
+        _content, model_used, metrics = await stage._generate_via_two_pass_atom(
+            topic="t", style="", tone="", tags=[],
+            database_service=_fake_database_service(), task_id="task-writer",
+            niche_slug="glad-labs", site_config=_fake_site_config(),
+        )
+    return model_used, metrics
+
+
+async def test_the_variant_is_not_recorded_as_the_writer() -> None:
+    model_used, metrics = await _run_with_variant(
+        {"draft": "body", "model_used": "claude-writer", "revise_model": None},
+    )
+    assert model_used == "claude-writer"
+    assert metrics["models_used_by_phase"] == {"generate_content": "claude-writer"}
+    # The experiment still gets its attribution, under its own key.
+    assert metrics["variant_label"] == "variant-b"
+
+
+async def test_a_revise_by_the_variant_is_its_own_phase() -> None:
+    _model, metrics = await _run_with_variant(
+        {"draft": "body", "model_used": "claude-writer", "revise_model": "variant-model:7b"},
+    )
+    assert metrics["models_used_by_phase"] == {
+        "generate_content": "claude-writer", "revise": "variant-model:7b",
+    }
+
+
+async def test_a_silent_atom_falls_back_to_the_pin_not_the_variant() -> None:
+    model_used, _metrics = await _run_with_variant({"draft": "body"})
+    assert model_used != "variant-model:7b"

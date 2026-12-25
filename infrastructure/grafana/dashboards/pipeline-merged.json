@@ -196,7 +196,7 @@
         "type": "grafana-postgresql-datasource",
         "uid": "local-brain-db"
       },
-      "description": "Posts approved within the selected time range.",
+      "description": "Posts that went live within the selected time range.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -245,11 +245,11 @@
           },
           "format": "table",
           "rawQuery": true,
-          "rawSql": "SELECT COUNT(*) AS \"Approved\" FROM pipeline_tasks_view WHERE status = 'published' AND $__timeFilter(updated_at);",
+          "rawSql": "SELECT COUNT(*) AS \"Published\" FROM posts WHERE status = 'published' AND $__timeFilter(published_at);",
           "refId": "A"
         }
       ],
-      "title": "Approved",
+      "title": "Published",
       "type": "stat"
     },
     {
@@ -257,7 +257,7 @@
         "type": "grafana-postgresql-datasource",
         "uid": "local-brain-db"
       },
-      "description": "Posts auto-rejected for low quality within the selected time range.",
+      "description": "Articles rejected within the selected time range, by the auto-curator (score under min_curation_score), by the operator, or for waiting past the approval limit. \"Rejected articles and why\" below lists them.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -306,7 +306,7 @@
           },
           "format": "table",
           "rawQuery": true,
-          "rawSql": "SELECT COUNT(*) AS \"Auto-Rejected\" FROM pipeline_tasks_view WHERE status = 'rejected' AND $__timeFilter(updated_at);",
+          "rawSql": "WITH rejects AS (SELECT COALESCE(h.created_at, t.updated_at) AS rejected_at, COALESCE(t.title, t.topic) AS title, t.quality_score, CASE WHEN h.gate_name = 'auto_curator' THEN 'auto-curator (low score)' WHEN h.gate_name = 'final_approval' THEN 'operator' WHEN t.error_message LIKE 'Auto-rejected:%' THEN 'waited too long' ELSE COALESCE(h.gate_name, 'not recorded') END AS rejected_by, COALESCE(NULLIF(btrim(regexp_replace(COALESCE(t.error_message, ''), '^Rejected \\([a-z_]+\\):', '')), ''), NULLIF(btrim(h.feedback), ''), '(none given)') AS reason FROM pipeline_tasks_view t LEFT JOIN LATERAL (SELECT g.gate_name, g.feedback, g.created_at FROM pipeline_gate_history g WHERE g.task_id = t.task_id::text AND g.event_kind LIKE 'rejected%' ORDER BY g.created_at DESC LIMIT 1) h ON true WHERE t.task_type = 'blog_post' AND t.status IN ('rejected', 'rejected_final')) SELECT COUNT(*) AS \"Rejected\" FROM rejects WHERE $__timeFilter(rejected_at);",
           "refId": "A"
         }
       ],
@@ -469,7 +469,7 @@
           },
           "format": "table",
           "rawQuery": true,
-          "rawSql": "SELECT title AS \"Title\", quality_score AS \"Quality\", category AS \"Category\", AGE(NOW(), created_at)::text AS \"Age\", LEFT(task_id::text, 8) AS \"Task ID\", COALESCE(NULLIF(rtrim(btrim((SELECT value FROM app_settings WHERE key = 'preview_base_url')), '/'), ''), 'http://' || COALESCE(NULLIF(btrim((SELECT value FROM app_settings WHERE key = 'operator_service_host')), ''), 'localhost') || ':8002') || '/preview/' || (metadata->>'preview_token') AS \"Preview\" FROM pipeline_tasks_view WHERE status = 'awaiting_approval' ORDER BY quality_score DESC NULLS LAST, created_at DESC LIMIT 50;",
+          "rawSql": "SELECT title AS \"Title\", quality_score AS \"Quality\", AGE(NOW(), created_at)::text AS \"Age\", LEFT(task_id::text, 8) AS \"Task ID\", COALESCE(NULLIF(rtrim(btrim((SELECT value FROM app_settings WHERE key = 'preview_base_url')), '/'), ''), 'http://' || COALESCE(NULLIF(btrim((SELECT value FROM app_settings WHERE key = 'operator_service_host')), ''), 'localhost') || ':8002') || '/preview/' || (metadata->>'preview_token') AS \"Preview\" FROM pipeline_tasks_view WHERE status = 'awaiting_approval' ORDER BY quality_score DESC NULLS LAST, created_at DESC LIMIT 50;",
           "refId": "A"
         }
       ],
@@ -622,7 +622,7 @@
         "type": "grafana-postgresql-datasource",
         "uid": "local-brain-db"
       },
-      "description": "Tasks completed in the selected time range",
+      "description": "Pipeline runs of every kind (articles, news Shorts, SEO refreshes, renders) that finished within the selected time range, whatever the outcome. Runs from before 2026-12-23 have no finish time, so their last update stands in.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -671,11 +671,11 @@
           },
           "format": "table",
           "rawQuery": true,
-          "rawSql": "SELECT COUNT(*) AS \"Completed\" FROM pipeline_tasks_view WHERE status IN ('awaiting_approval', 'published', 'rejected', 'expired') AND $__timeFilter(updated_at);",
+          "rawSql": "WITH runs AS (SELECT status, COALESCE(completed_at, updated_at) AS finished_at FROM pipeline_tasks_view) SELECT COUNT(*) AS \"Finished\" FROM runs WHERE status NOT IN ('pending', 'in_progress', 'awaiting_gate', 'rejected_retry') AND $__timeFilter(finished_at);",
           "refId": "A"
         }
       ],
-      "title": "Completed",
+      "title": "Runs finished",
       "type": "stat"
     },
     {
@@ -885,7 +885,7 @@
           },
           "format": "table",
           "rawQuery": true,
-          "rawSql": "SELECT LEFT(COALESCE(title, topic, '(no title)'), 70) AS \"Title\", status AS \"Status\", stage AS \"Stage\", quality_score AS \"Score\", category AS \"Category\", to_char(updated_at, 'HH24:MI:SS') AS \"Updated\" FROM pipeline_tasks_view WHERE $__timeFilter(updated_at) ORDER BY updated_at DESC LIMIT 30;",
+          "rawSql": "SELECT LEFT(COALESCE(title, topic, '(no title)'), 70) AS \"Title\", task_type AS \"Kind\", status AS \"Status\", stage AS \"Stage\", quality_score AS \"Score\", updated_at AS \"Updated\" FROM pipeline_tasks_view WHERE $__timeFilter(updated_at) ORDER BY updated_at DESC LIMIT 30;",
           "refId": "A"
         }
       ],
@@ -910,7 +910,7 @@
         "type": "grafana-postgresql-datasource",
         "uid": "local-brain-db"
       },
-      "description": "quality_score distribution split by approved vs rejected. Wide spread = high generation variance.",
+      "description": "Quality scores of articles, split by outcome. Two humps far apart mean the score predicts the decision; two that overlap mean it does not.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -957,11 +957,11 @@
           },
           "format": "table",
           "rawQuery": true,
-          "rawSql": "SELECT quality_score AS approved FROM pipeline_tasks_view WHERE status IN ('awaiting_approval','approved','published','expired') AND quality_score IS NOT NULL AND $__timeFilter(created_at) UNION ALL SELECT -quality_score AS rejected FROM pipeline_tasks_view WHERE status = 'rejected' AND quality_score IS NOT NULL AND $__timeFilter(created_at);",
+          "rawSql": "SELECT CASE WHEN status IN ('awaiting_approval', 'approved', 'published', 'archived') THEN quality_score END AS \"kept\", CASE WHEN status IN ('rejected', 'rejected_final') THEN quality_score END AS \"rejected\" FROM pipeline_tasks_view WHERE task_type = 'blog_post' AND quality_score IS NOT NULL AND status IN ('awaiting_approval', 'approved', 'published', 'archived', 'rejected', 'rejected_final') AND $__timeFilter(created_at);",
           "refId": "A"
         }
       ],
-      "title": "Score Distribution (approved positive / rejected negative)",
+      "title": "Score distribution (kept vs rejected articles)",
       "type": "histogram"
     },
     {
@@ -969,7 +969,7 @@
         "type": "grafana-postgresql-datasource",
         "uid": "local-brain-db"
       },
-      "description": "Top categories by output volume",
+      "description": "What the pipeline spent its runs on: articles, news Shorts, SEO refreshes, image rebuilds, one-off videos.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -1020,11 +1020,11 @@
           },
           "format": "table",
           "rawQuery": true,
-          "rawSql": "SELECT COALESCE(category, 'uncategorized') AS metric, COUNT(*) AS value FROM pipeline_tasks_view WHERE $__timeFilter(created_at) GROUP BY 1 ORDER BY 2 DESC LIMIT 10;",
+          "rawSql": "SELECT task_type AS metric, COUNT(*) AS value FROM pipeline_tasks_view WHERE $__timeFilter(created_at) GROUP BY 1 ORDER BY 2 DESC LIMIT 10;",
           "refId": "A"
         }
       ],
-      "title": "Content by Category",
+      "title": "Runs by kind",
       "type": "piechart"
     },
     {
@@ -1227,7 +1227,7 @@
           },
           "format": "table",
           "rawQuery": true,
-          "rawSql": "SELECT title AS \"Title\", quality_score AS \"Score\", category AS \"Category\" FROM pipeline_tasks_view WHERE status = 'published' AND quality_score IS NOT NULL AND $__timeFilter(created_at) ORDER BY quality_score DESC, created_at DESC LIMIT 10;",
+          "rawSql": "SELECT title AS \"Title\", quality_score AS \"Score\" FROM pipeline_tasks_view WHERE status = 'published' AND quality_score IS NOT NULL AND $__timeFilter(created_at) ORDER BY quality_score DESC, created_at DESC LIMIT 10;",
           "refId": "A"
         }
       ],
@@ -1252,7 +1252,7 @@
         "type": "grafana-postgresql-datasource",
         "uid": "local-brain-db"
       },
-      "description": "Rejection rate over the selected time window. Lower is better — but a 0% rate with low throughput often means content isn't being generated.",
+      "description": "Share of decided articles that were rejected, over the selected time range (by the day the article was started). Articles still waiting for a decision are left out. A 0% rate with little throughput often means nothing is being written.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -1314,7 +1314,7 @@
           },
           "format": "table",
           "rawQuery": true,
-          "rawSql": "SELECT ROUND(100.0 * COUNT(*) FILTER (WHERE status = 'rejected')::numeric / NULLIF(COUNT(*) FILTER (WHERE status IN ('rejected', 'awaiting_approval', 'approved', 'published', 'expired')), 0), 1) AS \"Rejection %\" FROM pipeline_tasks_view WHERE $__timeFilter(created_at);",
+          "rawSql": "SELECT ROUND(100.0 * COUNT(*) FILTER (WHERE status IN ('rejected', 'rejected_final'))::numeric / NULLIF(COUNT(*), 0), 1) AS \"Rejection %\" FROM pipeline_tasks_view WHERE task_type = 'blog_post' AND status IN ('approved', 'published', 'archived', 'rejected', 'rejected_final') AND $__timeFilter(created_at);",
           "refId": "A"
         }
       ],
@@ -1326,7 +1326,7 @@
         "type": "grafana-postgresql-datasource",
         "uid": "local-brain-db"
       },
-      "description": "Stacked time series of rejection reasons classified from error_message. Reveals which veto source dominates over time.",
+      "description": "Rejected articles per day: the auto-curator (score under min_curation_score), the operator, or an approval that waited too long.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -1394,11 +1394,11 @@
           },
           "format": "time_series",
           "rawQuery": true,
-          "rawSql": "SELECT $__timeGroupAlias(created_at, '$__interval'), CASE WHEN error_message LIKE '%fabricated%' OR error_message LIKE '%Fabricated%' THEN 'fabricated_content' WHEN error_message LIKE '%Named source without%' THEN 'named_source_no_url' WHEN error_message LIKE '%dead link%' OR error_message LIKE '%Dead link%' THEN 'dead_links' WHEN error_message LIKE '%Unlinked citation%' THEN 'unlinked_citation' WHEN error_message LIKE '%Hallucinated%' OR error_message LIKE '%hallucinated library%' THEN 'hallucinated_ref' WHEN error_message LIKE '%internal_consistency%' AND error_message LIKE '%veto: internal_consistency%' THEN 'internal_consistency_veto' WHEN error_message LIKE '%score-gate%' THEN 'score_gate' WHEN error_message LIKE '%citation_verifier%' THEN 'citation_verifier' WHEN error_message LIKE '%Off-brand%' THEN 'off_brand' WHEN error_message LIKE '%Semantic duplicate%' THEN 'semantic_dup' ELSE 'other' END AS metric, COUNT(*) AS value FROM pipeline_tasks_view WHERE status = 'rejected' AND $__timeFilter(created_at) GROUP BY 1, 2 ORDER BY 1;",
+          "rawSql": "WITH rejects AS (SELECT COALESCE(h.created_at, t.updated_at) AS rejected_at, COALESCE(t.title, t.topic) AS title, t.quality_score, CASE WHEN h.gate_name = 'auto_curator' THEN 'auto-curator (low score)' WHEN h.gate_name = 'final_approval' THEN 'operator' WHEN t.error_message LIKE 'Auto-rejected:%' THEN 'waited too long' ELSE COALESCE(h.gate_name, 'not recorded') END AS rejected_by, COALESCE(NULLIF(btrim(regexp_replace(COALESCE(t.error_message, ''), '^Rejected \\([a-z_]+\\):', '')), ''), NULLIF(btrim(h.feedback), ''), '(none given)') AS reason FROM pipeline_tasks_view t LEFT JOIN LATERAL (SELECT g.gate_name, g.feedback, g.created_at FROM pipeline_gate_history g WHERE g.task_id = t.task_id::text AND g.event_kind LIKE 'rejected%' ORDER BY g.created_at DESC LIMIT 1) h ON true WHERE t.task_type = 'blog_post' AND t.status IN ('rejected', 'rejected_final')) SELECT date_trunc('day', rejected_at) AS time, rejected_by AS metric, COUNT(*) AS value FROM rejects WHERE $__timeFilter(rejected_at) GROUP BY 1, 2 ORDER BY 1;",
           "refId": "A"
         }
       ],
-      "title": "Rejection Reasons Over Time",
+      "title": "Rejections over time, by who rejected",
       "type": "timeseries"
     },
     {
@@ -1450,7 +1450,7 @@
         "type": "grafana-postgresql-datasource",
         "uid": "local-brain-db"
       },
-      "description": "Approval vs rejection rates over time — track human oversight effectiveness",
+      "description": "Articles by the day they were started and where they stand now.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -1572,11 +1572,11 @@
           },
           "format": "time_series",
           "rawQuery": true,
-          "rawSql": "SELECT $__timeGroup(created_at, $__interval) AS time, status AS metric, COUNT(*) AS value FROM pipeline_tasks_view WHERE $__timeFilter(created_at) AND status IN ('published', 'rejected', 'awaiting_approval', 'expired') GROUP BY 1, 2 ORDER BY 1;",
+          "rawSql": "SELECT date_trunc('day', created_at) AS time, CASE WHEN status IN ('rejected', 'rejected_final') THEN 'rejected' WHEN status = 'archived' THEN 'published' ELSE status END AS metric, COUNT(*) AS value FROM pipeline_tasks_view WHERE task_type = 'blog_post' AND $__timeFilter(created_at) AND status IN ('awaiting_approval', 'approved', 'published', 'archived', 'rejected', 'rejected_final') GROUP BY 1, 2 ORDER BY 1;",
           "refId": "A"
         }
       ],
-      "title": "Approval Mix Over Time",
+      "title": "Article outcomes over time",
       "type": "timeseries"
     },
     {
@@ -1584,7 +1584,7 @@
         "type": "grafana-postgresql-datasource",
         "uid": "local-brain-db"
       },
-      "description": "Breakdown of the last 100 rejections by classified reason.",
+      "description": "Every article rejected in the selected time range, newest first, with who rejected it and the reason given.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -1635,11 +1635,11 @@
           },
           "format": "table",
           "rawQuery": true,
-          "rawSql": "SELECT CASE WHEN error_message LIKE '%fabricated%' OR error_message LIKE '%Fabricated%' THEN 'fabricated_content' WHEN error_message LIKE '%Named source without%' THEN 'named_source_no_url' WHEN error_message LIKE '%dead link%' OR error_message LIKE '%Dead link%' THEN 'dead_links' WHEN error_message LIKE '%Unlinked citation%' THEN 'unlinked_citation' WHEN error_message LIKE '%Hallucinated%' OR error_message LIKE '%hallucinated library%' THEN 'hallucinated_ref' WHEN error_message LIKE '%score-gate%' THEN 'score_gate' WHEN error_message LIKE '%veto: internal_consistency%' THEN 'internal_consistency_veto' WHEN error_message LIKE '%citation_verifier%' THEN 'citation_verifier' WHEN error_message LIKE '%Off-brand%' THEN 'off_brand' WHEN error_message LIKE '%Semantic duplicate%' THEN 'semantic_dup' ELSE 'other' END AS \"Reason\", COUNT(*) AS \"Count\", ROUND(AVG(quality_score)::numeric, 1) AS \"Avg Score\" FROM pipeline_tasks_view WHERE status = 'rejected' AND $__timeFilter(created_at) GROUP BY 1 ORDER BY 2 DESC;",
+          "rawSql": "WITH rejects AS (SELECT COALESCE(h.created_at, t.updated_at) AS rejected_at, COALESCE(t.title, t.topic) AS title, t.quality_score, CASE WHEN h.gate_name = 'auto_curator' THEN 'auto-curator (low score)' WHEN h.gate_name = 'final_approval' THEN 'operator' WHEN t.error_message LIKE 'Auto-rejected:%' THEN 'waited too long' ELSE COALESCE(h.gate_name, 'not recorded') END AS rejected_by, COALESCE(NULLIF(btrim(regexp_replace(COALESCE(t.error_message, ''), '^Rejected \\([a-z_]+\\):', '')), ''), NULLIF(btrim(h.feedback), ''), '(none given)') AS reason FROM pipeline_tasks_view t LEFT JOIN LATERAL (SELECT g.gate_name, g.feedback, g.created_at FROM pipeline_gate_history g WHERE g.task_id = t.task_id::text AND g.event_kind LIKE 'rejected%' ORDER BY g.created_at DESC LIMIT 1) h ON true WHERE t.task_type = 'blog_post' AND t.status IN ('rejected', 'rejected_final')) SELECT rejected_at AS \"Rejected\", LEFT(title, 70) AS \"Title\", quality_score AS \"Score\", rejected_by AS \"By\", LEFT(reason, 160) AS \"Reason\" FROM rejects WHERE $__timeFilter(rejected_at) ORDER BY 1 DESC LIMIT 50;",
           "refId": "A"
         }
       ],
-      "title": "Top Rejection Reasons (in window)",
+      "title": "Rejected articles and why",
       "type": "table"
     },
     {
@@ -1647,7 +1647,7 @@
         "type": "grafana-postgresql-datasource",
         "uid": "local-brain-db"
       },
-      "description": "Per-writer-model approval rate — reads models_used_by_phase JSON for writer model. Helps compare writer performance across batches.",
+      "description": "Decided articles by the model that wrote the first draft, read from the draft call in cost_logs. An experiment model only ever runs the rewrite pass, so it is not credited here. Articles still waiting for a decision are left out.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -1698,11 +1698,11 @@
           },
           "format": "table",
           "rawQuery": true,
-          "rawSql": "SELECT COALESCE(models_used_by_phase->>'writer', 'unknown') AS \"Writer Model\", COUNT(*) AS \"Tasks\", COUNT(*) FILTER (WHERE status IN ('awaiting_approval','approved','published','expired')) AS \"Approved\", ROUND(100.0 * COUNT(*) FILTER (WHERE status IN ('awaiting_approval','approved','published','expired'))::numeric / NULLIF(COUNT(*),0), 1) AS \"Approval %\", ROUND(AVG(quality_score)::numeric, 1) AS \"Avg Score\" FROM pipeline_tasks_view WHERE status IN ('rejected','awaiting_approval','approved','published','expired') AND $__timeFilter(created_at) GROUP BY 1 ORDER BY 2 DESC;",
+          "rawSql": "WITH drafted AS (SELECT DISTINCT ON (task_id) task_id, regexp_replace(model, '^ollama(_chat)?/', '') AS writer FROM cost_logs WHERE phase = 'draft_generation' AND success ORDER BY task_id, created_at DESC) SELECT COALESCE(d.writer, '(no draft call logged)') AS \"Writer\", COUNT(*) AS \"Articles\", COUNT(*) FILTER (WHERE t.status IN ('approved', 'published', 'archived')) AS \"Kept\", ROUND(100.0 * COUNT(*) FILTER (WHERE t.status IN ('approved', 'published', 'archived'))::numeric / NULLIF(COUNT(*), 0), 1) AS \"Kept %\", ROUND(AVG(t.quality_score)::numeric, 1) AS \"Avg score\" FROM pipeline_tasks_view t LEFT JOIN drafted d ON d.task_id = t.task_id::text WHERE t.task_type = 'blog_post' AND t.status IN ('approved', 'published', 'archived', 'rejected', 'rejected_final') AND $__timeFilter(t.created_at) GROUP BY 1 ORDER BY 2 DESC;",
           "refId": "A"
         }
       ],
-      "title": "Approval Rate by Writer Model",
+      "title": "Article outcomes by writer model",
       "type": "table"
     },
     {

@@ -1389,7 +1389,7 @@
           },
           "format": "time_series",
           "rawQuery": true,
-          "rawSql": "SELECT date_trunc('hour', timestamp) AS time, 'flagged (kept for review)' AS metric, COUNT(*)::int AS value FROM audit_log WHERE event_type = 'qa_flagged_surfaced' AND $__timeFilter(timestamp) GROUP BY 1 UNION ALL SELECT date_trunc('hour', timestamp) AS time, 'discarded (hard reject)' AS metric, COUNT(*)::int AS value FROM audit_log WHERE event_type = 'qa_pass_completed' AND COALESCE(details->>'terminal','true') <> 'false' AND NOT COALESCE((details->>'approved')::boolean, false) AND $__timeFilter(timestamp) GROUP BY 1 ORDER BY 1;",
+          "rawSql": "SELECT date_trunc('hour', timestamp) AS time, 'flagged (kept for review)' AS metric, COUNT(*)::int AS value FROM audit_log WHERE event_type = 'qa_flagged_surfaced' AND $__timeFilter(timestamp) GROUP BY 1 UNION ALL SELECT date_trunc('hour', timestamp) AS time, 'discarded (hard reject)' AS metric, COUNT(*)::int AS value FROM audit_log a WHERE event_type = 'qa_pass_completed' AND COALESCE(details->>'terminal','true') <> 'false' AND NOT COALESCE((details->>'approved')::boolean, false) AND $__timeFilter(timestamp) AND NOT EXISTS (SELECT 1 FROM audit_log f WHERE f.event_type = 'qa_flagged_surfaced' AND f.task_id = a.task_id AND f.timestamp BETWEEN a.timestamp - INTERVAL '1 hour' AND a.timestamp + INTERVAL '1 hour') GROUP BY 1 ORDER BY 1;",
           "refId": "A"
         }
       ],
