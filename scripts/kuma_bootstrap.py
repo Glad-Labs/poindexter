@@ -284,6 +284,7 @@ async def main() -> int:
         # SiteConfig handles the pgcrypto envelope for is_secret rows. Reading
         # raw `value` directly returns ciphertext (`enc:v1:...`) — passing that
         # to Kuma's login fails. SiteConfig.get_secret() decrypts on the fly.
+        from poindexter.plugins.secrets import set_secret  # noqa: WPS433 — runtime path
         from poindexter.services.site_config import SiteConfig  # noqa: WPS433 — runtime path
 
         sc = SiteConfig(initial_config={})
@@ -320,14 +321,9 @@ async def main() -> int:
                     """,
                     ADMIN_USERNAME,
                 )
-                await c.execute(
-                    """
-                    INSERT INTO app_settings (key, value, is_secret, category, description, updated_at)
-                    VALUES ('uptime_kuma_admin_password', $1, true, 'monitoring',
-                            'Kuma admin password (set by scripts/kuma_bootstrap.py)', now())
-                    ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, is_secret = true, updated_at = now()
-                    """,
-                    password,
+                await set_secret(
+                    c, "uptime_kuma_admin_password", password,
+                    description="Kuma admin password (set by scripts/kuma_bootstrap.py)", category="monitoring",
                 )
             login_password = password
         else:
@@ -412,14 +408,9 @@ async def main() -> int:
 
         # ---- 6. Persist key to app_settings ------------------------------------
         async with pool.acquire() as c:
-            await c.execute(
-                """
-                INSERT INTO app_settings (key, value, is_secret, category, description, updated_at)
-                VALUES ('uptime_kuma_api_key', $1, true, 'monitoring',
-                        'Kuma metrics-scrape API key (set by scripts/kuma_bootstrap.py)', now())
-                ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, is_secret = true, updated_at = now()
-                """,
-                clear_key,
+            await set_secret(
+                c, "uptime_kuma_api_key", clear_key,
+                description="Kuma metrics-scrape API key (set by scripts/kuma_bootstrap.py)", category="monitoring",
             )
         print("app_settings.uptime_kuma_api_key updated", flush=True)
 

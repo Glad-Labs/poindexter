@@ -1,4 +1,4 @@
-"""integration_db: Pipeline board panels return what the pipeline writes.
+"""integration_db: board panels return what the pipeline writes.
 
 ``grafana_panels_lint`` only proves a query parses. "Render success rate" parsed
 for months while counting ``status = 'success'``, a status ``atom_runs`` never
@@ -24,9 +24,9 @@ pytestmark = [
 ]
 
 
-def _panel_sql(panel_id: int) -> str:
+def _panel_sql(panel_id: int, board_file: str = "pipeline-merged.json") -> str:
     root = next(p for p in Path(__file__).resolve().parents if (p / "infrastructure" / "grafana").is_dir())
-    board = json.loads((root / "infrastructure/grafana/dashboards/pipeline-merged.json").read_text())
+    board = json.loads((root / "infrastructure/grafana/dashboards" / board_file).read_text())
 
     def walk(panels):
         for p in panels:
@@ -53,6 +53,21 @@ async def test_render_success_counts_the_status_the_pipeline_writes(test_txn):
     for latency, ok in ((1000, True), (2000, True), (3000, True), (4000, False)):
         await _run(test_txn, "media.render_short_video", latency, ok=ok)
     assert float(await test_txn.fetchval(_panel_sql(64))) == 75.0
+    assert await test_txn.fetchval(_panel_sql(65)) == 1
+
+
+async def test_spend_against_the_api_cap_leaves_electricity_out(test_txn):
+    await test_txn.execute("DELETE FROM cost_logs")
+    await test_txn.execute(
+        "INSERT INTO app_settings (key, value) VALUES ('daily_spend_limit_usd', '2.0') "
+        "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value"
+    )
+    for cost_type, cost in (("inference", 0.5), ("electricity_idle", 1.0), ("electricity_active", 0.3)):
+        await test_txn.execute(
+            "INSERT INTO cost_logs (phase, model, provider, cost_type, cost_usd, created_at) "
+            "VALUES ('itest', 'itest', 'itest', $1, $2, now())", cost_type, cost,
+        )
+    assert await test_txn.fetchval(_panel_sql(16, "mission-control.json")) == 25.0
 
 
 async def test_slowest_steps_are_listed_first_in_seconds(test_txn):

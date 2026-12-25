@@ -411,7 +411,7 @@
       "id": 13,
       "title": "media_approvals — pending",
       "type": "stat",
-      "description": "Pending media_approvals rows in the dashboard time window (filtered on created_at — pending rows have no decided_at). PR #647 lit up this table; 177 rows live as of 2026-05-28.",
+      "description": "Podcasts and videos waiting for your review, however old. Ignores the time picker: it was filtered on created_at until 2026-12-25, so anything waiting longer than the window dropped off the board.",
       "datasource": {
         "type": "grafana-postgresql-datasource",
         "uid": "local-brain-db"
@@ -468,7 +468,7 @@
           },
           "format": "table",
           "rawQuery": true,
-          "rawSql": "SELECT COUNT(*) AS \"Pending\" FROM media_approvals WHERE status='pending' AND $__timeFilter(created_at);",
+          "rawSql": "SELECT COUNT(*) AS \"Pending\" FROM media_approvals WHERE status = 'pending';",
           "refId": "A"
         }
       ]
@@ -477,7 +477,7 @@
       "id": 16,
       "title": "Spend vs daily limit",
       "type": "gauge",
-      "description": "Today's cost_logs.cost_usd sum as a percentage of app_settings.daily_spend_limit_usd. Orange at 80%. Intentionally uses CURRENT_DATE (a calendar-day snapshot) rather than the dashboard time picker — the limit is a daily budget.",
+      "description": "Today's paid API spend as a percentage of app_settings.daily_spend_limit_usd, the cap cost_guard enforces on cloud model calls. Electricity is left out because the cap doesn't cover it; until 2026-12-25 it was counted and read as about half the limit every day. Orange at 80%. Intentionally uses CURRENT_DATE (a calendar-day snapshot) rather than the dashboard time picker — the limit is a daily budget.",
       "datasource": {
         "type": "grafana-postgresql-datasource",
         "uid": "local-brain-db"
@@ -534,7 +534,7 @@
           },
           "format": "table",
           "rawQuery": true,
-          "rawSql": "SELECT CASE WHEN COALESCE(lim.value::numeric, 0) = 0 THEN 0 ELSE LEAST(100, ROUND((used.spend / lim.value::numeric) * 100, 1))::float END AS \"% of daily limit\" FROM (SELECT COALESCE(SUM(cost_usd),0)::numeric AS spend FROM cost_logs WHERE created_at::date = CURRENT_DATE) used CROSS JOIN (SELECT value FROM app_settings WHERE key='daily_spend_limit_usd') lim;",
+          "rawSql": "SELECT CASE WHEN COALESCE(lim.value::numeric, 0) = 0 THEN 0 ELSE LEAST(100, ROUND((used.spend / lim.value::numeric) * 100, 1))::float END AS \"% of daily limit\" FROM (SELECT COALESCE(SUM(cost_usd),0)::numeric AS spend FROM cost_logs WHERE created_at::date = CURRENT_DATE AND COALESCE(cost_type, 'inference') NOT LIKE 'electricity%') used CROSS JOIN (SELECT value FROM app_settings WHERE key='daily_spend_limit_usd') lim;",
           "refId": "A"
         }
       ]
@@ -680,7 +680,7 @@
       "id": 20,
       "title": "LLM spend",
       "type": "timeseries",
-      "description": "Daily LLM cost in USD from cost_logs. Range respects the dashboard time picker — change it at the top right to widen or narrow the window.",
+      "description": "Paid API cost in USD from cost_logs. Electricity is on the Cost & Analytics board. Range respects the dashboard time picker — change it at the top right to widen or narrow the window.",
       "datasource": {
         "type": "grafana-postgresql-datasource",
         "uid": "local-brain-db"
@@ -744,7 +744,7 @@
           },
           "format": "time_series",
           "rawQuery": true,
-          "rawSql": "SELECT $__timeGroup(created_at, $__interval) AS time, SUM(cost_usd)::float AS \"USD\" FROM cost_logs WHERE $__timeFilter(created_at) GROUP BY 1 ORDER BY 1",
+          "rawSql": "SELECT $__timeGroup(created_at, $__interval) AS time, SUM(cost_usd)::float AS \"USD\" FROM cost_logs WHERE $__timeFilter(created_at) AND COALESCE(cost_type, 'inference') NOT LIKE 'electricity%' GROUP BY 1 ORDER BY 1",
           "refId": "A"
         }
       ]

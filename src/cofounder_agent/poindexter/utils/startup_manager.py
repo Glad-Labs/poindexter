@@ -605,6 +605,21 @@ class StartupManager:
                 exc_info=True,
             )
 
+        # Secrets stored in the clear by a script or a hand-written INSERT.
+        # A failure leaves them readable as they are; get_secret returns
+        # plaintext rows unchanged.
+        try:
+            from poindexter.plugins.secrets import migrate_plaintext_secrets
+
+            if self.database_service and self.database_service.pool:
+                async with self.database_service.pool.acquire() as conn:
+                    await migrate_plaintext_secrets(conn)
+        except Exception as e:
+            logger.warning(
+                f"   [WARNING] could not encrypt plaintext secrets: {e!s}",
+                exc_info=True,
+            )
+
         # Local publishing mode — give an install with no site identity a
         # working one (site_url -> {api_url}/site, site_name -> a placeholder),
         # so the first publish doesn't raise on require("site_url"). On the

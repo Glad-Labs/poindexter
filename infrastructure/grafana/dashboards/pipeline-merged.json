@@ -2614,7 +2614,7 @@
       "id": 65,
       "title": "Render failures (24h)",
       "type": "stat",
-      "description": "Count of non-success runs for media.* atoms in the last 24 hours. See 'Recent render failures' table below for details.",
+      "description": "media.* steps that errored or halted in the last 24 hours. Counted every successful run as a failure until 2026-12-25 (it compared with 'success', a status atom_runs never holds). See 'Recent render failures' table below for details.",
       "datasource": {
         "type": "grafana-postgresql-datasource",
         "uid": "local-brain-db"
@@ -2673,7 +2673,7 @@
           },
           "format": "table",
           "rawQuery": true,
-          "rawSql": "SELECT COUNT(*) AS \"Failures\"\nFROM atom_runs\nWHERE atom LIKE 'media.%'\n  AND status != 'success'\n  AND created_at > NOW() - INTERVAL '24h'",
+          "rawSql": "SELECT COUNT(*) AS \"Failures\"\nFROM atom_runs\nWHERE atom LIKE 'media.%'\n  AND status IN ('error', 'halted')\n  AND created_at > NOW() - INTERVAL '24h'",
           "refId": "A"
         }
       ]
