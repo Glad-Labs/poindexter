@@ -1030,6 +1030,69 @@ async def test_module_metrics_loop_tolerates_registry_failure():
 
 @pytest.mark.unit
 @pytest.mark.asyncio
+async def test_throttle_and_gaming_gauges_are_measured_not_mirrored(monkeypatch):
+    """Content runs in Prefect processes, so nothing ever fills this process's
+    throttle state for it. The gauges must be right from a cold start."""
+    from datetime import UTC, datetime, timedelta
+
+    from poindexter.services import cost_ledger, pipeline_throttle, spend_throttle
+    from poindexter.services import metrics_exporter as mx
+    from poindexter.services.cost_ledger import SpendBreakdown
+    from poindexter.services.site_config import SiteConfig
+
+    spend_throttle.reset_for_tests()
+    pipeline_throttle.reset_for_tests()
+
+    async def _fake_spend(pool, *, window="day", strict=False, site_config=None):
+        return SpendBreakdown(total_usd=3.5 if window == "day" else 10.0)
+
+    announced: list = []
+    monkeypatch.setattr(cost_ledger, "get_spend", _fake_spend)
+    monkeypatch.setattr(spend_throttle, "emit_finding", lambda **kw: announced.append(kw))
+    cfg = SiteConfig(initial_config={
+        "cost_throttle_daily_budget_usd": "3.00",
+        "cost_throttle_monthly_budget_usd": "60.00",
+        "max_approval_queue": "5",
+        "game_mode_until": (datetime.now(UTC) + timedelta(hours=1)).isoformat(),
+    })
+    conn = MagicMock()
+    conn.fetchval = AsyncMock(return_value=1)
+    conn.fetch = AsyncMock(return_value=[])
+    ctx = MagicMock()
+    ctx.__aenter__ = AsyncMock(return_value=conn)
+    ctx.__aexit__ = AsyncMock(return_value=None)
+    pool = MagicMock()
+    pool.acquire = MagicMock(return_value=ctx)
+    pool.fetch = AsyncMock(return_value=[])
+    pool.fetchval = AsyncMock(return_value=0)
+    pool.fetchrow = AsyncMock(return_value={"c": 5})
+
+    with patch("poindexter.services.metrics_exporter.httpx.AsyncClient") as mock_http_cls:
+        mock_http_cls.return_value.__aenter__.side_effect = Exception("skip")
+        await mx.refresh_metrics(pool, "http://localhost:11434", site_config=cfg)
+
+    read = {
+        g: getattr(mx, g)._value.get()
+        for g in (
+            "SPEND_THROTTLE_ACTIVE", "SPEND_THROTTLE_DAILY_TOTAL_USD",
+            "SPEND_THROTTLE_DAILY_BUDGET_USD", "SPEND_THROTTLE_MONTHLY_BUDGET_USD",
+            "PIPELINE_THROTTLE_ACTIVE", "PIPELINE_THROTTLE_QUEUE_SIZE",
+            "PIPELINE_THROTTLE_QUEUE_LIMIT", "GPU_GAMING_DETECTED", "GPU_BUSY",
+        )
+    }
+    assert read == {
+        "SPEND_THROTTLE_ACTIVE": 1, "SPEND_THROTTLE_DAILY_TOTAL_USD": 3.5,
+        "SPEND_THROTTLE_DAILY_BUDGET_USD": 3.0, "SPEND_THROTTLE_MONTHLY_BUDGET_USD": 60.0,
+        "PIPELINE_THROTTLE_ACTIVE": 1, "PIPELINE_THROTTLE_QUEUE_SIZE": 5,
+        "PIPELINE_THROTTLE_QUEUE_LIMIT": 5, "GPU_GAMING_DETECTED": 1, "GPU_BUSY": 1,
+    }
+    assert announced == [], "a scrape must not raise the throttle finding"
+    spend_throttle.reset_for_tests()
+    pipeline_throttle.reset_for_tests()
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
 async def test_spend_throttle_gauges_reflect_state(monkeypatch):
     """P3 — the spend-throttle Prometheus gauges mirror ``spend_throttle.get_state``.
 

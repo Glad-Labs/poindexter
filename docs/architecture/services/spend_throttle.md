@@ -86,14 +86,17 @@ The two judgment-call defaults are deliberately above real burn (~$1.5/day,
 ## Observability
 
 - **Discord finding** (primary): `spend_throttle_engaged` (`severity='warn'`),
-  emitted once per engage transition. An unlisted finding kind routes loud by
+  emitted when a process first sees a ceiling crossed. Each content run is its
+  own process, so every deferred run emits it again; the dispatcher's
+  fingerprint dedup keeps that to one message. An unlisted finding kind routes loud by
   default (`findings_alert_router._delivery_for` → `route` → dispatcher by
   severity → Discord).
-- **Prometheus gauges** (`metrics_exporter`, mirror `spend_throttle.get_state()`):
+- **Prometheus gauges** (`metrics_exporter`; the worker runs the same check,
+  silently, on each scrape, because the flow processes' own state never reaches
+  it and the gauges read $0 of $0 until 2026-12-25):
   `poindexter_spend_throttle_active`, `_seconds_total`,
   `_daily_total_usd`, `_daily_budget_usd`, `_monthly_total_usd`,
-  `_monthly_budget_usd`. A Grafana panel (Cost & Analytics board) is the natural
-  next step once verified on live Grafana.
+  `_monthly_budget_usd`. Charted on the Cost & Analytics board.
 
 ## Dependencies
 

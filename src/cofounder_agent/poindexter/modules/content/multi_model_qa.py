@@ -331,6 +331,9 @@ class ReviewerResult:
     # never actually provided. Distinct from the fail-open contract (degraded
     # = no review at all + a finding), which is for rails that COULD NOT run.
     not_applicable: bool = False
+    # Rule category -> how many times it fired, warnings and criticals alike.
+    # Set by the programmatic validator, whose feedback carries only totals.
+    rules_fired: dict[str, int] | None = None
 
 
 @dataclass

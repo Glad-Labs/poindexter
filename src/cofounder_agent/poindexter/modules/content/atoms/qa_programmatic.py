@@ -27,6 +27,7 @@ deterministic layer, the critic the expensive nuanced one — matching the
 
 from __future__ import annotations
 
+from collections import Counter
 from typing import Any
 
 from poindexter.modules.content.atoms._pool import resolve_pool
@@ -133,6 +134,7 @@ async def run(state: dict[str, Any]) -> dict[str, Any]:
             score=_score(crit, warn, warning_penalty),
             feedback=feedback,
             provider="programmatic",
+            rules_fired=dict(Counter(i.category for i in result.issues)),
         )
     except Exception as exc:  # noqa: BLE001
         # Fail closed: a crashed anti-hallucination net is NOT a pass. Emit a

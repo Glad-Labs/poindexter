@@ -38,6 +38,9 @@ class QaReviewEntry(BaseModel):
     # The rail ran and had nothing to judge (``not_applicable_review``); its
     # score is 0 by construction, not a verdict. Absent before 2026-10-21.
     not_applicable: bool | None = None
+    # Validator rule -> times fired. Read by the Pipeline board's "Fact-check
+    # rules fired" panel. Absent before 2026-12-25 and on every other rail.
+    rules_fired: dict[str, int] | None = None
 
 
 class QaPassCompletedDetails(BaseModel):

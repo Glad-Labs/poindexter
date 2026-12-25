@@ -606,6 +606,8 @@ def _emit_qa_pass_event(
                     "not_applicable": bool(r.get("not_applicable")),
                     # First 200 chars for debugging; full text in logs.
                     "feedback_preview": (str(r.get("feedback") or ""))[:200],
+                    # Only the validator names rules; the Pipeline board charts them.
+                    **({"rules_fired": r["rules_fired"]} if r.get("rules_fired") else {}),
                 }
                 for r in reviews
             ],

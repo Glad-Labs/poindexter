@@ -409,6 +409,24 @@ class TestQaAggregateEmitsPassAudit:
         assert reviewers == {"ollama_critic", "ragas_eval"}
         assert all({"provider", "approved", "score", "advisory"} <= set(r) for r in d["reviews"])
 
+    async def test_the_rules_the_validator_fired_reach_the_audit_row(self):
+        """The Pipeline board charts them from there; no metric crosses from
+        the flow process that runs QA."""
+        fake = FakePlatform()
+        review = {"approved": True, "score": 90.0, "advisory": False, "feedback": "ok"}
+        await qa_aggregate.run({
+            "platform": fake,
+            "task_id": "task-rules",
+            "qa_rail_reviews": [
+                {**review, "reviewer": "ollama_critic", "provider": "ollama"},
+                {**review, "reviewer": "programmatic_validator", "provider": "programmatic",
+                 "rules_fired": {"filler_phrase": 2}},
+            ],
+        })
+        by_reviewer = {r["reviewer"]: r for r in self._passes(fake)[0]["details"]["reviews"]}
+        assert by_reviewer["programmatic_validator"]["rules_fired"] == {"filler_phrase": 2}
+        assert "rules_fired" not in by_reviewer["ollama_critic"]
+
     async def test_a_rail_with_nothing_to_judge_is_recorded_so(self):
         """``tasks qa`` reads the flag to show "n/a" instead of a score of 0."""
         fake = FakePlatform()

@@ -112,7 +112,7 @@
       "id": 2,
       "type": "stat",
       "title": "Gaming",
-      "description": "Pipeline pauses automatically when external GPU workload (gaming) is detected",
+      "description": "On while game mode is on, or while a job in the worker is waiting for an outside program to release the GPU. A pause inside a content run is not visible here; past gpu_external_pause_alert_minutes it raises a gpu_external_pause_long finding.",
       "datasource": {
         "type": "prometheus",
         "uid": "local-prometheus"
@@ -386,7 +386,7 @@
       "id": 5,
       "type": "timeseries",
       "title": "Gaming Detection & Pipeline Status",
-      "description": "Shows when gaming pauses the pipeline vs active GPU usage",
+      "description": "Game mode or a detected game, whether any process holds the pipeline's GPU lock, and GPU load.",
       "datasource": {
         "type": "prometheus",
         "uid": "local-prometheus"
@@ -3455,7 +3455,7 @@
       "id": 67,
       "type": "timeseries",
       "title": "Pipeline pause for gaming",
-      "description": "Seconds the pipeline surrendered the GPU because a game was detected. gap-fill (poindexter#855): live Prometheus metric that was on no dashboard",
+      "description": "Seconds jobs in the worker waited for an outside program to release the GPU. Content runs are separate processes and are not counted.",
       "datasource": {
         "type": "prometheus",
         "uid": "local-prometheus"

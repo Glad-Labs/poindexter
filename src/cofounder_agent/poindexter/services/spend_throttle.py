@@ -191,14 +191,21 @@ def _emit_engaged_finding(
     )
 
 
-async def should_throttle(pool: Any, *, site_config: Any = None) -> ThrottleDecision:
+async def should_throttle(
+    pool: Any, *, site_config: Any = None, announce: bool = True,
+) -> ThrottleDecision:
     """Return a :class:`ThrottleDecision` for the new-work seam.
 
     Throttled if EITHER ceiling is crossed on ``cost_ledger`` ``total_usd``.
     Reads all knobs from ``site_config`` (documented defaults when ``None``).
     Fails **open** on any error / missing pool. Updates module state as a side
-    effect so ``get_state()`` stays current, and emits a one-shot
+    effect so ``get_state()`` stays current, and emits a
     ``spend_throttle_engaged`` finding on the inactive→active transition.
+
+    That transition is per PROCESS. Every content run is a fresh Prefect
+    process, so while a ceiling holds each run emits the finding again and the
+    dispatcher's fingerprint dedup is what keeps it to one message.
+    ``announce=False`` is for a caller that only measures (``metrics_exporter``).
     """
     now = _now()
     try:
@@ -288,8 +295,7 @@ async def should_throttle(pool: Any, *, site_config: Any = None) -> ThrottleDeci
         if throttled:
             was_active = _STATE.active
             _mark_active(now, ceiling)
-            if not was_active:
-                # One-shot notification on the engage transition (dedup by design).
+            if announce and not was_active:
                 _emit_engaged_finding(
                     ceiling, daily_total, daily_budget, monthly_total, monthly_budget
                 )

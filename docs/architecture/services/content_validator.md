@@ -49,7 +49,9 @@ so the sync path stays sync.
   values are documented per-rule below.
 - `CONTENT_VALIDATOR_WARNINGS_TOTAL` — Prometheus counter
   (`content_validator_warnings_total{rule=...}`), incremented per
-  warning category emitted (GH-91). Falls back to a no-op shim if
+  warning category emitted (GH-91). It counts only the process it runs in:
+  articles are checked in Prefect flow processes Prometheus does not scrape, so
+  use `rules_fired` below for those. Falls back to a no-op shim if
   `prometheus_client` isn't installed.
 - Module-level pattern lists (exposed but generally not callable from
   outside): `FAKE_NAME_PATTERNS`, `FAKE_STAT_PATTERNS`,
@@ -227,9 +229,9 @@ threshold of T)`. The original warning categories are still emitted
   niche's tags from `code_density_tag_filter`, or
   `poindexter settings set code_density_check_enabled false`.
 - **Inspect which rules are firing in production** —
-  `sum by (rule)(rate(content_validator_warnings_total[1h]))` in
-  Grafana. (The counter is emitted pre-promotion so it shows raw
-  signal, not blocking decisions.)
+  the "Fact-check rules fired" panel on the Pipeline board. It reads
+  `rules_fired` on the `programmatic_validator` review in each
+  `qa_pass_completed` audit row (rule → times fired, warnings and criticals).
 - **Run validation against a draft locally:**
   ```python
   from poindexter.modules.content.content_validator import validate_content

@@ -1403,48 +1403,20 @@
     },
     {
       "datasource": {
-        "type": "prometheus",
-        "uid": "local-prometheus"
+        "type": "grafana-postgresql-datasource",
+        "uid": "local-brain-db"
       },
-      "description": "Rate of programmatic_validator warnings per rule category. Drawn from the content_validator_warnings_total counter (GH-91).",
+      "description": "Which programmatic_validator rules fired on finished QA passes: how often, and on how many tasks. Read from the validator's rules_fired in audit_log qa_pass_completed rows, recorded since 2026-12-25. An article that was rewritten is counted once per QA pass.",
       "fieldConfig": {
         "defaults": {
-          "color": {
-            "mode": "palette-classic"
-          },
           "custom": {
-            "axisCenteredZero": false,
-            "axisColorMode": "text",
-            "axisLabel": "",
-            "axisPlacement": "auto",
-            "barAlignment": 0,
-            "drawStyle": "line",
-            "fillOpacity": 10,
-            "gradientMode": "none",
-            "hideFrom": {
-              "legend": false,
-              "tooltip": false,
-              "viz": false
-            },
-            "lineInterpolation": "smooth",
-            "lineWidth": 2,
-            "pointSize": 4,
-            "scaleDistribution": {
-              "type": "linear"
-            },
-            "showPoints": "never",
-            "spanNulls": false,
-            "stacking": {
-              "group": "A",
-              "mode": "none"
-            },
-            "thresholdsStyle": {
-              "mode": "off"
+            "align": "auto",
+            "cellOptions": {
+              "type": "auto"
             }
-          },
-          "mappings": [],
-          "unit": "short"
-        }
+          }
+        },
+        "overrides": []
       },
       "gridPos": {
         "h": 8,
@@ -1454,31 +1426,24 @@
       },
       "id": 31,
       "options": {
-        "legend": {
-          "calcs": ["sum"],
-          "displayMode": "table",
-          "placement": "right",
-          "showLegend": true
-        },
-        "tooltip": {
-          "mode": "multi",
-          "sort": "desc"
-        }
+        "showHeader": true,
+        "cellHeight": "sm"
       },
       "pluginVersion": "11.0.0",
       "targets": [
         {
           "datasource": {
-            "type": "prometheus",
-            "uid": "local-prometheus"
+            "type": "grafana-postgresql-datasource",
+            "uid": "local-brain-db"
           },
-          "expr": "sum by (rule) (rate(content_validator_warnings_total[5m]))",
-          "legendFormat": "{{rule}}",
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT f.key AS \"Rule\", SUM(f.value::int)::int AS \"Times\", COUNT(DISTINCT a.task_id)::int AS \"Tasks\", MAX(a.timestamp) AS \"Last\" FROM audit_log a CROSS JOIN LATERAL jsonb_array_elements(a.details->'reviews') AS r CROSS JOIN LATERAL jsonb_each_text(r->'rules_fired') AS f WHERE a.event_type = 'qa_pass_completed' AND jsonb_typeof(r->'rules_fired') = 'object' AND $__timeFilter(a.timestamp) GROUP BY 1 ORDER BY 2 DESC, 1",
           "refId": "A"
         }
       ],
-      "title": "Hallucination Warnings (rate 5m) by Rule",
-      "type": "timeseries"
+      "title": "Fact-check rules fired (window)",
+      "type": "table"
     },
     {
       "datasource": {
@@ -2640,7 +2605,7 @@
           },
           "format": "table",
           "rawQuery": true,
-          "rawSql": "SELECT ROUND(\n  COUNT(*) FILTER (WHERE status = 'success') * 100.0 / NULLIF(COUNT(*), 0),\n  1\n) AS \"Success %\"\nFROM atom_runs\nWHERE atom LIKE 'media.%'\n  AND created_at > NOW() - INTERVAL '24h'",
+          "rawSql": "SELECT ROUND(\n  COUNT(*) FILTER (WHERE status = 'ok') * 100.0 / NULLIF(COUNT(*), 0),\n  1\n) AS \"Success %\"\nFROM atom_runs\nWHERE atom LIKE 'media.%'\n  AND created_at > NOW() - INTERVAL '24h'",
           "refId": "A"
         }
       ]
@@ -3121,7 +3086,7 @@
         "type": "prometheus",
         "uid": "local-prometheus"
       },
-      "description": "poindexter_pipeline_throttle_active — 1 when the approval queue is full and the pipeline has stopped advancing. Exported by services/metrics_exporter.py but previously charted nowhere, so a stalled pipeline was invisible on Grafana.",
+      "description": "1 when the approval queue is at max_approval_queue and no new article is started. Measured by the worker on each scrape.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -3198,7 +3163,7 @@
         "type": "prometheus",
         "uid": "local-prometheus"
       },
-      "description": "poindexter_pipeline_throttle_queue_size — current awaiting_approval depth as last observed by the throttle check. Compare against the limit in the timeseries below.",
+      "description": "Tasks waiting for your approval, counted by the worker on each scrape. Compare with the limit in the chart below.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -5065,12 +5030,12 @@
     },
     {
       "id": 125,
-      "type": "timeseries",
-      "title": "Pipeline node p95 latency",
-      "description": "Per-node (stage/atom) execution latency p95 in the LangGraph runner. Populates as pipelines run. gap-fill (poindexter#855): live Prometheus metric that was on no dashboard",
+      "type": "table",
+      "title": "Slowest pipeline steps (window)",
+      "description": "How long each pipeline step takes, from atom_runs, which every pipeline process writes. The Prometheus histogram this used to read is only scraped from the worker, so it never saw an article being written.",
       "datasource": {
-        "type": "prometheus",
-        "uid": "local-prometheus"
+        "type": "grafana-postgresql-datasource",
+        "uid": "local-brain-db"
       },
       "gridPos": {
         "h": 9,
@@ -5080,48 +5045,53 @@
       },
       "fieldConfig": {
         "defaults": {
-          "color": {
-            "mode": "palette-classic"
-          },
           "custom": {
-            "drawStyle": "line",
-            "lineWidth": 1,
-            "fillOpacity": 10,
-            "showPoints": "auto",
-            "axisPlacement": "auto"
-          },
-          "unit": "s",
-          "min": 0,
-          "thresholds": {
-            "mode": "absolute",
-            "steps": [
+            "align": "auto",
+            "cellOptions": {
+              "type": "auto"
+            }
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Median"
+            },
+            "properties": [
               {
-                "color": "green",
-                "value": null
+                "id": "unit",
+                "value": "s"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "p95"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "s"
               }
             ]
           }
-        },
-        "overrides": []
+        ]
       },
       "options": {
-        "tooltip": {
-          "mode": "multi",
-          "sort": "desc"
-        },
-        "legend": {
-          "displayMode": "list",
-          "placement": "bottom"
-        }
+        "showHeader": true,
+        "cellHeight": "sm"
       },
       "targets": [
         {
           "datasource": {
-            "type": "prometheus",
-            "uid": "local-prometheus"
+            "type": "grafana-postgresql-datasource",
+            "uid": "local-brain-db"
           },
-          "expr": "histogram_quantile(0.95, sum by (le, node) (rate(poindexter_pipeline_node_duration_seconds_bucket[$__rate_interval])))",
-          "legendFormat": "{{node}}",
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT atom AS \"Step\", COUNT(*)::int AS \"Runs\", percentile_cont(0.5) WITHIN GROUP (ORDER BY latency_ms) / 1000.0 AS \"Median\", percentile_cont(0.95) WITHIN GROUP (ORDER BY latency_ms) / 1000.0 AS \"p95\", COUNT(*) FILTER (WHERE status = 'error')::int AS \"Errors\" FROM atom_runs WHERE $__timeFilter(created_at) AND latency_ms IS NOT NULL GROUP BY 1 ORDER BY 4 DESC LIMIT 40",
           "refId": "A"
         }
       ]
@@ -5130,7 +5100,7 @@
       "id": 126,
       "type": "timeseries",
       "title": "Pipeline throttle time",
-      "description": "Cumulative seconds the pipeline spent throttled (GPU/queue backpressure). gap-fill (poindexter#855): live Prometheus metric that was on no dashboard",
+      "description": "Seconds since the worker started that the approval queue was at its limit, so no new article was started. Resets when the worker restarts.",
       "datasource": {
         "type": "prometheus",
         "uid": "local-prometheus"

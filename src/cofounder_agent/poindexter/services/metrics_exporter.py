@@ -464,7 +464,8 @@ DB_POOL_MAX_SIZE = Gauge(
     ["pool"],
 )
 
-# GPU scheduler — mirrors services.gpu_scheduler.gpu.status. These are all
+# GPU scheduler. The pause gauges mirror this process's gpu.status; GPU_BUSY reads
+# the advisory lock, so it covers every process. These are all
 # snapshot gauges including the "total_seconds" paused metric which the legacy
 # exposer emitted as a Counter but populated from a float counter that only
 # grows → Gauge semantics are accurate, and Counter would require using
@@ -473,7 +474,7 @@ DB_POOL_MAX_SIZE = Gauge(
 # dashboards already query it: absolute value, not rate()).
 GPU_GAMING_DETECTED = Gauge(
     "poindexter_gpu_gaming_detected",
-    "Whether gaming/external GPU workload is detected (1=yes)",
+    "Game mode is on, or a job in this process is waiting for an outside GPU program (1=yes)",
 )
 
 GPU_GAMING_PAUSED_SECONDS = Gauge(
@@ -488,10 +489,10 @@ GPU_GAMING_PAUSED_TOTAL_SECONDS = Gauge(
 
 GPU_BUSY = Gauge(
     "poindexter_gpu_busy",
-    "Whether the GPU lock is held by the pipeline",
+    "Whether any process holds the GPU lock (1=yes)",
 )
 
-# Pipeline throttle (GH-89 AC#2) — mirrors services.pipeline_throttle.get_state
+# Pipeline throttle (GH-89 AC#2) — checked in this process on every refresh
 PIPELINE_THROTTLE_ACTIVE = Gauge(
     "poindexter_pipeline_throttle_active",
     "Approval queue is full and pipeline is not advancing (1=throttled)",
@@ -512,7 +513,7 @@ PIPELINE_THROTTLE_QUEUE_LIMIT = Gauge(
     "Configured max_approval_queue as last observed by the throttle check",
 )
 
-# Spend throttle (P3) — mirrors services.spend_throttle.get_state. Distinct from
+# Spend throttle (P3) — checked in this process on every refresh. Distinct from
 # the pipeline (approval-queue) throttle above: this one defers NEW work when
 # total_usd (paid API + measured electricity) crosses a soft budget ceiling.
 SPEND_THROTTLE_ACTIVE = Gauge(
@@ -715,10 +716,22 @@ def _note_refresh_error(phase: str, exc: BaseException) -> None:
     logger.debug("refresh_metrics: %s failed: %s", phase, exc)
 
 
+# Any granted hold on the base GPU key, in any process. Every holder takes that
+# key, device-scoped or not (see ``gpu_scheduler._PG_HOLDERS_SQL``).
+_GPU_LOCK_HELD_SQL = """
+SELECT EXISTS (
+    SELECT 1 FROM pg_locks l
+     WHERE l.locktype = 'advisory' AND l.objsubid = 1 AND l.granted
+       AND ((l.classid::bigint << 32) | l.objid::bigint) = $1
+)
+"""
+
+
 async def refresh_metrics(
     pool: Any,
     ollama_url: str,
     db_service: Any = None,
+    site_config: Any = None,
 ) -> None:
     """Update every Gauge by running fresh queries.
 
@@ -735,6 +748,11 @@ async def refresh_metrics(
     than the raw pool (task counts). Passed optionally so callers that
     only hand over a raw ``pool`` keep working; the extra metrics just
     skip in that case.
+
+    ``site_config`` lets the throttle and game-mode gauges be MEASURED here.
+    Content runs in Prefect flow processes, so the module state those services
+    keep in this process never sees it; mirroring that state alone read $0 of a
+    $0 budget for as long as anyone looked (2026-12-25).
     """
     import time
 
@@ -992,18 +1010,35 @@ async def refresh_metrics(
         from poindexter.services.gpu_scheduler import gpu  # local import — avoid boot cycles
 
         s = gpu.status
-        GPU_GAMING_DETECTED.set(1 if s.get("gaming_detected") else 0)
+        declared = False
+        if site_config is not None:
+            from poindexter.services import game_mode
+
+            declared = game_mode.is_active(site_config)
+        GPU_GAMING_DETECTED.set(1 if declared or s.get("gaming_detected") else 0)
         GPU_GAMING_PAUSED_SECONDS.set(float(s.get("gaming_paused_s") or 0))
         GPU_GAMING_PAUSED_TOTAL_SECONDS.set(float(s.get("total_gaming_paused_s") or 0))
-        GPU_BUSY.set(1 if s.get("busy") else 0)
     except Exception as e:
         _note_refresh_error("gpu_scheduler", e)
 
+    # The GPU lock is a Postgres advisory lock, so Postgres knows about every
+    # holder; ``gpu.status`` knows only about this process.
+    try:
+        from poindexter.services.gpu_scheduler import GPU_ADVISORY_LOCK_KEY
+
+        async with pool.acquire() as conn:
+            held = await conn.fetchval(_GPU_LOCK_HELD_SQL, GPU_ADVISORY_LOCK_KEY)
+        GPU_BUSY.set(1 if held else 0)
+    except Exception as e:
+        _note_refresh_error("gpu_lock", e)
+
     # Pipeline throttle state (GH-89 AC#2).
     try:
-        from poindexter.services.pipeline_throttle import get_state as _throttle_state
+        from poindexter.services import pipeline_throttle
 
-        ts = _throttle_state()
+        if site_config is not None:
+            await pipeline_throttle.is_queue_full(pool, site_config=site_config)
+        ts = pipeline_throttle.get_state()
         PIPELINE_THROTTLE_ACTIVE.set(1 if ts.get("active") else 0)
         PIPELINE_THROTTLE_SECONDS_TOTAL.set(float(ts.get("total_seconds") or 0))
         PIPELINE_THROTTLE_QUEUE_SIZE.set(int(ts.get("queue_size") or 0))
@@ -1013,9 +1048,11 @@ async def refresh_metrics(
 
     # Spend throttle state (P3) — mirrors the pipeline throttle block above.
     try:
-        from poindexter.services.spend_throttle import get_state as _spend_throttle_state
+        from poindexter.services import spend_throttle
 
-        ss = _spend_throttle_state()
+        if site_config is not None:
+            await spend_throttle.should_throttle(pool, site_config=site_config, announce=False)
+        ss = spend_throttle.get_state()
         SPEND_THROTTLE_ACTIVE.set(1 if ss.get("active") else 0)
         SPEND_THROTTLE_SECONDS_TOTAL.set(float(ss.get("total_seconds") or 0))
         SPEND_THROTTLE_DAILY_TOTAL_USD.set(float(ss.get("daily_total_usd") or 0))
