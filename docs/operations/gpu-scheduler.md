@@ -267,7 +267,7 @@ tells its own heartbeat that it is paused, so neither the brain's stuck-flow
 probe nor the stale sweep treats it as dead, and a pause past
 `gpu_external_pause_alert_minutes` (default `120`, `0` = never) raises
 `gpu_external_pause_long`. How the two reapers read it:
-[self-healing.md](self-healing.md#prefect-flow-run-zombie-reclaim-concurrency-slot-wedge).
+[self-healing.md](self-healing.md#a-content-run-that-blocks-the-queue).
 
 ## Per-task GPU economics (`gpu_task_sessions`)
 
