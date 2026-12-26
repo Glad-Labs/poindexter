@@ -5711,6 +5711,14 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     'findings.topic_rank_degraded.cooldown_minutes': '360',
     'findings.topic_rank_degraded.min_severity': 'warn',
     'findings.media_drift.delivery': 'log_only',
+    'findings.static_export_unknown_posts.delivery': 'discord',
+    'findings.static_export_unknown_posts.fallback': 'log_only',
+    'findings.static_export_unknown_posts.cooldown_minutes': '360',
+    'findings.static_export_unknown_posts.min_severity': 'warn',
+    # A full static rebuild refuses when more live posts than this have no row
+    # in `posts`: the database has lost them (a restore from an older dump), and
+    # rebuilding would drop them from the public site.
+    'static_export_max_unknown_posts': '5',
     'findings.r2_static_drift.delivery': 'discord',
     'findings.r2_static_drift.fallback': 'log_only',
     'findings.r2_static_drift.cooldown_minutes': '360',
@@ -8252,6 +8260,11 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'findings.quality_regression.fallback': {'value_type': 'string'},
     'findings.quality_regression.labels': {'value_type': 'string'},
     'findings.quality_regression.min_severity': {'value_type': 'string'},
+    'findings.static_export_unknown_posts.cooldown_minutes': {'value_type': 'integer'},
+    'findings.static_export_unknown_posts.delivery': {'value_type': 'string'},
+    'findings.static_export_unknown_posts.fallback': {'value_type': 'string'},
+    'findings.static_export_unknown_posts.min_severity': {'value_type': 'string'},
+    'static_export_max_unknown_posts': {'owner': 'static_export_service', 'value_type': 'integer'},
     'findings.r2_static_drift.cooldown_minutes': {'value_type': 'integer'},
     'findings.r2_static_drift.delivery': {'value_type': 'string'},
     'findings.r2_static_drift.fallback': {'value_type': 'string'},

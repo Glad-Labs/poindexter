@@ -129,6 +129,7 @@ _PREFIX_RULES_RAW: list[tuple[str, str]] = [
     ("stage_", "pipeline"),
     ("require_human", "pipeline"),
     ("publish_", "pipeline"),
+    ("static_export_", "pipeline"),
     ("approval", "pipeline"),
     ("gate_", "pipeline"),
     ("stale_task", "pipeline"),

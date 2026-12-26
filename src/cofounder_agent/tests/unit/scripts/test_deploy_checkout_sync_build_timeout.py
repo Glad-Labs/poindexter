@@ -30,6 +30,11 @@ fi
 [ "${1:-}" = up ] && [ -n "${SLOW_UP:-}" ] && sleep 60
 """
 _LOCK = {"src/cofounder_agent/poetry.lock": "lock-v2\n"}
+# A lock change also builds the worker image ahead of the reset (step 3b), and a
+# build that used over half its limit ends the pass there. bash counts whole
+# seconds, so with a limit of 1 an instant stub build that crosses a second is
+# "over half" and the slow step under test is never reached.
+_LIMIT = "3"
 
 
 @pytest.fixture(autouse=True)
@@ -47,7 +52,7 @@ class TestTheRestOfThePassStillRuns:
     def test_a_build_cut_off_is_a_failed_step_with_a_status(self, tmp_path):
         rig = retry._build_rig(tmp_path)
         retry._advance_origin(rig, _LOCK)
-        proc = retry._run_sync(rig, SLOW_BUILD="worker", SYNC_BUILD_TIMEOUT_SEC="1")
+        proc = retry._run_sync(rig, SLOW_BUILD="worker", SYNC_BUILD_TIMEOUT_SEC=_LIMIT)
         assert proc.returncode == 1
         status = retry._status(rig)
         assert status["result"] == "error"
@@ -60,7 +65,7 @@ class TestTheRestOfThePassStillRuns:
     def test_the_worker_is_not_restarted_onto_code_its_image_cannot_run(self, tmp_path):
         rig = retry._build_rig(tmp_path)
         new = retry._advance_origin(rig, _LOCK)
-        retry._run_sync(rig, SLOW_BUILD="worker", SYNC_BUILD_TIMEOUT_SEC="1")
+        retry._run_sync(rig, SLOW_BUILD="worker", SYNC_BUILD_TIMEOUT_SEC=_LIMIT)
         assert retry._restarts(rig) == []
         assert "poindexter-worker" in retry._status(rig)["detail"]
         assert retry._record(rig, "deploy-last-bounced-sha") is None, "the restart is still owed"
@@ -105,7 +110,7 @@ class TestConsecutiveTimeouts:
         rig = retry._build_rig(tmp_path)
         retry._advance_origin(rig, _LOCK)
         for n in (1, 2, 3):
-            retry._run_sync(rig, SLOW_BUILD="worker", SYNC_BUILD_TIMEOUT_SEC="1")
+            retry._run_sync(rig, SLOW_BUILD="worker", SYNC_BUILD_TIMEOUT_SEC=_LIMIT)
             assert f"{n} pass(es) in a row" in retry._status(rig)["detail"]
         retry._run_sync(rig)
         assert retry._status(rig)["result"] == "deployed"

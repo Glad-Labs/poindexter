@@ -24,6 +24,11 @@ which currently revalidate). Every cycle it:
    ``/posts/<slug>`` — **in that order**, because the page reads from R2 and
    revalidating before deletion would just re-cache the stale 200.
 
+A slug with **no row at all** is kept and reported
+(``static_export_unknown_posts``). On a database restored from an older dump, or
+rebuilt from nothing, it is a live post the database has lost, and its public
+file is the last copy.
+
 The very first run also clears any historical backlog (e.g. the rejected posts
 that were never revalidated).
 
@@ -42,10 +47,12 @@ from typing import Any
 
 from poindexter.plugins.job import JobResult
 from poindexter.utils.exception_format import describe_exception
+from poindexter.utils.findings import emit_finding
 
 logger = logging.getLogger(__name__)
 
 _DEFAULT_MAX_PER_RUN = 50
+_MAX_SLUGS_LISTED = 50
 
 
 class StaticExportOrphanSweepJob:
@@ -73,8 +80,8 @@ class StaticExportOrphanSweepJob:
         # Import inside run() so the module imports cleanly without the export
         # service's heavier deps at registry-scan time.
         from poindexter.services.static_export_service import (
-            _list_exported_post_slugs,
             _retire_slug,
+            find_orphan_posts,
         )
 
         # Source of truth: the published set in Postgres.
@@ -93,7 +100,17 @@ class StaticExportOrphanSweepJob:
 
         published = {r["slug"] for r in rows if r["slug"]}
 
-        exported = await _list_exported_post_slugs(site_config=site_config)
+        try:
+            exported, orphans, unknown = await find_orphan_posts(
+                pool, published, site_config=site_config,
+            )
+        except Exception as e:  # noqa: BLE001
+            logger.exception(
+                "static_export_orphan_sweep: orphan lookup failed: %s", describe_exception(e),
+            )
+            return JobResult(
+                ok=False, detail=f"orphan lookup failed: {describe_exception(e)}", changes_made=0,
+            )
         if not exported:
             # Either nothing exported yet, or storage isn't reachable/configured
             # (list_keys returns [] in both cases). Nothing to do either way.
@@ -104,7 +121,26 @@ class StaticExportOrphanSweepJob:
                 metrics={"published": len(published), "exported": 0, "orphans_retired": 0},
             )
 
-        orphans = [slug for slug in exported if slug not in published]
+        if unknown:
+            listed = "\n".join(f"- `{s}`" for s in sorted(unknown)[:_MAX_SLUGS_LISTED])
+            more = len(unknown) - _MAX_SLUGS_LISTED
+            emit_finding(
+                source="static_export_orphan_sweep",
+                kind="static_export_unknown_posts",
+                severity="warn",
+                title=f"{len(unknown)} live post(s) have no row in the database",
+                body=(
+                    "The public site still serves these, but `posts` has no row for "
+                    "them in any status. Their public files were kept: after a "
+                    "restore they are the last copy.\n\n"
+                    f"{listed}" + (f"\n- and {more} more" if more > 0 else "") + "\n\n"
+                    "Bring them back with `python scripts/dr-reimport-posts-from-r2.py "
+                    "--slug <slug>`. To take one down for good, re-import it and then "
+                    "run `poindexter posts archive <id>`."
+                ),
+                dedup_key="static_export_unknown_posts",
+                extra={"unknown": len(unknown), "published": len(published)},
+            )
 
         # Safety valve: never retire more than max_per_run in a single cycle.
         # A bad published set (e.g. a transient empty query result) shouldn't be
@@ -130,6 +166,8 @@ class StaticExportOrphanSweepJob:
                 )
 
         detail = f"retired {retired} orphaned post JSON(s)"
+        if unknown:
+            detail += f"; kept {len(unknown)} with no row in the database"
         if truncated:
             detail += " (capped this cycle; more remain)"
 
@@ -141,5 +179,6 @@ class StaticExportOrphanSweepJob:
                 "published": len(published),
                 "exported": len(exported),
                 "orphans_retired": retired,
+                "unknown_kept": len(unknown),
             },
         )

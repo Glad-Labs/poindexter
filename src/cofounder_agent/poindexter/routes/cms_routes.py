@@ -422,6 +422,9 @@ async def update_post(
             params.append(val)
         params.append(post_id)
         set_clause = ", ".join(set_parts)
+        old_slug = (
+            await PostsService(pool=pool).get_slug(post_id) if "slug" in filtered else None
+        )
 
         async with pool.acquire() as conn:
             result = await conn.execute(
@@ -435,6 +438,11 @@ async def update_post(
         from poindexter.services.publish_service import refresh_live_post
 
         live = await refresh_live_post(pool, post_id, site_config=site_config_dep)
+        if old_slug and old_slug != filtered["slug"]:
+            # No row carries the old slug any more, so nothing else retires it.
+            from poindexter.services.static_export_service import _retire_slug
+
+            await _retire_slug(old_slug, site_config=site_config_dep)
         return {"success": True, "message": "Post updated", "live": live}
     except HTTPException:
         raise
@@ -476,14 +484,19 @@ async def unpublish_post_route(
 async def delete_post(
     post_id: str,
     token: str = Depends(verify_api_token),
+    site_config_dep=Depends(get_site_config_dependency),
 ):
-    """Delete a blog post by ID."""
+    """Delete a blog post by ID, and its public file with it."""
     try:
         pool = await get_db_pool()
         svc = PostsService(pool=pool)
         deleted = await svc.delete_post(post_id)
         if not deleted:
             raise HTTPException(status_code=404, detail="Post not found")
+        if deleted["slug"]:
+            from poindexter.services.static_export_service import _retire_slug
+
+            await _retire_slug(deleted["slug"], site_config=site_config_dep)
     except HTTPException:
         raise
     except Exception as e:

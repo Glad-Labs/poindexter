@@ -88,6 +88,38 @@ The job is registered in `plugins/registry.py` next to
 `VerifyPublishedPostsJob`; together they cover the two complementary
 failure modes (R2 missing the post vs. the public URL returning non-200).
 
+### Taking posts down, and posts the database has lost
+
+`static_export_orphan_sweep` (every 30 min) and every full rebuild remove the
+public file of a post that is no longer published. They remove it **only when
+`posts` still has a row for that slug** in another status (`rejected`,
+`archived`, `draft`). The row is the proof that someone took the post down.
+
+A public file whose slug has no row at all is kept, and the sweep raises
+`static_export_unknown_posts`. On a database restored from an older dump, or
+rebuilt from nothing, that is a live post the database has lost, and its public
+file is the last copy. Until 2026-12-26 both paths deleted it. A worker started
+on an empty database would have emptied the public site and with it the source
+`scripts/dr-reimport-posts-from-r2.py` rebuilds from.
+
+A full rebuild also replaces `posts/index.json`, which the site and the
+re-import tool both read. It refuses to run when more than
+`static_export_max_unknown_posts` (5) live posts have no row. The refusal
+arrives as a critical `r2_static_drift` finding.
+
+`DELETE /api/posts/{id}` and a slug change through `PATCH /api/posts/{id}`
+leave no row behind for the old slug, so they retire its file themselves.
+
+To bring lost posts back:
+
+```bash
+python scripts/dr-reimport-posts-from-r2.py --slug <slug>   # one post
+python scripts/dr-reimport-posts-from-r2.py                 # everything the index lists
+```
+
+To take one of them down for good, re-import it and then run
+`poindexter posts archive <id>`.
+
 ### `fire_post_distribution_hooks` (gate clearance path)
 
 When approval gates clear on a `status='awaiting_gates'` post,

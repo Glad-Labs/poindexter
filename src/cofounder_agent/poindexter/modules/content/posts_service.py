@@ -218,11 +218,24 @@ class PostsService:
 
         return {"data": post, "meta": {"tags": tags, "category": category}}
 
-    async def delete_post(self, post_id: str) -> bool:
-        """Delete a post by ID. Returns ``True`` if deleted, ``False`` if not found."""
+    async def get_slug(self, post_id: str) -> str | None:
+        """The post's current slug, or ``None`` when there is no such post."""
         async with self._pool.acquire() as conn:
-            result = await conn.execute("DELETE FROM posts WHERE id = $1", post_id)
-        return result != "DELETE 0"
+            row = await conn.fetchrow("SELECT slug FROM posts WHERE id = $1", post_id)
+        return row["slug"] if row else None
+
+    async def delete_post(self, post_id: str) -> dict[str, Any] | None:
+        """Delete a post by ID. Returns ``{"slug": ...}``, or ``None`` if not found.
+
+        The caller retires the public file under that slug: with the row gone,
+        the orphan sweep cannot tell a deleted post from a lost one, so it keeps
+        the file (``static_export_service.find_orphan_posts``).
+        """
+        async with self._pool.acquire() as conn:
+            row = await conn.fetchrow(
+                "DELETE FROM posts WHERE id = $1 RETURNING slug", post_id,
+            )
+        return {"slug": row["slug"]} if row else None
 
     # ------------------------------------------------------------------
     # Categories
