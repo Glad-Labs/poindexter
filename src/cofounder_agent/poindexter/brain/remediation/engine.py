@@ -355,7 +355,11 @@ async def _select_and_apply(
         selection = await select_fn(alert=alert, catalog=catalog)
     except Exception as e:  # noqa: BLE001 — selector transport failure = page as usual
         logger.warning("[firefighter] llm select_fn raised: %s — paging", e)
-        return RemediationDecision(acted=False, source="llm", reason="no rule; llm selector error")
+        # "llm selector error" is matched by the System Health panel that counts
+        # these apart from real abstains.
+        return RemediationDecision(
+            acted=False, source="llm", reason=f"no rule; llm selector error: {str(e)[:120]}",
+        )
 
     if not isinstance(selection, dict):
         return RemediationDecision(acted=False, source="llm", reason="no rule; llm abstained")
