@@ -3,8 +3,13 @@
 > **Production status (2026-06-22):** `voice_agent_claude_code_enabled=false`,
 > container removed. The poindexter room (`poindexter-voice-agent-livekit`) is
 > unaffected. To re-enable: seed the token, start the daemon (step 1–2 below),
-> flip `voice_agent_claude_code_enabled=true`, and `docker compose up -d` the
-> `claude-code` profile.
+> flip `voice_agent_claude_code_enabled=true`, and start that container again.
+>
+> **The steps below are for the old Windows PC** (2026-12-26). The daemon itself
+> (`scripts/voice_brain_host.py`) runs on Linux, but nothing starts it there:
+> `voice-brain-host.ps1`, the scheduled task and the memory junction are
+> Windows-only. Turning this on again needs a systemd service first. The whole
+> voice feature has been parked since 2026-08-19.
 
 The `claude-code` voice room lets you talk to a **full dev-capable** Claude Code
 session by voice. Its brain runs `claude -p` on the **host** (full repo + git +
