@@ -555,15 +555,15 @@ The full escalation ladder is now finite at every rung: **N free outage retries 
 | ---------------------------- | ------- | ------------------------------------------------------------------------------------------------------------------- |
 | `media_pipeline_unclaim_max` | `3`     | Free outage retries per task before the dispatch marker is left set. `0` disables the un-claim (watchdog owns all). |
 
-## Idle-only WSL/Docker reset (PR 2, host-side — build shipped, registration deferred)
+## Idle-only WSL/Docker reset (Windows hosts only)
 
 The ~8.6 GB `vmwp`/`vmmemWSL` retention only returns to the host on `wsl --shutdown` + a Docker Desktop restart — a container restart doesn't touch it, and `wsl --shutdown` alone breaks GPU passthrough until Docker restarts too. The containerized worker runs _inside_ WSL and cannot reset it; this has to be a Windows host task.
 
 `scripts/idle-wsl-gpu-reset.ps1` acts only when **all** hold: the user has been idle ≥ `idle_wsl_reset_min_idle_minutes` minutes (`GetLastInputInfo`), no `pipeline_tasks` are `in_progress`/`claimed` and no media dispatch is in flight, render-GPU free VRAM is below `idle_wsl_reset_trigger_free_vram_gb` AND GPU utilization is low (not gaming), and the last reset was ≥ `idle_wsl_reset_cooldown_hours` ago. `-DryRun` evaluates every condition and prints the decision without resetting anything.
 
-`scripts/register-idle-wsl-reset.ps1` registers the Windows Scheduled Task — **shipped but not yet run against this machine.** Per `feedback_rebuild_authority` / the explicit-permission tier for persistent host configuration, actually registering the task (even disabled) and running the first live reset are held for a session with Matt at the keyboard: `-DryRun` gets validated against live state first, then the task registers **disabled**, then one **supervised** live reset confirms the stack bounces cleanly and self-heals before it's ever enabled to run unattended. Runbook: [`docs/operations/idle-wsl-gpu-reset.md`](../operations/idle-wsl-gpu-reset.md).
+`scripts/register-idle-wsl-reset.ps1` registers the Windows Scheduled Task, disabled. Arm it only after a dry run against live state and one supervised live reset that brought the whole stack back. The reference machine moved to Linux, where this problem doesn't exist. Runbook: [`docs/operations/idle-wsl-gpu-reset.md`](../operations/idle-wsl-gpu-reset.md).
 
 ## What this does and doesn't do
 
 - **Does:** guarantee a video render never oversubscribes the display GPU → **no more desktop freezes.** Actively reclaims the ~7 GB image-gen slice before giving up on a cycle. Bounds the outage un-claim so a piece that fails on its own footprint stops re-rendering instead of looping on the 5-minute cron. Recycles the ComfyUI sidecar's **host-RAM** footprint too (PID-1 RSS+swap watermark, queue-idle verified twice) via the brain-side `comfyui_ram_watch` probe — the #999 class's second axis.
-- **Doesn't (yet):** touch the ~8.6 GB WSL2 retention — that needs the idle-only host reset, which is built but not yet enabled on this machine (supervised activation pending).
+- **Doesn't:** touch the ~8.6 GB that WSL2 can keep on a Windows host. That needs the idle-only reset above.
