@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+## [0.168.1](https://github.com/Glad-Labs/glad-labs-stack/compare/v0.168.0...v0.168.1) (2026-12-26)
+
+
+### Bug Fixes
+
+* **recovery:** keep public copies of posts the database has lost, and make the re-import tool work ([#4879](https://github.com/Glad-Labs/glad-labs-stack/issues/4879)) ([c5e4788](https://github.com/Glad-Labs/glad-labs-stack/commit/c5e4788dd97d638be98605f6869cd0afcddbd120))
+* **shorts:** a blog Short no longer opens with "This article proves" ([#4883](https://github.com/Glad-Labs/glad-labs-stack/issues/4883)) ([1e0e0f5](https://github.com/Glad-Labs/glad-labs-stack/commit/1e0e0f5262b6921a2ad5ef66f13b768fe781c467))
+* **video:** presenter shots fill the frame and open on a clean picture ([#4860](https://github.com/Glad-Labs/glad-labs-stack/issues/4860)) ([e0e7161](https://github.com/Glad-Labs/glad-labs-stack/commit/e0e716159dd8d49f96372ace914fa5a2b469a535))
+
 ## [0.168.0](https://github.com/Glad-Labs/glad-labs-stack/compare/v0.167.2...v0.168.0) (2026-12-25)
 
 
