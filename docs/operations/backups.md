@@ -63,10 +63,9 @@ backups themselves are fine, which is the worst of both worlds.
 _inside_ the worker — both are container-side, so relocating the host directory
 needs no `app_settings` edit.
 
-> The operator rig sets `poindexter_backup_root = "/data/poindexter-backups"`
-> (2026-09-14). The tree is ~26 GB against a 147 GB root filesystem; moving it
-> took root from 79% to 61%. `/data` is also a physically different NVMe from
-> the OS disk, which is strictly better for recovery.
+> The operator host sets `poindexter_backup_root = "/data/poindexter-backups"`.
+> Since December 2026 that is a link to `/store/poindexter-backups`: a separate
+> partition on the system drive, and a different drive from the database's.
 
 ### Verifying a move
 
@@ -88,15 +87,8 @@ docker exec poindexter-worker touch /home/appuser/.poindexter/backups/.probe
 
 ### Restore
 
-```bash
-# pick the dump
-ls "${POINDEXTER_BACKUP_ROOT:-$HOME/.poindexter/backups}/auto/hourly/"
-
-# restore (drop+recreate first if the DB exists)
-docker exec -i poindexter-postgres-local pg_restore \
-    -U poindexter -d poindexter_brain --clean --if-exists \
-    < ~/.poindexter/backups/auto/hourly/poindexter_brain_20260505T160500Z.dump
-```
+**DB-1** in [`disaster-recovery.md`](./disaster-recovery): what to stop first, the
+commands, and what to do about posts published since the dump.
 
 ## Volume backup — observability data (poindexter#890)
 
@@ -572,7 +564,7 @@ existing deployments — only the three secrets are written by the wizard):
 | `offsite_backup_repository`                      | _(set by wizard)_                   | `s3:https://<endpoint>/<bucket>/<path>`                                                                                              |
 | `offsite_backup_s3_region`                       | _(set by wizard)_                   | SigV4 signing region — required for non-us-east-1 buckets (e.g. B2 `us-east-005`); the wizard derives it from the endpoint           |
 | `offsite_backup_restic_host`                     | `poindexter`                        | Stable `restic backup --host` — container hostnames change on recreate, which would break parent-snapshot selection                  |
-| `offsite_backup_restic_image`                    | `restic/restic:0.16.4`              | Pinned restic image (runner + wizard use the same version)                                                                           |
+| `offsite_backup_restic_image`                    | `restic/restic:0.16.4`              | Pinned restic image for the wizard and the CLI. The nightly runner has its own, newer one; they read the same repository             |
 | `offsite_backup_config_enabled`                  | `true`                              | Master switch for the second (`--tag config`) snapshot — bootstrap.toml + the memory tree (poindexter#889)                           |
 | `offsite_backup_config_paths`                    | `/config/poindexter,/config/claude` | CSV of **in-container** mount points (not host paths); bound read-only by the compose files                                          |
 | `offsite_backup_config_excludes`                 | _(see defaults)_                    | CSV of restic `--exclude` patterns — the derived bulk (dumps, video, images, deploy clone, venvs, logs)                              |
@@ -612,7 +604,8 @@ runner, so this watch emits its own firing alert on escalate.
 
 When the machine is gone, restore from the remote repo with the offline
 restic password — see the **DB-4** runbook in
-[`disaster-recovery.md`](./disaster-recovery).
+[`disaster-recovery.md`](./disaster-recovery). Do not use `restic restore latest`:
+the newest snapshot of a night is the configuration, not the database.
 
 ## Failure handling
 

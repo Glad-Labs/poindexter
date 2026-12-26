@@ -1,8 +1,10 @@
 # Incident Response Runbook
 
-**Last reviewed:** 2026-04-30
-**Audience:** solo operator (Matt) at 2am during an incident
-**Prereqs:** Local PC online, Docker running, gh CLI authed, poindexter CLI installed, Grafana access
+**Last reviewed:** 2026-12-25, with every query run against the live database
+**Audience:** the operator, at 2am, during an incident
+**Host:** Linux with Docker Engine and systemd
+
+Compose commands here go through `bash scripts/start-stack.sh`, run from the checkout the stack was deployed from (`~/.poindexter/deploy/glad-labs-stack` on the operator host). It supplies the passwords; a plain `docker compose up` stops with `required variable ... is missing a value`.
 
 When an alert fires (Telegram or Discord), this is the playbook. Find the alert by name in the index, jump to its section, follow the steps. If something doesn't match a known alert, fall through to **Unknown alert — generic triage**.
 
@@ -46,7 +48,13 @@ Telegram silent but you SEE a problem?
 
 ## Alert index — alert name to runbook section
 
-These are the active Grafana alert rules in `infrastructure/grafana/provisioning/alerting/alert-rules.yml` (12 rules as of 2026-12-23; `GPU Temperature High` and `DB Size Warning` have since moved to Prometheus, as `GpuTemperatureHigh` and `PoindexterBrainDbSizeWarning`, and `GPU Metrics Stale` is a brain data-freshness check). Brain daemon also fires a few synthetic alerts directly to Telegram, and host-infrastructure alerts (e.g. disk space) are sourced from Prometheus (`infrastructure/prometheus/alerts/`).
+Alerts come from three places:
+
+- **Grafana**, 12 rules over the database: `infrastructure/grafana/provisioning/alerting/alert-rules.yml`.
+- **Prometheus**, most of them: hardware, disk, memory, containers, the database server, the UPS. The live list, with each rule's own explanation, is at http://localhost:9091/alerts. The rules are in `infrastructure/prometheus/alerts/` and `services/prometheus_rule_builder.py`.
+- **The brain**, which sends its own notices and forwards findings from jobs. Those carry the job's name before a colon (`scheduler.poll_mercury:job_failure`).
+
+This index covers the ones that need more than their own text says. For anything else, start from the alert's description, then [§ Unknown alert](#unknown-alert--generic-triage).
 
 **No-data posture (Glad-Labs/poindexter#581).** All 12 rules use `noDataState: Alerting`: every rule returns a row in the healthy state (a `count(*)` / `SUM` / `AVG` always does), so "no data" can only mean the underlying table/view was renamed or dropped, or the datasource is down — i.e. the rule went blind. Those surface loudly rather than silently resolving green (fail-loud, no silent fallbacks). Query _errors_ (renamed column, dropped table) surface independently via `execErrState`, which is `Error` (or `Alerting`) on every rule — never `OK`. The posture is pinned by `src/cofounder_agent/tests/unit/infrastructure/test_grafana_alert_no_data_state.py`.
 
@@ -77,38 +85,27 @@ These are the active Grafana alert rules in `infrastructure/grafana/provisioning
 
 ## Worker Offline
 
-**Means.** No `brain_decisions` row in the last 10 minutes AND no `pipeline_tasks` activity in the last 30 minutes. The worker is probably crashed.
+**Means.** The brain has written no `brain_decisions` row in the last 10 minutes and no `pipeline_tasks` row has changed in 30. That is a dead database connection or a dead stack more often than one dead worker. `PoindexterWorkerDown` and `PoindexterWorkerUnhealthy` in Prometheus are about the worker alone.
 
 **Triage.**
 
 ```bash
-docker ps --filter name=poindexter-worker --format "{{.Status}}"
-# If "Restarting" or empty -> container is down
-# If "Up X minutes" -> worker is alive but not processing
+docker ps -a --filter name=poindexter-worker --filter name=poindexter-prefect-worker --filter name=poindexter-brain-daemon --format "table {{.Names}}\t{{.Status}}"
+docker logs --tail 60 poindexter-worker
 ```
 
 **Fix.**
 
 ```bash
-# Restart
-docker compose -f docker-compose.local.yml up -d worker
-
-# Watch boot logs
-docker logs -f poindexter-worker 2>&1 | head -40
-# Look for: "Application startup complete." (FastAPI boot)
-# Look for: "[flows.content_generation] cycle starting" (worker actually
-# dispatching tasks via the Prefect flow — task_executor.py was deleted
-# in the 2026-05-16 Stage 4 cutover).
-# Cross-check Prefect itself:
-#   docker logs poindexter-worker | grep -i prefect
-
-# Verify
-curl -s http://localhost:8002/api/health | python -m json.tool
+bash scripts/start-stack.sh up -d worker prefect-worker brain-daemon
+curl -s http://localhost:8002/api/health | python3 -m json.tool
 ```
 
-If the container won't start (crashloop), see [`troubleshooting.md`](./troubleshooting) "Test suite fails in the worker container" or check the logs for a Python traceback. Most common: a recent migration added a column that the deployed code doesn't expect — roll the migration back or pull/rebuild.
+The worker (`poindexter-worker`) serves the API and runs the scheduled jobs. Content tasks run in `poindexter-prefect-worker`, whose log shows a `[CONTENT_FLOW]` line every couple of minutes, `queue empty` included.
 
-**Escalation.** If the container is healthy but tasks still aren't processing, jump to **Stale Tasks** below.
+If the worker restarts in a loop, the traceback in its log names the cause. A recent migration is the usual one: [`disaster-recovery.md`](./disaster-recovery) DB-3.
+
+**Escalation.** If everything is up but tasks do not move, go to [§ Stale Tasks](#stale-tasks).
 
 ---
 
@@ -133,11 +130,11 @@ docker ps --filter name=poindexter-brain-daemon --format "{{.Status}}"
 **Fix.**
 
 ```bash
-docker compose -f docker-compose.local.yml up -d brain-daemon
+bash scripts/start-stack.sh up -d brain-daemon
 docker logs -f poindexter-brain-daemon 2>&1 | head -20
 ```
 
-The brain runs as the `poindexter-brain-daemon` container with `restart: unless-stopped`, so Docker relaunches it automatically if the process crashes. (The legacy OS-level watchdog — the Task Scheduler "Poindexter Brain Watchdog" — predates containerization and was disabled 2026-06-09; Docker's restart policy is the recovery path now.) If the container is _up_ but the cycle is still stale, it's hung rather than crashed — force a clean cycle:
+The brain runs as the `poindexter-brain-daemon` container with `restart: unless-stopped`, so Docker relaunches it automatically if the process crashes. If the container is _up_ but the cycle is still stale, it's hung rather than crashed — force a clean cycle:
 
 ```bash
 docker restart poindexter-brain-daemon
@@ -193,39 +190,32 @@ nvidia-smi --query-gpu=temperature.gpu --format=csv
 
 **Means.** More than 5 `audit_log` rows with `severity='error'` in the last hour.
 
-**Triage.**
+**Triage.** Who is writing them, then what they say:
 
-```sql
--- What kinds of errors?
+```bash
 docker exec poindexter-postgres-local psql -U poindexter -d poindexter_brain -c \
-  "SELECT category, COUNT(*) AS n, MAX(timestamp) AS latest
+  "SELECT event_type, source, COUNT(*) AS n, MAX(timestamp) AS latest
    FROM audit_log
    WHERE severity = 'error' AND timestamp > NOW() - INTERVAL '1 hour'
-   GROUP BY category ORDER BY n DESC LIMIT 10;"
-
--- Top 5 most recent error messages
-docker exec poindexter-postgres-local psql -U poindexter -d poindexter_brain -c \
-  "SELECT timestamp, category, LEFT(message, 100) AS msg
+   GROUP BY event_type, source ORDER BY n DESC LIMIT 10;" -c \
+  "SELECT timestamp, event_type, source, LEFT(details::text, 200) AS details
    FROM audit_log
    WHERE severity = 'error' AND timestamp > NOW() - INTERVAL '1 hour'
    ORDER BY timestamp DESC LIMIT 5;"
 ```
 
-**Fix.** Depends on the category. Common ones:
-
-- `category='ollama'` → see [§ Ollama Unresponsive](#ollama-unresponsive)
-- `category='pipeline'` → see Stale Tasks / `troubleshooting.md`
-- `category='webhook'` → likely a 4xx from a third-party (Vercel, Telegram, Discord) — check secret rotation
+**Fix.** `source` names the module or job, and `task_id` on the row names the post when there is one. A model error leads to [§ Ollama Unresponsive](#ollama-unresponsive). A 401 or 403 from another service leads to [`secret-rotation.md`](./secret-rotation).
 
 ---
 
 ## Stale Tasks
 
-**Means.** One or more `pipeline_tasks` rows have `status='in_progress'` and `updated_at` older than 2 hours.
+**Means.** One or more `pipeline_tasks` rows have been `in_progress` for more than 2 hours without a change. That should fix itself: each content flow run first takes back anything stale for longer than `content_flow_stale_inprogress_minutes` (30), and starts it again or fails it. So this alert means the flow is not running.
 
 **Triage.**
 
-```sql
+```bash
+docker logs --tail 20 poindexter-prefect-worker
 docker exec poindexter-postgres-local psql -U poindexter -d poindexter_brain -c \
   "SELECT task_id, LEFT(topic, 50) AS topic, updated_at, NOW() - updated_at AS stuck_for
    FROM pipeline_tasks
@@ -233,17 +223,19 @@ docker exec poindexter-postgres-local psql -U poindexter -d poindexter_brain -c 
    ORDER BY updated_at;"
 ```
 
-**Fix.**
+**Fix.** Restart the flow worker and give it five minutes. The Prefect page at http://localhost:4200 shows the runs.
 
-```sql
--- Clear the stuck rows (they'll fall out of the alert)
-docker exec poindexter-postgres-local psql -U poindexter -d poindexter_brain -c \
-  "UPDATE pipeline_tasks
-   SET status='failed', error_message='manually cleared — stuck in_progress'
-   WHERE status='in_progress' AND updated_at < NOW() - INTERVAL '2 hours';"
+```bash
+docker restart poindexter-prefect-worker
 ```
 
-Then check what hung — see [`troubleshooting.md`](./troubleshooting) "Pipeline task stuck in_progress for more than 10 minutes."
+Only if the row is still stuck after the flow has run, fail it by hand:
+
+```bash
+docker exec poindexter-postgres-local psql -U poindexter -d poindexter_brain -c \
+  "UPDATE pipeline_tasks SET status = 'failed', error_message = 'cleared by hand: stuck in_progress'
+   WHERE task_id = '<task_id>' AND status = 'in_progress';"
+```
 
 ---
 
@@ -255,7 +247,7 @@ Then check what hung — see [`troubleshooting.md`](./troubleshooting) "Pipeline
 
 ```bash
 docker ps --filter name=poindexter-auto-embed --format "{{.Status}}"
-docker compose -f docker-compose.local.yml up -d auto-embed
+bash scripts/start-stack.sh up -d auto-embed
 docker logs -f poindexter-auto-embed 2>&1 | head -20
 ```
 
@@ -269,23 +261,22 @@ If the daemon is alive but embeddings still aren't progressing, check Ollama (th
 
 **Triage.**
 
-```sql
+```bash
 docker exec poindexter-postgres-local psql -U poindexter -d poindexter_brain -c \
   "SELECT relname AS table, pg_size_pretty(pg_total_relation_size(relid)) AS size
    FROM pg_stat_user_tables
    ORDER BY pg_total_relation_size(relid) DESC LIMIT 10;"
 ```
 
-**Fix.** Usual suspects:
+**Fix.** Old rows are removed by retention policies, not by hand. See what each one is set to:
 
-- `audit_log` — runs forever by default. Add a retention policy:
-  ```sql
-  DELETE FROM audit_log WHERE timestamp < NOW() - INTERVAL '30 days';
-  ```
-- `embeddings` — high churn. Check whether old post embeddings are being re-generated unnecessarily.
-- `pipeline_tasks` — old failed rows accumulate. See `poindexter retention --help` for archival commands.
+```bash
+poindexter retention list
+```
 
-**Escalation.** Sustained growth > 10 GB needs a long-term plan — partition the high-churn tables, archive cold rows to a separate DB.
+`audit_log` ships with its policy turned off, so it only grows. Turning it on deletes rows older than its limit (90 days) and they do not come back: `poindexter retention enable audit_log`. If a policy is on and its table still grows, see [`retention-backlog.md`](../architecture/retention-backlog).
+
+**Escalation.** Growth with every policy on and working means real data. Raise the threshold, `grafana.threshold.db_size_warning_gb`.
 
 ---
 
@@ -295,7 +286,7 @@ docker exec poindexter-postgres-local psql -U poindexter -d poindexter_brain -c 
 
 **Triage.**
 
-```sql
+```bash
 docker exec poindexter-postgres-local psql -U poindexter -d poindexter_brain -c \
   "SELECT provider, model, SUM(cost_usd) AS spend, COUNT(*) AS calls
    FROM cost_logs
@@ -320,41 +311,31 @@ The cost guard has no on/off switch: the two caps above are always enforced,
 and they count paid API calls only (local calls log $0; electricity is
 tracked separately against `cost_throttle_daily_budget_usd`).
 
-**Escalation.** $5/day = $150/month. If this is sustained without commensurate revenue, move every `*_model` pin back to a local Ollama model.
+**Escalation.** $5 a day is $150 a month. To stop paid spend altogether, point every `*_model` setting at a local model.
 
 ---
 
 ## Content Quality Drop
 
-**Means.** 7-day average `quality_score` is below 70. Pipeline is producing weaker content.
+**Means.** The average `quality_score` of the posts approved or published in the last 7 days is below 70. Rejected drafts do not count, so what passed is weaker than usual.
 
 **Triage.**
 
-```sql
--- What's the current writer model?
+```bash
 docker exec poindexter-postgres-local psql -U poindexter -d poindexter_brain -c \
-  "SELECT key, value, updated_at FROM app_settings WHERE key='pipeline_writer_model';"
-
--- Score by day
-docker exec poindexter-postgres-local psql -U poindexter -d poindexter_brain -c \
-  "SELECT DATE(updated_at) AS d, ROUND(AVG(quality_score)::numeric, 1) AS avg_q, COUNT(*) AS n
-   FROM pipeline_tasks WHERE quality_score IS NOT NULL AND updated_at > NOW() - INTERVAL '14 days'
-   GROUP BY d ORDER BY d DESC;"
+  "SELECT key, value, updated_at FROM app_settings
+   WHERE key IN ('pipeline_writer_model', 'pipeline_critic_model', 'writer_self_review_model');" -c \
+  "SELECT DATE(updated_at) AS day, status, ROUND(AVG(quality_score)::numeric, 1) AS avg_score, COUNT(*) AS n
+   FROM pipeline_tasks_view WHERE quality_score IS NOT NULL AND updated_at > NOW() - INTERVAL '14 days'
+   GROUP BY day, status ORDER BY day DESC, status;"
 ```
 
-**Fix.** Most common cause — `pipeline_writer_model` was flipped off the intended model. See [`troubleshooting.md`](./troubleshooting) "Approval rate drops to ~0%" entry.
-
-```sql
--- Restore intended writer (gemma-4-31B-it-qat — bakeoff winner 2026-06-18, #1692)
-UPDATE app_settings SET value = 'ollama/gemma-4-31B-it-qat:latest', updated_at = NOW()
-WHERE key = 'pipeline_writer_model';
-```
-
+**Fix.** Look first for a model setting whose `updated_at` matches the day scores fell, and put the earlier value back with `poindexter settings set <key> <model>`. The critic counts as much as the writer: a changed judge moves every score while the writing stays the same. The QA Rails dashboard shows which check moved. See also "Approval rate drops to ~0%" in [`troubleshooting.md`](./troubleshooting).
 ---
 
 ## Traffic Anomaly
 
-**Means.** Today's `page_views` count is less than 50% of yesterday's. Possible site issue.
+**Means.** Views by people in the last 24 hours are under half the daily average of the week before. Bots are excluded, and the rule stays quiet when that average is under 30 a day.
 
 **Triage.**
 
@@ -362,8 +343,8 @@ WHERE key = 'pipeline_writer_model';
 # Is the site even up?
 curl -sf https://www.gladlabs.io >/dev/null && echo "site OK" || echo "SITE DOWN"
 
-# Did Vercel deploy something broken in the last 24h?
-gh run list --repo Glad-Labs/glad-labs-stack --limit 5
+# Did a deployment go out just before? Vercel builds the site from main itself:
+# look at the project's Deployments page in the Vercel dashboard.
 ```
 
 **Fix.** If site is down → see [§ Site DOWN](#site-down). If site is up but traffic still dropped:
@@ -376,7 +357,7 @@ gh run list --repo Glad-Labs/glad-labs-stack --limit 5
 
 ## Page-View Capture Dead
 
-**Means.** No fresh `page_views` rows — the own-analytics capture chain has stalled somewhere between the frontend beacon and the DB.
+**Means.** Not one `page_views` row in 3 days, while Google reports more than 20 clicks in the last 14. People are visiting and nothing is counting them, so a link between the page and the database is broken.
 
 **Triage.**
 
@@ -388,7 +369,7 @@ docker exec poindexter-postgres-local psql -U poindexter -d poindexter_brain -c 
 **Fix.** Walk the chain front to back:
 
 - **Beacon not firing (frontend):** open a post in a browser, watch the Network tab for the `sendBeacon` POST to the Cloudflare Worker (`NEXT_PUBLIC_BEACON_URL`). If it's missing, the frontend regressed — check `web/public-site/components/ViewTracker.tsx` and that `NEXT_PUBLIC_BEACON_URL` is set in Vercel.
-- **Sync job stalled (backend):** the worker imports Cloudflare Analytics Engine into `page_views` every 5 minutes via `services/jobs/sync_cloudflare_analytics.py`. Confirm the worker is up and that job is scheduled.
+- **Sync job stalled (backend):** the worker imports Cloudflare Analytics Engine into `page_views` every 5 minutes via `services/jobs/sync_cloudflare_analytics.py`. Confirm the worker is up and look for a `job_failure` finding from `sync_cloudflare_analytics`; an expired `cloudflare_analytics_api_token` shows there.
 - **Real traffic drop, not a capture failure:** cross-check Search Console / GA — if they dropped too, treat it as [§ Traffic Anomaly](#traffic-anomaly), not a capture bug.
 
 ---
@@ -401,7 +382,7 @@ docker exec poindexter-postgres-local psql -U poindexter -d poindexter_brain -c 
 
 ```bash
 # Is the worker alive?
-curl -s http://localhost:8002/api/health | python -m json.tool
+curl -s http://localhost:8002/api/health | python3 -m json.tool
 
 # Is anything blocking new tasks?
 docker exec poindexter-postgres-local psql -U poindexter -d poindexter_brain -c \
@@ -456,16 +437,12 @@ nvidia-smi  # Is Ollama using GPU?
 sudo systemctl restart ollama-primary       # :11434, what the alert checks
 journalctl -u ollama-primary -n 100         # why it stopped answering
 # ollama-vision (:11435, the pinned judge) is a separate unit.
-# Windows: net stop ollama; net start ollama
-# Or just: ollama serve   (foreground)
 
-# Verify required models present
+# A model the settings name but Ollama does not have fails the same way.
+# Compare the two lists, then `ollama pull` what is missing.
 ollama list
-# If missing:
-ollama pull nomic-embed-text
-ollama pull gemma3:27b                 # critic model
-ollama pull gemma-4-31B-it-qat:latest  # writer model (bakeoff winner 2026-06-18)
-ollama pull glm-4.7-5090:latest        # reviser model (qa.rewrite rescue cycle)
+docker exec poindexter-postgres-local psql -U poindexter -d poindexter_brain -Atc \
+  "SELECT DISTINCT value FROM app_settings WHERE key LIKE '%\_model' AND value LIKE 'ollama%'"
 ```
 
 ---
@@ -478,42 +455,36 @@ ollama pull glm-4.7-5090:latest        # reviser model (qa.rewrite rescue cycle)
 
 1. Pipeline isn't generating → see [§ Pipeline Stalled](#pipeline-stalled)
 2. Pipeline is generating but everything's getting rejected → see "Approval rate drops to ~0%" in `troubleshooting.md`
-3. Posts are reaching `awaiting_approval` but Matt hasn't approved any → operator action needed
+3. Posts are reaching `awaiting_approval` but none have been approved → operator action needed
 
-```sql
--- Distinguish the cases
+```bash
+# Distinguish the cases
 docker exec poindexter-postgres-local psql -U poindexter -d poindexter_brain -c \
   "SELECT status, COUNT(*) FROM pipeline_tasks
    WHERE created_at > NOW() - INTERVAL '7 days'
    GROUP BY status ORDER BY status;"
 ```
 
-**Fix.** Whichever case applies — drain the queue, fix the writer model, or unpause the pipeline.
+**Fix.** Whichever case applies — drain the queue, fix the model setting, or turn game mode off.
 
 ---
 
 ## GPU Metrics Stale
 
-**Means.** No `gpu_metrics` rows in the last 30 minutes. The scraper crashed.
+**Means.** The brain's data-freshness check found no new `gpu_metrics` rows. The chain is `poindexter-gpu-exporter` (a container on port 9835), then `poindexter-gpu-scraper` (a service on the host), then the table.
 
-**Triage + fix.**
-
-```bash
-# Is the exporter running?
-curl -s http://localhost:9835/metrics | head -3
-# If hung / refused, restart it.
-
-# Windows
-taskkill /IM python.exe /FI "WINDOWTITLE eq nvidia-smi-exporter" 2>NUL
-pythonw scripts/nvidia-smi-exporter.py
-```
-
-If running via the GPU scraper service:
+**Triage + fix.** Restart the first link that does not answer:
 
 ```bash
-docker ps | grep gpu-scraper   # if containerized
-# Or check Task Scheduler for the host script
+curl -s http://localhost:9835/metrics | grep -m3 ^nvidia    # the exporter
+docker restart poindexter-gpu-exporter
+
+systemctl status poindexter-gpu-scraper --no-pager          # the scraper
+journalctl -u poindexter-gpu-scraper -n 30 --no-pager
+sudo systemctl restart poindexter-gpu-scraper
 ```
+
+A scraper that logs a failed database sign-in was started before the password changed. The restart fixes it.
 
 ---
 
@@ -528,9 +499,7 @@ Both are **DB-rendered**, not static: they live in `DEFAULT_RULES` in `services/
 
 Source is node_exporter's `node_filesystem_free_bytes`, filtered to `fstype=~"ext4|xfs|btrfs"` (real local filesystems — skips tmpfs/squashfs/ntfs rescue mounts). The `{{ $labels.mountpoint }}` label names the affected filesystem.
 
-> **On Windows/WSL2** the source is windows_exporter's `windows_logical_disk_free_bytes` (the `windows` scrape job on `host.docker.internal:9182`), filtered to drive-letter volumes (`volume=~"[A-Z]:"`), and the label to read is `{{ $labels.volume }}`. This host moved to node_exporter in the Pop!_OS migration (Phase 5.2), which also renamed the scrape job `windows` → `node` and `WindowsExporterDown` → `NodeExporterDown`.
->
-> Note `prometheus.threshold.disk_min_total_gb` is **100** on this host, lowered from the 200 default: the 147 GB root partition fell under it, and the filter would otherwise have excluded the exact partition that filled up and took Postgres down.
+> A filesystem smaller than `prometheus.threshold.disk_min_total_gb` (200 by default) is not watched. The operator host uses 100, because its 147 GB root partition fell under the default, and that was the partition that filled up and took Postgres down.
 
 **Triage.**
 
@@ -580,10 +549,8 @@ docker stats --no-stream --format "table {{.Name}}\t{{.MemUsage}}"
 
 - **Immediate:** close idle browser/Electron apps (they hold both RAM and display-GPU memory), or pause heavy pipeline work (image/video generation).
 - **Reclaim a leak:** `docker restart <container>` on a bloated one — cAdvisor has leaked before (`docker restart poindexter-cadvisor` reclaims it instantly).
-- **Unpin idle VRAM:** a `KEEP_ALIVE=-1` model (e.g. the vision instance on `:11435`) that WDDM has paged to system RAM is holding host RAM; unpin it if vision QA is idle.
-- **Durable:** the box is structurally oversubscribed — move the container tier onto separate hardware (bare-metal Linux) or add physical RAM.
-
-> **Not the PSU.** A recurring Kernel-Power 41 reset here reads like a power fault, but the HX1500i telemetry (`sensor_samples`) shows normal power (~380 W) and temperatures before each reset, and host telemetry goes _dark_ 28–30 min _ahead_ of the reset — the freeze signature, not an instantaneous power trip. Chase memory pressure first.
+- **Restart a grown Ollama runner:** its prompt cache takes host RAM and grows with use. The brain restarts it past the limit in `ollama_runner_ram_recycle_targets`; by hand, `sudo systemctl restart ollama-vision`.
+- **Durable:** add RAM, or move the container stack to another machine.
 
 ---
 
@@ -597,8 +564,9 @@ docker stats --no-stream --format "table {{.Name}}\t{{.MemUsage}}"
 curl -I https://www.gladlabs.io
 # Note status code.
 
-# Vercel deploy status
-gh run list --repo Glad-Labs/glad-labs-stack --limit 5
+# A cached page can hide a broken origin, and the other way round: look at
+# "age" and "cf-cache-status" in the headers above, then at the project's
+# Deployments page in the Vercel dashboard.
 ```
 
 **Fix.**
@@ -607,10 +575,7 @@ gh run list --repo Glad-Labs/glad-labs-stack --limit 5
 - 500 → Vercel build broken; check the deploy logs in Vercel dashboard
 - Connection refused → DNS / Vercel domain issue; check Vercel project settings
 
-```bash
-# Force a redeploy of the latest build
-gh run rerun <latest_run_id> --repo Glad-Labs/glad-labs-stack
-```
+If a deployment broke it, use "Instant Rollback" in the Vercel dashboard on the last good one. That takes effect in seconds; fixing `main` and waiting for a build does not.
 
 ---
 
@@ -628,10 +593,10 @@ Quick recovery:
 ```bash
 docker restart poindexter-wan-server
 sleep 30
-curl -s http://localhost:9840/health | python -m json.tool
+curl -s http://localhost:9840/health | python3 -m json.tool
 ```
 
-**TBD — needs operator confirmation:** No Grafana alert for this exists yet (per `troubleshooting.md`). The brain daemon should probe `wan-server /health` and alert; for now, this section assumes you noticed manually.
+Nothing alerts on this state: a degraded server still answers its health check. It shows as videos made of still images, and as a `shot_quality_fallback` finding.
 
 ---
 
@@ -639,30 +604,29 @@ curl -s http://localhost:9840/health | python -m json.tool
 
 If an alert fired with a name that's not in the index above:
 
-### Step 1 — Find it in Grafana
+### Step 1 — Find the rule
+
+| The name looks like                              | It comes from                   | Look at                                                        |
+| ------------------------------------------------ | ------------------------------- | -------------------------------------------------------------- |
+| Words with spaces (`Daily Cost Spike`)           | Grafana                         | http://localhost:3000/alerting/list                            |
+| One word in capitals (`PoindexterHostMemoryLow`) | Prometheus                      | http://localhost:9091/alerts                                   |
+| `something:something_else`                       | A finding from a job or a probe | The Findings dashboard, or `git grep` the part after the colon |
+
+What was sent recently, whoever sent it:
 
 ```bash
-# Open the alert rules dashboard (self-hosted Grafana)
-xdg-open http://localhost:3000/alerting/list
-# Or on Windows
-start http://localhost:3000/alerting/list
-# From phone via tailnet: http://<your-tailnet-ip>:3000/alerting/list
+docker exec poindexter-postgres-local psql -U poindexter -d poindexter_brain -c \
+  "SELECT received_at::timestamp(0), alertname, status, LEFT(annotations::text, 160) AS text
+   FROM alert_events ORDER BY received_at DESC LIMIT 15;"
 ```
 
-Find the firing rule. Read its `summary` and `description` annotations.
+### Step 2 — Run its query
 
-### Step 2 — Open the alert's source query
-
-In Grafana → click the alert → "View rule" → copy the SQL. Run it directly:
-
-```bash
-docker exec -it poindexter-postgres-local psql -U poindexter -d poindexter_brain
-# Paste the SQL, see the current value.
-```
+Grafana: open the rule, "View rule", copy the SQL and run it with `docker exec -it poindexter-postgres-local psql -U poindexter -d poindexter_brain`. Prometheus: the expression on the alerts page links to a graph of its value.
 
 ### Step 3 — Decide if it's real
 
-- Value just barely over threshold → likely flapping; consider raising the threshold (it's in `infrastructure/grafana/provisioning/alerting/alert-rules.yml`)
+- Value just barely over threshold → likely flapping; consider raising the threshold. Many are settings (`poindexter settings list --search threshold`); the rest are in the rule files above
 - Value way over threshold → real issue; investigate the table the SQL queries
 
 ### Step 4 — Document it

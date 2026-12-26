@@ -1,10 +1,40 @@
 # Disaster Recovery Runbook
 
-**Last reviewed:** 2026-06-15
-**Audience:** solo operator (Matt) at 2am during an incident
-**Prereqs:** Local PC online, Docker running, gh CLI authed, poindexter CLI installed, `~/.poindexter/bootstrap.toml` accessible (or you have the `database_url` + `POINDEXTER_SECRET_KEY` somewhere safe)
+**Last reviewed:** 2026-12-25. The database restore, the off-site restore and the
+re-import from the public site were each run for real on that date, against
+throwaway databases.
+**Audience:** the operator, at 2am, during an incident
+**Host:** Linux with Docker Engine and systemd
 
 This runbook covers catastrophic-loss scenarios — the kind where "just restart the container" is not enough. For per-alert triage and routing, see [`incident-response.md`](./incident-response). For known-pattern symptom debugging, see [`troubleshooting.md`](./troubleshooting).
+
+---
+
+## Before any recovery: two rules
+
+**Run compose through `start-stack.sh`.** Every stack command in this guide is
+`bash scripts/start-stack.sh ...`. It reads the passwords from
+`~/.poindexter/bootstrap.toml` and passes them to compose. A plain
+`docker compose -f docker-compose.local.yml up -d <service>` stops with
+`required variable ... is missing a value`. `docker restart` is fine for a
+process that is stuck, but it keeps the environment the container was created
+with, so it never picks up a changed `bootstrap.toml`.
+
+Run it from the checkout the stack was deployed from:
+
+```bash
+cd ~/.poindexter/deploy/glad-labs-stack 2>/dev/null || cd <your checkout>
+```
+
+**Stop the things that start containers by themselves.** On the operator host
+two timers bring the stack back up every few minutes, and would start the worker
+on a half-restored database. Skip this on an install that does not have them.
+
+```bash
+sudo systemctl stop poindexter-docker-watchdog.timer poindexter-deploy-sync.timer
+# when the recovery is finished:
+sudo systemctl start poindexter-docker-watchdog.timer poindexter-deploy-sync.timer
+```
 
 ---
 
@@ -13,10 +43,11 @@ This runbook covers catastrophic-loss scenarios — the kind where "just restart
 - **DB-1.** PostgreSQL container is healthy but data is corrupted / wrong / missing rows
 - **DB-2.** `poindexter-postgres-local` Docker volume was wiped or destroyed (full data loss)
 - **DB-3.** A migration ran half-way, left the schema in an inconsistent state
-- **HOST-1.** New machine — rebuild the entire local stack from scratch (laptop died, fresh OS install)
-- **HOST-2.** Docker Desktop / WSL2 corrupted — need to reset Docker but keep the data
+- **DB-4.** The machine and its local backups are gone; restore from the off-site copy
+- **HOST-1.** New machine or new drive: rebuild the whole stack
+- **HOST-2.** Docker will not start, the data is fine
 - **CONFIG-1.** `bootstrap.toml` lost — need to reconstruct it
-- **CONFIG-2.** `POINDEXTER_SECRET_KEY` lost — every encrypted secret in `app_settings` is unreadable
+- **CONFIG-2.** `poindexter_secret_key` lost — every encrypted secret in `app_settings` is unreadable
 
 For per-service recovery (worker crashed, image-gen degraded, Vercel down), see the **Per-service recovery** section at the bottom.
 
@@ -26,9 +57,9 @@ For per-service recovery (worker crashed, image-gen degraded, Vercel down), see 
 
 ```
 Is the postgres container running?
-  NO  -> Try DB-1 (restart)
+  NO  -> bash scripts/start-stack.sh up -d postgres-local, then ask again
   YES -> Can you connect with psql?
-            NO  -> Container is broken: DB-1 / DB-2 (volume gone)
+            NO  -> Read `docker logs poindexter-postgres-local`; volume gone: DB-2
             YES -> Are the tables there? (check `app_settings`, `posts`, `pipeline_tasks`)
                      NO  -> DB-2 (volume wiped, fresh DB)
                      YES -> Does data look right? (post counts, recent rows)
@@ -38,8 +69,8 @@ Is the postgres container running?
 Is `~/.poindexter/bootstrap.toml` present and readable?
   NO  -> CONFIG-1 (reconstruct bootstrap.toml)
 
-Is `POINDEXTER_SECRET_KEY` set in env / bootstrap.toml?
-  NO  -> CONFIG-2 (re-generate key + re-seed every secret)
+Is `poindexter_secret_key` in bootstrap.toml?
+  NO  -> CONFIG-2 (find it, or replace it and re-seed every secret)
 
 Can you run `docker ps`?
   NO  -> HOST-2 (Docker broken)
@@ -54,46 +85,51 @@ Is this a brand new machine / fresh OS?
 
 **Symptoms.** Container is running, you can connect, but data is wrong (missing rows, bad migration, accidental DELETE, etc.).
 
-### Step 1 — Stop the worker so it doesn't fight you
+### Step 1 — Stop everything that writes
+
+Stop the timers first (see [the two rules](#before-any-recovery-two-rules)). The
+brain goes before the worker, because it restarts a worker it finds down.
 
 ```bash
-docker stop poindexter-worker poindexter-brain-daemon
+docker stop poindexter-brain-daemon
+docker stop poindexter-worker poindexter-prefect-worker poindexter-pipeline-bot poindexter-auto-embed
 ```
 
 ### Step 2 — List available backups
 
-Two backup tiers write under `~/.poindexter/backups/` — see [`backups.md`](./backups) for the full design:
+Backups live in `~/.poindexter/backups/`, unless `poindexter_backup_root` in
+`bootstrap.toml` moved them. See [`backups.md`](./backups) for the full design.
 
-- **In-stack container tier (primary).** `backup-hourly` / `backup-daily` write `~/.poindexter/backups/auto/{hourly,daily}/poindexter_brain_*.dump` (last 24 hourly + 7 daily).
-- **`DbBackupJob`.** The worker's scheduled job runs `scripts/db-backup-local.sh` into the flat `~/.poindexter/backups/` (`poindexter-db-*.dump`, 14-day retention).
+- `auto/hourly/` and `auto/daily/`: `poindexter_brain_*.dump`, the last 24
+  hourly and 7 daily.
+- The folder itself: `poindexter-db-*.dump`, written twice a day by the worker's
+  `DbBackupJob`.
+- `auto/databases/`: Prefect, Langfuse, GlitchTip and Postiz.
 
 ```bash
-ls -lht ~/.poindexter/backups/auto/hourly/ ~/.poindexter/backups/auto/daily/ ~/.poindexter/backups/ 2>/dev/null | head -30
-# Expected: poindexter_brain_2026-04-30T0312Z.dump (container tiers)
-#       and/or poindexter-db-2026-04-30T0312Z.dump (DbBackupJob)
+BACKUPS="$(python3 -c 'import os,tomllib;p=os.path.expanduser("~/.poindexter/");print(tomllib.load(open(p+"bootstrap.toml","rb")).get("poindexter_backup_root") or p+"backups")')"
+ls -lht "$BACKUPS"/auto/hourly/*.dump "$BACKUPS"/auto/daily/*.dump "$BACKUPS"/*.dump | head -30
+DUMP="<the file you picked>"
 ```
 
-If every location is empty or stale, your backup automation is broken — go to **DB-2** and treat this as a volume-loss event (your last good state is whatever's in git/Vercel/R2). The restore steps below take whichever dump you picked here.
+Copy the file you picked out of the backup folder if the restore may take more
+than an hour: hourly dumps are pruned as new ones arrive. If there is no usable
+local dump, get one from the off-site copy (**DB-4**). With no off-site copy
+either, go to **DB-2** Step 4.
 
 ### Step 3 — Verify the backup is restorable BEFORE you drop the live DB
 
 ```bash
-pg_restore --list ~/.poindexter/backups/poindexter-db-<TIMESTAMP>.dump | head -20
-# Expected: a list of TABLE / INDEX / SEQUENCE entries.
-# If pg_restore errors, the backup is corrupt — try the next-oldest one.
+docker exec -i poindexter-postgres-local pg_restore --list < "$DUMP" | head -20
+# Expected: a header, then TABLE / INDEX / SEQUENCE entries.
+# If it errors, try the next-oldest dump.
 ```
 
-One error does not mean a corrupt dump: `unsupported version (1.16) in file
-header`. That is a `pg_restore` older than the `pg_dump` that wrote the file.
-List it with the server's own copy, which is also the one Step 5 restores with:
+This uses the server's own `pg_restore`, the one Step 5 restores with. A
+`pg_restore` on the host may be older and refuse a good dump.
 
-```bash
-docker exec -i poindexter-postgres-local pg_restore --list \
-  < ~/.poindexter/backups/poindexter-db-<TIMESTAMP>.dump | head -20
-```
-
-If the server's copy refuses it too, the backup image's client has moved ahead
-of the server. The image (`scripts/Dockerfile.backup`) installs
+`unsupported version (1.16) in file header` does not mean a corrupt dump. It
+means the backup image's client has moved ahead of the server. The image (`scripts/Dockerfile.backup`) installs
 `postgresqlNN-client`, and `NN` has to equal the Postgres major of every server
 it dumps: a newer `pg_dump` still takes a dump every hour and reports healthy,
 and writes archives the server cannot read back.
@@ -104,42 +140,77 @@ example `docker run --rm -i postgres:17-alpine pg_restore --list < file`).
 ### Step 4 — Drop and recreate the DB
 
 ```bash
-# Connect as superuser
-docker exec -it poindexter-postgres-local psql -U poindexter -d postgres
-
-# Inside psql:
-DROP DATABASE poindexter_brain;
-CREATE DATABASE poindexter_brain OWNER poindexter;
-\q
+docker exec poindexter-postgres-local psql -U poindexter -d postgres \
+    -c 'DROP DATABASE poindexter_brain WITH (FORCE)' \
+    -c 'CREATE DATABASE poindexter_brain OWNER poindexter'
 ```
+
+`WITH (FORCE)` disconnects what is still reading (Grafana, the metrics
+exporter). Without it the drop fails with `database is being accessed by other
+users`.
 
 ### Step 5 — Restore from the backup
 
 ```bash
 docker exec -i poindexter-postgres-local pg_restore \
-    -U poindexter \
-    -d poindexter_brain \
-    --no-owner --no-privileges \
-    < ~/.poindexter/backups/poindexter-db-<TIMESTAMP>.dump
+    -U poindexter -d poindexter_brain --no-owner --no-privileges < "$DUMP"
+echo "exit $?"
 ```
 
-Expected output: a stream of `pg_restore: processing data for table "..."` lines, then exit 0. Some warnings about extensions (`pgcrypto`, `vector`) are normal — they'll be re-created.
+About 30 seconds for a 1.5 GB dump. Success prints nothing and exits 0.
+
+One error is harmless. `role "gpu_lock_ci" does not exist` comes from a server
+that never had the CI role: roles belong to the server and are not in the dump.
+The restore finishes, prints `errors ignored on restore: 1` and exits 1. All the
+data is there; what is missing is one access rule for that role. Create the role
+before restoring to avoid it:
+
+```bash
+docker exec poindexter-postgres-local psql -U poindexter -d postgres -c 'CREATE ROLE gpu_lock_ci NOLOGIN'
+```
 
 ### Step 6 — Re-apply any migrations newer than the backup
 
 ```bash
 poindexter migrate status
-# Compare the "applied" list against what's on disk.
 poindexter migrate up
 ```
 
-### Step 7 — Bring the worker back
+### Step 7 — Bring back posts published after the backup
+
+Do this **before the worker starts**. The dump does not know about them, but the
+public site still has them:
 
 ```bash
-docker start poindexter-brain-daemon poindexter-worker
-sleep 10
-curl -s http://localhost:8002/api/health | python -m json.tool
+python scripts/dr-reimport-posts-from-r2.py --dry-run    # lists what is missing
+python scripts/dr-reimport-posts-from-r2.py
 ```
+
+It only adds posts the database does not have. See DB-2 Step 6 for what comes
+back and what does not.
+
+### Step 8 — Look at what is scheduled
+
+A dump is a picture of the past, and its queue is too. Anything whose time has
+come since goes out as soon as the worker is up:
+
+```bash
+docker exec poindexter-postgres-local psql -U poindexter -d poindexter_brain \
+    -c "SELECT id, title, published_at FROM posts WHERE status = 'scheduled' ORDER BY published_at" \
+    -c "SELECT id, platform, scheduled_at FROM social_post_drafts WHERE status = 'scheduled' ORDER BY scheduled_at"
+```
+
+Move or cancel what should not go out.
+
+### Step 9 — Bring everything back
+
+```bash
+bash scripts/start-stack.sh up -d
+sleep 30
+curl -s http://localhost:8002/api/health | python3 -m json.tool
+```
+
+Then start the timers again.
 
 ### Verification
 
@@ -157,72 +228,83 @@ docker exec poindexter-postgres-local psql -U poindexter -d poindexter_brain -c 
 
 **Symptoms.** `docker ps` shows postgres is up, but `psql -c "\dt"` returns "Did not find any relations" — the database exists but is empty. Or the container won't even start because the volume mount is missing.
 
-**Worst case** — you lost the volume AND have no backup. The static export on R2 / public-site frontend still has the published posts. The git history has the schema migrations. Everything else is gone.
+**Worst case** — you lost the volume AND have no backup. The public site still has the published posts, and git has the schema. Drafts, task history, settings and secrets are gone.
 
 ### Step 1 — Confirm the volume is actually gone
 
 ```bash
 docker volume ls | grep postgres
-# Expected names: poindexter-postgres-data, postgres-local-data, etc.
-
-docker volume inspect <volume_name> 2>&1 | head -10
-# If "No such volume", it's gone.
+docker inspect poindexter-postgres-local --format '{{range .Mounts}}{{.Name}} -> {{.Destination}}{{println}}{{end}}'
+# The volume mounted at /var/lib/postgresql/data is the one that matters.
 ```
 
-### Step 2 — Stop everything that talks to the DB
+### Step 2 — Stop everything that talks to the database
+
+The timers, then the same containers as DB-1 Step 1.
+
+### Step 3 — If you have a backup, restore it
+
+Start an empty Postgres, then follow **DB-1** from Step 4. An off-site copy
+counts: **DB-4**.
 
 ```bash
-docker stop poindexter-worker poindexter-brain-daemon poindexter-grafana \
-  poindexter-langfuse-web poindexter-langfuse-worker 2>/dev/null
+bash scripts/start-stack.sh up -d postgres-local
 ```
 
-### Step 3 — IF you have a backup, restore it
+The other databases on that server (`prefect`, `langfuse`) went with the volume
+too. Restore each from `auto/databases/` ([backups.md](./backups)).
 
-Same as **DB-1** Steps 4-7. If you got here because backups were missing too, continue.
+If there is no backup anywhere, continue.
 
-### Step 4 — IF no backup exists, rebuild the schema
+### Step 4 — If no backup exists, rebuild the schema
 
 ```bash
-# Ensure the container has a fresh empty volume
-docker compose -f docker-compose.local.yml up -d postgres-local
-sleep 5
-
-# Run all migrations from scratch
+bash scripts/start-stack.sh up -d postgres-local
 poindexter migrate up
-# Expected: "Applied N migration(s)"
 ```
+
+Do not start the worker yet.
 
 ### Step 5 — Recreate the secrets that lived in `app_settings`
 
-This is the painful part. Encrypted secrets are gone forever. You need to:
-
-1. Go to [`secret-rotation.md`](./secret-rotation) and rotate **every** API key listed in the inventory (Telegram, Discord, OpenAI, Anthropic, Lemon Squeezy, Resend, Cloudinary, Pexels, etc.) — treat all of them as compromised because the encrypted blobs may have leaked with the volume backup.
-2. Re-seed each one with `poindexter settings set <key> "<value>" --secret` (see secret-rotation.md "Re-seeding from scratch").
+They are gone for good. Go through "Re-seeding from scratch" in
+[`secret-rotation.md`](./secret-rotation): get a new value from each provider and
+store it with `poindexter settings set <key> "<value>" --secret`. If the volume
+was stolen rather than destroyed, revoke the old ones too. They were encrypted,
+but only as safely as `bootstrap.toml` was kept.
 
 ### Step 6 — Re-import published posts from R2
 
-The static export on R2 (`static/posts/index.json` + `static/posts/<slug>.json`)
-is the source of truth for what was live. `scripts/dr-reimport-posts-from-r2.py`
-replays those JSON files back into the `posts` table.
+Every published post is in the storage bucket as a public file.
+`scripts/dr-reimport-posts-from-r2.py` puts them back into `posts`.
+
+**Run it before the worker starts.** The worker rebuilds the public index from
+the database, and this script reads that index.
 
 ```bash
-# Dry-run first — validates the R2 fetch and logs what would be written
 python scripts/dr-reimport-posts-from-r2.py --dry-run
-
-# Then write (idempotent — safe to re-run)
 python scripts/dr-reimport-posts-from-r2.py
 ```
 
-The script resolves the database URL from `bootstrap.toml` automatically. Pass
-`--database-url` to override. Pass `--r2-url` if `NEXT_PUBLIC_STATIC_URL` env
-var is unset and the hardcoded default is stale. The upsert is keyed on `slug`
-so re-running fills gaps without overwriting rows already restored from a backup.
+It takes the database address from `bootstrap.toml` (`--database-url` overrides
+it) and the bucket from `NEXT_PUBLIC_STATIC_URL` or `--r2-url`. It only adds
+posts the database does not have, so it is safe to run twice.
 
-> **Note:** `pipeline_tasks` rows and `pipeline_versions` rows are NOT
-> re-imported (they live only in the DB). Only the published `posts` rows
-> surface in the frontend, so the site is functional after this step. The
-> missing task history means the auto-publish gate and edit-distance tracker
-> start fresh — that's acceptable for a DR scenario.
+| Comes back                                                             | Does not                                                                                |
+| ---------------------------------------------------------------------- | --------------------------------------------------------------------------------------- |
+| Title, slug, body, excerpt, images, SEO text, dates                    | The markdown source: bodies come back as the published HTML                             |
+| Categories, authors, tags, the short summary, the hero image's caption | Drafts, scheduled posts, task and QA history, view counts                               |
+|                                                                        | Podcast and video records. The files are still in the bucket; the feeds still list them |
+
+As a second line of defence the worker does not delete a public post file that
+has no row in the database. It keeps the file and raises
+`static_export_unknown_posts` with the slug, which `--slug <slug>` brings back.
+
+> Leave `media_orphan_sweep_armed` at `false` (the default) until the media
+> records are back. That job deletes images and videos nothing in the database
+> refers to.
+
+Then `bash scripts/start-stack.sh up -d` and start the timers.
 
 ### Verification
 
@@ -261,7 +343,7 @@ poindexter migrate status > /tmp/migrate-status-before.txt
 
 ```bash
 # Inspect the migration file
-cat src/cofounder_agent/poindexter/services/migrations/<NNNN>_<name>.py
+cat src/cofounder_agent/poindexter/services/migrations/<YYYYMMDD_HHMMSS_name>.py
 
 # Manually drop / undo whatever DDL the failed migration partially applied
 docker exec -it poindexter-postgres-local psql -U poindexter -d poindexter_brain
@@ -278,8 +360,8 @@ poindexter migrate up
 
 ```bash
 # Roll back to the migration immediately BEFORE the broken one
-poindexter migrate down --to <NNNN_previous_known_good>
-# Confirms with prompt; pass --yes to skip.
+poindexter migrate down --to <name of the previous good migration>
+# Runs at once. Only `migrate down --all` asks first.
 
 # Verify
 poindexter migrate status
@@ -302,175 +384,182 @@ curl -s http://localhost:8002/api/health | python -m json.tool
 
 ---
 
-## Procedure: DB-4 — Restore from the off-machine (Tier 2) restic repo
+## Procedure: DB-4 — Restore from the off-site copy
 
-**Scenario.** The machine is gone — drive failure, theft, ransomware — so the
-in-stack `~/.poindexter/backups/auto/` dumps went with it. You configured
-Tier 2 ([`backups.md`](./backups)), so the daily dumps live in an
-S3-compatible bucket as an encrypted restic repo. This restores from there.
+**Scenario.** The machine is gone (drive failure, fire, theft, ransomware) and
+the local backups went with it. You set up the off-site tier
+([`backups.md`](./backups)), so there is an encrypted restic repository in an
+S3-compatible bucket.
 
-> **Hard dependency: the restic password.** Tier 2's password is stored
-> _encrypted in `app_settings`_ — which is gone in this scenario along with
-> `POINDEXTER_SECRET_KEY`. You restore from the **offline copy** the setup
-> wizard told you to save (password manager / fireproof safe). Without it the
-> repo is unrecoverable — restic encryption with a lost password is final. If
-> you don't have it, this procedure cannot help; skip to DB-2 (rebuild from
-> migrations + R2).
+> **You need four things from outside the machine:** the repository address, the
+> restic password, and the bucket's access key id and secret. On the machine they
+> are stored encrypted _inside the database you are trying to restore_. Keep them
+> in a password manager. Without the restic password the repository cannot be
+> opened by anyone; go to DB-2 instead. Check that you really have them with
+> `poindexter backup verify-recovery`.
 
-### Step 1 — Install restic on the recovery machine
+### Step 1 — Install restic and open the repository
 
-```bash
-# Linux/macOS: package manager, or the static binary from
-# https://github.com/restic/restic/releases
-# Windows: `winget install restic.restic` or the release zip.
-restic version
-```
-
-### Step 2 — Point restic at the repo with your offline credentials
-
-You need four values: the repo URL (the `offsite_backup_repository` you chose —
-`s3:https://<endpoint>/<bucket>/<path>`), the **offline** restic password, and
-the S3 access key id + secret. On a fresh machine `app_settings` is gone, so
-these come from your offline copy / the bucket provider's console.
+Install restic from your package manager or
+https://github.com/restic/restic/releases, then:
 
 ```bash
-export RESTIC_REPOSITORY="s3:https://s3.us-west-002.backblazeb2.com/<bucket>/<path>"
-export RESTIC_PASSWORD="<the password you saved offline>"
-export AWS_ACCESS_KEY_ID="<s3 access key id>"
-export AWS_SECRET_ACCESS_KEY="<s3 secret access key>"
+export RESTIC_REPOSITORY="s3:https://s3.<region>.backblazeb2.com/<bucket>/<path>"
+export RESTIC_PASSWORD="<the password you saved>"
+export AWS_ACCESS_KEY_ID="<access key id>"
+export AWS_SECRET_ACCESS_KEY="<secret access key>"
+export AWS_DEFAULT_REGION="<region, e.g. us-east-005>"   # Backblaze refuses the default region
+
+restic --no-lock snapshots --latest 1
 ```
 
-### Step 3 — Confirm the repo is reachable and list snapshots
+`--no-lock` lets the append-only key read. Each night writes several snapshots,
+each holding one thing:
+
+| Tag       | Path in the snapshot                                                                                        | What it is                           |
+| --------- | ----------------------------------------------------------------------------------------------------------- | ------------------------------------ |
+| `config`  | `/config/poindexter`, `/config/claude`                                                                      | `bootstrap.toml` and the memory tree |
+| `daily`   | `/poindexter_brain.dump`                                                                                    | The main database                    |
+| `daily`   | `/prefect.dump`, `/langfuse.dump`, `/glitchtip.dump`, `/postiz.dump`, and any other extra database you list | The other databases                  |
+| `volumes` | `/volume-<label>.tar`                                                                                       | Small volumes, if you ship any       |
+
+**Do not run `restic restore latest`.** The newest snapshot of a night is the
+`config` one, so that brings back the configuration and no database. Name the
+tag and the path, as below.
+
+### Step 2 — Get `bootstrap.toml` back first
+
+It holds `poindexter_secret_key`, without which the restored secrets cannot be
+read, and every password the stack needs.
 
 ```bash
-restic snapshots
-# Expected: one or more snapshots tagged `poindexter`, newest last.
-# If this 403s, the key/password is wrong. If it hangs, check the endpoint.
+mkdir -p ~/.poindexter
+(umask 077; restic --no-lock dump --tag config latest /config/poindexter/bootstrap.toml > ~/.poindexter/bootstrap.toml)
+grep -c '=' ~/.poindexter/bootstrap.toml    # a few dozen lines, not 0
 ```
 
-### Step 4 — Restore the latest snapshot to a local directory
+### Step 3 — Download the database
 
 ```bash
-mkdir -p ./offsite-restore
-restic restore latest --target ./offsite-restore
-# The Tier 1 daily dump lands under ./offsite-restore/daily/poindexter_brain_*.dump
-ls -lht ./offsite-restore/daily/
+restic --no-lock dump --tag daily --path /poindexter_brain.dump latest /poindexter_brain.dump > poindexter_brain.dump
+ls -lh poindexter_brain.dump
 ```
 
-### Step 5 — `pg_restore` the recovered dump
+The same form fetches the others: `--path /prefect.dump latest /prefect.dump`,
+and so on.
 
-Bring up an empty Postgres (HOST-1 Steps 1-5 if this is a fresh machine),
-then restore the recovered `.dump` exactly like DB-1 Step 5:
+### Step 4 — Restore it
+
+On a fresh machine do HOST-1 Steps 1, 2 and 4 first, and start only Postgres:
 
 ```bash
-docker exec -i poindexter-postgres-local pg_restore \
-    -U poindexter -d poindexter_brain --no-owner --no-privileges \
-    < ./offsite-restore/daily/poindexter_brain_<TIMESTAMP>.dump
+bash scripts/start-stack.sh up -d postgres-local
+DUMP=./poindexter_brain.dump
 ```
 
-Then re-apply any newer migrations (DB-1 Step 6) and bring services up
-(DB-1 Step 7). Because the restored dump's `app_settings` still holds the
-_old_ encrypted secrets, you'll also need the original `POINDEXTER_SECRET_KEY`
-to decrypt them — if that's lost too, finish with CONFIG-2 (rotate + re-seed).
-
-### Verification
-
-```bash
-restic check                    # repo integrity (optional, slow for full)
-docker exec poindexter-postgres-local psql -U poindexter -d poindexter_brain -c \
-  "SELECT COUNT(*) FROM posts; SELECT COUNT(*) FROM app_settings;"
-```
+Then follow **DB-1** from Step 3. The off-site copy is up to a day old, so DB-1
+Step 7 (posts published since) matters here.
 
 ---
 
-## Procedure: HOST-1 — Rebuild the entire local stack on a new machine
+## Procedure: HOST-1 — Rebuild the entire stack on a new machine or drive
 
-**Scenario.** Laptop died, fresh OS install, or you're moving to new hardware.
+The order matters: configuration, then the database, then everything else. A
+worker started before its database is restored builds an empty schema and starts
+publishing from it.
 
 ### Step 1 — Install prerequisites
 
-| Tool                                   | Why                               |
-| -------------------------------------- | --------------------------------- |
-| Docker Desktop 4.26+ with WSL2 backend | Runs all containers               |
-| Git + Git Bash (Windows)               | start-stack.sh uses bash          |
-| Python 3.13+                           | poindexter CLI                    |
-| Node.js 22+                            | Public site dev/build             |
-| Ollama 0.1.40+                         | Local LLM inference               |
-| NVIDIA driver supporting CUDA 12.8+    | image-gen + Wan video on RTX 5090 |
+| Tool                                              | Why                                   |
+| ------------------------------------------------- | ------------------------------------- |
+| Docker Engine with the compose and buildx plugins | Runs all containers                   |
+| NVIDIA driver and `nvidia-container-toolkit`      | GPU access for containers             |
+| Git, Python 3.13                                  | The checkout and the `poindexter` CLI |
+| Node.js 24 or newer                               | Only to build the public site locally |
+| Ollama                                            | Local models                          |
 
-### Step 2 — Clone the repo
+If a data drive holds Docker's files, mount it and add it to `/etc/fstab` before
+Docker first starts. Otherwise Docker quietly begins again on the system disk.
+
+### Step 2 — Clone the repository
 
 ```bash
-git clone git@github.com:Glad-Labs/glad-labs-stack.git ~/glad-labs-stack
-cd ~/glad-labs-stack
+git clone git@github.com:Glad-Labs/glad-labs-stack.git ~/glad-labs-website
 ```
 
-### Step 3 — Restore secrets
+The operator stack runs from a second clone that the deploy timer keeps on
+`main`. The host CLI, the timers and that clone are set up in
+[`ci-deploy-chain.md`](./ci-deploy-chain). Everyone else runs from the one
+checkout.
 
-You need the following from a safe place (1Password, encrypted USB, second machine):
+### Step 3 — Restore `bootstrap.toml`
 
-- `~/.poindexter/bootstrap.toml` — contains `database_url` and `POINDEXTER_SECRET_KEY`
-- A recent backup from `~/.poindexter/backups/` (or the cloud copy if you set one up)
+From the off-site copy (**DB-4** Steps 1 and 2) or your password manager. If
+neither has it: **CONFIG-1**.
 
 ```bash
-mkdir -p ~/.poindexter/backups
-cp /path/to/backup/bootstrap.toml ~/.poindexter/bootstrap.toml
 chmod 600 ~/.poindexter/bootstrap.toml
-cp /path/to/backup/poindexter-db-*.dump ~/.poindexter/backups/
 ```
 
-If you don't have either, skip ahead — we'll generate a fresh bootstrap and rebuild from migrations + R2.
+Paths in it that name a folder or drive this machine does not have
+(`poindexter_backup_root`, `poindexter_deploy_root`) must be corrected now.
 
-### Step 4 — Install poindexter
+### Step 4 — Install the CLI
 
 ```bash
+python3 -m venv ~/.poindexter/venv && . ~/.poindexter/venv/bin/activate
 pip install -e src/cofounder_agent
-poindexter --help    # confirm install
+poindexter setup --check
 ```
 
-### Step 5 — Bring up the stack
+### Step 5 — Restore the database
 
 ```bash
-bash scripts/start-stack.sh
-# Expected: postgres-local, worker, brain-daemon, grafana, etc. all start.
+bash scripts/start-stack.sh up -d postgres-local
+```
 
+Then **DB-1** Steps 3 to 8 with a local dump, or **DB-4** Steps 3 and 4 with the
+off-site one. No backup at all: **DB-2** Steps 4 to 6.
+
+### Step 6 — Start the model downloads
+
+They are the slowest part, so start them before the rest. List the models your
+settings name, then pull each:
+
+```bash
+docker exec poindexter-postgres-local psql -U poindexter -d poindexter_brain -Atc \
+    "SELECT DISTINCT value FROM app_settings WHERE key LIKE '%\_model' AND value LIKE 'ollama%'"
+ollama pull nomic-embed-text
+ollama pull <each model listed, without the ollama/ or ollama_chat/ prefix>
+```
+
+A name that is not in the Ollama library was copied from a Hugging Face build.
+`gemma-4-31B-it-qat:latest` is one:
+
+```bash
+ollama pull hf.co/unsloth/gemma-4-31B-it-qat-GGUF:UD-Q4_K_XL
+ollama cp hf.co/unsloth/gemma-4-31B-it-qat-GGUF:UD-Q4_K_XL gemma-4-31B-it-qat:latest
+```
+
+### Step 7 — Bring up the stack
+
+```bash
+bash scripts/start-stack.sh up -d
 docker ps --format "table {{.Names}}\t{{.Status}}"
 ```
 
-The Prefect deployment that dispatches content tasks lives in the `prefect`
-database, which no backup carries. The `prefect-worker` container registers it
-on start (`deploy_content_flow.py --if-missing`, then `prefect worker start`),
-so a rebuilt host needs no manual step. Confirm with
-`docker logs poindexter-prefect-worker | head`: the first lines are the
-registration. Before 2026-12-19 only the consumer stack did this, and the
-operator stack came back from a rebuild with a healthy worker and no
-deployment, so nothing would have been dispatched.
-
-### Step 6 — Restore data
-
-If you have a backup → follow **DB-1** Steps 4-7 from "Drop and recreate the DB."
-
-If no backup → run migrations to create empty schema, then go to **DB-2** Steps 5-6.
-
-### Step 7 — Pull Ollama models
-
-```bash
-ollama pull nomic-embed-text
-ollama pull gemma3:27b           # critic model
-ollama pull qwen3:8b
-ollama pull gemma-4-31B-it-qat:latest  # writer model (bakeoff winner 2026-06-18)
-ollama pull glm-4.7-5090:latest        # reviser model (qa.rewrite rescue cycle)
-# Confirm with:
-ollama list
-```
+`prefect-worker` registers the deployment that dispatches content tasks if the
+`prefect` database does not have it (`docker logs poindexter-prefect-worker |
+head` shows the registration).
 
 ### Step 8 — Verify everything
 
 ```bash
-curl -s http://localhost:8002/api/health | python -m json.tool
+curl -s http://localhost:8002/api/health | python3 -m json.tool
 curl -s http://localhost:3000/api/health
-curl -s http://localhost:9836/health     # image-gen
+curl -s http://localhost:9836/health     # image generation
 curl -s http://localhost:11434/api/tags  # Ollama
+poindexter backup status                 # the off-site copy is running again
 ```
 
 ### Step 8b — Things the 2026-12 rebuild needed that the steps above do not say
@@ -484,10 +573,6 @@ which held every Docker volume, the rendered video and the model caches).
   the very end with `Permission denied` after 80 minutes of GPU work. Grant it
   up front:
   `setfacl -m u:1001:rwx,d:u:1001:rwx,d:u:1000:rwx <dir>`.
-- **The Prefect deployment.** A restored `poindexter_brain` does not bring the
-  `prefect` database back unless you also restore its dump from
-  `auto/databases/`. Without it the worker has no deployment and nothing is
-  dispatched; `prefect-worker` registers a missing one on start.
 - **The other databases and small volumes.** Restore GlitchTip, Postiz,
   Langfuse and Prefect from `auto/databases/`, and Grafana, Uptime Kuma,
   Alertmanager and the Postiz uploads from `auto/volumes/`
@@ -500,146 +585,172 @@ which held every Docker volume, the rendered video and the model caches).
 - **Model weights re-download.** Ollama models and the sidecar weights are
   about 100 GB. On a slow link that is most of a day; start it first.
 
-### Step 9 — Re-pair MCP / OpenClaw / Telegram / Discord
+### Step 9 — Re-pair Claude Code and the MCP servers
 
-```bash
-# Telegram pairing — use the /telegram:configure skill in Claude Code
-# Discord pairing — use the /discord:configure skill in Claude Code
-# OpenClaw — re-install via the existing setup script + paste tokens
-```
+The off-site `config` snapshot carries the Claude memory tree
+(`/config/claude`). The clients' own secrets come back with the database. A
+client that cannot sign in gets a new one from `poindexter auth migrate-mcp`
+(and `migrate-cli`, `migrate-brain`, ...).
 
 ---
 
-## Procedure: HOST-2 — Docker / WSL2 broken, keep the data
+## Procedure: HOST-2 — Docker will not start, the data is fine
 
-**Symptoms.** `docker ps` errors, Docker Desktop refuses to start, WSL2 is unresponsive. The data is fine — only the runtime is busted.
+**Symptoms.** `docker ps` errors or hangs.
 
-### Step 1 — Try a soft reset first
-
-> **Note.** The **Docker Engine Watchdog** scheduled task (`scripts/docker-watchdog.ps1`,
-> every 5 min) now performs this soft reset automatically. When the Docker Desktop
-> process is alive but the engine is wedged (the WSL2-VM `HCS_E_CONNECTION_TIMEOUT`
-> case), it re-checks after `-WedgeConfirmSeconds` (default 30) to rule out a transient
-> blip, captures forensics to `~/.poindexter/logs/wedge-<timestamp>/` (host `nvidia-smi`,
-> Hyper-V/`vmcompute` event channels, `docker diagnose` bundle), pings Telegram if
-> `telegram_bot_token` is set in `bootstrap.toml`, then runs `wsl --shutdown` and
-> restores the stack via `start-stack.sh`. The manual steps below are the fallback if
-> the watchdog is disabled or the recycle doesn't take.
-
-```powershell
-# PowerShell, as admin
-wsl --shutdown
-Restart-Service com.docker.service -Force
-# Wait 30s, try `docker ps` again
-```
-
-### Step 2 — If that fails, reset Docker Desktop (preserves volumes by default)
-
-In Docker Desktop GUI: Settings → Troubleshoot → "Reset to factory defaults" **WARNING — this nukes named volumes**. Use "Clean / Purge data" only if you have a current backup.
-
-The safer path: **uninstall Docker Desktop, reinstall same version, restart**. Named volumes survive a reinstall as long as you don't delete the WSL2 distro `docker-desktop-data`.
-
-### Step 3 — Restart the stack
+### Step 1 — Read why
 
 ```bash
-bash scripts/start-stack.sh
-docker volume ls    # Confirm postgres volume still exists
+systemctl status docker --no-pager
+journalctl -u docker -n 80 --no-pager
+docker info -f '{{.DockerRootDir}}'      # where the data lives, once it answers
+df -h /var/lib/docker /data 2>/dev/null
 ```
 
-### Step 4 — Verify data integrity
+The usual causes, most likely first:
+
+- **The data drive is not mounted.** The operator host refuses to start Docker
+  without it (`/etc/systemd/system/docker.service.d/require-data-mount.conf`), so
+  that containers never start on empty volumes. Fix the mount (`sudo mount -a`,
+  then `journalctl -k` for disk errors), not the check.
+- **The disk is full.** Free space, then start Docker.
+- **A bad `/etc/docker/daemon.json`.** The journal names the line.
+
+### Step 2 — Start it again
+
+```bash
+sudo systemctl restart docker
+docker volume ls | grep postgres    # still there
+bash scripts/start-stack.sh up -d
+```
+
+`poindexter-docker-watchdog.timer` does the same every five minutes, and
+restarts a Docker that has stopped answering.
+
+Reinstalling the Docker packages keeps the volumes. Deleting `DockerRootDir`
+does not.
+
+### Step 3 — Verify the data
 
 ```bash
 docker exec poindexter-postgres-local psql -U poindexter -d poindexter_brain -c \
-  "SELECT COUNT(*) FROM posts; SELECT COUNT(*) FROM app_settings;"
-# Compare against what you remember the counts being.
+  "SELECT (SELECT COUNT(*) FROM posts) AS posts, (SELECT COUNT(*) FROM app_settings) AS settings;"
 ```
 
-If the counts are way off, treat as **DB-2** (volume loss).
+If the counts are far off, treat it as **DB-2**.
 
 ---
 
 ## Procedure: CONFIG-1 — Lost `bootstrap.toml`
 
-**Symptoms.** Worker won't start. Logs say `notify_operator(): no DATABASE_URL resolved`, then `sys.exit(2)`.
+**Symptoms.** `start-stack.sh` says `bootstrap.toml not found`, or a process logs
+that no database address resolved and exits.
 
-### Step 1 — Reconstruct the file
+Running containers are not affected yet: they hold the values from when they were
+created. **Do not recreate or remove them until the file is back.** They may be
+the only place left with some of the passwords.
+
+### Step 1 — Get the real file back
+
+In this order:
+
+1. The off-site copy: **DB-4** Steps 1 and 2.
+2. Your password manager.
+3. The containers. Every value the stack uses is in the environment of the
+   container that uses it, and stopped containers count:
 
 ```bash
-mkdir -p ~/.poindexter
-cat > ~/.poindexter/bootstrap.toml <<'EOF'
-database_url = "postgresql://poindexter:<password>@localhost:5433/poindexter_brain"
-
-# Operator notification fallbacks (optional — used when DB is unreachable)
-telegram_bot_token = ""
-telegram_chat_id = ""
-discord_ops_webhook_url = ""
-
-# Symmetric key for app_settings encrypted secrets — REQUIRED if you
-# have any is_secret=true rows.
-POINDEXTER_SECRET_KEY = "<existing key>"
-EOF
-chmod 600 ~/.poindexter/bootstrap.toml
+(umask 077; docker ps -aq | xargs docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' | sort -u > ~/container-env.txt)
 ```
 
-You need the **postgres password** (find it: `docker exec poindexter-postgres-local printenv POSTGRES_PASSWORD`) and the **`POINDEXTER_SECRET_KEY`** (this is the killer — see CONFIG-2 if lost).
+Write `~/.poindexter/bootstrap.toml` from it, then delete `container-env.txt`,
+which is every password in one file.
 
-### Step 2 — Restart worker
+```toml
+# Keys are lowercase. start-stack.sh skips a line whose key has capitals, and a
+# skipped poindexter_secret_key means no secret can be read.
+database_url = "postgresql://poindexter:<password>@localhost:5433/poindexter_brain"
+local_postgres_password = "<POSTGRES_PASSWORD of poindexter-postgres-local>"
+poindexter_secret_key = "<POINDEXTER_SECRET_KEY of poindexter-worker>"
+grafana_password = "<GF_SECURITY_ADMIN_PASSWORD of poindexter-grafana>"
+```
+
+Compose names the rest when they are missing (`required variable ... is
+missing`). On the operator stack they are the `glitchtip_*`, `langfuse_*`,
+`livekit_*`, `postiz_*` and `pgadmin_password` values, and `api_token`. A
+database password must be the old one, because its database still expects it.
+
+`poindexter setup --auto --force` fills in the keys the setup wizard knows and
+keeps every value already in the file.
+
+### Step 2 — Apply it
 
 ```bash
-docker restart poindexter-worker
-sleep 5
-curl -s http://localhost:8002/api/health
+chmod 600 ~/.poindexter/bootstrap.toml
+poindexter setup --check
+bash scripts/start-stack.sh up -d
 ```
 
 ### Verification
 
 ```bash
-# Worker should now start without sys.exit(2)
-docker logs poindexter-worker 2>&1 | tail -20
+curl -s http://localhost:8002/api/health | python3 -m json.tool
+docker logs poindexter-worker 2>&1 | grep -c SecretsError    # 0
 ```
 
 ---
 
-## Procedure: CONFIG-2 — Lost `POINDEXTER_SECRET_KEY`
+## Procedure: CONFIG-2 — Lost `poindexter_secret_key`
 
-**Symptoms.** Worker boots, but every `get_secret(...)` call raises `SecretsError: Could not decrypt`. Telegram/Discord/Vercel revalidation/Lemon Squeezy webhook verification all 401. `app_settings` rows with `is_secret=true` show `enc:v1:...` blobs that can never be decoded again.
+**Symptoms.** The worker starts, but anything that needs a stored secret fails
+with `SecretsError`. Rows in `app_settings` with `is_secret = true` hold
+`enc:v1:...` values.
 
-**There is no recovery for the encrypted blobs.** Encryption with AES-256 + a lost key is final. You must rotate every secret.
+### Step 1 — Look for the key before replacing it
 
-### Step 1 — Generate a new key
-
-```bash
-python -c "import secrets; print(secrets.token_urlsafe(48))"
-# Copy the output, save it RIGHT NOW (1Password / encrypted USB).
-```
-
-### Step 2 — Update `bootstrap.toml`
+A replacement key cannot read anything stored with the old one.
 
 ```bash
-# Edit ~/.poindexter/bootstrap.toml — set POINDEXTER_SECRET_KEY = "<new key>"
-chmod 600 ~/.poindexter/bootstrap.toml
+docker exec poindexter-worker printenv POINDEXTER_SECRET_KEY    # still in the container?
 ```
 
-### Step 3 — Wipe the dead encrypted rows
+Then the off-site copy (**DB-4** Steps 1 and 2) and your password manager. If it
+turns up, put it in `bootstrap.toml` as `poindexter_secret_key`, run
+`bash scripts/start-stack.sh up -d`, and you are done.
+
+If it is really gone, continue. Every secret has to be issued again.
+
+### Step 2 — Make a new key
 
 ```bash
-docker exec -it poindexter-postgres-local psql -U poindexter -d poindexter_brain
+python3 -c "import secrets; print(secrets.token_urlsafe(48))"
 ```
 
-```sql
--- See what's gone
-SELECT key, length(value) FROM app_settings
-WHERE is_secret = TRUE AND value LIKE 'enc:v1:%';
+Save it in your password manager now. Then set it in
+`~/.poindexter/bootstrap.toml`, with the key name in lowercase:
 
--- Wipe them so they don't poison future reads
-UPDATE app_settings SET value = '' WHERE is_secret = TRUE AND value LIKE 'enc:v1:%';
+```toml
+poindexter_secret_key = "<new key>"
 ```
 
-### Step 4 — Restart the worker so it picks up the new key
+### Step 3 — Empty the unreadable rows
 
 ```bash
-docker restart poindexter-worker
+docker exec poindexter-postgres-local psql -U poindexter -d poindexter_brain \
+    -c "SELECT key FROM app_settings WHERE is_secret AND value LIKE 'enc:v1:%' ORDER BY key" \
+    -c "UPDATE app_settings SET value = '' WHERE is_secret AND value LIKE 'enc:v1:%'"
 ```
+
+Keep the list it prints: those are the secrets to issue again.
+
+### Step 4 — Apply the new key
+
+```bash
+bash scripts/start-stack.sh up -d
+```
+
+`docker restart` is not enough. It keeps the old environment, and with it the old
+key.
 
 ### Step 5 — Re-seed every secret
 
@@ -648,7 +759,7 @@ Follow [`secret-rotation.md`](./secret-rotation) — go through the inventory an
 ### Verification
 
 ```bash
-# No more enc:v1: blobs with empty values
+# Secrets still empty
 docker exec poindexter-postgres-local psql -U poindexter -d poindexter_brain -c \
   "SELECT key FROM app_settings WHERE is_secret=TRUE AND value=''"
 # Expected: empty after you've re-seeded all the secrets you actually use.
@@ -663,91 +774,42 @@ curl -s "https://api.telegram.org/bot$(poindexter settings get telegram_bot_toke
 
 ---
 
-## Per-service recovery (subordinate playbooks)
+## Per-service recovery
 
-For when a single service is down but the rest of the stack is fine. These were the original disaster-recovery entries — kept here as a quick reference.
+One service is down and the rest is fine. For a service that is up but stuck,
+`docker restart <container>`. For one that is missing or was changed,
+`bash scripts/start-stack.sh up -d <service>`.
 
-### Brain Daemon — no Telegram alerts, no `brain_decisions` rows
+| Service          | Check                                                          | Bring back                                                         |
+| ---------------- | -------------------------------------------------------------- | ------------------------------------------------------------------ |
+| Worker           | `curl -s http://localhost:8002/api/health`                     | `bash scripts/start-stack.sh up -d worker`                         |
+| Task dispatch    | `docker logs --tail 20 poindexter-prefect-worker`              | `bash scripts/start-stack.sh up -d prefect-worker`                 |
+| Brain            | `docker exec poindexter-brain-daemon cat /tmp/brain_heartbeat` | `bash scripts/start-stack.sh up -d brain-daemon`                   |
+| Ollama           | `curl -s http://localhost:11434/api/tags`                      | `sudo systemctl restart ollama-primary` (or your `ollama` service) |
+| Image generation | `curl -s http://localhost:9836/health`                         | `bash scripts/start-stack.sh up -d image-gen-server`               |
+| Grafana          | `curl -s http://localhost:3000/api/health`                     | `bash scripts/start-stack.sh up -d grafana`                        |
+| GPU metrics      | `curl -s http://localhost:9835/metrics \| head -5`             | `docker restart poindexter-gpu-exporter`                           |
 
-```bash
-docker ps | grep brain-daemon
-docker compose -f docker-compose.local.yml up -d brain-daemon
-docker exec poindexter-brain-daemon cat /tmp/brain_heartbeat   # "iso" should be < 2 min old
-```
-
-The container has `restart: unless-stopped`, so Docker relaunches it automatically on crash. (The legacy OS-level watchdog was retired when the brain was containerized.) If it's _up_ but the heartbeat is stale, its event loop is frozen — `docker restart poindexter-brain-daemon`. A fresh heartbeat with no new `brain_decisions` rows means the cycle itself is hung; the cycle watchdog cancels it and retries, and pages if that keeps happening.
-
-### Content Worker (FastAPI) — pipeline stalled, `/api/health` fails
-
-```bash
-curl -s http://localhost:8002/api/health
-docker compose -f docker-compose.local.yml up -d worker
-# Or full stack: bash scripts/start-stack.sh
-```
-
-### Ollama — content generation fails, "Ollama Unresponsive" alert
-
-```bash
-curl -s http://localhost:11434/api/tags
-ollama serve   # If not running as service
-ollama list    # Verify required models present
-```
-
-### image-gen Server — posts publishing with Pexels stock images
-
-```bash
-curl -s http://localhost:9836/health | python -m json.tool
-docker compose -f docker-compose.local.yml up -d image-gen-server
-# If torch/torchvision mismatch:
-docker exec poindexter-image-gen-server pip install --upgrade torchvision peft
-docker restart poindexter-image-gen-server
-```
-
-### Vercel — site returns 500 / blank page
-
-```bash
-curl -sf https://www.gladlabs.io
-gh run list --repo Glad-Labs/glad-labs-stack --limit 3
-gh run rerun <run_id> --repo Glad-Labs/glad-labs-stack
-```
-
-### Grafana — dashboards down
-
-```bash
-docker compose -f docker-compose.local.yml up -d grafana
-curl -s http://localhost:3000/api/health
-# Dashboards are file-provisioned and reload on restart.
-```
-
-The brain daemon alerts via Telegram **directly** — Grafana down does NOT mute alerts.
-
-### OpenClaw Gateway — bot unreachable via Discord/Telegram
-
-```bash
-curl -s http://127.0.0.1:18789/
-# Windows restart:
-start "OpenClaw Gateway" cmd /d /c "%USERPROFILE%\.openclaw\gateway.cmd"
-```
-
-`openclaw-watchdog.ps1` auto-restarts on health failure.
-
-### GPU metrics stale ("GPU Metrics Stale" alert)
-
-```bash
-curl -s http://localhost:9835/metrics | head -5
-# Restart scraper (Windows):
-taskkill /IM python.exe /FI "WINDOWTITLE eq nvidia-smi-exporter"
-pythonw scripts/nvidia-smi-exporter.py
-```
+- **Brain.** The heartbeat's `iso` time should be under two minutes old. If it is
+  stale the whole process is frozen: restart it. If it is fresh but no
+  `brain_decisions` rows arrive, the cycle is hung; its own watchdog cancels and
+  retries it, and pages if that keeps happening.
+- **Grafana.** Dashboards are files and load on start. The brain alerts by
+  itself, so Grafana being down does not silence critical alerts.
+- **Public site.** Vercel builds it from `main`. If a deployment broke it, open
+  the project in the Vercel dashboard and use "Instant Rollback" on the last good
+  one. If the site is up but shows old or missing posts, see
+  [`static-export-pipeline.md`](../architecture/static-export-pipeline).
 
 ---
 
 ## Backup hygiene — preventing the next disaster
 
-- Postgres is backed up automatically in tiers (see [`backups.md`](./backups)): the `backup-hourly` / `backup-daily` containers (24 hourly + 7 daily dumps under `~/.poindexter/backups/auto/`) plus the worker's `DbBackupJob` (`scripts/db-backup-local.sh`, flat 14-day dumps). The brain's `backup_watcher` restarts a stalled tier before paging, and a nightly `restore_test_probe` proves a dump actually restores. If you don't see fresh dumps every morning, that automation is broken — fix it before the next incident, not during.
-- **`bootstrap.toml` should be in your password manager** as a secure note. If it dies, you're in CONFIG-1 + CONFIG-2 territory — minimum 1 hour of pain.
-- **Enable off-machine (Tier 2) backups** so a drive failure / theft / ransomware event doesn't take your only copy with it. Run `poindexter backup setup` to ship the daily dumps to an S3-compatible bucket via restic (see [`backups.md`](./backups)); recover with **DB-4** above. Save the restic password offline when the wizard prints it.
-- **`POINDEXTER_SECRET_KEY` is the doomsday key.** Print it on paper, put it in a fireproof safe. If you lose it AND the live `app_settings` table, you cannot recover the encrypted secrets — only re-issue them.
+- Postgres is backed up automatically in tiers (see [`backups.md`](./backups)): the `backup-hourly` / `backup-daily` containers (24 hourly + 7 daily dumps under `~/.poindexter/backups/auto/`) plus the worker's `DbBackupJob` (`scripts/db-backup-local.sh`, dumps in the backup root, kept 14 days). The brain's `backup_watcher` restarts a stalled tier before paging, and a nightly `restore_test_probe` proves a dump actually restores. If you don't see fresh dumps every morning, that automation is broken — fix it before the next incident, not during.
+- **Keep these outside the machine, in a password manager:** `bootstrap.toml`, the off-site repository address, the restic password and the bucket keys. The last three are what opens the off-site copy. Everything else, `bootstrap.toml` included, is inside it.
+- **Prove it:** `poindexter backup verify-recovery` opens the off-site copy with only the values you type in.
+- **Enable off-machine (Tier 2) backups** so a drive failure / theft / ransomware event doesn't take your only copy with it. Run `poindexter backup setup` to ship them to an S3-compatible bucket via restic (see [`backups.md`](./backups)); recover with **DB-4** above.
+- **`poindexter_secret_key` decrypts every stored secret.** If you lose it, they can only be issued again.
 
 ---
 

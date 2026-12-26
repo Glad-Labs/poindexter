@@ -1,10 +1,10 @@
 # Secret Rotation Runbook
 
-**Last reviewed:** 2026-05-08
-**Audience:** solo operator (Matt) at 2am during an incident, or doing scheduled rotation
-**Prereqs:** Local PC online, Docker running, gh CLI authed, poindexter CLI installed, `~/.poindexter/bootstrap.toml` accessible, `POINDEXTER_SECRET_KEY` set
+**Last reviewed:** 2026-12-25, against the secrets a live install holds and the code that reads them
+**Audience:** the operator, rotating on schedule or in a hurry
+**Host:** Linux with Docker Engine and systemd
 
-Every secret in Poindexter has a rotation procedure. Most live in `app_settings` with `is_secret=true` and are encrypted at rest via `pgcrypto` — see [`src/cofounder_agent/poindexter/plugins/secrets.py`](../../src/cofounder_agent/poindexter/plugins/secrets.py) for how that works. Two secrets (`database_url` and `POINDEXTER_SECRET_KEY` itself) are bootstrap-only and live in `~/.poindexter/bootstrap.toml`.
+Every secret in Poindexter has a rotation procedure. Most live in `app_settings` with `is_secret=true` and are encrypted at rest via `pgcrypto` — see [`src/cofounder_agent/poindexter/plugins/secrets.py`](../../src/cofounder_agent/poindexter/plugins/secrets.py) for how that works. A few cannot live there, because they are needed to reach or read the database: the database password, the encryption key and the containers' own passwords are in `~/.poindexter/bootstrap.toml`.
 
 This runbook lists every known secret, where to obtain a fresh value, how to set the new value, and what to restart to pick it up.
 
@@ -35,10 +35,11 @@ What kind of rotation is this?
 
   Suspected compromise (logs show unexpected access, key leaked)
     -> Rotate ALL of: every OAuth client secret (via
-       `poindexter auth migrate-*`), jwt_secret_key, revalidate_secret,
-       every webhook secret. Run "Re-seed all" below.
+       `poindexter auth migrate-*`), poindexter_secret_key (it signs
+       every token), the database password, and every key in the
+       inventory below.
 
-  Lost POINDEXTER_SECRET_KEY (encrypted blobs unreadable)
+  Lost poindexter_secret_key (encrypted blobs unreadable)
     -> See disaster-recovery.md CONFIG-2, then come back here and
        follow "Re-seeding from scratch" for every secret you actually use.
 ```
@@ -51,7 +52,7 @@ Every encrypted secret follows this lifecycle:
 
 1. **Generate** a new value (via the provider's UI / API, or `openssl rand`)
 2. **Set** the new value into `app_settings` via `poindexter settings set <key> "<value>" --secret` or the `set_secret(...)` Python helper. Either path encrypts under the current `POINDEXTER_SECRET_KEY`.
-3. **Restart** any in-process consumers so they re-fetch from `app_settings`. Most async consumers call `await site_config.get_secret(...)` per-request and don't need a restart; some sync constructors cache at startup and DO.
+3. **Restart** what uses it. Most code reads a secret each time it needs one, so a restart is often unnecessary, but it is quick and it settles the question.
 4. **Verify** the rotation by triggering a real downstream call (test webhook, test alert, etc.).
 5. **Revoke** the old value at the provider (when applicable).
 
@@ -59,83 +60,79 @@ The `poindexter settings set <key> "<value>" --secret` CLI (or direct DB UPDATE,
 
 ---
 
-## Inventory — every known secret
+## Two kinds of secret, two ways to apply a change
 
-Pulled from `app_settings WHERE is_secret = TRUE` plus the two bootstrap secrets. Refreshed 2026-05-08.
+|            | In `app_settings`                                  | In `bootstrap.toml`                                            |
+| ---------- | -------------------------------------------------- | -------------------------------------------------------------- |
+| Which      | Everything in the inventory below                  | `database_url`, `poindexter_secret_key`, container passwords   |
+| Set with   | `poindexter settings set <key> "<value>" --secret` | A text editor. Keys are lowercase                              |
+| Applied by | `docker restart <container>`                       | `bash scripts/start-stack.sh up -d` from the deployed checkout |
 
-| Key                                            | Where it lives                                      | Used for                              | Rotate via                                                      |
-| ---------------------------------------------- | --------------------------------------------------- | ------------------------------------- | --------------------------------------------------------------- |
-| `database_url`                                 | `bootstrap.toml`                                    | DB connection                         | [§ database_url](#database_url)                                 |
-| `POINDEXTER_SECRET_KEY`                        | `bootstrap.toml` (env)                              | Encrypts every other secret           | [§ POINDEXTER_SECRET_KEY](#poindexter_secret_key)               |
-| `<consumer>_oauth_client_secret`               | `app_settings` (encrypted)                          | OAuth 2.1 worker auth (per consumer)  | [§ OAuth client secrets](#oauth-client-secrets)                 |
-| `revalidate_secret`                            | `app_settings` (encrypted)                          | Vercel ISR revalidation header        | [§ revalidate_secret](#revalidate_secret)                       |
-| `jwt_secret_key`                               | `app_settings` (encrypted)                          | JWT signing                           | [§ jwt_secret_key](#jwt_secret_key)                             |
-| `secret_key`                                   | `app_settings` (encrypted)                          | App-wide signing                      | [§ secret_key](#secret_key)                                     |
-| `openclaw_webhook_token`                       | `app_settings` (encrypted)                          | OpenClaw → worker auth                | [§ openclaw_webhook_token](#openclaw_webhook_token)             |
-| `alertmanager_webhook_token`                   | `app_settings` (encrypted)                          | Alertmanager → worker auth            | [§ alertmanager_webhook_token](#alertmanager_webhook_token)     |
-| `telegram_bot_token`                           | `app_settings` (encrypted)                          | Telegram bot API                      | [§ telegram_bot_token](#telegram_bot_token)                     |
-| `discord_bot_token`                            | `app_settings` (encrypted)                          | Discord bot API                       | [§ discord_bot_token](#discord_bot_token)                       |
-| `discord_voice_bot_token`                      | `app_settings` (encrypted)                          | Discord voice bot                     | [§ discord_voice_bot_token](#discord_voice_bot_token)           |
-| `discord_*_webhook`                            | `app_settings` (encrypted)                          | Per-channel webhooks                  | [§ discord webhooks](#discord-webhooks)                         |
-| `lemon_squeezy_webhook_secret`                 | `app_settings` (encrypted)                          | Lemon Squeezy webhook HMAC            | [§ lemon_squeezy_webhook_secret](#lemon_squeezy_webhook_secret) |
-| `resend_api_key`                               | `app_settings` (encrypted)                          | Newsletter email send                 | [§ resend_api_key](#resend_api_key)                             |
-| `resend_webhook_secret`                        | `app_settings` (encrypted)                          | Resend webhook HMAC                   | [§ resend_webhook_secret](#resend_webhook_secret)               |
-| `smtp_password`                                | `app_settings` (NOT yet encrypted as of 2026-04-30) | SMTP fallback                         | [§ smtp_password](#smtp_password)                               |
-| `uptime_kuma_api_key`                          | `app_settings` (encrypted)                          | Uptime Kuma push                      | [§ uptime_kuma_api_key](#uptime_kuma_api_key)                   |
-| `openai_api_key`                               | `app_settings` (encrypted)                          | OpenAI fallback                       | [§ openai_api_key](#openai_api_key)                             |
-| `anthropic_api_key`                            | `app_settings` (encrypted)                          | Claude Haiku critic                   | [§ anthropic_api_key](#anthropic_api_key)                       |
-| `gemini_api_key`                               | `app_settings` (encrypted)                          | Gemini fallback                       | [§ gemini_api_key](#gemini_api_key)                             |
-| `pexels_api_key`                               | `app_settings` (encrypted)                          | Stock image fallback                  | [§ pexels_api_key](#pexels_api_key)                             |
-| `cloudinary_api_key` + `cloudinary_api_secret` | `app_settings` (encrypted)                          | Image CDN                             | [§ cloudinary keys](#cloudinary-keys)                           |
-| `storage_access_key` + `storage_secret_key`    | `app_settings` (secret key encrypted)               | S3-compatible object storage (R2)     | [§ storage keys](#storage-keys)                                 |
-| `redis_url`                                    | `app_settings` (encrypted)                          | Redis connection (with AUTH password) | [§ redis_url](#redis_url)                                       |
-| `devto_api_key`                                | `app_settings` (encrypted)                          | Dev.to cross-post                     | [§ devto_api_key](#devto_api_key)                               |
-| `notion_api_key`                               | `app_settings` (encrypted)                          | Notion integration                    | [§ notion_api_key](#notion_api_key)                             |
-| `grafana_api_key` + `grafana_api_token`        | `app_settings` (encrypted)                          | Self-hosted Grafana HTTP API          | [§ grafana keys](#grafana-keys)                                 |
-| `google_api_key`                               | `app_settings` (encrypted)                          | Google APIs                           | [§ google_api_key](#google_api_key)                             |
-| `elevenlabs_api_key`                           | `app_settings` (encrypted)                          | TTS provider                          | [§ elevenlabs_api_key](#elevenlabs_api_key)                     |
+`docker restart` never picks up a changed `bootstrap.toml`. A container keeps the
+environment it was created with, and only `start-stack.sh up -d` creates it again.
 
 ---
 
-## Generic procedure (covers ~90% of the keys)
+## Inventory
 
-Most rotations follow this exact recipe:
+What a full install holds. See yours, names only:
 
 ```bash
-# 1. Generate at the provider — copy the new value into a secure clipboard
-#    (or generate locally for self-issued tokens)
-
-# 2. Save to a 0600 file so we don't echo it
-NEWVAL_FILE=$(mktemp)
-chmod 600 "$NEWVAL_FILE"
-# Paste the new value into $NEWVAL_FILE; save and exit.
-# (or:  echo -n "<new value>" > "$NEWVAL_FILE"  --  but this exposes it in shell history)
-
-# 3. Set the new value via plugins.secrets (encrypts under current key)
-docker exec -i poindexter-worker python -c "
-import asyncio, asyncpg, os
-from poindexter.plugins.secrets import set_secret
-async def main():
-    val = open('/tmp/newval').read().strip()
-    conn = await asyncpg.connect(os.environ['DATABASE_URL'])
-    await set_secret(conn, '<KEY>', val)
-    await conn.close()
-asyncio.run(main())
-" </tmp/newval
-
-# Or: poindexter settings set <key> "<value>" --secret   if you accept the value being on the cmdline.
-# Prefer the helper above for true secrets.
-
-# 4. Restart any consumer that caches at startup
-docker restart poindexter-worker     # most secrets — async-fetched per request
-# (some specific ones need additional restarts — see the per-key sections)
-
-# 5. Verify with a real downstream call (see per-key sections)
-
-# 6. Revoke the old value at the provider
+docker exec poindexter-postgres-local psql -U poindexter -d poindexter_brain -c \
+  "SELECT key, value <> '' AS has_value, updated_at::date FROM app_settings WHERE is_secret ORDER BY key"
 ```
 
-**Why not always `poindexter settings set --secret`?** It works, but it puts the secret value in your shell history and the click argv. `set_secret(...)` via the helper above keeps the secret in a 0600 file that you delete after.
+| Key                                                                   | Used for                                                     | Rotate via                                                  |
+| --------------------------------------------------------------------- | ------------------------------------------------------------ | ----------------------------------------------------------- |
+| `database_url` (bootstrap)                                            | The database login                                           | [§ database_url](#database_url)                             |
+| `poindexter_secret_key` (bootstrap)                                   | Encrypts the other secrets and signs the API's tokens        | [§ poindexter_secret_key](#poindexter_secret_key)           |
+| `<consumer>_oauth_client_secret`                                      | Each client's sign-in to the API                             | [§ OAuth client secrets](#oauth-client-secrets)             |
+| `grafana_webhook_oauth_jwt`                                           | Grafana alerts → worker                                      | [§ OAuth client secrets](#oauth-client-secrets)             |
+| `grafana_api_token`                                                   | Worker and brain → Grafana's API                             | [§ grafana_api_token](#grafana_api_token)                   |
+| `alertmanager_webhook_token`                                          | Alertmanager → worker                                        | [§ alertmanager_webhook_token](#alertmanager_webhook_token) |
+| `mcp_http_probe_recovery_token`                                       | Brain → the host's Recovery Agent                            | [§ Shared with something else](#shared-with-something-else) |
+| `revalidate_secret`                                                   | Worker → the public site's cache refresh                     | [§ revalidate_secret](#revalidate_secret)                   |
+| `newsletter_unsubscribe_relay_secret`, `sentry_relay_secret`          | Worker → the Cloudflare relays                               | [§ Shared with something else](#shared-with-something-else) |
+| `telegram_bot_token`                                                  | Critical alerts                                              | [§ telegram_bot_token](#telegram_bot_token)                 |
+| `discord_ops_webhook_url`, `discord_bot_token`                        | Discord notices, the bot                                     | [§ Discord](#discord)                                       |
+| `anthropic_api_key`                                                   | The writer, wherever a step is pinned to a Claude model      | [§ Provider API keys](#provider-api-keys)                   |
+| `openai_api_key`, `gemini_api_key`                                    | Only if a `*_model` setting names one of their models        | [§ Provider API keys](#provider-api-keys)                   |
+| `pexels_api_key`, `huggingface_token`, `devto_api_key`                | Stock images, model downloads, dev.to                        | [§ Provider API keys](#provider-api-keys)                   |
+| `resend_api_key`, `cloudflare_analytics_api_token`, `gh_token`        | Newsletter, page views, GitHub checks                        | [§ Provider API keys](#provider-api-keys)                   |
+| `lemon_squeezy_api_key`, `pro_delivery_github_token`                  | Subscriptions and access to the paid repository              | [§ Provider API keys](#provider-api-keys)                   |
+| `lemon_squeezy_webhook_secret`, `resend_webhook_secret`               | Signature checks on incoming webhooks                        | [§ Webhook signing secrets](#webhook-signing-secrets)       |
+| `storage_secret_key` (with `storage_access_key`)                      | The public site's bucket                                     | [§ Storage keys](#storage-keys)                             |
+| `offsite_backup_restic_password`, `offsite_backup_s3_*`               | The off-site backup                                          | [§ Off-site backup](#off-site-backup)                       |
+| `plugin.publish_adapter.youtube.*`                                    | YouTube uploads                                              | [§ Google and YouTube](#google-and-youtube)                 |
+| `google_oauth_client_secret`, `google_oauth_refresh_token`            | Search Console and Analytics                                 | [§ Google and YouTube](#google-and-youtube)                 |
+| `postiz_api_key`, `uptime_kuma_api_key`, `glitchtip_triage_api_token` | Local services' own API keys                                 | [§ Local services](#local-services)                         |
+| `langfuse_public_key`, `langfuse_secret_key`, `livekit_api_*`         | Traces, voice. Mirrors of values in `bootstrap.toml`         | [§ Local services](#local-services)                         |
+| `indexnow_key`                                                        | Search engine pings. Public by design, so not worth rotating | n/a                                                         |
+
+**Stored but read by nothing.** `jwt_secret_key`, `jwt_secret`, `secret_key`,
+`grafana_api_key`, `google_api_key`, `notion_api_key` and `elevenlabs_api_key`
+have rows on older installs and no code that reads them. Do not rotate them:
+revoke the key at the provider if it is still live there, and leave the row.
+API tokens are signed with `poindexter_secret_key`, not with either JWT row.
+
+---
+
+## Generic procedure
+
+```bash
+# 1. Make the new value at the provider, or: openssl rand -base64 32
+# 2. Store it without putting it in your shell history
+read -rs VALUE && poindexter settings set <key> "$VALUE" --secret; unset VALUE
+# 3. Restart what uses it
+docker restart poindexter-worker poindexter-prefect-worker poindexter-brain-daemon
+# 4. Make something use it, and look at the result
+# 5. Only then revoke the old value at the provider
+```
+
+`read -rs` waits for you to paste the value and press Enter, and shows nothing.
+The value is on the command line of the `poindexter` process for the second it
+runs. On a machine other people log in to, use the `set_secret` helper in
+`plugins/secrets.py` instead.
 
 ---
 
@@ -143,82 +140,94 @@ docker restart poindexter-worker     # most secrets — async-fetched per reques
 
 ### `database_url`
 
-**Lives in.** `~/.poindexter/bootstrap.toml`, key `database_url`.
+**When to rotate.** The password leaked, or you are moving the database.
 
-**When to rotate.** Postgres password compromised, or you're moving the DB to a new host.
-
-**Procedure.**
+The password is in two places in `bootstrap.toml`: inside `database_url`, and as
+`local_postgres_password`, which is what compose gives the containers. Change
+both. Use letters and digits only, so the URL needs no escaping.
 
 ```bash
-# 1. Change the postgres password
-docker exec -it poindexter-postgres-local psql -U poindexter -d postgres
-# In psql:
-ALTER USER poindexter WITH PASSWORD '<new password>';
-\q
+# 1. Change it on the server. \password asks twice and sends only a hash.
+docker exec -it poindexter-postgres-local psql -U poindexter -d postgres -c '\password poindexter'
 
-# 2. Edit ~/.poindexter/bootstrap.toml — update the connection string
-chmod 600 ~/.poindexter/bootstrap.toml
+# 2. Edit ~/.poindexter/bootstrap.toml: database_url AND local_postgres_password
 
-# 3. Restart everything that connects to the DB
-docker restart poindexter-worker poindexter-brain-daemon poindexter-grafana
+# 3. Recreate the containers, from the deployed checkout
+bash scripts/start-stack.sh up -d
+
+# 4. Host services read the address once, when they start
+sudo systemctl restart poindexter-gpu-scraper poindexter-mcp-http poindexter-recovery-agent
 ```
 
-**Verify.**
+Between steps 1 and 3 the stack cannot open new connections, so have the edit
+ready first.
+
+**Verify.** Sign in through the published port. A check inside the container
+proves nothing, because Postgres trusts local connections there.
 
 ```bash
-curl -s http://localhost:8002/api/health | python -m json.tool
-# database.connected should be true
+poindexter setup --check            # "postgres connection" is OK
+curl -s http://localhost:8002/api/health | python3 -m json.tool
+docker logs --since 5m poindexter-postgres-local 2>&1 | grep -c "password authentication failed"   # 0
 ```
 
 ---
 
-### `POINDEXTER_SECRET_KEY`
+### `poindexter_secret_key`
 
-**Lives in.** `~/.poindexter/bootstrap.toml` (env var name `POINDEXTER_SECRET_KEY`).
+**What it does.** Encrypts every secret in `app_settings`, and signs the API's
+tokens. Containers see it as `POINDEXTER_SECRET_KEY`; in `bootstrap.toml` the
+name is lowercase.
 
-**When to rotate.** Annually, or after a suspected compromise. **THIS IS THE DOOMSDAY KEY.** Losing it without rotating means every encrypted `app_settings` row becomes garbage forever (see [`disaster-recovery.md`](./disaster-recovery) CONFIG-2).
+**When to rotate.** After a suspected leak. Losing it is a different problem:
+[`disaster-recovery.md`](./disaster-recovery) CONFIG-2.
 
-**Procedure.** Use the `rotate_key` helper from `plugins.secrets` — it decrypts every secret with the OLD key and re-encrypts with the NEW one in a single transaction.
+`rotate_key` decrypts every secret with the old key and stores it again with the
+new one. It is all or nothing: if one row cannot be read, nothing changes.
 
 ```bash
-# 1. Generate a new key (save it RIGHT NOW to 1Password)
-NEW_KEY=$(python -c "import secrets; print(secrets.token_urlsafe(48))")
-echo "$NEW_KEY"
-# Paste this into 1Password. DO NOT lose it.
+# 1. Make the new key and save it in your password manager now
+export NEW_KEY="$(python3 -c 'import secrets; print(secrets.token_urlsafe(48))')"; echo "$NEW_KEY"
 
-# 2. Capture the current key
-OLD_KEY="$POINDEXTER_SECRET_KEY"
-
-# 3. Run the rotation (re-encrypts every is_secret=true row)
-docker exec -i poindexter-worker python -c "
+# 2. Re-encrypt. The old key is already in the worker's environment.
+docker exec -i -e NEW_KEY poindexter-worker python - <<'PY'
 import asyncio, asyncpg, os
 from poindexter.plugins.secrets import rotate_key
+
 async def main():
-    conn = await asyncpg.connect(os.environ['DATABASE_URL'])
-    n = await rotate_key(conn, old_key='$OLD_KEY', new_key='$NEW_KEY')
-    print(f'Rotated {n} secret(s)')
+    conn = await asyncpg.connect(os.environ["DATABASE_URL"])
+    print("rotated", await rotate_key(conn, os.environ["POINDEXTER_SECRET_KEY"], os.environ["NEW_KEY"]))
     await conn.close()
+
 asyncio.run(main())
-"
-# Expected: "Rotated <N> secret(s)" (matches your is_secret=true count)
+PY
 
-# 4. Update bootstrap.toml with the new key
-# Edit POINDEXTER_SECRET_KEY = "<new key>"  in ~/.poindexter/bootstrap.toml
+# 3. Put it in ~/.poindexter/bootstrap.toml as poindexter_secret_key = "<new key>"
 
-# 5. Restart everything that decrypts secrets
-docker restart poindexter-worker poindexter-brain-daemon
+# 4. Recreate everything that holds the old one, from the deployed checkout
+bash scripts/start-stack.sh up -d
+sudo systemctl restart poindexter-mcp-http poindexter-recovery-agent
+unset NEW_KEY
+
+# 5. Tokens signed with the old key stop working. Clients fetch new ones by
+#    themselves; Grafana's is long-lived and has to be made again.
+poindexter auth mint-grafana-token --help
 ```
+
+Do steps 2 to 4 without a break. In between, the running containers cannot read
+any secret.
 
 **Verify.**
 
 ```bash
-# Trigger a decrypt round-trip
-curl -s http://localhost:8002/api/health
-docker logs poindexter-worker 2>&1 | grep -i "SecretsError"
-# Expected: no SecretsError lines after the restart.
+docker logs --since 5m poindexter-worker 2>&1 | grep -c SecretsError    # 0
+poindexter settings get telegram_bot_token --reveal > /dev/null && echo readable
 ```
 
-**Revoke.** N/A — the old key isn't held anywhere external. Just remove it from your password manager once you've confirmed the rotation took.
+**Keep the old key.** A database backup from before the rotation holds secrets
+encrypted with it, and restoring one needs it. Keep it in the password manager,
+labelled with the date, until the last such backup is gone. The off-site copy
+keeps some for months.
 
 ---
 
@@ -249,13 +258,13 @@ poindexter auth migrate-brain          # brain daemon
 poindexter auth migrate-scripts        # ad-hoc scripts client
 poindexter auth migrate-openclaw       # OpenClaw bridge
 
-# Or rotate the Grafana token (different shape — used for the brain's
-# Grafana alert sync loop)
+# Or rotate the token Grafana sends its alerts to the worker with
 poindexter auth mint-grafana-token
 
 # Restart consumers so they re-read their configs
 docker restart poindexter-worker poindexter-brain-daemon
-# Restart Claude Desktop / OpenClaw gateway so they re-read their JSON configs.
+# Restart Claude Desktop (and OpenClaw, if you use it) so they re-read their configs.
+sudo systemctl restart poindexter-mcp-http
 ```
 
 **Verify.**
@@ -291,21 +300,19 @@ Glad-Labs/poindexter#241.
 
 ```bash
 # 1. Generate
-NEW=$(python -c "import secrets; print(secrets.token_urlsafe(32))")
+NEW=$(python3 -c "import secrets; print(secrets.token_urlsafe(32))")
 
 # 2. Set in DB
-poindexter settings set revalidate_secret "$NEW" --secret   # OR use set_secret helper
+poindexter settings set revalidate_secret "$NEW" --secret
 
-# 3. Update on Vercel — this MUST happen within seconds of step 2,
-#    otherwise revalidation 401s until you do.
-vercel env rm REVALIDATE_SECRET production
-echo "$NEW" | vercel env add REVALIDATE_SECRET production
+# 3. In the Vercel dashboard: the project -> Settings -> Environment Variables
+#    -> REVALIDATE_SECRET (Production) -> paste the same value
 
-# 4. Trigger a Vercel redeploy so the new env var lands in the runtime
-vercel --prod
+# 4. Redeploy: Deployments -> the current one -> Redeploy. A variable only
+#    reaches a new deployment, and refreshes get a 401 until it is live.
 
 # 5. Restart worker so it picks up the new value
-docker restart poindexter-worker
+docker restart poindexter-worker poindexter-prefect-worker
 ```
 
 **Verify.**
@@ -318,68 +325,24 @@ curl -s -X POST http://localhost:8002/api/revalidate-cache \
   -d '{"paths": ["/posts/<some-slug>"]}'
 # Expected: {"success": true, "message": "Cache revalidation successful", ...}
 # A wrong secret shows as "success": false with "status_code": 401.
-
-# Check Vercel logs for the revalidation hit
-vercel logs --follow | grep revalidate
-```
-
----
-
-### `jwt_secret_key`
-
-**Lives in.** `app_settings.jwt_secret_key` (encrypted).
-
-**When to rotate.** Suspected compromise, or after major code change to JWT issuance. **Rotation invalidates every existing JWT** — anyone holding one will need to re-auth.
-
-**Procedure.** Generic procedure. Restart `poindexter-worker` so the new key is picked up before issuing the next JWT.
-
----
-
-### `secret_key`
-
-**Lives in.** `app_settings.secret_key` (encrypted).
-
-**Used for.** General-purpose app signing (CSRF tokens, signed cookies). **TBD — needs operator confirmation:** the exact callsites for this key aren't fully audited; treat as `jwt_secret_key`-equivalent.
-
----
-
-### `openclaw_webhook_token`
-
-**Lives in.** `app_settings.openclaw_webhook_token` (encrypted).
-
-**Used for.** Worker → OpenClaw gateway auth (`Authorization` header).
-
-**Procedure.**
-
-```bash
-# 1. Generate
-NEW=$(python -c "import secrets; print(secrets.token_urlsafe(32))")
-
-# 2. Set in DB
-poindexter settings set openclaw_webhook_token "$NEW" --secret   # OR use set_secret helper
-
-# 3. Update OpenClaw config
-# Edit ~/.openclaw/openclaw.json — set the gateway's expected token.
-
-# 4. Restart both
-docker restart poindexter-worker
-# Restart OpenClaw (Windows shortcut or:)
-start "OpenClaw Gateway" cmd /d /c "%USERPROFILE%\.openclaw\gateway.cmd"
 ```
 
 ---
 
 ### `alertmanager_webhook_token`
 
-**Lives in.** `app_settings.alertmanager_webhook_token` (encrypted).
-
-**Used for.** Alertmanager → worker webhook auth.
-
-**Procedure.** Generic. After updating the DB, also update `infrastructure/prometheus/alertmanager.yml.tmpl` (the matching value lives there; the rendered `alertmanager.yml` is regenerated by `render_alertmanager_config.py`) and restart Alertmanager:
+**Used for.** Alertmanager signs in to the worker with it. The worker reads the
+setting; Alertmanager reads a file on the host. Both must hold the same value.
 
 ```bash
-docker restart poindexter-alertmanager
+NEW="$(openssl rand -hex 32)"
+poindexter settings set alertmanager_webhook_token "$NEW" --secret
+printf %s "$NEW" > ~/.poindexter/alertmanager-webhook-token
+unset NEW
+docker restart poindexter-worker poindexter-alertmanager
 ```
+
+**Verify.** `docker logs --since 10m poindexter-alertmanager 2>&1 | grep -c 401` is 0. If it is not, the `AlertmanagerNotificationErrors` rule fires.
 
 ---
 
@@ -404,9 +367,8 @@ poindexter settings set telegram_bot_token "<new-token>" --secret
 chmod 600 ~/.poindexter/bootstrap.toml
 
 # 4. Restart consumers
-docker restart poindexter-worker poindexter-brain-daemon
-# Telegram bot daemon (if running standalone):
-# Windows: pythonw scripts/telegram-bot.py
+bash scripts/start-stack.sh up -d       # for containers that get it from bootstrap.toml
+docker restart poindexter-worker poindexter-brain-daemon poindexter-alertmanager
 ```
 
 **Verify.**
@@ -421,223 +383,72 @@ curl -s "https://api.telegram.org/bot<new-token>/getMe"
 
 ---
 
-### `discord_bot_token`
+### Discord
 
-**Lives in.** `app_settings.discord_bot_token` (encrypted).
+**`discord_ops_webhook_url`** (the address contains the secret). In Discord:
+Server Settings → Integrations → Webhooks. An address cannot be changed, so make a
+new webhook, store its URL, then delete the old one. If `bootstrap.toml` has the
+key too, change it there as well; it is used when the database is down.
 
-**Procedure.**
+**`discord_bot_token`**. https://discord.com/developers/applications → your app →
+Bot → Reset Token. That ends the old one at once.
 
-```bash
-# 1. Open https://discord.com/developers/applications
-#    -> select app -> Bot -> Reset Token (this revokes the old one immediately)
-#    Copy the new token.
-
-# 2. Set in DB
-poindexter settings set discord_bot_token "<new-token>" --secret
-
-# 3. Restart Discord bot consumer
-docker restart poindexter-worker
-# The Discord voice bot, if you run it, is a host script, not a container:
-# stop and start `python scripts/discord-voice-bot.py`.
-```
+Then the generic procedure.
 
 ---
 
-### `discord_voice_bot_token`
+### Provider API keys
 
-**Lives in.** `app_settings.discord_voice_bot_token` (encrypted).
+Make the new key, follow the generic procedure, check, then delete the old key.
 
-**Procedure.** Same as `discord_bot_token` but for the voice-bot Discord application. The voice bot is a host script, not a container: stop and start `python scripts/discord-voice-bot.py`. The key has no seeded row; it exists only once you set it.
+| Key                              | Where                                          | How to check it                                                 |
+| -------------------------------- | ---------------------------------------------- | --------------------------------------------------------------- |
+| `anthropic_api_key`              | https://console.anthropic.com/settings/keys    | The next post's writer step in Langfuse (http://localhost:3010) |
+| `openai_api_key`                 | https://platform.openai.com/api-keys           | Same, for a step pinned to one of its models                    |
+| `gemini_api_key`                 | https://aistudio.google.com/apikey             | Same                                                            |
+| `pexels_api_key`                 | https://www.pexels.com/api/                    | The brain checks it and reports a refused key                   |
+| `huggingface_token`              | https://huggingface.co/settings/tokens         | The next model download                                         |
+| `resend_api_key`                 | https://resend.com/api-keys                    | The daily signup check passes                                   |
+| `cloudflare_analytics_api_token` | https://dash.cloudflare.com/profile/api-tokens | `sync_cloudflare_analytics` succeeds within 5 minutes           |
+| `gh_token`                       | https://github.com/settings/tokens             | The brain's pull-request and branch checks stop failing         |
+| `pro_delivery_github_token`      | Same                                           | `sync_pro_subscriptions` succeeds                               |
+| `lemon_squeezy_api_key`          | Lemon Squeezy → Settings → API                 | Same                                                            |
+| `devto_api_key`                  | https://dev.to/settings/extensions             | See below                                                       |
 
----
+**What stops a paid key from running up a bill.** `daily_spend_limit_usd` and
+`monthly_spend_limit_usd` are hard limits on paid API calls and are always on.
+A provider is only called when a `*_model` setting names one of its models.
 
-### Discord webhooks
-
-Keys: `discord_ops_webhook_url`, `discord_alerts_webhook_url`, etc. (per-channel webhook URLs that include a secret token in the path).
-
-**Procedure.**
-
-```bash
-# 1. In Discord: Server Settings -> Integrations -> Webhooks
-#    -> select webhook -> Copy Webhook URL (regenerates if needed)
-
-# 2. Set in DB
-poindexter settings set discord_ops_webhook_url "https://discord.com/api/webhooks/.../...token" --secret
-
-# 3. ALSO update bootstrap.toml fallback if this is the ops webhook
-# Edit ~/.poindexter/bootstrap.toml -> discord_ops_webhook_url
-
-# 4. Restart consumers
-docker restart poindexter-worker poindexter-brain-daemon
-```
-
----
-
-### `lemon_squeezy_webhook_secret`
-
-**Lives in.** `app_settings.lemon_squeezy_webhook_secret` (encrypted as of 2026-04-27).
-
-**Used for.** HMAC verification of Lemon Squeezy webhooks (subscription created / cancelled / order paid).
-
-**Procedure.**
-
-```bash
-# 1. In Lemon Squeezy dashboard: Settings -> Webhooks -> select your webhook
-#    -> "Reveal Signing Secret" / "Regenerate"
-#    Copy the new value.
-
-# 2. Set in DB
-poindexter settings set lemon_squeezy_webhook_secret "<new-secret>" --secret
-
-# 3. Restart worker so the verifier reads the new value on next request
-#    (Actually, since the verifier is async and reads per-request, this
-#     might not strictly require a restart — but do it anyway for safety.)
-docker restart poindexter-worker
-```
-
-**Verify.** Trigger a test webhook from Lemon Squeezy dashboard. Worker logs should show a 200 response, not 401.
+**How a dead dev.to key shows.** `crosspost_to_devto` fails ("Dev.to refused
+devto_api_key (HTTP 401)") the first time it has a post to send, and files a
+`job_failure` finding. No post is marked, so everything eligible is sent once the
+key is replaced. The key is only tried when a post is eligible, so a quiet week
+does not prove it works.
 
 ---
 
-### `resend_api_key`
+### Webhook signing secrets
 
-**Lives in.** `app_settings.resend_api_key` (encrypted).
+`lemon_squeezy_webhook_secret` and `resend_webhook_secret`: copy the new signing
+secret from the provider's webhook page, then the generic procedure.
 
-**Used for.** Newsletter emails via Resend.
-
-**Procedure.**
-
-```bash
-# 1. https://resend.com/api-keys -> Delete old key, Create new key
-# 2. poindexter settings set resend_api_key "<new-key>" --secret
-# 3. docker restart poindexter-worker
-```
-
-**Verify.** Send a test newsletter to one address — see `poindexter newsletter --help`.
+The two routes that check them are only useful on a worker the internet can reach.
+An install behind a private network reads the same events by polling instead, and
+these two can stay empty. If you run the Lemon Squeezy relay, it holds a copy:
+see the next section.
 
 ---
 
-### `resend_webhook_secret`
+### Shared with something else
 
-**Lives in.** `app_settings.resend_webhook_secret` (encrypted as of 2026-04-27).
+The same value has to be in two places. Change both, one straight after the other.
 
-**Used for.** HMAC verification of Resend delivery webhooks.
-
-**Procedure.** Same shape as Lemon Squeezy. New secret comes from Resend dashboard → Webhooks → endpoint → Signing Secret.
-
----
-
-### `smtp_password`
-
-**Lives in.** `app_settings.smtp_password`. Read via `await site_config.get_secret(...)` (the newsletter `_cfg` callsite), so set it with `--secret` to store it encrypted at rest.
-
-**Procedure.**
-
-```bash
-# 1. Generate / obtain new SMTP password from your email host
-# 2. poindexter settings set smtp_password "<new-pw>" --secret   # encrypts at rest (pgcrypto)
-# 3. docker restart poindexter-worker
-```
-
----
-
-### `uptime_kuma_api_key`
-
-**Lives in.** `app_settings.uptime_kuma_api_key` (encrypted; seeded in the baseline).
-
-**Used for.** Pushing health beacons to Uptime Kuma.
-
-**Procedure.**
-
-```bash
-# 1. In Uptime Kuma: Settings -> API Keys -> Create / Regenerate
-#    Copy the new key.
-
-# 2. poindexter settings set uptime_kuma_api_key "<new-key>" --secret
-
-# 3. docker restart poindexter-worker poindexter-brain-daemon
-```
-
-**Verify.** Watch Uptime Kuma — heartbeats should resume within 60 seconds.
-
----
-
-### `openai_api_key`
-
-**Lives in.** `app_settings.openai_api_key` (encrypted).
-
-**Used for.** OpenAI fallback in the model fallback chain (only used when explicitly enabled in `app_settings` AND gated by `cost_guard`).
-
-**Procedure.**
-
-```bash
-# 1. https://platform.openai.com/api-keys -> Revoke old, Create new
-# 2. poindexter settings set openai_api_key "sk-..." --secret
-# 3. docker restart poindexter-worker
-```
-
-**Cost guardrails.** Confirm `cost_guard_enabled=true` and `openai_enabled=true` only if you intend to actually use it. Per Matt's policy, local Ollama is the default — paid providers are opt-in fallbacks ONLY.
-
----
-
-### `anthropic_api_key`
-
-**Lives in.** `app_settings.anthropic_api_key` (encrypted).
-
-**Used for.** Claude Haiku adversarial QA review — the multi-model QA rail atoms (`qa.critic` / `qa.deepeval`) that replaced the retired `cross_model_qa` stage (#355).
-
-**Procedure.**
-
-```bash
-# 1. https://console.anthropic.com/settings/keys -> Revoke old, Create new
-# 2. poindexter settings set anthropic_api_key "sk-ant-..." --secret
-# 3. docker restart poindexter-worker
-```
-
-**Verify.** Run a content task end-to-end; check that a QA rail atom logs a Claude Haiku call rather than skipping.
-
----
-
-### `gemini_api_key`
-
-**Lives in.** `app_settings.gemini_api_key` (encrypted).
-
-**Used for.** Gemini fallback. **High risk** — Matt previously spent $300 in one night via Gemini before cost guards. Keep `cost_guard_enabled=true` and `gemini_enabled=false` unless you actively need it.
-
-**Procedure.** Generic. Same as OpenAI.
-
----
-
-### `pexels_api_key`
-
-**Lives in.** `app_settings.pexels_api_key` (encrypted).
-
-**Used for.** Stock image fallback when image-gen is degraded.
-
-**Procedure.**
-
-```bash
-# 1. https://www.pexels.com/api/new -> regenerate / new key
-# 2. poindexter settings set pexels_api_key "<new-key>" --secret
-# 3. docker restart poindexter-worker
-```
-
----
-
-### Cloudinary keys
-
-Keys: `cloudinary_api_key` + `cloudinary_api_secret` (both encrypted).
-
-**Procedure.**
-
-```bash
-# 1. https://console.cloudinary.com/settings/api-keys -> regenerate
-# 2. poindexter settings set cloudinary_api_key "<new-key>" --secret
-#    poindexter settings set cloudinary_api_secret "<new-secret>" --secret
-# 3. docker restart poindexter-worker
-```
-
-**Verify.** Trigger a Cloudinary-backed image upload and watch worker logs for Cloudinary 200 responses.
+| Setting                               | The other copy                                                                                           |
+| ------------------------------------- | -------------------------------------------------------------------------------------------------------- |
+| `newsletter_unsubscribe_relay_secret` | `npx wrangler secret put UNSUBSCRIBE_RELAY_SECRET` in `infrastructure/cloudflare/unsubscribe-relay`      |
+| `sentry_relay_secret`                 | `npx wrangler secret put SENTRY_RELAY_SECRET` in `infrastructure/cloudflare/sentry-relay`                |
+| `lemon_squeezy_webhook_secret`        | `npx wrangler secret put LS_WEBHOOK_SECRET` in `infrastructure/cloudflare/ls-webhook-relay`, if deployed |
+| `mcp_http_probe_recovery_token`       | `poindexter_recovery_token` in `bootstrap.toml`, then `sudo systemctl restart poindexter-recovery-agent` |
 
 ---
 
@@ -654,107 +465,81 @@ Keys: `storage_access_key` (the access key id, stored plain) + `storage_secret_k
 # 3. docker restart poindexter-worker
 ```
 
-**Verify.** Trigger a static export rebuild — watch for object writes to land in the bucket.
+Uploads run in `poindexter-prefect-worker` too, so restart both.
+
+**Verify.** `docker exec poindexter-worker python /app/scripts/verify_r2_credentials.py`
+writes, reads and deletes a test object. Deactivate the old key only after that passes.
 
 ---
 
-### `redis_url`
+### Off-site backup
 
-**Lives in.** `app_settings.redis_url` (encrypted — the URL contains the AUTH password).
+`offsite_backup_s3_access_key_id` and `offsite_backup_s3_secret_access_key`: make a
+new key at the storage provider with the same rights
+([`backups.md`](./backups)), store both, then
+`bash scripts/start-stack.sh up -d backup-offsite` (it hands the values to the
+container) and `poindexter backup run`.
 
-**Procedure.**
+`offsite_backup_restic_password` opens the repository. Setting a new value here
+does **not** change it: the repository keeps the old password, and the next
+backup fails. Change it in the repository first with `restic key passwd`, which
+needs a key that may delete, then store the same value here.
 
-```bash
-# 1. Update Redis password
-# Edit redis.conf or run:
-docker exec poindexter-prefect-redis redis-cli CONFIG SET requirepass "<new-password>"
-
-# 2. Build new URL: redis://default:<new-password>@<host>:<port>
-# 3. poindexter settings set redis_url "redis://default:<new-password>@..." --secret
-# 4. docker restart poindexter-worker
-```
-
-**Verify.** `RedisCache` initialization in worker logs should not show "degraded to no-cache mode."
-
----
-
-### `devto_api_key`
-
-**Procedure.** https://dev.to/settings/extensions → API Keys → Generate new. Generic flow.
-
-**How a dead key shows.** `crosspost_to_devto` fails (`ok=False`, detail
-"Dev.to refused devto_api_key (HTTP 401)") the first time it has a post to
-send, and the scheduler files a `job_failure` finding. No post is marked, so
-everything eligible is sent once the key is replaced. Before 2026-12-23 a
-refused key counted as a rejection of the post: the key that died on
-2026-09-29 retired 20 posts (`metadata.devto_status = 'gave_up'`,
-`devto_last_http_status = '401'`) behind a job that reported success. A key
-is only tried when a post is eligible, so a quiet week does not prove it works.
+**Update your password manager in the same sitting.** These values are what opens
+the backup after the machine is gone. `poindexter backup verify-recovery` proves
+the copies you kept.
 
 ---
 
-### `notion_api_key`
+### Google and YouTube
 
-**Procedure.** https://www.notion.so/my-integrations → select integration → Refresh / Reset. Generic flow.
-
----
-
-### Grafana keys
-
-Keys: `grafana_api_key` + `grafana_api_token` (both encrypted; some duplication for legacy reasons).
-
-**Procedure.**
-
-```bash
-# 1. http://localhost:3000 (or http://<your-tailnet-ip>:3000 via tailnet) ->
-#    Administration -> Service accounts -> Add service account ->
-#    "alert-sync" with Editor role -> Add token
-# 2. poindexter settings set grafana_api_key "<new-key>" --secret
-#    poindexter settings set grafana_api_token "<new-token>" --secret   # if both rows exist
-# 3. docker restart poindexter-worker
-```
+- **YouTube uploads** (`plugin.publish_adapter.youtube.*`):
+  `poindexter integrations youtube setup` signs in again and stores all three.
+- **Search Console and Analytics** (`google_oauth_*`):
+  `python scripts/google-oauth-setup.py` signs in and prints the commands that
+  store the result.
 
 ---
 
-### `google_api_key`
+### `grafana_api_token`
 
-**Procedure.** https://console.cloud.google.com → APIs & Services → Credentials → Regenerate. Generic flow. Note: this single key may grant access to multiple Google APIs depending on which APIs are enabled — review the API restrictions before rotating.
-
----
-
-### `elevenlabs_api_key`
-
-**Procedure.** https://elevenlabs.io → Profile → API Keys → Generate / Revoke. Generic flow.
+http://localhost:3000 → Administration → Service accounts → the account → Add
+token. Then the generic procedure, and delete the old token there.
 
 ---
 
-## Re-seeding from scratch (after losing `POINDEXTER_SECRET_KEY`)
+### Local services
 
-After a CONFIG-2 disaster recovery (lost encryption key), you have an empty `app_settings` for every secret. Walk through this checklist:
+- **`postiz_api_key`**: Postiz (http://localhost:5003) → Settings → Public API.
+- **`uptime_kuma_api_key`**: Uptime Kuma (http://localhost:3002) → Settings → API
+  Keys. The brain writes it to a file for Prometheus, whose `uptime-kuma` target
+  at http://localhost:9091/targets then reads as up.
+- **`glitchtip_triage_api_token`**: GlitchTip (http://localhost:8080) → Profile →
+  Auth Tokens.
+- **`langfuse_*` and `livekit_*`**: the same values are in `bootstrap.toml`, where
+  the containers get them. Change them there, run
+  `bash scripts/start-stack.sh up -d`, then store them in `app_settings` too.
+  Langfuse keys that already exist are managed on its own project settings page.
+- **`redis_url`**: read only when `redis_enabled` is `true`. It is `false` unless
+  you turned it on.
 
-```text
-[ ] OAuth client secrets            (#critical — re-run `poindexter auth migrate-*` for every consumer)
-[ ] revalidate_secret               (#critical — Vercel ISR)
-[ ] telegram_bot_token              (#critical — alerts)
-[ ] discord_bot_token               (if used)
-[ ] discord_*_webhook               (per channel)
-[ ] openclaw_webhook_token          (if OpenClaw is wired)
-[ ] alertmanager_webhook_token      (if Alertmanager is wired)
-[ ] lemon_squeezy_webhook_secret    (if accepting payments)
-[ ] resend_api_key + resend_webhook_secret  (if sending newsletters)
-[ ] uptime_kuma_api_key             (if pushing to Kuma)
-[ ] openai_api_key                  (only if you actively use it)
-[ ] anthropic_api_key               (cross-model QA)
-[ ] gemini_api_key                  (only if you actively use it)
-[ ] pexels_api_key                  (image fallback)
-[ ] cloudinary_api_key + secret     (image CDN)
-[ ] storage_secret_key + token      (R2/S3 — required for static export)
-[ ] redis_url                       (if Redis is wired)
-[ ] devto                           (cross-post adapter)
-[ ] grafana_api_key + token         (if calling Grafana API from worker)
-```
+---
 
-For each one: go to the section above, generate a new value at the provider, set it in DB, restart the consumer.
+## Re-seeding from scratch (after losing `poindexter_secret_key`)
+
+Every secret in `app_settings` is empty. In this order:
+
+1. **The clients' own sign-ins:** `poindexter auth migrate-cli`, then
+   `migrate-brain`, `migrate-mcp` and `migrate-scripts`.
+2. **Alerts,** so you hear about the rest: `telegram_bot_token`,
+   `discord_ops_webhook_url`, `alertmanager_webhook_token`,
+   `poindexter auth mint-grafana-token`.
+3. **Publishing:** `storage_secret_key`, `revalidate_secret`, and
+   `anthropic_api_key` if the writer is a Claude model.
+4. **The off-site backup.** Same values as before, from your password manager. A
+   new restic password would not open the existing repository.
+5. **The rest of the inventory,** for the features you use. Each job that misses
+   one says so in a finding.
 
 ---
 
@@ -763,7 +548,7 @@ For each one: go to the section above, generate a new value at the provider, set
 ```bash
 # Confirm the row is encrypted (starts with enc:v1:)
 docker exec poindexter-postgres-local psql -U poindexter -d poindexter_brain -c \
-  "SELECT key, value LIKE 'enc:v1:%%' AS encrypted, length(value) AS len, updated_at
+  "SELECT key, value LIKE 'enc:v1:%' AS encrypted, length(value) AS len, updated_at
    FROM app_settings WHERE key = '<KEY>';"
 
 # Confirm the worker can decrypt it (no SecretsError in logs)
@@ -774,18 +559,16 @@ docker logs poindexter-worker --since=2m 2>&1 | grep -i "SecretsError\|<KEY>"
 
 ---
 
-## Rotation cadence — calendar
+## How often
 
-**TBD — needs operator to confirm cadence preferences:**
+There is no built-in reminder and no fixed schedule. A reasonable one:
 
-- `POINDEXTER_SECRET_KEY` — annually (low risk if undisturbed; high blast radius if leaked)
-- OAuth client secrets, `revalidate_secret`, `openclaw_webhook_token` — every 90 days
-- Bot tokens (Telegram, Discord) — only on suspected compromise (rotation invalidates active sessions)
-- Paid API keys (OpenAI, Anthropic, Gemini, Resend, Cloudinary) — every 90 days, or on bill anomaly
-- Webhook secrets (Lemon Squeezy, Resend) — only when the provider rotates them or on suspected compromise
-- Cross-post adapter tokens (Dev.to) — yearly
-
-A scheduled agent should be set up to remind on this cadence (see `/schedule` skill).
+- **At once:** anything that appeared in a log, a commit, a screenshot or a chat.
+- **Yearly:** provider API keys and the storage keys.
+- **When the provider says so:** some tokens expire. `check_credential_expiry`
+  warns ahead of the ones that carry a date.
+- **Otherwise leave alone:** `poindexter_secret_key`, the database password and
+  bot tokens. Changing them is riskier than keeping them, unless they leaked.
 
 ---
 

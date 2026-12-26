@@ -242,44 +242,38 @@ async def migrate_plaintext_secrets(conn: Any) -> int:
 async def rotate_key(conn: Any, old_key: str, new_key: str) -> int:
     """Re-encrypt every secret with ``new_key`` instead of ``old_key``.
 
-    Matt-operated rotation path. The env var is NOT updated by this
-    function — caller must swap ``POINDEXTER_SECRET_KEY`` in
-    bootstrap.toml before or after (depending on order) and handle the
-    transition. Typical flow:
+    All or nothing: one row ``old_key`` cannot read raises and leaves every
+    row as it was. Half a rotation would need both keys to read back.
 
-    1. Set ``POINDEXTER_SECRET_KEY=<old>`` (current state)
-    2. Call ``rotate_key(conn, old_key=<old>, new_key=<new>)``
-    3. Decrypts every secret with ``<old>``, re-encrypts with ``<new>``,
-       stores result
-    4. Write ``<new>`` to bootstrap.toml
-    5. Restart worker; next ``get_secret`` reads the new env var and
-       decrypts successfully
+    ``POINDEXTER_SECRET_KEY`` is NOT changed here. The caller writes the new
+    key to bootstrap.toml and recreates the containers, which until then hold
+    the old one; docs/operations/secret-rotation.md has the steps.
 
     Returns the number of rows rotated.
     """
-    rows = await conn.fetch(
-        "SELECT key, value FROM app_settings WHERE is_secret = TRUE"
-    )
     rotated = 0
-    for row in rows:
-        val = row["value"]
-        if not val or not is_encrypted(val):
-            continue
-        stripped = val[len(_ENC_PREFIX):]
-        plaintext = await conn.fetchval(
-            "SELECT pgp_sym_decrypt(decode($1, 'base64'), $2)::text",
-            stripped, old_key,
+    async with conn.transaction():
+        rows = await conn.fetch(
+            "SELECT key, value FROM app_settings WHERE is_secret = TRUE FOR UPDATE"
         )
-        new_ct = await conn.fetchval(
-            "SELECT encode(pgp_sym_encrypt($1, $2), 'base64')",
-            plaintext, new_key,
-        )
-        stored = f"{_ENC_PREFIX}{new_ct}"
-        await conn.execute(
-            "UPDATE app_settings SET value = $2, updated_at = NOW() WHERE key = $1",
-            row["key"], stored,
-        )
-        rotated += 1
+        for row in rows:
+            val = row["value"]
+            if not val or not is_encrypted(val):
+                continue
+            stripped = val[len(_ENC_PREFIX):]
+            plaintext = await conn.fetchval(
+                "SELECT pgp_sym_decrypt(decode($1, 'base64'), $2)::text",
+                stripped, old_key,
+            )
+            new_ct = await conn.fetchval(
+                "SELECT encode(pgp_sym_encrypt($1, $2), 'base64')",
+                plaintext, new_key,
+            )
+            await conn.execute(
+                "UPDATE app_settings SET value = $2, updated_at = NOW() WHERE key = $1",
+                row["key"], f"{_ENC_PREFIX}{new_ct}",
+            )
+            rotated += 1
     if rotated:
         logger.info("rotate_key: re-encrypted %d secret(s) under new key", rotated)
     return rotated
