@@ -47,10 +47,10 @@ class TestDefaultTables:
         assert required.issubset(set(DEFAULT_TABLES))
 
     def test_covers_crash_restart_prone_tables(self):
-        # 2026-07-10 investigation (docs/operations/troubleshooting.md):
-        # these tables don't churn fast enough to cross autovacuum's
-        # dead-tuple threshold before a WSL2/Docker crash-restart resets
-        # pg_stat_user_tables, so they need a floor that doesn't depend
+        # These tables don't churn fast enough to cross autovacuum's
+        # dead-tuple threshold before a crash or power cut resets
+        # pg_stat_user_tables (docs/operations/troubleshooting.md),
+        # so they need a floor that doesn't depend
         # on autovacuum's own stats-driven trigger.
         required = {
             "sensor_samples", "checkpoints", "checkpoint_writes",

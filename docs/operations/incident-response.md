@@ -28,7 +28,7 @@ Alert fired in the last 5 minutes?
   YES -> Check the alert NAME first. Jump to that section below.
   NO  -> Is the issue still happening?
            YES -> Treat as a fresh symptom; check troubleshooting.md by symptom.
-           NO  -> Add a postmortem entry to troubleshooting.md and move on.
+           NO  -> If it could happen again, add it to troubleshooting.md.
 
 Multiple alerts at once?
   -> Triage by severity:
@@ -596,7 +596,7 @@ curl -I https://www.gladlabs.io
 
 **Fix.**
 
-- 404 on routes that should exist → ISR cache issue, see `troubleshooting.md` "Post is Not Found" + "Static export writes succeed but the frontend still shows stale data"
+- 404 on routes that should exist → an old copy is being served, see `troubleshooting.md` "Post is Not Found, or the site still shows old content"
 - 500 → Vercel build broken; check the deploy logs in Vercel dashboard
 - Connection refused → DNS / Vercel domain issue; check Vercel project settings
 
@@ -608,10 +608,7 @@ If a deployment broke it, use "Instant Rollback" in the Vercel dashboard on the 
 
 **Means.** `curl http://localhost:9840/health` returned `degraded:true`. Video generation will silently fall back to image-gen/Pexels stills.
 
-**Fix.** See [`troubleshooting.md`](./troubleshooting) entries:
-
-- "Wan-server enters DEGRADED state — `/generate` returns 503 forever"
-- "`poindexter-wan-server` container restart-loops every ~30 seconds"
+**Fix.** See "Wan server enters DEGRADED state" and "`poindexter-wan-server` keeps restarting" in [`troubleshooting.md`](./troubleshooting).
 
 Quick recovery:
 
@@ -621,7 +618,7 @@ sleep 30
 curl -s http://localhost:9840/health | python3 -m json.tool
 ```
 
-Nothing alerts on this state: a degraded server still answers its health check. It shows as videos made of still images, and as a `shot_quality_fallback` finding.
+Nothing alerts on this state: a degraded server still answers its health check. It shows as videos made of still images, as a `shot_quality_fallback` finding, and as `hero_fallback_streak` once several animated shots fall back in a day.
 
 ---
 

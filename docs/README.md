@@ -89,7 +89,7 @@ is in [reference/services.md](reference/services.md).
   the small set of env vars used for Docker bootstrap (everything else
   lives in `app_settings`)
 - [operations/troubleshooting.md](operations/troubleshooting.md) —
-  real production incidents we've hit, with symptoms and fixes
+  known symptoms, what causes them, and what to do
 - [operations/incident-response.md](operations/incident-response.md) —
   on-call runbook
 - [operations/disaster-recovery.md](operations/disaster-recovery.md) —

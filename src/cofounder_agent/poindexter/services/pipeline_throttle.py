@@ -1,12 +1,12 @@
 """
 Pipeline Throttle Service — shared state for the approval-queue throttle.
 
-The executor throttles forward motion when the approval queue is full
-(``awaiting_approval >= max_approval_queue``). Historically that state
-was silent — nothing observable, no metric, no API feedback. This
-module is the single source of truth for the throttle, so multiple
-callers (task executor, idle worker's discovery gate, API create-task
-handler, Prometheus endpoint) can all reason about the same state.
+Automatic topic picking (``jobs/topic_auto_resolve.py``) stops while the
+approval queue is full (``awaiting_approval >= max_approval_queue``). A
+task that already exists still runs: the Prefect flow claims pending rows
+without looking here. This module is the single source of truth for the
+state, so the topic jobs, the create-task response and the Prometheus
+endpoint all reason about the same numbers.
 
 Design:
     - One module-level ``_STATE`` holds monotonic-time-based accounting.

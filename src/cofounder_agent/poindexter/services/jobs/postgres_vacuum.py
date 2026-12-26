@@ -3,17 +3,15 @@
 Autovacuum should handle this, but we've observed slow queries and index
 bloat on the tables where the pipeline churns hardest (``embeddings``
 growing by thousands of rows per tap cycle, ``audit_log`` and
-``cost_logs`` appending constantly, ``content_tasks`` + ``pipeline_tasks``
-cycling through status transitions).
+``cost_logs`` appending constantly, ``pipeline_tasks`` cycling through
+status transitions).
 
-2026-07-10 investigation (docs/operations/troubleshooting.md) found a
-second, sharper reason autovacuum can't be trusted alone here: this box's
-Postgres container restarts non-gracefully often enough (WSL2/Docker
-Desktop backend wedge, see ``project_vram_oversub_docker_crashes``
-memory) that crash recovery resets ``pg_stat_user_tables`` counters —
-including the dead-tuple count autovacuum's own trigger reads — before
-slower-churn tables ever cross the threshold. A scheduled VACUUM doesn't
-depend on that counter, so it's immune to the reset.
+There is a second reason not to rely on autovacuum alone
+(docs/operations/troubleshooting.md): Postgres throws away its
+``pg_stat_user_tables`` counters whenever it recovers from a crash or power
+cut, including the dead-tuple count autovacuum's own trigger reads. A
+slow-churn table then looks clean and is not vacuumed until it churns past
+the threshold again. A scheduled VACUUM doesn't depend on that counter.
 
 This job runs ``VACUUM (ANALYZE)`` on a configured list of tables every
 6 hours by default. ``ANALYZE`` rebuilds planner statistics, which is
@@ -58,7 +56,6 @@ DEFAULT_TABLES: tuple[str, ...] = (
     "audit_log",           # append-only, millions of rows
     "cost_logs",           # append-only, per-LLM-call
     "pipeline_tasks",      # status churns (draft → awaiting → published)
-    "content_tasks",       # same
     "page_views",          # append-only, per-request
     "app_settings",        # small but value-updates happen
     # Below: too slow-churn to outrun a crash-restart's stats reset on
