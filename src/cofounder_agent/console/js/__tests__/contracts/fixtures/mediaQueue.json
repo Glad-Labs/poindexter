@@ -1,6 +1,19 @@
 {
   "items": [
     {
+      "subject_id": "47ee86da-bfd2-4422-9c13-9bdd4345e931",
+      "post_id": null,
+      "task_id": "47ee86da-bfd2-4422-9c13-9bdd4345e931",
+      "standalone": true,
+      "medium": "video_short",
+      "title": "Nvidia engineer rejects free GeForce GPU-sharing driver for the Linux kernel, calls its developer’s email ‘nonsensical LLM word salad’ — Open-IOV dev alleges conflict of interest, is told to ‘stop harassing this project’",
+      "slug": null,
+      "quality_score": 77.25,
+      "created_at": "2026-12-26T13:56:00.100693Z",
+      "youtube_title": "Nvidia rejects Open-IOV GPU sharing driver for Linux #Shorts",
+      "youtube_description": "Nvidia rejected adding the free Open-IOV GPU-sharing driver to Linux because of firmware maintenance concerns. While it allows 4 virtual machines to run at once, enthusiasts must handle upkeep outside the kernel."
+    },
+    {
       "subject_id": "3a3fff5f-9908-4923-aeec-e8e789053bc7",
       "post_id": null,
       "task_id": "3a3fff5f-9908-4923-aeec-e8e789053bc7",
@@ -66,7 +79,7 @@
       "youtube_description": "Smugglers used fake fire reports to ship Nvidia AI servers into China by certifying working hardware as scrap. The Information spoke to 5 smugglers, including 2 who detailed this scheme to bypass trade restrictions."
     }
   ],
-  "total": 5,
+  "total": 6,
   "limit": 50,
   "offset": 0
 }

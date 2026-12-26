@@ -1,16 +1,16 @@
 {
   "monthly_budget": 15,
-  "amount_spent": 3.9,
-  "amount_remaining": 11.1,
-  "percent_used": 26.03,
+  "amount_spent": 4.09,
+  "amount_remaining": 10.91,
+  "percent_used": 27.25,
   "days_in_month": 30,
-  "days_remaining": 5,
-  "daily_burn_rate": 0.1562,
-  "projected_final_cost": 4.69,
+  "days_remaining": 4,
+  "daily_burn_rate": 0.1572,
+  "projected_final_cost": 4.72,
   "alerts": [],
   "status": "healthy",
-  "electricity_usd": 0.97,
-  "electricity_source": "estimated",
-  "electricity_coverage_pct": 76.1,
-  "last_updated": "2026-12-25T15:24:33.618161+00:00"
+  "electricity_usd": 7.44,
+  "electricity_source": "measured",
+  "electricity_coverage_pct": 84.3,
+  "last_updated": "2026-12-26T14:37:35.459267+00:00"
 }
