@@ -657,6 +657,27 @@ class TestEdgeCases:
         assert summary["ok"] is True
 
     @pytest.mark.asyncio
+    async def test_no_drives_is_recorded_once_and_never_pages(self):
+        """The Docker brain has smartctl but no host drives. Its quiet "ok"
+        hid that nothing was being checked, so the first cycle must leave one
+        audit row, later cycles none, and no cycle pages."""
+        pool = _make_pool()
+        notify_calls: list[dict] = []
+
+        for _ in range(2):
+            await sm.run_smart_monitor_probe(
+                pool,
+                run_fn=_make_run_fn(scan_payload={"devices": []}, drive_payloads={}),
+                which_fn=lambda _name: "/usr/sbin/smartctl",
+                notify_fn=lambda **k: notify_calls.append(k),
+            )
+
+        events = [e for e in _executed_audit_events(pool) if "no_drives" in e]
+        assert len(events) == 1
+        assert notify_calls == []
+        assert _executed_alert_inserts(pool) == []
+
+    @pytest.mark.asyncio
     async def test_drive_filter_restricts_scan(self):
         pool = _make_pool(
             setting_values={sm.DRIVE_FILTER_KEY: "/dev/sdb"},

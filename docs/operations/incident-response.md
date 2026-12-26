@@ -523,6 +523,31 @@ Other space to reclaim: clear old local model files, or archive high-churn table
 
 ---
 
+## Drive Health
+
+**Means.** One of the host's NVMe drives is failing, wearing out, or no longer being read. Four Prometheus alerts, all in `DEFAULT_RULES`:
+
+| Alert                | Fires when                                                                                          | Severity |
+| -------------------- | --------------------------------------------------------------------------------------------------- | -------- |
+| `NvmeDriveFailing`   | the drive raised its own critical-warning flag, or its spare blocks reached its floor               | critical |
+| `NvmeMediaErrors`    | a new unrecovered read or write error in the last 24 hours                                          | critical |
+| `NvmeDriveWearHigh`  | rated write life used is at or over `prometheus.threshold.nvme_life_used_ratio` (0.9)               | warning  |
+| `NvmeTelemetryStale` | the numbers are older than `prometheus.threshold.nvme_telemetry_stale_seconds` (2 hours) for 30 min | warning  |
+
+The numbers come from the host package `prometheus-node-exporter-collectors`, whose timer runs `nvme` every 15 minutes and writes a file `node_exporter` serves. Install it on a new host (`sudo apt install prometheus-node-exporter-collectors nvme-cli`): without it there is nothing to alert on, and nothing says so. The brain's own SMART probe does not cover the Docker stack, because its container cannot see the host's drives.
+
+**Triage.**
+
+```bash
+sudo nvme smart-log /dev/<device>
+lsblk /dev/<device>
+systemctl status prometheus-node-exporter-nvme.timer prometheus-node-exporter-nvme.service
+```
+
+**Fix.** For the two critical ones, first check that the newest backup is good and off this machine ([`backups.md`](./backups)), then replace the drive; [`disaster-recovery.md`](./disaster-recovery) covers rebuilding onto a new one. `critical_warning` of 2 means only that the drive is too hot: check airflow before ordering anything.
+
+---
+
 ## Host Memory Pressure
 
 **Means.** The worker host is running out of physical RAM. The box is triple-booked — the container stack, the host-native Ollama/inference fleet, and the operator desktop all draw on the same physical RAM. When available RAM approaches zero the OS stalls on memory reclaim; the desktop compositor (which shares the GPU and RAM) stalls and the UI freezes — occasionally hard enough to force a dirty reset. Two **Prometheus** alerts (DB-rendered from `app_settings.prometheus.*`, sourced from node_exporter — the `node` scrape job on `:9100`) cover it:

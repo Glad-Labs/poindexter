@@ -761,9 +761,6 @@ read-only `/host-backups` mount already wired for the backup-watcher.
 
 ## Future
 
-- [poindexter#387](https://github.com/Glad-Labs/poindexter/issues/387):
-  brain daemon SMART monitoring — surface drive-failing-soon warnings
-  before drives actually die.
 - USB / external-drive Tier 2 backend (deferred from #386 — the
   Windows drive-letter→container mount needs its own design pass).
 - A Grafana panel for the offsite tier (the `audit_log`

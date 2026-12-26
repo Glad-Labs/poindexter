@@ -1122,6 +1122,8 @@ class TestRestartGapBridging:
             # rule above — a worker deploy cannot blank it, so its 2h pending
             # clock is safe on a raw read (poindexter#1021 swap alert).
             "PoindexterHostSwapExhausted",
+            # node_textfile_mtime_seconds: node_exporter on the host again.
+            "NvmeTelemetryStale",
         }
         for name, rule in nonempty(rb.DEFAULT_RULES.items(), "rb.DEFAULT_RULES.items()"):
 
@@ -1135,6 +1137,44 @@ class TestRestartGapBridging:
                 "a worker deploy restart resets its pending clock "
                 "(see QaRailFullySkipped / poindexter#839)"
             )
+
+
+class TestNvmeDriveHealthRules:
+    """Drive health was collected for months with nothing reading it, while the
+    brain's own SMART probe looked at an empty container."""
+
+    NAMES = (
+        "NvmeDriveFailing",
+        "NvmeMediaErrors",
+        "NvmeDriveWearHigh",
+        "NvmeTelemetryStale",
+    )
+
+    @pytest.mark.parametrize("name", NAMES)
+    def test_quiet_on_a_host_without_nvme_drives(self, name):
+        """No series must mean no alert, so no absent() guard."""
+        assert "absent(" not in rb.DEFAULT_RULES[name]["expr"]
+
+    def test_data_loss_pages_and_planning_does_not(self):
+        severity = {n: rb.DEFAULT_RULES[n]["severity"] for n in self.NAMES}
+        assert severity == {
+            "NvmeDriveFailing": "critical",
+            "NvmeMediaErrors": "critical",
+            "NvmeDriveWearHigh": "warning",
+            "NvmeTelemetryStale": "warning",
+        }
+
+    def test_media_errors_alert_clears(self):
+        """The counter never goes back down, so a bare ``> 0`` would fire for
+        the rest of the drive's life after one error."""
+        assert rb.DEFAULT_RULES["NvmeMediaErrors"]["expr"].startswith("increase(")
+
+    @pytest.mark.parametrize("name", NAMES)
+    def test_thresholds_resolve(self, name):
+        rendered = rb._substitute_thresholds(
+            rb.DEFAULT_RULES[name]["expr"], rb.DEFAULT_THRESHOLDS
+        )
+        assert "{threshold." not in rendered
 
 
 # ---------------------------------------------------------------------------
