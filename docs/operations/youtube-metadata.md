@@ -587,6 +587,16 @@ The other 25 must survive, and are pinned by test as must-survive:
 `Imagine you're building …` needs no strip: it is already a `question`
 defect, so it buys the corrective call instead.
 
+### "This article proves"
+
+The script prompt used to ask for "a flat claim THIS article proves", and the
+model read the phrase back: from mid-October to 2026-12-25 almost every blog
+Short opened with it. `proves` was not in the strip's verb list, and the strip
+only ran on the title, so the presenter would have said it either way. Now the
+prompt no longer contains the phrase, the strip cuts it, and `open_on_claim`
+applies the strip to the narration too: when the script is written and again
+when a render loads a stored one.
+
 ### Openers that announce the article
 
 A second census (491 rows, 2026-09-24, poindexter#1072) found 27 first

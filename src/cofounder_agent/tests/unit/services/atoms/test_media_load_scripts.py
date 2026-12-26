@@ -117,3 +117,17 @@ async def test_media_load_scripts_requires_task_id():
 async def test_media_load_scripts_requires_pool():
     with pytest.raises(ValueError):
         await load_scripts_run({"task_id": "t-5"})
+
+
+@pytest.mark.asyncio
+async def test_a_frozen_short_script_opens_on_its_claim():
+    """Scripts stored before the opener rule are cut when the render loads them."""
+    pool, _ = _pool_returning({"task_metadata": {
+        "short_summary_script": "This article proves voltage sag is real. Two GPUs hit peak load.",
+    }})
+
+    result = await load_scripts_run(
+        {"task_id": "t-1", "database_service": SimpleNamespace(pool=pool)},
+    )
+
+    assert result["short_summary_script"] == "Voltage sag is real. Two GPUs hit peak load."

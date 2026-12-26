@@ -81,6 +81,19 @@ class TestGate:
         assert "Agentic systems reconcile trades automatically." in out
         platform.dispatch.complete.assert_awaited_once()
 
+    async def test_a_strippable_opener_is_cut_from_the_narration_for_free(self):
+        """The title was stripped at upload and the narration was not, so the
+        presenter said "This article proves ..." on every blog Short."""
+        platform = _platform("unused")
+        out, outcome = await shr.repair_short_hook(
+            "This article proves voltage sag is real. Two GPUs hit peak load.",
+            title="Our Lights Dipped", article="body",
+            site_config=_sc(), platform=platform, pool=MagicMock(),
+        )
+        assert out == "Voltage sag is real. Two GPUs hit peak load."
+        assert outcome["hook"] == "Voltage sag is real."
+        platform.dispatch.complete.assert_not_awaited()
+
     async def test_a_long_but_good_hook_costs_no_call(self):
         """Length is a shortening problem. phi4 wrote 59-92 char sentences
         that were good claims; calling the LLM again would not improve them."""
@@ -276,3 +289,19 @@ async def test_gpu_busy_is_a_skip_not_a_failure(monkeypatch):
     assert out == BAD
     assert outcome["skipped"] == "gpu_busy" and outcome["repaired"] is False
     assert seen == {"stage": "short_hook", "terminal": False}
+
+
+def test_no_short_prompt_hands_the_model_the_phrase_it_bans():
+    """Both prompts ban opening with "This article"; the script prompt also
+    asked for a claim "THIS article proves", and the model copied that."""
+    from poindexter.services.prompt_manager import UnifiedPromptManager
+
+    script_prompt = UnifiedPromptManager().get_prompt(
+        "video.short_form_narration", title="T", content="C", site_name="S",
+        target_seconds=45, target_words=110,
+    )
+    hook_prompt = shr.build_hook_prompt(
+        title="T", article="C", max_words=14, max_chars=70, target_seconds=45,
+    )
+    for prompt in (script_prompt, hook_prompt):
+        assert "article proves" not in prompt.lower()
