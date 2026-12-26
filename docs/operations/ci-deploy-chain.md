@@ -21,7 +21,7 @@ for the operator of that machine.
 ## The flow
 
 ```
-Glad-Labs/glad-labs-stack (private, source of truth)
+Glad-Labs/poindexter (private, source of truth)
     │
     ├─→ GitHub Actions          checks on every pull request and push to main
     │
@@ -64,7 +64,7 @@ A pull request cannot merge into `main` until these pass:
 Branch protection is the authority for this list. Read it with:
 
 ```bash
-gh api repos/Glad-Labs/glad-labs-stack/branches/main/protection/required_status_checks -q '.contexts[]'
+gh api repos/Glad-Labs/poindexter/branches/main/protection/required_status_checks -q '.contexts[]'
 ```
 
 A branch does not have to be up to date with `main` to merge. Two changes that
