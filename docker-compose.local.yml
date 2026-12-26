@@ -1936,7 +1936,6 @@ services:
       POINDEXTER_SECRET_KEY: ${POINDEXTER_SECRET_KEY:?Set POINDEXTER_SECRET_KEY in .env}
     volumes:
       - ${POINDEXTER_DEPLOY_ROOT:-.}/scripts/auto-embed.py:/app/auto-embed.py:ro
-      - ${POINDEXTER_DEPLOY_ROOT:-.}/brain:/brain:ro
       - ${USERPROFILE:-${HOME}}/.claude/projects:/home/embedder/.claude/projects:ro
       - ${USERPROFILE:-${HOME}}/.openclaw/workspace/memory:/memory/openclaw:ro
       # Persist ~/.gladlabs/auto-embed.log to the host so `tail -f` works
@@ -2301,7 +2300,7 @@ services:
       # moves; unreachable = openlinkhub_up 0, which is what alerts on it.
       OPENLINKHUB_URL: "${OPENLINKHUB_URL:-http://host.docker.internal:27003}"
     volumes:
-      # Anchored to POINDEXTER_DEPLOY_ROOT like the /brain mount below it.
+      # Anchored to POINDEXTER_DEPLOY_ROOT.
       # A bare `./` resolves to the compose PROJECT dir, which on this host is
       # the operator working checkout — so the container ran whatever code
       # happened to be in Matt's tree (2 commits behind and dirty at the time
@@ -2309,7 +2308,6 @@ services:
       # process, no matter what the deploy rebuild map said. `:-.` keeps it a
       # no-op wherever the var is unset.
       - ${POINDEXTER_DEPLOY_ROOT:-.}/scripts/nvidia-smi-exporter.py:/app/nvidia-smi-exporter.py:ro
-      - ${POINDEXTER_DEPLOY_ROOT:-.}/brain:/brain:ro
       # ASUS Astral per-pin 12V-2x6 telemetry: the IT8915FN answers on one of
       # the GPU's I2C buses (/dev/i2c-N, char major 89). N ROTATES per boot,
       # so we bind /dev and grant the whole i2c char class below instead of

@@ -69,8 +69,8 @@ bash ~/.poindexter/deploy/glad-labs-stack/scripts/linux/install-host-cli.sh
 bash ~/.poindexter/deploy/glad-labs-stack/scripts/linux/cli-venv-sync.sh --status
 ```
 
-Design, failure handling and the alternatives that were rejected:
-[ci-deploy-chain.md](../../docs/operations/ci-deploy-chain.md#the-host-cli-is-a-fifth-surface-and-it-runs-the-deploy-clone).
+How to check and repair it:
+[ci-deploy-chain.md](../../docs/operations/ci-deploy-chain.md#the-host-poindexter-command).
 
 ### The deploy driver runs the deploy clone
 
@@ -103,8 +103,8 @@ venv; a bootstrap token and a sudoers grant). Everything else in the installed f
 is replaced by the template's, so a value that is specific to one host belongs in a
 drop-in (`sudo systemctl edit <unit>`), which the installer never touches.
 
-Design, the rules and what is not covered:
-[ci-deploy-chain.md](../../docs/operations/ci-deploy-chain.md#the-deploy-driver-runs-the-deploy-clone-with-a-last-known-good-fallback).
+The rules, and how to install or refresh the units:
+[ci-deploy-chain.md](../../docs/operations/ci-deploy-chain.md#the-deploy-script-cant-lock-itself-out).
 
 ### The deploy path watches itself (poindexter#977)
 

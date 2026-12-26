@@ -15,7 +15,7 @@ interface for everything you'd otherwise do by hand with `psql` or
 > checkout's code. That's right for developing the CLI and wrong for
 > operating the stack: many commands call service code in-process, so a
 > checkout that has fallen behind `main` quietly runs old behaviour. See
-> [the host CLI surface](ci-deploy-chain.md#the-host-cli-is-a-fifth-surface-and-it-runs-the-deploy-clone).
+> [the host CLI surface](ci-deploy-chain.md#the-host-poindexter-command).
 
 All commands take `--help` for inline documentation. This page explains the
 groups you will use most. The complete list (every command, argument and
