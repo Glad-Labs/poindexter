@@ -484,7 +484,7 @@ Docker first starts. Otherwise Docker quietly begins again on the system disk.
 ### Step 2 — Clone the repository
 
 ```bash
-git clone git@github.com:Glad-Labs/glad-labs-stack.git ~/glad-labs-website
+git clone git@github.com:Glad-Labs/poindexter.git ~/glad-labs-website
 ```
 
 The operator stack runs from a second clone that the deploy timer keeps on
