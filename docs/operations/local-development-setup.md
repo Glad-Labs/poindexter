@@ -1,6 +1,6 @@
 # Local development setup
 
-**Last Updated:** 2026-09-28
+**Last Updated:** 2026-12-26
 **Status:** Alpha
 
 This is the end-to-end walkthrough for getting Poindexter running on
@@ -33,14 +33,14 @@ and generated media.
 
 ## 1. Prerequisites
 
-| Tool           | Version  | Purpose                                  | Required?   |
-| -------------- | -------- | ---------------------------------------- | ----------- |
-| Docker         | 20.10+   | Runs the entire backend stack            | Yes         |
-| Ollama         | 0.1.40+  | Local LLM inference                      | Yes         |
-| Node.js        | 22+      | Frontend (Next.js) and lint-staged hooks | Yes         |
-| Git + Git Bash | any      | start-stack.sh uses `bash`               | Yes         |
-| Python         | 3.13     | CLI (3.14 is not supported yet)          | Yes         |
-| GPU            | 8GB VRAM | Ollama inference is far faster with CUDA | Recommended |
+| Tool           | Version        | Purpose                                  | Required?               |
+| -------------- | -------------- | ---------------------------------------- | ----------------------- |
+| Docker         | Compose v2.24+ | Runs the entire backend stack            | Yes                     |
+| Ollama         | current        | Local LLM inference                      | Yes                     |
+| Git + Git Bash | any            | start-stack.sh uses `bash`               | Yes                     |
+| Python         | 3.13           | CLI (3.14 is not supported yet)          | Yes                     |
+| GPU            | 8GB VRAM       | Ollama inference is far faster with CUDA | Recommended             |
+| Node.js        | 24+            | Prettier, ESLint and the console's tests | Only to change the code |
 
 **Windows note.** Run all commands from Git Bash or WSL. Native
 `cmd.exe` and PowerShell do not work with the start scripts.
@@ -63,9 +63,10 @@ printf '[Service]\nEnvironment="OLLAMA_HOST=0.0.0.0"\n' | sudo tee /etc/systemd/
 sudo systemctl daemon-reload && sudo systemctl restart ollama
 ```
 
-**GPU note.** You can run Poindexter on CPU, but content generation
-that takes 30 seconds on an RTX 4090 can take 10+ minutes on CPU.
-Not practical for daily use.
+**GPU note.** You can run Poindexter on the CPU, but slowly. Our test
+machine without a GPU needs over an hour for one post, and that is with a
+tiny stand-in model. With the default models it takes much longer, so
+this isn't practical for daily use.
 
 ## 2. Clone and setup
 
@@ -207,19 +208,27 @@ docker logs -f poindexter-prefect-worker
 poindexter tasks list --status awaiting_approval
 ```
 
-## 6. Frontend (optional for backend dev)
-
-If you're only iterating on the backend, skip the frontend — the
-worker's API and the Grafana dashboards are all you need. If you do
-want the Next.js public site running locally:
+Approve the draft, then publish it:
 
 ```bash
-cd web/public-site
-npm install
-npm run dev
+poindexter tasks approve <id>
+poindexter tasks publish <id>
 ```
 
-Open [http://localhost:3000](http://localhost:3000).
+If the task ends `rejected`, the draft scored under `min_curation_score`
+(75). [Troubleshooting](troubleshooting) shows how to read the scores
+and lower the bar.
+
+## 6. Read your post
+
+Open [http://localhost:8002/site/](http://localhost:8002/site/). A new
+install publishes to a local folder that the worker serves there, so you
+don't need a website or a storage account to start.
+
+To put posts on your own site, set up S3-compatible storage (see
+[local storage](../architecture/local-storage-provider)) and have your
+site read the files Poindexter writes there. This repository doesn't
+include a website.
 
 ## 7. Run the tests
 
@@ -235,9 +244,9 @@ poetry run pytest tests/unit/ -q
 >   that touch it `importorskip`. Add `poetry install --extras rerank` only if you
 >   want to exercise the reranker locally.
 
-Expected: the full unit suite passes (several thousand cases). Some tests
-that depend on the `brain` module or `sentry-sdk` are skipped when running
-inside Docker (these pass on the host where all modules are available).
+This needs [Poetry](https://python-poetry.org) 2. Expect about 28,000
+tests to pass, and a few dozen to be skipped because they need a database,
+ffmpeg or an optional package. Add `-n 4` to run them on four cores.
 
 ## 8. What to do when something breaks
 
@@ -245,24 +254,21 @@ See [troubleshooting.md](troubleshooting).
 
 ## Configuration
 
-All runtime configuration lives in the `app_settings` Postgres
-table, not env vars. After setup, change settings with:
+All runtime configuration lives in the `app_settings` Postgres table,
+not in env vars. Find a setting, read it, change it:
 
 ```bash
-# Mint a JWT (or use `poindexter settings get/set` directly — the CLI
-# handles auth for you). $JWT below is the value printed during setup
-# or by `poindexter auth mint-token --client-id ... --client-secret ...`.
-
-# View all settings
-curl http://localhost:8002/api/settings \
-  -H "Authorization: Bearer $JWT"
-
-# Change a setting
-curl -X PUT http://localhost:8002/api/settings/auto_publish_threshold \
-  -H "Authorization: Bearer $JWT" \
-  -H "Content-Type: application/json" \
-  -d '{"value": "80"}'
+poindexter settings list --search curation
+poindexter settings get min_curation_score
+poindexter settings set min_curation_score 60
 ```
+
+Most changes take effect within a minute, without a restart.
+
+The same settings are available over HTTP at
+`http://localhost:8002/api/settings`, with a token from
+`poindexter auth mint-token --client-id <id> --client-secret <secret>`.
+`setup` printed both values.
 
 See [environment-variables.md](environment-variables) for the
 bootstrap-layer reference (the few env vars Docker still needs), and

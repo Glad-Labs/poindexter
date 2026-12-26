@@ -1,275 +1,85 @@
-# Migration-drift genuine self-heal
+# Database migrations that didn't run
 
-**Issue:** [Glad-Labs/poindexter#228](https://github.com/Glad-Labs/poindexter/issues/228)
-**Probe:** `poindexter/brain/migration_drift_probe.py`
-**Status:** ships **dark** — `migration_drift_auto_sync_enabled` defaults to `false`.
-On in Matt's prod (`migration_drift_auto_recover_enabled` and
-`migration_drift_auto_sync_enabled` both `true`, path `/host-deploy`).
+The worker applies new database migrations when it starts. If new code arrives and the worker isn't restarted, the database is behind the code. Every 5 minutes the brain asks the worker whether that is so, and fixes it.
 
-## What this is
+## What it does
 
-The brain's migration-drift probe watches the worker's `/api/health`
-`components.migrations.pending` count. When the worker has shipped a migration
-file the runner hasn't applied, `pending > 0`.
+1. **Waits for running work.** A restart would throw away a post or a video in progress. It waits up to 30 minutes for a post and up to 90 for a video, then restarts anyway.
+2. **Refreshes the deploy copy**, if you turned that on. It sets `~/.poindexter/deploy/glad-labs-stack` to the exact contents of `origin/main`, so the restart can't run old or stray files.
+3. **Restarts the worker**, which applies the migrations.
+4. **Checks again.** If the database is up to date you hear nothing. Otherwise it tries again, waiting a little longer each time.
+5. **Pages you** after 3 failed tries, once. It starts over when the number of waiting migrations changes.
 
-The original recovery was "`docker restart poindexter-worker` and hope." That
-can't fix drift whose root cause is a **stale or polluted checkout** — a restart
-just re-runs the same wrong bytes. On 2026-06-07 a stray untracked migration
-scaffold in the live checkout made every restart no-op, and the probe paged
-~131 times in a day.
+You are paged at once if the restart itself fails, or if the worker doesn't come back healthy. A worker that started less than 2 minutes ago, or that is just being replaced, is left alone until the next check.
 
-The first "fix" suppressed the alert: a circuit breaker that stopped both
-restarting and paging once a restart no longer helped. That was rejected:
+## If you get paged
 
-> "I don't like suppressing alerts, that's not a proper fix. … the migration
-> drift probe should be able to sync main and restart, not just fire a restart
-> repeatedly. Suppression may be okay once we exhaust all other options and the
-> system genuinely can't resolve it." — Matt
-
-So the probe now **resolves the root cause** before it ever suppresses.
-
-## How the genuine self-heal works
-
-On each 5-minute brain cycle, when drift is detected **and**
-`migration_drift_auto_recover_enabled=true`:
-
-1. **New episode?** If the `pending` count changed (a new migration arrived),
-   reset the attempt counters so the episode gets its full retry budget.
-2. **Exhausted?** If attempts ≥ `migration_drift_recover_max_attempts`,
-   **page once** (critical) + audit `probe.migration_drift_recover_suppressed`,
-   then stay quiet until the count changes/clears. This is the **last resort**,
-   reached only after real resolution attempts failed.
-3. **Backoff gate.** After attempt _N_, wait `2^(N-1)` brain cycles before
-   attempt _N+1_ (attempt 1 runs immediately). Prevents a restart-loop.
-4. **Resolve + restart (one attempt):**
-   - If `migration_drift_auto_sync_enabled=true`, resync the **dedicated deploy
-     checkout** mounted at `migration_drift_deploy_checkout_path` (default
-     `/host-deploy`): `git reset --hard origin/main` + `git clean -fd`. This
-     wipes any stray untracked file and advances past a stale checkout, so the
-     restart applies **correct** migration files. git runs as the checkout's
-     owner (see
-     [Running git on a checkout another user owns](#running-git-on-a-checkout-another-user-owns)).
-     Audited as `probe.migration_drift_synced` (info) /
-     `…_sync_failed` (warning). A failure also logs at WARNING and raises a
-     `migration_drift_resync_failed` finding (Discord, at most one a day per
-     `findings.migration_drift_resync_failed.*`). The restart still runs.
-   - `docker restart poindexter-worker` (the runner applies migrations on boot),
-     through the brain's shared `docker_utils.restart_container`: it inspects
-     first and waits `brain_docker_restart_timeout_seconds` (default 90), which
-     must outlast the worker's 75 s stop grace. The probe used to wait a
-     hardcoded 30 s and could page a restart dockerd went on to finish. It also
-     refuses a worker that started less than
-     `brain_docker_restart_min_uptime_seconds` (default 120) ago; see below.
-5. **Re-check.** Worker healthy + `pending == 0` → audit
-   `probe.migration_drift_recovered`, reset counters, done. Drift persists →
-   audit `probe.migration_drift_recover_attempt_failed` and let the next cycle's
-   backoff/exhaustion logic decide. **No page on a single failed attempt.**
-
-Restart-process failures and a worker that never comes back healthy still page
-**immediately** — those are genuine infra faults, not "retry might help."
-
-A worker **missing mid-recreate** is neither. `docker compose up
---force-recreate` leaves the container name unbound for a second or two, so the
-inspect finds nothing and nothing is restarted. The replacement applies pending
-migrations at boot, just as a restart would, so the probe does not page. It
-skips the health wait, audits `probe.migration_drift_recover_skipped`, and lets
-the next cycle re-read drift. The attempt still counts, so a worker that keeps
-going missing ends at the exhaustion page like any other attempt that did not
-clear drift. Before the shared restart helper, `docker restart` hit the missing
-name, failed with "No such container", and paged critical.
-
-A worker that **started moments ago** is not a failed restart either. Something else
-restarted it (deploy-sync when the deploy clone advances, another brain path's
-heal, compose), and it takes 40-90 s to come back, so a second restart now would
-kill it mid-boot, and applying migrations is what that boot does. The helper
-reads docker's own start time in the same inspect and declines, so the probe does
-not page and skips the health wait. It audits `probe.migration_drift_recover_skipped`
-with `restart_status` and `uptime_seconds`, returns status
-`recover_worker_recently_started`, and lets the next cycle re-read drift. The
-attempt counts here too, so the guard can hold a restart off but cannot postpone
-the exhaustion page for a worker that keeps being restarted under the probe.
-
-### Why a _dedicated_ deploy checkout
-
-The recovery is a hard `git reset`. Running that on the checkout where a human
-or a scheduled agent might have uncommitted work would clobber it, and gating on
-"is work active?" is a race. A checkout that **nothing else ever touches**
-collapses the race: `reset --hard` there is always safe. The network `fetch`
-runs on the host (where git creds live); the in-container probe only resets to
-the already-fetched `origin/main` — local, auth-free, network-free.
-
-### Running git on a checkout another user owns
-
-The brain container runs as root (`user: "0:0"`, for the docker socket), and
-`/host-deploy` is a bind mount of `~/.poindexter/deploy/glad-labs-stack`, which
-the host user owns (uid 1000 on the Pop!_OS box). git refuses a repository
-owned by another user unless it is listed in `safe.directory`:
-
-```
-fatal: detected dubious ownership in repository at '/host-deploy'
-```
-
-The resync worked 35 times from 2026-06-08 to 2026-07-12. On the Windows host,
-Docker Desktop presented the bind mount as root-owned, so root git saw its own
-repository. After the move to Linux the ownership was real, and every attempt
-failed: 12 from 2026-08-15 to 2026-09-28, according to the audit log. The failure
-went to an INFO log line and an info-severity `probe.migration_drift_sync_failed`
-row, so nobody saw it. Each time the probe restarted the worker anyway, and the
-drift cleared only because the host deploy-sync had already moved the clone.
-
-`_run_git` now does two things:
-
-- **`git -c safe.directory=<path>`**, with the configured path resolved first.
-  This trusts exactly that checkout, and it follows
-  `migration_drift_deploy_checkout_path` if the setting changes. A
-  `safe.directory=*` in the image would trust every repository. The path is
-  resolved because older git compares the setting to the resolved working-tree
-  path as written. On the host's git 2.43 a trailing slash or a symlink in the
-  setting does not match. The brain image's git 2.47 normalizes both sides.
-- **Run git as the checkout's owner** when the brain is root and the checkout
-  is not root-owned. It uses the owner's uid and gid, no supplementary groups,
-  and no `HOME` (the owner cannot read root's). `safe.directory` alone would let
-  root git in, and root git leaves root-owned files behind. Reproduced
-  2026-09-28 in a scratch clone: a root `reset --hard` that creates a directory
-  leaves it `root:root 755`. The next host deploy-sync reset that writes into
-  it, which runs as the owner, fails with
-  `fatal: Could not reset index file to revision 'origin/main'`. That would
-  wedge the deploy path.
-
-With both in place, prod git runs as the owner and never consults
-`safe.directory`. That part covers a brain that cannot switch users (not root)
-or a run on the host. `branch_drift_probe` reads `/host-git` with an explicit
-`--git-dir`, and git skips the ownership check for an explicit git dir, so it
-was never affected. Keep it that way. A regression test fails if that read
-switches to `-C`.
-
-## Settings (seeded dark)
-
-Seeded by migration `20260608_020831_seed_migration_drift_auto_sync_settings.py`
-(`INSERT … ON CONFLICT DO NOTHING`, never clobbers an operator value):
-
-| Key                                    | Default        | Meaning                                           |
-| -------------------------------------- | -------------- | ------------------------------------------------- |
-| `migration_drift_auto_sync_enabled`    | `false`        | Resync the deploy checkout before restarting.     |
-| `migration_drift_deploy_checkout_path` | `/host-deploy` | In-container path of the deploy checkout.         |
-| `migration_drift_recover_max_attempts` | `3`            | Attempts per episode before page-once + suppress. |
-
-Pre-existing companion knob: `migration_drift_auto_recover_enabled` (the master
-switch for restart-based recovery; also defaults `false`).
-
-## Cutover (operator steps)
-
-These are the original Windows cutover steps (June 2026). On the Linux host
-the 10-minute sync is the `poindexter-deploy-sync` systemd timer, installed by
-`bash scripts/linux/install-deploy-sync.sh`; see
-[`ci-deploy-chain.md`](ci-deploy-chain.md).
-
-Until these are done, the system is a behavior no-op: an empty `/host-deploy`
-makes the sync step a graceful no-op that falls back to a plain restart, and the
-worker still runs the dev checkout (so a clone reset wouldn't change its code).
-
-**Why the worker repoint matters.** The migration-drift probe resets the deploy
-_clone_ and restarts the _worker_. That only resolves drift if the worker
-actually runs from the clone. By default the worker (and the other 4
-src-mounting services) bind-mount the live dev checkout, so the relocation is
-the step that closes the loop. It's controlled by one env var,
-`POINDEXTER_DEPLOY_ROOT` (see the comment at the worker's `:/app` mount in
-`docker-compose.local.yml`): unset → dev checkout (default, what fresh operators
-get); set → the deploy clone.
+The worker's log says which migration failed and why:
 
 ```bash
-# 1. Create the dedicated deploy clone at ~/.poindexter/deploy/glad-labs-stack
-bash scripts/setup-deploy-checkout.sh
-
-# 2. Recreate the brain so the /host-deploy RW mount attaches
-docker compose -f docker-compose.local.yml up -d --force-recreate brain-daemon
-
-# 3. Keep the clone advancing to origin/main as merges land (fetch + reset).
-#    Registers a Windows Scheduled Task that runs every 10 min and syncs now:
-pwsh scripts/deploy-checkout-sync.ps1 -Install
-
-# 4. Repoint the stack's runtime code mounts at the clone, then recreate the
-#    src-mounting services so they pick up the new mount. Set the var in .env
-#    so it persists across `docker compose up` / reboots:
-echo 'POINDEXTER_DEPLOY_ROOT=C:/Users/<you>/.poindexter/deploy/glad-labs-stack' >> .env
-# Recreate every service whose mount references POINDEXTER_DEPLOY_ROOT. These are
-# compose SERVICE names (not container names): worker, pipeline-bot,
-# prefect-worker, the two voice agents (src/cofounder_agent mounts) + gpu-exporter
-# (brain mount). --no-deps so dependencies aren't bounced.
-docker compose -f docker-compose.local.yml up -d --force-recreate --no-deps \
-  worker pipeline-bot prefect-worker \
-  voice-agent-livekit voice-agent-claude-code gpu-exporter
-
-# 5. Enable genuine self-heal
-poindexter settings set migration_drift_auto_recover_enabled true   # if not already
-poindexter settings set migration_drift_auto_sync_enabled true
+docker logs poindexter-worker --since 30m 2>&1 | grep -iE "migration" | tail -20
 ```
 
-**Rollback of the repoint:** remove the `POINDEXTER_DEPLOY_ROOT` line from `.env`
-and re-run the step-4 `up --force-recreate` — the mounts fall back to the dev
-checkout. `docker restart` keeps a container's existing mount, so the probe's
-restart is unaffected either way.
-
-**Note — normal (non-migration) deploys after the repoint:** the 10-min sync
-keeps the clone's _code_ at origin/main **and now bounces the bind-mount app
-containers** (`poindexter-worker` + `poindexter-pipeline-bot`) whenever the
-synced HEAD advances, so a merged Python change auto-deploys within ~10 min with
-no manual restart. `poindexter-prefect-worker` is deliberately left running —
-each flow runs in a fresh subprocess that re-imports `/app` per run, so new
-pipeline code lands on the next run without a bounce that would interrupt an
-in-flight post — and `poindexter-brain-daemon` is image-baked, so its code
-changes still need `docker compose build`. The migration-drift probe still owns
-the restart that APPLIES pending migrations. Run the sync with `-NoRestart` to
-restore the old sync-only behavior. Source of truth:
-`scripts/deploy-checkout-sync.ps1`.
-
-## Verify
+See what is applied and what is waiting:
 
 ```bash
-# The deploy checkout is a real work tree at origin/main:
-git -C ~/.poindexter/deploy/glad-labs-stack rev-parse --short HEAD
-
-# Brain can run git on the mount, through the probe's own helper, with the
-# identity and trust the resync uses. Read-only. Expect "0 <sha>" and no
-# stderr; "128 … dubious ownership" is the pre-fix failure:
-docker exec poindexter-brain-daemon python -c "from poindexter.brain.migration_drift_probe import _run_git; p = _run_git('/host-deploy', 'rev-parse', '--short', 'HEAD'); print(p.returncode, p.stdout.strip(), p.stderr.strip())"
-
-# Plain `docker exec poindexter-brain-daemon git -C /host-deploy …` still
-# refuses the repo on Linux (root vs the host user). That is expected: only
-# the probe's helper carries the owner identity and the scoped safe.directory.
-
-# Nothing git wrote is root-owned (the brain runs git as the clone's owner):
-find ~/.poindexter/deploy/glad-labs-stack/.git -user root
-
-# Watch the audit trail during/after an episode:
-#   probe.migration_drift_detected → _synced → _recovered   (happy path)
-#   … → _recover_attempt_failed (x N) → _recover_suppressed  (exhausted)
-#   … → _sync_failed + a migration_drift_resync_failed finding (resync broken)
-# The brain log line is "[MIGRATION_DRIFT] deploy resync ok=True|False (…)";
-# ok=False logs at WARNING.
+poindexter migrate status
 ```
 
-Query recent probe audits:
+Usually the migration has a mistake, and restarting again won't help. Fix it in a new pull request. To see what the brain tried:
 
 ```sql
 SELECT timestamp, event_type, details->>'detail'
   FROM audit_log
  WHERE source = 'brain.migration_drift_probe'
+   AND event_type NOT LIKE '%\_ok'
  ORDER BY timestamp DESC
  LIMIT 20;
 ```
 
-## Roll back
+A `migration_drift_resync_failed` notice means step 2 failed. The restart still happens, but it may run old code. Check that the deploy copy is on the latest commit:
 
-`poindexter settings set migration_drift_auto_sync_enabled false` disables the sync step
-(restart-only recovery remains). `poindexter settings set
-migration_drift_auto_recover_enabled false` disables recovery entirely (probe
-falls back to detect + single notify per drift-count change). The `/host-deploy`
-mount is inert when sync is off and can stay mounted.
+```bash
+git -C ~/.poindexter/deploy/glad-labs-stack status -sb
+```
 
-## See also
+## Settings
 
-- `feedback_self_heal_not_suppress` (operator design note)
-  — the principle this implements.
-- [`docs/operations/migrations.md`](migrations.md) — migration conventions.
-- `poindexter/brain/migration_drift_probe.py` — the implementation + its docstring.
+| Setting                                | Default        | Meaning                                              |
+| -------------------------------------- | -------------- | ---------------------------------------------------- |
+| `migration_drift_auto_recover_enabled` | `true`         | Restart the worker. When off, you are only told      |
+| `migration_drift_auto_sync_enabled`    | `false`        | Refresh the deploy copy first                        |
+| `migration_drift_deploy_checkout_path` | `/host-deploy` | Where the brain's container sees the deploy copy     |
+| `migration_drift_recover_max_attempts` | `3`            | Tries before it pages                                |
+| `migration_drift_defer_while_inflight` | `true`         | Wait for running work                                |
+| `migration_drift_max_inflight_defers`  | `6`            | How many checks to wait for a post (6 × 5 minutes)   |
+| `migration_drift_max_render_defers`    | `18`           | How many checks to wait for a video (18 × 5 minutes) |
+
+## Turning on the refresh
+
+Only turn it on if your stack runs from a separate deploy copy. The refresh **deletes every uncommitted change** in that copy, so it must be a folder nobody works in. On Linux:
+
+1. Create the copy, and the timer that updates it every 10 minutes:
+
+   ```bash
+   bash scripts/setup-deploy-checkout.sh
+   bash scripts/linux/install-deploy-sync.sh
+   ```
+
+2. Start the stack from it:
+
+   ```bash
+   bash ~/.poindexter/deploy/glad-labs-stack/scripts/start-stack.sh up -d
+   ```
+
+3. Turn it on:
+
+   ```bash
+   poindexter settings set migration_drift_auto_sync_enabled true
+   ```
+
+Normal deploys are described in [CI and deploy](ci-deploy-chain.md). This check is only the safety net for when a deploy didn't restart the worker.
+
+## For developers
+
+The brain's container runs as root, but the deploy copy belongs to you. Git refuses to work in someone else's folder, and if it is forced to, it leaves files behind that you can't change. So `_run_git` in `brain/migration_drift_probe.py` runs git as the owner of the folder. Use it for any new git command there.
