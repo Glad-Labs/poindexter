@@ -242,8 +242,9 @@ Twelve surfaces. Ranked by leverage (how much new-integration friction disappear
 #### 6. Object stores
 
 > **Not adopted.** The table was created, but uploads never moved off the
-> `storage_*` settings, so nothing reads it. `poindexter stores`, which edited
-> it, was removed 2026-12-24. Configure storage with `storage_*`
+> `storage_*` settings, so nothing read it. `poindexter stores`, which edited
+> it, was removed 2026-12-24 and the table was dropped 2026-12-26. Configure
+> storage with `storage_*`
 > ([local-storage-provider.md](local-storage-provider.md)).
 
 - **Table:** `object_stores`
