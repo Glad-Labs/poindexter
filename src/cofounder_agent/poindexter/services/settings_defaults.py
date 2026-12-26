@@ -2057,11 +2057,15 @@ DEFAULTS: dict[str, str] = {
     # num_ctx so the projected footprint stays within (total - desktop_reserve),
     # keeping the NVIDIA driver from spilling VRAM into system RAM (a WDDM
     # sysmem-fallback that freezes the desktop). total/reserve are GB; the KV
-    # dtype sets bytes/element for the cache math (mirror OLLAMA_KV_CACHE_TYPE
-    # on the host — see docs/operations/single-gpu-vram-tuning.md). Default ON.
-    # "auto" (default) → the dispatcher detects the total VRAM pool by summing
-    # every GPU's memory.total via Prometheus (GPURegistry). An explicit number
-    # overrides (e.g. a multi-tenant cap below physical VRAM). 2026-06-28.
+    # dtype sets bytes/element for the cache math and must match the
+    # OLLAMA_KV_CACHE_TYPE the Ollama server was STARTED with (see
+    # docs/operations/single-gpu-vram-tuning.md). Ollama's own default is f16,
+    # so that is ours; q8_0 here under-counted the cache by half on every
+    # server nobody had configured. Default ON.
+    # "auto" (default) → the VRAM of the card(s) serving the model, read from
+    # Prometheus (GPURegistry): the cards gpu_lock_scopes names when device
+    # scoping is on, else every card. An explicit number overrides (e.g. a
+    # multi-tenant cap below physical VRAM).
     'gpu_vram_total_gb': 'auto',
     'gpu_desktop_reserve_gb': '3',
     # Conservative VRAM budget (GB) used ONLY when gpu_vram_total_gb="auto" but
@@ -2074,7 +2078,11 @@ DEFAULTS: dict[str, str] = {
     # nondeterministic series. Default 0 (the 5090). Re-point only if the
     # pipeline's primary inference GPU changes.
     'pipeline_gpu_index': '0',
-    'ollama_kv_cache_type': 'q8_0',
+    'ollama_kv_cache_type': 'f16',
+    # The clamp never shrinks a context below this. A model that does not fit
+    # even here keeps its requested context, runs partly on the CPU, and
+    # raises model_exceeds_vram.
+    'vram_budget_min_num_ctx': '2048',
     'vram_budget_guard_enabled': 'true',
     # why: when true, after issuing keep_alive=0 the unload helper re-polls
     # Ollama /api/ps until the model is actually gone BEFORE the next
@@ -5273,6 +5281,13 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     'findings.migration_drift_resync_failed.fallback': 'discord',
     'findings.migration_drift_resync_failed.cooldown_minutes': '1440',
     'findings.migration_drift_resync_failed.min_severity': 'warning',
+    # model_exceeds_vram: a model is too big for the card serving it, so
+    # Ollama runs part of it on the CPU. Work still completes, slowly, and it
+    # stays true until someone picks a smaller model: once a day is enough.
+    'findings.model_exceeds_vram.delivery': 'discord',
+    'findings.model_exceeds_vram.fallback': 'discord',
+    'findings.model_exceeds_vram.cooldown_minutes': '1440',
+    'findings.model_exceeds_vram.min_severity': 'warning',
     # resend_delivery_poll_failed: the newsletter still SENDS when this
     # fires — only the receipt feed is down, so it informs rather than
     # pages. Its predecessor (the unreachable webhook) failed silently for
@@ -7777,6 +7792,7 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'pipeline_gpu_index': {'owner': 'gpu_scheduler', 'value_type': 'integer'},
     'ollama_kv_cache_type': {'owner': 'vram_budget', 'value_type': 'string'},
     'vram_budget_guard_enabled': {'owner': 'vram_budget', 'value_type': 'boolean'},
+    'vram_budget_min_num_ctx': {'owner': 'vram_budget', 'value_type': 'integer'},
 
     # ----- LLM provider gates (security — paid-API lock) -----
     'plugin.llm_provider.litellm.allow_paid_base_url': {

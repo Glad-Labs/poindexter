@@ -315,7 +315,7 @@ A catalog of every service, atom, and stage in `src/cofounder_agent/poindexter/s
 | `voice_agent_livekit.py` | voice_agent_livekit.py — LiveKit-backed voice agent for Poindexter. |
 | `voice_pipecat.py` | voice_pipecat.py — Shared Pipecat voice plumbing for every LiveKit surface. |
 | `voice_prompts.py` | Shared voice-agent system prompts (Emma persona + Claude-bridge TTS). |
-| `vram_budget.py` | Deterministic single-GPU VRAM footprint math (no I/O except read_model_arch). |
+| `vram_budget.py` | Deterministic VRAM footprint math (no I/O except read_model_arch). |
 | `watermark_cursor.py` | The high-water-mark rule for pulling from an eventually-visible source. |
 | `web_research.py` | Web Research — free local web search + content extraction. |
 | `webhook_delivery_service.py` | Webhook Delivery Service - delivers pipeline events to OpenClaw. |

@@ -216,38 +216,64 @@ def _gpu_serialize_local_dispatch(
 # math lives in services/vram_budget.py; here is the wiring + config read.
 
 
-async def _budget_inputs(provider_config: dict[str, Any]) -> tuple[float, float, float]:
+async def _budget_inputs(
+    provider_config: dict[str, Any], model: str = "",
+) -> tuple[float, float, float]:
     """``(total_gb, desktop_reserve_gb, kv_bytes_per_elem)`` from app_settings.
 
-    ``gpu_vram_total_gb`` defaults to ``"auto"`` — the total VRAM pool detected
-    across all GPUs via :class:`GPURegistry`. An explicit number overrides.
-    Falls back to the seeded defaults when no container is bootstrapped
-    (CLI, tests).
+    ``gpu_vram_total_gb`` defaults to ``"auto"``: the detected VRAM of the
+    cards that serve ``model`` (see :func:`_serving_devices`), or of every
+    card when that is unknown. An explicit number overrides. Falls back to
+    the seeded defaults when no container is bootstrapped (CLI, tests).
     """
     from poindexter.services.container_registry import get_container
     from poindexter.services.vram_budget import kv_bytes_per_elem
 
     container = get_container()
     if container is None:
-        return 32.0, 3.0, kv_bytes_per_elem("q8_0")
+        return 32.0, 3.0, kv_bytes_per_elem("f16")
     sc = container.site_config
     raw = (sc.get("gpu_vram_total_gb", "auto") or "auto").strip().lower()
-    if raw in ("", "auto"):
-        total = await _resolve_auto_total(container)
-    else:
+    if raw not in ("", "auto"):
         try:
             total = float(raw)
         except ValueError:
-            total = await _resolve_auto_total(container)
+            raw = "auto"
+    if raw in ("", "auto"):
+        total = await _resolve_auto_total(
+            container, _serving_devices(model, provider_config),
+        )
     reserve = sc.get_float("gpu_desktop_reserve_gb", 3.0)
-    kv = kv_bytes_per_elem(sc.get("ollama_kv_cache_type", "q8_0") or "q8_0")
+    kv = kv_bytes_per_elem(sc.get("ollama_kv_cache_type", "f16") or "f16")
     return total, reserve, kv
 
 
-async def _resolve_auto_total(container: Any) -> float:
-    """Detected VRAM pool (GB), or the configurable fallback + a fail-loud
-    finding when detection has never succeeded."""
-    detected = await container.gpu_registry.total_vram_gb()
+def _serving_devices(
+    model: str, provider_config: dict[str, Any] | None,
+) -> frozenset[int] | None:
+    """Cards the Ollama instance serving ``model`` loads onto; ``None`` = unknown.
+
+    An instance pinned to one card cannot use the others. Budgeting it against
+    the whole box (53 GB on a 32 + 24 GB pair) meant the clamp could never act.
+    Unknown (device scoping off, or a role missing from the map) keeps the
+    whole-box total, which is right for an unpinned Ollama that shards a large
+    model across cards.
+    """
+    from poindexter.services.gpu_scheduler import ollama_host_devices
+    from poindexter.services.llm_providers.litellm_provider import pinned_api_base_for
+
+    cfg = provider_config or {}
+    base = pinned_api_base_for(model, cfg) or str(cfg.get("api_base") or "").strip()
+    return ollama_host_devices(base) or None
+
+
+async def _resolve_auto_total(
+    container: Any, devices: frozenset[int] | None = None,
+) -> float:
+    """Detected VRAM (GB) of ``devices`` (every card when ``None``), or the
+    configurable fallback + a fail-loud finding when detection has never
+    succeeded."""
+    detected = await container.gpu_registry.total_vram_gb(devices)
     if detected is not None:
         return detected
     fallback = container.site_config.get_float("gpu_vram_autodetect_fallback_gb", 32.0)
@@ -284,6 +310,23 @@ async def _read_arch_for_budget(model: str) -> ModelArch | None:
         return await read_model_arch(model, base, client)
 
 
+# Models already reported as too big for their card in this process, so a small
+# card says so once rather than on every call.
+_oversized_models_reported: set[str] = set()
+
+
+def _min_useful_num_ctx() -> int:
+    """``vram_budget_min_num_ctx``: the clamp never goes below this."""
+    from poindexter.services.container_registry import get_container
+    from poindexter.services.settings_defaults import default_int
+
+    container = get_container()
+    declared = default_int("vram_budget_min_num_ctx")
+    if container is None:
+        return declared
+    return container.site_config.get_int("vram_budget_min_num_ctx", declared)
+
+
 async def _clamp_num_ctx_to_budget(
     pool: Any, model: str, num_ctx: int, provider_config: dict[str, Any],
 ) -> int:
@@ -292,6 +335,12 @@ async def _clamp_num_ctx_to_budget(
     Fails OPEN — returns num_ctx unchanged when the model arch can't be read
     (the no-sysmem-fallback driver setting is the backstop). Emits a ``warn``
     finding when it actually clamps so the operator sees the budget pressure.
+
+    A model that does not fit even at ``vram_budget_min_num_ctx`` keeps the
+    requested context and raises ``model_exceeds_vram`` instead. Shrinking the
+    context cannot make it fit, and the arithmetic answer is 0, which Ollama
+    loads as a FOUR-token context: every call would return noise. Ollama runs
+    the part that does not fit on the CPU, which is slow but correct.
     """
     from poindexter.services.vram_budget import (
         estimate_kv_cache_gb,
@@ -303,13 +352,32 @@ async def _clamp_num_ctx_to_budget(
     arch = await _read_arch_for_budget(model)
     if arch is None:
         return num_ctx
-    total, reserve, kv = await _budget_inputs(provider_config)
+    total, reserve, kv = await _budget_inputs(provider_config, model)
     footprint = estimate_model_vram_gb(arch, estimate_kv_cache_gb(arch, num_ctx, kv))
     ok, _headroom = fits(footprint, total, reserve)
     if ok:
         return num_ctx
     safe = max_safe_num_ctx(arch, total, reserve, kv)
     from poindexter.utils.findings import emit_finding
+
+    if safe < min(num_ctx, _min_useful_num_ctx()):
+        if model not in _oversized_models_reported:
+            _oversized_models_reported.add(model)
+            emit_finding(
+                source="vram_budget",
+                kind="model_exceeds_vram",
+                severity="warn",
+                title=f"{model} is too big for its GPU",
+                body=(
+                    f"{model} needs about {footprint:.1f}GB at a context of "
+                    f"{num_ctx}, and {total - reserve:.1f}GB is available "
+                    f"(total {total:.1f}GB - reserve {reserve:.1f}GB). Ollama will "
+                    f"run part of it on the CPU, which is slow. Choose a smaller "
+                    f"model for the settings that name it."
+                ),
+                dedup_key=f"model_exceeds_vram_{model}",
+            )
+        return num_ctx
 
     emit_finding(
         source="vram_budget",
@@ -861,8 +929,7 @@ async def dispatch_complete(
             # context (see pinned_endpoint_num_ctx), overriding the caller's
             # num_ctx and the per-phase backfill below: any second size is a
             # full reload of the pinned model. It also skips the VRAM clamp,
-            # whose budget is the whole GPU pool rather than the pinned card,
-            # and which could hand the pinned model a second size of its own.
+            # which could hand the pinned model a second size of its own.
             pinned_ctx: int | None = None
             if not _is_paid_llm_call(model, provider_config) and _routes_to_pinned_endpoint(
                 model, provider_config,

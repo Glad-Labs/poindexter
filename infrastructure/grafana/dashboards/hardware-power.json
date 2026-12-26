@@ -175,7 +175,7 @@
       "id": 57,
       "type": "stat",
       "title": "Detected VRAM pool",
-      "description": "Total GPU VRAM across all cards (sum of nvidia_gpu_memory_total_mib). This is the number the dispatcher's gpu_vram_total_gb=\"auto\" budget guard derives.",
+      "description": "Total GPU VRAM across all cards (sum of nvidia_gpu_memory_total_mib). With gpu_vram_total_gb=\"auto\", a model is budgeted against the cards its own Ollama server can use, which can be fewer than these.",
       "datasource": {
         "type": "prometheus",
         "uid": "local-prometheus"
@@ -486,7 +486,7 @@
       "id": 56,
       "type": "timeseries",
       "title": "VRAM headroom (dedicated)",
-      "description": "Per-GPU dedicated-VRAM headroom = (card total - 3 GB desktop reserve) - VRAM used, one series per GPU. Uses each card's real nvidia_gpu_memory_total_mib so it stays correct across a mixed-size multi-GPU rig (e.g. 32 GB 5090 + 24 GB 3090) instead of hardcoding the primary card's size. When a series trends toward the 0 line the NVIDIA driver is about to spill that card's VRAM into system RAM (the WDDM desktop freeze). The Windows shared-memory spill counter itself isn't in Prometheus yet (no host GPU-spill collector on Linux either) — a future exporter task.",
+      "description": "Per-GPU dedicated-VRAM headroom = (card total - 3 GB desktop reserve) - VRAM used, one series per GPU. Uses each card's real nvidia_gpu_memory_total_mib so it stays correct across a mixed-size multi-GPU rig (e.g. 32 GB 5090 + 24 GB 3090) instead of hardcoding the primary card's size. Near 0 the card is full: the next load fails, or Ollama runs part of the model on the CPU. On Windows the driver spills into system RAM instead and the desktop stutters. See docs/operations/single-gpu-vram-tuning.md.",
       "datasource": {
         "type": "prometheus",
         "uid": "local-prometheus"

@@ -1,4 +1,4 @@
-"""Deterministic single-GPU VRAM footprint math (no I/O except read_model_arch).
+"""Deterministic VRAM footprint math (no I/O except read_model_arch).
 
 Estimates a model's VRAM footprint = weights + KV cache + fixed overhead, and
 answers "does it fit within (total - desktop_reserve)?" so the dispatch path can

@@ -1,167 +1,112 @@
-# Single-GPU VRAM tuning (desktop-stability runbook)
+# Fitting local models in GPU memory
 
-When the worker shares **one** GPU with the Windows desktop (the reference box
-is an RTX 5090, 32GB), VRAM pressure can freeze the whole desktop — keyboard and
-mouse included. This runbook removes that failure mode and frees headroom for
-longer context. It is the host-side half of the
-single-GPU VRAM budget design (`docs/superpowers/specs/2026-06-22-single-gpu-vram-budget-stability-design.md`);
-the in-app changes (reranker→CPU, the budget calculator, per-phase context) ship
-separately.
+How Poindexter decides whether a local model fits on your graphics card, what it does when it doesn't, and which settings change the answer. The last section is for Windows, where running out of video memory can freeze the desktop.
 
-These are **host** actions. Ollama runs on the host
-(`OLLAMA_BASE_URL=http://host.docker.internal:11434`), not inside WSL2/Docker, so
-the NVIDIA driver setting and the Ollama environment variables below are set on
-Windows, not in `docker-compose`.
+## What uses the memory
 
-## Why the desktop freezes (mechanism)
+A loaded model needs three things on the card:
 
-On Windows, when a CUDA allocation would exceed dedicated VRAM, the NVIDIA driver
-does **not** hard-fail. Its _System Memory Fallback_ policy silently pages VRAM
-into system RAM over PCIe ("Shared GPU Memory"). During that spill the GPU
-saturates the bus moving memory, and the WDDM desktop compositor — which shares
-the same GPU — starves. The result is the "memory pegging freezes my input"
-symptom. The fix is to forbid the silent spill and size workloads to fit.
+| Part              | How big                                                                                                  |
+| ----------------- | -------------------------------------------------------------------------------------------------------- |
+| The weights       | About the size `ollama list` shows. Fixed.                                                               |
+| The context cache | Grows with the context size (`num_ctx`) on most models. Models with a sliding window stop growing early. |
+| Working space     | Poindexter allows 1.5 GB.                                                                                |
 
-### Confirming it on your box
+`ollama ps` shows what is loaded now. `100% GPU` in the PROCESSOR column means it fits. A split such as `48%/52% CPU/GPU` means it doesn't: Ollama runs the rest on the CPU, which works but is many times slower.
 
-`nvidia-smi` shows dedicated VRAM but **not** the shared (spill) pool. Use the
-Windows perf counter instead:
+## What Poindexter does before each call
 
-```powershell
-# stream the spill pool; watch it under load
-Get-Counter '\GPU Adapter Memory(*)\Shared Usage' -Continuous -SampleInterval 2
+Before a call to a local model, the dispatcher estimates its size at the requested context and compares it with what the card can give:
 
-# one-shot snapshot of both pools (GB, nonzero only)
-Get-Counter '\GPU Adapter Memory(*)\Dedicated Usage','\GPU Adapter Memory(*)\Shared Usage' |
-  Select-Object -ExpandProperty CounterSamples |
-  Where-Object { $_.CookedValue -gt 0 } |
-  Sort-Object CookedValue -Descending |
-  Select-Object @{n='Counter';e={($_.Path -split '\\')[-2..-1] -join '\'}},
-                @{n='GB';e={[math]::Round($_.CookedValue/1GB,2)}}
+```
+available = card total - gpu_desktop_reserve_gb
 ```
 
-A small nonzero `Shared Usage` (well under 1GB) at idle is normal WDDM baseline.
-The spill signature is `Shared Usage` climbing **multiple GB** as `Dedicated
-Usage` approaches the card's limit — that is the moment the desktop stutters.
+- **It fits:** the call goes ahead unchanged.
+- **It would fit with a smaller context:** the context is reduced to the largest that fits, and a `num_ctx_clamped` finding says so.
+- **It doesn't fit even at `vram_budget_min_num_ctx`:** the call goes ahead with the context it asked for, partly on the CPU, and a `model_exceeds_vram` finding names the model. Choose a smaller model for the settings that name it: `poindexter settings list --search _model`.
 
-## 1. Disable NVIDIA System Memory Fallback
+Both findings are on the Findings dashboard (`/d/findings`).
 
-Make over-allocation return a clean CUDA OOM instead of freezing the compositor.
+The context itself comes from `<phase>_num_ctx`, then `ollama_num_ctx`, then 8192. So a step that needs a long context can have one without raising it everywhere. Models pinned to a second Ollama server skip this check and always run at `pinned_llm_endpoint_num_ctx`, because a second size would reload the model ([model-endpoint-routing.md](model-endpoint-routing.md)). Calls to cloud models are not affected.
 
-1. Open **NVIDIA Control Panel** -> **Manage 3D Settings**.
-2. Find **CUDA - Sysmem Fallback Policy** (added in driver branch R535; if the
-   label differs on your driver, look for "Sysmem Fallback" / "System Memory
-   Fallback").
-3. Set it to **Prefer No Sysmem Fallback** — globally, or per-program for the
-   Ollama server / the `python.exe` that runs the worker if you want the policy
-   scoped.
-4. Apply.
+## Settings
 
-This is a GUI/driver setting; it is intentionally **not** scripted here (poking
-the driver's profile registry blind is fragile). It cooperates with the in-app
-pre-load VRAM guard: the guard keeps the pipeline under budget, and this setting
-is the hard backstop if anything slips through.
+| Setting                           | Default | What it does                                                                                  |
+| --------------------------------- | ------- | --------------------------------------------------------------------------------------------- |
+| `vram_budget_guard_enabled`       | `true`  | Turns the check on or off                                                                     |
+| `gpu_vram_total_gb`               | `auto`  | The card's memory in GB. `auto` reads it from Prometheus; a number overrides that             |
+| `gpu_vram_autodetect_fallback_gb` | `32`    | Used when `auto` can't read it. A `vram_autodetect_failed` finding says when that happens     |
+| `gpu_desktop_reserve_gb`          | `3`     | Kept free for the desktop and other programs                                                  |
+| `ollama_kv_cache_type`            | `f16`   | The cache type your Ollama server was started with. This only informs the estimate; see below |
+| `vram_budget_min_num_ctx`         | `2048`  | The check never reduces a context below this                                                  |
 
-## 2. Enable Ollama flash-attention + q8_0 KV cache
+**On the consumer stack, set `gpu_vram_total_gb` yourself.** That stack has no GPU exporter, so `auto` can't read your card and assumes 32 GB:
 
-Flash-attention plus an 8-bit KV cache roughly halves KV-cache VRAM (near
-lossless), which is what lets context grow without tipping into spill. Both are
-**global** Ollama server settings — there is no per-model override.
+```bash
+poindexter settings set gpu_vram_total_gb 16
+```
+
+## Halve the context cache
+
+Ollama can store the cache in 8 bits instead of 16, which halves it with very little loss. It is a setting of the Ollama server, for all its models at once, and it needs flash attention. If Ollama runs as a systemd service:
+
+```bash
+sudo systemctl edit ollama
+```
+
+Use your unit's name; on the operator stack the two are `ollama-primary` and `ollama-vision`. Add:
+
+```ini
+[Service]
+Environment=OLLAMA_FLASH_ATTENTION=1
+Environment=OLLAMA_KV_CACHE_TYPE=q8_0
+```
+
+Then restart that service while no task is running, and tell Poindexter, so its estimate matches:
+
+```bash
+poindexter settings set ollama_kv_cache_type q8_0
+```
+
+The two must agree. If the setting says `q8_0` and the server runs `f16`, the estimate counts half the cache and lets through models that don't fit. Changing the setting alone does nothing to Ollama.
+
+If a model gets worse with it, remove the two lines, restart, and set `ollama_kv_cache_type` back to `f16`.
+
+## Two or more cards
+
+With `auto`, the check uses the memory of the cards that serve the model:
+
+- **Each Ollama server pinned to its own card** (`gpu_lock_per_device_enabled=true`, with `gpu_lock_scopes` saying which): the memory of that card. A 32 GB card next to a 24 GB one is budgeted at 32, not 56.
+- **One Ollama server that can use every card:** the sum of all cards. Ollama splits a model that is too big for one card across them.
+
+A split model works, but data crosses the PCIe bus for every token, so a card on a narrow slot or an older card slows the whole model down. Measure before relying on it.
+
+## Watch it in Grafana
+
+The **VRAM headroom (dedicated)** panel on the Hardware & Power dashboard (`/d/hardware-power`) plots, for each card, its total minus 3 GB minus what is in use. Near 0 means the card is full. The 3 GB is written into the panel, so it doesn't follow `gpu_desktop_reserve_gb` if you change that.
+
+If it stays near 0 in normal runs: use a smaller model, lower the `<phase>_num_ctx` of the step that is running, or halve the cache as above.
+
+## Windows: stop a full card from freezing the desktop
+
+On Windows, the NVIDIA driver doesn't refuse when video memory runs out. It moves some of it to system memory without saying so. That traffic fills the link to the card, and the desktop, which is drawn by the same card, stutters or stops responding to keyboard and mouse. The fix is to make the driver refuse instead.
+
+1. Open **NVIDIA Control Panel**, then **Manage 3D Settings**.
+2. Find **CUDA - Sysmem Fallback Policy** (driver 535 or newer).
+3. Set it to **Prefer No Sysmem Fallback**, for everything or only for Ollama.
+
+**Check whether it is happening.** `nvidia-smi` doesn't show the borrowed system memory. This does:
 
 ```powershell
-# user scope (the tray-app Ollama inherits this). Use `setx VAR val /M` for a
-# machine/service install.
+Get-Counter '\GPU Adapter Memory(*)\Shared Usage' -Continuous -SampleInterval 2
+```
+
+Under 1 GB when idle is normal. Several GB, climbing while the card fills up, is the problem. After the change it should stay flat through a whole content run.
+
+**Set the cache type on Windows** with `setx`, then quit Ollama from the system tray and start it again. `setx` only affects programs started afterwards:
+
+```powershell
 setx OLLAMA_FLASH_ATTENTION 1
 setx OLLAMA_KV_CACHE_TYPE q8_0
 ```
-
-`OLLAMA_KV_CACHE_TYPE` only takes effect when `OLLAMA_FLASH_ATTENTION=1`.
-
-**Restart the Ollama server to apply** — `setx` only affects processes started
-_after_ it runs. Quit Ollama from the system tray and relaunch it (or reboot).
-Pick a moment when no pipeline task is mid-generation; the worker will reconnect
-and Prefect reclaims any interrupted task.
-
-If a model ever regresses under q8_0 KV (e.g. the vision model), revert globally
-by removing `OLLAMA_KV_CACHE_TYPE` and restarting — a per-model split would need
-a second Ollama instance on another port.
-
-## 3. Verify
-
-```powershell
-# confirm the server sees the vars
-[Environment]::GetEnvironmentVariable('OLLAMA_FLASH_ATTENTION','User')
-[Environment]::GetEnvironmentVariable('OLLAMA_KV_CACHE_TYPE','User')
-
-# load a model and re-run the shared-usage counter under load; it should now
-# stay flat (no spill) instead of climbing, and the same context fits in less
-# dedicated VRAM than before.
-ollama run gemma-4-31B-it-qat:latest "ok" ; ollama ps
-```
-
-Re-run the streaming counter from "Confirming it on your box" while a content
-task runs end-to-end. Success = `Shared Usage` stays at its idle baseline and the
-desktop stays responsive.
-
-## 4. Watch headroom in Grafana
-
-The **Hardware & Power** dashboard (`/d/hardware-power`) carries a **VRAM
-headroom (dedicated)** panel in the _GPU — live (Prometheus)_ row. It plots:
-
-```
-( gpu_vram_total_gb - gpu_desktop_reserve_gb ) - VRAM used
-= ((32 - 3) * 1GiB) - (nvidia_gpu_memory_used_mib * 1MiB)
-```
-
-The 32 / 3 literals mirror the `gpu_vram_total_gb` / `gpu_desktop_reserve_gb`
-app_settings the in-app dispatcher clamp reads, so the panel shows the same
-budget the guard enforces. The series is blue with comfortable headroom and
-turns amber as it approaches the **0 line** (the threshold line is the spill
-boundary); crossing 0 means the projected footprint has eaten the desktop
-reserve. (Blue/amber, not red/green — the operator is red-green colorblind.)
-
-If headroom trends toward 0 during normal runs, either lower a context-hungry
-phase's `<phase>_num_ctx`, raise `gpu_desktop_reserve_gb`, or confirm
-`OLLAMA_KV_CACHE_TYPE=q8_0` is actually live (section 2). The clamp will also
-emit a `num_ctx_clamped` finding (severity `warn`) whenever it reduces a
-request — visible on the **Findings** dashboard (`/d/findings`).
-
-**Every local dispatch is bounded, not just the writer.** A local call that
-reaches `dispatch_complete` without an explicit `num_ctx` — vision QA
-(`MultiModelQA._vision_complete`), media scripts, scheduled research, anything
-that doesn't go through the writer's `ollama_chat_text` — is defaulted to its
-per-phase context (`<phase>_num_ctx` → `ollama_num_ctx` → 8192) _before_ the
-clamp runs. Without this, such a call would load the model at Ollama's Modelfile
-default (e.g. gemma-4-31B at 262144) and sail past the guard, since the clamp
-only fires when `num_ctx` is present. Paid/cloud calls are left untouched —
-`num_ctx` is meaningless there. Tune a context-hungry phase with its own
-`<phase>_num_ctx` key and leave the rest on the `ollama_num_ctx` default.
-
-> The Windows _Shared Usage_ (spill) counter itself is **not** in Prometheus —
-> `windows_exporter` ships no GPU collector — so the headroom panel is a
-> pre-spill **early-warning** derived from dedicated-VRAM use, not a direct read
-> of the spill pool. Surfacing the spill counter is a future exporter task; for
-> now the PowerShell counter in "Confirming it on your box" is the ground truth.
-
-## Multi-GPU VRAM pool (auto-detection)
-
-`gpu_vram_total_gb` defaults to `auto`. On boot the dispatcher's budget guard
-asks `GPURegistry` for the total VRAM pool — the sum of every GPU's
-`nvidia_gpu_memory_total_mib`, read from Prometheus — and uses it as the budget
-(`pool − gpu_desktop_reserve_gb`). You never hand-set it.
-
-- **Override:** set `gpu_vram_total_gb` to a number to pin the budget below
-  physical VRAM (e.g. a multi-tenant cap). Any non-`auto` value skips detection.
-- **Fallback:** if detection is unavailable (Prometheus unreachable at startup),
-  the guard falls back to `gpu_vram_autodetect_fallback_gb` (default `32`) and
-  emits a `vram_autodetect_failed` finding. Detection self-heals on a later call.
-- **Reserve:** `gpu_desktop_reserve_gb` (default `3`) is subtracted once — it
-  models desktop overhead on the single display card.
-
-### Sharding caveat (mixed cards / slow interconnect)
-
-When a model is larger than the biggest single card, Ollama shards it across
-GPUs. Inter-GPU activations cross the PCIe bus every token, so a card on a
-narrow link (e.g. x4) or an older architecture bottlenecks the shard. The pool
-makes big models _fit_; it does not make them _fast_. Benchmark before committing
-a latency-sensitive workload to a sharded model.
