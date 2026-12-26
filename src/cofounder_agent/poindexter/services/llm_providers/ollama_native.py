@@ -22,6 +22,21 @@ from poindexter.plugins.llm_provider import Completion, Token
 
 logger = logging.getLogger(__name__)
 
+_ROUTER_PREFIXES = ("ollama_chat/", "ollama/")
+
+
+def _ollama_name(model: str) -> str:
+    """``ollama/phi4:14b`` → ``phi4:14b``: the name Ollama itself knows.
+
+    Every ``*_model`` setting carries LiteLLM's routing prefix, and Ollama
+    answers 404 to it. Only that prefix goes: a real Ollama name can hold
+    slashes of its own (``hf.co/acme/model:Q4_K_M``).
+    """
+    for prefix in _ROUTER_PREFIXES:
+        if model.startswith(prefix):
+            return model[len(prefix):]
+    return model
+
 
 class OllamaNativeProvider:
     """LLMProvider implementation for local Ollama instances.
@@ -92,7 +107,7 @@ class OllamaNativeProvider:
 
         result = await client.generate(
             prompt=prompt,
-            model=model,
+            model=_ollama_name(model),
             system=system,
             temperature=kwargs.get("temperature", 0.7),
             max_tokens=kwargs.get("max_tokens"),
@@ -128,7 +143,7 @@ class OllamaNativeProvider:
 
         async for chunk in client.stream_generate(
             prompt=prompt,
-            model=model,
+            model=_ollama_name(model),
             system=system,
             temperature=kwargs.get("temperature", 0.7),
             max_tokens=kwargs.get("max_tokens"),
@@ -151,7 +166,7 @@ class OllamaNativeProvider:
         ever reached.
         """
         client = self._get_client()
-        return await client.embed(text, model=model or "nomic-embed-text")
+        return await client.embed(text, model=_ollama_name(model or "nomic-embed-text"))
 
     async def embed_batch(
         self, texts: list[str], model: str = "nomic-embed-text",
@@ -165,4 +180,4 @@ class OllamaNativeProvider:
         interface so EmbeddingService can migrate cleanly.
         """
         client = self._get_client()
-        return await client.embed_batch(texts, model=model)
+        return await client.embed_batch(texts, model=_ollama_name(model))

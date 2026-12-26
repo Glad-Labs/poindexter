@@ -112,7 +112,7 @@ is in [reference/services.md](reference/services.md).
 - [operations/niche-topic-discovery-operator-guide.md](operations/niche-topic-discovery-operator-guide.md) —
   `poindexter topics` workflow
 - [operations/litellm-cutover-rollback.md](operations/litellm-cutover-rollback.md) —
-  rollback procedure for the LiteLLM cutover
+  switching the LLM provider, and what to do when a LiteLLM update breaks something
 - [operations/ports.md](operations/ports.md) — the local-services port
   map
 - [operations/voice-bridge.md](operations/voice-bridge.md) — LiveKit +

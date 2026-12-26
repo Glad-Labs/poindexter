@@ -1,12 +1,18 @@
-# Routing specific models to a different LLM endpoint
+# Routing a model to another endpoint
 
-By default every LLM call Poindexter makes goes to one endpoint — the
-`api_base` in the LiteLLM provider config (your Ollama instance). The
-`model_api_base_overrides` map lets you route _specific models_ somewhere
-else, per model, without touching code:
+By default every model call goes to one Ollama. You can send a specific model somewhere else, without changing code. With one graphics card and one Ollama you can skip this page.
+
+It helps when:
+
+- **You have a second graphics card.** Give one model its own Ollama there, and loading another model can no longer push it out of memory.
+- **Another machine has spare video memory**, such as an old gaming PC on your network.
+- **A small model should run on the CPU** and stay off the graphics card.
+
+## Set it up
+
+Add the model to `model_api_base_overrides` in the `plugin.llm_provider.litellm` setting:
 
 ```json
-// app_settings key: plugin.llm_provider.litellm
 {
   "enabled": true,
   "config": {
@@ -14,219 +20,110 @@ else, per model, without touching code:
     "timeout_seconds": 300,
     "drop_params": true,
     "model_api_base_overrides": {
-      "ollama/qwen3-vl:30b": "http://host.docker.internal:11435"
+      "ollama/qwen3-vl:30b-a3b-instruct": "http://host.docker.internal:11435"
     }
   }
 }
 ```
 
-Any model **not** in the map keeps using the default `api_base`. An empty
-or absent map is a no-op — if you run everything on one GPU against one
-Ollama, you can ignore this page entirely; nothing about Poindexter
-requires a second endpoint.
+This setting holds everything in one value, so start from your current one and change only the last part:
 
-## When you'd use it
-
-- **Pin an eviction-prone model to a second GPU.** With multiple hot
-  models sharing one Ollama, a big writer reload can evict a QA-rail
-  model mid-pipeline; the cold reload then times out and the rail skips.
-  Running a second Ollama instance pinned to another GPU (see recipe
-  below) and routing just that model to it removes the eviction path.
-  This is how the reference deployment runs its vision-QA model.
-- **Borrow VRAM from another machine.** Point a model at any Ollama you
-  can reach — an old gaming PC on the LAN, a box over Tailscale:
-  `{"ollama/qwen3-vl:30b": "http://192.168.1.50:11434"}`.
-- **Offload a small model to a CPU-only instance** so it never competes
-  for GPU memory at all.
-
-## Behavior details
-
-- **Keys match the _resolved_ model name.** Bare names get the default
-  prefix first (`qwen3-vl:30b` → `ollama/qwen3-vl:30b`), so key your map
-  with the prefix and both spellings match.
-- **The value may be a dict or a JSON string** (app_settings TEXT rows
-  arrive as strings). Invalid JSON or a wrong type is logged and
-  ignored — dispatch falls back to the default `api_base`, never fails.
-- **The paid-endpoint policy applies to the effective endpoint.** An
-  override pointing at a cloud host (e.g. `https://api.openai.com/v1`)
-  is refused unless the paid gate is open — an override can't smuggle a
-  paid endpoint past the local-only default. Open the gate by setting
-  `plugin.llm_provider.litellm.allow_paid_base_url` to `true` (with
-  `poindexter settings set`); the dispatcher folds that flat row into the
-  provider config, so you don't hand-edit the nested JSON blob.
-- Both streaming and non-streaming calls honor the map. All LLM traffic
-  flows through the LiteLLM provider, so the map covers every pipeline
-  stage, QA rail, and job.
-- **A routed model skips the shared GPU lock.** Poindexter serializes local
-  LLM dispatches behind one GPU lock (`gpu_serialize_llm_dispatch`) so a model
-  load can't collide with an image/video render. A model routed to a
-  _different_ endpoint is exempt: it lives on its own server (and, per the
-  recipe below, its own card), the eviction path only ever targets the default
-  `api_base`, and renders are pinned to `pipeline_gpu_index` — so the lock
-  protects a routed model from nothing while forcing it to queue behind the
-  primary instance until `gpu_lock_acquire_timeout_seconds` fires. Because the
-  vision rail fails soft on timeout, that showed up as `qa.vision` silently
-  "passing open" rather than as an error. Set
-  `gpu_pinned_endpoint_skips_lock=false` if your second instance shares one
-  physical GPU with the first — two servers on one card genuinely do contend.
-- **A routed model runs at one context size.** An instance that holds one
-  model (`OLLAMA_MAX_LOADED_MODELS=1`, `KEEP_ALIVE=-1`) holds it at one
-  `num_ctx`. Ollama reloads a resident model whenever a request asks for a
-  different one, and for a ~20 GB vision judge that is a 10-40 s cold load in
-  the middle of a QA rail. So every dispatch routed through this map runs at
-  `pinned_llm_endpoint_num_ctx` (default 16384). That overrides the caller's
-  `num_ctx` and every per-phase `*_num_ctx` key, including
-  `qa_ragas_judge_num_ctx` and `qa_deepeval_judge_num_ctx`, which only size a
-  judge that is _not_ pinned. The first time an override changes a size, a
-  warning names the phase. `WarmPinnedLlmEndpointsJob` warms at the same size,
-  and the brain's Ollama RAM-recycle re-pins at it. Anything outside Poindexter
-  that sends no `num_ctx` gets the instance's `OLLAMA_CONTEXT_LENGTH`, so set
-  that to the same value in the wrapper (the recipe below does). If the warm
-  job finds the model resident at any other size it raises
-  `pinned_endpoint_context_mismatch` and leaves the model loaded, because
-  re-warming would fight the other caller. Set the key to `0` to go back to
-  per-phase sizes. Before this rule the reference judge logged 48 loads in one
-  day (2026-09-24), alternating 16384 / 32768 / 8192.
-- **A routed model's cold load skips the render-GPU reclaim, but only when its
-  card is declared.** Before a local model of at least `coldload_reclaim_min_gb`
-  (default 8) cold-loads, the cold-load guard clears idle media sidecars
-  (ComfyUI, image-gen, wan, chatterbox, stable-audio, RIFE) off the render GPU,
-  so the load cannot run out of memory beside them. A model whose instance sits
-  on another card gains nothing from that, so the guard stands down for it.
-  Being routed is not enough, though: the placement has to be declared. Three
-  settings together make that declaration:
-  - `ollama_vision_base_url` must name the instance, which gives it the
-    `qa_judge` role.
-  - `gpu_lock_per_device_enabled` must be `true`.
-  - `gpu_lock_scopes` must put `qa_judge` on cards that share nothing with
-    `render` or `pipeline_gpu_index`.
-
-  With any of those missing, the guard assumes the render GPU and runs the
-  ladder.
-  Compare the lock rule above, where the override alone is enough. The
-  difference is deliberate. Skipping the lock wrongly costs visible contention.
-  Skipping the reclaim wrongly causes the render-GPU out-of-memory crash the
-  guard exists to prevent (2026-08-25). When the guard stands down, its
-  `[COLDLOAD_GUARD]` line names both cards and ends in `skipping it`. Before
-  2026-09-25 it had no such rule, and every cold load of the reference judge
-  ran the ladder in the middle of renders.
-
-- **Several images in one request go one per message, over `/api/chat`.**
-  Ollama 0.32.1 serving qwen3-vl through llama-server drops every second image
-  of a request whose images share one message (the 1st, 3rd, 5th arrive; the
-  2nd, 4th never do) with HTTP 200 and no warning. `LiteLLMProvider` works
-  around it (`route_multi_image_for_ollama`): a request with more than one image
-  to an Ollama model gets one image per message, and an `ollama/` model reaches
-  LiteLLM as `ollama_chat/`. The route changes and the endpoint does not: the pin
-  above is still looked up under the name the caller used, so the judge stays on
-  its own instance. **Do not switch a model's prefix to `ollama_chat/` in a
-  `*_model` setting to get this behavior.** The map is keyed on the exact
-  resolved name, so `ollama_chat/qwen3-vl:...` would miss the pin and load the
-  judge onto the default endpoint's GPU. Requests with one image or none, and
-  every non-Ollama model, are untouched. How many images a call may carry is a
-  context budget: each 1280×1024 image costs the judge about 1,282 of its
-  `pinned_llm_endpoint_num_ctx` tokens, and a request past the context is
-  rejected with HTTP 400 `exceed_context_size_error` (never truncated). The
-  measurements are in
-  [preview-links.md](../architecture/preview-links.md#why-the-judge-sees-every-tile).
-
-## Recipe: a second Ollama pinned to a specific GPU
-
-Ollama has no per-model GPU affinity — one instance schedules across
-every GPU it can see. Hard placement means a second instance that can
-only see the target GPU. On Linux the reference implementation is
-`scripts/linux/ollama-vision.sh`, run as the `ollama-vision.service`
-systemd unit. On Windows it was `scripts/ollama-vision-gpu1.ps1`,
-registered as a scheduled task by `scripts/background-services.ps1`:
-
-```powershell
-# Resolve the target GPU's UUID (index from `nvidia-smi -L`)
-$gpuUuid = (& nvidia-smi --query-gpu=uuid --format=csv,noheader -i 1).Trim()
-
-$env:CUDA_DEVICE_ORDER = "PCI_BUS_ID"
-$env:CUDA_VISIBLE_DEVICES = $gpuUuid   # UUID form — bare indices are unreliable
-$env:OLLAMA_VULKAN = "false"           # REQUIRED — see gotchas
-$env:OLLAMA_HOST = "127.0.0.1:11435"
-$env:OLLAMA_KEEP_ALIVE = "-1"          # keep the routed model warm forever
-$env:OLLAMA_MAX_LOADED_MODELS = "1"
-$env:OLLAMA_CONTEXT_LENGTH = "16384"   # = pinned_llm_endpoint_num_ctx
-& "$env:LOCALAPPDATA\Programs\Ollama\ollama.exe" serve
+```bash
+poindexter settings get plugin.llm_provider.litellm
 ```
 
-Then set the override map to point the model at `:11435`.
-`WarmPinnedLlmEndpointsJob` loads it within five minutes. To warm it by hand,
-send `options.num_ctx` equal to `pinned_llm_endpoint_num_ctx`, or the first
-real call reloads it at that size. With `OLLAMA_KEEP_ALIVE=-1` it stays
-resident; the primary instance cannot evict it because it's a separate server
-process.
+- **Write the model with `ollama/` in front.** The name must match exactly. `ollama_chat/` is a different name and would not match.
+- A model that isn't in the list uses `api_base`.
+- If the list isn't valid JSON it is ignored, with a warning in the log, and everything goes to `api_base`.
+- A cloud address is refused unless `plugin.llm_provider.litellm.allow_paid_base_url` is `true`.
 
-### Gotchas (each of these cost us a debugging round)
+## What changes for a routed model
 
-1. **`OLLAMA_VULKAN=false` is load-bearing.** Ollama 0.31+ enables a
-   Vulkan backend by default whose GPU enumeration ignores
-   `CUDA_VISIBLE_DEVICES`. Without this, the scheduler still sees your
-   other GPU as `Vulkan0` and will happily place the model there —
-   usually on whichever card has more free VRAM, which is exactly the
-   card you were trying to avoid.
-2. **Pin by GPU UUID, not bare index.** The UUID form
-   (`GPU-xxxxxxxx-...`) confines reliably and survives enumeration-order
-   changes across driver updates.
-3. **Scheduled tasks / services don't inherit your user environment.**
-   If your models directory or tuning flags live in user-level env vars
-   (`OLLAMA_MODELS`, `OLLAMA_FLASH_ATTENTION`, ...), the wrapper script
-   must read them from the registry explicitly or the instance falls
-   back to defaults and reports every model as missing.
-4. **Loopback bind is enough for Docker.** Docker Desktop proxies
-   `host.docker.internal` to the host loopback, so `127.0.0.1:11435`
-   is reachable from the worker container with no firewall exposure.
-5. **Verify placement with the serve log, not `nvidia-smi` deltas.**
-   The instance's `inference compute` / `selecting single GPU` log lines
-   are ground truth for which device a model landed on; WDDM memory
-   readouts lag and mislead, especially with other GPU consumers active.
-6. **A logon-only trigger doesn't come back from a clean exit.**
-   `background-services.ps1` registers this (and every background
-   service) with both an `AtLogOn` trigger and a repeating 5-min trigger
-   (poindexter#860) specifically because Windows' own
-   `RestartCount`/`RestartInterval` only fires on a _nonzero_ exit code —
-   if `ollama.exe serve` exits 0 (observed during a host crash/reboot
-   sequence), the task just goes quiet and, on a box that stays logged in
-   for days, doesn't come back until the next interactive logon. That
-   left the vision instance dead for 24h+ and starved the `qa.vision` QA
-   rail (advisory-only, so it didn't block publishing, but it also wasn't
-   running — see GlitchTip issue #877). If you ever see connection
-   refusals to `:11435` with sub-10ms latency (an instant refusal, not a
-   slow/contended timeout), check `tasklist | grep ollama` for a missing
-   second process before assuming GPU contention.
-7. **Every context-size change is a full reload.** A pinned judge that
-   answers slowly with a tiny decode time is usually reloading, not slow:
-   look for a huge `cost_logs.duration_ms` beside a small
-   `decode_duration_ms`. The serve log records every load with its size.
-   Count them by size (Linux, systemd unit):
-   `journalctl -u ollama-vision.service --since today | grep -o 'starting llama-server.* -c [0-9]*' | grep -o ' -c [0-9]*$' | sort | uniq -c`.
-   A healthy instance shows one size, loaded once per restart or RAM
-   recycle. Two sizes mean a caller is bypassing the dispatcher. Map the
-   loads to callers with the `[GIN]` lines that complete right after each
-   `starting llama-server` line: their client IP names the container, and
-   `::1` is a process on the host.
+**It always runs at one context size**, `pinned_llm_endpoint_num_ctx` (16384). Ollama reloads a model whenever a request asks for another size, which takes 10 to 40 seconds for a large one. So this value replaces the per-step `*_num_ctx` settings. `0` turns that off.
 
-## Verifying a routed model end-to-end
+**It doesn't wait for the graphics card.** Other local models take turns with image and video rendering. A routed model is assumed to be on its own card. If both servers share one card, set `gpu_pinned_endpoint_skips_lock` to `false`.
 
-1. `curl <override-base>/api/version` from inside the worker container
-   (`docker exec poindexter-worker curl http://host.docker.internal:11435/api/version`).
-2. Dispatch the routed model through the pipeline (or wait for its next
-   natural call) and confirm the _default_ instance never loads it
-   (`ollama ps` against the default base stays clean).
-3. If you pinned it to a GPU, watch that GPU's utilization spike during
-   the call.
-4. Confirm it stays at one context: `curl <override-base>/api/ps` shows
-   `context_length` equal to `pinned_llm_endpoint_num_ctx`, and the serve
-   log's load count (gotcha 7) does not grow between recycles.
-5. If you declared its card (see the cold-load bullet above), unload it with
-   `curl <override-base>/api/generate -d '{"model":"<name>","keep_alive":0}'`
-   and dispatch it again. The calling process's log (worker or
-   prefect-worker) should show the guard's `skipping it` line with no
-   `[GPU] … unloaded` lines after it, and there should be no new
-   `service_restart_requests` rows. The media sidecars' own logs should show
-   no `POST /unload` in that window. A big cold model on the default instance
-   still runs the ladder, and its `[COLDLOAD_GUARD]` line says why
-   (`loads on GPU 0, overlapping the render GPU 0`).
+**It is kept loaded.** A job checks every 5 minutes and loads it again if needed.
+
+**Loading it can still clear the render card.** Before a model of 8 GB or more loads, idle image and video services are cleared off the render card to make room. To skip that for a model on another card, tell Poindexter which card it is on:
+
+| Setting                       | Example                                                |
+| ----------------------------- | ------------------------------------------------------ |
+| `ollama_vision_base_url`      | `http://host.docker.internal:11435`                    |
+| `gpu_lock_per_device_enabled` | `true`                                                 |
+| `gpu_lock_scopes`             | `{"render": [0], "qa_judge": [1], "llm_primary": [0]}` |
+
+All three are needed. If one is missing, the render card is cleared, which is slower but safe.
+
+## A second Ollama on its own card
+
+One Ollama uses every card it can see. To keep a model on one card, run a second Ollama that sees only that card.
+
+### Linux
+
+The repository has a script and a systemd unit for the second card (number 1 in `nvidia-smi -L`), on port 11435:
+
+```bash
+sudo install -m 644 infrastructure/systemd/ollama-vision.service /etc/systemd/system/
+```
+
+Set `User=` and the path in `ExecStart=` to yours, with `sudo systemctl edit --full ollama-vision`. If your models are not in `/data/ollama/models`, add `Environment=OLLAMA_MODELS=<your folder>` under `[Service]`. The user has to be able to read that folder. Then start it:
+
+```bash
+sudo systemctl enable --now ollama-vision
+```
+
+It listens on all network interfaces, because containers can't reach a server that listens only on `127.0.0.1`. Block port 11435 in your firewall if you don't trust the network.
+
+If you write your own, these are the settings that matter:
+
+| Setting                       | Why                                                                                                |
+| ----------------------------- | -------------------------------------------------------------------------------------------------- |
+| `CUDA_VISIBLE_DEVICES=GPU-…`  | The card's ID from `nvidia-smi -L`. A plain number can point to another card after a driver update |
+| `OLLAMA_VULKAN=false`         | Otherwise Ollama still finds the other card through Vulkan and may use it                          |
+| `OLLAMA_KEEP_ALIVE=-1`        | Never unload the model                                                                             |
+| `OLLAMA_MAX_LOADED_MODELS=1`  | One model only                                                                                     |
+| `OLLAMA_CONTEXT_LENGTH=16384` | For programs that don't ask for a size. Keep it equal to `pinned_llm_endpoint_num_ctx`             |
+| `LLAMA_ARG_CACHE_RAM=3072`    | Limits the system memory used to remember earlier prompts                                          |
+
+### Windows
+
+`scripts/ollama-vision-gpu1.ps1` does the same, and `scripts/background-services.ps1` starts it at logon and checks every 5 minutes that it is still running. Listening on `127.0.0.1` is enough there, because Docker Desktop forwards to it. A scheduled task doesn't see changes to your own environment variables right away, so the script reads `OLLAMA_MODELS` and similar ones itself.
+
+## Check that it works
+
+1. Can the worker reach it?
+
+   ```bash
+   docker exec poindexter-worker curl -s http://host.docker.internal:11435/api/version
+   ```
+
+2. Is the model loaded, at the right size? `context_length` should equal `pinned_llm_endpoint_num_ctx`.
+
+   ```bash
+   curl -s http://localhost:11435/api/ps
+   ```
+
+3. After a pipeline run, the main Ollama should not have loaded it:
+
+   ```bash
+   curl -s http://localhost:11434/api/ps
+   ```
+
+## When something is wrong
+
+**It answers slowly although it generates fast.** It is probably reloading. Count how often it loaded, and at which sizes:
+
+```bash
+journalctl -u ollama-vision --since today | grep -o 'starting llama-server.* -c [0-9]*' | grep -o ' -c [0-9]*$' | sort | uniq -c
+```
+
+One size, with a few loads a day, is normal. Two sizes mean another program asks for its own size. You also get a `pinned_endpoint_context_mismatch` notice. The requests logged right after each load show who sent them: `::1` is a program on this machine, a `172.` address is a container.
+
+**It is on the wrong card.** Look for `inference compute` in the log (`journalctl -u ollama-vision`). That names the card Ollama really uses.
+
+**The connection is refused at once.** The second Ollama isn't running. The image check is then skipped, not failed, so posts keep going without it.
+
+## Several images in one request
+
+Ollama 0.32.1 loses every second image when several are sent in one message, without an error. Poindexter avoids this by sending each image in its own message, so you don't have to do anything. Don't rename a model to `ollama_chat/` to get this: it would no longer match the list above and would load on the main card. Each 1280×1024 image uses about 1,300 tokens of the context, and a request that doesn't fit is refused. See [preview links](../architecture/preview-links.md#why-the-judge-sees-every-tile).
