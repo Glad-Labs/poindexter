@@ -74,6 +74,7 @@ from poindexter.plugins.media_compositor import (
     CompositionScene,
 )
 from poindexter.services.cost_guard import CostGuard
+from poindexter.services.settings_defaults import DEFAULTS
 
 logger = logging.getLogger(__name__)
 
@@ -259,6 +260,44 @@ def _is_still_image(path: str) -> bool:
     return os.path.splitext(path)[1].lower() in _STILL_IMAGE_EXTS
 
 
+def fill_max_trim_pct(site_config: Any) -> float:
+    """``video_clip_fill_max_trim_pct``: the most of a clip's width or height
+    (percent) that may be cut so it fills the frame. 0 always pads."""
+    raw = site_config.get("video_clip_fill_max_trim_pct", None) if site_config is not None else None
+    default = float(DEFAULTS["video_clip_fill_max_trim_pct"])
+    try:
+        value = default if raw is None or str(raw).strip() == "" else float(raw)
+    except (TypeError, ValueError):
+        value = default
+    return min(max(value, 0.0), 100.0)
+
+
+def build_fit_filter(*, width: int, height: int, max_trim_pct: float) -> str:
+    """Filtergraph that fits a clip to the frame without distorting it.
+
+    A clip whose shape is nearly the frame's fills it, losing at most
+    ``max_trim_pct`` of one dimension at the edges. The video models draw at
+    832x480 / 480x832, which is 26:15 and not 16:9, so padding left a 24 px
+    black bar on two sides of every generated clip (seen on the 2026-12-24
+    news Short). Any other shape is contained and padded, because cropping a
+    landscape clip to a tall frame would lose most of the picture. ffmpeg
+    decides per input, so no probe is needed.
+    """
+    pad = f"pad=w={width}:h={height}:x=(ow-iw)/2:y=(oh-ih)/2"
+    if max_trim_pct <= 0:
+        return f"scale=w={width}:h={height}:force_original_aspect_ratio=decrease,{pad}"
+    keep = 1.0 - max_trim_pct / 100.0
+    # Share of the clip left after a centred crop to the frame's shape.
+    kept = f"min(iw*{height}/(ih*{width}),ih*{width}/(iw*{height}))"
+    fills = f"gte({kept},{keep:.4f})"
+    w, h = f"iw*{height}/ih", f"ih*{width}/iw"
+    return (
+        f"scale=w='if({fills},max({width},ceil({w})),min({width},round({w})))'"
+        f":h='if({fills},max({height},ceil({h})),min({height},round({h})))',"
+        f"crop=w='min(iw,{width})':h='min(ih,{height})',{pad}"
+    )
+
+
 def _build_ken_burns_filter(
     *,
     width: int,
@@ -319,11 +358,12 @@ def _build_normalize_cmd(
     ken_burns_zoom: float = _DEFAULT_KEN_BURNS_ZOOM,
     ken_burns_zoom_per_s: float = _DEFAULT_KEN_BURNS_ZOOM_PER_S,
     scene_idx: int = 0,
+    max_trim_pct: float = 0.0,
 ) -> list[str]:
     """Build the per-scene normalization argv.
 
-    Pads/scales to ``width × height`` (preserving aspect via
-    ``force_original_aspect_ratio=decrease`` + black bars), pins fps,
+    Fits to ``width × height`` with the aspect kept (``build_fit_filter``:
+    a near-fit clip fills the frame, any other is padded), pins fps,
     encodes video with ``encoder``, encodes audio as AAC, runs the
     visual for ``scene.duration_s`` (driven by narration timing
     upstream).
@@ -402,8 +442,7 @@ def _build_normalize_cmd(
             f"tpad=stop_mode=clone:stop_duration={duration_s:.3f}," if hold_last_frame else ""
         )
         vf = (
-            f"scale=w={width}:h={height}:force_original_aspect_ratio=decrease,"
-            f"pad=w={width}:h={height}:x=(ow-iw)/2:y=(oh-ih)/2,"
+            f"{build_fit_filter(width=width, height=height, max_trim_pct=max_trim_pct)},"
             f"{hold}"
             f"fps={fps}"
         )
@@ -1056,6 +1095,7 @@ class FFmpegLocalCompositor:
             )
         except (TypeError, ValueError):
             ken_burns_zoom_per_s = _DEFAULT_KEN_BURNS_ZOOM_PER_S
+        max_trim_pct = fill_max_trim_pct(self._site_config)
         caption_style = self._resolve_caption_style(
             width=request.width, height=request.height,
         )
@@ -1100,6 +1140,7 @@ class FFmpegLocalCompositor:
                         ken_burns_zoom=ken_burns_zoom,
                         ken_burns_zoom_per_s=ken_burns_zoom_per_s,
                         scene_idx=idx,
+                        max_trim_pct=max_trim_pct,
                     )
                     rc, _, err = await asyncio.to_thread(_run_blocking, cmd)
                     if rc != 0:

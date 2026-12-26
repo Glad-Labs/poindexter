@@ -821,6 +821,11 @@ DEFAULTS: dict[str, str] = {
     # to the neighbouring b-roll shot and the presenter speaks only what fits.
     # 0 = uncapped (the pre-2026-10-05 behaviour, multi-chunk with seams).
     'video_presenter_max_chunks_per_shot': '1',
+    # A clip whose shape is nearly the frame's fills it instead of getting thin
+    # black bars, losing at most this percent of its width or height at the
+    # edges. The video models draw at 832x480 / 480x832, which needs 2.5.
+    # Anything further off keeps its bars; 0 always pads.
+    'video_clip_fill_max_trim_pct': '5',
     # No hands in a presenter shot. Each clip is measured for skin-coloured
     # area below the portrait's neckline (services/video_renderers/
     # presenter_hands.py); more than max_skin_pct of that area in any frame is
@@ -1445,6 +1450,11 @@ DEFAULTS: dict[str, str] = {
     # the audio window is always 4*latent_t. Pre-stretching the CONDITIONING
     # audio does. The clip's own audio track stays real-time either way.
     'video_comfyui_s2v_audio_pace_correction_enabled': 'true',
+    # Latents of the video so far decoded in front of each S2V chunk after the
+    # first, then thrown away, so the chunk does not open on a ghosted, badly
+    # coloured frame (video_providers/comfyui.py::_s2v_decode). The first chunk
+    # gets the portrait's latent. 0 = decode every chunk on its own.
+    'video_comfyui_s2v_decode_lead_latents': '3',
     'video_comfyui_s2v_max_chunks': '6',
     # Per-chunk render budget; the call's timeout is this x chunks (a 20-step
     # chunk took ~420 s on an otherwise idle 5090).
@@ -7339,6 +7349,7 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'video_hero_shots_max': {'owner': 'video', 'value_type': 'integer'},
     'video_presenter_shots_max': {'owner': 'video', 'value_type': 'integer'},
     'video_presenter_max_chunks_per_shot': {'owner': 'video', 'value_type': 'integer'},
+    'video_clip_fill_max_trim_pct': {'owner': 'video', 'value_type': 'float'},
     'video_presenter_hands_check_enabled': {'owner': 'video', 'value_type': 'boolean'},
     'video_presenter_hands_max_skin_pct': {'owner': 'video', 'value_type': 'float'},
     'video_presenter_hands_crop_max_pct': {'owner': 'video', 'value_type': 'float'},
@@ -7613,6 +7624,7 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'video_comfyui_s2v_sampler': {'owner': 'video', 'value_type': 'string'},
     'video_comfyui_s2v_length_frames': {'owner': 'video', 'value_type': 'integer'},
     'video_comfyui_s2v_audio_pace_correction_enabled': {'owner': 'video', 'value_type': 'boolean'},
+    'video_comfyui_s2v_decode_lead_latents': {'owner': 'video', 'value_type': 'integer'},
     'video_comfyui_s2v_max_chunks': {'owner': 'video', 'value_type': 'integer'},
     'video_comfyui_s2v_timeout_per_chunk_s': {'owner': 'video', 'value_type': 'integer'},
     'video_comfyui_s2v_workflow_override_json': {'owner': 'video', 'value_type': 'string'},

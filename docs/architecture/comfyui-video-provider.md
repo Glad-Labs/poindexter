@@ -84,6 +84,7 @@ quality class, so it is the provider's default regime.
 | `video_comfyui_s2v_model` / `_audio_encoder`                                  | `wan2.2_s2v_14B_fp8_scaled…` / `wav2vec2_large_english_fp16…` | Speech-path weights (same repackaged repo + its `audio_encoders/`)                                                                                               |
 | `video_comfyui_s2v_steps` / `_cfg` / `_shift` / `_sampler`                    | `20` / `6.0` / `8.0` / `uni_pc`                               | S2V sampler regime (spike-validated: identity + lip shapes hold)                                                                                                 |
 | `video_comfyui_s2v_length_frames`                                             | `77`                                                          | One S2V chunk at the model's 16 fps (4.8 s)                                                                                                                      |
+| `video_comfyui_s2v_decode_lead_latents`                                       | `3`                                                           | Latents of the video so far decoded in front of each later chunk (the first gets the portrait); 0 = none                                                         |
 | `video_comfyui_s2v_max_chunks`                                                | `6`                                                           | Longest clip = chunks × 4.8 s (~29 s); longer speech is flagged truncated                                                                                        |
 | `video_comfyui_s2v_timeout_per_chunk_s`                                       | `900`                                                         | Render budget per chunk (an idle 5090 needs ~420 s)                                                                                                              |
 | `video_comfyui_s2v_workflow_override_json`                                    | `''`                                                          | S2V graph swap; same placeholders plus `__AUDIO__`                                                                                                               |
@@ -344,6 +345,58 @@ mouth-motion vs audio-envelope cross-correlation: chunks 1–2 aligned within
 The lesson generalizes: when a node infers a parameter from a tensor's shape,
 the wiring that "looks like" the tutorial can still be wrong — read the
 node's `execute` before chaining it.
+
+## Each chunk is decoded with latents in front of it (2026-12-24)
+
+Presenter clips opened on a ghosted frame, a face blended out of several
+moments, followed by about eight frames that were too dark and often orange. It
+reached the finished video as a flicker on the cut to the presenter.
+
+S2V writes every latent as **four** frames of motion, its first one included,
+because the model was trained with a picture in front of each chunk. That is
+the same fact behind the audio pace above: 80 audio frames, 77 pictures. The
+VAE reads the **first** latent it is given as **one** still frame, so four
+moments were squeezed into one, and its temporal cache started empty.
+
+`_s2v_decode` puts latents in front of the chunk and `ImageFromBatch` drops
+their frames:
+
+- **the first chunk** goes behind one latent of the portrait, which is what the
+  model's own reference code does (`ref_latents + latents` in Wan2.2's
+  `speech2video.py`);
+- **every later chunk** goes behind the last
+  `video_comfyui_s2v_decode_lead_latents` (3) latents of the video so far.
+
+`n` latents in front move every frame `4n` later, so the cut at `4n` leaves
+each remaining frame at its old time and lip sync does not change. The sampling
+never sees them. 0 decodes every chunk on its own, as before.
+
+**The first chunk.** Latents recovered from three production clips, decoded
+again. The background does not move, so its brightness against the settled
+part of the clip is the measure (1.00 is right), frames 1, 2, 3 and 4:
+
+| In front of the chunk    | Clip 86                | Clip 88                | Clip 89                |
+| ------------------------ | ---------------------- | ---------------------- | ---------------------- |
+| nothing (before)         | 0.74, 0.79, 0.89, 0.91 | 0.75, 0.80, 0.88, 0.90 | 0.72, 0.73, 0.88, 0.88 |
+| its own first latent x 1 | 1.25, 1.03, 1.04, 1.07 | 1.24, 1.03, 1.02, 1.05 | 1.23, 0.97, 1.03, 1.04 |
+| its own first latent x 3 | 1.40, 1.15, 1.14, 1.09 | 1.38, 1.14, 1.12, 1.08 | 1.39, 1.09, 1.13, 1.06 |
+| the portrait             | 1.17, 1.01, 1.01, 1.03 | 1.17, 1.01, 1.00, 1.02 | 1.15, 0.95, 1.00, 1.00 |
+
+Frame 1 is the least certain number there: only one frame of each clip says
+anything about it, so its latent is recovered poorly.
+
+**Later chunks.** Frames of four clips, encoded in one run and split; mean
+error of the first frame kept, out of 255 (1.2 is what the VAE costs any
+frame): 19-21 with nothing in front, 6.6-6.9 with one latent, 1.6-2.2 with two,
+1.2-1.5 with three, no better with four.
+
+A test of three copies on frames encoded this second way looked right for the
+first chunk too, and was wrong: latents from the middle of an encode are not
+what the model writes at the start of a clip. Check a change here against
+latents from real clips.
+
+An operator template (`video_comfyui_s2v_workflow_override_json`) decodes as it
+is wired; the setting does not reach it.
 
 ## Presenter speech is cut on the FITTED timeline
 

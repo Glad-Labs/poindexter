@@ -175,6 +175,8 @@ _DEFAULT_S2V_TIMEOUT_PER_CHUNK_S = 900.0
 _DEFAULT_S2V_LORA_STEPS = 4
 _DEFAULT_S2V_LORA_CFG = 1.0
 _DEFAULT_S2V_LORA_STRENGTH = 1.0
+# Latents of the video so far decoded ahead of a later S2V chunk (see _s2v_decode).
+_DEFAULT_S2V_DECODE_LEAD_LATENTS = 3
 _S2V_FILENAME_PREFIX = "poindexter_talking_head"
 _AUDIO_CONTENT_TYPES = {
     ".wav": "audio/wav", ".mp3": "audio/mpeg", ".flac": "audio/flac",
@@ -485,6 +487,43 @@ def s2v_sampling(site_config: Any) -> tuple[int, float]:
     )
 
 
+def _s2v_decode(
+    graph: dict[str, Any],
+    samples: list[Any],
+    *,
+    decode_id: str,
+    length: int,
+    lead: list[Any] | None,
+    lead_latents: int,
+) -> list[Any]:
+    """Add one chunk's decode to ``graph``; returns its images output.
+
+    S2V writes EVERY latent as four frames of motion, its first one included:
+    the model was trained with a picture in front of each chunk. The VAE reads
+    a first latent as a single still frame. Decoded on its own, a chunk
+    therefore opened on one frame that was a ghost of four, and its colour took
+    about eight frames to settle (measured 2026-12-24).
+
+    So ``lead``, an output holding ``lead_latents`` latents, goes in front and
+    its frames are thrown away. That many latents in front move every frame
+    four times as many later, so cutting there keeps each remaining frame at
+    the time it always had and the lips where they were. With no ``lead`` the
+    chunk is decoded on its own.
+    """
+    if lead is None:
+        graph[decode_id] = {"class_type": "VAEDecode", "inputs": {
+            "samples": samples, "vae": ["4", 0]}}
+        return [decode_id, 0]
+    join_id, trim_id = f"{decode_id}_join", f"{decode_id}_trim"
+    graph[join_id] = {"class_type": "LatentConcat", "inputs": {
+        "samples1": lead, "samples2": samples, "dim": "t"}}
+    graph[decode_id] = {"class_type": "VAEDecode", "inputs": {
+        "samples": [join_id, 0], "vae": ["4", 0]}}
+    graph[trim_id] = {"class_type": "ImageFromBatch", "inputs": {
+        "image": [decode_id, 0], "batch_index": 4 * lead_latents, "length": length}}
+    return [trim_id, 0]
+
+
 def build_s2v_graph(
     *,
     prompt: str,
@@ -509,6 +548,7 @@ def build_s2v_graph(
     mux_audio_name: str | None = None,
     lora: str = "",
     lora_strength: float = 1.0,
+    lead_latents: int = _DEFAULT_S2V_DECODE_LEAD_LATENTS,
 ) -> dict[str, Any]:
     """Build the Wan 2.2 S2V talking-head graph in ComfyUI API format.
 
@@ -526,8 +566,9 @@ def build_s2v_graph(
     every further chunk is ``WanSoundImageToVideoExtend`` fed the WHOLE video
     so far — every previous chunk's sampled latent, concatenated along time
     with ``LatentConcat(dim="t")`` — as its ``video_latent``. Each chunk is
-    sampled and decoded on its own and the frames are concatenated with
-    ``ImageBatch`` before ``CreateVideo`` muxes the full speech track back
+    sampled on its own, decoded with latents in front of it (``_s2v_decode``:
+    the portrait for the first chunk, the last ``lead_latents`` of the video so
+    far for the rest; 0 turns both off), and the frames are concatenated with ``ImageBatch`` before ``CreateVideo`` muxes the full speech track back
     in. Module-level and pure so the wiring is testable without HTTP.
 
     **Why the whole video, not just the previous chunk.** ComfyUI's Extend
@@ -544,6 +585,9 @@ def build_s2v_graph(
     shots always looked right.
     """
     chunks = max(1, int(chunks))
+    # No more than a chunk holds, or a later chunk's cut would come up short
+    # and the trim would take real frames.
+    lead = max(0, min(int(lead_latents), ((max(1, int(length)) - 1) // 4) + 1))
     model_src: list[Any] = ["1", 0]
     graph: dict[str, Any] = {
         "1": {"class_type": "UNETLoader", "inputs": {
@@ -573,15 +617,26 @@ def build_s2v_graph(
             "sampler_name": sampler, "scheduler": "simple",
             "positive": ["12", 0], "negative": ["12", 1],
             "latent_image": ["12", 2], "denoise": 1.0}},
-        "14": {"class_type": "VAEDecode", "inputs": {
-            "samples": ["13", 0], "vae": ["4", 0]}},
     }
     if lora.strip():
         graph["2"] = {"class_type": "LoraLoaderModelOnly", "inputs": {
             "model": ["1", 0], "lora_name": lora.strip(),
             "strength_model": float(lora_strength)}}
         graph["11"]["inputs"]["model"] = ["2", 0]
-    images_src: list[Any] = ["14", 0]
+    # The first chunk goes behind the portrait's own latent, as in the model's
+    # reference code (Wan2.2 speech2video.py: ref_latents + latents). Copies of
+    # the chunk's first latent overshoot: the background came out 40% too bright.
+    portrait: list[Any] | None = None
+    if lead:
+        graph["15"] = {"class_type": "ImageScale", "inputs": {
+            "image": ["8", 0], "upscale_method": "bilinear",
+            "width": width, "height": height, "crop": "center"}}
+        graph["16"] = {"class_type": "VAEEncode", "inputs": {
+            "pixels": ["15", 0], "vae": ["4", 0]}}
+        portrait = ["16", 0]
+    images_src = _s2v_decode(
+        graph, ["13", 0], decode_id="14", length=length, lead=portrait, lead_latents=1,
+    )
     # The video so far, as ONE latent. Extend reads its own audio offset off
     # this latent's length, so it must grow with every chunk (see docstring).
     video_so_far: list[Any] = ["13", 0]
@@ -600,10 +655,16 @@ def build_s2v_graph(
             "sampler_name": sampler, "scheduler": "simple",
             "positive": [ext, 0], "negative": [ext, 1],
             "latent_image": [ext, 2], "denoise": 1.0}}
-        graph[dec] = {"class_type": "VAEDecode", "inputs": {
-            "samples": [samp, 0], "vae": ["4", 0]}}
+        before: list[Any] | None = None
+        if lead:
+            graph[f"{dec}_lead"] = {"class_type": "LatentCut", "inputs": {
+                "samples": video_so_far, "dim": "t", "index": -lead, "amount": lead}}
+            before = [f"{dec}_lead", 0]
+        chunk_images = _s2v_decode(
+            graph, [samp, 0], decode_id=dec, length=length, lead=before, lead_latents=lead,
+        )
         graph[batch] = {"class_type": "ImageBatch", "inputs": {
-            "image1": images_src, "image2": [dec, 0]}}
+            "image1": images_src, "image2": chunk_images}}
         graph[cat] = {"class_type": "LatentConcat", "inputs": {
             "samples1": video_so_far, "samples2": [samp, 0], "dim": "t"}}
         images_src, video_so_far = [batch, 0], [cat, 0]
@@ -953,6 +1014,9 @@ class ComfyUIProvider:
                 lora_strength=_sc_num(
                     site_config, "video_comfyui_s2v_lora_strength",
                     _DEFAULT_S2V_LORA_STRENGTH),
+                lead_latents=int(_sc_num(
+                    site_config, "video_comfyui_s2v_decode_lead_latents",
+                    _DEFAULT_S2V_DECODE_LEAD_LATENTS)),
                 **values,
             )
             return graph, ""

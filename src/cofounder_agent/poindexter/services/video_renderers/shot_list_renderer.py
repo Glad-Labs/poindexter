@@ -49,6 +49,7 @@ import tempfile
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field, replace
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -56,7 +57,11 @@ import httpx
 
 from poindexter.plugins.media_compositor import CompositionRequest, CompositionScene
 from poindexter.schemas.video_shot_list import _DEMO_ID_RE, Shot, VideoShotList
-from poindexter.services.media_compositors.ffmpeg_local import KEN_BURNS_CENTER
+from poindexter.services.media_compositors.ffmpeg_local import (
+    KEN_BURNS_CENTER,
+    build_fit_filter,
+    fill_max_trim_pct,
+)
 from poindexter.services.settings_defaults import DEFAULTS, default_int
 from poindexter.services.video_providers import configured_animator
 from poindexter.services.video_renderers.shot_vision_qa import ShotQAResult, score_shot_frame
@@ -5320,17 +5325,16 @@ def _holds_last_frame(result: ShotRenderResult) -> bool:
 _CONTINUE_MIN_GAP_S = 0.5
 
 
-async def _last_frame_still(clip_path: str, *, width: int, height: int) -> str | None:
+async def _last_frame_still(
+    clip_path: str, *, width: int, height: int, max_trim_pct: float = 0.0,
+) -> str | None:
     """The final frame of ``clip_path``, fitted to ``width``x``height`` exactly
-    as the compositor fits a video scene (contain + centred pad). The
+    as the compositor fits a video scene (``build_fit_filter``). The
     continuation still then starts pixel-identical to where the clip stopped,
     so the cut between them is invisible. ``None`` on any failure: the caller
     keeps the single-scene layout."""
     out = f"{os.path.splitext(clip_path)[0]}_lastframe.png"
-    fit = (
-        f"scale=w={width}:h={height}:force_original_aspect_ratio=decrease,"
-        f"pad=w={width}:h={height}:x=(ow-iw)/2:y=(oh-ih)/2"
-    )
+    fit = build_fit_filter(width=width, height=height, max_trim_pct=max_trim_pct)
     try:
         # -sseof seeks near the end; -update 1 rewrites one file per decoded
         # frame, so what is left on disk is the clip's very last frame.
@@ -5432,6 +5436,7 @@ async def _scenes_for_plan(
     probe: Any = None,
     grab: Any = None,
     transitions: dict[str, Any] | None = None,
+    max_trim_pct: float = 0.0,
 ) -> list[CompositionScene]:
     """One composition scene per planned slot, with no clip ever looping.
 
@@ -5447,7 +5452,7 @@ async def _scenes_for_plan(
     from poindexter.services.media_compositors.ffmpeg_local import _is_still_image
 
     probe = probe or _probe_duration_s
-    grab = grab or _last_frame_still
+    grab = grab or partial(_last_frame_still, max_trim_pct=max_trim_pct)
     scene_plan = _merge_repeated_slots(scene_plan, rendered)
     clip_s: dict[int, float | None] = {}
     stills: dict[int, str | None] = {}
@@ -7224,6 +7229,7 @@ async def render_shot_list(
     scenes = await _scenes_for_plan(
         scene_plan, rendered, shot_list, width=width, height=height,
         transitions=transition_settings(site_config),
+        max_trim_pct=fill_max_trim_pct(site_config),
     )
     if endcard_scene is not None:
         # A SCENE, not a shot: shots_total / shots_carded stay untouched, so

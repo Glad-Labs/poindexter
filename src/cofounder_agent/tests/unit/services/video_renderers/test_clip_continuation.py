@@ -130,19 +130,37 @@ async def test_a_cycled_plan_probes_and_grabs_each_clip_once():
 @pytest.mark.skipif(not shutil.which("ffmpeg"), reason="needs ffmpeg on PATH")
 async def test_the_last_frame_is_fitted_like_the_compositor_fits_the_clip(tmp_path):
     clip = str(tmp_path / "hero.mp4")
-    # An 832x480 clip, the hero plate: letterboxed into 1920x1080, not cropped.
+    # An 832x480 clip, the hero plate: a near fit, so it fills 1920x1080 when
+    # a small trim is allowed and gets side bars when it is not.
     subprocess.run(
         ["ffmpeg", "-loglevel", "error", "-y", "-f", "lavfi", "-i",
-         "testsrc=size=832x480:rate=16:duration=2", "-pix_fmt", "yuv420p", clip],
+         "color=white:size=832x480:rate=16:duration=2", "-pix_fmt", "yuv420p", clip],
         check=True,
     )
-    still = await slr._last_frame_still(clip, width=1920, height=1080)
-    assert still and os.path.getsize(still) > 0
     from PIL import Image
 
-    with Image.open(still) as img:
-        assert img.size == (1920, 1080)
-        assert img.getpixel((5, 540))[:3] == (0, 0, 0)  # the pad bar, as in the clip scene
+    for trim, bar in ((0.0, True), (5.0, False)):
+        still = await slr._last_frame_still(clip, width=1920, height=1080, max_trim_pct=trim)
+        assert still and os.path.getsize(still) > 0
+        with Image.open(still) as img:
+            assert img.size == (1920, 1080)
+            assert (img.getpixel((5, 540))[:3] == (0, 0, 0)) is bar
+
+
+async def test_the_continuation_still_gets_the_same_trim_as_the_clip(monkeypatch):
+    # A still fitted differently from the clip it continues would jump at the cut.
+    seen: list[float] = []
+
+    async def _grab(path, *, width, height, max_trim_pct):
+        seen.append(max_trim_pct)
+        return "/w/last.png"
+
+    monkeypatch.setattr(slr, "_last_frame_still", _grab)
+    await slr._scenes_for_plan(
+        [(0, 18.0)], _results(("generative", "/w/a.mp4")), _shot_list(1), width=1920, height=1080,
+        probe=_Calls(clip_s=5.0).probe, max_trim_pct=5.0,
+    )
+    assert seen == [5.0]
 
 
 # ---------------------------------------------------------------------------
