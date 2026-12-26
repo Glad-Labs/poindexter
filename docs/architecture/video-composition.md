@@ -367,6 +367,23 @@ follows a card usually fits one clip without the cap moving anything.
 Look and timing are `short_graphics_*` settings. The faces must be installed in
 the image that renders: the worker ships JetBrains Mono and Liberation only.
 
+### A near-fit clip fills the frame (2026-12-24)
+
+The video models draw at 832x480 or 480x832. That is 26:15, not 16:9, so the
+compositor's contain-and-pad fit left a 24 px black bar on two sides of every
+generated clip: left and right on a long video, top and bottom on a Short. The
+first automatic daily news Short is where it was noticed; earlier ones have it.
+
+`ffmpeg_local.build_fit_filter` now fills the frame when that costs at most
+`video_clip_fill_max_trim_pct` (5) percent of the clip's width or height, cut
+evenly from both edges. The model plates need 2.5. Any other shape is still
+contained and padded, since cropping a landscape clip to a tall frame would
+lose most of the picture. 0 always pads. ffmpeg makes the choice per input.
+
+The still that continues a short clip (`_last_frame_still`) goes through the
+same filter with the same setting. If the two fits differed, the picture would
+jump at the cut. Stills with a Ken Burns move already filled the frame.
+
 ### Hero clips are judged on the frame the viewer sees longest (2026-09-25)
 
 A hero clip is ~5 s against a scene of ~11 s, and `_scenes_for_plan` continues

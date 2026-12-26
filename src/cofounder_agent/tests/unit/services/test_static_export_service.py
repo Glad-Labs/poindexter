@@ -580,6 +580,27 @@ class TestExportFullRebuild:
         assert any("fail" in e for e in result["errors"])
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(("lost", "refused"), [(5, False), (6, True)])
+    async def test_refuses_when_the_database_has_lost_live_posts(self, lost, refused):
+        """Rebuilding would overwrite the public index with only what is left."""
+        from poindexter.services import static_export_service as ses
+
+        pool = _make_full_rebuild_pool([{**_SAMPLE_POST, "slug": "left"}], [], [])
+        found = ses.OrphanPosts([], ["taken-down"], [f"lost-{i}" for i in range(lost)])
+        with patch.object(ses, "find_orphan_posts", AsyncMock(return_value=found)), patch.object(
+            ses, "_upload_json", AsyncMock(return_value="https://r2/x")
+        ) as upload, patch.object(ses, "_retire_slug", AsyncMock()) as retire:
+            result = await export_full_rebuild(pool, site_config=_seeded_sc())
+
+        assert result["success"] is not refused
+        if refused:
+            assert "6 live post(s) have no row" in result["error"]
+            upload.assert_not_awaited()
+            retire.assert_not_awaited()
+        else:
+            assert [c.args[0] for c in retire.await_args_list] == ["taken-down"]
+
+    @pytest.mark.asyncio
     async def test_db_exception_returns_error_dict(self):
         from unittest.mock import MagicMock
         broken_pool = MagicMock()

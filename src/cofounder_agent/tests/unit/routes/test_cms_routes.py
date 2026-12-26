@@ -680,6 +680,28 @@ class TestUpdatePost:
         assert resp.status_code == 200
         assert resp.json()["success"] is True
 
+    @pytest.mark.parametrize(("new_slug", "retired"), [("moved", True), ("same", False)])
+    def test_a_changed_slug_retires_the_old_public_file(self, new_slug, retired):
+        conn = MagicMock()
+        conn.execute = AsyncMock(return_value="UPDATE 1")
+        conn.fetchrow = AsyncMock(return_value={"slug": "same"})
+        cm = MagicMock()
+        cm.__aenter__ = AsyncMock(return_value=conn)
+        cm.__aexit__ = AsyncMock(return_value=None)
+        pool = MagicMock()
+        pool.acquire = MagicMock(return_value=cm)
+
+        with patch("poindexter.routes.cms_routes.get_db_pool", new=AsyncMock(return_value=pool)), \
+             patch("poindexter.services.static_export_service._retire_slug", new=AsyncMock()) as retire:
+            resp = TestClient(_build_app()).patch(
+                f"/api/posts/{POST_UUID}",
+                json={"slug": new_slug},
+                headers={"Authorization": "Bearer test-token"},
+            )
+
+        assert resp.status_code == 200
+        assert [c.args[0] for c in retire.await_args_list] == (["same"] if retired else [])
+
     def test_no_valid_fields_returns_400(self):
         with patch("poindexter.routes.cms_routes.get_db_pool", new=AsyncMock(return_value=MagicMock())):
             client = TestClient(_build_app())
@@ -885,18 +907,22 @@ class TestUpdatePostPrefixResolution:
 # ---------------------------------------------------------------------------
 
 
+_RETIRE = "poindexter.services.static_export_service._retire_slug"
+
+
 @pytest.mark.unit
 class TestDeletePost:
     def test_success_returns_204(self):
         conn = MagicMock()
-        conn.execute = AsyncMock(return_value="DELETE 1")
+        conn.fetchrow = AsyncMock(return_value={"slug": "gone"})
         cm = MagicMock()
         cm.__aenter__ = AsyncMock(return_value=conn)
         cm.__aexit__ = AsyncMock(return_value=None)
         pool = MagicMock()
         pool.acquire = MagicMock(return_value=cm)
 
-        with patch("poindexter.routes.cms_routes.get_db_pool", new=AsyncMock(return_value=pool)):
+        with patch("poindexter.routes.cms_routes.get_db_pool", new=AsyncMock(return_value=pool)), \
+             patch(_RETIRE, new=AsyncMock()) as retire:
             client = TestClient(_build_app())
             resp = client.delete(
                 "/api/posts/post-001",
@@ -904,42 +930,46 @@ class TestDeletePost:
             )
 
         assert resp.status_code == 204
+        assert retire.await_args.args[0] == "gone"
 
     def test_not_found_returns_404(self):
         conn = MagicMock()
-        conn.execute = AsyncMock(return_value="DELETE 0")
+        conn.fetchrow = AsyncMock(return_value=None)
         cm = MagicMock()
         cm.__aenter__ = AsyncMock(return_value=conn)
         cm.__aexit__ = AsyncMock(return_value=None)
         pool = MagicMock()
         pool.acquire = MagicMock(return_value=cm)
 
-        with patch("poindexter.routes.cms_routes.get_db_pool", new=AsyncMock(return_value=pool)):
+        with patch("poindexter.routes.cms_routes.get_db_pool", new=AsyncMock(return_value=pool)), \
+             patch(_RETIRE, new=AsyncMock()) as retire:
             client = TestClient(_build_app())
             resp = client.delete(
                 "/api/posts/missing-id",
                 headers={"Authorization": "Bearer test-token"},
             )
         assert resp.status_code == 404
+        retire.assert_not_awaited()
 
     def test_delete_uses_id_param(self):
         """Verify the SQL uses the post_id from the URL."""
         conn = MagicMock()
-        conn.execute = AsyncMock(return_value="DELETE 1")
+        conn.fetchrow = AsyncMock(return_value={"slug": "gone"})
         cm = MagicMock()
         cm.__aenter__ = AsyncMock(return_value=conn)
         cm.__aexit__ = AsyncMock(return_value=None)
         pool = MagicMock()
         pool.acquire = MagicMock(return_value=cm)
 
-        with patch("poindexter.routes.cms_routes.get_db_pool", new=AsyncMock(return_value=pool)):
+        with patch("poindexter.routes.cms_routes.get_db_pool", new=AsyncMock(return_value=pool)), \
+             patch(_RETIRE, new=AsyncMock()):
             client = TestClient(_build_app())
             client.delete(
                 "/api/posts/abc-123",
                 headers={"Authorization": "Bearer test-token"},
             )
 
-        args = conn.execute.await_args.args
+        args = conn.fetchrow.await_args.args
         assert "DELETE FROM posts" in args[0]
         assert args[1] == "abc-123"
 

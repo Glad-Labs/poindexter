@@ -2,6 +2,42 @@
 
 ## Unreleased
 
+## [0.168.0](https://github.com/Glad-Labs/poindexter/compare/v0.167.2...v0.168.0) (2026-12-25)
+
+
+### Features
+
+* **monitoring:** the YouTube board shows what people searched for ([#4868](https://github.com/Glad-Labs/poindexter/issues/4868))
+
+
+### Bug Fixes
+
+* a posted promo can't be rejected, a decided batch can't be decided twice ([#4862](https://github.com/Glad-Labs/poindexter/issues/4862))
+* **alerts:** the low-disk alert says how much is free, and fits any disk ([#4848](https://github.com/Glad-Labs/poindexter/issues/4848))
+* **content:** a URL in a code example is not a source, and a leftover lookup marker is a reject ([#4849](https://github.com/Glad-Labs/poindexter/issues/4849))
+* **deploy:** a deploy no longer starts the GPU services during a game ([#4864](https://github.com/Glad-Labs/poindexter/issues/4864))
+* **deploy:** the code waits for the worker image it needs ([#4847](https://github.com/Glad-Labs/poindexter/issues/4847))
+* **feeds:** a text-only feed change no longer warns of a missed rebuild ([#4873](https://github.com/Glad-Labs/poindexter/issues/4873))
+* **feeds:** podcast and video episodes no longer show markup or '---' as their description ([#4851](https://github.com/Glad-Labs/poindexter/issues/4851))
+* host commands reach the model server; gate totals count rewritten rejects ([#4857](https://github.com/Glad-Labs/poindexter/issues/4857))
+* **mcp:** check_health checks the site, not whatever is on port 3000 ([#4861](https://github.com/Glad-Labs/poindexter/issues/4861))
+* **mcp:** memory search works again, and the connector's crashes get reported ([#4859](https://github.com/Glad-Labs/poindexter/issues/4859))
+* **monitoring:** article panels count every rejection and name the real writer ([#4867](https://github.com/Glad-Labs/poindexter/issues/4867))
+* **monitoring:** cloud spend excludes electricity; stray secrets get encrypted ([#4865](https://github.com/Glad-Labs/poindexter/issues/4865))
+* **monitoring:** dashboard panels that read the wrong process show real numbers ([#4863](https://github.com/Glad-Labs/poindexter/issues/4863))
+* **monitoring:** the link check reads the dashboards, and a quiet source is not a dead one ([#4854](https://github.com/Glad-Labs/poindexter/issues/4854))
+* **monitoring:** uptime, restarts, memory and electricity show real numbers ([#4866](https://github.com/Glad-Labs/poindexter/issues/4866))
+* **qa:** the critic reviews the article, not its own instructions ([#4850](https://github.com/Glad-Labs/poindexter/issues/4850))
+* **retention:** hourly rollups keep every reading they delete ([#4869](https://github.com/Glad-Labs/poindexter/issues/4869))
+* **seo:** a post's Google numbers are counted once ([#4870](https://github.com/Glad-Labs/poindexter/issues/4870))
+* **taps:** a tap runs on its own schedule, not on every hourly walk ([#4856](https://github.com/Glad-Labs/poindexter/issues/4856))
+* **video:** news Shorts get their own thumbnail words; the caption check spells numbers on both sides ([#4852](https://github.com/Glad-Labs/poindexter/issues/4852))
+
+
+### Code Refactoring
+
+* **cli:** remove `poindexter stores`, which controlled nothing ([#4858](https://github.com/Glad-Labs/poindexter/issues/4858))
+
 ## [0.167.2](https://github.com/Glad-Labs/poindexter/compare/v0.167.1...v0.167.2) (2026-12-24)
 
 

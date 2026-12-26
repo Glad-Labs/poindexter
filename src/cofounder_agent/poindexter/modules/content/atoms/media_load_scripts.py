@@ -25,6 +25,7 @@ import logging
 from typing import Any
 
 from poindexter.plugins.atom import AtomMeta, FieldSpec, RetryPolicy
+from poindexter.services.short_hook import open_on_claim
 
 logger = logging.getLogger(__name__)
 
@@ -130,8 +131,9 @@ async def run(state: dict[str, Any]) -> dict[str, Any]:
         "podcast_script": meta.get("podcast_script", _EMPTY["podcast_script"]),
         "video_long_script": meta.get("video_long_script", _EMPTY["video_long_script"]),
         "video_scenes": meta.get("video_scenes", _EMPTY["video_scenes"]),
-        "short_summary_script": meta.get(
-            "short_summary_script", _EMPTY["short_summary_script"],
+        # Scripts frozen before a hook rule existed still open the old way.
+        "short_summary_script": open_on_claim(
+            meta.get("short_summary_script") or _EMPTY["short_summary_script"],
         ),
         "video_shot_list": meta.get("video_shot_list", _EMPTY["video_shot_list"]),
         "short_shot_list": meta.get("short_shot_list", _EMPTY["short_shot_list"]),

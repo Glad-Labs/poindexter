@@ -73,15 +73,24 @@ class TestRetireHelpers:
             await ses._retire_slug("ghost", site_config=SiteConfig())
 
     @pytest.mark.asyncio
-    async def test_sweep_retires_only_unpublished(self):
+    async def test_only_a_post_with_a_row_counts_as_taken_down(self):
+        """A slug the database has never heard of may be a post it has lost."""
+        conn = MagicMock()
+        conn.fetch = AsyncMock(return_value=[{"slug": "rejected-post"}])
+        cm = MagicMock()
+        cm.__aenter__ = AsyncMock(return_value=conn)
+        cm.__aexit__ = AsyncMock(return_value=False)
+        pool = MagicMock()
+        pool.acquire = MagicMock(return_value=cm)
+
         with patch.object(
             ses,
             "_list_exported_post_slugs",
-            AsyncMock(return_value=["live", "ghost-1", "ghost-2"]),
-        ), patch.object(ses, "_retire_slug", AsyncMock()) as retire:
-            retired = await ses._sweep_orphan_post_jsons(
-                {"live"}, site_config=SiteConfig()
-            )
+            AsyncMock(return_value=["live", "rejected-post", "lost-post"]),
+        ):
+            found = await ses.find_orphan_posts(pool, {"live"}, site_config=SiteConfig())
 
-        assert sorted(retired) == ["ghost-1", "ghost-2"]
-        assert retire.await_count == 2
+        assert found.exported == ["live", "rejected-post", "lost-post"]
+        assert found.takedowns == ["rejected-post"]
+        assert found.unknown == ["lost-post"]
+        assert conn.fetch.await_args.args[1] == ["rejected-post", "lost-post"]

@@ -91,7 +91,7 @@ stylized one needs people allowed at all.
 to the frame's shape, about its centre. The presenter's portrait is a wide
 head-and-shoulders picture, and the middle of it in a 9:16 frame is a face
 that fills the screen. `portrait_url_vertical` is the same person drawn for a
-tall frame (head and shoulders to mid-chest, hands out of frame), and a Short
+tall frame (head and shoulders, cut just below the neckline), and a Short
 uses it when it is set (`Persona.portrait_for`). It was made from the wide
 portrait with the image-edit model (`reference_frames.render_reference_frame`,
 one reference), which kept the face, then cropped. Cast shots are unchanged.

@@ -12,6 +12,7 @@ a deterministic gate, ONE corrective call when the gate fails, and a fallback
 that is never worse than doing nothing.
 
     generate the script
+      -> open_on_claim                 cut a run-up / "This article proves"
       -> hook_defects(sentence 1)      no defects -> done, no LLM call
       -> one focused call, own model   the ONLY job is that sentence
       -> hook_defects(the new one)     better -> splice it into the script
@@ -34,6 +35,7 @@ from poindexter.services.short_hook import (
     content_defects,
     first_sentence,
     hook_limits,
+    open_on_claim,
     runaway_factor,
     sentences,
     strip_preamble,
@@ -101,7 +103,7 @@ def build_hook_prompt(
         "the video's title, so:\n"
         f"- at most {max_words} words and {max_chars} characters\n"
         "- name this article's own subject in the first three words\n"
-        "- state the single most surprising concrete thing the article proves\n"
+        "- state the single most surprising concrete thing in it\n"
         "- make the claim; never describe the article. Do not begin with "
         "\"Discover how\", \"Learn how\", \"Find out\", \"This article\" or "
         "\"Here's why\"\n"
@@ -191,13 +193,17 @@ async def repair_short_hook(
 
     Never raises and never returns a worse hook: a GPU-busy skip, a dispatch
     failure, an unusable reply, or a replacement that scores no better than
-    the original all leave ``script`` exactly as it came in.
+    the original all leave the opener as it was, apart from the free cut
+    ``open_on_claim`` makes first.
 
     Passing ``max_wait_s`` opts this call into the admission contract, so its
     work can be SKIPPED under GPU contention — which is the right trade here
     and why it is allowlisted: the cost of skipping is one weaker title on one
     Short, and the payload's strip still improves it at upload time.
     """
+    # The gate below judges the stripped sentence, so a strippable opener was
+    # never a defect, and until 2026-12-26 nothing cut it from the narration.
+    script = open_on_claim(script)
     original = first_sentence(script)
     max_chars, max_words = hook_limits(site_config)
     runaway = runaway_factor(site_config)

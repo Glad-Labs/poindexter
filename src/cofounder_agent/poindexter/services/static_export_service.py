@@ -31,7 +31,7 @@ import os
 import re as _re_markdown
 import tempfile
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, NamedTuple
 
 from poindexter.services.logger_config import get_logger
 from poindexter.services.site_config import SiteConfig
@@ -434,21 +434,44 @@ async def _list_exported_post_slugs(*, site_config: SiteConfig) -> list[str]:
     return slugs
 
 
-async def _sweep_orphan_post_jsons(
-    published_slugs: set[str], *, site_config: SiteConfig,
-) -> list[str]:
-    """Retire every exported post slug NOT in ``published_slugs``.
+class OrphanPosts(NamedTuple):
+    """Exported post files whose slug is not in the published set."""
 
-    Returns the list of retired slugs. Shared by ``export_full_rebuild`` and
-    the ``static_export_orphan_sweep`` janitor job.
+    exported: list[str]
+    takedowns: list[str]
+    """The post still has a row, in a status other than published: retire the file."""
+    unknown: list[str]
+    """No row at all: the file may be the last copy of a post the database lost."""
+
+
+async def find_orphan_posts(
+    pool, published_slugs: set[str], *, site_config: SiteConfig,
+) -> OrphanPosts:
+    """Sort the exported posts nobody publishes into takedowns and unknowns.
+
+    A post taken down keeps its row (``rejected`` / ``archived`` / ``draft``), so
+    the row is the proof that someone meant it. A slug with no row proves
+    nothing: after a restore from an older dump, or on a rebuilt database, it is
+    a live post the database has forgotten, and its public file is what
+    ``scripts/dr-reimport-posts-from-r2.py`` rebuilds it from. Deleting those
+    would destroy the last copy. The two paths that remove a row or change its
+    slug (``DELETE`` and ``PATCH /api/posts/{id}``) retire the old file
+    themselves.
     """
     exported = await _list_exported_post_slugs(site_config=site_config)
-    retired: list[str] = []
-    for slug in exported:
-        if slug not in published_slugs:
-            await _retire_slug(slug, site_config=site_config)
-            retired.append(slug)
-    return retired
+    orphans = [slug for slug in exported if slug not in published_slugs]
+    if not orphans:
+        return OrphanPosts(exported, [], [])
+    async with pool.acquire() as conn:
+        rows = await conn.fetch(
+            "SELECT slug FROM posts WHERE slug = ANY($1::text[])", orphans,
+        )
+    known = {r["slug"] for r in rows}
+    return OrphanPosts(
+        exported,
+        [s for s in orphans if s in known],
+        [s for s in orphans if s not in known],
+    )
 
 
 async def reexport_posts(pool, slugs: list[str], *, site_config: SiteConfig | None) -> int:
@@ -592,6 +615,23 @@ async def export_full_rebuild(
         categories = await _fetch_categories(pool)
         authors = await _fetch_authors(pool)
 
+        # Before writing anything: a rebuild replaces posts/index.json with the
+        # posts the database knows. If the database is missing many that are
+        # live, that would empty the public site and lose the list the
+        # re-import tool reads.
+        orphans = await find_orphan_posts(
+            pool, {p["slug"] for p in all_posts}, site_config=_sc,
+        )
+        max_unknown = _sc.get_int("static_export_max_unknown_posts", 5)
+        if len(orphans.unknown) > max_unknown:
+            message = (
+                f"refused: {len(orphans.unknown)} live post(s) have no row in the "
+                f"database (limit static_export_max_unknown_posts={max_unknown}). "
+                "Re-import them with scripts/dr-reimport-posts-from-r2.py first."
+            )
+            logger.error("[STATIC_EXPORT] Full rebuild %s", message)
+            return {"success": False, "error": message}
+
         index_data = {
             "posts": [_post_summary(p) for p in all_posts],
             "total": len(all_posts),
@@ -606,20 +646,15 @@ async def export_full_rebuild(
             if not await _upload_json(key, _to_json(full), site_config=_sc):
                 errors.append(key)
 
-        # Retire any per-post JSON whose slug is no longer published — a
-        # leftover from a takedown that would otherwise serve a stale
-        # soft-404 (#1146). Best-effort: never let cleanup fail the rebuild.
-        try:
-            retired = await _sweep_orphan_post_jsons(
-                {p["slug"] for p in all_posts}, site_config=_sc,
+        # Retire any per-post JSON whose post was taken down: it would
+        # otherwise serve a stale soft-404 (#1146). _retire_slug never raises.
+        for slug in orphans.takedowns:
+            await _retire_slug(slug, site_config=_sc)
+        if orphans.takedowns:
+            logger.info(
+                "[STATIC_EXPORT] Retired %d orphaned post JSON(s): %s",
+                len(orphans.takedowns), ", ".join(sorted(orphans.takedowns)[:20]),
             )
-            if retired:
-                logger.info(
-                    "[STATIC_EXPORT] Retired %d orphaned post JSON(s): %s",
-                    len(retired), ", ".join(sorted(retired)[:20]),
-                )
-        except Exception as e:  # noqa: BLE001
-            logger.warning("[STATIC_EXPORT] orphan sweep failed: %s", e)
 
         cat_data = [{"id": str(c["id"]), "name": c["name"], "slug": c["slug"],
                       "description": c.get("description")} for c in categories]

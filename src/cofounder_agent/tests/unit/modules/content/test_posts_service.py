@@ -262,15 +262,15 @@ class TestGetPostBySlug:
 
 @pytest.mark.unit
 class TestDeletePost:
-    async def test_returns_true_when_deleted(self):
-        pool, _ = _make_pool(execute_return="DELETE 1")
+    async def test_returns_the_slug_when_deleted(self):
+        pool, _ = _make_pool(fetchrow_return={"slug": "gone"})
         svc = PostsService(pool=pool)
-        assert await svc.delete_post("post-001") is True
+        assert await svc.delete_post("post-001") == {"slug": "gone"}
 
-    async def test_returns_false_when_not_found(self):
-        pool, _ = _make_pool(execute_return="DELETE 0")
+    async def test_returns_none_when_not_found(self):
+        pool, _ = _make_pool(fetchrow_return=None)
         svc = PostsService(pool=pool)
-        assert await svc.delete_post("missing") is False
+        assert await svc.delete_post("missing") is None
 
 
 # ---------------------------------------------------------------------------

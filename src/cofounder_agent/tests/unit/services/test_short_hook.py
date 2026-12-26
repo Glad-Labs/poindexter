@@ -20,6 +20,7 @@ from poindexter.services.short_hook import (
     hook_defects,
     hook_limits,
     is_acceptable_hook,
+    open_on_claim,
     sentences,
     strip_preamble,
     strip_scaffold,
@@ -395,3 +396,49 @@ class TestAnnouncerFamilies:
     )
     def test_the_words_elsewhere_are_not_announcers(self, sentence):
         assert "describes_article" not in hook_defects(sentence)
+
+
+class TestThisArticleProves:
+    """The script prompt asked for "a flat claim THIS article proves" and the
+    model read it back: every blog Short from mid-October to 2026-12-25."""
+
+    @pytest.mark.parametrize(
+        ("sentence", "claim"),
+        [
+            ("This article proves your GPU isn't enough for AI image generation.",
+             "Your GPU isn't enough for AI image generation."),
+            ("This article proves Linux 7.5 patch removes 67 lines.",
+             "Linux 7.5 patch removes 67 lines."),
+            ("This article proves that voltage sag is real.", "Voltage sag is real."),
+            ("This article shows how the lock was wrecking our sweep.",
+             "The lock was wrecking our sweep."),
+        ],
+    )
+    def test_the_opener_is_cut_to_its_claim(self, sentence, claim):
+        assert strip_preamble(sentence) == claim
+
+    def test_the_rest_of_the_script_survives(self):
+        script = "This article proves voltage sag is real. Two GPUs hit peak load."
+        assert open_on_claim(script) == "Voltage sag is real. Two GPUs hit peak load."
+
+    @pytest.mark.parametrize(
+        "script", ["", "Voltage sag is real.\n\nTwo GPUs  hit peak load."],
+    )
+    def test_a_script_that_needs_no_cut_is_untouched(self, script):
+        assert open_on_claim(script) == script
+
+    @pytest.mark.parametrize(
+        "sentence",
+        ["Voltage sag is real.", "Shortages hit SSD prices.", "Volta GPUs still sell.",
+         "Titles from the model run long.", "Short context windows hide the leak."],
+    )
+    def test_a_word_that_starts_like_a_label_keeps_its_letters(self, sentence):
+        assert strip_scaffold(sentence) == sentence
+
+    @pytest.mark.parametrize(
+        "labelled",
+        ["HOOK: It works.", "**Narration:** It works.", "**VO**: It works.",
+         "**Hook** It works.", "Voice over: It works."],
+    )
+    def test_a_real_label_still_comes_off(self, labelled):
+        assert strip_scaffold(labelled) == "It works."

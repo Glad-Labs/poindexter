@@ -84,8 +84,12 @@ _PREAMBLE_RE = re.compile(
 _DESCRIBES_RE = re.compile(
     r"^(?:"
     r"(?:discover|learn|find out|see|explore|uncover)\s+(?:how|why|what|that)"
-    r"|this (?:article|post|video|short)\s+(?:reveals|explains|shows|covers|looks at|explores)"
-    r"\s*(?:how|why|what|that)?"
+    # "proves" was missing until 2026-12-26 while the script prompt asked for "a
+    # flat claim THIS article proves": the model read the phrase back, and every
+    # blog Short written from mid-October on opened "This article proves ...".
+    r"|this (?:article|post|video|short)\s+(?:reveals|explains|shows|covers|looks at|explores"
+    r"|proves|demonstrates|confirms|argues|finds)"
+    r"(?:\s+(?:how|why|what|that)\b)?"
     r"|here['’]s (?:how|why|what)"
     # "Get ready to supercharge your local LLM inference" -> "Supercharge your
     # local LLM inference": what survives is an imperative, i.e. a usable hook.
@@ -151,8 +155,11 @@ _SCAFFOLD_RE = re.compile(
     r"^\s*(?:"
     r"```[\w+-]*\s*"                     # an opened code fence
     r"|\[[^\]]{1,40}\]\s*"                    # [ Hook ] / [0:00] / [Intro music plays]
+    # HOOK: / **Narration:** / **VO**: / **Hook** — a label needs its colon or
+    # its bold. With both optional, "Voltage sag is real" lost its "Vo" and
+    # "Shortages hit SSDs" its "Short" (2026-12-26).
     r"|\**(?:hook|narration|short|scene|voice ?over|vo|title|opening line)"
-    r"\s*:?\s*\**\s*:?\s*"                    # HOOK: / **Narration:** / **VO**:
+    r"(?:\s*\**\s*:\s*\**|\s*\*\*)\s*"
     r")+",
     re.I,
 )
@@ -242,6 +249,23 @@ def strip_preamble(sentence: str) -> str:
     if stripped == clean or len(stripped.split()) < HOOK_MIN_WORDS:
         return clean
     return stripped[:1].upper() + stripped[1:]
+
+
+def open_on_claim(script: str) -> str:
+    """``script`` with :func:`strip_preamble` applied to its first sentence.
+
+    The YouTube title is stripped when it is built. The narration needs the
+    same cut, or the presenter says "This article proves ..." under a title
+    that does not. A script whose opener needs no cut comes back unchanged,
+    byte for byte.
+    """
+    parts = sentences(script)
+    if not parts:
+        return script
+    opener = strip_preamble(parts[0])
+    if not opener or opener == parts[0]:
+        return script
+    return " ".join([opener, *parts[1:]])
 
 
 def _title_words(title: str) -> set[str]:
@@ -359,6 +383,7 @@ __all__ = [
     "hook_defects",
     "hook_limits",
     "is_acceptable_hook",
+    "open_on_claim",
     "runaway_factor",
     "sentences",
     "strip_preamble",

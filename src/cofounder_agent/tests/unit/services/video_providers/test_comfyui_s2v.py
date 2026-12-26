@@ -166,7 +166,7 @@ def _graph(**overrides):
 
 class TestBuildS2VGraph:
     def test_single_chunk_wiring(self):
-        g = _graph()
+        g = _graph(lead_latents=0)
         assert _by_class(g, "WanSoundImageToVideoExtend") == {}
         (enc_id, enc), = _by_class(g, "AudioEncoderEncode").items()
         (aud_id, aud), = _by_class(g, "LoadAudio").items()
@@ -227,6 +227,91 @@ class TestBuildS2VGraph:
         assert _by_class(g, "AudioEncoderLoader")["5"]["inputs"]["audio_encoder_name"] == "w2v.safetensors"
         assert _by_class(g, "CLIPLoader")["3"]["inputs"]["clip_name"] == "te.safetensors"
         assert _by_class(g, "VAELoader")["4"]["inputs"]["vae_name"] == "vae.safetensors"
+
+
+# ---------------------------------------------------------------------------
+# decode lead-in
+# ---------------------------------------------------------------------------
+
+def _frames_of(graph):
+    """What ``CreateVideo`` is handed, worked out from the wiring alone.
+
+    A latent is ``(sampler id, position)``. The VAE turns the first latent of
+    whatever it is given into one frame and every other into four; a frame is
+    ``(latent, which of its four, is it the cold first one)``.
+    """
+    def run(ref):
+        node = graph[ref[0]]
+        kind, inp = node["class_type"], node["inputs"]
+        if kind == "KSampler":
+            length = graph[inp["latent_image"][0]]["inputs"]["length"]
+            return [(ref[0], i) for i in range((length - 1) // 4 + 1)]
+        if kind == "VAEEncode":
+            scaled = graph[inp["pixels"][0]]["inputs"]
+            assert (graph[scaled["image"][0]]["class_type"], scaled["crop"]) == ("LoadImage", "center")
+            return [("portrait", 0)]
+        if kind == "LatentCut":
+            src, at = run(inp["samples"]), inp["index"]
+            at = at if at >= 0 else max(at, -len(src)) + len(src)
+            return src[at:at + inp["amount"]]
+        if kind == "LatentConcat":
+            return run(inp["samples1"]) + run(inp["samples2"])
+        if kind == "VAEDecode":
+            first, *rest = run(inp["samples"])
+            return [(first, 3, True)] + [(lat, k, False) for lat in rest for k in range(4)]
+        if kind == "ImageFromBatch":
+            return run(inp["image"])[inp["batch_index"]:inp["batch_index"] + inp["length"]]
+        if kind == "ImageBatch":
+            return run(inp["image1"]) + run(inp["image2"])
+        raise AssertionError(kind)
+
+    (video,) = _by_class(graph, "CreateVideo").values()
+    return run(video["inputs"]["images"])
+
+
+class TestDecodeLeadIn:
+    """A chunk decoded on its own opened on a ghosted frame and an orange tint
+    (2026-12-24): its first latent holds four frames and the VAE read it as one."""
+
+    @pytest.mark.parametrize("chunks", [1, 2, 4])
+    @pytest.mark.parametrize("lead", [1, 3, 20, 99])
+    @pytest.mark.parametrize("length", [77, 49])
+    def test_no_cold_frame_and_no_frame_moves(self, chunks, lead, length):
+        alone = _frames_of(_graph(chunks=chunks, length=length, lead_latents=0))
+        led = _frames_of(_graph(chunks=chunks, length=length, lead_latents=lead))
+        assert len(led) == len(alone) == chunks * length
+        # Same moment at every position, so the lips stay where they were.
+        assert [f[:2] for f in led] == [f[:2] for f in alone]
+        assert sum(f[2] for f in alone) == chunks  # the fault, one per chunk
+        assert not any(f[2] for f in led)
+
+    def test_first_chunk_goes_behind_the_portrait_and_later_ones_behind_the_video_so_far(self):
+        g = _graph(chunks=3, lead_latents=3)
+        lead = {d: g[g[d]["inputs"]["samples"][0]]["inputs"]["samples1"][0] for d in ("14", "22", "27")}
+        portrait = g[lead["14"]]
+        assert portrait["class_type"] == "VAEEncode"
+        scaled = g[portrait["inputs"]["pixels"][0]]["inputs"]
+        assert (scaled["width"], scaled["height"]) == (832, 480)
+        for dec, so_far in (("22", ["13", 0]), ("27", ["24", 0])):
+            cut = g[lead[dec]]["inputs"]
+            assert (cut["samples"], cut["index"], cut["amount"]) == (so_far, -3, 3)
+
+    def test_the_lead_never_reaches_the_sampling(self):
+        """Extend reads its audio offset off the latent's length."""
+        for lead in (0, 3):
+            exts = _by_class(_graph(chunks=3, lead_latents=lead), "WanSoundImageToVideoExtend")
+            assert [e["inputs"]["video_latent"] for e in exts.values()] == [["13", 0], ["24", 0]]
+
+    @pytest.mark.parametrize("settings, cuts", [
+        ({}, [4, 12]), ({"video_comfyui_s2v_decode_lead_latents": "2"}, [4, 8]),
+        ({"video_comfyui_s2v_decode_lead_latents": "0"}, []),
+    ])
+    async def test_the_setting_reaches_the_graph(self, tmp_path, fast_poll, settings, cuts):
+        fake = _FakeClient(_happy_routes())
+        with _patched_client(fake):
+            await ComfyUIProvider().fetch("p", _config(tmp_path, settings=settings, audio_duration_s=9.0))
+        trims = [n["inputs"]["batch_index"] for n in _by_class(fake.submitted_graphs[0], "ImageFromBatch").values()]
+        assert trims == cuts
 
 
 # ---------------------------------------------------------------------------
@@ -368,7 +453,7 @@ class TestFetchSpeech:
         only the previous chunk, chunks 3+ restarted their audio window at 4.8 s:
         the closing presenter of render c1c43a8b mouthed the words from 4.8-9.6 s
         twice over (2026-09-17). The latent must accumulate."""
-        g = _graph(chunks=4)
+        g = _graph(chunks=4, lead_latents=0)
         exts = _by_class(g, "WanSoundImageToVideoExtend")
         cats = _by_class(g, "LatentConcat")
         samplers = _by_class(g, "KSampler")

@@ -12,6 +12,8 @@ Outcomes worth pinning:
 5. **max_per_run cap** — never retire more than the cap in one cycle; the
    remainder is reported, not silently dropped.
 6. **DB query failure** → ok=False.
+7. **No row at all** — a live file the database has no row for is kept and
+   reported: after a restore it is the last copy of that post.
 
 The DB pool and the two ``static_export_service`` helpers are mocked — no
 real network, storage, or DB calls.
@@ -28,18 +30,27 @@ from poindexter.services.jobs.static_export_orphan_sweep import StaticExportOrph
 from poindexter.services.site_config import SiteConfig
 
 _EXPORTED = "poindexter.services.static_export_service._list_exported_post_slugs"
+_FINDING = "poindexter.services.jobs.static_export_orphan_sweep.emit_finding"
 _RETIRE = "poindexter.services.static_export_service._retire_slug"
 
 
-def _make_pool(published_slugs, *, fetch_error: Exception | None = None) -> Any:
-    """asyncpg pool whose ``conn.fetch`` returns the published slug rows."""
+def _make_pool(
+    published_slugs, *, lost=(), fetch_error: Exception | None = None,
+) -> Any:
+    """asyncpg pool answering the job's two queries.
+
+    The published-set query returns ``published_slugs``. The row lookup returns
+    every orphan it is asked about except those in ``lost``.
+    """
     conn = AsyncMock()
     if fetch_error is not None:
         conn.fetch = AsyncMock(side_effect=fetch_error)
     else:
-        conn.fetch = AsyncMock(
-            return_value=[{"slug": s} for s in published_slugs]
-        )
+        async def fetch(_query, *args):
+            slugs = [s for s in args[0] if s not in lost] if args else published_slugs
+            return [{"slug": s} for s in slugs]
+
+        conn.fetch = fetch
     ctx = AsyncMock()
     ctx.__aenter__ = AsyncMock(return_value=conn)
     ctx.__aexit__ = AsyncMock(return_value=False)
@@ -136,6 +147,47 @@ class TestStaticExportOrphanSweep:
         assert len(_retired_slugs(retire)) == 2
         # The remainder must be surfaced, not silently dropped.
         assert "more remain" in result.detail
+
+    @pytest.mark.asyncio
+    async def test_an_empty_database_deletes_nothing(self):
+        """The recovery case: the worker is up before the posts are back."""
+        exported = [f"post-{i}" for i in range(60)]
+        pool = _make_pool([], lost=exported)
+        with patch(_EXPORTED, AsyncMock(return_value=exported)), patch(
+            _RETIRE, AsyncMock()
+        ) as retire, patch(_FINDING) as finding:
+            result = await StaticExportOrphanSweepJob().run(
+                pool, {"_site_config": SiteConfig()}
+            )
+
+        retire.assert_not_awaited()
+        assert result.changes_made == 0
+        assert result.metrics["unknown_kept"] == 60
+        assert "kept 60" in result.detail
+        kwargs = finding.call_args.kwargs
+        assert kwargs["kind"] == "static_export_unknown_posts"
+        assert "`post-0`" in kwargs["body"]
+        assert "and 10 more" in kwargs["body"]
+
+    @pytest.mark.asyncio
+    async def test_a_lost_post_does_not_stop_a_real_takedown(self):
+        pool = _make_pool(["alive"], lost=["lost"])
+        with patch(_EXPORTED, AsyncMock(return_value=["alive", "ghost", "lost"])), patch(
+            _RETIRE, AsyncMock()
+        ) as retire, patch(_FINDING) as finding:
+            await StaticExportOrphanSweepJob().run(pool, {"_site_config": SiteConfig()})
+
+        assert _retired_slugs(retire) == ["ghost"]
+        finding.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_nothing_is_reported_when_every_orphan_has_a_row(self):
+        pool = _make_pool(["alive"])
+        with patch(_EXPORTED, AsyncMock(return_value=["alive", "ghost"])), patch(
+            _RETIRE, AsyncMock()
+        ), patch(_FINDING) as finding:
+            await StaticExportOrphanSweepJob().run(pool, {"_site_config": SiteConfig()})
+        finding.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_db_failure_fails_loud(self):
