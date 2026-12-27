@@ -48,7 +48,11 @@ import logging
 from typing import Any
 
 from poindexter.modules.content.atoms._pool import resolve_pool
-from poindexter.modules.content.atoms._qa_rail_common import resolve_gate_states, reviewer_to_dict
+from poindexter.modules.content.atoms._qa_rail_common import (
+    obeys_gate_switch,
+    resolve_gate_states,
+    reviewer_to_dict,
+)
 from poindexter.plugins.atom import AtomMeta, FieldSpec
 
 logger = logging.getLogger(__name__)
@@ -127,6 +131,7 @@ def _feedback(result: Any, penalty_count: int) -> str:
     return " ".join(lines)
 
 
+@obeys_gate_switch("numeric_fidelity")
 async def run(state: dict[str, Any]) -> dict[str, Any]:
     content = (state.get("content") or "").strip()
     site_config = state.get("site_config")

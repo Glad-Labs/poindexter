@@ -16,7 +16,7 @@ def _budget(*vals):
     """Async stand-in for the now-async ``_budget_inputs`` (resolves the
     gpu_vram_total_gb 'auto' sentinel via the GPU registry, 2026-06-28)."""
 
-    async def _f(_pc):
+    async def _f(_pc, _model=""):
         return vals
 
     return _f
@@ -50,6 +50,46 @@ async def test_clamp_num_ctx_reduces_when_over_budget(monkeypatch):
         num_ctx=65536, provider_config={},
     )
     assert 0 < clamped < 65536
+
+
+async def test_a_model_too_big_for_the_card_keeps_its_context(monkeypatch):
+    """18GB of weights on a 16GB card: the arithmetic answer is a context of 0,
+    which Ollama loads as 4 tokens. Keep the request (Ollama offloads to the
+    CPU) and say so once, not on every call."""
+    from unittest.mock import patch
+
+    import poindexter.services.llm_providers.dispatcher as d
+
+    monkeypatch.setattr(d, "_budget_inputs", _budget(16.0, 3.0, 2.0))
+    monkeypatch.setattr(d, "_read_arch_for_budget", _arch_factory())
+    monkeypatch.setattr(d, "_oversized_models_reported", set())
+
+    with patch("poindexter.utils.findings.emit_finding") as emit:
+        for _ in range(2):
+            out = await d._clamp_num_ctx_to_budget(
+                pool=None, model="ollama/big:27b", num_ctx=8192, provider_config={},
+            )
+            assert out == 8192
+    emit.assert_called_once()
+    assert emit.call_args.kwargs["kind"] == "model_exceeds_vram"
+
+
+async def test_clamp_never_goes_below_the_useful_minimum(monkeypatch):
+    """A sliver of room is as unusable as none: 18GB weights + 1.5GB overhead in
+    a 19.6GB budget leaves about 500 tokens."""
+    from unittest.mock import patch
+
+    import poindexter.services.llm_providers.dispatcher as d
+
+    monkeypatch.setattr(d, "_budget_inputs", _budget(22.6, 3.0, 2.0))
+    monkeypatch.setattr(d, "_read_arch_for_budget", _arch_factory())
+    monkeypatch.setattr(d, "_oversized_models_reported", set())
+    with patch("poindexter.utils.findings.emit_finding") as emit:
+        out = await d._clamp_num_ctx_to_budget(
+            pool=None, model="m", num_ctx=8192, provider_config={},
+        )
+    assert out == 8192
+    assert emit.call_args.kwargs["kind"] == "model_exceeds_vram"
 
 
 async def test_clamp_noop_when_within_budget(monkeypatch):

@@ -31,7 +31,11 @@ from collections import Counter
 from typing import Any
 
 from poindexter.modules.content.atoms._pool import resolve_pool
-from poindexter.modules.content.atoms._qa_rail_common import resolve_gate_states, reviewer_to_dict
+from poindexter.modules.content.atoms._qa_rail_common import (
+    obeys_gate_switch,
+    resolve_gate_states,
+    reviewer_to_dict,
+)
 from poindexter.plugins.atom import AtomMeta, FieldSpec
 
 ATOM_META = AtomMeta(
@@ -76,6 +80,7 @@ def _score(critical_count: int, warning_count: int, warning_penalty: float = 5.0
     return max(0.0, 100.0 - warning_penalty * warning_count)
 
 
+@obeys_gate_switch("programmatic_validator")
 async def run(state: dict[str, Any]) -> dict[str, Any]:
     content = (state.get("content") or "").strip()
     site_config = state.get("site_config")

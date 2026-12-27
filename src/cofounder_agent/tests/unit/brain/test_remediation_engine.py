@@ -258,6 +258,23 @@ async def test_llm_abstain_pages_without_action(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_a_selector_that_never_answered_is_not_recorded_as_an_abstain(monkeypatch):
+    monkeypatch.setattr(R, "match_rule", _acoro(None))
+
+    async def _no_answer(**_kw):
+        raise RuntimeError("request failed: timed out")
+
+    d = await E.evaluate_for_dispatch(
+        FakePool(), alert=ALERT, fingerprint="fp", config=CFG_LLM, logger=LOG,
+        select_fn=_no_answer, repeat_count=5,
+    )
+    assert d.acted is False
+    assert "abstained" not in d.reason
+    # The System Health panel buckets on this phrase.
+    assert "llm selector error: request failed: timed out" in d.reason
+
+
+@pytest.mark.asyncio
 async def test_llm_low_confidence_pages_no_execute(monkeypatch):
     monkeypatch.setattr(R, "match_rule", _acoro(None))
     monkeypatch.setattr(R, "circuit_breaker_tripped", _acoro(False))

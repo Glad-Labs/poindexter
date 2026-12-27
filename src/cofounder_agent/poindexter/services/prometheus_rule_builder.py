@@ -274,6 +274,13 @@ DEFAULT_THRESHOLDS: dict[str, str] = {
     # long before the CPU/GPU dies notice.
     "coolant_temperature_warning_celsius": "45",
     "coolant_temperature_critical_celsius": "55",
+    # NVMe endurance used, as a ratio (1.0 = the vendor's rated writes are
+    # spent; drives usually keep working past it, so this is a "plan the
+    # replacement" line, not a failure line).
+    "nvme_life_used_ratio": "0.9",
+    # Age of the collector's nvme.prom file. The packaged timer rewrites it
+    # every 15 minutes, so two hours is eight missed runs.
+    "nvme_telemetry_stale_seconds": "7200",
     # Host systemd timer staleness (replaces the retired Windows
     # probe_scheduled_tasks — see PoindexterSystemdTimerStale below). This is
     # deliberately a "the timer is DEAD" backstop, not a per-cadence SLO: the
@@ -1489,6 +1496,93 @@ DEFAULT_RULES: dict[str, dict[str, Any]] = {
             "On any other disk that command frees nothing: run "
             "`sudo du -xh --max-depth=2 {{ $labels.mountpoint }} | sort -rh | head` "
             "to see what filled it."
+        ),
+    },
+    # --- NVMe drive health (nvme_* from the host's
+    # prometheus-node-exporter-collectors package, which rewrites a textfile
+    # every 15 minutes). The brain's own SMART probe cannot do this job on the
+    # Docker stack: its container has smartctl but no /dev/nvme*, so it finds
+    # no drives. Until 2026-12-26 these series were collected and nothing read
+    # them. No absent() guards: a host without NVMe drives or without the
+    # package has no series, and must stay quiet. A collector that STOPS is
+    # NvmeTelemetryStale's job, because node_exporter keeps serving the last
+    # file it was given, so a dead collector looks like a healthy drive.
+    "NvmeDriveFailing": {
+        "enabled": True,
+        "group": "poindexter-infrastructure",
+        "interval": "30s",
+        "expr": (
+            "nvme_critical_warning > 0"
+            "\nor nvme_available_spare_ratio <= nvme_available_spare_threshold_ratio"
+        ),
+        "for": "5m",
+        "severity": "critical",
+        "category": "infrastructure",
+        "summary": "Drive {{ $labels.device }} reports it is failing",
+        "description": (
+            "NVMe drive {{ $labels.device }} raised its own critical-warning "
+            "flag, or has used up its spare blocks. Run `sudo nvme smart-log "
+            "/dev/{{ $labels.device }}` to see which: critical_warning is a "
+            "bitmask (1 = spare blocks low, 2 = too hot, 4 = reliability "
+            "degraded, 8 = read-only, 16 = volatile-memory backup failed). "
+            "Unless it is only heat, check that last night's off-site backup "
+            "finished and replace the drive."
+        ),
+    },
+    "NvmeMediaErrors": {
+        "enabled": True,
+        "group": "poindexter-infrastructure",
+        "interval": "30s",
+        "expr": "increase(nvme_media_errors_total[24h]) > 0",
+        "for": "5m",
+        "severity": "critical",
+        "category": "infrastructure",
+        "summary": "Drive {{ $labels.device }} failed to read or write data",
+        "description": (
+            "NVMe drive {{ $labels.device }} logged new unrecovered data errors "
+            "in the last 24 hours, so something stored on it may be damaged. A "
+            "healthy drive stays at 0 for life. Check that the newest backup "
+            "is good, find what lives there with `lsblk /dev/{{ $labels.device "
+            "}}`, and plan to replace it. The alert clears a day after the last "
+            "new error; the total stays on the Hardware & Power board."
+        ),
+    },
+    "NvmeDriveWearHigh": {
+        "enabled": True,
+        "group": "poindexter-infrastructure",
+        "interval": "30s",
+        "expr": "nvme_percentage_used_ratio >= {threshold.nvme_life_used_ratio}",
+        "for": "5m",
+        "severity": "warning",
+        "category": "infrastructure",
+        "summary": "Drive {{ $labels.device }} is near its rated write life",
+        "description": (
+            "NVMe drive {{ $labels.device }} has used "
+            "{{ $value | humanizePercentage }} of the writes it is rated for "
+            "(line: prometheus.threshold.nvme_life_used_ratio, default 0.9). "
+            "It may run well past 100%, but this is the time to order a "
+            "replacement."
+        ),
+    },
+    "NvmeTelemetryStale": {
+        "enabled": True,
+        "group": "poindexter-infrastructure",
+        "interval": "30s",
+        "expr": (
+            'time() - node_textfile_mtime_seconds{file=~".*/nvme[.]prom"}'
+            " > {threshold.nvme_telemetry_stale_seconds}"
+        ),
+        # Longer than the collector's 15-minute cadence, so a box waking from
+        # sleep with an old file gets to refresh it before this fires.
+        "for": "30m",
+        "severity": "warning",
+        "category": "infrastructure",
+        "summary": "Drive health has not been read for {{ $value | humanizeDuration }}",
+        "description": (
+            "The host's NVMe collector stopped writing, so the drive alerts "
+            "are looking at old numbers and cannot fire. Check `systemctl "
+            "status prometheus-node-exporter-nvme.timer "
+            "prometheus-node-exporter-nvme.service`."
         ),
     },
     # Brain database capacity warning. Replaces the Grafana-managed SQL alert

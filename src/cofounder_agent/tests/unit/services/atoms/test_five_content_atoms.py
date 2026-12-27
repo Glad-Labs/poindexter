@@ -688,7 +688,7 @@ class TestContentRecordPipelineVersionBehavior:
 
         class _FakePipelineDB:
             def __init__(self, pool): ...
-            async def upsert_version(self, task_id, data):
+            async def upsert_version(self, task_id, data, **_kwargs):
                 upsert_calls.append((task_id, data))
 
         monkeypatch.setattr("poindexter.services.pipeline_db.PipelineDB", _FakePipelineDB)
@@ -719,7 +719,7 @@ class TestContentRecordPipelineVersionBehavior:
 
         class _FakePipelineDB:
             def __init__(self, pool): ...
-            async def upsert_version(self, task_id, data):
+            async def upsert_version(self, task_id, data, **_kwargs):
                 upsert_calls.append((task_id, data))
 
         monkeypatch.setattr("poindexter.services.pipeline_db.PipelineDB", _FakePipelineDB)
@@ -738,7 +738,7 @@ class TestContentRecordPipelineVersionBehavior:
 
         class _FakePipelineDB:
             def __init__(self, pool): ...
-            async def upsert_version(self, task_id, data):
+            async def upsert_version(self, task_id, data, **_kwargs):
                 upsert_calls.append((task_id, data))
 
         monkeypatch.setattr("poindexter.services.pipeline_db.PipelineDB", _FakePipelineDB)
@@ -756,7 +756,7 @@ class TestContentRecordPipelineVersionBehavior:
 
         class _BrokenPipelineDB:
             def __init__(self, pool): ...
-            async def upsert_version(self, task_id, data):
+            async def upsert_version(self, task_id, data, **_kwargs):
                 raise RuntimeError("connection lost")
 
         monkeypatch.setattr("poindexter.services.pipeline_db.PipelineDB", _BrokenPipelineDB)
@@ -772,7 +772,7 @@ class TestContentRecordPipelineVersionBehavior:
 
         class _FakePipelineDB:
             def __init__(self, pool): ...
-            async def upsert_version(self, task_id, data): ...
+            async def upsert_version(self, task_id, data, **_kwargs): ...
 
         monkeypatch.setattr("poindexter.services.pipeline_db.PipelineDB", _FakePipelineDB)
 

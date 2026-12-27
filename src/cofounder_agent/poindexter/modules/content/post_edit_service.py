@@ -105,7 +105,7 @@ _UPDATE_POST_FEATURED_SQL = (
     "THEN '{}'::jsonb ELSE featured_image_data END, "
     "updated_at = NOW() "
     "WHERE metadata->>'pipeline_task_id' = $2 "
-    "RETURNING status"
+    "RETURNING status, slug"
 )
 #: Keys in a task's ``result`` / ``task_metadata`` that describe the featured
 #: image rather than locate it. A swap that kept them published the old
@@ -923,15 +923,16 @@ class PostEditService:
         The static export reads ``posts``, so only a live (``published``) row
         needs a rebuild. A staged row reaches readers when it is promoted.
 
-        Deliberately stops at the rebuild: it does NOT call
-        ``trigger_isr_revalidate``. The Next.js post page caches on the
-        ``posts`` / ``post:<slug>`` tags with no time-based ``revalidate``, so
-        the live page keeps serving the previous image until a caller
-        revalidates. Callers that need the swap visible immediately must do
-        that themselves. Note also that the rebuild re-uploads every published
-        post's JSON, so it can outlast an adapter's HTTP timeout — the DB
-        writes above have already committed by then, making a client-side
-        timeout a slow success rather than a failed edit.
+        After the rebuild it revalidates each live post's page, in that order:
+        the page reads the exported JSON, so revalidating first would render
+        the old image again. Until 2026-12-26 it stopped at the rebuild and
+        said the site "will reflect the new image", which was up to an hour
+        away (the page's own ``revalidate``).
+
+        The rebuild re-uploads every published post's JSON, so it can outlast
+        an adapter's HTTP timeout — the DB writes above have already committed
+        by then, making a client-side timeout a slow success rather than a
+        failed edit.
         """
         warnings: list[str] = []
         try:
@@ -971,7 +972,7 @@ class PostEditService:
 
             result = await export_full_rebuild(self._pool, site_config=self._site_config)
             if result.get("success"):
-                warnings.append("static export rebuild triggered — live site will reflect the new image")
+                warnings.append(await self._revalidate_live_posts(rows))
             else:
                 warnings.append(
                     "static export rebuild did not fully succeed"
@@ -985,6 +986,21 @@ class PostEditService:
                 f"static export rebuild failed ({e!s}) — run rebuild_static_export manually"
             )
         return warnings
+
+    async def _revalidate_live_posts(self, rows: Any) -> str:
+        """Refresh the page of every live row; returns the line the operator reads."""
+        from poindexter.services.revalidation_service import trigger_isr_revalidate
+
+        slugs = [str(row["slug"]) for row in rows if row["status"] == "published" and row["slug"]]
+        refreshed = [
+            await trigger_isr_revalidate(slug, site_config=self._site_config) for slug in slugs
+        ]
+        if refreshed and all(refreshed):
+            return "static export rebuilt and the live page refreshed"
+        return (
+            "static export rebuilt, but the live page could not be refreshed"
+            " — it picks up the new image within an hour"
+        )
 
     def _validate_warn_only(self, body: str) -> list[str]:
         """Re-run the programmatic validator; never block. Returns warning strings.

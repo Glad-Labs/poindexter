@@ -41,9 +41,9 @@ here, not a rejection.
 
 ## Signed commits
 
-Commits on `main` and all release tags are expected to be GPG-signed so they
-show a **Verified** badge on GitHub. Signed commits prove the work
-actually came from the author's key, not a compromised account.
+Signing your commits is optional. Nothing rejects an unsigned commit, and merged
+commits on `main` are created and signed by GitHub, which is why they show a
+**Verified** badge. Sign your own if you want the badge on your branch too.
 
 Quick setup (full walkthrough in [`docs/operations/commit-signing.md`](docs/operations/commit-signing.md)):
 
@@ -55,9 +55,6 @@ Quick setup (full walkthrough in [`docs/operations/commit-signing.md`](docs/oper
    **Fails loud** if anything is misconfigured, so you'll know immediately.
 4. Upload the public key (`gpg --armor --export <KEYID>`) to your
    GitHub account settings so the Verified badge actually renders.
-
-The pre-commit hook warns (but does not block) when a commit would be
-unsigned — treat the warning as a signal to run the setup script.
 
 ## CI security gates
 

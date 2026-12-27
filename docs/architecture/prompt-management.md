@@ -85,7 +85,7 @@ Set `langfuse_prompt_overrides_enabled='true'` to restore the legacy Langfuse-fi
 
 The contract tests serve two purposes:
 
-- **Drift detection.** A prod-side Langfuse edit that strays from the `SKILL.md` default still lands on the dashboard but ALSO trips the test in CI, forcing a conscious revert-or-update.
+- **No accidental edits.** Changing a prompt fails its test until you update the expected text too. The tests read the packs, not Langfuse, so they cannot see an override made there.
 - **Migration safety.** When prompts moved (f-string → YAML → `SKILL.md`), the tests verified the rendered body stayed byte-for-byte identical, so format-string gotchas (`{{`/`}}` doubling, trailing newlines) couldn't sneak through.
 
 **Prompts live only in the packs (`test_prompts_live_only_in_packs.py`, 2026-10-09).** Until then about twenty resolvers kept an inline `_*_FALLBACK` copy and served it whenever the registry lookup failed. The copies hid real bugs instead of surviving outages. The architect's pack prompt was dead for weeks behind a missing format variable, quietly replaced by the copy. `social.reddit_promote` was never added to a pack, so every Reddit draft used the code's copy and nothing said so. Now:

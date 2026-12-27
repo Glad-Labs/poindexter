@@ -603,7 +603,7 @@ _CONTENT_GEN_FALLBACK_MODEL = "gemma3:27b"
 
 
 def _strip_ollama_prefix(model: str) -> str:
-    """Drop a leading ``ollama/`` LiteLLM routing prefix.
+    """Drop a leading ``ollama/`` or ``ollama_chat/`` LiteLLM routing prefix.
 
     LiteLLM stores the writer model with an ``ollama/`` provider prefix
     (e.g. ``ollama/gemma3:27b``), but Ollama's native ``/api/generate``
@@ -611,8 +611,9 @@ def _strip_ollama_prefix(model: str) -> str:
     probe queries the model Ollama actually knows about.
     """
     model = (model or "").strip()
-    if model.startswith("ollama/"):
-        return model[len("ollama/"):]
+    for prefix in ("ollama_chat/", "ollama/"):
+        if model.startswith(prefix):
+            return model[len(prefix):]
     return model
 
 

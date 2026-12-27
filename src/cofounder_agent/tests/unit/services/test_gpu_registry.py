@@ -49,6 +49,24 @@ async def test_memoizes_first_success_no_requery():
 
 
 @pytest.mark.asyncio
+async def test_named_cards_are_summed_alone_and_memoized_apart():
+    """The judge's card, the writer's card and the whole box are three answers."""
+    reg = GPURegistry(site_config=_sc())
+    answers = {}
+    for devices, value in ((None, "57183"), (frozenset({0}), "32607"), (frozenset({1, 0}), "57183")):
+        client = _mock_client(value=value)
+        with patch("httpx.AsyncClient", return_value=client):
+            answers[devices] = await reg.total_vram_gb(devices)
+            await reg.total_vram_gb(devices)
+        assert client.get.await_count == 1
+        query = client.get.await_args.kwargs["params"]["query"]
+        want = {None: "", frozenset({0}): '{gpu=~"0"}', frozenset({0, 1}): '{gpu=~"0|1"}'}[devices]
+        assert query == f"sum(nvidia_gpu_memory_total_mib{want})"
+    assert answers[frozenset({0})] == pytest.approx(32607 / 1024.0)
+    assert answers[None] == pytest.approx(57183 / 1024.0)
+
+
+@pytest.mark.asyncio
 async def test_empty_result_returns_none():
     client = _mock_client(value=None)
     with patch("httpx.AsyncClient", return_value=client):

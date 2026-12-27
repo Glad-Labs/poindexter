@@ -165,7 +165,7 @@ class TestOpeningOriginalityDecision:
             max_similarity=0.95, threshold=0.90, nearest_slug="sibling-post",
         )
         assert passed is False
-        assert score < 20.0            # originality = (1 - 0.95) * 100 = 5
+        assert score == 40.0           # halfway from the 0.90 limit to a copy
         assert "sibling-post" in reason
 
     def test_passes_novel_opening(self):
@@ -173,7 +173,7 @@ class TestOpeningOriginalityDecision:
             max_similarity=0.30, threshold=0.90, nearest_slug="unrelated",
         )
         assert passed is True
-        assert score > 60.0            # originality = (1 - 0.30) * 100 = 70
+        assert score > 90.0
 
     def test_at_threshold_passes(self):
         """Only a STRICTLY greater similarity flags — boundary is a pass so a
@@ -190,6 +190,27 @@ class TestOpeningOriginalityDecision:
         )
         assert passed is True
         assert score == 100.0
+
+    def test_related_but_original_draft_scores_above_the_pass_mark(self):
+        """0.78 is what two posts about the same field normally score. It read
+        as 22/100 until 2026-12-26, so the QA board counted an objection on
+        every run."""
+        passed, score, _reason = qa_content_originality._decide(
+            max_similarity=0.78, threshold=0.83, nearest_slug="same-field",
+        )
+        assert passed is True
+        assert score > 80.0
+
+    @pytest.mark.parametrize("pass_score", [70.0, 80.0])
+    def test_score_is_under_the_pass_mark_exactly_when_flagged(self, pass_score):
+        for step in range(1001):
+            sim = step / 1000
+            passed, score, _reason = qa_content_originality._decide(
+                max_similarity=sim, threshold=0.83, nearest_slug="p",
+                pass_score=pass_score,
+            )
+            assert (score >= pass_score) is passed, sim
+            assert 0.0 <= score <= 100.0
 
 
 @pytest.mark.unit

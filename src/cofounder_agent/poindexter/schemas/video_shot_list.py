@@ -7,10 +7,9 @@ import from here so they can't drift.
 
 Design doc: ``docs/architecture/video-composition.md`` (issue #649)
 
-Stored as JSONB on ``posts.video_shot_list``. The director stage
-produces it; PR 2 in the sequenced plan will wire the renderer to
-consume it. This PR only persists the data so the operator can review
-director output for a few real posts before committing the renderer.
+The director stage saves both lists (long and Short) with the task in
+``pipeline_versions``, and the media pipeline renders from there. Publishing
+copies the long one to ``posts.video_shot_list``.
 """
 
 from __future__ import annotations
@@ -26,16 +25,15 @@ logger = logging.getLogger(__name__)
 
 
 # Discriminator values for ``Shot.source``. Adding a new source = add
-# here + add a per-source plugin (PR 2). The director prompt YAML
-# references this set explicitly, so the LLM knows what it's allowed
-# to choose.
+# here + a branch in ``shot_list_renderer._render_one_shot``. The director
+# prompt (skills/content/video-director/SKILL.md) lists the ones it may choose.
 ShotSource = Literal[
     "image_gen",       # Static generated image, held for ``duration_s``
     "image_kenburns",  # Generated image + Ken Burns zoom/pan animation
     "pexels",          # Pexels stock video clip (real footage)
     "generative",      # Hero shot: animate the stylized generated still (Wan i2v)
     "wan21",           # DEPRECATED alias of ``generative`` (legacy shot lists)
-    "holdover",        # Cross-fade transition from prior shot (no asset)
+    "holdover",        # The previous shot, continued (no asset)
     "cli_demo",        # Pre-baked recording of the real CLI (see demo_clips)
     "presenter",       # Talking-head clip of the niche's persona speaking this shot's narration (S2V)
     "keyframes",       # Two drawings of a moment (before, after) joined by a dissolve, flicker or cut

@@ -45,6 +45,10 @@ reason for the choice; don't "simplify" it back to earlyoom later.
 | `/etc/systemd/system/system.slice.d/10-oomd-swap.conf`                 | `ManagedOOMSwap=kill` — opt `system.slice` in.               |
 | `/etc/systemd/system/{docker,containerd}.service.d/10-oomd-avoid.conf` | `ManagedOOMPreference=avoid` — never take the runtime first. |
 
+The same installer adds `/etc/systemd/system/user.slice.d/10-desktop-memory-protection.conf`
+(`MemoryLow=12G`). That is not an oomd rule: it asks the kernel to take memory
+from the desktop last, so loading a 20 GB model no longer pushes out the browser.
+
 Everything defaults to `ManagedOOMSwap=auto`, i.e. **opted out**. An installed,
 running, enabled `systemd-oomd` with no slice opted in monitors nothing and
 kills nothing. Installing the package is not the fix; the slice drop-in is.
@@ -172,10 +176,10 @@ number hides the cliff that actually degrades the box.
 
 Swap here is **priority-tiered**:
 
-| device       | what it is                   | size                                  | priority |
-| ------------ | ---------------------------- | ------------------------------------- | -------- |
-| `/dev/zram0` | compressed pages held in RAM | 16 GiB (24 GiB after the next reboot) | 1000     |
-| `/dev/dm-0`  | dm-crypt partition on NVMe   | 32 GiB                                | -1       |
+| device       | what it is                   | size                                    | priority |
+| ------------ | ---------------------------- | --------------------------------------- | -------- |
+| `/dev/zram0` | compressed pages held in RAM | 24 GiB (16 GiB before 2026-08-28's fix) | 1000     |
+| `/dev/dm-0`  | dm-crypt partition on NVMe   | 32 GiB                                  | -1       |
 
 Linux fills the highest priority first. So zram absorbs everything until it is
 full, and from that moment **every new page lands on encrypted NVMe** — which
@@ -188,8 +192,9 @@ the total, so both were ~14 GiB of further growth away from reacting:
 - `PoindexterHostSwapExhausted` — pool free < 5%, i.e. ~45.5 GiB used
 - `systemd-oomd` — `SwapUsedLimit=90%`, i.e. ~43.1 GiB used
 
-The performance cliff is at 16 GiB, **a third of the pool**. That band is where
-the box lives while feeling bad, and nothing watched it. This is the same
+The performance cliff was at 16 GiB, **a third of the pool**, and is at 24 GiB
+of 56 since the resize. That band is where the box lives while feeling bad, and
+nothing watched it. This is the same
 failure shape as the alert that missed the 2026-08-27 freeze, one layer up:
 **the guard was keyed on the wrong quantity.**
 

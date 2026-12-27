@@ -1,40 +1,91 @@
-# Multi-agent pipeline (retired)
+# The content pipeline
 
-**Last Updated:** 2026-04-23
-**Status:** RETIRED. This document's previous content described a
-pre-Phase-E architecture (6 named agents with a self-critiquing loop,
-Financial / Market / Compliance specialized agents, a BaseAgent
-hierarchy) that no longer matches the shipped code.
+**Last Updated:** 2026-12-26
 
-## Where to look now
+How Poindexter turns a topic into an article that is ready for you to approve.
 
-The Phase E refactor replaced the agent-centric model with a stage
-plugin chain, which Lane C (2026-05-10..16) further evolved into a
-LangGraph-based template (`canonical_blog` — a DB-stored `graph_def`
-as of atom-cutover #355, authored in `services/canonical_blog_spec.py`;
-the smaller `dev_diary` template lives alongside it). The plugin roadmap
-locked in Phase J added an `LLMProvider` family that pluralizes
-inference backends. All current and future pipeline work is documented
-in:
+There are no separate "agents". The pipeline is a fixed series of small steps,
+and each step that needs a language model reads its own model setting. So the
+model that writes a draft is not the one that reviews it.
 
-- **[Template Runner](./services/template_runner)** — the authoritative
-  description of the LangGraph orchestrator that drives the
-  `canonical_blog` graph_def (and the `dev_diary` template) that
-  runs every content task today. Covers node behavior and halt semantics.
-  Current node counts are in [Architecture overview](./overview) and the
-  generated [Services reference](../reference/services) — this retired
-  page deliberately carries none, so it can't drift again.
-- **[Plugin architecture](./plugin-architecture)** — the evolution
-  plan from god-files to plugin Protocols (Tap, Probe, Job, Stage,
-  Pack, LLMProvider). Umbrella issue [GH-64](https://github.com/Glad-Labs/poindexter/issues/64).
-- **[Services reference](../reference/services)** — catalog of
-  every service in `src/cofounder_agent/poindexter/services/` with the four
-  blog-focused agents (content generator, image, publisher, quality)
-  called out under Core and Pipeline orchestration.
-- **[Database schema](./database-schema)** — every table + migration.
+## How a run starts
 
-## Why this file still exists
+1. A row is added to `pipeline_tasks` with status `pending`. It comes from topic
+   discovery, `poindexter tasks create`, or `POST /api/tasks`.
+2. A Prefect flow (`services/flows/content_generation.py`) looks for pending
+   tasks every two minutes and claims one.
+3. The task's `template_slug` says which pipeline to run. Articles use
+   `canonical_blog`.
+4. `TemplateRunner` loads that pipeline from the `pipeline_templates` table and
+   runs it. Progress is saved after every step.
 
-So links from the historical roadmap (blog posts, issue comments,
-older release notes) don't 404. If you landed here via a deep link,
-the content you're looking for moved to one of the documents above.
+## The steps
+
+`canonical_blog` has 49 steps, in this order:
+
+| Block          | Steps | What happens                                                                                                                                                                                                                                                        |
+| -------------- | ----- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Verify**     | 1     | Confirm the task exists.                                                                                                                                                                                                                                            |
+| **Write**      | 13    | Research the topic and write the draft. Write a title and check it isn't already taken. Find contradictions and fix them. Repair links and citations, add affiliate links (off by default), give the draft a quick rule-based score, and check that its links work. |
+| **Images**     | 5     | Decide what to illustrate, generate the images, place them, make the featured image, then describe each image from what it actually shows.                                                                                                                          |
+| **Check**      | 18    | 17 quality checks, then one step that combines them into a decision. See below.                                                                                                                                                                                     |
+| **Rewrite**    | 1     | Runs only when the checks ask for a revision.                                                                                                                                                                                                                       |
+| **SEO**        | 1     | Search title, description and keywords.                                                                                                                                                                                                                             |
+| **Media plan** | 4     | Podcast script, video scenes and shot list. Podcasts and videos are rendered later, by a separate pipeline.                                                                                                                                                         |
+| **Finish**     | 6     | Save the article as `awaiting_approval`, draft the social posts, and decide whether it may publish without you.                                                                                                                                                     |
+
+`services/canonical_blog_spec.py` is the definition. If this page and that file
+disagree, the file is right.
+
+## The quality checks
+
+Some checks are fixed rules and some ask a model. Together they look for invented
+people, quotes, numbers and sources; dead links; sections that contradict each
+other; titles the article doesn't deliver; images that don't match the text; and
+articles too close to one already published.
+
+Each check has a row in the `qa_gates` table. The row says whether the check runs
+and whether failing it can reject the draft or is only advice. See
+[QA gates](./services/qa_gates_db.md), and
+[Anti-hallucination](./anti-hallucination.md) for every check in detail.
+
+After the checks, one of three things happens:
+
+- **Approved:** the run continues.
+- **Fixable:** the draft goes back for one revision and all the checks run again,
+  up to `qa_rewrite_max_attempts` times (default 2). A fabrication is never treated as
+  fixable.
+- **Failed:** with `qa_flag_instead_of_reject` on (the default), the draft still
+  reaches you, marked with what failed. With it off, the draft is rejected and
+  the run stops.
+
+`poindexter tasks qa <task>` shows what each check said.
+
+## Where you come in
+
+- **Approving the article.** Every article waits at `awaiting_approval`. Use
+  `poindexter tasks approve <task>` or `poindexter tasks reject <task>`.
+- **Automatic publishing** is off by default (`auto_publish_threshold` is `0`).
+- **Two optional stops** inside the run, both off by default: `draft_gate`, after the
+  draft, and `preview_gate`, at the end. At `preview_gate` you can also send only the images
+  or only the text back to be redone, with `poindexter pipeline regen`.
+
+## The other pipelines
+
+| Pipeline           | Steps | What it makes                                                 |
+| ------------------ | ----- | ------------------------------------------------------------- |
+| `dev_diary`        | 8     | A post about recent work on your own code. No quality checks. |
+| `media_pipeline`   | 10    | The videos and thumbnails for a finished article              |
+| `podcast_pipeline` | 4     | The podcast episode for a finished article                    |
+| `news_short`       | 14    | A short video about one news story, with no article           |
+| `image_rebuild`    | 8     | New images for a draft that is waiting for approval           |
+| `seo_refresh`      | 4     | A better search title and description for a published article |
+
+You can also describe a pipeline in the operator console's chat, and Poindexter
+builds one from the same steps. Those are saved as `plan_*` rows in the same table.
+
+## See also
+
+- [Template runner](./services/template_runner.md): how a pipeline is run and resumed
+- [Extending Poindexter](../operations/extending-poindexter.md): add a step
+- [Architecture overview](./overview.md)

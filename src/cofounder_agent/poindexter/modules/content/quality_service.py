@@ -1,33 +1,14 @@
 """
-Unified Quality Assessment Service
+Quality service: a quick, rule-based score for a draft. No model call.
 
-Consolidates all content quality evaluation functionality:
-- Pattern-based evaluation (7-criteria framework - fast, deterministic)
-- LLM-based evaluation (binary approval + detailed feedback - accurate)
-- Hybrid scoring (combines both approaches for robust assessment)
-- Quality improvement tracking and logging
-- Automatic refinement suggestions
-- PostgreSQL persistence
+Rates seven dimensions 0-100 (clarity, accuracy, completeness, relevance, SEO,
+readability, engagement), averages them, and takes points off for leaked
+artifacts and AI-sounding writing. A draft passes at ``qa_pass_threshold``
+unless it is cut off mid-sentence. If clarity or relevance is under
+``qa_critical_floor`` the total is capped at that dimension, so strong scores
+elsewhere can't hide it.
 
-This single service replaces:
-- QualityEvaluator (pattern-based scoring)
-- UnifiedQualityOrchestrator (workflow orchestration)
-- ContentQualityService (business logic)
-
-Quality Framework (7 Criteria):
-1. Clarity (0-10) - Is content clear and easy to understand?
-2. Accuracy (0-10) - Is information correct and fact-checked?
-3. Completeness (0-10) - Does it cover the topic thoroughly?
-4. Relevance (0-10) - Is all content relevant to the topic?
-5. SEO Quality (0-10) - Keywords, meta, structure optimization?
-6. Readability (0-10) - Grammar, flow, formatting?
-7. Engagement (0-10) - Is content compelling and interesting?
-
-Overall Score = Average of 7 criteria (with minimum-dimension enforcement)
-Pass Threshold = 7.0/10 (70%)
-Critical Floor = 50/100 — if clarity, readability, or relevance falls below this
-  threshold the overall score is capped at that dimension's value, preventing
-  compensatory passing from high scores in other dimensions.
+This is an early estimate. The ``qa.*`` rails decide whether an article ships.
 """
 
 import re

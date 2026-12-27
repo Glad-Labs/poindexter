@@ -65,6 +65,14 @@ async def test_a_key_inside_the_warning_window_warns(findings):
 
 
 @pytest.mark.asyncio
+async def test_our_own_token_names_our_own_command(findings):
+    sc = _SC({"grafana_webhook_oauth_jwt": _jwt(datetime.now(UTC) + timedelta(days=10))})
+    await mod.CheckCredentialExpiryJob().run(None, {"_site_config": sc})
+    (finding,) = findings
+    assert "mint-grafana-token --persist" in finding["body"]
+    assert "provider" not in finding["body"]
+
+
 async def test_an_expired_key_is_critical(findings):
     sc = _SC({"lemon_squeezy_api_key": _jwt(datetime.now(UTC) - timedelta(days=1))})
     await mod.CheckCredentialExpiryJob().run(None, {"_site_config": sc})

@@ -225,6 +225,8 @@ entries:
   fail-soft callers skip cleanly. Already recorded as an `info`-severity
   `gpu_admission_rejected` finding, so capturing it as an _error_ double-reports
   one designed outcome at two contradictory severities.
+- `TerminationSignal` — Prefect stopping a flow run because its container was asked
+  to stop. A deploy, not a fault.
 
 A real failure that merely happens often does **not** belong here — that is
 Layer 2's job, where closing an issue still leaves a record and a recurrence

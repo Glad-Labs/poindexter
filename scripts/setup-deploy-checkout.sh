@@ -25,10 +25,10 @@
 # Idempotent: re-running fetches + reports status instead of re-cloning.
 #
 # After running this:
-#   1. Recreate the brain so the /host-deploy mount attaches:
-#        docker compose -f docker-compose.local.yml up -d --force-recreate brain-daemon
-#   2. (Optional) schedule a periodic `git fetch origin` in this checkout so
-#      origin/main stays current for the probe to reset to (see runbook).
+#   1. Keep the checkout current (Linux; a timer syncs it every 10 minutes):
+#        bash scripts/linux/install-deploy-sync.sh
+#   2. Start the stack from it, so the brain and worker mount it:
+#        bash ~/.poindexter/deploy/glad-labs-stack/scripts/start-stack.sh up -d
 #   3. Flip the flag to enable genuine self-heal:
 #        poindexter settings set migration_drift_auto_sync_enabled true
 #
@@ -111,9 +111,9 @@ HEAD_SHA="$(git -C "${DEPLOY_DIR}" rev-parse --short HEAD)"
 log "Deploy checkout ready at HEAD ${HEAD_SHA} (${SOURCE_REMOTE}/${SYNC_BRANCH})"
 log ""
 log "Next steps:"
-log "  1. docker compose -f docker-compose.local.yml up -d --force-recreate brain-daemon"
-log "  2. poindexter settings set migration_drift_auto_sync_enabled true   # enable self-heal"
-log "  3. (optional) schedule a periodic 'git -C ${DEPLOY_DIR} fetch ${SOURCE_REMOTE} ${SYNC_BRANCH}'"
+log "  1. (Linux) bash scripts/linux/install-deploy-sync.sh                # keep it current, every 10 minutes"
+log "  2. bash ${DEPLOY_DIR}/scripts/start-stack.sh up -d   # run the stack from it"
+log "  3. poindexter settings set migration_drift_auto_sync_enabled true   # enable self-heal"
 log "  4. (Linux operator host) make the host 'poindexter' command run this clone's code:"
 log "       bash ${DEPLOY_DIR}/scripts/linux/install-host-cli.sh"
 log "See docs/operations/migration-drift-self-heal.md for the full runbook,"

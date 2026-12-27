@@ -755,7 +755,6 @@ services:
       POINDEXTER_SECRET_KEY: ${POINDEXTER_SECRET_KEY:?Run 'poindexter setup' — POINDEXTER_SECRET_KEY is generated in bootstrap.toml}
     volumes:
       - ${POINDEXTER_DEPLOY_ROOT:-.}/scripts/auto-embed.py:/app/auto-embed.py:ro
-      - ${POINDEXTER_DEPLOY_ROOT:-.}/brain:/brain:ro
       # ${USERPROFILE:-${HOME}} — matches docker-compose.local.yml. The old
       # `:-.` fallback resolved to the compose *project directory* on any
       # non-Windows host (USERPROFILE is Windows-only), so this silently

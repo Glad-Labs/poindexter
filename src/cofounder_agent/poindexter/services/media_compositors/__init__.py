@@ -2,8 +2,7 @@
 
 Each module in this package exposes one ``MediaCompositor``-shaped
 class registered via the ``poindexter.media_compositors`` entry_point
-group. The video pipeline's ``stitch`` Stage picks one by name from
-``app_settings.video_compositor`` (default: ``ffmpeg_local``).
+group. The shot-list renderer uses ``ffmpeg_local`` directly.
 
 See :mod:`plugins.media_compositor` for the Protocol contract.
 """

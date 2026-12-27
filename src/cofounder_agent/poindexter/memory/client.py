@@ -564,7 +564,7 @@ class MemoryClient:
             return []
 
         # Lane D #329 sub-issue 4: optional LlamaIndex routing.
-        # Default-off; operator opts in via rag_engine_enabled. A writer
+        # On by default (rag_engine_enabled is seeded true). A writer
         # filter or include_summaries=False skips the routing because the
         # retriever has no parameter for either yet.
         if writer is None and include_summaries and await self._rag_engine_enabled():

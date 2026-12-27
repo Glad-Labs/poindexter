@@ -2,13 +2,13 @@
 
 **File:** `src/cofounder_agent/poindexter/services/prompt_manager.py`
 **Tested by:** `src/cofounder_agent/tests/unit/services/test_prompt_manager.py`
-**Last reviewed:** 2026-07-04
+**Last reviewed:** 2026-12-26
 
 ## What it does
 
 `UnifiedPromptManager` is the resolution chain for every LLM prompt the worker uses. After phase 2 of poindexter#47 retired the `prompt_templates` DB layer, and poindexter#825 made the shipped defaults authoritative, the chain is:
 
-1. **`SKILL.md` pack defaults** — the authoritative production prompts, loaded at process start from `skills/<pack>/<skill>/SKILL.md` (the legacy `prompts/*.yaml` loader still runs first but the repo ships no YAML files). Edited in the repo via PR; mirrored into Langfuse for review by `SyncPromptCatalogToLangfuseJob`.
+1. **`SKILL.md` pack defaults** — the authoritative production prompts, loaded at process start from `src/cofounder_agent/poindexter/skills/<pack>/<skill>/SKILL.md` (the legacy `prompts/*.yaml` loader still runs first but the repo ships no YAML files). Edited in the repo via PR; mirrored into Langfuse for review by `SyncPromptCatalogToLangfuseJob`.
 2. **Langfuse production label** — consulted FIRST only when `langfuse_prompt_overrides_enabled='true'` (default `false`). Legacy override layer for deliberate live experiments; leaving it on re-introduces the masking trap (stale Langfuse copies shadowing SKILL.md edits).
 
 When the override layer is enabled but Langfuse isn't configured (no host + key in `app_settings`) or the lookup fails (network/auth/missing prompt name), the call falls through to the pack defaults — operators without a Langfuse install always get working prompts.
@@ -17,7 +17,7 @@ When the override layer is enabled but Langfuse isn't configured (no host + key 
 
 - **`get_prompt(key, **kwargs) -> str`** — sync. Resolves and `.format()`s the template. Raises `KeyError` if the key isn't in any source.
 - **`load_from_db(pool, *, site_config=None) -> int`** — async, called once at worker startup. Despite the name, this no longer loads from `prompt_templates` (that table was dropped — phase 2 of poindexter#47). Today it captures `site_config` on the instance + pre-fetches the encrypted `langfuse_secret_key` while the async event loop is available, so the sync Langfuse-init path inside `get_prompt` has the secret in hand. Returns `0` (no rows loaded). The `pool` arg is kept on the signature so the dozen callers don't churn.
-- **`_fetch_from_langfuse(key)` / `_init_langfuse_client()`** — internal. Lazy-initializes the Langfuse client on first `get_prompt`. Reads `langfuse_host`, `langfuse_public_key`, `langfuse_secret_key` from `app_settings` via the injected SiteConfig. When any setting is missing or empty, returns `None` and logs a single info message — fallback to YAML is the documented OSS path.
+- **`_fetch_from_langfuse(key)` / `_init_langfuse_client()`** — internal. Lazy-initializes the Langfuse client on first `get_prompt`. Reads `langfuse_host`, `langfuse_public_key`, `langfuse_secret_key` from `app_settings` via the injected SiteConfig. It runs only when the override layer is on. With none of the settings filled in it returns `None` quietly. With only some of them, it logs a WARNING and sends a `langfuse_prompts_unavailable` finding, because Langfuse was meant to work.
 
 ## DI seams
 
@@ -28,17 +28,20 @@ The pre-fetched secret cache (`self._langfuse_secret_key`) exists because `_init
 ## Reads from / writes to
 
 - **Reads:**
-  - YAML files under `prompts/` (loaded once at `__init__` via `_initialize_prompts`).
-  - `app_settings` via SiteConfig: `langfuse_host`, `langfuse_public_key`, `langfuse_secret_key`.
-- **Writes:** nothing. Pure read path. Operator edits land in Langfuse via the UI, not through this module.
+  - `SKILL.md` packs under `poindexter/skills/` (loaded once at `__init__` via `_initialize_skills`).
+  - `app_settings` via SiteConfig: `langfuse_prompt_overrides_enabled`, `langfuse_host`, `langfuse_public_key`, `langfuse_secret_key`.
+- **Writes:** nothing. Pure read path. Prompts are edited in their `SKILL.md`, through a pull request. An edit made in the Langfuse UI has no effect unless the override layer is on.
 - **External APIs:** Langfuse via the SDK (`langfuse.Langfuse(host, public_key, secret_key)` + `client.get_prompt(name=key, label='production')`).
 
 ## Failure modes
 
 - **Prompt key not in any source** — `KeyError(f"Prompt 'X' not found. Available: ...")`. Lists available keys in the message so the typo is obvious.
 - **Format kwargs missing** — `KeyError(f"Prompt 'X' missing required variable: Y")`. Tells the caller exactly which kwarg the template needed.
-- **Langfuse unreachable** — debug-level log + fall through to YAML. No operator alert; the YAML version is the documented fallback.
-- **Langfuse `auth_check` fails** — same as above. The operator sees the "Langfuse not configured" info log on the next worker restart and can fix the keys via the `activate_langfuse.py` one-shot.
+  The rest apply only while `langfuse_prompt_overrides_enabled` is `true`. Each one falls back to the `SKILL.md` prompt.
+
+- **A prompt can't be fetched from Langfuse** — logged at DEBUG.
+- **The Langfuse client can't start** — a WARNING. If its settings can't be read, a `langfuse_client_init_failed` finding.
+- **Langfuse is only partly configured** — a WARNING and one `langfuse_prompts_unavailable` finding per process.
 
 ## Activation flow (operator)
 
@@ -46,7 +49,7 @@ For an OSS install standing up Langfuse for the first time:
 
 ```bash
 # 1. Boot the Langfuse Docker stack (provisions org/project/keys via LANGFUSE_INIT_*)
-docker compose up -d langfuse-web langfuse-worker langfuse-redis langfuse-clickhouse langfuse-minio
+bash scripts/start-stack.sh up -d langfuse-web langfuse-worker langfuse-redis langfuse-clickhouse langfuse-minio
 
 # 2. Lift the auto-provisioned keys into app_settings
 poetry run python scripts/activate_langfuse.py

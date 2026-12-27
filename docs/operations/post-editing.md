@@ -51,14 +51,13 @@ and readers fall back from one to the other: the static export serves
 `postFeaturedImage` (`lib/posts.ts`) and the post page's OG image. Clearing only
 `featured_image_url` used to put a removed hero straight back on the live site.
 
-Two caveats on a published post:
+On a published post the command then refreshes the live page, and says so:
+`static export rebuilt and the live page refreshed`. If the refresh fails it says
+that instead, and the page picks the new image up within an hour by itself. Before
+2026-12-26 it never asked for the refresh.
 
-- **It does not bust the ISR cache.** The rebuild refreshes the R2 JSON, but
-  nothing calls `trigger_isr_revalidate(<slug>)`. The Next.js post page caches on
-  the `posts` / `post:<slug>` tags and `posts/[slug]` sets no time-based
-  `revalidate`, so **the live page keeps serving the old image indefinitely**
-  until someone revalidates that tag. Do it separately when you need the swap
-  visible now.
+One caveat on a published post:
+
 - **The call may time out client-side and still have worked.** The rebuild
   re-uploads every published post's JSON _sequentially_, so the wait scales
   with the corpus rather than with the edit: measured **43.4s at 164 published
@@ -258,7 +257,7 @@ A 503 now names the cause instead of the symptom:
 | `gpu_busy` (with a holder ETA) | A pipeline render holds the GPU longer than the operator wait budget            | Retry after roughly the quoted ETA                                     |
 | `CUDA out of memory`           | Something outside the lock is holding VRAM (a desktop app, a non-stack process) | Check `nvidia-smi`, then retry                                         |
 | `image-gen server degraded`    | The sidecar failed a model load and is self-healing                             | Wait for its watchdog, or `docker restart poindexter-image-gen-server` |
-| `unreachable`                  | The image-gen container is down                                                 | `docker compose up -d image-gen-server`                                |
+| `unreachable`                  | The image-gen container is down                                                 | `bash scripts/start-stack.sh up -d image-gen-server`                   |
 
 Tune how long a render is willing to queue with
 `gpu_sched_operator_image_max_wait_s` (default 150s, `0` = wait as long as
@@ -278,9 +277,7 @@ poindexter tasks remove-image <task_id> --which inline:2
   inline image into its place. On an approved or published post this also
   clears `posts.featured_image_url` and `cover_image_url` (the cover is what the
   site falls back to, so leaving it would bring the image back), and on a
-  published post it rebuilds the static export (same caveats above —
-  including that the live page keeps rendering the removed image until the
-  cache tag is revalidated).
+  published post it rebuilds the static export and refreshes the page (see above).
 - `--which inline:N` strips that `<img>` tag from the body entirely.
   Indices aren't stored — `inline:N` is always counted live off the current
   body, so a later image renumbers down automatically after a removal. Draft

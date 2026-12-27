@@ -53,7 +53,11 @@ from __future__ import annotations
 from typing import Any
 
 from poindexter.modules.content.atoms._pool import resolve_pool
-from poindexter.modules.content.atoms._qa_rail_common import resolve_gate_states, reviewer_to_dict
+from poindexter.modules.content.atoms._qa_rail_common import (
+    obeys_gate_switch,
+    resolve_gate_states,
+    reviewer_to_dict,
+)
 from poindexter.plugins.atom import AtomMeta, FieldSpec
 from poindexter.services.logger_config import get_logger
 
@@ -334,6 +338,7 @@ async def _emit_deliberate_pass(
     return {"qa_rail_reviews": [reviewer_to_dict(review)]}
 
 
+@obeys_gate_switch("vision_gate")
 async def run(state: dict[str, Any]) -> dict[str, Any]:
     content = (state.get("content") or "").strip()
     site_config = state.get("site_config")

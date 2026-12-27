@@ -9,7 +9,6 @@ Tests cover:
 - ContentDatabase.get_all_tags — success / empty / DB error
 - ContentDatabase.get_author_by_name — found / not found / DB error
 - ContentDatabase.create_quality_evaluation — success / raises on DB error
-- ContentDatabase.create_quality_improvement_log — success / raises on DB error
 - ContentDatabase.get_metrics — success, rates, DB error fallback
 - ContentDatabase.create_orchestrator_training_data — success / raises on DB error
 
@@ -519,59 +518,6 @@ class TestCreateQualityEvaluation:
         with pytest.raises(RuntimeError):
             await db.create_quality_evaluation(
                 {"content_id": "c-1", "overall_score": 80, "criteria": {}}
-            )
-
-
-# ---------------------------------------------------------------------------
-# create_quality_improvement_log
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.unit
-class TestCreateQualityImprovementLog:
-    @pytest.mark.asyncio
-    async def test_success_returns_response(self):
-        # Opaque row — create_quality_improvement_log hands fetchrow's
-        # result straight to the patched converter (GH#337).
-        pool = _make_pool(fetchrow_result=object())
-        db = _make_db(pool)
-
-        sentinel = object()
-        log_data = {"content_id": "c-1", "initial_score": 60.0, "improved_score": 80.0}
-        with patch(
-            f"{_CONVERTER_PATCH_BASE}.to_quality_improvement_log_response", return_value=sentinel
-        ):
-            result = await db.create_quality_improvement_log(log_data)
-
-        assert result is sentinel
-
-    @pytest.mark.asyncio
-    async def test_score_improvement_calculated(self):
-        """Improvement = improved - initial should be stored correctly."""
-        # Opaque row — column shape not under test (GH#337).
-        pool = _make_pool(fetchrow_result=object())
-        db = _make_db(pool)
-
-        with patch(
-            f"{_CONVERTER_PATCH_BASE}.to_quality_improvement_log_response",
-            side_effect=lambda r: r,
-        ):
-            await db.create_quality_improvement_log(
-                {"content_id": "c-1", "initial_score": 55.0, "improved_score": 78.0}
-            )
-
-        # Verify fetchrow was called — improvement calculation ran
-        async with pool.acquire() as conn:
-            conn.fetchrow.assert_awaited()
-
-    @pytest.mark.asyncio
-    async def test_db_error_raises(self):
-        pool = _make_pool(fetchrow_side_effect=RuntimeError("DB down"))
-        db = _make_db(pool)
-
-        with pytest.raises(RuntimeError):
-            await db.create_quality_improvement_log(
-                {"content_id": "c-1", "initial_score": 55.0, "improved_score": 75.0}
             )
 
 

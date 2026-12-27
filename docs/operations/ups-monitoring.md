@@ -69,7 +69,7 @@ brackets (`cyberpower`) is the name Prometheus targets — see below.
    `~/.poindexter/bootstrap.toml` and start the stack, or one-off:
 
    ```bash
-   docker compose -f docker-compose.local.yml --profile ups up -d nut-exporter
+   bash scripts/start-stack.sh --profile ups up -d nut-exporter
    ```
 
 2. **Prometheus target name.** The `nut` scrape job's `targets` list in

@@ -1,663 +1,502 @@
 # Extending Poindexter
 
-**Last Updated:** 2026-06-13
+**Last Updated:** 2026-12-26
 
-How to add new capabilities to Poindexter without forking the monorepo
-or touching 1,000-line files. Every extension point below corresponds
-to a Protocol in `src/cofounder_agent/poindexter/plugins/`; the plugin architecture
-umbrella ([GH-64](https://github.com/Glad-Labs/poindexter/issues/64))
-covers the long-range roadmap.
+How to add a capability without forking the project. Each section names the
+interface to implement, where to register it, and a real example to copy.
 
-This guide is prescriptive. If you want design rationale, read
-[`architecture/plugin-architecture.md`](../architecture/plugin-architecture).
+File paths are relative to `src/cofounder_agent/poindexter/` unless they start
+with another folder. For the design behind this, read
+[plugin-architecture.md](../architecture/plugin-architecture.md).
 
 ---
 
 ## Quick picker
 
-| I want to...                                              | Add a...               | Protocol                                                                   | Example                                                |
-| --------------------------------------------------------- | ---------------------- | -------------------------------------------------------------------------- | ------------------------------------------------------ |
-| Run a new step in the content pipeline                    | **Stage**              | `plugins/stage.py::Stage`                                                  | `modules/content/stages/url_validation.py`             |
-| Score a draft against a new quality rule                  | **Reviewer**           | `plugins/stage.py::Reviewer`                                               | `modules/content/content_validator.py`                 |
-| Publish rendered media to a new platform                  | **Publishing handler** | `services/integrations/registry.py` (`@register_handler("publishing", …)`) | `services/integrations/handlers/publishing_youtube.py` |
-| Generate media (image / audio / video) from a new engine  | **Provider**           | `plugins/stage.py::Provider`                                               | `services/image_providers/image_gen.py` (in-progress)  |
-| Ingest content ideas from a new source (API, file, queue) | **Tap**                | `plugins/tap.py::Tap`                                                      | `services/topic_sources/hackernews.py`                 |
-| Run a background probe for health / business metrics      | **Probe**              | `plugins/probe.py::Probe`                                                  | `poindexter/brain/health_probes.py`                    |
-| Schedule a recurring background task                      | **Job**                | `plugins/job.py::Job`                                                      | `services/jobs/reload_site_config.py`                  |
-| Swap the LLM backend (Ollama → vLLM / OpenAI / Claude)    | **Provider**           | `plugins/llm_provider.py::LLMProvider`                                     | Phase J, tracked at GH-104                             |
-| **Add an entire business function (finance, HR, ...)**    | **Module**             | `plugins/module.py::Module`                                                | `src/cofounder_agent/poindexter/modules/content/`      |
+| I want to...                                        | Add a...                                                   | Interface                                                    | Copy this example                                          |
+| --------------------------------------------------- | ---------------------------------------------------------- | ------------------------------------------------------------ | ---------------------------------------------------------- |
+| Run a new step in a pipeline                        | [Atom](#1-add-a-pipeline-step-atom)                        | `plugins/atom.py::AtomMeta` + `run(state)`                   | `modules/content/atoms/content_check_title_originality.py` |
+| Check drafts against a new quality rule             | [QA rail](#2-add-a-quality-check-qa-rail)                  | an atom that returns `qa_rail_reviews`                       | `modules/content/atoms/qa_ragas.py`                        |
+| Send finished video to a new platform               | [Publishing handler](#3-add-a-publishing-platform)         | `@register_handler("publishing", …)`                         | `services/integrations/handlers/publishing_youtube.py`     |
+| Use a different LLM backend                         | [Setting, or LLM provider](#4-use-a-different-llm-backend) | `plugins/llm_provider.py::LLMProvider`                       | `services/llm_providers/openai_compat.py`                  |
+| Generate images, audio, video or speech another way | Media provider                                             | `plugins/{image,audio_gen,video,tts,caption}_provider.py`    | `services/image_providers/pexels.py`                       |
+| Pull in topic ideas from a new source               | [Topic source](#5-add-a-topic-source)                      | `plugins/topic_source.py::TopicSource`                       | `services/topic_sources/hackernews.py`                     |
+| Make more text searchable by the writer             | Memory tap                                                 | `plugins/tap.py::Tap`                                        | `services/taps/`                                           |
+| Run something on a schedule                         | [Job](#6-add-a-scheduled-job)                              | `plugins/job.py::Job`                                        | `services/jobs/reload_site_config.py`                      |
+| Watch the system's health                           | [Alert or brain probe](#7-add-a-health-check)              | a Prometheus rule, or a function in `brain/health_probes.py` | `probe_db_ping`                                            |
+| Pause for a person's decision                       | [Approval gate](#8-add-an-approval-gate)                   | the `atoms.approval_gate` atom                               | `draft_gate` in `services/canonical_blog_spec.py`          |
+| Add a whole business function (finance, HR, …)      | [Module](#9-add-a-module-a-whole-business-function)        | `plugins/module.py::Module`                                  | `modules/content/`                                         |
 
-**Capability plugins vs business modules.** Every row above the last is a
-_capability plugin_ — a discrete piece (one tap, one provider, one stage) the
-substrate consumes directly. The last row is a _business module_ — a
-manifest+lifecycle bundle that composes several capability plugins into a
-self-contained business function. Most extensions are capability plugins; you
-only need a Module when you're adding a new business surface (finance,
-customer support, ops/security, HR), not just a new step inside an existing
-business surface. See [Module v1](../architecture/module-v1.md) for the full
-contract; section 9 below walks through adding one.
+Everything above the last row is one piece that the core uses directly. A
+**module** bundles several pieces with their own tables, routes and jobs. For one
+new step or one new source you don't need a module.
 
-Each column below describes the full "how" per extension type.
+**Registering.** Core plugins are listed in `_SAMPLES` in `plugins/registry.py`
+as `(group, module path, class name)`. A separate pip package registers through
+an entry point instead (`poindexter.jobs`, `poindexter.topic_sources` and so on;
+`ENTRY_POINT_GROUPS` in the same file has every name). Atoms and modules are found
+by scanning their folders, so they need neither.
 
 ---
 
-## 1. Adding a Stage
+## 1. Add a pipeline step (atom)
 
-A **Stage** is a pipeline step that runs on a single content task.
-Stages are wired into LangGraph pipelines — the `canonical_blog`
-graph_def (`services/canonical_blog_spec.py`, seeded into the
-`pipeline_templates` table) and the `dev_diary` factory in
-`services/pipeline_templates/__init__.py`; `TemplateRunner` orchestrates
-them via the spec's edge list.
+A pipeline is a graph stored in the `pipeline_templates` table. Each node runs one
+**atom**: a file that exports `ATOM_META` and an async `run(state)`. It reads what
+it needs from `state` and returns only the keys it changed.
 
-### 1a. Minimum viable Stage
+Create `modules/content/atoms/content_count_words.py`:
 
-Create `src/cofounder_agent/poindexter/modules/content/stages/my_stage.py`:
+```python
+"""content.count_words — record how long the draft is."""
+
+from __future__ import annotations
+
+from typing import Any
+
+from poindexter.plugins.atom import AtomMeta, FieldSpec
+
+ATOM_META = AtomMeta(
+    name="content.count_words",
+    type="atom",
+    version="1.0.0",
+    description="Count the words in the draft.",
+    inputs=(FieldSpec(name="content", type="str", description="the draft"),),
+    outputs=(FieldSpec(name="word_count", type="int", description="words in the draft"),),
+    requires=("content",),
+    produces=("word_count",),
+    cost_class="free",
+    idempotent=True,
+)
+
+
+async def run(state: dict[str, Any]) -> dict[str, Any]:
+    content = (state.get("content") or "").strip()
+    return {"word_count": len(content.split())}
+
+
+__all__ = ["ATOM_META", "run"]
+```
+
+Four rules:
+
+- **Declare every key you return.** Add it to `PipelineState` in
+  `services/template_runner.py`. LangGraph drops a key that isn't declared there,
+  without an error.
+- **Don't import another atom or a stage.** The graph has to show everything that
+  runs. Shared code goes in a file whose name starts with `_`, or in `services/`.
+  `scripts/ci/atom_independence_lint.py` enforces this.
+- **Raise when the step fails**, unless the pipeline should carry on without it.
+- **Read settings from `state["site_config"]`**, never from the environment.
+
+### Put it in the graph
+
+Add a node and its edges to the graph's spec. For blog posts that is
+`CANONICAL_BLOG_GRAPH_DEF` in `services/canonical_blog_spec.py`:
+
+```python
+{"id": "count_words", "atom": "content.count_words"},
+# ...and in "edges", replace the edge you are splitting:
+{"from": "normalize_draft", "to": "count_words"},
+{"from": "count_words", "to": "draft_gate"},
+```
+
+The live graph is the database row, not this file, so also write a migration that
+reseeds it. [migrations.md](migrations.md#reseed-a-graph_def) has the pattern. CI
+fails if the spec changes and no migration does. The compiler rejects a graph in
+which nothing upstream produces something a node `requires`.
+
+### Stages (older steps)
+
+Some steps are **stages**: classes in `modules/content/stages/`, listed in
+`_SAMPLES` and used in a graph as `stage.<name>`. Write new steps as atoms. If you
+are changing a stage:
+
+- `plugin.stage.<name>` in `app_settings` can set `enabled`, `timeout_seconds` and
+  `halts_on_failure`.
+- `halts_on_failure = False` means "keep the run going", not "stay quiet". The
+  failure still raises a `stage_failure_swallowed` finding and shows as an error in
+  `atom_runs`.
+- A stage that retries internally should define
+  `resolve_timeout_seconds(site_config) -> int`. The runner uses it as a minimum.
+  Without it, a node timeout shorter than the stage's own retries kills work that
+  was about to finish. A post once shipped without its hero image that way.
+- When a stage is cancelled, anything it would have logged at the end is lost.
+  Detect "this step produced nothing" outside the stage.
+
+---
+
+## 2. Add a quality check (QA rail)
+
+A rail is an atom that returns a review in the `qa_rail_reviews` list.
+`qa.aggregate` combines the reviews and decides.
+
+```python
+"""qa.no_shouting — flag drafts with words in capitals."""
+
+from __future__ import annotations
+
+import re
+from typing import Any
+
+from poindexter.modules.content.atoms._pool import resolve_pool
+from poindexter.modules.content.atoms._qa_rail_common import resolve_gate_states, reviewer_to_dict
+from poindexter.modules.content.multi_model_qa import MultiModelQA, ReviewerResult
+from poindexter.plugins.atom import AtomMeta, FieldSpec
+
+ATOM_META = AtomMeta(
+    name="qa.no_shouting",
+    type="atom",
+    version="1.0.0",
+    description="Flag long words written in capitals.",
+    inputs=(FieldSpec(name="content", type="str", description="draft to review"),),
+    outputs=(FieldSpec(name="qa_rail_reviews", type="list[dict]", description="the review"),),
+    requires=("content",),
+    produces=("qa_rail_reviews",),
+    cost_class="free",
+    parallelizable=True,
+)
+
+
+async def run(state: dict[str, Any]) -> dict[str, Any]:
+    content = (state.get("content") or "").strip()
+    site_config = state.get("site_config")
+    if not content or site_config is None:
+        return {}
+
+    shouted = re.findall(r"\b[A-Z]{8,}\b", content)
+    review = ReviewerResult(
+        reviewer="no_shouting",
+        approved=not shouted,
+        score=max(0, 100 - 10 * len(shouted)),
+        feedback=f"words in capitals: {', '.join(shouted[:5])}" if shouted else "none found",
+        provider="programmatic",
+    )
+
+    qa = MultiModelQA(
+        pool=resolve_pool(state, atom="qa.no_shouting"),
+        settings_service=state.get("settings_service"),
+        site_config=site_config,
+        platform=state.get("platform"),
+    )
+    gate_states = await resolve_gate_states(qa)
+    MultiModelQA._mark_advisory_if_configured(review, gate_states, "no_shouting")
+    return {"qa_rail_reviews": [reviewer_to_dict(review)]}
+
+
+__all__ = ["ATOM_META", "run"]
+```
+
+Then:
+
+1. **Add a `qa_gates` row** named after the rail, in a migration. Start with
+   `required_to_pass = false`, so it scores drafts without blocking them. Look at
+   the QA Rails dashboard for a few weeks before you turn blocking on.
+2. **Map the reviewer to its gate** in `_REVIEWER_TO_GATE`
+   (`services/qa_gates_db_writer.py`). Without that the gate's run counter stays at
+   zero and the rail looks dead.
+3. **Add the node to the graph** between the other `qa.*` nodes and `qa.aggregate`.
+
+`provider` decides how much the score counts:
+
+| `provider`                                                         | Setting               | Seeded value                       |
+| ------------------------------------------------------------------ | --------------------- | ---------------------------------- |
+| `programmatic`                                                     | `qa_validator_weight` | 0.4                                |
+| `anthropic`, `google`, `ollama`                                    | `qa_critic_weight`    | 0.6                                |
+| `consistency_gate`, `url_verifier`, `vision_gate`, `web_factcheck` | `qa_gate_weight`      | 0 (it can veto, but adds no score) |
+
+**A rail that blocks must always answer.** The aggregator treats a missing required
+review as a rejection. When there is nothing to judge, return
+`_qa_rail_common.not_applicable_review(...)` instead of nothing.
+
+[anti-hallucination.md](../architecture/anti-hallucination.md) describes every rail
+in use.
+
+---
+
+## 3. Add a publishing platform
+
+**For text posts, you probably don't need code.** Social posts go out through
+Postiz, which supports most networks. Connect the account there and copy its
+integration id into settings: see [postiz.md](postiz.md).
+
+**For video**, write a handler. It is chosen by a row in `publishing_adapters`:
 
 ```python
 from typing import Any
-from poindexter.plugins.stage import StageResult
+
+from poindexter.services.integrations.registry import register_handler
 
 
-class MyStage:
-    name = "my_stage"
-    description = "One-line description of what this stage does."
-    # Optional: override default timeout (default 120s)
-    timeout_seconds = 60
-    # Optional: whether a failure should halt the chain (default True)
-    halts_on_failure = False
-
-    async def execute(
-        self,
-        context: dict[str, Any],
-        config: dict[str, Any],
-    ) -> StageResult:
-        # Read from context. Common keys: task_id, topic, content, site_config.
-        topic = context.get("topic", "")
-
-        # Do the work. Any LLM/DB/IO calls go here.
-        updated_content = do_something(topic)
-
-        # Return. context_updates is shallow-merged into the shared context.
-        return StageResult(
-            ok=True,
-            detail=f"stage ran for topic={topic!r}",
-            context_updates={"my_stage_output": updated_content},
-        )
+@register_handler("publishing", "my_platform")
+async def my_platform(
+    payload: Any,
+    *,
+    site_config: Any,
+    row: dict[str, Any],
+    pool: Any = None,
+) -> dict[str, Any]:
+    token = await site_config.get_secret("my_platform_api_token")
+    if not token:
+        return {"success": False, "platform": "my_platform", "post_id": None,
+                "url": None, "error": "my_platform_api_token is not set"}
+    ...
 ```
 
-### 1b. Register it
+`payload` holds `media_path` (the file on disk), `title`, `description`, `tags`,
+`post_id`, `shorts`, and sometimes `thumbnail_path` and `scheduled_at`. Return
+`success`, `post_id`, `url` and `error`.
 
-Add to `src/cofounder_agent/poindexter/plugins/registry.py` — the stage must be
-importable by name. The registry is the gateway; stages not registered
-are invisible to TemplateRunner.
+1. Save it as `services/integrations/handlers/publishing_my_platform.py`.
+2. Import it in `load_all()` in that folder's `__init__.py`. A handler that nothing
+   imports is never registered, and a test fails if you forget.
+3. Store the credential:
 
-### 1c. Slot it into the pipeline order
+   ```bash
+   poindexter settings set my_platform_api_token "xxx" --secret
+   ```
 
-As of atom-cutover #355, `canonical_blog` runs as a static `graph_def`
-stored in the `pipeline_templates` table and authored in
-`services/canonical_blog_spec.py::CANONICAL_BLOG_GRAPH_DEF`. Add your
-node to the `nodes` list and wire its `edges` — e.g. insert `my_stage`
-after the `qa.*` rail block, before `finalize_task`:
-
-```python
-# services/canonical_blog_spec.py — add to nodes + edges
-{"id": "my_stage", "atom": "stage.my_stage"},
-# ...
-{"from": "qa_aggregate", "to": "my_stage"},
-{"from": "my_stage", "to": "generate_seo_metadata"},
-```
-
-Then re-seed the active row via a new migration built on
-`services/graph_def_reseed.apply_reseeds`, which bumps the
-`pipeline_templates.version` for slug `canonical_blog` and declares the
-graph signature it brings the row to (see
-[migrations.md](migrations.md), "Reseed a `graph_def`"). `TemplateRunner`
-picks up the new spec on the next run when `pipeline_use_graph_def=true`
-(the prod default); `build_graph_from_spec` validates `requires`/`produces`
-reachability at seed time, so a node whose inputs no upstream node
-produces fails loud.
-
-(`dev_diary` is still a Python factory — add the node to its `StateGraph`
-in `services/pipeline_templates/__init__.py` instead.)
-
-### 1d. Stage-specific config
-
-Each stage reads its config from `plugin.stage.<name>` in app_settings.
-Standard fields honored by the runner:
-
-- `enabled` (bool, default true) — runtime off-switch
-- `timeout_seconds` (int) — per-invocation deadline
-- `halts_on_failure` (bool) — whether to abort the chain on error
-
-Custom fields (whatever your stage needs) live alongside. Example:
-
-```json
-{
-  "enabled": true,
-  "timeout_seconds": 90,
-  "halts_on_failure": false,
-  "my_stage_model": "ollama/qwen3:8b",
-  "my_stage_max_tokens": 1024
-}
-```
-
-#### Settings-driven internal budgets — `resolve_timeout_seconds`
-
-A static `timeout_seconds` cannot describe work whose own budget comes from
-app_settings (retry counts, per-request timeouts). If your stage retries
-internally, expose the optional hook and the runner will use it as a **floor**
-on the configured node timeout:
-
-```python
-def resolve_timeout_seconds(self, site_config: Any) -> int:
-    # attempts x per_request_timeout + backoff + headroom
-    return resolve_my_stage_budget(site_config)
-```
-
-`make_stage_node` takes `max(configured, hook)` — an operator may raise the node
-timeout, but cannot cut it below what the stage needs. Stages without the hook
-are unaffected.
-
-This exists because the reverse combination loses work silently. With
-`halts_on_failure=False`, a node timeout shorter than the stage's own retry
-budget means the wrapper cancels the stage mid-flight, swallows the
-`TimeoutError`, and returns an empty state update — work that already completed
-is discarded. `source_featured_image` shipped a post with no hero exactly that
-way (RCA 2026-07-31): a hardcoded 300s node timeout against a 483s configured
-render budget, with the image already rendered and uploaded to R2 two seconds
-after the node was killed. Anything that waits on a shared resource inside the
-stage — a GPU lock, a queue — counts toward the node timeout but not toward any
-per-request timeout, so include headroom for it.
-
-#### What `halts_on_failure=False` does and does not mean
-
-It means "don't abort the chain". It does **not** mean "don't report". A
-swallowed stage failure now emits a `stage_failure_swallowed` finding (warn,
-Discord, deduped per stage name) and records `status=error` in `atom_runs`. The
-run still completes — run-level `ok` keys off `halted`, not off the node's `ok` —
-so this is an observability change, not a control-flow one.
-
-Note the corollary for stage authors: any diagnostic your stage emits from
-_inside_ `execute` is lost when the stage is cancelled. Detection of "this stage
-produced nothing" belongs in the wrapper, not in the stage body.
-
-### 1e. Test it
-
-Every stage ships with a unit test that builds a fake context + config
-and asserts the returned `StageResult`. Model the test on
-`tests/unit/modules/content/stages/test_*.py`. Test that `halts_on_failure`
-and `timeout_seconds` are honored under the failure paths you care about.
+4. Add the platform to `_VIDEO_PLATFORMS` in `services/jobs/media_distribute.py`,
+   which is the job that sends approved videos.
+5. Add a `publishing_adapters` row in a migration, with `handler_name =
+'my_platform'` and `surface = 'media'`. Then check it with
+   `poindexter publishers list`.
 
 ---
 
-## 2. Adding a Reviewer
+## 4. Use a different LLM backend
 
-A **Reviewer** produces a score (0-100) and a pass/fail judgment on a
-draft. Reviewers run as the `qa.*` rail atoms (each wraps a `MultiModelQA`
-rail method) and contribute to the weighted final score that `qa.aggregate`
-computes.
-
-```python
-from poindexter.plugins.stage import ReviewerResult
-
-
-class MyReviewer:
-    name = "my_quality_check"
-    description = "Checks for specific brand-voice violations."
-
-    async def review(
-        self,
-        title: str,
-        content: str,
-        topic: str,
-        context: dict,
-    ) -> ReviewerResult:
-        violations = my_rule_engine(content)
-        if not violations:
-            return ReviewerResult(
-                reviewer="my_quality_check",
-                approved=True,
-                score=95,
-                feedback="no violations found",
-                provider="programmatic",
-            )
-        return ReviewerResult(
-            reviewer="my_quality_check",
-            approved=False,
-            score=max(0, 100 - len(violations) * 10),
-            feedback="; ".join(v.description for v in violations[:3]),
-            provider="programmatic",
-        )
-```
-
-### How your score is weighted
-
-Weights live in `app_settings`:
-
-- `qa_validator_weight` (default 0.4) — programmatic reviewers
-- `qa_critic_weight` (default 0.6) — LLM critics
-- `qa_gate_weight` (default 0, was 0.3) — binary pass/fail gates
-
-Pick the right `provider` string. The aggregator maps provider → weight:
-
-| Provider string                                                    | Weight source         |
-| ------------------------------------------------------------------ | --------------------- |
-| `programmatic`                                                     | `qa_validator_weight` |
-| `anthropic`, `google`, `ollama`                                    | `qa_critic_weight`    |
-| `consistency_gate`, `url_verifier`, `vision_gate`, `web_factcheck` | `qa_gate_weight`      |
-
-If your reviewer answers a binary question (URL resolves / fact
-verified / layout passes), use a gate provider and let `qa_gate_weight=0`
-keep it as pure veto. If it produces a meaningful graded score, use
-`programmatic`.
-
-### Register
-
-Add to `modules/content/multi_model_qa.py::MultiModelQA.review()` in the
-reviewer-assembly section. Future plugin-architecture work (Phase E)
-will move this to an entry-point discovery.
-
----
-
-## 3. Adding an Adapter (new publishing platform)
-
-Adapters publish finished posts to external platforms. They sit after
-the approval gate, in the `publish_post` flow rather than the pipeline
-itself.
-
-Existing publishing handlers live in `services/integrations/handlers/`:
-
-- `publishing_youtube.py` — upload rendered video to YouTube
-- `publishing_postiz_video.py` — push rendered video to platforms via Postiz
-
-Text social copy (X, Bluesky, Mastodon, LinkedIn) is distributed separately
-through Postiz — the `social.generate_drafts` atom writes `social_post_drafts`
-rows that are approved and posted via `poindexter.services.integrations.postiz_client`,
-not an in-process adapter.
-
-### Minimum shape
-
-```python
-class MyAdapter:
-    name = "my_platform"
-    description = "Posts to my platform's API."
-
-    async def publish(
-        self,
-        post: PostRecord,
-        config: dict[str, Any],
-    ) -> AdapterResult:
-        # Transform the post for this platform's format
-        payload = self._format(post)
-
-        # Call the platform's API
-        try:
-            response = await self._http_post(config["api_url"], payload)
-            return AdapterResult(
-                ok=True,
-                platform_url=response.get("url"),
-                platform_post_id=response.get("id"),
-            )
-        except Exception as e:
-            return AdapterResult(
-                ok=False,
-                error=str(e),
-            )
-```
-
-### Config
-
-Store credentials in app_settings with `is_secret=true` so they're
-redacted from logs and lists:
+**Try settings first.** Every model call goes through LiteLLM, which already
+supports most providers and any OpenAI-compatible server. Name the model with its
+prefix and store the key:
 
 ```bash
-poindexter settings set my_platform_api_token "xxx" --secret
-poindexter settings set my_platform_enabled true --allow-new
+poindexter settings set pipeline_writer_model "anthropic/claude-sonnet-5"
 ```
 
-Register the adapter by inserting a `publishing_adapters` row and wiring a
-`publishing.<name>` handler (poindexter#112) — distribution is row-driven, see
-`services/integrations/handlers/`.
+[litellm_provider.md](../architecture/services/litellm_provider.md) covers keys,
+custom endpoints and per-model addresses.
 
----
-
-## 4. Adding a new LLM Provider (Phase J)
-
-Tracked at [GH-104](https://github.com/Glad-Labs/poindexter/issues/104).
-
-The `LLMProvider` Protocol abstracts the inference backend. Today
-there's effectively one implementation (Ollama); the Phase J refactor
-exposes it as a registry so operators can choose between Ollama,
-vLLM, llama.cpp server, OpenAI-compatible endpoints, and paid cloud
-providers (Anthropic, Google, OpenRouter) via one app_setting.
-
-Until Phase J ships, `pipeline_writer_model` accepts the `ollama/<name>`
-prefix and routes to Ollama. Other provider prefixes will be valid once
-the registry lands.
+Write a provider only when LiteLLM can't do what you need. Implement `complete`,
+`stream` and `embed` from `plugins/llm_provider.py::LLMProvider`:
 
 ```python
-# Future shape (Phase J):
+from collections.abc import AsyncIterator
+from typing import Any
+
+from poindexter.plugins.llm_provider import Completion, Token
+
+
 class MyProvider:
-    name = "myprovider"
+    name = "my_provider"
+    supports_streaming = False
+    supports_embeddings = False
 
     async def complete(
-        self,
-        model: str,
-        messages: list[dict],
-        temperature: float = 0.7,
-        max_tokens: int = 2048,
-    ) -> ProviderResponse:
-        ...
+        self, messages: list[dict[str, str]], model: str, **kwargs: Any
+    ) -> Completion:
+        config = kwargs.get("_provider_config") or {}
+        text = await call_my_server(config["base_url"], model, messages)
+        return Completion(text=text, model=model)
 
-    async def embed(self, text: str) -> list[float]:
-        ...
+    async def stream(
+        self, messages: list[dict[str, str]], model: str, **kwargs: Any
+    ) -> AsyncIterator[Token]:
+        raise NotImplementedError("my_provider does not stream")
+
+    async def embed(self, text: str, model: str, **kwargs: Any) -> list[float]:
+        raise NotImplementedError("my_provider does not embed")
 ```
+
+Register it under `llm_providers`. `plugin.llm_provider.my_provider` in
+`app_settings` holds its config, which arrives as `_provider_config`. Send calls to
+it by setting `plugin.llm_provider.primary.standard` (and the `free`, `budget` and
+`premium` tiers if you use them) to `my_provider`.
 
 ---
 
-## 5. Adding a Tap (new topic source)
+## 5. Add a topic source
 
-A **Tap** pulls content ideas from an external source and emits them
-as candidate topics. Taps run on a schedule (driven by topic discovery)
-and their output feeds the content pipeline.
+**For an RSS or Atom feed, you don't need code:**
 
-Existing taps live in `services/topic_sources/`:
+```bash
+poindexter taps create my-niche_rss_example --type rss --niche my-niche --config '{"feed_url": "https://example.com/feed"}' --schedule "every 6 hours"
+```
 
-- `hackernews.py` — HN top stories
-- `devto.py` — Dev.to top posts by tag
-- `knowledge.py` — internal brain knowledge
-
-Each implements `.extract(pool, config) → list[DiscoveredTopic]`.
-
-### Minimum shape
+For anything else, write a source that returns candidate topics:
 
 ```python
-from poindexter.services.topic_sources.base import TopicSource, DiscoveredTopic
+from typing import Any
+
+import httpx
+
+from poindexter.plugins.topic_source import DiscoveredTopic
 
 
-class MyTap:
-    async def extract(
-        self,
-        pool,
-        config: dict,
-    ) -> list[DiscoveredTopic]:
-        # Fetch from your source
-        items = await fetch_from_api(config["api_url"])
+class MySource:
+    name = "my_source"
 
-        # Convert to DiscoveredTopic
+    async def extract(self, pool: Any, config: dict[str, Any]) -> list[DiscoveredTopic]:
+        del pool  # this source needs only HTTP
+        async with httpx.AsyncClient(timeout=10) as client:
+            response = await client.get(config["api_url"])
+            response.raise_for_status()
         return [
             DiscoveredTopic(
                 title=item["title"],
-                source="my_tap",
-                score=item.get("score", 50),
                 category="technology",
-                metadata={"url": item["url"]},
+                source=self.name,
+                source_url=item["url"],
+                description=item.get("summary", ""),
             )
-            for item in items
+            for item in response.json()
         ]
 ```
 
-Singer-protocol intake is tracked at
-[GH-103](https://github.com/Glad-Labs/poindexter/issues/103) — that
-lets you pull from 600+ off-the-shelf Singer taps without writing
-any connector code.
+`description` is worth filling in: it follows the topic to the writer as research.
+
+Register the class under `topic_sources`, restart the worker, then create a tap row
+with `poindexter taps create … --type my_source --niche my-niche`. **The tap row is
+what schedules it.** Registering a source without a row fetches nothing. Each niche
+needs its own row.
+
+To check it, run `poindexter taps run <name>`, then `poindexter taps show <name>`.
 
 ---
 
-## 6. Adding a Job (scheduled background task)
-
-A **Job** is a recurring task (cron-like) that runs independently of
-the content pipeline. Examples: reload app_settings cache, prune stale
-embeddings, re-embed posts, scrape HackerNews.
-
-Jobs live in `services/jobs/`.
+## 6. Add a scheduled job
 
 ```python
 from typing import Any
 
+from poindexter.plugins.job import JobResult
 
-class MyJob:
-    name = "my_job"
-    # apscheduler trigger: "interval" or "cron"
-    trigger = "interval"
-    # For interval: seconds. For cron: cron-style string.
-    schedule = 300  # every 5 minutes
 
-    async def run(self, *, site_config: Any = None, **kwargs) -> None:
-        # Do the work. Anything long-running belongs in a Job.
-        ...
+class CountDraftsJob:
+    name = "count_drafts"
+    description = "Record how many posts are waiting as drafts"
+    schedule = "every 6 hours"  # or a cron line such as "0 7 * * *"
+    idempotent = True
+
+    async def run(self, pool: Any, config: dict[str, Any]) -> JobResult:
+        async with pool.acquire() as conn:
+            drafts = await conn.fetchval("SELECT count(*) FROM posts WHERE status = 'draft'")
+        return JobResult(ok=True, detail=f"{drafts} drafts", metrics={"drafts": drafts})
 ```
 
-Register in `plugins/scheduler.py`. The scheduler auto-picks up jobs
-based on `trigger` + `schedule`.
+- Put it in `services/jobs/` and add it to `_SAMPLES` under `jobs`.
+- Return `JobResult(ok=False, detail=...)` for an ordinary failure instead of
+  raising.
+- `config["_site_config"]` gives you settings.
+- Cron times are in the operator's time zone (`operator_timezone`).
+- `metrics` are saved to `audit_log`, so a Grafana panel can chart them.
+- **The class attribute sets the schedule only once.** The first start copies it to
+  `plugin.job.<name>` in `app_settings`, and that row wins from then on. To change
+  the schedule later, change the row.
 
 ---
 
-## 7. Adding a Probe (health / business metric)
+## 7. Add a health check
 
-A **Probe** answers a question about current system state (health,
-business metric, capacity). Probes run on the brain daemon side and
-emit Prometheus metrics consumed by Grafana + Alertmanager.
+Pick the first of these that can see the problem:
+
+1. **A Prometheus alert**, when a metric already shows it. Add a rule to
+   `DEFAULT_RULES` in `services/prometheus_rule_builder.py`, and read
+   [alert-rule-authoring.md](alert-rule-authoring.md) first.
+2. **A job that raises a finding**, when it takes a database query.
+   `utils/findings.py::emit_finding` sends it on. Every new `kind` needs a
+   `findings.<kind>.delivery` setting, and CI checks that. See
+   [findings-routing.md](../architecture/findings-routing.md).
+3. **A brain probe**, when it must still work while the worker is down.
+
+A brain probe is an async function in `brain/health_probes.py`:
 
 ```python
-from prometheus_client import Gauge
-
-MY_PROBE_GAUGE = Gauge("my_probe_value", "What this probe measures")
-
-
-class MyProbe:
-    name = "my_probe"
-    interval_seconds = 60
-
-    async def probe(self) -> None:
-        value = await measure_something()
-        MY_PROBE_GAUGE.set(value)
+async def probe_my_service(pool) -> dict:
+    """Probe: my service answers."""
+    try:
+        await pool.fetchval("SELECT 1")
+        return {"ok": True, "detail": "responsive"}
+    except Exception as e:
+        return {"ok": False, "detail": str(e)[:200]}
 ```
 
-Register in `plugins/probe_registry.py`.
+Add it to the `PROBES` dict in the same file. The brain has to keep running when the
+rest is broken, so it may import only the standard library, `asyncpg` and other
+brain files (`scripts/ci/brain_import_isolation_lint.py` checks). It runs from a
+built image, so a change needs a rebuild. [self-healing.md](self-healing.md)
+explains how a failing probe turns into a page or a repair.
+
+`plugins/probe.py` and a module's `register_probes` hook also exist, but nothing
+runs probes registered that way yet.
 
 ---
 
-## 8. Adding a HITL approval gate (#145)
+## 8. Add an approval gate
 
-A **HITL gate** is a configurable pause-and-wait point in any pipeline
-where the worker stops and asks a human to approve / reject before
-moving on. Gates are config-driven — the same `ApprovalGateStage`
-ships with the worker; you "add a gate" by registering the Stage in
-the chain with a new `gate_name` and an `artifact_fn`.
-
-The single source of truth for the operator interface is
-`services/approval_service.py`. The CLI is the canonical surface;
-MCP and any future REST endpoints are thin wrappers.
-
-### Wire the Stage into your chain
-
-Wherever your pipeline registers Stages (declarative `qa_gates` table
-for QA chains, or the LangGraph template registry at
-`services/pipeline_templates/__init__.py` — `content_router_service`
-is now a thin TemplateRunner dispatcher and the legacy hardcoded list
-is gone as of the Lane C Stage 4 cutover, 2026-05-16), drop in
-`ApprovalGateStage` with config:
+A gate pauses the pipeline until a person approves. Use the `atoms.approval_gate`
+atom with a name of your own:
 
 ```python
-from poindexter.modules.content.stages.approval_gate import ApprovalGateStage
-
-approval_gate = ApprovalGateStage()
-
-# When your runner walks the chain, call:
-result = await approval_gate.execute(
-    context=context,           # pipeline context dict
-    config={
-        "gate_name": "topic_decision",
-        "artifact_fn": lambda ctx: {
-            "topic": ctx.get("topic", ""),
-            "rationale": ctx.get("topic_rationale", ""),
-        },
-        # optional: skip this gate when a flag is set globally.
-        "skip_if_setting": "automated_test_mode",
-        # optional: status to leave on the row while paused.
-        "halt_status": "in_progress",
-    },
-)
+{"id": "legal_gate", "atom": "atoms.approval_gate", "config": {"gate_name": "legal_gate"}},
 ```
 
-The Stage:
-
-1. Reads `pipeline_gate_<gate_name>` from `app_settings`. If unset or
-   `off`, returns `StageResult(ok=True)` and is a no-op — adding the
-   Stage to the chain doesn't accidentally start blocking until the
-   operator opts in.
-2. Calls `artifact_fn(context)` to build the JSON the operator will
-   review.
-3. Persists `awaiting_gate`, `gate_artifact`, `gate_paused_at` on the
-   `pipeline_tasks` row.
-4. Fires a Discord + Telegram notification through the existing
-   `_notify_alert` plumbing.
-5. Returns `StageResult(ok=True, continue_workflow=False)` — the
-   runner halts.
-
-### Enable the gate
-
-Default-off. Flip it on with the CLI:
+Add its edges and a reseed migration, as in
+[section 1](#put-it-in-the-graph). A new gate does nothing until you switch it on:
 
 ```bash
-poindexter gates set topic_decision on
-poindexter gates list
+poindexter gates set legal_gate on
 ```
 
-### Operator workflow
-
-When the gate trips, the operator sees a Telegram / Discord message
-with the artifact summary and the exact CLI command to approve /
-reject. Day-to-day flow:
+When a task reaches it, the run is saved, the task's status becomes
+`awaiting_gate`, and you get a Telegram and a Discord message. Then:
 
 ```bash
-# What's pending?
 poindexter gates pending
+```
 
-# What does THIS task look like?
+```bash
 poindexter gates show <task_id>
+```
 
-# Approve — clears the gate and re-queues the pipeline.
+```bash
 poindexter gates approve <task_id>
-poindexter gates approve <task_id> --gate topic_decision --feedback "good angle"
+```
 
-# Reject — sets status=rejected (or the gate's custom reject status)
-# and clears the gate.
+```bash
 poindexter gates reject <task_id> --reason "off-brand"
 ```
 
-(The former flat `poindexter approve` / `reject` / `list-pending` /
-`show-pending` still work as hidden, deprecated aliases — #1652.)
+Approving continues from the gate. Earlier steps don't run again.
 
-Every command takes `--json` for piping. MCP tools exposed by the
-`gladlabs` server (`approve`, `reject`, `list_pending`, `show_pending`,
-`gates_list`, `gates_set`) wrap the same service module so an
-operator can drive everything from a Claude Code session too.
-
-### Per-gate reject status
-
-Default reject status is `rejected`. Override per gate by setting
-`approval_gate_<gate_name>_reject_status` in `app_settings` — useful
-when a gate's "reject" should be a soft `dismissed` (so retry logic
-doesn't kick in) instead of a hard veto.
-
-### Why default-off
-
-A new gate ships inert so registering it in the chain doesn't break
-existing pipelines. The operator opts in by flipping the
-`pipeline_gate_<gate_name>` setting. Add a row to
-`bootstrap_defaults` if you want the gate enabled out of the box for
-fresh installs.
-
-### Tests
-
-Every new gate gets a unit test that drives `ApprovalGateStage` with
-its specific `artifact_fn`. See
-`tests/unit/test_approval_gate_stage.py` for the canonical patterns:
-gate-disabled passthrough, skip_if_setting passthrough, enabled-halt
-
-- artifact persistence.
+- A rejected task gets the status `rejected`. Set
+  `approval_gate_<gate_name>_reject_status` to use a different one, such as
+  `dismissed`.
+- The MCP tools `approve`, `reject`, `list_pending`, `show_pending`, `gates_list`
+  and `gates_set` do the same from a chat client.
 
 ---
 
-## Anti-patterns — please don't
+## 9. Add a module (a whole business function)
 
-- **Don't import across stages.** Stages communicate through the
-  context dict, never by importing each other. If stage B needs data
-  from stage A, stage A writes it to context; stage B reads from context.
-- **Don't bypass `site_config`.** Services should not call `os.getenv()`
-  directly. Read config through `site_config.get()` so DB values win
-  over env, and post-Phase-H dependency injection works.
-- **Don't hardcode model names.** Writer / critic / research model
-  identifiers live in `app_settings` (`pipeline_writer_model`, etc.).
-  Even for experiments, use the DB.
-- **Don't write secrets to stdout / audit log.** Use the `is_secret=true`
-  flag on the setting row — `SiteConfig.get_secret()` redacts values
-  from the in-memory cache and logs.
-- **Don't skip tests.** Every Stage / Reviewer / Adapter / Tap / Job /
-  Probe has a unit test. The repo's test suite is the moat against
-  drift between what the docs promise and what the code does.
+A module is a folder that owns one business function: its tables, routes, jobs and
+pipeline steps, described by a manifest. Use one when you are adding a function such
+as customer support or HR. For a single step, source or check, use the sections
+above. `modules/content/` is the example to copy.
 
----
-
-## Adding a database migration
-
-Database migrations live in `src/cofounder_agent/poindexter/services/migrations/`
-and run on every worker startup. The naming convention changed in
-Glad-Labs/poindexter#378 — **new migrations use a UTC timestamp
-prefix** (`YYYYMMDD_HHMMSS_<slug>.py`) instead of the legacy 4-digit
-integer prefix. Eliminates the parallel-PR collision class of bug.
-
-Generate one with:
-
-```bash
-python scripts/new-migration.py "describe what the migration does"
-```
-
-Read [`migrations.md`](migrations.md) for the full convention,
-runner mechanics, common patterns, and anti-patterns. The fresh-DB
-verification walkthrough lives in [`fresh-db-setup.md`](fresh-db-setup.md).
-
----
-
-## 9. Adding a Module (Module v1)
-
-A _Module_ is the unit of install / version / OSS visibility for a whole
-business function. The substrate (brain, Prefect, Langfuse, cost_guard,
-prompt_manager, …) keeps running unchanged; a Module bundles the lower-level
-plugin contributions (stages, reviewers, probes, jobs, taps, adapters,
-providers, packs) + things the existing plugin registry doesn't track
-(DB migrations, Grafana panels, HTTP routes, CLI subcommands) and gives them
-a manifest.
-
-**When to add a Module vs a single plugin:** a Module makes sense when you're
-adding a new _business function_ with its own DB tables, jobs, HTTP routes,
-and operator surface — finance, customer support, ops/security, HR. For one
-new pipeline step, one new image provider, one new probe — just use the
-capability-plugin patterns above. The reference Module is `content` at
-[`src/cofounder_agent/poindexter/modules/content/`](../../src/cofounder_agent/poindexter/modules/content/).
-Private operator-overlay Modules (`visibility="private"`) live only in
-forks/operator overlays; the public mirror's sync filter strips them.
-
-### Step 1 — Scaffold the package
+### Step 1 — Create the folder
 
 ```
 src/cofounder_agent/poindexter/modules/<name>/
-├── __init__.py            # re-exports the Module class
-├── <name>_module.py       # the Module class
-├── migrations/            # per-module DB migrations (Phase 2 runner)
+├── __init__.py            # re-exports the module class
+├── <name>_module.py       # the module class
+├── migrations/            # optional: the module's own migrations
 │   └── __init__.py
-└── jobs/                  # optional: module-owned scheduled jobs
+└── jobs/                  # optional: the module's scheduled jobs
     └── __init__.py
 ```
 
-Copy the layout of `modules/content/`. Public modules use
-`visibility="public"`; operator-overlay modules use `visibility="private"`
-(those get filtered out of the public OSS mirror — see the sync script).
-
-### Step 2 — Define the Module class
+### Step 2 — Write the module class
 
 ```python
 # modules/<name>/<name>_module.py
@@ -684,10 +523,10 @@ class <Name>Module:
         return _MANIFEST
 
     async def migrate(self, pool: object) -> None:
-        from poindexter.services.module_migrations import run_module_migrations
+        from poindexter.services.module_runner import run_module_migrations
         await run_module_migrations(pool, _MANIFEST.name, self.migrations_dir)
 
-    # Phase 4 lifecycle hooks — leave as no-ops until you actually wire them.
+    # Lifecycle hooks. Leave the ones you don't need as no-ops.
     def register_routes(self, app: object) -> None:
         del app
 
@@ -700,97 +539,99 @@ class <Name>Module:
     def register_probes(self, brain: object) -> None:
         del brain
 
+    def bind_platform(self, platform: object) -> None:
+        self._platform = platform
+
     async def healthcheck(self, pool: object) -> object:
         del pool
         return None
+
+
+__all__ = ["<Name>Module"]
 ```
 
-### Step 3 — Register the Module in `_SAMPLES`
+### Step 3 — Nothing to register
 
-Add one line to `plugins/registry.py`'s `_SAMPLES` list:
-
-```python
-("modules", "modules.<name>", "<Name>Module"),
-```
-
-Verify discovery:
+A folder under `modules/` that contains `<name>_module.py` is found by itself. A
+module that is present but broken stops the start, on purpose. Check that yours is
+seen:
 
 ```bash
-cd src/cofounder_agent && poetry run python -c "
-from poindexter.plugins.registry import get_modules, clear_registry_cache
-clear_registry_cache()
-print([m.manifest().name for m in get_modules()])
-"
+cd src/cofounder_agent && poetry run python -c "from poindexter.plugins.registry import get_modules; print([m.manifest().name for m in get_modules()])"
 ```
 
-### Step 4 — Add a migration if your module owns DB tables
+### Step 4 — Add a migration, if it owns tables
 
 ```bash
-# from the repo root
 python scripts/new-migration.py "create <name> tables"
-# This drops the file in services/migrations/; MOVE it to
-# src/cofounder_agent/poindexter/modules/<name>/migrations/<file>.py.
 ```
 
-The Phase 2 runner records each migration in `module_schema_migrations`
-keyed on `(module_name, migration_name)` — so two modules can both have
-an `init.py` migration without colliding.
+Move the new file from `services/migrations/` to `modules/<name>/migrations/`. It
+must define `async def up(pool)`. Applied files are recorded per module in
+`module_schema_migrations`.
 
-### Step 5 — Add module-owned jobs (optional)
+### Step 5 — Add jobs, if it needs any
 
-Module-owned scheduled jobs live at `modules/<name>/jobs/<job>.py`
-implementing the `JobResult`-returning `run(pool, config)` contract.
-Register in `_SAMPLES`:
+Write them as in [section 6](#6-add-a-scheduled-job), in `modules/<name>/jobs/`,
+and list the classes in that folder's `__init__.py`:
 
 ```python
-("jobs", "modules.<name>.jobs.<job_module>", "<JobClass>"),
+from .my_job import MyJob
+
+JOBS = [MyJob]
 ```
 
-The plugin scheduler picks them up at worker startup.
+### Step 6 — Check it
 
-### Step 6 — Verify end-to-end
+Restart the worker. Its log should show
+`module <name> — register_routes() complete`, and a line starting with
+`module_migrations: <name>`. Your routes should answer.
 
-Restart the worker. The boot log should show:
+### What modules can't do yet
 
+`register_dashboards` and `register_probes` are called, but nothing loads the
+dashboards and the brain doesn't run module probes. Until then, add a dashboard to
+`infrastructure/grafana/dashboards/`.
+
+`register_cli(parser)` does work: the `poindexter` command passes its command group,
+so `parser.add_command(...)` adds yours. The worker also calls it, with `None`, so
+return early in that case.
+
+A module marked `visibility="private"` is **not** hidden from the public mirror by
+that alone. Its folder must also be listed in `scripts/sync-to-github.sh`.
+
+---
+
+## 10. Add a database migration
+
+```bash
+python scripts/new-migration.py "describe what the migration does"
 ```
-PluginScheduler started with N jobs: [..., '<your_job>', ...]
-module_migrations: <name> done — applied=X skipped=0 failed=0
-module <name> — register_routes() complete
-```
 
-If you see all three, your Module is live.
+[migrations.md](migrations.md) covers naming, patterns and testing. New settings
+don't go in a migration. Add them to `DEFAULTS` in `services/settings_defaults.py`.
 
-### What's deferred
+---
 
-- **Phase 3.5 — shipped 2026-06-04.** The content pipeline code physically
-  moved from `services/` into `modules/content/` (`content_validator`,
-  `stages/`, `atoms/`, `multi_model_qa`, …) over a chain of squash-merged PRs,
-  enabled by the registry's presence-based discovery. The generic pipeline
-  engine (`template_runner`, `pipeline_architect`, `prompt_manager`,
-  `llm_text`, `atom_registry`) intentionally stays in substrate — `content`
-  rents it through the DB `graph_def` seam, so the engine never imports
-  content.
-- **Phase 4.5** — `register_dashboards` (Grafana folder per module),
-  `register_cli` (subparser auto-discovery), `register_probes` (brain
-  daemon integration). Today these are no-op stubs; wire them inline in
-  your module's package until the substrate generalizes them.
-- **Phase 5** — `visibility="private"` drives `scripts/sync-to-github.sh`
-  automatically. Today private modules are stripped via explicit
-  pattern list in the sync script.
+## Rules for all of them
+
+- **Write a test.** Put it in the matching folder under
+  `src/cofounder_agent/tests/unit/`.
+- **Settings, not constants.** If someone might want to change it, it goes in
+  `app_settings`. That includes model names.
+- **Read settings through `site_config`**, never `os.getenv()`. Secrets need
+  `await site_config.get_secret(...)`.
+- **Never log a secret.**
+- **Fail loudly.** A missing required setting should stop the work and say which
+  setting it is.
 
 ---
 
 ## See also
 
-- [Plugin architecture](../architecture/plugin-architecture) —
-  full roadmap + rationale
-- [Module v1 spec](../architecture/module-v1.md) — design rationale,
-  shipped status, deferred phases
-- [Services reference](../reference/services) — catalog of every
-  service in the worker
-- [Template Runner](../architecture/services/template_runner) — how the
-  Stage chain fits together as the `canonical_blog` template
-- [App settings reference](../reference/app-settings) — every
-  DB-backed config key
-- [Database migrations convention](migrations.md) — Glad-Labs/poindexter#378
-- [Fresh DB setup walkthrough](fresh-db-setup.md) — verified end-to-end
+- [Module v1](../architecture/module-v1.md): the design of modules
+- [Plugin architecture](../architecture/plugin-architecture.md): the design of plugins
+- [Template runner](../architecture/services/template_runner.md): how a graph runs
+- [Services reference](../reference/services.md): every service
+- [App settings reference](../reference/app-settings.md): every setting
+- [Test a fresh database](fresh-db-setup.md)

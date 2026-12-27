@@ -4,7 +4,7 @@ Runs one ASR pass over EACH video lane's narration audio (long + short),
 BEFORE the render nodes. The provider is selected by
 ``services.caption_providers.get_caption_provider`` — the ``video_caption_engine``
 app-setting, default ``speaches`` (the already-running faster-whisper sidecar).
-Per lane it does two things from one transcription (redesign §6 "one ASR pass"):
+Per lane it does two things from one transcription ("one ASR pass", docs/architecture/video-pipeline-redesign.md):
 
 1. **Captions (#676):** writes the SRT document to a temp file and surfaces it
    on the lane's caption channel (``long_caption_srt_path`` /

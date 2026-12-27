@@ -66,13 +66,20 @@ class SelectRequest(BaseModel):
 
     alert: dict[str, Any] = Field(default_factory=dict)
     action_catalog: list[dict[str, Any]] = Field(default_factory=list)
+    timeout_seconds: float | None = Field(
+        None, gt=0, le=600,
+        description="How long the caller will wait; the model call stops just before",
+    )
 
 
 class SelectResponse(BaseModel):
     action_name: str = Field(..., description="Chosen catalog action, or '' to abstain")
     params: dict[str, Any] = Field(default_factory=dict)
     confidence: float = Field(..., ge=0.0, le=1.0)
-    reason: str = Field("")
+    reason: str = Field("", description="The model's reason, or why it gave no answer")
+    answered: bool = Field(
+        True, description="False when the model call failed, timed out or was unreadable",
+    )
     model: str = Field("", description="Concrete model that produced the selection")
     ms: int = Field(..., ge=0, description="Wall-clock LLM round-trip time")
 
@@ -215,12 +222,14 @@ async def post_select(
         action_catalog=payload.action_catalog,
         site_config=site_config,
         model_router=router_obj,
+        timeout_seconds=payload.timeout_seconds,
     )
 
     alertname = (payload.alert.get("labels", {}) or {}).get("alertname", "?")
     logger.info(
         "[firefighter] select alert=%s -> action=%s confidence=%.2f model=%s ms=%d",
-        alertname, result.get("action_name") or "(abstain)",
+        alertname,
+        result.get("action_name") or ("(abstain)" if result.get("answered", True) else "(no answer)"),
         float(result.get("confidence", 0.0) or 0.0), result.get("model", ""),
         int(result.get("ms", 0) or 0),
     )
@@ -230,6 +239,7 @@ async def post_select(
         params=result.get("params", {}) or {},
         confidence=float(result.get("confidence", 0.0) or 0.0),
         reason=result.get("reason", "") or "",
+        answered=bool(result.get("answered", True)),
         model=result.get("model", "") or "",
         ms=int(result.get("ms", 0) or 0),
     )

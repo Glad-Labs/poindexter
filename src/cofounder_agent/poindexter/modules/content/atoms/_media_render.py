@@ -26,7 +26,7 @@ What it does:
    the media_reconciliation watchdog re-dispatches it instead of a badly
    degraded video shipping (2026-07-03: a 2/7-shot video shipped). At or
    above the ratio it ships with a ``partial_render`` finding so a degraded
-   video never ships silently (redesign §9).
+   video never ships silently (#689).
 4. On render failure emits a ``render_failed`` finding and returns empty —
    it NEVER raises, because a render failure must not halt the graph.
 """
@@ -480,7 +480,7 @@ async def render_from_state(
     if result.shots_carded or result.shots_substituted or dropped:
         # A degraded-but-above-floor video (fallback cards/substitutes, or —
         # with the card ladder disabled — some dropped shots) still ships, but
-        # never silently: surface it for triage (redesign §9 / Gap C).
+        # never silently: surface it for triage (#689).
         emit_finding(
             source="media.render_video",
             kind="partial_render",

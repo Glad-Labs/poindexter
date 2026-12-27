@@ -1,33 +1,16 @@
 """Read access to the ``qa_gates`` table — declarative QA chain (GH-115).
 
-The runtime side of migration 0093/0094: this module loads the gate
-chain from PostgreSQL and exposes it as ordered :class:`QAGateSpec`
-records that ``MultiModelQA`` walks.
+One row per QA check. The ``qa.*`` atoms read their own row on every run:
+``enabled`` decides whether the check runs (``obeys_gate_switch``) and
+``required_to_pass`` whether its failure rejects the draft
+(``resolve_gate_states``), both in ``modules/content/atoms/_qa_rail_common.py``.
 
-Design notes
-------------
-
-- **Read-only here.** Configuration mutations (enable/disable,
-  reorder) live in the ``poindexter qa-gates ...`` CLI (see
-  ``poindexter/cli/qa_gates.py``). Telemetry mutations (last_run_at,
-  total_runs, total_rejections) live in the sibling
-  ``services.qa_gates_db_writer`` module, which ``MultiModelQA`` calls
-  once per chain after every gate has produced its review.
-
-- **Stage scoping.** v1 only ships the ``qa`` stage; the column exists
-  so ``post_publish`` / ``pre_research`` chains can reuse the same
-  table later without a schema bump.
-
-- **Graceful fallback.** When ``pool`` is ``None`` (unit tests, callers
-  without a DB) or the table doesn't exist yet (fresh checkout that
-  hasn't migrated), :func:`load_qa_gate_chain` returns an empty list.
-  ``MultiModelQA`` interprets that as "fall back to the hardcoded
-  legacy chain" so existing tests keep working without setup.
-
-- **Style scoping.** ``config.applies_to_styles`` is a list of
-  ``writing_style_id`` values; an empty list / missing key applies to
-  all styles. Filtering happens in the consumer (so the same loaded
-  chain can be reused across requests with different styles).
+- **Read-only here.** Config changes go through ``declarative_config_service``
+  (behind ``poindexter qa-gates``). Run counters are written by the sibling
+  ``qa_gates_db_writer``, called from ``qa.aggregate``.
+- **No pool, or no table yet:** :func:`load_qa_gate_chain` returns ``[]`` and
+  the checks run with their defaults.
+- ``execution_order`` orders listings only; the graph orders the checks.
 """
 
 from __future__ import annotations
@@ -124,8 +107,7 @@ async def load_qa_gate_chain(
     """Return the ordered gate chain for ``stage_name`` from the DB.
 
     Args:
-        pool: asyncpg pool. ``None`` is tolerated and yields ``[]`` —
-            the caller falls back to its hardcoded legacy chain.
+        pool: asyncpg pool. ``None`` is tolerated and yields ``[]``.
         stage_name: Pipeline stage to query. v1 ships ``qa`` only.
         only_enabled: When True (default), filter to ``enabled = TRUE``
             rows. CLI commands that want to list disabled gates pass
@@ -133,8 +115,7 @@ async def load_qa_gate_chain(
 
     Returns:
         List of :class:`QAGateSpec`, ordered by ``execution_order``.
-        Empty list on any failure — the runtime treats that as the
-        signal to use the legacy hardcoded order.
+        Empty list on any failure (logged; see the ``except`` below).
     """
     if pool is None:
         return []

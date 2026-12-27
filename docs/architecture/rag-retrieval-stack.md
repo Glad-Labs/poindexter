@@ -1,9 +1,17 @@
-# RAG Retrieval Stack
+# Searching our own content
 
-The semantic-search backbone for poindexter has two paths today, both
-hitting the same `embeddings` pgvector table (16k+ rows, 768-dim
-nomic-embed-text vectors, HNSW-indexed). Operators pick which one runs
-via `app_settings.rag_engine_enabled`.
+Many parts of the system need to find related text: our posts, memory notes, issues and
+work sessions. All of it is stored as chunks with embeddings in one Postgres table,
+`embeddings`.
+
+| Search              | Used by                                                                                                | How it finds text                                            |
+| ------------------- | ------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------ |
+| **Hybrid**          | Everything that calls `MemoryClient.search`: duplicate checks, internal links, memory search, the chat | Meaning plus keywords, then an optional reranker             |
+| **Simple**          | The same callers, when hybrid search is off, fails, or can't take the filter                           | Meaning only                                                 |
+| **Writer snippets** | The article writer                                                                                     | Meaning only, limited to our posts, with near-copies removed |
+
+Hybrid search is on by default. The reranker is off by default because it needs the
+`rerank` extra (`rag_rerank_enabled`).
 
 ## The retrieval payload — `chunk_text` vs `text_preview` (poindexter#1033)
 
@@ -173,8 +181,8 @@ consumer uses. `MemoryClient._search_via_rag_engine` is the **only** production
 caller and it passes explicit parameters with no config object, so the eval
 reproduces that shape.
 
-> Corollary worth knowing on its own: **`rag_source_filter` binds for nobody in
-> production.** Changing it has no effect on any live retrieval path.
+> So `rag_source_filter` has no effect on `MemoryClient` searches. It only reaches the
+> writer's snippets, when `writer_rag_source_filter` is empty.
 
 **2. A degraded stage must not be silently measured as an enabled one.** When
 `rerank=True` but `sentence_transformers` is absent (it is an optional poetry
@@ -201,102 +209,45 @@ docker exec poindexter-worker python /tmp/eval_retrieval.py --build --run --comp
 against the identical cases, `--persist` writes to `audit_log`
 (`event_type='retrieval_eval'`).
 
-## Path A — Legacy inline pgvector (default)
+## Hybrid search
 
-`poindexter.memory.MemoryClient.search` embeds the query once via
-Ollama, then issues a single `SELECT ... ORDER BY embedding <=> $1::vector`
-against the `embeddings` table. The path is ~50 lines of SQL +
-glue, runs in &lt;30ms locally for the typical 5–10 result limit, and
-has zero framework cost.
+`MemoryClient.search` uses `services/rag_engine.py` when `rag_engine_enabled` is on. Two
+kinds of search skip it, because it has no such filter: those limited to one `writer`, and
+those that leave out summaries.
 
-This is what every production query has used since the embedding
-table was first populated. It stays as the default because it's the
-known-good baseline — the LlamaIndex path is opt-in until the
-metric story validates the upgrade.
+1. **Meaning.** Finds the chunks closest to the query.
+2. **Keywords** (`rag_hybrid_enabled`, on). Finds chunks that contain every word of the
+   query, and merges both lists by rank (`rag_rrf_k`, 60).
+3. **Rerank** (`rag_rerank_enabled`, off). A small model reads four times as many
+   candidates and puts the best first.
 
-## Path B — LlamaIndex BaseRetriever (opt-in)
+A fourth stage, `rag_graph_expand_enabled`, adds linked documents. It is off, and
+`MemoryClient` never turns it on.
 
-`services/rag_engine.py` exposes `get_rag_retriever(pool, ...)`
-which returns a LlamaIndex `BaseRetriever` subclass
-(`PoindexterPGVectorRetriever`) over the same `embeddings` table.
-The retriever is a thin SQL wrapper — same query shape, different
-return type (LlamaIndex `NodeWithScore` instead of asyncpg `Record`).
+### Every hit has cleared `min_similarity`
 
-Routing into Path B happens transparently at
-`MemoryClient.search` when:
+The similarity limit applies to keyword matches too. Callers rely on this: the topic
+duplicate checks (`topic_dedup_content.py`, `topic_dedup_guard.py`) refuse a topic as soon
+as one hit comes back.
 
-- `app_settings.rag_engine_enabled = 'true'` (master switch, default `false`)
-- The caller did **not** pass a `writer=...` filter (the retriever
-  has no writer-filter parameter today; writer-filtered queries
-  always run Path A)
+Until 2026-12-26 keyword matches skipped the limit, so any short topic whose words all
+appeared somewhere in one post was refused. "Local Text To Speech Model" was dropped as a
+copy of "Chatterbox swallows minus signs", at 0.59 against a limit of 0.70. Of the 118
+topics refused in the 30 days before, 84 weren't close to any post. Most were real
+searches from Google autocomplete. Replayed with the fix, those 84 pass and the other 34
+are still refused.
 
-**Embed endpoint (standalone caller).** `MemoryClient` has no `SiteConfig`,
-so `_search_via_rag_engine` reads `local_llm_api_url` from the pool
-(`_rag_embed_base_url`) and passes it to `get_rag_retriever` as
-`embed_base_url`. Without it the retriever's no-`site_config` branch defaults
-the query-embedder to `http://localhost:11434`, which inside the worker
-container has no Ollama (it runs on `host.docker.internal:11434`) — so every
-embed fails. That mis-pointed endpoint once stayed hidden (≈1 RAG injection in
-27 runs) because the retriever **swallowed** the embed `ConnectionError` and
-returned an _empty_ result — indistinguishable from "no similar posts", so it
-never tripped the loud Path-A fallback below.
+### When it fails
 
-**As of 2026-07-11 the retriever RAISES on an embed failure instead** (after
-exhausting the retry budget). A failed query-embedding is a rail _failure_, not
-an empty corpus, so it propagates out of `_aretrieve` to `MemoryClient.search`,
-trips all three surfaces below, **and** degrades to Path A — whose embed runs
-through the independently-configured dispatcher and often still succeeds,
-recovering real hits even while Path B's endpoint is mis-pointed (exactly the
-#2303 shape). A genuinely empty corpus stays quiet: the embed succeeds, the
-pgvector query runs, and zero matching rows return an empty result without
-raising. (The retriever's _pgvector-query_ failure is a deliberately separate
-path that still returns empty rather than raising: Path A shares the same DB
-pool, so a raise there couldn't unlock any recovery the way a diverging embed
-endpoint can.)
+If hybrid search raises an error, the search falls back to simple search, so callers still
+get an answer. You are told in three places: a warning in the log, a
+`rag_engine_fallback` row in `audit_log` (counted on the Observability board), and a
+Discord message.
 
-If `get_rag_retriever` raises for any reason — llama-index not
-installed, embedding model not pulled, query embedding fails —
-`MemoryClient.search` catches the exception and falls back to
-Path A so semantic search keeps working. The fallback is **loud**
-per `feedback_no_silent_defaults`: every fallback fires three
-independent observability surfaces before continuing to the legacy
-path:
-
-1. **Exception log** — `WARNING` with the full traceback in
-   stdout/Loki, plus a one-line repair instruction ("either fix
-   the retriever or set `rag_engine_enabled=false` until repaired").
-2. **`audit_log` row** — `event_type='rag_engine_fallback'`,
-   `severity='warning'`. Lights up the Observability dashboard's
-   "rag_engine fallbacks (24h)" panel; alert rules can trip on
-   threshold (e.g. > 5 in 10 min).
-3. **`notify_operator`** — Discord ops webhook (escalates to
-   Telegram if the dedup logic flags it as critical).
-
-The three surfaces are independent: a Discord webhook outage doesn't
-suppress the audit_log row, and an unbound audit logger doesn't
-swallow the operator notification. You will know if the rail breaks.
-
-The fallback to Path A still runs after the surfaces fire, so a
-bad framework upgrade can't take down the site. But silent
-degradation — operator-enabled rail goes back to legacy without
-anyone noticing — is explicitly forbidden.
-
-### What Path B unlocks
-
-The reason for the wire-in isn't the base vector query (Path A
-already handles that fine). It's the retriever **wrappers** that
-LlamaIndex's `BaseRetriever` interface composes naturally:
-
-| Wrapper                      | Setting              | Default | What it does                                                                                                                                                                                                                                                     |
-| ---------------------------- | -------------------- | ------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Hybrid (BM25 + vector + RRF) | `rag_hybrid_enabled` | `true`  | Wraps the vector retriever with a tsvector BM25 retriever; combines via Reciprocal Rank Fusion (constant `rag_rrf_k`, default 60). Catches lexical-only matches.                                                                                                 |
-| Cross-encoder rerank         | `rag_rerank_enabled` | `true`  | Pulls `top_k * 4` candidates, re-scores with `rag_rerank_model` (default `cross-encoder/ms-marco-MiniLM-L-6-v2`), returns the top `top_k` after re-ranking. Each candidate is windowed onto the query at `rag_rerank_max_chars` — see the payload section above. |
-| Source filter                | `rag_source_filter`  | empty   | CSV of `source_table` values; same effect as Path A's `source_table=` arg but applied uniformly across the retriever stack.                                                                                                                                      |
-
-All three wrappers come from `services/rag_engine.py` —
-`_build_hybrid_retriever_class` and `_build_rerank_retriever_class`
-lazy-build the relevant LlamaIndex `BaseRetriever` subclasses so
-the module imports cleanly without llama-index installed.
+A failed query embedding counts as an error. It used to return an empty list, which looked
+the same as "nothing similar", and hid a wrong model address for weeks. `MemoryClient`
+passes `local_llm_api_url` in for that reason: inside a container, `localhost` has no
+Ollama.
 
 #### Rerank scores are logits — normalized only for display
 
@@ -316,35 +267,18 @@ cosine. Surfaces that render a number to a human/LLM (today:
 `display_similarity` when present, else fall back to `.similarity`. The
 transform is `poindexter/memory/client.py::_rerank_logit_to_similarity`.
 
-Crucially, `.similarity` itself is **left as the raw logit**. Normalizing it at
-the source would silently change behavior for _threshold_ consumers, because a
-fixed cutoff selects a different set in logit-space vs probability-space — e.g.
-`services/topic_dedup_guard.py` re-checks `best.similarity >= 0.75`. (That
-re-check compares a rerank logit to a cosine threshold and is a separate
-pre-existing bug; the display normalization deliberately does not touch
-`.similarity`, so it neither fixes nor worsens that consumer.)
-
-### Why this is wired through MemoryClient, not the writer stage
-
-#329 sub-issue 4's original framing pointed at
-`services/embeddings_db.py` as the wire-in spot. In practice the
-right seam is `MemoryClient.search` because it's already the
-shared call site for every consumer (research_context,
-brain_decisions retrieval, similarity dedup in the Prefect
-content-generation flow, the operator's `recall_decision` MCP
-tool). Routing there once benefits everything; wiring at
-`embeddings_db.search_similar` would only catch the small subset
-that goes through the database service directly.
+`.similarity` keeps the raw rerank score. **Never compare it with a cosine limit**: pass
+`min_similarity` to the search instead.
 
 ### The writer's snippet retrieval is a separate, source-scoped path
 
 The `canonical_blog` writer atom
 (`modules/content/atoms/two_pass_writer._embed_and_fetch_snippets`)
-does **not** go through Path B / `MemoryClient` — it runs its own
+does **not** go through `MemoryClient` — it runs its own
 direct pgvector nearest-neighbour query for the "internal snippets"
 it grounds the draft in. That query is **independently source-scoped**
-via `_resolve_snippet_source_filter`, which reads the same
-`rag_source_filter` setting but with a stricter empty-value rule: the
+via `_resolve_snippet_source_filter`, which reads `writer_rag_source_filter`, then
+`rag_source_filter`, with a stricter empty-value rule: the
 writer **never queries the embeddings table unfiltered**. An empty/unset
 value falls back to the `posts` content allowlist rather than "all
 tables", because the corpus is ~⅔ `claude_sessions` / `brain` / `audit`
@@ -353,7 +287,7 @@ reproduces session transcripts / agent instructions into the post (the
 2026-06 contamination incident; memory: `project_rag_corpus_pollution`).
 A complementary deterministic **prompt-echo guard** in the same atom
 strips any prompt preamble the writer model regurgitates as content —
-see `docs/architecture/anti-hallucination.md` (Layer 1).
+see "Leaked prompts and plans" in [Anti-hallucination checks](anti-hallucination.md).
 
 Because it is a separate path, the poindexter#1033 payload fix did not reach
 it: the atom kept selecting `text_preview` while every `rag_engine` consumer
@@ -396,44 +330,24 @@ writer_rag_candidate_multiplier` candidates (with their `embedding` +
 All three knobs are DB-tunable app_settings. memory:
 `project_rag_corpus_pollution` (the INVERSE self-echo failure).
 
-## Activation runbook
+## Turning stages on and off
 
-1. **Verify llama-index is in the venv** — already pinned in
-   `src/cofounder_agent/pyproject.toml` (`llama-index-core` +
-   `llama-index-embeddings-ollama`). The CI test job
-   exercises both paths.
-2. **Decide on extras.** `rag_hybrid_enabled` and
-   `rag_rerank_enabled` ship as `true` so flipping the master
-   switch turns on the full stack. If you want to A/B just the
-   base retriever vs Path A, set both to `false` first.
-3. **Flip the master switch.**
-   ```sql
-   UPDATE app_settings SET value = 'true' WHERE key = 'rag_engine_enabled';
-   ```
-   Or via the operator dashboard / `poindexter set_setting` MCP tool.
-4. **Watch the QA-rails dashboard.** The Ragas reviewer
-   (`ragas_eval`, default-off) is the canonical signal for "did
-   the upgrade improve retrieval quality?" — flip
-   `qa_gates.ragas_eval.enabled = true` for a sample run before
-   declaring success.
+```bash
+poindexter settings set rag_rerank_enabled true    # needs the `rerank` extra
+poindexter settings set rag_hybrid_enabled false   # meaning only
+poindexter settings set rag_engine_enabled false   # simple search for everything
+```
 
-## Ground truth
+Measure before and after with [the eval harness](#running-it), not by looking at a few
+results.
 
-- Source: `services/rag_engine.py`, `services/rag_excerpt.py`,
-  `poindexter/memory/client.py`
-- Migrations: `services/migrations/0000_baseline.py` (originally
-  `20260510_040315_seed_rag_engine_master_switch.py`, folded in by the
-  2026-06-22 squash);
-  `20260829_001056_add_embeddings_chunk_text_...py` (the payload column);
-  `20260829_003232_repoint_the_text_search_tsvector_at_chunk_text_...py`
-  (BM25 reads the payload too)
-- Tests: `tests/unit/services/test_rag_engine.py`,
-  `tests/unit/services/test_rag_chunk_text_payload.py`,
-  `tests/unit/services/test_rag_payload_followups.py`,
-  `tests/unit/services/test_rag_excerpt.py`,
-  `tests/unit/poindexter/memory/test_rag_engine_routing.py`
-- Issue: `Glad-Labs/poindexter#329` sub-issue 4 — third sub-issue
-  closed in the Lane D push
+## Code
+
+- [`services/rag_engine.py`](../../src/cofounder_agent/poindexter/services/rag_engine.py): hybrid search and the reranker
+- [`memory/client.py`](../../src/cofounder_agent/poindexter/memory/client.py): the entry point, and simple search
+- [`services/rag_excerpt.py`](../../src/cofounder_agent/poindexter/services/rag_excerpt.py): picks the best part of a chunk
+- [`atoms/two_pass_writer.py`](../../src/cofounder_agent/poindexter/modules/content/atoms/two_pass_writer.py): the writer's snippets
+- `tests/integration_db/test_hybrid_similarity_floor.py`: the similarity limit, on a real database
 
 ## Writer prompt-size observability (poindexter#868)
 

@@ -1,9 +1,15 @@
 # Backups
 
-Poindexter backs up its Postgres state in tiers. Tier 1 ships in the
-default Docker stack — `docker compose up` and you're protected against
-accidental drops, migration mishaps, and container wipes. Tier 2 is
-opt-in for off-machine durability (drive failure, theft, ransomware).
+Poindexter backs itself up in tiers. The local dumps start with the Docker stack
+and protect you against accidental drops, bad migrations and deleted containers.
+The off-machine copy is opt-in and protects you against losing the machine: drive
+failure, fire, theft, ransomware.
+
+| What                                  | Consumer stack | Operator stack |
+| ------------------------------------- | -------------- | -------------- |
+| Hourly and daily database dumps       | yes            | yes            |
+| Off-machine copy (after setup)        | yes            | yes            |
+| Other databases, volumes, media files | no             | yes            |
 
 ## Tier 1 — in-stack hourly + daily dumps
 
@@ -256,7 +262,7 @@ Same-drive backups don't survive drive failure, theft, or ransomware.
 Tier 2 streams a fresh, encrypted copy of the database **off-machine** to
 any S3-compatible bucket (Backblaze B2, AWS S3, Cloudflare R2, MinIO) via
 [restic](https://restic.net) — encrypted, deduplicated, retention-managed.
-At our scale it runs ~$1/mo ($0.005/GB/mo on B2).
+It costs little: 26 GB in December 2026, under 20 cents a month on B2.
 
 ### Setup wizard
 
@@ -405,20 +411,21 @@ it:
 > containing nothing. **Verify this backup with `restic ls`, never by snapshot
 > existence or exit code.**
 >
-> **Measured payload (2026-08-27), and the knob to turn if B2 grows:**
+> **Measured payload (2026-12-26), and the knob to turn if the repository grows:**
 >
-> | Path            | Raw    | After excludes |
-> | --------------- | ------ | -------------- |
-> | `~/.poindexter` | ~29 GB | **35 MB**      |
-> | `~/.claude`     | 340 MB | **339 MB**     |
+> | Path            | After excludes |
+> | --------------- | -------------- |
+> | `~/.poindexter` | about 50 MB    |
+> | `~/.claude`     | 2.3 GB         |
 >
-> The `~/.claude` figure is ~329 MB of session transcripts under `projects/`;
-> the genuinely irreplaceable part (the `memory/` trees) is **2.7 MB**.
+> The `~/.claude` figure is almost all session transcripts under `projects/`; the
+> part that can't be replaced (the `memory/` trees) is a few megabytes.
 > Transcripts are write-once, so restic dedupes them and each later snapshot
 > adds only new files — but `offsite_backup_prune_enabled` defaults to
-> `false` (append-only posture), so that lineage grows without bound. B2's
-> free tier is 10 GB and has been breached once before (2026-07-16). If the
-> repo approaches the cap, the cheapest trim is adding
+> `false` (append-only posture), so that lineage grows without bound. The
+> repository passed B2's free 10 GB and stood at 26 GB on 2026-12-26 (499
+> snapshots), which is cheap to pay for. If you want it smaller, the first trim is
+> adding
 > `/config/claude/projects` to `offsite_backup_config_excludes` — a
 > single-row settings change, no deploy — which keeps `settings.json`,
 > plugins, and agent memory while dropping the transcript bulk. Note this
@@ -454,9 +461,8 @@ up credentials without any `.env` you maintain by hand.
 The runner is **backup-only** — it never issues `restic forget`/`prune`
 (which delete objects), so a write-only S3 key (no `deleteFiles`) is
 sufficient and is the recommended configuration. With the streamed
-uncompressed dump above, per-snapshot growth is a small delta, so the
-append-only repo stays under B2's free cap for a long time without any
-pruning at all.
+uncompressed dump above, each snapshot adds only what changed. The repository
+still grows, because nothing is ever pruned: plan for a few GB a month.
 
 **Do NOT bound a restic repo with a raw age-based bucket lifecycle rule.**
 restic stores data in immutable pack files that stay referenced by future
@@ -639,16 +645,16 @@ the retry budget is exhausted without recovery, the watcher backs off
 and lets the original firing alert stand — the operator still gets
 paged, just on the actual problem rather than on a transient hiccup.
 
-| Setting                                 | Default                      | Notes                                                      |
-| --------------------------------------- | ---------------------------- | ---------------------------------------------------------- |
-| `backup_watcher_enabled`                | `true`                       | Master switch                                              |
-| `backup_watcher_poll_interval_minutes`  | `5`                          | Cadence; matches the brain cycle                           |
-| `backup_watcher_hourly_max_age_minutes` | `90`                         | Hourly staleness threshold (matches container healthcheck) |
-| `backup_watcher_daily_max_age_hours`    | `26`                         | Daily staleness threshold (24h cadence + 90 min slack)     |
-| `backup_watcher_max_retries`            | `2`                          | Cumulative across cycles before escalation                 |
-| `backup_watcher_retry_delay_seconds`    | `120`                        | Wait between `docker restart` and the post-restart re-stat |
-| `backup_watcher_backup_dir`             | `~/.poindexter/backups/auto` | Host path where the backup containers write dumps          |
-| `backup_watcher_sentinel_dir`           | `/host-backup-logs`          | Container path of the sentinel scan dir (#444)             |
+| Setting                                 | Default              | Notes                                                      |
+| --------------------------------------- | -------------------- | ---------------------------------------------------------- |
+| `backup_watcher_enabled`                | `true`               | Master switch                                              |
+| `backup_watcher_poll_interval_minutes`  | `5`                  | Cadence; matches the brain cycle                           |
+| `backup_watcher_hourly_max_age_minutes` | `90`                 | Hourly staleness threshold (matches container healthcheck) |
+| `backup_watcher_daily_max_age_hours`    | `26`                 | Daily staleness threshold (24h cadence + 90 min slack)     |
+| `backup_watcher_max_retries`            | `2`                  | Cumulative across cycles before escalation                 |
+| `backup_watcher_retry_delay_seconds`    | `120`                | Wait between `docker restart` and the post-restart re-stat |
+| `backup_watcher_backup_dir`             | `/host-backups/auto` | The backup folder as the brain's container sees it         |
+| `backup_watcher_sentinel_dir`           | `/host-backup-logs`  | Container path of the sentinel scan dir (#444)             |
 
 ### dr-backup sentinel surfacing (#444)
 
@@ -749,23 +755,22 @@ read-only `/host-backups` mount already wired for the backup-watcher.
 
 ## Operational hygiene
 
-- Disk: 24h × 128 MB ≈ 3 GB hourly + 7d × 128 MB ≈ 900 MB daily.
-  Total ~4 GB at our current scale; multiply by your `posts` table
-  growth.
+- Disk, measured 2026-12-26 on the operator host:
+
+  | Folder       | Holds                         | Size   |
+  | ------------ | ----------------------------- | ------ |
+  | `hourly/`    | 24 dumps of about 360 MB      | 8.7 GB |
+  | `daily/`     | 7 dumps                       | 2.5 GB |
+  | `volumes/`   | 7 archives each of 11 volumes | 137 GB |
+  | `databases/` | 7 dumps each of 6 databases   | 0.2 GB |
+  | `media/`     | one mirror                    | 0.6 GB |
+
+  Nearly all of it is the volume tier. Lower `backup_volumes_retention` first if
+  the disk fills.
+
 - Healthcheck cadence: hourly tier is checked every 5 min; daily
   every 30 min. Both with 90-min staleness slack to avoid flapping
   during the legitimate gap between tick and rotation.
 - Logs land in Docker's container log (visible via
   `docker logs poindexter-backup-hourly`). Promtail ships them to
   Loki for Grafana queries.
-
-## Future
-
-- [poindexter#387](https://github.com/Glad-Labs/poindexter/issues/387):
-  brain daemon SMART monitoring — surface drive-failing-soon warnings
-  before drives actually die.
-- USB / external-drive Tier 2 backend (deferred from #386 — the
-  Windows drive-letter→container mount needs its own design pass).
-- A Grafana panel for the offsite tier (the `audit_log`
-  `offsite_backup_succeeded` / `offsite_backup_verified` events make it
-  queryable today).

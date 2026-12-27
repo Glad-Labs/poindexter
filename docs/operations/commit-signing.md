@@ -1,9 +1,9 @@
 # Commit Signing
 
-Poindexter expects every commit on `main` (and every tag) to be GPG-signed.
-Signed commits show as **Verified** on GitHub and prove the commit actually
-came from the author's key, not a compromised account or a typosquatted
-identity.
+Signing is optional here. Nothing blocks or warns about an unsigned commit, and
+most commits on `main` are squash merges that GitHub creates and signs itself, so
+they show as **Verified** whatever your local setup is. Set this up if you want
+the badge on your own branches and tags.
 
 This page covers:
 
@@ -83,23 +83,13 @@ and `-----END…-----` lines) into **GitHub** — Settings → SSH and GPG keys
 Once registered, commits signed with that key show a green **Verified**
 badge in the UI.
 
-## 5. What about CI commits?
+## 5. Commits made by automation
 
-Two workflows create commits automatically:
-
-- **`release-please`** (`.github/workflows/release-please.yml`) — the
-  `release-please-action` creates release PRs via the GitHub API using the
-  `GITHUB_TOKEN`. API-created commits are **signed by GitHub's own key** and
-  show Verified automatically. No extra config needed.
-- **Scheduled Claude sessions** (`scripts/claude-sessions.ps1`) — these run
-  locally on Matt's workstation under his git identity, so they pick up
-  whatever `commit.gpgsign` is set to in the clone. Running
-  `scripts/setup-git-signing.sh` once is enough.
-
-There is currently no GitHub Actions workflow that commits back to
-the repo apart from `release-please` (covered above). If one is added
-later, it must either use the GitHub API (server-signed) or import a bot
-key and set `GPG_KEY` + `commit.gpgsign=true` in the job.
+- **GitHub Actions** (release PRs, the nightly docs refreshes): these land as
+  squash merges, which GitHub signs.
+- **Scheduled sessions** ([scheduled-agents.md](scheduled-agents.md)) commit from
+  the operator's machine under its git identity, so they follow whatever
+  `commit.gpgsign` says in that clone. They land as squash merges too.
 
 ## 6. Troubleshooting
 
@@ -124,11 +114,3 @@ unverified_. Either re-key with the correct email or edit your local
 **`git verify-commit` says `gpg: Can't check signature: No public key`**
 You're trying to verify a commit signed by someone else whose public key
 you don't have. Import it: `gpg --recv-keys <KEY_ID>`.
-
-## 7. Enforcement
-
-Signing is currently **expected but not hard-blocked** — the pre-commit
-hook emits a warning on unsigned commits but doesn't reject them. GitHub
-branch protection for `main` should eventually require signed commits (see
-GH-29 follow-up). Until then, please check your own PRs show Verified
-before requesting review.

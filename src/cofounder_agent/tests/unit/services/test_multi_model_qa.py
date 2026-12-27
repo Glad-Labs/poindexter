@@ -378,6 +378,30 @@ def raw_qa():
         return MultiModelQA(pool=None, settings_service=None, site_config=SiteConfig())
 
 
+class TestGatesReadTheWholeArticle:
+    """A judge asked what an article lacks must be shown all of it."""
+
+    @pytest.mark.parametrize("check", ["topic", "consistency"])
+    async def test_the_end_of_a_long_article_reaches_the_judge(self, raw_qa, check):
+        article = "An ordinary paragraph of prose.\n\n" * 600 + "### 12. The twelfth card"
+        assert 15_000 < len(article) < 24_000
+        dispatch = _mock_gate_dispatch({"delivers": True, "consistent": True, "score": 90})
+        with patch.object(MultiModelQA, "_dispatch_llm", dispatch):
+            if check == "topic":
+                await raw_qa._check_topic_delivery("Top 12 GPUs", article)
+            else:
+                await raw_qa._check_internal_consistency(article)
+        prompt = dispatch.await_args.args[0]
+        assert "### 12. The twelfth card" in prompt
+        assert "[REVIEW EXCERPT ENDS" not in prompt
+
+    async def test_an_article_over_the_window_says_it_was_cut(self, raw_qa):
+        dispatch = _mock_gate_dispatch({"delivers": True, "score": 90})
+        with patch.object(MultiModelQA, "_dispatch_llm", dispatch):
+            await raw_qa._check_topic_delivery("Topic", "A paragraph.\n\n" * 3000)
+        assert "[REVIEW EXCERPT ENDS" in dispatch.await_args.args[0]
+
+
 class TestTopicDeliveryGate:
     async def test_delivers_passes(self, raw_qa):
         """When the body delivers the topic, gate returns approved with high score."""

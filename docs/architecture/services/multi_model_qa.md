@@ -2,45 +2,36 @@
 
 **File:** `src/cofounder_agent/poindexter/modules/content/multi_model_qa.py`
 **Tested by:** `src/cofounder_agent/tests/unit/services/test_multi_model_qa.py`
-**Last reviewed:** 2026-09-28
+**Last reviewed:** 2026-12-26
 
 ## What it does
 
-`MultiModelQA.review()` runs a draft through several reviewers — a
-deterministic programmatic validator, an LLM critic that uses a
-different model than the writer, and a fan of opt-in gates (citation
-verifier, topic-delivery, internal-consistency, image relevance, web
-fact-check, URL verification, rendered-preview screenshot). Each
-reviewer returns a `ReviewerResult`; the aggregator weighs the scores,
-applies validator-warning penalties, and decides `approved=True/False`
-based on a configurable threshold (seeded `qa_final_score_threshold=80`).
+`MultiModelQA` is the library behind the article QA checks. Each check is its
+own step on the pipeline graph (a `qa.*` atom), and most of them call one method
+here: the critic, DeepEval, Ragas, citations, topic delivery, consistency, image
+relevance, the rendered preview, and web fact-check.
 
-The point is adversarial coverage. Different reviewers have different
-blind spots: regex catches what LLMs miss, a Claude critic catches what
-local Ollama misses, web fact-check catches post-cutoff product claims
-the LLM critic would otherwise reject as fabricated. The aggregator
-trusts the score over individual `approved` booleans because critics
-nitpick approval status more than they nitpick the number.
+Each check returns a `ReviewerResult`. `qa.aggregate` combines them into the
+final score and the decision to approve, rewrite or reject.
+
+The checks differ on purpose. Fixed rules catch what models miss, a second model
+catches what the writer's model misses, and web fact-check covers products newer
+than either model.
+
+**`MultiModelQA.review()` is not how articles are checked.** It ran everything in
+one call until June 2026. Nothing calls it now, and three of its checks
+(`url_verifier` and the two `guardrails_*`) have no atom, so they no longer run.
 
 ## Public API
 
-- `MultiModelQA(pool, settings_service=None)` — constructor.
-- `await qa.review(title, content, topic="", research_sources=None, preview_url=None) -> MultiModelResult` —
-  full review, returns the aggregated decision.
-- `MultiModelResult.approved: bool` — final decision.
-- `MultiModelResult.final_score: float` — weighted-average score (0-100).
-- `MultiModelResult.reviews: list[ReviewerResult]` — per-reviewer detail.
-- `MultiModelResult.summary: str` — single-line human summary.
-- `MultiModelResult.format_feedback_text(max_chars=4000) -> str` —
-  human-readable critique for the approval UI; lands in
-  `pipeline_tasks.qa_feedback` and `pipeline_versions.qa_feedback`.
-- `format_qa_feedback_from_reviews(qa_reviews, final_score, approved, max_chars)` —
-  module-level helper for callers that hold the serialized review
-  dicts (e.g. finalize) without reconstructing the `MultiModelResult`.
-- `ReviewerResult(reviewer, approved, score, feedback, provider)` —
-  per-reviewer record; `provider` is one of `programmatic`, `ollama`,
-  `anthropic`, `consistency_gate`, `vision_gate`, `web_factcheck`,
-  `url_verifier`, `http_head`.
+- `MultiModelQA(pool, settings_service=None, *, site_config)`
+- `ReviewerResult(reviewer, approved, score, feedback, provider, advisory=False)`
+- `format_qa_feedback_from_reviews(qa_reviews, final_score, approved, max_chars)`:
+  the feedback text you see when reviewing. It is stored in
+  `pipeline_versions.qa_feedback`.
+
+Whether a check runs, and whether it can reject a draft, is set per check in the
+[`qa_gates` table](./qa_gates_db.md).
 
 ## Configuration
 
@@ -58,7 +49,7 @@ Aggregation:
 - `content_validator_warning_qa_penalty` (default `3` points/warning) —
   per-warning penalty applied to the final aggregated score (GH-91).
 
-Critic + writer:
+Critic:
 
 - `pipeline_critic_model` (default `phi4:14b`) — primary critic.
 - `qa_fallback_critic_model` (default `qwen2.5:32b`) — fallback when the
@@ -101,14 +92,12 @@ Gates (mostly opt-in):
 - `qa_preview_pass_threshold` (default `70`).
 - `qa_preview_viewport_width/height` (defaults `1280` × `1024`).
 - `qa_gate_max_tokens` / `qa_gate_timeout_seconds` (seeded `600` / `240`).
-- `site_url`, `site_domain` — used by URL verifier to distinguish
-  external citations from self-links.
 
 ## Dependencies
 
 - **Reads from:**
-  - `modules.content.content_validator.validate_content` and
-    `verify_content_urls` (programmatic layer).
+  - `modules.content.content_validator.validate_content` (called by
+    `qa.programmatic`).
   - `services.citation_verifier` (HTTP HEAD path).
   - `services.web_research.WebResearcher` (DuckDuckGo fact check).
   - `services.preview_screenshot.capture_html_tiles` (Playwright; the
@@ -135,27 +124,25 @@ Gates (mostly opt-in):
     `cost_logs`.
 - **External APIs:**
   - Local Ollama HTTP (critic, gates, vision, web-factcheck post-processing).
-  - Outbound HTTP HEAD/GET for citation + URL verification + image download.
+  - Outbound HTTP HEAD/GET for citation checks and image download.
   - DuckDuckGo via `WebResearcher`.
 
 ## Failure modes
 
-- **Programmatic validator critical issue (non-fact)** — short-circuits
-  the entire review. Returns `approved=False`. Diagnose via
-  `validation.issues`. The only "critical" exemption is
-  `known_wrong_fact`, which gets a second chance from the web
-  fact-check gate.
-- **Ollama unreachable / health check times out** — critic + every gate
-  silently skip. `approved` falls back to validator-only score.
+- **The fixed-rule check finds a critical issue** — the draft is rejected, but
+  the other checks still run, so you see all their feedback.
+- **Ollama unreachable / health check times out** — the critic and the
+  model-based checks produce no review. A required check with no review
+  rejects the draft; `qa.aggregate` first tries
+  the critic, topic-delivery and consistency checks once more.
   Visible in logs as `[MULTI_QA] Ollama not available` or `health check
 timed out after 5s`. Watch the `critic_fallback` audit event for
   primary-critic failures that triggered the fallback chain.
 - **Critic returns unparseable JSON** — logged as warning with first
-  200 chars; reviewer skipped. If both primary and fallback
-  unparseable, `critic_skipped=True` and the final score uses the
-  validator only.
-- **Dead links / fabricated URLs** — `url_verifier` returns
-  `approved=False, score=max(0, 100 - 20*dead_count)`. Hard-blocks publish.
+  200 chars, then the fallback model is tried. If neither gives a usable
+  answer there is no critic review, and the critic is a required check.
+- **Dead links** — `citation_verifier` fails the draft when the share of dead
+  links passes `qa_citation_max_dead_ratio`.
 - **Vision model OOM / timeout** — gates return `None`, no veto
   applied. Increase `qa_gate_timeout_seconds` or disable the gate.
 - **Vision gate "passed open" (`vision_scorer_unavailable` finding)** —
@@ -183,20 +170,19 @@ timed out after 5s`. Watch the `critic_fallback` audit event for
 
 ## Common ops
 
-- **Soften the critic for a misbehaving niche:** raise
-  `qa_final_score_threshold` (e.g. to 60) or lower `qa_critic_weight`.
+- **Let more drafts through:** lower `qa_final_score_threshold`, or lower
+  `qa_critic_weight` so the critic counts for less. Both apply to every niche.
 - **Swap critic model:** `poindexter settings set pipeline_critic_model
 ollama/glm-4.7` (or `anthropic/claude-haiku-4-5` for cloud — note
   cost guard interactions).
-- **Disable vision QA:** `qa_vision_check_enabled=false` (default).
-- **Enable rendered-preview gate (after Playwright install):**
-  `qa_preview_screenshot_enabled=true`. No URL is involved: `qa.vision`
+- **Turn off image checks:** `qa_vision_check_enabled=false`.
+- **Rendered-preview check:** on by default (`qa_preview_screenshot_enabled`). No URL is involved: `qa.vision`
   renders the draft in-process. A leg that is on but produces no verdict
   emits `qa_rail_degraded` with `rail=rendered_preview` naming the cause.
 - **Audit recent critic fallbacks:**
-  `SELECT created_at, payload FROM audit_log WHERE event_type = 'critic_fallback' ORDER BY created_at DESC LIMIT 50;`
+  `SELECT timestamp, details FROM audit_log WHERE event_type = 'critic_fallback' ORDER BY timestamp DESC LIMIT 50;`
 - **Read the full feedback for a specific task:**
-  `SELECT qa_feedback FROM pipeline_tasks WHERE task_id = '<uuid>';`
+  `SELECT version, qa_feedback FROM pipeline_versions WHERE task_id = '<uuid>' ORDER BY version DESC;`
 
 ## See also
 

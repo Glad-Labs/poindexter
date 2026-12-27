@@ -438,3 +438,47 @@ class TestOpenAICompatTimeoutPrecedence:
         provider = OpenAICompatProvider()
         cfg = provider._resolve_config({})
         assert cfg["timeout"] == 120  # default
+
+
+class TestOllamaNativeModelNames:
+    """Every ``*_model`` setting carries LiteLLM's ``ollama/`` prefix, and Ollama
+    answers 404 to it. This provider is what a tier falls back to when its row
+    is missing or its provider isn't installed, so it has to accept them."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("configured", "sent"),
+        [
+            ("ollama/phi4:14b", "phi4:14b"),
+            ("ollama_chat/phi4:14b", "phi4:14b"),
+            ("phi4:14b", "phi4:14b"),
+            # Real Ollama names can hold slashes; only the router prefix goes.
+            ("ollama/hf.co/acme/model:Q4_K_M", "hf.co/acme/model:Q4_K_M"),
+            ("someuser/custom:latest", "someuser/custom:latest"),
+        ],
+    )
+    async def test_router_prefix_never_reaches_ollama(self, configured, sent):
+        provider = OllamaNativeProvider()
+        client = MagicMock()
+        client.generate = AsyncMock(return_value={"response": "ok"})
+        client.embed = AsyncMock(return_value=[0.1])
+        client.embed_batch = AsyncMock(return_value=[[0.1]])
+        streamed: list[str] = []
+
+        async def _stream(**kwargs):
+            streamed.append(kwargs["model"])
+            yield {"response": "ok", "done": True}
+
+        client.stream_generate = _stream
+        provider._client = client
+
+        await provider.complete([{"role": "user", "content": "hi"}], configured)
+        async for _ in provider.stream([{"role": "user", "content": "hi"}], configured):
+            pass
+        await provider.embed("text", configured)
+        await provider.embed_batch(["text"], configured)
+
+        assert client.generate.await_args.kwargs["model"] == sent
+        assert streamed == [sent]
+        assert client.embed.await_args.kwargs["model"] == sent
+        assert client.embed_batch.await_args.kwargs["model"] == sent

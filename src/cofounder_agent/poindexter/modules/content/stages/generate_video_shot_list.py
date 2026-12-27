@@ -6,10 +6,8 @@ the shot list aligns its narration to) and before ``capture_training_data``
 the Pydantic schema in ``schemas/video_shot_list.py``, persists to
 context + audit_log.
 
-This PR (1 of 3) only LANDS the shot list in context + audit_log so the
-operator can review director output for a few real posts. PR 2 wires the
-shot list into actual video rendering. Design doc:
-``docs/architecture/video-composition.md`` (issue #649).
+``media_pipeline`` renders the saved list later, after the article is approved.
+Design doc: ``docs/architecture/video-composition.md`` (issue #649).
 
 ## Context reads
 

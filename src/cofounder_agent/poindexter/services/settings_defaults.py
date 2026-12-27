@@ -322,7 +322,7 @@ DEFAULTS: dict[str, str] = {
         '/config/poindexter/backups,/config/poindexter/video,'
         '/config/poindexter/generated-images,/config/poindexter/generated-videos,'
         '/config/poindexter/podcast,/config/poindexter/demo-clips,'
-        '/config/poindexter/singer-venv,/config/poindexter/deploy,'
+        '/config/poindexter/*-venv,/config/poindexter/deploy,'
         '/config/poindexter/build,/config/poindexter/logs,'
         '/config/poindexter/*.log,/config/poindexter/*.log.1,'
         '/config/claude/shell-snapshots,/config/claude/session-env,'
@@ -1425,7 +1425,7 @@ DEFAULTS: dict[str, str] = {
     'video_comfyui_s2v_model': 'wan2.2_s2v_14B_fp8_scaled.safetensors',
     'video_comfyui_s2v_audio_encoder': 'wav2vec2_large_english_fp16.safetensors',
     'video_comfyui_s2v_steps': '20',
-    # 4.0, not the 6.0 the i2v lane uses: CFG amplifies prompt adherence AND
+    # 4.0, not the 6.0 this first shipped with: CFG amplifies prompt adherence AND
     # motion amplitude, and a talking head wants the calm end of the range
     # (2026-09-17 measurement above). Keep in step with _DEFAULT_S2V_CFG.
     'video_comfyui_s2v_cfg': '4.0',
@@ -2057,11 +2057,15 @@ DEFAULTS: dict[str, str] = {
     # num_ctx so the projected footprint stays within (total - desktop_reserve),
     # keeping the NVIDIA driver from spilling VRAM into system RAM (a WDDM
     # sysmem-fallback that freezes the desktop). total/reserve are GB; the KV
-    # dtype sets bytes/element for the cache math (mirror OLLAMA_KV_CACHE_TYPE
-    # on the host — see docs/operations/single-gpu-vram-tuning.md). Default ON.
-    # "auto" (default) → the dispatcher detects the total VRAM pool by summing
-    # every GPU's memory.total via Prometheus (GPURegistry). An explicit number
-    # overrides (e.g. a multi-tenant cap below physical VRAM). 2026-06-28.
+    # dtype sets bytes/element for the cache math and must match the
+    # OLLAMA_KV_CACHE_TYPE the Ollama server was STARTED with (see
+    # docs/operations/single-gpu-vram-tuning.md). Ollama's own default is f16,
+    # so that is ours; q8_0 here under-counted the cache by half on every
+    # server nobody had configured. Default ON.
+    # "auto" (default) → the VRAM of the card(s) serving the model, read from
+    # Prometheus (GPURegistry): the cards gpu_lock_scopes names when device
+    # scoping is on, else every card. An explicit number overrides (e.g. a
+    # multi-tenant cap below physical VRAM).
     'gpu_vram_total_gb': 'auto',
     'gpu_desktop_reserve_gb': '3',
     # Conservative VRAM budget (GB) used ONLY when gpu_vram_total_gb="auto" but
@@ -2074,7 +2078,11 @@ DEFAULTS: dict[str, str] = {
     # nondeterministic series. Default 0 (the 5090). Re-point only if the
     # pipeline's primary inference GPU changes.
     'pipeline_gpu_index': '0',
-    'ollama_kv_cache_type': 'q8_0',
+    'ollama_kv_cache_type': 'f16',
+    # The clamp never shrinks a context below this. A model that does not fit
+    # even here keeps its requested context, runs partly on the CPU, and
+    # raises model_exceeds_vram.
+    'vram_budget_min_num_ctx': '2048',
     'vram_budget_guard_enabled': 'true',
     # why: when true, after issuing keep_alive=0 the unload helper re-polls
     # Ollama /api/ps until the model is actually gone BEFORE the next
@@ -4156,6 +4164,9 @@ DEFAULTS: dict[str, str] = {
     # The static 300 s killed the ambient bed's stable-audio cold load
     # (~125 s) and the stage errored at exactly 300 s five times in 30 days.
     'media_scripts_llm_call_budget_seconds': '120',
+    # Characters of the article the long-video and Short script prompts read.
+    # Lower it only for a script model with a small context window.
+    'media_scripts_article_max_chars': '24000',
     'media_scripts_llm_calls': '2',
     'audio_gen_cold_load_allowance_seconds': '150',
     'media_scripts_stage_overhead_seconds': '30',
@@ -4300,12 +4311,8 @@ DEFAULTS: dict[str, str] = {
     # bulk un-publish; '0' means refuse any shrink at all.
     'media_feed_reconcile_max_shrink': '5',
     # Per-medium call-to-action outros (DB-tunable; ML-optimizable later).
-    # ``media.cta.podcast`` is LIVE — ``podcast.render`` appends it to the script
-    # before TTS so the episode asks for ratings/reviews. The video CTAs are
-    # seeded ahead of their reader: the video render appends them as an end beat,
-    # which lands with the deferred video-side half of #689 (the video render
-    # shares the base narration, so a spoken video CTA needs its own render path —
-    # see docs/architecture/podcast-pipeline-stage3.md §11).
+    # Each is spoken at the end of its own narration: ``podcast.render`` appends
+    # the podcast one, ``media.render_narration`` the two video ones.
     'media.cta.podcast': (
         'If this was useful, follow the show and leave a quick rating or review '
         'on Spotify or Apple Podcasts — it genuinely helps us reach more people.'
@@ -5273,6 +5280,13 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     'findings.migration_drift_resync_failed.fallback': 'discord',
     'findings.migration_drift_resync_failed.cooldown_minutes': '1440',
     'findings.migration_drift_resync_failed.min_severity': 'warning',
+    # model_exceeds_vram: a model is too big for the card serving it, so
+    # Ollama runs part of it on the CPU. Work still completes, slowly, and it
+    # stays true until someone picks a smaller model: once a day is enough.
+    'findings.model_exceeds_vram.delivery': 'discord',
+    'findings.model_exceeds_vram.fallback': 'discord',
+    'findings.model_exceeds_vram.cooldown_minutes': '1440',
+    'findings.model_exceeds_vram.min_severity': 'warning',
     # resend_delivery_poll_failed: the newsletter still SENDS when this
     # fires — only the receipt feed is down, so it informs rather than
     # pages. Its predecessor (the unreachable webhook) failed silently for
@@ -5342,7 +5356,7 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     'findings.credential_expiring.min_severity': 'warn',
     # Secrets whose JWT exp is checked daily (CSV). The Lemon Squeezy key
     # expired unannounced on 2026-10-24; an unset key is skipped.
-    'credential_expiry_watch_keys': 'lemon_squeezy_api_key',
+    'credential_expiry_watch_keys': 'lemon_squeezy_api_key,grafana_webhook_oauth_jwt',
     'credential_expiry_warn_days': '21',
     # sentry_relay_envelope_rejected: GlitchTip refused envelopes outright
     # (wrong key or project), so they were dropped. Usually a DSN that stopped
@@ -7259,6 +7273,15 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     # parked, but this stays correct for when it's re-enabled).
     'voice_agent_token_refresh_margin_minutes': '5',
 
+    # Web research limits, read through WebResearcher._web_research_int's f-string
+    # (invisible to the phantom-read lint), so they were tunable in the docs and
+    # refused by `poindexter settings set` until they were seeded here.
+    'web_research_max_content_chars': '2000',
+    'web_research_fetch_timeout_seconds': '10',
+    'web_research_max_concurrent': '3',
+    'web_research_search_timeout_seconds': '20',
+    'web_research_ddg_retry_attempts': '3',
+    'web_research_ddg_retry_base_delay_ms': '500',
     # Search engines the web research asks, by ddgs name. ddgs's own "auto" list
     # minus brave, whose result links stopped being real URLs in December 2026.
     'web_research_search_backends': 'duckduckgo,google,grokipedia,mojeek,startpage,wikipedia,yahoo',
@@ -7777,6 +7800,7 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'pipeline_gpu_index': {'owner': 'gpu_scheduler', 'value_type': 'integer'},
     'ollama_kv_cache_type': {'owner': 'vram_budget', 'value_type': 'string'},
     'vram_budget_guard_enabled': {'owner': 'vram_budget', 'value_type': 'boolean'},
+    'vram_budget_min_num_ctx': {'owner': 'vram_budget', 'value_type': 'integer'},
 
     # ----- LLM provider gates (security — paid-API lock) -----
     'plugin.llm_provider.litellm.allow_paid_base_url': {
@@ -7993,6 +8017,7 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'audio_gen_engine': {'owner': 'audio_gen_service'},
     'audio_render_timeout_seconds': {'owner': 'stable_audio_open', 'value_type': 'integer'},
     'media_scripts_llm_call_budget_seconds': {'owner': 'generate_media_scripts', 'value_type': 'integer'},
+    'media_scripts_article_max_chars': {'owner': 'generate_media_scripts', 'value_type': 'integer'},
     'media_scripts_llm_calls': {'owner': 'generate_media_scripts', 'value_type': 'integer'},
     'audio_gen_cold_load_allowance_seconds': {'owner': 'generate_media_scripts', 'value_type': 'integer'},
     'media_scripts_stage_overhead_seconds': {'owner': 'generate_media_scripts', 'value_type': 'integer'},
@@ -8920,6 +8945,12 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'research_extract_web_content': {'owner': 'research_service', 'value_type': 'boolean'},
     'research_require_fetched_source_for_citation': {'owner': 'research_service', 'value_type': 'boolean'},
     'research_web_content_chars_per_source': {'owner': 'research_service', 'value_type': 'integer'},
+    'web_research_max_content_chars': {'owner': 'web_research', 'value_type': 'integer'},
+    'web_research_fetch_timeout_seconds': {'owner': 'web_research', 'value_type': 'integer'},
+    'web_research_max_concurrent': {'owner': 'web_research', 'value_type': 'integer'},
+    'web_research_search_timeout_seconds': {'owner': 'web_research', 'value_type': 'integer'},
+    'web_research_ddg_retry_attempts': {'owner': 'web_research', 'value_type': 'integer'},
+    'web_research_ddg_retry_base_delay_ms': {'owner': 'web_research', 'value_type': 'integer'},
     'router_feedback_alpha': {'owner': 'router_outcome_feedback', 'value_type': 'float'},
     'scheduled_publisher_poll_seconds': {'owner': 'scheduled_publisher', 'value_type': 'integer'},
     'scheduled_workflow_watch_enabled': {'owner': 'scheduled_workflow_watch', 'value_type': 'boolean'},

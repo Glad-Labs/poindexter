@@ -89,12 +89,11 @@ class TestBuildScenePrompt:
         assert "Full article at SiteName." in prompt
         assert "SHORT:" in prompt
 
-    def test_content_truncated_at_3000_chars(self):
-        big = "x" * 5000
+    def test_article_stops_at_the_given_limit(self):
         prompt = _build_scene_prompt(
-            "T", big, "S", target_seconds=45, target_words=112,
+            "T", "x" * 5000, "S",
+            target_seconds=45, target_words=112, article_max_chars=3000,
         )
-        # Truncated body appears; the slice size is exactly 3000
         assert "x" * 3000 in prompt
         assert "x" * 3001 not in prompt
 

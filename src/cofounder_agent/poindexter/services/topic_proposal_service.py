@@ -1,18 +1,11 @@
 """Topic proposal service — manual topic injection + queue-cap helpers (#146).
 
-Supports two callers:
+Nothing calls this module today. The ``poindexter topics propose`` command and
+``services.topic_discovery`` it was written for are both gone: hand-typed topics
+go through ``poindexter tasks create`` and discovered ones through
+``services.topic_batch_service``.
 
-- ``poindexter topics propose`` — operator hand-types a topic and the
-  CLI calls :func:`propose_topic` to create a ``pipeline_tasks`` row
-  that lands directly at ``awaiting_gate='topic_decision'``.
-- ``services.topic_discovery.queue_topics`` — the anticipation engine's
-  auto-discovered topics call :func:`pending_topic_count` /
-  :func:`queue_at_capacity` to respect ``topic_discovery_max_pending``
-  before they propose.
-
-Both paths share the same gate machinery from #145
-(``services.approval_service.pause_at_gate``); this module is a thin
-glue layer that:
+What it does:
 
 1. Inserts the new ``pipeline_tasks`` row with ``status='pending'``
    and the gate columns set so the operator drains the queue uniformly

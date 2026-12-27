@@ -23,18 +23,15 @@ topic you need.
     The full architecture end-to-end. Components, data flow, technology
     choices, and the principles each subsystem upholds.
   </Card>
-  <Card title="Multi-agent pipeline" icon="robot" href="/docs/architecture/multi-agent-pipeline">
-    Retired redirect — how the writer / critic / gate-reviewer model
-    evolved into the `qa.*` rail atoms on the LangGraph `canonical_blog`
-    graph_def.
+  <Card title="Content pipeline" icon="robot" href="/docs/architecture/multi-agent-pipeline">
+    Every step an article goes through, from topic to your approval.
   </Card>
   <Card title="Anti-hallucination layers" icon="shield-check" href="/docs/architecture/anti-hallucination">
-    Three independent layers — prompts, LLM QA, programmatic validator — and
-    the six OSS rails (DeepEval ×3, guardrails ×2, Ragas).
+    Three independent layers — prompts, LLM review and fixed rules — and every
+    check that runs on a draft.
   </Card>
   <Card title="Plugin architecture" icon="puzzle-piece" href="/docs/architecture/plugin-architecture">
-    Twenty plugin entry-point groups (Tap, Probe, Job, Stage, LLMProvider,
-    PublishAdapter, Module, and more) and how they compose.
+    How plugins are found and switched on, and which kinds you can add.
   </Card>
 </CardGroup>
 
@@ -46,8 +43,8 @@ topic you need.
     Hybrid (BM25 + vector + RRF) plus cross-encoder rerank.
   </Card>
   <Card title="Niches and RAG modes" icon="layer-group" href="/docs/architecture/niches-and-rag-modes">
-    Per-niche writer modes — TOPIC_ONLY, CITATION_BUDGET, STORY_SPINE,
-    TWO_PASS — and when each is appropriate.
+    How each niche finds topics, and the two-pass writer that uses your own
+    past work as a source.
   </Card>
   <Card title="Model selection" icon="dollar-sign" href="/docs/architecture/cost-tier-routing">
     Per-step `*_model` pins. Operators tune the model for each pipeline
@@ -58,8 +55,8 @@ topic you need.
     profiling instead of a recent-titles dump.
   </Card>
   <Card title="Prompt management" icon="file-pen" href="/docs/architecture/prompt-management">
-    UnifiedPromptManager — Langfuse-first, then YAML defaults. Every
-    production prompt lives in the DB and traces through Langfuse.
+    Where every prompt lives (`SKILL.md` packs in the repo) and how to change
+    one.
   </Card>
 </CardGroup>
 
@@ -70,8 +67,8 @@ topic you need.
     Every table, the modular database service layer, and the migration system.
   </Card>
   <Card title="Module v1" icon="cube" href="/docs/architecture/module-v1">
-    Business modules (ContentModule, FinanceModule overlay) — the orthogonal
-    axis to capability plugins.
+    Folders that own one business function: its tables, routes, jobs and
+    pipeline steps.
   </Card>
   <Card title="Static export pipeline" icon="cloud-arrow-up" href="/docs/architecture/static-export-pipeline">
     Push-only JSON export to any S3-compatible storage (R2, S3, B2, MinIO).
@@ -97,7 +94,7 @@ topic you need.
     and a 422 that blocks the render rather than annotating it.
   </Card>
   <Card title="Poindexter as engine" icon="gear" href="/docs/architecture/poindexter-as-engine">
-    The "engine plus employees" mental model and where it diverges from a
-    classic agent framework.
+    What belongs to the engine, and how the CLI, bots and AI assistants connect to
+    it.
   </Card>
 </CardGroup>

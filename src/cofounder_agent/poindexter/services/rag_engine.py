@@ -289,6 +289,9 @@ def _build_retriever_class():
                 )
                 raise
 
+            # Hand the vector to a wrapping retriever: the hybrid one needs it to
+            # hold keyword matches to the same similarity floor.
+            query_bundle.embedding = list(vec)
             vec_str = "[" + ",".join(str(v) for v in vec) + "]"
 
             # Identical filter clause to EmbeddingsDatabase.search_similar
@@ -610,20 +613,33 @@ def _build_hybrid_retriever_class():
             # Fetch any lexical-only results that vector missed, so RRF
             # has full nodes to score. Cheap — they're already
             # bounded to top_k * 4.
+            #
+            # ``min_similarity`` applies to them too. Callers treat any hit as
+            # having cleared it: the topic duplicate checks refuse a topic on
+            # the first hit. Until 2026-12-26 keyword matches skipped the
+            # floor, and 84 of the 118 topics refused as duplicates in 30 days
+            # were not close to any post ("Local Text To Speech Model" matched
+            # "Chatterbox swallows minus signs" at 0.59 against a 0.70 floor).
             missing_ids = [
                 nid for nid, _r in lexical_pairs if nid not in node_by_id
             ]
             if missing_ids:
                 # Rehydrate from embeddings table (text_preview + metadata).
-                # Use a conservative LIMIT in case of duplicates.
+                # A document has one row per chunk; ascending similarity makes
+                # its closest chunk the one that is kept below.
                 src_rows = []
+                vec_str = "[" + ",".join(
+                    str(v) for v in (query_bundle.embedding or [])
+                ) + "]"
                 try:
                     src_rows = await self._pool.fetch(
                         "SELECT source_table, source_id, text_preview, "
                         "chunk_text, metadata "
                         "FROM embeddings "
-                        "WHERE (source_table || ':' || source_id) = ANY($1::text[])",
-                        missing_ids,
+                        "WHERE (source_table || ':' || source_id) = ANY($1::text[]) "
+                        "AND 1 - (embedding <=> $2::vector) >= $3 "
+                        "ORDER BY 1 - (embedding <=> $2::vector)",
+                        missing_ids, vec_str, self._min_similarity,
                     )
                 except Exception as e:
                     logger.warning("[rag/hybrid] lexical rehydrate failed: %s", e)
@@ -658,7 +674,10 @@ def _build_hybrid_retriever_class():
             # with the RRF score on each.
             ordered = sorted(rrf_scores.items(), key=lambda kv: kv[1], reverse=True)
             results: list[NodeWithScore] = []
-            for nid, score in ordered[: self._top_k]:
+            for nid, score in ordered:
+                if len(results) >= self._top_k:
+                    break
+                # Absent = a keyword match under the similarity floor.
                 if nid in node_by_id:
                     n = node_by_id[nid]
                     results.append(NodeWithScore(node=n.node, score=score))

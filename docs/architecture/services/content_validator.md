@@ -2,11 +2,11 @@
 
 **File:** `src/cofounder_agent/poindexter/modules/content/content_validator.py`
 **Tested by:** `src/cofounder_agent/tests/unit/services/test_content_validator.py`
-**Last reviewed:** 2026-04-30
+**Last reviewed:** 2026-12-26
 
 ## What it does
 
-`validate_content(title, content, topic, tags)` runs deterministic
+`validate_content(title, content, topic, tags, *, site_config)` runs deterministic
 regex rules against generated content and returns a
 `ValidationResult` with a list of `ValidationIssue` records, a
 `passed: bool`, and a `score_penalty: int`. No LLM calls — this is the
@@ -22,9 +22,9 @@ harder (`-10 each`) and block publish.
 The validator is one of three QA layers:
 
 - This file — programmatic regex (no LLM).
-- `quality_service.py` — heuristic + LLM-based scoring.
-- `multi_model_qa.py` — adversarial multi-reviewer aggregator that
-  consumes this validator's `ValidationResult` as one of its inputs.
+- `quality_service.py` — a quick score from text patterns.
+- `multi_model_qa.py` and the `qa.*` atoms — the model-based checks.
+  `qa.programmatic` turns this validator's result into one of their reviews.
 
 A separate async helper `verify_content_urls(content)` does HTTP HEAD
 against every URL in the content (plus a no-citations check) and
@@ -33,11 +33,12 @@ so the sync path stays sync.
 
 ## Public API
 
-- `validate_content(title, content, topic="", tags=None) -> ValidationResult` —
+- `validate_content(title, content, topic="", tags=None, *, site_config) -> ValidationResult` —
   the single sync entry point. Runs ALL rules in order, then applies
   severity-promotion (see below), then returns.
-- `await verify_content_urls(content) -> list[ValidationIssue]` —
-  async URL liveness check. Skips internal links (domains listed in
+- `await verify_content_urls(content, *, site_config) -> list[ValidationIssue]` —
+  async URL liveness check. Not part of the article pipeline today: only the
+  retired `MultiModelQA.review()` calls it. `qa.citations` checks links there. Skips internal links (domains listed in
   `app_settings.site_domains`) and emits `dead_link` (HTTP 4xx/5xx),
   `slow_link` (timeout), `unresolvable_link` (other exceptions), and
   a single `no_citations` warning if the content has zero external
@@ -96,8 +97,7 @@ so the sync path stays sync.
 Most rules are pattern-driven and not individually tunable, but the
 following live in `app_settings` via `services.site_config`:
 
-Company facts (loaded once at module import time — restart required
-to pick up changes):
+Company facts (read from `site_config` on each call):
 
 - `company_name` (default `"My Company"`)
 - `company_founded_date` (default `"2025-01-01"`)
@@ -165,11 +165,9 @@ Lists are loaded lazily and cached for the process lifetime.
     `Mozilla/5.0 (compatible; Poindexter-LinkChecker/1.0)`,
     10s timeout, follows redirects).
 - **Sister-service callers:**
-  - `modules.content.multi_model_qa` — wraps `validate_content` as the
-    `programmatic_validator` reviewer; calls `verify_content_urls`
-    when `qa_citation_verify_enabled` is set.
-  - `modules.content.ai_content_generator` — uses validation in its
-    refinement loop (legacy generation path).
+  - `modules/content/atoms/qa_programmatic.py` — the
+    `programmatic_validator` check on every article.
+  - `modules/content/post_edit_service.py` — checks an edited post.
 
 ## Failure modes
 
@@ -218,13 +216,13 @@ threshold of T)`. The original warning categories are still emitted
 - **Add a new known-wrong fact** (no redeploy):
   ```sql
   INSERT INTO fact_overrides (pattern, correct_fact, severity, active)
-  VALUES ('the RTX 5090 has 32GB VRAM',
-          'The RTX 5090 has 32GB GDDR7 VRAM (announced Jan 2025).',
+  VALUES ('RTX 5090.{0,30}24 ?GB',
+          'The RTX 5090 has 32 GB of GDDR7.',
           'warning', true);
   ```
   Picks up within `_FACT_OVERRIDES_TTL` (300s) on the next call.
-- **Tune the per-category warning threshold** (more lenient):
-  `poindexter settings set content_validator_warning_reject_threshold 5`
+- **Tune the per-category warning threshold** (higher is more lenient):
+  `poindexter settings set content_validator_warning_reject_threshold 8`
 - **Disable the code-density rule for a specific niche** — drop the
   niche's tags from `code_density_tag_filter`, or
   `poindexter settings set code_density_check_enabled false`.
@@ -235,7 +233,9 @@ threshold of T)`. The original warning categories are still emitted
 - **Run validation against a draft locally:**
   ```python
   from poindexter.modules.content.content_validator import validate_content
-  result = validate_content("My Title", "Body...", topic="fastapi", tags=["technical"])
+  from poindexter.services.site_config import SiteConfig
+  result = validate_content("My Title", "Body...", topic="fastapi",
+                            tags=["technical"], site_config=SiteConfig())
   for issue in result.issues:
       print(issue.severity, issue.category, issue.description)
   ```
@@ -250,6 +250,6 @@ threshold of T)`. The original warning categories are still emitted
 - `docs/architecture/services/multi_model_qa.md` — how this validator
   feeds the adversarial aggregator.
 - `docs/architecture/services/quality_service.md` — companion scoring
-  layer (heuristic + LLM, vs this validator's pure-regex hard rules).
+  layer (a score, where this validator gives hard rules).
 - `feedback_no_silent_defaults` (operator design note)
   — why criticals must hard-block.

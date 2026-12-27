@@ -422,6 +422,7 @@ class GenerateMediaScriptsStage:
                                 title, clean_content,
                                 target_seconds=long_target_s,
                                 target_words=round(long_target_s * _words_per_second(sc)),
+                                article_max_chars=_article_max_chars(sc),
                             )}],
                             model=model,
                             tier="standard",
@@ -495,6 +496,7 @@ class GenerateMediaScriptsStage:
                 sc.get("site_name", "our site") if sc is not None else "our site",
                 target_seconds=short_target_s,
                 target_words=round(short_target_s * _words_per_second(sc)),
+                article_max_chars=_article_max_chars(sc),
             )
 
             scene_output = ""
@@ -819,12 +821,28 @@ def _resolve_media_title(context: dict[str, Any]) -> str:
     return (context.get("title") or "").strip()
 
 
+_ARTICLE_MAX_CHARS = 24000
+
+
+def _article_max_chars(site_config: Any) -> int:
+    """How much of the article the two video script prompts read.
+
+    The prompts cut it at 3,500 and 3,000 characters until 2026-12-26, which
+    dropped the end of 78% of posts. The long prompt asks for "the article's
+    final insight", so the model was inventing an ending for text it never saw.
+    """
+    if site_config is None:
+        return _ARTICLE_MAX_CHARS
+    return site_config.get_int("media_scripts_article_max_chars", _ARTICLE_MAX_CHARS)
+
+
 def _build_video_narration_prompt(
     title: str,
     clean_content: str,
     *,
     target_seconds: int,
     target_words: int,
+    article_max_chars: int = _ARTICLE_MAX_CHARS,
 ) -> str:
     """Prompt for the long-form VIDEO narration script.
 
@@ -840,7 +858,7 @@ def _build_video_narration_prompt(
     words observed) while the director planned visuals from the much longer
     podcast script — every long video ran minutes past the voice.
     """
-    content = clean_content[:3500]
+    content = clean_content[:article_max_chars]
     from poindexter.services.prompt_manager import get_prompt_manager
 
     return get_prompt_manager().get_prompt(
@@ -859,12 +877,12 @@ def _build_scene_prompt(
     *,
     target_seconds: int,
     target_words: int,
+    article_max_chars: int = _ARTICLE_MAX_CHARS,
 ) -> str:
     """Build the prompt for the video-scenes + short-summary LLM call.
 
     Resolved from the ``video.short_form_narration`` SKILL pack (operator
-    edits there now take effect — poindexter#1071), falling back to
-    :data:`_SHORT_SCENES_FALLBACK`. The short narration's second/word target
+    edits there now take effect — poindexter#1071). The short narration's second/word target
     is substituted from ``video_short_target_seconds`` (issue #867) — never
     hardcoded — so the prompt ask and the shot-list clamp agree (the old
     60s/150w prompt vs a 45s clamp guaranteed a ~15s frozen tail on every
@@ -872,7 +890,7 @@ def _build_scene_prompt(
     """
     fields = {
         "title": title,
-        "content": clean_content[:3000],
+        "content": clean_content[:article_max_chars],
         "site_name": site_name,
         "target_seconds": target_seconds,
         "target_words": target_words,

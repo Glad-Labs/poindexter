@@ -2,22 +2,22 @@
 
 **File:** `src/cofounder_agent/poindexter/services/settings_service.py`
 **Tested by:** `src/cofounder_agent/tests/unit/services/test_settings_service.py`
-**Last reviewed:** 2026-09-28
+**Last reviewed:** 2026-12-26
 
 ## What it does
 
-`SettingsService` is the **write path** for the `app_settings` table:
-upsert, delete, and category-scoped reads. It also has a TTL-cached
-read path (`get`, `get_all`) that the `/api/settings` route handler
-and the OpenClaw setting-management UI use directly.
+`SettingsService` is a small read/write service over the `app_settings`
+table: upsert, delete, category reads, and a cached `get`. It is one of
+several writers, not the only one. The `/api/settings` routes write through
+`DatabaseService`, and `poindexter settings set` writes directly.
 
 Every other service in the codebase reads settings through `SiteConfig`
 (`docs/architecture/services/site_config.md`), which has its own
 in-memory cache populated at startup. `SettingsService` is the layer
 that mutates the underlying table; `SiteConfig` is the layer that
-exposes it to consumers. When a setting is written here, downstream
-readers won't see it until either `SiteConfig.reload()` is called or
-the app restarts.
+exposes it to consumers. When a setting is written here, other services
+see it within about a minute, when the `reload_site_config` job next
+refreshes `SiteConfig`.
 
 It's instantiated once in `main.py` lifespan
 (`SettingsService(db_pool)`) and registered in `services.container`
@@ -29,9 +29,10 @@ hits the DB on every write.
 
 - `SettingsService(pool)` — constructor. Stores the asyncpg pool and
   initializes an empty cache with a 60-second TTL.
-- `await svc.get(key, default=None) -> str | None` — TTL-cached read.
-  Falls back to the uppercase env var when the DB row is empty,
-  matching `SiteConfig.get()` semantics for migration compatibility.
+- `await svc.get(key, default=None, *, env_fallback=True) -> str | None` —
+  TTL-cached read. Falls back to the uppercase env var when the DB row is
+  empty, and logs a WARNING naming the key when it does. Pass
+  `env_fallback=False` to ask what the database itself holds.
   Records the key into the process-wide `services.settings_read_sink`
   so `app_settings.last_read_at` gets stamped (poindexter#756) — by
   `FlushSettingsReadTelemetryJob` in the worker, or when the process
@@ -51,8 +52,9 @@ hits the DB on every write.
 - `await svc.delete(key)` — DELETE by key. Logs the result string and
   invalidates the cache.
 - `await svc.get_all(include_secrets=False) -> list[dict]` — full
-  dump of `[{key, value, category, description, is_secret,
-updated_at}]`, sorted by key. Secret values are replaced with
+  dump, sorted by key: `key`, `value`, `category`, `description`,
+  `is_secret`, `updated_at`, `owner`, `value_type`, `deprecated` and
+  `superseded_by`. Secret values are replaced with
   `"********"` unless `include_secrets=True`.
 - `await svc.refresh_cache()` — force a re-read from DB. Called
   automatically by `_ensure_cache()` when the cache is empty or
@@ -62,10 +64,9 @@ updated_at}]`, sorted by key. Secret values are replaced with
 
 - **Cache is per-instance, not process-global.** `SettingsService`
   has its own dict; `SiteConfig` has its own dict. Writing through
-  this service does NOT update `SiteConfig`'s cache. Callers that
-  depend on the new value must either go through `SettingsService` for
-  the read too, or call `app.state.site_config.reload(pool)`
-  afterward.
+  this service does NOT update `SiteConfig`'s cache. A caller that needs
+  the new value at once must read it through `SettingsService` too, or call
+  `site_config.reload(pool)`.
 - **TTL is 60 seconds, hardcoded.** Set in `__init__` as
   `self._cache_ttl = 60`. Not currently DB-configurable.
 - **Cache invalidation is a 0-timestamp reset, not a clear.** `set()`
@@ -78,8 +79,8 @@ updated_at}]`, sorted by key. Secret values are replaced with
   `get_all()` or check `is_secret` separately.
 - **`get()` env-var fallback is uppercased.** `await svc.get("foo_bar")`
   falls through to `os.getenv("FOO_BAR")`. This matches `SiteConfig`
-  but means setting `foo_bar` in the DB to `""` (empty string) will
-  silently fall through to env — empty isn't the same as "no row."
+  but means a `foo_bar` row holding `""` falls through to the env var too:
+  an empty value counts as "not set". The WARNING is how you notice.
 - **Write fields with COALESCE — on the bound parameter, never on
   `EXCLUDED`.** The upsert's DO UPDATE arms use
   `COALESCE($N::<type>, app_settings.<col>)` for category, description
@@ -105,10 +106,8 @@ updated_at}]`, sorted by key. Secret values are replaced with
 configuration is the constructor's `pool` argument and the
 hardcoded `_cache_ttl = 60` constant.
 
-The schema it operates against (`app_settings` table) has columns:
-`key TEXT PRIMARY KEY, value TEXT, category TEXT DEFAULT 'general',
-description TEXT, is_secret BOOLEAN DEFAULT FALSE, updated_at
-TIMESTAMP`.
+The table's full definition is in `0000_baseline.schema.sql`. `value` is
+`NOT NULL`: store `''` for "not set".
 
 ## Dependencies
 
@@ -118,16 +117,18 @@ TIMESTAMP`.
   - `app_settings` table (single-row upserts and deletes).
 - **External APIs:** none.
 - **Callers:**
-  - `main.py` lifespan — instantiates and registers it.
+  - `main.py` lifespan — instantiates and registers it, and saves
+    generated secrets on the first boot.
   - `services.container` — stores it under key `"settings"` for DI.
-  - `/api/settings` and `/api/settings/{key}` route handlers — use
-    it for both reads (with masking) and writes.
+  - `services/content_router_service.py` — hands one to the pipeline, where
+    the QA checks read their settings from it.
+  - `services/casting.py`, `services/model_sheets.py` and
+    `poindexter personas` — character settings.
   - `services/chat_tools.py::_set_setting` — the console chat's setting
     tool: `SettingsService(pool).set(key, value)` on an existing,
     non-secret row (it refuses new keys and secret rows itself).
   - `services/persona_service.py::upsert_persona` — writes
     `persona.<slug>.*` rows with an explicit category and description.
-  - OpenClaw setting-management UI — same routes.
 
 ## Failure modes
 
@@ -147,11 +148,7 @@ TIMESTAMP`.
   winner.
 - **Cache-vs-`SiteConfig` divergence** — if you write a value through
   `SettingsService` and immediately read through `SiteConfig`, you
-  may see the old value until either (a) the calling layer triggers
-  `SiteConfig.reload(pool)`, or (b) you restart the app. The
-  `/api/settings` PUT handler should call `reload()` after a
-  successful write — verify in the route code if you suspect this is
-  out of sync.
+  may see the old value for up to a minute.
 
 ## Common ops
 
@@ -195,6 +192,4 @@ TIMESTAMP`.
   — the project's "everything tunable in DB" policy this service
   enforces.
 - `feedback_no_silent_defaults` (operator design note)
-  — note that the env-var fallback in `get()` is the ONE silent
-  default the project tolerates, kept only for migration
-  compatibility.
+  — why the env-var fallback in `get()` logs a WARNING.

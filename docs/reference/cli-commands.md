@@ -342,7 +342,7 @@ Manage the declarative QA gate chain (qa_gates table).
 | `poindexter qa-gates disable <NAME>` | Mark a gate disabled — runtime will skip it. No restart needed. |  |
 | `poindexter qa-gates enable <NAME>` | Mark a gate enabled — runtime will run it on the next pipeline tick. |  |
 | `poindexter qa-gates list` | List every gate row with current status, ordered by execution_order. | `--state` `--stage` |
-| `poindexter qa-gates reorder <NAME> <NEW_ORDER>` | Change a gate's execution_order. Effective on the next pipeline tick. |  |
+| `poindexter qa-gates reorder <NAME> <NEW_ORDER>` | Change where a gate appears in `list`. |  |
 | `poindexter qa-gates require <NAME>` | Graduate a rail to a hard gate (required_to_pass=true) — a reject now |  |
 | `poindexter qa-gates show <NAME>` | Show full details of a single gate row. |  |
 

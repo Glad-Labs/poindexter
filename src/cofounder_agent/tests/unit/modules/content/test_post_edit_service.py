@@ -47,7 +47,7 @@ class FakePool:
     async def fetch(self, sql, *args):
         self.executed.append((sql, args))
         if sql.startswith("UPDATE posts"):
-            return [{"status": s} for s in self._post_statuses]
+            return [{"status": s, "slug": f"post-{s}"} for s in self._post_statuses]
         return []
 
     async def execute(self, sql, *args):
@@ -332,6 +332,21 @@ def rebuilds(monkeypatch):
     return calls
 
 
+@pytest.fixture(autouse=True)
+def revalidated(monkeypatch):
+    """Record page refreshes; no test here may call the live site."""
+    calls: list[str] = []
+
+    async def _fake_revalidate(slug, *, site_config):
+        calls.append(slug)
+        return True
+
+    monkeypatch.setattr(
+        "poindexter.services.revalidation_service.trigger_isr_revalidate", _fake_revalidate,
+    )
+    return calls
+
+
 async def test_sync_post_featured_updates_a_published_row(rebuilds):
     """posts.featured_image_url is what the static export reads, so a live
     post's row must change, not just pipeline_versions (the original bug)."""
@@ -397,8 +412,8 @@ async def test_sync_post_featured_without_a_posts_row_is_a_no_op(rebuilds):
     assert warnings == []
 
 
-async def test_sync_post_featured_triggers_rebuild_for_a_live_row(rebuilds):
-    """A published row with site_config wired rebuilds the static export once."""
+async def test_sync_post_featured_rebuilds_then_refreshes_a_live_page(rebuilds, revalidated):
+    """A published row rebuilds the static export once, then refreshes its page."""
     from poindexter.services.site_config import SiteConfig
 
     sc = SiteConfig(initial_config={})
@@ -407,7 +422,40 @@ async def test_sync_post_featured_triggers_rebuild_for_a_live_row(rebuilds):
     warnings = await svc._sync_post_featured("task-abc", "https://cdn/img.png")
 
     assert rebuilds == [sc], "export_full_rebuild should be called exactly once"
-    assert any("rebuild triggered" in w for w in warnings)
+    assert revalidated == ["post-published"]
+    assert warnings == ["static export rebuilt and the live page refreshed"]
+
+
+async def test_sync_post_featured_says_when_the_page_was_not_refreshed(rebuilds, monkeypatch):
+    from poindexter.services.site_config import SiteConfig
+
+    async def _refused(slug, *, site_config):
+        return False
+
+    monkeypatch.setattr("poindexter.services.revalidation_service.trigger_isr_revalidate", _refused)
+    svc = PostEditService(
+        pool=FakePool(post_statuses=("published",)), site_config=SiteConfig(initial_config={}),
+    )
+
+    (warning,) = await svc._sync_post_featured("task-abc", "https://cdn/img.png")
+
+    assert "could not be refreshed" in warning
+
+
+async def test_a_failed_rebuild_does_not_refresh_the_page(monkeypatch, revalidated):
+    """The page reads the export: refreshing it now would re-render the old image."""
+    from poindexter.services.site_config import SiteConfig
+
+    async def _failed(p, *, site_config):
+        return {"success": False}
+
+    monkeypatch.setattr("poindexter.services.static_export_service.export_full_rebuild", _failed)
+    svc = PostEditService(
+        pool=FakePool(post_statuses=("published",)), site_config=SiteConfig(initial_config={}),
+    )
+    await svc._sync_post_featured("task-abc", "https://cdn/img.png")
+
+    assert revalidated == []
 
 
 async def test_sync_post_featured_reports_a_failed_update(rebuilds):
@@ -463,7 +511,7 @@ async def test_regen_image_propagates_warnings_from_published_post(monkeypatch):
     result = await svc.regen_image("t1", which="featured", prompt="a teal robot")
 
     assert result.ok
-    assert any("rebuild" in w for w in result.warnings), (
+    assert any("rebuilt" in w for w in result.warnings), (
         "rebuild warning should propagate through regen_image → replace_image"
     )
 
@@ -909,7 +957,7 @@ class _ExcerptPool:
         if "social_post_drafts" in sql:
             return [{"id": d} for d in self._drafts]
         if "FROM posts" in sql:
-            return [{"status": s} for s in self._post_statuses]
+            return [{"status": s, "slug": f"post-{s}"} for s in self._post_statuses]
         return []
 
     async def execute(self, sql, *args):

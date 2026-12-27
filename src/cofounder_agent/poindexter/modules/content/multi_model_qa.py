@@ -1,22 +1,14 @@
 """
-Multi-Model QA — adversarial review using different LLM providers.
+Multi-Model QA: the checks behind the ``qa.*`` pipeline atoms.
 
-Different models have different training data and blind spots.
-By using multiple models to review content, we catch issues that
-any single model would miss.
+Different models have different blind spots, so a draft is reviewed by fixed
+rules, by a critic that is not the writer's model, and by narrower checks
+(citations, topic delivery, images, web fact-check). Each ``_check_*`` /
+``critic_review_once`` method returns a ``ReviewerResult``; ``qa.aggregate``
+combines them.
 
-Architecture:
-  Writer:       Ollama (local, free) — generates the draft
-  Critic:       Anthropic Claude — reviews style, logic, coherence
-  Fact-checker: Programmatic validator — catches fabricated claims
-  Arbiter:      Score aggregation — weighted average decides publish/reject
-
-Usage:
-    from poindexter.modules.content.multi_model_qa import MultiModelQA
-    qa = MultiModelQA(pool, site_config=site_config)
-    result = await qa.review(title, content, topic)
-    if result.approved:
-        # Safe to publish
+``MultiModelQA.review()`` ran them all in one call before the atom cutover
+(#355). Nothing calls it any more.
 """
 
 import asyncio
@@ -1634,10 +1626,7 @@ class MultiModelQA:
             # exceeds it, cut at a paragraph boundary and append the
             # self-explaining excerpt marker — never hand the judge a
             # bare mid-word slice of a complete article.
-            max_chars = (
-                self._platform.config.get_int("qa_review_content_max_chars", 24000)
-                if self._platform else 24000
-            )
+            max_chars = self._review_window_chars()
             review_content, was_excerpted = build_review_excerpt(content, max_chars)
             if was_excerpted:
                 logger.info(
@@ -2628,6 +2617,23 @@ class MultiModelQA:
             provider="http_head",
         )
 
+    def _review_window_chars(self) -> int:
+        """How much of an article a judge is shown (``qa_review_content_max_chars``)."""
+        if self._platform is None:
+            return 24000
+        return self._platform.config.get_int("qa_review_content_max_chars", 24000)
+
+    def _article_for_judge(self, content: str) -> str:
+        """The article as a gate's judge sees it: whole, unless it is very long.
+
+        A judge asked what an article lacks must see all of it. Topic delivery
+        read ``content[:6000]`` and consistency ``content[:10000]`` until
+        2026-12-26. Replaying 14 topic-delivery vetoes with the whole article
+        overturned 5, among them two "Top 12" lists it had called four items
+        long, and no passing article got worse.
+        """
+        return build_review_excerpt(content, self._review_window_chars())[0]
+
     async def _check_topic_delivery(
         self, topic: str, content: str
     ) -> ReviewerResult | None:
@@ -2648,10 +2654,13 @@ class MultiModelQA:
                 provider="ollama",
                 not_applicable=True,
             )
-        # ~1000 words of opening is enough to see the thesis and main points
-        opening = content[:6000]
+        article = self._article_for_judge(content)
         prompt = get_prompt_manager().get_prompt(
-            "qa.topic_delivery", topic=topic.strip(), opening=opening,
+            "qa.topic_delivery",
+            topic=topic.strip(),
+            content=article,
+            # Packs written before 2026-12-26 name the article ``{opening}``.
+            opening=article,
         )
         return await self._run_gate_prompt(
             prompt, reviewer_name="topic_delivery", pass_key="delivers"
@@ -2669,7 +2678,7 @@ class MultiModelQA:
         if not content or not content.strip():
             return None
         prompt = get_prompt_manager().get_prompt(
-            "qa.consistency", content=content[:10000],
+            "qa.consistency", content=self._article_for_judge(content),
         )
         return await self._run_gate_prompt(
             prompt, reviewer_name="internal_consistency", pass_key="consistent"

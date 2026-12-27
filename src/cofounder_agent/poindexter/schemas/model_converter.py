@@ -23,7 +23,6 @@ from poindexter.schemas.database_response_models import (
     OrchestratorTrainingDataResponse,
     PostResponse,
     QualityEvaluationResponse,
-    QualityImprovementLogResponse,
     SettingResponse,
     TagResponse,
     TaskCountsResponse,
@@ -300,12 +299,6 @@ class ModelConverter:
         return QualityEvaluationResponse(**data)
 
     @staticmethod
-    def to_quality_improvement_log_response(row: Any) -> QualityImprovementLogResponse:
-        """Convert row to QualityImprovementLogResponse model."""
-        data = ModelConverter._normalize_row_data(row)
-        return QualityImprovementLogResponse(**data)
-
-    @staticmethod
     def to_agent_status_response(row: Any) -> AgentStatusResponse:
         """Convert row to AgentStatusResponse model."""
         data = ModelConverter._normalize_row_data(row)
@@ -403,7 +396,6 @@ class ModelConverter:
             FinancialEntryResponse: ModelConverter.to_financial_entry_response,
             CostLogResponse: ModelConverter.to_cost_log_response,
             QualityEvaluationResponse: ModelConverter.to_quality_evaluation_response,
-            QualityImprovementLogResponse: ModelConverter.to_quality_improvement_log_response,
             AgentStatusResponse: ModelConverter.to_agent_status_response,
             OrchestratorTrainingDataResponse: ModelConverter.to_orchestrator_training_data_response,
             SettingResponse: ModelConverter.to_setting_response,

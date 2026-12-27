@@ -92,11 +92,14 @@ def main() -> int:
             if g["missing_type"] and g["derived_type"]:
                 reason = f"type from title prefix -> {g['derived_type']}"
                 if args.dry_run:
-                    print(f"[dry-run] {repo}#{g['number']}: +{g['derived_type']} ({reason})")
+                    print(f"[dry-run] {repo}#{g['number']}: +{g['derived_type']} ({reason})",
+                          file=sys.stderr)
                 else:
                     subprocess.run(
                         ["gh", "issue", "edit", str(g["number"]), "--repo", repo,
                          "--add-label", g["derived_type"]], check=False,
+                        # gh prints the issue URL; stdout carries only the JSON report.
+                        stdout=sys.stderr,
                     )
                 applied.append({"repo": repo, "number": g["number"],
                                 "label": g["derived_type"], "axis": "type",
@@ -106,7 +109,7 @@ def main() -> int:
     if not args.dry_run:
         asyncio.run(_record(applied))
 
-    # The reasoning agent consumes this JSON to propose area/priority/milestone.
+    # scripts/ops_sessions/triage_sweep.py reads this JSON: keep stdout to it alone.
     print(json.dumps({"applied": applied, "report": report}, indent=2))
     return 0
 

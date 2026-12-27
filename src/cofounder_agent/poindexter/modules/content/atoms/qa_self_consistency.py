@@ -36,7 +36,11 @@ import logging
 from typing import Any
 
 from poindexter.modules.content.atoms._pool import resolve_pool
-from poindexter.modules.content.atoms._qa_rail_common import resolve_gate_states, reviewer_to_dict
+from poindexter.modules.content.atoms._qa_rail_common import (
+    obeys_gate_switch,
+    resolve_gate_states,
+    reviewer_to_dict,
+)
 from poindexter.modules.content.multi_model_qa import MultiModelQA, ReviewerResult
 from poindexter.plugins.atom import AtomMeta, FieldSpec
 
@@ -80,6 +84,7 @@ async def _rail_evaluate(
     return await evaluate(content=content, topic=topic, site_config=site_config)
 
 
+@obeys_gate_switch("self_consistency")
 async def run(state: dict[str, Any]) -> dict[str, Any]:
     content = (state.get("content") or "").strip()
     site_config = state.get("site_config")

@@ -232,21 +232,24 @@ from the content itself — there is no separate stored boolean to drift.
 
 ## Settings (`app_settings`)
 
-| Key                                                 | Default       | Purpose                                                                        |
-| --------------------------------------------------- | ------------- | ------------------------------------------------------------------------------ |
-| `affiliate_injection_enabled`                       | `false`       | Master switch for the injection atom.                                          |
-| `affiliate_max_links_per_post`                      | `3`           | Per-post cap on injected links.                                                |
-| `affiliate_redirect_base_url`                       | `/go`         | Link base. `/go` for a zone route; a full origin for a `go.` subdomain.        |
-| `affiliate_disclosure_text`                         | (FTC default) | Banner copy shown on posts that carry a link.                                  |
-| `plugin.job.sync_affiliate_clicks.enabled`          | `true`        | Whether the click-sync job runs.                                               |
-| `plugin.job.sync_affiliate_clicks.interval_seconds` | `300`         | Click-sync cadence.                                                            |
-| `affiliate_click_bot_ua_pattern`                    | crawler regex | Case-insensitive UA regex marking a click as bot at ingest. See Bot filtering. |
-| `affiliate_click_sweep_enabled`                     | `true`        | Whether crawler runs are flagged after each ingest.                            |
-| `affiliate_click_sweep_window_hours`                | `24`          | The window a run is counted in.                                                |
-| `affiliate_click_sweep_max_distinct_codes`          | `3`           | A user agent + country following MORE than this many links is a run.           |
-| `affiliate_click_referrer_rule_enabled`             | `true`        | Whether a referrer no browser sends flags the click.                           |
-| `affiliate_click_bot_referrer_hosts`                | (empty)       | Hosts that never render a page (exact match, `www.` kept). See Bot filtering.  |
-| `affiliate_clicks_last_sync`                        | (unset)       | Job-managed high-water mark — do not hand-edit.                                |
+| Key                                        | Default       | Purpose                                                                        |
+| ------------------------------------------ | ------------- | ------------------------------------------------------------------------------ |
+| `affiliate_injection_enabled`              | `false`       | Master switch for the injection atom.                                          |
+| `affiliate_max_links_per_post`             | `3`           | Per-post cap on injected links.                                                |
+| `affiliate_redirect_base_url`              | `/go`         | Link base. `/go` for a zone route; a full origin for a `go.` subdomain.        |
+| `affiliate_disclosure_text`                | (FTC default) | Banner copy shown on posts that carry a link.                                  |
+| `affiliate_click_bot_ua_pattern`           | crawler regex | Case-insensitive UA regex marking a click as bot at ingest. See Bot filtering. |
+| `affiliate_click_sweep_enabled`            | `true`        | Whether crawler runs are flagged after each ingest.                            |
+| `affiliate_click_sweep_window_hours`       | `24`          | The window a run is counted in.                                                |
+| `affiliate_click_sweep_max_distinct_codes` | `3`           | A user agent + country following MORE than this many links is a run.           |
+| `affiliate_click_referrer_rule_enabled`    | `true`        | Whether a referrer no browser sends flags the click.                           |
+| `affiliate_click_bot_referrer_hosts`       | (empty)       | Hosts that never render a page (exact match, `www.` kept). See Bot filtering.  |
+| `affiliate_clicks_last_sync`               | (unset)       | Job-managed high-water mark — do not hand-edit.                                |
+
+The click sync itself is switched and timed like every scheduled job, by the JSON row
+`plugin.job.sync_affiliate_clicks` (`enabled`, and `config.schedule`, default
+`every 5 minutes`). Two older keys, `plugin.job.sync_affiliate_clicks.enabled` and
+`.interval_seconds`, still exist and do nothing.
 
 Reused from the page-views ingest: `cloudflare_account_id` (non-secret) and
 `cloudflare_analytics_api_token` (secret, scope `Account → Account Analytics →
@@ -304,7 +307,7 @@ For each row:
   (`"Active"`, case-insensitive → active; anything else → inactive).
 - `Category` maps to `service`/`product` (`"Service"` → `service`,
   everything else, including `"Hardware"` → `product`). `Platform` is
-  copied verbatim into the new `platform` column.
+  copied verbatim into the `platform` column.
 
 Review the printed summary, then approve what you're happy with:
 

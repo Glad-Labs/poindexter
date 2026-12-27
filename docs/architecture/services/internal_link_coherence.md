@@ -2,7 +2,15 @@
 
 **File:** `src/cofounder_agent/poindexter/modules/content/internal_link_coherence.py`
 **Tested by:** `src/cofounder_agent/tests/unit/services/test_internal_link_coherence.py`
-**Last reviewed:** 2026-04-30
+**Last reviewed:** 2026-12-26
+
+> **This filter does not run on production.** Its only caller,
+> `services/research_context.py::build_rag_context`, applies it when the task
+> carries tags, and no task does: the dispatch flow never reads tags off the
+> queued row, and none of the 135 tasks created in the 90 days to 2026-12-26 had
+> any. The related-posts block the writer sees is therefore ranked on similarity
+> alone. The caller also builds the filter without a `site_config`, so the three
+> settings below fall back to their code defaults whatever the database says.
 
 ## What it does
 
@@ -26,10 +34,9 @@ N+ inbound internal links from published posts. Rejections are
 recorded on the original `LinkCandidate.rejection_reason` so audit
 logging and debug dumps can explain why a candidate was filtered.
 
-The filter is best-effort: when the DB is unreachable or
-queries fail, it logs and lets candidates through unfiltered, on the
-"a half-broken recommender is still better than no recommender"
-principle. Both guards are configurable and default to ON.
+When a tag lookup fails the candidate counts as untagged and is rejected; when
+the inbound-link count fails it reads as 0 and the candidate passes. Both guards
+default to on.
 
 ## Public API
 
@@ -76,7 +83,8 @@ DB calls.
 - **Strict by default.** Both guards default to enabled. To loosen,
   set `internal_link_tag_coherence_required=false` or
   `internal_link_single_target_cap_enabled=false` in `app_settings`.
-- **No source tags = reject everything** when tag-coherence is on.
+- **No source tags = reject everything** when tag-coherence is on (inside the
+  filter; the live caller skips the filter instead).
   This is deliberate: silently passing every candidate when the
   source has no tags is exactly the bug the gate exists to prevent.
   Matches the project-wide "no silent defaults" stance.
@@ -110,10 +118,9 @@ DB calls.
 - `internal_link_single_target_cap_enabled` (default `true`) —
   toggles the cap enforcement.
 
-All three are read via `services.site_config.site_config.get` with
-the constructor kwargs as overrides for tests / one-off invocations.
-Reads are wrapped in try/except — broken site_config falls through
-to the strict defaults, never raises.
+All three are read from the `site_config` passed to the constructor, with the
+other constructor arguments as overrides. No seed defines them and the live
+caller passes no `site_config`, so setting them has no effect today.
 
 ## Dependencies
 
@@ -123,8 +130,7 @@ to the strict defaults, never raises.
   - `posts.content` — ILIKE scan for inbound link counting via
     `count_inbound_links_to_slug` (filtered to
     `status='published'`).
-  - `services.site_config.site_config` — for the three tunable
-    settings.
+  - the injected `site_config`, for the three settings.
 - **Writes to:** nothing. Pure read-only filter.
 - **External APIs:** none.
 - **Callers:**
@@ -132,10 +138,6 @@ to the strict defaults, never raises.
     pgvector-based candidate list. Pulls `source_tags` from the
     content task and applies the filter before rendering the
     "RELATED POSTS WE'VE PUBLISHED" prompt block.
-  - `services.research_service` (mentioned in the module docstring as
-    the ILIKE-based path that triggered the original GH-88 bug —
-    confirm in code if you're refactoring; today only
-    `research_context.py` actually imports the filter).
 
 ## Failure modes
 
@@ -148,9 +150,8 @@ to the strict defaults, never raises.
   catches and returns `0`, so the cap check passes. Conservative
   failure mode.
 - **`filter_candidates` itself raises** (shouldn't, but): caller in
-  `research_context` catches and logs `"Internal-link coherence
-filter failed"` via `logger.exception` — the candidate list falls
-  through un-rendered (no RAG block in the prompt for that draft).
+  `research_context` catches it, logs `"Internal-link coherence filter
+failed"`, and uses the unfiltered list.
 - **Cap fires too aggressively** — usually a slug-prefix collision
   (one slug being a substring of another with a `-` boundary). The
   regex post-filter is supposed to catch this; if it doesn't, file a
@@ -158,18 +159,6 @@ filter failed"` via `logger.exception` — the candidate list falls
 
 ## Common ops
 
-- **Loosen the cap globally:**
-  ```bash
-  poindexter settings set internal_link_single_target_cap 5
-  ```
-- **Disable the cap entirely (debug):**
-  ```bash
-  poindexter settings set internal_link_single_target_cap_enabled false
-  ```
-- **Disable tag-coherence (NOT recommended):**
-  ```bash
-  poindexter settings set internal_link_tag_coherence_required false
-  ```
 - **Find slugs that hit the cap recently:** grep production logs
   for `[LINK_COHERENCE] cap reached for <slug>: N inbound (cap=...)`.
 - **Audit a specific candidate:** construct one and run it through

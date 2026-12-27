@@ -6,9 +6,9 @@ resumable upload. OAuth 2.0 refresh tokens are stored in
 :mod:`google.oauth2.credentials`.
 
 **Cost note (per `feedback_no_paid_apis`):** the YouTube Data API
-v3 is FREE — quota is enforced in units (10,000/day default), NOT
-dollars. A single ``videos.insert`` costs ~1,600 units, so a single
-channel can ship ~6 uploads/day before hitting the quota wall. This
+v3 is FREE — quota is enforced in calls and units, NOT dollars.
+``videos.insert`` has its own allowance, 100 uploads a day by default;
+everything else shares 10,000 units a day. This
 adapter does NOT consume the paid-cloud-LLM budget envelope; it can
 ship to operators who have set "no paid APIs" without violating the
 rule.
@@ -96,10 +96,11 @@ _ANALYTICS_SCOPE = "https://www.googleapis.com/auth/yt-analytics.readonly"
 
 
 #: YouTube Data API v3 units per call (developers.google.com/youtube/v3/determine_quota_cost).
-#: The daily allowance is 10,000 and resets at midnight Pacific; an upload is
-#: 1,600 of it, so a backfill that spends the day's quota also blocks uploads.
+#: These share one allowance of 10,000 a day, which resets at midnight Pacific.
+#: ``videos.insert`` is not here: it has an allowance of its own, 100 calls a day
+#: (it was 1,600 of the shared units until Google split it out). What a spent
+#: allowance blocks after an upload is its captions, thumbnail and playlists.
 QUOTA_UNITS = {
-    "videos.insert": 1600,
     "videos.list": 1,
     "videos.update": 50,
     "thumbnails.set": 50,
@@ -602,9 +603,7 @@ class YouTubePublishAdapter:
         ``title`` and ``categoryId`` are additionally REQUIRED by the API on
         any snippet update, which the merge satisfies by construction.
 
-        Quota: videos.list = 1 unit, videos.update = 50. Two orders of
-        magnitude under the 1,600-unit insert, so a full-channel metadata
-        resync is quota-cheap.
+        Quota: videos.list = 1 unit, videos.update = 50, of 10,000 a day.
         """
         from googleapiclient.discovery import build  # type: ignore[import-not-found]
 

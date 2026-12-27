@@ -43,13 +43,13 @@ def _why(text: str, *, jsx_allowed: bool = False) -> list[str]:
 @pytest.mark.parametrize(
     ("text", "expected"),
     [
-        # anti-hallucination.md:227, troubleshooting.md:480
+        # anti-hallucination.md:227
         ("on all four skip paths (empty content, <2 valid samples)", "bare '<'"),
         # litellm-cutover-rollback.md:116
         ("electricity_kwh populated, cost_usd <$0.001), the rollback", "bare '<'"),
         # publish-scheduling.md:110
         ('"Approved but NOT scheduled — <reason>".', "<reason> is not markup"),
-        # ports.md:35, troubleshooting.md:1263
+        # ports.md:35
         ("install it from <https://www.example.org/> first", "is not markup"),
         # services.md:717 (a docstring's first line)
         ("replace [IMAGE-N] markers with <img> tags.", "must be self-closed"),

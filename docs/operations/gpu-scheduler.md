@@ -4,9 +4,7 @@ The GPU scheduler (`services/gpu_scheduler.py`) serializes every stack GPU
 consumer (Ollama LLM inference, image-gen, video render) behind one lock:
 an in-process priority gate plus a cross-process Postgres
 `pg_advisory_lock` held on a dedicated connection. This page covers the
-operator-facing surfaces added by the poindexter#914 rebuild — full design
-in the
-queue + admission spec (`docs/superpowers/specs/2026-07-26-gpu-scheduler-queue-admission-design.md`).
+operator-facing surfaces added by the poindexter#914 rebuild.
 
 ## Observe layer (P0 — always on)
 
@@ -217,11 +215,11 @@ caller. Migration is P2 — one group per PR, sized off the soak numbers.
 
 ### P2 caller migration
 
-| Group               | Callers                                                                                                                                                    | Budget key (default)                         | What a refusal costs                                                                                |
-| ------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------- | --------------------------------------------------------------------------------------------------- |
-| 1 — QA rails        | `ragas_eval`, `deepeval_rails`                                                                                                                             | `gpu_sched_qa_rail_max_wait_s` (45s)         | Sentinel scores + a `qa_rail_gpu_busy_skip` finding. Never blocks publish, never fabricates a pass. |
-| 2 — media stages    | `generate_media_scripts` (its LLM calls, and its two Stable Audio renders under `gpu.lock("video")`), `generate_video_shot_list`, `review_video_shot_list` | `gpu_sched_media_max_wait_s` (120s)          | The post ships without that artefact + a `media_gpu_busy_skip` finding.                             |
-| 3 — operator images | `services/image_service.py` (`poindexter tasks regen-image` / `add-image`)                                                                                 | `gpu_sched_operator_image_max_wait_s` (150s) | **Nothing is skipped** — a human gets an immediate 503 naming the holder ETA, and retries.          |
+| Group               | Callers                                                                                                                                                                                                            | Budget key (default)                         | What a refusal costs                                                                                |
+| ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------- | --------------------------------------------------------------------------------------------------- |
+| 1 — QA rails        | `ragas_eval`, `deepeval_rails`                                                                                                                                                                                     | `gpu_sched_qa_rail_max_wait_s` (45s)         | Sentinel scores + a `qa_rail_gpu_busy_skip` finding. Never blocks publish, never fabricates a pass. |
+| 2 — media stages    | `generate_media_scripts` (its LLM calls, and its two Stable Audio renders under `gpu.lock("video")`), `generate_video_shot_list`, `review_video_shot_list`, the Short's opening-line repair, the ambient sound bed | `gpu_sched_media_max_wait_s` (120s)          | The post ships without that artefact + a `media_gpu_busy_skip` finding.                             |
+| 3 — operator images | `services/image_service.py` (`poindexter tasks regen-image` / `add-image`)                                                                                                                                         | `gpu_sched_operator_image_max_wait_s` (150s) | **Nothing is skipped** — a human gets an immediate 503 naming the holder ETA, and retries.          |
 
 Group 3 is the odd one out and worth understanding before touching it.
 Groups 1-2 are fail-soft callers whose work is genuinely optional, so a
@@ -233,26 +231,29 @@ most of `image_render_timeout_seconds` (300s). Past ~150s of waiting the
 request cannot complete regardless, so the budget only chooses between an
 actionable error and a bare client timeout that throws the render away.
 
-Each budget's default sits in the measured gap (`gpu_lease_stats`,
-07-26..30): above the ordinary LLM holds the caller should simply wait
+The defaults were set from the holds measured in July 2026: above the ordinary LLM holds the caller should simply wait
 behind (`generate_content` p90 105.3s) and below the render holds it
 cannot outlast (`qa_rewrite` 210.5s, `featured_image` 228.7s,
 `inline_image_batch` 240.0s, `media_render` 383.5s). Setting one to `0`
 restores that caller's unbounded legacy contract.
 
+Holds have grown since: in December 2026 a media render's p90 was about an hour
+(3,623 s), an image batch 346 s and a draft 165 s. The defaults still separate
+the two groups. Read the current numbers from `gpu_lease_stats` before moving one.
+
 ## Settings
 
-| Key                                   | Default  | Meaning                                                                                                              |
-| ------------------------------------- | -------- | -------------------------------------------------------------------------------------------------------------------- |
-| `gpu_sched_enabled`                   | `false`  | Master switch for admission + wait-cap.                                                                              |
-| `gpu_sched_eta_fallback_seconds`      | `120`    | Assumed holder ETA when a key has no stats yet.                                                                      |
-| `gpu_sched_aging_seconds`             | `300`    | Priority-class promotion window (0 = no aging).                                                                      |
-| `gpu_sched_qa_rail_max_wait_s`        | `45`     | Wait budget for the fail-soft QA rails (P2 group 1). `0` = unbounded.                                                |
-| `gpu_sched_media_max_wait_s`          | `120`    | Wait budget for the media stages (P2 group 2). `0` = unbounded.                                                      |
-| `gpu_sched_operator_image_max_wait_s` | `150`    | Wait budget for operator single-image renders (P2 group 3). `0` = unbounded.                                         |
-| `gpu0_headroom_gb`                    | `6`      | VRAM held back for mid-hold invisible claims (desktop transients + idle-unloaded residents).                         |
-| `gpu_evictable_process_pattern`       | `ollama` | Substring matching the primary Ollama runner in the per-process VRAM series.                                         |
-| `gpu_queue_mirror_delay_seconds`      | `2`      | How long a wait must last before it appears in `gpu_queue`. The grace is what keeps an uncontended acquire zero-I/O. |
+| Key                                   | Default               | Meaning                                                                                                              |
+| ------------------------------------- | --------------------- | -------------------------------------------------------------------------------------------------------------------- |
+| `gpu_sched_enabled`                   | `false`               | Master switch for admission + wait-cap.                                                                              |
+| `gpu_sched_eta_fallback_seconds`      | `120`                 | Assumed holder ETA when a key has no stats yet.                                                                      |
+| `gpu_sched_aging_seconds`             | `300`                 | Priority-class promotion window (0 = no aging).                                                                      |
+| `gpu_sched_qa_rail_max_wait_s`        | `45`                  | Wait budget for the fail-soft QA rails (P2 group 1). `0` = unbounded.                                                |
+| `gpu_sched_media_max_wait_s`          | `120`                 | Wait budget for the media stages (P2 group 2). `0` = unbounded.                                                      |
+| `gpu_sched_operator_image_max_wait_s` | `150`                 | Wait budget for operator single-image renders (P2 group 3). `0` = unbounded.                                         |
+| `gpu0_headroom_gb`                    | `6`                   | VRAM held back for mid-hold invisible claims (desktop transients + idle-unloaded residents).                         |
+| `gpu_evictable_process_pattern`       | `llama-server,ollama` | Names (comma-separated) of the Ollama runner in the per-process VRAM series.                                         |
+| `gpu_queue_mirror_delay_seconds`      | `2`                   | How long a wait must last before it appears in `gpu_queue`. The grace is what keeps an uncontended acquire zero-I/O. |
 
 Pre-existing lock tunables (`gpu_lock_acquire_timeout_seconds`,
 `gpu_lock_release_timeout_seconds`, `gpu_serialize_llm_dispatch`, the
@@ -267,7 +268,7 @@ tells its own heartbeat that it is paused, so neither the brain's stuck-flow
 probe nor the stale sweep treats it as dead, and a pause past
 `gpu_external_pause_alert_minutes` (default `120`, `0` = never) raises
 `gpu_external_pause_long`. How the two reapers read it:
-[self-healing.md](self-healing.md#prefect-flow-run-zombie-reclaim-concurrency-slot-wedge).
+[self-healing.md](self-healing.md#a-content-run-that-blocks-the-queue).
 
 ## Per-task GPU economics (`gpu_task_sessions`)
 
@@ -331,7 +332,8 @@ SELECT phase, gpu_model, count(*),
 The eviction credit needs `nvidia_gpu_process_memory_mib{gpu,pid,process}`
 from the nvidia-smi exporter (`scripts/nvidia-smi-exporter.py`, container
 `poindexter-gpu-exporter`), and the economics row above needs its
-`nvidia_gpu_info` series. The exporter is baked into its image. When
+`nvidia_gpu_info` series. The script is baked into the image and also mounted over
+it from the deploy checkout. When
 `scripts/nvidia-smi-exporter.py` or `scripts/Dockerfile.gpu-exporter` changes,
 `deploy-checkout-sync` rebuilds it and its compose-apply recreates the container
 onto the new image. To do it by hand, run from the deploy checkout

@@ -1767,6 +1767,23 @@ class TestDriftFingerprintGating:
         second.assert_not_called()
 
     @pytest.mark.asyncio
+    async def test_unchanged_drift_warns_in_the_log_once(self):
+        """Posts too old to re-dispatch never heal, so a per-cycle WARNING
+        was ~670 identical lines a week."""
+        import logging
+
+        store: dict[str, str] = {}
+        with patch(
+            "poindexter.services.jobs.media_reconciliation.logger"
+        ) as log:
+            await self._run_once(store, video_status=404)
+            await self._run_once(store, video_status=404)
+        levels = [
+            c.args[0] for c in log.log.call_args_list if "missing video" in c.args[1]
+        ]
+        assert levels == [logging.WARNING, logging.INFO]
+
+    @pytest.mark.asyncio
     async def test_cleared_then_recurring_drift_refires(self):
         store: dict[str, str] = {}
         _, first = await self._run_once(store, video_status=404)

@@ -5,9 +5,10 @@ dispatcher runs in a GPU-less container and can't call nvidia-smi directly —
 it reads through the same telemetry path the GPU scheduler uses for
 util/power). Three read surfaces:
 
-- :meth:`GPURegistry.total_vram_gb` — box-wide total. A static hardware
-  constant for a process's lifetime, so the first success is memoized
-  permanently; while detection has not yet succeeded each call retries, so a
+- :meth:`GPURegistry.total_vram_gb` — total of every card, or of the cards
+  named. A static hardware constant for a process's lifetime, so the first
+  success is memoized permanently; while detection has not yet succeeded each
+  call retries, so a
   startup Prometheus blip self-heals on a later call.
 - :meth:`GPURegistry.free_gb` — per-card free VRAM (total − used), memoized
   ≤15s (Prometheus itself scrapes every 15s, so a shorter TTL buys nothing).
@@ -35,7 +36,7 @@ logger = logging.getLogger(__name__)
 _MIB_PER_GB = 1024.0
 _DEFAULT_PROM_URL = "http://prometheus:9090"
 _PROM_TIMEOUT_SEC = 5.0
-_VRAM_TOTAL_QUERY = "sum(nvidia_gpu_memory_total_mib)"
+_VRAM_TOTAL_METRIC = "nvidia_gpu_memory_total_mib"
 _PROCESS_MEMORY_METRIC = "nvidia_gpu_process_memory_mib"
 _FREE_MEMO_TTL_SEC = 15.0
 # Comma-separated substrings. "llama-server" first because that is what stock
@@ -63,22 +64,32 @@ class GPURegistry:
 
     def __init__(self, *, site_config: SiteConfig) -> None:
         self._site_config = site_config
-        self._cached_total_gb: float | None = None
+        # Total-VRAM memo: the cards asked for (None = every card) -> GB.
+        self._cached_total_gb: dict[frozenset[int] | None, float] = {}
         # Per-card free-VRAM memo: gpu_index -> (monotonic_ts, free_gb).
         self._free_memo: dict[int, tuple[float, float]] = {}
 
-    async def total_vram_gb(self) -> float | None:
-        """Total VRAM across all GPUs in GB, or None if not yet detectable.
+    async def total_vram_gb(
+        self, devices: frozenset[int] | None = None,
+    ) -> float | None:
+        """Total VRAM in GB, or None if not yet detectable.
 
-        Cached permanently after the first success; retries while still None.
+        ``devices`` limits the sum to those card indexes; ``None`` sums every
+        card in the box. Cached permanently after the first success; retries
+        while still None.
         """
-        if self._cached_total_gb is not None:
-            return self._cached_total_gb
-        value = await self._instant_scalar(_VRAM_TOTAL_QUERY)
+        hit = self._cached_total_gb.get(devices)
+        if hit is not None:
+            return hit
+        selector = ""
+        if devices is not None:
+            cards = "|".join(str(i) for i in sorted(devices))
+            selector = f'{{gpu=~"{cards}"}}'
+        value = await self._instant_scalar(f"sum({_VRAM_TOTAL_METRIC}{selector})")
         if value is None or value <= 0:
             return None
         detected = value / _MIB_PER_GB
-        self._cached_total_gb = detected
+        self._cached_total_gb[devices] = detected
         return detected
 
     async def free_gb(self, gpu_index: int) -> float | None:

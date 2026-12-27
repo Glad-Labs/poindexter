@@ -2,16 +2,24 @@
 
 **File:** `src/cofounder_agent/poindexter/services/cost_guard.py`
 **Tested by:** `src/cofounder_agent/tests/unit/services/test_cost_guard.py`
-**Last reviewed:** 2026-07-26
+**Last reviewed:** 2026-12-26
 
 ## What it does
 
-`CostGuard` is the pre-call budget enforcer for any LLM provider that
-might cost real dollars. Every cloud call (OpenAI, Anthropic, Gemini,
-OpenRouter, OpenAI-compat) routes through `check_budget()` (or the
-older `preflight()`) BEFORE the SDK fires, and `record_usage()` (or
-`record()`) AFTER. If a hypothetical call would push daily or monthly
-spend over the configured cap, the guard raises `CostGuardExhausted`.
+`CostGuard` checks the budget before a paid LLM call. The dispatcher
+(`services/llm_providers/dispatcher.py`) calls `check_budget()` before every
+paid call, whichever provider serves it. If today's or this month's paid
+spend has reached the cap, the guard raises `CostGuardExhausted`, and the
+dispatcher serves the call with a local model instead and sends a
+`paid_call_downgraded_to_local` finding. The local model is
+`cost_guard_local_fallback_model`, or `pipeline_local_writer_model` if that is
+empty. If neither is set, or `cost_guard_local_fallback_enabled` is off, the
+error goes through and the call fails.
+
+The dispatcher passes a token amount rather than an estimate of the call's
+cost, so a cap stops the **next** call once it is reached. One large call can
+carry spend slightly past it. Costs are recorded by the dispatcher afterwards;
+`record_usage()` is for work outside it (captions, video, YouTube uploads).
 
 Local backends (`localhost`, `127.0.0.1`, `host.docker.internal`,
 `0.0.0.0`) short-circuit to "$0, allowed" so the guard contract is
@@ -55,14 +63,15 @@ us-east-1" on energy as well as dollars.
   raised on cap breach. Catch this; do NOT silently retry against a
   different paid provider (see "fail loud" principle).
 
-Lower-level legacy triplet (still exported, used by `OpenAICompatProvider`):
+Older call shape, used only by the alert-triage route:
 
 - `guard.estimate(*, provider, model, base_url, prompt_tokens, completion_tokens, rate_table) -> CostEstimate`
 - `await guard.preflight(estimate)` — older call-site shape that
   takes a `base_url` and a caller-supplied rate table. New code
   should prefer `check_budget` + `record_usage`.
 - `await guard.record(...)` — lower-level cost_logs writer.
-- `is_local_base_url(url) -> bool` — module helper for routing.
+- `is_local_base_url(url) -> bool` — module helper for routing. The providers
+  and the dispatcher use it to tell a local endpoint from a paid one.
 
 ## Configuration
 
@@ -70,6 +79,8 @@ All from `app_settings` via `site_config`:
 
 - `daily_spend_limit_usd` (default `2.00`) — **API axis**, hard cap.
 - `monthly_spend_limit_usd` (default `100.00`) — **API axis**, hard cap.
+  Check the live value before relying on it:
+  `poindexter settings get monthly_spend_limit_usd`.
 - `cost_throttle_daily_budget_usd` (default `3.00`) — **total axis** (paid
   API + measured electricity). Owned by `services/spend_throttle.py`; the
   soft alert rents it as the ceiling for its total-axis check so both
@@ -190,10 +201,9 @@ Known cloud providers: `gemini`, `openai`, `anthropic`, `openrouter`.
   `services.cost_lookup` lookup; or query
   `SELECT key, value FROM app_settings WHERE key LIKE 'plugin.llm_provider.%.cost_per_1k_%';`
 - **Audit cost-log write failures:**
-  `SELECT created_at, payload FROM audit_log WHERE event_type = 'cost_log_write_failed' ORDER BY created_at DESC;`
-- **Disable a provider entirely** — drop its rate keys to 0 (the call
-  will pass budget but you shouldn't have anything calling it; the
-  router selection is upstream).
+  `SELECT timestamp, details FROM audit_log WHERE event_type = 'cost_log_write_failed' ORDER BY timestamp DESC;`
+- **Stop all paid calls** — point the `*_model` settings at local models. A
+  rate of 0 does not disable anything: it makes the calls look free.
 - **Override an OpenRouter routed model rate:** set
   `plugin.llm_provider.openrouter.model.<model>.cost_per_1k_input_usd`
   - the matching `_output_usd`.

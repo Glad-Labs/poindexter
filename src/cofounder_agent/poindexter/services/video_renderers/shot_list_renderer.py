@@ -2,33 +2,30 @@
 
 The shot list (``schemas/video_shot_list.VideoShotList``) is the seam
 between the LLM director (decides what each shot should be) and this
-renderer (assembles a final MP4 from per-shot clips + the podcast
-narration). The shot list lives on ``posts.video_shot_list jsonb`` —
-NULL means "director hasn't run, fall back to legacy slideshow".
+renderer (assembles a final MP4 from per-shot clips + the lane's
+narration). ``media_pipeline`` loads the list saved with the task and calls
+this once per lane (long, Short).
 
-Per-source dispatch:
+Per-source dispatch (``_render_one_shot``):
 
-- ``image_gen`` — single image-gen frame, held static for ``duration_s``
-- ``image_kenburns`` — single image-gen frame with Ken Burns motion
-- ``pexels`` — real Pexels stock photo via ``PexelsProvider`` (image,
-  not video — pexels-video is a future provider). The director routes
-  human / real-world subjects here on purpose; on any Pexels miss the
-  renderer holds over the prior clip rather than image-gen-generating a
-  person (AI faces/hands are the strongest "AI slop" tell). Ken Burns
-  disabled (real photos with motion look fine static for shorter shots).
-- ``generative`` / ``wan21`` — hero image-to-video clip via
-  ``Wan21Provider`` (Wan 2.2 TI2V-5B server): renders the stylized still,
-  then animates it with the shot's ``motion`` direction. Capped at
-  5 seconds per the director prompt (the wan-server's 121-frame ceiling
-  at 24fps; longer asks come back short and loop-fill with a jump cut).
-- ``holdover`` — cross-fade transition placeholder. V1 treats this
-  the same as ``image_gen`` by carrying the prior shot's prompt — a true
-  cross-fade filtergraph is a follow-up.
+- ``image_gen``: one generated still, held for ``duration_s``
+- ``image_kenburns``: one generated still with Ken Burns motion
+- ``keyframes``: two generated stills of one moment, joined by a transition
+- ``pexels``: a real Pexels video clip, else a real photo. On a miss the
+  renderer holds over the prior clip rather than generating a person.
+- ``generative`` / ``wan21``: a hero clip. Renders the still, then animates it
+  with the shot's ``motion`` through the provider that
+  ``video_generative_provider`` names.
+- ``presenter``: the niche's persona speaking the shot's narration
+- ``card``: a graphic drawn by code (``services/short_graphics.py``)
+- ``cli_demo``: a pre-recorded clip of the real CLI
+- ``holdover``: the prior clip, continued
 
-Concat happens via ``FFmpegLocalCompositor`` (the existing
-``MediaCompositor`` plugin). Each per-shot clip becomes a
-``CompositionScene``; the compositor handles normalization, Ken Burns
-zoompan for stills, and the narration audio mix.
+A video clip shorter than its scene plays once and continues on its final
+frame (``_scenes_for_plan``). It never loops.
+
+Concat happens via ``FFmpegLocalCompositor`` (the ``MediaCompositor``
+plugin): normalization, Ken Burns zoompan for stills, narration mix, captions.
 
 Every shot's render result lands in ``audit_log`` as a
 ``video_shot_rendered`` event so operators can see which clips

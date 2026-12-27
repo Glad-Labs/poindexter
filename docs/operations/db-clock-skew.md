@@ -1,106 +1,75 @@
-# DB clock skew (WSL2 wall-clock excursion)
+# The database clock is wrong
 
-**Symptom class:** Postgres (`poindexter-postgres-local`) reports a `now()` /
-`clock_timestamp()` that is off real time — observed as a ~4h _future_ offset on
-2026-07-08. Every DB-written timestamp is off by the same amount, silently.
+Every row the database writes carries its own clock's time. If that clock is off, every timestamp is off with it, and nothing fails loudly. This page is for the `db_clock_skew` alert.
 
 ## How you'll notice
 
-- **A `db_clock_skew` finding pages Telegram** (critical) from
-  `poindexter/brain/clock_skew_probe.py` — the intended path.
-- Grafana time-series panels go **empty for "last 1h/6h"** even though the
-  pipeline is active (future-stamped rows fall outside the window).
-- A real-time correlation during an investigation "doesn't line up" — DB event
-  times disagree with wall time by a constant offset. (This exact skew caused a
-  misdiagnosis on 2026-07-08.)
+- **The alert:** "DB clock skew: postgres is +14400s off real time". It goes to Telegram.
+- Grafana panels are empty for "last 1 hour" while the pipeline is clearly working. Rows stamped in the future fall outside the window.
+- Times in the database disagree with the logs by a constant amount.
 
-## Confirm it's real (30 seconds)
+The history is on the System Health dashboard, panel **DB clock skew (seconds)**.
 
-Compare Postgres's live clock to the host clock by epoch (timezone-independent).
-From a host PowerShell:
+## Confirm it
 
-```powershell
-$pgEpoch   = [long](docker exec poindexter-postgres-local psql -U poindexter -d poindexter_brain -tAc "select extract(epoch from clock_timestamp())::bigint")
-$hostEpoch = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
-"clock_skew_seconds = $($pgEpoch - $hostEpoch)"
-```
-
-Normal is **0–2s** (call latency). A large value (e.g. ±14400 = ±4h) confirms
-the skew. (If `psql` prompts for a password, prepend
-`docker exec -e PGPASSWORD=<local-pg-password> …`; local-socket connections
-normally use `trust` and need none.)
-
-Cross-check that it's the **DB/VM clock**, not the OS clock:
+This compares the database's clock with an outside clock:
 
 ```bash
-docker exec poindexter-postgres-local date -u   # container OS clock (usually correct)
+pg=$(docker exec poindexter-postgres-local psql -U poindexter -d poindexter_brain -tAc "select extract(epoch from clock_timestamp())::bigint")
+ref=$(date -ud "$(curl -sI https://www.cloudflare.com | grep -i '^date:' | cut -d' ' -f2-)" +%s)
+echo "off by $((pg - ref)) seconds"
 ```
 
-If `date -u` is correct but `clock_timestamp()` is off, you sampled a **moving**
-clock at two instants — this is the WSL2 excursion (see below), not a
-process-local offset.
+Up to 3 seconds is normal. Containers share the clock of the machine they run on, so the machine's clock is what's wrong, not Postgres. Restarting the database doesn't help.
 
-## Root cause
+## Fix it on Linux
 
-Docker Desktop runs on the **WSL2** backend. The WSL2 VM's `CLOCK_REALTIME` can
-jump on host **sleep/resume** — a well-known WSL bug where the VM momentarily
-misapplies the host's local UTC offset, so the excursion magnitude equals your
-local offset (EDT → +4h). Postgres reads live wall-clock via `gettimeofday()`,
-so the jump lands directly in `now()` / `clock_timestamp()`. WSL/Hyper-V
-TimeSync usually **resyncs it on its own** within minutes — the 2026-07-08
-excursion self-healed without a container restart — which is why the probe
-degrades to `unknown` (not a page) when it can't confirm, and only pages on a
-_sustained_ skew.
+```bash
+timedatectl
+```
 
-This is host/infra, not a code or DB bug — there is nothing to fix inside
-Postgres or the app. The probe exists to make it **loud** instead of silent.
+You want `System clock synchronized: yes` and `NTP service: active`.
 
-## Remediation ladder
+- **NTP is inactive:** `sudo timedatectl set-ntp true`.
+- **NTP is active but not synchronized:** the time server can't be reached. Restart the service the machine uses, `sudo systemctl restart chrony` or `sudo systemctl restart systemd-timesyncd`, then look again after a minute. If it stays that way, check that the network lets out UDP port 123.
+- **The clock is wrong after every power-off:** the battery on the motherboard is probably flat. NTP corrects the time after each boot, but anything written before that is stamped wrong.
 
-1. **Wait a beat + re-confirm.** WSL TimeSync often corrects a resume excursion
-   within a few minutes. Re-run the confirm one-liner; if it's back to 0–2s,
-   you're done (the probe will clear the finding on the next cycle).
-2. **Force a resync — restart WSL** (fixes it deterministically; brief stack
-   downtime). From host PowerShell:
+A clock that is far off may be corrected slowly rather than at once. With chrony, `sudo chronyc makestep` corrects it immediately.
+
+## Fix it on Windows (Docker Desktop)
+
+Docker Desktop runs containers in a small Linux machine (WSL2) with its own clock. After the PC sleeps, that clock can jump by exactly your offset from UTC, for example 4 hours in New York in summer. It usually corrects itself within minutes.
+
+1. Wait a few minutes and check again.
+2. If it stays wrong, restart that machine. This stops every container:
+
    ```powershell
    wsl --shutdown
    ```
-   then bring the stack back up (`bash scripts/start-stack.sh up -d`, or
-   `docker compose -f docker-compose.local.yml up -d`). The VM re-syncs its
-   clock from the host on restart. Confirm with the one-liner.
-   > Restarting _only_ the postgres container will **not** help — the skew is
-   > the shared VM clock, not that one container.
-3. **Prevent recurrence.** Keep WSL current (resume-TimeSync fixes ship in WSL
-   updates): `wsl --update`. If the host sleeps often, consider disabling
-   sleep/hibernate on the always-on machine. Optionally ensure the Windows Time
-   service is healthy (`w32tm /query /status`; `Start-Service w32time` if
-   stopped) — though the host clock is typically already correct; the excursion
-   is VM-side.
 
-## The probe & its settings
+   Then start Docker Desktop and the stack again.
 
-`poindexter/brain/clock_skew_probe.py` runs every 5-min brain cycle: it compares
-`clock_timestamp()` to an **external** UTC reference (the HTTP `Date:` header
-from `clock_skew_reference_url`) — external because a probe inside the same
-WSL2 VM shares the skewing clock and would be blind to a VM-wide jump. On
-`|skew| > clock_skew_threshold_seconds` it emits an edge-triggered
-`db_clock_skew` finding (routed to Telegram via `findings.db_clock_skew.delivery`)
-once per episode, re-paging only after `clock_skew_renotify_minutes`. Each cycle
-also appends a row to `clock_skew_samples` for the Grafana "DB clock skew" panel
-and self-prunes rows older than `clock_skew_sample_retention_days`.
+3. If it keeps happening, run `wsl --update`, and turn off sleep on a PC that should always be on.
 
-| Setting                            | Default                      | Purpose                                             |
-| ---------------------------------- | ---------------------------- | --------------------------------------------------- |
-| `clock_skew_probe_enabled`         | `true`                       | Master switch                                       |
-| `clock_skew_reference_url`         | `https://www.cloudflare.com` | HEAD target; its `Date:` header is the external UTC |
-| `clock_skew_threshold_seconds`     | `120`                        | `abs(skew)` above this pages                        |
-| `clock_skew_severity`              | `critical`                   | Finding severity → Telegram routing                 |
-| `clock_skew_renotify_minutes`      | `60`                         | Re-page window for a sustained episode              |
-| `clock_skew_sample_retention_days` | `30`                         | Self-prune horizon for `clock_skew_samples`         |
+## Rows written while it was wrong
 
-Tune via `poindexter settings set <key> <value>`. To silence temporarily (e.g.
-a known reference-URL outage), set `clock_skew_probe_enabled false`.
+They keep their wrong time. Most are logs and measurements and can be left alone. Check scheduled posts by hand: a clock that ran ahead may have published something early.
 
-If the reference URL itself is unreachable, the probe records a `status='unknown'`
-sample and does **not** page — so an external outage never masquerades as a
-clock skew.
+```bash
+poindexter schedule list
+```
+
+## How the check works
+
+`poindexter/brain/clock_skew_probe.py` runs with every brain cycle, about every 5 minutes. It compares the database's clock with the `Date:` header of a website. It can't use its own clock, because the brain shares it with the database. If the website can't be reached, it records `unknown` and doesn't alert.
+
+It alerts once when the clock goes wrong, and again every `clock_skew_renotify_minutes` while it stays wrong.
+
+| Setting                            | Default                      | What it does                                 |
+| ---------------------------------- | ---------------------------- | -------------------------------------------- |
+| `clock_skew_probe_enabled`         | `true`                       | Turns the check on or off                    |
+| `clock_skew_reference_url`         | `https://www.cloudflare.com` | The website whose clock is trusted           |
+| `clock_skew_threshold_seconds`     | `120`                        | How far off is too far                       |
+| `clock_skew_severity`              | `critical`                   | `critical` goes to Telegram                  |
+| `clock_skew_renotify_minutes`      | `60`                         | How long until it reminds you                |
+| `clock_skew_sample_retention_days` | `30`                         | How long measurements are kept for the panel |

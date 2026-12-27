@@ -64,20 +64,25 @@ class CaptureTrainingDataStage:
         paragraph_count = len([p for p in content_text.split("\n\n") if p.strip()])
         sentences = [s.strip() for s in content_text.split(".") if s.strip()]
         avg_sentence_length = (
-            len(sentences) / word_count if word_count > 0 else 0
+            word_count / len(sentences) if sentences else 0
         )
 
         qa_payload = {
             "content_id": task_id,
             "task_id": task_id,
             "overall_score": quality_result.overall_score,
-            "clarity": quality_result.dimensions.clarity,
-            "accuracy": quality_result.dimensions.accuracy,
-            "completeness": quality_result.dimensions.completeness,
-            "relevance": quality_result.dimensions.relevance,
-            "seo_quality": quality_result.dimensions.seo_quality,
-            "readability": quality_result.dimensions.readability,
-            "engagement": quality_result.dimensions.engagement,
+            # create_quality_evaluation reads the scores from "criteria". They
+            # were passed at the top level until 2026-12-26, so all 1,104 rows
+            # stored before then hold 0 for every dimension.
+            "criteria": {
+                "clarity": quality_result.dimensions.clarity,
+                "accuracy": quality_result.dimensions.accuracy,
+                "completeness": quality_result.dimensions.completeness,
+                "relevance": quality_result.dimensions.relevance,
+                "seo_quality": quality_result.dimensions.seo_quality,
+                "readability": quality_result.dimensions.readability,
+                "engagement": quality_result.dimensions.engagement,
+            },
             "passing": quality_result.passing,
             "feedback": getattr(quality_result, "feedback", None),
             "suggestions": getattr(quality_result, "suggestions", None),

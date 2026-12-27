@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+## [0.168.1](https://github.com/Glad-Labs/poindexter/compare/v0.168.0...v0.168.1) (2026-12-26)
+
+
+### Bug Fixes
+
+* **recovery:** keep public copies of posts the database has lost, and make the re-import tool work ([#4879](https://github.com/Glad-Labs/poindexter/issues/4879))
+* **shorts:** a blog Short no longer opens with "This article proves" ([#4883](https://github.com/Glad-Labs/poindexter/issues/4883))
+* **video:** presenter shots fill the frame and open on a clean picture ([#4860](https://github.com/Glad-Labs/poindexter/issues/4860))
+
 ## [0.168.0](https://github.com/Glad-Labs/poindexter/compare/v0.167.2...v0.168.0) (2026-12-25)
 
 

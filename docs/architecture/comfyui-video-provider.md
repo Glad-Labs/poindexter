@@ -1,7 +1,15 @@
 # ComfyUI video provider — Wan 2.2 14B hero clips
 
-**Status:** shipped 2026-08-15, dark-launched (`video_generative_provider`
-defaults to `wan21`).
+ComfyUI is a separate container that draws two kinds of video clip: **hero shots** (a
+still image that moves) and **talking heads** (the presenter speaking).
+
+A new install animates hero shots with the smaller `wan-server` model instead
+(`video_generative_provider` = `wan21`), because ComfyUI needs about 38 GB of model
+files and a large GPU. Set it to `comfyui` once the [runbook](#operator-runbook-enable-on-a-host)
+is done. Talking heads always use ComfyUI.
+
+The Glad Labs install runs the full-quality settings: 20 steps, CFG 3.5, no LoRA, and a
+1500 s timeout.
 
 ## Why
 
@@ -80,13 +88,16 @@ quality class, so it is the provider's default regime.
 | `video_comfyui_{high,low}_model`, `_text_encoder`, `_vae`, `_lora_{high,low}` | repackaged filenames                                          | Weight swaps are settings-only                                                                                                                                   |
 | `video_comfyui_timeout_s`                                                     | `900`                                                         | End-to-end render budget (20-step 960×544 measured 644s)                                                                                                         |
 | `video_comfyui_ready_wait_s`                                                  | `90`                                                          | Cold-boot wait before first submit                                                                                                                               |
+| `video_comfyui_lost_prompt_polls`                                             | `3`                                                           | Checks (5 s apart) a job may be missing from ComfyUI before the render fails as lost                                                                             |
 | `video_comfyui_workflow_override_json`                                        | `''`                                                          | Full graph swap: API-format JSON with `__PROMPT__`/`__WIDTH__`/… placeholders, substituted typed                                                                 |
 | `video_comfyui_s2v_model` / `_audio_encoder`                                  | `wan2.2_s2v_14B_fp8_scaled…` / `wav2vec2_large_english_fp16…` | Speech-path weights (same repackaged repo + its `audio_encoders/`)                                                                                               |
-| `video_comfyui_s2v_steps` / `_cfg` / `_shift` / `_sampler`                    | `20` / `6.0` / `8.0` / `uni_pc`                               | S2V sampler regime (spike-validated: identity + lip shapes hold)                                                                                                 |
+| `video_comfyui_s2v_steps` / `_cfg` / `_shift` / `_sampler`                    | `20` / `4.0` / `8.0` / `uni_pc`                               | S2V sampler regime ([why 4.0](#presenter-motion-register-three-settings-no-code))                                                                                |
 | `video_comfyui_s2v_length_frames`                                             | `77`                                                          | One S2V chunk at the model's 16 fps (4.8 s)                                                                                                                      |
 | `video_comfyui_s2v_decode_lead_latents`                                       | `3`                                                           | Latents of the video so far decoded in front of each later chunk (the first gets the portrait); 0 = none                                                         |
-| `video_comfyui_s2v_max_chunks`                                                | `6`                                                           | Longest clip = chunks × 4.8 s (~29 s); longer speech is flagged truncated                                                                                        |
+| `video_comfyui_s2v_max_chunks`                                                | `6`                                                           | Longest clip = chunks × 4.8 s (~29 s); longer speech is flagged truncated. The per-shot limit below is reached first                                             |
 | `video_comfyui_s2v_timeout_per_chunk_s`                                       | `900`                                                         | Render budget per chunk (an idle 5090 needs ~420 s)                                                                                                              |
+| `video_presenter_max_chunks_per_shot`                                         | `1`                                                           | Chunks one presenter shot may use. 1 means no visible seam ([details](#one-chunk-per-presenter-shot)); 0 = no limit                                              |
+| `video_comfyui_s2v_lora` (+ `_strength` / `_steps` / `_cfg`)                  | `''` (`1.0` / `4` / `1.0`)                                    | Optional 4-step LoRA for talking heads. Empty = the full 20 steps                                                                                                |
 | `video_comfyui_s2v_workflow_override_json`                                    | `''`                                                          | S2V graph swap; same placeholders plus `__AUDIO__`                                                                                                               |
 | `comfyui_ram_recycle_{enabled,watermark_gb,cooldown_minutes}`                 | `true` / `20` / `60`                                          | Brain-side host-RAM recycle: queue-idle-verified `docker restart` when the sidecar's PID-1 RSS+swap crosses the watermark ([details](video-render-vram-gate.md)) |
 
@@ -105,7 +116,8 @@ quality class, so it is the provider's default regime.
      service mounts `audio_encoders/` read-only; the image ships that dir
      empty, so without the mount the speech path fails at ComfyUI validation
      naming the missing encoder.
-2. `docker compose -f docker-compose.local.yml --profile comfyui up -d --build`
+2. Add `comfyui` to `compose_profiles` in `~/.poindexter/bootstrap.toml`, then run
+   `bash scripts/start-stack.sh up -d --build comfyui`
 3. Verify: `curl -s localhost:8188/system_stats | head -c 200`
 4. Flip: `poindexter settings set video_generative_provider comfyui`
 5. Watch the next render's hero shots (QA Rails / hero_render_fallback
@@ -151,10 +163,14 @@ Result metadata: `s2v: true`, `model: wan2.2-s2v-14b-fp8`, `chunks`,
 `chunk_frames`, `audio_seconds`, `audio_truncated`, `sampler`. `source` stays
 the plugin name — mode is metadata, not a new provider.
 
-**Multi-chunk is wired per the node contract and unit-tested for wiring; the
-spike exercised single chunks.** The first multi-chunk render should be watched
-for a seam at the 4.8 s boundary (the Extend node's motion reference is what
-prevents it).
+### One chunk per presenter shot
+
+Every join between chunks is visible: the next chunk doesn't continue the last pose, so
+the face lurches and the lips miss for about a second (12 of 12 joins measured,
+2026-10-05). So a presenter shot uses one chunk, about 4.8 s. When it was planned longer,
+the renderer gives the extra time to the b-roll shot next to it, and the presenter says
+only what fits. The multi-chunk path below still works, for a caller that raises
+`video_presenter_max_chunks_per_shot`.
 
 In the pipeline the caller is `shot_list_renderer._render_presenter_clip`
 (`source: "presenter"`, see [media-personas](media-personas.md)); ad-hoc
@@ -169,10 +185,10 @@ Operational rules that follow from the numbers:
   (`niche.<slug>.media.style_policy` / `human_subjects`, see
   `docs/architecture/media-subject-policy.md`); a photoreal presenter on a
   niche that forbids people is a policy error upstream, not a render error.
-- Publishing a realistic synthetic presenter to YouTube needs
-  `status.containsSyntheticMedia`, which `publish_adapters/youtube.py` does
-  not send yet — that gate lands with the presenter-persona work, before any
-  such upload.
+- YouTube must be told when a video shows a realistic synthetic person. The upload sends
+  `status.containsSyntheticMedia`, decided from the video's own shot list
+  (`media_subject_policy.video_contains_synthetic_media`).
+  `youtube_contains_synthetic_media` forces it on or off; the default is `auto`.
 
 ## Frame-rate conformance: interpolate, don't duplicate
 
@@ -266,12 +282,12 @@ animated. The S2V model takes its motion register from three places, all
    prompt is read literally by Wan, and **this lever dominates**: the default
    asks for "calm and composed, nearly still, minimal head movement, relaxed
    shoulders, no hand gestures, locked-off camera".
-3. **`video_comfyui_s2v_cfg`** (default 4.0, vs 6.0 on the i2v lane) and
+3. **`video_comfyui_s2v_cfg`** (default 4.0; it was 6.0 until 2026-09-17) and
    **`video_comfyui_s2v_shift`** (8.0) — CFG amplifies prompt adherence _and_
    motion amplitude, so a talking head wants the calm end of the range.
 
 **Measured 2026-09-17** (one portrait, one 9.6 s line, one seed; motion index =
-mean mouth/head-region frame delta, tool `headcmp/motion_index.py`):
+mean mouth/head-region frame delta):
 
 | variant                                                                       | motion index | peak |
 | ----------------------------------------------------------------------------- | ------------ | ---- |
@@ -282,7 +298,7 @@ mean mouth/head-region frame delta, tool `headcmp/motion_index.py`):
 The negative prompt alone barely moved it. **Asking for stillness beat
 forbidding motion by roughly 4x** — reach for the positive prompt first when
 tuning register, and A/B on the same portrait + narration + seed
-(`headcmp/s2v_ab.py`) rather than changing several knobs at once.
+rather than changing several knobs at once.
 
 ## Audio pace: a chunk eats 5.000 s of speech but renders 4.8125 s of video
 
@@ -322,7 +338,7 @@ which is only the speech rate once the audio is corrected.
 (r ≈ 0.1). The decisive evidence was arithmetic read from the node's source,
 plus a CPU-only three-arm test on the already-rendered clip: resampling the
 video by 80/77 raised its correlation with the audio (+0.056) while the inverse
-lowered it (−0.008) — `headcmp/stretch_test.py`. Reach for a transform test on
+lowered it (−0.008). Reach for a transform test on
 existing output before spending a GPU hour on a re-render.
 
 ## Chunk chaining: the Extend node reads its audio offset off the latent
@@ -417,8 +433,8 @@ assembly fits every rendered duration again; reporting the fitted value would
 stretch the presenter scene twice. The rule: whoever slices audio for a scene
 must use the timeline the assembly builds, not the one the director imagined.
 
-A fitted window longer than `video_comfyui_s2v_max_chunks × 4.8 s` still
-renders short (the renderer logs `speech is Xs but … covers only Ys`); since
+With the [one-chunk limit](#one-chunk-per-presenter-shot) lifted, a fitted window longer
+than `video_comfyui_s2v_max_chunks × 4.8 s` still renders short (the renderer logs `speech is Xs but … covers only Ys`); since
 stack#3842 the presenter scene sets `CompositionScene.hold_last_frame`, so the
 compositor freezes the final frame for the remainder (`tpad=stop_mode=clone`)
 instead of looping the clip back to its first frame mid-sentence. Looping stays
@@ -473,8 +489,7 @@ that admits a different process.
 
 ## Non-goals (this iteration)
 
-- Replacing wan-server (it stays the default; retire only after comfyui has
-  survived real render windows).
+- Replacing wan-server. It stays the default for a new install.
 - The image side (z-image vs FLUX/Qwen through ComfyUI) — separate bake-off.
 - Consumer-stack inclusion — 14B fp8 peaks ~26GB on an empty 32GB card, but
   aimdo pages weights, so the peak is not the floor (the 5090 rendered 832×480

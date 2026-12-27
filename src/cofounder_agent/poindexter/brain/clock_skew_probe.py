@@ -1,19 +1,20 @@
 """brain/clock_skew_probe.py — DB wall-clock skew detector (2026-07-08).
 
 Investigation 2026-07-08: ``poindexter-postgres-local`` returned ``now()``
-~4h in the future during a window, self-resolving without a restart. Root
-cause was a transient host-level **WSL2 ``CLOCK_REALTIME`` excursion**
-(Docker Desktop runs on the WSL2 backend); Postgres reads live wall-clock
-via ``gettimeofday()``, so a VM-wide jump lands directly in every
-DB-written timestamp. The damage is silent — Grafana time-windows miss
+~4h in the future during a window, self-resolving without a restart. The
+cause that day was a **WSL2 ``CLOCK_REALTIME`` excursion** (the host ran
+Docker Desktop on Windows). On a Linux host the usual causes are NTP being
+off or unreachable. Either way Postgres reads live wall-clock via
+``gettimeofday()``, so the host's error lands directly in every DB-written
+timestamp. The damage is silent — Grafana time-windows miss
 future-stamped rows, and any Python-cutoff-vs-DB-timestamp comparison
 breaks — and it corrupted a real-time correlation the day it happened.
 
-**Why the obvious probe is worthless.** A probe running in a container in
-the *same* WSL2 VM as Postgres shares the VM ``CLOCK_REALTIME``, so
+**Why the obvious probe is worthless.** A probe running in a container on
+the *same* host as Postgres shares its ``CLOCK_REALTIME``, so
 comparing DB ``now()`` to the probe's own ``datetime.utcnow()`` is blind:
 both move together during a jump (Δ≈0). The reference must come from
-*outside* the VM wall-clock. This probe uses an **external-absolute**
+*outside* the host. This probe uses an **external-absolute**
 reference — the HTTP ``Date:`` header from a configurable URL (RFC-9110
 UTC, ~1s accuracy, ample against a 120s threshold) — compared to
 ``clock_timestamp()``. Crucially this does *not* false-page on ordinary
@@ -178,9 +179,11 @@ async def _emit_finding(
             f"— a skew of {skew:+.1f}s. Every DB-written timestamp is off by "
             f"this amount; Grafana time-windows can silently miss "
             f"future-stamped rows and Python-cutoff-vs-DB comparisons break. "
-            f"Most likely a WSL2 clock excursion on host sleep/resume. "
-            f"Remediation: see docs/operations/db-clock-skew.md "
-            f"(`wsl --update` → force resync → `wsl --shutdown` last resort). "
+            f"Containers use the host's clock, so check the host: on Linux, "
+            f"`timedatectl` must say the clock is synchronized; on Docker "
+            f"Desktop, the WSL2 clock can jump after sleep and usually "
+            f"corrects itself within minutes. "
+            f"Steps: docs/operations/db-clock-skew.md. "
             f"Probe-vs-container delta: {pg_vs_container:+.1f}s."
         ),
         "dedup_key": FINDING_KIND,

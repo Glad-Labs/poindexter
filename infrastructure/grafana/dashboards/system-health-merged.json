@@ -2645,7 +2645,7 @@
     {
       "type": "piechart",
       "title": "LLM long-tail looks by outcome (window)",
-      "description": "Every un-ruled alert is offered to the LLM selector once per dedup run, on the repeat where it first turns persistent (glad-labs-stack#4022; before that the selector was unreachable and this panel would have read 0). Counted from the alert_events row that carries the look. 'dry-run pick' = the model chose an action that cleared every gate but ops_firefighter_llm_dry_run kept it from running. An empty panel means no un-ruled alert repeated in the window, or the long-tail is off.",
+      "description": "Every un-ruled alert is offered to the LLM selector once per dedup run, on the repeat where it first turns persistent (glad-labs-stack#4022; before that the selector was unreachable and this panel would have read 0). Counted from the alert_events row that carries the look. 'dry-run pick' = the model chose an action that cleared every gate but ops_firefighter_llm_dry_run kept it from running. 'no answer' = the model never replied, usually because a render held the GPU past the 30 s wait; before 2026-12-27 those counted as 'abstained'. An empty panel means no un-ruled alert repeated in the window, or the long-tail is off.",
       "datasource": {
         "type": "grafana-postgresql-datasource",
         "uid": "local-brain-db"
@@ -2678,7 +2678,7 @@
           },
           "format": "table",
           "rawQuery": true,
-          "rawSql": "SELECT CASE WHEN dispatch_result LIKE 'remediating:%' THEN 'acted (page held)' WHEN dispatch_result LIKE '%dry run; would have run it%' THEN 'dry-run pick' WHEN dispatch_result LIKE '%llm abstained%' THEN 'abstained' WHEN dispatch_result LIKE '%llm selector error%' THEN 'selector unreachable' ELSE 'picked, refused by a gate' END AS outcome, count(*) AS looks FROM alert_events WHERE dispatch_result LIKE '%persistent at repeat%' AND $__timeFilter(received_at) GROUP BY 1 ORDER BY 2 DESC",
+          "rawSql": "SELECT CASE WHEN dispatch_result LIKE 'remediating:%' THEN 'acted (page held)' WHEN dispatch_result LIKE '%dry run; would have run it%' THEN 'dry-run pick' WHEN dispatch_result LIKE '%llm abstained%' THEN 'abstained' WHEN dispatch_result LIKE '%llm selector error%' THEN 'no answer' ELSE 'picked, refused by a gate' END AS outcome, count(*) AS looks FROM alert_events WHERE dispatch_result LIKE '%persistent at repeat%' AND $__timeFilter(received_at) GROUP BY 1 ORDER BY 2 DESC",
           "refId": "A"
         }
       ]

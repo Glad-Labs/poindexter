@@ -6,6 +6,9 @@ the date, so the first sign was ``sync_pro_subscriptions`` failing with 401 on
 every run (81 findings before the key was replaced) while new Pro subscribers
 went unsynced. The replacement expires 2027-10-25.
 
+The token Grafana sends alerts with is the same kind of key, and we issue it:
+when it expires, every Grafana alert is refused and nothing says so.
+
 That key is a JWT, so its own ``exp`` claim says when it expires: no API call
 and nothing to configure. Every key named in ``credential_expiry_watch_keys``
 is read through the secret-aware ``get_secret`` and decoded locally, and a
@@ -32,8 +35,23 @@ from poindexter.utils.findings import emit_finding
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_WATCH_KEYS = "lemon_squeezy_api_key"
+DEFAULT_WATCH_KEYS = "lemon_squeezy_api_key,grafana_webhook_oauth_jwt"
 DEFAULT_WARN_DAYS = 21
+
+#: Keys we issue ourselves. The fix for these is a command of our own, not a
+#: visit to a provider.
+_OWN_KEY_FIXES = {
+    "grafana_webhook_oauth_jwt": (
+        "Run `poindexter auth mint-grafana-token --persist --ttl 365d`, then "
+        "`bash scripts/start-stack.sh up -d --force-recreate --no-deps grafana`."
+    ),
+}
+
+
+def _fix_for(key: str) -> str:
+    return _OWN_KEY_FIXES.get(key) or (
+        f"Create a new key with the provider, then run `poindexter settings set {key} <new-key> --secret`."
+    )
 
 
 def jwt_expiry(token: str) -> datetime | None:
@@ -115,7 +133,7 @@ class CheckCredentialExpiryJob:
                     f"({expires.isoformat(timespec='minutes')}). "
                     + ("It has expired: every call that uses it now fails. "
                        if expired else "When it passes, every call that uses it will fail. ")
-                    + f"Create a new key with the provider, then run `poindexter settings set {key} <new-key>`."
+                    + _fix_for(key)
                 ),
                 dedup_key=f"credential_expiring:{key}",
                 extra={"key": key, "expires_at": expires.isoformat(), "days_left": round(days_left, 1)},

@@ -539,9 +539,8 @@ The harness is not in the repository: it is a script that mirrors the content fl
 bootstrap (above), loads a draft from `pipeline_versions`, builds the page the way
 `qa.vision` does (no excerpt, the writer's title), and calls
 `_check_rendered_preview_outcome` with settings overlaid in process. Run it inside
-`poindexter-prefect-worker` with **both** `poindexter/` and `skills/` copied to a
-scratch directory on `PYTHONPATH` (the prompt pack loads from `skills/`, so copying
-the package alone would measure the old prompt), and record what the judge is sent
+`poindexter-prefect-worker` with `poindexter/` copied to a scratch directory on
+`PYTHONPATH` (the prompt packs are in `poindexter/skills/`), and record what the judge is sent
 and answers at the dispatch seam so the same harness measures "before" and "after".
 Judge each finding against chromium's DOM, not against the verdict text: the DOM is
 what showed the evidence draft's images loaded and the eight dead ones dead.

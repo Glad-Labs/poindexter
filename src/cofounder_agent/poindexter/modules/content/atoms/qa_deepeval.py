@@ -14,7 +14,11 @@ from __future__ import annotations
 from typing import Any
 
 from poindexter.modules.content.atoms._pool import resolve_pool
-from poindexter.modules.content.atoms._qa_rail_common import resolve_gate_states, reviewer_to_dict
+from poindexter.modules.content.atoms._qa_rail_common import (
+    obeys_gate_switch,
+    resolve_gate_states,
+    reviewer_to_dict,
+)
 from poindexter.plugins.atom import AtomMeta, FieldSpec
 
 ATOM_META = AtomMeta(
@@ -34,6 +38,7 @@ ATOM_META = AtomMeta(
 )
 
 
+@obeys_gate_switch("deepeval_brand_fabrication", "deepeval_g_eval", "deepeval_faithfulness")
 async def run(state: dict[str, Any]) -> dict[str, Any]:
     content = (state.get("content") or "").strip()
     site_config = state.get("site_config")
@@ -50,23 +55,32 @@ async def run(state: dict[str, Any]) -> dict[str, Any]:
 
     qa = MultiModelQA(pool=pool, settings_service=settings_service, site_config=site_config, platform=state.get("platform"))
 
-    # Load gate states and run the three independent judges in parallel (#730).
+    # Run the three independent judges in parallel (#730).
     # _check_deepeval_brand is synchronous (regex-based); run it in a thread so
     # asyncio.gather can overlap it with the two async Ollama calls. Each judge
     # is independent — one failing should not abort the others, so we use
     # return_exceptions=True and treat any exception as a None (skipped rail).
     import asyncio
 
-    gate_states, brand, g_eval, faith = await asyncio.gather(
-        resolve_gate_states(qa),
-        asyncio.to_thread(qa._check_deepeval_brand, content, topic),
-        qa._check_deepeval_g_eval(content, topic),
-        qa._check_deepeval_faithfulness(content, research),
+    # Gate states come first, outside the gather: with return_exceptions=True a
+    # GateStatesUnavailable used to be turned into {}, which makes every
+    # advisory judge a hard gate for that run — the outcome it exists to stop.
+    gate_states = await resolve_gate_states(qa)
+
+    async def _off() -> None:
+        return None
+
+    def _on(gate: str) -> bool:
+        return MultiModelQA._gate_enabled(gate_states, gate)
+
+    brand, g_eval, faith = await asyncio.gather(
+        asyncio.to_thread(qa._check_deepeval_brand, content, topic)
+        if _on("deepeval_brand_fabrication") else _off(),
+        qa._check_deepeval_g_eval(content, topic) if _on("deepeval_g_eval") else _off(),
+        qa._check_deepeval_faithfulness(content, research)
+        if _on("deepeval_faithfulness") else _off(),
         return_exceptions=True,
     )
-
-    # Normalize exception results to None (graceful skip on per-judge failure).
-    gate_states = gate_states if isinstance(gate_states, dict) else {}
 
     reviews: list[dict[str, Any]] = []
     for r in (brand, g_eval, faith):

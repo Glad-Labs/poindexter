@@ -12,12 +12,10 @@ removed in the 2026-04 refactor):
 - **awaiting_approval** — passed QA, waiting on human review at `/pipeline`
 - **published** — approved and pushed to the site via Vercel
 
-Each task carries a `quality_score` populated by `multi_model_qa.py` after the
-anti-hallucination QA rails finish. Six OSS rails run (all advisory): DeepEval ×3
-(`deepeval_brand_fabrication`, `deepeval_g_eval`, `deepeval_faithfulness`),
-guardrails ×2 (`guardrails_brand`, `guardrails_competitor`, native/dep-free since
-#996), and Ragas ×1 (`ragas_eval`, averaging faithfulness + answer-relevancy +
-context-precision).
+Each task carries a `quality_score`: the weighted average of the checks that can block
+an article. 80 or more passes. Other checks only report, and don't change the score.
+`poindexter qa-gates list` shows which is which, and `poindexter pipeline qa <task>`
+shows every check's score and comment for one article.
 
 ## Usage
 

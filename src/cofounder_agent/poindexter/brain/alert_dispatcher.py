@@ -2407,6 +2407,15 @@ def _post_select_sync(url: str, payload: bytes, token: str, timeout: float) -> t
         return e.code, body
 
 
+class SelectorNoAnswerError(RuntimeError):
+    """The selector was asked, or could not be, and no answer came back.
+
+    Not the same as the model declining. Both page as usual, but the review
+    that decides whether the long-tail may act for real counts them, and a
+    model that never answered must not count as one that said no.
+    """
+
+
 async def _remediation_select(
     pool: Any,
     *,
@@ -2417,41 +2426,43 @@ async def _remediation_select(
     """Ask the worker to pick ONE catalog action for an un-ruled alert.
 
     Returns the parsed selection ``{action_name, params, confidence, reason,
-    model}`` on a 200 carrying a non-empty ``action_name``; otherwise ``None``.
-    ``None`` — no ``api_base_url``, no OAuth token, non-200 (e.g. 503 when the
-    firefighter is disabled / has no provider), a worker abstain, or a
-    transport / parse failure — means "no LLM pick", and the engine pages as
-    usual (the spec's Ollama-down degradation). Never raises into the caller.
+    model}`` when the model named an action, and ``None`` when it answered that
+    none fits. Raises :class:`SelectorNoAnswerError` when there was no answer:
+    no ``api_base_url``, no OAuth token, a non-200 (503 when the firefighter is
+    disabled or has no provider), a transport or parse failure, or a worker
+    whose own model call failed. The engine catches it and pages as usual.
+
+    ``timeout`` travels with the request, so the worker stops waiting for the
+    GPU when this side has stopped listening.
     """
     base_url = await _read_api_base_url(pool)
     if not base_url:
-        logger.debug("[alert_dispatcher] remediation select skipped: api_base_url unset")
-        return None
+        raise SelectorNoAnswerError("api_base_url is not set")
     token = await _mint_oauth_token(pool, base_url)
     if not token:
-        logger.debug("[alert_dispatcher] remediation select skipped: no OAuth token")
-        return None
+        raise SelectorNoAnswerError("no OAuth token for the worker")
 
-    payload = json.dumps({"alert": alert, "action_catalog": catalog}, default=str).encode("utf-8")
+    payload = json.dumps(
+        {"alert": alert, "action_catalog": catalog, "timeout_seconds": timeout}, default=str,
+    ).encode("utf-8")
     url = f"{base_url}/api/remediation/select"
     try:
         status, body = await asyncio.to_thread(_post_select_sync, url, payload, token, timeout)
     except Exception as e:  # noqa: BLE001 — any transport failure = page as usual
-        logger.warning("[alert_dispatcher] remediation select POST failed: %s — paging", e)
-        return None
+        raise SelectorNoAnswerError(f"request failed: {str(e) or type(e).__name__}") from e
     if status != 200:
-        logger.info("[alert_dispatcher] remediation select non-200 (%s) — paging", status)
-        return None
+        raise SelectorNoAnswerError(f"worker answered HTTP {status}")
     try:
         data = json.loads(body)
     except (ValueError, TypeError) as e:
-        logger.warning("[alert_dispatcher] remediation select bad JSON: %s — paging", e)
-        return None
+        raise SelectorNoAnswerError("worker sent unreadable JSON") from e
     if not isinstance(data, dict):
-        return None
+        raise SelectorNoAnswerError("worker sent JSON that is not an object")
+    if data.get("answered") is False:
+        raise SelectorNoAnswerError(str(data.get("reason") or "the model call failed"))
     action_name = str(data.get("action_name") or "").strip()
     if not action_name:
-        return None  # worker abstained -> page
+        return None  # the model declined -> page
     params = data.get("params")
     return {
         "action_name": action_name,

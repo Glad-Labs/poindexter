@@ -23,6 +23,12 @@ That bit twice on 2026-07-26 (poindexter#922 / #923):
 ``${POINDEXTER_DEPLOY_ROOT:-.}/foo`` is a no-op wherever the variable is unset
 (consumer installs, CI, fresh clones), so anchoring costs nothing.
 
+A mount whose source is not in the repository fails too. Docker does not object
+to a missing bind source: it creates an empty, root-owned directory in the
+checkout and mounts that. ``auto-embed`` and ``gpu-exporter`` mounted ``brain/``
+for three months after it moved into the package (poindexter#1046), so every
+fresh install got a stray ``brain/`` folder it could not delete without sudo.
+
 Scope
 =====
 
@@ -48,7 +54,6 @@ COMPOSE_FILES = ("docker-compose.local.yml", "docker-compose.consumer.yml")
 GUARDED_PREFIXES = (
     "./scripts",
     "./src",
-    "./brain",
     "./infrastructure/grafana/dashboards",
     "./infrastructure/prometheus/config",
     "./infrastructure/prometheus/alerts",
@@ -74,7 +79,15 @@ RUNTIME_WRITTEN_EXEMPT = {
     ),
 }
 
+# Mounted from the deploy root but not committed: made on the host.
+HOST_CREATED_SOURCES = {
+    "infrastructure/pgadmin/pgpass": (
+        "gitignored, holds a password; the pgadmin entrypoint skips it when absent"
+    ),
+}
+
 _MOUNT_RE = re.compile(r"^\s+-\s+(\./[^:\s]+)(:.*)?$")
+_ANCHORED_RE = re.compile(r"^\s+-\s+\"?\$\{POINDEXTER_DEPLOY_ROOT:-\.\}/([^:\s\"]+)")
 
 
 def violations(path: Path) -> list[tuple[int, str]]:
@@ -98,9 +111,22 @@ def violations(path: Path) -> list[tuple[int, str]]:
     return found
 
 
+def missing_sources(path: Path, root: Path) -> list[tuple[int, str]]:
+    """Return (line_no, source_path) for each deploy-root mount not in the tree."""
+    found: list[tuple[int, str]] = []
+    for i, line in enumerate(path.read_text().splitlines(), start=1):
+        m = _ANCHORED_RE.match(line)
+        if not m or m.group(1) in HOST_CREATED_SOURCES:
+            continue
+        if not (root / m.group(1)).exists():
+            found.append((i, m.group(1)))
+    return found
+
+
 def main() -> int:
     root = Path(__file__).resolve().parents[2]
     bad: list[str] = []
+    missing: list[str] = []
     checked = 0
     for name in COMPOSE_FILES:
         f = root / name
@@ -109,6 +135,18 @@ def main() -> int:
         checked += 1
         for line_no, src in violations(f):
             bad.append(f"  {name}:{line_no}  {src}")
+        for line_no, src in missing_sources(f, root):
+            missing.append(f"  {name}:{line_no}  {src}")
+
+    if missing:
+        print("compose-mount-deploy-root: FAIL — mount source is not in the repository\n")
+        print("\n".join(missing))
+        print(
+            "\nDocker creates a missing bind source as an empty root-owned "
+            "directory in the\ncheckout. Remove the mount, or fix its path. If "
+            "the file is made on the host,\nadd it to HOST_CREATED_SOURCES in "
+            "this script WITH a reason.\n"
+        )
 
     if bad:
         print("compose-mount-deploy-root: FAIL — bare './' mount of repo-shipped code/config\n")
@@ -123,6 +161,7 @@ def main() -> int:
             "RUNTIME_WRITTEN_EXEMPT\nin this script WITH a reason, and comment "
             "the compose site."
         )
+    if bad or missing:
         return 1
 
     print(f"compose-mount-deploy-root: OK ({checked} compose file(s) checked)")

@@ -39,7 +39,8 @@ def test_is_quota_exhausted(text, expected):
 
 
 def test_the_unit_table():
-    assert QUOTA_UNITS["videos.insert"] == 1600
+    # Uploads have their own daily allowance, so they are not in this table.
+    assert "videos.insert" not in QUOTA_UNITS
     assert QUOTA_UNITS["captions.insert"] + QUOTA_UNITS["captions.list"] == 450
 
 

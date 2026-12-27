@@ -889,7 +889,8 @@ for complete business operations including:
 - **API Base URL**: http://localhost:8002
 
 ### Authentication
-API endpoints require `Authorization: Bearer <API_TOKEN>` header.
+Send `Authorization: Bearer <access token>`. Get a token from `POST /token`
+with a registered OAuth client (`poindexter auth migrate-cli`).
 """,
     version=config.app_version,
     lifespan=lifespan,

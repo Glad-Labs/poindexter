@@ -1,8 +1,7 @@
-"""Topic batch orchestrator — replaces topic_proposal_service.
+"""Topic batch orchestrator.
 
 Per-niche flow:
-  1. discover candidates (external source plugins + InternalRagSource) per
-     niche_sources weights → pool of ~20
+  1. read candidates from ``topic_pool``, which the taps fill
   2. carry-forward leftover candidates from prior batch with decay
   3. dedup the combined pool (intra-batch + vs-existing) via
      get_deduplicator() — mirrors the legacy TopicDiscovery._deduplicate

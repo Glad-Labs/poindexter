@@ -65,8 +65,6 @@ Defaults are seeded by migrations 0104 + 0107 + 0108.
 | voice_agent_whisper_model        | base                                 | faster-whisper model size            |
 | voice_agent_vad_stop_secs        | 0.2                                  | End-of-speech silence window         |
 | voice_agent_system_prompt        | (Emma, terse Glad Labs assistant)    | Agent personality                    |
-| voice_agent_webrtc_host          | 0.0.0.0                              | WebRTC bind host                     |
-| voice_agent_webrtc_port          | 8003                                 | WebRTC bind port                     |
 
 Edit any setting via the CLI:
 

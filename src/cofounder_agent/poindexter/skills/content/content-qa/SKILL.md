@@ -109,8 +109,8 @@ promises. Did the writer deliver?
 
 REQUESTED TOPIC: {topic}
 
-ARTICLE OPENING (first ~1000 words):
-{opening}
+ARTICLE:
+{content}
 
 Check these specific failure modes:
 

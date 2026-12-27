@@ -33,6 +33,7 @@ from poindexter.modules.content.atoms._citation_match import (
     parse_corpus,
 )
 from poindexter.modules.content.atoms._pool import resolve_pool
+from poindexter.modules.content.atoms._qa_rail_common import obeys_gate_switch
 from poindexter.plugins.atom import AtomMeta, FieldSpec
 from poindexter.services.llm_text import ollama_chat_text, resolve_structured_model
 from poindexter.utils.findings import emit_finding
@@ -198,6 +199,7 @@ def _sources_block(sources: list[CorpusSource]) -> str:
     return "\n".join(f"- {s.title or s.url}: {s.url}" for s in sources)
 
 
+@obeys_gate_switch("citation_grounding", skip_run=False)
 async def run(state: dict[str, Any]) -> dict[str, Any]:
     content = state.get("content") or ""
     site_config = state.get("site_config")

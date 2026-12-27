@@ -146,3 +146,36 @@ class TestQaDeepevalAtom:
     async def test_no_site_config_short_circuits(self):
         out = await qa_deepeval.run({"content": "body", "topic": "t"})
         assert out == {}
+
+    async def test_unreadable_gate_states_stop_the_run(self, monkeypatch):
+        """They used to become ``{}``, which turns every advisory judge required."""
+        from poindexter.modules.content.atoms._qa_rail_common import GateStatesUnavailable
+
+        async def boom(qa):
+            raise GateStatesUnavailable("db away")
+
+        monkeypatch.setattr(qa_deepeval, "resolve_gate_states", boom)
+        with pytest.raises(GateStatesUnavailable):
+            await qa_deepeval.run(_state())
+
+    async def test_a_disabled_judge_is_not_called(self, monkeypatch):
+        async def fake_gate_states(self):
+            return {**_ADVISORY_STATES, "deepeval_g_eval": (False, False)}
+
+        async def never(self, content, topic):
+            raise AssertionError("a disabled judge was called")
+
+        async def faith(self, content, research):
+            return None
+
+        monkeypatch.setattr(MultiModelQA, "_load_gate_states", fake_gate_states)
+        monkeypatch.setattr(
+            MultiModelQA, "_check_deepeval_brand",
+            lambda self, content, topic: ReviewerResult(
+                "deepeval_brand_fabrication", True, 95.0, "clean", "programmatic",
+            ),
+        )
+        monkeypatch.setattr(MultiModelQA, "_check_deepeval_g_eval", never)
+        monkeypatch.setattr(MultiModelQA, "_check_deepeval_faithfulness", faith)
+        out = await qa_deepeval.run(_state())
+        assert [r["reviewer"] for r in out["qa_rail_reviews"]] == ["deepeval_brand_fabrication"]

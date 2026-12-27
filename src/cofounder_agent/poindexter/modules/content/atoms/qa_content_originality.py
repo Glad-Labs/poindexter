@@ -55,7 +55,11 @@ import re
 from typing import Any
 
 from poindexter.modules.content.atoms._pool import resolve_pool
-from poindexter.modules.content.atoms._qa_rail_common import resolve_gate_states, reviewer_to_dict
+from poindexter.modules.content.atoms._qa_rail_common import (
+    obeys_gate_switch,
+    resolve_gate_states,
+    reviewer_to_dict,
+)
 from poindexter.modules.content.multi_model_qa import MultiModelQA, ReviewerResult
 from poindexter.plugins.atom import AtomMeta, FieldSpec
 
@@ -96,6 +100,8 @@ ATOM_META = AtomMeta(
 # 0.83 calibrated 2026-07-07 against the published corpus (rail median 0.73, p95
 # 0.83); the prior 0.90 sat near p99 and missed 3 of 4 exemplar echoes.
 _DEFAULT_MAX_SIMILARITY = 0.83
+# The shared pass mark, ``qa_final_score_threshold``.
+_DEFAULT_PASS_SCORE = 80.0
 # Whole-post chunking floors (max-over-chunks scan). DB-tunable via
 # content_originality_chunk_{min,max}_chars. min_chars merges tiny paragraphs
 # into a meaningful vector; max_chars windows a long section so it stays focused
@@ -177,8 +183,31 @@ def _chunk_draft(content: str, *, min_chars: int, max_chars: int) -> list[str]:
     return chunks
 
 
+def _score(*, max_similarity: float, threshold: float, pass_score: float) -> float:
+    """Originality on the 0-100 scale the other checks use.
+
+    ``threshold`` similarity scores exactly ``pass_score``, so a score under the
+    pass mark always means "too similar". The score was ``(1 - similarity) * 100``
+    until 2026-12-26. Any two posts about the same field embed at 0.7-0.8, so
+    original drafts scored about 20 and the QA board counted an objection on
+    every run.
+    """
+    sim = min(max(max_similarity, 0.0), 1.0)
+    if sim <= threshold:
+        return round(100.0 - (100.0 - pass_score) * (sim / threshold if threshold > 0 else 0.0), 1)
+    # Rounding must not lift a flagged draft onto the pass mark.
+    return min(
+        round(pass_score * (1.0 - sim) / (1.0 - threshold), 1),
+        round(pass_score - 0.1, 1),
+    )
+
+
 def _decide(
-    *, max_similarity: float, threshold: float, nearest_slug: str | None,
+    *,
+    max_similarity: float,
+    threshold: float,
+    nearest_slug: str | None,
+    pass_score: float = _DEFAULT_PASS_SCORE,
 ) -> tuple[bool, float, str]:
     """Pure verdict from a cosine similarity. Returns ``(passed, originality_score,
     reason)`` where ``originality_score`` is 0-100 (higher = more original).
@@ -186,7 +215,9 @@ def _decide(
     Only a STRICTLY greater similarity flags, so a merely-related post at the
     boundary is a pass, not a false "copy".
     """
-    originality = round(max(0.0, 1.0 - max_similarity) * 100.0, 1)
+    originality = _score(
+        max_similarity=max_similarity, threshold=threshold, pass_score=pass_score,
+    )
     if nearest_slug and max_similarity > threshold:
         return (
             False,
@@ -227,6 +258,12 @@ async def _evaluate(
         )
     except Exception:  # noqa: BLE001 — stubbed site_config
         threshold = _DEFAULT_MAX_SIMILARITY
+    try:
+        pass_score = float(
+            site_config.get_float("qa_final_score_threshold", _DEFAULT_PASS_SCORE)
+        )
+    except Exception:  # noqa: BLE001 — stubbed site_config
+        pass_score = _DEFAULT_PASS_SCORE
 
     def _int(key: str, default: int) -> int:
         try:
@@ -239,7 +276,9 @@ async def _evaluate(
 
     chunks = _chunk_draft(content, min_chars=min_chars, max_chars=max_chars)
     if not chunks or pool is None:
-        return _decide(max_similarity=0.0, threshold=threshold, nearest_slug=None)
+        return _decide(
+            max_similarity=0.0, threshold=threshold, nearest_slug=None, pass_score=pass_score,
+        )
 
     from poindexter.services.topic_ranking import embed_text
 
@@ -265,7 +304,9 @@ async def _evaluate(
             if row is not None and float(row["similarity"]) > best_sim:
                 best_sim = float(row["similarity"])
                 best_slug = row["slug"]
-    return _decide(max_similarity=best_sim, threshold=threshold, nearest_slug=best_slug)
+    return _decide(
+        max_similarity=best_sim, threshold=threshold, nearest_slug=best_slug, pass_score=pass_score,
+    )
 
 
 def _excluded_series(site_config: Any) -> set[str]:
@@ -323,6 +364,7 @@ async def _resolve_template_slug(state: dict[str, Any], pool: Any) -> str:
     return str(row["template_slug"]) if row and row["template_slug"] else ""
 
 
+@obeys_gate_switch("content_originality")
 async def run(state: dict[str, Any]) -> dict[str, Any]:
     content = (state.get("content") or "").strip()
     site_config = state.get("site_config")

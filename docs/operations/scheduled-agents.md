@@ -16,7 +16,7 @@ business/internal → glad-labs-stack).
 ## Two tiers + a disabled pair
 
 As of the 2026-07-09 rewire, the sessions no longer run through Claude Code on
-the Max subscription. Seven run as plain Python scripts under
+the Max subscription. Nine run as plain Python scripts under
 [`scripts/ops_sessions/`](../../scripts/ops_sessions/); two that need a frontier
 cloud model are kept **disabled** pending a metered-API decision.
 
@@ -30,7 +30,7 @@ cloud model are kept **disabled** pending a metered-API decision.
 | `alert-triage`      | local LLM               | daily 08:40 | classify noisy `alert_events` (bug vs real); close filed issues whose alert has gone quiet                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            | probe-bug issues (opened + closed)                |
 | `test-health`       | local LLM               | daily 09:20 | fix simple test failures behind a re-run gate                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         | PR                                                |
 | `pro-freshness`     | deterministic           | Sun 10:30   | rebuild the Pro deliverable from the live system (seed from prod app_settings, prompts from SKILL.md packs, premium dashboards; book drift reported not edited; PII/secret scrub gate before any push)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                | push to `Glad-Labs/poindexter-pro` + Discord note |
-| `pin-check`         | deterministic           | daily 12:30 | verify every `OPS_OLLAMA_MODEL_*` pin exists on `OPS_OLLAMA_URL` (`GET /api/tags`) — daytime on purpose, so a broken pin pages while the operator is awake instead of failing a 03:00 session (stack#3163)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            | operator notify on missing pin                    |
+| `pin-check`         | deterministic           | daily 12:30 | verify every `OPS_OLLAMA_MODEL_*` pin exists on `OPS_OLLAMA_URL` (`GET /api/tags`) — daytime on purpose, so a broken pin pages while the operator is awake instead of failing a session overnight (stack#3163)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        | operator notify on missing pin                    |
 | `issue-resolver`    | **disabled** (frontier) | daily 05:00 | fix one scoped open issue                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             | —                                                 |
 | `test-expansion`    | **disabled** (drop)     | daily 04:00 | add tests to low-coverage files                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       | —                                                 |
 
@@ -73,7 +73,7 @@ This is dedupe across repos, not suppression — the alert still fires, still
 pages, and still shows on the dashboards; only the duplicate GitHub issue is
 skipped. Removing the label re-arms filing.
 
-Verify what a run would do without waiting for 01:00:
+Run it now instead of waiting for 08:40 (this files and closes issues for real):
 
 ```bash
 systemctl start poindexter-session@alert-triage.service
@@ -178,9 +178,9 @@ which:
   latest `origin/main` on branch `auto/<name>-<stamp>`, with the shared
   checkout's `node_modules` symlinked in for the husky hook (unlinked, never
   followed, on cleanup). If `worktree add` fails the run **aborts** rather than
-  falling back to the shared checkout. The other three (`dependency-review`,
-  `triage-sweep`, `alert-triage`) merge PRs, file issues, or edit labels via the
-  API and never mutate the local checkout.
+  falling back to the shared checkout. The others work through
+  the GitHub API or their own clone (`pro-freshness`) and never change the local
+  checkout.
 - **Retries the one setup step that touches the network.** The
   `git fetch origin` feeding that worktree gets `OPS_GIT_FETCH_ATTEMPTS` tries
   with a linear backoff before the run aborts. Without it a transient GitHub 5xx
@@ -199,9 +199,8 @@ dropped it silently).
 
 ### The CWD trap (stack#2809)
 
-Those first two fields pull in opposite directions: the process CWD is the
-**shared checkout's** package dir (that's where the venv is), while a
-`NeedsWorktree` session commits inside **its worktree**. So every `git`/`gh`
+A session starts in the **shared checkout's** package dir (that's where the venv
+is), but a committing session commits inside **its worktree**. So every `git`/`gh`
 call in a session script must pass an explicit `cwd` — anything that infers the
 repo from the ambient CWD reads the shared checkout instead.
 
@@ -210,7 +209,7 @@ chain missing a `cwd`. It failed nightly for six weeks (2026-06-10 → 07-26),
 reporting whatever state the shared checkout happened to be in — `must be on a
 branch named differently than "main"`, or `you must first push the current
 branch` — while the session's own worktree branch was committed and pushed
-perfectly well. Sessions log success unconditionally no longer: use
+perfectly well. Sessions no longer log success unconditionally: use
 `_common.commit_and_open_pr(...)`, which resolves the branch from the worktree,
 pins it with an explicit `--head`, checks every step's return code, and returns
 `None` after a `notify_operator` warning if any step fails.
@@ -230,9 +229,9 @@ list, `live posts` sits directly **above** `Python files`, and `app_settings
 keys` directly **below** `test files` — so the two jobs change adjacent lines,
 which a 3-way merge conflicts on every time.
 
-Ordering was supposed to prevent it: the CI job is scheduled 06:17 UTC,
-thirteen minutes _before_ this session's 02:30 EDT timer, so its stats should
-already be on `main` when the worktree forks. GitHub Actions cron drift breaks
+Ordering prevents it most days: the CI job is scheduled for 06:17 UTC and this
+session for 09:00 local time, so its stats should already be on `main` when the
+worktree forks. In August the two were thirteen minutes apart. GitHub Actions cron drift breaks
 that. On 2026-08-08 the CI job drifted to 07:16 and merged 47 minutes _after_
 this session had pushed, leaving PR #3126 conflicted with **all required checks
 green** and no way forward.
@@ -390,7 +389,7 @@ checklist avoids it entirely.
 The merge wait defaults to an hour because what it survives is GitHub Actions
 cron drift, not a race in seconds — see [the adjacent-bullet
 conflict](#the-adjacent-bullet-conflict-pr-3126). The process just sleeps
-between `gh pr view` polls, so a long budget costs nothing at 02:30.
+between `gh pr view` polls, so a long budget costs nothing.
 
 Three more knobs are read by [`run-session.sh`](../../scripts/linux/run-session.sh)
 itself, before any Python starts (it also honors `OPS_LOG_DIR` from the table

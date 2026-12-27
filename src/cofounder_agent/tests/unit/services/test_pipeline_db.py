@@ -48,6 +48,14 @@ class TestUpsertVersion:
         mock_pool.execute.assert_awaited_once()
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("insert_only", [False, True])
+    async def test_insert_only_reaches_the_update_guard(self, pdb, mock_pool, insert_only):
+        await pdb.upsert_version("test-123", {"content": "body"}, insert_only=insert_only)
+        args = mock_pool.execute.call_args.args
+        assert "WHERE NOT $13::boolean" in args[0]
+        assert args[13] is insert_only
+
+    @pytest.mark.asyncio
     async def test_upsert_version_handles_error(self, pdb, mock_pool):
         mock_pool.execute = AsyncMock(side_effect=Exception("DB down"))
         await pdb.upsert_version("test-123", {"title": "Test"})
@@ -65,7 +73,7 @@ class TestUpsertVersion:
             "qa_approved_snapshot": {"score": 86.0, "approved_at": "2026-07-03T00:00:00Z"},
         })
         args = mock_pool.execute.call_args.args
-        stage_data = json.loads(args[-1])
+        stage_data = json.loads(args[12])
         assert stage_data["qa_approved_snapshot"]["score"] == 86.0
 
 

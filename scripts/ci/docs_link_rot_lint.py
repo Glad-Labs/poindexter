@@ -66,8 +66,8 @@ PLACEHOLDER_CHARS = ("<", ">", "{", "}", "$", "*")
 FENCE = re.compile(r"^\s*(```|~~~)")
 
 # Inline code spans. `[x](url)` inside backticks is documentation ABOUT link
-# syntax, not a link -- anti-hallucination.md and troubleshooting.md both
-# discuss the `[Title](url)` shape in prose, and matching inside the ticks made
+# syntax, not a link -- anti-hallucination.md, for one,
+# discusses the `[Title](url)` shape in prose, and matching inside the ticks made
 # this lint report its own examples as rot.
 INLINE_CODE = re.compile(r"`[^`]*`")
 

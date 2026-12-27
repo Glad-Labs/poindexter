@@ -1,5 +1,7 @@
 # Voice settings inventory (`voice_*` app_settings)
 
+All of voice is parked on the Glad Labs install since 2026-08-19; the keys stay.
+
 There are **three** voice surfaces, each with its own config namespace. Same
 key _names_ across them (tts voice, stt model, room) are **not duplicates** —
 they belong to different components. This map exists so the next "are these
@@ -79,14 +81,14 @@ Separate component from the always-on agent.
 | `voice_bridge_chunk_max_chars`     | TTS chunk size                                                     |
 | `voice_bridge_max_session_seconds` | Bridge session lifetime cap                                        |
 
-## 3. WebRTC agent — `services/voice_agent.py`
+## 3. Local agent — `services/voice_agent.py`
 
-A separate standalone agent (`poindexter-voice-webrtc` in the Pyroscope tags).
-Reads several `voice_agent_*` keys above. Audit target for any further dead
-keys.
+A microphone-and-speakers agent for one machine, run by hand. It reads several of
+the `voice_agent_*` keys above. Its WebRTC version was removed on 2026-05-08, and
+the `voice_agent_webrtc_*` keys with it.
 
 ## Retired
 
-- **`voice_agent_brain`** — the original (pre-`_mode`) brain key. Superseded by
-  `voice_agent_brain_mode`; the fallback was removed and the key dropped
-  (migration `20260604_020000`, #1006).
+- **`voice_agent_brain`** — the original (pre-`_mode`) brain key. The agent stopped
+  reading it in June 2026; only the MCP server still looks at it, when
+  `voice_agent_brain_mode` is empty. Set `voice_agent_brain_mode`.

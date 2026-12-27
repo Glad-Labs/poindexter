@@ -249,12 +249,12 @@ async def create_blog_post_task(
         "created_at": datetime.now(timezone.utc).isoformat(),
     }
 
-    # Check approval-queue throttle BEFORE insert so the response body
-    # can tell the caller whether this task is going to sit behind a
-    # wall of unreviewed work. The task is still queued (201) — we do
-    # not reject it — but the caller sees ``queue_full: true`` plus
-    # ``queue_position`` so MCP / dashboards can surface "this won't
-    # run until you approve something" instead of silently stalling.
+    # Check the approval queue BEFORE insert so the response can say the
+    # review pile is already at its limit. This is information only: the
+    # task is queued (201) and RUNS like any other, because the Prefect
+    # flow claims pending rows without looking at the queue. The limit
+    # stops automatic topic picking (jobs/topic_auto_resolve.py), not a
+    # task someone asked for.
     # See GH-89 AC#1. Chose 201+flag over 429 because the caller
     # explicitly asked for this topic; refusing outright would drop
     # the request on the floor, and the whole point of the approval
@@ -280,9 +280,9 @@ async def create_blog_post_task(
 
     if queue_full:
         logger.warning(
-            "[create_blog_post_task] Approval queue full (%d/%d) — task %s accepted "
-            "but will block until a slot opens. Free one via /approve-post or raise "
-            "max_approval_queue.",
+            "[create_blog_post_task] Approval queue full (%d/%d) — task %s will still "
+            "run and join the queue. Automatic topics stay paused until the queue "
+            "is under max_approval_queue.",
             queue_position, queue_limit, task_id[:8],
         )
 
@@ -301,15 +301,13 @@ async def create_blog_post_task(
     }
     if queue_full:
         response["queue_full"] = True
-        # queue_position = current awaiting_approval count. The new task
-        # sits behind roughly ``(queue_position - queue_limit + 1)`` human
-        # approvals before the executor will pick it up.
+        # queue_position = drafts already waiting for review.
         response["queue_position"] = queue_position
         response["queue_limit"] = queue_limit
         response["message"] = (
-            f"Blog post task created but pipeline is throttled: "
-            f"{queue_position} tasks awaiting approval (limit {queue_limit}). "
-            f"Task stays pending until approvals free a slot."
+            f"Blog post task created and will run. {queue_position} drafts are "
+            f"already awaiting approval (limit {queue_limit}), so automatic "
+            f"topics are paused until some are reviewed."
         )
     return response
 

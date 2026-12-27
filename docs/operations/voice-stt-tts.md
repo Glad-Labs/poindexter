@@ -1,17 +1,16 @@
 # Voice STT to TTS — always-live conversational interface
 
-The Pipecat-based voice agent (Whisper -> Ollama / Claude -> Kokoro) runs
-as two always-on Docker services so you can talk to Poindexter at any
-time without launching anything by hand.
+> **Parked.** Phone voice has been switched off since August 2026 because it
+> used more resources than it returned, so on the reference install no
+> `voice-agent-*` or `livekit` container exists and nothing answers on the
+> LiveKit URL. The Speaches section still applies: that container also makes
+> the podcast and video narration and captions. To bring voice back, add
+> `voice` to `compose_profiles` in `~/.poindexter/bootstrap.toml` and start the
+> stack.
 
-| Service               | Container                        | Surface                                               | Use this when...                                                                                                                                 |
-| --------------------- | -------------------------------- | ----------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `voice-agent-livekit` | `poindexter-voice-agent-livekit` | Joins a LiveKit room and stays joined                 | You want to talk from a phone or another device on your tailnet — open the LiveKit hosted client (or a mobile LiveKit app), join the room, talk. |
-| `voice-agent-webrtc`  | `poindexter-voice-agent-webrtc`  | Serves the Pipecat prebuilt SmallWebRTC UI on `:8003` | You want a "click a button in a browser, talk to the bot" flow with no SFU in the loop. Local-only / quick test path.                            |
-
-Both share one image (`scripts/Dockerfile.voice-agent`) and one pipeline
-(`services.voice_agent.build_voice_pipeline_task`) — only the transport
-differs.
+The Pipecat-based voice agent (Whisper -> Ollama / Claude -> Kokoro) joins a
+LiveKit room and stays there, so you can talk to Poindexter from a phone or
+another device on your tailnet without launching anything by hand.
 
 > **Two-room split (#1006).** The always-on LiveKit agent runs one
 > container per room profile — `poindexter-voice-agent-livekit` (the
@@ -25,20 +24,21 @@ differs.
 
 ## Start / stop
 
-The services come up with the rest of the stack:
+With the `voice` profile on, the services come up with the rest of the stack.
+To start just these two (always through the wrapper, which decrypts the secrets
+compose needs):
 
 ```
-docker compose -f docker-compose.local.yml up -d voice-agent-livekit voice-agent-webrtc
+bash scripts/start-stack.sh up -d livekit voice-agent-livekit
 ```
 
 Restart picks up new settings (room name, brain choice, enabled flag):
 
 ```
 docker restart poindexter-voice-agent-livekit
-docker restart poindexter-voice-agent-webrtc
 ```
 
-Take either surface offline without editing compose:
+Take the agent offline without editing compose:
 
 ```
 poindexter settings set voice_agent_livekit_enabled false
@@ -88,38 +88,6 @@ Default room is `poindexter`; default identity for the bot is
 
 3. Click connect, allow mic, talk. The bot is already in the room.
 
-### WebRTC prebuilt UI (the browser surface)
-
-```
-http://<your-host>:8003
-```
-
-The root URL redirects to `/client/`, which is Pipecat's prebuilt
-mic-button UI. Click "Connect", allow mic, talk.
-
-Bind host / port live in app_settings (`voice_agent_webrtc_host` =
-`0.0.0.0`, `voice_agent_webrtc_port` = `8003`). The default `0.0.0.0`
-binding relies on Tailscale to gate access — only your tailnet devices
-can reach the host port. If you ever expose the port to the open
-internet, add a token gate at the WebRTC transport layer in
-`services/voice_agent.py` (the shared `build_voice_pipeline_task`).
-
-### Local-only mode (override the public bind)
-
-`voice_agent_webrtc_host` defaults to `0.0.0.0` so the agent is
-reachable from any Tailscale device on the tailnet. To restrict the
-WebRTC service to localhost only:
-
-```
-poindexter settings set voice_agent_webrtc_host 127.0.0.1 --allow-new  # --allow-new: this key isn't seeded by default
-docker restart poindexter-voice-agent-webrtc
-```
-
-The container picks up the new bind on the next start. Bandit's B104
-"binding to all interfaces" warnings on the `0.0.0.0` defaults are
-suppressed in code with `# nosec B104` because the tailnet exposure is
-intentional — see Glad-Labs/poindexter#402 for the audit.
-
 ## Configuration (DB-first)
 
 Every knob is an `app_settings` row. Edit at runtime:
@@ -133,7 +101,6 @@ Container picks up changes on next restart.
 | Key                           | Default                     | Purpose                                      |
 | ----------------------------- | --------------------------- | -------------------------------------------- |
 | `voice_agent_livekit_enabled` | `true`                      | Toggle the LiveKit container                 |
-| `voice_agent_webrtc_enabled`  | `true`                      | Toggle the WebRTC container                  |
 | `voice_agent_room_name`       | `poindexter`                | Room the bot joins on boot                   |
 | `voice_agent_identity`        | `poindexter-bot`            | Bot's identity in the room                   |
 | `voice_agent_brain_mode`      | `ollama`                    | LLM stage — `ollama` or `claude-code`        |
@@ -145,8 +112,6 @@ Container picks up changes on next restart.
 | `voice_agent_whisper_model`   | `base`                      | faster-whisper model size                    |
 | `voice_agent_vad_stop_secs`   | `0.2`                       | End-of-speech silence window                 |
 | `voice_agent_system_prompt`   | (Emma persona)              | Agent personality                            |
-| `voice_agent_webrtc_host`     | `0.0.0.0`                   | WebRTC bind host                             |
-| `voice_agent_webrtc_port`     | `8003`                      | WebRTC bind port                             |
 
 ## Swap providers
 
@@ -285,7 +250,7 @@ read it from cache** — the pre-pull is one-time per machine, not per restart.
 
 ### Cutover
 
-1. `docker compose -f docker-compose.local.yml up -d speaches`; wait for `(healthy)`.
+1. `bash scripts/start-stack.sh up -d speaches`; wait for `(healthy)`.
 2. Pre-pull both models (above) — once per machine.
 3. Set `voice_agent_stt_mode` + `voice_agent_tts_mode` = `sidecar`.
 4. `docker restart poindexter-voice-agent-livekit poindexter-voice-agent-claude-code`.
@@ -353,9 +318,6 @@ quick chats.
 
 - LiveKit container: probes PID 1. An "unhealthy" flag means the
   python process died — check the logs for an unhandled exception.
-- WebRTC container: probes `GET /healthz`. `wget` is bundled in the
-  base image; if /healthz returns non-`ok`, FastAPI failed to start
-  (usually a config / DB connection issue).
 
 ## Failure routing
 
@@ -386,13 +348,12 @@ pattern, not a separate code path).
   - A `--service` daemon entrypoint on the LiveKit module that reads
     everything from `app_settings` and exits 0 when the surface is
     disabled.
-  - The same enabled-flag pattern on the WebRTC module's `_serve()`.
   - The `voice_agent_room_name` / `voice_agent_identity` /
     `voice_agent_brain_mode` / `voice_agent_livekit_url` /
     `voice_agent_*_enabled` `app_settings` rows
     (migration `20260505_135518_seed_voice_agent_container_settings`).
-  - `scripts/Dockerfile.voice-agent` — one image, two services.
-  - The two compose services in `docker-compose.local.yml`.
+  - `scripts/Dockerfile.voice-agent` — the image both room containers use.
+  - The compose services in `docker-compose.local.yml`.
 
 - The legacy Discord voice bot (`scripts/discord-voice-bot.py`, a host
   script with no container of its own)

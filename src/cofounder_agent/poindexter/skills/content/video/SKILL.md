@@ -78,5 +78,7 @@ TITLE: {title}
 ARTICLE:
 {content}
 
+The article above runs far longer than the narration. Do not read it out. Retell it in about {target_words} words: the opening fact, the three or four points that matter most, taken from the whole article, and the final insight. Leave the rest out.
+
 NARRATION:
 ```

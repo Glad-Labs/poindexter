@@ -2,7 +2,7 @@
 
 **File:** `src/cofounder_agent/poindexter/services/newsletter_service.py`
 **Tested by:** `src/cofounder_agent/tests/unit/services/test_newsletter_service.py`
-**Last reviewed:** 2026-09-28
+**Last reviewed:** 2026-12-26
 
 ## What it does
 
@@ -18,8 +18,9 @@ supports two providers, picked by `newsletter_provider`:
 
 Sends are batched (default 50 per batch with a 2-second delay
 between batches) so the call respects provider rate limits. Every
-attempt — success or failure — is logged to `campaign_email_logs`
-for delivery tracking. The whole operation is fire-and-forget from
+attempt — success or failure — is logged to `campaign_email_logs`, which is
+also what stops a second send: a subscriber with a `delivered` row for this post
+is skipped, so the several places that can publish a post cannot mail it twice. The whole operation is fire-and-forget from
 `publish_service`'s point of view; failures don't block the publish.
 
 The HTML body is a minimal, inlined-CSS template with the post title,
@@ -52,7 +53,7 @@ from older callers and ignores them; see the
 
 ## Public API
 
-- `await send_post_newsletter(pool, title, excerpt, slug) -> dict` —
+- `await send_post_newsletter(pool, title, excerpt, slug, *, site_config) -> dict` —
   the only public function. `pool` is an asyncpg connection pool
   (the caller in `publish_service` passes
   `db_service.pool`). Returns
@@ -106,9 +107,10 @@ are private.
   you have 5,000 subscribers and a 2s SMTP latency, the whole job
   takes ~10,000s plus batch delays. The batch_delay sleep happens
   between batches, not within them.
-- **Logging swallows DB errors.** `_log_send` catches and logs at
-  DEBUG — a failed `campaign_email_logs` insert never aborts the
-  send loop.
+- **A lost log row is reported, not fatal.** A failed `campaign_email_logs`
+  insert never stops the send loop, but it means that subscriber could be mailed
+  again if the post is re-published, so the run ends with one
+  `newsletter_send_log_write_failed` finding.
 
 ## Configuration
 
@@ -142,7 +144,7 @@ All from `app_settings` via `services.site_config`:
 
 - **Reads from:**
   - `newsletter_subscribers` — active+verified subscriber list.
-  - `services.site_config.site_config` — all configuration.
+  - the injected `site_config` — all configuration.
 - **Writes to:**
   - `campaign_email_logs` — one row per send attempt with
     `delivery_status` (`delivered` / `failed`) and optional
@@ -152,10 +154,10 @@ All from `app_settings` via `services.site_config`:
     `List-Unsubscribe` pair in its `headers` parameter.
   - **SMTP**: `aiosmtplib.send` against the configured host.
 - **Callers:**
-  - `services.publish_service` (post-publish hook section "11f.
-    Newsletter to subscribers"). Spawned via `_spawn_background` —
-    fire-and-forget; failures logged at DEBUG and don't block the
-    publish.
+  - `services.publish_service`, at each place a post can go live, and
+    `services.scheduled_publisher` when a scheduled slot fires. Both go through
+    `_send_post_newsletter_bg`: a background task whose failure is logged as a
+    warning and never blocks the publish.
 
 ## Failure modes
 
@@ -165,15 +167,16 @@ All from `app_settings` via `services.site_config`:
 - **SMTP chosen but host missing** — early return
   `{"skipped_reason": "no_smtp_host"}`.
 - **`site_url` not configured** — `_site_url()` raises
-  `RuntimeError`. The publish-service caller catches this in its
-  outer try/except (`logger.debug("[NEWSLETTER] Failed (non-fatal):
-%s", e)`) so the publish still succeeds, but no newsletter is
-  sent.
+  `RuntimeError`. The caller logs it as
+  `[NEWSLETTER] Failed (non-fatal)` at WARNING, so the publish still succeeds
+  but no newsletter is sent.
 - **Per-recipient send fails** — the provider helper
   (`_send_via_resend` / `_send_via_smtp`) catches the SDK exception,
   logs a warning, returns `False`. The outer loop counts it as
   `failed` and writes `delivery_status='failed'` to
   `campaign_email_logs`. The next subscriber is attempted normally.
+- **Every send fails** — one `newsletter_campaign_failed` finding for the post,
+  with the last provider error in it.
 - **Resend API rate-limit hit (429)** — caught the same way as any
   other Resend exception; logged and counted as `failed`. No
   back-off; subsequent calls in the same batch will likely also
@@ -200,8 +203,8 @@ All from `app_settings` via `services.site_config`:
   poindexter settings set newsletter_provider smtp
   poindexter settings set smtp_host smtp.example.com
   poindexter settings set smtp_port 587
-  poindexter settings set smtp_user newsletter@example.com
-  poindexter settings set smtp_password '<password>'  # is_secret=true (baseline)
+  poindexter settings set smtp_user newsletter@example.com --allow-new  # not seeded
+  poindexter settings set smtp_password '<password>' --secret
   ```
 - **Tune batch size for a slower provider:**
   ```bash
@@ -212,7 +215,7 @@ All from `app_settings` via `services.site_config`:
   ```sql
   SELECT campaign_name, delivery_status, COUNT(*)
   FROM campaign_email_logs
-  WHERE created_at >= NOW() - INTERVAL '7 days'
+  WHERE sent_at >= NOW() - INTERVAL '7 days'
   GROUP BY 1, 2
   ORDER BY 1, 2;
   ```
@@ -221,6 +224,7 @@ All from `app_settings` via `services.site_config`:
   from poindexter.services.newsletter_service import send_post_newsletter
   result = await send_post_newsletter(
       pool, title="Title", excerpt="Excerpt", slug="some-slug",
+      site_config=site_config,
   )
   print(result)
   ```

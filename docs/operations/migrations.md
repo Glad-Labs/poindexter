@@ -1,6 +1,6 @@
 # Database Migrations
 
-**Last Updated:** 2026-09-28
+**Last Updated:** 2026-12-26
 **Owner:** Glad-Labs/poindexter#378
 **Runner:** `src/cofounder_agent/poindexter/services/migrations/__init__.py`
 
@@ -483,9 +483,10 @@ dashboard names the table again.
   "fix" CI by regenerating `graph_def_contract_fingerprints.json` alone —
   prod's stored row still fails at load. Ship the reseed migration
   (pattern above); the reseed gate stays red until you do.
-- **Don't** assume a PRIOR migration applied successfully. The runner
-  continues on failure; defensive `IF NOT EXISTS` / `IF EXISTS` is
-  cheap insurance.
+- **Don't** assume your own file never half-ran. The runner stops at the
+  first failure and retries that file on the next start, so a statement that
+  already succeeded runs again: `IF NOT EXISTS` / `IF EXISTS` is cheap
+  insurance.
 
 ---
 
@@ -495,8 +496,5 @@ dashboard names the table again.
   of the full chain on a clean slate.
 - [`docs/operations/extending-poindexter.md`](extending-poindexter.md)
   — broader plugin / extension guide.
-- `docs/operations/migrations-audit-2026-04-27.md` — historical audit
-  (pre-#378), since removed. Some recommendations there were superseded
-  by this doc.
 - [Glad-Labs/poindexter#378](https://github.com/Glad-Labs/poindexter/issues/378)
   — the source RFC for this convention.

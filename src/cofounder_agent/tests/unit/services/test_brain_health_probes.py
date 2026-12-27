@@ -1530,6 +1530,7 @@ class TestCostFreshnessUsesTheThrottlesLimit:
 class TestStripOllamaPrefix:
     def test_strips_leading_ollama_prefix(self):
         assert hp._strip_ollama_prefix("ollama/gemma3:27b") == "gemma3:27b"
+        assert hp._strip_ollama_prefix("ollama_chat/gemma3:27b") == "gemma3:27b"
 
     def test_leaves_bare_model_untouched(self):
         assert hp._strip_ollama_prefix("gemma3:27b") == "gemma3:27b"

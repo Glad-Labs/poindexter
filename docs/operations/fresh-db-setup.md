@@ -1,382 +1,112 @@
-# Fresh DB Setup — End-to-End Walkthrough
+# Test a fresh database
 
-**Last Updated:** 2026-07-11
-**Verified Against:** Glad-Labs/poindexter Phase G squash (0000_baseline.py — true baseline-only, no post-baseline migrations)
-**Verifier:** dispatched code-writing agent (#378), refreshed 2026-05-23; Phase F counts updated 2026-06-22
+**Last verified:** 2026-12-26, by running every step below.
 
-This doc walks through standing up Poindexter against a fresh,
-empty Postgres database. It's the canonical reference for:
+This checks that an empty Postgres can become a working Poindexter database. Run
+it after changing `services/migrations/`, the settings seeds, or
+`poindexter setup`.
 
-- A new operator install (laptop or VPS) — public Poindexter user.
-- A test/staging environment that should mirror production.
-- A disaster-recovery rebuild from `pg_dump` + bootstrap.toml.
-- The acceptance test for any change touching `services/migrations/`,
-  `services/database_service.py`, `poindexter/cli/setup.py`, or `utils/startup_manager.py`.
+It is a test, not an install. To install Poindexter, follow the
+[README quick start](../../README.md#quick-start). To rebuild a lost system from
+a backup, follow [disaster-recovery.md](disaster-recovery.md).
 
-If any step in this doc fails, the system is not in a shippable
-state. File a hard issue on Glad-Labs/poindexter with the failing
-output.
+Everything here uses its own container, its own port and its own home folder, so
+it is safe on a machine that already runs Poindexter. Run it from the repo root
+with the backend installed (`npm run setup`).
 
----
-
-## Pre-flight
-
-You need:
-
-- **Docker** (Desktop or daemon) — Postgres + pgvector run in a
-  container. The migration runner targets `pgvector/pgvector:pg16` in
-  CI; `pg17` works locally. The container image is the only OS-level
-  dep — Postgres itself is bundled.
-- **Python ≥ 3.12** with `pip`. The setup wizard installs the rest
-  via `poetry`.
-- **About 5 minutes** for the full chain (90 % of the time is the
-  Postgres pull on a cold cache).
-
-Optional but recommended:
-
-- **`tailscale`** for Grafana access from your phone (use your own
-  tailnet IP, e.g. `<your-tailnet-ip>:3000`). Public Poindexter
-  ships Grafana on `localhost:3000`; tailnet is operator-overlay only.
-- **`gh`** CLI authenticated to `Glad-Labs/poindexter` if you want
-  to file bug reports inline.
-
----
-
-## Step 1 — Spin a fresh Postgres container
+## 1. Start an empty Postgres
 
 ```bash
 docker run -d --name poindexter-fresh \
-    -e POSTGRES_USER=postgres \
-    -e POSTGRES_PASSWORD=postgres \
+    -e POSTGRES_USER=postgres -e POSTGRES_PASSWORD=postgres \
     -e POSTGRES_DB=poindexter_brain \
-    -p 5433:5432 \
-    pgvector/pgvector:pg16
-
-# Wait until pg_isready reports OK (1-3 seconds on warm cache).
-until docker exec poindexter-fresh pg_isready -U postgres -d poindexter_brain >/dev/null 2>&1; do
-    sleep 1
-done
-echo "postgres ready"
+    -p 127.0.0.1:15999:5432 pgvector/pgvector:pg16
 ```
-
-The container exposes Postgres on host port 5433 — that's the
-standard local-dev port for Poindexter (not 5432, to avoid clashing
-with a system Postgres). Pick any free port if you already use 5433
-for the live DB.
-
-> **Don't run this against a populated DB.** The migration runner is
-> idempotent at the row level (each migration records itself in
-> `schema_migrations` after success) but a half-applied migration on
-> a populated DB is dangerous to re-run blind.
-
-**Verify:**
 
 ```bash
-docker exec poindexter-fresh psql -U postgres -d poindexter_brain \
-    -c "SELECT version();"
-# → PostgreSQL 16.x (pgvector 0.x) on x86_64-pc-linux-musl…
+until docker exec poindexter-fresh pg_isready -U postgres -d poindexter_brain; do sleep 1; done
 ```
 
----
+The image must include pgvector. The plain `postgres` image fails on the first
+migration with `extension "vector" does not exist`.
 
-## Step 2 — Apply migrations
+## 2. Run the setup wizard with a throwaway home
 
-The CI smoke script is the right tool here — it's what production
-relies on, it asserts row-count equality, and it's dependency-light.
+`poindexter setup` writes `~/.poindexter/bootstrap.toml`, so give it a different
+`HOME`. **Without that it would write to your real config.**
 
 ```bash
-DATABASE_URL=postgres://postgres:postgres@localhost:5433/poindexter_brain \
-    python scripts/ci/migrations_smoke.py
+export FRESH_HOME="$(mktemp -d)"
 ```
-
-**Expected tail output:**
-
-```
-[smoke] runner returned ok=True
-[smoke] schema_migrations rows: N / files: N
-[smoke] OK — all N migrations applied cleanly
-```
-
-The migration history is squashed into a single
-`0000_baseline.py` (plus `0000_baseline.schema.sql` +
-`0000_baseline.seeds.sql`) — re-rolled most recently by the Phase G
-squash (2026-07-11), which folded the Phase F baseline + its 42
-post-baseline migrations into a fresh baseline — true baseline-only, so the
-migration tree is now a single file (`0000_baseline.py` alone; **zero**
-post-baseline migrations, no surviving convergence step). Derive the expected
-count dynamically — the `-1` subtracts `__init__.py`:
 
 ```bash
-python -c "from pathlib import Path; n=len(list(Path('src/cofounder_agent/poindexter/services/migrations').glob('*.py')))-1; print(f'expect ~{n} migrations applied')"
+(cd src/cofounder_agent && HOME="$FRESH_HOME" poetry run python -m poindexter setup \
+    --db-url postgres://postgres:postgres@localhost:15999/poindexter_brain)
 ```
 
-Then verify against the DB:
-
-```bash
-docker exec poindexter-fresh psql -U postgres -d poindexter_brain \
-    -c "SELECT COUNT(*) FROM schema_migrations;"
-```
-
-The two numbers should match.
-
-**What this verifies:**
-
-- Every migration file applies without raising.
-- Every migration records exactly one `schema_migrations` row.
-- No orphan rows in `schema_migrations` (rows without a matching file).
-- No row count mismatch (would catch a silently-skipped migration).
-
-**Common failure modes:**
-
-| Symptom                                        | Likely cause                                  | Fix                                                                                       |
-| ---------------------------------------------- | --------------------------------------------- | ----------------------------------------------------------------------------------------- |
-| `MISSING INTERFACE: <file>` from the lint step | Migration lacks `up()` AND `run_migration()`  | Add one — see [`migrations.md`](migrations.md#1-generate-the-file).                       |
-| `INVALID TIMESTAMP: <file>`                    | Timestamp prefix isn't a real datetime        | Regenerate with `python scripts/new-migration.py "<slug>"`.                               |
-| Migration N raises, N+1 succeeds               | Runner does NOT halt on per-migration failure | Inspect the logged exception. The runner returned `False`; the smoke test exits non-zero. |
-| `applied N — already up-to-date 0 — failed M`  | Same as above; M migrations failed.           | Read the logs above the summary. Each failure has an `exc_info=True` trace.               |
-| `extension "vector" does not exist`            | Wrong Postgres image (vanilla `postgres:16`)  | Use `pgvector/pgvector:pg16` or `pg17`. Migration `0000_baseline.py` requires it.         |
-
-After step 2 the database should look like:
-
-```bash
-docker exec poindexter-fresh psql -U postgres -d poindexter_brain -c "
-SELECT
-  (SELECT COUNT(*) FROM schema_migrations) AS migrations,
-  (SELECT COUNT(*) FROM app_settings)      AS app_settings_seeded,
-  (SELECT COUNT(*) FROM qa_gates)          AS qa_gates_seeded,
-  (SELECT COUNT(*) FROM niches)            AS niches_seeded,
-  (SELECT COUNT(*) FROM oauth_clients)     AS oauth_clients_seeded,
-  (SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='public') AS tables;
-"
-```
-
-**Expected (verified 2026-07-11 against the Phase G baseline):**
-
-```
- migrations | app_settings_seeded | qa_gates_seeded | niches_seeded | oauth_clients_seeded | tables
-------------+---------------------+-----------------+---------------+----------------------+--------
-          1 |                 693 |              18 |             2 |                    0 |    108
-```
-
-Note: `app_settings_seeded = 693` = the full 691-key `is_secret = false`
-default set **plus 2 empty-valued secret placeholders**
-(`cloudflare_analytics_api_token`, `mcp_http_probe_recovery_token`) — those
-keys are seeded so the operator can fill them, but no secret _value_ ever
-ships. Since the Phase F/G baselines are generated fold-forward from real
-DB state, `0000_baseline.seeds.sql` ships every non-secret default (no
-longer just a minimal migration-seeded subset). Other secret keys and
-per-operator identity are NOT seeded; `poindexter setup` writes those.
-`settings_defaults.py` still runs `seed_all_defaults()` at every boot as
-an idempotent backstop, but on a fresh install the seeds file has
-already populated the non-secret defaults.
-
-`oauth_clients_seeded = 0` is correct — the initial CLI client gets
-provisioned by `poindexter setup` per-installation (each install
-gets unique credentials), not by a shared migration.
-
----
-
-## Step 3 — Run the setup wizard
-
-```bash
-poindexter setup --db-url postgres://postgres:postgres@localhost:5433/poindexter_brain
-```
-
-The wizard runs four steps:
-
-1. **DB connection** — opens a connection, fetches `version()`.
-2. **Migrations check** — verifies `app_settings` table exists (proxy
-   for "migrations already ran"). Will succeed because step 2 above
-   ran them.
-3. **Write `bootstrap.toml`** — to `~/.poindexter/bootstrap.toml`.
-4. **Provision initial OAuth client** — generates a CLI client_id +
-   client_secret pair, registers it in `oauth_clients`, and stores
-   the credentials in `app_settings.cli_oauth_client_id` +
-   `app_settings.cli_oauth_client_secret` (the secret is encrypted
-   via `plugins.secrets.set_secret`).
-
-**Expected tail output:**
+You should see four steps finish:
 
 ```
 1/4 — testing database connection…
-OK — PostgreSQL 16.x …
-
-2/4 — checking migrations…
-OK — app_settings table already present — migrations already run
-
-3/4 — writing /home/you/.poindexter/bootstrap.toml…
-OK — wrote /home/you/.poindexter/bootstrap.toml
-
+OK — PostgreSQL 16.16 …
+2/4 — applying migrations…
+OK — applied 124 migration(s) (124 total) + seeded 1655 default(s)
+3/4 — writing …/.poindexter/bootstrap.toml…
 4/4 — provisioning initial OAuth client…
-OK — initial OAuth client provisioned
-  client_id:      poindexter_cli_…
-  client_secret:  …                  ← capture this NOW
-
 Setup complete.
 ```
 
-**Verify:**
+The counts grow over time. What matters is that "applied" equals "total". A
+failed migration stops the run and names the file.
+
+## 3. Look at the result
 
 ```bash
-ls -la ~/.poindexter/bootstrap.toml
-# → -rw------- (mode 600 — wizard sets safe perms)
-
 docker exec poindexter-fresh psql -U postgres -d poindexter_brain -c \
-    "SELECT key FROM app_settings WHERE key LIKE 'cli_oauth%' ORDER BY key;"
-# → cli_oauth_client_id
-#   cli_oauth_client_secret
-
-docker exec poindexter-fresh psql -U postgres -d poindexter_brain -c \
-    "SELECT client_id, client_name, scope FROM oauth_clients;"
-# → poindexter_cli_… | poindexter-cli (initial) | api:read api:write
+  "SELECT (SELECT count(*) FROM schema_migrations) AS migrations,
+          (SELECT count(*) FROM app_settings)      AS settings,
+          (SELECT count(*) FROM qa_gates)          AS qa_gates,
+          (SELECT count(*) FROM niches)            AS niches,
+          (SELECT count(*) FROM oauth_clients)     AS oauth_clients,
+          (SELECT count(*) FROM information_schema.tables
+            WHERE table_schema = 'public')         AS tables;"
 ```
 
-**Common failure modes:**
-
-| Symptom                                                              | Cause / fix                                                                                                                                                                                           |
-| -------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `bootstrap.toml already exists`                                      | Existing install — back it up and re-run with `--force`, or run `--check` to verify the existing one.                                                                                                 |
-| OAuth provisioning step prints `Could not provision OAuth client: …` | `mcp.shared.auth` import failed. Ensure `pip install mcp` has run (it's a dep of `pyproject.toml`). bootstrap.toml is still saved — you can run `poindexter auth migrate-cli` after the worker boots. |
-| `Connection failed: …`                                               | DB URL wrong, or container not yet ready. Re-check step 1.                                                                                                                                            |
-
----
-
-## Step 4 — Run `poindexter setup --check`
+On 2026-12-26 this gave 124 migrations, 2,332 settings, 23 QA gates, 2 niches,
+1 OAuth client and 127 tables. A migration count that differs from the number of
+files means one was skipped:
 
 ```bash
-poindexter setup --check
+find src/cofounder_agent/poindexter/services/migrations -maxdepth 1 -name '[0-9]*.py' | wc -l
 ```
 
-`--check` is the no-op verification path — it touches no files,
-provisions nothing, just reports per-component status.
+## 4. Check both install orders
 
-**Expected on a fresh-but-not-booted system:**
+`poindexter setup` runs the migrations first. A Docker install starts the brain
+first, which seeds some settings before any migration. The two orders must end
+with the same database. CI checks that on every pull request
+(`.github/workflows/migrations-smoke.yml`), and
+[migrations.md](migrations.md#4-run-the-smoke-test-locally) has the commands.
 
-```
-Poindexter system check
+This walkthrough does not start the worker. The whole install, up to a finished
+draft, is tested every week by `.github/workflows/quickstart-e2e.yml`.
 
-  OK   bootstrap.toml         /home/you/.poindexter/bootstrap.toml
-  OK   database URL           postgresql://postgres:***@localhost:5433/poindexter_brain
-  OK   postgres connection    PostgreSQL 16.x …
-  OK   migrations             app_settings table already present — migrations already run
- SKIP  worker API             api_base_url unset in app_settings
- SKIP  ollama                 ollama_url unset (worker will use hardcoded fallback if set)
- FAIL  brain daemon           brain_decisions table missing (brain daemon has never run)
- SKIP  telegram               unset — operator won't be paged
- SKIP  discord webhook        unset
-```
-
-The `FAIL` for the brain daemon is expected pre-boot — the brain
-hasn't run yet so it's never recorded a decision. After step 5 it
-flips to OK.
-
----
-
-## Step 5 — Boot the worker against the fresh DB
-
-This is the integration-test step. With the fresh DB, the worker's
-lifespan should:
-
-1. Connect to Postgres.
-2. Run migrations (no-op — already applied).
-3. Set up Redis cache (if `REDIS_URL` is set; falls back to no-op).
-4. Initialize the rest of the services.
-5. Log `Application started successfully!`.
-
-```bash
-cd src/cofounder_agent
-DATABASE_URL=postgres://postgres:postgres@localhost:5433/poindexter_brain \
-    poetry run uvicorn main:app --host 0.0.0.0 --port 8002
-```
-
-**Expected** (truncated for legibility):
-
-```
-🚀 Starting Poindexter application...
-  Connecting to PostgreSQL (REQUIRED)...
-  [INFO] Running database migrations...
-   [OK] Database migrations completed successfully
-  …
-  [INFO] Initializing background task executor…
-   [OK] All services initialized
- Application started successfully!
-```
-
-Hit `http://localhost:8002/health` from another terminal:
-
-```bash
-curl -s http://localhost:8002/health | python -m json.tool
-```
-
-Should return `200 OK` with a JSON body containing `"status": "ok"` (or
-similar — the `/health` handler is defined in `main.py`).
-
-**Then re-run the check** to confirm everything is wired:
-
-```bash
-poindexter setup --check
-```
-
-`brain daemon` will still `FAIL` (the brain is a separate process —
-start it with `python -m poindexter.brain.brain_daemon` or your supervisor of choice).
-`worker API` should now `OK` — the worker registered its own
-`api_base_url` setting via the StartupManager.
-
----
-
-## Step 6 — Tear down
+## 5. Clean up
 
 ```bash
 docker rm -f poindexter-fresh
-rm ~/.poindexter/bootstrap.toml   # ONLY for the test install
 ```
 
-For a real install you obviously keep the bootstrap.toml + container.
+```bash
+rm -r "$FRESH_HOME"
+```
 
----
+## If a step fails
 
-## Summary — what gets verified
-
-| Component                        | Step | Verification                                      |
-| -------------------------------- | ---- | ------------------------------------------------- |
-| pgvector extension available     | 1    | Container image                                   |
-| Database accepts connections     | 1    | `pg_isready`                                      |
-| Migration runner applies cleanly | 2    | `schema_migrations` row count matches file count  |
-| No orphan / missing rows         | 2    | `migrations_smoke.py` row-set diff                |
-| Filename convention              | 2    | `migrations_lint.py` (CI)                         |
-| Bootstrap file write             | 3    | `~/.poindexter/bootstrap.toml` exists, mode 600   |
-| Initial OAuth client provisioned | 3    | `oauth_clients` has 1 row, `cli_oauth_*` settings |
-| `--check` passes                 | 4    | Per-component status                              |
-| Worker lifespan succeeds         | 5    | `Application started successfully!` in logs       |
-| Health endpoint responds         | 5    | `GET /health` returns 200                         |
-
-If all pass on a clean Docker host, the system is shippable.
-
----
-
-## Follow-ups and known gaps
-
-These were discovered during the #378 fresh-DB verification pass and
-filed as separate issues — they don't block this PR but improve the
-fresh-DB experience.
-
-- ~~**Lazy `app_settings` seeding.**~~ **Resolved (Phase F squash, 2026-06-22).**
-  The baseline (`0000_baseline.seeds.sql`) now seeds all 691 non-secret
-  `app_settings` keys generated fold-forward from real DB state, so a fresh
-  install immediately has the full non-secret default set after step 2 — no
-  lazy-load gap. `services/settings_defaults.py::seed_all_defaults()` (run by
-  `StartupManager._run_migrations()` at every boot) remains as an idempotent
-  backstop for keys added after the most recent squash.
-
-- **`--auto` uses `pgvector/pgvector:pg16`** while CI uses the same
-  image. Locally Matt's `docker-compose.local.yml` runs `pg17`. Worth
-  consolidating on one Postgres major across CI + local + auto-setup.
-
-- **`_run_migrations` in `cli/setup.py` is a proxy check, not a real
-  apply.** It only verifies `app_settings` exists; it doesn't run the
-  pending migrations. Step 2 above runs the smoke script as the real
-  apply path. The setup wizard should ideally drive the runner
-  directly so `poindexter setup` on a fresh DB Just Works without the
-  separate `migrations_smoke.py` invocation.
-
-These are tracked in the PR body as "follow-up issues to file."
+| What you see                          | Why, and what to do                                                                                          |
+| ------------------------------------- | ------------------------------------------------------------------------------------------------------------ |
+| `Connection failed: …`                | Postgres is still starting, or the port is taken. Repeat the wait in step 1, or pick another port.           |
+| `extension "vector" does not exist`   | Wrong image. Use `pgvector/pgvector:pg16` or `pg17`.                                                         |
+| `bootstrap.toml already exists`       | `HOME` was not set, so it found your real config. Stop, and set `HOME="$FRESH_HOME"`. Do not pass `--force`. |
+| `Could not provision OAuth client: …` | The `mcp` package is missing. Run `npm run setup` again.                                                     |
+| A migration fails                     | The run stops there. Fix that file; see [migrations.md](migrations.md).                                      |

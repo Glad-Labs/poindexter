@@ -1,7 +1,8 @@
 """``poindexter qa-gates`` — manage the ``qa_gates`` table (GH-115).
 
-Declarative QA chain. Each row describes one gate instance. The runtime walks
-enabled rows in ``execution_order`` and dispatches to the named reviewer.
+Each row switches one QA check on or off and says whether its failure rejects
+the draft. The checks themselves are ``qa.*`` atoms on the pipeline graph, which
+also sets the order they run in; each reads its own row when it runs.
 
     poindexter qa-gates list [--state ...] [--stage qa]
     poindexter qa-gates show NAME
@@ -181,7 +182,10 @@ def _set_required(name: str, required: bool) -> None:
 @click.argument("name")
 @click.argument("new_order", type=int)
 def qa_gates_reorder(name: str, new_order: int) -> None:
-    """Change a gate's execution_order. Effective on the next pipeline tick."""
+    """Change where a gate appears in ``list``.
+
+    Display only: the order the checks run in comes from the pipeline graph.
+    """
     async def _impl(pool):
         row = await dcs.get_row(pool, _SURFACE, name)
         if row is None:

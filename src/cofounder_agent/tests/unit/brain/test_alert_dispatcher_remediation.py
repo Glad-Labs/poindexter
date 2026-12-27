@@ -132,33 +132,33 @@ async def test_remediation_select_abstain_returns_none(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_remediation_select_no_base_url_returns_none(monkeypatch):
+async def test_remediation_select_no_base_url_is_no_answer(monkeypatch):
     monkeypatch.setattr(ad, "_read_api_base_url", _acoro(""))
-    out = await ad._remediation_select(_Pool([]), alert={}, catalog=_CATALOG, timeout=5.0)
-    assert out is None
+    with pytest.raises(ad.SelectorNoAnswerError, match="api_base_url"):
+        await ad._remediation_select(_Pool([]), alert={}, catalog=_CATALOG, timeout=5.0)
 
 
 @pytest.mark.asyncio
-async def test_remediation_select_no_token_returns_none(monkeypatch):
+async def test_remediation_select_no_token_is_no_answer(monkeypatch):
     monkeypatch.setattr(ad, "_read_api_base_url", _acoro("http://worker:8002"))
     monkeypatch.setattr(ad, "_mint_oauth_token", _acoro(None))
-    out = await ad._remediation_select(_Pool([]), alert={}, catalog=_CATALOG, timeout=5.0)
-    assert out is None
+    with pytest.raises(ad.SelectorNoAnswerError, match="token"):
+        await ad._remediation_select(_Pool([]), alert={}, catalog=_CATALOG, timeout=5.0)
 
 
 @pytest.mark.asyncio
-async def test_remediation_select_503_returns_none(monkeypatch):
-    """Worker 503 (firefighter disabled / no provider) -> None (Ollama-down
-    degradation: page as usual)."""
+async def test_remediation_select_503_is_no_answer(monkeypatch):
+    """Worker 503 (firefighter disabled / no provider): nobody answered, which
+    is not the model declining."""
     monkeypatch.setattr(ad, "_read_api_base_url", _acoro("http://worker:8002"))
     monkeypatch.setattr(ad, "_mint_oauth_token", _acoro("tok"))
     monkeypatch.setattr(ad, "_post_select_sync", lambda *a: (503, b'{"detail":{"code":"no_provider"}}'))
-    out = await ad._remediation_select(_Pool([]), alert={}, catalog=_CATALOG, timeout=5.0)
-    assert out is None
+    with pytest.raises(ad.SelectorNoAnswerError, match="HTTP 503"):
+        await ad._remediation_select(_Pool([]), alert={}, catalog=_CATALOG, timeout=5.0)
 
 
 @pytest.mark.asyncio
-async def test_remediation_select_post_raises_returns_none(monkeypatch):
+async def test_remediation_select_post_raises_is_no_answer(monkeypatch):
     monkeypatch.setattr(ad, "_read_api_base_url", _acoro("http://worker:8002"))
     monkeypatch.setattr(ad, "_mint_oauth_token", _acoro("tok"))
 
@@ -166,8 +166,26 @@ async def test_remediation_select_post_raises_returns_none(monkeypatch):
         raise OSError("connection refused")
 
     monkeypatch.setattr(ad, "_post_select_sync", _boom)
-    out = await ad._remediation_select(_Pool([]), alert={}, catalog=_CATALOG, timeout=5.0)
-    assert out is None
+    with pytest.raises(ad.SelectorNoAnswerError, match="connection refused"):
+        await ad._remediation_select(_Pool([]), alert={}, catalog=_CATALOG, timeout=5.0)
+
+
+@pytest.mark.asyncio
+async def test_remediation_select_tells_the_worker_its_deadline_and_reads_no_answer(monkeypatch):
+    monkeypatch.setattr(ad, "_read_api_base_url", _acoro("http://worker:8002"))
+    monkeypatch.setattr(ad, "_mint_oauth_token", _acoro("tok"))
+    sent = {}
+
+    def _post(url, payload, token, timeout):
+        sent.update(json.loads(payload))
+        return 200, json.dumps(
+            {"action_name": "", "answered": False, "reason": "no answer within 2s"}
+        ).encode()
+
+    monkeypatch.setattr(ad, "_post_select_sync", _post)
+    with pytest.raises(ad.SelectorNoAnswerError, match="no answer within 2s"):
+        await ad._remediation_select(_Pool([]), alert={}, catalog=_CATALOG, timeout=5.0)
+    assert sent["timeout_seconds"] == 5.0
 
 
 @pytest.mark.asyncio

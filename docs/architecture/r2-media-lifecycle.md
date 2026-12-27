@@ -16,7 +16,7 @@ Long-form video reaches the bucket through `media_distribute`'s mirror pass
 `video/{post_id}.mp4` and its `media_assets.url` stamped, which also keeps the
 object in the sweep's keep-set below. Shorts are not uploaded; they have no RSS
 surface. See
-[podcast-pipeline-stage3.md §11](podcast-pipeline-stage3.md#the-video-feeds-copy-in-the-bucket-shipped-2026-09-27--poindexter1085).
+[podcast-pipeline-stage3.md](podcast-pipeline-stage3.md#the-video-feeds-copy-in-the-bucket-shipped-2026-09-27--poindexter1085).
 
 ## Cleanup jobs
 

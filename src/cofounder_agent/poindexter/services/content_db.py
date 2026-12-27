@@ -26,7 +26,6 @@ from poindexter.schemas.database_response_models import (
     OrchestratorTrainingDataResponse,
     PostResponse,
     QualityEvaluationResponse,
-    QualityImprovementLogResponse,
     TagResponse,
 )
 from poindexter.schemas.model_converter import ModelConverter
@@ -520,7 +519,9 @@ class ContentDatabase(DatabaseServiceMixin):
                 criteria.get("seo_quality", 0),
                 criteria.get("readability", 0),
                 criteria.get("engagement", 0),
-                eval_data["overall_score"] >= 70,  # 0-100 scale; 70 = passing (7.0/10)
+                # The evaluator's own verdict: it knows qa_pass_threshold and
+                # fails a truncated draft whatever it scored.
+                bool(eval_data.get("passing", eval_data["overall_score"] >= 70)),
                 eval_data.get("feedback"),
                 json.dumps(eval_data.get("suggestions", [])),
                 eval_data.get("evaluated_by", "QualityEvaluator"),
@@ -536,52 +537,6 @@ class ContentDatabase(DatabaseServiceMixin):
         except Exception as e:
             logger.error(
                 "[_create_quality_evaluation] Error creating quality_evaluation: %s", e,
-                exc_info=True,
-            )
-            raise
-
-    @log_query_performance(operation="create_quality_improvement_log", category="content_write")
-    async def create_quality_improvement_log(
-        self, log_data: dict[str, Any]
-    ) -> QualityImprovementLogResponse:
-        """
-        Log content quality improvement through refinement.
-
-        Args:
-            log_data: Dict with content_id, initial_score, improved_score, refinement_type, etc.
-
-        Returns:
-            Created quality_improvement_log record
-        """
-        try:
-            initial = log_data["initial_score"]
-            improved = log_data["improved_score"]
-
-            sql = """
-                INSERT INTO quality_improvement_logs (
-                    content_id, initial_score, improved_score, score_improvement,
-                    refinement_type, changes_made, refinement_timestamp, passed_after_refinement
-                )
-                VALUES ($1, $2, $3, $4, $5, $6, NOW(), $7)
-                RETURNING *
-            """
-            params = [
-                log_data["content_id"],
-                initial,
-                improved,
-                improved - initial,
-                log_data.get("refinement_type", "auto-critique"),
-                log_data.get("changes_made"),
-                improved >= 70,  # 0-100 scale; 70 = passing (7.0/10)
-            ]
-
-            async with self.pool.acquire() as conn:
-                row = await conn.fetchrow(sql, *params)
-                logger.info("Created quality_improvement_log: %.0f -> %.0f", initial, improved)
-                return ModelConverter.to_quality_improvement_log_response(row)
-        except Exception as e:
-            logger.error(
-                "[_create_quality_improvement_log] Error creating quality_improvement_log: %s", e,
                 exc_info=True,
             )
             raise

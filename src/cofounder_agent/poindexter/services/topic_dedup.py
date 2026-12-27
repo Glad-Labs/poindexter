@@ -2,8 +2,7 @@
 
 Extracted from ``services/topic_discovery.py`` (#151). Pure
 duplicate-detection logic that other systems can reuse — RSS feed
-ingestion, manual topic injection via ``poindexter topics propose``,
-or any future topic source — without dragging in the full discovery
+ingestion or any future topic source — without dragging in the full discovery
 dispatcher.
 
 Two thresholds (internal tracker, both DB-tunable via app_settings):

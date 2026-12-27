@@ -11,6 +11,7 @@ validates + surfaces the score.
 
 from __future__ import annotations
 
+import asyncio
 import json
 from unittest.mock import AsyncMock
 
@@ -91,6 +92,7 @@ async def test_off_list_action_degrades_to_abstain():
 async def test_malformed_json_degrades_to_abstain():
     out = await _select(_router("not json at all, just prose"))
     assert out["action_name"] == ""
+    assert out["answered"] is False
 
 
 @pytest.mark.asyncio
@@ -99,6 +101,32 @@ async def test_router_exception_degrades_to_abstain():
     r.invoke = AsyncMock(side_effect=RuntimeError("ollama down"))
     out = await _select(r)
     assert out["action_name"] == ""
+    assert out["answered"] is False
+    assert "ollama down" in out["reason"]
+
+
+@pytest.mark.asyncio
+async def test_a_call_the_caller_stopped_waiting_for_is_cancelled():
+    """Behind a render the GPU wait runs to 15 minutes. The brain gives up after
+    30 s, and the abandoned call used to stay queued and load its model anyway."""
+    cancelled = asyncio.Event()
+
+    async def _parked(**_kw):
+        try:
+            await asyncio.sleep(60)
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+
+    r = AsyncMock()
+    r.invoke = _parked
+    out = await select_remediation_action(
+        alert={"labels": {"alertname": "X"}}, action_catalog=_CATALOG,
+        site_config=_sc(), model_router=r, timeout_seconds=0.1,
+    )
+    assert cancelled.is_set()
+    assert out["action_name"] == "" and out["answered"] is False
+    assert "no answer within" in out["reason"]
 
 
 @pytest.mark.asyncio
@@ -108,6 +136,7 @@ async def test_explicit_empty_action_is_abstain():
     )
     out = await _select(router)
     assert out["action_name"] == ""
+    assert out["answered"] is True
 
 
 @pytest.mark.asyncio

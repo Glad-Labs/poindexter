@@ -283,7 +283,7 @@ A catalog of every service, atom, and stage in `src/cofounder_agent/poindexter/s
 | `title_generation.py` | Canonical title generation + web-originality check. |
 | `title_originality_external.py` | External-article title originality check (GH-87). |
 | `title_searchability.py` | Title searchability — does a title carry something a person would type? |
-| `topic_batch_service.py` | Topic batch orchestrator — replaces topic_proposal_service. |
+| `topic_batch_service.py` | Topic batch orchestrator. |
 | `topic_dedup.py` | Topic deduplication — detect duplicate candidates against the live corpus. |
 | `topic_dedup_content.py` | Content-embedding topic deduplication (spec §1.4 escalation, 2026-07-12). |
 | `topic_dedup_guard.py` | Pre-enqueue semantic dedup guard for manually-injected topics. |
@@ -315,7 +315,7 @@ A catalog of every service, atom, and stage in `src/cofounder_agent/poindexter/s
 | `voice_agent_livekit.py` | voice_agent_livekit.py — LiveKit-backed voice agent for Poindexter. |
 | `voice_pipecat.py` | voice_pipecat.py — Shared Pipecat voice plumbing for every LiveKit surface. |
 | `voice_prompts.py` | Shared voice-agent system prompts (Emma persona + Claude-bridge TTS). |
-| `vram_budget.py` | Deterministic single-GPU VRAM footprint math (no I/O except read_model_arch). |
+| `vram_budget.py` | Deterministic VRAM footprint math (no I/O except read_model_arch). |
 | `watermark_cursor.py` | The high-water-mark rule for pulling from an eventually-visible source. |
 | `web_research.py` | Web Research — free local web search + content extraction. |
 | `webhook_delivery_service.py` | Webhook Delivery Service - delivers pipeline events to OpenClaw. |
@@ -687,10 +687,10 @@ A catalog of every service, atom, and stage in `src/cofounder_agent/poindexter/s
 | `internal_link_coherence.py` | Internal-link recommendation coherence gate. |
 | `media_gpu_skip.py` | Shared contention-skip reporting for the media stages (poindexter#914 P2). |
 | `media_regen.py` | Regenerate a task's frozen VIDEO scripts + shot lists in place. |
-| `multi_model_qa.py` | Multi-Model QA — adversarial review using different LLM providers. |
+| `multi_model_qa.py` | Multi-Model QA: the checks behind the ``qa.*`` pipeline atoms. |
 | `post_edit_service.py` | Operator-grade post editing — body + images — for awaiting_approval tasks. |
 | `posts_service.py` | PostsService — single SQL owner for posts, categories, and tags. |
-| `quality_service.py` | Unified Quality Assessment Service |
+| `quality_service.py` | Quality service: a quick, rule-based score for a draft. No model call. |
 | `short_hook_repair.py` | Repair a Short's opening line while it is still text. |
 | `snippet_repair.py` | Repair the search snippets of published posts that were cut mid-phrase. |
 | `task_metadata.py` | Single source of truth for the finalize ``task_metadata`` blob. |

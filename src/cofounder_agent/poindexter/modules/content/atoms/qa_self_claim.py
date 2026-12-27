@@ -103,6 +103,7 @@ from typing import Any
 from poindexter.modules.content.atoms._pool import resolve_pool
 from poindexter.modules.content.atoms._qa_rail_common import (
     not_applicable_review,
+    obeys_gate_switch,
     resolve_gate_states,
     reviewer_to_dict,
 )
@@ -892,6 +893,7 @@ def _na(reason: str) -> dict[str, Any]:
     )]}
 
 
+@obeys_gate_switch("self_claim")
 async def run(state: dict[str, Any]) -> dict[str, Any]:
     content = (state.get("content") or "").strip()
     site_config = state.get("site_config")

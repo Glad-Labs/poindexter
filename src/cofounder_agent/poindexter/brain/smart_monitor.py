@@ -134,13 +134,17 @@ _firing_state: dict[tuple[str, str], str] = {}
 # ``feedback_telegram_vs_discord``.
 _smartctl_missing_notified: bool = False
 
+# Same once-per-process latch for "smartctl runs but sees no drives".
+_no_drives_notified: bool = False
+
 
 def _reset_dedup_state() -> None:
     """Test helper — wipe the dedup + firing-state maps."""
     _alert_dedup_state.clear()
     _firing_state.clear()
-    global _smartctl_missing_notified
+    global _smartctl_missing_notified, _no_drives_notified
     _smartctl_missing_notified = False
+    _no_drives_notified = False
 
 
 # ---------------------------------------------------------------------------
@@ -840,7 +844,7 @@ async def run_smart_monitor_probe(
     Returns a structured summary suitable for inclusion in
     ``brain_decisions`` / the cycle's ``probe_results`` map.
     """
-    global _smartctl_missing_notified
+    global _smartctl_missing_notified, _no_drives_notified
 
     run_fn = run_fn or _run_smartctl
     which_fn = which_fn or shutil.which
@@ -909,23 +913,41 @@ async def run_smart_monitor_probe(
             "drives": {},
         }
 
-    # Enumerate drives. If scan returns zero, log + return ok (the
-    # operator may legitimately have no SMART-capable drives, e.g. a
-    # VM with virtio block devices).
+    # Enumerate drives. Zero is legitimate (a VM with virtio disks), and it
+    # is also what a containerised brain always sees: the Docker stack gives
+    # it smartctl but no /dev/nvme* or /dev/sd*. Say so once per process, as
+    # for the missing tool, instead of returning a quiet "ok" that reads as
+    # "the drives are fine". On that stack the Nvme* Prometheus rules
+    # (services/prometheus_rule_builder.py) watch the drives from the host.
     drives = _scan_drives(binary, run_fn=run_fn)
     if config["drive_filter"]:
         wanted = set(config["drive_filter"])
         drives = [d for d in drives if d.get("name") in wanted]
 
     if not drives:
+        detail = (
+            "smartctl found no drives, so this probe is checking nothing. "
+            "A brain running in a container normally sees none, because the "
+            "host's drives are not passed to it; there the Nvme* Prometheus "
+            "alerts cover drive health. A brain running on the host needs "
+            "root to see them."
+        )
+        if not _no_drives_notified:
+            _no_drives_notified = True
+            logger.info("[SMART_MONITOR] %s", detail)
+            await _emit_audit_event(
+                pool,
+                "probe.smart_monitor_no_drives",
+                detail,
+                extra={
+                    "reason": "scan_returned_no_drives",
+                    "drive_filter": list(config["drive_filter"] or []),
+                },
+            )
         return {
             "ok": True,
             "status": "no_drives",
-            "detail": (
-                "smartctl --scan-open returned no drives. If you "
-                "expected SMART monitoring, check that the brain is "
-                "running with sufficient privileges (root/admin)."
-            ),
+            "detail": detail,
             "drives": {},
         }
 

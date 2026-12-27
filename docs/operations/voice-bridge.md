@@ -1,9 +1,9 @@
 # Voice bridge — voice as a session-agnostic UI surface
 
-> **Production status (2026-06-22):** the Glad Labs prod instance has `voice_bridge_enabled=false`
-> (bridge worker removed; Emma/Speaches always-on TTS surface replaced it).
-> This doc describes the mechanism for operators who want to enable it.
-> Toggle with `poindexter settings set voice_bridge_enabled true`.
+> **Voice is parked on the Glad Labs install since 2026-08-19.** The LiveKit server
+> the bridge joins is not running (`voice` is not in `compose_profiles`), so
+> `voice-on` there fails to connect even though `voice_bridge_enabled` is `true`.
+> The rest of this page is for an install that runs the voice stack.
 
 The LiveKit MCP bridge lets a _running_ Claude Code session use voice as
 a UI surface: voice in becomes the next user input to that session;
@@ -97,9 +97,9 @@ debugging). Default is subprocess.
 ```text
 > voice-on
 voice on, talk to me. session_id=vb-1a2b3c4d
-  in_pipe:  <USERPROFILE>\.poindexter\voice\vb-1a2b3c4d.in
-  out_pipe: <USERPROFILE>\.poindexter\voice\vb-1a2b3c4d.out
-  room:     claude-bridge
+  in_pipe:  ~/.poindexter/voice/vb-1a2b3c4d.in
+  out_pipe: ~/.poindexter/voice/vb-1a2b3c4d.out
+  room:     poindexter
   watchdog: 1800s
 
 > [user starts talking; .in pipe fills with transcripts]
@@ -142,17 +142,16 @@ are read-only ollama, the bridge has the full live Claude Code session.
 
 ## Configuration (DB-first)
 
-All knobs live in `app_settings` (seeded by migration
-`20260507_022644_seed_voice_bridge_app_settings`):
+All knobs live in `app_settings`:
 
-| Key                                | Default         | Purpose                                              |
-| ---------------------------------- | --------------- | ---------------------------------------------------- |
-| `voice_bridge_enabled`             | `true`          | Master switch — when false, `voice_join_room` errors |
-| `voice_default_room`               | `claude-bridge` | LiveKit room when `channel_id` is omitted            |
-| `voice_bridge_stt_model`           | `base.en`       | faster-whisper model id                              |
-| `voice_bridge_tts_voice`           | `af_bella`      | Kokoro voice id                                      |
-| `voice_bridge_max_session_seconds` | `1800`          | Hard timeout — bridge auto-leaves                    |
-| `voice_bridge_chunk_max_chars`     | `500`           | TTS chunk size for interruptibility                  |
+| Key                                | Default       | Purpose                                              |
+| ---------------------------------- | ------------- | ---------------------------------------------------- |
+| `voice_bridge_enabled`             | `true`        | Master switch — when false, `voice_join_room` errors |
+| `voice_default_room`               | `poindexter`  | LiveKit room when `channel_id` is omitted            |
+| `voice_bridge_stt_model`           | `base.en`     | faster-whisper model id                              |
+| `voice_bridge_tts_voice`           | `bf_isabella` | Kokoro voice id                                      |
+| `voice_bridge_max_session_seconds` | `1800`        | Hard timeout — bridge auto-leaves                    |
+| `voice_bridge_chunk_max_chars`     | `500`         | TTS chunk size for interruptibility                  |
 
 Override at runtime:
 
@@ -172,10 +171,10 @@ The control plane (sessions, pipes, chunking, watchdog) is verified by
 the unit suite:
 
 ```bash
-cd mcp-server-voice && python -m pytest tests/test_livekit_bridge.py -v
+cd mcp-server-voice && uv run pytest tests/test_livekit_bridge.py -v
 ```
 
-23 tests, runs in &lt;1s, no network or audio. Plus a quick smoke test
+It takes a second or two and needs no network or audio. Plus a quick smoke test
 that exercises the full control plane end-to-end against the no-op
 audio plane:
 
@@ -187,12 +186,12 @@ The actual LiveKit + Whisper + Kokoro audio round-trip needs the
 voice-agent stack running and a 5090 (or CPU-only Whisper for the
 public release). To smoke that path:
 
-1. Bring the stack up: `docker compose -f docker-compose.local.yml up -d livekit voice-agent-livekit`
+1. Bring the stack up: `bash scripts/start-stack.sh up -d livekit voice-agent-livekit`
 2. The bridge selects the `PipecatAudioMediaPlane` by default now (shared
    `poindexter/services/voice_pipecat.py`); no manual wiring needed.
 3. Open `https://meet.livekit.io`, plug in `LIVEKIT_URL` + a client
    token (`python -m poindexter.services.voice_agent_livekit --print-client-token
---room claude-bridge --identity me`), join the room.
+--room poindexter --identity me`), join the room.
 4. Run `voice-on`, talk; verify `.in` fills; trigger `voice-speak` from
    the session; verify the room hears the TTS.
 
@@ -321,12 +320,12 @@ Kokoro stack:
 
 ```bash
 # Bring the LiveKit container up
-docker compose -f docker-compose.local.yml up -d livekit
+bash scripts/start-stack.sh up -d livekit
 
-# Set the LiveKit creds (same values as docker-compose.local.yml)
+# Set the LiveKit creds (livekit_api_key / livekit_api_secret in bootstrap.toml)
 export LIVEKIT_URL=ws://localhost:7880
-export LIVEKIT_API_KEY=devkey
-export LIVEKIT_API_SECRET=devsecret_change_me_change_me_change_me
+export LIVEKIT_API_KEY=<livekit_api_key>
+export LIVEKIT_API_SECRET=<livekit_api_secret>
 
 # Run the round-trip — joins the room as a second participant, publishes
 # a Whisper-decodable Kokoro clip, asserts STT lands on .in, writes a

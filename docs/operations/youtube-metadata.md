@@ -8,6 +8,7 @@
 | Description | `posts.excerpt` · tagged back-link (`utm_medium=video`) · "Watch the Short" when live · optional body snippet             | its package lead (else its first two sentences) · "Watch the full breakdown" when the long form is live · tagged back-link (`utm_medium=shorts`) · `#Shorts` + N keyword hashtags | 4,800 composed / 5,000 API cap |
 | Tags        | `posts.seo_keywords`, comma-split                                                                                         | same                                                                                                                                                                              | 30 tags / 500 joined chars     |
 | Captions    | an SRT transcribed from the uploaded video's own audio, attached after the upload (see [Caption tracks](#caption-tracks)) | same                                                                                                                                                                              | one track per language + name  |
+| Thumbnail   | composed at render time and reviewed with the video ([youtube-thumbnails.md](youtube-thumbnails.md))                      | composed too, but YouTube takes a custom Short thumbnail only from Partner Program channels                                                                                       | —                              |
 | Chapters    | `M:SS Title` lines from 0:00, written from the video's transcript and checked (see [Chapters](#chapters))                 | none                                                                                                                                                                              | 3 to 8, at least 20 s apart    |
 
 A **news Short** (a Short made from one news story with no post,
@@ -337,17 +338,22 @@ captions make, now under our control and editable as a file.
 
 ## Quota
 
-The YouTube Data API v3 is free; quota is units, not dollars (10,000/day).
-`videos.insert` costs ~1,600 — about 6 uploads/day. `videos.list` costs 1 and
-`videos.update` 50, so a full-channel metadata resync of a few dozen videos is
-quota-trivial next to a single upload. A caption track costs `captions.list`
-50 + `captions.insert` 400, so captioning the whole channel once is a few
-uploads' worth.
+The YouTube Data API v3 is free. It has two daily allowances
+([Google's table](https://developers.google.com/youtube/v3/determine_quota_cost)):
 
-**Backfills share the day's quota with uploads.** On 2026-10-18 a caption
-backfill (20 videos x 450 units) spent most of the 10,000, and the playlist
-backfill run straight after it failed on every remaining video with the same
-403, while any upload that day would have failed too. Since then:
+| Allowance       | Default            | Spent by                                                                                                       |
+| --------------- | ------------------ | -------------------------------------------------------------------------------------------------------------- |
+| Uploads         | 100 calls a day    | `videos.insert`                                                                                                |
+| Everything else | 10,000 units a day | metadata update 51 · caption track 450 · thumbnail 50 · playlist placement about 52 · new playlist or shelf 50 |
+
+Both reset at midnight Pacific. An upload used to cost 1,600 of the shared units,
+which is where older notes get "about 6 uploads a day".
+
+**Backfills share the 10,000 units with each other and with what follows an
+upload** (its captions, thumbnail and playlists). On 2026-10-18 a caption backfill
+(20 videos x 450 units) spent most of the day's units, and the playlist backfill
+run straight after it failed on every remaining video with the same 403. Since
+then:
 
 - the `captions`, `playlists` and `sync-metadata` dry runs print what `--apply`
   would spend (`QUOTA_UNITS` in `publish_adapters/youtube.py` holds the

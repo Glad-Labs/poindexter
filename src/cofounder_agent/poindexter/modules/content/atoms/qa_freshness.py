@@ -46,6 +46,7 @@ from typing import Any
 from poindexter.modules.content.atoms._pool import resolve_pool
 from poindexter.modules.content.atoms._qa_rail_common import (
     not_applicable_review,
+    obeys_gate_switch,
     resolve_gate_states,
     reviewer_to_dict,
 )
@@ -194,6 +195,12 @@ def _read(site_config: Any, key: str, default: Any) -> Any:
 # (reduced coverage)"), silently dropping the news-source signal and the
 # created_at fallback; test_freshness_task_facts_sql executes this against
 # the real schema so that cannot recur.
+#
+# ``discovered_by`` is still NULL on every production task (132 of 132 on
+# 2026-12-26): the writer's upsert rewrites the metadata that held it. Do not
+# reconnect it without changing the rule. Replayed with the real feed names, it
+# would have failed 14 more of those drafts. 8 were published, 7 of them how-to
+# guides whose sources were old but still right. See docs/architecture/anti-hallucination.md.
 _TASK_FACTS_SQL = """
     SELECT pt.created_at,
            (SELECT pv.stage_data -> 'task_metadata' ->> 'discovered_by'
@@ -259,6 +266,7 @@ def assess(
     }
 
 
+@obeys_gate_switch("freshness")
 async def run(state: dict[str, Any]) -> dict[str, Any]:
     content = (state.get("content") or "").strip()
     site_config = state.get("site_config")

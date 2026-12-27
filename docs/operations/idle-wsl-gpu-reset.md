@@ -3,17 +3,17 @@
 > **Platform: Windows + WSL2 + Docker Desktop only.** This whole document
 > describes a failure mode that does not exist on bare-metal Linux — there is
 > no WSL VM to hold GPU memory and no Docker Desktop to restart. Matt's host
-> moved to Pop!_OS in the 2026-07 migration, so nothing here runs there; it is
+> moved to Pop!_OS in the 2026-07 migration, so nothing here runs there. It is
 > kept for operators running Poindexter on Windows (the same reasoning that
 > keeps the `scripts/*.ps1` fleet in-tree, glad-labs-stack#3324). Read "this
 > host" below as "the Windows host you are running on".
 >
-> **The Linux equivalent** of the underlying concern — dormant GPU sidecars
-> holding memory — is `poindexter/brain/`'s sidecar-recycle probe
-> (glad-labs-stack#3398), not this script.
+> **On Linux,** the related problem is dormant GPU services holding system
+> memory. The brain's `sidecar_ram_watch.py` handles that, not this script.
 
-**Status:** built (PR 2, 2026-07-12), **not yet activated**. Registration and
-the first live run are a deliberate, supervised operator action — see
+**Status:** built 2026-07-12. The machine it was written for moved to Linux
+later that month, and this repo has no record of a completed live reset. Treat
+your first live run as a test and follow the
 [Activation runbook](#activation-runbook) below. Related:
 [`docs/architecture/video-render-vram-gate.md`](../architecture/video-render-vram-gate.md).
 
@@ -72,7 +72,7 @@ docker exec <container> python /opt/scripts/idle_wsl_gpu_reset_check.py …
 
 where repo-root `scripts/` is already bind-mounted at `/opt/scripts` and the
 image carries py3.13 + asyncpg + httpx. Container name defaults to
-`poindexter-worker`, overridable via `$env:POINDEXTER_IDLE_RESET_CONTAINER`. The
+`poindexter-worker`, overridable via `$env:POINDEXTER_IDLE_RESET_CONTAINER`.
 Availability is probed **per call** (not cached), because the post-reset
 `--stamp-cooldown` / `--notify` calls happen after `wsl --shutdown` tore the
 container down and the stack came back. The probe **retries** (3 attempts, 2 s
@@ -161,7 +161,7 @@ this script can bounce every container on the box.
    (or via the console). The Scheduled Task is still disabled at this point —
    this only arms the _decision logic_, not the schedule.
 
-4. **One supervised live reset, Matt at the keyboard:**
+4. **One supervised live reset, with you at the keyboard:**
 
    ```powershell
    .\scripts\idle-wsl-gpu-reset.ps1

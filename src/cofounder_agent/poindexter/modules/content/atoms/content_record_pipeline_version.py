@@ -3,7 +3,9 @@
 Extracted from FinalizeTaskStage. Calls PipelineDB.upsert_version to
 ensure the pipeline_versions row is written (poindexter#473).
 
-Idempotent — upsert semantics mean re-running is safe.
+Idempotent — upsert semantics mean re-running is safe. After
+``content.persist_task`` it only fills in a missing row: the draft is already
+open for review by then, and an operator's edit must win.
 
 Produces: stages["5_version_recorded"] = True.
 
@@ -100,7 +102,13 @@ async def run(state: dict[str, Any]) -> dict[str, Any]:
         if task_metadata:
             version_data["metadata"] = task_metadata
             version_data["task_metadata"] = task_metadata
-        await PipelineDB(database_service.pool).upsert_version(task_id, version_data)
+        # A populated task_metadata means content.persist_task already stored this
+        # row AND opened the draft for review. social.generate_drafts runs in
+        # between (about 80 s), so by now an operator may have edited it:
+        # writing the pipeline's copy again would silently undo the edit.
+        await PipelineDB(database_service.pool).upsert_version(
+            task_id, version_data, insert_only=bool(task_metadata),
+        )
         stages = state.get("stages") or {}
         stages["5_version_recorded"] = True
         logger.info("[content.record_pipeline_version] pipeline_versions upserted for %s", task_id)

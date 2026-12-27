@@ -17,6 +17,8 @@ rails outside the OSS qa.* set.
 
 from __future__ import annotations
 
+import functools
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 from poindexter.services.logger_config import get_logger
@@ -484,6 +486,70 @@ async def resolve_gate_states(qa: Any) -> dict[str, Any]:
     return states
 
 
+async def _gates_switched_off(state: dict[str, Any], gates: tuple[str, ...]) -> set[str]:
+    """Which of ``gates`` have ``qa_gates.enabled = false`` right now.
+
+    A gate table that can't be read switches nothing off: the rail runs, and
+    its own ``resolve_gate_states`` call is what fails loudly on a broken read.
+    """
+    from poindexter.services.qa_gates_db import load_qa_gate_chain
+
+    pool = getattr(state.get("database_service"), "pool", None) or getattr(
+        state.get("site_config"), "_pool", None,
+    )
+    try:
+        chain = await load_qa_gate_chain(pool, only_enabled=False)
+        return {g.name for g in chain if not g.enabled} & set(gates)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(
+            "[qa] could not read the enabled switch for %s (%s: %s) — running the rail",
+            ", ".join(gates), type(exc).__name__, exc,
+        )
+        return set()
+
+
+def obeys_gate_switch(
+    *gates: str, skip_run: bool = True,
+) -> Callable[[Callable[..., Awaitable[dict[str, Any]]]], Callable[..., Awaitable[dict[str, Any]]]]:
+    """Make a rail atom's ``run`` honour ``qa_gates.enabled``.
+
+    ``poindexter qa-gates disable <name>`` promises the check is skipped. Only
+    ``MultiModelQA.review()`` ever read that column, and nothing has called it
+    since QA moved to one atom per rail (#355), so a disabled gate kept running
+    — and a disabled *required* gate kept vetoing drafts — until 2026-12-26.
+
+    ``gates`` are the ``qa_gates`` rows the atom reports under. When all of
+    them are off the atom does not run. When some are, it runs and the reviews
+    belonging to the disabled ones are dropped. ``skip_run=False`` is for an
+    atom whose main job is not the review (it still has to do that job).
+    """
+    def decorate(
+        run: Callable[..., Awaitable[dict[str, Any]]],
+    ) -> Callable[..., Awaitable[dict[str, Any]]]:
+        @functools.wraps(run)
+        async def wrapper(state: dict[str, Any], *args: Any, **kwargs: Any) -> dict[str, Any]:
+            off = await _gates_switched_off(state, gates)
+            if off and skip_run and off == set(gates):
+                logger.info(
+                    "[qa] skipped %s: disabled in qa_gates", ", ".join(sorted(off)),
+                )
+                return {}
+            out = await run(state, *args, **kwargs)
+            reviews = out.get("qa_rail_reviews") if off and isinstance(out, dict) else None
+            if not reviews:
+                return out
+            from poindexter.services.qa_gates_db_writer import reviewer_to_gate
+
+            kept = [r for r in reviews if reviewer_to_gate(r.get("reviewer")) not in off]
+            out = {k: v for k, v in out.items() if k != "qa_rail_reviews"}
+            return {**out, "qa_rail_reviews": kept} if kept else out
+
+        wrapper.gate_switches = gates  # type: ignore[attr-defined]  # read by the coverage test
+        return wrapper
+
+    return decorate
+
+
 # Gates qa.aggregate may re-invoke once when required-and-absent
 # (poindexter#1012). Only transient-LLM-shaped rails belong here — a
 # deterministic rail (programmatic_validator) or an HTTP rail
@@ -563,6 +629,7 @@ __all__ = [
     "RERUNNABLE_GATES",
     "aggregate_rail_reviews",
     "is_rescuable_reject",
+    "obeys_gate_switch",
     "known_wrong_fact_rescued",
     "missing_required_gates",
     "not_applicable_review",

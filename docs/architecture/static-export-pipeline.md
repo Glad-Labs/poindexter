@@ -191,9 +191,15 @@ The DR tool's default is held to the site's exactly, path included.
 
 **"R2 is stale, what do I do?"**
 
-1. Check the reconciliation watchdog's last `job_runs` entry — if it's
-   firing and the rebuild is failing, the metric in
-   `static_export_reconciliation` job logs will show `rebuild_ok=0`.
+1. Check the watchdog's last runs. A `rebuild_ok` of `0` in
+   `details.metrics` means the rebuild itself is failing:
+
+   ```sql
+   SELECT timestamp, details FROM audit_log
+   WHERE event_type = 'job_run' AND source = 'static_export_reconciliation'
+   ORDER BY timestamp DESC LIMIT 5;
+   ```
+
 2. Run a manual rebuild via the MCP `rebuild_static_export` tool or
    directly: `docker exec poindexter-worker python -c "..."` invoking
    `services.static_export_service.export_full_rebuild`.

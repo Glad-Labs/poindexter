@@ -69,7 +69,11 @@ import re
 from typing import Any
 
 from poindexter.modules.content.atoms._pool import resolve_pool
-from poindexter.modules.content.atoms._qa_rail_common import resolve_gate_states, reviewer_to_dict
+from poindexter.modules.content.atoms._qa_rail_common import (
+    obeys_gate_switch,
+    resolve_gate_states,
+    reviewer_to_dict,
+)
 from poindexter.modules.content.multi_model_qa import MultiModelQA, ReviewerResult
 from poindexter.plugins.atom import AtomMeta, FieldSpec
 from poindexter.utils.json_extract import extract_json_object
@@ -311,6 +315,7 @@ def _degraded(reason: str) -> None:
     )
 
 
+@obeys_gate_switch("person_mention")
 async def run(state: dict[str, Any]) -> dict[str, Any]:
     content = (state.get("content") or "").strip()
     site_config = state.get("site_config")

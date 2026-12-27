@@ -187,7 +187,7 @@ flowchart LR
     kernel --> store --> fe
 ```
 
-The content pipeline itself is a declarative LangGraph DAG stored in the database — 49 nodes covering research, writing, image generation, the 17 QA rails, SEO, and publish. Swap any piece as long as it writes the same tables. Full diagrams and design rationale in [`docs/architecture/`](https://gladlabs.mintlify.app/docs/architecture/overview). To read the code itself, start with the [code tour](CODE_TOUR.md): six short files that show how it's built.
+The content pipeline itself is a LangGraph graph stored in the database — 49 nodes covering research, writing, image generation, the 17 QA rails, SEO, and publish. Swap any piece as long as it writes the same tables. Full diagrams and design rationale in [`docs/architecture/`](https://gladlabs.mintlify.app/docs/architecture/overview). To read the code itself, start with the [code tour](CODE_TOUR.md): six short files that show how it's built.
 
 ## Key features
 
@@ -286,7 +286,7 @@ Built by one person in evening hours, directing AI coding agents (Claude Code) t
 **What works today**
 
 - Full content pipeline end-to-end on the author's daily-driver setup (RTX 5090, 64 GB RAM, Pop!\_OS). Single-operator content business publishing daily.
-- 230+ live posts on [gladlabs.io](https://www.gladlabs.io) (400+ posts total, 2,000+ pipeline runs).
+- 230+ live posts on [gladlabs.io](https://www.gladlabs.io) (410+ posts total, 2,000+ pipeline runs).
 - 23,000+ unit tests passing in CI on every push, plus migrations smoke test and link-rot CI.
 - `poindexter setup --auto` takes a fresh clone to a healthy local stack — no `.env` file, no manual secret wrangling — and the quick start above runs on a clean GitHub runner every week (with a tiny stand-in model, since a runner has no GPU), failing unless the queued post reaches the approval queue.
 - Live in-place upgrades — schema changes applied to a running instance with zero data loss.
@@ -326,10 +326,10 @@ Full technical docs at [gladlabs.mintlify.app](https://gladlabs.mintlify.app/doc
 
 - **[Quickstart](https://gladlabs.mintlify.app/docs/quickstart)** — the long-form version of the setup above, with verification at every step
 - **[Architecture overview](https://gladlabs.mintlify.app/docs/architecture/overview)** — how the pieces fit together
-- **[Multi-agent pipeline](https://gladlabs.mintlify.app/docs/architecture/multi-agent-pipeline)** — the content pipeline + cross-model QA
+- **[Multi-agent pipeline](https://gladlabs.mintlify.app/docs/architecture/multi-agent-pipeline)** — every step an article goes through
 - **[Database schema](https://gladlabs.mintlify.app/docs/architecture/database-schema)** — every table + the migration system
 - **[CLI reference](https://gladlabs.mintlify.app/docs/operations/cli-reference)** — every `poindexter` subcommand
-- **[Plugin authoring](https://gladlabs.mintlify.app/docs/operations/extending-poindexter)** — write Taps, Stages, Reviewers, Jobs, Probes, Modules
+- **[Plugin authoring](https://gladlabs.mintlify.app/docs/operations/extending-poindexter)** — add pipeline steps, quality checks, model providers, topic sources, jobs and modules
 - **[Troubleshooting](https://gladlabs.mintlify.app/docs/operations/troubleshooting)** — production issues we've actually hit
 
 ## Contributing

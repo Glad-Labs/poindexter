@@ -2,7 +2,7 @@
 
 **File:** `src/cofounder_agent/poindexter/services/publish_service.py`
 **Tested by:** `src/cofounder_agent/tests/unit/services/test_publish_service.py`
-**Last reviewed:** 2026-04-30
+**Last reviewed:** 2026-12-26
 
 ## What it does
 

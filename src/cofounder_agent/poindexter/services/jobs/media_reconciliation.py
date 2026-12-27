@@ -707,13 +707,6 @@ class MediaReconciliationJob:
                 },
             )
 
-        logger.warning(
-            "media_reconciliation: drift detected — %d missing podcast, "
-            "%d missing video, %d podcast R2-lost out of %d scanned",
-            len(missing_podcast), len(missing_video),
-            len(redeliver_podcast), len(rows),
-        )
-
         # ---- Pass 2: self-heal genuinely-absent media ------------------
         # NEITHER lane authors media. On drift the watchdog re-dispatches the
         # gated pipeline (clear the source task's dispatch marker, capped per
@@ -798,6 +791,17 @@ class MediaReconciliationJob:
         drift_changed = drift_fp != await _read_last_drift_fingerprint(pool)
         if drift_changed:
             await _write_last_drift_fingerprint(pool, drift_fp)
+        # The log follows the same rule: posts too old to re-dispatch stay
+        # missing for good, and warning about them every cycle was ~670
+        # identical lines a week.
+        logger.log(
+            logging.WARNING if drift_changed else logging.INFO,
+            "media_reconciliation: %s — %d missing podcast, "
+            "%d missing video, %d podcast R2-lost out of %d scanned",
+            "drift detected" if drift_changed else "drift unchanged",
+            len(missing_podcast), len(missing_video),
+            len(redeliver_podcast), len(rows),
+        )
         if alert_on_drift and drift_changed:
             preview_podcast = "\n".join(
                 f"- {r['id']} — {r['title'][:60]}"

@@ -25,26 +25,25 @@ The shape of the system — pipelines, plugins, modules, retrieval.
 
 - [architecture/overview.md](architecture/overview.md) — top-level architecture
 - [architecture/multi-agent-pipeline.md](architecture/multi-agent-pipeline.md) —
-  cross-model QA + writer/critic pipeline
+  every step an article goes through, from topic to approval
 - [architecture/anti-hallucination.md](architecture/anti-hallucination.md) —
   prompts + LLM QA + programmatic validator (three independent layers)
 - [architecture/database-schema.md](architecture/database-schema.md) —
   every table + migration system
 - [architecture/plugin-architecture.md](architecture/plugin-architecture.md) —
-  the plugin Protocols (Tap, Probe, Job, Stage, LLMProvider, etc.)
+  how plugins are found, and which kinds you can add
 - [architecture/module-v1.md](architecture/module-v1.md) — business
-  modules (ContentModule, FinanceModule overlay)
+  modules: folders that own one business function
 - [architecture/rag-retrieval-stack.md](architecture/rag-retrieval-stack.md) —
   LlamaIndex `BaseRetriever` over pgvector (`rag_engine_enabled`)
 - [architecture/niches-and-rag-modes.md](architecture/niches-and-rag-modes.md) —
-  per-niche writer modes (TOPIC_ONLY / CITATION_BUDGET / STORY_SPINE /
-  TWO_PASS)
+  niches, topic discovery and the two-pass writer
 - [architecture/cost-tier-routing.md](architecture/cost-tier-routing.md) —
   model selection via per-step `*_model` pins
 - [architecture/prompt-management.md](architecture/prompt-management.md) —
-  UnifiedPromptManager (Langfuse-first, YAML fallback)
+  where prompts live (`SKILL.md` packs) and how to change them
 - [architecture/poindexter-as-engine.md](architecture/poindexter-as-engine.md) —
-  mental model: engine + employees
+  what belongs to the engine, and how clients connect to it
 - [architecture/static-export-pipeline.md](architecture/static-export-pipeline.md) —
   push-only JSON export to S3-compatible storage
 - [architecture/url-scraper-ssrf-guard.md](architecture/url-scraper-ssrf-guard.md) —
@@ -81,15 +80,15 @@ is in [reference/services.md](reference/services.md).
 
 - [operations/local-development-setup.md](operations/local-development-setup.md) —
   end-to-end walkthrough (`poindexter setup`, model pulls, stack startup)
-- [operations/fresh-db-setup.md](operations/fresh-db-setup.md) — verifying
-  migrations against an empty Postgres
+- [operations/fresh-db-setup.md](operations/fresh-db-setup.md) — checking that an
+  empty database becomes a working one (a test, not the install steps)
 - [operations/cli-reference.md](operations/cli-reference.md) — the
   `poindexter` command groups you use most, with worked examples
 - [operations/environment-variables.md](operations/environment-variables.md) —
   the small set of env vars used for Docker bootstrap (everything else
   lives in `app_settings`)
 - [operations/troubleshooting.md](operations/troubleshooting.md) —
-  real production incidents we've hit, with symptoms and fixes
+  known symptoms, what causes them, and what to do
 - [operations/incident-response.md](operations/incident-response.md) —
   on-call runbook
 - [operations/disaster-recovery.md](operations/disaster-recovery.md) —
@@ -105,14 +104,14 @@ is in [reference/services.md](reference/services.md).
 - [operations/ci-deploy-chain.md](operations/ci-deploy-chain.md) —
   how Poindexter itself ships (GitHub Actions + Vercel + local worker)
 - [operations/extending-poindexter.md](operations/extending-poindexter.md) —
-  how to add Stages, Reviewers, Adapters, Providers, Taps, Probes,
-  Jobs, Modules
+  how to add pipeline steps, quality checks, publishing platforms, model
+  providers, topic sources, jobs and modules
 - [operations/migrations.md](operations/migrations.md) — `YYYYMMDD_HHMMSS_`
   prefix convention + runner contract
 - [operations/niche-topic-discovery-operator-guide.md](operations/niche-topic-discovery-operator-guide.md) —
   `poindexter topics` workflow
 - [operations/litellm-cutover-rollback.md](operations/litellm-cutover-rollback.md) —
-  rollback procedure for the LiteLLM cutover
+  switching the LLM provider, and what to do when a LiteLLM update breaks something
 - [operations/ports.md](operations/ports.md) — the local-services port
   map
 - [operations/voice-bridge.md](operations/voice-bridge.md) — LiveKit +

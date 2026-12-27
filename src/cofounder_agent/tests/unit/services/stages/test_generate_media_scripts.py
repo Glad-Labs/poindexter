@@ -17,6 +17,7 @@ import pytest
 
 from poindexter.modules.content.stages.generate_media_scripts import (
     GenerateMediaScriptsStage,
+    _article_max_chars,
     _build_scene_prompt,
     _build_video_narration_prompt,
     _parse_scene_output,
@@ -97,6 +98,33 @@ def test_scene_prompt_carries_target_no_hardcoded_counts() -> None:
     # The old hardcoded literals are gone.
     assert "150 words" not in p
     assert "60-second" not in p
+
+
+def test_both_video_prompts_carry_the_end_of_a_long_article() -> None:
+    """They stopped at 3,500 and 3,000 characters, so most articles lost their
+    ending before the script was written."""
+    article = "filler " * 2000 + "THE FINAL INSIGHT"
+    ask = {"target_seconds": 45, "target_words": 94}
+    assert "THE FINAL INSIGHT" in _build_scene_prompt("T", article, "Site", **ask)
+    assert "THE FINAL INSIGHT" in _build_video_narration_prompt("T", article, **ask)
+    short = _build_video_narration_prompt("T", article, **ask, article_max_chars=100)
+    assert "THE FINAL INSIGHT" not in short
+
+
+def test_article_limit_comes_from_settings() -> None:
+    sc = SimpleNamespace(get_int=lambda key, default: {
+        "media_scripts_article_max_chars": 9000}.get(key, default))
+    assert _article_max_chars(sc) == 9000
+    assert _article_max_chars(None) == 24000
+
+
+def test_length_ask_is_repeated_after_the_article() -> None:
+    """With the whole article in front of it, the model reads it out unless the
+    word count is the last thing it sees."""
+    prompt = _build_video_narration_prompt(
+        "T", "ARTICLE BODY", target_seconds=180, target_words=378,
+    )
+    assert "378 words" in prompt.split("ARTICLE BODY")[1]
 
 
 def test_trim_noop_within_budget() -> None:

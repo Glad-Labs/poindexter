@@ -1,15 +1,24 @@
 # Video-render VRAM gate + reclaim
 
-**Status:** gate live (PR 1, 2026-07-12). Reclaim live (PR 2, 2026-07-12) — the idle-WSL-reset half of PR 2 ships disabled pending a supervised live run (see below). **Related:** [`video-pipeline-redesign.md`](video-pipeline-redesign.md), plan `docs/superpowers/plans/2026-07-12-video-render-vram-gate-reclaim.md`.
+**Last Updated:** 2026-12-26
 
-## Problem
+A video render needs about 25 GB on the graphics card, and on a desktop machine the
+screen uses the same card. If too little is free, the render crashes and can take the
+desktop with it. In July 2026 that happened repeatedly, because the render started
+without looking.
 
-The Wan 2.2 TI2V-5B hero renderer (`scripts/wan-server.py`) loads **~24 GB resident** onto `pipeline_gpu_index` — on the operator box that's the **RTX 5090, which also drives the desktop**. When stale WSL2/Docker GPU retention (`vmwp`/`vmmemWSL`) plus the desktop compositor already hold ~18 GB, the render's 24 GB pushes demand past the card's 32 GB:
+So before each render:
 
-- **CUDA OOM** → the render process crashes/SIGKILLs (and can leak its allocation into the WSL VM, shrinking headroom further), and
-- **WDDM spills to shared system RAM** → the display compositor starves → **the desktop locks up.**
+1. **Check.** If less than `media_render_min_free_vram_gb` (25) is free, or the figure
+   can't be read, the render does not start.
+2. **Make room.** Other models that are idle are asked to leave, then it checks once
+   more.
+3. **Wait.** If there still isn't enough, nothing is lost. The next cycle, five minutes
+   later, tries again.
 
-Root-cause investigation (2026-07-12): the scheduler's pre-render eviction only frees Ollama (~0.3 GB resident), never the ~18 GB actually occupying the card, so the render dispatched blind and oversubscribed. Renders succeeded only overnight, when the desktop was idle and the card was clear.
+The rest of this page explains each part, and records what was measured. Many sections
+are dated because each one came from a real failure. Parts about WSL apply only to
+Windows hosts. See also [the video pipeline](video-pipeline-redesign.md).
 
 ## The gate
 
@@ -555,15 +564,15 @@ The full escalation ladder is now finite at every rung: **N free outage retries 
 | ---------------------------- | ------- | ------------------------------------------------------------------------------------------------------------------- |
 | `media_pipeline_unclaim_max` | `3`     | Free outage retries per task before the dispatch marker is left set. `0` disables the un-claim (watchdog owns all). |
 
-## Idle-only WSL/Docker reset (PR 2, host-side — build shipped, registration deferred)
+## Idle-only WSL/Docker reset (Windows hosts only)
 
 The ~8.6 GB `vmwp`/`vmmemWSL` retention only returns to the host on `wsl --shutdown` + a Docker Desktop restart — a container restart doesn't touch it, and `wsl --shutdown` alone breaks GPU passthrough until Docker restarts too. The containerized worker runs _inside_ WSL and cannot reset it; this has to be a Windows host task.
 
 `scripts/idle-wsl-gpu-reset.ps1` acts only when **all** hold: the user has been idle ≥ `idle_wsl_reset_min_idle_minutes` minutes (`GetLastInputInfo`), no `pipeline_tasks` are `in_progress`/`claimed` and no media dispatch is in flight, render-GPU free VRAM is below `idle_wsl_reset_trigger_free_vram_gb` AND GPU utilization is low (not gaming), and the last reset was ≥ `idle_wsl_reset_cooldown_hours` ago. `-DryRun` evaluates every condition and prints the decision without resetting anything.
 
-`scripts/register-idle-wsl-reset.ps1` registers the Windows Scheduled Task — **shipped but not yet run against this machine.** Per `feedback_rebuild_authority` / the explicit-permission tier for persistent host configuration, actually registering the task (even disabled) and running the first live reset are held for a session with Matt at the keyboard: `-DryRun` gets validated against live state first, then the task registers **disabled**, then one **supervised** live reset confirms the stack bounces cleanly and self-heals before it's ever enabled to run unattended. Runbook: [`docs/operations/idle-wsl-gpu-reset.md`](../operations/idle-wsl-gpu-reset.md).
+`scripts/register-idle-wsl-reset.ps1` registers the Windows Scheduled Task, disabled. Arm it only after a dry run against live state and one supervised live reset that brought the whole stack back. The reference machine moved to Linux, where this problem doesn't exist. Runbook: [`docs/operations/idle-wsl-gpu-reset.md`](../operations/idle-wsl-gpu-reset.md).
 
 ## What this does and doesn't do
 
 - **Does:** guarantee a video render never oversubscribes the display GPU → **no more desktop freezes.** Actively reclaims the ~7 GB image-gen slice before giving up on a cycle. Bounds the outage un-claim so a piece that fails on its own footprint stops re-rendering instead of looping on the 5-minute cron. Recycles the ComfyUI sidecar's **host-RAM** footprint too (PID-1 RSS+swap watermark, queue-idle verified twice) via the brain-side `comfyui_ram_watch` probe — the #999 class's second axis.
-- **Doesn't (yet):** touch the ~8.6 GB WSL2 retention — that needs the idle-only host reset, which is built but not yet enabled on this machine (supervised activation pending).
+- **Doesn't:** touch the ~8.6 GB that WSL2 can keep on a Windows host. That needs the idle-only reset above.

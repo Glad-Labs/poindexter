@@ -78,32 +78,30 @@ return model.removeprefix("ollama/")  # OllamaClient wants the bare name
 Each model-selecting call site and the pin it reads. To move a step to a
 different model, set its pin — nothing else is affected.
 
-| Call site                                                | Pin (`app_settings` key)                             | On unset                                  |
-| -------------------------------------------------------- | ---------------------------------------------------- | ----------------------------------------- |
-| `ai_content_generator` (writer)                          | `pipeline_writer_model` → `pipeline_fallback_model`  | critic rejects everything → check the pin |
-| `multi_model_qa` critic + gate critics                   | `pipeline_critic_model` → `qa_fallback_critic_model` | notify(critical) + raise                  |
-| `self_review.self_review_and_revise`                     | `writer_self_review_model`                           | notify + raise                            |
-| `title_generation` (SEO title regen)                     | `pipeline_writer_model`                              | notify(advisory) + return None            |
-| `podcast_service` (script generation)                    | `podcast_script_model` → `default_ollama_model`      | notify + regex-script fallback            |
-| `image_service` (search-query gen)                       | `image_search_query_model`                           | notify + raise                            |
-| `image_decision_agent` (image direction)                 | `model_role_image_decision`                          | notify + page                             |
-| `image_providers.ai_generation` (image-gen prompt synth) | `image_prompt_model`                                 | soft fallback prompt                      |
-| `video_service` (image-gen slideshow prompt)             | `video_slideshow_prompt_model`                       | notify(critical) + raise                  |
-| `stages.generate_media_scripts`                          | `video_scene_model` → `default_ollama_model`         | skip stage (non-critical)                 |
-| `stages.generate_video_shot_list` / `review_…`           | `video_director_model` → `video_scene_model`         | skip stage (non-critical)                 |
-| `jobs.collapse_old_embeddings`                           | `embedding_collapse_summary_model`                   | notify(critical) + raise                  |
-| `handlers.retention_summarize_to_table`                  | `memory_compression_summary_model`                   | notify(critical) + raise                  |
-| `social_poster` (social copy gen)                        | `social_poster_fallback_model`                       | notify(critical) + raise                  |
-| `ragas_eval` (judge model)                               | `ragas_judge_model`                                  | notify(critical) + raise                  |
-| `deepeval_rails` (judge model)                           | `deepeval_judge_model`                               | notify(critical) + raise                  |
-| `self_consistency_rail` (agreement probe)                | `pipeline_local_writer_model` → writer (if local)    | advisory — degrade to skipped             |
-| `narrate_bundle` (dev-diary narration)                   | `pipeline_local_writer_model` → writer (if local)    | fail loud (paid writer + no local pin)    |
-| `pipeline_architect` (graph composition)                 | `pipeline_architect_model` → local writer            | fail loud (raise; no local pin)           |
-| `triage_routes` (alert triage)                           | `ops_triage_writer_model` → local writer             | advisory — empty diagnosis                |
-| `remediation_routes` (firefighter select)                | `ops_firefighter_model` → local writer               | advisory — degrade to abstain             |
+| Call site                                                       | Pin (`app_settings` key)                             | On unset                                  |
+| --------------------------------------------------------------- | ---------------------------------------------------- | ----------------------------------------- |
+| `ai_content_generator` (writer)                                 | `pipeline_writer_model` → `pipeline_fallback_model`  | critic rejects everything → check the pin |
+| `multi_model_qa` critic + gate critics                          | `pipeline_critic_model` → `qa_fallback_critic_model` | notify(critical) + raise                  |
+| `self_review.self_review_and_revise`                            | `writer_self_review_model`                           | notify + raise                            |
+| `title_generation` (SEO title regen)                            | `pipeline_writer_model`                              | notify(advisory) + return None            |
+| `podcast_service` (script generation)                           | `podcast_script_model` → `default_ollama_model`      | notify + regex-script fallback            |
+| `image_service` (search-query gen)                              | `image_search_query_model`                           | notify + raise                            |
+| `image_decision_agent` (image direction)                        | `model_role_image_decision`                          | notify + page                             |
+| `image_providers.ai_generation` (image-gen prompt synth)        | `image_prompt_model`                                 | soft fallback prompt                      |
+| `stages.generate_media_scripts`                                 | `video_scene_model` → `default_ollama_model`         | skip stage (non-critical)                 |
+| `stages.generate_video_shot_list` / `review_…`                  | `video_director_model` → `video_scene_model`         | skip stage (non-critical)                 |
+| `retention_summarize_to_table`, `retention_embeddings_collapse` | `memory_compression_summary_model`                   | notify(critical) + raise                  |
+| `social_poster` (social copy gen)                               | `social_poster_fallback_model`                       | notify(critical) + raise                  |
+| `ragas_eval` (judge model)                                      | `ragas_judge_model`                                  | notify(critical) + raise                  |
+| `deepeval_rails` (judge model)                                  | `deepeval_judge_model`                               | notify(critical) + raise                  |
+| `self_consistency_rail` (agreement probe)                       | `pipeline_local_writer_model` → writer (if local)    | advisory — degrade to skipped             |
+| `narrate_bundle` (dev-diary narration)                          | `pipeline_local_writer_model` → writer (if local)    | fail loud (paid writer + no local pin)    |
+| `pipeline_architect` (graph composition)                        | `pipeline_architect_model` → local writer            | fail loud (raise; no local pin)           |
+| `triage_routes` (alert triage)                                  | `ops_triage_writer_model` → local writer             | advisory — empty diagnosis                |
+| `remediation_routes` (firefighter select)                       | `ops_firefighter_model` → local writer               | advisory — degrade to abstain             |
 
 The two LLM-judge advisory rails (`ragas_eval`, `deepeval_rails`) and the two
-hygiene-summary jobs (`collapse_old_embeddings`, `retention_summarize_to_table`)
+hygiene-summary jobs (`retention_embeddings_collapse`, `retention_summarize_to_table`)
 should point at a **sub-writer-size** model (e.g. `ollama/phi4:14b`, ~8 GB) so
 background/advisory work doesn't load the ~17 GB writer into VRAM. That contract
 is pinned by `tests/unit/services/migrations/test_hygiene_summary_model_rightsize.py`.
@@ -162,47 +160,11 @@ them; that coupling is what per-step pins removed.
 UPDATE app_settings SET value = 'ollama/gemma3:27b' WHERE key = 'model_role_image_decision';
 ```
 
-### "I want a cloud model on a pin (e.g. premium QA for high-stakes critic calls)"
+### "I want a cloud model on one of these pins"
 
-Two steps — the model pin **and** the paid-endpoint opt-in. Both are required;
-the pin alone gets refused.
-
-1. **Point the pin at a paid model.** `cost_guard.py`'s daily/monthly cap fires
-   before the call, so you can't accidentally blow the budget:
-
-   ```sql
-   UPDATE app_settings SET value = 'anthropic/claude-sonnet-4-6' WHERE key = 'pipeline_critic_model';
-   ```
-
-2. **Authorise paid endpoints.** The LiteLLM router default-denies any non-local
-   model prefix (`anthropic/`, `openai/`, `gemini/`, …) or non-local `api_base`
-   per `feedback_no_paid_apis` — so step 1 on its own raises
-   `LiteLLMProvider refuses paid model prefix …`. Open the gate by flipping the
-   flat operator key:
-
-   ```bash
-   poindexter settings set plugin.llm_provider.litellm.allow_paid_base_url true
-   ```
-
-   > **One effective key.** `allow_paid_base_url` resolves from the flat
-   > `plugin.llm_provider.<provider>.allow_paid_base_url` row — what the seed,
-   > the refusal message, and `poindexter settings set` all reference. The
-   > dispatcher's `get_provider_config` folds that row into the provider's
-   > config, so you never have to hand-edit the nested JSON `config` blob. A
-   > value already inside that nested blob still wins if present (backcompat),
-   > but the flat row is the supported path. Swap `litellm` for `openai_compat`
-   > if that's the provider configured for the tier.
-
-The provider for that call is selected separately via
-`plugin.llm_provider.primary.<tier>` (the tier→provider axis, still in place).
-
-Pointing a pin at a paid model is necessary but not sufficient — see the
-checklist below for the two other switches a cloud call needs.
-
-### "I want a cloud model on any pin" — full enablement checklist
-
-A `*_model` pin like `anthropic/claude-sonnet-5` needs three things before the
-first call succeeds. All three live in `app_settings`; nothing goes in
+Point the pin at the model
+(`poindexter settings set pipeline_critic_model anthropic/claude-sonnet-5`), then
+set up three things before the first call succeeds. All three live in `app_settings`; nothing goes in
 container env files.
 
 1. **Credential.** Put the API key in the matching `is_secret=true` row —
@@ -212,20 +174,17 @@ container env files.
    which stamps the decrypted value into the `*_API_KEY` env var LiteLLM
    auto-discovers. Empty rows are the normal local-only state and stamp
    nothing.
-2. **Paid-endpoint gate.** The provider refuses non-local model prefixes by
-   default. Opt in on the **plugin config row's nested `config` object** (the
-   flat `plugin.llm_provider.litellm.allow_paid_base_url` row is seeded for
-   discoverability, but the provider reads the JSON row):
+2. **Paid-endpoint gate.** The provider refuses non-local models until you
+   opt in:
 
-   ```sql
-   UPDATE app_settings
-   SET value = jsonb_set(value::jsonb, '{config,allow_paid_base_url}', 'true')::text
-   WHERE key = 'plugin.llm_provider.litellm';
+   ```bash
+   poindexter settings set plugin.llm_provider.litellm.allow_paid_base_url true
    ```
 
 3. **Budget headroom.** `daily_spend_limit_usd` / `monthly_spend_limit_usd`
    are enforced before every paid dispatch (fails closed). Size them for the
-   expected traffic or the first over-cap call raises `CostGuardExhausted`.
+   expected traffic or calls past the cap run on a local model instead (see
+   [Cost guard](services/cost_guard.md)).
 
 One knob to know about: cloud calls that don't pass an explicit `max_tokens`
 get the `cloud_max_tokens` floor (default 8192, tunable on the same nested
@@ -237,8 +196,8 @@ never capped by this.
 ### "I want to see which model fired for which call"
 
 Every call goes through `cost_logs` (the LiteLLM cost-tracking path), which
-records `model`, `prompt_tokens`, `completion_tokens`, `cost_usd`, and a
-`purpose` column. The Cost dashboard in Grafana groups by purpose × model.
+records `model`, `input_tokens`, `output_tokens`, `cost_usd` and `phase` (the
+step that made the call). The Cost & Analytics dashboard shows them.
 
 ## Reasoning models and structured extraction
 

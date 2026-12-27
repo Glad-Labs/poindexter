@@ -115,8 +115,16 @@ class PipelineDB:
     # pipeline_versions
     # ------------------------------------------------------------------
 
-    async def upsert_version(self, task_id: str, data: dict[str, Any]) -> None:
-        """Insert or update version 1 of pipeline_versions (current content state)."""
+    async def upsert_version(
+        self, task_id: str, data: dict[str, Any], *, insert_only: bool = False,
+    ) -> None:
+        """Insert or update version 1 of pipeline_versions (current content state).
+
+        ``insert_only`` writes the row only when it is missing and leaves an
+        existing one exactly as it is. Use it for a write that repeats an
+        earlier one after the draft became editable: an operator may have
+        changed the row in between.
+        """
         try:
             stage_data = {}
             # ``qa_approved_snapshot`` is the durable QA-approval marker
@@ -151,6 +159,7 @@ class PipelineDB:
                     qa_feedback = COALESCE(EXCLUDED.qa_feedback, pipeline_versions.qa_feedback),
                     models_used_by_phase = COALESCE(EXCLUDED.models_used_by_phase, pipeline_versions.models_used_by_phase),
                     stage_data = pipeline_versions.stage_data || EXCLUDED.stage_data
+                WHERE NOT $13::boolean
                 """,
                 task_id,
                 data.get("title"),
@@ -164,6 +173,7 @@ class PipelineDB:
                 data.get("qa_feedback"),
                 json.dumps(data.get("models_used_by_phase", {})),
                 json.dumps(stage_data) if stage_data else "{}",
+                insert_only,
             )
         except Exception as e:
             logger.warning("[pipeline_db] upsert_version failed for %s: %s", task_id, e)

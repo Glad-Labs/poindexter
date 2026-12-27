@@ -54,7 +54,7 @@ DEFAULT_CONFIG_PATHS="/config/poindexter,/config/claude"
 # Everything derived, regenerable, or already covered elsewhere. Without
 # these, ~/.poindexter alone is ~29 GB (Tier-1 dumps, rendered video, images,
 # a full git clone) against ~50 KB of actual irreplaceable config.
-DEFAULT_CONFIG_EXCLUDES="/config/poindexter/backups,/config/poindexter/video,/config/poindexter/generated-images,/config/poindexter/generated-videos,/config/poindexter/podcast,/config/poindexter/demo-clips,/config/poindexter/singer-venv,/config/poindexter/deploy,/config/poindexter/build,/config/poindexter/logs,/config/poindexter/*.log,/config/poindexter/*.log.1,/config/claude/shell-snapshots,/config/claude/session-env,/config/claude/cache,/config/claude/uploads"
+DEFAULT_CONFIG_EXCLUDES="/config/poindexter/backups,/config/poindexter/video,/config/poindexter/generated-images,/config/poindexter/generated-videos,/config/poindexter/podcast,/config/poindexter/demo-clips,/config/poindexter/*-venv,/config/poindexter/deploy,/config/poindexter/build,/config/poindexter/logs,/config/poindexter/*.log,/config/poindexter/*.log.1,/config/claude/shell-snapshots,/config/claude/session-env,/config/claude/cache,/config/claude/uploads"
 
 log() { printf '[%s] %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*"; }
 

@@ -28,7 +28,7 @@ Alert fired in the last 5 minutes?
   YES -> Check the alert NAME first. Jump to that section below.
   NO  -> Is the issue still happening?
            YES -> Treat as a fresh symptom; check troubleshooting.md by symptom.
-           NO  -> Add a postmortem entry to troubleshooting.md and move on.
+           NO  -> If it could happen again, add it to troubleshooting.md.
 
 Multiple alerts at once?
   -> Triage by severity:
@@ -79,6 +79,7 @@ This index covers the ones that need more than their own text says. For anything
 | Disk Space Low (Prometheus)    | warning  | [§ Disk Space Low](#disk-space-low)                                 |
 | Site DOWN (brain)              | critical | [§ Site DOWN](#site-down)                                           |
 | Wan Server DEGRADED            | warning  | [§ Wan Server DEGRADED](#wan-server-degraded)                       |
+| Nvme* drive alerts (Prom.)     | varies   | [§ Drive Health](#drive-health)                                     |
 | (Unknown alert)                | varies   | [§ Unknown alert — generic triage](#unknown-alert--generic-triage)  |
 
 ---
@@ -331,6 +332,7 @@ docker exec poindexter-postgres-local psql -U poindexter -d poindexter_brain -c 
 ```
 
 **Fix.** Look first for a model setting whose `updated_at` matches the day scores fell, and put the earlier value back with `poindexter settings set <key> <model>`. The critic counts as much as the writer: a changed judge moves every score while the writing stays the same. The QA Rails dashboard shows which check moved. See also "Approval rate drops to ~0%" in [`troubleshooting.md`](./troubleshooting).
+
 ---
 
 ## Traffic Anomaly
@@ -523,6 +525,31 @@ Other space to reclaim: clear old local model files, or archive high-churn table
 
 ---
 
+## Drive Health
+
+**Means.** One of the host's NVMe drives is failing, wearing out, or no longer being read. Four Prometheus alerts, all in `DEFAULT_RULES`:
+
+| Alert                | Fires when                                                                                          | Severity |
+| -------------------- | --------------------------------------------------------------------------------------------------- | -------- |
+| `NvmeDriveFailing`   | the drive raised its own critical-warning flag, or its spare blocks reached its floor               | critical |
+| `NvmeMediaErrors`    | a new unrecovered read or write error in the last 24 hours                                          | critical |
+| `NvmeDriveWearHigh`  | rated write life used is at or over `prometheus.threshold.nvme_life_used_ratio` (0.9)               | warning  |
+| `NvmeTelemetryStale` | the numbers are older than `prometheus.threshold.nvme_telemetry_stale_seconds` (2 hours) for 30 min | warning  |
+
+The numbers come from the host package `prometheus-node-exporter-collectors`, whose timer runs `nvme` every 15 minutes and writes a file `node_exporter` serves. Install it on a new host (`sudo apt install prometheus-node-exporter-collectors nvme-cli`): without it there is nothing to alert on, and nothing says so. The brain's own SMART probe does not cover the Docker stack, because its container cannot see the host's drives.
+
+**Triage.**
+
+```bash
+sudo nvme smart-log /dev/<device>
+lsblk /dev/<device>
+systemctl status prometheus-node-exporter-nvme.timer prometheus-node-exporter-nvme.service
+```
+
+**Fix.** For the two critical ones, first check that the newest backup is good and off this machine ([`backups.md`](./backups)), then replace the drive; [`disaster-recovery.md`](./disaster-recovery) covers rebuilding onto a new one. `critical_warning` of 2 means only that the drive is too hot: check airflow before ordering anything.
+
+---
+
 ## Host Memory Pressure
 
 **Means.** The worker host is running out of physical RAM. The box is triple-booked — the container stack, the host-native Ollama/inference fleet, and the operator desktop all draw on the same physical RAM. When available RAM approaches zero the OS stalls on memory reclaim; the desktop compositor (which shares the GPU and RAM) stalls and the UI freezes — occasionally hard enough to force a dirty reset. Two **Prometheus** alerts (DB-rendered from `app_settings.prometheus.*`, sourced from node_exporter — the `node` scrape job on `:9100`) cover it:
@@ -571,7 +598,7 @@ curl -I https://www.gladlabs.io
 
 **Fix.**
 
-- 404 on routes that should exist → ISR cache issue, see `troubleshooting.md` "Post is Not Found" + "Static export writes succeed but the frontend still shows stale data"
+- 404 on routes that should exist → an old copy is being served, see `troubleshooting.md` "Post is Not Found, or the site still shows old content"
 - 500 → Vercel build broken; check the deploy logs in Vercel dashboard
 - Connection refused → DNS / Vercel domain issue; check Vercel project settings
 
@@ -583,10 +610,7 @@ If a deployment broke it, use "Instant Rollback" in the Vercel dashboard on the 
 
 **Means.** `curl http://localhost:9840/health` returned `degraded:true`. Video generation will silently fall back to image-gen/Pexels stills.
 
-**Fix.** See [`troubleshooting.md`](./troubleshooting) entries:
-
-- "Wan-server enters DEGRADED state — `/generate` returns 503 forever"
-- "`poindexter-wan-server` container restart-loops every ~30 seconds"
+**Fix.** See "Wan server enters DEGRADED state" and "`poindexter-wan-server` keeps restarting" in [`troubleshooting.md`](./troubleshooting).
 
 Quick recovery:
 
@@ -596,7 +620,7 @@ sleep 30
 curl -s http://localhost:9840/health | python3 -m json.tool
 ```
 
-Nothing alerts on this state: a degraded server still answers its health check. It shows as videos made of still images, and as a `shot_quality_fallback` finding.
+Nothing alerts on this state: a degraded server still answers its health check. It shows as videos made of still images, as a `shot_quality_fallback` finding, and as `hero_fallback_streak` once several animated shots fall back in a day.
 
 ---
 

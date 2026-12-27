@@ -14,9 +14,9 @@ change that hit production at least once.
     End-to-end walkthrough — `poindexter setup`, model pulls, stack startup,
     and per-layer verification.
   </Card>
-  <Card title="Fresh DB setup" icon="database" href="/docs/operations/fresh-db-setup">
-    Bring up Postgres from scratch and verify the migration runner against
-    an empty schema.
+  <Card title="Test a fresh database" icon="database" href="/docs/operations/fresh-db-setup">
+    Check that an empty Postgres becomes a working database. For testing
+    migrations, not for installing.
   </Card>
   <Card title="Environment variables" icon="key" href="/docs/operations/environment-variables">
     The small set of env vars Docker still needs for bootstrap. Everything
@@ -28,7 +28,7 @@ change that hit production at least once.
 
 <CardGroup cols={2}>
   <Card title="Troubleshooting" icon="wrench" href="/docs/operations/troubleshooting">
-    Real production issues we've hit — symptom, root cause, fix.
+    Known symptoms, what causes them, and what to do.
   </Card>
   <Card title="Incident response" icon="bell" href="/docs/operations/incident-response">
     On-call runbook — what to do when the brain daemon pages Telegram.
@@ -52,8 +52,8 @@ change that hit production at least once.
 ## Runbooks
 
 <CardGroup cols={2}>
-  <Card title="LiteLLM cutover rollback" icon="rotate-left" href="/docs/operations/litellm-cutover-rollback">
-    Rollback procedure for the LiteLLM cutover if the router misbehaves.
+  <Card title="Switching the LLM provider" icon="rotate-left" href="/docs/operations/litellm-cutover-rollback">
+    What to do when you suspect LiteLLM.
   </Card>
   <Card title="Model endpoint routing" icon="route" href="/docs/operations/model-endpoint-routing">
     Route specific models to a second Ollama — pin a GPU, borrow VRAM from another box.
@@ -94,6 +94,6 @@ change that hit production at least once.
     Allowlist Claude Code needs for autonomous operation.
   </Card>
   <Card title="Commit signing" icon="signature" href="/docs/operations/commit-signing">
-    How Poindexter commits are GPG-signed and why. For contributors.
+    Optional: sign your own commits with GPG so they show as Verified.
   </Card>
 </CardGroup>

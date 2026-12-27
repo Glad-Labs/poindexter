@@ -413,6 +413,31 @@ class TestHybridRRF:
         assert "posts:V1" in ids
         assert "posts:V3" in ids
 
+    @pytest.mark.asyncio
+    async def test_a_keyword_match_under_the_floor_is_not_returned(self):
+        """The topic duplicate checks refuse a topic on any hit, so a hit that
+        never faced the floor refuses topics we have not covered."""
+        from llama_index.core.schema import QueryBundle
+
+        from poindexter.services.rag_engine import _build_hybrid_retriever_class
+
+        async def embeds_and_finds_nothing(bundle):
+            bundle.embedding = [0.1, 0.2]
+            return []
+
+        inner = MagicMock()
+        inner._aretrieve = embeds_and_finds_nothing
+        pool = MagicMock()
+        pool.fetch = AsyncMock(return_value=[])  # the SQL floor drops it
+        h = _build_hybrid_retriever_class()(
+            vector_retriever=inner, pool=pool, top_k=1,
+            min_similarity=0.7, source_filter=["posts"], site_config=None,
+        )
+        h._bm25_search = AsyncMock(return_value=[("posts:far-away", 0.9)])
+
+        assert await h._aretrieve(QueryBundle(query_str="local llm setup")) == []
+        assert pool.fetch.await_args.args[1:] == (["posts:far-away"], "[0.1,0.2]", 0.7)
+
 
 # ---------------------------------------------------------------------------
 # Phase C — Cross-encoder rerank

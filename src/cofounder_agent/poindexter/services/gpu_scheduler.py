@@ -2789,7 +2789,7 @@ class GPUScheduler:
                     # None → fit gate skipped.
                     assumed_ctx = _cfg_int("gpu_admission_assumed_num_ctx", 8192)
                     kv_bytes = kv_bytes_per_elem(
-                        _sc().get("ollama_kv_cache_type", "q8_0") or "q8_0"
+                        _sc().get("ollama_kv_cache_type", "f16") or "f16"
                     )
                     kv_gb = estimate_kv_cache_gb(arch, assumed_ctx, kv_bytes)
                     estimate_gb = estimate_model_vram_gb(arch, kv_gb)

@@ -64,13 +64,13 @@ credential. Fields NOT listed in `secret_fields` are taken verbatim from
 
 ### First-time setup for a Singer tap (e.g. GSC)
 
-1. Install the tap into Poindexter's Python environment:
+1. Install the tap inside the worker container, in a folder of its own. Taps often need old versions of packages that Poindexter also uses, so don't install one into Poindexter's own Python environment:
 
    ```
-   pip install singer-tap-google-search-console
+   docker exec poindexter-worker sh -c "cd /home/appuser/.poindexter/singer-venv && python3 -m venv gsc && gsc/bin/pip install tap-google-search-console"
    ```
 
-   Or use any Singer-spec tap regardless of language — only `command` matters.
+   Then `command` is the full path, `/home/appuser/.poindexter/singer-venv/gsc/bin/tap-google-search-console`. The folder survives an update of the container only on the operator stack; see [Set up GSC and GA4](setup-gsc-and-ga4.md) for both stacks. A tap in another language works too, as long as the container can run it.
 
 2. Build a `tap_config.json` per the tap's documentation. For GSC that's an OAuth token + a list of properties to query.
 
@@ -95,7 +95,7 @@ credential. Fields NOT listed in `secret_fields` are taken verbatim from
      'external_metrics_writer',
      'every 6 hours',
      jsonb_build_object(
-       'command', 'tap-google-search-console',
+       'command', '/home/appuser/.poindexter/singer-venv/gsc/bin/tap-google-search-console',
        'tap_config', '{
          "client_id": "...",
          "site_urls": ["https://your-site.example.com"],
@@ -123,26 +123,28 @@ credential. Fields NOT listed in `secret_fields` are taken verbatim from
    );
    ```
 
-5. Test on demand:
+5. Turn it on. A tap that is off can't be run, not even by hand:
 
-   ```
-   poindexter taps run gsc_main
-   ```
-
-6. Flip on:
    ```
    poindexter taps enable gsc_main
    ```
 
+6. Run it now, and look at the result:
+
+   ```
+   poindexter taps run gsc_main
+   poindexter taps show gsc_main
+   ```
+
 ### Common failure modes
 
-| Symptom                                                                     | Likely cause                                                                                                           | Fix                                                                      |
-| --------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------ |
-| `tap exited 1` with auth-related stderr                                     | OAuth token expired                                                                                                    | refresh `tap_config.refresh_token`, re-run                               |
-| `RECORD for stream X arrived before its SCHEMA`                             | tap is non-compliant; emits records before schemas                                                                     | report upstream; use a different tap                                     |
-| `tap timed out after 600s`                                                  | tap is slow or stuck                                                                                                   | bump `timeout_seconds`; consider narrower date range in tap_config       |
-| Records inserted to wrong table                                             | `record_handler` mismatch                                                                                              | verify the row's `record_handler` matches what your taps' streams expect |
-| `secret_fields.<field> references app_settings key ... but no value is set` | the referenced key was never set, or was set without `--secret` and the plaintext `app_settings` seed path filtered it | `poindexter settings set <key> <value> --secret`, then re-run            |
+| Symptom                                                                     | Likely cause                                                                                                           | Fix                                                                                     |
+| --------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------- |
+| `tap exited 1` with auth-related stderr                                     | OAuth token expired                                                                                                    | get a new token, store it with `poindexter settings set <key> <value> --secret`, re-run |
+| `RECORD for stream X arrived before its SCHEMA`                             | tap is non-compliant; emits records before schemas                                                                     | report upstream; use a different tap                                                    |
+| `tap timed out after 600s`                                                  | tap is slow or stuck                                                                                                   | bump `timeout_seconds`; consider narrower date range in tap_config                      |
+| Records inserted to wrong table                                             | `record_handler` mismatch                                                                                              | verify the row's `record_handler` matches what your taps' streams expect                |
+| `secret_fields.<field> references app_settings key ... but no value is set` | the referenced key was never set, or was set without `--secret` and the plaintext `app_settings` seed path filtered it | `poindexter settings set <key> <value> --secret`, then re-run                           |
 
 ### Multi-stream taps
 

@@ -388,26 +388,6 @@ class QualityEvaluationResponse(BaseModel):
     evaluation_timestamp: datetime = Field(..., description="Evaluation timestamp")
 
 
-class QualityImprovementLogResponse(BaseModel):
-    """Quality improvement tracking response model."""
-
-    model_config = ConfigDict(from_attributes=True)
-
-    id: str = Field(..., description="Log UUID")
-    content_id: str = Field(..., description="Improved content UUID")
-    initial_score: float = Field(..., ge=0.0, le=10.0, description="Initial quality score")
-    improved_score: float = Field(..., ge=0.0, le=10.0, description="Improved quality score")
-    score_improvement: float = Field(
-        ..., description="Absolute improvement (improved_score - initial_score)"
-    )
-    refinement_type: str = Field(default="auto-critique", description="Type of refinement applied")
-    changes_made: str | None = Field(None, description="Description of changes")
-    refinement_timestamp: datetime = Field(..., description="Refinement timestamp")
-    passed_after_refinement: bool = Field(
-        default=False, description="Whether content passed after refinement"
-    )
-
-
 # ============================================================================
 # AGENT STATUS & ORCHESTRATION MODELS
 # ============================================================================

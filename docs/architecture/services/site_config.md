@@ -213,13 +213,11 @@ in app_settings table or as env var <KEY>.")`. This is the "fail
 - **Set a value via CLI:** `poindexter settings set <key> <value>`.
 - **List all settings:** `poindexter settings list` or
   `SELECT key, value, is_secret FROM app_settings ORDER BY key;`
-- **Reload after a manual DB edit:** call
-  `await app.state.site_config.reload(app.state.pool)` from a
-  one-off script, or restart the app.
-- **Add a new key with default:** insert into `app_settings` (or use
-  `services.bootstrap_defaults.ensure_defaults`); read it via
-  `cfg.get("<key>", "<default>")` in code so tests without the DB
-  row still work.
+- **Reload after a manual DB edit:**
+  nothing: the `reload_site_config` job picks it up within a minute.
+- **Add a new key with default:** add it to `DEFAULTS` and `METADATA` in
+  `services/settings_defaults.py`, which seeds missing keys on every boot. Read
+  it via `cfg.get("<key>", "<default>")` so tests without the DB row still work.
 - **Mark a key as secret:** `UPDATE app_settings SET is_secret = true
 WHERE key = '<key>';` — then update callers to use `get_secret()`
   instead of `get()`. The cache will skip it on next `reload()`.
@@ -391,6 +389,6 @@ from its readers in code before retiring it.
   that takes `site_config` in `__init__` and reads its limits via
   `_limit()` helper.
 - `services.settings_service.SettingsService` — the write path
-  (mutates settings; logs to `audit_log` for the change history).
+  (mutates settings).
 - `feedback_no_env_vars` (operator design note)
   and `feedback_db_first_config.md` — why this exists.

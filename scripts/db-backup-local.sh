@@ -20,8 +20,8 @@
 # `*.sh eol=lf` rule normalizes on fresh checkouts; existing CRLF
 # working trees on Windows hosts need `git add --renormalize -- "*.sh"`
 # + commit + re-checkout to convert. See
-# docs/operations/troubleshooting.md → "DbBackupJob fails with
-# `set: pipefail: invalid opt`".
+# docs/operations/troubleshooting.md → "A shell script fails with
+# `set: pipefail: invalid option name`".
 # ──────────────────────────────────────────────────────────────────────
 set -euo pipefail
 

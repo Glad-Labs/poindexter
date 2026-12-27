@@ -45,8 +45,8 @@ promises. Did the writer deliver?
 
 REQUESTED TOPIC: Test topic
 
-ARTICLE OPENING (first ~1000 words):
-Test opening text
+ARTICLE:
+Test article text
 
 Check these specific failure modes:
 
@@ -249,7 +249,7 @@ class TestMultiModelQaPromptSnapshots:
         actual = pm.get_prompt(
             "qa.topic_delivery",
             topic="Test topic",
-            opening="Test opening text",
+            content="Test article text",
         )
         assert actual == _TOPIC_DELIVERY_EXPECTED
 
@@ -472,7 +472,7 @@ class TestMultiModelQaPromptEdgeCases:
         rendered = pm.get_prompt(
             "qa.topic_delivery",
             topic="Quantum gardening",
-            opening="Some opening text",
+            content="Some article text",
         )
         # The literal JSON example is emitted verbatim, single-braced.
         assert '{"delivers": true/false' in rendered

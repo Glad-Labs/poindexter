@@ -30,8 +30,8 @@ def _capture_upserts() -> list[dict]:
     """Patch PipelineDB so every upsert_version(task_id, data) payload is recorded."""
     calls: list[dict] = []
 
-    async def _upsert(task_id, data):
-        calls.append(data)
+    async def _upsert(task_id, data, *, insert_only=False):
+        calls.append({**data, "_insert_only": insert_only})
 
     import poindexter.services.pipeline_db as _pdb
     _pdb.PipelineDB = lambda *_a, **_k: SimpleNamespace(upsert_version=_upsert)
@@ -114,3 +114,25 @@ async def test_record_does_not_clobber_with_empty_metadata():
     assert len(calls) == 1
     assert "metadata" not in calls[0]
     assert "task_metadata" not in calls[0]
+
+
+@pytest.mark.asyncio
+async def test_record_never_overwrites_the_draft_persist_task_opened_for_review():
+    """persist_task flips the task to awaiting_approval, then social drafts take
+    ~80 s. record must not write the pipeline's copy over an edit made then."""
+    calls = _capture_upserts()
+    state = _finalized_state()
+
+    state.update(await persist_run(state))
+    await record_run(state)
+
+    assert [c["_insert_only"] for c in calls] == [False, True]
+
+
+@pytest.mark.asyncio
+async def test_record_writes_normally_when_persist_task_did_not_run():
+    calls = _capture_upserts()
+
+    await record_run(_finalized_state())
+
+    assert [c["_insert_only"] for c in calls] == [False]

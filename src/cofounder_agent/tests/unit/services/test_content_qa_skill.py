@@ -22,7 +22,7 @@ from tests.unit._nonempty import nonempty
 # template must still contain after migration. Guards against silent
 # truncation of the long QA templates.
 _CONTENT_QA_KEYS: dict[str, tuple[str, ...]] = {
-    "qa.topic_delivery": ("{topic}", "{opening}"),
+    "qa.topic_delivery": ("{topic}", "{content}"),
     "qa.consistency": ("{content}",),
     "qa.review": ("{current_date}", "{title}", "{topic}", "{sources_block}", "{content}"),
     "qa.self_review.contradictions_review": ("{title}", "{topic}", "{draft}"),

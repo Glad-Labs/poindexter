@@ -41,6 +41,7 @@ actions enter the picture) may add a ``diagnosis`` column.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import time
 from typing import Any, Protocol
@@ -354,23 +355,44 @@ def _parse_selection_json(text: str) -> dict[str, Any] | None:
     return None
 
 
+# Kept back from the caller's timeout so the reply arrives before it hangs up.
+_ANSWER_MARGIN_SECONDS = 3.0
+
+
+def _answer_budget(timeout_seconds: float | None) -> float | None:
+    """How long the model may take for the reply to still reach the caller."""
+    if timeout_seconds is None or timeout_seconds <= 0:
+        return None
+    return max(timeout_seconds - _ANSWER_MARGIN_SECONDS, timeout_seconds / 2)
+
+
 async def select_remediation_action(
     *,
     alert: dict[str, Any],
     action_catalog: list[dict[str, Any]],
     site_config: SiteConfig,
     model_router: _ModelRouterLike,
+    timeout_seconds: float | None = None,
 ) -> dict[str, Any]:
     """Pick one allowlisted action for an un-ruled alert, or abstain.
 
-    Returns ``{action_name, params, confidence, reason, model, ms}``. On any
-    problem — empty catalog, LLM error, unparseable output, or an action_name
-    not in ``action_catalog`` — returns ``action_name=""`` (abstain). Never
-    raises: the brain reads abstain as "page as usual".
+    Returns ``{action_name, params, confidence, reason, model, ms, answered}``.
+    On any problem — empty catalog, LLM error, unparseable output, or an
+    action_name not in ``action_catalog`` — returns ``action_name=""``. Never
+    raises: the brain reads an empty name as "page as usual".
+
+    ``answered`` is False when the model gave no usable answer (the call
+    failed, ran out of time, or returned something unreadable), with the cause
+    in ``reason``. An empty name with ``answered`` True is the model declining.
+
+    ``timeout_seconds`` is how long the caller will wait. The model call,
+    including its wait for the GPU, is cancelled just before that: a render can
+    hold the card for many minutes, and an answer nobody is waiting for would
+    still load a model onto it.
     """
     abstain: dict[str, Any] = {
         "action_name": "", "params": {}, "confidence": 0.0,
-        "reason": "", "model": "", "ms": 0,
+        "reason": "", "model": "", "ms": 0, "answered": True,
     }
     catalog_names = {
         str(a["name"]) for a in action_catalog
@@ -394,13 +416,22 @@ async def select_remediation_action(
     select_prompt = get_prompt_manager().get_prompt(_SELECT_PROMPT_KEY)
     started = time.perf_counter()
     try:
-        result = await model_router.invoke(
-            model_class=model_class, system=select_prompt,
-            user=user_payload, max_tokens=512,
-        )
+        async with asyncio.timeout(_answer_budget(timeout_seconds)) as deadline:
+            result = await model_router.invoke(
+                model_class=model_class, system=select_prompt,
+                user=user_payload, max_tokens=512,
+            )
     except Exception as e:  # noqa: BLE001 — selection must not raise into the caller
-        logger.warning("[firefighter] selector invoke raised: %s — abstaining", e)
-        return abstain
+        why = (
+            f"no answer within {_answer_budget(timeout_seconds):.0f}s (GPU busy or model loading)"
+            if deadline.expired()
+            else f"model call failed: {str(e) or type(e).__name__}"
+        )
+        logger.warning("[firefighter] selector gave no answer: %s", why)
+        return {
+            **abstain, "answered": False, "reason": why[:500],
+            "ms": int((time.perf_counter() - started) * 1000),
+        }
     ms = int((time.perf_counter() - started) * 1000)
 
     text, model_name = "", model_class
@@ -413,8 +444,11 @@ async def select_remediation_action(
 
     parsed = _parse_selection_json(text)
     if not isinstance(parsed, dict):
-        logger.info("[firefighter] selector output not parseable JSON — abstaining")
-        return {**abstain, "model": model_name, "ms": ms}
+        logger.info("[firefighter] selector output not parseable JSON")
+        return {
+            **abstain, "answered": False, "reason": "model output was not readable JSON",
+            "model": model_name, "ms": ms,
+        }
 
     action_name = str(parsed.get("action_name") or "").strip()
     if action_name not in catalog_names:
@@ -435,7 +469,7 @@ async def select_remediation_action(
 
     return {
         "action_name": action_name, "params": params, "confidence": confidence,
-        "reason": reason, "model": model_name, "ms": ms,
+        "reason": reason, "model": model_name, "ms": ms, "answered": True,
     }
 
 

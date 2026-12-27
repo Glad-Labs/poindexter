@@ -1,68 +1,112 @@
-# LiteLLM Provider
+# LiteLLM provider
 
 **File:** `src/cofounder_agent/poindexter/services/llm_providers/litellm_provider.py`
-**Tested by:** smoke-tested against local Ollama 2026-05-04; unit tests pending
-**Last reviewed:** 2026-05-23
+**Tested by:** `tests/unit/services/llm_providers/test_litellm_*.py`, `tests/unit/services/test_litellm_provider.py`, `tests/integration/test_litellm_cost_parity.py`
+**Last reviewed:** 2026-12-26
 
 ## What it does
 
-`LiteLLMProvider` is an `LLMProvider` plugin (under `plugins.llm_provider.LLMProvider`) backed by the LiteLLM SDK. It is the **primary LLM router on prod** for all four cost tiers as of 2026-05-16 (`plugin.llm_provider.primary.{free,budget,standard,premium}='litellm'`). Provider routing, retries-with-backoff, and authoritative cost tracking are delegated to mature OSS. The legacy `services/model_router.py` + `usage_tracker.py` + `model_constants.py` trio was deleted 2026-05-08 in the Phase 2 cleanup.
+`LiteLLMProvider` is the default LLM router. Every call that goes through
+`dispatch_complete` reaches it, because all five
+`plugin.llm_provider.primary.<tier>` settings (`free`, `budget`, `standard`,
+`premium`, `flagship`) are seeded to `litellm`. The LiteLLM library handles each
+vendor's auth, base URL, request shape and prices; this class adds the local
+rules around it.
 
-Three public methods, all async, mirroring the `LLMProvider` Protocol:
+It has three methods, all async:
 
-- **`complete(messages, model, **kwargs)`** — non-streaming chat completion. Returns a `Completion(text, model, prompt_tokens, completion_tokens, total_tokens, finish_reason, raw)`. The `raw`dict surfaces`response_cost`when LiteLLM's MODEL_COSTS table knows the model, so`cost_logs` can write the authoritative number without re-deriving prices.
-- **`stream(messages, model, **kwargs)`** — streaming chat. Yields `Token(text, finish_reason)`per chunk. Same call signature as`complete`; just sets `stream=True` internally.
-- **`embed(text, model)`** — embedding generation via `litellm.aembedding`. Returns `list[float]`. Same model namespace as `complete` (`ollama/nomic-embed-text` etc).
+- **`complete(messages, model, **kwargs)`** returns a `Completion` with the
+  text, token counts, finish reason and any tool calls. Its `raw` dict carries
+  `response_cost` when LiteLLM knows the model's price, Anthropic cache-token
+  counts, and Ollama's decode and prefill times
+  ([decode-split-capture.md](../decode-split-capture.md)).
+- **`stream(messages, model, **kwargs)`** yields `Token(text, finish_reason)`
+  per chunk.
+- **`embed(text, model)`** returns a list of floats.
 
-## Activation
+## Model names
 
-The plugin sits alongside `OllamaNativeProvider` and `OpenAICompatProvider` in `plugins/registry.py`'s core samples. As of 2026-05-16 all four `plugin.llm_provider.primary.{free,budget,standard,premium}` rows are set to `'litellm'` on prod — this is the canonical state. To revert a tier to the legacy native provider (e.g. for a focused regression test), an operator flips one row back:
+LiteLLM reads the provider off the front of the model name. A bare name gets
+`default_prefix`:
 
-```sql
-UPDATE app_settings SET value = 'ollama_native'
- WHERE key = 'plugin.llm_provider.primary.standard';
+| Setting holds                 | Sent as                         |
+| ----------------------------- | ------------------------------- |
+| `gemma3:27b`                  | `ollama/gemma3:27b`             |
+| `ollama/phi4:14b`             | unchanged                       |
+| `anthropic/<model>`           | unchanged, a paid call          |
+| `openrouter/<vendor>/<model>` | unchanged, a paid call          |
+| `http://host:port/v1`         | unchanged, used as the endpoint |
+
+Do not rename a `*_model` setting to `ollama_chat/` yourself.
+`model_api_base_overrides` matches the exact resolved name, so the renamed model
+would miss its pinned server and load on the other GPU. When a message holds
+several images, the provider makes that switch itself, after the lookup.
+
+## Paid calls are refused by default
+
+A call is paid when its endpoint is not local, or when its prefix is not one of
+`ollama`, `ollama_chat`, `vllm`, `lm_studio`, `openai_compat`, `custom`,
+`text-completion-openai-compatible`. Paid calls raise `RuntimeError` until you
+opt in:
+
+```bash
+poindexter settings set plugin.llm_provider.litellm.allow_paid_base_url true
 ```
 
-The dispatcher's name lookup picks it up on the next call. Per-call config (api_base, timeout_seconds, drop_params, default_prefix) flows through `kwargs['_provider_config']` from the dispatcher.
+Cloud keys come from encrypted settings, not from the environment
+(`configure_cloud_api_keys`). The spend caps are separate and still apply; see
+[cost-tier-routing.md](../cost-tier-routing.md).
 
-## Model namespace
+## Configuration
 
-LiteLLM prefixes provider on the model string. The provider auto-prefixes bare names so existing callers don't churn:
+The `plugin.llm_provider.litellm` setting holds a JSON `config` object, read on
+every call:
 
-| Caller passes                           | Provider sends                                   |
-| --------------------------------------- | ------------------------------------------------ |
-| `gemma3:27b`                            | `ollama/gemma3:27b` (`default_prefix='ollama/'`) |
-| `ollama/glm-4.7-5090:latest`            | passthrough                                      |
-| `openai/gpt-4o-mini`                    | passthrough                                      |
-| `anthropic/claude-haiku-4-5`            | passthrough                                      |
-| `vertex_ai/gemini-2.0-flash`            | passthrough                                      |
-| `openrouter/anthropic/claude-haiku-4-5` | passthrough                                      |
-| `http://host:port/v1`                   | passthrough (custom api_base)                    |
+| Key                                                    | Code default                              | What it does                                                           |
+| ------------------------------------------------------ | ----------------------------------------- | ---------------------------------------------------------------------- |
+| `api_base`                                             | `OLLAMA_API_BASE`, then `OLLAMA_BASE_URL` | Endpoint for local models                                              |
+| `model_api_base_overrides`                             | none                                      | Resolved model name to endpoint, for a model pinned to a second server |
+| `timeout_seconds`                                      | `120` (seeded `300`)                      | Default timeout; a caller's `timeout_s` wins                           |
+| `drop_params`                                          | `true`                                    | Drop OpenAI parameters the target does not support                     |
+| `default_prefix`                                       | `ollama/`                                 | Prefix for bare names                                                  |
+| `reasoning_content_fallback`                           | `true`                                    | Use the reasoning text when a thinking model returns empty content     |
+| `cloud_max_tokens`                                     | `8192`                                    | Output budget for a paid call that set none                            |
+| `coldload_reclaim_enabled` / `coldload_reclaim_min_gb` | `true` / `8`                              | Free idle GPU sidecars before a model this large loads                 |
 
-`drop_params=true` (default) strips kwargs the target backend doesn't recognize so a single call signature works across backends. Per-call `timeout_s` overrides the provider default.
+Three more are flat settings, so you can change one without editing JSON:
+`plugin.llm_provider.litellm.allow_paid_base_url`,
+`plugin.llm_provider.litellm.anthropic_prompt_caching`, and
+`plugin.llm_provider.litellm.disable_aiohttp_transport` (this one needs a worker
+restart). A value inside the JSON wins over the flat setting.
 
-## Reads from / writes to
+## Switching away from it
 
-- **Reads:** `_provider_config` kwargs from the dispatcher (`api_base`, `timeout_seconds`, `drop_params`, `default_prefix`, `allow_paid_base_url`, `model_api_base_overrides`); ENV vars only via LiteLLM's own config surface — the plugin doesn't read os.environ directly per `feedback_no_env_vars`. The paid-endpoint gate `allow_paid_base_url` reaches the provider via that injected config: the dispatcher's `get_provider_config` folds the flat `plugin.llm_provider.litellm.allow_paid_base_url` row (the operator-facing key the seed + refusal messages reference) into the config as a fallback, so a value in the nested `config` blob **or** the flat row both take effect — nested wins when both are set.
-- **Writes:** nothing back to Postgres. Cost logging is the dispatcher's job; the plugin just exposes `response_cost` on the `Completion.raw` dict for the dispatcher to consume.
-- **External APIs:** whatever LiteLLM speaks — Ollama, OpenAI, Anthropic, Gemini, vLLM, llama.cpp, OpenRouter, Bedrock, Vertex. Per `feedback_no_paid_apis`, the OSS distribution defaults to Ollama via `default_prefix='ollama/'`; cloud providers stay opt-in behind `cost_guard`.
+Point one tier at the direct Ollama provider:
 
-## Failure modes
+```bash
+poindexter settings set plugin.llm_provider.primary.standard ollama_native
+```
 
-- **`litellm` not installed** — `import litellm` raises ImportError at first call. Operators who explicitly opt out of LiteLLM should flip `plugin.llm_provider.primary.{tier}` back to `ollama_native` per tier; the worker image ships `litellm` by default since it's the prod router.
-- **`acompletion` raises** — exception propagates with full traceback after a `logger.exception()`. Caller (the dispatcher) decides whether to fall back to the next provider in the chain.
-- **Empty response** — `text=''` and `finish_reason=''`; caller sees a successful Completion with no content. Surfaces as a quality-validator failure downstream rather than a hard error.
-- **Cost table miss** — LiteLLM doesn't know the model's price; `response_cost` is absent from `raw` and `cost_logs` records `0.0`. Not a fatal condition; surfaces as missing cost data on the Grafana cost panel.
+The next call uses it. It speaks only to Ollama, so paid models stop working on
+that tier. The full procedure is in
+[litellm-cutover-rollback.md](../../operations/litellm-cutover-rollback.md).
 
-## Cleanup status
+## When something goes wrong
 
-Phase 2 of poindexter#199 landed 2026-05-08: `services/model_router.py` (~580 LOC), `services/usage_tracker.py` (~295 LOC), and `services/model_constants.py` were all deleted. `services/cost_guard.py` was retained as a thin budget-cap + energy-tracking wrapper. LiteLLM owns provider routing, cost tracking, and rate-limiting; the hand-rolled stack is gone.
+- **The call fails.** The error reaches the caller. There is no chain of
+  providers to fall through: only an unknown provider name falls back, to
+  `ollama_native`, with a warning. A call stopped by a spend cap is retried on
+  the local model in `cost_guard_local_fallback_model`.
+- **The model returns nothing.** `text` is empty and the call still counts as
+  successful, so the caller has to check. A recovery from the reasoning text is
+  logged as a warning.
+- **LiteLLM does not know the price.** `response_cost` is missing from `raw`.
+
+The provider writes nothing to the database. The dispatcher logs each call to
+`cost_logs`.
 
 ## See also
 
-- [`model_router.md`](model_router.md) — stub redirect (the file was deleted 2026-05-08).
-- `plugins/llm_provider.py` — the `LLMProvider` Protocol this plugin implements.
-- `plugins/registry.py` — where `LiteLLMProvider` is registered alongside `OllamaNativeProvider` and `OpenAICompatProvider`.
-- [`../cost-tier-routing.md`](../cost-tier-routing.md) — the per-step `*_model` pins that select the model passed to these provider plugins (the `cost_tier.*` tier→model API was removed in PR #1907; the tier→provider axis `plugin.llm_provider.primary.<tier>` remains).
-- `feedback_no_paid_apis` (operator design note) — local-default policy.
-- `feedback_no_wheel_reinvention` (operator design note) — adoption rationale.
+- [cost-tier-routing.md](../cost-tier-routing.md): which setting picks the model for each step.
+- [model-endpoint-routing.md](../../operations/model-endpoint-routing.md): which server a model runs on.
+- [cost-logs-model-identity.md](../cost-logs-model-identity.md): how the model name is recorded.

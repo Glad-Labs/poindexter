@@ -644,3 +644,34 @@ class TestExtractFailedDedupKey:
         assert key != "web_research_extract_failed"
         assert "a.example" in key
         assert "b.example" in key
+
+
+class TestLimitSettingsAreSeeded:
+    """Every ``_web_research_int`` read has a DEFAULTS row carrying its code default.
+
+    The key is built with an f-string, so ``settings_phantom_read_lint`` cannot see
+    it. Until 2026-12-26 six of these were documented as tunable, yet no install had
+    a row for them and ``poindexter settings set`` refused the key.
+    """
+
+    def test_every_read_is_seeded_with_the_same_default(self):
+        import ast
+        import inspect
+
+        from poindexter.services import web_research
+        from poindexter.services.settings_defaults import DEFAULTS
+
+        reads = {}
+        for node in ast.walk(ast.parse(inspect.getsource(web_research))):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "_web_research_int"
+            ):
+                key, default = node.args
+                reads[f"web_research_{key.value}"] = (
+                    default.value if isinstance(default, ast.Constant)
+                    else getattr(web_research, default.id)
+                )
+        assert len(reads) >= 6
+        assert reads == {k: int(DEFAULTS[k]) for k in reads}

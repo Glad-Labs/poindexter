@@ -549,10 +549,6 @@ class DatabaseService:
         """Delegate to content module."""
         return await self.content.create_quality_evaluation(eval_data)  # type: ignore[return-value]
 
-    async def create_quality_improvement_log(self, log_data: dict) -> dict:
-        """Delegate to content module."""
-        return await self.content.create_quality_improvement_log(log_data)  # type: ignore[return-value]
-
     async def get_metrics(self) -> dict:
         """Delegate to content module."""
         return await self.content.get_metrics()  # type: ignore[return-value]
