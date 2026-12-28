@@ -1,8 +1,8 @@
 """poindexter.cli._quiet: a new user's terminal shows the command, not plugin notes.
 
 The first recorded how-to (2026-10-18) showed a plain install's
-``poindexter tasks list`` opening with Redis, stripped-module and LiteLLM
-notes, all logged while the CLI was still loading.
+``poindexter tasks list`` opening with stripped-module and LiteLLM notes, all
+logged while the CLI was still loading.
 """
 
 from __future__ import annotations
@@ -17,6 +17,7 @@ import pytest
 from poindexter.cli import _quiet
 
 _PKG_ROOT = Path(__file__).resolve().parents[3]
+_MISSING = "poindexter.plugins.samples.hello_tap"
 
 
 @pytest.mark.parametrize(
@@ -54,11 +55,19 @@ def test_verbose_keeps_everything_and_an_explicit_level_wins(monkeypatch):
 
 
 def _run_cli(tmp_path: Path, *args: str) -> str:
-    """The real CLI in a fresh process, with redis and litellm made unimportable
-    the way a plain `pip install` leaves them."""
-    for pkg in ("redis", "litellm"):
-        (tmp_path / pkg).mkdir()
-        (tmp_path / pkg / "__init__.py").write_text('raise ImportError("not installed")\n')
+    """The real CLI in a fresh process, with litellm made unimportable and one
+    core sample missing, the way a plain `pip install` leaves them."""
+    (tmp_path / "litellm").mkdir()
+    (tmp_path / "litellm" / "__init__.py").write_text('raise ImportError("not installed")\n')
+    (tmp_path / "sitecustomize.py").write_text(
+        "import sys\n"
+        f"NAME = {_MISSING!r}\n"
+        "class Missing:\n"
+        "    def find_spec(self, name, path=None, target=None):\n"
+        "        if name == NAME:\n"
+        "            raise ModuleNotFoundError(f'No module named {name!r}', name=name)\n"
+        "sys.meta_path.insert(0, Missing())\n"
+    )
     env = {"PYTHONPATH": f"{tmp_path}:{_PKG_ROOT}", "PATH": "/usr/bin:/bin", "HOME": str(tmp_path)}
     proc = subprocess.run(
         [sys.executable, "-m", "poindexter.cli", *args, "tasks", "--help"],
@@ -71,11 +80,12 @@ def _run_cli(tmp_path: Path, *args: str) -> str:
 @pytest.mark.skipif(sys.platform != "linux", reason="PYTHONPATH form")
 def test_a_plain_install_prints_no_plugin_notes(tmp_path):
     out = _run_cli(tmp_path)
-    assert "Redis SDK not installed" not in out
+    assert "not shipped in this build" not in out
     assert "LiteLLMProvider" not in out
     assert " WARNING " not in out and " INFO " not in out
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="PYTHONPATH form")
 def test_verbose_still_shows_them(tmp_path):
-    assert "Redis SDK not installed" in _run_cli(tmp_path, "-v")
+    out = _run_cli(tmp_path, "-v")
+    assert "not shipped in this build" in out and _MISSING in out

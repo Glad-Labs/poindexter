@@ -1,13 +1,4 @@
-"""
-Token Validation Middleware
-
-Validates JWT token expiration on authenticated requests.
-Provides optional OAuth token status checking for Phase 1 OAuth security.
-
-Uses:
-- JWTTokenValidator for JWT token validation
-- TokenManager for OAuth token status checking (optional)
-"""
+"""Early refusal of operator requests that carry no Bearer header."""
 
 from collections.abc import Callable
 
@@ -22,21 +13,17 @@ logger = get_logger(__name__)
 
 class TokenValidationMiddleware(BaseHTTPMiddleware):
     """
-    Middleware for validating JWT tokens on protected endpoints.
+    Turn away requests to a few operator paths that carry no Bearer header.
 
-    Features:
-    - Validates JWT token expiration and signature
-    - Checks OAuth token status (optional, non-blocking)
-    - Allows development mode token bypass via DISABLE_AUTH_FOR_DEV
-    - Skips validation for public and WebSocket endpoints
+    This is a cheap early check, not the thing that keeps the API closed. It
+    looks only at whether an ``Authorization: Bearer`` header is present, and
+    only on ``PROTECTED_PATHS``. The token itself is checked by the
+    ``verify_api_token`` dependency on every operator route;
+    ``tests/unit/routes/test_operator_routers_require_auth.py`` fails when a
+    route lacks it and isn't listed there as public.
 
-    Protected Endpoints (require valid token):
-    - /api/* (except public routes)
-
-    Public Endpoints (no token required):
-    - GET /api/public/*
-    - /api/auth/* (login/logout)
-    - /health
+    ``disable_auth_for_dev`` skips this check, and only when
+    ``development_mode`` is on too.
 
     Scope-path policy (CVE-2026-48710 "BadHost"):
     All auth-bypass decisions in this middleware MUST use
@@ -51,15 +38,9 @@ class TokenValidationMiddleware(BaseHTTPMiddleware):
     Do not reintroduce ``request.url.path`` for security decisions.
     """
 
-    # Routes that require authentication
+    # Paths where a missing Bearer header is refused before routing
     PROTECTED_PATHS = {
         "/api/tasks",
-        "/api/workflows",
-        "/api/custom-workflows",
-        "/api/agents",
-        "/api/capability-tasks",
-        "/api/bulk-tasks",
-        "/api/commands",
         "/api/services",
         "/api/cms",
     }

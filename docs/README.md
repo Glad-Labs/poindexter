@@ -59,7 +59,6 @@ is in [reference/services.md](reference/services.md).
 - [services/content_router_service.md](architecture/services/content_router_service.md)
 - [services/content_validator.md](architecture/services/content_validator.md)
 - [services/cost_guard.md](architecture/services/cost_guard.md)
-- [services/internal_link_coherence.md](architecture/services/internal_link_coherence.md)
 - [services/litellm_provider.md](architecture/services/litellm_provider.md)
 - [services/model_router.md](architecture/services/model_router.md) —
   tombstone (service deleted 2026-05-08; doc points at replacements)

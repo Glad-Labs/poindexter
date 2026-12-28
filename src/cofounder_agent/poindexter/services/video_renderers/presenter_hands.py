@@ -12,10 +12,16 @@ neckline); below that the picture is clothing. Skin-coloured area that turns
 up there in any frame is a hand. On those seven clips the four clean ones
 read 0.00% and the three with a hand read 0.36%, 1.23% and 13.3%.
 
-What this cannot judge, it does not judge: a portrait whose skin reaches the
-bottom of the frame (a face that fills it) leaves nothing below the neckline
-to watch, and a portrait with no skin tone in it gives no neckline at all.
-Both come back ``applicable=False`` and the clip is taken as drawn. The skin
+A close-up has no neckline to look below: the neck runs off the bottom of the
+frame. There the lower part of the frame is watched instead, everywhere the
+portrait does not already show skin (the hair and jacket either side of the
+neck). A hand that came in beside the neck shipped in two Shorts before that
+was checked. On the 40 close-up runs in the Shorts on disk (2026-12-28) those
+two read 12.9% and 14.2%, and the other 38 read 0.07% or less.
+
+What this cannot judge, it does not judge: a portrait that is skin across the
+whole bottom of the frame leaves nowhere to watch, and a portrait with no skin
+tone in it gives no neckline at all. Both come back ``applicable=False`` and the clip is taken as drawn. The skin
 test is a colour range, so a costume in a skin tone reads the same way.
 
 Pillow only, on small frames: no GPU and no model.
@@ -48,6 +54,11 @@ _ROW_SKIN_SHARE = 0.02
 _MIN_REFERENCE_SKIN = 0.01
 # With less than this much of the frame below the neckline there is nothing to watch.
 _MIN_WATCHED_SHARE = 0.05
+# In a close-up, the watched area starts this far down the frame...
+_CLOSE_UP_TOP = 0.75
+# ...and keeps this far (of the frame's width) from the portrait's own skin, so
+# a turn of the head does not carry the neck into it.
+_CLOSE_UP_MARGIN = 0.06
 # Room left above the highest skin when the bottom of a clip is cut away.
 CROP_PAD = 0.02
 
@@ -104,6 +115,19 @@ def neckline_of(reference: Any) -> float | None:
     return (skin_rows[-1] + 1) / float(height) if skin_rows else None
 
 
+def _beside_the_neck(reference: Any) -> Any | None:
+    """For a portrait whose skin runs off the bottom: an ``L`` image, 255 where a
+    clip should show no skin. ``None`` when that leaves too little to watch."""
+    from PIL import Image, ImageChops, ImageDraw, ImageFilter
+
+    width, height = reference.size
+    own_skin = skin_mask(reference).filter(ImageFilter.MaxFilter(int(width * _CLOSE_UP_MARGIN) * 2 + 1))
+    lower = Image.new("L", (width, height), 0)
+    ImageDraw.Draw(lower).rectangle((0, int(round(height * _CLOSE_UP_TOP)), width, height), fill=255)
+    watched = ImageChops.multiply(lower, ImageChops.invert(own_skin))
+    return watched if _share(watched) >= _MIN_WATCHED_SHARE else None
+
+
 def read_frames(frames: list[Any], reference: Any | None = None, *, fps: float = PROBE_FPS) -> HandsReading:
     """Read a clip's frames (PIL images, in order) against its portrait.
 
@@ -111,6 +135,8 @@ def read_frames(frames: list[Any], reference: Any | None = None, *, fps: float =
     frame stands in, which is blind to a hand that is already up when the clip
     starts.
     """
+    from PIL import ImageChops
+
     if not frames:
         return HandsReading(applicable=False)
     width, height = frames[0].size
@@ -118,13 +144,21 @@ def read_frames(frames: list[Any], reference: Any | None = None, *, fps: float =
     if neckline is None:
         return HandsReading(applicable=False)
     top_px = int(round(height * min(1.0, neckline + NECKLINE_MARGIN)))
+    beside = None
     if height - top_px < height * _MIN_WATCHED_SHARE:
-        return HandsReading(applicable=False, neckline=neckline)
+        # A close-up. Only the portrait can say which skin is its own.
+        beside = _beside_the_neck(reference) if reference is not None else None
+        if beside is None:
+            return HandsReading(applicable=False, neckline=neckline)
+        top_px = int(round(height * _CLOSE_UP_TOP))
     worst, worst_i, highest = 0.0, 0, 1.0
     for i, frame in enumerate(frames):
         # The mask is read as it is. Eroding it to drop speckle also dropped a
         # fingertip three pixels wide, and clean clips read 0.00% without it.
-        band = skin_mask(frame).crop((0, top_px, width, height))
+        skin = skin_mask(frame)
+        if beside is not None:
+            skin = ImageChops.multiply(skin, beside)
+        band = skin.crop((0, top_px, width, height))
         share = _share(band)
         if share > worst:
             worst, worst_i = share, i

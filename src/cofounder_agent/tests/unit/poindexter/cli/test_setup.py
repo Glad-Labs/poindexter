@@ -359,6 +359,20 @@ class TestLocalDbPortInvariant:
         assert seen["show_default"] is False
         assert values["database_url"] == seen["default"]
 
+    def test_interactive_setup_prints_no_part_of_a_secret(self, monkeypatch, capsys):
+        """It printed the first 12 characters of each generated password."""
+        from poindexter.cli import setup as setup_mod
+
+        monkeypatch.setattr(setup_mod.click, "prompt", lambda *a, **kw: kw["default"])
+        values = setup_mod._prompt_defaults({})
+        out = capsys.readouterr().out
+
+        generated = setup_mod._generate_secrets().keys()
+        long_values = [values[k] for k in generated if len(values[k]) >= 32]
+        assert len(long_values) >= 5
+        assert not [v[:6] for v in long_values if v[:6] in out]
+        assert "grafana_password" in out
+
     def test_auto_dsn_uses_the_stack_port(self):
         """--auto points at the stack's own postgres-local, not a side container.
 

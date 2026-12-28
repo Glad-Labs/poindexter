@@ -1692,6 +1692,10 @@ DEFAULTS: dict[str, str] = {
     'news_shorts_format_line_max_words': '16',
     'news_shorts_format_max_tokens': '3000',
     'news_shorts_format_timeout_seconds': '180',
+    # How many times the model may correct a form that fails its checks before
+    # the Short is made the plain way. A form has about 25 fields to get right
+    # at once; each correction is one more call to news_shorts_script_model.
+    'news_shorts_format_max_fixes': '2',
     # Show the story page's own lead picture, with its credit, in "the thing"
     # slot. Off, or when the page has none this wide, an illustration is drawn.
     'news_shorts_format_story_image_enabled': 'true',
@@ -2240,7 +2244,6 @@ DEFAULTS: dict[str, str] = {
         'pipeline_writer_model,pipeline_local_writer_model,qa_rewrite_model'
     ),
     'qa_fallback_critic_model': 'ollama/qwen2.5:32b',
-    'qa_fallback_writer_model': 'ollama/gemma3:27b',
     # Cross-model rescue reviser for qa.rewrite. EMPTY = reuse the resident
     # gemma writer (pipeline_writer_model) — the current default. The #1692
     # bakeoff (2026-06-18) picked glm-4.7-5090 here, but on the 5090+3090 rig glm
@@ -2411,6 +2414,9 @@ DEFAULTS: dict[str, str] = {
     # ON by default; set 'false' to kill it. See
     # litellm_provider._annotate_system_cache_control.
     'plugin.llm_provider.litellm.anthropic_prompt_caching': 'true',
+    # Price per 1K tokens assumed for a paid model LiteLLM's list doesn't have,
+    # so an unpriced call still counts toward the spend cap instead of $0.
+    'plugin.llm_provider.litellm.unpriced_cost_per_1k_usd': '0.01',
     'plugin.video_provider.wan2.1-1.3b.server_url': '',
     'image_gen_server_url': 'http://image-gen-server:9836',
     'stable_audio_open_server_url': '',
@@ -2833,10 +2839,6 @@ DEFAULTS: dict[str, str] = {
     'qa_web_factcheck_snippet_chars': '500',
     'qa_web_factcheck_min_term_len': '2',
     'qa_web_factcheck_max_claims': '3',
-    # Legacy app_settings half of the web_factcheck gate (defense in depth
-    # alongside the qa_gates row) — seed-gap audit 2026-09-25, previously
-    # read with no row at all (settings_phantom_read_lint.py).
-    'qa_web_factcheck_enabled': 'true',
     # QA gate LLM call budget (multi_model_qa.py fallback-critic path).
     # Seed-gap audit 2026-09-25.
     'qa_gate_max_tokens': '600',
@@ -3233,10 +3235,6 @@ DEFAULTS: dict[str, str] = {
         'Some links in this article are affiliate links — if you sign up '
         'through them, we may earn a commission at no extra cost to you.'
     ),
-    # Click-ingest job: pull the affiliate-click Analytics Engine dataset into
-    # affiliate_link_clicks every 5 min (mirrors sync_cloudflare_analytics).
-    'plugin.job.sync_affiliate_clicks.enabled': 'true',
-    'plugin.job.sync_affiliate_clicks.interval_seconds': '300',
     # Podcast downloads (services/jobs/sync_podcast_downloads.py): R2
     # GetObject counts per episode per day from Cloudflare's GraphQL
     # analytics, using cloudflare_analytics_api_token. Fetches are split into
@@ -4569,7 +4567,6 @@ DEFAULTS: dict[str, str] = {
     # narration voice) both honor this via podcast_service._select_voice.
     'tts_voice_pool': '',
     'tts_voice_rotation_enabled': 'false',
-    'video_compositor': '',
     'video_feed_name': '',
     # The canonical Wan negative prompt (model-card English list). Wan
     # quality leans heavily on it — "static / still picture" directly fights
@@ -4591,7 +4588,6 @@ DEFAULTS: dict[str, str] = {
     'video_tts_engine': '',
 
     # ----- Voice agent -----
-    'voice_agent_brain': 'ollama',
     'voice_agent_brain_mode': 'ollama',
     'voice_agent_default_identity': 'operator',
     'voice_agent_identity': 'poindexter-bot',
@@ -5155,6 +5151,13 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     'cadence_slo_window_hours': '24',
     'cadence_slo_shortfall_ratio': '0.5',
 
+    # ----- Article rejection rate (brain probe_topic_quality) -----
+    # Alert when more than this percentage of the last 7 days' articles were
+    # rejected, by the score cutoff, the QA review or the operator.
+    'topic_quality_max_rejection_pct': '60',
+    # Below this many articles in the week, the rate is not judged.
+    'topic_quality_min_articles': '5',
+
     # ----- Cost freshness probe (brain probe_cost_freshness) -----
     # Hours cost_logs may go without an inference row before the brain reports
     # STALE (a Discord notice; the brain owns this signal, no Prometheus rule
@@ -5577,6 +5580,10 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     # but it still means an upstream event-coupled rebuild was dropped, which
     # is worth seeing. 6h cooldown: a recurring drift is the signal, not each
     # individual cycle.
+    'findings.llm_price_unknown.delivery': 'discord',
+    'findings.llm_price_unknown.fallback': 'log_only',
+    'findings.llm_price_unknown.cooldown_minutes': '360',
+    'findings.llm_price_unknown.min_severity': 'warn',
     'findings.media_feed_drift.delivery': 'discord',
     'findings.media_feed_drift.fallback': 'log_only',
     'findings.media_feed_drift.cooldown_minutes': '360',
@@ -7162,9 +7169,9 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     # Canonical embedding model for RAG (publish_service / rag_engine /
     # ragas_eval all read this same key with the same fallback).
     'embedding_model': 'nomic-embed-text',
-    # The eight qa_* keys from this same audit (qa_gate_max_tokens,
+    # The other qa_* keys from this same audit (qa_gate_max_tokens,
     # qa_ragas_judge_num_ctx, qa_deepeval_judge_num_ctx, qa_preview_*,
-    # qa_vision_max_images, qa_web_factcheck_enabled) live with the rest of
+    # qa_vision_max_images) live with the rest of
     # the qa_ cluster above (near qa_web_factcheck_max_claims), not here —
     # test_qa_keys_are_grouped_together wants every qa_ key in one
     # contiguous-ish block.
@@ -7264,7 +7271,6 @@ If the operator says something you cannot answer with a tool, answer plainly. Ne
     # deliberately its own key from `embedding_model` above (a smaller,
     # dedup-tuned sentence-transformer, not the RAG embedding model).
     'topic_dedup_embedding_model': 'all-MiniLM-L6-v2',
-    'topic_discovery_max_pending': '50',
     # Resend webhook signature timestamp tolerance, in seconds.
     'resend_webhook_tolerance_seconds': '300',
     # Retention-janitor sweep cadence, in hours.
@@ -7718,6 +7724,7 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'news_shorts_format_line_max_words': {'owner': 'news_shorts', 'value_type': 'integer'},
     'news_shorts_format_max_tokens': {'owner': 'news_shorts', 'value_type': 'integer'},
     'news_shorts_format_timeout_seconds': {'owner': 'news_shorts', 'value_type': 'integer'},
+    'news_shorts_format_max_fixes': {'owner': 'news_shorts', 'value_type': 'integer'},
     'news_shorts_format_story_image_enabled': {'owner': 'news_shorts', 'value_type': 'boolean'},
     'news_shorts_format_story_image_min_width': {'owner': 'news_shorts', 'value_type': 'integer'},
     'video_hero_evict_ollama': {'owner': 'media_render', 'value_type': 'boolean'},
@@ -7758,7 +7765,6 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     },
     'pipeline_fallback_model': {'owner': 'content_router', 'value_type': 'model'},
     'qa_fallback_critic_model': {'owner': 'multi_model_qa', 'value_type': 'model'},
-    'qa_fallback_writer_model': {'owner': 'multi_model_qa', 'value_type': 'model'},
     'structured_extraction_model': {'owner': 'content_router', 'value_type': 'model'},
     'embed_model': {'owner': 'rag_engine', 'value_type': 'model'},
     'niche_embedding_model': {'owner': 'topic_discovery', 'value_type': 'model'},
@@ -7811,6 +7817,9 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     },
     'plugin.llm_provider.litellm.anthropic_prompt_caching': {
         'owner': 'litellm_provider', 'value_type': 'boolean',
+    },
+    'plugin.llm_provider.litellm.unpriced_cost_per_1k_usd': {
+        'owner': 'litellm_provider', 'value_type': 'float',
     },
     'plugin.llm_provider.openai_compat.allow_paid_base_url': {
         'owner': 'openai_compat', 'value_type': 'boolean',
@@ -8042,6 +8051,8 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'cadence_slo_expected_posts_per_day': {'owner': 'health_probes', 'value_type': 'integer'},
     'cadence_slo_shortfall_ratio': {'owner': 'health_probes', 'value_type': 'float'},
     'cadence_slo_window_hours': {'owner': 'health_probes', 'value_type': 'integer'},
+    'topic_quality_max_rejection_pct': {'owner': 'health_probes', 'value_type': 'float'},
+    'topic_quality_min_articles': {'owner': 'health_probes', 'value_type': 'integer'},
     'cost_freshness_max_age_hours': {'owner': 'health_probes', 'value_type': 'float'},
     'citation_reconcile_enabled': {'owner': 'content_reconcile_citations', 'value_type': 'boolean'},
     'citation_reconcile_llm_enabled': {'owner': 'content_llm_reconcile_citations', 'value_type': 'boolean'},
@@ -8247,6 +8258,10 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'findings.langfuse_prompts_unavailable.fallback': {'value_type': 'string'},
     'findings.langfuse_prompts_unavailable.min_severity': {'value_type': 'string'},
     'findings.media_drift.delivery': {'value_type': 'string'},
+    'findings.llm_price_unknown.cooldown_minutes': {'value_type': 'integer'},
+    'findings.llm_price_unknown.delivery': {'value_type': 'string'},
+    'findings.llm_price_unknown.fallback': {'value_type': 'string'},
+    'findings.llm_price_unknown.min_severity': {'value_type': 'string'},
     'findings.media_feed_drift.cooldown_minutes': {'value_type': 'integer'},
     'findings.media_feed_drift.delivery': {'value_type': 'string'},
     'findings.media_feed_drift.fallback': {'value_type': 'string'},
@@ -8753,8 +8768,6 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'plugin.image_provider.screenshot.upload_to': {'owner': 'screenshot'},
     'screenshot_topic_kinds': {'owner': 'ai_content_generator'},
     'screenshot_topic_keywords': {'owner': 'ai_content_generator'},
-    'plugin.job.sync_affiliate_clicks.enabled': {'value_type': 'boolean'},
-    'plugin.job.sync_affiliate_clicks.interval_seconds': {'value_type': 'integer'},
     'credential_expiry_watch_keys': {'owner': 'check_credential_expiry', 'value_type': 'csv'},
     'credential_expiry_warn_days': {'owner': 'check_credential_expiry', 'value_type': 'integer'},
     'podcast_downloads_sync_enabled': {'owner': 'sync_podcast_downloads', 'value_type': 'boolean'},
@@ -9108,7 +9121,6 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'video_hero_unload_image_gen': {'owner': 'shot_list_renderer', 'value_type': 'boolean'},
     'video_hero_unload_settle_seconds': {'owner': 'shot_list_renderer', 'value_type': 'integer'},
     'video_negative_prompt': {'owner': 'wan2_1', 'value_type': 'string'},
-    'voice_agent_brain': {'value_type': 'string'},
     'voice_agent_brain_mode': {'owner': 'voice_agent_livekit', 'value_type': 'string'},
     'voice_agent_default_identity': {'owner': 'voice_routes', 'value_type': 'string'},
     'voice_agent_identity': {'owner': 'voice_agent_livekit', 'value_type': 'string'},
@@ -9196,7 +9208,6 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'qa_preview_max_tiles': {'owner': 'multi_model_qa', 'value_type': 'integer'},
     'qa_preview_min_scale': {'owner': 'multi_model_qa', 'value_type': 'float'},
     'qa_vision_max_images': {'owner': 'multi_model_qa', 'value_type': 'integer'},
-    'qa_web_factcheck_enabled': {'owner': 'multi_model_qa', 'value_type': 'boolean'},
     'research_min_snippet_length': {'owner': 'research_quality_service', 'value_type': 'integer'},
     'research_min_snippet_words': {'owner': 'research_quality_service', 'value_type': 'integer'},
     'research_dedup_similarity_threshold': {'owner': 'research_quality_service', 'value_type': 'float'},
@@ -9227,7 +9238,6 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'site_contact_url': {'owner': 'url_scraper', 'value_type': 'url'},
     'site_domains': {'owner': 'content_validator', 'value_type': 'string'},
     'topic_dedup_embedding_model': {'owner': 'topic_dedup_semantic', 'value_type': 'model'},
-    'topic_discovery_max_pending': {'owner': 'topic_proposal_service', 'value_type': 'integer'},
     'resend_webhook_tolerance_seconds': {'owner': 'external_webhooks', 'value_type': 'integer'},
     'retention_janitor_interval_hours': {'owner': 'retention_janitor', 'value_type': 'float'},
     'voice_agent_token_refresh_margin_minutes': {'owner': 'voice_agent_livekit', 'value_type': 'integer'},

@@ -2,12 +2,9 @@
 
 Per-gate handlers turn operator rejections into actionable signals:
 
-- ``topic_decision_handler``  → writes a brain_knowledge weight-down row.
-- ``preview_approval_handler`` → emits a ``task.regen_draft`` event with reason as steering.
-- ``final_publish_approval_handler`` → emits a ``task.regen_media`` event.
-
-All three honor a per-gate retry cap so degenerate "always reject"
-loops can't burn the GPU forever.
+- ``final_publish_approval_handler`` → records a ``regen_media`` row, up to a
+  per-gate retry cap.
+- ``seo_refresh_gate_handler`` → closes or reopens the search opportunity.
 """
 
 from __future__ import annotations
@@ -22,10 +19,8 @@ from poindexter.services.rejection_handlers import (
     final_publish_approval_handler,
     get_handler,
     list_registered_handlers,
-    preview_approval_handler,
     register_handler,
     seo_refresh_gate_handler,
-    topic_decision_handler,
 )
 
 # ---------------------------------------------------------------------------
@@ -45,13 +40,6 @@ class FakeConnection:
 
     async def execute(self, sql: str, *args):
         sql_norm = " ".join(sql.split())
-        if sql_norm.startswith("INSERT INTO brain_knowledge"):
-            entity, attribute, value, confidence, source = args
-            self._store.brain_knowledge.append({
-                "entity": entity, "attribute": attribute, "value": value,
-                "confidence": confidence, "source": source,
-            })
-            return "INSERT 0 1"
         if sql_norm.startswith("UPDATE seo_opportunities"):
             # seo_refresh_gate_handler: only rows still 'queued' move.
             opportunity_id, new_status = args
@@ -100,7 +88,6 @@ class FakeConnection:
 
 class FakeStore:
     def __init__(self) -> None:
-        self.brain_knowledge: list[dict[str, Any]] = []
         self.gate_history: list[dict[str, Any]] = []
         # seo_refresh_gate_handler seams: task_id → seo_opportunity_id (the
         # pipeline_versions task_metadata lookup) and opportunity_id → status.
@@ -152,8 +139,6 @@ def fake_pool():
 class TestRegistry:
     def test_bundled_handlers_registered_at_import(self):
         registered = set(list_registered_handlers())
-        assert "topic_decision" in registered
-        assert "preview_approval" in registered
         assert "final_publish_approval" in registered
         assert "seo_refresh_gate" in registered
 
@@ -165,157 +150,6 @@ class TestRegistry:
 
     def test_unknown_gate_returns_none(self):
         assert get_handler("__never_registered_gate") is None
-
-
-# ---------------------------------------------------------------------------
-# topic_decision_handler
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.asyncio
-class TestTopicDecisionHandler:
-    async def test_writes_brain_signal(self, fake_pool):
-        ctx = RejectionContext(
-            gate_name="topic_decision",
-            task_id="t-1",
-            post_id=None,
-            reason="off-brand for our voice",
-            artifact={"topic": "Crypto memecoins", "title": "Crypto memecoins"},
-            pool=fake_pool,
-            site_config=None,
-        )
-        await topic_decision_handler(ctx)
-        assert len(fake_pool.store.brain_knowledge) == 1
-        row = fake_pool.store.brain_knowledge[0]
-        assert row["entity"] == "topic:Crypto memecoins"
-        assert row["attribute"] == "rejected_by_operator"
-        assert "off-brand" in row["value"]
-        assert row["confidence"] >= 0.8
-
-    async def test_skips_when_artifact_missing_title(self, fake_pool):
-        ctx = RejectionContext(
-            gate_name="topic_decision",
-            task_id="t-1",
-            post_id=None,
-            reason="x",
-            artifact={},
-            pool=fake_pool,
-            site_config=None,
-        )
-        await topic_decision_handler(ctx)
-        # Empty artifact → nothing written rather than a junk
-        # entity:"" row.
-        assert fake_pool.store.brain_knowledge == []
-
-    async def test_no_gate_history_row_emitted(self, fake_pool):
-        """Topic rejection is terminal — no regen, no gate-history row."""
-        ctx = RejectionContext(
-            gate_name="topic_decision",
-            task_id="t-1",
-            post_id=None,
-            reason="bad",
-            artifact={"title": "Something"},
-            pool=fake_pool,
-            site_config=None,
-        )
-        await topic_decision_handler(ctx)
-        assert fake_pool.store.gate_history == []
-
-
-# ---------------------------------------------------------------------------
-# preview_approval_handler
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.asyncio
-class TestPreviewApprovalHandler:
-    async def test_emits_regen_event_with_feedback(self, fake_pool):
-        ctx = RejectionContext(
-            gate_name="preview_approval",
-            task_id="t-1",
-            post_id=None,
-            reason="title is clickbait",
-            artifact={"title": "10 SHOCKING tricks"},
-            pool=fake_pool,
-            site_config=None,
-        )
-        await preview_approval_handler(ctx)
-        assert len(fake_pool.store.gate_history) == 1
-        ev = fake_pool.store.gate_history[0]
-        assert ev["event_kind"] == "regen_draft"
-        assert ev["task_id"] == "t-1"
-        assert ev["post_id"] is None
-        assert ev["feedback"] == "title is clickbait"
-        assert "retry_n" in (ev["metadata"] or "")
-
-    async def test_retry_cap_blocks_third_emit(self, fake_pool):
-        # Pre-seed two prior regen rows for this task.
-        fake_pool.store.gate_history = [
-            {"task_id": "t-1", "post_id": None, "gate_name": "preview_approval",
-             "event_kind": "regen_draft", "feedback": "",
-             "metadata": '{"retry_n": 1}'},
-            {"task_id": "t-1", "post_id": None, "gate_name": "preview_approval",
-             "event_kind": "regen_draft", "feedback": "",
-             "metadata": '{"retry_n": 2}'},
-        ]
-        ctx = RejectionContext(
-            gate_name="preview_approval",
-            task_id="t-1",
-            post_id=None,
-            reason="still bad",
-            artifact={},
-            pool=fake_pool,
-            site_config=_FakeSiteConfig(),  # default cap = 2
-        )
-        await preview_approval_handler(ctx)
-        # Third regen must NOT fire — store stays at 2.
-        regen_events = [
-            e for e in fake_pool.store.gate_history
-            if e["event_kind"] == "regen_draft"
-        ]
-        assert len(regen_events) == 2
-
-    async def test_custom_retry_cap_via_site_config(self, fake_pool):
-        ctx = RejectionContext(
-            gate_name="preview_approval",
-            task_id="t-1",
-            post_id=None,
-            reason="r",
-            artifact={},
-            pool=fake_pool,
-            # Higher cap → emit fires.
-            site_config=_FakeSiteConfig(
-                approval_gate_preview_approval_max_retries=5,
-            ),
-        )
-        # Pre-seed 2 prior regens.
-        for i in range(2):
-            fake_pool.store.gate_history.append({
-                "task_id": "t-1", "post_id": None,
-                "gate_name": "preview_approval",
-                "event_kind": "regen_draft", "feedback": "",
-                "metadata": f'{{"retry_n": {i+1}}}',
-            })
-        await preview_approval_handler(ctx)
-        regen_events = [
-            e for e in fake_pool.store.gate_history
-            if e["event_kind"] == "regen_draft"
-        ]
-        # 2 prior + 1 new = 3 (cap raised to 5).
-        assert len(regen_events) == 3
-
-    async def test_no_task_id_skips_emission(self, fake_pool):
-        ctx = RejectionContext(
-            gate_name="preview_approval",
-            task_id=None,
-            post_id=None,
-            reason="x",
-            artifact={},
-            pool=fake_pool,
-            site_config=None,
-        )
-        await preview_approval_handler(ctx)
-        assert fake_pool.store.gate_history == []
 
 
 # ---------------------------------------------------------------------------
@@ -391,16 +225,16 @@ class TestFinalPublishApprovalHandler:
 class TestDispatchRejection:
     async def test_routes_to_registered_handler(self, fake_pool):
         ctx = RejectionContext(
-            gate_name="topic_decision",
-            task_id="t-1",
-            post_id=None,
+            gate_name="final_publish_approval",
+            task_id=None,
+            post_id="p-1",
             reason="off-brand",
             artifact={"title": "X"},
             pool=fake_pool,
             site_config=None,
         )
         await dispatch_rejection(ctx)
-        assert len(fake_pool.store.brain_knowledge) == 1
+        assert len(fake_pool.store.gate_history) == 1
 
     async def test_unknown_gate_is_quiet_noop(self, fake_pool):
         """Gate without a registered handler — dispatch returns
@@ -415,7 +249,6 @@ class TestDispatchRejection:
             site_config=None,
         )
         await dispatch_rejection(ctx)  # no exception
-        assert fake_pool.store.brain_knowledge == []
         assert fake_pool.store.gate_history == []
 
     async def test_handler_exception_is_swallowed(self, fake_pool):

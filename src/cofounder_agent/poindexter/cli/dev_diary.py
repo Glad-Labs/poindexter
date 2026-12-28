@@ -232,7 +232,7 @@ async def _run_trigger(lookback_hours: int) -> None:
                 "you asked for it explicitly.",
                 fg="yellow",
             )
-        task_id = await _create_dev_diary_task(pool, ctx, gates="preview_approval")
+        task_id = await _create_dev_diary_task(pool, ctx)
         click.echo(f"queued task: {task_id}")
         if notes_count == 0:
             click.echo()

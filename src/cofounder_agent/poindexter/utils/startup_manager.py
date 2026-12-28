@@ -5,7 +5,6 @@ Handles all startup and shutdown operations for Poindexter (the AI cofounder pip
 - Database initialization (PostgreSQL + asyncpg)
 - Migrations + module migrations
 - Settings load (app_settings into the injected SiteConfig, before any step reads it)
-- Cache setup (Redis)
 - Retention janitor
 - Route service registration
 - Graceful shutdown
@@ -172,7 +171,7 @@ class StartupManager:
         Args:
             site_config: The SiteConfig every startup step reads: main.py's
                 lifespan instance, threaded into each sub-service that needs
-                DB-backed config at startup (database pool, Redis cache, model
+                DB-backed config at startup (database pool, model
                 validator, retention janitor). ``initialize_all_services()``
                 loads it from app_settings once migrations have run
                 (``_load_site_config``), so it is the ONE instance the load
@@ -191,7 +190,6 @@ class StartupManager:
             )
         self._site_config = site_config
         self.database_service: Any = None
-        self.redis_cache: Any = None
         self.startup_error: Any = None
         # Hold strong refs to long-running background tasks so asyncio's
         # weakref tracking doesn't GC them mid-loop. (ruff RUF006)
@@ -303,7 +301,6 @@ class StartupManager:
         Returns dict with all initialized services:
         {
             'database': DatabaseService,
-            'redis_cache': RedisCache,
             'startup_error': str | None,
         }
 
@@ -344,9 +341,6 @@ class StartupManager:
             # never-stamped rows here so genuine drift in stamped rows is still
             # caught. Runs after migrations because the reseed IS a migration.
             await self._ensure_active_graph_defs_stamped()
-
-            # Step 3: Setup Redis cache
-            await self._setup_redis_cache()
 
             # Step 4: (v2.4) ModelConsolidationService removed — LLM access
             # now flows through the plugin registry (OllamaNativeProvider +
@@ -417,7 +411,6 @@ class StartupManager:
 
             return {
                 "database": self.database_service,
-                "redis_cache": self.redis_cache,
                 "startup_error": self.startup_error,
             }
 
@@ -745,9 +738,7 @@ class StartupManager:
     async def _load_site_config(self) -> None:
         """Load ``app_settings`` into the injected SiteConfig (step 2a).
 
-        Every later step reads settings through ``self._site_config``: Redis
-        (``redis_enabled``, and the ``redis_url`` secret, which ``get_secret``
-        can only query once ``load`` has handed the SiteConfig its pool), the
+        Every later step reads settings through ``self._site_config``: the
         Ollama model validator and the retention janitor. Until 2026-09-28
         main.py loaded it only after this whole method returned, so those reads
         resolved from env vars and code defaults while ``SiteConfig.get``
@@ -841,33 +832,6 @@ class StartupManager:
             logger.warning(
                 "[graph_def_stamp] self-heal raised unexpectedly: %s",
                 exc,
-                exc_info=True,
-            )
-
-    async def _setup_redis_cache(self) -> None:
-        """Initialize Redis cache for query optimization.
-
-        Constructed via :meth:`RedisCache.create` with the injected
-        SiteConfig (2026-05-28 DI migration — RedisCache no longer reads
-        a module-level singleton), which step 2a has already loaded, so
-        ``redis_enabled`` and the ``redis_url`` secret come from app_settings.
-        """
-        logger.info("  [INFO] Initializing Redis cache for query optimization...")
-        try:
-            from poindexter.services.redis_cache import RedisCache
-
-            self.redis_cache = await RedisCache.create(site_config=self._site_config)
-            if self.redis_cache._enabled:
-                logger.info(
-                    "   [OK] Redis cache initialized (query performance optimization enabled)"
-                )
-            else:
-                logger.info(
-                    "   [INFO] Redis cache not available (system will continue without caching)"
-                )
-        except Exception as e:
-            logger.warning(
-                f"   [WARNING] Redis cache error: {e!s} (continuing without cache)",
                 exc_info=True,
             )
 
@@ -1198,9 +1162,6 @@ class StartupManager:
     def _log_startup_summary(self) -> None:
         """Log summary of startup state"""
         logger.info(f"  - Database Service: {self.database_service is not None}")
-        logger.info(
-            f"  - Redis Cache: {self.redis_cache is not None and self.redis_cache._enabled}"
-        )
         logger.info("  - Task dispatch: prefect (http://localhost:4200)")
         logger.info(f"  - Startup Error: {self.startup_error}")
 
@@ -1223,15 +1184,6 @@ class StartupManager:
             # infinite ``while True`` loop) and shows up in test runs as
             # "Task was destroyed but it is pending!" (Glad-Labs/poindexter#997).
             await self._cancel_background_tasks()
-
-            # Close Redis connection
-            if self.redis_cache:
-                try:
-                    logger.info("  Closing Redis cache connection...")
-                    await self.redis_cache.close()
-                    logger.info("   Redis cache connection closed")
-                except Exception as e:
-                    logger.error(f"   Error closing Redis cache: {e}", exc_info=True)
 
             # (v2.8) HuggingFace client cleanup block removed — the HF path
             # is gone per the no-paid-APIs policy, so there are no sessions

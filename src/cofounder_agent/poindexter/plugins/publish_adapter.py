@@ -1,5 +1,10 @@
 """PublishAdapter — upload finished media to a third-party platform.
 
+**The entry-point group is not loaded.** The YouTube adapter implements this
+Protocol and is imported by name from its publishing handler. To add a platform,
+write a handler: see "Add a publishing platform" in
+``docs/operations/extending-poindexter.md``.
+
 Every "post finished video / image / audio to platform X with platform
 auth" pathway hits a third-party API. Wrapping each one as a
 PublishAdapter plugin keeps the orchestration layer (the

@@ -160,7 +160,7 @@ class TestShotList:
         assert all(s.line for s in shot_list.shots)
         assert shot_list.shots[1].overlays[0]["main"] == "want 2M+ chips"
         assert shot_list.shots[5].overlays[0]["foot"] == "Source: Reuters, via Tom's Hardware"
-        assert nsf.is_format_list(dump) and dump["director_prompt_version"] == "number-v1"
+        assert nsf.is_format_list(dump) and dump["director_prompt_version"] == "number-v2"
         assert round(sum(s.duration_s for s in shot_list.shots), 2) == shot_list.total_duration_s
 
     def test_labels_name_the_word_they_appear_on(self, with_presenter):
@@ -284,8 +284,65 @@ async def test_the_story_picture_can_be_turned_off():
     ) is None
 
 
+class TestNothingToCompare:
+    """A figure with no second number beside it still gets a Short in the format
+    (2026-12-26: "cloned in 20 minutes" lost it over a one-bar chart)."""
+
+    FACT = {"compare_rows": [], "context_main": "Nvidia suspended its shipments", "context_accent": "suspended"}
+
+    def test_one_fact_takes_the_context_slot(self):
+        form = _clean(**self.FACT)
+        assert form.compare["kind"] == "statement"
+        assert (form.compare["line"], form.compare["accent"]) == ("Nvidia suspended its shipments", "suspended")
+        shots = nsf.build_shot_list(form, site_config=None, niche_slug=None, model="m")["shots"]
+        assert shots[2]["source"] == "card" and shots[2]["card"]["kind"] == "statement"
+
+    def test_a_single_bar_beside_a_fact_is_dropped(self):
+        rows = [{"name": "Intel", "value": 2000000, "text": "2M+ cards"}]
+        assert _clean(**{**self.FACT, "compare_rows": rows}).compare["kind"] == "statement"
+
+    def test_two_bars_win_over_a_fact(self):
+        assert _clean(context_main="Nvidia suspended its shipments").compare["kind"] == "compare"
+
+    def test_neither_is_refused_and_says_what_to_do(self):
+        with pytest.raises(nsf.FormError, match="put one fact in context_main"):
+            _clean(compare_rows=[])
+
+    def test_bars_that_cannot_be_drawn_point_to_the_fact(self):
+        rows = [{"name": "Before", "value": 0, "text": "0 cards"}, {"name": "After", "value": 2000000, "text": "2M+"}]
+        with pytest.raises(nsf.FormError, match="positive number.*put one fact in context_main"):
+            _clean(compare_rows=rows)
+
+    def test_a_fact_too_long_is_not_told_to_use_a_fact(self):
+        with pytest.raises(nsf.FormError, match="context_main: 'line' is") as caught:
+            _clean(**{**self.FACT, "context_main": "Nvidia suspended its shipments " * 3})
+        assert "return an empty compare_rows" not in str(caught.value)
+
+    def test_the_facts_numbers_are_checked_like_any_graphic(self):
+        with pytest.raises(nsf.FormError, match="900"):
+            _clean(**{**self.FACT, "context_main": "Nvidia lost 900 customers"})
+
+
+@pytest.mark.asyncio
+async def test_a_form_may_be_corrected_twice(monkeypatch):
+    bad = json.dumps(_form(line_2="Too short."))
+    replies = iter([bad, bad, json.dumps(_form())])
+    calls: list[list[dict[str, str]]] = []
+
+    async def _dispatch(_pool, messages, _model, **_kw):
+        calls.append(messages)
+        return type("C", (), {"text": next(replies)})()
+
+    monkeypatch.setattr("poindexter.services.llm_providers.dispatcher.dispatch_complete", _dispatch)
+    monkeypatch.setattr("poindexter.services.news_shorts._model", lambda _sc: "m")
+    form, note = await nsf.fill_form(pool=None, site_config=None, title=TITLE, url=URL, source_text=SOURCE)
+    assert form is not None and note == "retry" and len(calls) == 3
+    # The model is shown the whole form it is asked to keep.
+    assert calls[1][1]["content"] == bad
+
+
 def test_every_fault_is_reported_at_once():
-    """The retry gets one chance, so it has to be told everything (2026-12-22:
+    """Corrections are few, so it has to be told everything (2026-12-22:
     a form sent back for one long field came back with another)."""
     with pytest.raises(nsf.FormError) as caught:
         _clean(

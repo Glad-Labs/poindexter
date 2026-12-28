@@ -1947,71 +1947,81 @@ async def probe_quality_trend(pool) -> dict:
         return {"ok": False, "detail": str(e)[:200]}
 
 
-async def probe_topic_quality(pool) -> dict:
-    """Probe: Monitor rejection rate and attribute the dominant driver (7d).
+# ``pipeline_gate_history.gate_name`` -> what it means for a rejected article.
+_REJECTION_CAUSES = {
+    "auto_curator": "scored under min_curation_score",
+    "multi_model_qa": "failed the QA review",
+    "final_approval": "rejected by the operator",
+}
 
-    Rejections come from multiple upstream stages, not just low quality.
-    Reporting just "72% rejected — topics too low quality" when 0% of
-    tasks failed the quality threshold was misleading (issue #235) —
-    the actual driver in that case was semantic dedup. The probe now
-    breaks down rejections by audit-log category and names the winner
-    in the detail message.
+
+async def probe_topic_quality(pool) -> dict:
+    """Probe: how many of the last 7 days' articles were rejected, and by what.
+
+    Counts articles only (``task_type='blog_post'``) and both rejected
+    statuses. Until 2026-12-27 it counted every task and ``rejected`` alone,
+    so it reported 3% in a week when 3 of 7 articles were rejected: news
+    Shorts and SEO refreshes filled the total, and an operator's rejection is
+    stored as ``rejected_final``. It also took the cause from five audit
+    events nothing writes any more, so it could only say "cause unknown".
+    The cause now comes from ``pipeline_gate_history``, the table every
+    rejection path writes.
+
+    Settings: ``topic_quality_max_rejection_pct`` (60; a hand-reviewed queue
+    normally loses 25-70%) and ``topic_quality_min_articles`` (5; a small week
+    says nothing about a rate).
     """
     try:
+        setting_rows = await pool.fetch(
+            "SELECT key, value FROM app_settings WHERE key = ANY($1::text[])",
+            ["topic_quality_max_rejection_pct", "topic_quality_min_articles"],
+        )
+        settings = {r["key"]: r["value"] for r in setting_rows}
+        max_pct = _setting_float(settings.get("topic_quality_max_rejection_pct"), 60.0)
+        min_articles = _setting_int(settings.get("topic_quality_min_articles"), 5)
+
         row = await pool.fetchrow("""
             SELECT
                 COUNT(*) as total,
-                COUNT(*) FILTER (WHERE status = 'rejected') as rejected,
+                COUNT(*) FILTER (WHERE status IN ('rejected', 'rejected_final')) as rejected,
                 COUNT(*) FILTER (WHERE quality_score IS NOT NULL AND quality_score < 70) as low_quality
             FROM pipeline_tasks_view
-            WHERE created_at > NOW() - INTERVAL '7 days'
+            WHERE task_type = 'blog_post'
+              AND created_at > NOW() - INTERVAL '7 days'
         """)
         total = row["total"] if row else 0
         rejected = row["rejected"] if row else 0
         low_quality = row["low_quality"] if row else 0
         if total == 0:
-            return {"ok": True, "detail": "no tasks created in last 7 days (pipeline idle)"}
+            return {"ok": True, "detail": "no articles created in last 7 days (pipeline idle)"}
         rejection_rate = rejected / total * 100
         low_quality_rate = low_quality / total * 100
 
-        # Attribute rejections to their actual drivers by counting the
-        # rejection-category audit events in the same 7d window. If a
-        # task hits multiple gates, the first-written event wins — that
-        # matches the operator-facing reality (what stopped it first).
+        # The last gate to reject a task is the one that ended it: an earlier
+        # ``rejected_retry`` sent it back for another draft.
         driver_rows = await pool.fetch("""
-            SELECT event_type, COUNT(*) AS n
-            FROM audit_log
-            WHERE event_type IN (
-                'semantic_dedup_rejected',
-                'qa_rejected',
-                'topic_rejected',
-                'title_not_original',
-                'content_validation_rejected'
-            )
-              AND timestamp > NOW() - INTERVAL '7 days'
-            GROUP BY event_type
-            ORDER BY n DESC
-            LIMIT 3
+            SELECT COALESCE(h.gate_name, 'unrecorded') AS gate_name, COUNT(*) AS n
+            FROM pipeline_tasks t
+            LEFT JOIN LATERAL (
+                SELECT gate_name FROM pipeline_gate_history
+                WHERE task_id = t.task_id::text
+                  AND event_kind IN ('rejected', 'rejected_final')
+                ORDER BY id DESC LIMIT 1
+            ) h ON TRUE
+            WHERE t.task_type = 'blog_post'
+              AND t.status IN ('rejected', 'rejected_final')
+              AND t.created_at > NOW() - INTERVAL '7 days'
+            GROUP BY 1
+            ORDER BY n DESC, 1
         """)
-        drivers = {r["event_type"]: r["n"] for r in driver_rows}
+        drivers = {r["gate_name"]: r["n"] for r in driver_rows}
         top_driver = next(iter(drivers), None)
 
-        healthy = rejection_rate <= 30
-        if healthy:
-            suffix = ""
-        elif top_driver:
-            # Be specific about the cause: "dedup" or "quality", not a
-            # generic "low quality" claim when quality wasn't the issue.
-            label = {
-                "semantic_dedup_rejected": "duplicate topics (feeds re-surfacing covered ground)",
-                "qa_rejected": "QA threshold (tighten writer or loosen gate)",
-                "topic_rejected": "topic selector rejecting (filters too strict)",
-                "title_not_original": "titles colliding with web content",
-                "content_validation_rejected": "content validator failing",
-            }.get(top_driver, top_driver)
-            suffix = f" — driver: {label} ({drivers[top_driver]}/{rejected})"
-        else:
-            suffix = " — cause unknown (no matching audit events)"
+        healthy = total < min_articles or rejection_rate <= max_pct
+        causes = ", ".join(
+            f"{n} {_REJECTION_CAUSES.get(gate, 'with no reason recorded' if gate == 'unrecorded' else f'rejected at {gate}')}"
+            for gate, n in drivers.items()
+        )
 
         return {
             "ok": healthy,
@@ -2023,9 +2033,9 @@ async def probe_topic_quality(pool) -> dict:
             "drivers": drivers,
             "top_driver": top_driver,
             "detail": (
-                f"{rejection_rate:.0f}% rejected, "
-                f"{low_quality_rate:.0f}% below 70 quality ({total} tasks)"
-                + suffix
+                f"{rejected} of {total} articles rejected in 7 days ({rejection_rate:.0f}%), "
+                f"{low_quality} scored below 70"
+                + (f"; {causes}" if causes else "")
             ),
         }
     except Exception as e:

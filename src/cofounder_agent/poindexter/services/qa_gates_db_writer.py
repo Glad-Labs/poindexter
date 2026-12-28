@@ -157,11 +157,8 @@ def reviewer_to_gate(reviewer: str | None) -> str | None:
 def _field(review: Any, name: str, default: Any) -> Any:
     """Read a review field from either shape.
 
-    The legacy ``MultiModelQA.review()`` call-site passes ``ReviewerResult``
-    *objects* (attribute access). The ``qa.aggregate`` atom — the graph_def
-    QA path since #355 — passes ``reviewer_to_dict()`` *dicts* on the
-    ``qa_rail_reviews`` channel (key access). Tolerate both so the counter
-    fires on every QA path. A dict-only ``getattr`` (the pre-#553 behavior)
+    ``qa.aggregate`` passes ``reviewer_to_dict()`` *dicts* (key access); a
+    ``ReviewerResult`` *object* works too (attribute access). An attribute-only ``getattr`` (the pre-#553 behavior)
     silently returned the default for every dict, so no gate matched and
     ``total_runs`` stayed frozen at 0 on prod.
     """

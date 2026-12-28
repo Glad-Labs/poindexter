@@ -32,10 +32,9 @@ from typing import Any
 #   - "graph-node"      — a LangGraph interrupt() atom; can only pause a LIVE
 #                         graph run (draft/preview in canonical_blog; seo_refresh).
 #   - "imperative-hold" — writes the awaiting_gate columns to hold an entity
-#                         OUTSIDE any live graph: topic_decision holds a task
-#                         before the flow claims it (pre-graph);
-#                         final_publish_approval holds a post before the
-#                         scheduled_publisher timer promotes it (post-graph).
+#                         OUTSIDE any live graph: final_publish_approval holds
+#                         a post before the scheduled_publisher timer promotes
+#                         it (post-graph).
 #
 # New gate? Add a row here so `gates list` stays honest.
 # ---------------------------------------------------------------------------
@@ -55,7 +54,6 @@ GATE_CATALOG: tuple[GateSpec, ...] = (
     GateSpec("draft_gate", "graph-node", "canonical_blog", False),
     GateSpec("preview_gate", "graph-node", "canonical_blog", False),
     GateSpec("seo_refresh_gate", "graph-node", "seo_refresh", True),
-    GateSpec("topic_decision", "imperative-hold", "topic proposals (CLI)", False),
     GateSpec("final_publish_approval", "imperative-hold", "scheduled_publisher", False),
 )
 

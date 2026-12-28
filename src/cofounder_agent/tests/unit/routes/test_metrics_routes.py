@@ -249,8 +249,6 @@ def _make_mock_cost_service():
             "last_updated": "2026-03-01T00:00:00Z",
         }
     )
-    svc.get_breakdown_by_phase = AsyncMock(return_value={"phases": []})
-    svc.get_breakdown_by_model = AsyncMock(return_value={"models": []})
     svc.get_budget_status = AsyncMock(
         return_value={
             "monthly_budget": 150.0,

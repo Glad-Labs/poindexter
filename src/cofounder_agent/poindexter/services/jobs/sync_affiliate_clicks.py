@@ -23,8 +23,8 @@ Three bot rules, all recorded in ``is_bot`` / ``bot_reason``:
   ``affiliate_click_sweep_window_hours``. A crawler with a browser's user
   agent passes the first rule on every row; only the run gives it away.
 
-Config (``plugin.job.sync_affiliate_clicks``):
-- ``enabled`` (default ``true``), ``interval_seconds`` (default 300)
+Config (the JSON row ``plugin.job.sync_affiliate_clicks``):
+- ``enabled`` (default ``true``), ``config.schedule`` (default every 5 minutes)
 - ``config.batch_size`` (default 5000), ``config.lookback_hours`` (default 24)
 - ``config.ingestion_lag_seconds`` (default 300) — how far behind wall-clock
   the high-water mark may advance. CF Analytics Engine makes a data point

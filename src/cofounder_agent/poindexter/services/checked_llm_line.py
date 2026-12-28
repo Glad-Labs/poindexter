@@ -1,4 +1,4 @@
-"""Ask a model for one short piece of published text, check it in code, retry once.
+"""Ask a model for one piece of published text, check it in code, retry with the reason.
 
 The YouTube packaging (a long video's thumbnail text, a Short's title and its
 description lead) is the most visible text a video has, and every piece of it
@@ -13,10 +13,17 @@ So the shape is always the same, and it lives here once:
 2. ``check(reply)`` reduces the reply to the published text, or names why it
    cannot be published;
 3. on a rejection, one corrective call that carries that reason (the fix
-   prompt), checked the same way;
+   prompt), checked the same way (``max_fixes`` allows more than one);
 4. after that, nothing. The caller decides what "nothing" means — no
    thumbnail text, or the deterministic fallback title — because a bad line in
    public is worse than a plain one.
+
+**The corrective call shows the model its whole rejected reply.** It used to
+carry the first 400 characters. That is a full title, but it is a fifth of a
+news Short's form, whose fix prompt says "keep everything else": the model was
+asked to keep fields it could no longer see (three of eight daily Shorts lost
+their format after a failed correction by 2026-12-27). ``max_tokens`` already
+bounds how long a reply can be.
 
 Never raises: a failed call or a missing fix prompt comes back as
 ``("", why)``. The text the caller publishes is always the CHECKED text.
@@ -51,13 +58,17 @@ async def generate_checked_line(
     disable_thinking: bool = True,
     label: str = "line",
     task_id: str | None = None,
+    max_fixes: int = 1,
 ) -> tuple[str, str]:
     """Return ``(text, note)``.
 
     ``note`` is ``""`` when the first reply passed, ``"retry"`` when the
     corrective reply did, and the reason otherwise (``text`` is then ``""``):
     ``"<label> call failed: …"``, ``"rejected (…); no retry prompt"`` or
-    ``"rejected twice (…)"``. ``label`` names the text in logs and notes.
+    ``"rejected twice (…)"`` (``"rejected 3 times (…)"`` with more fixes
+    allowed). ``max_fixes`` is how many corrective calls may follow the first;
+    raise it for a reply with many fields to get right at once. ``label``
+    names the text in logs and notes.
     """
     from poindexter.services.llm_providers.dispatcher import dispatch_complete
     from poindexter.utils.exception_format import describe_exception
@@ -69,7 +80,8 @@ async def generate_checked_line(
         kwargs["task_id"] = task_id
     messages: list[dict[str, str]] = [{"role": "user", "content": prompt}]
     reason = ""
-    for attempt in range(2):
+    attempts = 1 + max(0, max_fixes)
+    for attempt in range(attempts):
         try:
             completion = await dispatch_complete(
                 pool, messages, model, tier="standard", phase=phase,
@@ -84,7 +96,7 @@ async def generate_checked_line(
         text, reason = check(raw)
         if text:
             return text, "retry" if attempt else ""
-        if attempt:
+        if attempt + 1 >= attempts:
             break
         try:
             fix = fix_prompt(reason)
@@ -98,10 +110,11 @@ async def generate_checked_line(
             return "", f"rejected ({reason}); no retry prompt"
         messages = [
             *messages,
-            {"role": "assistant", "content": raw.strip()[:400]},
+            {"role": "assistant", "content": raw.strip()},
             {"role": "user", "content": fix},
         ]
-    return "", f"rejected twice ({reason})"
+    times = {1: "once", 2: "twice"}.get(attempts, f"{attempts} times")
+    return "", f"rejected {times} ({reason})"
 
 
 __all__ = ["Check", "FixPrompt", "generate_checked_line"]

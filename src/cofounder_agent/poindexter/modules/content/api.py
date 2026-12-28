@@ -21,13 +21,9 @@ Rerouted imports (11 executable imports across 9 substrate files):
    aliased as ``cv``); also uses pattern constants directly on the module object
 7. ``services/guardrails_rails.py`` → ``content_validator`` module (whole module,
    aliased as ``cv``); also uses pattern constants directly on the module object
-8. ``services/research_context.py`` → ``InternalLinkCoherenceFilter``,
-   ``LinkCandidate`` from ``internal_link_coherence``
-9. ``services/topic_proposal_service.py`` → ``build_topic_decision_artifact``
-   from ``topic_decision_artifact``
-10. ``services/pipeline_templates/__init__.py`` → ``narrate_bundle`` module
+8. ``services/pipeline_templates/__init__.py`` → ``narrate_bundle`` module
     (whole module, aliased as ``_narrate_atom``)
-11. ``services/social_drafts.py`` → ``generate_social_drafts`` (lazy import
+9. ``services/social_drafts.py`` → ``generate_social_drafts`` (lazy import
     inside ``reconcile_missing_drafts``, to avoid a circular import — the
     atom already imports ``SocialDraftsService`` at module level) from
     ``atoms.social_generate_drafts``
@@ -123,23 +119,10 @@ from poindexter.modules.content.image_rebuild_service import (
 )
 
 # ---------------------------------------------------------------------------
-# internal_link_coherence
-# ---------------------------------------------------------------------------
-from poindexter.modules.content.internal_link_coherence import (
-    InternalLinkCoherenceFilter as InternalLinkCoherenceFilter,
-)
-from poindexter.modules.content.internal_link_coherence import (
-    LinkCandidate as LinkCandidate,
-)
-
-# ---------------------------------------------------------------------------
 # multi_model_qa
 # ---------------------------------------------------------------------------
 from poindexter.modules.content.multi_model_qa import (
     MultiModelQA as MultiModelQA,
-)
-from poindexter.modules.content.multi_model_qa import (
-    MultiModelResult as MultiModelResult,
 )
 from poindexter.modules.content.multi_model_qa import (
     ReviewerResult as ReviewerResult,
@@ -189,13 +172,6 @@ from poindexter.modules.content.snippet_repair import (  # noqa: E402
     choose_seo_title as choose_seo_title,
 )
 
-# ---------------------------------------------------------------------------
-# topic_decision_artifact
-# ---------------------------------------------------------------------------
-from poindexter.modules.content.topic_decision_artifact import (
-    build_topic_decision_artifact as build_topic_decision_artifact,
-)
-
 __all__ = [
     # quality_service
     "UnifiedQualityService",
@@ -209,7 +185,6 @@ __all__ = [
     # multi_model_qa
     "MultiModelQA",
     "ReviewerResult",
-    "MultiModelResult",
     "format_qa_feedback_from_reviews",
     "build_review_excerpt",
     # content_validator
@@ -220,11 +195,6 @@ __all__ = [
     "has_planning_dump",
     # atoms._scaffold_helpers
     "strip_leaked_planning_scaffold",
-    # internal_link_coherence
-    "InternalLinkCoherenceFilter",
-    "LinkCandidate",
-    # topic_decision_artifact
-    "build_topic_decision_artifact",
     # atoms.narrate_bundle
     "narrate_bundle",
     # short_hook_repair

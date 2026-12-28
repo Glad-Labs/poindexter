@@ -1,5 +1,10 @@
 """Probe — the state-checking Protocol.
 
+**Nothing loads this kind of plugin.** The interface is kept so existing
+imports keep working, but a package that registers one has no effect.
+To add a health check, see "Add a health check" in
+``docs/operations/extending-poindexter.md``.
+
 Re-exports the Probe Protocol originally defined in
 ``poindexter/brain/probe_interface.py`` (GitHub #207/#215) so it lives in one place
 under ``plugins/``. The brain module keeps a thin shim that re-exports

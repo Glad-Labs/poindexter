@@ -8,7 +8,8 @@ Glad-Labs/poindexter#327: hardened so EVERY publish path (canonical
 publish_service, the /go-live admin route, the scheduled_publisher
 that promotes scheduled→published) shares the same revalidation
 helper. Previously the bypass paths inserted directly into ``posts``
-and never told Vercel to bust its 5-minute ISR cache.
+and never told Vercel to drop its cached pages, which last an hour
+(``export const revalidate = 3600`` on every content route).
 
 2026-05-29 — SiteConfig DI migration (#272 leaf batch 3) converted the
 module-level ``site_config`` singleton + ``set_site_config`` setter to

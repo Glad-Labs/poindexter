@@ -89,6 +89,5 @@ the `voice_agent_webrtc_*` keys with it.
 
 ## Retired
 
-- **`voice_agent_brain`** — the original (pre-`_mode`) brain key. The agent stopped
-  reading it in June 2026; only the MCP server still looks at it, when
-  `voice_agent_brain_mode` is empty. Set `voice_agent_brain_mode`.
+- **`voice_agent_brain`** — the original (pre-`_mode`) brain key, removed on
+  2026-12-27. Set `voice_agent_brain_mode`.

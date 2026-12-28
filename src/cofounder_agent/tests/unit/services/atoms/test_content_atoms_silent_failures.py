@@ -103,7 +103,7 @@ async def test_gate_decision_emits_finding_on_pool_error(monkeypatch):
     calls = _capture(monkeypatch, approval_gate)
 
     result = await approval_gate._gate_decision(
-        _BrokenPool(), "task-1", "preview_approval"
+        _BrokenPool(), "task-1", "draft_gate"
     )
 
     assert result is None  # fail-safe — task re-pauses for review

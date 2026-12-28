@@ -9,7 +9,7 @@ Per-niche flow:
   4. embedding pre-rank against goal vectors → top 10
   5. LLM final-score on the top 10 → final batch_size winners
   6. write topic_batch + topic_candidates / internal_topic_candidates rows
-  7. open the topic_decision approval gate
+  7. tell the operator the batch is ready
   8. record discovery_run
 
 Implementation note — lazy imports
@@ -255,7 +255,7 @@ class TopicBatchService:
             # Dedup BEFORE embed/pre-rank so duplicates never reach a batch
             # (and we don't pay to embed them). This mirrors the dedup pass
             # the legacy ``TopicDiscovery._deduplicate`` runs — the niche-
-            # batch rewrite that replaced topic_proposal_service dropped it,
+            # batch rewrite of topic discovery dropped it,
             # so batches were coming back with duplicate candidates (e.g.
             # internal RAG distilling one theme from two source rows landed
             # "operator surface unreachability" in a single batch x3).
@@ -396,7 +396,7 @@ class TopicBatchService:
             # and a notification people learn to ignore is worse than none
             # (feedback_dont_silence_fix_dedup).
             if refresh_of is None:
-                await self._open_topic_decision_gate(batch, niche)
+                await self._notify_batch_ready(batch, niche)
             return batch
         except Exception as exc:
             async with self._pool.acquire() as conn:
@@ -1531,12 +1531,12 @@ class TopicBatchService:
         )
         return len(rows)
 
-    async def _open_topic_decision_gate(
+    async def _notify_batch_ready(
         self, batch: BatchSnapshot, niche: Niche,
     ) -> None:
-        """Open the operator approval gate for this new batch.
+        """Tell the operator this new batch is waiting for review.
 
-        The durable gate state already exists — ``_write_batch`` persists
+        The durable state already exists — ``_write_batch`` persists
         ``topic_batches.status='open'`` before this runs, and
         ``show_batch``/``rank_batch``/``resolve_batch``/``reject_batch``
         already operate on it. ``services.approval_service.pause_at_gate``
@@ -1546,7 +1546,7 @@ class TopicBatchService:
         rather than blocking anything), so this routes to Discord per
         ``feedback_telegram_vs_discord``.
         """
-        logger.info("Opened topic_decision gate for batch %s", batch.id)
+        logger.info("Topic batch ready for review: %s", batch.id)
 
         from poindexter.services.integrations.operator_notify import notify_operator
 

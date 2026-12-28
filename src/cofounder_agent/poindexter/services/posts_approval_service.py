@@ -511,8 +511,8 @@ async def reject_publish(
     )
 
     # Per-gate rejection handler (#148). For final_publish_approval
-    # this enqueues task.regen_media so the upload Stage rebuilds the
-    # media without redoing the writing pipeline. Wrapped in
+    # this records a regen_media event with the operator's reason; nothing
+    # rebuilds the media from it, so redo it by hand. Wrapped in
     # try/except so handler failure never makes a successful
     # rejection return non-zero from the CLI.
     try:

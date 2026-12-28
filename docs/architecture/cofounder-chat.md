@@ -1,26 +1,26 @@
-# Cofounder chat — backend agent service (P1)
+# Cofounder chat — backend agent service
 
-Phase 1 of the Cofounder conversation surface (Glad-Labs/poindexter#946,
-P1 = #947): the backend that lets an operator chat with an agent that acts
-through tools. The console UI arrives in P2; until then the surface is
-exercisable with `curl` (examples below).
+The backend behind the console's chat (Glad-Labs/poindexter#946): it lets an
+operator talk to an agent that acts through tools. The console is the normal
+way in; `curl` works too (examples below). P1, P3 and P4 below are the phases
+it shipped in.
 
 Design spec (private operator repo):
 `docs/superpowers/specs/2026-07-31-cofounder-conversation-surface-design.md`.
 
 ## Pieces
 
-| Piece              | Where                                                                                              | What                                                                                            |
-| ------------------ | -------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------- |
-| Conversation store | `services/chat_conversation_store.py` + `chat_conversations` / `chat_messages` / `chat_task_links` | Threads + typed message `parts` + persisted `turn_status`; lazy interrupted-turn repair on read |
-| Agent loop         | `services/chat_agent.py::run_turn`                                                                 | Async generator of NDJSON events; tool loop with deadline / max-call / repeat-call guards       |
-| Tool registry      | `services/chat_tools.py`                                                                           | 8 curated tools; a 4th thin adapter over the service layer (ADR 2026-06-10)                     |
-| Routes             | `routes/chat_routes.py` (`/api/chat/*`)                                                            | Thin adapters; OAuth-JWT; gated by `console_chat_enabled`                                       |
-| System prompt      | `skills/chat/agent/SKILL.md` (`chat.system`) via `services/chat_prompts.py`                        | Langfuse-overridable; drift-guarded inline fallback                                             |
-| LLM seam           | `dispatch_complete(..., tools=…)` → `Completion.tool_calls`                                        | litellm + openai_compat support tools; ollama_native fails loud                                 |
-| Audit              | `audit_log` `event_type='chat_tool_call'` (`services/audit_event_schemas.py`)                      | One row per tool execution — the reviewable action trail                                        |
-| Panels             | Grafana → Integrations & Admin → "Cofounder chat" row                                              | Turns, tool calls/errors, p95 tool ms, bad turns, tokens today                                  |
-| Model evals        | `scripts/chat_brain_evals.py`                                                                      | Golden intents, parser-verified; run on every `console_chat_model` swap                         |
+| Piece              | Where                                                                                              | What                                                                                               |
+| ------------------ | -------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------- |
+| Conversation store | `services/chat_conversation_store.py` + `chat_conversations` / `chat_messages` / `chat_task_links` | Threads + typed message `parts` + persisted `turn_status`; lazy interrupted-turn repair on read    |
+| Agent loop         | `services/chat_agent.py::run_turn`                                                                 | Async generator of NDJSON events; tool loop with deadline / max-call / repeat-call guards          |
+| Tool registry      | `services/chat_tools.py`                                                                           | The curated tools; a 4th thin adapter over the service layer (ADR 2026-06-10)                      |
+| Routes             | `routes/chat_routes.py` (`/api/chat/*`)                                                            | Thin adapters; OAuth-JWT; gated by `console_chat_enabled`                                          |
+| System prompt      | `poindexter/skills/chat/agent/SKILL.md` (`chat.system`) via `services/chat_prompts.py`             | The pack is the only copy; a Langfuse override wins when `langfuse_prompt_overrides_enabled` is on |
+| LLM seam           | `dispatch_complete(..., tools=…)` → `Completion.tool_calls`                                        | litellm + openai_compat support tools; ollama_native fails loud                                    |
+| Audit              | `audit_log` `event_type='chat_tool_call'` (`services/audit_event_schemas.py`)                      | One row per tool execution — the reviewable action trail                                           |
+| Panels             | Grafana → Integrations & Admin → "Cofounder chat" row                                              | Turns, tool calls/errors, p95 tool ms, bad turns, tokens today                                     |
+| Model evals        | `scripts/chat_brain_evals.py`                                                                      | Golden intents, parser-verified; run on every `console_chat_model` swap                            |
 
 ## Turn protocol
 
@@ -48,16 +48,24 @@ tool events, and assistant text arrives as one `text` event per turn. A
 `dispatch_stream` upgrade slots in behind the same protocol without breaking
 consumers.
 
-## Tools (P1)
+## Tools
 
-`list_tasks`, `get_task`, `get_budget`, `search_memory`,
-`find_similar_posts`, `get_audit_summary`, `get_setting` (read tier —
-auto-run), and `create_post` (write tier — auto-runs in P1 because its
-output lands in the existing approval inbox; **it stages, never publishes**).
-P3 (#949) added the approval-carded write tools (`set_setting`,
-`restart_service`, `cancel_task` — see the P3 section below); the
-registry's unit test pins the full write surface with its approval flags
-so a new write tool cannot land quietly.
+`CHAT_TOOLS` in `services/chat_tools.py` is the list. By what they may do:
+
+- **Read, run at once:** `list_tasks`, `get_task`, `get_budget`,
+  `search_memory`, `find_similar_posts`, `get_audit_summary`, `get_setting`.
+- **Draft, run at once:** `plan_pipeline` (P4 below) and the video-writing
+  tools `draft_cast`, `draft_screenplay`, `storyboard_draft`,
+  `revise_draft`, `show_draft`, `review_render`, `package_video`. They
+  write a draft or a review for the operator to look at ([Creative Studio](./creative-studio.md)).
+- **Write, run at once:** `create_post`, `render_draft`, `revise_render`,
+  `apply_director_notes`. Their output waits for review. `create_post`
+  **stages a draft and never publishes**.
+- **Write, needs an approval card:** `set_setting`, `restart_service`,
+  `cancel_task` (P3 below).
+
+The registry's unit test pins every write tool with its approval flag, so a
+new one cannot land quietly.
 
 `create_post` shares the exact HTTP-route creation path via
 `services/blog_task_creation.py` (extracted from `routes/task_routes.py`):

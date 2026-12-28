@@ -172,40 +172,40 @@ def test_seeded_and_unreferenced_has_its_own_bucket(audit):
 
 # --- blind spot 5: found while verifying the other four ----------------------
 #
-# Not in the issue. Running the fixed audit over the 1,733 live keys reported
-# `plugin.job.sync_affiliate_clicks.enabled` and `.interval_seconds` as "config
-# for removed job" — while `services/jobs/sync_affiliate_clicks.py` exists and
-# is registered. A FALSE DEAD is the more dangerous direction: acting on it
-# deletes working config, where the issue's false-LIVE misses only hide
-# corpses.
+# `plugin.job.sync_affiliate_clicks.enabled` was first reported as "config for
+# removed job", which was wrong: the job exists. The fix then called it live,
+# which was wrong too: the scheduler reads only the JSON row
+# `plugin.job.<name>`, so switching the flat key off stopped nothing.
 
 
 class TestJobConfigSubAttributes:
-    """`plugin.job.<name>.<attr>` must resolve to `<name>`."""
+    """A flat `plugin.job.<name>.<attr>` row is dead unless code names it."""
 
     @pytest.fixture
     def classify_key(self, audit, monkeypatch, tmp_path):
-        def _run(key: str, jobs: set[str]):
+        def _run(key: str, jobs: set[str], corpus: str = ""):
             monkeypatch.setattr(audit, "_valid_job_names", lambda: jobs)
-            monkeypatch.setattr(audit, "_walk", lambda _roots: "")
+            monkeypatch.setattr(audit, "_walk", lambda _roots: corpus)
             tsv = tmp_path / "k.tsv"
             tsv.write_text(f"{key}\tcfg\t0\t\t\t0\t\t\n", encoding="utf-8")
             return audit.classify(tsv)[0]
         return _run
 
-    def test_suffixed_job_config_is_live(self, classify_key):
+    def test_the_job_row_is_live(self, classify_key):
+        row = classify_key("plugin.job.sync_affiliate_clicks", {"sync_affiliate_clicks"})
+        assert row.bucket == "LIVE-JOB-CONFIG"
+
+    def test_a_flat_key_of_a_live_job_is_dead(self, classify_key):
         row = classify_key(
             "plugin.job.sync_affiliate_clicks.enabled", {"sync_affiliate_clicks"},
         )
-        assert row.bucket == "LIVE-JOB-CONFIG"
-        assert "sync_affiliate_clicks" in row.reason
+        assert row.bucket == "DEAD"
+        assert "'plugin.job.sync_affiliate_clicks' row" in row.reason
 
-    def test_deeply_suffixed_job_config_is_live(self, classify_key):
-        row = classify_key(
-            "plugin.job.sync_cloudflare_analytics.config.ingestion_lag_seconds",
-            {"sync_cloudflare_analytics"},
-        )
-        assert row.bucket == "LIVE-JOB-CONFIG"
+    def test_a_flat_key_that_code_names_is_live(self, classify_key):
+        key = "plugin.job.sync_affiliate_clicks.batch_size"
+        row = classify_key(key, {"sync_affiliate_clicks"}, corpus=f'get("{key}")')
+        assert row.bucket == "LIVE-REFERENCED"
 
     def test_a_genuinely_removed_job_is_still_dead(self, classify_key):
         """The fix must not make everything look live."""

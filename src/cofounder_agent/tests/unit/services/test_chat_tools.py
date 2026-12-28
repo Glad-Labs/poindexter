@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import json
 
 import pytest
 
@@ -133,6 +134,39 @@ class TestGetSetting:
         asyncio.run(get_tool("get_setting").handler(_ctx(site_config=cfg), key="k"))
 
         assert cfg.drain_read_keys() == []
+
+
+@pytest.mark.unit
+class TestGetBudget:
+    def test_uses_the_operators_settings(self, monkeypatch):
+        """Without them the electricity estimate is priced at the built-in rate."""
+        import poindexter.services.cost_ledger as cost_ledger
+
+        seen = []
+
+        async def _spend(pool, *, window="day", strict=False, site_config=None):
+            seen.append(site_config)
+            return cost_ledger.SpendBreakdown(
+                api_usd=4.34, electricity_usd=8.89, electricity_source="measured",
+            )
+
+        monkeypatch.setattr(cost_ledger, "get_spend", _spend)
+        cfg = SiteConfig(initial_config={"electricity_rate_kwh": "0.2883"})
+
+        class _Pool:
+            async def fetchval(self, *args):
+                return "100"
+
+        class _Db:
+            pool = _Pool()
+
+        out = asyncio.run(get_tool("get_budget").handler(_ctx(db_service=_Db(), site_config=cfg)))
+        assert seen == [cfg]
+        # Kept apart from amount_spent: the budget caps API spend only.
+        budget = json.loads(out)
+        assert budget["amount_spent"] == 4.34
+        assert budget["electricity_usd"] == 8.89
+        assert budget["electricity_source"] == "measured"
 
 
 @pytest.mark.unit

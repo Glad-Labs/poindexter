@@ -31,7 +31,7 @@ from poindexter.services.preview_screenshot import (
 )
 from poindexter.services.site_config import SiteConfig
 
-FAKE_PNG = b"\x89PNG\r\n\x1a\nfake"  # not a real PNG: only the legacy URL path ever reads a header
+FAKE_PNG = b"\x89PNG\r\n\x1a\nfake"  # not a real PNG: nothing here reads its header
 PAGE_HTML = "<!DOCTYPE html><html><body><h1>Draft</h1></body></html>"
 
 
@@ -82,15 +82,8 @@ def vision(monkeypatch):
         calls["capture_kwargs"] = kwargs
         return calls["shot"]
 
-    async def fake_url_capture(url, **kwargs):
-        calls["url"] = url
-        return FAKE_PNG
-
     monkeypatch.setattr(
         "poindexter.services.preview_screenshot.capture_html_tiles", fake_tiles,
-    )
-    monkeypatch.setattr(
-        "poindexter.services.preview_screenshot.capture_preview_screenshot", fake_url_capture,
     )
 
     prompts = MagicMock()
@@ -167,7 +160,6 @@ class TestRenderedPreviewOutcome:
         assert review.approved is True
         assert "table overflows" in review.feedback
         assert vision["html"] == PAGE_HTML
-        assert "url" not in vision
         kwargs = vision["vision_kwargs"]
         assert kwargs["phase"] == "qa_vision_preview"
         assert kwargs["mime"] == "image/png"
@@ -307,35 +299,6 @@ class TestRenderedPreviewOutcome:
         assert (review, status) == (None, "failed")
         assert "unparseable" in detail
 
-    async def test_legacy_url_wrapper_still_returns_review_or_none(self, vision, monkeypatch):
-        qa = _qa(**_ON)
-        review = await qa._check_rendered_preview("T", "t", "http://worker:8002/preview/x")
-        assert review is not None and review.score == 85.0
-        assert vision["url"] == "http://worker:8002/preview/x"
-
-        async def no_png(url, **kwargs):
-            return None
-
-        monkeypatch.setattr(
-            "poindexter.services.preview_screenshot.capture_preview_screenshot", no_png,
-        )
-        assert await qa._check_rendered_preview("T", "t", "http://dead/preview/x") is None
-        _, status, detail = await qa._check_rendered_preview_outcome(
-            "T", "t", preview_url="http://dead/preview/x",
-        )
-        assert status == "failed"
-        assert "http://dead/preview/x" in detail
-
-    async def test_a_served_page_is_judged_as_one_tile(self, vision):
-        """The legacy URL path screenshots a served page whole: one image, one tile."""
-        _, status, _ = await _qa(**_ON)._check_rendered_preview_outcome(
-            "T", "t", preview_url="http://worker:8002/preview/x",
-        )
-        assert status == "reviewed"
-        assert len(vision["vision_kwargs"]["images_b64"]) == 1
-        assert vision["prompts"].get_prompt.call_args.kwargs["tile_count"] == 1
-        assert "capture_kwargs" not in vision  # capture_html_tiles was not involved
-
 
 _CLEAN = PageFacts(images=4, failed_images=(), overflow_px=0)
 _DEAD_HERO = PageFacts(
@@ -418,14 +381,3 @@ class TestMeasuredFacts:
             qa_preview_pass_threshold="85",
         )
         assert review.score == 84.0
-
-    async def test_the_served_page_path_measures_nothing_and_caps_nothing(self, vision):
-        """The legacy URL path screenshots a served page whole and has no measurement."""
-        review, status, _ = await _qa(**_ON)._check_rendered_preview_outcome(
-            "T", "t", preview_url="http://worker:8002/preview/x",
-        )
-        assert status == "reviewed"
-        assert (review.score, review.approved) == (85.0, True)
-        assert vision["prompts"].get_prompt.call_args.kwargs["page_facts"] == (
-            "- Nothing was measured for this screenshot."
-        )

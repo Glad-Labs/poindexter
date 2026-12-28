@@ -1,9 +1,6 @@
 """``atoms.approval_gate`` — composable HITL pause-and-wait atom.
 
-Phase 3 of the dynamic-pipeline-composition spec. Wraps the existing
-:class:`modules.content.stages.approval_gate.ApprovalGateStage` logic in atom
-shape so the architect-LLM can drop a gate at any point in a composed
-graph without subclassing.
+A graph can place a gate at any point by naming it in the node's config.
 
 How "interrupt" works (true LangGraph interrupt(), #363)
 --------------------------------------------------------

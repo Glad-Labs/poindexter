@@ -28,13 +28,13 @@ class TestReadRegenSteering:
     async def test_returns_feedback_when_row_present(self):
         conn = FakeConn(fetchrow_result={"feedback": "add concrete examples"})
         pool = FakePool(conn)
-        result = await ag._read_regen_steering(pool, "t1", "preview_approval")
+        result = await ag._read_regen_steering(pool, "t1", "draft_gate")
         assert result == "add concrete examples"
 
     async def test_returns_none_when_no_row(self):
         conn = FakeConn(fetchrow_result=None)
         pool = FakePool(conn)
-        result = await ag._read_regen_steering(pool, "t1", "preview_approval")
+        result = await ag._read_regen_steering(pool, "t1", "draft_gate")
         assert result is None
 
     async def test_returns_none_on_pool_error(self):
@@ -44,7 +44,7 @@ class TestReadRegenSteering:
             def acquire(self):
                 raise RuntimeError("pool gone")
 
-        result = await ag._read_regen_steering(_BrokenPool(), "t1", "preview_approval")
+        result = await ag._read_regen_steering(_BrokenPool(), "t1", "draft_gate")
         assert result is None
 
     async def test_passes_task_id_and_gate_name_as_query_args(self):
@@ -75,7 +75,7 @@ def _regen_state(pool: FakePool) -> dict:
     sc = MagicMock()
     sc.get.return_value = "on"  # is_gate_enabled → True
     return {
-        "gate_name": "preview_approval",
+        "gate_name": "draft_gate",
         "task_id": "t1",
         "database_service": SimpleNamespace(pool=pool),
         "site_config": sc,

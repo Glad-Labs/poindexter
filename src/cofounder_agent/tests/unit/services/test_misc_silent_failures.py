@@ -34,7 +34,6 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from poindexter.modules.content.internal_link_coherence import get_tag_slugs_for_post
 from poindexter.plugins.llm_providers.gemini import GeminiProvider
 from poindexter.plugins.scheduler import PluginScheduler
 from poindexter.services import (
@@ -75,17 +74,6 @@ def _raising_pool_acquire(exc: Exception) -> MagicMock:
 # ---------------------------------------------------------------------------
 # One-off sites
 # ---------------------------------------------------------------------------
-
-
-@pytest.mark.asyncio(loop_scope="session")
-async def test_get_tag_slugs_for_post_emits_finding_on_db_error(monkeypatch):
-    calls = _capture(monkeypatch)
-    pool = MagicMock()
-    pool.fetch = AsyncMock(side_effect=RuntimeError("db down"))
-    result = await get_tag_slugs_for_post(pool, post_id="post-1")
-    assert result == set()
-    assert len(calls) == 1
-    assert calls[0]["kind"] == "link_coherence_tag_lookup_failed"
 
 
 def test_gemini_is_enabled_emits_finding_on_site_config_error():

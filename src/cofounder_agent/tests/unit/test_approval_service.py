@@ -344,18 +344,18 @@ def patched_notify():
 class TestIsGateEnabled:
     def test_default_is_off(self):
         cfg = _make_site_config({})
-        assert is_gate_enabled("topic_decision", cfg) is False
+        assert is_gate_enabled("preview_gate", cfg) is False
 
     def test_on_string_truthy(self):
-        cfg = _make_site_config({"pipeline_gate_topic_decision": "on"})
-        assert is_gate_enabled("topic_decision", cfg) is True
+        cfg = _make_site_config({"pipeline_gate_preview_gate": "on"})
+        assert is_gate_enabled("preview_gate", cfg) is True
 
     def test_off_string_falsy(self):
-        cfg = _make_site_config({"pipeline_gate_topic_decision": "off"})
-        assert is_gate_enabled("topic_decision", cfg) is False
+        cfg = _make_site_config({"pipeline_gate_preview_gate": "off"})
+        assert is_gate_enabled("preview_gate", cfg) is False
 
     def test_none_site_config_is_off(self):
-        assert is_gate_enabled("topic_decision", None) is False
+        assert is_gate_enabled("preview_gate", None) is False
 
     def test_alternate_truthy_values(self):
         for v in ("true", "1", "yes", "TRUE", "On"):
@@ -375,23 +375,23 @@ class TestPauseAtGate:
         }
         result = await pause_at_gate(
             task_id="t-1",
-            gate_name="topic_decision",
+            gate_name="preview_gate",
             artifact={"topic": "Sample topic"},
             site_config=_make_site_config(),
             pool=fake_pool,
         )
         row = fake_pool.store.tasks["t-1"]
-        assert row["awaiting_gate"] == "topic_decision"
+        assert row["awaiting_gate"] == "preview_gate"
         assert json.loads(row["gate_artifact"]) == {"topic": "Sample topic"}
         assert row["gate_paused_at"] is not None
         assert result["ok"] is True
-        assert result["gate_name"] == "topic_decision"
+        assert result["gate_name"] == "preview_gate"
         # audit_log_bg called exactly once with "approval_gate_paused".
         assert patched_audit.called
         kwargs = patched_audit.call_args.kwargs
         assert kwargs["event_type"] == "approval_gate_paused"
         assert kwargs["task_id"] == "t-1"
-        assert kwargs["details"]["gate_name"] == "topic_decision"
+        assert kwargs["details"]["gate_name"] == "preview_gate"
         # Notify path attempted.
         assert patched_notify.await_count == 1
 
@@ -401,7 +401,7 @@ class TestPauseAtGate:
         fake_pool.store.tasks["t-1"] = {"status": "in_progress"}
         result = await pause_at_gate(
             task_id="t-1",
-            gate_name="topic_decision",
+            gate_name="preview_gate",
             artifact={"x": 1},
             site_config=_make_site_config(),
             pool=fake_pool,
@@ -417,7 +417,7 @@ class TestApprove:
     async def test_clears_gate_and_inserts_event(self, fake_pool, patched_audit):
         fake_pool.store.tasks["t-1"] = {
             "status": "in_progress",
-            "awaiting_gate": "topic_decision",
+            "awaiting_gate": "preview_gate",
             "gate_artifact": json.dumps({"topic": "x"}),
             "gate_paused_at": datetime.now(timezone.utc),
         }
@@ -427,14 +427,14 @@ class TestApprove:
             pool=fake_pool,
         )
         assert result["ok"] is True
-        assert result["gate_name"] == "topic_decision"
+        assert result["gate_name"] == "preview_gate"
         # Gate cleared.
         assert fake_pool.store.tasks["t-1"]["awaiting_gate"] is None
         # pipeline_gate_history row emitted (Phase 1 of poindexter#366).
         assert any(
             e.get("event_kind") == "approved"
             and e.get("task_id") == "t-1"
-            and e.get("gate_name") == "topic_decision"
+            and e.get("gate_name") == "preview_gate"
             for e in fake_pool.store.events
         )
 
@@ -461,14 +461,14 @@ class TestApprove:
     async def test_raises_on_gate_mismatch(self, fake_pool, patched_audit):
         fake_pool.store.tasks["t-1"] = {
             "status": "in_progress",
-            "awaiting_gate": "topic_decision",
+            "awaiting_gate": "preview_gate",
             "gate_artifact": "{}",
             "gate_paused_at": datetime.now(timezone.utc),
         }
         with pytest.raises(GateMismatchError):
             await approve(
                 task_id="t-1",
-                gate_name="preview_approval",
+                gate_name="draft_gate",
                 site_config=_make_site_config(),
                 pool=fake_pool,
             )
@@ -476,7 +476,7 @@ class TestApprove:
     async def test_records_feedback_in_audit(self, fake_pool, patched_audit):
         fake_pool.store.tasks["t-1"] = {
             "status": "in_progress",
-            "awaiting_gate": "topic_decision",
+            "awaiting_gate": "preview_gate",
             "gate_artifact": "{}",
             "gate_paused_at": datetime.now(timezone.utc),
         }
@@ -496,7 +496,7 @@ class TestReject:
     async def test_default_status_is_rejected(self, fake_pool, patched_audit):
         fake_pool.store.tasks["t-1"] = {
             "status": "in_progress",
-            "awaiting_gate": "topic_decision",
+            "awaiting_gate": "preview_gate",
             "gate_artifact": "{}",
             "gate_paused_at": datetime.now(timezone.utc),
         }
@@ -515,12 +515,12 @@ class TestReject:
     ):
         fake_pool.store.tasks["t-1"] = {
             "status": "in_progress",
-            "awaiting_gate": "topic_decision",
+            "awaiting_gate": "preview_gate",
             "gate_artifact": "{}",
             "gate_paused_at": datetime.now(timezone.utc),
         }
         cfg = _make_site_config({
-            "approval_gate_topic_decision_reject_status": "dismissed",
+            "approval_gate_preview_gate_reject_status": "dismissed",
         })
         result = await reject(
             task_id="t-1",
@@ -539,14 +539,14 @@ class TestReject:
     async def test_raises_on_gate_mismatch(self, fake_pool, patched_audit):
         fake_pool.store.tasks["t-1"] = {
             "status": "in_progress",
-            "awaiting_gate": "topic_decision",
+            "awaiting_gate": "preview_gate",
             "gate_artifact": "{}",
             "gate_paused_at": datetime.now(timezone.utc),
         }
         with pytest.raises(GateMismatchError):
             await reject(
                 task_id="t-1",
-                gate_name="preview_approval",
+                gate_name="draft_gate",
                 site_config=_make_site_config(),
                 pool=fake_pool,
             )
@@ -648,7 +648,7 @@ class TestListPending:
         now = datetime.now(timezone.utc)
         fake_pool.store.tasks["t-old"] = {
             "status": "in_progress",
-            "awaiting_gate": "topic_decision",
+            "awaiting_gate": "preview_gate",
             "gate_artifact": json.dumps({"topic": "old"}),
             "gate_paused_at": now - timedelta(hours=2),
             "topic": "old",
@@ -656,7 +656,7 @@ class TestListPending:
         }
         fake_pool.store.tasks["t-new"] = {
             "status": "in_progress",
-            "awaiting_gate": "topic_decision",
+            "awaiting_gate": "preview_gate",
             "gate_artifact": json.dumps({"topic": "new"}),
             "gate_paused_at": now,
             "topic": "new",
@@ -675,16 +675,16 @@ class TestListPending:
     async def test_filter_by_gate(self, fake_pool):
         now = datetime.now(timezone.utc)
         fake_pool.store.tasks["t-1"] = {
-            "awaiting_gate": "topic_decision",
+            "awaiting_gate": "preview_gate",
             "gate_artifact": "{}",
             "gate_paused_at": now,
         }
         fake_pool.store.tasks["t-2"] = {
-            "awaiting_gate": "preview_approval",
+            "awaiting_gate": "draft_gate",
             "gate_artifact": "{}",
             "gate_paused_at": now,
         }
-        rows = await list_pending(pool=fake_pool, gate_name="preview_approval")
+        rows = await list_pending(pool=fake_pool, gate_name="draft_gate")
         assert [r["task_id"] for r in rows] == ["t-2"]
 
 
@@ -694,7 +694,7 @@ class TestShowPending:
         now = datetime.now(timezone.utc)
         fake_pool.store.tasks["t-1"] = {
             "status": "in_progress",
-            "awaiting_gate": "topic_decision",
+            "awaiting_gate": "preview_gate",
             "gate_artifact": json.dumps({"topic": "T"}),
             "gate_paused_at": now,
             "topic": "T",
@@ -702,7 +702,7 @@ class TestShowPending:
         }
         row = await show_pending(pool=fake_pool, task_id="t-1")
         assert row["task_id"] == "t-1"
-        assert row["gate_name"] == "topic_decision"
+        assert row["gate_name"] == "preview_gate"
         assert row["artifact"] == {"topic": "T"}
 
     async def test_raises_on_missing_task(self, fake_pool):
@@ -725,42 +725,42 @@ class TestGateSettings:
     ):
         cfg = _make_site_config({})
         result = await set_gate_enabled(
-            gate_name="topic_decision",
+            gate_name="preview_gate",
             enabled=True,
             pool=fake_pool,
             site_config=cfg,
         )
         assert result["ok"] is True
         assert result["enabled"] is True
-        assert "pipeline_gate_topic_decision" in fake_pool.store.app_settings
+        assert "pipeline_gate_preview_gate" in fake_pool.store.app_settings
         assert (
-            fake_pool.store.app_settings["pipeline_gate_topic_decision"]["value"]
+            fake_pool.store.app_settings["pipeline_gate_preview_gate"]["value"]
             == "on"
         )
         # In-memory cache patched too.
-        assert cfg._config["pipeline_gate_topic_decision"] == "on"
+        assert cfg._config["pipeline_gate_preview_gate"] == "on"
 
     async def test_set_gate_disabled_writes_off(self, fake_pool, patched_audit):
         await set_gate_enabled(
-            gate_name="topic_decision",
+            gate_name="preview_gate",
             enabled=False,
             pool=fake_pool,
             site_config=_make_site_config(),
         )
         assert (
-            fake_pool.store.app_settings["pipeline_gate_topic_decision"]["value"]
+            fake_pool.store.app_settings["pipeline_gate_preview_gate"]["value"]
             == "off"
         )
 
     async def test_list_gates_merges_catalog_settings_and_live_rows(self, fake_pool):
         # A catalog gate toggled on via settings; a live task-gate; a live
         # post-gate (final_publish_approval parks on posts).
-        fake_pool.store.app_settings["pipeline_gate_topic_decision"] = {
+        fake_pool.store.app_settings["pipeline_gate_preview_gate"] = {
             "value": "on", "is_active": True, "description": "",
         }
         now = datetime.now(timezone.utc)
         fake_pool.store.tasks["t-1"] = {
-            "awaiting_gate": "topic_decision",
+            "awaiting_gate": "preview_gate",
             "gate_artifact": "{}",
             "gate_paused_at": now,
         }
@@ -772,7 +772,7 @@ class TestGateSettings:
         # Every catalog gate appears even with no setting row / no paused entity.
         assert {
             "draft_gate", "preview_gate", "seo_refresh_gate",
-            "topic_decision", "final_publish_approval",
+            "final_publish_approval",
         } <= set(by_name)
 
         # Mechanism / wiring come from the catalog.
@@ -781,12 +781,12 @@ class TestGateSettings:
         assert by_name["draft_gate"]["mechanism"] == "graph-node"
 
         # Enabled state from settings; seo_refresh_gate defaults on.
-        assert by_name["topic_decision"]["enabled"] is True
+        assert by_name["preview_gate"]["enabled"] is True
         assert by_name["seo_refresh_gate"]["enabled"] is True
         assert by_name["draft_gate"]["enabled"] is False
 
         # Pending counts unioned across both tables.
-        assert by_name["topic_decision"]["pending_count"] == 1  # from tasks
+        assert by_name["preview_gate"]["pending_count"] == 1  # from tasks
         assert by_name["final_publish_approval"]["pending_count"] == 1  # from posts
 
     async def test_list_gates_prepends_default_awaiting_approval_row(self, fake_pool):

@@ -1,8 +1,8 @@
 # App settings reference
 
-> **Auto-generated from live `app_settings` table on 2026-12-26.**  
+> **Auto-generated from live `app_settings` table on 2026-12-27.**  
 > Every runtime-configurable knob in the Poindexter pipeline.
-> 670 active rows across 55 categories. 2 stored encrypted via pgcrypto (`is_secret=true`); 0 additional values redacted as secret-shaped (defense-in-depth); 13 values redacted as operator-specific (Tailnet IPs, financial reality, etc.) so this file is safe to ship to the public OSS mirror.
+> 659 active rows across 55 categories. 2 stored encrypted via pgcrypto (`is_secret=true`); 0 additional values redacted as secret-shaped (defense-in-depth); 13 values redacted as operator-specific (Tailnet IPs, financial reality, etc.) so this file is safe to ship to the public OSS mirror.
 
 > Generated values are example/per-operator. Set yours via `poindexter settings set <key> <value>` (add `--secret` to store the value encrypted with `is_secret=true`).
 
@@ -32,23 +32,23 @@ The worker re-reads on every poll; no restart needed.
 - [backup](#backup) (31 keys)
 - [brain](#brain) (13 keys)
 - [brain-probes](#brain-probes) (7 keys)
-- [cli](#cli) (5 keys)
+- [cli](#cli) (3 keys)
 - [cloudflare](#cloudflare) (2 keys)
 - [content](#content) (14 keys)
 - [content_qa](#content-qa) (4 keys)
 - [cors](#cors) (1 key)
 - [cost](#cost) (5 keys)
 - [experiments](#experiments) (3 keys)
-- [features](#features) (4 keys)
+- [features](#features) (3 keys)
 - [firefighter](#firefighter) (7 keys)
-- [general](#general) (299 keys)
+- [general](#general) (293 keys)
 - [gpu](#gpu) (1 key)
 - [identity](#identity) (16 keys)
 - [image](#image) (2 keys)
 - [infrastructure](#infrastructure) (1 key)
 - [integration](#integration) (2 keys)
 - [integrations](#integrations) (9 keys)
-- [llm_routing](#llm-routing) (3 keys)
+- [llm_routing](#llm-routing) (2 keys)
 - [logging](#logging) (2 keys)
 - [media](#media) (9 keys)
 - [memory_alerts](#memory-alerts) (3 keys)
@@ -70,7 +70,7 @@ The worker re-reads on every poll; no restart needed.
 - [prometheus](#prometheus) (6 keys)
 - [publishing](#publishing) (5 keys)
 - [qa](#qa) (8 keys)
-- [quality](#quality) (5 keys)
+- [quality](#quality) (4 keys)
 - [rag](#rag) (1 key)
 - [scheduling](#scheduling) (1 key)
 - [security](#security) (1 key)
@@ -169,8 +169,6 @@ The worker re-reads on every poll; no restart needed.
 
 | Key | Default | Classification | Description |
 | --- | --- | --- | --- |
-| `cli_post_approve_bulk_max_count` | `100` |  | Hard ceiling for matched-post count in a single 'poindexter post approve --no-dry-run --filter ...' invocation. Refus... |
-| `cli_post_approve_bulk_require_confirm` | `true` |  | When true, 'poindexter post approve --filter ... --no-dry-run' always prompts y/N before approving — even if --yes wa... |
 | `cli_post_create_idempotency_enabled` | `true` |  | Master switch for `poindexter post create` idempotency (#338). When 'true', a second invocation with the same compute... |
 | `cli_post_create_idempotency_strategy` | `slug_or_content_hash` |  | Reserved for future variants of the `poindexter post create` (#338) idempotency-key derivation. Today only 'slug_or_c... |
 | `cli_post_create_idempotency_window_minutes` | `30` |  | Dedup window for `poindexter post create` (#338). A second invocation with the same idempotency key WITHIN this many ... |
@@ -238,7 +236,6 @@ The worker re-reads on every poll; no restart needed.
 
 | Key | Default | Classification | Description |
 | --- | --- | --- | --- |
-| `redis_enabled` | `false` |  | Enable Redis for caching and pub/sub |
 | `topic_auto_resolve_enabled` | `true` |  | Master switch for topic_auto_resolve job (poindexter#504 follow-up). When true, the job auto-resolves open topic_batc... |
 | `topic_auto_resolve_max_per_cycle` | `1` |  | Max number of topic_batches the auto-resolver promotes per cycle (every 2h). Default 1 — one new pipeline task every ... |
 | `topic_auto_resolve_niche_cooldown_hours` | `12` |  | Minimum hours between auto-resolutions for the same niche. Prevents one niche from monopolizing the pipeline if its b... |
@@ -261,7 +258,6 @@ The worker re-reads on every poll; no restart needed.
 | --- | --- | --- | --- |
 | `alertmanager_url` | `http://alertmanager:9093` |  |  |
 | `api_url` | `http://localhost:8002` |  | Backend API base URL (legacy alias for api_base_url) |
-| `approval_gate_topic_decision_reject_status` | `dismissed` |  | Status set on pipeline_tasks when a topic-decision gate rejects the topic (vs. the global default 'rejected'). Distin... |
 | `app_version` | `` |  | Auto-seeded by services.settings_defaults (#379) |
 | `atom_runs_capture_enabled` | `true` |  |  |
 | `audio_gen_engine` | `` |  | Auto-seeded by services.settings_defaults (#379) |
@@ -295,7 +291,6 @@ The worker re-reads on every poll; no restart needed.
 | `disable_auth_for_dev` | `false` |  | Disable auth in development |
 | `docker_port_forward_watch_list` | `[{"container": "poindexter-pyroscope"...` |  |  |
 | `embed_model` | `nomic-embed-text` |  | Auto-seeded by services.settings_defaults (#379) |
-| `enabled_topic_sources` | `knowledge,codebase,hackernews,devto,w...` |  |  |
 | `enable_writer_self_review` | `true` |  | Auto-seeded by services.settings_defaults (#379) |
 | `environment` | `development` |  | Auto-seeded by services.settings_defaults (#379) |
 | `findings.anomaly.cooldown_minutes` | `60` |  |  |
@@ -438,10 +433,8 @@ The worker re-reads on every poll; no restart needed.
 | `qa_completeness_word_2000_score` | `6.5` |  | Auto-seeded by services.settings_defaults (#379) |
 | `qa_completeness_word_500_score` | `3.5` |  | Auto-seeded by services.settings_defaults (#379) |
 | `qa_completeness_word_min_score` | `2.0` |  | Auto-seeded by services.settings_defaults (#379) |
-| `qa_consistency_veto_threshold` | `30` |  |  |
 | `qa_critical_floor` | `50.0` |  | Auto-seeded by services.settings_defaults (#379) |
 | `qa_engagement_baseline` | `6.0` |  | Auto-seeded by services.settings_defaults (#379) |
-| `qa_fallback_writer_model` | `ollama/gemma3:27b` |  | Auto-seeded by services.settings_defaults (#379) |
 | `qa_fk_target_max` | `12.0` |  | Auto-seeded by services.settings_defaults (#379) |
 | `qa_fk_target_min` | `8.0` |  | Auto-seeded by services.settings_defaults (#379) |
 | `qa_gate_weight` | `0` |  |  |
@@ -535,14 +528,12 @@ The worker re-reads on every poll; no restart needed.
 | `tts_model_name_families` | `gemma,glm,qwen,phi,llama,mistral,mixt...` |  |  |
 | `tts_pronunciations` | `{"I/O": "I O", "CI/CD": "See Eye See ...` |  |  |
 | `use_ollama` | `false` |  | Auto-seeded by services.settings_defaults (#379) |
-| `video_compositor` | `` |  | Auto-seeded by services.settings_defaults (#379) |
 | `video_feed_name` | `` |  | Video RSS feed title |
 | `video_negative_prompt` | `bright tones, overexposed, static, bl...` |  | Auto-seeded by services.settings_defaults (#379) |
 | `video_tts_engine` | `` |  | Auto-seeded by services.settings_defaults (#379) |
 | `vision_alt_enabled` | `true` |  |  |
 | `vision_alt_max_tokens` | `2048` |  |  |
 | `vision_alt_model` | `ollama/qwen3-vl:30b-a3b-instruct` |  |  |
-| `voice_agent_brain` | `ollama` |  | Auto-seeded by services.settings_defaults (#379) |
 | `voice_agent_brain_mode` | `ollama` |  |  |
 | `voice_agent_identity` | `poindexter-bot` |  | Bot identity inside the LiveKit room. Multiple bots in one room need distinct identities. Defaults to 'poindexter-bot... |
 | `voice_agent_livekit_enabled` | `true` |  | Toggle for the always-on voice-agent-livekit container. 'true' (default) keeps the bot joined to the configured room.... |
@@ -626,7 +617,6 @@ The worker re-reads on every poll; no restart needed.
 | --- | --- | --- | --- |
 | `social_poster_fallback_model` | `ollama/llama3:latest` |  | Per-step model pin for services.social_poster X/LinkedIn post generation; read directly by _resolve_social_model (fai... |
 | `thinking_model_substrings` | `["qwen3","qwen3.5","glm-4","glm-4.7",...` |  | JSON array of substring needles used by services.llm_providers.thinking_models.is_thinking_model() to classify a mode... |
-| `video_slideshow_prompt_model` | `ollama/llama3:latest` |  | Per-call-site backstop for services.video_service image prompt-gen. Deliberately non-thinking — qwen3/glm-4 thinking ... |
 
 ## logging
 
@@ -925,7 +915,6 @@ The worker re-reads on every poll; no restart needed.
 
 | Key | Default | Classification | Description |
 | --- | --- | --- | --- |
-| `content_validator_warning_qa_penalty` | `3` |  | Points subtracted from final QA score per validator warning (GH-91) |
 | `qa_allow_first_person_niches` | `dev_diary,starter-blog` |  | Comma-separated list of niche slugs that bypass the first_person_claims validator in quality_scorers.py. Per the oper... |
 | `qa_critic_weight` | `0.6` |  | Weight for LLM critic in final score |
 | `qa_final_score_threshold` | `80` |  | Multi-model QA final approval score threshold |

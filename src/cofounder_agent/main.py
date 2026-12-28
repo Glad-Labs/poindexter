@@ -13,9 +13,8 @@ from importlib.util import find_spec
 from typing import Any
 
 # Third-party imports
-from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Request, Response
+from fastapi import Depends, FastAPI, HTTPException, Response
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, field_validator
 
 from middleware.api_token_auth import verify_api_token
 
@@ -92,10 +91,6 @@ async def lifespan(app: FastAPI):
         # Inject services into app state for access in routes
         logger.info("[LIFESPAN] Injecting services into app.state. ..")
         app.state.database = services["database"]
-        app.state.redis_cache = services["redis_cache"]
-        # app.state.orchestrator will be set to UnifiedOrchestrator below
-        # (removed legacy Orchestrator)
-        app.state.legacy_data_service = services.get("legacy_data_service")
         app.state.startup_error = services["startup_error"]
         app.state.startup_complete = True
         # Task dispatch is owned by the Prefect deployment registered via
@@ -416,9 +411,6 @@ async def lifespan(app: FastAPI):
         initialize_services(
             app,
             database_service=services["database"],
-            orchestrator=services.get("orchestrator"),
-            intelligent_orchestrator=services.get("intelligent_orchestrator"),
-            workflow_history=services.get("workflow_history"),
         )
         logger.info("[LIFESPAN] ✅ Services registered in global DI container")
 
@@ -1103,7 +1095,6 @@ async def api_health():
     Returns comprehensive status of all critical services:
     - Startup status (starting/degraded/healthy)
     - Database connectivity and health
-    - Orchestrator initialization and status
     - LLM providers availability
     - Timestamp for monitoring systems
 
@@ -1452,81 +1443,6 @@ async def get_metrics_endpoint(token: str = Depends(verify_api_token)):
 # names. Grafana queries pointing at the legacy endpoint continue to
 # work unchanged; the poindexter-worker-legacy scrape job should be
 # removed in lockstep with this commit.
-
-
-class CommandRequest(BaseModel):
-    """Request model for processing a command.
-
-    Attributes
-    ----------
-    command: The command string to be processed by the orchestrator.
-    context: Optional context dictionary that can influence command execution.
-    """
-
-    command: str
-    context: dict[str, Any] | None = None
-
-    @field_validator("command")
-    @classmethod
-    def _command_must_not_be_empty(cls, v: str) -> str:
-        if not v or not v.strip():
-            raise ValueError("command must be a non-empty string")
-        return v
-
-
-class CommandResponse(BaseModel):
-    """Response model for the result of a command.
-
-    Attributes
-    ----------
-    response: Human-readable response from the orchestrator.
-    task_id: Optional identifier of a background task created by the command.
-    metadata: Optional dictionary containing additional data returned by the orchestrator.
-    """
-
-    response: str
-    task_id: str | None = None
-    metadata: dict[str, Any] | None = None
-
-
-@app.post("/command", response_model=CommandResponse)
-async def process_command(
-    request: Request,
-    command: CommandRequest,
-    background_tasks: BackgroundTasks,
-    token: str = Depends(verify_api_token),
-):
-    """
-    Processes a command sent to the Co-Founder agent.
-
-    This endpoint receives a command, delegates it to the orchestrator logic,
-    and returns the result. Can optionally execute tasks in the background.
-    """
-    try:
-        logger.info(f"Received command: {command.command}")
-
-        orchestrator = getattr(request.app.state, "orchestrator", None)
-        if orchestrator is None:
-            raise HTTPException(status_code=503, detail="Orchestrator not initialized")
-
-        # Execute the command asynchronously
-        response = await orchestrator.process_command_async(command.command, command.context)
-
-        return CommandResponse(
-            response=response.get("response", "Command processed"),
-            task_id=response.get("task_id"),
-            metadata=response.get("metadata"),
-        )
-    except HTTPException:
-        # Preserve the deliberate 503 (orchestrator not initialized) and any
-        # other intentional HTTP status — the broad handler below would
-        # otherwise collapse it into a generic 500 (poindexter#741).
-        raise
-    except Exception as e:
-        logger.error(
-            f"Error processing command: {e!s} | command={command.command}", exc_info=True
-        )
-        raise HTTPException(status_code=500, detail="An internal error occurred") from e
 
 
 @app.get("/")

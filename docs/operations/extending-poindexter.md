@@ -33,8 +33,9 @@ new step or one new source you don't need a module.
 
 **Registering.** Core plugins are listed in `_SAMPLES` in `plugins/registry.py`
 as `(group, module path, class name)`. A separate pip package registers through
-an entry point instead (`poindexter.jobs`, `poindexter.topic_sources` and so on;
-`ENTRY_POINT_GROUPS` in the same file has every name). Atoms and modules are found
+an entry point instead (`poindexter.jobs`, `poindexter.topic_sources` and so on).
+Only eight kinds load that way; [Plugin architecture](../architecture/plugin-architecture.md#which-kinds-you-can-add)
+lists them. Atoms and modules are found
 by scanning their folders, so they need neither.
 
 ---

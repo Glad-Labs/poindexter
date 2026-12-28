@@ -15,8 +15,8 @@ A **news Short** (a Short made from one news story with no post,
 [news-shorts.md](../architecture/news-shorts.md)) differs in two places. Its
 description credits the story with `Source: <url>` under the lead, and its
 back-link goes to the most related post, labelled `More on this:` (it is
-omitted when no post is close enough). `sync-metadata` never rewrites one,
-because it reads only videos with a post.
+omitted when no post is close enough). `sync-metadata` rebuilds both lines (see
+[Videos with no post](#videos-with-no-post)).
 
 Composed by `services/jobs/youtube_payload.py`, dispatched by
 `services/jobs/media_distribute.py`. The back-link carries
@@ -80,17 +80,42 @@ pair's two slots, one of the two links opened a private video.
 # Dry run — prints what would be sent, touches nothing
 poindexter integrations youtube sync-metadata
 
-# One video or one post
+# One video, one post, or one task (a news Short has no post)
 poindexter integrations youtube sync-metadata --post dZxk7FuodZo
 
 # Actually push
 poindexter integrations youtube sync-metadata --apply
 ```
 
-The sync recomposes from the post row using **the same builders the upload
-path uses**, so a future change to the composition rules reaches new and old
+The sync recomposes from the post row using **the same call the upload path
+makes** (`compose_youtube_metadata` in `services/jobs/youtube_payload.py`), so a future change to the composition rules reaches new and old
 videos through one code path instead of two that can disagree. Dry run is the
 default because this writes to a public channel.
+
+It sends the title, description and tags only (`videos.update` with
+`part=snippet`), so it cannot change a video's privacy or its publish time.
+
+### Videos with no post
+
+A standalone video (a news Short, or a creative-studio video) has no post, so
+its `pipeline_distributions` row carries `post_id` NULL. Its title,
+description, tags, `Source:` URL and related post come from its own
+`media_assets` row. The upload and the sync read them through one shared column
+list, `STANDALONE_COPY_COLUMNS_SQL`, and
+`tests/integration_db/test_youtube_sync_standalone.py` fails if the two ever
+compose different text.
+
+Until 2026-12-27 the sync inner-joined `posts`, so it skipped these videos
+without saying so: all 25 news Shorts on the channel, while
+`youtube short-package` told the operator to push their new titles with it. The
+other backfills (`captions`, `thumbnails`, `playlists`, `chapters`,
+`short-package`) start from `media_assets` and always reached them.
+
+- **Their hooks are not repaired** (next section). The repair writes from the
+  article, and a news Short's script was checked against a story page that is
+  not stored.
+- **A row whose post was deleted is skipped.** It has no copy of its own, and
+  composing it would push an empty title and description.
 
 ### A Short with a bad stored hook is repaired, not stumped
 

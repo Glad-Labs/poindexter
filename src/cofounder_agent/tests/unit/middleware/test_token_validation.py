@@ -208,11 +208,8 @@ class TestProtectedPaths:
         "path",
         [
             "/api/tasks",
-            "/api/workflows",
-            "/api/custom-workflows",
-            "/api/agents",
-            "/api/capability-tasks",
-            "/api/bulk-tasks",
+            "/api/services",
+            "/api/cms/other",
         ],
     )
     async def test_protected_path_without_token_returns_401(self, path):

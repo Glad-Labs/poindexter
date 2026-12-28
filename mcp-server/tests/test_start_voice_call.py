@@ -204,8 +204,7 @@ async def test_start_voice_call_flips_brain_to_claude_code(fake_pool):
     assert payload["join_url"] == "https://example.test/voice/join"
 
     # Exactly one write, targeting the canonical _mode key with the
-    # normalised value. (The legacy voice_agent_brain key is
-    # intentionally not touched on the write path — see tool docstring.)
+    # normalised value.
     # AdminDatabase.set_setting binds (key, value, category, description),
     # so assert on the leading two positional args.
     assert len(fake_pool.executes) == 1
@@ -276,30 +275,6 @@ async def test_start_voice_call_fails_loud_when_join_url_missing(fake_pool):
     assert "error" in payload
     assert "voice_agent_public_join_url" in payload["error"]
     assert payload["missing_setting"] == "voice_agent_public_join_url"
-
-
-@pytest.mark.asyncio
-async def test_start_voice_call_falls_back_to_legacy_brain_for_read(fake_pool):
-    """When voice_agent_brain_mode isn't set but the legacy
-    voice_agent_brain row exists, the readback's COALESCE picks the
-    legacy value — operators upgrading from 20260505_135518 don't see
-    a phantom default until they touch the new key.
-
-    The COALESCE chain lives in SQL, so we model it by returning the
-    legacy value as the readback's ``brain_mode`` field. The fake
-    pool's job is to simulate what the real DB would return; this test
-    asserts the tool surfaces it verbatim.
-    """
-    # Canonical key absent, legacy voice_agent_brain present: the tool's
-    # read chain (voice_agent_brain_mode -> voice_agent_brain -> "ollama")
-    # should surface the legacy value. (The old single-fetchrow fake
-    # couldn't model the fallback; the per-key fake exercises it for real.)
-    del fake_pool.settings["voice_agent_brain_mode"]
-    fake_pool.settings["voice_agent_brain"] = "claude-code"
-
-    raw = await _start_voice_call()
-    payload = json.loads(raw)
-    assert payload["brain_mode"] == "claude-code"
 
 
 @pytest.mark.asyncio

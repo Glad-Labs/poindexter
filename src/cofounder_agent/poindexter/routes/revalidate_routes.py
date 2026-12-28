@@ -25,7 +25,11 @@ from poindexter.utils.route_utils import get_site_config_dependency
 
 logger = get_logger(__name__)
 
-router = APIRouter(prefix="/api", tags=["cache"])
+router = APIRouter(
+    prefix="/api",
+    tags=["cache"],
+    dependencies=[Depends(verify_api_token)],
+)
 
 
 class RevalidateCacheRequest(BaseModel):

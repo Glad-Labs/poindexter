@@ -102,17 +102,10 @@ KERNEL_PURITY_BASELINE: dict[str, int] = {
     # record_post_approve_metrics, and choose_seo_title (the search title
     # stored as posts.seo_title at publish).
     "poindexter/services/publish_service.py::modules.content.api": 2,
-    # research_context calls internal_link_coherence lazily.
-    "poindexter/services/research_context.py::modules.content.api": 1,
     # social_drafts.reconcile_missing_drafts calls modules.content.api lazily:
     # the atom it re-invokes imports SocialDraftsService at module level, so a
     # top-level import here would be circular (poindexter#863).
     "poindexter/services/social_drafts.py::modules.content.api": 1,
-    # topic_proposal_service calls build_topic_decision_artifact lazily (moved
-    # off the top level in poindexter#666, which was the Direction-B violation
-    # warranting the immediate fix); the remaining lazy usage is baselined
-    # pending a gate-artifact public seam on the content module.
-    "poindexter/services/topic_proposal_service.py::modules.content.api": 1,
 }
 
 # One ``"key": <count>,`` line, as the baseline is written above. The

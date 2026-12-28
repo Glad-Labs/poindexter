@@ -739,6 +739,7 @@ _FLAT_FOLDED_CONFIG_KEYS: tuple[str, ...] = (
     "allow_paid_base_url",
     "disable_aiohttp_transport",
     "anthropic_prompt_caching",
+    "unpriced_cost_per_1k_usd",
 )
 
 

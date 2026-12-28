@@ -37,8 +37,8 @@ so the sync path stays sync.
   the single sync entry point. Runs ALL rules in order, then applies
   severity-promotion (see below), then returns.
 - `await verify_content_urls(content, *, site_config) -> list[ValidationIssue]` —
-  async URL liveness check. Not part of the article pipeline today: only the
-  retired `MultiModelQA.review()` calls it. `qa.citations` checks links there. Skips internal links (domains listed in
+  async URL liveness check. Nothing calls it today; `qa.citations` checks an
+  article's links instead. Skips internal links (domains listed in
   `app_settings.site_domains`) and emits `dead_link` (HTTP 4xx/5xx),
   `slow_link` (timeout), `unresolvable_link` (other exceptions), and
   a single `no_citations` warning if the content has zero external

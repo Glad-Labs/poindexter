@@ -480,7 +480,7 @@ IMAGE_PLACEHOLDER_PATTERNS = [
 
 # Unresolved internal-link placeholders — [posts/abc-123] / [posts/{slug}] /
 # [POST_ID: x] left in the body because the writer hinted at the template
-# shape but the resolution step (internal_link_coherence + slug substitution)
+# shape but the resolution step (stages/resolve_internal_link_placeholders.py)
 # never converted them into real Markdown links. Showed up in the screenshot
 # Matt flagged on 2026-05-12 (poindexter#489): a post with quality_score=90
 # shipped with literal `[posts/<something>]` strings in the body that the
@@ -2288,7 +2288,7 @@ def validate_content(
 
     # 7b-bis. Unresolved internal-link placeholders ([posts/<uuid>], [posts/abc-123]).
     # poindexter#489 — the writer emits these when it thinks it's hinting at a
-    # related post but the internal_link_coherence resolution step never turned
+    # related post but resolve_internal_link_placeholders never turned
     # them into real Markdown links. They show up as broken brackets in the
     # reader's view. Critical: a post that ships with literal "[posts/<uuid>]"
     # in the body has the same trust-cost as an [IMAGE: ...] placeholder.

@@ -6,19 +6,6 @@
 # Keep the rationale in step with .trivyignore.yaml and
 # docs/operations/dependency-alerts.md.
 ignore:
-  # filelock 3.32.7 in src/cofounder_agent/poetry.lock. All three advisories
-  # are in ReadWriteLock / SoftFileLock, which nothing here uses; two are
-  # Windows-only. The fix is filelock 4.2.1 and litellm pins filelock<4.0.
-  # Remove when litellm allows filelock 4.
-  - vulnerability: GHSA-v4x8-3wr5-3wq8  # CVE-2026-112940
-    package: {name: filelock, version: 3.32.7}
-  - vulnerability: CVE-2026-112940
-    package: {name: filelock, version: 3.32.7}
-  - vulnerability: GHSA-567q-5qvw-pf92  # CVE-2026-112907, Windows only
-    package: {name: filelock, version: 3.32.7}
-  - vulnerability: GHSA-9vhv-jxww-xfm5  # CVE-2026-112913, Windows only
-    package: {name: filelock, version: 3.32.7}
-
   # virtualenv 21.14.5 in src/cofounder_agent/poetry.lock, a dev-only
   # dependency of pre-commit. Every fixed release (21.14.6+) needs
   # packaging>=26.3 and prefect pins packaging<26.3. The advisories are in

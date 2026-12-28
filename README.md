@@ -163,7 +163,7 @@ It is _not_ for marketing teams who want a one-click web app (use Jasper / Copy.
 
 ## Architecture
 
-Poindexter is a **kernel + modules + capabilities** stack. The kernel is the substrate everything rents — plugin registry, DI container, pipeline engine, settings. Business **modules** (content, finance, yours) compose **capability plugins** across 18 entry-point groups. Components never import each other — everything communicates through PostgreSQL (the "spinal cord"), and a standalone watchdog daemon (the "brainstem") can crash and restart without taking down the API.
+Poindexter is a **kernel + modules + capabilities** stack. The kernel is the substrate everything rents — plugin registry, DI container, pipeline engine, settings. Business **modules** (content, finance, yours) compose **capability plugins**: LLM, image, audio, video, topic sources, jobs and more. Components never import each other — everything communicates through PostgreSQL (the "spinal cord"), and a standalone watchdog daemon (the "brainstem") can crash and restart without taking down the API.
 
 ```mermaid
 flowchart LR
@@ -234,12 +234,12 @@ Every knob is also reachable over REST with an OAuth-minted JWT. See [environmen
 
 ## Plugins
 
-Eighteen plugin entry-point groups let you extend the system without touching core code: **Taps** (pull data in — RSS, Slack, social), **TopicSources** (discover candidate topics), **LLMProviders** / **ImageProviders** / TTS / video / audio / captions, **PublishAdapters** (where finished posts go), **Probes**, **Jobs**, **Stages**, **Reviewers**, and full **Modules** that bundle plugins + migrations + routes into a versioned business function. The canonical list lives in `plugins/registry.py::ENTRY_POINT_GROUPS`.
+Eight kinds of plugin load from a separate pip package, without touching core code: **Taps** (pull text into searchable memory), **TopicSources** (discover candidate topics), **Jobs** (run on a schedule), **LLMProviders**, **ImageProviders**, **AudioGenProviders**, **Stages**, and full **Modules** that bundle plugins + migrations + routes into a versioned business function. Quality checks, publishing platforms, video, speech and captions are extended in the source tree instead; [Extending Poindexter](docs/operations/extending-poindexter.md) covers those.
 
-Each plugin is a pip package registering a setuptools entry point:
+A plugin package registers a setuptools entry point. Once you have built one (the Slack tap below is an example, not a published package), you install it and switch it on:
 
 ```bash
-pip install poindexter-tap-slack
+pip install ./poindexter-tap-slack
 poindexter settings set plugin.tap.slack '{"enabled": true, "config": {"workspace": "myteam"}}'
 ```
 
@@ -273,7 +273,7 @@ class SlackTap:
 slack = "my_package.slack_tap:SlackTap"
 ```
 
-Shipping samples (`HelloTap`, `DatabaseProbe`, `NoopJob`) live in `src/cofounder_agent/poindexter/plugins/samples/`. The first production plugin is the `LiteLLMProvider` — Glad Labs eats its own dog food. Full design in [plugin-architecture](https://gladlabs.mintlify.app/docs/architecture/plugin-architecture).
+Samples (`HelloTap`, `NoopJob`) live in `src/cofounder_agent/poindexter/plugins/samples/`. The first production plugin is the `LiteLLMProvider` — Glad Labs eats its own dog food. Full design in [plugin-architecture](https://gladlabs.mintlify.app/docs/architecture/plugin-architecture).
 
 </details>
 
@@ -285,7 +285,7 @@ Built by one person in evening hours, directing AI coding agents (Claude Code) t
 
 **What works today**
 
-- Full content pipeline end-to-end on the author's daily-driver setup (RTX 5090, 64 GB RAM, Pop!\_OS). Single-operator content business publishing daily.
+- Full content pipeline end-to-end on the author's daily-driver setup (RTX 5090, 64 GB RAM, Pop!\_OS). Single-operator content business publishing a post about every two days.
 - 230+ live posts on [gladlabs.io](https://www.gladlabs.io) (410+ posts total, 2,000+ pipeline runs).
 - 23,000+ unit tests passing in CI on every push, plus migrations smoke test and link-rot CI.
 - `poindexter setup --auto` takes a fresh clone to a healthy local stack — no `.env` file, no manual secret wrangling — and the quick start above runs on a clean GitHub runner every week (with a tiny stand-in model, since a runner has no GPU), failing unless the queued post reaches the approval queue.

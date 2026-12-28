@@ -61,7 +61,6 @@ SKIP_DIRS = {"tests", "migrations", "writing_samples"}
 # Files that aren't real SiteConfig consumers (they shadow names).
 SKIP_FILES = {
     "settings_service.py",  # returns Optional[str], different semantics
-    "redis_cache.py",       # cache.get(key) — not config
 }
 
 

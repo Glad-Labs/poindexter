@@ -6,8 +6,9 @@ whatever the old rules produced — which is exactly what happened on 2026-08-31
 the description builder stopped dumping the whole article body, and the 12
 videos uploaded before that kept their 4,800-character markdown wall.
 
-This module closes that gap. It recomposes metadata from the post row using
-**the same builders the upload path uses** (``services.jobs.youtube_payload``),
+This module closes that gap. It recomposes metadata from the post row (or, for a
+standalone video with no post, from its own asset) using **the same call the
+upload path makes** (``services.jobs.youtube_payload.compose_youtube_metadata``),
 so a future change to the composition rules reaches new and old videos through
 one code path rather than two that can disagree.
 
@@ -31,12 +32,8 @@ from dataclasses import dataclass
 from typing import Any
 
 from poindexter.services.jobs.youtube_payload import (
-    _build_youtube_description,
-    _build_youtube_title,
-    _parse_seo_keywords,
-    hashtags_for_short,
-    short_lead,
-    short_title_hook,
+    STANDALONE_COPY_COLUMNS_SQL,
+    compose_youtube_metadata,
     twin_watch_url,
 )
 from poindexter.services.publish_adapters.youtube import STATUS_NOT_FOUND, is_quota_exhausted
@@ -69,14 +66,23 @@ logger = logging.getLogger(__name__)
 # ``status = 'published'`` is also the deleted-upload filter: a video the API
 # reports as gone is demoted to 'deleted' (see _mark_distribution_deleted), so
 # it drops out of this set instead of failing every run forever.
-_TARGETS_SQL = """
+#
+# A STANDALONE upload (a news Short, or a creative-studio video) has no post:
+# its row carries post_id NULL and its copy comes from its own asset, through
+# the columns the upload itself selects. Until 2026-12-27 this was an inner join
+# on posts, so all 25 news Shorts on the channel were invisible here. A row
+# whose post_id names a post that is gone still matches neither side and stays
+# out: composing it would push an empty title and description.
+_TARGETS_SQL = (
+    """
     SELECT pd.external_id AS video_id,
            p.id::text     AS post_id,
-           p.title,
-           p.excerpt,
-           p.content,
-           p.seo_keywords,
-           p.slug,
+           COALESCE(p.title, solo.title)                     AS title,
+           COALESCE(p.excerpt, solo.excerpt)                 AS excerpt,
+           COALESCE(p.content, solo.content)                 AS content,
+           COALESCE(p.seo_keywords::text, solo.seo_keywords) AS seo_keywords,
+           COALESCE(p.slug::text, solo.slug)                 AS slug,
+           COALESCE(solo.source_url, '')                     AS source_url,
            pd.medium,
            pd.task_id,
            -- The Short's own narration (its title + description hook, 2026-09-22).
@@ -94,7 +100,20 @@ _TARGETS_SQL = """
            twin.external_id AS twin_video_id,
            twin.medium      AS twin_medium
       FROM pipeline_distributions pd
-      JOIN posts p ON p.id = pd.post_id
+      LEFT JOIN posts p ON p.id = pd.post_id
+      LEFT JOIN LATERAL (
+           SELECT mas.id AS asset_id,"""  # nosec B608 - joins a module constant of column names; every value is a bind param
+    + STANDALONE_COPY_COLUMNS_SQL + """
+             FROM media_assets mas
+            WHERE pd.post_id IS NULL
+              AND mas.post_id IS NULL
+              AND mas.task_id::text = pd.task_id
+              AND mas.type = pd.medium
+            -- A re-rendered task holds several rows: the one on YouTube.
+            ORDER BY (mas.platform_video_ids ->> 'youtube' IS NOT DISTINCT FROM pd.external_id) DESC,
+                     mas.created_at DESC
+            LIMIT 1
+      ) solo ON TRUE
       LEFT JOIN LATERAL (
            SELECT v.stage_data FROM pipeline_versions v
             WHERE v.task_id = pd.task_id
@@ -140,9 +159,11 @@ _TARGETS_SQL = """
      WHERE pd.target = 'youtube'
        AND pd.status = 'published'
        AND pd.external_id IS NOT NULL
-       AND ($1::text IS NULL OR p.id::text = $1 OR pd.external_id = $1)
+       AND (p.id IS NOT NULL OR solo.asset_id IS NOT NULL)
+       AND ($1::text IS NULL OR p.id::text = $1 OR pd.external_id = $1 OR pd.task_id = $1)
      ORDER BY pd.created_at DESC
 """
+)
 
 # Completeness cross-check. media_assets.platform_video_ids is the OTHER record
 # of what landed on YouTube — one handle per asset row, so it structurally cannot
@@ -196,10 +217,13 @@ class SyncOutcome:
     was demoted to ``status='deleted'`` and will not be offered again. The
     caller should report it separately from a genuine error — nothing is left
     for an operator to fix.
+
+    ``post_id`` is ``None`` for a standalone video (a news Short, a
+    creative-studio piece), which has no post.
     """
 
     video_id: str
-    post_id: str
+    post_id: str | None
     title: str
     applied: bool
     error: str | None = None
@@ -318,8 +342,12 @@ def stored_hook_defects(row: dict[str, Any], site_config: Any) -> tuple[str, ...
     A Short with a reviewed package title has none either: its title no
     longer comes from the narration, so repairing the narration would pay a
     model call for text that never reaches YouTube.
+
+    Nor does a standalone Short. The repair is written from the article, and a
+    news Short has none: its script was checked number by number against the
+    story's page, which is not stored here, so a rewrite could not be checked.
     """
-    if row.get("medium") != "video_short":
+    if row.get("medium") != "video_short" or not row.get("post_id"):
         return ()
     package = ShortPackage.from_metadata(_as_dict(row.get("youtube_package")))
     if package is not None and package.title:
@@ -401,35 +429,29 @@ async def _repair_stored_hook(
 def _compose(row: dict[str, Any], site_config: Any) -> tuple[str, str, list[str]]:
     """Recompose (title, description, tags) exactly as an upload would.
 
-    Same builders, same inputs as ``media_distribute``: the Short's reviewed
+    Same call, same inputs as ``media_distribute``: the Short's reviewed
     package when it has one, else the hook from its narration; the twin's live
     URL for the cross-link (``twin_video_id`` is NULL when the other render is
     not published — the line is then omitted, so a re-sync after a twin
     vanishes drops the dead link).
     """
     shorts = row.get("medium") == "video_short"
-    script = str(row.get("short_script") or "")
-    package = ShortPackage.from_metadata(_as_dict(row.get("youtube_package"))) if shorts else None
-    tags = _parse_seo_keywords(row.get("seo_keywords") or "")
-    twin_url = twin_watch_url(str(row.get("twin_video_id") or ""), twin_is_short=not shorts)
-    description = _build_youtube_description(
-        seo_description=row.get("excerpt") or "",
-        body=row.get("content") or "",
+    return compose_youtube_metadata(
+        row,
         site_config=site_config,
-        slug=row.get("slug") or "",
         shorts=shorts,
-        hook=short_lead(package, script) if shorts else "",
-        twin_url=twin_url,
-        hashtags=hashtags_for_short(tags, site_config=site_config) if shorts else None,
-        chapters="" if shorts else str(row.get("chapters") or ""),
+        package=ShortPackage.from_metadata(_as_dict(row.get("youtube_package"))) if shorts else None,
+        script=str(row.get("short_script") or ""),
+        twin_url=twin_watch_url(str(row.get("twin_video_id") or ""), twin_is_short=not shorts),
+        chapters=str(row.get("chapters") or ""),
     )
-    title = _build_youtube_title(
-        row.get("title") or "",
-        shorts=shorts,
-        site_config=site_config,
-        hook=short_title_hook(package, script, site_config=site_config) if shorts else "",
-    )
-    return (title, description, tags)
+
+
+def _owner_label(row: dict[str, Any]) -> str:
+    """``post 1a2b3c4d`` for the log, or the task of a video with no post."""
+    if row.get("post_id"):
+        return f"post {str(row['post_id'])[:8]}"
+    return f"standalone, task {str(row.get('task_id') or '?')[:8]}"
 
 
 def _as_dict(raw: Any) -> Any:
@@ -455,7 +477,8 @@ async def sync_youtube_metadata(
 ) -> list[SyncOutcome]:
     """Recompose and (optionally) push metadata for published YouTube videos.
 
-    ``selector`` narrows to one post id or one video id; ``None`` means every
+    ``selector`` narrows to one post id, video id or task id (a standalone
+    video has no post id); ``None`` means every
     published upload. ``apply`` defaults to **False** — this writes to a public
     platform, so the caller has to say so explicitly and a mistake costs a
     printed diff rather than 12 rewritten videos.
@@ -546,8 +569,8 @@ async def sync_youtube_metadata(
         )
         if ok:
             logger.info(
-                "[YOUTUBE_SYNC] updated %s (post %s): description %d chars, %d tags",
-                row["video_id"], row["post_id"][:8], len(description), len(tags),
+                "[YOUTUBE_SYNC] updated %s (%s): description %d chars, %d tags",
+                row["video_id"], _owner_label(row), len(description), len(tags),
             )
         elif not vanished:
             logger.warning(

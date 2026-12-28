@@ -17,6 +17,10 @@ Three specialized sub-protocols for specific transformations:
   ``pexels``, ``image_gen``, ``ai_generation``, future ``midjourney``,
   ``flux``.
 
+**Only ``Stage`` itself is loaded.** Nothing reads the ``poindexter.reviewers``,
+``poindexter.adapters`` or ``poindexter.providers`` groups; the three
+sub-protocols are kept so existing imports keep working.
+
 This module promotes the existing ``services/phases/base_phase.py``
 contract. Phases become Stages; the terminology migrates over Phase E.
 

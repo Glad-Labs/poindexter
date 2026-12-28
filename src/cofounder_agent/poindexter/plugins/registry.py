@@ -62,7 +62,9 @@ prefix. Same constraints as Python package names but stricter
 
 
 # Canonical entry_point group names. Kept as module-level constants so
-# plugin authors can reference them and stay in sync.
+# plugin authors can reference them and stay in sync. Being listed here does
+# not mean a group is loaded: docs/architecture/plugin-architecture.md says
+# which ones are, and test_registry_loaded_groups.py holds it to the code.
 ENTRY_POINT_GROUPS: dict[str, str] = {
     "taps": "poindexter.taps",
     "probes": "poindexter.probes",

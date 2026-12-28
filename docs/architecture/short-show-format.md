@@ -20,7 +20,7 @@ Six shots, always in this order. Each has one narration line and one graphic.
 | --- | ---------- | -------------------------------------------------------------- | --------- |
 | 1   | The number | A card with the one figure the story turns on, and its source  | code      |
 | 2   | Who        | The presenter, with a tag naming who is involved               | presenter |
-| 3   | Context    | A card with two bars on one scale                              | code      |
+| 3   | Context    | A card with two bars on one scale, or one fact                 | code      |
 | 4   | The thing  | The story's own picture with its credit, and up to three specs | see below |
 | 5   | The catch  | A card with what is not settled                                | code      |
 | 6   | Takeaway   | The presenter, with a tag carrying a judgment and the source   | presenter |
@@ -48,8 +48,16 @@ Short; the format does not add its own.
 
 The script model (`news_shorts_script_model`) fills in `news_short.format_number`
 (`skills/content/news-short/SKILL.md`): six lines and the text of each graphic,
-as one JSON object. `clean_form` checks it, and one corrective retry carries
-the first fault back.
+as one JSON object. `clean_form` checks it and names every fault at once. Up to
+`news_shorts_format_max_fixes` (2) corrective calls carry the faults back, each
+with the model's whole previous form.
+
+**The whole form matters.** Until 2026-12-27 the correction carried only the
+first 400 characters of a form of about 2,000, while asking the model to keep
+everything else. 3 of the 8 daily Shorts to that date failed their one
+correction and were made the plain way, one of them over a label one character
+too long. Those 3 were rejected in review; the 5 that kept the format were all
+approved.
 
 - **Lines.** Each is complete sentences. The two the presenter says are at most
   `news_shorts_format_presenter_max_words` (9): a presenter clip is one take of
@@ -63,12 +71,15 @@ the first fault back.
 - **Bars.** A bar's `value` must be a number its own label shows, so the
   picture cannot disagree with the text beside it. Bars a card cannot draw
   legibly (one under 2% of another) are refused.
+- **Nothing to compare.** Some figures have no second number beside them
+  ("cloned in 20 minutes"). The form then has an empty `compare_rows` and one
+  fact in `context_main`, and shot 3 is a `statement` card.
 - **Source.** Every outlet the credit names must appear in the page or its
   address.
 - **Length.** A field over its limit is refused, never cut.
 
 A story with no figure to lead on makes the model answer `{"fits": false}`.
-That, and a form that fails twice, are not errors: the Short is made the old
+That, and a form that fails every correction, are not errors: the Short is made the old
 way, and a `news_short_format_unfilled` finding says why. A plain Short beats a
 wrong card.
 
@@ -82,6 +93,10 @@ list alone. The renderer does the rest with three capabilities described in
 cards drawn by code, overlays on the timeline, and cuts placed where each line
 is spoken. A spec label names the word it belongs to ("350W TDP" listens for
 "350"), so it appears as the voice says it.
+
+To count which Shorts used the format, read the shot list's `director_model`
+(`format:…`) or the finding above. `media_assets.metadata.news_short.format` is
+only a story's own choice, and is empty on every Short that follows the setting.
 
 ## Turning it on
 

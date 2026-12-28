@@ -20,8 +20,8 @@ Cheap signal:
 Activation
 ----------
 
-``app_settings.self_consistency_enabled = true`` exposes the rail
-inside ``MultiModelQA.review()`` (#196 Phase 2 wiring). Default off —
+``app_settings.self_consistency_enabled = true`` turns it on for the
+``qa.self_consistency`` atom. Default off —
 the rail's value depends on whether the writer model is consistent
 enough to make the score meaningful at our scale.
 

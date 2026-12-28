@@ -472,7 +472,7 @@ SELECT * FROM (
   SELECT DISTINCT ON (ma.task_id)
          ma.task_id::text AS task_id,
          COALESCE(ma.platform_video_ids->>'youtube', '') AS video_id,
-         p.id::text AS post_id, p.slug, p.title,
+         p.id::text AS post_id, p.slug, COALESCE(p.title, ma.title) AS title,
          ma.metadata->'youtube_package' AS youtube_package,
          ma.created_at
     FROM media_assets ma

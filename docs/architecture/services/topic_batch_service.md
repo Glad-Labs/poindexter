@@ -39,8 +39,6 @@ sweep), and `_handoff_to_pipeline` raises `TopicSanityError` before any
 DB write if the shipping topic (operator edit wins) is contentless.
 
 To queue a topic you typed yourself, use `poindexter tasks create "<topic>"`.
-`topic_proposal_service`, an older way to do that, is still in the code but
-nothing calls it.
 
 ## Public API
 
@@ -146,13 +144,10 @@ not `app_settings`:
 - **Discovery error** — caught, written to `discovery_runs.error`,
   re-raised. The `topic_batches` row is rolled back by the absence of
   the INSERT (it's the LAST step in the try block).
-- **`topic_decision` gate notifies, it doesn't block** — the durable gate
-  state is `topic_batches.status = 'open'`, already written by
-  `_write_batch` before `_open_topic_decision_gate` runs.
-  `services.approval_service.pause_at_gate` doesn't apply here (it's
-  `pipeline_tasks`-specific); `_open_topic_decision_gate` instead calls
-  `notify_operator(..., critical=False)` (Discord, routine not critical)
-  so the operator learns a batch is waiting (poindexter#862).
+- **A new batch only notifies** — the batch waits as
+  `topic_batches.status = 'open'`, written by `_write_batch`. Then
+  `_notify_batch_ready` posts to Discord so you know it is there
+  (poindexter#862). It is not one of the gates in `poindexter gates list`.
 
 ## Common ops
 

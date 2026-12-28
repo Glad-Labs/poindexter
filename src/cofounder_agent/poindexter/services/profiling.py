@@ -56,12 +56,9 @@ def setup_pyroscope(
             (``application_name`` + ``tags["service"]``). Pyroscope's
             Grafana queries slice on this label so use a unique value
             per process — ``poindexter-worker``, ``poindexter-brain``,
-            ``poindexter-voice-livekit``, ``poindexter-voice-webrtc``.
-        site_config: DI seam onto app_settings. When omitted, the
-            function falls back to the module-level
-            ``services.site_config.site_config`` singleton — the path
-            the PR #245 test suite drives. New call sites should pass
-            their loaded SiteConfig explicitly.
+            ``poindexter-voice-livekit``.
+        site_config: The process's loaded SiteConfig. When omitted, a fresh
+            one that reads env vars and code defaults only.
     """
     cfg: Any = site_config
     if cfg is None:

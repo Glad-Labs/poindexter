@@ -1,5 +1,9 @@
 """Pack — a bundled prompts / styles / QA workflow configuration.
 
+**Nothing loads this kind of plugin.** The interface is kept so existing
+imports keep working, but a package that registers one has no effect.
+The text below is the original design, which was never built.
+
 Unlike the other five plugin types, a Pack is *data*, not code. It
 ships as a pypi package that drops its contents into the Poindexter DB
 on install:

@@ -381,6 +381,10 @@ class UnifiedQualityService:
         Returns list of artifact descriptions found. Each one should penalize the score.
         """
         artifacts = []
+        # Code samples are quoted on purpose: their HTML tags, settings and
+        # `# comments` are not leaks or headings.
+        content = re.sub(r"^```.*?^```", "", content, flags=re.MULTILINE | re.DOTALL)
+        content = re.sub(r"`[^`\n]+`", "", content)
 
         # Photo metadata / attribution junk (may be wrapped in *italic* markdown)
         photo_meta = re.findall(
@@ -396,9 +400,12 @@ class UnifiedQualityService:
         if photo_meta:
             artifacts.append(f"Photo metadata/attribution ({len(photo_meta)} instances)")
 
-        # Leaked image generation prompts
+        # Leaked image generation prompts. Match the shape of a prompt, never a
+        # model's name: an article about image generation says "SDXL" on
+        # purpose. On 245 real articles (2026-12-27) the old bare-word match
+        # hit 12, and none held a leaked prompt.
         img_gen_prompt_leaks = re.findall(
-            r"(?i)(?:stable\s+diffusion|SDXL|negative\s+prompt|guidance.scale|cinematic\s+lighting,\s+no\s+(?:people|text|faces))"
+            r"(?i)(?:negative\s+prompt\W{0,3}:|cinematic\s+lighting,\s+no\s+(?:people|text|faces))"
             r"|(?::\s+A\s+(?:diagram|flowchart|illustration|visualization)\s+(?:showing|comparing|depicting))",
             content,
         )
@@ -421,8 +428,11 @@ class UnifiedQualityService:
         if raw_artifacts:
             artifacts.append(f"Raw HTML/markdown artifacts ({len(raw_artifacts)} instances)")
 
-        # Empty sections (heading followed immediately by another heading or end)
-        empty_sections = re.findall(r"^#{1,4}\s+.+\n\s*#{1,4}\s+", content, re.MULTILINE)
+        # Empty sections: a heading with nothing under it before the next heading
+        # of the same or a higher level. A heading followed by its own
+        # subheading is ordinary structure.
+        headings = re.findall(r"^(#{1,4})\s+[^\n]+\n\s*(?=(#{1,4})\s)", content, re.MULTILINE)
+        empty_sections = [h for h, following in headings if len(following) <= len(h)]
         if empty_sections:
             artifacts.append(f"Empty sections ({len(empty_sections)} instances)")
 
@@ -436,8 +446,11 @@ class UnifiedQualityService:
             if not re.search(r"https?://", ref):
                 artifacts.append("Empty reference section (labels without URLs)")
 
-        # Repeated consecutive sentences (copy-paste or LLM loop)
-        sentences = [s.strip() for s in re.split(r'[.!?]+', content) if len(s.strip()) > 30]
+        # Repeated sentences (copy-paste or LLM loop). Addresses go first: they
+        # hold full stops, so a link cited in the text and again under Sources
+        # split into the same "sentence" twice.
+        prose = re.sub(r"<img[^>]*>|https?://[^\s)>\]]+", " ", content)
+        sentences = [s.strip() for s in re.split(r'[.!?]+', prose) if len(s.strip()) > 30]
         seen = set()
         dupes = 0
         for s in sentences:

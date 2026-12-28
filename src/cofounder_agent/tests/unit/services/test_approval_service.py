@@ -108,7 +108,7 @@ class TestApprove:
             await svc.approve(task_id="t1", site_config=None, pool=pool)
 
     async def test_gate_mismatch_raises(self):
-        row = {"id": "t1", "status": "in_progress", "awaiting_gate": "topic_decision"}
+        row = {"id": "t1", "status": "in_progress", "awaiting_gate": "preview_gate"}
         pool = FakePool(FakeConn(fetchrow_result=row))
         with pytest.raises(svc.GateMismatchError):
             await svc.approve(
@@ -116,14 +116,14 @@ class TestApprove:
             )
 
     async def test_success_clears_gate_and_writes_history(self):
-        row = {"id": "t1", "status": "in_progress", "awaiting_gate": "topic_decision"}
+        row = {"id": "t1", "status": "in_progress", "awaiting_gate": "preview_gate"}
         conn = FakeConn(fetchrow_result=row)
         pool = FakePool(conn)
         out = await svc.approve(
             task_id="t1", feedback="lgtm", site_config=None, pool=pool
         )
         assert out["ok"] is True
-        assert out["gate_name"] == "topic_decision"
+        assert out["gate_name"] == "preview_gate"
         assert out["previous_status"] == "in_progress"
         assert out["feedback"] == "lgtm"
         sql = executed_sql(conn)

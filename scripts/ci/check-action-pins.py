@@ -13,9 +13,16 @@ Defends against the floating-tag supply-chain vector:
   retarget ``v4`` at a malicious commit.
 
 The mitigation: every ``uses: <owner>/<repo>...@<ref>`` line MUST point
-at a full 40-char commit SHA. A trailing ``# <semver tag> as of <date>``
-comment is recommended (and not enforced) — it makes Dependabot's
-SHA refresh PRs reviewable.
+at a full 40-char commit SHA, followed by the release it is, as
+``# v1.2.3`` and nothing else.
+
+The label is checked because tools read it. The weekly scan takes an
+action's version from it, and Dependabot rewrites it on a bump only while it
+is a bare version. This file used to recommend ``# <tag> as of <date>``;
+Dependabot skipped those, so by 2026-12-27 ten of fourteen labels named a
+release up to four majors old and the scan was red over a hole we had already
+patched. The lint cannot look the tag up offline, so when you change a SHA by
+hand, change the label too.
 
 EXEMPTIONS
 
@@ -27,7 +34,8 @@ EXEMPTIONS
 EXIT CODES
 
 - 0: every third-party action is SHA-pinned.
-- 1: one or more unpinned references found (printed with file:line).
+- 1: one or more unpinned or mislabelled references found (printed with
+  file:line).
 - 2: invocation / IO error.
 
 Wired into CI as a step in ``.github/workflows/security.yml``.
@@ -42,9 +50,11 @@ from pathlib import Path
 # Match the `uses:` value on a workflow step. We do NOT use a YAML parser
 # here on purpose: the lint should still flag the literal text even if
 # someone hand-edits a workflow into an unusual indentation, and PyYAML
-# strips comments (so we'd lose the trailing-tag-comment styling check
-# if we ever add one).
-USES_PATTERN = re.compile(r"^\s*-?\s*uses:\s*(['\"]?)([^'\"\s#]+)\1\s*(?:#.*)?$")
+# strips comments, which the version-label check reads.
+USES_PATTERN = re.compile(r"^\s*-?\s*uses:\s*(['\"]?)([^'\"\s#]+)\1\s*(#.*)?$")
+
+# The version label after a pin: a bare release, which Dependabot keeps current.
+LABEL_RE = re.compile(r"^# v?\d+\.\d+\.\d+$")
 
 # Full-length git SHA — actions resolve ref → commit on dispatch, so the
 # only SHA value GitHub Actions accepts as a pin is the 40-char form.
@@ -89,8 +99,14 @@ def _check_workflow(path: Path) -> list[str]:
         if not SHA_RE.fullmatch(ref):
             failures.append(
                 f"{path.name}:{lineno} {action}@{ref} — not SHA-pinned "
-                f"(needs 40-char commit SHA; tag the resolved version "
-                f"in a trailing '# <tag> as of <date>' comment)"
+                f"(needs 40-char commit SHA, then the release as '# v1.2.3')"
+            )
+            continue
+        label = (match.group(3) or "").strip()
+        if not LABEL_RE.fullmatch(label):
+            failures.append(
+                f"{path.name}:{lineno} {action} — label {label or '(none)'!r} is not "
+                f"a bare version like '# v1.2.3'"
             )
     return failures
 
@@ -109,7 +125,7 @@ def main() -> int:
         all_failures.extend(_check_workflow(path))
     if all_failures:
         print(
-            "check-action-pins: found unpinned third-party Actions usage:",
+            "check-action-pins: found unpinned or mislabelled third-party Actions:",
             file=sys.stderr,
         )
         for line in all_failures:
@@ -117,12 +133,11 @@ def main() -> int:
         print(
             "\nFix: resolve each tag to its commit SHA "
             "(`gh api repos/<owner>/<repo>/git/refs/tags/<tag>`), "
-            "replace the @ref, and append a trailing "
-            "`# <tag> as of <YYYY-MM-DD>` comment.",
+            "replace the @ref, and append the release as `# v1.2.3`.",
             file=sys.stderr,
         )
         return 1
-    print("check-action-pins: OK — every third-party action is SHA-pinned.")
+    print("check-action-pins: OK — every third-party action is SHA-pinned and labelled.")
     return 0
 
 

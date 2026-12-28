@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+## [0.169.0](https://github.com/Glad-Labs/poindexter/compare/v0.168.1...v0.169.0) (2026-12-27)
+
+
+### Features
+
+* **alerts:** alert when a drive is failing, losing data, worn out or no longer read ([#4887](https://github.com/Glad-Labs/poindexter/issues/4887))
+
+
+### Bug Fixes
+
+* **content:** keep draft edits made while the pipeline is still finishing ([#4909](https://github.com/Glad-Labs/poindexter/issues/4909))
+* **firefighter:** a selector that never answered is not an abstain, and stops when the brain does ([#4891](https://github.com/Glad-Labs/poindexter/issues/4891))
+* **gpu:** budget each local model against its own card, and never clamp to an unusable context ([#4889](https://github.com/Glad-Labs/poindexter/issues/4889))
+* **llm:** let the Ollama fallback accept the model names settings use ([#4893](https://github.com/Glad-Labs/poindexter/issues/4893))
+* **ops:** lighter off-site backup, Grafana token expiry warning, live hero-image refresh, guide corrections ([#4898](https://github.com/Glad-Labs/poindexter/issues/4898))
+* **ops:** the weekly triage digest reports its gaps; docs match the code ([#4897](https://github.com/Glad-Labs/poindexter/issues/4897))
+* **qa:** topic and consistency checks read the whole article; originality uses the shared pass mark ([#4902](https://github.com/Glad-Labs/poindexter/issues/4902))
+* **rag:** keyword matches obey the similarity limit, so new topics stop being refused as duplicates ([#4903](https://github.com/Glad-Labs/poindexter/issues/4903))
+* **video:** write both video scripts from the whole article, and keep the long one to length ([#4904](https://github.com/Glad-Labs/poindexter/issues/4904))
+
 ## [0.168.1](https://github.com/Glad-Labs/poindexter/compare/v0.168.0...v0.168.1) (2026-12-26)
 
 

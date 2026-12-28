@@ -697,3 +697,53 @@ class TestHookRepairOnSync:
             _FakePool([_short_row(short_script=_GOOD_SCRIPT)]),
             _sc(), apply=True, repair_hook=_boom)
         assert out[0].hook_defects == () and out[0].hook_repaired is False
+
+
+# --------------------------------------------------------------------------
+# Standalone uploads: a news Short has no post (2026-12-27)
+# --------------------------------------------------------------------------
+
+_NEWS_ROW = {
+    "video_id": "dERyDj-S1Ks", "post_id": None, "task_id": "ded231d2-aaaa",
+    "title": "Nvidia servers destroyed in a fire", "excerpt": "Source: https://example.com/s",
+    "content": "", "seo_keywords": "", "slug": "gpu-smuggling-abc123",
+    "source_url": "https://example.com/s", "medium": "video_short",
+    "short_script": "Is this the end of the GPU?",
+}
+
+
+@pytest.mark.asyncio
+async def test_a_news_short_keeps_its_source_and_related_post_lines(monkeypatch):
+    import poindexter.services.publish_adapters.youtube as yt
+
+    seen = {}
+
+    class _Adapter:
+        def __init__(self, **k): pass
+        async def update_metadata(self, **k):
+            seen.update(k)
+            return SimpleNamespace(success=True, error=None, status="ok")
+
+    async def _boom(*a, **k):  # pragma: no cover - must never run
+        raise AssertionError("a Short with no article must not have its hook rewritten")
+
+    monkeypatch.setattr(yt, "YouTubePublishAdapter", _Adapter)
+    out = await sync_youtube_metadata(
+        _FakePool([dict(_NEWS_ROW)]), _sc(), apply=True, repair_hook=_boom,
+    )
+    assert out[0].applied is True and out[0].post_id is None
+    assert out[0].hook_defects == ()
+    assert "Source: https://example.com/s" in seen["description"]
+    assert "More on this: https://www.gladlabs.io/posts/gpu-smuggling-abc123" in seen["description"]
+    assert "Read the full post" not in seen["description"]
+    # Nothing that could change when, or to whom, the video is visible.
+    assert set(seen) == {"video_id", "title", "description", "tags"}
+
+
+def test_the_upload_and_the_sync_select_a_standalone_video_with_the_same_columns():
+    from poindexter.services.jobs.media_distribute import _APPROVED_UNDISPATCHED_SQL
+    from poindexter.services.jobs.youtube_payload import STANDALONE_COPY_COLUMNS_SQL
+    from poindexter.services.youtube_metadata_sync import _TARGETS_SQL
+
+    assert STANDALONE_COPY_COLUMNS_SQL in _APPROVED_UNDISPATCHED_SQL
+    assert STANDALONE_COPY_COLUMNS_SQL in _TARGETS_SQL

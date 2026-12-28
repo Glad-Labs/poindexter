@@ -74,7 +74,6 @@ _OVERRIDES: dict[str, str] = {
     "thinking_model_substrings": "models",
     "router_feedback_alpha": "models",
     "create_post_dedup_threshold": "content",
-    "enabled_topic_sources": "content",
     "flux_schnell_server_url": "media",
     "wan_server_url": "media",
     "rife_server_url": "media",
@@ -331,6 +330,7 @@ _PREFIX_RULES_RAW: list[tuple[str, str]] = [
     ("unproductive_capabilities", "observability"),
     ("webhook_freshness", "observability"),
     ("cadence_slo", "observability"),
+    ("topic_quality", "observability"),
     ("nvidia_exporter", "observability"),
     ("task_failure_alert", "observability"),
     # self-healing — the firefighter/brain engine itself. Infra-component
@@ -393,7 +393,6 @@ _PREFIX_RULES_RAW: list[tuple[str, str]] = [
     ("rate_limit", "infrastructure"),
     ("cli_", "infrastructure"),
     ("shared_http", "infrastructure"),
-    ("redis", "infrastructure"),
     ("scripts", "infrastructure"),
     ("revalidate", "infrastructure"),
     ("settings", "infrastructure"),

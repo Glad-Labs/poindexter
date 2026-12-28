@@ -24,17 +24,9 @@ logger = logging.getLogger(__name__)
 async def build_rag_context(
     database_service: Any | None,
     topic: str,
-    source_tags: list[str] | None = None,
-    source_category: str | None = None,
     current_post_id: str | None = None,
 ) -> str | None:
     """Search pgvector for similar published posts. Returns None if unavailable.
-
-    GH-88: when ``source_tags``/``source_category`` are provided, the
-    candidates go through :class:`InternalLinkCoherenceFilter` before
-    being rendered — rejects off-topic suggestions (e.g. CadQuery pinned
-    as "related" to an asyncio post) and caps how many times any single
-    target can be recommended across the corpus.
 
     poindexter#470: every candidate is re-checked against
     ``posts.status = 'published'`` during slug resolution. The pgvector
@@ -50,11 +42,10 @@ async def build_rag_context(
         from poindexter.memory import MemoryClient
 
         async with MemoryClient() as mem:
-            # Over-fetch so the coherence filter has room to drop off-topic
-            # candidates and still return enough relevant ones.
-            fetch_limit = 15 if source_tags or source_category else 5
+            # Fetch more than the 5 we keep: hits on posts that are not
+            # published are dropped below.
             similar_posts = await mem.find_similar_posts(
-                topic, limit=fetch_limit, min_similarity=0.3,
+                topic, limit=15, min_similarity=0.3,
             )
 
         if not similar_posts:
@@ -62,8 +53,7 @@ async def build_rag_context(
 
         pool = getattr(database_service, "pool", None) if database_service else None
 
-        # Resolve slug + excerpt for every hit up front; we need slug for
-        # the coherence filter's target-tag lookup anyway.
+        # Resolve slug + excerpt for every hit up front.
         #
         # poindexter#470: filter by ``status = 'published'`` here so a
         # rejected / awaiting_approval / archived target never reaches the
@@ -164,46 +154,13 @@ async def build_rag_context(
                     f"build_rag_context: {dropped_db_error} of "
                     f"{len(similar_posts)} similarity hit(s) were dropped "
                     "because the posts-table slug/excerpt lookup raised. "
-                    "Those candidates never reach the coherence filter or "
-                    "the writer prompt this run."
+                    "Those candidates never reach the writer prompt "
+                    "this run."
                 ),
                 dedup_key="rag_context_slug_lookup_failed",
             )
 
-        # GH-88: apply the coherence filter if we have source context + a DB.
-        # source_category is accepted here for call-site symmetry with
-        # upstream code, but the filter itself is tag-driven — it is not
-        # forwarded to InternalLinkCoherenceFilter.
-        if pool and source_tags:
-            try:
-                from poindexter.modules.content.api import (
-                    InternalLinkCoherenceFilter,
-                    LinkCandidate,
-                )
-                candidates = [
-                    LinkCandidate(
-                        slug=r["slug"],
-                        title=r["title"],
-                        post_id=r["post_id"],
-                        similarity=r["similarity"],
-                    )
-                    for r in resolved
-                    if r["slug"]
-                ]
-                filt = InternalLinkCoherenceFilter(pool=pool)
-                kept = await filt.filter_candidates(
-                    source_tags=list(source_tags or []),
-                    candidates=candidates,
-                    current_post_id=current_post_id,
-                )
-                kept_slugs = {c.slug for c in kept}
-                resolved = [r for r in resolved if r["slug"] in kept_slugs]
-            except Exception:
-                # Escalated from DEBUG — this path was silently failing on
-                # every call due to signature mismatches; keep it loud.
-                logger.exception("Internal-link coherence filter failed")
-
-        # Trim to 5 after filtering (was the legacy cap).
+        # Keep the 5 closest that are published.
         resolved = resolved[:5]
         if not resolved:
             return None

@@ -50,7 +50,10 @@ on:
 # Cancel older in-progress runs of the same ref/PR — saves Actions minutes
 # when multiple commits land back-to-back on the same PR.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  # event_name keeps the nightly run out of the merge queue: both run on
+  # refs/heads/main, and a group holds one pending run, so a merge landing
+  # while the nightly waited would cancel it, even with cancel-in-progress off.
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 # Least-privilege GITHUB_TOKEN — read-only checkout is all this workflow
@@ -88,7 +91,7 @@ jobs:
     # Coverage args applied to every pytest step — ONLY on the nightly schedule
     # + manual dispatch. Empty on push/PR so day-to-day runs don't pay the ~2x
     # coverage-instrumentation cost (#995 coverage moved off the per-PR path to
-    # protect the CI-minutes win). Advisory either way (no --cov-fail-under).
+    # protect the CI-minutes win). The percentage is advisory.
     #
     # #1292: the source-package list must name what the tests actually IMPORT.
     # The pytest steps run from src/cofounder_agent (cwd), and since
@@ -123,7 +126,7 @@ jobs:
       PYTEST: ${{ github.repository == 'Glad-Labs/poindexter' && 'python -m pytest --collect-only' || 'python -m pytest' }}
 
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v4.3.1 as of 2026-05-12
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           # Need >=2 so `git diff` against the previous commit works on
           # push events. For PRs, the detect-changes step additionally
@@ -370,7 +373,7 @@ jobs:
 
       - name: Setup Python
         if: steps.changes.outputs.needs_tests == 'true'
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v5.6.0 as of 2026-05-12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: "3.13"
           # Remote pip cache on GitHub-hosted runners only: the self-hosted
@@ -678,9 +681,9 @@ jobs:
       # cost; the trend line is captured once a day instead. When COV is set,
       # every pytest step appends to ONE combined `.coverage` file (collect-only,
       # no per-step report); this step erases stale data first and the final
-      # "Coverage report" step prints the total + writes coverage.xml. ADVISORY —
-      # no `--cov-fail-under` yet (test-backend is a required check; a blind gate
-      # would block every PR). Ratchet plan: docs/operations/ci-deploy-chain.md "Coverage".
+      # "Coverage report" step prints the total + writes coverage.xml. The
+      # percentage is ADVISORY (`--cov-fail-under=1` only catches "measured
+      # nothing"). Ratchet plan: docs/operations/ci-deploy-chain.md "Coverage".
       - name: Initialize coverage data
         if: steps.changes.outputs.needs_tests == 'true' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
         working-directory: src/cofounder_agent
@@ -901,7 +904,7 @@ jobs:
       # deliberately NOT given `--fail-under` — `test-backend` is a REQUIRED
       # branch-protection check, so any coverage threshold here would block
       # every PR before we even know the baseline. The job stays green no
-      # matter the actual % (no `--cov-fail-under`). BUT "no data collected at
+      # matter the actual %, down to the 1% floor in COV. BUT "no data collected at
       # all" is a different failure than "coverage is low" — #1292: the old
       # `coverage report || true` swallowed the empty-data case, which is
       # exactly how the broken `--cov=cofounder_agent` (matched no imported
@@ -934,7 +937,7 @@ jobs:
       # release-poindexter-to-pypi.
       - name: Upload coverage.xml artifact
         if: steps.changes.outputs.needs_tests == 'true' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v4.6.2 as of 2026-05-12
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: coverage-xml
           path: src/cofounder_agent/coverage.xml
@@ -972,9 +975,9 @@ jobs:
       contents: read
       issues: write  # the failure handler files an issue on the source repo
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v4.3.1 as of 2026-05-12
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - name: Setup Python
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v5.6.0 as of 2026-05-12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: "3.13"
       - name: Module purity lint (Seam 1 Wave 4)

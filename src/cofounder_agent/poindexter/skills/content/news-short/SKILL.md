@@ -17,10 +17,10 @@ metadata:
       description: 'The one corrective retry for news_short.script: carries the reason code rejected the first reply ({reason}) and the word range ({min_words}, {max_words}). Used by services.news_shorts.write_script.'
     - key: news_short.format_number
       output_format: json
-      description: 'Fills in the form for a news Short in "The number" show format from the story''s headline ({title}), page text ({source}) and the niche''s topic subject ({subject}): six narration lines sized {min_words}-{max_words} words in total (the two the presenter says at most {presenter_words} words each, the rest at most {line_words}) and the text of each on-screen graphic. Returns one JSON object, or {{"fits": false}} for a story with no figure to lead on. Code checks every line and every number against the source and builds the shot list. Used by services.news_short_format.fill_form.'
+      description: 'Fills in the form for a news Short in "The number" show format from the story''s headline ({title}), page text ({source}) and the niche''s topic subject ({subject}): six narration lines sized {min_words}-{max_words} words in total (the two the presenter says at most {presenter_words} words each, the rest at most {line_words}) and the text of each on-screen graphic. Returns one JSON object, or {{"fits": false}} for a story with no figure to lead on; a story with a figure but nothing to compare it with gets one fact on shot 3 instead of bars. Code checks every line and every number against the source and builds the shot list. Used by services.news_short_format.fill_form.'
     - key: news_short.format_fix
       output_format: json
-      description: 'The one corrective retry for news_short.format_number: carries the reason code rejected the first form ({reason}). Used by services.news_short_format.fill_form.'
+      description: 'The corrective retry for news_short.format_number (sent up to news_shorts_format_max_fixes times): carries the reason code rejected the first form ({reason}). Used by services.news_short_format.fill_form.'
     - key: news_short.hook_pick
       output_format: json
       description: 'Picks which of several in-scope news stories ({stories}, one "[label] headline — summary" per line) makes the strongest Short for a channel about {subject}: the one with a concrete hook, a named company, product or person plus a specific number, record, incident or reversal. Returns JSON {pick, reason}; code checks the pick is one of the labels and falls back to the best feed score. Used by services.news_shorts.pick_story.'
@@ -128,6 +128,9 @@ THE SIX SHOTS
 3. CONTEXT. A card with two bars that make the figure mean something: before
    and after, one company against another, wanted against available. Both bars
    measure the same thing in the same unit. line_3 says the comparison.
+   When the story gives no second number to set beside the first, the card
+   carries one short fact instead: return "compare_rows": [] and write the
+   fact in "context_main". line_3 says that fact.
 4. THE THING. A picture of the product or thing the story is about, with up to
    three short specs or facts as labels. line_4 names the thing and says those
    specs, in the labels' order.
@@ -149,8 +152,8 @@ RULES
   value 3000000.
 - "source" names where the story is from, as the story credits it, such as
   "Reuters, via Tom's Hardware".
-- If the story has no figure to lead on, or nothing to compare it with, return
-  {{"fits": false}} and nothing else.
+- If the story has no figure to lead on, return {{"fits": false}} and nothing
+  else.
 
 Return ONE JSON object with exactly these keys:
 
@@ -164,11 +167,13 @@ Return ONE JSON object with exactly these keys:
   "who_main": "what they did or want, at most 40 characters",
   "who_accent": "the part of who_main to highlight, copied from it exactly",
   "line_2": "…",
-  "compare_kicker": "what the bars compare, at most 40 characters",
+  "compare_kicker": "what the bars compare, or what the fact is about, at most 40 characters",
   "compare_rows": [
     {{"name": "at most 18 characters", "value": 0, "text": "at most 34 characters", "tag": "at most 34 characters"}},
     {{"name": "…", "value": 0, "text": "…", "tag": "…"}}
   ],
+  "context_main": "the fact, at most 60 characters; empty when compare_rows has two bars",
+  "context_accent": "the part of context_main to highlight, copied from it exactly",
   "line_3": "…",
   "thing_name": "the product or thing, at most 22 characters",
   "thing_labels": ["at most 22 characters each, 1 to 3 of them"],

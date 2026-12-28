@@ -31,7 +31,6 @@ from fastapi import FastAPI
 from poindexter.services.citation_verifier import CitationVerifier
 from poindexter.services.gpu_registry import GPURegistry
 from poindexter.services.r2_upload_service import R2UploadService
-from poindexter.services.redis_cache import RedisCache
 from poindexter.services.research_quality_service import ResearchQualityService
 from poindexter.services.retention_janitor import RetentionJanitor
 from poindexter.services.revalidation_service import RevalidationService
@@ -190,25 +189,6 @@ class AppContainer:
         instance = Decorators(site_config=self.site_config)
         set_default_decorators(instance)
         return instance
-
-    @cached_property
-    def redis_cache(self) -> RedisCache:
-        """Bare ``RedisCache`` wired to the container's SiteConfig.
-
-        Returns a synchronously-constructed instance with no Redis
-        connection — every cache operation no-ops cleanly until a
-        caller upgrades the instance via :meth:`RedisCache.create`.
-
-        The worker lifespan + brain daemon construct the *connected*
-        instance via ``await RedisCache.create(site_config=...)`` and
-        attach it to ``app.state.redis_cache``; route handlers that
-        need the connected cache should reach for that. This property
-        exists so tests + lightweight callers can ask the container
-        for a RedisCache without async setup, and so the DI migration
-        has a single source of truth for "where does RedisCache wire
-        up its SiteConfig dependency".
-        """
-        return RedisCache(site_config=self.site_config)
 
     @cached_property
     def r2_upload_service(self) -> R2UploadService:

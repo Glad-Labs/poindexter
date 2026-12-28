@@ -72,6 +72,7 @@ from poindexter.services.jobs.dispatch_handles import (
     claim_media_dispatch,
     persist_platform_handles,
 )
+from poindexter.services.jobs.youtube_payload import STANDALONE_COPY_COLUMNS_SQL
 from poindexter.services.media_approval_service import (
     record_dispatched,
     record_pending,
@@ -174,7 +175,8 @@ _PRUNE_ORPHAN_SQL = (
 # for a creative piece). ``subject_id`` is the approval row's key in both
 # halves (the post id, or the task id) and is what the dispatch stamps use;
 # ``post_id`` is NULL for a standalone row.
-_APPROVED_UNDISPATCHED_SQL = """
+_APPROVED_UNDISPATCHED_SQL = (
+    """
     SELECT * FROM (
         SELECT * FROM (
             SELECT DISTINCT ON (ma.post_id, ma.medium)
@@ -184,11 +186,11 @@ _APPROVED_UNDISPATCHED_SQL = """
                    ma.created_at AS _appr_created,
                    p.title, p.content, p.excerpt,
                    p.seo_keywords::text AS seo_keywords, p.slug::text AS slug,
+                   ''::text AS source_url,
                    p.video_shot_list, pt.niche_slug,
                    mas.id::text AS asset_id,
                    mas.task_id,
-                   mas.storage_path,
-                   ''::text AS source_url
+                   mas.storage_path
               FROM media_approvals ma
               JOIN posts p ON p.id = ma.post_id
               JOIN media_assets mas
@@ -222,21 +224,12 @@ _APPROVED_UNDISPATCHED_SQL = """
                    ma.subject_id,
                    NULL::text AS post_id,
                    ma.medium,
-                   ma.created_at AS _appr_created,
-                   mas.title, ''::text AS content, mas.description::text AS excerpt,
-                   -- tags from the chat-written YouTube package (services/video_package.py)
-                   COALESCE((SELECT string_agg(t, ',')
-                               FROM jsonb_array_elements_text(
-                                    CASE WHEN jsonb_typeof(mas.metadata->'youtube_package'->'tags') = 'array'
-                                         THEN mas.metadata->'youtube_package'->'tags' END) t), '') AS seo_keywords,
-                   -- a news Short links the most related post (services/news_shorts.py);
-                   -- a creative-studio video has none.
-                   COALESCE(mas.metadata->>'related_post_slug', '')::text AS slug,
+                   ma.created_at AS _appr_created,"""  # nosec B608 - joins a module constant of column names; every value is a bind param
+    + STANDALONE_COPY_COLUMNS_SQL + """,
                    mas.metadata->'video_shot_list' AS video_shot_list, pt.niche_slug,
                    mas.id::text AS asset_id,
                    mas.task_id,
-                   mas.storage_path,
-                   COALESCE(mas.metadata->>'news_source_url', '')::text AS source_url
+                   mas.storage_path
               FROM media_approvals ma
               JOIN media_assets mas
                 ON mas.task_id = ma.task_id
@@ -259,6 +252,7 @@ _APPROVED_UNDISPATCHED_SQL = """
     ORDER BY t._appr_created ASC
     LIMIT $2
 """
+)
 
 # The Short's own narration — its YouTube title + description hook (2026-09-22).
 _SHORT_SCRIPT_SQL = """
@@ -627,15 +621,7 @@ async def _dispatch_asset(
     # seo_keywords into capped tags. (Shared home: services/jobs/youtube_payload.)
     from poindexter.services.integrations import registry
     from poindexter.services.integrations.handlers import load_all
-    from poindexter.services.jobs.youtube_payload import (
-        _build_youtube_description,
-        _build_youtube_title,
-        _parse_seo_keywords,
-        hashtags_for_short,
-        short_lead,
-        short_title_hook,
-        twin_watch_url,
-    )
+    from poindexter.services.jobs.youtube_payload import compose_youtube_metadata, twin_watch_url
     from poindexter.services.short_package import load_short_package
 
     try:
@@ -675,7 +661,6 @@ async def _dispatch_asset(
         ),
         twin_is_short=not shorts,
     )
-    tags = _parse_seo_keywords(row.get("seo_keywords") or "")
     # Chapters for a long video (services/youtube_chapters.py): made from its
     # transcript before the upload so the first description already has them;
     # the caption track reuses the same SRT. "" when there are none.
@@ -684,27 +669,14 @@ async def _dispatch_asset(
         video_path=row.get("storage_path") or "", title=row.get("title") or "",
         task_id=str(task_id or ""), key_terms=row.get("seo_keywords") or "",
     )
-    description = _build_youtube_description(
-        seo_description=row.get("excerpt") or "",
-        body=row.get("content") or "",
-        site_config=site_config,
-        slug=row.get("slug") or "",
-        shorts=shorts,
-        hook=short_lead(package, script) if shorts else "",
-        twin_url=twin_url,
-        hashtags=hashtags_for_short(tags, site_config=site_config) if shorts else None,
-        chapters=chapters,
-        source_url=row.get("source_url") or "",
+    # The same call the re-sync makes (services/youtube_metadata_sync.py).
+    title, description, tags = compose_youtube_metadata(
+        row, site_config=site_config, shorts=shorts, package=package, script=script,
+        twin_url=twin_url, chapters=chapters,
     )
     payload = {
         "media_path": row["storage_path"],
-        # Shorts get their own title (narration hook + suffix) — a post can
-        # produce BOTH a long-form video and a Short, and taking posts.title
-        # verbatim for each put two identically-named videos on the channel.
-        "title": _build_youtube_title(
-            row.get("title") or "", shorts=shorts, site_config=site_config,
-            hook=short_title_hook(package, script, site_config=site_config) if shorts else "",
-        ),
+        "title": title,
         "description": description,
         "tags": tags or None,
         # Audit linkage: the post, or a standalone video's task (#1140).

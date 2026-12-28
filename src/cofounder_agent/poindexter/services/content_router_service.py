@@ -373,7 +373,7 @@ async def process_content_generation_task(
     inputs + experiment assignment) and hands it to
     :class:`services.template_runner.TemplateRunner` keyed on
     ``pipeline_tasks.template_slug``. The TemplateRunner drives the
-    12-node ``canonical_blog`` graph (or whichever template the row
+    ``canonical_blog`` graph (or whichever template the row
     declares) to completion; this function returns the final state
     dict.
 

@@ -803,12 +803,12 @@ def _prompt_defaults(existing: dict[str, str] | None = None) -> dict[str, str]:
         show_default=False,
     ).strip()
     click.echo()
-    click.secho("Generated secrets (stored in bootstrap.toml):", fg="cyan")
-    click.echo(f"  Postgres:   {secrets['local_postgres_password'][:12]}...")
-    click.echo(f"  Grafana:    {secrets['grafana_password'][:12]}...")
-    click.echo(f"  pgAdmin:    {secrets['pgadmin_password'][:12]}...")
-    click.echo(f"  GlitchTip:  {secrets['glitchtip_secret_key'][:12]}...")
-    click.echo(f"  Langfuse:   {secrets['langfuse_init_project_public_key'][:18]}...")
+    # Names only: even the start of a password stays in scrollback, screen
+    # recordings and pasted logs.
+    click.secho("Passwords are in ~/.poindexter/bootstrap.toml:", fg="cyan")
+    click.echo("  Grafana:    grafana_password")
+    click.echo("  pgAdmin:    pgadmin_password")
+    click.echo("  Postgres:   local_postgres_password")
     click.echo()
     click.echo(
         "Worker auth uses OAuth 2.1 — an initial client is provisioned\n"

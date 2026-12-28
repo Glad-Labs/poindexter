@@ -80,7 +80,7 @@ def build_reject_reason(reviews: list[dict[str, Any]], vetoed_by: list[Any], fin
 
 
 def build_qa_feedback(reviews: list[dict[str, Any]], final_score: float, approved: bool) -> str:
-    """Operator-facing QA feedback text (mirrors MultiModelResult.format_feedback_text)."""
+    """Operator-facing QA feedback text."""
     header = f"Final score: {final_score:.0f}/100 ({'APPROVED' if approved else 'REJECTED'})"
     lines = [header]
     for r in reviews:

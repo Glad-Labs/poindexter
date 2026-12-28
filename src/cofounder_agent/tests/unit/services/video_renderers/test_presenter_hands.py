@@ -79,6 +79,32 @@ class TestReading:
         assert ph.read_frames(frames, _portrait()).worst_pct > 1.0
 
 
+def _close_up(*, sway: int = 0, hand_top: float | None = None) -> Image.Image:
+    """A face that fills the frame: the neck runs off the bottom, dark hair and jacket either side."""
+    img = Image.new("RGB", (W, H), JACKET)
+    draw = ImageDraw.Draw(img)
+    draw.ellipse((40 + sway, 30, 200 + sway, 300), fill=SKIN)
+    draw.rectangle((80 + sway, 280, 160 + sway, H - 1), fill=SKIN)
+    if hand_top is not None:
+        draw.rectangle((180, int(H * hand_top), W - 1, H - 1), fill=SKIN)
+    return img
+
+
+class TestCloseUp:
+    def test_a_hand_beside_the_neck_is_seen_and_says_how_much_to_cut(self):
+        reading = ph.read_frames([_close_up(), _close_up(hand_top=0.86)], _close_up())
+        assert reading.applicable and reading.worst_pct > 1.0 and reading.at_s == 0.1
+        assert reading.crop_needed() == pytest.approx(0.14 + ph.CROP_PAD, abs=0.01)
+
+    def test_a_clean_close_up_reads_zero_even_when_the_head_moves(self):
+        reading = ph.read_frames([_close_up(), _close_up(sway=10), _close_up(sway=-10)], _close_up())
+        assert reading.applicable and reading.worst_pct == 0.0 and reading.crop_needed() == 0.0
+
+    def test_without_the_portrait_it_is_not_judged(self):
+        # The first frame cannot say which skin is the portrait's own.
+        assert ph.read_frames([_close_up(hand_top=0.86)] * 2).applicable is False
+
+
 class TestClipIO:
     @pytest.mark.asyncio
     async def test_a_clip_whose_frames_cannot_be_had_reads_as_unknown(self, tmp_path):
@@ -203,6 +229,35 @@ class TestKeepHandsOut:
         assert await ladder.run(tmp_path) == "presenter_5_closeup.mp4"
         assert ladder.draws[-1] == ("presenter_closeup_5.png", "presenter_5_closeup.mp4")
         assert "close-up portrait" in ladder.findings[0]["extra"]["outcome"]
+
+    @pytest.mark.asyncio
+    async def test_a_hand_in_the_close_up_is_drawn_again(self, monkeypatch, tmp_path):
+        ladder = _Ladder(monkeypatch, {
+            "presenter_5.mp4": _hand(54.6, 0.8), "presenter_5_redraw1.mp4": _hand(9.4, 0.8),
+            "presenter_5_closeup.mp4": _hand(14.2, 0.78), "presenter_5_closeup_redraw1.mp4": CLEAN,
+        })
+        assert await ladder.run(tmp_path) == "presenter_5_closeup_redraw1.mp4"
+        assert ladder.draws[-1] == ("presenter_closeup_5.png", "presenter_5_closeup_redraw1.mp4")
+        assert "clean on redraw 1" in ladder.findings[0]["extra"]["outcome"]
+
+    @pytest.mark.asyncio
+    async def test_a_small_hand_in_the_close_up_is_cut(self, monkeypatch, tmp_path):
+        ladder = _Ladder(monkeypatch, {
+            "presenter_5.mp4": _hand(9.4, 0.74), "presenter_5_redraw1.mp4": _hand(9.4, 0.74),
+            "presenter_5_closeup.mp4": _hand(0.4, 0.95),
+        })
+        assert await ladder.run(tmp_path) == "presenter_5_closeup_cut0.mp4"
+        assert ladder.crops == [("presenter_5_closeup.mp4", "presenter_5_closeup_cut0.mp4", 0.07)]
+
+    @pytest.mark.asyncio
+    async def test_a_hand_in_every_close_up_keeps_the_least_and_says_so(self, monkeypatch, tmp_path):
+        ladder = _Ladder(monkeypatch, {
+            "presenter_5.mp4": _hand(9.4, 0.74), "presenter_5_redraw1.mp4": _hand(9.4, 0.74),
+            "presenter_5_closeup.mp4": _hand(3.0, 0.8), "presenter_5_closeup_redraw1.mp4": _hand(8.0, 0.8),
+        })
+        assert await ladder.run(tmp_path) == "presenter_5_closeup.mp4"
+        assert "NOT put right" in ladder.findings[0]["extra"]["outcome"]
+        assert len(ladder.findings) == 1
 
     @pytest.mark.asyncio
     async def test_with_no_close_up_the_attempt_that_showed_least_is_kept_and_said_so(self, monkeypatch, tmp_path):

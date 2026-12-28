@@ -83,7 +83,7 @@ ATOM_META = AtomMeta(
 class _RailReviewView:
     """Duck-typed read-only view over a qa_rail_reviews dict.
 
-    ``MultiModelQA._web_fact_check`` inspects ``existing_reviews`` for
+    ``MultiModelQA._web_fact_check_outcome`` inspects ``existing_reviews`` for
     ``.provider == 'ollama'`` critics that are unapproved or low-scoring (to
     decide ``critic_concerned``). The live rail reviews are plain dicts; wrap
     them so the legacy attribute access keeps working without reconstructing a
@@ -135,7 +135,7 @@ async def run(state: dict[str, Any]) -> dict[str, Any]:
     settings_service = state.get("settings_service")
 
     # Reviews accumulated by the upstream qa.* rails (operator.add channel) —
-    # _web_fact_check reads them to gauge whether a critic was already concerned.
+    # _web_fact_check_outcome reads them to gauge whether a critic was already concerned.
     existing = [
         _RailReviewView(r)
         for r in (state.get("qa_rail_reviews") or [])

@@ -622,6 +622,29 @@ class TestDetectArtifacts:
         artifacts = UnifiedQualityService._detect_artifacts(content)
         assert any("image generation" in a for a in artifacts)
 
+    def test_article_about_image_models_is_not_a_leaked_prompt(self):
+        from poindexter.modules.content.quality_service import UnifiedQualityService
+        content = (
+            "## Training\n\nFor an SDXL LoRA, start lean. Stable Diffusion 1.5 is "
+            "smaller, and a negative prompt won't save memory.\n\n"
+            "```python\npipe(prompt, guidance_scale=0.0)\n```\n"
+        )
+        assert UnifiedQualityService._detect_artifacts(content) == []
+
+    def test_code_samples_are_not_artifacts(self):
+        from poindexter.modules.content.quality_service import UnifiedQualityService
+        content = (
+            "## Setup\n\nUse the `<div>` tag.\n\n"
+            "```bash\n# install\n# then run\necho '<br/>'\n```\n\nDone.\n"
+        )
+        assert UnifiedQualityService._detect_artifacts(content) == []
+
+    def test_text_between_code_samples_is_still_checked(self):
+        from poindexter.modules.content.quality_service import UnifiedQualityService
+        content = "```bash\nls\n```\n\n[TODO: explain]\n\n```bash\npwd\n```\n"
+        artifacts = UnifiedQualityService._detect_artifacts(content)
+        assert any("Unresolved placeholders" in a for a in artifacts)
+
     def test_cinematic_image_prompt_detected(self):
         from poindexter.modules.content.quality_service import UnifiedQualityService
         content = "cinematic lighting, no people, no text in the scene."
@@ -664,6 +687,16 @@ class TestDetectArtifacts:
         artifacts = UnifiedQualityService._detect_artifacts(content)
         assert any("Empty sections" in a for a in artifacts)
 
+    def test_heading_with_its_own_subheading_is_not_empty(self):
+        from poindexter.modules.content.quality_service import UnifiedQualityService
+        content = "## Cards\n\n### Desktop\n\nText here.\n\n## Next\n\nMore.\n"
+        assert UnifiedQualityService._detect_artifacts(content) == []
+
+    def test_heading_followed_by_a_higher_heading_is_empty(self):
+        from poindexter.modules.content.quality_service import UnifiedQualityService
+        artifacts = UnifiedQualityService._detect_artifacts("### Desktop\n\n## Next\n\nMore.\n")
+        assert any("Empty sections" in a for a in artifacts)
+
     def test_duplicate_sentences_detected(self):
         from poindexter.modules.content.quality_service import UnifiedQualityService
         # Both instances must match after the split-and-strip that _detect_artifacts
@@ -675,6 +708,12 @@ class TestDetectArtifacts:
         )
         artifacts = UnifiedQualityService._detect_artifacts(content)
         assert any("Duplicate sentences" in a for a in artifacts)
+
+    def test_link_repeated_under_sources_is_not_a_duplicate_sentence(self):
+        from poindexter.modules.content.quality_service import UnifiedQualityService
+        url = "https://example.com/articles/2026/05/21/the-rise-of-opentelemetry-tooling"
+        content = f"Intro here.\n\nOne [guide]({url}) covers it.\n\n## Sources\n\n- <{url}>\n"
+        assert UnifiedQualityService._detect_artifacts(content) == []
 
     def test_multiple_artifacts_stacked(self):
         from poindexter.modules.content.quality_service import UnifiedQualityService

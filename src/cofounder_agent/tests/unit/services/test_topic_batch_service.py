@@ -251,7 +251,7 @@ async def test_run_sweep_dedupes_duplicate_candidates(db_pool, monkeypatch):
     """Regression guard: the niche-batch sweep must drop duplicate
     candidates before writing them to a batch.
 
-    ``TopicBatchService`` replaced ``topic_proposal_service`` but never
+    ``TopicBatchService`` replaced the older topic discovery but never
     carried over the dedup pass the legacy ``TopicDiscovery`` path runs.
     Internal RAG routinely distills the SAME topic from two different
     source rows — identical ``distilled_topic``, distinct ``primary_ref``
@@ -1870,7 +1870,7 @@ class TestOpenTopicDecisionGate:
         batch = self._make_batch(niche.id)
         svc = TopicBatchService(MagicMock(), site_config=SiteConfig())
 
-        await svc._open_topic_decision_gate(batch, niche)
+        await svc._notify_batch_ready(batch, niche)
 
         notify_mock.assert_awaited_once()
         _args, kwargs = notify_mock.call_args
@@ -1888,7 +1888,7 @@ class TestOpenTopicDecisionGate:
         batch = self._make_batch(niche.id)
         svc = TopicBatchService(MagicMock(), site_config=SiteConfig())
 
-        await svc._open_topic_decision_gate(batch, niche)
+        await svc._notify_batch_ready(batch, niche)
 
         message = notify_mock.call_args[0][0]
         assert "widget-reviews" in message

@@ -42,6 +42,7 @@ import os
 import secrets
 import sys
 from pathlib import Path
+from unittest.mock import _patch_dict
 from urllib.parse import urlparse, urlunparse
 
 from tests.unit._log_isolation import root_log_level_restored
@@ -951,6 +952,42 @@ def _reset_singletons_between_tests():
             container._services = {}
     except Exception:
         pass
+
+
+# ---------------------------------------------------------------------------
+# Layer 3.4 — ``patch.dict(sys.modules, ...)`` forgets a module completely
+# ---------------------------------------------------------------------------
+#
+# On exit ``patch.dict`` restores the whole dict, so a module FIRST imported
+# inside the block is dropped from ``sys.modules`` while its parent package
+# keeps the attribute. The next test then patches one copy
+# (``monkeypatch.setattr("poindexter.services.x.f", ...)`` walks attributes)
+# and the code under test imports another (``from poindexter.services.x import
+# f`` reads ``sys.modules``), so the patch silently does nothing. Which test
+# suffers depends on order: ``test_template_runner_silent_failures`` failed
+# about one run in six next to the checkpointer tests (2026-12-28).
+#
+# Drop the parent's attribute as well, so the next import is a fresh one for
+# everybody.
+_unpatch_dict = _patch_dict._unpatch_dict
+
+
+def _unpatch_dict_and_parents(self):
+    if self.in_dict is not sys.modules:
+        return _unpatch_dict(self)
+    imported = {
+        name: module for name, module in sys.modules.items()
+        if name not in self._original and name not in self.values
+    }
+    _unpatch_dict(self)
+    for name, module in imported.items():
+        parent_name, _, child = name.rpartition(".")
+        parent = sys.modules.get(parent_name)
+        if parent is not None and vars(parent).get(child) is module:
+            delattr(parent, child)
+
+
+_patch_dict._unpatch_dict = _unpatch_dict_and_parents
 
 
 # ---------------------------------------------------------------------------

@@ -15,13 +15,13 @@ Examples
 --------
 
     poindexter approve <task_id>                    # any active gate
-    poindexter approve <task_id> --gate topic_decision --feedback "good"
+    poindexter approve <task_id> --gate preview_gate --feedback "good"
     poindexter reject  <task_id> --reason "off-brand"
     poindexter list-pending                          # human-readable
     poindexter list-pending --json | jq '.[].task_id'
     poindexter show-pending <task_id>
     poindexter gates list
-    poindexter gates set topic_decision on
+    poindexter gates set preview_gate on
 """
 
 from __future__ import annotations

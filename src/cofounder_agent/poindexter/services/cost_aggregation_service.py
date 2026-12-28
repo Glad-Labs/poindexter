@@ -1,20 +1,13 @@
-"""
-Cost Aggregation Service
+"""Month-to-date spend against the monthly budget, and the spend totals.
 
-Provides advanced cost analytics by querying the cost_logs PostgreSQL table:
-- Aggregate costs by phase, model, provider
-- Calculate daily/weekly/monthly trends
-- Project monthly spend based on usage patterns
-- Generate budget alerts
+- :meth:`CostAggregationService.get_budget_status`: spend, burn rate, projection
+  and alerts for the console, the chat tool and ``GET /api/metrics/costs/budget``.
+- :func:`get_spend_totals`: month and day spend for the MCP ``get_budget`` tool.
 
-Built on top of DatabaseService's log_cost() and get_task_costs() methods.
-
-Module-level helpers (no class instantiation required):
-    :func:`get_spend_totals` — monthly + daily spend for operator dashboards,
-    split into honest api / electricity axes via the ``cost_ledger`` seam.
+Both read the ``cost_ledger`` seam, which keeps API spend and electricity apart.
 """
 
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from typing import Any
 
 from poindexter.services import cost_ledger
@@ -24,9 +17,7 @@ logger = get_logger(__name__)
 
 
 class CostAggregationService:
-    """
-    Cost analytics service using PostgreSQL cost_logs table
-    """
+    """Budget status for the current month."""
 
     def __init__(self, db_service=None, site_config=None):
         """
@@ -41,348 +32,9 @@ class CostAggregationService:
         self._site_config = site_config
         # Unset sentinel — NOT a hardcoded budget. The real monthly cap is read
         # per call from app_settings.monthly_spend_limit_usd (the single
-        # cost_guard cap); 0.0 means "no budget configured" so get_summary /
-        # get_budget_status never display or alert against a fake $150.
+        # cost_guard cap); 0.0 means "no budget configured" so
+        # get_budget_status never alerts against a made-up budget.
         self.monthly_budget = 0.0
-
-    async def get_summary(self) -> dict[str, Any]:
-        """
-        Get cost summary for current month
-
-        Returns: {
-            "total_spent": 12.50,
-            "today_cost": 0.50,
-            "week_cost": 4.25,
-            "month_cost": 12.50,
-            "monthly_budget": 150.0,
-            "budget_used_percent": 8.33,
-            "projected_monthly": 45.00,
-            "tasks_completed": 42,
-            "avg_cost_per_task": 0.30,
-            "last_updated": "2025-12-19T..."
-        }
-        """
-        try:
-            if not self.db or not self.db.pool:
-                return self._get_empty_summary()
-
-            async with self.db.pool.acquire() as conn:
-                now = datetime.now(timezone.utc)
-                today_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
-                week_start = now - timedelta(days=7)
-                month_start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
-
-                # Consolidate 4 sequential queries into 1 using FILTER aggregates
-                # (issue #492). A single sequential scan covers all three time windows
-                # simultaneously, avoiding repeated full-table reads.
-                summary_row = await conn.fetchrow(
-                    """
-                    SELECT
-                        COALESCE(SUM(cost_usd) FILTER (WHERE created_at >= $1 AND success = true), 0)
-                            AS today_cost,
-                        COALESCE(SUM(cost_usd) FILTER (WHERE created_at >= $2 AND success = true), 0)
-                            AS week_cost,
-                        COALESCE(SUM(cost_usd) FILTER (WHERE created_at >= $3 AND success = true), 0)
-                            AS month_cost,
-                        COUNT(DISTINCT task_id) FILTER (WHERE created_at >= $3 AND success = true)
-                            AS tasks_count
-                    FROM cost_logs
-                    WHERE created_at >= $2
-                    """,
-                    today_start,
-                    week_start,
-                    month_start,
-                )
-
-                today_cost = float(summary_row["today_cost"] or 0.0)
-                week_cost = float(summary_row["week_cost"] or 0.0)
-                month_cost = float(summary_row["month_cost"] or 0.0)
-                tasks_count = int(summary_row["tasks_count"] or 0)
-
-                # Honest budget for the display: the operator's real cap from
-                # app_settings, not a hardcoded $150 (0.0 = unconfigured).
-                monthly_budget = await self._read_monthly_budget_cap(conn)
-
-                # Calculate average cost per task
-                avg_cost_per_task = month_cost / tasks_count if tasks_count > 0 else 0.0
-
-                # Project monthly spend (extrapolate from weekly average)
-                days_elapsed = (datetime.now(timezone.utc) - month_start).days
-                days_in_month = 30
-                if days_elapsed > 0:
-                    daily_avg = month_cost / days_elapsed
-                    projected_monthly = daily_avg * days_in_month
-                else:
-                    projected_monthly = month_cost
-
-                budget_used_percent = (
-                    (month_cost / monthly_budget * 100) if monthly_budget > 0 else 0
-                )
-
-                return {
-                    "total_spent": round(month_cost, 2),
-                    "today_cost": round(today_cost, 2),
-                    "week_cost": round(week_cost, 2),
-                    "month_cost": round(month_cost, 2),
-                    "monthly_budget": monthly_budget,
-                    "budget_used_percent": round(budget_used_percent, 2),
-                    "projected_monthly": round(projected_monthly, 2),
-                    "tasks_completed": tasks_count,
-                    "avg_cost_per_task": round(avg_cost_per_task, 4),
-                    "last_updated": datetime.now(timezone.utc).isoformat(),
-                }
-        except Exception as e:
-            logger.error("[_get_summary] Error getting cost summary: %s", e, exc_info=True)
-            return self._get_empty_summary()
-
-    async def get_breakdown_by_phase(
-        self, period: str = "week"
-    ) -> dict[str, Any]:
-        """
-        Get cost breakdown by pipeline phase
-
-        Args:
-            period: "today", "week", or "month"
-
-        Returns: {
-            "period": "week",
-            "phases": [
-                {"phase": "research", "total_cost": 0.50, "task_count": 5, "avg_cost": 0.10, "percent_of_total": 12.5},
-                ...
-            ],
-            "total_cost": 4.00,
-            "last_updated": "2025-12-19T..."
-        }
-        """
-        try:
-            if not self.db or not self.db.pool:
-                return self._get_empty_breakdown_by_phase(period)
-
-            # Determine time filter
-            if period == "today":
-                date_filter = datetime.now(timezone.utc).replace(
-                    hour=0, minute=0, second=0, microsecond=0
-                )
-            elif period == "week":
-                date_filter = datetime.now(timezone.utc) - timedelta(days=7)
-            else:  # month
-                date_filter = datetime.now(timezone.utc).replace(
-                    day=1, hour=0, minute=0, second=0, microsecond=0
-                )
-
-            async with self.db.pool.acquire() as conn:
-                rows = await conn.fetch(
-                    """
-                    SELECT phase,
-                           COALESCE(SUM(cost_usd), 0) as total_cost,
-                           COUNT(*) as task_count
-                    FROM cost_logs
-                    WHERE created_at >= $1 AND success = true
-                    GROUP BY phase
-                    ORDER BY total_cost DESC
-                    """,
-                    date_filter,
-                )
-
-                # Compute total cost from GROUP BY results (no redundant query)
-                total_cost = sum(float(row["total_cost"] or 0.0) for row in rows)
-
-                phases = []
-                for row in rows:
-                    cost = float(row["total_cost"] or 0.0)
-                    count = int(row["task_count"] or 0)
-                    percent = (cost / total_cost * 100) if total_cost > 0 else 0
-
-                    phases.append(
-                        {
-                            "phase": row["phase"],
-                            "total_cost": round(cost, 4),
-                            "task_count": count,
-                            "avg_cost": round(cost / count, 4) if count > 0 else 0,
-                            "percent_of_total": round(percent, 2),
-                        }
-                    )
-
-                return {
-                    "period": period,
-                    "phases": phases,
-                    "total_cost": round(total_cost, 4),
-                    "last_updated": datetime.now(timezone.utc).isoformat(),
-                }
-        except Exception as e:
-            logger.error(
-                "[_get_breakdown_by_phase] Error getting cost breakdown by phase: %s", e,
-                exc_info=True,
-            )
-            return self._get_empty_breakdown_by_phase(period)
-
-    async def get_breakdown_by_model(
-        self, period: str = "week"
-    ) -> dict[str, Any]:
-        """
-        Get cost breakdown by AI model
-
-        Returns: {
-            "period": "week",
-            "models": [
-                {"model": "gpt-4", "total_cost": 2.00, "task_count": 10, "avg_cost_per_task": 0.20, ...},
-                ...
-            ],
-            "total_cost": 4.00,
-            "last_updated": "2025-12-19T..."
-        }
-        """
-        try:
-            if not self.db or not self.db.pool:
-                return self._get_empty_breakdown_by_model(period)
-
-            # Determine time filter
-            if period == "today":
-                date_filter = datetime.now(timezone.utc).replace(
-                    hour=0, minute=0, second=0, microsecond=0
-                )
-            elif period == "week":
-                date_filter = datetime.now(timezone.utc) - timedelta(days=7)
-            else:  # month
-                date_filter = datetime.now(timezone.utc).replace(
-                    day=1, hour=0, minute=0, second=0, microsecond=0
-                )
-
-            async with self.db.pool.acquire() as conn:
-                rows = await conn.fetch(
-                    """
-                    SELECT model, provider,
-                           COALESCE(SUM(cost_usd), 0) as total_cost,
-                           COUNT(*) as task_count
-                    FROM cost_logs
-                    WHERE created_at >= $1 AND success = true
-                    GROUP BY model, provider
-                    ORDER BY total_cost DESC
-                    """,
-                    date_filter,
-                )
-
-                # Compute total cost from GROUP BY results (no redundant query)
-                total_cost = sum(float(row["total_cost"] or 0.0) for row in rows)
-
-                models = []
-                for row in rows:
-                    cost = float(row["total_cost"] or 0.0)
-                    count = int(row["task_count"] or 0)
-                    percent = (cost / total_cost * 100) if total_cost > 0 else 0
-
-                    models.append(
-                        {
-                            "model": row["model"],
-                            "total_cost": round(cost, 4),
-                            "task_count": count,
-                            "avg_cost_per_task": round(cost / count, 4) if count > 0 else 0,
-                            "provider": row["provider"],
-                            "percent_of_total": round(percent, 2),
-                        }
-                    )
-
-                return {
-                    "period": period,
-                    "models": models,
-                    "total_cost": round(total_cost, 4),
-                    "last_updated": datetime.now(timezone.utc).isoformat(),
-                }
-        except Exception as e:
-            logger.error(
-                "[_get_breakdown_by_model] Error getting cost breakdown by model: %s", e,
-                exc_info=True,
-            )
-            return self._get_empty_breakdown_by_model(period)
-
-    async def get_history(self, period: str = "week") -> dict[str, Any]:
-        """
-        Get daily cost history and trends
-
-        Returns: {
-            "period": "week",
-            "daily_data": [
-                {"date": "2025-12-19", "cost": 0.50, "tasks": 5, "avg_cost": 0.10},
-                ...
-            ],
-            "weekly_average": 0.50,
-            "trend": "up",
-            "last_updated": "2025-12-19T..."
-        }
-        """
-        try:
-            if not self.db or not self.db.pool:
-                return self._get_empty_history(period)
-
-            # Determine days to retrieve
-            days = 7 if period == "week" else 30
-            start_date = datetime.now(timezone.utc) - timedelta(days=days)
-
-            async with self.db.pool.acquire() as conn:
-                rows = await conn.fetch(
-                    """
-                    SELECT DATE(created_at AT TIME ZONE 'UTC') as date,
-                           COALESCE(SUM(cost_usd), 0) as total_cost,
-                           COUNT(DISTINCT task_id) as task_count
-                    FROM cost_logs
-                    WHERE created_at >= $1 AND success = true
-                    GROUP BY DATE(created_at AT TIME ZONE 'UTC')
-                    ORDER BY date ASC
-                    """,
-                    start_date,
-                )
-
-                daily_data: list[dict[str, Any]] = []
-                total_cost = 0.0
-                task_count = 0
-
-                for row in rows:
-                    cost = float(row["total_cost"] or 0.0)
-                    tasks = int(row["task_count"] or 0)
-
-                    daily_data.append(
-                        {
-                            "date": str(row["date"]),
-                            "cost": round(cost, 4),
-                            "tasks": tasks,
-                            "avg_cost": round(cost / tasks, 4) if tasks > 0 else 0,
-                        }
-                    )
-
-                    total_cost += cost
-                    task_count += tasks
-
-                # Calculate weekly average
-                weeks = max(1, days // 7)
-                weekly_avg = total_cost / weeks
-
-                # Determine trend: compare first half vs second half
-                midpoint = len(daily_data) // 2
-                if midpoint > 0:
-                    first_half_avg = sum(d["cost"] for d in daily_data[:midpoint]) / midpoint
-                    second_half_avg = sum(d["cost"] for d in daily_data[midpoint:]) / (
-                        len(daily_data) - midpoint
-                    )
-
-                    if second_half_avg > first_half_avg * 1.1:
-                        trend = "up"
-                    elif second_half_avg < first_half_avg * 0.9:
-                        trend = "down"
-                    else:
-                        trend = "stable"
-                else:
-                    trend = "stable"
-
-                return {
-                    "period": period,
-                    "daily_data": daily_data,
-                    "weekly_average": round(weekly_avg, 4),
-                    "trend": trend,
-                    "last_updated": datetime.now(timezone.utc).isoformat(),
-                }
-        except Exception as e:
-            logger.error("[_get_history] Error getting cost history: %s", e, exc_info=True)
-            return self._get_empty_history(period)
 
     async def get_budget_status(
         self, monthly_budget: float | None = None
@@ -537,11 +189,6 @@ class CostAggregationService:
             logger.error("[_get_budget_status] Error getting budget status: %s", e, exc_info=True)
             return self._get_empty_budget_status(monthly_budget or 0.0)
 
-    async def recalculate_all(self) -> dict[str, Any]:
-        """Force recalculation of all metrics"""
-        logger.info("Recalculating all cost metrics...")
-        return await self.get_summary()
-
     # ========================================================================
     # Helper methods for empty/default responses
     # ========================================================================
@@ -550,8 +197,7 @@ class CostAggregationService:
         """Read the operator's monthly spend cap from app_settings.
 
         The single budget source of truth — ``monthly_spend_limit_usd`` (the
-        cost_guard cap) — so get_summary / get_budget_status stop disagreeing on
-        a hardcoded $150. Returns ``0.0`` when unset (the ``''`` sentinel) or
+        cost_guard cap). Returns ``0.0`` when unset (the ``''`` sentinel) or
         unreadable, per ``feedback_no_silent_defaults`` (no fake default).
         ``executor`` is anything with an async ``fetchval`` — a pool or an
         already-acquired connection.
@@ -577,45 +223,6 @@ class CostAggregationService:
                 "budget advisory falls back to $0", raw,
             )
             return 0.0
-
-    def _get_empty_summary(self) -> dict[str, Any]:
-        return {
-            "total_spent": 0.0,
-            "today_cost": 0.0,
-            "week_cost": 0.0,
-            "month_cost": 0.0,
-            "monthly_budget": self.monthly_budget,
-            "budget_used_percent": 0.0,
-            "projected_monthly": 0.0,
-            "tasks_completed": 0,
-            "avg_cost_per_task": 0.0,
-            "last_updated": datetime.now(timezone.utc).isoformat(),
-        }
-
-    def _get_empty_breakdown_by_phase(self, period: str) -> dict[str, Any]:
-        return {
-            "period": period,
-            "phases": [],
-            "total_cost": 0.0,
-            "last_updated": datetime.now(timezone.utc).isoformat(),
-        }
-
-    def _get_empty_breakdown_by_model(self, period: str) -> dict[str, Any]:
-        return {
-            "period": period,
-            "models": [],
-            "total_cost": 0.0,
-            "last_updated": datetime.now(timezone.utc).isoformat(),
-        }
-
-    def _get_empty_history(self, period: str) -> dict[str, Any]:
-        return {
-            "period": period,
-            "daily_data": [],
-            "weekly_average": 0.0,
-            "trend": "stable",
-            "last_updated": datetime.now(timezone.utc).isoformat(),
-        }
 
     def _get_empty_budget_status(self, monthly_budget: float) -> dict[str, Any]:
         return {

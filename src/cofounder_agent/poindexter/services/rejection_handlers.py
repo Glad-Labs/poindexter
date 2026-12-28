@@ -1,25 +1,17 @@
 """Per-gate rejection handlers — turn operator rejections into learning signals (#148).
 
 When an operator rejects a HITL gate (``poindexter reject <id>`` or
-``poindexter reject-publish <id>``), the existing approval services
-clear the gate columns, set a status, and write an audit row. That's
-correct as a side-effect-free baseline. But the *meaning* of a
-rejection is gate-specific:
+``poindexter reject-publish <id>``), the approval services clear the gate
+columns, set a status, and write an audit row. What a rejection *means*
+depends on the gate:
 
-- A rejected **topic** is just thrown out; the brain should learn
-  not to suggest that kind of topic again.
-- A rejected **preview** (early draft) means redo the draft with the
-  operator's reason as steering — the topic is still good.
-- A rejected **final publish** means the writing is fine but the
-  *media* (featured image, video clips, podcast audio) needs a redo.
+- A rejected **seo_refresh** closes the search opportunity it came from.
+- A rejected **final publish** means the writing is fine but the media needs
+  a redo. The handler records that with the operator's reason; nothing
+  rebuilds the media from it yet.
 
-A single ``status='rejected'`` flag throws all three into the same
-bucket. This module wires per-gate handlers that fire async after
-the rejection commits so:
-
-- Brain sees a weight-down signal it can use in topic ranking.
-- Pipeline runner sees a regen event with the reason in its payload.
-- Operator gets useful learning instead of a dead-end audit row.
+``preview_gate`` needs no handler: the operator asks for new images or text
+and the graph loops back (``modules/content/atoms/approval_gate.py``).
 
 Architecture
 ------------
@@ -32,16 +24,13 @@ extra action" (today's behavior). Override by calling
 - Receives ``RejectionContext`` (gate name, task_id/post_id, reason,
   artifact, pool, site_config).
 - Decides what side effects to fire — usually one of:
-  * insert a row into ``brain_knowledge``,
   * insert a row into ``pipeline_gate_history`` (the typed gate-event
     side-table that replaced the dropped ``pipeline_events`` sink,
     poindexter#366),
   * insert a row into ``audit_log`` with a richer payload.
 
-Retry caps are enforced *here*: each handler that triggers a regen
-checks ``approval_gate_<gate>_max_retries`` (default 2) before
-emitting the regen event. Without this, a degenerate "always
-reject" loop would burn the GPU forever.
+A handler that asks for a redo checks ``approval_gate_<gate>_max_retries``
+(default 2) first, so repeated rejections stop asking.
 
 The dispatcher (:func:`dispatch_rejection`) is what ``approval_service``
 and ``posts_approval_service`` call. Failures inside a handler get
@@ -284,158 +273,21 @@ async def _emit_regen(
         )
 
 
-async def _write_brain_signal(
-    pool: Any,
-    *,
-    entity: str,
-    attribute: str,
-    value: str,
-    confidence: float,
-    source: str,
-) -> None:
-    """Write a row to ``brain_knowledge`` so the brain's topic-ranking
-    logic picks it up on the next cycle. Best-effort — failure is
-    logged but not raised."""
-    try:
-        await pool.execute(
-            """
-            INSERT INTO brain_knowledge
-                (entity, attribute, value, confidence, source, created_at)
-            VALUES ($1, $2, $3, $4, $5, NOW())
-            ON CONFLICT DO NOTHING
-            """,
-            entity, attribute, value, confidence, source,
-        )
-    except Exception as exc:
-        logger.warning(
-            "[rejection_handlers] brain_knowledge write failed "
-            "(entity=%s, attr=%s): %s",
-            entity, attribute, exc,
-        )
-
-
 # ---------------------------------------------------------------------------
 # Bundled handlers
 # ---------------------------------------------------------------------------
 
 
-async def topic_decision_handler(ctx: RejectionContext) -> None:
-    """Topic rejected → brain learns to weight that topic-cluster down.
-
-    Writes one ``brain_knowledge`` row tagged ``topic_rejection`` with
-    the operator's reason so the brain's next topic-ranking pass can
-    pull it via ``search_memory`` and bias against similar topics.
-    No regen event — the topic is dead, not redo-able.
-    """
-    title = ctx.artifact.get("title") or ctx.artifact.get("topic") or ""
-    if not title:
-        logger.debug(
-            "[topic_decision_handler] artifact has no title/topic — "
-            "skipping brain write (id=%s)", ctx.primary_id(),
-        )
-        return
-
-    reason_text = ctx.reason or "(no reason provided)"
-    await _write_brain_signal(
-        ctx.pool,
-        entity=f"topic:{title[:200]}",
-        attribute="rejected_by_operator",
-        value=reason_text[:500],
-        # Confidence high — operator rejection is direct signal, not inferred.
-        confidence=0.9,
-        source="rejection_handler.topic_decision",
-    )
-
-    audit_log_bg(
-        event_type="rejection_handler_topic_decision",
-        source="rejection_handlers",
-        details={
-            "gate_name": ctx.gate_name,
-            "task_id": ctx.task_id,
-            "title": title[:120],
-            "reason": reason_text[:500],
-        },
-        task_id=ctx.task_id,
-        severity="info",
-    )
-
-
-async def preview_approval_handler(ctx: RejectionContext) -> None:
-    """Preview rejected → enqueue draft regen with reason as steering.
-
-    Topic is still good; only the draft was off. Emits
-    ``task.regen_draft`` with the operator's reason in the payload so
-    the pipeline runner re-runs from the draft Stage with steering
-    feedback. Honors ``approval_gate_preview_approval_max_retries``
-    (default 2) so a stuck rewriting loop can't burn the GPU forever.
-    """
-    if not ctx.task_id:
-        logger.warning(
-            "[preview_approval_handler] no task_id in context — "
-            "cannot emit regen event"
-        )
-        return
-
-    cap = _max_retries(ctx.site_config, ctx.gate_name)
-    prior = await _retry_count(
-        ctx.pool,
-        gate_name=ctx.gate_name,
-        event_kind="regen_draft",
-        task_id=ctx.task_id,
-    )
-    if prior >= cap:
-        logger.info(
-            "[preview_approval_handler] task=%s already retried %d times "
-            "(cap=%d) — escalating to dismissed instead of regen",
-            ctx.task_id[:8], prior, cap,
-        )
-        audit_log_bg(
-            event_type="rejection_handler_retry_cap_hit",
-            source="rejection_handlers",
-            details={
-                "gate_name": ctx.gate_name,
-                "task_id": ctx.task_id,
-                "prior_retries": prior,
-                "cap": cap,
-            },
-            task_id=ctx.task_id,
-            severity="warning",
-        )
-        return
-
-    await _emit_regen(
-        ctx.pool,
-        gate_name=ctx.gate_name,
-        event_kind="regen_draft",
-        feedback=ctx.reason or "",
-        retry_n=prior + 1,
-        task_id=ctx.task_id,
-    )
-    audit_log_bg(
-        event_type="rejection_handler_preview_approval",
-        source="rejection_handlers",
-        details={
-            "gate_name": ctx.gate_name,
-            "task_id": ctx.task_id,
-            "retry_n": prior + 1,
-            "feedback": ctx.reason or "",
-        },
-        task_id=ctx.task_id,
-        severity="info",
-    )
-
-
 async def final_publish_approval_handler(ctx: RejectionContext) -> None:
-    """Final publish rejected → enqueue media regen.
+    """Final publish rejected → record that the media needs a redo.
 
     Text + SEO are fine; only the media (featured image, video clips,
-    podcast audio) needs a redo. Emits ``task.regen_media`` with the
-    operator's reason so the upload_to_platform Stage rebuilds from
-    media_assets only — does NOT redo the writing pipeline.
+    podcast audio) is wrong. Writes a ``regen_media`` row to
+    ``pipeline_gate_history`` with the operator's reason. Nothing reads that
+    row yet, so the redo itself is done by hand.
 
     Honors ``approval_gate_final_publish_approval_max_retries``
-    (default 2). After cap, leaves the post at status='rejected' so
-    the operator can manually intervene.
+    (default 2). The post stays at status='rejected' either way.
     """
     if not ctx.post_id:
         logger.warning(
@@ -572,8 +424,6 @@ async def seo_refresh_gate_handler(ctx: RejectionContext) -> None:
 # Side-effect: register the bundled handlers at import time
 # ---------------------------------------------------------------------------
 
-register_handler("topic_decision", topic_decision_handler)
-register_handler("preview_approval", preview_approval_handler)
 register_handler("final_publish_approval", final_publish_approval_handler)
 register_handler("seo_refresh_gate", seo_refresh_gate_handler)
 
@@ -586,8 +436,6 @@ __all__ = [
     "list_registered_handlers",
     "register_handler",
     # Bundled handlers — exported for direct test/import use.
-    "topic_decision_handler",
-    "preview_approval_handler",
     "final_publish_approval_handler",
     "seo_refresh_gate_handler",
 ]

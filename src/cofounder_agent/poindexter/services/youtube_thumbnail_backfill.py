@@ -50,7 +50,7 @@ SELECT * FROM (
          ma.task_id::text AS task_id,
          ma.storage_path AS video_path,
          COALESCE(ma.platform_video_ids->>'youtube', '') AS video_id,
-         p.id::text AS post_id, p.slug, p.title,
+         p.id::text AS post_id, p.slug, COALESCE(p.title, ma.title) AS title,
          pt.niche_slug,
          th.storage_path AS thumbnail_path,
          th.metadata->'youtube'->>'status' AS thumbnail_status,

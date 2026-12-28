@@ -113,7 +113,7 @@ jobs:
     outputs:
       run: ${{ steps.decide.outputs.run }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v4.3.1 as of 2026-05-12
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
@@ -162,7 +162,7 @@ jobs:
       # Pulled for real: embedding width is baked into the pgvector schema.
       EMBED_MODEL: 'nomic-embed-text'
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v4.3.1 as of 2026-05-12
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           # Full history: the sync filter commits on top of HEAD and pushes.
           fetch-depth: 0
@@ -206,7 +206,7 @@ jobs:
           fi
 
       - name: Set up Python 3.13 (the README prerequisite)
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v5.6.0 as of 2026-05-12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: '3.13'
 
@@ -238,7 +238,7 @@ jobs:
       # broken step can be watched, but the video is only ever cut from a green run.
       - name: Keep the how-to recording
         if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v4.6.2 as of 2026-05-12
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: howto-recording
           path: ${{ runner.temp }}/howto-recording

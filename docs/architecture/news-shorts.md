@@ -132,8 +132,15 @@ An approved news Short uploads in the next Shorts slot
 - **Description:** `Source: <url>` under the lead, then `More on this: <post>`
   when a related post was found.
 
-`sync-metadata` never rewrites a news Short, because it reads only videos with
-a post.
+`sync-metadata` recomposes a news Short from the same asset row with the same
+code, so both lines survive a re-sync. Push a title or description changed with
+`youtube short-package` this way:
+
+```bash
+poindexter integrations youtube sync-metadata --post <video id> --apply
+```
+
+See [Videos with no post](../operations/youtube-metadata.md#videos-with-no-post).
 
 ## Trying it
 

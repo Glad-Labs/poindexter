@@ -66,7 +66,7 @@ jobs:
     timeout-minutes: 15
 
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v4.3.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           # >=2 so detect-changes can diff against the parent commit on push
           # events; PRs additionally fetch the base sha below if needed.
@@ -145,7 +145,7 @@ jobs:
 
       - name: Setup Python
         if: steps.changes.outputs.needs_tests == 'true'
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v5.6.0
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: "3.12"
           # Remote pip cache on GitHub-hosted runners only: the self-hosted

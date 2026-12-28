@@ -63,18 +63,12 @@ class ServiceContainer:
     def __init__(self):
         """Initialize service container with None values"""
         self._database_service = None
-        self._redis_cache = None
         self._additional_services = {}
 
     def set_database(self, service: Any) -> None:
         """Set the database service"""
         self._database_service = service
         logger.info("Database service registered with ServiceContainer")
-
-    def set_redis_cache(self, service: Any) -> None:
-        """Set the Redis cache service"""
-        self._redis_cache = service
-        logger.info("Redis cache service registered with ServiceContainer")
 
     def set_service(self, name: str, service: Any) -> None:
         """Set an arbitrary service by name"""
@@ -85,10 +79,6 @@ class ServiceContainer:
         """Get the database service"""
         return self._database_service
 
-    def get_redis_cache(self) -> Any | None:
-        """Get the Redis cache service"""
-        return self._redis_cache
-
     def get_service(self, name: str) -> Any | None:
         """Get an arbitrary service by name"""
         return self._additional_services.get(name)
@@ -97,7 +87,6 @@ class ServiceContainer:
         """Get all registered services"""
         return {
             "database": self._database_service,
-            "redis_cache": self._redis_cache,
             **self._additional_services,
         }
 
@@ -267,19 +256,6 @@ def get_enhanced_status_change_service() -> Any:
     return EnhancedStatusChangeService(task_db)
 
 
-def get_redis_cache_dependency() -> Any:
-    """FastAPI dependency for Redis cache service"""
-    cache = _services.get_redis_cache()
-    if cache is None:
-        raise RuntimeError("Redis cache service not initialized")
-    return cache
-
-
-def get_redis_cache_optional() -> Any:
-    """FastAPI dependency for Redis cache service (optional, returns None if not initialized)"""
-    return _services.get_redis_cache()
-
-
 def get_service_dependency(service_name: str) -> Any:
     """FastAPI dependency for arbitrary service by name"""
     service = _services.get_service(service_name)
@@ -318,7 +294,6 @@ def register_legacy_db_service(service: Any) -> None:
 def initialize_services(
     app: FastAPI,
     database_service: Any = None,
-    redis_cache: Any = None,
     **additional_services,
 ) -> ServiceContainer:
     """
@@ -329,7 +304,6 @@ def initialize_services(
     Args:
         app: FastAPI application instance
         database_service: Database service instance
-        redis_cache: Redis cache service instance
         **additional_services: Any additional services to register
 
     Returns:
@@ -343,14 +317,10 @@ def initialize_services(
         initialize_services(
             app,
             database_service=services['database'],
-            redis_cache=services['redis_cache'],
         )
     """
     if database_service:
         _services.set_database(database_service)
-
-    if redis_cache:
-        _services.set_redis_cache(redis_cache)
 
     # Register additional services
     for name, service in additional_services.items():

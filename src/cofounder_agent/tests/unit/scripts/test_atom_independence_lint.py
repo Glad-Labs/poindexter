@@ -96,7 +96,7 @@ class TestAllowedDependencies:
     def test_module_root_library_not_flagged(self):
         # A module-root content file (not a stage, not a sibling atom) is a
         # library an atom may import — e.g. the module's api boundary.
-        src = "from modules.content.api import build_topic_decision_artifact\n"
+        src = "from modules.content.api import validate_content\n"
         assert _count(src) == 0
 
     def test_substrate_import_not_flagged(self):

@@ -6,10 +6,9 @@ Covers:
 - _validate_secrets(): production/dev behaviour, violations, empty env vars
 - _initialize_database(): success, failure (raises SystemExit)
 - _run_migrations(): success (ok=True), success (ok=False), Exception, content store failure
-- _setup_redis_cache(): enabled, disabled, Exception
 - _verify_connections(): healthy, unhealthy status, Exception
 - _log_startup_summary(): smoke test (no crash)
-- shutdown(): redis, DB, Exception
+- shutdown(): DB, Exception
 - initialize_all_services(): success path, Exception path, SystemExit re-raise
 
 Task dispatch lives in Prefect (Glad-Labs/poindexter#410); the legacy
@@ -67,7 +66,6 @@ class TestInit:
     def test_all_attributes_none_by_default(self):
         mgr = _make_manager()
         assert mgr.database_service is None
-        assert mgr.redis_cache is None
         assert mgr.startup_error is None
 
     def test_site_config_is_required(self):
@@ -541,51 +539,6 @@ class TestEnsureActiveGraphDefsStamped:
 
 
 # ---------------------------------------------------------------------------
-# _setup_redis_cache
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.unit
-class TestSetupRedisCache:
-    def test_redis_enabled_sets_cache(self):
-        mgr = _make_manager()
-        mock_cache = MagicMock()
-        mock_cache._enabled = True
-        mock_redis_cls = MagicMock()
-        mock_redis_cls.create = AsyncMock(return_value=mock_cache)
-        mock_module = MagicMock(RedisCache=mock_redis_cls)
-
-        with patch.dict("sys.modules", {"poindexter.services.redis_cache": mock_module}):
-            _run(mgr._setup_redis_cache())
-
-        assert mgr.redis_cache is mock_cache
-
-    def test_redis_disabled_sets_cache_anyway(self):
-        mgr = _make_manager()
-        mock_cache = MagicMock()
-        mock_cache._enabled = False
-        mock_redis_cls = MagicMock()
-        mock_redis_cls.create = AsyncMock(return_value=mock_cache)
-        mock_module = MagicMock(RedisCache=mock_redis_cls)
-
-        with patch.dict("sys.modules", {"poindexter.services.redis_cache": mock_module}):
-            _run(mgr._setup_redis_cache())
-
-        assert mgr.redis_cache is mock_cache
-
-    def test_redis_exception_warns_not_raises(self):
-        mgr = _make_manager()
-        mock_redis_cls = MagicMock()
-        mock_redis_cls.create = AsyncMock(side_effect=Exception("connection refused"))
-        mock_module = MagicMock(RedisCache=mock_redis_cls)
-
-        with patch.dict("sys.modules", {"poindexter.services.redis_cache": mock_module}):
-            _run(mgr._setup_redis_cache())  # Must not raise
-
-        assert mgr.redis_cache is None
-
-
-# ---------------------------------------------------------------------------
 # _initialize_task_executor — deleted in Glad-Labs/poindexter#410 Stage 4
 # (2026-05-16). Prefect owns dispatch; nothing to construct in-process.
 # ---------------------------------------------------------------------------
@@ -645,8 +598,6 @@ class TestLogStartupSummary:
     def test_smoke_with_services(self):
         mgr = _make_manager()
         mgr.database_service = MagicMock()
-        mgr.redis_cache = MagicMock()
-        mgr.redis_cache._enabled = True
         mgr._log_startup_summary()  # Must not raise
 
 
@@ -657,22 +608,12 @@ class TestLogStartupSummary:
 
 @pytest.mark.unit
 class TestShutdown:
-    """Shutdown sequence — Redis + DB only.
+    """Shutdown sequence — DB only.
 
     Task dispatch lives in Prefect now (Glad-Labs/poindexter#410); the
     legacy ``self.task_executor.stop()`` call was removed in Stage 4
     (2026-05-16) alongside the deletion of ``services/task_executor.py``.
     """
-
-    def test_shutdown_closes_redis(self):
-        mgr = _make_manager()
-        mock_redis = AsyncMock()
-        mock_redis.close = AsyncMock()
-        mgr.redis_cache = mock_redis
-
-        _run(mgr.shutdown())
-
-        mock_redis.close.assert_awaited_once()
 
     def test_shutdown_closes_database(self):
         mgr = _make_manager()
@@ -731,7 +672,6 @@ class TestInitializeAllServices:
         mgr._validate_secrets = MagicMock()
         mgr._initialize_database = AsyncMock()
         mgr._run_migrations = AsyncMock()
-        mgr._setup_redis_cache = AsyncMock()
         mgr._verify_connections = AsyncMock()
         mgr._log_startup_summary = MagicMock()
 
@@ -744,7 +684,6 @@ class TestInitializeAllServices:
         assert isinstance(result, dict)
         expected_keys = {
             "database",
-            "redis_cache",
             "startup_error",
         }
         assert set(result.keys()) == expected_keys
@@ -800,20 +739,18 @@ class TestInitializeAllServices:
         mgr._initialize_database = AsyncMock(side_effect=lambda: call_order.append("db"))
         mgr._run_migrations = AsyncMock(side_effect=lambda: call_order.append("migrations"))
         mgr._load_site_config = AsyncMock(side_effect=lambda: call_order.append("load_settings"))
-        mgr._setup_redis_cache = AsyncMock(side_effect=lambda: call_order.append("redis"))
         mgr._verify_connections = AsyncMock(side_effect=lambda: call_order.append("verify"))
         mgr._log_startup_summary = MagicMock()
 
         _run(mgr.initialize_all_services())
 
         # The settings load sits between migrations (which write app_settings)
-        # and the first step that reads a setting (Redis).
+        # and the first step that reads a setting.
         assert call_order == [
             "validate",
             "db",
             "migrations",
             "load_settings",
-            "redis",
             "verify",
         ]
 
@@ -829,15 +766,14 @@ class TestInitializeAllServices:
         mgr._ensure_active_graph_defs_stamped = AsyncMock(
             side_effect=lambda: call_order.append("graphdef_stamp")
         )
-        mgr._setup_redis_cache = AsyncMock(side_effect=lambda: call_order.append("redis"))
-        mgr._verify_connections = AsyncMock()
+        mgr._verify_connections = AsyncMock(side_effect=lambda: call_order.append("verify"))
         mgr._log_startup_summary = MagicMock()
 
         _run(mgr.initialize_all_services())
 
         assert "graphdef_stamp" in call_order
         assert call_order.index("migrations") < call_order.index("graphdef_stamp")
-        assert call_order.index("graphdef_stamp") < call_order.index("redis")
+        assert call_order.index("graphdef_stamp") < call_order.index("verify")
 
 
 # ---------------------------------------------------------------------------
@@ -959,7 +895,6 @@ class _FakeOllama:
 _DB_SETTINGS = {
     "ollama_base_url": "http://ollama-from-db:11434",
     "ollama_model_validation_skip_keys": "sidecar_weights_model",
-    "redis_enabled": "false",
     "retention_janitor_interval_hours": "12",
     "pipeline_writer_model": "ollama/writer:latest",
     # Not an Ollama model; only the stored skip list above says so.
@@ -971,7 +906,7 @@ async def _boot(monkeypatch, settings: dict[str, str], notify: AsyncMock | None 
     """Run the real ``initialize_all_services()`` against ``settings``.
 
     Only the boundaries are faked: the asyncpg pool, the migration runner and
-    seeders, Redis's client and Ollama's HTTP API. Every step that reads a
+    seeders and Ollama's HTTP API. Every step that reads a
     setting runs for real. Two steps that read none are stubbed: the syntax
     scan (it compiles the whole ``modules/`` tree) and the graph_def self-heal
     (it imports the pipeline stack). The caller cancels the background tasks.
@@ -980,7 +915,6 @@ async def _boot(monkeypatch, settings: dict[str, str], notify: AsyncMock | None 
     import poindexter.services.database_service as database_service
     import poindexter.services.jwt_blocklist_service as jwt_blocklist_service
     import poindexter.services.migrations as migrations
-    import poindexter.services.redis_cache as redis_cache
     import poindexter.services.settings_defaults as settings_defaults
     import poindexter.utils.connection_health as connection_health
     from poindexter.services.integrations import operator_notify, shared_context
@@ -999,8 +933,6 @@ async def _boot(monkeypatch, settings: dict[str, str], notify: AsyncMock | None 
         "jwt_blocklist",
         MagicMock(initialize=AsyncMock(), cleanup=AsyncMock()),
     )
-    from_url = AsyncMock(side_effect=ConnectionError("no Redis in unit tests"))
-    monkeypatch.setattr(redis_cache, "aioredis", MagicMock(from_url=from_url))
     ollama = _FakeOllama(installed=["writer:latest"])
     monkeypatch.setattr(operator_notify, "http_client", ollama)
     notify = notify or AsyncMock()
@@ -1018,7 +950,7 @@ async def _boot(monkeypatch, settings: dict[str, str], notify: AsyncMock | None 
     await mgr.initialize_all_services()
     await asyncio.sleep(0)  # let the retention janitor's first cycle run
 
-    return SimpleNamespace(mgr=mgr, sc=sc, fake_db=fake_db, ollama=ollama, notify=notify, from_url=from_url)
+    return SimpleNamespace(mgr=mgr, sc=sc, fake_db=fake_db, ollama=ollama, notify=notify)
 
 
 @pytest.fixture
@@ -1051,8 +983,6 @@ class TestBootReadsStoredSettings:
         running: each of these keys is read by a different step."""
         read = {key for key, _ in booted.sc.reads}
         assert {
-            "redis_url",
-            "redis_enabled",
             "ollama_base_url",
             "ollama_model_validation_skip_keys",
             "retention_janitor_interval_hours",
@@ -1066,12 +996,6 @@ class TestBootReadsStoredSettings:
         stored skip list exempts it. Read pre-load, the list was empty and
         the key was reported MISSING on every boot."""
         booted.notify.assert_not_called()
-
-    async def test_redis_honours_the_stored_switch(self, booted):
-        """Prod stores ``redis_enabled=false``. Read pre-load it defaulted to
-        true, and every boot tried ``redis://localhost:6379/0``."""
-        booted.from_url.assert_not_called()
-        assert booted.mgr.redis_cache._enabled is False
 
     async def test_a_startup_alert_reaches_a_wired_notifier(self, monkeypatch):
         """``notify_operator`` resolves the DB service and SiteConfig through

@@ -46,12 +46,9 @@ class QaReviewEntry(BaseModel):
 class QaPassCompletedDetails(BaseModel):
     """Powers the QA Rails dashboard (``qa_pass_completed`` rows).
 
-    Two producers write this shape: ``modules/content/atoms/qa_aggregate.py``
-    (the canonical_blog graph_def path, which adds ``terminal`` /
-    ``qa_rewrite_attempts`` / ``rescued`` for the rescue-loop) and
-    ``modules/content/multi_model_qa.py`` (dev_diary's legacy TEMPLATES
-    path, which omits them) — so those three fields are optional rather
-    than dropping either producer's shape.
+    Single producer: ``modules/content/atoms/qa_aggregate.py``. The fields
+    with a ``None`` default were added over time, and rows written before
+    each one must keep validating.
     """
 
     model_config = ConfigDict(extra="allow")
@@ -70,8 +67,7 @@ class QaPassCompletedDetails(BaseModel):
     # The GAP between them is the operator-facing signal: it is what the gate
     # is choosing not to hear. Never compare this to ``approval_threshold``.
     #
-    # Optional because the dev_diary producer (multi_model_qa.py) doesn't
-    # compute it, and because rows written before it was persisted must keep
+    # Optional because rows written before it was persisted must keep
     # validating — a dashboard panel reading it uses a NULL-safe filter.
     qa_all_rail_score: float | None = None
     advisory_rail_count: int | None = None

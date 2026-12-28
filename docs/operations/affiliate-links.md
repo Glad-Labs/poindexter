@@ -248,8 +248,7 @@ from the content itself — there is no separate stored boolean to drift.
 
 The click sync itself is switched and timed like every scheduled job, by the JSON row
 `plugin.job.sync_affiliate_clicks` (`enabled`, and `config.schedule`, default
-`every 5 minutes`). Two older keys, `plugin.job.sync_affiliate_clicks.enabled` and
-`.interval_seconds`, still exist and do nothing.
+`every 5 minutes`).
 
 Reused from the page-views ingest: `cloudflare_account_id` (non-secret) and
 `cloudflare_analytics_api_token` (secret, scope `Account → Account Analytics →

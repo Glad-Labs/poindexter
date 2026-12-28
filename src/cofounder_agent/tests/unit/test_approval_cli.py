@@ -85,7 +85,7 @@ class TestApproveCommand:
             return {
                 "ok": True,
                 "task_id": kwargs["task_id"],
-                "gate_name": "topic_decision",
+                "gate_name": "preview_gate",
                 "previous_status": "in_progress",
                 "feedback": kwargs.get("feedback") or "",
             }
@@ -102,22 +102,22 @@ class TestApproveCommand:
         ) as mock_svc:
             result = runner.invoke(
                 approve_command,
-                ["t-1", "--gate", "topic_decision", "--feedback", "good"],
+                ["t-1", "--gate", "preview_gate", "--feedback", "good"],
             )
         assert result.exit_code == 0
         assert "Approved task t-1" in result.output
-        assert "topic_decision" in result.output
+        assert "preview_gate" in result.output
         # service called with unwrapped kwargs.
         kwargs = mock_svc.call_args.kwargs
         assert kwargs["task_id"] == "t-1"
-        assert kwargs["gate_name"] == "topic_decision"
+        assert kwargs["gate_name"] == "preview_gate"
         assert kwargs["feedback"] == "good"
 
     def test_json_mode_shape(self, runner, cli_env):
         payload = {
             "ok": True,
             "task_id": "t-1",
-            "gate_name": "topic_decision",
+            "gate_name": "preview_gate",
             "previous_status": "in_progress",
             "feedback": "",
         }
@@ -153,7 +153,7 @@ class TestApproveCommand:
     def test_no_gate_passes_none_to_service(self, runner, cli_env):
         async def _ok(**kwargs):
             assert kwargs["gate_name"] is None
-            return {"ok": True, "task_id": "t-1", "gate_name": "topic_decision",
+            return {"ok": True, "task_id": "t-1", "gate_name": "preview_gate",
                     "previous_status": "in_progress", "feedback": ""}
 
         with patch(
@@ -180,7 +180,7 @@ class TestRejectCommand:
             return {
                 "ok": True,
                 "task_id": kwargs["task_id"],
-                "gate_name": "topic_decision",
+                "gate_name": "preview_gate",
                 "new_status": "rejected",
                 "reason": kwargs.get("reason") or "",
             }
@@ -200,7 +200,7 @@ class TestRejectCommand:
         payload = {
             "ok": True,
             "task_id": "t-1",
-            "gate_name": "topic_decision",
+            "gate_name": "preview_gate",
             "new_status": "rejected",
             "reason": "x",
         }
@@ -244,7 +244,7 @@ class TestListPendingCommand:
         rows: list[dict[str, Any]] = [
             {
                 "task_id": "t-1",
-                "gate_name": "topic_decision",
+                "gate_name": "preview_gate",
                 "artifact": {"topic": "hello"},
                 "gate_paused_at": "2026-04-26T12:00:00+00:00",
                 "status": "in_progress",
@@ -267,11 +267,11 @@ class TestListPendingCommand:
             AsyncMock(return_value=[]),
         ) as mock_svc:
             result = runner.invoke(
-                list_pending_command, ["--gate", "preview_approval"],
+                list_pending_command, ["--gate", "draft_gate"],
             )
         assert result.exit_code == 0
         kwargs = mock_svc.call_args.kwargs
-        assert kwargs["gate_name"] == "preview_approval"
+        assert kwargs["gate_name"] == "draft_gate"
 
 
 # ---------------------------------------------------------------------------
@@ -287,7 +287,7 @@ class TestShowPendingCommand:
     def test_json_mode_shape(self, runner, cli_env):
         payload = {
             "task_id": "t-1",
-            "gate_name": "topic_decision",
+            "gate_name": "preview_gate",
             "artifact": {"topic": "T"},
             "gate_paused_at": "2026-04-26T12:00:00+00:00",
             "status": "in_progress",
@@ -305,7 +305,7 @@ class TestShowPendingCommand:
     def test_human_mode_renders_artifact(self, runner, cli_env):
         payload = {
             "task_id": "t-1",
-            "gate_name": "topic_decision",
+            "gate_name": "preview_gate",
             "artifact": {"topic": "T", "rationale": "R"},
             "gate_paused_at": "2026-04-26T12:00:00+00:00",
             "status": "in_progress",
@@ -318,7 +318,7 @@ class TestShowPendingCommand:
         ):
             result = runner.invoke(show_pending_command, ["t-1"])
         assert result.exit_code == 0
-        assert "topic_decision" in result.output
+        assert "preview_gate" in result.output
         assert "topic: T" in result.output
         assert "rationale: R" in result.output
 
@@ -346,9 +346,9 @@ class TestGatesGroup:
     def test_list_json_mode(self, runner, cli_env):
         rows = [
             {
-                "gate_name": "topic_decision",
+                "gate_name": "preview_gate",
                 "enabled": True,
-                "setting_key": "pipeline_gate_topic_decision",
+                "setting_key": "pipeline_gate_preview_gate",
                 "pending_count": 2,
             }
         ]
@@ -383,24 +383,24 @@ class TestGatesGroup:
             AsyncMock(side_effect=_ok),
         ) as mock_svc:
             result = runner.invoke(
-                gates_group, ["set", "topic_decision", "on"],
+                gates_group, ["set", "preview_gate", "on"],
             )
         assert result.exit_code == 0
-        assert "topic_decision" in result.output
+        assert "preview_gate" in result.output
         kwargs = mock_svc.call_args.kwargs
-        assert kwargs["gate_name"] == "topic_decision"
+        assert kwargs["gate_name"] == "preview_gate"
         assert kwargs["enabled"] is True
 
     def test_set_off(self, runner, cli_env):
         with patch(
             "poindexter.services.approval_service.set_gate_enabled",
             AsyncMock(return_value={
-                "ok": True, "gate_name": "topic_decision",
-                "enabled": False, "key": "pipeline_gate_topic_decision",
+                "ok": True, "gate_name": "preview_gate",
+                "enabled": False, "key": "pipeline_gate_preview_gate",
             }),
         ) as mock_svc:
             result = runner.invoke(
-                gates_group, ["set", "topic_decision", "off"],
+                gates_group, ["set", "preview_gate", "off"],
             )
         assert result.exit_code == 0
         kwargs = mock_svc.call_args.kwargs
@@ -409,6 +409,6 @@ class TestGatesGroup:
     def test_set_invalid_state_rejected(self, runner, cli_env):
         # Click's Choice should reject anything that isn't on/off.
         result = runner.invoke(
-            gates_group, ["set", "topic_decision", "maybe"],
+            gates_group, ["set", "preview_gate", "maybe"],
         )
         assert result.exit_code != 0

@@ -123,13 +123,13 @@ through `ignore-unfixed`. As of 2026-12-22:
   config loader. Needs an attacker-controlled format string.
 - **orjson** 3.11.9 (critical, high and medium,
   `src/cofounder_agent/poetry.lock`), published 2026-12-22 with every release
-  through 3.13.0 affected. Pulled in by prefect, langgraph and langsmith; our
-  code never imports it. The critical one (GHSA-x24x-6cph-g679) is a write
+  through 3.13.0 affected. Our code never imports it. The critical one (GHSA-x24x-6cph-g679) is a write
   past the output buffer when the compact serializer closes nested arrays, so
-  the input that matters is the data those libraries serialize: flow-run
-  parameters and graph checkpoints, which this install writes itself from a
-  queue only the operator can add to. Bump it the day a fixed release ships
-  (`poetry update orjson --lock`).
+  the input that matters is the data those libraries serialize. langgraph and
+  langsmith moved to `meteorjson`, Trail of Bits' maintained fork, since
+  2026-12-28; only prefect 3.7 still needs orjson, for flow-run parameters this
+  install writes itself. prefect 3.8.9 drops it, but the client may not run ahead
+  of the server, so that upgrade moves the server image and its database too.
 - **pillow** 13.0.0 (medium, `src/cofounder_agent/poetry.lock` and
   `mcp-server-voice/uv.lock`), published 2026-12-22. `ImageMath` integer
   division or modulo by zero raises a hardware exception. Nothing in the repo
@@ -143,12 +143,6 @@ clear. Each one is pinned (a path and an expiry in `.trivyignore.yaml`, the
 exact installed version in `.grype.yaml`), so it lapses when the package
 moves or the date passes. As of 2026-12-22:
 
-- **filelock** 3.32.7 (`src/cofounder_agent/poetry.lock`):
-  CVE-2026-112940 / GHSA-v4x8-3wr5-3wq8, plus two Windows-only advisories in
-  grype. Fixed in 4.2.1, but litellm (through 1.106.5) declares
-  `filelock<4.0`. All three are in `ReadWriteLock` / `SoftFileLock`, which
-  nothing in the repo or the backend's installed packages uses. Remove both
-  entries when litellm allows filelock 4. `mcp-server-voice` is on 4.2.4.
 - **virtualenv** 21.14.5 (`src/cofounder_agent/poetry.lock`, dev-only via
   pre-commit), grype only: four activation-script advisories. Every fixed
   release needs `packaging>=26.3`, and prefect pins `packaging<26.3`. Remove

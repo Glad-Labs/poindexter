@@ -2,7 +2,7 @@
 
 Earned 2026-10-18 by the first recorded how-to (the quickstart-e2e footage):
 on a plain ``pip install``, a new user's ``poindexter tasks list`` opened with
-"Redis SDK not installed", a core sample "not shipped in this build" and
+"Redis SDK not installed" (that module is gone since), a core sample "not shipped in this build" and
 "LiteLLMProvider requires the 'litellm' package". None of it was about the
 command. Two things happen while the CLI is still loading, before
 ``app.main`` can set anything:

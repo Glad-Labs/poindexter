@@ -111,8 +111,7 @@ async def test_stage_only_creates_post_at_status_approved() -> None:
 
     db.create_post = _record_create_post
 
-    # Patch the internal_link_coherence import so we don't pull in the
-    # full pipeline. Stub stages that publish_post_from_task calls.
+    # Stub the background work publish_post_from_task starts.
     with patch("poindexter.services.publish_service._spawn_background"), \
          patch("poindexter.services.publish_service._should_run_post_publish_hooks", return_value=False):
         result = await publish_post_from_task(

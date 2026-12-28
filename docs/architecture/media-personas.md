@@ -117,14 +117,24 @@ renderer puts it right, taking each step only if the one before left it in:
 2. A bigger one is drawn again, `video_presenter_hands_redraw_attempts` (1)
    times, and measured again.
 3. The shot is drawn from the persona's wide `portrait_url`, which in a tall
-   frame is all face and has no room for a hand.
-4. With no second portrait, the attempt that showed the least is used.
+   frame is nearly all face. A hand can still come in beside the neck, so this
+   clip is measured as well, and cut or drawn again the same way.
+4. When nothing comes out clean, the close-up that showed the least is used, or
+   with no second portrait the attempt that did.
+
+**A close-up is measured differently.** Its neck runs off the bottom of the
+frame, so there is no neckline to look below. The bottom quarter is watched
+instead, wherever the portrait does not already show skin. Until 2026-12-28
+the close-up was used unmeasured, and the Short for "Low Vram Lora Training"
+shipped to review with a hand in it for five seconds. Of the 40 close-up runs
+in the Shorts then on disk, two had a hand (12.9% and 14.2%) and the other 38
+read 0.07% or less, where a turn of the jaw is what shows.
 
 Every hand is recorded as a `presenter_hands_in_frame` finding with what was
 done (log only: the renderer has already dealt with it, except in step 4,
 whose outcome reads "NOT put right"). The check does not judge what it cannot:
-a portrait whose skin reaches the bottom of the frame, or one with no skin
-tone in it, is taken as drawn, and so is a clip whose frames cannot be read.
+a portrait that is skin right across the bottom of the frame, or one with no
+skin tone in it, is taken as drawn, and so is a clip whose frames cannot be read.
 It is a colour test, so a costume in a skin tone reads as skin. Cast shots
 are not checked: a character acting a line is meant to gesture.
 `video_presenter_hands_check_enabled=false` turns it off.

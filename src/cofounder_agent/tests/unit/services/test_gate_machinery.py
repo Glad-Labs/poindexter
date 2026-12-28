@@ -114,7 +114,6 @@ class TestGateCatalog:
             "draft_gate",
             "preview_gate",
             "seo_refresh_gate",
-            "topic_decision",
             "final_publish_approval",
         }
 
@@ -125,9 +124,6 @@ class TestGateCatalog:
         assert fpa.mechanism == "imperative-hold"
         assert fpa.wired_into == "scheduled_publisher"
         assert fpa.default_enabled is False
-
-        td = GATE_CATALOG_BY_NAME["topic_decision"]
-        assert td.mechanism == "imperative-hold"
 
         draft = GATE_CATALOG_BY_NAME["draft_gate"]
         assert draft.mechanism == "graph-node"

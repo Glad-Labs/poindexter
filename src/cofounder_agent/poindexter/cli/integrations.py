@@ -1504,7 +1504,10 @@ def youtube_performance(days: int, limit: int) -> None:
 @youtube_group.command("sync-metadata")
 @click.option(
     "--post", "selector", default=None,
-    help="Limit to one post id or one YouTube video id. Default: every published upload.",
+    help=(
+        "Limit to one post id, YouTube video id or task id (a news Short has no "
+        "post). Default: every published upload."
+    ),
 )
 @click.option(
     "--limit", default=None, type=int, help="Cap how many videos are processed.",
@@ -1522,7 +1525,8 @@ def youtube_sync_metadata(selector: str | None, limit: int | None, do_apply: boo
 
     The upload path composes metadata once and never revisits it, so a change
     to the composition rules leaves already-published videos on the old rules.
-    This re-runs the CURRENT builders over the post rows and pushes the result.
+    This re-runs the CURRENT builders over the post rows (a news Short's own
+    asset row, since it has no post) and pushes the result.
 
     Requires the youtube.force-ssl scope — an upload-only token is INSERT-ONLY.
     Re-consent once with `poindexter integrations youtube setup --with-update`.

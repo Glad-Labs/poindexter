@@ -73,9 +73,10 @@ every call:
 | `cloud_max_tokens`                                     | `8192`                                    | Output budget for a paid call that set none                            |
 | `coldload_reclaim_enabled` / `coldload_reclaim_min_gb` | `true` / `8`                              | Free idle GPU sidecars before a model this large loads                 |
 
-Three more are flat settings, so you can change one without editing JSON:
+Four more are flat settings, so you can change one without editing JSON:
 `plugin.llm_provider.litellm.allow_paid_base_url`,
-`plugin.llm_provider.litellm.anthropic_prompt_caching`, and
+`plugin.llm_provider.litellm.anthropic_prompt_caching`,
+`plugin.llm_provider.litellm.unpriced_cost_per_1k_usd` (below), and
 `plugin.llm_provider.litellm.disable_aiohttp_transport` (this one needs a worker
 restart). A value inside the JSON wins over the flat setting.
 
@@ -100,7 +101,18 @@ that tier. The full procedure is in
 - **The model returns nothing.** `text` is empty and the call still counts as
   successful, so the caller has to check. A recovery from the reasoning text is
   logged as a warning.
-- **LiteLLM does not know the price.** `response_cost` is missing from `raw`.
+- **LiteLLM does not know the model.** Prices and per-model rules come from a
+  list LiteLLM downloads from GitHub when a process starts. If the download
+  fails, or a call beats it, a model newer than the bundled copy is unknown.
+  Two things then keep the call working:
+  - A parameter the model refuses is dropped after the first 400, and the call
+    is retried once. Newer Claude models refuse `temperature`, and without the
+    list LiteLLM sends it.
+  - The cost is estimated at
+    `plugin.llm_provider.litellm.unpriced_cost_per_1k_usd` (default `0.01`, $10
+    per million tokens), so the spend cap still counts it, and an
+    `llm_price_unknown` finding goes to Discord. A local model is never
+    estimated.
 
 The provider writes nothing to the database. The dispatcher logs each call to
 `cost_logs`.

@@ -8,9 +8,7 @@ Resolution chain (in order):
 
 The resolver is the shared seam used by every ``pipeline_tasks``
 inserter that doesn't go through ``tasks_db.add_task`` —
-``topic_batch_service._handoff_to_pipeline``,
-``topic_proposal_service.propose_topic``, and
-``topic_discovery.queue_topics``. Each tier of the chain has its
+such as ``topic_batch_service._handoff_to_pipeline``. Each tier of the chain has its
 own unit test below; the integration ordering test pins the order
 (explicit beats niche beats setting).
 """

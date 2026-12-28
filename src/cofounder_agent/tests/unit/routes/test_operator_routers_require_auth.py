@@ -1,57 +1,71 @@
-"""Structural auth enforcement for operator routers (poindexter#752 item 2).
+"""Every API route needs a token unless it is listed here as public.
 
-Auth used to be applied per-route via several naming conventions
-(``token=``, ``_=``, ``_token=`` … all ``Depends(verify_api_token)``), with
-**zero** router-level dependencies — so one forgotten dep on a newly added
-operator route silently shipped an open endpoint. This test enumerates every
-route on the operator routers and asserts each resolves ``verify_api_token``
-somewhere in its dependency tree (param-level, route-level, OR router-level),
-independent of the parameter name — it checks the *callable*, not the name.
+Auth used to be applied per route, so one forgotten ``Depends`` on a new
+operator route shipped an open endpoint (poindexter#752). This test finds every
+``APIRouter`` in ``poindexter.routes`` and in the business modules by itself and
+checks two things:
 
-Public routers are deliberately excluded: the four the public site actually
-calls (``cms`` / ``podcast`` / ``newsletter`` / ``revalidate``), the public
-video feed, the OAuth issuer (must be reachable without a token), the webhook
-sinks (own signature auth), and the public voice-join page. The two no-prefix
-dashboard routers (``pipeline_events`` / ``memory_dashboard``) ARE included —
-their root-level ``/pipeline`` and ``/memory`` HTML dashboards require a token
-too, so they're operator surfaces, not public pages.
+- a route that doesn't resolve ``verify_api_token`` must be in ``_PUBLIC``;
+- a router with no public route must enforce the token at construction
+  (``APIRouter(dependencies=[Depends(verify_api_token)])``), so the next route
+  added to it is closed without anyone remembering.
+
+Until 2026-12-27 it checked a hand-typed list of routers, and twelve newer
+operator routers (chat, social, game mode, service restart and others) had never
+been added to it. All twelve did require a token.
 """
 
 from __future__ import annotations
 
 import importlib
+import importlib.util
+import pkgutil
 
 import pytest
+from fastapi import APIRouter
 from fastapi.routing import APIRoute
 
+import poindexter.modules
+import poindexter.routes
 from middleware.api_token_auth import verify_api_token
 
 pytestmark = pytest.mark.unit
 
-# (module_path, router_attr) — operator surfaces that must enforce auth on
-# EVERY route. Adding a new operator router here makes this test demand auth
-# across all of its routes.
-_OPERATOR_ROUTERS: list[tuple[str, str]] = [
-    ("poindexter.routes.approval_routes", "router"),
-    ("poindexter.routes.task_routes", "router"),
-    ("poindexter.routes.task_publishing_routes", "publishing_router"),
-    ("poindexter.routes.task_status_routes", "status_router"),
-    ("poindexter.routes.topics_routes", "router"),
-    ("poindexter.routes.topic_batch_routes", "router"),
-    ("poindexter.routes.gates_routes", "router"),
-    ("poindexter.routes.posts_approval_routes", "router"),
-    ("poindexter.routes.media_approval_routes", "router"),
-    ("poindexter.routes.scheduling_routes", "router"),
-    ("poindexter.routes.data_plane_routes", "router"),
-    ("poindexter.routes.settings_routes", "router"),
-    ("poindexter.routes.metrics_routes", "metrics_router"),
-    ("poindexter.routes.findings_routes", "router"),
-    ("poindexter.routes.seo_routes", "router"),
-    ("poindexter.routes.triage_routes", "router"),
-    ("poindexter.routes.module_probes_routes", "router"),
-    ("poindexter.routes.pipeline_events_routes", "router"),
-    ("poindexter.routes.memory_dashboard_routes", "router"),
-]
+# Routes anyone may call. Adding one here is a decision to expose it.
+_PUBLIC: set[str] = {
+    # Published content, read by the public site and feed readers.
+    "GET /images/generated/{filename}",
+    "GET /api/posts",
+    "GET /api/posts/search",
+    "GET /api/posts/{slug}",
+    "GET /api/categories",
+    "GET /api/categories/{slug}",
+    "GET /api/tags",
+    "GET /api/podcast/feed.xml",
+    "GET /api/podcast/episodes/{task_id}.mp3",
+    "GET /api/video/feed.xml",
+    # Draft previews: the unguessable token in the path is the credential.
+    "GET /api/posts/preview/{preview_token}",
+    "GET /preview/{preview_token}",
+    # Reader sign-up and opt-out.
+    "POST /api/newsletter/subscribe",
+    "POST /api/newsletter/unsubscribe",
+    # The OAuth issuer: a client has no token until it has called these.
+    "GET /.well-known/oauth-authorization-server",
+    "GET /.well-known/openid-configuration",
+    "GET /.well-known/oauth-protected-resource",
+    "GET /.well-known/oauth-protected-resource/mcp",
+    "GET,POST /authorize",
+    "POST /register",
+    "POST /revoke",
+    "POST /token",
+    # Webhooks check their own shared secret or signature.
+    "POST /api/webhooks/alertmanager",
+    "POST /api/webhooks/lemon-squeezy",
+    "POST /api/webhooks/resend",
+    # The tailnet-only voice page.
+    "GET /voice/join",
+}
 
 
 def _route_requires_auth(route: APIRoute) -> bool:
@@ -74,60 +88,69 @@ def _route_requires_auth(route: APIRoute) -> bool:
     return False
 
 
-def _operator_routes() -> list[tuple[str, APIRoute]]:
-    out: list[tuple[str, APIRoute]] = []
-    for module_path, attr in _OPERATOR_ROUTERS:
-        router = getattr(importlib.import_module(module_path), attr)
-        for route in router.routes:
-            if isinstance(route, APIRoute):
-                out.append((module_path, route))
-    return out
-
-
-@pytest.mark.parametrize("module_path,attr", _OPERATOR_ROUTERS)
-def test_operator_router_imports_and_has_routes(module_path: str, attr: str) -> None:
-    """Guard the manifest: each operator router still imports and exposes API
-    routes (catches a renamed module/attr before the auth assertion below)."""
-    router = getattr(importlib.import_module(module_path), attr)
-    assert any(isinstance(r, APIRoute) for r in router.routes), (
-        f"{module_path}.{attr} exposes no API routes — did the import path change?"
-    )
-
-
-def test_every_operator_route_requires_auth() -> None:
-    unprotected = [
-        f"{','.join(sorted(route.methods or []))} {route.path}  ({module_path})"
-        for module_path, route in _operator_routes()
-        if not _route_requires_auth(route)
+def _routers() -> dict[str, APIRouter]:
+    """Every router defined in the routes package or a business module."""
+    names = [
+        f"{poindexter.routes.__name__}.{m.name}"
+        for m in pkgutil.iter_modules(poindexter.routes.__path__)
     ]
-    assert not unprotected, (
-        "Operator routes with no verify_api_token in their dependency tree "
-        "(poindexter#752 item 2 — add router-level "
-        "`dependencies=[Depends(verify_api_token)]` at the APIRouter, or a "
-        "per-route dep):\n  " + "\n  ".join(sorted(unprotected))
+    names += [
+        f"{pkg.name}.routes"
+        for pkg in pkgutil.iter_modules(
+            poindexter.modules.__path__, poindexter.modules.__name__ + "."
+        )
+        if pkg.ispkg and importlib.util.find_spec(f"{pkg.name}.routes")
+    ]
+    found: dict[int, tuple[str, APIRouter]] = {}
+    for name in names:
+        for attr, value in vars(importlib.import_module(name)).items():
+            if isinstance(value, APIRouter):
+                found.setdefault(id(value), (f"{name}.{attr}", value))
+    return dict(found.values())
+
+
+_ROUTERS = _routers()
+
+
+def _label(route: APIRoute) -> str:
+    return f"{','.join(sorted(route.methods or []))} {route.path}"
+
+
+def _open_routes(router: APIRouter) -> set[str]:
+    return {
+        _label(r)
+        for r in router.routes
+        if isinstance(r, APIRoute) and not _route_requires_auth(r)
+    }
+
+
+def test_the_scan_found_the_routers() -> None:
+    """A renamed package must not turn the checks below into a pass on nothing."""
+    assert len(_ROUTERS) >= 30
+    assert sum(len(r.routes) for r in _ROUTERS.values()) >= 120
+
+
+def test_only_the_listed_routes_are_open() -> None:
+    found = {label for router in _ROUTERS.values() for label in _open_routes(router)}
+    assert not found - _PUBLIC, (
+        "These routes take no token. Add router-level "
+        "`dependencies=[Depends(verify_api_token)]`, or list the route in _PUBLIC "
+        f"if anyone may call it: {sorted(found - _PUBLIC)}"
+    )
+    assert not _PUBLIC - found, (
+        f"Listed as public but not open, or gone; remove: {sorted(_PUBLIC - found)}"
     )
 
 
-def _router_declares_auth_dependency(router: object) -> bool:
-    """True if the APIRouter itself carries ``Depends(verify_api_token)`` in
-    its router-level ``dependencies`` (vs. relying on every route remembering
-    its own dep)."""
-    for dep in getattr(router, "dependencies", []) or []:
-        if getattr(dep, "dependency", None) is verify_api_token:
-            return True
-    return False
-
-
-@pytest.mark.parametrize("module_path,attr", _OPERATOR_ROUTERS)
-def test_operator_router_declares_router_level_auth(module_path: str, attr: str) -> None:
-    """The structural backstop (poindexter#752 item 2): each operator router
-    must enforce auth at *construction* — ``APIRouter(dependencies=[Depends(
-    verify_api_token)])`` — so a newly added route inherits auth even if the
-    author forgets a per-route dep. Per-route deps are deduped by FastAPI, so
-    this is additive, not double-auth."""
-    router = getattr(importlib.import_module(module_path), attr)
-    assert _router_declares_auth_dependency(router), (
-        f"{module_path}.{attr} has no router-level verify_api_token dependency "
-        "— add `dependencies=[Depends(verify_api_token)]` to its APIRouter(...) "
-        "so auth is structurally enforced, not per-route opt-in."
+@pytest.mark.parametrize("name", sorted(_ROUTERS))
+def test_a_closed_router_is_closed_at_construction(name: str) -> None:
+    router = _ROUTERS[name]
+    if _open_routes(router):
+        pytest.skip("has public routes, which test_only_the_listed_routes_are_open covers")
+    assert any(
+        getattr(dep, "dependency", None) is verify_api_token
+        for dep in router.dependencies
+    ), (
+        f"{name} has no router-level verify_api_token, so a new route on it would "
+        "be open. Add `dependencies=[Depends(verify_api_token)]` to its APIRouter(...)."
     )

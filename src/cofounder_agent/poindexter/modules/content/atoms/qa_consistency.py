@@ -23,15 +23,8 @@ as ``enabled=true, required_to_pass=false`` (advisory), and the advisory-first
 restoration keeps it there — the rail SCORES on every pass and feeds the
 weighted average without vetoing.
 
-NOTE on the legacy low-score hard-veto: the deleted ``review()`` had a
-``_reviewer_vetoes`` carve-out that vetoed when the consistency score was
-unambiguously low (``< qa_consistency_veto_threshold``, default 30/50) EVEN
-when the gate was advisory. That carve-out lives in ``review()``, not in the
-rail aggregator (``_qa_rail_common.aggregate_rail_reviews``), and is NOT
-re-introduced here: per the advisory-first restoration, this rail scores but
-does not veto until an operator graduates it via ``required_to_pass=true``.
-Re-wiring the score-threshold escape into the aggregator is deliberately
-deferred (it would be a NEW veto path, out of scope for the additive restore).
+A very low score does not veto by itself. To make this check able to reject,
+set ``required_to_pass=true`` on its gate row.
 """
 
 from __future__ import annotations

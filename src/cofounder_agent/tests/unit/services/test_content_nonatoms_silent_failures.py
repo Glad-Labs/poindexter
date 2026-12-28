@@ -19,7 +19,6 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 import poindexter.modules.content.auto_publish_gate as auto_publish_gate
-import poindexter.modules.content.internal_link_coherence as internal_link_coherence
 import poindexter.modules.content.stages.source_featured_image as source_featured_image
 from poindexter.modules.content.multi_model_qa import MultiModelQA
 from poindexter.services.site_config import SiteConfig
@@ -80,28 +79,6 @@ async def test_lookup_latest_capability_outcome_emits_finding_on_pool_error(
     assert calls[0].get("severity", "info") == "info"
 
 
-# --- internal_link_coherence: inbound-link count failure --------------------
-
-
-class _FetchRaisingPool:
-    async def fetch(self, *args, **kwargs):
-        raise RuntimeError("posts fetch boom")
-
-
-@pytest.mark.asyncio
-async def test_count_inbound_links_emits_finding_on_db_error(monkeypatch):
-    calls = _capture(monkeypatch)
-
-    result = await internal_link_coherence.count_inbound_links_to_slug(
-        _FetchRaisingPool(), "some-post-slug",
-    )
-
-    assert result == 0  # non-blocking — cap just can't see this slug's count
-    assert len(calls) == 1
-    assert calls[0]["kind"] == "inbound_link_count_failed"
-    assert calls[0]["dedup_key"] == "inbound_link_count_failed:some-post-slug"
-
-
 # --- multi_model_qa: preview-screenshot service import guard ---------------
 
 
@@ -116,11 +93,11 @@ async def test_check_rendered_preview_emits_finding_on_import_failure(monkeypatc
     # Force the deferred import to fail without touching the real module.
     monkeypatch.setitem(sys.modules, "poindexter.services.preview_screenshot", None)
 
-    result = await qa._check_rendered_preview(
-        "Some Title", "some topic", "https://preview.example/post",
+    review, status, _detail = await qa._check_rendered_preview_outcome(
+        "Some Title", "some topic", preview_html="<html></html>",
     )
 
-    assert result is None  # non-blocking — preview QA just skipped
+    assert (review, status) == (None, "failed")  # non-blocking: no verdict this run
     assert len(calls) == 1
     assert calls[0]["kind"] == "preview_screenshot_service_unavailable"
     assert calls[0]["dedup_key"] == "preview_screenshot_service_unavailable"

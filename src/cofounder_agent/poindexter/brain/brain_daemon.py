@@ -323,7 +323,8 @@ _BRAIN_REQUIRED_MODULES: tuple[tuple[str, str, str], ...] = (
      "~6.9 MiB/request and reaches ~9 GB in hours, and no container probe can "
      "see a host systemd unit (poindexter#3434)"),
     ("_HAS_DOCKER_PORT_FORWARD_PROBE", "poindexter/brain/docker_port_forward_probe.py",
-     "Windows wslrelay stuck-state auto-recovery offline (#222)"),
+     "Stuck Docker port-forward recovery offline (#222, a Windows Docker "
+     "Desktop fault)"),
     ("_HAS_DATA_FRESHNESS_PROBE", "poindexter/brain/data_freshness_probe.py",
      "Data-feed dead-man's switch offline — dashboards can serve stale data "
      "silently (incl. the iCUE corsair_csv sensor feed, #868)"),
@@ -331,7 +332,7 @@ _BRAIN_REQUIRED_MODULES: tuple[tuple[str, str, str], ...] = (
      "Scheduled-CI dead-man's switch offline — a cron workflow that stops "
      "firing or never passes has no PR to block and turns nothing red"),
     ("_HAS_CLOCK_SKEW_PROBE", "poindexter/brain/clock_skew_probe.py",
-     "DB wall-clock skew detection offline — a WSL2 sleep/resume clock "
+     "DB wall-clock skew detection offline — a host sleep/resume clock "
      "excursion can silently poison every DB timestamp undetected (#2212)"),
     ("_HAS_DEPLOY_SYNC_PROBE", "poindexter/brain/deploy_sync_probe.py",
      "Deploy-path dead-man's switch offline — a frozen deploy-sync timer "
@@ -3311,7 +3312,7 @@ async def run_cycle(pool):
     # DB wall-clock skew probe (2026-07-08 investigation). Compares postgres
     # clock_timestamp() to an external UTC reference and emits an
     # edge-triggered `db_clock_skew` finding (critical -> Telegram) when the DB
-    # clock drifts off real time — the transient WSL2 CLOCK_REALTIME excursion
+    # clock drifts off real time — the transient clock excursion
     # class (host sleep/resume) that silently poisons every DB timestamp and
     # broke a real-time correlation the day it happened. Degrades to `unknown`
     # (no page) when the reference is unreachable. See brain/clock_skew_probe.py.

@@ -137,11 +137,14 @@ async def _get_task(ctx: ChatToolContext, *, task_id: str) -> str:
 async def _get_budget(ctx: ChatToolContext) -> str:
     from poindexter.services.cost_aggregation_service import CostAggregationService
 
-    svc = CostAggregationService(ctx.db_service)  # type: ignore[no-untyped-call]
+    svc = CostAggregationService(  # type: ignore[no-untyped-call]
+        ctx.db_service, site_config=ctx.site_config,
+    )
     status = await svc.get_budget_status()
     keep = (
         "monthly_budget", "amount_spent", "amount_remaining", "percent_used",
         "daily_burn_rate", "projected_final_cost", "status",
+        "electricity_usd", "electricity_source",
     )
     slim = {k: status.get(k) for k in keep if k in status}
     alerts = status.get("alerts") or []
@@ -657,7 +660,11 @@ CHAT_TOOLS: tuple[ChatToolSpec, ...] = (
     ),
     ChatToolSpec(
         name="get_budget",
-        description="Current AI spend vs the monthly budget cap, with alerts.",
+        description=(
+            "This month's spend. amount_spent is paid AI APIs, the only thing the "
+            "monthly budget caps; electricity_usd is the power bill on top of it. "
+            "Give both when asked what the month cost."
+        ),
         parameters=_params({}),
         tier="read",
         handler=_get_budget,

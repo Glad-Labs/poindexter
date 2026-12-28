@@ -24,12 +24,10 @@ Flow
    bookkeeping conventional-commit types no longer count; untyped
    titles do. See ``dev_diary_source.SubstancePolicy``.
 3. Otherwise, create a content_tasks row tagged
-   ``niche=dev_diary``, ``request_type=dev_diary``, ``--gates draft,final``.
-   The standard pipeline picks the row up on its next sweep, runs the
-   draft stage, and lands the post at the ``draft`` gate awaiting
-   operator approval.
-4. Notify the operator via Telegram/Discord that the draft has landed
-   at the first gate.
+   ``niche=dev_diary``, ``request_type=dev_diary``. The standard pipeline
+   picks the row up on its next sweep and writes the post, which then
+   waits for operator approval unless auto-publish is on for the niche.
+4. Notify the operator via Telegram/Discord that the diary is queued.
 
 Idempotency
 -----------
@@ -45,7 +43,6 @@ Config (``plugin.job.run_dev_diary_post``)
 
 - ``enabled`` (default true)
 - ``config.schedule`` (default ``"0 9 * * 1"`` — Mondays 09:00 operator-local)
-- ``config.gates`` (default ``"draft,final"``)
 - ``config.hours_lookback`` (default 168 = 7d; MUST match the schedule interval
   — see the cadence note above ``RunDevDiaryPostJob``)
 - ``config.confidence_floor`` (default 0.7)
@@ -75,7 +72,6 @@ logger = logging.getLogger(__name__)
 
 _LAST_RUN_KEY = "dev_diary_last_run_date"
 _NICHE_SLUG = "dev_diary"
-_DEFAULT_GATES = "draft,final"
 
 # Cadence. These two MUST stay consistent: the lookback has to cover the whole
 # gap between fires, or the diary silently omits every day it never looked at.
@@ -197,9 +193,8 @@ class RunDevDiaryPostJob:
             )
 
         # ---- 4. Create the content task ----
-        gates = str(config.get("gates", _DEFAULT_GATES)).strip() or _DEFAULT_GATES
         try:
-            task_id = await _create_dev_diary_task(pool, ctx, gates)
+            task_id = await _create_dev_diary_task(pool, ctx)
         except Exception as exc:
             logger.exception("[dev-diary] task creation failed: %s", describe_exception(exc))
             return JobResult(
@@ -213,20 +208,20 @@ class RunDevDiaryPostJob:
 
         if bool(config.get("notify_on_draft", True)):
             try:
-                await _notify_operator(_format_draft_landed_message(task_id, ctx, gates))
+                await _notify_operator(_format_draft_landed_message(task_id, ctx))
             except Exception as notify_err:
                 logger.warning("[dev-diary] notify failed: %s", notify_err)
 
         logger.info(
-            "[dev-diary] queued task %s for %s (prs=%d commits=%d gates=%s)",
-            task_id, today, len(ctx.merged_prs), len(ctx.notable_commits), gates,
+            "[dev-diary] queued task %s for %s (prs=%d commits=%d)",
+            task_id, today, len(ctx.merged_prs), len(ctx.notable_commits),
         )
         return JobResult(
             ok=True,
             detail=(
                 f"queued dev_diary task {task_id} for {today} "
                 f"(prs={len(ctx.merged_prs)} commits={len(ctx.notable_commits)} "
-                f"decisions={len(ctx.brain_decisions)} gates={gates})"
+                f"decisions={len(ctx.brain_decisions)})"
             ),
             changes_made=1,
             metrics={
@@ -289,7 +284,7 @@ async def _set_last_run_date(pool: Any, date_str: str) -> None:
         logger.warning("[dev-diary] last-run-date upsert failed: %s", describe_exception(exc))
 
 
-async def _create_dev_diary_task(pool: Any, ctx: Any, gates: str) -> str:
+async def _create_dev_diary_task(pool: Any, ctx: Any) -> str:
     """Insert a pipeline task tagged for the dev_diary niche.
 
     Uses raw SQL rather than the ContentTaskStore wrapper because the
@@ -314,7 +309,6 @@ async def _create_dev_diary_task(pool: Any, ctx: Any, gates: str) -> str:
     bundle_dict = ctx.to_dict()
     task_metadata = {
         "niche": _NICHE_SLUG,
-        "gates": gates,
         "request_type": "dev_diary",
         # Kept here for backward compat with any reader that still
         # expects task_metadata.context_bundle, but THIS COPY GETS
@@ -398,12 +392,11 @@ async def _create_dev_diary_task(pool: Any, ctx: Any, gates: str) -> str:
 # ---------------------------------------------------------------------------
 
 
-def _format_draft_landed_message(task_id: str, ctx: Any, gates: str) -> str:
+def _format_draft_landed_message(task_id: str, ctx: Any) -> str:
     """Build the Telegram/Discord message for a freshly queued draft."""
     lines = [
         f"Dev diary draft queued for {ctx.date}",
         f"Task id: `{task_id}`",
-        f"Gates: `{gates}`",
         "",
         "Activity captured:",
         f"- {len(ctx.merged_prs)} merged PRs",
@@ -418,7 +411,8 @@ def _format_draft_landed_message(task_id: str, ctx: Any, gates: str) -> str:
         lines.append(f"- ${cost:.4f} spent across {inferences} inferences")
     lines.extend([
         "",
-        "Pipeline will draft + land at the `draft` gate for your review.",
+        "The pipeline writes it next. It then waits for your approval, unless "
+        "auto-publish is on for this niche.",
     ])
     return "\n".join(lines)
 

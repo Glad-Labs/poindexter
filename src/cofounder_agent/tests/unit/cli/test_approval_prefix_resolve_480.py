@@ -156,7 +156,7 @@ class TestApproveCommandPrefixResolution:
             return full_id
 
         fake_approve = AsyncMock(return_value={
-            "ok": True, "task_id": full_id, "gate_name": "topic_decision",
+            "ok": True, "task_id": full_id, "gate_name": "preview_gate",
         })
 
         with patch(
@@ -274,7 +274,7 @@ class TestRejectCommandPrefixResolution:
     def test_prefix_resolves_then_rejects(self, runner):
         full_id = "6bf91cc3-0281-4b93-aa02-b04ebc1ab45b"
         fake_reject = AsyncMock(return_value={
-            "ok": True, "task_id": full_id, "gate_name": "topic_decision",
+            "ok": True, "task_id": full_id, "gate_name": "preview_gate",
             "new_status": "rejected",
         })
 
@@ -346,7 +346,7 @@ class TestShowPendingPrefixResolution:
         full_id = "6bf91cc3-0281-4b93-aa02-b04ebc1ab45b"
         fake_show = AsyncMock(return_value={
             "task_id": full_id,
-            "gate_name": "topic_decision",
+            "gate_name": "preview_gate",
             "artifact": {},
             "gate_paused_at": "2026-04-26T12:00:00+00:00",
             "status": "in_progress",

@@ -18,9 +18,8 @@ The checks differ on purpose. Fixed rules catch what models miss, a second model
 catches what the writer's model misses, and web fact-check covers products newer
 than either model.
 
-**`MultiModelQA.review()` is not how articles are checked.** It ran everything in
-one call until June 2026. Nothing calls it now, and three of its checks
-(`url_verifier` and the two `guardrails_*`) have no atom, so they no longer run.
+Three older checks have no atom, so they do not run: `url_verifier` and the two
+`guardrails_*`. Their `qa_gates` rows are off.
 
 ## Public API
 
@@ -44,10 +43,6 @@ Aggregation:
 - `qa_gate_weight` (seeded `0`; the code's fallback is `0.3`) — weight for
   consistency, vision, web fact-check, URL gates.
 - `qa_final_score_threshold` (seeded `80`) — approval cut-off.
-- `qa_consistency_veto_threshold` (seeded `30`) — consistency gate is
-  advisory unless its score drops below this.
-- `content_validator_warning_qa_penalty` (default `3` points/warning) —
-  per-warning penalty applied to the final aggregated score (GH-91).
 
 Critic:
 
@@ -62,8 +57,8 @@ Critic:
 
 Gates (mostly opt-in):
 
-- `qa_web_factcheck_enabled` (default `true`) — DuckDuckGo verification
-  of product/spec claims.
+- Web fact-check (a DuckDuckGo lookup of product and spec claims) is switched
+  by its gate row: `poindexter qa-gates disable web_factcheck`.
 - `qa_web_factcheck_match_ratio` (default `0.6`) — fraction of a claim's
   key terms that must appear in the search snippets to mark it VERIFIED.
 - `qa_web_factcheck_num_results` / `_snippet_chars` / `_min_term_len` /

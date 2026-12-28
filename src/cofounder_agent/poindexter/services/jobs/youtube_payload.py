@@ -21,6 +21,24 @@ from poindexter.utils.exception_format import describe_exception
 
 logger = logging.getLogger(__name__)
 
+# How a standalone video (no post: a creative-studio piece, poindexter#1140, or
+# a news Short, services/news_shorts.py) describes itself, as SELECT columns
+# over ``media_assets mas``. It is the one definition of that copy: the upload
+# (media_distribute) and the re-sync (youtube_metadata_sync) both select it, so
+# they cannot read a standalone video differently.
+#
+# * tags come from the chat-written YouTube package (services/video_package.py);
+# * ``slug`` is the most related post of a news Short, '' for a creative piece;
+# * ``source_url`` is the story a news Short credits, '' for a creative piece.
+STANDALONE_COPY_COLUMNS_SQL = """
+                   mas.title, ''::text AS content, mas.description::text AS excerpt,
+                   COALESCE((SELECT string_agg(t, ',')
+                               FROM jsonb_array_elements_text(
+                                    CASE WHEN jsonb_typeof(mas.metadata->'youtube_package'->'tags') = 'array'
+                                         THEN mas.metadata->'youtube_package'->'tags' END) t), '') AS seo_keywords,
+                   COALESCE(mas.metadata->>'related_post_slug', '')::text AS slug,
+                   COALESCE(mas.metadata->>'news_source_url', '')::text AS source_url"""
+
 _YOUTUBE_DESCRIPTION_BUDGET = 4800
 _YOUTUBE_MAX_TAGS = 30
 _YOUTUBE_TAGS_JOINED_LIMIT = 500
@@ -494,13 +512,56 @@ def _build_youtube_description(
     return composed.replace("<", "").replace(">", "")
 
 
+def compose_youtube_metadata(
+    row: dict[str, Any],
+    *,
+    site_config: Any,
+    shorts: bool,
+    package: Any = None,
+    script: str = "",
+    twin_url: str = "",
+    chapters: str = "",
+) -> tuple[str, str, list[str]]:
+    """``(title, description, tags)`` for one video, at upload and at re-sync alike.
+
+    ``row`` carries the video's copy: ``title``, ``excerpt``, ``content``,
+    ``seo_keywords``, ``slug`` and ``source_url``, read from its post, or from
+    its own asset when it is standalone (:data:`STANDALONE_COPY_COLUMNS_SQL`).
+    ``package`` / ``script`` are a Short's reviewed package and narration, and
+    are ignored for a long video; ``chapters`` is ignored for a Short.
+    """
+    tags = _parse_seo_keywords(row.get("seo_keywords") or "")
+    description = _build_youtube_description(
+        seo_description=row.get("excerpt") or "",
+        body=row.get("content") or "",
+        site_config=site_config,
+        slug=row.get("slug") or "",
+        shorts=shorts,
+        hook=short_lead(package, script) if shorts else "",
+        twin_url=twin_url,
+        hashtags=hashtags_for_short(tags, site_config=site_config) if shorts else None,
+        chapters="" if shorts else chapters,
+        source_url=row.get("source_url") or "",
+    )
+    # A Short gets its own title (package or narration hook, plus the suffix):
+    # a post can produce BOTH renders, and posts.title verbatim for each put
+    # two identically named videos on the channel.
+    title = _build_youtube_title(
+        row.get("title") or "", shorts=shorts, site_config=site_config,
+        hook=short_title_hook(package, script, site_config=site_config) if shorts else "",
+    )
+    return title, description, tags
+
+
 __all__ = [
+    "STANDALONE_COPY_COLUMNS_SQL",
     "_build_youtube_description",
     "_build_youtube_title",
     "_markdown_to_plain",
     "_parse_seo_keywords",
     "_strip_markup",
     "_trim_at_sentence",
+    "compose_youtube_metadata",
     "first_sentences",
     "hashtags_for_short",
     "short_hook_line",

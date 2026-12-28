@@ -494,29 +494,6 @@ class TestQAReview:
     """Verify MultiModelQA can review content using local Ollama."""
 
     @pytest.mark.asyncio
-    async def test_multi_model_qa_review(self, ollama_site_config):
-        """MultiModelQA.review() returns a scored result using Ollama."""
-        from poindexter.modules.content.multi_model_qa import MultiModelQA
-
-        qa = MultiModelQA(site_config=ollama_site_config)
-        result = await qa.review(
-            title="Benefits of Unit Testing in Modern Software",
-            content=SAMPLE_BLOG_CONTENT,
-            topic="unit testing",
-        )
-
-        assert result is not None
-        assert hasattr(result, "approved")
-        assert hasattr(result, "final_score")
-        assert isinstance(result.final_score, (int, float))
-        assert 0 <= result.final_score <= 100
-        assert len(result.reviews) >= 1, "Expected at least one reviewer result"
-
-        # At least the programmatic validator should be present
-        reviewer_names = [r.reviewer for r in result.reviews]
-        assert "programmatic_validator" in reviewer_names
-
-    @pytest.mark.asyncio
     @pytest.mark.timeout(300)
     async def test_qa_ollama_critic_present(self, qa_with_platform):
         """The ollama_critic rail returns a real verdict from a local model.

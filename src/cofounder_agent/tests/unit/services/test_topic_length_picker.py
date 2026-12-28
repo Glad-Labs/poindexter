@@ -1,16 +1,13 @@
 """Unit tests for the shared target-length picker (#542).
 
-Pins the contract that both ``topic_discovery`` and
-``topic_proposal_service`` vary post length through one weighted,
-DB-configurable picker:
+Pins the contract that the topic batch handoff varies post length through one
+weighted, DB-configurable picker:
 
 - :func:`resolve_length_weights` reads
   ``app_settings.topic_discovery_length_distribution`` and falls back to
   :data:`DEFAULT_LENGTH_WEIGHTS` (logging, not swallowing, bad JSON).
 - :func:`pick_target_length` returns a value inside one of the resolved
   buckets and is driven entirely by the DB-configurable weights.
-- ``propose_topic`` fills in a varied length when none is supplied but
-  honours an explicit caller value.
 """
 
 from __future__ import annotations

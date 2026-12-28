@@ -33,7 +33,7 @@ from poindexter.utils.uuid_prefix import resolve_task_id_prefix
 # All route-level approval/rejection writes funnel through this gate so
 # the unified `pipeline_gate_history` audit trail can distinguish them
 # from the gate-aware HITL flows seeded by `services/approval_service.py`
-# (which use per-stage names like `topic_decision`, `final_media`, etc.).
+# (which use per-stage names like `preview_gate`, `seo_refresh_gate`, etc.).
 LEGACY_APPROVAL_GATE = "final_approval"
 
 logger = get_logger(__name__)

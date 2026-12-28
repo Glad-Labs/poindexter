@@ -291,6 +291,3 @@ class TestWebFactCheckOutcome:
         assert status == "failed"
         # str(TimeoutError()) is empty — the type name must still name the cause.
         assert "TimeoutError" in detail
-
-    async def test_legacy_wrapper_still_returns_review_or_none(self):
-        assert await self._qa()._web_fact_check("t", "t", "no claims here", []) is None

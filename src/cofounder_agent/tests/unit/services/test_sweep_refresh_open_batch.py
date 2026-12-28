@@ -98,6 +98,6 @@ class TestIncumbentsSurviveTheRefresh:
 class TestRefreshIsNotNoisy:
     def test_only_a_new_batch_notifies_the_operator(self) -> None:
         body = _src(TopicBatchService.run_sweep)
-        idx = body.find("_open_topic_decision_gate")
+        idx = body.find("_notify_batch_ready")
         assert idx > 0
         assert "refresh_of is None" in body[max(0, idx - 400):idx]

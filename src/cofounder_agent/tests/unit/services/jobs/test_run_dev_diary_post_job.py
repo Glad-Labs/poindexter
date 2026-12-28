@@ -59,7 +59,7 @@ class TestMetadata:
 
 @pytest.mark.unit
 class TestFormatDraftLandedMessage:
-    def test_includes_date_task_id_gates_and_counts(self):
+    def test_includes_date_task_id_and_counts(self):
         ctx = DevDiaryContext(
             date="2026-05-02",
             merged_prs=[{"number": 1, "title": "x"}, {"number": 2, "title": "y"}],
@@ -69,10 +69,10 @@ class TestFormatDraftLandedMessage:
             recent_posts=[{"id": "p1", "title": "yesterday's post"}],
             cost_summary={"total_usd": 0.0123, "total_inferences": 42, "by_model": []},
         )
-        msg = _format_draft_landed_message("task-uuid", ctx, "draft,final")
+        msg = _format_draft_landed_message("task-uuid", ctx)
         assert "2026-05-02" in msg
         assert "task-uuid" in msg
-        assert "draft,final" in msg
+        assert "waits for your approval" in msg
         assert "2 merged PRs" in msg
         assert "1 notable commits" in msg
         assert "1 high-confidence brain decisions" in msg
@@ -415,13 +415,12 @@ class TestRun:
             patch("poindexter.services.integrations.operator_notify.notify_operator", fake_notify),
         ):
             result = await RunDevDiaryPostJob().run(
-                db_pool, {"gates": "draft,final", "notify_on_draft": True},
+                db_pool, {"notify_on_draft": True},
             )
 
         assert result.ok is True
         assert result.changes_made == 1
         assert "queued dev_diary task" in result.detail
-        assert "gates=draft,final" in result.detail
         # The content_tasks row should be present + tagged correctly
         async with db_pool.acquire() as conn:
             row = await conn.fetchrow(
@@ -437,7 +436,6 @@ class TestRun:
         meta = row["task_metadata"] if isinstance(row["task_metadata"], dict) \
             else _json.loads(row["task_metadata"])
         assert meta["niche"] == _NICHE_SLUG
-        assert meta["gates"] == "draft,final"
         assert meta["request_type"] == "dev_diary"
         assert "context_bundle" in meta
         # Idempotency marker advanced
@@ -557,7 +555,7 @@ class TestCreateDevDiaryTaskSQL:
             return "INSERT 0 1"
 
         pool, _conn = _make_mock_pool(execute_side_effect=_capture)
-        await _create_dev_diary_task(pool, _stub_ctx(), gates="draft,final")
+        await _create_dev_diary_task(pool, _stub_ctx())
 
         joined = "\n".join(seen)
         assert "pipeline_tasks" in joined
@@ -566,14 +564,14 @@ class TestCreateDevDiaryTaskSQL:
 
     async def test_emits_two_inserts(self):
         pool, conn = _make_mock_pool()
-        await _create_dev_diary_task(pool, _stub_ctx(), gates="draft,final")
+        await _create_dev_diary_task(pool, _stub_ctx())
         # One INSERT into pipeline_tasks, one into pipeline_versions.
         assert conn.execute.await_count == 2
 
     async def test_returns_task_id(self):
         pool, _conn = _make_mock_pool()
         task_id = await _create_dev_diary_task(
-            pool, _stub_ctx(), gates="draft,final",
+            pool, _stub_ctx(),
         )
         assert isinstance(task_id, str)
         # Generated UUIDs follow the standard hyphenated 8-4-4-4-12 form

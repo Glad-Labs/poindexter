@@ -5,14 +5,9 @@ a helper module, NOT a discoverable atom. Holds the ReviewerResult->dict
 serializer and the pure rail-aggregation function (weighted score +
 non-advisory veto + threshold), both unit-testable without a DB.
 
-The aggregation mirrors the CORE of multi_model_qa.review()'s decision
-(services/multi_model_qa.py:762-861): provider-weighted mean of the
-positive scores, a veto from any non-advisory failing review, and
-``approved = all_passed and final_score >= threshold``. Per the spec's
-"no parity check" clause (the granularity refactor changes behavior, so
-validation is quality-canary based), it intentionally omits the
-validator-warning penalty and the web-factcheck override, which depend on
-rails outside the OSS qa.* set.
+The decision: the provider-weighted mean of the positive scores must reach
+the threshold, and no failing review may veto unless it is advisory. A
+validator warning lowers only the validator's own score.
 """
 
 from __future__ import annotations
@@ -27,7 +22,7 @@ logger = get_logger(__name__)
 
 # Provider -> weight bucket. programmatic = validator weight; the LLM
 # critics = critic weight; the gate providers = gate weight. Unknown
-# providers default to 0.5 (matches multi_model_qa.review()).
+# providers default to 0.5.
 _VALIDATOR_PROVIDERS = ("programmatic",)
 _CRITIC_PROVIDERS = ("anthropic", "google", "ollama")
 _GATE_PROVIDERS = (
@@ -513,10 +508,9 @@ def obeys_gate_switch(
 ) -> Callable[[Callable[..., Awaitable[dict[str, Any]]]], Callable[..., Awaitable[dict[str, Any]]]]:
     """Make a rail atom's ``run`` honour ``qa_gates.enabled``.
 
-    ``poindexter qa-gates disable <name>`` promises the check is skipped. Only
-    ``MultiModelQA.review()`` ever read that column, and nothing has called it
-    since QA moved to one atom per rail (#355), so a disabled gate kept running
-    — and a disabled *required* gate kept vetoing drafts — until 2026-12-26.
+    ``poindexter qa-gates disable <name>`` promises the check is skipped. No
+    atom read that column until 2026-12-26, so a disabled gate kept running,
+    and a disabled *required* gate kept vetoing drafts.
 
     ``gates`` are the ``qa_gates`` rows the atom reports under. When all of
     them are off the atom does not run. When some are, it runs and the reviews

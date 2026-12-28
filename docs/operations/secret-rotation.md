@@ -520,8 +520,8 @@ token. Then the generic procedure, and delete the old token there.
   the containers get them. Change them there, run
   `bash scripts/start-stack.sh up -d`, then store them in `app_settings` too.
   Langfuse keys that already exist are managed on its own project settings page.
-- **`redis_url`**: read only when `redis_enabled` is `true`. It is `false` unless
-  you turned it on.
+- **`redis_url`**: nothing reads it since the in-app Redis cache was removed on
+  2026-12-27. Leave it empty.
 
 ---
 

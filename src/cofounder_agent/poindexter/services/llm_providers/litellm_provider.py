@@ -64,6 +64,9 @@ Config (``plugin.llm_provider.litellm`` in app_settings):
   with NO breakpoint, so the Sonnet writer never cached. Local +
   other-vendor targets are untouched (cache_control is Anthropic-only).
   Flip to false to disable. See ``_annotate_system_cache_control``.
+- ``unpriced_cost_per_1k_usd`` (default 0.01) — price assumed for a paid
+  model LiteLLM's list has no entry for, so its spend still counts toward
+  the cap. See ``_estimate_unpriced_cost``.
 
 Cloud credentials (DB-first — cloud-writer canary, 2026-07):
 
@@ -234,6 +237,10 @@ _OLLAMA_ONLY_PARAMS: frozenset[str] = frozenset({"num_ctx", "think"})
 # ``cloud_max_tokens`` key on the ``plugin.llm_provider.litellm`` config
 # row. Local prefixes are never capped by this floor.
 _DEFAULT_CLOUD_MAX_TOKENS = 8192
+
+# Assumed price for a paid model missing from LiteLLM's list ($10 per million
+# tokens, input and output alike).
+_DEFAULT_UNPRICED_COST_PER_1K_USD = 0.01
 
 
 # app_settings secret row → env var that LiteLLM auto-discovers cloud
@@ -720,10 +727,9 @@ def _extract_response_cost(response: Any) -> float | None:
        param wasn't populated (streaming, some providers).
 
     Returns ``None`` when neither yields a usable number so the caller leaves
-    ``cost_usd`` at its 0 default rather than stamping a bogus value — the
-    downstream electricity fallback only fires for genuinely-local ($0) calls,
-    so a paid call with no recoverable price is logged at 0 (visible
-    under-report) rather than crashing the dispatch.
+    ``cost_usd`` at its 0 default rather than stamping a bogus value. A paid
+    model LiteLLM has no price for is estimated afterwards by
+    ``LiteLLMProvider._estimate_unpriced_cost``.
     """
     hidden = getattr(response, "_hidden_params", None)
     if isinstance(hidden, dict):
@@ -744,6 +750,42 @@ def _extract_response_cost(response: Any) -> float | None:
     except Exception:  # noqa: BLE001  # silent-ok: cost is advisory — a failed lookup logs $0 (visible under-report), never breaks the LLM dispatch
         return None
     return None
+
+
+# Sampling params a cloud model may refuse. Newer Claude models answer any
+# ``temperature`` but 1 with a 400 ("`temperature` is deprecated for this
+# model"). LiteLLM drops the param itself when its model list says so, but that
+# list is downloaded from GitHub at process start, and the copy bundled with a
+# release does not know models newer than it.
+_SAMPLING_PARAMS: tuple[str, ...] = ("temperature", "top_p")
+_PARAM_REFUSED_RE = re.compile(
+    r"deprecated|not support|unsupported|no longer supported|removed", re.IGNORECASE,
+)
+# resolved model -> params it refused, so only the first call pays the retry.
+_REFUSED_SAMPLING_PARAMS: dict[str, set[str]] = {}
+# Unpriced models already reported by this process.
+_UNPRICED_REPORTED: set[str] = set()
+
+
+def _refused_sampling_params(exc: Exception, sent: dict[str, Any]) -> set[str]:
+    """The sampling params in ``sent`` that a 400 says this model won't take."""
+    if getattr(exc, "status_code", None) != 400:
+        return set()
+    message = str(exc)
+    if not _PARAM_REFUSED_RE.search(message):
+        return set()
+    return {
+        p for p in _SAMPLING_PARAMS
+        if p in sent and re.search(rf"\b{p}\b", message)
+    }
+
+
+def _model_has_price(resolved_model: str) -> bool:
+    """Whether LiteLLM's model list has an entry for this model."""
+    import litellm
+
+    table = getattr(litellm, "model_cost", None) or {}
+    return resolved_model in table or resolved_model.split("/", 1)[-1] in table
 
 
 def _is_anthropic_model(resolved_model: str) -> bool:
@@ -867,6 +909,11 @@ class LiteLLMProvider:
         # thinking rationale. DB-tunable via the ``cloud_max_tokens``
         # key on the ``plugin.llm_provider.litellm`` config row.
         self._cloud_max_tokens = _DEFAULT_CLOUD_MAX_TOKENS
+        # Price per 1K tokens assumed for a paid model LiteLLM can't price; see
+        # ``_estimate_unpriced_cost``. Set above the usual blend on purpose, so
+        # the spend cap trips early rather than never. DB-tunable via the flat
+        # ``plugin.llm_provider.litellm.unpriced_cost_per_1k_usd`` row.
+        self._unpriced_cost_per_1k_usd = _DEFAULT_UNPRICED_COST_PER_1K_USD
         # aiohttp-transport opt-out (default ON → litellm uses httpx). LiteLLM
         # 1.89.x defaults to a custom aiohttp transport
         # (``llms/custom_httpx/aiohttp_transport.py``) that pools keep-alive
@@ -980,6 +1027,16 @@ class LiteLLMProvider:
                     "[litellm_provider] cloud_max_tokens=%r is not an "
                     "integer — keeping %d",
                     raw_cloud_max, self._cloud_max_tokens,
+                )
+        raw_unpriced = provider_config.get("unpriced_cost_per_1k_usd")
+        if raw_unpriced not in (None, ""):
+            try:
+                self._unpriced_cost_per_1k_usd = float(str(raw_unpriced).strip())
+            except (TypeError, ValueError):
+                logger.warning(
+                    "[litellm_provider] unpriced_cost_per_1k_usd=%r is not a "
+                    "number — keeping %s",
+                    raw_unpriced, self._unpriced_cost_per_1k_usd,
                 )
         # Cold-load VRAM guard tunables — re-read per call, same contract as
         # the other rows above (a config flip takes effect on the next
@@ -1101,6 +1158,74 @@ class LiteLLMProvider:
         prefix = resolved_model.split("/", 1)[0].lower()
         return prefix in _LOCAL_MODEL_PREFIXES
 
+    async def _acompletion(
+        self, resolved_model: str, completion_kwargs: dict[str, Any],
+    ) -> Any:
+        """``litellm.acompletion``, once more without a refused sampling param.
+
+        Cloud models only, and only while ``drop_params`` is on: with it off
+        the operator asked for unsupported params to fail.
+        """
+        import litellm
+
+        if self._is_local_prefix(resolved_model) or not self._drop_params:
+            return await litellm.acompletion(**completion_kwargs)
+
+        for param in _REFUSED_SAMPLING_PARAMS.get(resolved_model, ()):
+            completion_kwargs.pop(param, None)
+        try:
+            return await litellm.acompletion(**completion_kwargs)
+        except Exception as exc:
+            refused = _refused_sampling_params(exc, completion_kwargs)
+            if not refused:
+                raise
+            logger.warning(
+                "[litellm_provider] %s refused %s and LiteLLM's model list did "
+                "not say so; retrying without it",
+                resolved_model, ", ".join(sorted(refused)),
+            )
+            _REFUSED_SAMPLING_PARAMS.setdefault(resolved_model, set()).update(refused)
+            for param in refused:
+                completion_kwargs.pop(param, None)
+            return await litellm.acompletion(**completion_kwargs)
+
+    def _estimate_unpriced_cost(
+        self, resolved_model: str, prompt_tokens: int, completion_tokens: int,
+    ) -> float | None:
+        """A stand-in price for a paid call LiteLLM has no price for.
+
+        Such a call used to be logged at $0, and the spend cap sums those rows,
+        so a model missing from the list could run past the cap unnoticed.
+        ``None`` for a local model, and for one the list prices at zero.
+        """
+        tokens = prompt_tokens + completion_tokens
+        if not tokens or self._is_local_prefix(resolved_model):
+            return None
+        if _model_has_price(resolved_model):
+            return None
+        cost = tokens / 1000.0 * self._unpriced_cost_per_1k_usd
+        if resolved_model not in _UNPRICED_REPORTED:
+            _UNPRICED_REPORTED.add(resolved_model)
+            from poindexter.utils.findings import emit_finding
+
+            emit_finding(
+                source="services.llm_providers.litellm_provider",
+                kind="llm_price_unknown",
+                title=f"No price known for {resolved_model}",
+                body=(
+                    f"LiteLLM's model list has no entry for {resolved_model}, so "
+                    f"its spend is being estimated at "
+                    f"${self._unpriced_cost_per_1k_usd}/1K tokens "
+                    f"(plugin.llm_provider.litellm.unpriced_cost_per_1k_usd). "
+                    f"Usually the list could not be downloaded from GitHub when "
+                    f"this process started; if it repeats, the model is newer "
+                    f"than the list."
+                ),
+                severity="warn",
+                dedup_key=f"llm_price_unknown:{resolved_model}",
+            )
+        return cost
+
     def _apply_cloud_max_tokens(
         self, resolved_model: str, completion_kwargs: dict[str, Any],
     ) -> None:
@@ -1213,7 +1338,6 @@ class LiteLLMProvider:
         provider_config = kwargs.pop("_provider_config", {}) or {}
         self._configure_from(provider_config)
 
-        import litellm
 
         from poindexter.services.llm_providers.ollama_timings import install_ollama_timing_capture
 
@@ -1307,7 +1431,7 @@ class LiteLLMProvider:
         )
 
         try:
-            response = await litellm.acompletion(**completion_kwargs)
+            response = await self._acompletion(resolved_model, completion_kwargs)
         except Exception as exc:
             logger.exception(
                 "[litellm_provider] acompletion failed for model=%s: %s",
@@ -1409,6 +1533,10 @@ class LiteLLMProvider:
         if hasattr(response, "_response_ms"):
             raw["_response_ms"] = response._response_ms  # noqa: SLF001
         response_cost = _extract_response_cost(response)
+        if not response_cost:
+            response_cost = self._estimate_unpriced_cost(
+                resolved_model, prompt_tokens, completion_tokens,
+            ) or response_cost
         if response_cost is not None:
             raw["response_cost"] = response_cost
 
@@ -1463,7 +1591,6 @@ class LiteLLMProvider:
         provider_config = kwargs.pop("_provider_config", {}) or {}
         self._configure_from(provider_config)
 
-        import litellm
 
         resolved_model = self._resolve_model(model)
         self._enforce_paid_endpoint_policy(resolved_model)
@@ -1495,7 +1622,7 @@ class LiteLLMProvider:
                 completion_kwargs[key] = kwargs[key]
         self._apply_cloud_max_tokens(resolved_model, completion_kwargs)
 
-        response = await litellm.acompletion(**completion_kwargs)
+        response = await self._acompletion(resolved_model, completion_kwargs)
         async for chunk in response:
             choice = chunk.choices[0] if getattr(chunk, "choices", None) else None
             if choice is None:

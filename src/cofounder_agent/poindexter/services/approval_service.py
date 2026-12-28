@@ -28,7 +28,7 @@ Glossary
 --------
 
 A *gate* is a configurable pause-and-wait boundary in a pipeline.
-The ``ApprovalGateStage`` reads a gate name from its config dict,
+The ``atoms.approval_gate`` node reads a gate name from its config,
 checks whether that gate is enabled in ``app_settings``, persists the
 artifact under review on the task row, fires a notification, and
 halts the workflow. A human operator clears the gate via
@@ -243,7 +243,7 @@ async def _fetch_task_row(pool: Any, task_id: str) -> dict[str, Any] | None:
 
 
 # ---------------------------------------------------------------------------
-# Pause — called by ApprovalGateStage when a gate trips
+# Pause — called by atoms.approval_gate when a gate trips
 # ---------------------------------------------------------------------------
 
 
@@ -258,13 +258,13 @@ async def pause_at_gate(
 ) -> dict[str, Any]:
     """Persist the gate state and (optionally) notify the operator.
 
-    Called by :class:`modules.content.stages.approval_gate.ApprovalGateStage`.
+    Called by ``modules.content.atoms.approval_gate``.
     Idempotent — re-pausing at the same gate just refreshes the
     artifact and timestamp, doesn't insert a duplicate row anywhere.
 
     Args:
         task_id: UUID-as-string of the content_tasks row.
-        gate_name: Stable slug, e.g. ``"topic_decision"``.
+        gate_name: Stable slug, e.g. ``"preview_gate"``.
         artifact: JSON-serializable dict the operator will review.
         site_config: SiteConfig instance for telegram/discord lookup.
         pool: asyncpg pool.
@@ -792,9 +792,8 @@ async def reject(
 
     # Per-gate reject status — operators / Stages can pin a specific
     # value via app_settings (``approval_gate_<gate>_reject_status``).
-    # Fallback is the global ``rejected``. This lets a topic_decision
-    # gate dismiss-not-reject (so the task is closed cleanly) while a
-    # final_media gate fully rejects (so retry logic kicks in). An explicit
+    # Fallback is the global ``rejected``. This lets one gate dismiss (the
+    # task is closed cleanly) while another fully rejects. An explicit
     # ``status_override`` (automated callers) outranks both.
     new_status = status_override or resolve_reject_status(
         site_config, rejected_gate, DEFAULT_REJECT_STATUS
@@ -856,9 +855,8 @@ async def reject(
         )
 
     # Per-gate rejection handler — turns the rejection into a learning
-    # signal (#148). Topic decisions weight-down the brain; preview
-    # rejections enqueue a draft regen with the reason as steering.
-    # Failures inside the handler are logged + swallowed so this never
+    # signal (#148), e.g. a rejected seo_refresh dismisses the search
+    # opportunity it came from. Failures inside the handler are logged + swallowed so this never
     # makes a successful rejection look like a CLI error.
     try:
         from poindexter.services.rejection_handlers import (

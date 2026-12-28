@@ -621,7 +621,7 @@ class TestGroupingMakesSense:
         # All qa_ keys in DEFAULTS should fit inside a contiguous-ish block
         # (some interleaving with comments is fine). Two legitimate clusters
         # exist: the qa_*_model config keys that live with the other model keys
-        # (qa_fallback_writer_model / qa_rewrite_model / qa_*_vision_*), and the
+        # (qa_fallback_critic_model / qa_rewrite_model / qa_*_vision_*), and the
         # qa scoring + gate-behavior cluster (qa_accuracy_* … qa_rewrite_max_attempts
         # / qa_flag_instead_of_reject). The slack accommodates that ~210-line gap
         # plus the non-qa keys that legitimately live in it (e.g. the writer_*

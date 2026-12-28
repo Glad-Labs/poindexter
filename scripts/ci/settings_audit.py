@@ -217,13 +217,11 @@ def classify(tsv: Path) -> list[Row]:
         # `daily_spend_limit`. Seeded keys now fall through the same reference
         # checks and land in SEEDED-UNREFERENCED when nothing reads them.
         if k.startswith("plugin.job."):
-            # `plugin.job.<name>` AND `plugin.job.<name>.<attr>` — the suffix
-            # form is real config (`plugin.job.sync_affiliate_clicks.enabled`,
-            # `.interval_seconds`). Matching the whole remainder against the
-            # job set reported LIVE jobs as removed: a FALSE DEAD, which is
-            # worse than the false-live misses in poindexter#915 because
-            # acting on it deletes working config. Longest first, so a job
-            # whose own name contains a dot would still win.
+            # A job is switched and timed by ONE row, `plugin.job.<name>`, whose
+            # value is JSON. A flat `plugin.job.<name>.<attr>` row is read only
+            # if some code names it in full. Two such rows sat here for months
+            # looking like the affiliate job's on/off switch and doing nothing.
+            # Longest first, so a job whose own name contains a dot still wins.
             rest = k[len("plugin.job."):]
             parts = rest.split(".")
             job = next(
@@ -231,8 +229,15 @@ def classify(tsv: Path) -> list[Row]:
                  if ".".join(parts[:n]) in jobs),
                 None,
             )
-            if job is not None:
+            if job == rest:
                 r.bucket, r.reason = "LIVE-JOB-CONFIG", f"job '{job}' registered"
+            elif k in corpus:
+                r.bucket, r.reason = "LIVE-REFERENCED", "literal appears in code"
+            elif job is not None:
+                r.bucket, r.reason = (
+                    "DEAD",
+                    f"job '{job}' reads its config from the 'plugin.job.{job}' row, not this one",
+                )
             else:
                 r.bucket, r.reason = "DEAD", f"config for removed job '{rest}'"
         elif m_state:

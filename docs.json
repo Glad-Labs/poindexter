@@ -113,7 +113,6 @@
               "docs/architecture/services/quality_service",
               "docs/architecture/services/qa_gates_db",
               "docs/architecture/services/publish_service",
-              "docs/architecture/services/internal_link_coherence",
               "docs/architecture/services/research-and-web-research",
               "docs/architecture/services/prompt_manager",
               "docs/architecture/services/settings_service",

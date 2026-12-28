@@ -9,7 +9,8 @@ a format, and fills it in.
 
     1 number card      the figure that is the story, and its source
     2 presenter        who is involved, named on screen
-    3 compare card     one comparison that makes the figure mean something
+    3 context card     one comparison that makes the figure mean something, or
+                       one fact when the story compares it with nothing
     4 the thing        the story's own picture (else one illustration), with specs
     5 catch card       what is not settled
     6 presenter        a closing line that takes a view
@@ -26,9 +27,10 @@ graphics are stricter than the script check alone: "$22B" must match a
 "$22 billion" in the source, at that magnitude, and a bar's length comes from
 a number that is in its own label.
 
-A story that does not fit (no figure, nothing to compare) makes the model
-answer ``{"fits": false}``, and the Short is made the old way. So does a form
-that fails its checks twice: a plain Short beats a wrong card.
+A story that does not fit (no figure) makes the model answer
+``{"fits": false}``, and the Short is made the old way. So does a form that
+still fails its checks after ``news_shorts_format_max_fixes`` corrections: a
+plain Short beats a wrong card.
 """
 
 from __future__ import annotations
@@ -51,11 +53,17 @@ TEMPLATES: tuple[str, ...] = ("number",)
 #: ``VideoShotList.director_model`` prefix of a list built here. The director
 #: and review stages leave such a list alone.
 FORMAT_MODEL_PREFIX = "format:"
-PROMPT_VERSION = "number-v1"
+PROMPT_VERSION = "number-v2"
 LINE_KEYS: tuple[str, ...] = ("line_1", "line_2", "line_3", "line_4", "line_5", "line_6")
 _PRESENTER_LINES = ("line_2", "line_6")
 _MIN_LINE_WORDS = 4
 _MAX_LABELS = 3
+# A bar chart of one bar compares nothing, so fewer rows than this is the
+# model saying the story has no comparison: shot 3 is then a statement card.
+_MIN_COMPARE_ROWS = 2
+# Added to every fault in the bars: some comparisons cannot be drawn (a bar of
+# zero, one too short to see), and the fact is the way out of all of them.
+_FACT_INSTEAD = " (or return an empty compare_rows and put one fact in context_main)"
 
 _MAGNITUDES = {"thousand": 10**3, "million": 10**6, "billion": 10**9, "trillion": 10**12}
 _SUFFIXES = {"k": 10**3, "m": 10**6, "b": 10**9, "t": 10**12}
@@ -252,6 +260,23 @@ def _source_named(source: str, corpus: list[str], url: str) -> bool:
     return bool(names) and all(re.sub(r"[^a-z0-9]", "", w.lower()) in haystack for w in names)
 
 
+def _context_spec(data: dict[str, Any]) -> dict[str, Any]:
+    """Shot 3's card: the comparison, or one fact when there is nothing to compare.
+
+    A story can have a striking figure and no second one to hold it against
+    ("cloned in 20 minutes"). Asked for two bars anyway, the model sent one and
+    the Short lost the whole format over it (2026-12-26).
+    """
+    kicker = data.get("compare_kicker")
+    rows = data.get("compare_rows") or []
+    if isinstance(rows, list) and len(rows) < _MIN_COMPARE_ROWS and str(data.get("context_main") or "").strip():
+        return {
+            "kind": "statement", "kicker": kicker, "line": data.get("context_main"),
+            "accent": data.get("context_accent"),
+        }
+    return {"kind": "compare", "kicker": kicker, "rows": rows}
+
+
 def clean_form(raw: str, *, corpus: list[str], url: str, site_config: Any) -> Form | None:
     """The checked form, ``None`` when the model says the story does not fit.
 
@@ -264,9 +289,8 @@ def clean_form(raw: str, *, corpus: list[str], url: str, site_config: Any) -> Fo
     if data.get("fits") is False:
         return None
 
-    # Every fault is collected and reported together: the corrective retry
-    # gets one chance, and a form sent back for its first fault alone comes
-    # back with its second.
+    # Every fault is collected and reported together: corrections are few, and
+    # a form sent back for its first fault alone comes back with its second.
     faults: list[str] = []
     lines = [_line(data, key) for key in LINE_KEYS]
     presenter_max, line_max = line_limits(site_config)
@@ -304,9 +328,15 @@ def clean_form(raw: str, *, corpus: list[str], url: str, site_config: Any) -> Fo
     who = spec("who", {
         "kind": "tag", "top": data.get("who_top"), "main": data.get("who_main"), "accent": data.get("who_accent"),
     })
-    compare = spec("the comparison", {
-        "kind": "compare", "kicker": data.get("compare_kicker"), "rows": data.get("compare_rows"),
-    })
+    context = _context_spec(data)
+    try:
+        compare = sg.clean_spec(context)
+    except sg.GraphicSpecError as exc:
+        if context["kind"] == "statement":
+            faults.append(f"context_main: {exc}")
+        else:
+            faults.append(f"the comparison: {exc}{_FACT_INSTEAD}")
+        compare = {}
     catch = spec("the catch", {"kind": "catch", "bars": data.get("catch_bars"), "facts": data.get("catch_facts")})
     close = spec("the takeaway", {
         "kind": "tag", "top": "The takeaway", "main": data.get("close_main"),
@@ -331,7 +361,7 @@ def clean_form(raw: str, *, corpus: list[str], url: str, site_config: Any) -> Fo
                 f"these numbers on screen are not in the source at that size: {', '.join(unsourced[:6])}; "
                 "show only numbers the source states"
             )
-        for bar in [*compare["rows"], *catch["bars"]]:
+        for bar in [*compare.get("rows", []), *catch["bars"]]:
             if _plain(bar["value"]) not in graphic_numbers(bar["text"]):
                 faults.append(
                     f"the bar {bar['text']!r} has value {_plain(bar['value'])}, which is not a number in its "
@@ -354,7 +384,7 @@ async def fill_form(
     subject: str = "", task_id: str | None = None,
 ) -> tuple[Form | None, str]:
     """Have the script model fill the form in. ``(form, note)``; ``form`` is ``None``
-    when the story does not fit or the form failed its checks twice (``note`` says which)."""
+    when the story does not fit or the form still failed its checks after every correction (``note`` says which)."""
     from poindexter.services import news_shorts
     from poindexter.services.checked_llm_line import generate_checked_line
     from poindexter.services.prompt_manager import get_prompt_manager
@@ -397,6 +427,7 @@ async def fill_form(
         disable_thinking=news_shorts._sc_bool(site_config, "video_director_disable_thinking", True),
         label="news short format",
         task_id=task_id,
+        max_fixes=max(0, _sc_int(site_config, "news_shorts_format_max_fixes")),
     )
     if kept.get("form") is not None:
         return kept["form"], note
@@ -579,7 +610,7 @@ def build_shot_list(
     plan = [
         {"source": "card", "intent": "the figure that is the story", "card": form.number},
         presenter(form.who, who_stand_in, "who is involved"),
-        {"source": "card", "intent": "what the figure is measured against", "card": form.compare},
+        {"source": "card", "intent": "what makes the figure mean something", "card": form.compare},
         thing,
         {"source": "card", "intent": "what is not settled", "card": form.catch},
         presenter(form.close, close_stand_in, "the takeaway"),

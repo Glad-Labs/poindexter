@@ -4512,8 +4512,10 @@ async def _keep_hands_out(
     reaches the bottom edge is cut away with a slight push in, which costs no
     render. A bigger one is drawn again, ``video_presenter_hands_redraw_attempts``
     times. After that the shot is drawn from the persona's close-up portrait
-    where it has one (``close_up_url``): a frame that is all face has no room
-    for a hand. With no close-up, the attempt that showed the least is kept.
+    where it has one (``close_up_url``), which leaves little room for a hand.
+    Little is not none, so the close-up is measured too, and cut or drawn again
+    the same way. When nothing comes out clean, the close-up that showed the
+    least is kept, or with no close-up the attempt that did.
     Each step is taken only when the one before left a hand in, and a clip
     that cannot be measured is taken as drawn.
     """
@@ -4581,13 +4583,32 @@ async def _keep_hands_out(
         close_up = await _fetch_presenter_portrait(
             close_up_url, work_dir / f"presenter_closeup_{shot.idx}.png", http_client_factory,
         )
-        tight = str(work_dir / f"presenter_{shot.idx}_closeup.mp4")
-        if close_up:
+        kept: tuple[float, str] | None = None
+        for attempt in range(policy.redraws + 1 if close_up else 0):
+            suffix = f"_redraw{attempt}" if attempt else ""
+            tight = str(work_dir / f"presenter_{shot.idx}_closeup{suffix}.mp4")
             ok, error = await draw(close_up, tight)
-            if ok:
-                _report(first, "drawn from the close-up portrait instead")
+            if not ok:
+                logger.warning("[SHOT_LIST] presenter shot %d: close-up draw failed: %s", shot.idx, error)
+                break
+            on_redraw = f" on redraw {attempt}" if attempt else ""
+            seen = _hand_in(await ph.probe_clip(tight, reference_path=close_up))
+            if seen is None:
+                _report(first, "drawn from the close-up portrait instead"
+                        + (f", clean{on_redraw}" if attempt else ""))
                 return tight
-            logger.warning("[SHOT_LIST] presenter shot %d: close-up draw failed: %s", shot.idx, error)
+            share = seen.crop_needed()
+            if 0.0 < share <= policy.crop_max:
+                cropped = str(work_dir / f"presenter_{shot.idx}_closeup_cut{attempt}.mp4")
+                if await ph.crop_bottom(tight, cropped, share, width=width, height=height):
+                    _report(first, "drawn from the close-up portrait instead, and the bottom "
+                            f"{share * 100:.0f}% of the frame was cut away{on_redraw}")
+                    return cropped
+            kept = min(kept, (seen.worst_pct, tight)) if kept else (seen.worst_pct, tight)
+        if kept:
+            _report(first, "NOT put right; a hand came into the close-up too, and the one that "
+                    f"showed the least ({kept[0]:.2f}%) is used")
+            return kept[1]
     _report(first, f"NOT put right; the attempt that showed the least ({least[0]:.2f}%) is used")
     return least[1]
 

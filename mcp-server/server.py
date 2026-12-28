@@ -870,7 +870,7 @@ async def get_budget() -> str:
     try:
         pool = await _get_pool()
         from poindexter.services.cost_aggregation_service import get_spend_totals
-        totals = await get_spend_totals(pool)
+        totals = await get_spend_totals(pool, site_config=await _get_site_config())
         return json.dumps(totals, indent=2)
     except Exception as e:
         return f"Error: {e}"
@@ -1532,11 +1532,7 @@ async def start_voice_call(
     """
     try:
         # Validate brain BEFORE touching the DB so a typo is rejected
-        # without writing a half-applied state. The legacy
-        # voice_agent_brain key is intentionally NOT consulted on the
-        # write path — the assistant always touches the canonical new
-        # key, and run_bot's resolver still falls back to the legacy
-        # key for read.
+        # without writing a half-applied state.
         if brain is not None:
             normalised = str(brain).strip().lower()
             if normalised not in _VALID_VOICE_BRAIN_MODES:
@@ -1567,15 +1563,8 @@ async def start_voice_call(
                 ),
             )
 
-        # Read back the effective mode + the public join URL. Falling
-        # back to the legacy ``voice_agent_brain`` key for read so
-        # operators who set the legacy key but never migrated still see
-        # the right effective mode.
-        brain_mode = (
-            (await db.get_setting_value("voice_agent_brain_mode"))
-            or (await db.get_setting_value("voice_agent_brain"))
-            or "ollama"
-        )
+        # Read back the effective mode + the public join URL.
+        brain_mode = (await db.get_setting_value("voice_agent_brain_mode")) or "ollama"
         brain_mode = str(brain_mode).strip().lower()
         join_url = str(await db.get_setting_value("voice_agent_public_join_url") or "").strip()
 
