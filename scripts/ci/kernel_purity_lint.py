@@ -79,12 +79,6 @@ KERNEL_PURITY_BASELINE: dict[str, int] = {
     # public seam, so a calibration run measures exactly what the pipeline
     # will do with a candidate judge (poindexter#985).
     "poindexter/services/model_eval/scorers/critic.py::modules.content.api": 1,
-    # self_review's revise pass strips + rejects leaked planning scaffold via
-    # the modules/content/api public seam (2 lazy imports:
-    # strip_leaked_planning_scaffold, has_planning_dump). The graph runs
-    # normalize_draft BEFORE writer_self_review, so this stage is the only
-    # place its output can be scrubbed (poindexter#1000).
-    "poindexter/services/self_review.py::modules.content.api": 2,
     # (removed 2026-08-09) pipeline_templates' dev_diary factory used to import
     # the narrate_bundle atom lazily. The factory is deleted — dev_diary is a
     # graph_def row like everything else, and atoms are resolved through the

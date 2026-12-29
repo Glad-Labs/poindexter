@@ -1,6 +1,6 @@
 [project]
 name = "poindexter"
-version = "0.169.1"
+version = "0.169.2"
 description = "Poindexter™ by Glad Labs — the open-source AI content pipeline: CLI, services, plugins and the brain watchdog, as one package. Built by Glad Labs LLC."
 authors = [{ name = "Glad Labs LLC", email = "hello@gladlabs.io" }]
 # SPDX license — Apache-2.0, matching LICENSE / src/LICENSE.md (poindexter#645).
@@ -109,7 +109,7 @@ python-multipart = ">=0.0.31"
 # in this lock. <2.12 bounds the pin so a re-lock can't silently jump to
 # a new CUDA-major torch (the 2.12/CUDA-13 split that bit #1891). See
 # docs/superpowers/specs/2026-06-23-worker-cpu-torch-design.md.
-torch = { version = ">=2.14.0,<2.15", source = "pytorch-cpu", optional = true }
+torch = { version = ">=2.16.0,<2.17", source = "pytorch-cpu", optional = true }
 # Floor at 5.3.0 closes CVE-2026-4372 (HIGH) + CVE-2026-1839 (RCE via
 # malicious checkpoint / Text2Text pipeline). The 5.x line requires the
 # sentence-transformers >=5.6 bump below (3.x hard-caps transformers <5).
@@ -255,7 +255,7 @@ deepeval = { version = "^4.3.7", optional = true }
 ragas = { version = ">=0.4.4,<0.5", optional = true }
 langchain-ollama = { version = "^1.1.0", optional = true }
 llama-index-core = { version = "^0.14.25", optional = true }
-llama-index-embeddings-ollama = { version = "^0.10.0", optional = true }
+llama-index-embeddings-ollama = { version = "^0.11.0", optional = true }
 # Cross-encoder reranker for the LlamaIndex rag_engine Phase C wrapper
 # (services/rag_engine.py::_build_rerank_retriever_class). The warmup
 # task in main.py's lifespan imports CrossEncoder when
@@ -283,15 +283,15 @@ llama-index-embeddings-ollama = { version = "^0.10.0", optional = true }
 # so a version-skew re-lock fails loud at PR time instead of silently degrading
 # rerank -> passthrough at the next worker-image rebuild.
 sentence-transformers = { version = "^6.3", optional = true }
-# Pinned to match the server-side image (``prefecthq/prefect:3.6.29``)
-# below in docker-compose.local.yml. Client/server version drift kills
+# Pinned to match the server-side image (``prefecthq/prefect:3.8.9``)
+# in both compose files. Client/server version drift kills
 # the work-pool poll path silently: the worker prints a "server is older
 # than your client" warning, then fails to claim any flow runs, then sits
 # idle. Whole content pipeline went dark for ~28 hours 2026-05-25
 # through 2026-05-27 because of this exact mismatch (the ``^3.7.0``
 # caret was bumping the worker past the server's 3.6.x). Bump together
-# when upgrading.
-prefect = { version = ">=3.7.7,<3.8.0", optional = true }
+# when upgrading: test_prefect_version_pins.py fails a one-sided bump.
+prefect = { version = ">=3.8.9,<3.9.0", optional = true }
 
 # YouTube Data API v3 — used by services/publish_adapters/youtube.py
 # for the videos.insert resumable upload path. Declared as an optional

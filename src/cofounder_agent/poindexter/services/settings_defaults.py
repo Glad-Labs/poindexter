@@ -3100,9 +3100,10 @@ DEFAULTS: dict[str, str] = {
     # contradiction fix edits sentences; it never restructures or multiplies
     # the article. The guard was floor-only, so a 3x deliberation dump
     # (13,567 chars out of a ~4,400-char draft) passed and rode to
-    # awaiting_approval at quality 94. Out-of-band ratios — and any revision
-    # that reads as a planning/deliberation dump — are discarded in favour of
-    # the original draft, with a self_review_revision_rejected finding.
+    # awaiting_approval at quality 94. Since 2026-12-29 the reviser returns
+    # sentence edits (services/draft_edits.py) and these bound the result; out
+    # of band, the original draft is kept, with a self_review_revision_rejected
+    # finding.
     'writer_self_review_min_length_ratio': '0.7',
     'writer_self_review_max_length_ratio': '1.3',
     # Output-token cap for the qa.rewrite full-article revision call. Raised

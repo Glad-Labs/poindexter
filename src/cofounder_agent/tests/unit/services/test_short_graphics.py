@@ -6,6 +6,8 @@ covered where it runs (the renderer tests stub ``render_graphics``).
 
 from __future__ import annotations
 
+import re
+
 import pytest
 
 from poindexter.schemas.video_shot_list import CARD_KINDS, OVERLAY_KINDS
@@ -113,6 +115,28 @@ def test_lower_labels_sit_above_the_caption_band():
     )
     top = float(doc.split('class="chip" style="top:')[1].split("%")[0])
     assert 50 < top < STYLE.safe_bottom_pct
+
+
+@pytest.mark.parametrize("safe_bottom", ["60", "74", "90"])
+def test_a_photos_credit_stays_above_the_labels_under_it(safe_bottom):
+    """The credit is the photo box's last line; the first label used to cover it."""
+
+    class _Cfg:
+        def get(self, key, default=None):
+            return safe_bottom if key == "short_graphics_safe_bottom_pct" else default
+
+    style = sg.style_from_settings(_Cfg())
+    photo = sg.build_graphic_html(
+        sg.clean_spec({"kind": "photo", "credit": "Image: Intel", "image_path": "/x/p.jpg"}),
+        width=1080, height=1920, style=style, image_uri="data:image/png;base64,AAAA",
+    )
+    box = re.search(r"\.photo\{[^}]*top:([\d.]+)%;height:([\d.]+)%", photo)
+    label = sg.build_graphic_html(
+        sg.clean_spec({"kind": "label", "text": "67 lines removed", "slot": 0, "zone": "lower"}),
+        width=1080, height=1920, style=style,
+    )
+    first_label = float(label.split('class="chip" style="top:')[1].split("%")[0])
+    assert float(box[1]) + float(box[2]) < first_label
 
 
 def test_a_photo_card_is_not_drawn_without_its_picture():

@@ -6,20 +6,6 @@
 # Keep the rationale in step with .trivyignore.yaml and
 # docs/operations/dependency-alerts.md.
 ignore:
-  # virtualenv 21.14.5 in src/cofounder_agent/poetry.lock, a dev-only
-  # dependency of pre-commit. Every fixed release (21.14.6+) needs
-  # packaging>=26.3 and prefect pins packaging<26.3. The advisories are in
-  # generated activation scripts given a hostile env name or path. Remove
-  # when prefect allows packaging 26.3.
-  - vulnerability: GHSA-c978-59m8-c77v
-    package: {name: virtualenv, version: 21.14.5}
-  - vulnerability: GHSA-vxj4-q4g9-crj7
-    package: {name: virtualenv, version: 21.14.5}
-  - vulnerability: GHSA-394h-qwmc-48pf
-    package: {name: virtualenv, version: 21.14.5}
-  - vulnerability: GHSA-6w3r-xr62-4xcp
-    package: {name: virtualenv, version: 21.14.5}
-
   # dnspython 2.8.0 in src/cofounder_agent/poindexter/brain/poetry.lock is
   # the python<3.13 branch only (2.9.0 needs 3.11+, and the lock keeps the
   # brain's declared 3.10 floor). The brain image runs Python 3.14, which

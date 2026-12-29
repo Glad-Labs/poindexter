@@ -92,6 +92,25 @@ class TestNumbers:
         assert nsf.graphic_numbers("480 GB memory") == {"480"}
         assert nsf.graphic_numbers("700 MW · 1.5 TB/s") == {"700", "1.5"}
 
+    @pytest.mark.parametrize("text", [
+        "titans hold between $25 and $30 billion of compute",
+        "from $25 to $30 billion",
+        "$25-$30 billion",
+        "$25–30B",
+    ])
+    def test_a_range_gives_its_magnitude_to_both_ends(self, text):
+        assert {"25000000000", "30000000000"} <= nsf.source_numbers([text])
+        assert nsf.graphic_numbers(text) == {"25000000000", "30000000000"}
+
+    @pytest.mark.parametrize(("text", "wrong"), [
+        ("cut from 8 to 2 million", "8000000"),
+        ("grew from 900,000 to 2 million", "900000000000"),
+        ("between 2024 and 2030 billion-dollar deals", "2024000000000"),
+        ("it sold 3 and 5 million came later", "3000000"),
+    ])
+    def test_a_number_that_is_not_a_range_end_keeps_its_size(self, text, wrong):
+        assert wrong not in nsf.source_numbers([text])
+
 
 class TestForm:
     def test_a_form_from_the_story_passes(self):
@@ -125,6 +144,27 @@ class TestForm:
         rows = _form()["compare_rows"]
         rows[1]["value"] = 2500000
         with pytest.raises(nsf.FormError, match="not a number in its own text"):
+            _clean(compare_rows=rows)
+
+    @pytest.mark.parametrize("values", [(480000, 9600), (480, 9600), (480, 9.6)])
+    def test_byte_sizes_are_drawn_to_one_scale(self, values):
+        """"480 KB" beside "9,600 bytes" was only accepted as 480 against 9,600, which drew the bars backwards."""
+        source = [*CORPUS, "The model shrank from 480 KB to 9,600 bytes, or 9.6KB."]
+        small = "9.6KB" if values[1] == 9.6 else "9,600 bytes"
+        rows = [
+            {"name": "Before", "value": values[0], "text": "480 KB", "tag": ""},
+            {"name": "After", "value": values[1], "text": small, "tag": ""},
+        ]
+        form = nsf.clean_form(json.dumps(_form(compare_rows=rows)), corpus=source, url=URL, site_config=None)
+        assert form is not None
+        assert [row["value"] for row in form.compare["rows"]] == [480000, 9600]
+
+    def test_a_byte_size_bar_with_another_value_is_refused(self):
+        rows = [
+            {"name": "Before", "value": 500, "text": "480 GB", "tag": ""},
+            {"name": "After", "value": 350, "text": "350 GB", "tag": ""},
+        ]
+        with pytest.raises(nsf.FormError, match="'480 GB' has value 500, which is not a number in its own text"):
             _clean(compare_rows=rows)
 
     def test_a_presenter_line_longer_than_one_take_is_refused(self):

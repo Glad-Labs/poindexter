@@ -7,21 +7,23 @@ original text." — with the article fused onto the last bullet. It was
 13,567 chars from a ~4,760-char draft (2.85x) and rode to awaiting_approval
 at quality 94, because the only length guard was a FLOOR (>= 0.7x).
 
-A contradiction fix edits sentences. It never triples the article, and it
-never narrates its own reasoning. These tests pin both bounds plus the
-scaffold-shape rejection, and that a rejected revision keeps the ORIGINAL
-draft (which was clean) rather than shipping the dump.
+Since 2026-12-29 the reviser returns sentence edits as JSON and code applies
+them, so a dump can no longer become the draft at all. Up to then it retyped the
+article, and 11 of 15 detected contradictions stayed in because the retyped
+version was thrown away. These tests pin that only a list of edits is read, both
+length bounds, and that anything else keeps the ORIGINAL draft.
 """
 
 from __future__ import annotations
 
+import json
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from poindexter.services.self_review import self_review_and_revise
+from poindexter.services.self_review import _extract_findings, self_review_and_revise
 
-_DRAFT = "This draft has enough substance for a cross-section review. " * 15
+_DRAFT = "The bill was zero. " + "This draft has enough substance for a cross-section review. " * 15
 _CONTRADICTIONS = "1. SECTION A conflicts with SECTION B: the claims disagree."
 
 # Verbatim shape of the 1bdf0360 leak, fused onto the article with no blank
@@ -41,6 +43,10 @@ _DELIBERATION_DUMP = (
     "    Is there any other interpretation? I don't think so.\n"
     "    I'll provide the original text." + _DRAFT
 )
+
+
+def _edits(*pairs: tuple[str, str]) -> str:
+    return json.dumps({"edits": [{"find": f, "replace": r} for f, r in pairs]})
 
 
 def _result(text: str) -> MagicMock:
@@ -100,33 +106,71 @@ class TestMinimalEditContract:
         assert "rejected_reason" in stats
         assert [f["kind"] for f in findings] == ["self_review_revision_rejected"]
 
+    async def test_a_retyped_article_is_not_a_reply(self):
+        """The old contract: even a clean full draft is refused, because only
+        the named sentences may change."""
+        out, stats, _ = await _run(_DRAFT.replace("substance", "substance and clarity"))
+        assert out == _DRAFT
+        assert stats["rejected_reason"] == "the reply is not a list of edits"
+
     async def test_overlong_revision_rejected(self):
-        """A revise pass that triples the article has failed, whatever it
-        returned — the old guard had no ceiling at all."""
-        out, stats, _ = await _run("z" * (len(_DRAFT) * 3))
+        out, stats, _ = await _run(_edits(("The bill was zero.", "word " * len(_DRAFT) + ".")))
         assert out == _DRAFT
         assert stats["revised"] is False
         assert "too long" in stats["rejected_reason"]
 
-    async def test_too_short_revision_still_rejected(self):
-        """Pre-existing floor behaviour is preserved."""
-        out, stats, _ = await _run("z" * 10)
+    async def test_too_short_revision_rejected(self):
+        out, stats, _ = await _run(_edits((_DRAFT.strip(), "Gone.")))
         assert out == _DRAFT
         assert stats["revised"] is False
         assert "too short" in stats["rejected_reason"]
 
-    async def test_legitimate_minimal_edit_is_accepted(self):
-        """A same-size revision — the normal case — still flows through."""
-        revision = _DRAFT.replace("substance", "substance and clarity")
-        out, stats, findings = await _run(revision)
-        assert out == revision.strip()  # the stage strips surrounding space
+    async def test_an_edit_is_applied_and_the_rest_is_untouched(self):
+        out, stats, findings = await _run(_edits(("The bill was zero.", "The cloud bill was zero.")))
+        assert out == _DRAFT.replace("The bill", "The cloud bill")
         assert stats["revised"] is True
+        assert stats["edits_applied"] == 1
         assert findings == []
+
+    async def test_an_empty_list_is_an_answer_not_a_failure(self):
+        out, stats, findings = await _run(_edits())
+        assert out == _DRAFT
+        assert stats["declined"] is True
+        assert "rejected_reason" not in stats
+        assert findings == []
+
+    async def test_a_refused_edit_says_why(self):
+        _, stats, findings = await _run(_edits(("The bill was zero.", "The bill was $40.")))
+        assert "states a new fact: 40" in stats["rejected_reason"]
+        assert "still in it" in findings[0]["body"]
 
     async def test_bounds_are_db_tunable(self):
         """Widening the ceiling admits a revision the default would reject
         (the knobs are real app_settings, not constants)."""
-        revision = "z" * int(len(_DRAFT) * 1.8)
-        out, stats, _ = await _run(revision, site_config=_sc(max_ratio=2.0))
-        assert out == revision.strip()
+        long = "word " * int(len(_DRAFT) * 0.15) + "."
+        assert (await _run(_edits(("The bill was zero.", long))))[1]["revised"] is False
+        _, stats, _ = await _run(
+            _edits(("The bill was zero.", long)), site_config=_sc(max_ratio=2.0),
+        )
         assert stats["revised"] is True
+
+
+@pytest.mark.unit
+class TestExtractFindings:
+    def test_the_list_format_is_read_with_its_continuation_lines(self):
+        assert _extract_findings(
+            "Two problems:\n\n1. SECTION A conflicts with SECTION B: one says\nyes, one says no.\n"
+            "2) INTRO contradicts SECTION C: dates.\n\nFix both."
+        ) == [
+            "1. SECTION A conflicts with SECTION B: one says yes, one says no.",
+            "2) INTRO contradicts SECTION C: dates.",
+        ]
+
+    def test_a_reasoning_transcript_is_not_a_list_of_findings(self):
+        """2026-10-27: 28,037 characters like this went to the reviser."""
+        assert _extract_findings(
+            "Here's a thinking process:\n\n1.  **Analyze User Input:**\n"
+            "   - **Task:** Review a draft for internal contradictions.\n"
+            "2.  **Scan for Contradictions (Section by Section):**\n"
+            "   - No.\n     - I will output PASS."
+        ) == []

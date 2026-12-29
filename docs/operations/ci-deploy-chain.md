@@ -426,6 +426,50 @@ Three limits:
   `deploy_sync_max_age_minutes` (35), and again when the clone is several commits behind `main`.
   Both are expected during a pin.
 
+## Upgrading Prefect
+
+Prefect is the only thing that dispatches content runs, and its version lives in
+three places that must move together: the `prefect-server` and
+`prefect-services` images in both compose files, and the `prefect` pin (with
+`poetry.lock`) in `src/cofounder_agent`. `test_prefect_version_pins.py` fails a
+change that moves only some of them.
+
+**Merging the change is the upgrade.** The next deploy pass recreates the
+server, and the new server migrates its database on start. An older server
+cannot open a migrated database: it exits with `Can't locate revision`. So take
+a dump first, at a moment when nothing is running:
+
+```bash
+docker exec poindexter-postgres-local pg_dump -U poindexter -Fc -d prefect > ~/.poindexter/backups/prefect-before-upgrade.dump
+```
+
+The nightly backup also dumps this database, but a dump taken just before the
+merge loses no runs. Restoring one drops every run recorded since. Articles and
+tasks are not in it.
+
+To roll back, revert the change, stop `prefect-worker`, `prefect-services` and
+`prefect-server`, drop and recreate the `prefect` database, `pg_restore` the
+dump into it, and let the deploy pass start the old images.
+
+Afterwards check that new `content_generation` runs reach `Completed` (one
+starts every two minutes), then that the next article is written.
+
+The 3.6.29 to 3.8.9 upgrade was rehearsed on a copy of the live database on
+2026-12-28. The migration took about 3 seconds and kept every run, the schedule
+and the work pool. While a pass is part-way through, the two versions overlap;
+old worker with new server and new worker with old server both completed runs.
+A dump and restore brought the old version back in 8 seconds. It went live on
+2026-12-29 the same way: runs paused for about two minutes and none were lost.
+
+**A worker log line that looks worse than it is.** When the server is away for
+more than about 30 seconds, `prefect-worker` logs `Cancellation polling task
+failed. Execution will continue, but flow run cancellation will fail.` That is
+the worker's shared listener, and it stays off until the worker restarts. Runs
+started later bring their own listener and can still be cancelled (tested on
+3.8.9 with a 75-second outage: cancelled in 4 seconds). A run that was already
+going during the outage may not hear a cancel; the brain's stuck-flow probe is
+the backstop for that one.
+
 ## A rebuild that outlives a deploy pass
 
 A pass may take 900 seconds. A dependency change on a slow connection can need

@@ -321,8 +321,22 @@ window.__fit = function () {
 """
 
 
+# A photo card's picture and credit sit between these: the box starts at
+# ``_PHOTO_TOP_PCT`` and ends ``_PHOTO_LABEL_GAP_PCT`` above the first lower label.
+_PHOTO_TOP_PCT = 22.0
+_PHOTO_LABEL_GAP_PCT = 1.5
+
+
+def _lower_labels_top_pct(style: GraphicStyle) -> float:
+    """Where the first label under a contained photo starts, as % of the height."""
+    return style.safe_bottom_pct - 17.0
+
+
 def _base_css(width: int, height: int, style: GraphicStyle) -> str:
     u = width / 100.0
+    # The credit is the box's last line, so a box that reaches into the label
+    # band has its credit covered by the first label.
+    photo_height = max(10.0, _lower_labels_top_pct(style) - _PHOTO_LABEL_GAP_PCT - _PHOTO_TOP_PCT)
     bottom = height * (100.0 - style.safe_bottom_pct) / 100.0
     display = f"'{style.display_font}','JetBrains Mono','Liberation Mono',monospace"
     body = f"'{style.body_font}','Liberation Sans',Arial,sans-serif"
@@ -364,9 +378,9 @@ body{{font-family:{body};color:{style.text};-webkit-font-smoothing:antialiased}}
   font-weight:700;font-size:{_px(u * 6)};line-height:1.15}}
 .blur{{position:absolute;inset:-6%;background-size:cover;background-position:center;
   filter:blur({_px(u * 4)}) brightness(.38) saturate(1.1)}}
-.photo{{position:absolute;left:{_px(u * 6)};right:{_px(u * 6)};top:22%;height:36%;
+.photo{{position:absolute;left:{_px(u * 6)};right:{_px(u * 6)};top:{_PHOTO_TOP_PCT:.1f}%;height:{photo_height:.1f}%;
   display:flex;flex-direction:column;justify-content:center;gap:{_px(u * 1.6)}}}
-.photo img{{max-width:100%;max-height:100%;object-fit:contain;align-self:center;
+.photo img{{max-width:100%;max-height:100%;min-height:0;object-fit:contain;align-self:center;
   border-radius:{_px(u * 1.4)};box-shadow:0 {_px(u * 1.5)} {_px(u * 6)} #000a}}
 .credit{{font-family:{display};font-weight:500;font-size:{_px(u * 2.8)};color:{style.dim};text-align:right}}
 .tag{{position:absolute;left:{_px(u * 5)};right:{_px(u * 5)};top:7%;background:{style.ground}ee;
@@ -474,7 +488,7 @@ def _label_body(spec: dict[str, Any], style: GraphicStyle) -> str:
     # Top labels stack down from under the player's own header; lower ones sit
     # between a contained photo and the caption band.
     if spec["zone"] == "lower":
-        top_pct = style.safe_bottom_pct - 17.0 + spec["slot"] * 6.2
+        top_pct = _lower_labels_top_pct(style) + spec["slot"] * 6.2
     else:
         top_pct = 8.0 + spec["slot"] * 6.6
     cls = "chip name" if spec["name"] else "chip"

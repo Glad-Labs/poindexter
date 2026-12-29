@@ -67,9 +67,12 @@ approved.
 - **Numbers on screen, at their size.** The script check asks only that each
   digit is in the source. A graphic is held to more: "$22B" must match a
   "$22 billion" in the story, at that magnitude, so "$22M" is refused. "350 W"
-  and "480 GB" are units, not magnitudes.
+  and "480 GB" are units, not magnitudes. In a range ("between $25 and $30
+  billion") both ends carry the magnitude.
 - **Bars.** A bar's `value` must be a number its own label shows, so the
-  picture cannot disagree with the text beside it. Bars a card cannot draw
+  picture cannot disagree with the text beside it. When every bar shows a byte
+  size, code draws them all in bytes: "18.3KB" beside "2,795 bytes" used to be
+  accepted only as 18.3 against 2,795, which is backwards. Bars a card cannot draw
   legibly (one under 2% of another) are refused.
 - **Nothing to compare.** Some figures have no second number beside them
   ("cloned in 20 minutes"). The form then has an empty `compare_rows` and one

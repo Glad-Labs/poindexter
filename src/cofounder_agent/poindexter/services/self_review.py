@@ -3,7 +3,7 @@
 Lifted from content_router_service.py during Phase E2 (issue #170's
 prevention layer). A review call asks the model to check its own draft for
 internal contradictions; if any are found, a follow-up call asks the model
-to fix only those specific issues.
+for the sentences to change, and ``services/draft_edits.py`` applies them.
 
 Both calls reuse the writer via ``writer_self_review_model`` and route
 through :func:`services.llm_providers.dispatcher.dispatch_complete` when a
@@ -41,6 +41,33 @@ def _resolve_prompt(key: str, **kwargs: Any) -> str:
     from poindexter.services.prompt_manager import get_prompt_manager
 
     return get_prompt_manager().get_prompt(key, **kwargs)
+
+
+_FINDING_RE = re.compile(r"^\s*\d+[.)]\s+(?=.*\b(?:conflicts?\s+with|contradicts?|inconsistent\s+with)\b)", re.I)
+_LIST_ITEM_RE = re.compile(r"^\s*(?:\d+[.)]|[-*#])\s+")
+
+
+def _extract_findings(review_text: str) -> list[str]:
+    """The contradictions a detect reply actually reports, one string each.
+
+    A thinking detector sometimes returns its deliberation instead of the
+    list: 26-31k characters whose numbered lines are "1. **Analyze User
+    Input:**". Counting numbered lines read those as findings and handed the
+    reviser the whole transcript (2026-10-14, 10-19, 10-27), so a line counts
+    only when it names a conflict. An unindented line below a finding belongs
+    to it until a blank line or the next list item.
+    """
+    findings: list[str] = []
+    open_item = False
+    for line in review_text.splitlines():
+        if _FINDING_RE.match(line):
+            findings.append(line.strip())
+            open_item = True
+        elif not line.strip() or _LIST_ITEM_RE.match(line):
+            open_item = False
+        elif open_item:
+            findings[-1] += " " + line.strip()
+    return list(dict.fromkeys(findings))
 
 
 async def _resolve_self_review_model(
@@ -100,12 +127,10 @@ def _resolve_review_model(revise_model: str, *, site_config: SiteConfig) -> str:
 
 
 def _emit_rejected_finding(model: str, reason: str) -> None:
-    """Best-effort visibility when a self-review revision is discarded.
+    """Best-effort visibility when a contradiction was found and not fixed.
 
     Silence here is what let the same producer bug recur six times between
-    2026-07-04 and 2026-08-07 before anyone looked (poindexter#1000) — the
-    stage degraded to a no-op on some runs and corrupted the draft on
-    others, and neither outcome surfaced anywhere.
+    2026-07-04 and 2026-08-07 before anyone looked (poindexter#1000).
     """
     try:
         from poindexter.utils.findings import emit_finding
@@ -115,16 +140,13 @@ def _emit_rejected_finding(model: str, reason: str) -> None:
             kind="self_review_revision_rejected",
             title=f"writer_self_review revision from {model!r} was discarded",
             body=(
-                f"The contradiction-revise pass returned output that failed "
-                f"the minimal-edit contract ({reason}), so the ORIGINAL draft "
-                f"was kept. A revise pass is supposed to edit sentences, not "
-                f"restructure the article or narrate its own reasoning — this "
-                f"usually means the reviser model leaked its brief/"
-                f"deliberation instead of emitting the revised draft "
-                f"(Glad-Labs/poindexter#1000). Recurrence means "
-                f"`writer_self_review_model` ({model!r}) is a poor fit for "
-                f"this instruction-following task; consider repointing it or "
-                f"disabling `enable_writer_self_review`."
+                f"The self-review found a contradiction in the draft, but no "
+                f"edit from the reviser could be applied ({reason}), so the "
+                f"ORIGINAL draft was kept and the contradiction is still in "
+                f"it. The reviser returns sentence edits as JSON; repeats mean "
+                f"`writer_self_review_model` ({model!r}) does not copy the "
+                f"sentence exactly or does not follow the format. Repoint it, "
+                f"or turn off `enable_writer_self_review`."
             ),
             severity="warn",
             dedup_key=f"self_review_revision_rejected:{model}",
@@ -205,7 +227,7 @@ async def _prepare(
 
     async def _complete(
         prompt: str, *, temperature: float, max_tokens: int, model: str,
-        timeout_s_override: int | None = None,
+        timeout_s_override: int | None = None, as_json: bool = False,
     ) -> Any:
         """One self-review completion, routed like the draft.
 
@@ -219,6 +241,11 @@ async def _prepare(
         # A thinking detector needs longer than the shared default; everything
         # else keeps it (None = no override).
         call_timeout_s = timeout_s_override or timeout_s
+        # Constrained decoding, plus no thinking channel: the reviser spent its
+        # whole budget on planning notes without both.
+        extra: dict[str, Any] = (
+            {"response_format": {"type": "json_object"}, "think": False} if as_json else {}
+        )
         if pool is not None:
             # Production / in-graph path — the SAME dispatcher the draft uses.
             # A cloud model routes to LiteLLM (cost-tracked + cost_guard-gated);
@@ -247,6 +274,7 @@ async def _prepare(
                 temperature=temperature,
                 max_tokens=max_tokens,
                 timeout_s=call_timeout_s,
+                **extra,
             )
         if local_provider is None:  # pragma: no cover - pool is None ⟹ resolved above
             raise RuntimeError(
@@ -258,6 +286,7 @@ async def _prepare(
             temperature=temperature,
             max_tokens=max_tokens,
             timeout_s=call_timeout_s,
+            **extra,
         )
 
     return _SelfReviewCtx(_complete, review_model, revise_model)
@@ -367,24 +396,24 @@ async def detect_contradictions(
     if not review_text or review_text.upper().startswith("PASS"):
         return None, stats
 
-    contradictions = [
-        ln for ln in review_text.splitlines()
-        if re.match(r"^\s*\d+[\.\)]\s+", ln)
-    ]
+    contradictions = _extract_findings(review_text)
     stats["contradictions_found"] = len(contradictions)
     if not contradictions:
         return None, stats
-    return review_text, stats
+    return "\n".join(contradictions), stats
 
 
 async def revise_contradictions(
     draft: str, review_text: str, *, pool: Any = None,
     site_config: SiteConfig,
 ) -> tuple[str, dict]:
-    """REVISE half — apply the detected fixes under the minimal-edit contract.
+    """REVISE half — fix the detected contradictions with sentence edits.
 
-    Returns ``(text, stats)``. On any rejection the ORIGINAL draft comes back:
-    a revision that fails the contract is discarded, never shipped.
+    The model returns ``{"edits": [{"find", "replace"}]}`` and
+    :func:`poindexter.services.draft_edits.apply_edits` applies the ones it can
+    prove are small. Returns ``(text, stats)``; when none applies, the ORIGINAL
+    draft comes back with ``rejected_reason`` set. An empty edit list is the
+    model saying nothing needs fixing (``declined``), which is not a failure.
     """
     stats: dict = {"enabled": True, "contradictions_found": 0, "revised": False}
     if not draft or not review_text:
@@ -408,65 +437,45 @@ async def revise_contradictions(
                 "content_router_contradiction_revise_max_tokens", 8000,
             ),
             model=ctx.revise_model,
+            as_json=True,
         )
-        revised_text = (revised.text or "").strip()
 
-        # Scrub reasoning/scaffold the reviser may have prepended before the
-        # article. This path NEVER re-enters content.normalize_draft (the
-        # graph runs normalize_draft BEFORE writer_self_review), so the strip
-        # has to happen here — the same reason qa.rewrite carries its own
-        # (poindexter#897). poindexter#1000: without it, a gemma-4-31B revise
-        # pass shipped 87 lines of "Role: Reviewer…/Wait, let me re-read…"
-        # with the article fused onto the last bullet, and it rode all the
-        # way to awaiting_approval at quality 94.
-        if revised_text:
-            # Substrate reaches content through the api adapter, never a deep
-            # import (the modules/content/api.py boundary).
-            from poindexter.modules.content.api import strip_leaked_planning_scaffold
-            from poindexter.services.llm_providers.thinking_models import (
-                strip_reasoning_artifacts,
-            )
+        from poindexter.services.draft_edits import apply_edits
+        from poindexter.utils.json_extract import extract_json_object
 
-            cleaned = strip_leaked_planning_scaffold(
-                strip_reasoning_artifacts(revised_text)
-            ).strip()
-            if len(cleaned) != len(revised_text):
-                logger.info(
-                    "[SELF_REVIEW] stripped %d chars of leaked reasoning/"
-                    "scaffold from the revision",
-                    len(revised_text) - len(cleaned),
-                )
-                revised_text = cleaned
+        reply = extract_json_object((revised.text or "").strip())
+        edits = reply.get("edits") if isinstance(reply, dict) else None
+        if edits == []:
+            stats["declined"] = True
+            logger.info("[SELF_REVIEW] reviser %s found nothing to change", ctx.revise_model)
+            return draft, stats
 
-        # Minimal-edit contract (poindexter#1000). A contradiction fix edits
-        # sentences; it does not restructure or triple the article. Bound the
-        # revision on BOTH sides — the old guard had only a floor, so a 3x
-        # deliberation dump (13,567 chars from a ~4,400-char draft) sailed
-        # through — and reject outright when the result reads as a planning /
-        # deliberation dump. Rejecting keeps the ORIGINAL draft, which is the
-        # correct outcome regardless of what the reviser returned.
+        result = apply_edits(draft, edits)
+        stats["edits_applied"] = len(result.applied)
+        stats["edits_skipped"] = result.skipped
+
+        # Bound the result on both sides (poindexter#1000): an edit list can
+        # still swap a paragraph for a page.
         min_ratio = _sc.get_float("writer_self_review_min_length_ratio", 0.7)
         max_ratio = _sc.get_float("writer_self_review_max_length_ratio", 1.3)
-        ratio = (len(revised_text) / len(draft)) if draft else 0.0
+        ratio = len(result.text) / len(draft)
         reject_reason: str | None = None
-        if ratio < min_ratio:
+        if not isinstance(edits, list):
+            reject_reason = "the reply is not a list of edits"
+        elif not result.applied:
+            reject_reason = "no edit could be applied: " + "; ".join(dict.fromkeys(result.skipped))
+        elif ratio < min_ratio:
             reject_reason = f"too short (ratio {ratio:.2f} < {min_ratio})"
         elif ratio > max_ratio:
             reject_reason = f"too long (ratio {ratio:.2f} > {max_ratio})"
-        else:
-            from poindexter.modules.content.api import has_planning_dump
-
-            dump = has_planning_dump(revised_text)
-            if dump:
-                reject_reason = "scaffold/deliberation dump (" + ", ".join(dump[:3]) + ")"
 
         if reject_reason is None:
             stats["revised"] = True
             logger.info(
-                "[SELF_REVIEW] Revised draft: %d chars in/%d out",
-                len(draft), len(revised_text),
+                "[SELF_REVIEW] applied %d edit(s), skipped %d (%s)",
+                len(result.applied), len(result.skipped), "; ".join(result.skipped) or "none",
             )
-            return revised_text, stats
+            return result.text, stats
 
         stats["rejected_reason"] = reject_reason
         logger.warning(

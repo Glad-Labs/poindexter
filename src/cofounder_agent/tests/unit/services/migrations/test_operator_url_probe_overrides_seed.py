@@ -48,6 +48,8 @@ import pytest
 # stable_audio_open_server_url is that same bug class again, found
 # 2026-08-19: the bare :9839 base 404s every cycle while the container
 # reports healthy and serves /health 200.
+# prefect_api_base_url joined it on 2026-12-29: server 3.8 answers the bare
+# /api base with 404 where 3.6 had served the web UI's page.
 EXPECTED_OVERRIDE_KEYS = {
     "api_base_url",
     "cloudflare_beacon_url",
@@ -61,6 +63,7 @@ EXPECTED_OVERRIDE_KEYS = {
     "plugin.caption_provider.speaches.base_url",
     "plugin.tts_provider.chatterbox.base_url",
     "podcast_tts_base_url",
+    "prefect_api_base_url",
     "stable_audio_open_server_url",
     "storage_public_url",
     "voice_agent_claude_code_host_brain_url",
@@ -246,6 +249,7 @@ def test_service_base_overrides_probe_compose_dns_health(baseline_seeds_text: st
         "internal_api_base_url": "http://worker:8002/api/health",
         "wan_server_url": "http://wan-server:9840/health",
         "stable_audio_open_server_url": "http://stable-audio-server:9839/health",
+        "prefect_api_base_url": "http://prefect-server:4200/api/health",
     }
     for key, want in expected_probe_urls.items():
         entry = overrides.get(key)

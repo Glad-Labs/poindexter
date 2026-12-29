@@ -31,6 +31,7 @@ These tests pin:
 
 from __future__ import annotations
 
+import json
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -38,11 +39,12 @@ import pytest
 from poindexter.services.self_review import self_review_and_revise
 
 # Draft must exceed the 500-char floor so the self-review path actually runs.
-_DRAFT = "This draft has enough substance for a cross-section review. " * 15
+_DRAFT = "The bill was zero. " + "This draft has enough substance for a cross-section review. " * 15
 # One numbered contradiction line so the detector fires the revise call.
 _CONTRADICTIONS = "1. SECTION A conflicts with SECTION B: the claims disagree."
-# Revision must be >= 0.7 * len(draft) to be accepted (thinking-model guard).
-_REVISED = "y" * len(_DRAFT)
+# The reviser answers with sentence edits, which code applies to the draft.
+_EDITS = json.dumps({"edits": [{"find": "The bill was zero.", "replace": "The cloud bill was zero."}]})
+_REVISED = _DRAFT.replace("The bill", "The cloud bill")
 
 
 def _result(text: str) -> MagicMock:
@@ -59,7 +61,7 @@ def _make_local_provider() -> MagicMock:
     # side_effect covers both the review and the revise call if the (buggy)
     # local path is taken — the guard asserts it is NOT.
     provider.complete = AsyncMock(
-        side_effect=[_result(_CONTRADICTIONS), _result(_REVISED)],
+        side_effect=[_result(_CONTRADICTIONS), _result(_EDITS)],
     )
     return provider
 
@@ -87,7 +89,7 @@ async def test_cloud_self_review_model_routes_through_dispatch_not_local_ollama(
     """GUARD (the mandated one): a CLOUD ``writer_self_review_model`` + a pool
     routes through ``dispatch_complete`` and MUST NOT hit the local
     ``ollama_native`` provider (which 404s on a cloud model name)."""
-    dispatch = AsyncMock(side_effect=[_result(_CONTRADICTIONS), _result(_REVISED)])
+    dispatch = AsyncMock(side_effect=[_result(_CONTRADICTIONS), _result(_EDITS)])
     local = _make_local_provider()
 
     with patch(
@@ -128,7 +130,7 @@ async def test_local_self_review_model_with_pool_also_routes_through_dispatch():
     """A LOCAL ``writer_self_review_model`` + a pool still routes through the
     dispatcher (uniform 'follow the writer' path; the ``ollama/`` prefix is
     stripped so LiteLLM/Ollama see the bare tag), NOT the direct provider."""
-    dispatch = AsyncMock(side_effect=[_result(_CONTRADICTIONS), _result(_REVISED)])
+    dispatch = AsyncMock(side_effect=[_result(_CONTRADICTIONS), _result(_EDITS)])
     local = _make_local_provider()
 
     with patch(

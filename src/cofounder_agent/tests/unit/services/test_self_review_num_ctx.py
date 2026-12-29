@@ -35,6 +35,7 @@ So these tests pin the chain rather than a call-site kwarg. They fail if:
 
 from __future__ import annotations
 
+import json
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -44,12 +45,13 @@ from poindexter.services.site_config import SiteConfig
 from tests.unit._nonempty import nonempty
 
 # Draft must exceed the 500-char floor so the self-review path actually runs.
-_DRAFT = "This draft has enough substance for a cross-section review. " * 15
+_DRAFT = "The bill was zero. " + "This draft has enough substance for a cross-section review. " * 15
 # One numbered contradiction line so the detector fires the revise call too —
 # both calls must carry the context, not just the first.
 _CONTRADICTIONS = "1. SECTION A conflicts with SECTION B: the claims disagree."
-# Revision must be >= 0.7 * len(draft) to be accepted (thinking-model guard).
-_REVISED = "y" * len(_DRAFT)
+# The reviser answers with sentence edits, which code applies to the draft.
+_EDITS = json.dumps({"edits": [{"find": "The bill was zero.", "replace": "The cloud bill was zero."}]})
+_REVISED = _DRAFT.replace("The bill", "The cloud bill")
 
 _LOCAL_MODEL = "ollama/gemma-4-31B-it-qat:latest"
 _CLOUD_MODEL = "anthropic/claude-sonnet-5"
@@ -87,7 +89,7 @@ def _run_through_real_dispatch(site_config: SiteConfig, is_paid: bool):
     provider = MagicMock()
     provider.name = "litellm"
     provider.complete = AsyncMock(
-        side_effect=[_result(_CONTRADICTIONS), _result(_REVISED)],
+        side_effect=[_result(_CONTRADICTIONS), _result(_EDITS)],
     )
     container = MagicMock()
     container.site_config = site_config

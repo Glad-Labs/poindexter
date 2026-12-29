@@ -131,7 +131,7 @@ def test_every_stack_registers_before_polling(compose_file):
     polling first leaves the worker idle until the next restart. The consumer
     stack is the fresh-install one that had no deployment. The operator stack
     is here because a rebuilt host is a fresh install too: the deployment
-    lives in the `prefect` database, which no backup carries, and the
+    lives in the `prefect` database, which had no backup until 2026-12, and the
     2026-12 rebuild came up with a healthy worker and nothing to dispatch.
     """
     if not (_REPO_ROOT / compose_file).is_file():

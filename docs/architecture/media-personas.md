@@ -209,6 +209,15 @@ regenerable — a regen would cost a full render for a stochastic gain.
 (`{display_name}`), followed by the persona's `render_prompt_suffix` and the
 shot's optional delivery note.
 
+A demoted shot has no picture prompt of its own, only its intent, which is the
+director's note to itself. Until 2026-12-29 that note was the picture prompt,
+and "the 'turn' — reframing the redundant checks as a waste of time" came back
+as the word TURN across the frame. The renderer now has the director model
+write a wordless subject for such a still
+(`_write_subjects_for_intent_prompts`), and takes the label, quotes and planning
+verbs off the note when the model gives nothing usable. Screenplay lists are
+left alone: there the intent is the picture.
+
 ## Characters and cast shots (creative studio)
 
 A persona is also a **character** that a screenplay can cast (the creative

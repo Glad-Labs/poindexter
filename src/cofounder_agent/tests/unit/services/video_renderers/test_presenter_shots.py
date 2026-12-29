@@ -89,6 +89,82 @@ class TestRenderTimeTidy:
         assert all(a is b for a, b in zip(out, shots, strict=True))
 
 
+class TestIntentPrompts:
+    """A demoted presenter shot was drawn from the director's note to itself:
+    "the 'turn' — reframing ..." became the word TURN across the frame
+    (1e441e7f, 2026-12-27, rejected for its visuals)."""
+
+    NOTE = "the 'turn' — reframing the redundant checks as a waste of time"
+
+    def _still(self, idx=1, **over):
+        over.setdefault("intent", self.NOTE)
+        over.setdefault("prompt", f"retro illustration, {self.NOTE}")
+        return _shot(idx, "image_kenburns", **over)
+
+    async def _run(self, monkeypatch, shots, subject="", pool=None, **sc):
+        self.asked = AsyncMock(return_value=subject)
+        self.cleared = AsyncMock()
+        monkeypatch.setattr(slr, "_llm_image_subject", self.asked)
+        monkeypatch.setattr(slr, "_soft_clear_card", self.cleared)
+        return await slr._write_subjects_for_intent_prompts(
+            shots, site_config=_sc(media_house_style="ink sketch", **sc), pool=pool or object(),
+        )
+
+    @pytest.mark.asyncio
+    async def test_the_note_is_replaced_by_a_written_subject(self, monkeypatch):
+        out = await self._run(monkeypatch, [_shot(0), self._still()], "a clogged pipe bursting clear")
+        assert out[1].prompt == "ink sketch, a clogged pipe bursting clear"
+        assert out[0].source == "presenter" and self.asked.await_count == 1
+        assert self.cleared.await_count == 1  # the subject call loads a model on the render GPU
+
+    @pytest.mark.asyncio
+    async def test_with_no_written_subject_the_note_loses_its_label_and_quotes(self, monkeypatch):
+        out = await self._run(monkeypatch, [self._still()])
+        assert out[0].prompt == "ink sketch, reframing the redundant checks as a waste of time"
+
+    @pytest.mark.asyncio
+    async def test_a_real_picture_prompt_is_left_alone(self, monkeypatch):
+        shots = [self._still(prompt="retro illustration, a server aisle"), _shot(2, "pexels")]
+        out = await self._run(monkeypatch, shots, "never used")
+        assert all(a is b for a, b in zip(out, shots, strict=True))
+        assert self.asked.await_count == 0 and self.cleared.await_count == 0
+
+    @pytest.mark.parametrize(("note", "want"), [
+        ("The 'turn': Presenter explains the critical balance between model size and hardware.",
+         "the critical balance between model size and hardware"),
+        ("illustrate the 'power budget' constraint", "the power budget constraint"),
+        ("showdown between two chips", "showdown between two chips"),
+        ("a chip's cache going stale", "a chip's cache going stale"),
+        ("abstract — illustrate the metaphor", "the metaphor"),
+        ("", ""),
+    ])
+    def test_planning_words_come_off(self, note, want):
+        assert slr._subject_from_intent(note) == want
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("timing", "calls"), [("fit", 1), ("exact", 0)])
+    async def test_the_renderer_does_it_except_on_a_screenplay(self, monkeypatch, tmp_path, timing, calls):
+        from poindexter.schemas.video_shot_list import VideoShotList
+
+        class Stop(Exception):
+            pass
+
+        seen = AsyncMock(side_effect=lambda shots, **_kw: shots)
+        monkeypatch.setattr(slr, "_write_subjects_for_intent_prompts", seen)
+        monkeypatch.setattr(slr, "_render_pass", AsyncMock(side_effect=Stop))
+        lst = VideoShotList.model_validate({
+            "aspect": "9:16", "timing": timing, "total_duration_s": 15.0, "director_model": "m",
+            "director_prompt_version": "v", "director_decided_at": "2026-12-29T00:00:00Z",
+            "shots": [self._still(0).model_dump(), _shot(1, "pexels").model_dump(), self._still(2).model_dump()],
+        })
+        with pytest.raises(Stop):
+            await slr.render_shot_list(
+                post_id="p", shot_list=lst, audio_path="", output_path=str(tmp_path / "o.mp4"),
+                image_gen_url="", site_config=_sc(), pool=None,
+            )
+        assert seen.await_count == calls
+
+
 class TestComposePrompt:
     def test_template_persona_suffix_and_note_are_joined(self):
         from poindexter.services.persona_service import get_persona

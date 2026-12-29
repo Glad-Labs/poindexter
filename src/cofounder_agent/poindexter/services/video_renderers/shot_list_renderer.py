@@ -2502,6 +2502,79 @@ async def _llm_image_subject(
     return cleaned
 
 
+#: A beat label in front of an intent: "The 'turn': ...", "cold-open hook — ...".
+_INTENT_LABEL_RE = re.compile(r"^(?P<label>[^:—–]{1,40}?)\s*(?::|\s[—–-])\s+(?P<rest>\S.*)$", re.S)
+_INTENT_VERB_RE = re.compile(
+    r"^(?:(?:the\s+)?presenter\s+\w+s\s+|(?:to\s+)?(?:illustrat(?:es?|ing)|visuali[sz](?:es?|ing)|"
+    r"(?:show|depict|represent|convey)(?:s|ing)?)\s+)", re.I,
+)
+_QUOTE_CHARS_RE = re.compile("[\"\u201c\u201d]|(?<!\\w)['\u2018]|['\u2019](?!\\w)")
+
+
+def _subject_from_intent(intent: str) -> str:
+    """An intent with its planning words taken off, for a prompt that must use it.
+
+    The intent is the director's note to itself. Handed to an image model as
+    it is, "the 'turn' — reframing the redundant checks" was drawn as the word
+    TURN across the frame (1e441e7f, 2026-12-27): quoted words are what an
+    image model letters. The last resort when no model wrote a real subject.
+    """
+    text = " ".join((intent or "").split())
+    m = _INTENT_LABEL_RE.match(text)
+    if m and len(m.group("label").split()) <= 4:
+        text = m.group("rest")
+    text = _INTENT_VERB_RE.sub("", text)
+    return " ".join(_QUOTE_CHARS_RE.sub("", text).split()).strip(" .")
+
+
+def _is_intent_prompt(shot: Shot) -> bool:
+    """True for a still whose picture prompt is only its intent (behind the style)."""
+    prompt = (shot.prompt or "").strip().rstrip(".").lower()
+    intent = (shot.intent or "").strip().rstrip(".").lower()
+    if shot.source != "image_kenburns" or not prompt or not intent:
+        return False
+    return prompt == intent or prompt.endswith(f", {intent}")
+
+
+async def _write_subjects_for_intent_prompts(
+    shots: list[Shot], *, site_config: Any, pool: Any, niche_slug: str | None = None,
+) -> list[Shot]:
+    """Give each still that would be drawn from its intent a subject to draw.
+
+    A presenter shot that is turned into a still (back to back with another,
+    or over the budget) has no picture prompt, so the demotion uses its
+    intent. Here, where the renderer has a model, that becomes a wordless
+    subject; the cleaned intent stands in when the model gives nothing usable.
+    Runs on the capped list, so lists stored before this rule get it too.
+
+    Asking loads the director model onto the render GPU, so the card is
+    cleared once afterwards, before the first still is drawn.
+    """
+    out: list[Shot] = []
+    asked = False
+    for shot in shots:
+        if not _is_intent_prompt(shot):
+            out.append(shot)
+            continue
+        written = await _llm_image_subject(
+            shot, all_shots=shots, site_config=site_config, pool=pool,
+        )
+        asked = asked or (site_config is not None and pool is not None)
+        subject = written or _subject_from_intent(shot.intent or "")
+        if not subject:
+            out.append(shot)
+            continue
+        style = _select_ai_style(site_config, shot.idx, niche_slug=niche_slug)
+        logger.info(
+            "[SHOT_LIST] shot %d would have been drawn from its planning note %r; "
+            "drawing %r instead", shot.idx, shot.intent, subject,
+        )
+        out.append(shot.model_copy(update={"prompt": f"{style}, {subject}"}))
+    if asked:
+        await _soft_clear_card("still subjects")
+    return out
+
+
 def _select_ai_style(site_config: Any, shot_idx: int, *, niche_slug: str | None = None) -> str:
     """Style modifier for an escalated shot.
 
@@ -2571,7 +2644,7 @@ def _ai_prompt_from_stock_shot(shot: Shot, *, style: str, subject: str = "") -> 
     """
     subject = (
         (subject or "").strip()
-        or (shot.intent or "").strip().rstrip(".")
+        or _subject_from_intent(shot.intent or "")
         or (shot.query or "").strip()
     )
     return (
@@ -6980,6 +7053,13 @@ async def render_shot_list(
     # here it also covers lists stored before that rule (and a reviewer that
     # re-introduced either shape). Never adds a face; keeps the stored idx.
     capped_shots = _tidy_presenter_sequence(capped_shots, _presenter_policy)
+    # A presenter shot demoted to a still has only its planning note to be drawn
+    # from; give it a real subject before anything renders. Not on an "exact"
+    # list: a screenplay's intent IS its picture, on purpose.
+    if getattr(shot_list, "timing", "fit") != "exact":
+        capped_shots = await _write_subjects_for_intent_prompts(
+            capped_shots, site_config=site_config, pool=pool, niche_slug=niche_slug,
+        )
     # Recurring characters: each prompted shot's ``characters`` get their
     # persona appearance joined into the prompt here, in code, so a cast stays
     # on-model without the director repeating descriptions (poindexter#1135).

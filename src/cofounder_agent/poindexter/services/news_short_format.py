@@ -72,6 +72,17 @@ _MAGNITUDE_WORD_RE = re.compile(rf"(?<![A-Za-z\d])({_NUM})\s*(thousand|million|b
 # "2M", "$22B", "500K": a suffix letter directly after the digits and before a
 # word boundary, so "350 MW" and "480 GB" are not read as magnitudes.
 _MAGNITUDE_SUFFIX_RE = re.compile(rf"(?<![A-Za-z\d])({_NUM})([KMBT])\b")
+# "between $25 and $30 billion", "$25-30B": the magnitude is written once and
+# belongs to both ends. "and" makes a range only after "between".
+_RANGE_RE = re.compile(
+    rf"(?<![A-Za-z\d.,])(?:(between\s+)[$€£]?({_NUM})\s+and\s+|[$€£]?({_NUM})\s*(?:to|-|–|—)\s*)"
+    rf"[$€£]?({_NUM})(\s*(?:thousand|million|billion|trillion)\b|[KMBT]\b)",
+    re.IGNORECASE,
+)
+_RANGE_END_MAX = 1000  # "2024 to 2030 billion": a bare number this big is not short for billions
+# Byte sizes, capital B only: "Kb" and "Mb" are bits.
+_BYTE_UNITS = {"bytes": 1, "KB": 10**3, "MB": 10**6, "GB": 10**9, "TB": 10**12}
+_BYTE_SIZE_RE = re.compile(rf"(?<![A-Za-z\d])({_NUM})\s*(bytes|[KMGT]B)\b")
 _IMAGE_CREDIT_RE = re.compile(r"\(Image credit:\s*([^)]{2,60})\)", re.IGNORECASE)
 _STORY_IMAGE_MAX_BYTES = 8 * 1024 * 1024
 
@@ -151,22 +162,73 @@ def _to_float(raw: str) -> float | None:
         return None
 
 
+def _spell_out_ranges(text: str) -> str:
+    """"$25 to $30 billion" as "25 billion to 30 billion"; anything else unchanged."""
+
+    def both_ends(match: re.Match[str]) -> str:
+        low, high, magnitude = match.group(2) or match.group(3), match.group(4), match.group(5)
+        low_value, high_value = _to_float(low), _to_float(high)
+        if low_value is None or high_value is None or not low_value < high_value or low_value >= _RANGE_END_MAX:
+            return match.group(0)
+        return f"{low}{magnitude} to {high}{magnitude}"
+
+    return _RANGE_RE.sub(both_ends, text)
+
+
+def _byte_sizes(text: str) -> dict[str, float]:
+    """The byte sizes in ``text``: the number as written -> the size in bytes."""
+    out: dict[str, float] = {}
+    for match in _BYTE_SIZE_RE.finditer(text):
+        value = _to_float(match.group(1))
+        if value is not None:
+            out[_plain(value)] = round(value * _BYTE_UNITS[match.group(2)], 6)
+    return out
+
+
+def _bars_in_bytes(bars: Any) -> Any:
+    """Bars that all show a byte size, each with its value in bytes.
+
+    A bar's value is the number its text shows, but "18.3KB" beside "2,795
+    bytes" drawn at 18.3 and 2,795 puts the small one on top. The model gets
+    this right (18300) or not; code knows the units, so it does the sum. Any
+    bar whose value is neither the number written nor its size in bytes leaves
+    the list as it came, for the own-text check to name.
+    """
+    if not isinstance(bars, list):
+        return bars
+    sized: list[dict[str, Any]] = []
+    for bar in bars:
+        if not isinstance(bar, dict):
+            return bars
+        value = _to_float(str(bar.get("value")))
+        size = next(
+            (b for n, b in _byte_sizes(str(bar.get("text") or "")).items()
+             if value is not None and _plain(value) in (n, _plain(b))),
+            None,
+        )
+        if size is None:
+            return bars
+        sized.append({**bar, "value": size})
+    return sized
+
+
 def source_numbers(corpus: list[str]) -> set[str]:
     """Every number the source states, plain and at its spoken magnitude.
 
     "$22 billion" gives ``22`` and ``22000000000``; "two million" gives ``2``
-    and ``2000000``. A graphic may show any of them.
+    and ``2000000``. "Between $25 and $30 billion" gives both ends at both
+    sizes. A graphic may show any of them.
     """
     from poindexter.services.news_shorts import _NUMBER_WORD_RE, _NUMBER_WORDS, _number_tokens
 
     text = " ".join(corpus)
     out = set(_number_tokens(text, spelled=True))
     spelled = _NUMBER_WORD_RE.sub(lambda m: _NUMBER_WORDS[m.group(1).lower()], text)
-    for match in _MAGNITUDE_WORD_RE.finditer(spelled):
+    for match in _MAGNITUDE_WORD_RE.finditer(_spell_out_ranges(spelled)):
         value = _to_float(match.group(1))
         if value is not None:
             out.add(_plain(value * _MAGNITUDES[match.group(2).lower()]))
-    for match in _MAGNITUDE_SUFFIX_RE.finditer(text):
+    for match in _MAGNITUDE_SUFFIX_RE.finditer(_spell_out_ranges(text)):
         value = _to_float(match.group(1))
         if value is not None:
             out.add(_plain(value * _SUFFIXES[match.group(2).lower()]))
@@ -182,7 +244,7 @@ def graphic_numbers(text: str) -> set[str]:
     from poindexter.services.news_shorts import _number_tokens
 
     out: set[str] = set()
-    rest = text
+    rest = _spell_out_ranges(text)
     for pattern, table in ((_MAGNITUDE_SUFFIX_RE, _SUFFIXES), (_MAGNITUDE_WORD_RE, _MAGNITUDES)):
         for match in pattern.finditer(rest):
             value = _to_float(match.group(1))
@@ -274,7 +336,7 @@ def _context_spec(data: dict[str, Any]) -> dict[str, Any]:
             "kind": "statement", "kicker": kicker, "line": data.get("context_main"),
             "accent": data.get("context_accent"),
         }
-    return {"kind": "compare", "kicker": kicker, "rows": rows}
+    return {"kind": "compare", "kicker": kicker, "rows": _bars_in_bytes(rows)}
 
 
 def clean_form(raw: str, *, corpus: list[str], url: str, site_config: Any) -> Form | None:
@@ -337,7 +399,7 @@ def clean_form(raw: str, *, corpus: list[str], url: str, site_config: Any) -> Fo
         else:
             faults.append(f"the comparison: {exc}{_FACT_INSTEAD}")
         compare = {}
-    catch = spec("the catch", {"kind": "catch", "bars": data.get("catch_bars"), "facts": data.get("catch_facts")})
+    catch = spec("the catch", {"kind": "catch", "bars": _bars_in_bytes(data.get("catch_bars")), "facts": data.get("catch_facts")})
     close = spec("the takeaway", {
         "kind": "tag", "top": "The takeaway", "main": data.get("close_main"),
         "accent": data.get("close_accent"), "foot": source_line,
@@ -362,7 +424,8 @@ def clean_form(raw: str, *, corpus: list[str], url: str, site_config: Any) -> Fo
                 "show only numbers the source states"
             )
         for bar in [*compare.get("rows", []), *catch["bars"]]:
-            if _plain(bar["value"]) not in graphic_numbers(bar["text"]):
+            in_bytes = {_plain(size) for size in _byte_sizes(bar["text"]).values()}
+            if _plain(bar["value"]) not in graphic_numbers(bar["text"]) | in_bytes:
                 faults.append(
                     f"the bar {bar['text']!r} has value {_plain(bar['value'])}, which is not a number in its "
                     "own text; a bar's value is the number its label shows"

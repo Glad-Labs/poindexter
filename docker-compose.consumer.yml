@@ -575,7 +575,7 @@ services:
   prefect-server:
     # Pin must match the prefect client pin in src/cofounder_agent/pyproject.toml.
     # Bump both together; see docker-compose.local.yml for the version-drift story.
-    image: prefecthq/prefect:3.6.29-python3.12
+    image: prefecthq/prefect:3.8.9-python3.12
     container_name: poindexter-prefect-server
     restart: unless-stopped
     depends_on:
@@ -616,7 +616,7 @@ services:
       start_period: 90s
 
   prefect-services:
-    image: prefecthq/prefect:3.6.29-python3.12
+    image: prefecthq/prefect:3.8.9-python3.12
     container_name: poindexter-prefect-services
     restart: unless-stopped
     depends_on:

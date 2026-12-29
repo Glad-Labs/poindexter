@@ -33,8 +33,8 @@ metadata:
       output_format: text
       description: "Writer-self-review pass — model reads its own draft and identifies cross-section contradictions before QA. Output: a numbered list of 'SECTION X conflicts with SECTION Y' lines, or exactly PASS when none found."
     - key: qa.self_review.contradictions_revise
-      output_format: markdown
-      description: 'Writer-self-review follow-up — given the contradiction list from qa.self_review.contradictions_review, fix only those specific issues without touching the rest of the draft.'
+      output_format: json
+      description: 'Writer-self-review follow-up — given the contradiction list from qa.self_review.contradictions_review, return the sentences to change as {"edits": [{"find", "replace"}]}. services/draft_edits.py applies them; the rest of the draft is never retyped.'
     - key: qa.self_consistency.summarize
       output_format: text
       description: "Self-consistency rail — produces a short article summary grounded strictly in the article body. Sampled N times at temperature>0; pairwise cosine similarity of the resulting summaries drives the rail's verdict."
@@ -407,15 +407,29 @@ If you find contradictions, output a numbered list of specific corrections neede
 ## qa.self_review.contradictions_revise
 
 ```text
-Here is your draft. Fix these specific contradictions and nothing else:
+An editor checked your draft and reported these contradictions:
 
-CONTRADICTIONS TO FIX:
+CONTRADICTIONS:
 {review_text}
 
-ORIGINAL DRAFT:
+DRAFT:
 {draft}
 
-Output only the revised draft. Keep the structure, length, and tone identical. Only change what's needed to resolve the contradictions. Preserve any [IMAGE: ...], [IMAGE-N: ...], and [HERO-IMAGE: ...] markers exactly as they appear — do not remove, renumber, reword, or relocate them.
+Resolve each real contradiction by clarifying or trimming the wording of one sentence:
+
+- When the two passages describe different situations, add the words that say which is which ("the cloud bill was $0.00").
+- When one passage claims more than the other supports, soften it or cut the part that goes too far.
+- When the two passages disagree about a fact (a number, a name, a date, which model or product), leave both as they are. You can't see the sources, so an editor settles those.
+- When the two passages agree after all, leave them as they are.
+
+Return one JSON object. Each edit replaces one sentence or phrase:
+
+{{"edits": [{{"find": "the sentence, copied exactly from the draft", "replace": "the corrected sentence"}}]}}
+
+- "find" is copied character for character from the draft, including punctuation and markdown, and is long enough to appear only once.
+- "replace" uses only the facts, numbers and names already in "find", and keeps every link and every [IMAGE: ...], [IMAGE-N: ...] and [HERO-IMAGE: ...] marker from "find".
+- Write the replacement in the same voice as the sentences around it.
+- When nothing needs changing, return {{"edits": []}}.
 ```
 
 ## qa.self_consistency.summarize

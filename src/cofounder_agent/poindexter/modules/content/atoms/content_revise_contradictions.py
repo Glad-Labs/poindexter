@@ -2,15 +2,16 @@
 
 Second half of the self-review pass. Consumes ``contradiction_review`` from
 ``content.detect_contradictions`` and asks the REVISER model (always
-``writer_self_review_model`` — this is the model whose text ships) to fix only
-those contradictions.
+``writer_self_review_model`` — this is the model whose text ships) for the
+sentences to change, as JSON. ``services/draft_edits.py`` applies them; the
+article is never retyped.
 
-A revision is accepted only if it stays inside the minimal-edit contract
-(poindexter#1000): length ratio within
-``writer_self_review_min/max_length_ratio`` AND no planning/deliberation dump.
-On any rejection the ORIGINAL draft is kept and a per-model
-``self_review_revision_rejected`` finding is emitted — the reviser is blamed,
-not the detector, because it is the reviser's output that failed.
+An edit is applied only when it is a clarification or a cut: its text occurs
+once, and it adds no number, model name or swapped name. The result must also
+stay within ``writer_self_review_min/max_length_ratio``. When no edit can be
+applied the ORIGINAL draft is kept and a per-model
+``self_review_revision_rejected`` finding says why — the reviser is named, not
+the detector, because it is the reviser's output that failed.
 
 No-ops when ``contradiction_review`` is empty, so the node is safe on every
 run and the graph needs no conditional edge.

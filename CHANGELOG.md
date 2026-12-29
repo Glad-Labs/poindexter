@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## [0.169.2](https://github.com/Glad-Labs/poindexter/compare/v0.169.1...v0.169.2) (2026-12-29)
+
+
+### Bug Fixes
+
+* **brief:** show how many PRs are waiting instead of a false zero ([#4950](https://github.com/Glad-Labs/poindexter/issues/4950))
+* **content:** keep the citations our own research supplied ([#4949](https://github.com/Glad-Labs/poindexter/issues/4949))
+* **content:** stop claiming every model in our speed chart shares one GPU ([#4954](https://github.com/Glad-Labs/poindexter/issues/4954))
+* **content:** stop deleting links to our own posts and URLs in code ([#4953](https://github.com/Glad-Labs/poindexter/issues/4953))
+* **content:** tell the writer which revision pass is the last, and clear what it leaves ([#4948](https://github.com/Glad-Labs/poindexter/issues/4948))
+* **video:** check what a number in a Short's title measures, not only that it exists ([#4947](https://github.com/Glad-Labs/poindexter/issues/4947))
+* **video:** read a news story's page before spending a Short on it ([#4951](https://github.com/Glad-Labs/poindexter/issues/4951))
+
 ## [0.169.1](https://github.com/Glad-Labs/poindexter/compare/v0.169.0...v0.169.1) (2026-12-28)
 
 
