@@ -31,7 +31,7 @@ Never raises: a failed call or a missing fix prompt comes back as
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 from poindexter.services.logger_config import get_logger
@@ -42,6 +42,8 @@ logger = get_logger(__name__)
 Check = Callable[[str], tuple[str, str]]
 #: The corrective prompt for a rejection reason, or ``None`` for "no retry".
 FixPrompt = Callable[[str], "str | None"]
+#: A second look at a text that passed ``check``: ``""`` to publish it, else the reason.
+Verify = Callable[[str], Awaitable[str]]
 
 
 async def generate_checked_line(
@@ -59,6 +61,7 @@ async def generate_checked_line(
     label: str = "line",
     task_id: str | None = None,
     max_fixes: int = 1,
+    verify: Verify | None = None,
 ) -> tuple[str, str]:
     """Return ``(text, note)``.
 
@@ -68,7 +71,10 @@ async def generate_checked_line(
     ``"rejected twice (…)"`` (``"rejected 3 times (…)"`` with more fixes
     allowed). ``max_fixes`` is how many corrective calls may follow the first;
     raise it for a reply with many fields to get right at once. ``label``
-    names the text in logs and notes.
+    names the text in logs and notes. ``verify`` is an awaited check for what
+    code cannot judge (another model reading the line); it sees only text that
+    passed ``check``, and its reason is handled like any other rejection. One
+    that raises passes the text.
     """
     from poindexter.services.llm_providers.dispatcher import dispatch_complete
     from poindexter.utils.exception_format import describe_exception
@@ -94,6 +100,16 @@ async def generate_checked_line(
             )
             return "", f"{label} call failed: {describe_exception(exc)}"
         text, reason = check(raw)
+        if text and verify is not None:
+            try:
+                reason = await verify(text)
+            except Exception as exc:  # noqa: BLE001 — a broken second look is not a verdict
+                logger.warning(
+                    "[checked_llm_line] %s second check failed (%s)", label, describe_exception(exc),
+                )
+                reason = ""
+            if reason:
+                text = ""
         if text:
             return text, "retry" if attempt else ""
         if attempt + 1 >= attempts:
@@ -117,4 +133,4 @@ async def generate_checked_line(
     return "", f"rejected {times} ({reason})"
 
 
-__all__ = ["Check", "FixPrompt", "generate_checked_line"]
+__all__ = ["Check", "FixPrompt", "Verify", "generate_checked_line"]

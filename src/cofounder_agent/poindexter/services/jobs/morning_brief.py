@@ -11,7 +11,7 @@ Sections in the brief:
 3. Failed tasks with sample error messages
 4. Alert counts per severity
 5. Cost spent (cloud vs local-zero)
-6. Open PRs >24h with green CI (best-effort via ``gh`` if on PATH)
+6. Open PRs >24h with green CI (from the brain's ``pr_staleness`` probe rows)
 7. Brain probe failures from ``audit_log``
 
 Config (``plugin.job.morning_brief``)
@@ -24,7 +24,6 @@ Config (``plugin.job.morning_brief``)
 from __future__ import annotations
 
 import logging
-from datetime import datetime, timezone
 from typing import Any
 
 from poindexter.plugins.job import JobResult
@@ -99,8 +98,7 @@ class MorningBriefJob:
                 ok=False, detail=f"data gather failed: {describe_exception(exc)}", changes_made=0,
             )
 
-        # Open PRs come from a subprocess and are entirely optional.
-        data["open_prs"] = await _gather_open_prs()
+        data["open_pr_count"] = await _gather_open_pr_count(pool, lookback_hours)
 
         # ---- Format (operator-local date header; store-UTC/present-local) ----
         from poindexter.services.clock import get_operator_tz
@@ -387,77 +385,37 @@ async def _gather_brief_data(pool: Any, lookback_hours: int) -> dict[str, Any]:
     }
 
 
-async def _gather_open_prs() -> list[dict[str, Any]]:
-    """List open PRs >24h with green CI via ``gh`` (best-effort).
+async def _gather_open_pr_count(pool: Any, lookback_hours: int) -> int | None:
+    """Open PRs past the staleness age with green CI, or ``None`` if unknown.
 
-    Lazy-imported subprocess so the module's import time stays fast and
-    workers without ``gh`` on PATH still load the job.
+    The brain's ``pr_staleness`` probe already measures this hourly and writes
+    it to ``audit_log``; the brief reads its newest row. It used to run ``gh``
+    itself, with no token and no repo to run in, and printed the failure as
+    "0" every morning. A newest row that is a failed pass, has no count, or
+    is older than the window means unknown, never zero.
     """
-    import asyncio
-    import json
-    import shutil
-
-    if not shutil.which("gh"):
-        logger.warning(
-            "[morning_brief] gh CLI not on PATH — skipping open-PRs section"
-        )
-        return []
-
-    cmd = [
-        "gh", "pr", "list",
-        "--search", "is:pr is:open",
-        "--json", "number,title,url,createdAt,statusCheckRollup",
-        "--limit", "30",
-    ]
     try:
-        proc = await asyncio.create_subprocess_exec(
-            *cmd,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
+        row = await pool.fetchrow(
+            """
+            SELECT event_type, details->>'waiting_green_prs' AS waiting
+            FROM audit_log
+            WHERE event_type IN ('probe.pr_staleness_cycle', 'probe.pr_staleness_failed')
+              AND timestamp >= NOW() - ($1::text)::interval
+            ORDER BY timestamp DESC
+            LIMIT 1
+            """,
+            f"{lookback_hours} hours",
         )
-        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=30)
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("[morning_brief] gh subprocess failed: %s", describe_exception(exc))
-        return []
-
-    if proc.returncode != 0:
-        logger.warning(
-            "[morning_brief] gh returned %s: %s",
-            proc.returncode, (stderr or b"").decode("utf-8", errors="replace")[:200],
-        )
-        return []
-
-    try:
-        prs = json.loads(stdout.decode("utf-8", errors="replace"))
-    except json.JSONDecodeError as exc:
-        logger.warning("[morning_brief] gh JSON parse failed: %s", describe_exception(exc))
-        return []
-
-    cutoff = datetime.now(timezone.utc).timestamp() - 24 * 3600
-    matched: list[dict[str, Any]] = []
-    for pr in prs:
-        created_iso = pr.get("createdAt", "")
-        try:
-            created_ts = datetime.fromisoformat(
-                created_iso.replace("Z", "+00:00"),
-            ).timestamp()
-        except (TypeError, ValueError):
-            continue
-        if created_ts > cutoff:
-            continue  # too new
-        rollup = pr.get("statusCheckRollup") or []
-        # Green = every check completed with conclusion in {SUCCESS, NEUTRAL, SKIPPED}
-        # or empty (no checks configured). Mirrors gh's "All checks passing".
-        all_green = all(
-            (c.get("conclusion") or "SUCCESS")
-            in ("SUCCESS", "NEUTRAL", "SKIPPED")
-            for c in rollup
-        )
-        if all_green:
-            matched.append(
-                {"number": pr.get("number"), "title": pr.get("title"), "url": pr.get("url")}
-            )
-    return matched
+        if (
+            row is None
+            or row["event_type"] != "probe.pr_staleness_cycle"
+            or row["waiting"] is None
+        ):
+            return None
+        return int(row["waiting"])
+    except Exception as exc:  # noqa: BLE001 — one section must not cost the brief
+        logger.warning("[morning_brief] open-PR count failed: %s", describe_exception(exc))
+        return None
 
 
 # ---------------------------------------------------------------------------
@@ -561,9 +519,10 @@ def _format_brief(
         lines.append(f"\U0001F41B **Failed tasks ({lookback_hours}h):** 0")
 
     # Open PRs
-    open_prs = data.get("open_prs") or []
+    open_pr_count = data.get("open_pr_count")
     lines.append(
-        f"\U0001F6E0 **Open PRs >24h with green CI:** {len(open_prs)}"
+        "\U0001F6E0 **Open PRs >24h with green CI:** "
+        + ("unknown (no recent PR check)" if open_pr_count is None else str(open_pr_count))
     )
 
     # Brain probes

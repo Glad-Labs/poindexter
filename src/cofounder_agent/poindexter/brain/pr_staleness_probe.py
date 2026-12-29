@@ -1077,6 +1077,11 @@ async def run_pr_staleness_probe(
     _state["failing_detail"] = None
     await _close_failure_episode(pool, repo=repo, notify_fn=notify_fn)
 
+    # Every PR past the age threshold with green CI, whether or not it is in
+    # its quiet period: the standing count, not this pass's news. The morning
+    # brief (services/jobs/morning_brief.py) reads it off the cycle row.
+    waiting_green_prs = len(stale_prs) + skipped_deduped
+
     if not stale_prs:
         summary: dict[str, Any] = {
             "ok": True,
@@ -1104,6 +1109,7 @@ async def run_pr_staleness_probe(
                 "skipped_too_young": skipped_too_young,
                 "skipped_ci_not_green": skipped_ci_not_green,
                 "skipped_deduped": skipped_deduped,
+                "waiting_green_prs": waiting_green_prs,
             },
         )
         return summary
@@ -1155,6 +1161,10 @@ async def run_pr_staleness_probe(
             "stale_prs": len(stale_prs),
             "pr_numbers": pr_numbers,
             "alert_emitted": alert_emitted,
+            "skipped_too_young": skipped_too_young,
+            "skipped_ci_not_green": skipped_ci_not_green,
+            "skipped_deduped": skipped_deduped,
+            "waiting_green_prs": waiting_green_prs,
         },
     )
     logger.info("[PR_STALENESS] %s", summary["detail"])

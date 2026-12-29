@@ -198,6 +198,16 @@ writer is told (its `writer_prompt_override`, set with
 writer_min_length_ratio` words gets ONE expansion pass, and the longer
    of the two is kept.
 
+The loop runs at most `writer_rag_two_pass_max_revision_loops` times (3). The
+last pass uses its own prompt, `atoms.two_pass_writer.revise_final_prompt`,
+because the ordinary one lets the writer leave a marker "so the next pass can
+fill it": where research has no answer it rewrites the passage without the fact.
+Anything still left is removed in code before the length expansion
+(`_strip_revision_leftovers`): the marker, a list item that was only a label and
+a marker, and a "Note: the marker stays for the next pass" paragraph at the top
+or bottom. Six first drafts from October to December 2026 carried one of these.
+None was published, but each cost a QA rewrite.
+
 **Output budget.** Every one of those calls (draft, revise, expand) is capped
 at `target_length × content_gen_token_mult_standard` tokens (8 by default;
 `content_gen_token_mult_thinking`, 12, for a thinking model), the same budget

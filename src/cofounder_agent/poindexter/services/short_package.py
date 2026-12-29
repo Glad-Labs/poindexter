@@ -30,6 +30,10 @@ This module gives the Short the same treatment:
   ``video.short_description`` prompt, with the same number and opener checks.
   The links and hashtags are added after it by ``youtube_payload``.
 
+Both then get a second look from another model when they carry a number
+(``services/number_meaning.py``): code sees that "$600 billion" is in the
+story, not that the story said it of all exports and the title of AI servers.
+
 Each gets one corrective retry carrying the rejection reason
 (``services/checked_llm_line.py``). A line that fails twice is left empty, and
 the upload falls back to the narration-derived title and opener, which is what
@@ -291,6 +295,7 @@ async def generate_short_package(
         return ShortPackage(title_note="no site_config or pool", composed_at=stamp)
 
     from poindexter.services.checked_llm_line import generate_checked_line
+    from poindexter.services.number_meaning import SOURCE_MAX_CHARS_DEFAULT, misused_number
     from poindexter.services.prompt_manager import get_prompt_manager
 
     title_max = max(20, _sc_int(site_config, "youtube_short_title_max_chars", TITLE_MAX_CHARS_DEFAULT))
@@ -309,6 +314,27 @@ async def generate_short_package(
     prompts = get_prompt_manager()
     summary_line = summary or "(no summary)"
 
+    async def verify(line: str) -> str:
+        if not _sc_bool(site_config, "youtube_short_number_check_enabled", True):
+            return ""
+        return await misused_number(
+            line,
+            # The narration first: it is what the Short says, and a long
+            # article is cut from the end.
+            source=f"{script}\n\n{long_title}\n{summary}\n{content}",
+            pool=pool,
+            model=str(
+                _sc(site_config, "youtube_short_number_check_model", "")
+                or _sc(site_config, "structured_extraction_model", "")
+            ).strip(),
+            phase="youtube_short_number_check",
+            max_source_chars=max(1000, _sc_int(
+                site_config, "youtube_short_number_check_source_chars", SOURCE_MAX_CHARS_DEFAULT,
+            )),
+            timeout_s=call["timeout_s"],
+            task_id=task_id,
+        )
+
     title, title_note = await generate_checked_line(
         prompt=prompts.get_prompt(
             "video.short_title", long_title=long_title or "(none)", summary=summary_line,
@@ -322,6 +348,7 @@ async def generate_short_package(
             "video.short_title_fix", reason=reason, max_chars=title_max, max_words=title_words,
         ),
         phase="youtube_short_title",
+        verify=verify,
         label="short title",
         **call,
     )
@@ -337,6 +364,7 @@ async def generate_short_package(
             "video.short_description_fix", reason=reason, max_chars=desc_max,
         ),
         phase="youtube_short_description",
+        verify=verify,
         label="short description",
         **call,
     )

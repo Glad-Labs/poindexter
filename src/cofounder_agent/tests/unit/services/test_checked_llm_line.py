@@ -41,3 +41,35 @@ async def test_it_stops_after_the_allowed_corrections(monkeypatch, kwargs, made,
     result, calls = await _run(monkeypatch, ["a", "b", "c", "d"], **kwargs)
     assert result == ("", f"rejected {times} (bad line)")
     assert len(calls) == made
+
+
+@pytest.mark.asyncio
+async def test_a_second_look_can_send_a_line_back_with_its_reason(monkeypatch):
+    seen = []
+
+    async def _verify(text):
+        seen.append(text)
+        return "" if len(seen) > 1 else "600 counts something else"
+
+    result, calls = await _run(monkeypatch, ["good", "good"], verify=_verify)
+    assert result == ("ok", "retry")
+    assert calls[1][2]["content"] == "FIX: 600 counts something else"
+    assert seen == ["ok", "ok"]  # it reads the checked text, not the raw reply
+
+
+@pytest.mark.asyncio
+async def test_the_second_look_never_sees_a_line_code_already_refused(monkeypatch):
+    async def _verify(_text):
+        raise AssertionError("called on a rejected line")
+
+    result, _ = await _run(monkeypatch, ["a", "b"], verify=_verify)
+    assert result == ("", "rejected twice (bad line)")
+
+
+@pytest.mark.asyncio
+async def test_a_second_look_that_breaks_passes_the_line(monkeypatch):
+    async def _verify(_text):
+        raise TimeoutError("slow")
+
+    result, calls = await _run(monkeypatch, ["good"], verify=_verify)
+    assert result == ("ok", "") and len(calls) == 1

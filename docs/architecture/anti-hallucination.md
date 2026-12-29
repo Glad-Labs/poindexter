@@ -403,6 +403,22 @@ at draft time, the fix is a deterministic lookup, not a guess:
     MATCH, so it can be loose on FRAME; advisory is loose on match, so it stays
     strict on frame. The seam is `find_attributions(…, repair=True)`, broadening
     the conservative `_SUBJECT_VERBS` with `_REPAIR_EXTRA_VERBS`.
+  - **What gets removed first (2026-12-28).** `scrub_fabricated_links` runs
+    before this repair, in the writer and again in `content.normalize_draft`. It
+    keeps a link whose URL is in the writer's research, on any domain, and
+    otherwise falls back to the trusted-host list (`trusted_source_domains`, or
+    about 26 built-in sites). Before, only the host list decided. Over the 257
+    articles since July that is 1,227 outside links: 1,193 came from the
+    research and 984 of those were removed. The repair put back the ones whose
+    sentence named the source, so about 7 in 10 were linked again by
+    publication; the rest reached the critic as unlinked claims. The research
+    now also includes what the revise loop looked up (`FOUND WHILE REVISING:`).
+  - **Our own posts, and code (2026-12-29).** Both callers of
+    `scrub_fabricated_links` pass `site_config`, so it knows the site's domain,
+    and a slug is real when any published post has it. Before that, every
+    absolute link to our own posts was removed: the writer is handed them as
+    `{site_url}/posts/<slug>`. A URL inside a code fence or inline code is part
+    of a command and is never removed.
   - **Re-point pass (scan-3, same atom).** The writer also fabricates citations
     the other way: it wraps a brand in a markdown link to that brand's _own_
     domain but invents the **path** — a 404 the host-only `scrub_fabricated_links`

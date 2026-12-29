@@ -17,7 +17,8 @@ The flow, one task per Short (``template_slug='news_short'``,
    already used, asks the niche scope check (``services/topic_scope.py``)
    which are in scope and takes the best-scored one. Unlike the batch sweep it
    fails CLOSED: a story the check could not judge is not used, because a
-   wrong pick costs a GPU render. :func:`enqueue_news_short` queues the task;
+   wrong pick costs a GPU render. A story whose page cannot carry a script
+   gives way to the next one. :func:`enqueue_news_short` queues the task;
    ``EnqueueNewsShortsJob`` does both on a schedule.
 2. **Research** (``news_short.research``). The story's own page is fetched
    (``WebResearcher.fetch_page_text``) and is the whole corpus: a story whose
@@ -260,6 +261,7 @@ class PickResult:
     story: NewsStory | None = None
     considered: int = 0
     in_scope: int = 0
+    unreadable: int = 0
     note: str = ""
     errors: list[str] = field(default_factory=list)
 
@@ -295,13 +297,42 @@ async def pick_story(pool: Any, site_config: Any) -> PickResult:
     result.errors = list(scope.errors)
     in_scope = [story for i, story in enumerate(stories) if f"n{i}" in scope.in_scope]
     if in_scope:
-        result.story = await _pick_by_hook(in_scope, niche, site_config, result)
+        result.story = await _pick_readable(in_scope, niche, site_config, result)
         return result
     result.note = (
         f"none of {len(stories)} stories judged in scope"
         + (f" ({len(scope.unjudged)} unjudged)" if scope.unjudged else "")
     )
     return result
+
+
+async def _pick_readable(
+    stories: list[NewsStory], niche: Any, site_config: Any, result: PickResult,
+) -> NewsStory | None:
+    """The best-hooked story whose own page can carry a script.
+
+    :func:`research` refuses a page under ``news_shorts_min_source_chars``, and
+    by then the task exists and has used one of the day's
+    ``news_shorts_per_day``: on 2026-12-28 a link to a tweet did that and the
+    channel got one Short instead of two. So the page is read before the story
+    is queued, and an unreadable one gives way to the next pick. At most
+    ``news_shorts_hook_pick_max_stories`` pages are tried.
+    """
+    remaining = list(stories)
+    tries = max(1, _sc_int(site_config, "news_shorts_hook_pick_max_stories", 8))
+    for _ in range(min(tries, len(remaining))):
+        story = await _pick_by_hook(remaining, niche, site_config, result)
+        text, minimum = await _story_page(site_config, story)
+        if len(text) >= minimum:
+            return story
+        result.unreadable += 1
+        logger.info(
+            "[news_shorts] passed over %r: %s gave %d readable character(s), under %d",
+            story.title[:80], story.url, len(text), minimum,
+        )
+        remaining = [s for s in remaining if s.pool_id != story.pool_id]
+    result.note = f"none of {result.unreadable} in-scope story page(s) tried could be read"
+    return None
 
 
 async def _pick_by_hook(
@@ -457,6 +488,16 @@ async def _niche_subject(pool: Any, slug: str) -> str:
     return (niche.topic_subject or "").strip() if niche is not None else ""
 
 
+async def _story_page(site_config: Any, story: NewsStory) -> tuple[str, int]:
+    """The story page's readable text and the fewest characters a script needs."""
+    from poindexter.services.web_research import WebResearcher
+
+    max_chars = max(1000, _sc_int(site_config, "news_shorts_source_max_chars", DEFAULT_SOURCE_MAX_CHARS))
+    text = await WebResearcher(site_config=site_config).fetch_page_text(story.url, max_chars=max_chars)
+    min_chars = max(0, _sc_int(site_config, "news_shorts_min_source_chars", DEFAULT_MIN_SOURCE_CHARS))
+    return text, min_chars
+
+
 async def research(
     pool: Any, site_config: Any, story: NewsStory, *, niche: str = "",
 ) -> dict[str, Any]:
@@ -466,11 +507,7 @@ async def research(
     written from a headline and a feed summary has to invent everything else,
     so a page shorter than ``news_shorts_min_source_chars`` stops the run.
     """
-    from poindexter.services.web_research import WebResearcher
-
-    max_chars = max(1000, _sc_int(site_config, "news_shorts_source_max_chars", DEFAULT_SOURCE_MAX_CHARS))
-    text = await WebResearcher(site_config=site_config).fetch_page_text(story.url, max_chars=max_chars)
-    min_chars = max(0, _sc_int(site_config, "news_shorts_min_source_chars", DEFAULT_MIN_SOURCE_CHARS))
+    text, min_chars = await _story_page(site_config, story)
     if len(text) < min_chars:
         raise ValueError(
             f"news_short: the story page {story.url} gave {len(text)} readable "

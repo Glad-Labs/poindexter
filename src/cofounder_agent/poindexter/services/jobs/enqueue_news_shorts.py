@@ -88,7 +88,9 @@ class EnqueueNewsShortsJob:
         except Exception as exc:  # noqa: BLE001 — a failed pick retries next hour
             return JobResult(ok=False, detail=f"story pick failed: {describe_exception(exc)}",
                              changes_made=0, metrics=metrics)
-        metrics.update(considered=picked.considered, in_scope=picked.in_scope)
+        metrics.update(
+            considered=picked.considered, in_scope=picked.in_scope, unreadable=picked.unreadable,
+        )
         if picked.story is None:
             return JobResult(ok=True, detail=picked.note or "no story", changes_made=0, metrics=metrics)
 

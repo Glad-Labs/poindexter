@@ -19,12 +19,13 @@ from poindexter.services.prompt_manager import UnifiedPromptManager
 
 _TWO_PASS_KEYS = (
     "atoms.two_pass_writer.revise_prompt",
+    "atoms.two_pass_writer.revise_final_prompt",
     "atoms.two_pass_writer.generate_with_context",
 )
 
 
 def test_two_pass_keys_resolve_from_skill() -> None:
-    """Both keys must load from skills/content/two-pass-writer/SKILL.md."""
+    """Every key must load from skills/content/two-pass-writer/SKILL.md."""
     pm = UnifiedPromptManager()
     for key in _TWO_PASS_KEYS:
         assert key in pm.prompts, f"{key} did not load from the two-pass-writer skill"
@@ -41,6 +42,10 @@ def test_two_pass_templates_have_placeholders() -> None:
     # The marker syntax must survive verbatim — that's how the model knows
     # what to substitute.
     assert "[EXTERNAL_NEEDED:" in revise
+
+    final = pm.prompts["atoms.two_pass_writer.revise_final_prompt"]["template"]
+    assert "{draft}" in final and "{aug_block}" in final and "[EXTERNAL_NEEDED:" in final
+    assert "next pass" in revise and "next pass" not in final  # there isn't one
 
     generate = pm.prompts["atoms.two_pass_writer.generate_with_context"]["template"]
     assert "{topic}" in generate

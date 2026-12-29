@@ -6,8 +6,8 @@ Two pure functions the content pipeline relies on at multiple stages:
   whitespace with ASCII equivalents. Ollama (and other LLMs) produce these
   characters frequently and they trip up downstream rendering / search.
 
-- :func:`scrub_fabricated_links` — strip markdown / bare URLs whose host
-  isn't in the trusted allowlist, and drop internal ``/posts/<slug>``
+- :func:`scrub_fabricated_links` — strip markdown / bare URLs that are in
+  neither the writer's research nor the trusted-host list, and drop internal ``/posts/<slug>``
   links whose slug doesn't exist in the real-slug cache. Local LLMs
   hallucinate URLs; this is the cheap defensive layer before URL
   validation catches the stragglers.
@@ -20,6 +20,7 @@ until the stages switch to the canonical import path.
 
 from __future__ import annotations
 
+import html
 import logging
 import re
 from typing import Any
@@ -151,12 +152,45 @@ def _should_drop_scrubbed_link(
     return prev_tok not in _DANGLING_CONNECTORS
 
 
+_SOURCE_URL_RE = re.compile(r"https?://[^\s)\]\"'<>]+")
+
+
+def _url_key(url: str) -> str:
+    """A URL as compared between a draft and its research: scheme, ``www.``,
+    fragment and trailing punctuation don't make it a different page."""
+    key = html.unescape(url).split("#", 1)[0].rstrip("/.,;:!?")
+    key = re.sub(r"^https?://(?:www\.)?", "", key, flags=re.IGNORECASE)
+    host, slash, path = key.partition("/")
+    return f"{host.lower()}{slash}{path}"
+
+
+_FENCED_CODE_RE = re.compile(r"^[ \t]*(`{3,}|~{3,}).*?^[ \t]*\1[^\n]*$", re.MULTILINE | re.DOTALL)
+_INLINE_CODE_RE = re.compile(r"(?<!`)`[^`\n]+`(?!`)")
+
+
+def _spans(pattern: re.Pattern[str], text: str) -> list[tuple[int, int]]:
+    return [m.span() for m in pattern.finditer(text)]
+
+
+def _inside(pos: int, spans: list[tuple[int, int]]) -> bool:
+    return any(start <= pos < end for start, end in spans)
+
+
 def scrub_fabricated_links(
     content: str,
     known_slugs: set[str] | None = None,
     site_config: Any = None,
+    source_text: str | None = None,
 ) -> str:
     """Remove fabricated/hallucinated URLs from LLM-generated content.
+
+    ``source_text`` is the research the writer was given. A URL that is in it is
+    a citation, whatever its domain, and stays. Until 2026-12-28 only the domain
+    list decided, and it names about 26 sites: over the 257 articles since July
+    that cited anything, 1,193 of 1,227 outside links came from the research and
+    984 of those were removed here, 42 of them with their words ("An 8B model in
+    16-bit needs. Not 4."). A later step put back the ones whose sentence named
+    the source.
 
     Keeps the link text for markdown links, drops the href. Removes bare
     URLs whose host isn't trusted. Internal ``/posts/<slug>`` links get
@@ -169,9 +203,15 @@ def scrub_fabricated_links(
     stage pulls it from ``content_generator._internal_links_cache``)
     should pass it explicitly.
 
+    A URL inside code is part of a command, not a citation, and stays:
+    ``curl http://localhost:11434/api/generate -d`` used to publish as
+    ``curl  -d``.
+
     ``site_config`` is the DI seam (#330). When None, falls back to a
-    fresh env-fallback SiteConfig — production callers should thread the
-    lifespan-bound instance through.
+    fresh env-fallback SiteConfig, which does not know the site's own domain,
+    so every absolute link to our own posts reads as fabricated. Production
+    callers must thread the lifespan-bound instance through; until 2026-12-29
+    neither did, and one draft lost all five of its links to our posts.
     """
     if site_config is None:
         from poindexter.services.site_config import SiteConfig
@@ -180,10 +220,13 @@ def scrub_fabricated_links(
     trusted = _resolve_trusted_domains(site_config)
     own_domain = (site_config.get("site_domain", "") or "").lower()
     slug_allowlist = known_slugs or set()
+    sourced = {_url_key(u) for u in _SOURCE_URL_RE.findall(source_text or "")}
 
     scrubbed_count = 0
 
     def _is_trusted(url: str) -> bool:
+        if _url_key(url) in sourced:
+            return True
         try:
             host = (urlparse(url).hostname or "").lower()
             return any(
@@ -215,6 +258,8 @@ def scrub_fabricated_links(
     def _replace_md_link(m: re.Match[str]) -> str:
         nonlocal scrubbed_count
         lead_ws, text, url = m.group(1), m.group(2), m.group(3)
+        if _inside(m.start(2), fences):
+            return m.group(0)
         if _is_trusted(url) and _is_real_internal_link(url):
             return m.group(0)  # keep link intact (incl. leading whitespace)
         scrubbed_count += 1
@@ -228,6 +273,8 @@ def scrub_fabricated_links(
         # Inline-prose anchor — drop only the href, keep the text as before.
         return f"{lead_ws}{text}"
 
+    fences = _spans(_FENCED_CODE_RE, content)
+
     # The leading ``[ \t]*`` capture lets us absorb the link's preceding space
     # when we remove an appended citation outright ("too [Title](url). X" ->
     # "too. X"), without disturbing real markdown links we keep.
@@ -239,11 +286,14 @@ def scrub_fabricated_links(
     def _replace_bare_url(m: re.Match[str]) -> str:
         nonlocal scrubbed_count
         url = m.group(0)
-        if _is_trusted(url):
+        if _is_trusted(url) or _inside(m.start(), code):
             return url
         scrubbed_count += 1
         return ""
 
+    # Recomputed: the pass above moved the offsets. Inline code counts only
+    # here, because a link's anchor may itself be code.
+    code = _spans(_FENCED_CODE_RE, content) + _spans(_INLINE_CODE_RE, content)
     content = re.sub(
         r"(?<!\()https?://[^\s\)\]\"'>,]+",
         _replace_bare_url, content,

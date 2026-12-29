@@ -2012,7 +2012,7 @@ wheels = [
 
 [[package]]
 name = "poindexter-voice-bridge"
-version = "0.169.0"
+version = "0.169.1"
 source = { editable = "." }
 dependencies = [
     { name = "asyncpg" },

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
+import pytest
+
 from poindexter.services.text_utils import (
     DEFAULT_TRUSTED_DOMAINS,
     normalize_text,
@@ -36,6 +38,20 @@ class TestScrubFabricatedLinks:
         }
         defaults.update(kwargs)
         return SimpleNamespace(get=lambda k, d="": defaults.get(k, d))
+
+    @pytest.mark.parametrize("body", [
+        "Run it:\n\n```bash\ncurl http://localhost:11434/api/generate -d '{}'\n```\n\nDone.",
+        "```python\nurl = 'http://localhost:8000/v1'  # [x](https://made-up.example/a)\n```",
+        "Point it at `http://localhost:11434` first.",
+    ])
+    def test_a_url_in_code_is_kept(self, body):
+        """Published once as ``curl  -d '{``: the command lost its address."""
+        assert scrub_fabricated_links(body, site_config=self._site_cfg()) == body
+
+    def test_a_url_outside_code_is_still_removed_beside_a_fence(self):
+        body = "```\nhttp://localhost:1\n```\n\nSee https://made-up.example/a and [`x`](https://made-up.example/b)."
+        out = scrub_fabricated_links(body, site_config=self._site_cfg())
+        assert "http://localhost:1" in out and "made-up" not in out and "`x`" in out
 
     def test_keeps_trusted_markdown_link(self):
         body = "See [docs](https://github.com/python/cpython) for more."
@@ -133,6 +149,52 @@ class TestScrubFabricatedLinks:
         out = scrub_fabricated_links(body, site_config=self._site_cfg())
         assert "made-up.example" not in out  # href still dropped
         assert "live in The CUDA Programming Guide." in out  # anchor kept
+
+    def test_a_link_from_the_research_stays_whatever_its_domain(self):
+        # Task 71f9220f, 2026-12-28: this shipped as "An 8B model in 16-bit
+        # needs. Not 4." although the page was in the writer's SOURCES.
+        url = "https://ailocalcheck.com/guides/gguf-quantization-explained"
+        body = f"An 8B model in 16-bit needs [over 16 GB, and the Q4_K_M version weighs 4.68 GB]({url}). Not 4."
+        research = f"- [GGUF Quantization Explained]({url}): Q4_K_M is 4.68 GB."
+        assert scrub_fabricated_links(body, site_config=self._site_cfg(), source_text=research) == body
+        assert url not in scrub_fabricated_links(body, site_config=self._site_cfg(), source_text="- other")
+
+    @pytest.mark.parametrize("cited", [
+        "https://www.example-news.com/a/story/",
+        "http://example-news.com/a/story",
+        "https://Example-News.com/a/story#section",
+    ])
+    def test_the_same_page_spelled_differently_still_counts(self, cited):
+        research = "- [Story](https://example-news.com/a/story): text"
+        body = f"It [was reported]({cited}) today."
+        assert scrub_fabricated_links(body, site_config=self._site_cfg(), source_text=research) == body
+
+    def test_a_sourced_query_string_survives_html_escaping(self):
+        research = "See https://example-news.com/a?x=1&amp;y=2."
+        body = "It [was reported](https://example-news.com/a?x=1&y=2)."
+        assert scrub_fabricated_links(body, site_config=self._site_cfg(), source_text=research) == body
+
+    def test_another_page_on_a_researched_site_is_still_invented(self):
+        research = "- [Story](https://example-news.com/a/story): text"
+        out = scrub_fabricated_links(
+            "It [was reported](https://example-news.com/a/other) and https://example-news.com/b too.",
+            site_config=self._site_cfg(), source_text=research,
+        )
+        assert "example-news.com" not in out and "It was reported and" in out
+
+    def test_a_bare_researched_url_stays(self):
+        body = "Read it at https://example-news.com/a/story."
+        assert scrub_fabricated_links(
+            body, site_config=self._site_cfg(), source_text="https://example-news.com/a/story",
+        ) == body
+
+    def test_the_research_does_not_vouch_for_our_own_unknown_post(self):
+        body = "As [we said](https://example.com/posts/made-up)."
+        out = scrub_fabricated_links(
+            body, known_slugs={"real"}, site_config=self._site_cfg(site_domain="example.com"),
+            source_text="https://example.com/posts/made-up",
+        )
+        assert "/posts/made-up" not in out
 
     def test_default_trusted_domains_freezeset(self):
         # Sanity — the frozenset should include canonical references.

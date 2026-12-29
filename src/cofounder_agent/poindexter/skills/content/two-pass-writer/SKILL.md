@@ -12,6 +12,9 @@ metadata:
     - key: atoms.two_pass_writer.revise_prompt
       output_format: markdown
       description: 'Two-pass revision-stage prompt — rewrites a draft, substituting [EXTERNAL_NEEDED: ...] markers with the corresponding external facts.'
+    - key: atoms.two_pass_writer.revise_final_prompt
+      output_format: markdown
+      description: 'The revise prompt for the last pass the loop allows: fills what the research answers and rewrites the passage around anything it does not, leaving no marker and no note to the editor.'
     - key: atoms.two_pass_writer.generate_with_context
       output_format: markdown
       description: 'Generic RAG-writer prompt — builds a blog draft from topic, angle, optional extra instructions, and background-snippet context. Used by ai_content_generator.generate_with_context (the draft-stage call inside atoms.two_pass_writer).'
@@ -22,7 +25,7 @@ metadata:
 
 # Two-pass writer skill
 
-Two prompts the canonical_blog pipeline uses to draft and revise niche-driven
+The prompts the canonical_blog pipeline uses to draft and revise niche-driven
 posts. The architect routes on the `description` above; `UnifiedPromptManager`
 resolves each template by `key` (Langfuse override still wins over the bodies
 below).
@@ -46,6 +49,38 @@ should be about as long as the original and end on a complete sentence.
 
 If revision exposes a new claim that needs outside support, mark it
 [EXTERNAL_NEEDED: ...] again so the next pass can fill it.
+
+Reply with the post itself, from its first line to its last. A gap you could
+not fill is recorded by its marker, so it needs no note.
+
+Original draft:
+{draft}
+
+External facts:
+{aug_block}
+```
+
+## atoms.two_pass_writer.revise_final_prompt
+
+```text
+Finish the following draft. This is the last pass before it is published.
+
+Each [EXTERNAL_NEEDED: ...] marker shows where an outside fact was missing. For
+each one:
+- When the external facts below answer it, put the fact in its place and link it
+  inline to its source URL.
+- When they do not, take the marker out and rework the sentence or list item
+  around it so the passage is complete with what the draft already knows. Drop a
+  list item that has nothing left to say. Where the gap matters to a reader's
+  decision, say in one plain sentence what isn't published yet.
+
+Leave all other content as-is. State only facts that are in the draft or in the
+external facts.
+
+Return the COMPLETE post exactly once, about as long as the original and ending
+on a complete sentence. Reply with the post itself, from its first line to its
+last, with every marker resolved. It goes straight to readers, so it carries no
+note about the draft, the markers or the sources you were given.
 
 Original draft:
 {draft}

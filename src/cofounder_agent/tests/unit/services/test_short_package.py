@@ -168,6 +168,50 @@ async def test_the_package_is_written_title_first_and_checked():
     }
 
 
+def _judging_dispatch(verdicts, title="OpenAI gpt-oss: No new models in 350 days"):
+    """The writer always returns the same line; the judge answers from ``verdicts``."""
+    left = iter(verdicts)
+
+    async def _dispatch(_pool, messages, model, **kwargs):
+        if kwargs["phase"] == "youtube_short_number_check":
+            return _Completion(json.dumps({"numbers": next(left)}))
+        return _Completion(_LEAD if kwargs["phase"] == "youtube_short_description" else title)
+
+    return AsyncMock(side_effect=_dispatch)
+
+
+_MOVED = [{"number": "350", "source_measures": "days since the last release",
+           "line_measures": "models released", "same": False}]
+
+
+@pytest.mark.asyncio
+async def test_a_number_that_means_something_else_sends_the_title_back():
+    dispatch = _judging_dispatch([_MOVED, [], []])
+    sc = _SC(video_director_model="ollama/gemma", structured_extraction_model="ollama/judge")
+    with patch("poindexter.services.llm_providers.dispatcher.dispatch_complete", dispatch):
+        pkg = await sp.generate_short_package(site_config=sc, **_ctx_kwargs())
+    assert pkg.title and pkg.title_note == "retry"
+    calls = dispatch.await_args_list
+    assert [c.args[2] for c in calls[:4]] == ["ollama/gemma", "ollama/judge", "ollama/gemma", "ollama/judge"]
+    assert "days since the last release" in calls[2].args[1][-1]["content"]
+    assert _GPT_OSS_SOURCE in calls[1].args[1][0]["content"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("over, judge", [
+    ({"youtube_short_number_check_enabled": "false"}, None),
+    ({"structured_extraction_model": ""}, None),
+    ({"youtube_short_number_check_model": "ollama/other"}, "ollama/other"),
+])
+async def test_the_number_check_follows_its_settings(over, judge):
+    dispatch = _judging_dispatch([[], []])
+    sc = _SC(**{"video_director_model": "ollama/gemma", "structured_extraction_model": "ollama/judge", **over})
+    with patch("poindexter.services.llm_providers.dispatcher.dispatch_complete", dispatch):
+        pkg = await sp.generate_short_package(site_config=sc, **_ctx_kwargs())
+    asked = {c.args[2] for c in dispatch.await_args_list if c.kwargs["phase"] == "youtube_short_number_check"}
+    assert pkg.title and asked == ({judge} if judge else set())
+
+
 @pytest.mark.asyncio
 async def test_twice_rejected_leaves_the_field_empty_for_the_narration_fallback():
     dispatch = AsyncMock(return_value=_Completion("Why it matters more than you think"))

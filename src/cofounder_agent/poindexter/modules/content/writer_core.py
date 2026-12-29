@@ -396,7 +396,17 @@ class GenerateContentStage:
         # Build the real-slug allowlist from the content generator's
         # internal-links cache, then scrub fabricated links using it.
         real_slug_set = _build_real_slug_allowlist(content_generator)
-        content_text = scrub_fabricated_links(content_text, known_slugs=real_slug_set)
+        # The research decides what is fabricated, including what the revise
+        # loop looked up after the draft. The same corpus goes downstream, so
+        # the citation and fact checks judge the draft on all it was given.
+        research_context = _with_revision_lookups(
+            research_context, metrics.get("external_lookups"),
+        )
+        context["research_context"] = research_context
+        content_text = scrub_fabricated_links(
+            content_text, known_slugs=real_slug_set, source_text=research_context,
+            site_config=context.get("site_config"),
+        )
 
         # Strip leaked image prompts / descriptions. LLMs sometimes emit
         # visual placeholders that we don't want in the body.
@@ -1180,8 +1190,34 @@ class GenerateContentStage:
 # ---------------------------------------------------------------------------
 
 
+_LOOKUPS_HEADER = "FOUND WHILE REVISING:"
+
+
+def _with_revision_lookups(research_context: str, lookups: Any) -> str:
+    """``research_context`` plus the sources the revise loop looked up.
+
+    Only source lines are taken (a lookup also carries its own copy of the
+    citation guidance), and only those whose URL is not in the corpus yet, so a
+    re-run adds nothing twice.
+    """
+    lines: list[str] = []
+    seen = research_context or ""
+    for lookup in lookups if isinstance(lookups, list) else []:
+        text = str(lookup.get("research") or "") if isinstance(lookup, dict) else ""
+        for line in text.splitlines():
+            url = re.search(r"https?://[^\s)\]]+", line)
+            if url and url.group(0) not in seen:
+                lines.append(line.strip())
+                seen += f"\n{line}"
+    if not lines:
+        return research_context
+    block = "\n".join([_LOOKUPS_HEADER, *lines])
+    return f"{research_context}\n\n{block}" if research_context else block
+
+
 def _build_real_slug_allowlist(content_generator: Any) -> set[str]:
-    """Slugs of the real internal links the content generator offered the writer.
+    """Slugs of the real internal links: those offered to the writer, plus
+    every published post (``_published_slugs``).
 
     Feeds ``scrub_fabricated_links(known_slugs=...)``, which treats anything
     NOT on this list as a candidate to delete. So an empty allowlist is not a
@@ -1199,6 +1235,9 @@ def _build_real_slug_allowlist(content_generator: Any) -> set[str]:
                 slug = link_line.split("/posts/")[-1].strip().strip('"')
                 if slug:
                     real_slug_set.add(slug)
+        published = getattr(content_generator, "_published_slugs", None)
+        if isinstance(published, set):
+            real_slug_set |= published
     except Exception as exc:
         from poindexter.utils.findings import emit_finding
         emit_finding(

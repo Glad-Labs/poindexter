@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+## [0.169.1](https://github.com/Glad-Labs/poindexter/compare/v0.169.0...v0.169.1) (2026-12-28)
+
+
+### Bug Fixes
+
+* **brain:** count every rejected article and name what rejected it ([#4922](https://github.com/Glad-Labs/poindexter/issues/4922))
+* **chat:** include electricity when asked what the month cost ([#4925](https://github.com/Glad-Labs/poindexter/issues/4925))
+* **ci:** correct pinned action labels and name what the vulnerability scan finds ([#4923](https://github.com/Glad-Labs/poindexter/issues/4923))
+* **ci:** stop merges cancelling the nightly test and security runs ([#4921](https://github.com/Glad-Labs/poindexter/issues/4921))
+* **cost:** price electricity at the configured rate in the budget tools ([#4914](https://github.com/Glad-Labs/poindexter/issues/4914))
+* **llm:** keep paid calls working and costed without LiteLLM's downloaded model list ([#4926](https://github.com/Glad-Labs/poindexter/issues/4926))
+* **quality:** stop scoring clean drafts down for image-model names, subheadings and repeated links ([#4912](https://github.com/Glad-Labs/poindexter/issues/4912))
+* **setup:** stop printing the start of each generated password ([#4918](https://github.com/Glad-Labs/poindexter/issues/4918))
+* **video:** check the presenter's close-up for hands too ([#4939](https://github.com/Glad-Labs/poindexter/issues/4939))
+* **video:** let a news Short's form be corrected with the whole form in view ([#4927](https://github.com/Glad-Labs/poindexter/issues/4927))
+* **youtube:** sync-metadata reaches news Shorts and other videos with no post ([#4919](https://github.com/Glad-Labs/poindexter/issues/4919))
+
 ## [0.169.0](https://github.com/Glad-Labs/poindexter/compare/v0.168.1...v0.169.0) (2026-12-27)
 
 

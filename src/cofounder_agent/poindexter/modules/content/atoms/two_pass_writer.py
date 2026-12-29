@@ -88,10 +88,13 @@ logger = get_logger(__name__)
 # prompts/writer_rag_modes.yaml; Langfuse overrides take effect on the
 # next get_prompt call. Per feedback_prompts_must_be_db_configurable.
 _REVISE_PROMPT_KEY = "atoms.two_pass_writer.revise_prompt"
+# The last pass the loop allows. The ordinary prompt lets the writer leave a
+# marker "so the next pass can fill it", which on the last pass nobody will.
+_REVISE_FINAL_PROMPT_KEY = "atoms.two_pass_writer.revise_final_prompt"
 
 
 def _resolve_revise_prompt(
-    *, draft: str, aug_block: str,
+    *, draft: str, aug_block: str, final_pass: bool = False,
 ) -> tuple[str, str | None, int | None]:
     """Pull the TWO_PASS revise prompt + provenance metadata.
 
@@ -102,7 +105,8 @@ def _resolve_revise_prompt(
     from poindexter.services.prompt_manager import get_prompt_manager
 
     resolution = get_prompt_manager().get_prompt_resolution(
-        _REVISE_PROMPT_KEY, draft=draft, aug_block=aug_block,
+        _REVISE_FINAL_PROMPT_KEY if final_pass else _REVISE_PROMPT_KEY,
+        draft=draft, aug_block=aug_block,
     )
     return resolution.text, resolution.key, resolution.version
 
@@ -127,6 +131,66 @@ def _resolve_expand_prompt(
 
 
 _NEED_PATTERN = re.compile(r"\[EXTERNAL_NEEDED:\s*([^\]]+)\]")
+
+# ---------------------------------------------------------------------------
+# What the revise loop can leave behind when it runs out of passes: a marker,
+# and a note to the editor saying why it is still there ("*Note: one marker is
+# still unfilled. None of the supplied excerpts lists ...*", task 71f9220f,
+# 2026-12-28). Six first drafts carried one or both from October to December
+# 2026. None was published, because the validator and the critic reject them,
+# but each cost a rewrite and one article died of it (89cf9aaf).
+# ---------------------------------------------------------------------------
+
+_LEFTOVER_MARKER_RE = re.compile(r"[ \t]*\[EXTERNAL_NEEDED\b[^\]]{0,600}\]")
+# A list item that is a label and a marker, nothing else: "- TDP range: [...]".
+# Without the marker it would print as an empty label.
+_MARKER_ONLY_ITEM_RE = re.compile(
+    r"(?m)^[ \t]*(?:[*+\-]|\d+[.)])[ \t]+(?:[^\n\[\].!?]{0,120}:[ \t*_]*)?"
+    r"\[EXTERNAL_NEEDED\b[^\]]{0,600}\][ \t.*_]*(?:\n|\Z)"
+)
+_EDITOR_NOTE_OPENING_RE = re.compile(r"^[\s>*_(\[]*(?:editor(?:'s|ial)?\s+)?note\b[\s*_]*[:\u2014-]", re.IGNORECASE)
+_RULE_RE = re.compile(r"^[ \t]*(?:-{3,}|\*{3,}|_{3,})[ \t]*$")
+# What makes a "Note:" one about the drafting. A reader's note never says these.
+_EDITOR_NOTE_SUBJECT_RE = re.compile(
+    r"\bmarkers?\s+(?:is|are|stays?|remains?|in\s+place|left|unfilled)\b"
+    r"|\b(?:kept|left|leave|leaving|keep)\s+(?:the|that|this|one|a)\s+marker"
+    r"|\bnext\s+pass\b|\bEXTERNAL_NEEDED\b"
+    r"|\bsupplied\s+(?:sources?|excerpts?|facts?|research)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_editor_note(paragraph: str) -> bool:
+    return bool(
+        _EDITOR_NOTE_OPENING_RE.match(paragraph) and _EDITOR_NOTE_SUBJECT_RE.search(paragraph)
+    )
+
+
+def _strip_revision_leftovers(draft: str) -> tuple[str, int, int]:
+    """Return ``(draft, markers_removed, notes_removed)``.
+
+    Notes are only looked for in the first and last paragraph, where the writer
+    puts them. A clean draft comes back unchanged.
+    """
+    if not draft:
+        return draft, 0, 0
+    notes = 0
+    paragraphs = re.split(r"(\n[ \t]*\n+)", draft.strip("\n"))
+    if len(paragraphs) > 2 and _is_editor_note(paragraphs[0]):
+        paragraphs, notes = paragraphs[2:], notes + 1
+        if len(paragraphs) > 2 and _RULE_RE.match(paragraphs[0]):  # what set the note apart
+            paragraphs = paragraphs[2:]
+    if len(paragraphs) > 2 and _is_editor_note(paragraphs[-1]):
+        paragraphs, notes = paragraphs[:-2], notes + 1
+        if len(paragraphs) > 2 and _RULE_RE.match(paragraphs[-1]):
+            paragraphs = paragraphs[:-2]
+    out = "".join(paragraphs) if notes else draft
+    out, items = _MARKER_ONLY_ITEM_RE.subn("", out)
+    out, inline = _LEFTOVER_MARKER_RE.subn("", out)
+    if notes or items or inline:
+        # A paragraph that was only a marker leaves a run of blank lines.
+        out = re.sub(r"\n[ \t]*\n(?:[ \t]*\n)+", "\n\n", out).strip()
+    return out, items + inline, notes
 
 # Hard fallback used when ``writer_rag_two_pass_max_revision_loops`` is
 # unset (test fixtures that don't seed site_config). Operators tune the
@@ -1113,6 +1177,10 @@ async def _revise_node(state: _State) -> _State:
     revise_prompt, prompt_template_key, prompt_template_version = (
         _resolve_revise_prompt(
             draft=state["draft"], aug_block=aug_block,
+            final_pass=(
+                state.get("revision_loops", 0) + 1
+                >= _resolve_max_revision_loops(site_config)
+            ),
         )
     )
     # Writer prompt-size observability (poindexter#868) — measured once per
@@ -2416,6 +2484,15 @@ async def run(*, topic: str, angle: str, niche_id: UUID | str | None, pool, task
         # closed on it — the structural gate (the validator's own detector)
         # catches that shape and recovers the article fused under the dump.
         base_draft, dump_pre = _strip_planning_dump_preamble(base_draft)
+        # Revision leftovers: an unfilled marker or a note about one. Before
+        # the expansion, which would otherwise build on them.
+        base_draft, leftover_markers, leftover_notes = _strip_revision_leftovers(base_draft)
+        if leftover_markers or leftover_notes:
+            logger.warning(
+                "[two_pass_writer] task %s: removed %d unfilled research marker(s) and "
+                "%d note(s) to the editor after %d revision pass(es)",
+                task_id, leftover_markers, leftover_notes, final.get("revision_loops", 0),
+            )
         # Dangling-heading guard (2026-07-06): the thinking-capable writer model
         # can stop early and leave the draft ENDING at a bare section heading
         # with no body under it — a shape the truncated_content validator
@@ -2462,6 +2539,9 @@ async def run(*, topic: str, angle: str, niche_id: UUID | str | None, pool, task
             "external_lookups": final.get("external_lookups", []),
             "revision_loops": final.get("revision_loops", 0),
             "loop_capped": final.get("loop_capped", False),
+            # What the loop left for code to clean up (0 = clean).
+            "leftover_markers_removed": leftover_markers,
+            "leftover_notes_removed": leftover_notes,
             # Prompt-echo guard observability — how many scaffolding/preamble
             # lines the writer regurgitated and the guard stripped (0 = clean).
             "prompt_echo_stripped": echo_stripped,

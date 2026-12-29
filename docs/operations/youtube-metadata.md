@@ -504,6 +504,16 @@ lead from `video.short_description`, both in
 | searchable | names an entity (`services/title_searchability.py`)                          | —                                                          |
 | distinct   | not a restatement of the long video's title                                  | not the title again; no links or hashtags (code adds them) |
 
+A line that passes and carries a number then gets a second look from another
+model (`services/number_meaning.py`). Code can see that a number is in the
+source, not what it counts: a news Short whose source put $600 billion on all of
+Mexico's exports to the US was titled "Mexico AI Server Exports Hit Record $600
+Billion Mark" (2026-12-28). The judge quotes the source sentence behind each
+number and compares what the two sides measure. On 28 deliberately broken
+titles it caught 25, and on the 80 stored ones it found three real errors and
+raised one false alarm, so read the numbers yourself when you review a Short. No
+verdict (a failed call, an unreadable reply) passes the line.
+
 A rejected line gets one corrective retry carrying the reason
 (`services/checked_llm_line.py`, shared with the thumbnail hook). A line that
 fails twice is left empty, and that field falls back to the narration as
@@ -544,15 +554,18 @@ docker exec poindexter-worker python -m poindexter.cli integrations youtube sync
 `--post <id> --title "TEXT"` (or `--description`) sets one Short's text by
 hand, with no model call and no checks.
 
-| Key                                     | Default | What it does                                                                               |
-| --------------------------------------- | ------- | ------------------------------------------------------------------------------------------ |
-| `youtube_short_package_enabled`         | `true`  | Write the package at render time. Off: Shorts keep the narration-derived title and opener. |
-| `youtube_short_package_model`           | empty   | Model for both lines. Empty = `video_thumbnail_hook_model`, then `video_director_model`.   |
-| `youtube_short_package_temperature`     | `0.6`   | Sampling temperature.                                                                      |
-| `youtube_short_package_max_tokens`      | `256`   | Reply budget per call.                                                                     |
-| `youtube_short_package_timeout_seconds` | `90`    | How long a call may run before that line falls back.                                       |
-| `youtube_short_title_max_words`         | `10`    | Asked of the model. `youtube_short_title_max_chars` (70) is what code enforces.            |
-| `youtube_short_description_max_chars`   | `300`   | Longest lead accepted.                                                                     |
+| Key                                       | Default | What it does                                                                               |
+| ----------------------------------------- | ------- | ------------------------------------------------------------------------------------------ |
+| `youtube_short_package_enabled`           | `true`  | Write the package at render time. Off: Shorts keep the narration-derived title and opener. |
+| `youtube_short_package_model`             | empty   | Model for both lines. Empty = `video_thumbnail_hook_model`, then `video_director_model`.   |
+| `youtube_short_package_temperature`       | `0.6`   | Sampling temperature.                                                                      |
+| `youtube_short_package_max_tokens`        | `256`   | Reply budget per call.                                                                     |
+| `youtube_short_package_timeout_seconds`   | `90`    | How long a call may run before that line falls back.                                       |
+| `youtube_short_number_check_enabled`      | `true`  | Ask a second model whether each number still measures what the source says.                |
+| `youtube_short_number_check_model`        | empty   | That model. Empty = `structured_extraction_model`. Pick one that did not write the line.   |
+| `youtube_short_number_check_source_chars` | `24000` | How much of the narration and article it reads.                                            |
+| `youtube_short_title_max_words`           | `10`    | Asked of the model. `youtube_short_title_max_chars` (70) is what code enforces.            |
+| `youtube_short_description_max_chars`     | `300`   | Longest lead accepted.                                                                     |
 
 ### The hook the title comes from
 

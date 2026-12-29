@@ -135,6 +135,18 @@ def _pool_with(rows):
     return pool
 
 
+@pytest.fixture(autouse=True)
+def story_pages():
+    """Every story page is readable unless a test lists its URL as short."""
+    short: dict[str, str] = {}
+
+    async def _fetch(self, url, *, max_chars=None):
+        return short.get(url, "x" * 5000)
+
+    with patch("poindexter.services.web_research.WebResearcher.fetch_page_text", _fetch):
+        yield short
+
+
 def _row(i, **kw):
     base = {"pool_id": f"p{i}", "source": "hackernews", "title": f"Story {i}",
             "url": f"https://example.com/{i}", "summary": "", "score": 3.0 - i}
@@ -436,3 +448,39 @@ async def test_only_in_scope_stories_are_offered():
 def test_the_picker_survives_the_task_metadata_round_trip():
     story = _story(picked_by="hook", pick_reason="a named product and a number")
     assert ns.NewsStory.from_metadata(json.dumps(story.as_metadata())) == story
+
+
+# ---------------------------------------------------------------------------
+# A story whose page cannot carry a script gives way before it is queued
+# (2026-12-28: a tweet used one of the day's two slots and failed).
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_an_unreadable_story_gives_way_to_the_next_pick(story_pages):
+    story_pages["https://example.com/0"] = "322 characters of login wall"
+    result, _chat, _pm = await _pick_with_reply(
+        None, sc=_SC(news_shorts_hook_pick_enabled="false")
+    )
+    assert result.story is not None and result.story.pool_id == "p1"
+    assert result.unreadable == 1
+
+
+@pytest.mark.asyncio
+async def test_no_readable_page_queues_nothing_and_says_so(story_pages):
+    story_pages.update({f"https://example.com/{i}": "" for i in range(3)})
+    result, _chat, _pm = await _pick_with_reply(
+        None, sc=_SC(news_shorts_hook_pick_enabled="false")
+    )
+    assert result.story is None
+    assert result.unreadable == 3
+    assert "could be read" in result.note
+
+
+@pytest.mark.asyncio
+async def test_the_number_of_pages_tried_is_capped(story_pages):
+    story_pages.update({f"https://example.com/{i}": "" for i in range(2)})
+    result, _chat, _pm = await _pick_with_reply(
+        None, sc=_SC(news_shorts_hook_pick_enabled="false", news_shorts_hook_pick_max_stories="2")
+    )
+    assert result.story is None and result.unreadable == 2

@@ -523,8 +523,11 @@ async def test_loop_caps_at_max_revisions(monkeypatch):
         counter["n"] += 1
         return f"Draft with [EXTERNAL_NEEDED: thing {counter['n']}] inside."
     monkeypatch.setattr("poindexter.modules.content.ai_content_generator.generate_with_context", always_needs_more, raising=False)
+    prompts = []
+
     async def fake_revise(prompt, **kwargs):
         counter["n"] += 1
+        prompts.append(prompt)
         return f"Revised with [EXTERNAL_NEEDED: another thing {counter['n']}]."
     monkeypatch.setattr("poindexter.services.llm_text.ollama_chat_text", fake_revise)
     async def fake_research(query, max_sources=2, *, site_config=None):
@@ -540,6 +543,44 @@ async def test_loop_caps_at_max_revisions(monkeypatch):
     )
     assert result["revision_loops"] == 3
     assert result["loop_capped"] is True
+    # Only the last pass is told it is the last; code clears what it still left.
+    assert ["last pass" in p for p in prompts] == [False, False, True]
+    assert result["draft"] == "Revised with."
+    assert result["leftover_markers_removed"] == 1 and result["leftover_notes_removed"] == 0
+
+
+_NOTE = (
+    "*Note: one marker is still unfilled. None of the supplied excerpts lists which tensors "
+    "the S, M and L variants store at higher precision. I kept the marker for the next pass.*"
+)  # task 71f9220f, 2026-12-28
+
+
+@pytest.mark.parametrize("draft, clean, markers, notes", [
+    (f"{_NOTE}\n\n---\n\nYou pull a model.\n\nIt crawls.", "You pull a model.\n\nIt crawls.", 0, 1),
+    ("## Short version\n\nText.\n\nNote: the marker stays for the next pass.", "## Short version\n\nText.", 0, 1),
+    # A label with nothing after it goes with its marker (task 89cf9aaf).
+    ("We don't have:\n\n- Memory: up to 33% higher.\n- TDP range: [EXTERNAL_NEEDED: TDP figures]\n\nSo wait.",
+     "We don't have:\n\n- Memory: up to 33% higher.\n\nSo wait.", 1, 0),
+    ("- A full sentence about the socket. [EXTERNAL_NEEDED: price]\n- Two.", "- A full sentence about the socket.\n- Two.", 1, 0),
+    ("Wait until prices settle [EXTERNAL_NEEDED: price] before you buy.", "Wait until prices settle before you buy.", 1, 0),
+    ("One.\n\n[EXTERNAL_NEEDED: the benchmark]\n\nTwo.", "One.\n\nTwo.", 1, 0),
+])
+def test_what_the_loop_leaves_behind_is_removed(draft, clean, markers, notes):
+    assert two_pass._strip_revision_leftovers(draft) == (clean, markers, notes)
+    assert two_pass._strip_revision_leftovers(clean) == (clean, 0, 0)
+
+
+@pytest.mark.parametrize("draft", [
+    "",
+    "Note: this guide assumes Linux.\n\nInstall the driver.",
+    "Note: prices are from December.\n\n---\n\nBuy the cheap one.",
+    "The marker is still there.\n\nWe left the marker in the log.",  # not opened as a note
+    "First.\n\n*Note: the marker stays for the next pass.*\n\nLast.",  # mid-article is the critic's to judge
+    "Text with a gap.\n\n\n\nAnd more.\n",
+    "Note: one marker is still unfilled.",  # nothing else to keep
+])
+def test_a_draft_without_leftovers_is_returned_as_it_was(draft):
+    assert two_pass._strip_revision_leftovers(draft) == (draft, 0, 0)
 
 
 async def test_revise_uses_plain_text_helper_not_json_helper(monkeypatch):

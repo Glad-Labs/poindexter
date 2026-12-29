@@ -264,11 +264,15 @@ class AIContentGenerator:
             conn = await asyncpg.connect(dsn)
             try:
                 rows = await conn.fetch(
-                    "SELECT title, slug FROM posts WHERE status = 'published' ORDER BY published_at DESC LIMIT 20"
+                    "SELECT title, slug FROM posts WHERE status = 'published' ORDER BY published_at DESC"
                 )
+                # Every published slug is a real link target, for the link
+                # scrub: the writer also meets older posts, as snippets. Only
+                # the newest 20 are listed in the prompt.
+                self._published_slugs = {row["slug"] for row in rows}
                 self._internal_links_cache = [
                     f"- \"{row['title']}\" -> {site_url}/posts/{row['slug']}"
-                    for row in rows
+                    for row in rows[:20]
                 ]
                 logger.info("[INTERNAL_LINKS] Loaded %d published posts for linking", len(rows))
             finally:

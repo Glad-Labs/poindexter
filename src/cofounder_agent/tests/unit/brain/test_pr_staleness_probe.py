@@ -18,6 +18,7 @@ app_settings reads via the ``setting_values`` dict passed to
 
 from __future__ import annotations
 
+import json
 from datetime import datetime, timedelta, timezone
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -606,3 +607,31 @@ async def test_backoff_settings_are_read_and_clamped():
     with patch.object(psp, "_read_setting", side_effect=_read):
         config = await psp._read_config(MagicMock())
     assert (config["dedup_backoff_factor"], config["dedup_max_hours"]) == (2.0, 168)
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fresh", [True, False])
+async def test_the_cycle_row_counts_every_waiting_green_pr(fresh):
+    """The morning brief reads this row, so a PR in its quiet period counts too."""
+    prs = [_make_pr(number=309, age_hours=30, title="quiet", sha="g309")]
+    if fresh:
+        prs.append(_make_pr(number=310, age_hours=30, title="new", sha="g310"))
+    pool = _make_pool(deduped_fingerprints={"pr_stale_Test-Org/test-repo_309"})
+    await psp.run_pr_staleness_probe(
+        pool,
+        now_fn=_now_fn,
+        http_client_factory=_factory_for(
+            prs=prs,
+            runs_by_sha={s: _make_workflow_runs(all_green=True) for s in ("g309", "g310")},
+        ),
+    )
+    rows = [
+        json.loads(arg)
+        for call in pool.execute.await_args_list
+        if "audit_log" in call.args[0]
+        for arg in call.args[1:]
+        if isinstance(arg, str) and arg.startswith("{")
+    ]
+    assert [r["waiting_green_prs"] for r in rows if "waiting_green_prs" in r] == [1 + fresh]
+

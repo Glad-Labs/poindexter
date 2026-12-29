@@ -15,6 +15,13 @@ replacement for the blog's.
 
 ## The flow
 
+Before a story is queued, its page is read once (`news_shorts._pick_readable`).
+One with fewer than `news_shorts_min_source_chars` readable characters gives way
+to the next pick, up to `news_shorts_hook_pick_max_stories` pages, and the job's
+metrics count them as `unreadable`. Until 2026-12-29 the page was first read
+inside the run, so a link to a tweet used one of the day's `news_shorts_per_day`
+and failed. The `research` check below stays, for a story queued by hand.
+
 One `pipeline_tasks` row per Short, `task_type` and `template_slug` both
 `news_short`. The Prefect content flow claims it like any other task, and runs
 the graph in `services/news_short_spec.py`:

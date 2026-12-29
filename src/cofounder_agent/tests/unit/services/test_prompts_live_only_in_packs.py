@@ -92,6 +92,11 @@ def _two_pass_revise():
     return m._resolve_revise_prompt(draft="Draft.", aug_block="AUG")[0]
 
 
+def _two_pass_revise_final():
+    from poindexter.modules.content.atoms import two_pass_writer as m
+    return m._resolve_revise_prompt(draft="Draft.", aug_block="Facts.", final_pass=True)[0]
+
+
 def _two_pass_expand():
     from poindexter.modules.content.atoms import two_pass_writer as m
     return m._resolve_expand_prompt(draft="Draft.", target_length=1500, word_count=900)
@@ -129,6 +134,7 @@ _CASES = [
     ("affiliate_derive_keywords", "task.affiliate_derive_keywords", _affiliate),
     ("llm_reconcile_citations", "atoms.content.llm_reconcile_citations", _citations),
     ("two_pass_revise", "atoms.two_pass_writer.revise_prompt", _two_pass_revise),
+    ("two_pass_revise_final", "atoms.two_pass_writer.revise_final_prompt", _two_pass_revise_final),
     ("two_pass_expand", "atoms.two_pass_writer.expand_prompt", _two_pass_expand),
     ("self_consistency", "qa.self_consistency.summarize", _self_consistency),
     ("self_review", "qa.self_review.contradictions_review", _self_review),

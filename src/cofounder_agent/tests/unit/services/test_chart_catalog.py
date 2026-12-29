@@ -135,3 +135,11 @@ class TestNoQuerySurfaceIsReachableFromASetting:
         # The only setting the catalog reads is the allowlist.
         assert src.count("site_config.get(") == 1
         assert "_ENABLED_KEYS_SETTING" in src
+
+
+@pytest.mark.asyncio
+async def test_the_model_chart_does_not_claim_one_gpu():
+    """cost_logs doesn't record the card, and a pinned model runs on another."""
+    spec = await chart_catalog.resolve("llm-decode-vs-delivered", pool=_pool(), site_config=_sc())
+    assert spec is not None
+    assert "same GPU" not in spec.subtitle and "same workload" not in spec.subtitle

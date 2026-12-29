@@ -131,7 +131,7 @@ class TestContentNormalizeDraft:
         )
         monkeypatch.setattr(
             "poindexter.services.text_utils.scrub_fabricated_links",
-            lambda t, known_slugs=None: t, raising=False
+            lambda t, **_kw: t, raising=False
         )
         content = "## Section\n\n*A dramatic scene of fire and ice, vivid and detailed*\n\nReal body text."
         state = _base_state(content=content)
@@ -144,7 +144,7 @@ class TestContentNormalizeDraft:
         monkeypatch.setattr("poindexter.services.text_utils.normalize_text", lambda t: t, raising=False)
         monkeypatch.setattr(
             "poindexter.services.text_utils.scrub_fabricated_links",
-            lambda t, known_slugs=None: t, raising=False,
+            lambda t, **_kw: t, raising=False,
         )
         # Writer markers survive normalize now (content.plan_image_markers owns
         # their lifecycle); only [FIGURE:] is still stripped as a leak.
@@ -233,7 +233,7 @@ class TestContentNormalizeDraft:
         )
         monkeypatch.setattr(
             "poindexter.services.text_utils.scrub_fabricated_links",
-            lambda t, known_slugs=None: t, raising=False,
+            lambda t, **_kw: t, raising=False,
         )
         content = (
             "By capping your power draw, you:\n"

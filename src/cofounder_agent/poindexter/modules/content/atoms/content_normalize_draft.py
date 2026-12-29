@@ -156,6 +156,9 @@ async def run(state: dict[str, Any]) -> dict[str, Any]:
                     slug = link_line.split("/posts/")[-1].strip().strip('"')
                     if slug:
                         real_slug_set.add(slug)
+            published = getattr(content_generator, "_published_slugs", None)
+            if isinstance(published, set):
+                real_slug_set |= published
     except Exception as exc:
         # An EMPTY allowlist is not a soft degradation: it makes
         # scrub_fabricated_links (four lines below) maximally aggressive, so
@@ -186,7 +189,11 @@ async def run(state: dict[str, Any]) -> dict[str, Any]:
     title = state.get("title", "")
     if title:
         title = normalize_text(title)
-    content_text = scrub_fabricated_links(content_text, known_slugs=real_slug_set)
+    content_text = scrub_fabricated_links(
+        content_text, known_slugs=real_slug_set,
+        source_text=str(state.get("research_context") or ""),
+        site_config=state.get("site_config"),
+    )
     content_text = strip_leaked_image_prompts(content_text)
     content_text = ensure_blank_line_before_lists(content_text)
 

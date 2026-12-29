@@ -159,8 +159,8 @@ class TestHappyPath:
         with patch(
             "poindexter.services.jobs.morning_brief.notify_operator", new=notify_mock,
         ), patch(
-            "poindexter.services.jobs.morning_brief._gather_open_prs",
-            new=AsyncMock(return_value=[]),
+            "poindexter.services.jobs.morning_brief._gather_open_pr_count",
+            new=AsyncMock(return_value=0),
         ):
             job = MorningBriefJob()
             result = await job.run(pool, {})
@@ -217,8 +217,8 @@ class TestCriticalRouting:
         with patch(
             "poindexter.services.jobs.morning_brief.notify_operator", new=notify_mock,
         ), patch(
-            "poindexter.services.jobs.morning_brief._gather_open_prs",
-            new=AsyncMock(return_value=[]),
+            "poindexter.services.jobs.morning_brief._gather_open_pr_count",
+            new=AsyncMock(return_value=0),
         ):
             job = MorningBriefJob()
             result = await job.run(pool, {})
@@ -252,8 +252,8 @@ class TestCriticalRouting:
         with patch(
             "poindexter.services.jobs.morning_brief.notify_operator", new=notify_mock,
         ), patch(
-            "poindexter.services.jobs.morning_brief._gather_open_prs",
-            new=AsyncMock(return_value=[]),
+            "poindexter.services.jobs.morning_brief._gather_open_pr_count",
+            new=AsyncMock(return_value=0),
         ):
             job = MorningBriefJob()
             result = await job.run(pool, {})
@@ -373,8 +373,8 @@ class TestCostPartitionSQL:
         with patch(
             "poindexter.services.jobs.morning_brief.notify_operator", new=AsyncMock(),
         ), patch(
-            "poindexter.services.jobs.morning_brief._gather_open_prs",
-            new=AsyncMock(return_value=[]),
+            "poindexter.services.jobs.morning_brief._gather_open_pr_count",
+            new=AsyncMock(return_value=0),
         ):
             await MorningBriefJob().run(pool, {})
 
@@ -389,3 +389,47 @@ class TestCostPartitionSQL:
         assert "cost_type" in cost_sql and "inference" in cost_sql
         # The stale provider-name partition must never come back.
         assert "'ollama'" not in cost_sql
+
+
+# ---------------------------------------------------------------------------
+# Open PRs — read from the brain's pr_staleness rows, never a false zero
+# ---------------------------------------------------------------------------
+
+
+class TestOpenPRCount:
+    @pytest.mark.parametrize(
+        ("row", "shown"),
+        [
+            ({"event_type": "probe.pr_staleness_cycle", "waiting": "4"}, "4"),
+            ({"event_type": "probe.pr_staleness_cycle", "waiting": "0"}, "0"),
+            ({"event_type": "probe.pr_staleness_cycle", "waiting": None}, "unknown"),
+            ({"event_type": "probe.pr_staleness_failed", "waiting": None}, "unknown"),
+            (None, "unknown"),
+            (RuntimeError("db down"), "unknown"),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_the_brief_shows_the_probes_count_or_says_unknown(self, row, shown):
+        pool = _make_pool(settings={
+            "morning_brief_enabled": "true",
+            "discord_ops_webhook_url": "https://discord.example/webhook/abc",
+        })
+        settings_fetchrow = pool.fetchrow.side_effect
+
+        async def _fetchrow(query: str, *args: Any) -> Any:
+            if "pr_staleness" in query:
+                if isinstance(row, Exception):
+                    raise row
+                return row
+            return await settings_fetchrow(query, *args)
+
+        pool.fetchrow = AsyncMock(side_effect=_fetchrow)
+        notify_mock = AsyncMock()
+        with patch(
+            "poindexter.services.jobs.morning_brief.notify_operator", new=notify_mock,
+        ):
+            result = await MorningBriefJob().run(pool, {})
+
+        assert result.ok is True
+        body = notify_mock.call_args_list[0].args[0]
+        assert f"Open PRs >24h with green CI:** {shown}" in body

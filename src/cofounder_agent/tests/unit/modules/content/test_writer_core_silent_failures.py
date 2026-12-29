@@ -85,6 +85,14 @@ def test_build_real_slug_allowlist_collects_slugs():
     }
 
 
+def test_build_real_slug_allowlist_includes_every_published_slug():
+    gen = type("_G", (), {
+        "_internal_links_cache": ['- "New" -> https://x/posts/new'],
+        "_published_slugs": {"new", "older"},
+    })()
+    assert writer_core._build_real_slug_allowlist(gen) == {"new", "older"}
+
+
 def test_build_real_slug_allowlist_emits_finding_when_cache_unreadable(monkeypatch):
     calls = _capture(monkeypatch)
 

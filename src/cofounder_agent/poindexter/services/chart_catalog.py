@@ -68,7 +68,10 @@ async def _build_decode_vs_delivered(
     return ChartSpec(
         form="bar",
         title="What local models deliver versus their decode speed",
-        subtitle="Median over real pipeline work — same GPU, same workload",
+        # Compare the pair of bars, not the models: each does its own job, and
+        # one may be pinned to another card (it read "same GPU, same workload"
+        # until 2026-12-29 while the vision judge ran on the second GPU).
+        subtitle="Median over real pipeline work — each model on its own jobs, GPUs may differ",
         categories=[m.model for m in ordered],
         series=[
             Series("Raw decode", [m.decode_tps for m in ordered]),

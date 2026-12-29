@@ -41,6 +41,9 @@ metadata:
     - key: video.short_description_fix
       output_format: text
       description: 'The one corrective retry for video.short_description: carries the reason code rejected the first reply ({reason}) and the length limit ({max_chars}). Used by services.short_package.generate_short_package.'
+    - key: video.number_meaning
+      output_format: json
+      description: "Checks a finished title or description against its source: for each number, what the line says it measures, what the source says it measures, and whether they match. Run by a model other than the line's writer. Used by services.number_meaning.misused_number."
     - key: video.chapters
       output_format: text
       description: "Splits a long video's timed transcript into YouTube chapters: 3 to {max_chapters} lines of 'M:SS Title', the first at 0:00, each title naming what that stretch covers. Checked in code (first at 0:00, times snapped to real cue starts, ascending, at least {min_seconds}s apart, title length, no numbers absent from the transcript). Used by services.youtube_chapters."
@@ -443,6 +446,33 @@ most {max_chars} characters, opening with the point, with numbers only from
 the text above and no links or hashtags.
 
 Output ONLY the sentences.
+```
+
+## video.number_meaning
+
+```text
+You check the numbers in a YouTube title or description against its source.
+
+SOURCE:
+{source}
+
+LINE: {line}
+
+Take each number in the line in turn.
+1. source_quote: copy the source sentence that has this number.
+2. source_measures: from that sentence alone, what the number counts or
+   measures, and of what.
+3. line_measures: what a viewer who reads only the line would think the number
+   counts or measures, and of what.
+4. same: true when both are the same quantity of the same thing. false when the
+   line moves the number to something else: another thing, a part instead of the
+   whole, a saving instead of a price, a unit it does not have.
+Rounding, and leaving out words like "up to", "about" or "reportedly", is still
+the same.
+Set is_name to true for digits inside a product, version or model name, and for
+years.
+
+Reply with JSON: {{"numbers": [{{"number": "...", "is_name": true or false, "source_quote": "...", "source_measures": "...", "line_measures": "...", "same": true or false}}]}}
 ```
 
 ## video.chapters

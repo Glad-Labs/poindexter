@@ -919,6 +919,13 @@ DEFAULTS: dict[str, str] = {
     'youtube_short_package_temperature': '0.6',
     'youtube_short_package_max_tokens': '256',
     'youtube_short_package_timeout_seconds': '90',
+    # A second model checks that each number in the title and description still
+    # measures what the source says it measures (services/number_meaning.py).
+    # Empty model = structured_extraction_model; pick one that did not write
+    # the line. Source chars: how much of the narration + article it reads.
+    'youtube_short_number_check_enabled': 'true',
+    'youtube_short_number_check_model': '',
+    'youtube_short_number_check_source_chars': '24000',
     # Asked of the model; youtube_short_title_max_chars is what code enforces.
     'youtube_short_title_max_words': '10',
     # Two sentences. 220 rejected two good leads at 222/224 chars (2026-10-13).
@@ -7433,6 +7440,9 @@ METADATA: dict[str, dict[str, str | bool | None]] = {
     'youtube_short_package_temperature': {'owner': 'short_package', 'value_type': 'float'},
     'youtube_short_package_max_tokens': {'owner': 'short_package', 'value_type': 'integer'},
     'youtube_short_package_timeout_seconds': {'owner': 'short_package', 'value_type': 'integer'},
+    'youtube_short_number_check_enabled': {'owner': 'short_package', 'value_type': 'boolean'},
+    'youtube_short_number_check_model': {'owner': 'short_package', 'value_type': 'model'},
+    'youtube_short_number_check_source_chars': {'owner': 'short_package', 'value_type': 'integer'},
     'youtube_short_title_max_words': {'owner': 'short_package', 'value_type': 'integer'},
     'youtube_short_description_max_chars': {'owner': 'short_package', 'value_type': 'integer'},
     'news_shorts_enabled': {'owner': 'news_shorts', 'value_type': 'boolean'},
