@@ -6,21 +6,8 @@ unloaded SiteConfig is not empty-and-obvious: every later
 ``cfg.get(key, default)`` quietly returns the **code default** instead of the
 operator's tuned ``app_settings`` value.
 
-This is the fifth sibling of the same shape fixed across the CLI in batch 25
-(``posts`` / ``approval`` / ``publish_approval`` / ``schedule``) — and it is
-**worse here, because the result is cached in a module global**:
-
-    global _site_config
-    if _site_config is None:
-        ...
-        try: await _site_config.load(pool)
-        except Exception: pass
-
-There is no retry. One failed load at startup means the MCP server serves
-code-defaults for its **entire process lifetime**, where the CLI equivalents
-degraded only for a single invocation. Nothing changes about the fallback —
-it just has to say so, and ``logger.warning`` is the surface that reaches an
-operator who is not watching a terminal.
+The result is not cached, so the next call tries again
+(``test_tools_say_what_they_did.py``).
 """
 
 from __future__ import annotations
@@ -56,7 +43,7 @@ async def test_failed_site_config_load_is_visible(caplog, monkeypatch):
 
     monkeypatch.setattr(sc_mod, "SiteConfig", _BrokenSiteConfig)
     monkeypatch.setattr(server, "_get_pool", AsyncMock(return_value=MagicMock()))
-    # The result is cached in a module global — clear it so the load runs.
+    # A loaded config is kept in a module global — clear it so the load runs.
     monkeypatch.setattr(server, "_site_config", None)
 
     with caplog.at_level(logging.WARNING):

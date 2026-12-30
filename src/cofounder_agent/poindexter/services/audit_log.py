@@ -406,8 +406,10 @@ class AuditLogger:
             params.append(task_id)
             idx += 1
         if severity is not None:
-            conditions.append(f"severity = ${idx}")
-            params.append(severity)
+            # Writers use both spellings, so either one finds both.
+            spellings = {"warn", "warning"} if severity in ("warn", "warning") else {severity}
+            conditions.append(f"severity = ANY(${idx}::text[])")
+            params.append(sorted(spellings))
             idx += 1
         if since is not None:
             conditions.append(f"timestamp >= ${idx}")

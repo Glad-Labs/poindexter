@@ -1,7 +1,7 @@
 """``services.tasks_mcp`` — read helpers for the MCP server's task tools.
 
 Transport-agnostic thin layer over ``pipeline_tasks_view`` for
-``list_tasks`` and ``_resolve_task_id``.  Extracted from
+``list_tasks``. Extracted from
 ``mcp-server/server.py`` per the transport-adapter contract
 (``docs/architecture/2026-06-10-transport-adapter-contract.md``,
 epic #1340 / guard #1344).
@@ -18,7 +18,7 @@ from typing import Any
 # in ``task_metadata`` JSON (no view rebuild), so derive it in SQL: a missing
 # key or a non-flagged draft both read as false.
 _LIST_COLS = (
-    "task_id, topic, status, quality_score, created_at, qa_feedback, "
+    "task_id, title, topic, status, quality_score, created_at, qa_feedback, "
     "COALESCE((task_metadata->>'qa_flagged')::boolean, false) AS qa_flagged"
 )
 
@@ -32,9 +32,7 @@ _LIST_TASKS_ALL_SQL = (
     "FROM pipeline_tasks_view ORDER BY created_at DESC LIMIT $1"
 )
 
-_RESOLVE_PREFIX_SQL = (
-    "SELECT task_id FROM pipeline_tasks_view WHERE task_id::text LIKE $1 || '%' LIMIT 1"
-)
+_STATUSES_IN_USE_SQL = "SELECT DISTINCT status FROM pipeline_tasks_view ORDER BY status"
 
 _TASK_QA_FEEDBACK_SQL = (
     "SELECT qa_feedback FROM pipeline_tasks_view WHERE task_id::text = $1 LIMIT 1"
@@ -74,19 +72,9 @@ async def get_task_qa_feedback(pool: Any, task_id: Any) -> str:
     return ""
 
 
-async def resolve_task_prefix(pool: Any, prefix: str) -> str:
-    """Resolve a short task-ID prefix to the full UUID string.
-
-    Returns the full UUID if a match is found; returns ``prefix``
-    unchanged if no match or if ``prefix`` is already a full UUID
-    (>= 32 chars, skips the DB round-trip).
-    """
-    if len(prefix) >= 32:
-        return prefix
-    row = await pool.fetchrow(_RESOLVE_PREFIX_SQL, prefix)
-    if row:
-        return str(row["task_id"])
-    return prefix
+async def statuses_in_use(pool: Any) -> list[str]:
+    """Return every status at least one task has."""
+    return [str(r["status"]) for r in await pool.fetch(_STATUSES_IN_USE_SQL)]
 
 
-__all__ = ["list_tasks", "resolve_task_prefix"]
+__all__ = ["get_task_qa_feedback", "list_tasks", "statuses_in_use"]

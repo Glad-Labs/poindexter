@@ -1,7 +1,6 @@
 """Unit tests for ``services.tasks_mcp``.
 
-Two thin helpers that the MCP server's ``list_tasks`` and
-``_resolve_task_id`` tools delegate to.  Uses the same fake-pool pattern
+Thin helpers that the MCP server's ``list_tasks`` tool delegates to. Uses the same fake-pool pattern
 as ``test_experiment_admin.py``.
 """
 
@@ -112,32 +111,12 @@ class TestGetTaskQaFeedback:
 
 
 # ---------------------------------------------------------------------------
-# resolve_task_prefix
+# statuses_in_use
 # ---------------------------------------------------------------------------
 
 
-class TestResolveTaskPrefix:
-    async def test_full_uuid_skips_db(self, fake_pool):
-        pool, conn = fake_pool
-        full = "a" * 32
-        result = await tasks_mcp.resolve_task_prefix(pool, full)
-        conn.fetchrow.assert_not_called()
-        assert result == full
-
-    async def test_prefix_queries_db(self, fake_pool):
-        pool, conn = fake_pool
-        await tasks_mcp.resolve_task_prefix(pool, "abc123")
-        conn.fetchrow.assert_called_once()
-
-    async def test_prefix_resolves_to_full_uuid(self, fake_pool):
+class TestStatusesInUse:
+    async def test_returns_plain_names(self, fake_pool):
         pool, _conn = fake_pool
-        full = str(uuid4())
-        pool.fetchrow = AsyncMock(return_value={"task_id": full})
-        result = await tasks_mcp.resolve_task_prefix(pool, "abc1")
-        assert result == full
-
-    async def test_no_match_returns_input(self, fake_pool):
-        pool, _conn = fake_pool
-        pool.fetchrow = AsyncMock(return_value=None)
-        result = await tasks_mcp.resolve_task_prefix(pool, "nomatch")
-        assert result == "nomatch"
+        pool.fetch = AsyncMock(return_value=[{"status": "approved"}, {"status": "rejected"}])
+        assert await tasks_mcp.statuses_in_use(pool) == ["approved", "rejected"]

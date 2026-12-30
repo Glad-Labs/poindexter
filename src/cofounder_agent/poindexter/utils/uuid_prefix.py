@@ -58,6 +58,9 @@ __all__ = [
 # disambiguation message actionable (operator sees real ids to pick from).
 _CANDIDATE_LIMIT = 6
 
+# Length of the ids the CLI, the dashboards and the MCP tools print.
+_SHORT_ID_CHARS = 8
+
 # The only characters a (possibly truncated) UUID can contain: hex digits and
 # the dash separators. Anything else — a slug like ``nonexistent-task-id`` —
 # can never prefix-match a real uuid column, so it short-circuits to a 404.
@@ -159,7 +162,9 @@ async def resolve_task_id_prefix(
     paths. Only a short prefix is expanded (to the one full
     ``pipeline_tasks.task_id`` it names, or 404/409).
     """
-    if looks_like_full_uuid(value) or value.isdigit():
+    # About 1 in 40 task ids starts with eight digits, so an all-digit value that
+    # long is a prefix; legacy ids are far shorter.
+    if looks_like_full_uuid(value) or (value.isdigit() and len(value) < _SHORT_ID_CHARS):
         return value
     return await resolve_uuid_prefix(
         pool,

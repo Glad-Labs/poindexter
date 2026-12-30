@@ -36,7 +36,6 @@ async def test_schedule_post_posts_publish_at_without_auto_publish():
     """The route rejects ``auto_publish`` + ``publish_at`` together (400), so
     the key must be absent — not merely false-y by accident."""
     with (
-        patch.object(server, "_resolve_task_id", AsyncMock(return_value="full")),
         patch.object(
             server,
             "_api",
@@ -52,30 +51,11 @@ async def test_schedule_post_posts_publish_at_without_auto_publish():
 
     api.assert_awaited_once_with(
         "POST",
-        "/api/tasks/full/approve",
+        "/api/tasks/abc1/approve",
         {"approved": True, "publish_at": "tomorrow 9am"},
     )
     _method, _path, payload = api.await_args.args
     assert "auto_publish" not in payload
-
-
-@pytest.mark.asyncio
-async def test_schedule_post_resolves_short_task_id_prefix():
-    """Operators paste 8-char prefixes from the dashboards / `tasks list`."""
-    with (
-        patch.object(
-            server, "_resolve_task_id", AsyncMock(return_value="full-uuid"),
-        ) as resolve,
-        patch.object(
-            server,
-            "_api",
-            AsyncMock(return_value={"scheduled_for": "2026-08-09T09:00:00+00:00"}),
-        ) as api,
-    ):
-        await server.schedule_post("abc1", "2026-08-09T09:00:00+00:00")
-
-    resolve.assert_awaited_once_with("abc1")
-    assert api.await_args.args[1] == "/api/tasks/full-uuid/approve"
 
 
 # ---------------------------------------------------------------------------
@@ -88,7 +68,6 @@ async def test_schedule_post_reports_committed_slot_not_requested_one():
     """``scheduled_for`` is what the server committed; the requested time is
     not echoed back on its own authority."""
     with (
-        patch.object(server, "_resolve_task_id", AsyncMock(return_value="full")),
         patch.object(
             server,
             "_api",
@@ -118,7 +97,6 @@ async def test_schedule_post_surfaces_not_scheduled_message_on_200():
     """A staging/slot failure returns 200 with ``scheduled_for: null`` and a
     ``message``. The tool must relay it, never report success."""
     with (
-        patch.object(server, "_resolve_task_id", AsyncMock(return_value="full")),
         patch.object(
             server,
             "_api",
@@ -144,7 +122,6 @@ async def test_schedule_post_200_without_slot_or_message_still_warns():
     """Neither a slot nor a reason (e.g. staging succeeded but returned no
     post_id) must still not read as a scheduled post."""
     with (
-        patch.object(server, "_resolve_task_id", AsyncMock(return_value="full")),
         patch.object(
             server, "_api", AsyncMock(return_value={"status": "approved"}),
         ),
@@ -164,7 +141,6 @@ async def test_schedule_post_200_without_slot_or_message_still_warns():
 async def test_schedule_post_surfaces_unparseable_time_error():
     """A bad ``publish_at`` 400s with the task untouched; show the reason."""
     with (
-        patch.object(server, "_resolve_task_id", AsyncMock(return_value="full")),
         patch.object(
             server,
             "_api",
@@ -192,7 +168,6 @@ async def test_schedule_post_surfaces_unparseable_time_error():
 async def test_schedule_post_surfaces_transport_error_without_detail():
     """``_api`` flattens oauth/network failures to a bare ``{"error": ...}``."""
     with (
-        patch.object(server, "_resolve_task_id", AsyncMock(return_value="full")),
         patch.object(
             server, "_api", AsyncMock(return_value={"error": "oauth init failed: RuntimeError"}),
         ),

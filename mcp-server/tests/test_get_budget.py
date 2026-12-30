@@ -15,11 +15,12 @@ if str(MCP_SERVER_DIR) not in sys.path:
     sys.path.insert(0, str(MCP_SERVER_DIR))
 
 import server  # noqa: E402
+from poindexter.services.site_config import SiteConfig  # noqa: E402
 
 
 @pytest.mark.asyncio
 async def test_get_budget_passes_the_loaded_settings() -> None:
-    pool, cfg = object(), object()
+    pool, cfg = object(), SiteConfig(initial_config={})
     totals = AsyncMock(return_value={"monthly_total_usd": 1.0})
     with (
         patch.object(server, "_get_pool", AsyncMock(return_value=pool)),
@@ -28,5 +29,5 @@ async def test_get_budget_passes_the_loaded_settings() -> None:
     ):
         out = await server.get_budget()
 
-    assert json.loads(out) == {"monthly_total_usd": 1.0}
+    assert json.loads(out)["monthly_total_usd"] == 1.0
     totals.assert_awaited_once_with(pool, site_config=cfg)

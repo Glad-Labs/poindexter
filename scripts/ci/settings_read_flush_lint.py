@@ -147,8 +147,8 @@ ALLOWLIST: dict[str, str] = {
     # --- long-lived, with no teardown to flush from ---
     "mcp-server/server.py::_get_site_config": (
         "MCP server: a long-lived adapter (stdio for a Claude session; the "
-        "mcp-http container runs it for weeks) that caches this SiteConfig for "
-        "the life of the process, with no teardown or scheduler to flush from. "
+        "mcp-http service runs it for weeks) that keeps one SiteConfig and "
+        "re-reads it every minute, with no teardown or scheduler to flush from. "
         "Its tools call services the worker also runs (TopicBatchService, "
         "game_mode, the ollama helpers); a key only these tools read stays "
         "unstamped"

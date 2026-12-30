@@ -21,7 +21,9 @@ import json
 import logging
 import os
 import subprocess
+import time
 import urllib.parse
+from collections import Counter
 from typing import Any
 from uuid import UUID
 
@@ -182,6 +184,10 @@ _oauth: McpOAuthClient | None = None
 # SiteConfig — lazy-loaded on first topic-tool call (mirrors the
 # ``_make_site_config`` helper in poindexter/cli/approval.py).
 _site_config: Any = None
+_site_config_loaded_at = 0.0
+# The HTTP transport runs for weeks, so settings are re-read on this interval,
+# the same one the worker uses.
+_SITE_CONFIG_TTL_SECONDS = 60.0
 # MemoryClient — lazy-initialized on first memory-tool call; owns its
 # own asyncpg pool and httpx embed client.
 _memory_client: Any = None
@@ -240,37 +246,37 @@ async def _get_oauth() -> McpOAuthClient:
 async def _get_site_config() -> Any:
     """Get or build a SiteConfig loaded from app_settings.
 
-    Mirrors ``_make_site_config`` in poindexter/cli/approval.py. Cached
-    for the process lifetime — the MCP server is a short-lived tool
-    caller, not the worker's long-running refresh loop.
+    Re-read once it is older than ``_SITE_CONFIG_TTL_SECONDS``. A failed first
+    load is retried on the next call; a failed re-read keeps the last good
+    values.
     src/cofounder_agent is already on sys.path via the boot block above.
     """
-    global _site_config
-    if _site_config is None:
-        from poindexter.services.site_config import SiteConfig
+    global _site_config, _site_config_loaded_at
+    if _site_config is not None:
+        if time.monotonic() - _site_config_loaded_at >= _SITE_CONFIG_TTL_SECONDS:
+            await _site_config.reload(await _get_pool())
+            _site_config_loaded_at = time.monotonic()
+        return _site_config
 
-        pool = await _get_pool()
-        _site_config = SiteConfig(pool=pool)
-        try:
-            await _site_config.load(pool)
-        except Exception as exc:
-            # Fall back to an empty config — gate reads still work — but SAY
-            # SO. An unloaded SiteConfig is not empty-and-obvious: every later
-            # cfg.get(key, default) silently returns the CODE default instead
-            # of the operator's tuned app_settings value.
-            #
-            # Worse here than in the equivalent CLI helpers: this result is
-            # cached in the module global above and never retried, so ONE
-            # failed load at startup makes this process serve code-defaults
-            # for its entire lifetime. No operator is watching a terminal, so
-            # WARNING to the log is the surface that actually reaches them.
-            logger.warning(
-                "SiteConfig load failed (%s: %s) — serving BUILT-IN DEFAULTS "
-                "for every app_settings read for the lifetime of this "
-                "process (the result is cached and not retried). Restart the "
-                "MCP server once the database is reachable.",
-                type(exc).__name__, exc,
-            )
+    from poindexter.services.site_config import SiteConfig
+
+    pool = await _get_pool()
+    config = SiteConfig(pool=pool)
+    try:
+        await config.load(pool)
+        loaded, reason = config.is_loaded, "app_settings could not be read"
+    except Exception as exc:
+        loaded, reason = False, f"{type(exc).__name__}: {exc}"
+    if not loaded:
+        # Usable, but every read returns the CODE default instead of the
+        # operator's value, so say so and do not cache it.
+        logger.warning(
+            "SiteConfig load failed (%s) — this call uses BUILT-IN DEFAULTS "
+            "for every app_settings read; the next call tries again.",
+            reason,
+        )
+        return config
+    _site_config, _site_config_loaded_at = config, time.monotonic()
     return _site_config
 
 
@@ -400,11 +406,19 @@ async def create_post(topic: str, category: str = "technology", target_audience:
 
 @mcp.tool()
 async def list_tasks(status: str = "all", limit: int = 10) -> str:
-    """List content tasks with their status and quality scores."""
+    """List content tasks, newest first, with status, quality score and title.
+
+    ``status`` is one exact pipeline status, such as "awaiting_approval",
+    "approved", "published" or "rejected_final", or "all". A status with no
+    tasks answers with the ones that have some.
+    """
     try:
         pool = await _get_pool()
-        from poindexter.services.tasks_mcp import list_tasks as _svc_list_tasks
-        rows = await _svc_list_tasks(pool, status=status, limit=limit)
+        from poindexter.services import tasks_mcp
+        rows = await tasks_mcp.list_tasks(pool, status=status, limit=limit)
+        if not rows and status != "all":
+            in_use = ", ".join(await tasks_mcp.statuses_in_use(pool))
+            return f"No tasks with status '{status}'. Statuses in use: {in_use or 'none'}."
         if not rows:
             return "No tasks found."
         lines = [f"Tasks ({len(rows)}):"]
@@ -412,27 +426,17 @@ async def list_tasks(status: str = "all", limit: int = 10) -> str:
             tid = str(r["task_id"])
             tid_short = tid[:8] if len(tid) > 8 else tid
             qs = str(r["quality_score"]) if r["quality_score"] is not None else "-"
-            topic = (r["topic"] or "?")[:50]
+            title = (r.get("title") or r["topic"] or "?")[:70]
             # Self-heal-before-paging: ⚑ marks a draft QA flagged
             # (non-approvable but NOT discarded). Pull the per-rail reason with
             # the `poindexter pipeline qa <task>` CLI before deciding.
             flag = " ⚑" if r.get("qa_flagged") else ""
             lines.append(
-                f"  {tid_short} | {r['status'] or '?':20s} | Q:{qs:5s} | {topic}{flag}"
+                f"  {tid_short} | {r['status'] or '?':20s} | Q:{qs:5s} | {title}{flag}"
             )
         return "\n".join(lines)
     except Exception as e:
         return f"Error: {e}"
-
-
-async def _resolve_task_id(task_id: str) -> str:
-    """Resolve a short task ID prefix to the full UUID via database lookup."""
-    try:
-        pool = await _get_pool()
-        from poindexter.services.tasks_mcp import resolve_task_prefix
-        return await resolve_task_prefix(pool, task_id)
-    except Exception:
-        return task_id  # Fall back to whatever was given
 
 
 @mcp.tool()
@@ -446,8 +450,7 @@ async def approve_post(task_id: str) -> str:
     a batch of drafts. Use ``approve_and_publish_post`` when you've
     already reviewed and want to ship in a single call.
     """
-    full_id = await _resolve_task_id(task_id)
-    result = await _api("POST", f"/api/tasks/{full_id}/approve", {"approved": True})
+    result = await _api("POST", f"/api/tasks/{task_id}/approve", {"approved": True})
     if result.get("error"):
         return f"Failed: {_api_error(result)}"
     return f"Status: {result.get('status', '?')}"
@@ -462,10 +465,9 @@ async def approve_and_publish_post(task_id: str) -> str:
     safer default is ``approve_post`` (stage) followed by
     ``publish_post`` (ship).
     """
-    full_id = await _resolve_task_id(task_id)
     result = await _api(
         "POST",
-        f"/api/tasks/{full_id}/approve",
+        f"/api/tasks/{task_id}/approve",
         {"approved": True, "auto_publish": True},
     )
     if result.get("error"):
@@ -498,13 +500,12 @@ async def schedule_post(task_id: str, publish_at: str) -> str:
     case comes back as "Approved, but NOT scheduled — <reason>": the post
     is approved and sitting unqueued, and must not be read as success.
     """
-    full_id = await _resolve_task_id(task_id)
     # No ``auto_publish`` key: the route 400s when it arrives alongside
     # ``publish_at`` by design ("ship now" and "ship Thursday" can't both be
     # true), and the request model already defaults it to False.
     result = await _api(
         "POST",
-        f"/api/tasks/{full_id}/approve",
+        f"/api/tasks/{task_id}/approve",
         {"approved": True, "publish_at": publish_at},
     )
 
@@ -533,8 +534,7 @@ async def schedule_post(task_id: str, publish_at: str) -> str:
 @mcp.tool()
 async def reject_post(task_id: str, reason: str = "Rejected by reviewer") -> str:
     """Reject a content task. Provide a reason for feedback to the pipeline."""
-    full_id = await _resolve_task_id(task_id)
-    result = await _api("POST", f"/api/tasks/{full_id}/reject", data={
+    result = await _api("POST", f"/api/tasks/{task_id}/reject", data={
         "reason": reason,
         "feedback": reason,
         "allow_revisions": False,
@@ -554,8 +554,7 @@ async def unapprove_post(
     queue, content unchanged), "rejected_retry", or "rejected_final".
     Feedback is required by the worker API when rejecting outright.
     """
-    full_id = await _resolve_task_id(task_id)
-    result = await _api("POST", f"/api/tasks/{full_id}/unapprove", data={
+    result = await _api("POST", f"/api/tasks/{task_id}/unapprove", data={
         "to": to,
         "feedback": feedback or None,
     })
@@ -567,8 +566,7 @@ async def unapprove_post(
 @mcp.tool()
 async def publish_post(task_id: str) -> str:
     """Publish an approved content task to the configured site."""
-    full_id = await _resolve_task_id(task_id)
-    result = await _api("POST", f"/api/tasks/{full_id}/publish")
+    result = await _api("POST", f"/api/tasks/{task_id}/publish")
     if result.get("error"):
         return f"Failed: {_api_error(result)}"
     return f"Status: {result.get('status', '?')}"
@@ -586,8 +584,7 @@ async def retitle_post(task_id: str, title: str) -> str:
     """
     if not (title or "").strip():
         return "Error: provide a non-blank `title`."
-    full_id = await _resolve_task_id(task_id)
-    result = await _api("POST", f"/api/tasks/{full_id}/retitle", {"title": title})
+    result = await _api("POST", f"/api/tasks/{task_id}/retitle", {"title": title})
     if result.get("error"):
         return f"Error: {_api_error(result)}"
     warnings = result.get("warnings") or []
@@ -615,11 +612,10 @@ async def edit_post_body(
             "Error: provide `find` (+ optional `replace`) for a surgical edit, "
             "or `new_content` to overwrite the body."
         )
-    full_id = await _resolve_task_id(task_id)
     payload = (
         {"new_content": new_content} if new_content else {"find": find, "replace": replace}
     )
-    result = await _api("POST", f"/api/tasks/{full_id}/edit-body", payload)
+    result = await _api("POST", f"/api/tasks/{task_id}/edit-body", payload)
     if result.get("error"):
         return f"Error: {_api_error(result)}"
     warnings = result.get("warnings") or []
@@ -644,9 +640,8 @@ async def replace_post_image(task_id: str, which: str, url: str) -> str:
     revalidated separately. The rebuild is slow enough to time out client-side;
     a timeout means it is still running, not that the edit failed.
     """
-    full_id = await _resolve_task_id(task_id)
     result = await _api(
-        "POST", f"/api/tasks/{full_id}/replace-image", {"which": which, "url": url},
+        "POST", f"/api/tasks/{task_id}/replace-image", {"which": which, "url": url},
     )
     if result.get("error"):
         return f"Error: {_api_error(result)}"
@@ -667,9 +662,8 @@ async def regen_post_image(task_id: str, which: str, prompt: str) -> str:
     old image until the ``posts`` / ``post:<slug>`` tag is revalidated. Expect
     slow calls: a client timeout does not mean the edit failed.
     """
-    full_id = await _resolve_task_id(task_id)
     result = await _api(
-        "POST", f"/api/tasks/{full_id}/regen-image", {"which": which, "prompt": prompt},
+        "POST", f"/api/tasks/{task_id}/regen-image", {"which": which, "prompt": prompt},
     )
     if result.get("error"):
         return f"Error: {_api_error(result)}"
@@ -693,9 +687,8 @@ async def rebuild_images(task_id: str, allow_stock: bool = False) -> str:
     may change. Unlike the single-image tools, drafts-only is ENFORCED: any
     other status is refused loud.
     """
-    full_id = await _resolve_task_id(task_id)
     result = await _api(
-        "POST", f"/api/tasks/{full_id}/rebuild-images", {"allow_stock": allow_stock},
+        "POST", f"/api/tasks/{task_id}/rebuild-images", {"allow_stock": allow_stock},
     )
     if result.get("error"):
         return f"Error: {_api_error(result)}"
@@ -716,8 +709,7 @@ async def remove_post_image(task_id: str, which: str) -> str:
     removed image until the ``posts`` / ``post:<slug>`` tag is revalidated
     separately. ``inline:N`` is draft-only and no-ops against the live site.
     """
-    full_id = await _resolve_task_id(task_id)
-    result = await _api("POST", f"/api/tasks/{full_id}/remove-image", {"which": which})
+    result = await _api("POST", f"/api/tasks/{task_id}/remove-image", {"which": which})
     if result.get("error"):
         return f"Error: {_api_error(result)}"
     return result.get("detail", "removed")
@@ -741,9 +733,8 @@ async def add_post_image(
     """
     if bool(after) == bool(section):
         return "Error: provide exactly one of `after` (inline:N) or `section`."
-    full_id = await _resolve_task_id(task_id)
     result = await _api(
-        "POST", f"/api/tasks/{full_id}/add-image",
+        "POST", f"/api/tasks/{task_id}/add-image",
         {"after": after or None, "section": section or None, "prompt": prompt or None},
     )
     if result.get("error"):
@@ -866,12 +857,18 @@ async def check_health() -> str:
 
 @mcp.tool()
 async def get_budget() -> str:
-    """Get current AI spending status (daily and monthly)."""
+    """Get today's and this month's spend, and the limits on it.
+
+    The ``*_api_limit_usd`` values cap ``*_api_usd`` (paid model calls) only;
+    electricity is reported but not capped.
+    """
     try:
         pool = await _get_pool()
         from poindexter.services.cost_aggregation_service import get_spend_totals
-        totals = await get_spend_totals(pool, site_config=await _get_site_config())
-        return json.dumps(totals, indent=2)
+        from poindexter.services.cost_guard import api_spend_limits
+        site_config = await _get_site_config()
+        totals = await get_spend_totals(pool, site_config=site_config)
+        return json.dumps({**totals, **api_spend_limits(site_config)}, indent=2)
     except Exception as e:
         return f"Error: {e}"
 
@@ -879,6 +876,10 @@ async def get_budget() -> str:
 # ============================================================================
 # SETTINGS TOOLS
 # ============================================================================
+
+_MAX_SETTINGS_LISTED = 100
+_MAX_SETTING_VALUE_CHARS = 200
+
 
 def _strip_category_prefix(key: str) -> tuple[str, str | None]:
     """Strip an optional ``<category>/`` prefix from a settings key.
@@ -967,26 +968,57 @@ async def set_setting(key: str, value: str) -> str:
     # by the service layer.  poindexter#750.
     result = await _api("PUT", f"/api/settings/{bare_key}", {"value": value})
     if "error" in result:
-        return f"Failed to update {bare_key}: {result['error']}"
+        return f"Failed to update {bare_key}: {_api_error(result)}"
     return f"Updated: {bare_key} = {value}"
 
 
 @mcp.tool()
-async def list_settings(category: str = "") -> str:
-    """List all configuration settings, optionally filtered by category."""
+async def list_settings(category: str = "", search: str = "") -> str:
+    """Find configuration settings by category, by text, or both.
+
+    There are thousands, so with no arguments this lists the categories and
+    how many settings each holds.
+
+    Args:
+        category: One exact category name, such as "cost" or "identity".
+        search: Text to look for in the key or description, ignoring case.
+
+    Long values are shortened here; ``get_setting`` returns the whole value.
+    """
     try:
         pool = await _get_pool()
         from poindexter.services.admin_db import AdminDatabase
-        settings = await AdminDatabase(pool).get_all_settings(category or None)
+        everything = await AdminDatabase(pool).get_all_settings()
+        counts = Counter(s.category or "?" for s in everything)
+        listing = "\n".join(f"  {name}: {n}" for name, n in counts.most_common())
+        if not category and not search:
+            return (
+                f"{len(everything)} settings. Pass a category or a search text.\n"
+                f"Categories:\n{listing}"
+            )
+        if category and category not in counts:
+            return f"No category '{category}'. Categories:\n{listing}"
+        needle = search.lower()
+        settings = [
+            s for s in everything
+            if (not category or (s.category or "?") == category)
+            and (needle in s.key.lower() or needle in (s.description or "").lower())
+        ]
         if not settings:
-            return "No settings found."
+            return f"No settings match '{search}'" + (f" in '{category}'." if category else ".")
+        shown = settings[:_MAX_SETTINGS_LISTED]
         lines = [f"Settings ({len(settings)}):"]
         # Leftmost token is the bare key — see ``_strip_category_prefix``
         # for the phantom-key context (Glad-Labs/poindexter#253). Naive
         # copy-paste of the leftmost token into ``set_setting`` lands on
         # the canonical row.
-        for s in settings:
-            lines.append(f"  {s.key} [{s.category or '?'}] = {s.value}")
+        for s in shown:
+            value = str(s.value)
+            if len(value) > _MAX_SETTING_VALUE_CHARS:
+                value = f"{value[:_MAX_SETTING_VALUE_CHARS]}… ({len(value)} characters)"
+            lines.append(f"  {s.key} [{s.category or '?'}] = {value}")
+        if len(settings) > len(shown):
+            lines.append(f"  … {len(settings) - len(shown)} more; narrow it with search.")
         return "\n".join(lines)
     except Exception as e:
         return f"Error: {e}"
@@ -995,6 +1027,12 @@ async def list_settings(category: str = "") -> str:
 # ============================================================================
 # SEMANTIC MEMORY TOOLS (pgvector)
 # ============================================================================
+
+# ``embeddings.source_table`` values. The singular names were documented here
+# for months, so callers still send them.
+_MEMORY_SOURCES = ("memory", "claude_sessions", "posts", "issues", "audit", "brain")
+_MEMORY_SOURCE_ALIASES = {"post": "posts", "issue": "issues", "claude_session": "claude_sessions"}
+
 
 @mcp.tool()
 async def search_memory(
@@ -1006,7 +1044,8 @@ async def search_memory(
 ) -> str:
     """Search semantic memory (pgvector) using natural language.
 
-    Searches across ALL embedded content: memory files, blog posts, Gitea issues, audit logs.
+    Searches all embedded content: memory files, past Claude sessions, blog posts,
+    GitHub issues, audit events, and the brain's knowledge and decisions.
     Use this to recall prior decisions, find related content, or check what the system knows.
 
     Results below min_similarity are filtered out to reduce noise as the
@@ -1016,12 +1055,15 @@ async def search_memory(
     Args:
         query: Natural language search query (e.g. "cost tracking decisions", "ollama configuration")
         top_k: Number of results to return (default 8)
-        source_filter: Optional filter by source_table (e.g. "memory", "post", "issue", "audit")
+        source_filter: Optional, one of "memory", "claude_sessions", "posts", "issues", "audit", "brain"
         min_similarity: Minimum cosine similarity threshold (default 0.3). Results below this are dropped.
         include_summaries: If False, exclude collapsed-cluster summary rows from results
             (GH-81). Defaults to True — summaries preserve semantic signal from
             collapsed old embeddings and are usually what you want.
     """
+    source_filter = _MEMORY_SOURCE_ALIASES.get(source_filter, source_filter)
+    if source_filter and source_filter not in _MEMORY_SOURCES:
+        return f"Unknown source_filter '{source_filter}'. Use one of: {', '.join(_MEMORY_SOURCES)}."
     try:
         # The worker runs the search, not this process: hybrid retrieval and
         # reranking need LlamaIndex and a cross-encoder, which this server's
@@ -1180,8 +1222,9 @@ async def get_audit_log(event_type: str = "", severity: str = "", limit: int = 2
     """Query the pipeline audit log for recent events.
 
     Args:
-        event_type: Filter by event type (e.g. "pipeline_start", "qa_review", "publish", "error")
-        severity: Filter by severity (e.g. "info", "warning", "error", "critical")
+        event_type: One exact event type, e.g. "qa_pass_completed", "finding", "job_run",
+            "operator_paged". ``get_audit_summary`` lists the ones that occurred.
+        severity: "info", "warning", "error" or "critical"
         limit: Number of events to return (default 20, max 100)
     """
     try:
@@ -1319,7 +1362,7 @@ async def rebuild_static_export() -> str:
     # worst case comfortable headroom without masking a truly hung worker.
     result = await _api("POST", "/api/export/rebuild", timeout=120.0)
     if "error" in result:
-        return f"Export failed: {result['error']}"
+        return f"Export failed: {_api_error(result)}"
     posts = result.get("posts_exported", 0)
     errors = result.get("errors", [])
     status = "with errors" if errors else "successfully"
@@ -1498,12 +1541,13 @@ async def start_voice_call(
 
     Use this when the conversation would go faster on a real call than
     over async chat — common triggers from the assistant side: "let's
-    hop on a call", "Matt, I'd like to talk through this draft live",
+    hop on a call", "I'd like to talk through this draft live",
     "I want to demo this for you", "easier if we just discuss it".
 
-    The tool returns a join URL the operator (Matt) clicks on his
+    The tool returns a join URL the operator clicks on their
     phone or desktop browser. The always-on ``voice-agent-livekit``
-    container is already in the room; he just joins.
+    container answers in the room when it is running. Voice is optional:
+    while no join URL is configured, this returns an error saying so.
 
     Args:
         brain: Optional brain-mode flip applied BEFORE returning. Valid
@@ -1518,8 +1562,8 @@ async def start_voice_call(
             is persisted to ``app_settings`` so the always-on container
             picks it up on the next pipeline build — no restart needed.
 
-        note: Optional one-line context the assistant wants Matt to see
-            so he knows why the call was initiated (e.g. "got a draft
+        note: Optional one-line context the assistant wants the operator to see
+            so they know why the call was initiated (e.g. "got a draft
             to review", "found a bug in the publish flow"). Echoed
             verbatim in the response and surfaced to the operator's
             client.
@@ -1575,9 +1619,9 @@ async def start_voice_call(
             # network. (per feedback_no_silent_defaults)
             return json.dumps({
                 "error": (
-                    "voice_agent_public_join_url is unset. "
-                    "Run migration 20260506_220613 to seed the default, "
-                    "or set it manually: "
+                    "Voice calls are not set up here: "
+                    "voice_agent_public_join_url is unset. Once the voice "
+                    "stack is running, set it with "
                     "`poindexter settings set voice_agent_public_join_url <url>`."
                 ),
                 "missing_setting": "voice_agent_public_join_url",
@@ -1589,8 +1633,8 @@ async def start_voice_call(
             "note": note,
             "instructions": (
                 "Tap the join_url on your phone or click it on desktop "
-                "to start the call. The voice agent is already in the "
-                f"room ({brain_mode} brain). Allow microphone access "
+                "to start the call. The voice agent answers if its "
+                f"container is running ({brain_mode} brain). Allow microphone access "
                 "when prompted; speak naturally."
             ),
         })

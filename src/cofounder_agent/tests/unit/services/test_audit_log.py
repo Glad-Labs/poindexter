@@ -226,8 +226,16 @@ class TestAuditLoggerQuery:
         assert "event_type = $1" in sql
         assert "source = $2" in sql
         assert "task_id = $3" in sql
-        assert "severity = $4" in sql
+        assert "severity = ANY($4::text[])" in sql
         assert "timestamp >= $5" in sql
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("asked", ["warn", "warning"])
+    async def test_query_finds_both_spellings_of_warning(self, asked):
+        pool = _make_pool()
+        pool.fetch = AsyncMock(return_value=[])
+        await AuditLogger(pool).query(severity=asked)
+        assert pool.fetch.call_args[0][1] == ["warn", "warning"]
 
     @pytest.mark.asyncio
     async def test_query_returns_dicts(self):

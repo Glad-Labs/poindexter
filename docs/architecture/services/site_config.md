@@ -336,9 +336,8 @@ there. The entries today:
   `FlushSettingsReadTelemetryJob` in another module;
 - `cli_site_config`, whose reads go to the sink `close_cli_pool` flushes
   (the lint also rejects `cli_site_config` outside `poindexter/cli/`);
-- the MCP server's `_get_site_config`: a long-lived adapter that caches
-  its `SiteConfig` for the life of the process, with no teardown to flush
-  from.
+- the MCP server's `_get_site_config`: a long-lived adapter that re-reads
+  its `SiteConfig` every minute, with no teardown to flush from.
 
 Everything that can flush does, including every script under `scripts/`
 that loads a `SiteConfig` and the parked voice agents, so the list stays

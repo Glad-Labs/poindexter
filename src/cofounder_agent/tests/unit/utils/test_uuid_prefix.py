@@ -201,6 +201,10 @@ class TestResolveTaskIdPrefix:
         assert "task_id::text LIKE $1 || '%'" in sql
         assert args == ("550e8400",)
 
+    async def test_eight_digits_are_a_prefix_not_a_legacy_id(self):
+        full = "54085184-11d9-492a-bab4-3ebcf89ee0fe"
+        assert await resolve_task_id_prefix(_FakePool(_rows(full)), "54085184") == full
+
     async def test_ambiguous_prefix_raises_409(self):
         pool = _FakePool(_rows(FULL_UUID, OTHER_UUID))
         with pytest.raises(HTTPException) as exc:

@@ -20,14 +20,13 @@ import server  # noqa: E402
 @pytest.mark.asyncio
 async def test_unapprove_post_default_target():
     with (
-        patch.object(server, "_resolve_task_id", AsyncMock(return_value="full")),
         patch.object(
             server, "_api", AsyncMock(return_value={"status": "awaiting_approval"}),
         ) as api,
     ):
         out = await server.unapprove_post("abc1")
     api.assert_awaited_once_with(
-        "POST", "/api/tasks/full/unapprove",
+        "POST", "/api/tasks/abc1/unapprove",
         data={"to": "awaiting_approval", "feedback": None},
     )
     assert "awaiting_approval" in out
@@ -36,14 +35,13 @@ async def test_unapprove_post_default_target():
 @pytest.mark.asyncio
 async def test_unapprove_post_to_rejected_final_with_feedback():
     with (
-        patch.object(server, "_resolve_task_id", AsyncMock(return_value="full")),
         patch.object(
             server, "_api", AsyncMock(return_value={"status": "rejected_final"}),
         ) as api,
     ):
         out = await server.unapprove_post("abc1", to="rejected_final", feedback="Off-topic")
     api.assert_awaited_once_with(
-        "POST", "/api/tasks/full/unapprove",
+        "POST", "/api/tasks/abc1/unapprove",
         data={"to": "rejected_final", "feedback": "Off-topic"},
     )
     assert "rejected_final" in out

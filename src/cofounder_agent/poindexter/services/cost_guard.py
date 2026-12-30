@@ -190,6 +190,21 @@ def is_local_base_url(base_url: str | None) -> bool:
     return any(hint in lower for hint in _LOCAL_HOST_HINTS)
 
 
+_DEFAULT_DAILY_API_LIMIT_USD = 2.0
+_DEFAULT_MONTHLY_API_LIMIT_USD = 100.0
+
+
+def api_spend_limits(site_config: Any) -> dict[str, float]:
+    """Return the caps on paid model calls, as the guard itself reads them."""
+    guard = CostGuard(site_config=site_config)
+    return {
+        "daily_api_limit_usd": guard._limit("daily_spend_limit_usd", _DEFAULT_DAILY_API_LIMIT_USD),
+        "monthly_api_limit_usd": guard._limit(
+            "monthly_spend_limit_usd", _DEFAULT_MONTHLY_API_LIMIT_USD
+        ),
+    }
+
+
 class CostGuard:
     """Daily/monthly spend enforcement for LLM provider plugins.
 
@@ -447,8 +462,8 @@ class CostGuard:
         if estimate.is_local:
             return
 
-        daily_limit = self._limit("daily_spend_limit_usd", 2.0)
-        monthly_limit = self._limit("monthly_spend_limit_usd", 100.0)
+        daily_limit = self._limit("daily_spend_limit_usd", _DEFAULT_DAILY_API_LIMIT_USD)
+        monthly_limit = self._limit("monthly_spend_limit_usd", _DEFAULT_MONTHLY_API_LIMIT_USD)
 
         # Enforcement path: read the ledger STRICT so a cost_logs read failure
         # fails closed (raises) instead of silently reading $0 and admitting
@@ -785,8 +800,8 @@ class CostGuard:
         if estimated <= 0.0:
             return
 
-        daily_limit = self._limit("daily_spend_limit_usd", 2.0)
-        monthly_limit = self._limit("monthly_spend_limit_usd", 100.0)
+        daily_limit = self._limit("daily_spend_limit_usd", _DEFAULT_DAILY_API_LIMIT_USD)
+        monthly_limit = self._limit("monthly_spend_limit_usd", _DEFAULT_MONTHLY_API_LIMIT_USD)
 
         if daily_limit > 0 and estimated > daily_limit:
             raise CostGuardExhausted(
