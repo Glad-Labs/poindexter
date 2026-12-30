@@ -195,7 +195,7 @@ services:
   # will show "No data" since those services are not included here.
   # All pipeline + cost + QA + system health panels work normally.
   grafana:
-    image: grafana/grafana-oss:13.0.1
+    image: grafana/grafana:13.0.16
     container_name: poindexter-grafana
     restart: unless-stopped
     ports:

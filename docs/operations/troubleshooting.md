@@ -632,6 +632,26 @@ It covers NVMe drives. What each alert means: [incident-response.md](./incident-
 
 ---
 
+## Tempo finds no traces
+
+**Symptom.** The `TempoBlocksUnreadable` alert fires, or trace search in Grafana comes back empty for anything older than a few minutes. Tempo's log repeats `failed to poll tenant blocks: ... unexpected end of JSON input`, and its volume keeps growing.
+
+**Root cause.** A crash or power cut left a trace block with empty files. Tempo reads every block's `meta.json` to build its list, and gives up on the whole list at the first one it can't read. Search and the 24-hour cleanup both need that list.
+
+**Fix.** Move the empty blocks out of the way. They hold no traces:
+
+```bash
+docker run --rm -v gladlabs-tempo-data:/v alpine:3.24 sh -c '
+mkdir -p /v/damaged
+find /v/traces -name meta.json -size 0 -mmin +60 | while read -r meta; do
+  mv "$(dirname "$meta")" /v/damaged/
+done'
+```
+
+Tempo reads the list again within five minutes, without a restart. It then deletes every trace older than `block_retention` in `infrastructure/tempo/tempo-config.yml`, including the ones that piled up while it was stuck. Copy the volume first if you want to keep them.
+
+---
+
 # Working on the repository
 
 ## A shell script fails with `set: pipefail: invalid option name`

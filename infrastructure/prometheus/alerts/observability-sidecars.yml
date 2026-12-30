@@ -1,5 +1,5 @@
 # Observability-sidecar liveness — promtail (log shipping), pyroscope
-# (continuous profiling), langfuse-worker (LLM trace processing),
+# (continuous profiling), tempo (traces), langfuse-worker (LLM trace processing),
 # glitchtip-web (error ingest).
 #
 # Closes the monitoring blind spot in Glad-Labs/poindexter#1154: these
@@ -17,7 +17,7 @@
 # through the worker webhook and the brain dispatches on the severity label.
 #
 # Two probe strategies, by what each service exposes:
-#   - promtail and pyroscope are Prometheus-native (their own scrape jobs),
+#   - promtail, pyroscope and tempo are Prometheus-native (own scrape jobs),
 #     so up{job="promtail"}==0 / up{job="pyroscope"}==0 is the direct signal —
 #     it catches both a crashed container and a wedged HTTP server (which
 #     fails the scrape).
@@ -77,6 +77,41 @@ groups:
             Grafana's Pyroscope datasource go blind. Check `docker ps` for
             poindexter-pyroscope and
             `docker logs poindexter-pyroscope --tail 100`.
+
+      # --- Tempo (traces) ---
+      # The image has no shell, so there is no docker healthcheck to back these
+      # up. `warning` for the same reason as pyroscope: losing traces slows
+      # debugging and stops nothing.
+      - alert: TempoDown
+        expr: up{job="tempo"} == 0
+        for: 5m
+        labels:
+          severity: warning
+          category: infrastructure
+        annotations:
+          summary: "Tempo is down — traces are not being stored"
+          description: |
+            Prometheus has failed to scrape tempo (:3200) for 5+ minutes. Check
+            `docker ps` for poindexter-tempo and
+            `docker logs poindexter-tempo --tail 100`.
+
+      # Tempo keeps answering /ready and storing new traces in this state, but
+      # stored traces can't be searched and none are ever deleted. A crash that
+      # left five blocks with empty files kept it here from 2026-07-27 to
+      # 2026-12-30, with 26 GB piled up and nothing alerting.
+      - alert: TempoBlocksUnreadable
+        expr: increase(tempodb_blocklist_tenant_index_errors_total[30m]) > 2
+        for: 15m
+        labels:
+          severity: warning
+          category: infrastructure
+        annotations:
+          summary: "Tempo can't read its stored traces"
+          description: |
+            One damaged block stops Tempo reading all of them: trace search
+            comes back empty and old traces are never deleted. The usual cause
+            is a crash or power cut that left a block's files empty. The fix is
+            in docs/operations/troubleshooting.md, "Tempo finds no traces".
 
       # --- Langfuse worker (async LLM trace processing) ---
       - alert: LangfuseWorkerDown

@@ -152,7 +152,9 @@ cannot read volumes owned by other services' uids (Tempo is `0700` uid 10001,
 pgAdmin uid 5050, ClickHouse uid 101), so until 2026-09-30 tar exited 2 on
 three of the six volumes on every run and the tier alerted daily. The sources
 stay read-only mounts, and a test fails if one is added without `:ro`.
-Archives are root-owned, mode `0644`. The failure alert now says which tier's
+Archives are root-owned, mode `0644`. Pyroscope archives from before 2026-12-30
+are empty: its volume was mounted where the image never writes, and "0 files at
+source" reads as a genuinely empty volume. The failure alert now says which tier's
 tool failed: for `volumes` it names tar and the volumes, not `pg_dump`.
 
 ### Settings (`app_settings`)
