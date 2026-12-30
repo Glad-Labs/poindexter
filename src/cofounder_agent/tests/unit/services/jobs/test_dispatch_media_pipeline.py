@@ -567,7 +567,8 @@ def _reset_reclaim_cooldown():
     failure would look like an unrelated ordering flake.
     """
     dmp._last_ineffective_reclaim = None
-    yield
+    with patch.object(dmp, "_render_card_users", AsyncMock(return_value="ffxvi.exe 11.2 GB")):
+        yield
     dmp._last_ineffective_reclaim = None
 
 
@@ -592,8 +593,11 @@ async def test_ineffective_reclaim_starts_cooldown_and_emits_finding():
 
     assert out.changes_made == 0
     assert dmp._last_ineffective_reclaim is not None
-    kinds = [c.kwargs.get("kind") for c in emit_mock.call_args_list]
-    assert "vram_reclaim_ineffective" in kinds
+    (finding,) = [
+        c.kwargs for c in emit_mock.call_args_list
+        if c.kwargs.get("kind") == "vram_reclaim_ineffective"
+    ]
+    assert "Holding it now: ffxvi.exe 11.2 GB." in finding["body"]
 
 
 @pytest.mark.asyncio

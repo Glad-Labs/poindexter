@@ -1529,3 +1529,17 @@ class TestUnloadRife:
              patch.object(scheduler, "_get_http_client", return_value=client):
             await scheduler._unload_rife()  # must not raise
 
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rows, says", [
+    ([{"metric": {"process": "python"}, "value": [0, "1324"]},
+      {"metric": {"process": "ffxvi.exe"}, "value": [0, "11452"]}],
+     "ffxvi.exe 11.2 GB, python 1.3 GB"),
+    ([], ""),
+    (None, ""),
+])
+async def test_render_card_users_names_the_largest_first(rows, says):
+    scheduler = GPUScheduler()
+    with patch.object(scheduler, "_query_prometheus_vector", AsyncMock(return_value=rows)):
+        assert await scheduler.render_card_users() == says

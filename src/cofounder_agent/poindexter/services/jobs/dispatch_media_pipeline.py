@@ -263,6 +263,18 @@ async def _run_media_pipeline(pool: Any, site_config: Any, task_id: str) -> None
     )
 
 
+async def _render_card_users() -> str:
+    """What fills the render card, for the finding. ``""`` when it can't be read."""
+    from poindexter.services.gpu_scheduler import gpu
+
+    try:
+        return await gpu.render_card_users()
+    except Exception as exc:  # noqa: BLE001
+        # silent-ok: the finding is sent either way, without the names.
+        logger.debug("[DISPATCH_MEDIA] card users unread: %s", describe_exception(exc))
+        return ""
+
+
 async def _attempt_vram_reclaim(site_config: Any) -> None:
     """Bounded, best-effort VRAM reclaim before the gate re-probe (PR 2,
     2026-07-12 desktop-lockup fix): evict Ollama (~0.3 GB) + hard-unload
@@ -479,18 +491,21 @@ class DispatchMediaPipelineJob:
                         # Start the cooldown. Retrying this every 5 min costs an
                         # image-gen restart per cycle and buys nothing.
                         _last_ineffective_reclaim = now
+                        users = await _render_card_users()
                         emit_finding(
                             source="dispatch_media_pipeline",
                             kind="vram_reclaim_ineffective",
-                            title="VRAM reclaim freed nothing — media render still blocked",
+                            title="Media render waiting: the render GPU is still full",
                             body=(
-                                "Hard-unloaded image-gen to make room for a media "
-                                "render and the VRAM gate still failed afterwards: "
-                                f"{health.detail}. Further reclaims are on cooldown "
-                                "for media_render_reclaim_cooldown_minutes. If this "
-                                "repeats, something outside the pipeline is holding "
-                                "render-GPU VRAM."
+                                "Unloaded every model the pipeline holds, and the "
+                                f"card is still short: {health.detail}. "
+                                + (f"Holding it now: {users}. " if users else "")
+                                + "The render goes ahead by itself once there is "
+                                "room. A game or another program on the card is "
+                                "the usual cause; nothing needs doing unless "
+                                "nothing of yours is running."
                             ),
+                            extra={"card_users": users},
                             severity="warn",
                             dedup_key="vram-reclaim-ineffective",
                         )

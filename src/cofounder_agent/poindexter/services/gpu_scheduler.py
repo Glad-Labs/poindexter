@@ -3150,6 +3150,23 @@ class GPUScheduler:
             await self._emit_exporter_finding(metric, f"{type(exc).__name__}: {exc}")
             return None
 
+    async def render_card_users(self, top: int = 3) -> str:
+        """The programs holding the most memory on the render card, largest first.
+
+        ``"ffxvi.exe 11.2 GB, python 1.3 GB"``, or ``""`` when the exporter
+        doesn't say. For messages only: nothing decides on it.
+        """
+        idx = _cfg_int("pipeline_gpu_index", 0)
+        rows = await self._query_prometheus_vector(
+            f'topk({top}, sum by (process) (nvidia_gpu_process_memory_mib{{gpu="{idx}"}}))',
+            metric="nvidia_gpu_process_memory_mib",
+        )
+        held = sorted(
+            ((float(r["value"][1]), r["metric"].get("process") or "unknown") for r in rows or []),
+            reverse=True,
+        )
+        return ", ".join(f"{name} {mib / 1024:.1f} GB" for mib, name in held)
+
     async def _get_gpu_utilization(self) -> float | None:
         """Current utilization (%) of the pipeline GPU, via Prometheus.
 
