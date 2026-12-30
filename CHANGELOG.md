@@ -2,6 +2,37 @@
 
 ## Unreleased
 
+## [0.169.3](https://github.com/Glad-Labs/poindexter/compare/v0.169.2...v0.169.3) (2026-12-30)
+
+
+### Bug Fixes
+
+* **auth:** keep the claude.ai connector signed in past the first hour ([#4967](https://github.com/Glad-Labs/poindexter/issues/4967))
+* **auth:** mint-grafana-token stops signing for a revoked client ([#4985](https://github.com/Glad-Labs/poindexter/issues/4985))
+* **backup:** `backup run` makes the runner's own pass ([#4983](https://github.com/Glad-Labs/poindexter/issues/4983))
+* **brain:** check Prefect at its health address, not the bare API path ([#4960](https://github.com/Glad-Labs/poindexter/issues/4960))
+* **content:** a new image on a live post exports that post, not all of them ([#4982](https://github.com/Glad-Labs/poindexter/issues/4982))
+* **content:** fix contradictions with sentence edits instead of retyping the article ([#4963](https://github.com/Glad-Labs/poindexter/issues/4963))
+* **costs:** budget status that survives alerts, long months and a dead ledger ([#4977](https://github.com/Glad-Labs/poindexter/issues/4977))
+* **deploy:** reload Prometheus when its config or alert rules change ([#4978](https://github.com/Glad-Labs/poindexter/issues/4978))
+* **deps:** minimatch 11.0.31, for a CPU exhaustion flaw ([#4975](https://github.com/Glad-Labs/poindexter/issues/4975))
+* **deps:** pyarrow 27, for the Brotli decoder flaw it bundles ([#4968](https://github.com/Glad-Labs/poindexter/issues/4968))
+* **deps:** third-party images without the Brotli decoder flaw ([#4971](https://github.com/Glad-Labs/poindexter/issues/4971))
+* **mcp:** tools refuse what they can't resolve and say why ([#4972](https://github.com/Glad-Labs/poindexter/issues/4972))
+* **media:** scripts keep names like q4_K_M and ranges like 4-6 GB ([#4989](https://github.com/Glad-Labs/poindexter/issues/4989))
+* **mirror:** publish snapshots, never this repository's own commits ([#4965](https://github.com/Glad-Labs/poindexter/issues/4965))
+* **monitoring:** branch drift pages when a merge is stuck, not when several land together ([#4988](https://github.com/Glad-Labs/poindexter/issues/4988))
+* **monitoring:** patched Grafana, Tempo, Pyroscope and pgAdmin images ([#4980](https://github.com/Glad-Labs/poindexter/issues/4980))
+* **news-shorts:** never put a person's name over the presenter ([#4973](https://github.com/Glad-Labs/poindexter/issues/4973))
+* **news-shorts:** read byte sizes and ranges in the card format's number check ([#4958](https://github.com/Glad-Labs/poindexter/issues/4958))
+* **posts:** archive takes the post off the site, publish keeps its date ([#4979](https://github.com/Glad-Labs/poindexter/issues/4979))
+* **rig:** make fan, strip and OpenRGB lighting follow temperature again ([#4855](https://github.com/Glad-Labs/poindexter/issues/4855))
+* **schedule:** only an approved post can enter the publish queue ([#4987](https://github.com/Glad-Labs/poindexter/issues/4987))
+* **settings:** every settings writer keeps a secret encrypted ([#4984](https://github.com/Glad-Labs/poindexter/issues/4984))
+* **topics:** a niche's sources are its taps, and a sweep says why it made no batch ([#4986](https://github.com/Glad-Labs/poindexter/issues/4986))
+* **video:** draw a demoted presenter shot from a real subject, not its planning note ([#4961](https://github.com/Glad-Labs/poindexter/issues/4961))
+* **video:** keep a story photo's credit clear of the labels under it ([#4964](https://github.com/Glad-Labs/poindexter/issues/4964))
+
 ## [0.169.2](https://github.com/Glad-Labs/poindexter/compare/v0.169.1...v0.169.2) (2026-12-29)
 
 
