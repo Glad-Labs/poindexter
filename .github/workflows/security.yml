@@ -12,6 +12,11 @@ on:
   # poindexter#403) or to force a re-scan after a credential rotation /
   # CVE patch without waiting for the next push.
   workflow_dispatch:
+    inputs:
+      images:
+        description: 'Third-party images to scan instead of the compose files (space-separated), e.g. a tag you are about to move to'
+        required: false
+        default: ''
 
 # Cancel older in-progress runs of the same ref/PR — saves Actions minutes
 # when multiple commits land back-to-back on the same PR.
@@ -414,6 +419,36 @@ jobs:
           sarif_file: ${{ steps.grype-scan.outputs.sarif }}
           category: grype-sbom
 
+  third-party-images:
+    name: Third-party images - exploited flaws
+    # The images we run but don't build (Postiz, GlitchTip, Grafana, ...). No
+    # other job here looks inside one. Fails only on a flaw that is known to be
+    # exploited and has a fix; the script's docstring says why.
+    #
+    # Hosted, not the CI_RUNNER seam: it pulls every image from its registry,
+    # and the self-hosted runners share a home internet line. Off on the public
+    # mirror, where the full compose file is stripped and nobody is told.
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    if: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && github.repository != 'Glad-Labs/poindexter' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+      - name: Download grype
+        id: grype
+        uses: anchore/scan-action/download-grype@11983a512817154c80a9db660c1a184be7513ed6  # v7.4.3
+
+      - name: Scan
+        env:
+          GRYPE: ${{ steps.grype.outputs.cmd }}
+          IMAGES: ${{ inputs.images }}
+        run: |
+          set -euo pipefail
+          python3 -c 'import yaml' 2>/dev/null || python3 -m pip install --quiet pyyaml
+          args=()
+          for image in $IMAGES; do args+=(--image "$image"); done
+          python3 scripts/ci/third_party_image_scan.py --grype "$GRYPE" "${args[@]}"
+
   # ------------------------------------------------------------------------
   # Weekly-baseline visibility.
   #
@@ -458,6 +493,7 @@ jobs:
       - shell-line-endings
       - poetry-lock
       - sbom
+      - third-party-images
     steps:
       - name: Report failed scans to Discord
         # The `secrets` context is not allowed in a job-level `if:` (GitHub
@@ -477,6 +513,7 @@ jobs:
           R_SHELL: ${{ needs.shell-line-endings.result }}
           R_POETRY: ${{ needs.poetry-lock.result }}
           R_SBOM: ${{ needs.sbom.result }}
+          R_IMAGES: ${{ needs.third-party-images.result }}
         run: |
           set -euo pipefail
 
@@ -496,6 +533,7 @@ jobs:
           add "$R_SHELL"        "Lint shell + PowerShell scripts"
           add "$R_POETRY"       "poetry check --lock (src/cofounder_agent)"
           add "$R_SBOM"         "SBOM + grype scan"
+          add "$R_IMAGES"       "Third-party images - an exploited flaw with a fix, or an image that could not be scanned"
 
           msg="🔴 Weekly security baseline is RED — ${GITHUB_REPOSITORY}@${GITHUB_REF_NAME}"
           msg="${msg}${failed}"$'\n\n'

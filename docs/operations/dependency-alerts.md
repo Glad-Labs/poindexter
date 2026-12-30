@@ -147,6 +147,26 @@ moves or the date passes. As of 2026-12-22:
   the lock's python&lt;3.13 branch (CVE-2026-114605 in trivy). The brain image runs 3.14 and
   gets 2.9.0. Remove when the brain's python floor moves to 3.13.
 
+## Images we run but don't build
+
+Everything above reads this repository's lockfiles, so none of it sees inside
+an image somebody else published. The weekly `Third-party images` job in
+`security.yml` does: it scans every such image in the compose files with grype.
+It fails only on a flaw known to be exploited that has a fix. A red run lists
+the package and the version that fixes it.
+
+Before moving a tag, scan the new one:
+
+```bash
+gh workflow run security.yml -f images="grafana/tempo:2.10.11"
+```
+
+A flaw that can't be reached here, in an image with no newer release, goes in
+`ACCEPTED` in `scripts/ci/third_party_image_scan.py` with the reason and an end
+date. After that date the job fails on it again.
+
+---
+
 Dismiss an alert only when its manifest no longer exists (reason
 `inaccurate`, with a comment naming the removed file and where the package
 lives now). Anything with a patched release gets fixed.
