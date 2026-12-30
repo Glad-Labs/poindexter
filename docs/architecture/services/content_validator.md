@@ -115,7 +115,7 @@ Severity promotion (GH-91):
 
 Code-block density (GH-234):
 
-- `code_density_check_enabled` (default `True`)
+- `code_density_check_enabled` (default `true`)
 - `code_density_tag_filter` (default
   `"technical,ai,programming,ml,python,javascript,rust,go"`)
 - `code_density_min_blocks_per_700w` (default `1`)

@@ -151,7 +151,7 @@ def resolve_voice(site_config: Any, speaker: str, narrator_persona: str) -> Any:
 
 
 def _intensity_offsets(site_config: Any) -> dict[str, float]:
-    """``story_line_intensity_offsets`` ("low=-0.2,medium=0,high=0.2")."""
+    """``story_line_intensity_offsets`` ("low=-0.1,medium=0,high=0.1")."""
     from poindexter.services.settings_defaults import DEFAULTS
 
     raw = str(site_config.get("story_line_intensity_offsets", "") or DEFAULTS["story_line_intensity_offsets"])

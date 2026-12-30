@@ -90,7 +90,7 @@ architect's roster afterwards:
 - **Voice.** With `story_cast_voice_engine=chatterbox`, Kokoro reads the
   sample line in the chosen voice and the clip becomes the character's
   Chatterbox clone reference, with an emotion strength from its energy
-  (`story_cast_energy_exaggeration`, low 0.65 / medium 0.85 / high 1.0).
+  (`story_cast_energy_exaggeration`, low 0.7 / medium 0.8 / high 0.85).
   Kai's and Mira's voices won their 2026-10-13 auditions this way, at 0.9
   and 0.85. Animation takes a bigger delivery than a realistic talking head:
   the louder take beat the restrained one for a cartoon. The worker writes the clip to
@@ -176,10 +176,10 @@ narration uses the house voice.
 **Per-line emotion.** A Chatterbox voice reads each line at its own emotion
 strength: the character's level (`persona.<slug>.voice_exaggeration`, else
 the shared `plugin.tts_provider.chatterbox.exaggeration`) moved by the line's
-intensity (`story_line_intensity_offsets`, default low −0.2 / high +0.2) and
+intensity (`story_line_intensity_offsets`, default low −0.1 / high +0.1) and
 clamped to `story_line_exaggeration_min` / `_max` (0.25–1.2; past about 1.2
-Chatterbox garbles words). Kai sits at 0.9, so his outbursts read at 1.1 and
-his quiet lines at 0.7; a Whisper round trip of a voiced scene came back word
+Chatterbox garbles words). A character at 0.8 reads outbursts at 0.9 and quiet
+lines at 0.7; a Whisper round trip of a voiced scene came back word
 for word. Kokoro has no emotion control, so a Kokoro character's lines are
 unchanged.
 

@@ -45,5 +45,23 @@ def test_a_table_with_no_default_column_is_left_alone():
     assert lint.wrong_defaults(text, SEEDS) == (1, [])
 
 
+@pytest.mark.parametrize("sentence, checked, wrong", [
+    ("up to `some_limit` (default 500) characters", 1, 1),
+    ("up to `some_limit` (default **2,000**) characters", 1, 0),
+    ("up to `some_limit`\n(default `2000`, a floor)", 1, 0),
+    ("the critic is `a_model` (default `phi4:14b`)", 1, 0),
+    ("the critic is `a_model` (default `gemma3:27b`)", 1, 1),
+    ("wait up to `some_limit` (default 2000s)", 1, 0),
+    ("at `a_ratio` (default 1.5x) it stops", 1, 0),
+    ("`some_limit` (default on)", 0, 0),
+    ("`is_empty` (default `\"Founder\"`)", 0, 0),
+    ("`a_plugin_option` (default 5)", 0, 0),
+])
+def test_one_sentence(sentence, checked, wrong):
+    seeds = {**SEEDS, "a_model": "ollama/phi4:14b", "a_ratio": "1.5"}
+    got, bad = lint.wrong_in_sentences(sentence, seeds)
+    assert (got, len(bad)) == (checked, wrong)
+
+
 def test_the_repo_is_clean(capsys):
     assert lint.main() == 0, capsys.readouterr().out

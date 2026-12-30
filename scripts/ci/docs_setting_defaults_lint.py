@@ -11,6 +11,10 @@ cell starts with a value in backticks. Anything else in that cell is prose
 ("see below", "(empty)") and is left alone, as is a name no seed holds: plugin
 options use the same table shape.
 
+A sentence is checked too, where it reads "`some_setting` (default 600)" or
+"(default `600`)". A setting seeded empty is left alone there: the doc then
+gives what the code falls back to.
+
 Run:
 
     python scripts/ci/docs_setting_defaults_lint.py   # exit 0 = clean, 1 = wrong
@@ -33,6 +37,9 @@ SKIP = ("docs/reference/app-settings.md", "docs/superpowers/")
 
 _KEY = re.compile(r"`([a-z0-9_.]+)`")
 _VALUE = re.compile(r"`([^`]*)`")
+_SENTENCE = re.compile(
+    r"`([a-z0-9_.]+)`\s+\(default:?\s+(?:`([^`]*)`|\**(\d[\d,]*(?:\.\d+)?|true|false)(?:x|s|h)?\b(?!\.\d))"
+)
 
 
 def _same(documented: str, seeded: str) -> bool:
@@ -42,6 +49,21 @@ def _same(documented: str, seeded: str) -> bool:
         # A table cell writes a pipe as \| and a newline as \n.
         plain = documented.replace("\\|", "|").strip("\"'")
         return plain in (seeded, seeded.replace("\n", "\\n"))
+
+
+def wrong_in_sentences(text: str, seeds: dict[str, str]) -> tuple[int, list[tuple[int, str, str, str]]]:
+    """The same answer as :func:`wrong_defaults`, for "`key` (default X)" in prose."""
+    checked, wrong = 0, []
+    for m in _SENTENCE.finditer(text):
+        key, documented = m[1], m[2] if m[2] is not None else m[3]
+        seeded = seeds.get(key)
+        if not seeded:
+            continue
+        checked += 1
+        # A model pin is often written without the router's prefix.
+        if not (_same(documented, seeded) or _same(documented, seeded.removeprefix("ollama/"))):
+            wrong.append((text.count("\n", 0, m.start()) + 1, key, documented, seeded))
+    return checked, wrong
 
 
 def wrong_defaults(text: str, seeds: dict[str, str]) -> tuple[int, list[tuple[int, str, str, str]]]:
@@ -82,9 +104,10 @@ def main() -> int:
     ]
     total, failed = 0, False
     for page in pages:
-        checked, wrong = wrong_defaults(page.read_text(encoding="utf-8"), seeds)
-        total += checked
-        for number, key, documented, seeded in wrong:
+        text = page.read_text(encoding="utf-8")
+        found = [wrong_defaults(text, seeds), wrong_in_sentences(text, seeds)]
+        total += sum(checked for checked, _ in found)
+        for number, key, documented, seeded in [w for _, wrong in found for w in wrong]:
             failed = True
             print(f"{page.relative_to(REPO_ROOT)}:{number}: {key} is `{seeded[:80]}`, not `{documented[:80]}`")
     require_scanned(total, lint="docs_setting_defaults_lint", what="documented defaults", roots=(DOCS,))
