@@ -8,9 +8,6 @@
   "scripts/calibrate_topic_dedup_threshold.py": {
     "B310": 1
   },
-  "scripts/check_mcp_probe.py": {
-    "B310": 1
-  },
   "scripts/discord-voice-bot.py": {
     "B310": 1
   },

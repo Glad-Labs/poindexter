@@ -1911,7 +1911,7 @@ async def probe_traffic_anomaly(pool) -> dict:
             "last_24h": last_24h,
             "daily_avg": round(avg, 1),
             "drop_pct": round(drop_pct, 1),
-            "detail": f"{last_24h} views in last 24h vs {avg:.0f}/day avg ({drop_pct:.0f}% {'drop — ANOMALY' if anomaly else 'change'})",
+            "detail": f"{last_24h} views in last 24h vs {avg:.0f}/day avg ({f'{drop_pct:.0f}% drop — ANOMALY' if anomaly else f'{-drop_pct:+.0f}%'})",
         }
     except Exception as e:
         return {"ok": False, "detail": str(e)[:200]}

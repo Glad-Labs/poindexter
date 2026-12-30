@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # install-session-timers.sh — install the session .service template + generate
-# and enable the 8 systemd session timers (Linux replacement for
+# and enable the systemd session timers (Linux replacement for
 # claude-sessions.ps1 -Install). OnCalendar times are local; systemd honors
 # the host timezone (set it to operator_timezone).
 #
