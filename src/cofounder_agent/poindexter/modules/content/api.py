@@ -96,6 +96,9 @@ from poindexter.modules.content.auto_publish_gate import (
     evaluate as evaluate_auto_publish_gate,
 )
 from poindexter.modules.content.auto_publish_gate import (
+    max_edit_distances as max_edit_distances,
+)
+from poindexter.modules.content.auto_publish_gate import (
     record_post_approve_metrics as record_post_approve_metrics,
 )
 from poindexter.modules.content.content_validator import (
@@ -178,6 +181,7 @@ __all__ = [
     # auto_publish_gate
     "AutoPublishDecision",
     "evaluate_auto_publish_gate",
+    "max_edit_distances",
     "record_post_approve_metrics",
     # auto_publish
     "auto_publish_task",

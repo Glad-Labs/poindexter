@@ -8,13 +8,14 @@ say what it withheld and report totals spanning every row, not the page.
 
 from __future__ import annotations
 
-from unittest.mock import patch
+import asyncio
+from unittest.mock import AsyncMock, patch
 
 import pytest
 from click.testing import CliRunner
 
-from poindexter.cli.social import list_drafts
-from poindexter.services.social_drafts import SocialDraftPage, SocialDraftRow
+from poindexter.cli.social import list_drafts, social_group
+from poindexter.services.social_drafts import SocialDraftPage, SocialDraftRow, SocialDraftsService
 
 pytestmark = pytest.mark.unit
 
@@ -116,3 +117,29 @@ def test_empty_result_says_so():
     result = _run(SocialDraftPage(rows=[], total=0, status_counts={}))
     assert result.exit_code == 0
     assert "No drafts found." in result.output
+
+
+@pytest.mark.parametrize(
+    ("args", "method"),
+    [
+        (["approve", "abcdef12"], "approve_draft"),
+        (["reject", "abcdef12"], "reject_draft"),
+        (["edit", "abcdef12", "--content", "x"], "edit_draft"),
+        (["retry", "abcdef12"], "retry_draft"),
+        (["schedule", "abcdef12", "tomorrow 9am"], "schedule_draft"),
+        (["unschedule", "abcdef12"], "unschedule_draft"),
+    ],
+)
+def test_the_id_that_list_prints_works_in_the_other_commands(args, method):
+    """They passed the short id straight to a uuid column, which refuses it."""
+    full = "abcdef12-0000-4000-8000-000000000000"
+    ok = AsyncMock(return_value={"success": True, "scheduled_at": "t", "postiz_post_id": "p"})
+    with (
+        patch("poindexter.cli.social.run_service", lambda f: asyncio.run(f(object()))),
+        patch("poindexter.cli.social._with_site_config", AsyncMock()),
+        patch("poindexter.cli.social.resolve_uuid_prefix", AsyncMock(return_value=full)),
+        patch.object(SocialDraftsService, method, ok),
+    ):
+        result = CliRunner().invoke(social_group, args)
+    assert result.exit_code == 0, result.output
+    assert ok.await_args.args[0] == full

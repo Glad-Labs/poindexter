@@ -60,6 +60,11 @@ The seam back from a post to its task is
 `posts.metadata->>'pipeline_task_id'`; `scheduled_publisher` reads it to
 sync `pipeline_tasks.status` in the same transaction it publishes.
 
+The publisher does not ask whether anyone approved the post, so the write side
+has to: `assign_slot` and `assign_batch` take only `approved` posts (and
+`scheduled` ones being moved, with `force`). A rejected, draft or published
+post is refused.
+
 ## Entry points
 
 | Surface        | Call                                          | Notes                                   |

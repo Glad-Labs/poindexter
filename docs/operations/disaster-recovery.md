@@ -367,7 +367,7 @@ poindexter migrate down --to <name of the previous good migration>
 poindexter migrate status
 ```
 
-If the failing migration has no `down()`/`rollback_migration()`, the down command will skip it. In that case, restore from backup (**DB-1**) to the last good state.
+If the failing migration has no `down()`/`rollback_migration()`, the down command stops there. In that case, restore from backup (**DB-1**) to the last good state.
 
 ### Step 4 — Bring services back up
 

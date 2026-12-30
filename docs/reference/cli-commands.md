@@ -55,7 +55,7 @@ Manage OAuth 2.1 client credentials (#241).
 
 ## `auto-publish`
 
-Inspect the auto_publish_gate dry-run state. The gate decides whether the system would have auto-published a post; until you flip dry_run=false in app_settings, no post is auto-published. Use these commands to see whether edit-distance is trending toward trust before flipping the gate live.
+Inspect the auto_publish_gate dry-run state. The gate decides whether the system would have auto-published a post. A niche publishes on its own only once it has a threshold and its dry_run setting is false. Use these commands to see whether edit-distance is trending toward trust before flipping the gate live.
 
 | Command | What it does | Options |
 | --- | --- | --- |
@@ -226,7 +226,7 @@ Query and write to the shared pgvector memory store.
 
 | Command | What it does | Options |
 | --- | --- | --- |
-| `poindexter memory backfill-posts` | Re-embed published posts into pgvector (source_table='posts'). | `--since` `--dry-run` |
+| `poindexter memory backfill-posts` | Embed published posts into pgvector (source_table='posts'). | `--since` `--dry-run` |
 | `poindexter memory embed <TEXT...>` | Print the raw 768-dim embedding for a given text. Debug tool. | `--json` |
 | `poindexter memory search <QUERY...>` | Semantic search across the shared memory store. | `--writer` `--source-table` `--min-similarity` `--limit` `--json` |
 | `poindexter memory status` | Aggregate counts per source_table and per writer. | `--json` |
@@ -367,7 +367,7 @@ Manage the scheduled-publish queue (Glad-Labs/poindexter#147).
 | Command | What it does | Options |
 | --- | --- | --- |
 | `poindexter schedule approve <POST_ID>` | Approve a scheduled post at the final-publish-approval gate. | `--gate` `--feedback` `--json` |
-| `poindexter schedule at <POST_ID> [TIME_SPEC]` | Schedule a single post for a specific time. | `--in` `--force` `--json` |
+| `poindexter schedule at <POST_ID> [TIME_SPEC]` | Schedule a single approved post for a specific time. | `--in` `--force` `--json` |
 | `poindexter schedule batch` | Bulk-assign publish slots to the approved queue. | `--count (required)` `--interval (required)` `--start (required)` `--quiet-hours` `--ordered-by` `--force` `--json` |
 | `poindexter schedule clear [POST_ID]` | Drop the schedule (resets to status='approved'). | `--all` `--json` |
 | `poindexter schedule list` | List scheduled posts in publish-time order. | `--all` `--json` |

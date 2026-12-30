@@ -362,6 +362,49 @@ class TestMigrateDown:
         modules["0001_alpha.py"].down.assert_not_awaited()
         assert "Rolled back 2 migration" in result.output
 
+    @pytest.mark.parametrize("target", [
+        "20260510_044707", "20260510_044707_beta.py", "20260510_044707_beta",
+    ])
+    def test_the_named_migration_stays(self, target):
+        """A bare timestamp used to sort before the name it stands for, so
+        ``down --to`` rolled back the migration you asked to keep and
+        ``up --to`` stopped one short."""
+        from poindexter.cli.migrate import _name_matches_target
+
+        assert _name_matches_target("20260510_044700_alpha.py", target)
+        assert _name_matches_target("20260510_044707_beta.py", target)
+        assert not _name_matches_target("20260510_044708_gamma.py", target)
+
+    def _down(self, runner, names, modules, args):
+        applied = {n: datetime(2026, 4, 28, tzinfo=timezone.utc) for n in names}
+        with (
+            patch("poindexter.cli.migrate._list_migration_files",
+                  return_value=[Path(n) for n in names]),
+            patch("poindexter.cli.migrate._fetch_applied", AsyncMock(return_value=applied)),
+            patch("poindexter.cli.migrate._ensure_migrations_table", AsyncMock(return_value=None)),
+            patch("poindexter.cli.migrate._load_migration_module",
+                  side_effect=lambda p: modules[p.name]),
+        ):
+            return runner.invoke(migrate_group, ["down", *args])
+
+    def test_nothing_older_goes_once_one_cannot_be_rolled_back(self, runner, patched_pool_factory):
+        names = ["0001_alpha.py", "0002_beta.py", "0003_gamma.py"]
+        modules = self._make_modules(names)
+        modules["0002_beta.py"] = MagicMock(spec=[])  # no rollback defined
+        result = self._down(runner, names, modules, ["--all", "--yes"])
+
+        assert result.exit_code == 1
+        modules["0003_gamma.py"].down.assert_awaited_once()
+        modules["0001_alpha.py"].down.assert_not_awaited()
+        assert "1 older left in place" in result.output
+
+    def test_down_all_json_needs_yes(self, runner, patched_pool_factory):
+        names = ["0001_alpha.py"]
+        modules = self._make_modules(names)
+        result = self._down(runner, names, modules, ["--all", "--json"])
+        assert result.exit_code == 2
+        modules["0001_alpha.py"].down.assert_not_awaited()
+
     def test_down_all_without_yes_prompts(self, runner, patched_pool_factory):
         """``--all`` without ``--yes`` must show a confirmation prompt."""
         names = ["0001_alpha.py"]

@@ -45,8 +45,9 @@ async def _open_pool() -> Any:
     "auto-publish",
     help=(
         "Inspect the auto_publish_gate dry-run state. The gate decides "
-        "whether the system would have auto-published a post; until you "
-        "flip dry_run=false in app_settings, no post is auto-published. "
+        "whether the system would have auto-published a post. A niche "
+        "publishes on its own only once it has a threshold and its "
+        "dry_run setting is false. "
         "Use these commands to see whether edit-distance is trending toward "
         "trust before flipping the gate live."
     ),
@@ -198,7 +199,10 @@ def cmd_trend(niche: str | None, last_n: int, as_json: bool) -> None:
 
 
 async def _run_trend(niche: str | None, last_n: int, as_json: bool) -> None:
+    from poindexter.modules.content.api import max_edit_distances
+
     pool = await _open_pool()
+    limits = await max_edit_distances(pool)
     async with pool.acquire() as conn:
         if niche:
             rows = await conn.fetch(
@@ -231,10 +235,7 @@ async def _run_trend(niche: str | None, last_n: int, as_json: bool) -> None:
 
     if not rows:
         click.echo("(no edit-distance metrics recorded yet)")
-        click.echo(
-            "Edit-distance rows accumulate as publishes happen. "
-            "Tomorrow's dev_diary cron is the first opportunity."
-        )
+        click.echo("One row is written each time a post is approved.")
         return
 
     click.echo(f"Last {len(rows)} publishes (niche filter: {niche or 'all'}):")
@@ -253,9 +254,11 @@ async def _run_trend(niche: str | None, last_n: int, as_json: bool) -> None:
             f"{(r['approver'] or '?')[:12]:>12}"
         )
     click.echo()
-    clean = sum(1 for r in rows if r["char_diff_count"] < 50)
+    # Counted the way the gate counts: against each niche's own limit.
+    clean = sum(1 for r in rows if r["char_diff_count"] < limits[r["niche_slug"]])
+    used = " or ".join(str(n) for n in sorted({limits[r["niche_slug"]] for r in rows}))
     click.echo(
-        f"Clean runs (char_diff < 50): {clean}/{len(rows)} "
+        f"Clean runs (char_diff < {used}): {clean}/{len(rows)} "
         f"({100*clean//max(1, len(rows))}%)"
     )
 
@@ -294,6 +297,8 @@ async def _run_veto(task_prefix: str, as_json: bool) -> None:
         click.echo(json.dumps(payload, indent=2, default=str))
         return
     click.echo(("VETOED — " if payload.get("ok") else "NOT vetoed — ") + str(payload.get("detail", "")))
+    if not payload.get("ok"):
+        raise SystemExit(1)
 
 
 @auto_publish_group.command("decisions")
@@ -344,10 +349,7 @@ async def _run_decisions(last_n: int, would_fire_only: bool, as_json: bool) -> N
 
     if not rows:
         click.echo("(no gate decisions logged yet)")
-        click.echo(
-            "Decisions are logged each time finalize_task runs. "
-            "Tomorrow's dev_diary cron will produce the first row."
-        )
+        click.echo("One is logged each time a draft finishes.")
         return
 
     click.echo(f"Last {len(rows)} gate decisions:")
@@ -404,7 +406,7 @@ async def _run_taste(days: int, as_json: bool) -> None:
         return
     click.echo(f"  agreed:        {out['both_approve']} approve, {out['both_reject']} reject")
     click.echo(f"  leaked:        {len(out['leaked'])} (it said approve, you rejected)")
-    click.echo(f"  over-strict:   {len(out['over_strict'])} (it said reject, you published)")
+    click.echo(f"  over-strict:   {len(out['over_strict'])} (it said reject, you approved)")
     for item in out["leaked"]:
         click.echo(f"    leaked       {item['task_id'][:8]}  {item['topic'][:70]}")
     for item in out["over_strict"]:

@@ -4,7 +4,7 @@ publisher queue (Glad-Labs/poindexter#147).
 Subcommands
 -----------
 
-* ``poindexter publish-at <post_id> <when>`` — single-post slot
+* ``poindexter schedule at <post_id> <when>`` — single-post slot
 * ``poindexter schedule batch --count N --interval DUR --start TIME``
 * ``poindexter schedule list [--json]``
 * ``poindexter schedule show <post_id> [--json]``
@@ -189,7 +189,7 @@ def schedule_group() -> None:
 )
 @click.option(
     "--force", is_flag=True,
-    help="Re-schedule posts even if they already have a slot.",
+    help="Also re-schedule posts that already have a future slot.",
 )
 @click.option("--json", "json_output", is_flag=True)
 def schedule_batch(
@@ -243,7 +243,7 @@ def schedule_batch(
 @schedule_group.command("list")
 @click.option(
     "--all", "show_all", is_flag=True,
-    help="Include past schedules (default: upcoming only).",
+    help="Every post with a publish date, whatever its status (default: upcoming only).",
 )
 @click.option("--json", "json_output", is_flag=True)
 def schedule_list(show_all: bool, json_output: bool) -> None:
@@ -269,7 +269,6 @@ def schedule_list(show_all: bool, json_output: bool) -> None:
     sys.exit(_print_result(
         result,
         json_output=json_output,
-        header=f"Scheduled posts: {len(result.rows)}",
     ))
 
 
@@ -431,7 +430,7 @@ def schedule_clear(
 @click.command(
     name="publish-at",
     help=(
-        "Schedule a single post for a specific time.\n\n"
+        "Schedule a single approved post for a specific time.\n\n"
         "TIME accepts ISO 8601 ('2026-04-28 09:00'), 'now', "
         "'tomorrow 9am', or 'next monday 14:00'. "
         "Pass --in DUR instead of TIME for relative scheduling "

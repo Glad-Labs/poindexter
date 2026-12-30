@@ -433,6 +433,10 @@ def _normalise_post_id(post_id: Any) -> str:
 # ---------------------------------------------------------------------------
 
 
+#: The only posts that may enter the queue, or move within it.
+_SCHEDULABLE_STATUSES = ("approved", "scheduled")
+
+
 async def assign_slot(
     post_id: Any,
     when: datetime | str,
@@ -448,14 +452,19 @@ async def assign_slot(
     the post up at the right time. Refuses to overwrite an existing
     schedule unless ``force=True``.
 
+    Only an approved or already-scheduled post is accepted. The publisher
+    ships whatever is ``scheduled``, so queueing a rejected or draft post here
+    would publish it without anyone approving it, and queueing a published one
+    would take it back off the site. ``force`` does not lift that.
+
     A string ``when`` is read in the operator's timezone — "tomorrow 9am"
     means 9am where the operator is, per store-UTC/present-local. A
     ``datetime`` is taken as given (naive is assumed UTC, as before): by
     the time a caller has built one it has already chosen an instant, and
     re-interpreting it here would move a slot the caller thought it fixed.
 
-    Returns a ScheduleResult; ``ok=False`` when the post does not exist
-    or already has a schedule and ``force`` is not set.
+    Returns a ScheduleResult; ``ok=False`` when the post does not exist, is
+    not approved, or already has a schedule and ``force`` is not set.
     """
     pid = _normalise_post_id(post_id)
     target = (
@@ -474,6 +483,15 @@ async def assign_slot(
                 ok=False,
                 detail=f"Post {pid} not found",
             )
+        if row["status"] not in _SCHEDULABLE_STATUSES:
+            return ScheduleResult(
+                ok=False,
+                detail=(
+                    f"Post {pid} is {row['status']}; only an approved post can "
+                    "be scheduled."
+                ),
+                rows=[dict(row)],
+            )
         already_scheduled = (
             row["status"] == "scheduled"
             and row["published_at"] is not None
@@ -490,17 +508,24 @@ async def assign_slot(
                 rows=[dict(row)],
             )
 
-        await conn.execute(
+        moved = await conn.execute(
             """
             UPDATE posts
                SET status = 'scheduled',
                    published_at = $2,
                    updated_at = NOW()
              WHERE id::text = $1
+               AND status = $3
             """,
             pid,
             target,
+            row["status"],
         )
+        if moved == "UPDATE 0":  # e.g. the publisher shipped it in between
+            return ScheduleResult(
+                ok=False,
+                detail=f"Post {pid} changed while it was being scheduled; try again.",
+            )
 
     await _emit_event(
         pool,
@@ -564,12 +589,9 @@ async def assign_batch(
     """Assign sequential publish slots to the next ``count`` approved
     posts.
 
-    A post is eligible when:
-      * ``posts.status = 'approved'`` (or ``'awaiting_approval'``;
-        operators commonly use either name in the existing pipeline,
-        but the canonical post status flow is ``draft → approved →
-        scheduled → published``), AND
-      * ``posts.published_at IS NULL`` (no slot yet) OR ``force=True``.
+    A post is eligible when it is ``approved`` and has no slot yet. With
+    ``force=True`` posts already waiting for a future slot are eligible too,
+    and get a new one.
 
     Eligible posts are read in ``ordered_by`` order (default
     ``approved_at`` → ``created_at``). For each post the next slot is
@@ -622,12 +644,12 @@ async def assign_batch(
 
     # Pull eligible posts.
     if force:
-        where = "status IN ('approved', 'awaiting_approval')"
-    else:
         where = (
-            "status IN ('approved', 'awaiting_approval') "
-            "AND published_at IS NULL"
+            "(status = 'approved' "
+            "OR (status = 'scheduled' AND published_at > NOW()))"
         )
+    else:
+        where = "status = 'approved' AND published_at IS NULL"
     sql = (
         f"SELECT id, slug, title, status, published_at, created_at "  # nosec B608  # all interpolations are hardcoded/safelisted (see below)
         f"  FROM posts WHERE {where} "
@@ -643,8 +665,8 @@ async def assign_batch(
             detail=(
                 "No eligible posts to schedule "
                 "(status='approved' AND published_at IS NULL). "
-                "Approve posts first, or pass force=True to overwrite "
-                "existing schedules."
+                "Approve posts first, or use force to move posts that "
+                "already have a slot."
             ),
         )
 
@@ -750,7 +772,10 @@ async def list_scheduled(
     out = [dict(r) for r in rows]
     return ScheduleResult(
         ok=True,
-        detail=f"{len(out)} scheduled post(s)",
+        detail=(
+            f"{len(out)} scheduled post(s)" if upcoming_only
+            else f"{len(out)} post(s) with a publish date, past or future"
+        ),
         rows=out,
         count=len(out),
     )
@@ -809,8 +834,8 @@ async def shift(
 
     When ``post_ids=None`` every still-future scheduled post is shifted
     (i.e. anything with ``status='scheduled' AND published_at >= NOW()``).
-    Past slots are intentionally left alone — shifting an already-published
-    post would not un-publish it.
+    Named posts must be scheduled too: on a published post ``published_at`` is
+    the date readers see, and moving it is not what this is for.
     """
     delta = parse_duration(by_delta) if isinstance(by_delta, str) else by_delta
     ids = _normalise_id_list(post_ids)
@@ -836,6 +861,7 @@ async def shift(
                    SET published_at = published_at + $2::interval,
                        updated_at = NOW()
                  WHERE id::text = ANY($1::text[])
+                   AND status = 'scheduled'
                    AND published_at IS NOT NULL
                  RETURNING id::text AS post_id, slug, title, published_at, status
                 """,

@@ -100,13 +100,11 @@ async def _fetch_applied(pool) -> dict[str, Any]:
 
 
 def _name_matches_target(name: str, target: str) -> bool:
-    """``name`` sorts ``<= target`` using the same comparison the
-    runner uses to order files.
+    """``name`` is the target or sorts before it, in the runner's order.
 
-    Accepts either a full filename (``0103_xxx.py``) or just a numeric
-    prefix (``0103``). The comparison is string-based on the prefix so
-    ``0103`` matches every ``0103_*.py`` migration regardless of
-    the slug suffix.
+    The target may be a full filename (timestamp and name), just its
+    timestamp (``20260510_065631``), or a plain number (``20260510``, ``0103``)
+    for everything up to and including that day or number.
     """
     target = target.strip()
     if not target:
@@ -120,7 +118,9 @@ def _name_matches_target(name: str, target: str) -> bool:
     if target.isdigit():
         prefix = name_stripped.split("_", 1)[0]
         return prefix <= target
-    return name_stripped <= target
+    # A bare timestamp sorts before the full name it stands for, so the
+    # migration it names has to be matched outright.
+    return name_stripped <= target or name_stripped.startswith(f"{target}_")
 
 
 # ---------------------------------------------------------------------------
@@ -252,9 +252,8 @@ class _PoolDatabaseService:
 @click.option(
     "--to", "to_target", default=None,
     help=(
-        "Stop applying after migration ``<name>`` (e.g. ``0103`` or "
-        "``0103_xxx``). Migrations whose name sorts strictly greater "
-        "than the target are left pending."
+        "Stop after this migration: a timestamp (``20260510_065631``) or a "
+        "full filename. Newer ones are left pending."
     ),
 )
 @click.option("--json", "json_output", is_flag=True, help="Machine-readable output.")
@@ -265,9 +264,7 @@ def migrate_up(to_target: str | None, json_output: bool) -> None:
     boot: every pending migration runs in alphabetical order, each one
     recorded in ``schema_migrations`` once it completes.
 
-    With ``--to <name>``, only migrations whose name sorts ``<= name``
-    run. Useful for staged rollouts ("apply through 0103, hold 0104
-    until I review the seed data").
+    With ``--to <name>``, stops after that one. Useful for staged rollouts.
     """
 
     async def _impl() -> dict[str, Any]:
@@ -318,7 +315,7 @@ def migrate_up(to_target: str | None, json_output: bool) -> None:
                 has_run_migration = hasattr(module, "run_migration")
                 if not has_up and not has_run_migration:
                     failed.append(f"{f.name}: defines neither up() nor run_migration()")
-                    continue
+                    break
 
                 try:
                     if has_up:
@@ -333,8 +330,11 @@ def migrate_up(to_target: str | None, json_output: bool) -> None:
                             f.name,
                         )
                     newly_applied.append(f.name)
-                except Exception as exc:  # noqa: BLE001 — log + continue
+                except Exception as exc:  # noqa: BLE001 — reported below
+                    # Stop like the worker's own runner does: the next one may
+                    # build on what this one was meant to create.
                     failed.append(f"{f.name}: {type(exc).__name__}: {exc}")
+                    break
 
             applied_after = await _fetch_applied(pool)
             pending_after = [
@@ -450,9 +450,9 @@ async def _rollback_one(pool, name: str) -> tuple[bool, str | None]:
 @click.option(
     "--to", "to_target", default=None,
     help=(
-        "Roll back every migration whose name sorts strictly greater "
-        "than ``<name>``. Without --to / --all, only the most recent "
-        "applied migration is rolled back."
+        "Roll back every migration newer than this one: a timestamp "
+        "(``20260510_065631``) or a full filename. The one you name stays. "
+        "Without --to / --all, only the most recent is rolled back."
     ),
 )
 @click.option(
@@ -461,7 +461,7 @@ async def _rollback_one(pool, name: str) -> tuple[bool, str | None]:
 )
 @click.option(
     "--yes", "skip_confirm", is_flag=True,
-    help="Skip the confirmation prompt for --all.",
+    help="Skip the confirmation prompt for --all. Required with --all --json.",
 )
 @click.option("--json", "json_output", is_flag=True, help="Machine-readable output.")
 def migrate_down(
@@ -472,6 +472,9 @@ def migrate_down(
 ) -> None:
     """Roll back applied migrations.
 
+    Stops at the first one that fails or has no rollback, so nothing older
+    than a migration that is still applied gets removed.
+
     Default — roll back only the most recent applied migration. Use
     ``--to <name>`` to roll back to a specific migration (everything
     strictly newer rolls back). Use ``--all`` to roll back everything.
@@ -480,7 +483,11 @@ def migrate_down(
         click.echo("Error: --all and --to are mutually exclusive.", err=True)
         sys.exit(2)
 
-    if all_flag and not skip_confirm and not json_output:
+    if all_flag and json_output and not skip_confirm:
+        click.echo("Error: --all --json cannot ask first; add --yes to confirm.", err=True)
+        sys.exit(2)
+
+    if all_flag and not skip_confirm:
         confirmed = click.confirm(
             "Roll back EVERY applied migration? This drops all tracked schema "
             "changes that have a down() defined.",
@@ -522,6 +529,11 @@ def migrate_down(
                     rolled_back.append(name)
                 else:
                     errors.append(f"{name}: {msg}")
+                    left = targets[targets.index(name) + 1:]
+                    if left:
+                        # Older ones may be what this one still depends on.
+                        errors.append(f"stopped there; {len(left)} older left in place")
+                    break
 
             return {
                 "ok": len(errors) == 0,

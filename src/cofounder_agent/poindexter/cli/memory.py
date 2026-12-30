@@ -262,23 +262,13 @@ def memory_embed(text: tuple[str, ...], json_output: bool) -> None:
     help="List what would be embedded without writing to pgvector.",
 )
 def memory_backfill_posts(since: str, dry_run: bool) -> None:
-    """Re-embed published posts into pgvector (source_table='posts').
+    """Embed published posts into pgvector (source_table='posts').
 
-    The publish hook's embedder had a namespace bug that wrote to
-    source_table='post' (singular) while every reader queries 'posts'
-    (plural). After fixing the hook, run this once to backfill posts
-    that published while the hook was broken.
+    The hourly auto-embed pass does this on its own. Use this to catch up
+    without waiting for it; a post whose text has not changed is skipped.
     """
-    # Resolve DB URL through the bootstrap helper so this works on a
-    # fresh clone without a .env file.
     import os as _os
-    import sys as _sys
-    _here = Path(__file__).resolve()
-    for _p in _here.parents:
-        if (_p / "brain" / "bootstrap.py").is_file():
-            if str(_p) not in _sys.path:
-                _sys.path.insert(0, str(_p))
-            break
+
     from poindexter.brain.bootstrap import resolve_database_url
 
     dsn = resolve_database_url()
@@ -289,7 +279,7 @@ def memory_backfill_posts(since: str, dry_run: bool) -> None:
 
     # Parse --since → SQL interval
     if since == "all":
-        where_clause = ""
+        window = ""
     else:
         # accept 7d, 30d, 1y, 12h, etc.
         import re as _re
@@ -300,7 +290,7 @@ def memory_backfill_posts(since: str, dry_run: bool) -> None:
             )
         n, unit = m.group(1), m.group(2)
         interval = {"d": "day", "h": "hour", "m": "month", "y": "year"}[unit]
-        where_clause = f"WHERE published_at > NOW() - INTERVAL '{n} {interval}s'"
+        window = f"AND published_at > NOW() - INTERVAL '{n} {interval}s'"
 
     async def _backfill() -> None:
 
@@ -318,7 +308,7 @@ def memory_backfill_posts(since: str, dry_run: bool) -> None:
                 f"""
                 SELECT id::text, title, excerpt, content, published_at
                 FROM posts
-                {where_clause}
+                WHERE status = 'published' {window}
                 ORDER BY published_at DESC NULLS LAST
                 """
             )

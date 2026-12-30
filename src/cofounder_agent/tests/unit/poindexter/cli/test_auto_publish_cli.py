@@ -7,6 +7,11 @@ niche-aware contract: every ``{niche}_auto_publish_*`` family is grouped and
 summarised independently, and non-niche keys never masquerade as a niche.
 """
 
+from datetime import datetime, timezone
+from unittest.mock import AsyncMock, patch
+
+from click.testing import CliRunner
+
 from poindexter.cli.app import main
 from poindexter.cli.auto_publish import (
     _build_status_payload,
@@ -86,3 +91,34 @@ def test_status_payload_no_niches():
     payload = _build_status_payload({"auto_publish_threshold": "0"}, {}, 0)
     assert payload["niches"] == {}
     assert payload["live_or_dry_run"] == "no niche has auto-publish keys"
+
+
+def test_trend_counts_clean_runs_against_each_niches_own_limit():
+    """It used a fixed 50, so a niche with another limit read wrong."""
+    def row(niche, diff):
+        return {"approved_at": datetime(2026, 12, 1, tzinfo=timezone.utc), "niche_slug": niche,
+                "category": None, "char_diff_count": diff, "line_diff_count": 1,
+                "pre_approve_len": 10, "post_approve_len": 10, "approver": "operator"}
+
+    conn = AsyncMock()
+    conn.fetch.side_effect = [
+        [{"key": "roomy_auto_publish_max_edit_distance", "value": "200"}],
+        [row("roomy", 120), row("other", 120), row("other", 10)],
+    ]
+
+    class _Pool:
+        def acquire(self):
+            return self
+
+        async def __aenter__(self):
+            return conn
+
+        async def __aexit__(self, *_exc):
+            return False
+
+    with (
+        patch("poindexter.cli.auto_publish._open_pool", AsyncMock(return_value=_Pool())),
+        patch("poindexter.cli.auto_publish.close_cli_pool", AsyncMock()),
+    ):
+        result = CliRunner().invoke(auto_publish_group, ["trend"])
+    assert "Clean runs (char_diff < 50 or 200): 2/3" in result.output, result.output

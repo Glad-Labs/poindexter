@@ -101,8 +101,8 @@ Flags:
 
 - `--writer TEXT` — filter by writer (e.g. `brain`, `claude`, `operator`)
 - `--source-table TEXT` — filter by source (`brain`, `audit`, `posts`, `memory`, `claude_sessions`, `issues`)
-- `--min-similarity FLOAT` — default 0.5
-- `--limit INT` — default 5
+- `--min-similarity FLOAT` — default 0.3
+- `--limit INT` — default 10
 - `--json` — machine-readable JSON
 
 ### `memory status`
@@ -119,7 +119,7 @@ poindexter memory status --json
 Store a memory note.
 
 ```bash
-poindexter memory store --text "Decision: use Ollama-only" --writer operator --tags decision,ollama
+poindexter memory store --text "Decision: use Ollama-only" --writer operator --tag decision --tag ollama
 poindexter memory store --file notes.md --writer operator
 ```
 
@@ -127,9 +127,9 @@ Flags:
 
 - `--text TEXT` or `--file PATH` — content source (pick one)
 - `--writer TEXT` — required
-- `--source-id TEXT` — optional ID to link back
+- `--source-id TEXT` — stable id; storing the same id again replaces the note
 - `--source-table TEXT` — defaults to `memory`
-- `--tags TEXT` — comma-separated
+- `--tag TEXT` — a label; repeat it for more than one
 
 ### `memory embed <text>`
 
@@ -141,11 +141,13 @@ poindexter memory embed "hello world" --json
 
 ### `memory backfill-posts`
 
-Re-embed all published posts into pgvector (source_table='posts').
+Embed published posts into pgvector (source_table='posts') now, instead of waiting
+for the hourly pass. A post whose text has not changed is skipped. `--since` takes a
+window (`12h`, `7d`, `1y`) or `all`; the default is `7d`.
 
 ```bash
 poindexter memory backfill-posts --dry-run
-poindexter memory backfill-posts --since 2026-04-01
+poindexter memory backfill-posts --since 30d
 ```
 
 ---
@@ -736,8 +738,9 @@ the source ordering.
 
 ### `schedule at <post_id> <when>`
 
-Schedule a single post. (Formerly the top-level `publish-at`, which
-still works as a hidden deprecated alias.)
+Schedule a single approved post. A post in any other state is refused, `--force`
+included: the scheduler publishes whatever is in the queue. (Formerly the
+top-level `publish-at`, which still works as a hidden deprecated alias.)
 
 ```bash
 poindexter schedule at 0fe7… "2026-04-28 09:00"
@@ -795,7 +798,7 @@ Flags:
   app_setting when omitted.
 - `--ordered-by` — `approved_at` (default) | `created_at` | `id` |
   `title`.
-- `--force` — re-schedule posts that already have a slot.
+- `--force` — also re-schedule posts that already have a future slot.
 - `--json` — machine-readable output.
 
 If no posts are eligible the command exits non-zero with an
@@ -803,8 +806,8 @@ informative message — no silent no-op.
 
 ### `schedule list [--all] [--json]`
 
-Print the upcoming queue in publish-time order. Pass `--all` to
-include past schedules.
+Print the upcoming queue in publish-time order. `--all` lists every post
+with a publish date, published and rejected ones included.
 
 ### `schedule show <post_id> [--json]`
 
@@ -813,8 +816,7 @@ Schedule + status detail for a single post.
 ### `schedule shift <post_id> --by DUR` / `schedule shift --all --by DUR`
 
 Push one schedule (or every still-future scheduled post with `--all`)
-back by `DUR`. Past slots are intentionally untouched — shifting an
-already-published post does not un-publish it.
+back by `DUR`. Only scheduled posts move; a published post keeps its date.
 
 ### `schedule clear <post_id>` / `schedule clear --all`
 
@@ -836,9 +838,9 @@ poindexter schedule batch \
 ```
 
 Slots that would land between 22:00 and 07:00 jump forward to the
-next 07:00; subsequent slots step from there. So if the 11th slot
-would be 02:00, it becomes 07:00 the next morning, and slots 12, 13…
-continue at 07:30, 08:00, …
+next 07:00; subsequent slots step from there. These 20 end at 18:30, so
+none moves. With `--count 30`, the 27th would be 22:00: it becomes 07:00
+the next morning, and the rest continue at 07:30, 08:00, …
 
 **2. Show what's scheduled in the next 7 days**
 
@@ -919,7 +921,8 @@ poindexter migrate up --json
 ```
 
 `--to` accepts either a timestamp prefix (`YYYYMMDD_HHMMSS`) or a full
-filename. The summary line at the end reads
+filename, and applies that one too. It stops at the first migration that
+fails. The summary line at the end reads
 `applied N, skipped M, failed K, pending P`.
 
 ### `migrate down [--to NAME] [--all] [--yes] [--json]`
@@ -930,7 +933,7 @@ rolled back.
 
 ```bash
 poindexter migrate down                                            # roll back only the latest
-poindexter migrate down --to 20260510_044707                       # roll back everything > that timestamp
+poindexter migrate down --to 20260510_044707                       # roll back everything newer; that one stays
 poindexter migrate down --all                                      # roll back EVERYTHING (asks first)
 poindexter migrate down --all --yes                                # skip the confirmation
 poindexter migrate down --json
@@ -943,14 +946,13 @@ module exposes (in priority order):
 - `async def rollback_migration(conn)` — connection-based, the older
   convention
 
-If a migration defines neither, `migrate down` skips it and exits
-non-zero with a `no down()/rollback_migration() defined — skipped`
-notice. The `schema_migrations` row is left intact in that case so
-nothing silently disappears from the tracker.
+If a migration defines neither, or its rollback fails, `migrate down` stops
+there and exits non-zero. Everything older stays applied, because it may be what
+that migration still depends on.
 
 `--all` and `--to` are mutually exclusive. `--all` prompts for
-confirmation unless `--yes` is set or `--json` is set (JSON mode
-suppresses the interactive prompt).
+confirmation unless `--yes` is set. `--all --json` cannot ask, so it needs
+`--yes`.
 
 ---
 

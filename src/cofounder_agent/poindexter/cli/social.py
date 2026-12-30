@@ -11,10 +11,21 @@ import click
 
 from poindexter.cli._bootstrap import cli_site_config
 from poindexter.cli._dataplane import run_service
+from poindexter.cli._prefix import resolve_uuid_prefix
 from poindexter.services.site_config import SiteConfig
 from poindexter.services.social_drafts import SocialDraftsService
 
 _svc = SocialDraftsService()
+
+
+async def _draft_id(pool: Any, typed: str) -> str:
+    """Expand the 8-character id that ``social list`` prints to the full one."""
+    full = await resolve_uuid_prefix(
+        pool, table="social_post_drafts", column="id", prefix=typed, noun="draft",
+    )
+    if full is None:
+        raise ValueError(f"no draft matches {typed!r}")
+    return full
 
 
 async def _with_site_config(pool: Any) -> SiteConfig:
@@ -34,7 +45,7 @@ def social_group() -> None:
 @click.option(
     "--status",
     default=None,
-    help="Filter by status (pending/approved/posted/failed/rejected)",
+    help="Filter by status (pending/scheduled/posted/failed/rejected)",
 )
 @click.option(
     "--limit", default=50, show_default=True, type=int, help="Max drafts to show"
@@ -88,7 +99,7 @@ def approve_draft(draft_id: str) -> None:
     try:
         async def _impl(pool: Any) -> dict:
             sc = await _with_site_config(pool)
-            return await _svc.approve_draft(draft_id, pool, sc)
+            return await _svc.approve_draft(await _draft_id(pool, draft_id), pool, sc)
 
         result = run_service(_impl)
     except Exception as exc:
@@ -123,7 +134,7 @@ def schedule_draft(draft_id: str, when: str, force: bool) -> None:
         async def _impl(pool: Any) -> dict:
             sc = await _with_site_config(pool)
             return await _svc.schedule_draft(
-                draft_id, when, pool, sc, force=force
+                await _draft_id(pool, draft_id), when, pool, sc, force=force
             )
 
         result = run_service(_impl)
@@ -143,7 +154,10 @@ def schedule_draft(draft_id: str, when: str, force: bool) -> None:
 def unschedule_draft(draft_id: str) -> None:
     """Pull a draft back out of the queue (returns it to pending)."""
     try:
-        result = run_service(lambda p: _svc.unschedule_draft(draft_id, p))
+        async def _impl(pool: Any) -> dict:
+            return await _svc.unschedule_draft(await _draft_id(pool, draft_id), pool)
+
+        result = run_service(_impl)
     except Exception as exc:
         click.echo(f"Error: {exc}", err=True)
         sys.exit(1)
@@ -196,7 +210,10 @@ def show_queue(limit: int) -> None:
 def reject_draft(draft_id: str) -> None:
     """Reject a draft (terminal — no retry)."""
     try:
-        run_service(lambda p: _svc.reject_draft(draft_id, p))
+        async def _impl(pool: Any) -> None:
+            await _svc.reject_draft(await _draft_id(pool, draft_id), pool)
+
+        run_service(_impl)
     except Exception as exc:
         click.echo(f"Error: {exc}", err=True)
         sys.exit(1)
@@ -211,7 +228,9 @@ def edit_draft(draft_id: str, content: str) -> None:
     try:
         async def _impl(pool: Any) -> None:
             sc = await _with_site_config(pool)
-            await _svc.edit_draft(draft_id, content, None, pool, site_config=sc)
+            await _svc.edit_draft(
+                await _draft_id(pool, draft_id), content, None, pool, site_config=sc,
+            )
 
         run_service(_impl)
     except Exception as exc:
@@ -227,7 +246,7 @@ def retry_draft(draft_id: str) -> None:
     try:
         async def _impl(pool: Any) -> dict:
             sc = await _with_site_config(pool)
-            return await _svc.retry_draft(draft_id, pool, sc)
+            return await _svc.retry_draft(await _draft_id(pool, draft_id), pool, sc)
 
         result = run_service(_impl)
     except Exception as exc:
@@ -278,14 +297,14 @@ def setup() -> None:
         "Postiz Social Setup\n"
         "===================\n"
         "Prerequisites:\n"
-        "  1. Ensure Postiz is running:\n"
-        "       docker compose up -d postiz postiz-redis\n"
-        "  2. Create the Postiz database (first time only):\n"
-        "       docker exec -it postgres psql -U postgres -c 'CREATE DATABASE postiz;'\n\n"
+        "  1. Start Postiz (it brings its own database):\n"
+        "       bash scripts/start-stack.sh --profile postiz up -d\n"
+        "  2. Open http://localhost:5003 and create your login\n"
+        "  3. Copy the key from Settings → Public API and store it:\n"
+        "       poindexter settings set postiz_api_key <key> --secret\n\n"
         "Account setup:\n"
-        "  3. Open http://localhost:3003 in your browser\n"
-        "  4. Connect each social account under Settings → Integrations\n"
-        "  5. Copy the UUID for each connected account\n\n"
+        "  4. Connect each social account in Postiz\n"
+        "  5. Copy the UUID of each connected account\n\n"
         "Configuration:\n"
         "  6. Set each integration UUID:\n"
         "       poindexter settings set postiz_integration_id_twitter  <uuid>\n"

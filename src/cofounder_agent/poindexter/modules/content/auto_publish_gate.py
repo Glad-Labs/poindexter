@@ -95,6 +95,7 @@ import hashlib
 import json
 import logging
 import re
+from collections import defaultdict
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -261,6 +262,29 @@ class AutoPublishDecision:
     metrics: dict[str, Any] = field(default_factory=dict)
 
 
+_MAX_EDIT_SUFFIX = "_auto_publish_max_edit_distance"
+DEFAULT_MAX_EDIT_DISTANCE = 50
+
+
+def _parse_max_edit_distance(raw: Any) -> int:
+    try:
+        return int(float(raw))
+    except (TypeError, ValueError):
+        return DEFAULT_MAX_EDIT_DISTANCE
+
+
+async def max_edit_distances(pool: Any) -> defaultdict[str, int]:
+    """Each niche's clean-run limit as the gate reads it; the default elsewhere."""
+    async with pool.acquire() as conn:
+        rows = await conn.fetch(
+            "SELECT key, value FROM app_settings WHERE key LIKE '%' || $1", _MAX_EDIT_SUFFIX,
+        )
+    limits: defaultdict[str, int] = defaultdict(lambda: DEFAULT_MAX_EDIT_DISTANCE)
+    for r in rows:
+        limits[r["key"].removesuffix(_MAX_EDIT_SUFFIX)] = _parse_max_edit_distance(r["value"])
+    return limits
+
+
 async def evaluate(
     pool: Any,
     *,
@@ -355,7 +379,7 @@ async def evaluate(
     threshold_key = f"{niche}_auto_publish_threshold"
     dry_run_key = f"{niche}_auto_publish_dry_run"
     min_clean_key = f"{niche}_auto_publish_min_clean_runs"
-    max_edit_key = f"{niche}_auto_publish_max_edit_distance"
+    max_edit_key = f"{niche}{_MAX_EDIT_SUFFIX}"
 
     threshold_raw = platform.config.get(threshold_key, "-1")
     try:
@@ -372,11 +396,7 @@ async def evaluate(
     except (TypeError, ValueError):
         min_clean = 3
 
-    max_edit_raw = platform.config.get(max_edit_key, "50")
-    try:
-        max_edit_distance = int(float(max_edit_raw))
-    except (TypeError, ValueError):
-        max_edit_distance = 50
+    max_edit_distance = _parse_max_edit_distance(platform.config.get(max_edit_key))
 
     base = AutoPublishDecision(
         would_fire=False, dry_run=dry_run, gate_state="disabled",
