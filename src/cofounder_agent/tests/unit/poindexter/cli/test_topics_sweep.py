@@ -177,49 +177,29 @@ class TestSweepSuccess:
 
 
 class TestSweepShortCircuits:
-    def test_open_batch_exists_prints_reason(self, runner, fake_asyncpg):
+    def _sweep(self, runner, taps):
         n = _niche()
-        existing_batch_id = uuid4()
-        # When run_sweep returns None, the CLI re-checks for an open batch
-        # to disambiguate the two short-circuit paths.
-        fake_asyncpg["conn"].fetchval = AsyncMock(return_value=existing_batch_id)
-
         ns_cls = MagicMock()
         ns_cls.return_value.get_by_slug = AsyncMock(return_value=n)
         svc_cls = MagicMock()
         svc_cls.return_value.run_sweep = AsyncMock(return_value=None)
-
+        svc_cls.return_value.last_skip_reason = "the reason the service gave"
         with (
             patch("poindexter.services.niche_service.NicheService", ns_cls),
             patch("poindexter.services.topic_batch_service.TopicBatchService", svc_cls),
+            patch("poindexter.services.tap_admin.niche_topic_taps", AsyncMock(return_value=taps)),
         ):
             result = runner.invoke(topics_group, ["sweep", "--niche", n.slug])
-
         assert result.exit_code == 0, result.output
-        assert "no new batch" in result.output.lower()
-        assert "open batch already exists" in result.output.lower()
-        assert str(existing_batch_id) in result.output
+        assert "No new batch: the reason the service gave." in result.output
+        return result.output
 
-    def test_cadence_floor_not_elapsed_prints_reason(self, runner, fake_asyncpg):
-        n = _niche(floor=90)
-        # No open batch row — cadence-floor short-circuit instead.
-        fake_asyncpg["conn"].fetchval = AsyncMock(return_value=None)
+    def test_prints_the_services_reason(self, runner, fake_asyncpg):
+        assert "taps create" not in self._sweep(runner, [{"enabled": True}])
 
-        ns_cls = MagicMock()
-        ns_cls.return_value.get_by_slug = AsyncMock(return_value=n)
-        svc_cls = MagicMock()
-        svc_cls.return_value.run_sweep = AsyncMock(return_value=None)
-
-        with (
-            patch("poindexter.services.niche_service.NicheService", ns_cls),
-            patch("poindexter.services.topic_batch_service.TopicBatchService", svc_cls),
-        ):
-            result = runner.invoke(topics_group, ["sweep", "--niche", n.slug])
-
-        assert result.exit_code == 0, result.output
-        assert "no new batch" in result.output.lower()
-        assert "cadence floor" in result.output.lower()
-        assert "90" in result.output  # surfaced floor value
+    @pytest.mark.parametrize("taps", [[], [{"enabled": False}]])
+    def test_a_niche_nothing_feeds_is_told_how_to_add_a_source(self, runner, fake_asyncpg, taps):
+        assert "poindexter taps create glad-labs_hackernews" in self._sweep(runner, taps)
 
 
 # ---------------------------------------------------------------------------

@@ -49,7 +49,10 @@ class TestOperatorWorkIsNeverRedrawn:
     def test_a_ranked_open_batch_stops_the_sweep(self) -> None:
         body = _src(TopicBatchService.run_sweep)
         assert "_operator_has_ranked" in body
-        assert "return None" in body.split("_operator_has_ranked", 1)[1][:400]
+        # The guard's own branch: everything before the sweep's run is recorded.
+        # Behaviour is pinned in integration_db/test_niche_topic_sources.py.
+        guard = body.split("_operator_has_ranked", 1)[1].split("discovery_runs", 1)[0]
+        assert "return None" in guard
 
     def test_edits_count_as_operator_investment_not_just_ranks(self) -> None:
         body = _src(TopicBatchService._operator_has_ranked)

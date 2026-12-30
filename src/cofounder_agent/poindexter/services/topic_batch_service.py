@@ -190,8 +190,16 @@ class TopicBatchService:
         self._niche_svc = NicheService(pool)
         # #272 Phase-2d: injection is mandatory — no module-global fallback.
         self._site_config = site_config
+        #: Why the last ``run_sweep`` returned no batch; None when it did.
+        self.last_skip_reason: str | None = None
 
     async def run_sweep(self, *, niche_id: UUID) -> BatchSnapshot | None:
+        """Turn the niche's pooled topics into a batch.
+
+        ``None`` means no batch came out of it; ``last_skip_reason`` then says
+        why, for the CLI and the API to show.
+        """
+        self.last_skip_reason = None
         niche = await self._niche_svc.get_by_id(niche_id)
         if niche is None:
             raise ValueError(f"unknown niche_id: {niche_id}")
@@ -199,6 +207,10 @@ class TopicBatchService:
             logger.info(
                 "Sweep skipped — discovery cadence floor not elapsed for niche %s",
                 niche.slug,
+            )
+            self.last_skip_reason = (
+                "the last sweep was too recent (this niche sweeps at most every "
+                f"{niche.discovery_cadence_minute_floor} minutes)"
             )
             return None
         # An open batch used to end the sweep here, which meant a paused
@@ -222,6 +234,10 @@ class TopicBatchService:
                     "Sweep skipped — operator has ranked the open batch for "
                     "niche %s; leaving it alone",
                     niche.slug,
+                )
+                self.last_skip_reason = (
+                    f"you have already ranked or edited the open batch {open_batch_id}; "
+                    "resolve or reject it first"
                 )
                 return None
             refresh_of = open_batch_id
@@ -357,6 +373,11 @@ class TopicBatchService:
                         "no rankable candidates — empty batch suppressed",
                         run_id,
                     )
+                found = len(external) + len(internal)
+                self.last_skip_reason = (
+                    f"none of the {found} pooled topics made it through the checks"
+                    if found else "the niche has no topics waiting in its pool"
+                )
                 return None
 
             batch = await self._write_batch(
@@ -1691,12 +1712,15 @@ class TopicBatchService:
     ) -> None:
         """Edit the candidate currently ranked #1 by the operator.
 
+        A field left as ``None`` keeps the edit it already has.
+
         Probes ``topic_candidates`` first; falls back to
         ``internal_topic_candidates`` if no rank-1 row is found there.
         Raises ``ValueError`` if neither table has a rank-1 candidate so
         callers can prompt for ranking before editing.
         """
-        async with self._pool.acquire() as conn:
+        async with self._pool.acquire() as conn, conn.transaction():
+            await self._require_open(conn, batch_id)
             rid = await conn.fetchval(
                 "SELECT id FROM topic_candidates "
                 "WHERE batch_id = $1 AND operator_rank = 1",
@@ -1717,7 +1741,8 @@ class TopicBatchService:
             assert tbl in ("topic_candidates", "internal_topic_candidates")  # nosec B101  # safelist guard for the f-string below
             await conn.execute(
                 f"UPDATE {tbl} "  # nosec B608  # tbl is safelisted via the assert above; values use $N params
-                "SET operator_edited_topic = $1, operator_edited_angle = $2 "
+                "SET operator_edited_topic = COALESCE($1, operator_edited_topic), "
+                "operator_edited_angle = COALESCE($2, operator_edited_angle) "
                 "WHERE id = $3",
                 topic, angle, rid,
             )

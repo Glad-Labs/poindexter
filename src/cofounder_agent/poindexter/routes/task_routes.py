@@ -270,10 +270,7 @@ async def discover_topics(
             return {
                 "niche_slug": niche.slug,
                 "batch_id": None,
-                "detail": (
-                    "sweep skipped — cadence floor not elapsed, an open "
-                    "batch already exists, or nothing rankable in topic_pool"
-                ),
+                "detail": f"no new batch: {svc.last_skip_reason}",
             }
         return {
             "niche_slug": niche.slug,

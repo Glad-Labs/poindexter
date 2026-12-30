@@ -763,7 +763,8 @@ class TestDiscoverTopicsEndpoint:
 
         self._patch_niche(monkeypatch)
         svc = MagicMock()
-        svc.run_sweep = AsyncMock(return_value=None)  # floor / open batch
+        svc.run_sweep = AsyncMock(return_value=None)
+        svc.last_skip_reason = "the last sweep was too recent"
         monkeypatch.setattr(tbs, "TopicBatchService", MagicMock(return_value=svc))
 
         mock_db = make_mock_db()
@@ -774,7 +775,7 @@ class TestDiscoverTopicsEndpoint:
         assert resp.status_code == 200
         body = resp.json()
         assert body["batch_id"] is None
-        assert "skipped" in body["detail"]
+        assert body["detail"] == "no new batch: the last sweep was too recent"
 
 
 # ---------------------------------------------------------------------------

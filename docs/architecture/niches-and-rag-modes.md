@@ -34,9 +34,10 @@ The new flow gates earlier and grounds deeper:
   files, post history) instead of paraphrasing what someone else
   already published.
 
-Fresh installs are seeded with a `starter-blog` niche so the new flow is
-the default; you can configure additional niches per install to run the
-same engine on different editorial voices.
+Fresh installs are seeded with a `starter-blog` niche. It has goals and a writer
+prompt but no topic sources, so it finds nothing until you give it one
+([Configuring a niche](#configuring-a-niche)). You can add more niches to run
+the same engine on different editorial voices.
 
 ## Concepts
 
@@ -92,17 +93,22 @@ week with diminishing weight.
 A sweep runs **per niche** and is triggered by either:
 
 - **The scheduler** — the `run_niche_topic_sweep` job runs every 30
-  minutes and sweeps each active niche that has no open batch and whose
+  minutes and sweeps each active niche whose
   `discovery_cadence_minute_floor` has elapsed.
 - **Operator on demand** — `poindexter topics sweep --niche <slug>`. It is
-  the same call, so the floor and the open-batch check still apply; when
-  it skips it says why. There is no flag to bypass them.
+  the same call, so the floor still applies; when it makes no batch it says
+  why. There is no flag to bypass it.
+
+An open batch nobody has touched is refreshed in place. One you have ranked or
+edited is left alone until you resolve or reject it.
 
 The sweep:
 
-1. Picks a niche where the floor has elapsed and no open batch exists.
-2. Asks each enabled `niche_source` plugin for candidates proportional
-   to its `weight_pct`. Target pool size is ~20.
+1. Checks the niche's floor and its open batch.
+2. Reads the niche's waiting topics from `topic_pool`, best-scored first, at most
+   `niche_pool_read_per_source_limit` (20) per source. The niche's taps put them
+   there on their own schedules
+   ([tap.builtin_topic_source](../integrations/tap_builtin_topic_source.md)).
 3. Loads carry-forward candidates from the previous batch and applies
    the 0.7 decay.
 4. **Embedding pre-rank.** Cosine-similarity against a precomputed
@@ -260,15 +266,15 @@ poindexter topics niche list
 poindexter topics niche show <slug>
 poindexter topics niche create <slug> --name "..."
 poindexter topics niche set-goals <slug> AUTHORITY=60 EDUCATION=40
-poindexter topics niche set-sources <slug> internal_rag=60 web_search=40
 poindexter topics niche set-scope <slug> --subject "what this niche covers"
 poindexter topics niche check-scope <slug>
 poindexter topics niche set-cadence <slug> 1
 poindexter topics niche set-writer-prompt <slug> --file prompt.md
 ```
 
-`set-goals` and `set-sources` **replace** the whole list: a goal or source
-you leave out is removed.
+`set-goals` **replaces** the whole list: a goal you leave out is removed. A niche's
+topic sources are taps, managed with `poindexter taps` (`create`, `set-config`,
+`set-schedule`, `enable`, `disable`, `delete`).
 
 ## MCP
 
@@ -298,18 +304,19 @@ poindexter topics niche create real-estate \
 poindexter topics niche set-goals real-estate \
   AUTHORITY=40 EDUCATION=30 TRAFFIC=20 REVENUE=10
 
-# Candidate sources with relative weights (NAME=WEIGHT:off keeps one listed but disabled)
-poindexter topics niche set-sources real-estate \
-  web_search=40 internal_rag=40 knowledge=20
+# At least one topic source; without one the niche never gets a topic
+poindexter taps create real-estate_web_search --type web_search --niche real-estate \
+  --config '{"categories": ["housing market", "mortgage rates"]}' --schedule "every 6 hours"
 
 # What the niche is about, so off-subject candidates are dropped
 poindexter topics niche set-scope real-estate \
   --subject "buying, financing and operating rental property"
 ```
 
-Trigger the first sweep:
+Fill the pool, then sweep it:
 
 ```bash
+poindexter taps run real-estate_web_search
 poindexter topics sweep --niche real-estate
 poindexter topics show-batch --niche real-estate
 ```
@@ -328,8 +335,8 @@ weights drive your accept rate.
 
 ## Compatibility notes
 
-- Installs are seeded with a `starter-blog` niche, so the batch flow is the
-  default out of the box.
+- Installs are seeded with a `starter-blog` niche. The batch flow starts once it
+  has a topic source.
 - A task created outside the niche layer (`poindexter tasks create`, or a
   direct `POST /api/tasks`) skips discovery and runs through the same
   pipeline and the same writer.

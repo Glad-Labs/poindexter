@@ -18,14 +18,26 @@ picks the top-ranked one by default, or you pick it yourself.
 
 ## Day-zero setup
 
-A fresh install is seeded with a `starter-blog` niche (goals, sources and a
-writer prompt included), so discovery works before you configure anything.
-See what you have:
+A fresh install is seeded with a `starter-blog` niche (goals and a writer prompt
+included), but nothing feeds it: it has no topic sources, so discovery finds
+nothing until you add one. See what you have:
 
 ```bash
 poindexter topics niche list
 poindexter topics niche show starter-blog
 ```
+
+Give it a source:
+
+```bash
+poindexter taps create starter-blog_hackernews --type hackernews --niche starter-blog --schedule "every 6 hours"
+poindexter taps run starter-blog_hackernews
+poindexter topics sweep --niche starter-blog
+```
+
+With `topic_auto_resolve_enabled` on (the default), the best topic in each batch
+then becomes an article on its own, which waits for your approval. Turn it off
+first if you want to pick topics yourself.
 
 Add a niche of your own:
 
@@ -33,15 +45,17 @@ Add a niche of your own:
 poindexter topics niche create real-estate --name "Real Estate Investing" \
   --audience-tag investors --audience-tag agents --cadence-floor 120
 poindexter topics niche set-goals real-estate AUTHORITY=40 EDUCATION=30 TRAFFIC=20 REVENUE=10
-poindexter topics niche set-sources real-estate web_search=40 internal_rag=40 knowledge=20
+poindexter taps create real-estate_web_search --type web_search --niche real-estate \
+  --config '{"categories": ["housing market", "mortgage rates"]}' --schedule "every 6 hours"
 poindexter topics niche set-scope real-estate --subject "buying, financing and operating rental property"
 ```
 
 A new niche has no goals and no sources, so it discovers nothing until you
-set both. `set-goals` and `set-sources` replace the whole list each time.
-Source names are the topic-source plugins: `web_search`, `internal_rag`,
-`hackernews`, `devto`, `knowledge`, `rss`, and so on (`poindexter topics niche
-show <slug>` prints what a niche has).
+set both. `set-goals` replaces the whole list each time. A source is a tap: one
+row per source per niche, with its own schedule and options. `--type` is
+`web_search`, `internal_rag`, `hackernews`, `devto`, `knowledge`, `rss` and so on.
+`poindexter topics niche show <slug>` prints the ones a niche has, and
+[the tap page](../integrations/tap_builtin_topic_source.md) covers changing them.
 
 ## The daily workflow
 
@@ -50,12 +64,13 @@ show <slug>` prints what a niche has).
 Sweeps run one of two ways:
 
 - **Scheduled `run_niche_topic_sweep` job** — every 30 minutes, for each
-  active niche with no open batch whose `discovery_cadence_minute_floor`
-  has elapsed. This is the hands-off default.
+  active niche whose `discovery_cadence_minute_floor` has elapsed. This is the
+  hands-off default. An open batch you haven't touched is refreshed in place;
+  one you have ranked or edited is left alone.
 - **`poindexter topics sweep --niche <slug>`** — an immediate sweep on
   demand. It calls the same `TopicBatchService.run_sweep` the scheduler
-  uses, so the cadence floor and the open-batch check still apply. It prints
-  the new batch id and candidate count, or the reason the sweep was skipped.
+  uses, so the same rules apply. It prints the batch id and candidate count,
+  or the reason there is no new batch.
 
 ```bash
 poindexter topics sweep --niche starter-blog
@@ -209,16 +224,16 @@ set isn't checked individually; it's only covered by the site-wide check.
 
 ## Troubleshooting
 
-| Symptom                                                                                                   | Likely cause                                                                            | Fix                                                                                                     |
-| --------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------- |
-| Tasks land in `awaiting_approval` you never queued                                                        | The auto-resolver promoted a batch (`topic_auto_resolve_enabled` is `true` by default)  | To pick topics yourself: `poindexter settings set topic_auto_resolve_enabled false`                     |
-| `topics show-batch` says "No open batch"                                                                  | Either no sweep has run yet, or the last batch is still resolving                       | `poindexter topics sweep --niche <slug>` (see daily workflow §1)                                        |
-| Sweep runs but the batch is empty                                                                         | `internal_rag` source disabled in `niche_sources`, or no recent embeddings to mine from | `poindexter topics niche show <slug>` and check sources; verify `embeddings` table has recent rows      |
-| Writer keeps citing the wrong source                                                                      | The niche prompt does not say which sources to prefer                                   | Refine the niche's prompt override: `poindexter topics niche set-writer-prompt <slug> --file prompt.md` |
-| The writer keeps hitting the revision cap and ships drafts with `[EXTERNAL_NEEDED]` markers still in them | Hard cap of 3 loops reached                                                             | Bump `writer_rag_two_pass_max_revision_loops` cautiously — high values risk runaway cost                |
-| Scoring LLM call times out                                                                                | Local Ollama model is slow or wedged                                                    | Bump `niche_ollama_chat_timeout_seconds` or check Ollama health                                         |
-| `resolve-batch` 400s with "near-duplicates recent coverage"                                               | The winner re-treads a recently published post / in-flight task (named in the error)    | Rank a different candidate or `edit-winner` to a fresh angle; tune `topic_recent_coverage_*` knobs      |
-| A batch expired on its own with audit reason `recent_coverage`                                            | Auto-resolve hit the same guard and self-healed instead of wedging the niche            | Nothing — next sweep starts clean; the `topic_duplicate_rejected` finding names the colliding post      |
+| Symptom                                                                                                   | Likely cause                                                                           | Fix                                                                                                                                           |
+| --------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------- |
+| Tasks land in `awaiting_approval` you never queued                                                        | The auto-resolver promoted a batch (`topic_auto_resolve_enabled` is `true` by default) | To pick topics yourself: `poindexter settings set topic_auto_resolve_enabled false`                                                           |
+| `topics show-batch` says "No open batch"                                                                  | Either no sweep has run yet, or the last batch is still resolving                      | `poindexter topics sweep --niche <slug>` (see daily workflow §1)                                                                              |
+| `topics sweep` says the niche has no topics waiting                                                       | Nothing feeds it, or its taps haven't run yet                                          | `poindexter topics niche show <slug>` lists its sources; add one with `poindexter taps create`, or fire one with `poindexter taps run <name>` |
+| Writer keeps citing the wrong source                                                                      | The niche prompt does not say which sources to prefer                                  | Refine the niche's prompt override: `poindexter topics niche set-writer-prompt <slug> --file prompt.md`                                       |
+| The writer keeps hitting the revision cap and ships drafts with `[EXTERNAL_NEEDED]` markers still in them | Hard cap of 3 loops reached                                                            | Bump `writer_rag_two_pass_max_revision_loops` cautiously — high values risk runaway cost                                                      |
+| Scoring LLM call times out                                                                                | Local Ollama model is slow or wedged                                                   | Bump `niche_ollama_chat_timeout_seconds` or check Ollama health                                                                               |
+| `resolve-batch` 400s with "near-duplicates recent coverage"                                               | The winner re-treads a recently published post / in-flight task (named in the error)   | Rank a different candidate or `edit-winner` to a fresh angle; tune `topic_recent_coverage_*` knobs                                            |
+| A batch expired on its own with audit reason `recent_coverage`                                            | Auto-resolve hit the same guard and self-healed instead of wedging the niche           | Nothing — next sweep starts clean; the `topic_duplicate_rejected` finding names the colliding post                                            |
 
 ## What's not yet built
 

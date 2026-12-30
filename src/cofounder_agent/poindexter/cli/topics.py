@@ -20,8 +20,9 @@ Plus a ``niche`` subgroup for niche configuration:
 - ``poindexter topics niche check-scope <slug>`` — judge the current pool
                                       against the scope, changing nothing
 - ``poindexter topics niche set-goals <slug> NICHE_DEPTH=35 AUTHORITY=25 ...``
-- ``poindexter topics niche set-sources <slug> internal_rag=25 devto=15:off ...``
 - ``poindexter topics niche set-writer-prompt <slug> --file prompt.md``
+
+A niche's topic sources are taps: ``poindexter taps create ... --niche <slug>``.
 
 The CLI is the canonical operator surface; MCP tools and any future
 REST endpoints call into the same service modules.
@@ -47,9 +48,10 @@ def _resolve_order_tokens(tokens, candidates):
     Each token is one of:
       - ``sys#N``  → candidate with ``rank_in_batch == N``
       - ``#N``     → candidate with ``operator_rank == N``
-      - anything else is assumed to already be a UUID and passed through
+      - a candidate UUID
 
-    Raises ``click.ClickException`` if a marker doesn't resolve.
+    Raises ``click.ClickException`` for a marker that matches no candidate and
+    for anything that is neither a marker nor a UUID.
     """
     by_sys = {c.rank_in_batch: c.id for c in candidates}
     by_op = {c.operator_rank: c.id for c in candidates if c.operator_rank}
@@ -57,7 +59,12 @@ def _resolve_order_tokens(tokens, candidates):
     for tok in tokens:
         m = _MARKER_RE.match(tok)
         if not m:
-            resolved.append(tok)
+            try:
+                resolved.append(str(UUID(tok)))
+            except ValueError as e:
+                raise click.ClickException(
+                    f"{tok!r} is not a candidate id, sys#N or #N"
+                ) from e
             continue
         kind, num = m.group(1), int(m.group(2))
         lookup = by_sys if kind == "sys" else by_op
@@ -107,83 +114,22 @@ def sweep(niche: str) -> None:
 
     Calls the same ``TopicBatchService.run_sweep`` the scheduler's
     ``run_niche_topic_sweep`` job uses, so behaviour matches the
-    background sweep exactly: cadence-floor + open-batch checks still
-    apply, and the run is recorded in ``discovery_runs``.
+    background sweep exactly: the cadence floor still applies, a batch you
+    have started ranking is left alone, an untouched open batch is refreshed
+    in place, and the run is recorded in ``discovery_runs``.
 
-    Prints either the new batch id + candidate count + top-ranked title,
-    or the reason a sweep was skipped (cadence floor / open batch).
+    Prints the batch id, candidate count and top-ranked title, or the reason
+    there is no new batch.
     """
     async def _impl():
 
         from poindexter.services.niche_service import NicheService
+        from poindexter.services.tap_admin import niche_topic_taps
         from poindexter.services.topic_batch_service import TopicBatchService
 
         pool = await open_cli_pool()
         try:
-            # SiteConfig constructor-DI migration PR 2 canary (design doc:
-            # ``docs/architecture/2026-05-28-site-config-di-migration.md``).
-            # `container_for_cli` builds an AppContainer for the
-            # duration of this command. Today the container holds zero
-            # services — TopicBatchService still constructs inline below.
-            # PR 3+ migrates TopicBatchService into the container and
-            # the body of this command swaps `TopicBatchService(pool)`
-            # for `container.topic_batch_service`.
             async with container_for_cli(pool) as container:
-                # Best-effort audit_log entry so operators can verify
-                # the wireup in production via a single SQL query:
-                #     SELECT count(*) FROM audit_log
-                #     WHERE event_type = 'cli_container_built'
-                # When a service migrates we'll bump the count in
-                # ``details.container_services`` automatically since
-                # the field reads from the live container.
-                try:
-                    # Count is computed against the container's
-                    # ``cached_property`` service entries — anything
-                    # exposed publicly (no leading underscore) on the
-                    # container class beyond its declared dataclass
-                    # fields. Today: 0; future PRs: 1, 2, ... per
-                    # migrated service.
-                    from functools import cached_property as _cached_property
-
-                    _container_cls = type(container)
-                    _service_count = sum(
-                        1
-                        for _name, _attr in vars(_container_cls).items()
-                        if isinstance(_attr, _cached_property)
-                        and not _name.startswith("_")
-                    )
-                    async with pool.acquire() as conn:
-                        await conn.execute(
-                            """
-                            INSERT INTO audit_log
-                                (event_type, source, details, severity)
-                            VALUES ($1, $2, $3::jsonb, $4)
-                            """,
-                            "cli_container_built",
-                            "poindexter.cli.topics.sweep",
-                            json.dumps(
-                                {
-                                    "command": "topics sweep",
-                                    "container_services": _service_count,
-                                    "niche": niche,
-                                }
-                            ),
-                            "info",
-                        )
-                    click.echo(
-                        f"[di-migration] AppContainer built "
-                        f"({_service_count} services wired)"
-                    )
-                except Exception as audit_exc:  # noqa: BLE001
-                    # Audit write is observability, never blocks the
-                    # command. Log to stderr and continue — the sweep
-                    # still runs.
-                    click.echo(
-                        f"[di-migration] audit_log write failed "
-                        f"(non-blocking): {audit_exc}",
-                        err=True,
-                    )
-
                 n = await NicheService(pool).get_by_slug(niche)
                 if not n:
                     raise click.ClickException(f"unknown niche: {niche}")
@@ -195,25 +141,11 @@ def sweep(niche: str) -> None:
 
                 click.echo(f"Niche: {n.slug} ({n.name})")
                 if snapshot is None:
-                    # run_sweep returns None on the two known
-                    # short-circuits. Distinguish them so the operator
-                    # knows which gate hit.
-                    async with pool.acquire() as conn:
-                        open_batch = await conn.fetchval(
-                            "SELECT id FROM topic_batches "
-                            "WHERE niche_id = $1 AND status = 'open'",
-                            n.id,
-                        )
-                    if open_batch is not None:
+                    click.echo(f"No new batch: {svc.last_skip_reason}.")
+                    if not any(t.get("enabled") for t in await niche_topic_taps(pool, n.id)):
                         click.echo(
-                            f"No new batch — open batch already exists: "
-                            f"{open_batch}"
-                        )
-                    else:
-                        click.echo(
-                            "No new batch — discovery cadence floor not "
-                            f"elapsed (niche.discovery_cadence_minute_floor="
-                            f"{n.discovery_cadence_minute_floor}m)"
+                            "It has no enabled topic source, so nothing fills its pool. "
+                            f"Add one:\n  {_example_tap(n.slug)}"
                         )
                     return
 
@@ -222,7 +154,7 @@ def sweep(niche: str) -> None:
                     view.candidates[0].title if view.candidates else "(none)"
                 )
                 click.echo(
-                    f"Created batch {snapshot.id} — "
+                    f"Batch {snapshot.id} — "
                     f"{snapshot.candidate_count} candidates, top: {top_title}"
                 )
         finally:
@@ -310,9 +242,9 @@ def rank_batch(batch_id: UUID, order: str) -> None:
             # #272 Phase-2d: TopicBatchService requires an explicit site_config.
             async with container_for_cli(pool) as container:
                 svc = TopicBatchService(pool, site_config=container.site_config)
-                view = await svc.show_batch(batch_id=batch_id)
-                ids = _resolve_order_tokens(tokens, view.candidates)
                 try:
+                    view = await svc.show_batch(batch_id=batch_id)
+                    ids = _resolve_order_tokens(tokens, view.candidates)
                     await svc.rank_batch(
                         batch_id=batch_id, ordered_candidate_ids=ids,
                     )
@@ -335,7 +267,10 @@ def rank_batch(batch_id: UUID, order: str) -> None:
 @click.option("--topic", help="Override the winner's title.")
 @click.option("--angle", help="Override the winner's angle/summary.")
 def edit_winner(batch_id: UUID, topic: str | None, angle: str | None) -> None:
-    """Edit the title/angle of the rank-1 candidate before resolution."""
+    """Edit the title/angle of the rank-1 candidate before resolution.
+
+    What you leave out keeps its earlier edit.
+    """
     if not topic and not angle:
         raise click.UsageError("Provide --topic and/or --angle.")
 
@@ -347,11 +282,14 @@ def edit_winner(batch_id: UUID, topic: str | None, angle: str | None) -> None:
         try:
             # #272 Phase-2d: TopicBatchService requires an explicit site_config.
             async with container_for_cli(pool) as container:
-                await TopicBatchService(
-                    pool, site_config=container.site_config,
-                ).edit_winner(
-                    batch_id=batch_id, topic=topic, angle=angle,
-                )
+                try:
+                    await TopicBatchService(
+                        pool, site_config=container.site_config,
+                    ).edit_winner(
+                        batch_id=batch_id, topic=topic, angle=angle,
+                    )
+                except ValueError as e:
+                    raise click.ClickException(str(e)) from e
                 click.echo("Edited winner.")
         finally:
             await close_cli_pool(pool)
@@ -427,6 +365,13 @@ def reject_batch(batch_id: UUID, reason: str) -> None:
 # ---------------------------------------------------------------------------
 
 
+def _example_tap(slug: str) -> str:
+    return (
+        f'poindexter taps create {slug}_hackernews --type hackernews '
+        f'--niche {slug} --schedule "every 6 hours"'
+    )
+
+
 @topics_group.group("niche")
 def niche_group() -> None:
     """Manage niche configurations."""
@@ -453,10 +398,14 @@ def niche_list() -> None:
 @niche_group.command("show")
 @click.argument("slug")
 def niche_show(slug: str) -> None:
-    """Print full niche config (slug, goals, sources) as JSON."""
+    """Print full niche config (slug, goals, topic sources) as JSON.
+
+    ``sources`` are the niche's taps, which is what fills its topic pool.
+    """
     async def _impl():
 
         from poindexter.services.niche_service import NicheService
+        from poindexter.services.tap_admin import niche_topic_taps
 
         pool = await open_cli_pool()
         try:
@@ -480,11 +429,12 @@ def niche_show(slug: str) -> None:
                         ],
                         "sources": [
                             {
-                                "name": s.source_name,
-                                "enabled": s.enabled,
-                                "weight": s.weight_pct,
+                                "name": t["tap_type"],
+                                "tap": t["name"],
+                                "enabled": t["enabled"],
+                                "schedule": t["schedule"],
                             }
-                            for s in await svc.get_sources(n.id)
+                            for t in await niche_topic_taps(pool, n.id)
                         ],
                         "topic_scope": {
                             "subject": n.topic_subject,
@@ -532,8 +482,9 @@ def niche_create(
     ``<slug>_auto_publish_*`` settings. Lowercase letters, digits, ``-`` and
     ``_`` only.
 
-    A new niche discovers nothing until it has goals and at least one source:
-    follow with ``set-goals``, ``set-sources`` and, usually, ``set-scope``.
+    A new niche discovers nothing until it has goals and at least one topic
+    source: follow with ``set-goals``, ``taps create`` and, usually,
+    ``set-scope``.
     """
     if not _NICHE_SLUG_RE.match(slug):
         raise click.ClickException(
@@ -561,8 +512,9 @@ def niche_create(
             )
             click.echo("next:")
             click.echo(f"  poindexter topics niche set-goals {n.slug} AUTHORITY=50 EDUCATION=50")
-            click.echo(f"  poindexter topics niche set-sources {n.slug} hackernews=50 internal_rag=50")
+            click.echo(f"  {_example_tap(n.slug)}")
             click.echo(f"  poindexter topics niche set-scope {n.slug} --subject \"...\"")
+            click.echo(f"  poindexter taps run {n.slug}_hackernews")
             click.echo(f"  poindexter topics sweep --niche {n.slug}")
         finally:
             await close_cli_pool(pool)
@@ -604,30 +556,26 @@ def niche_set_cadence(niche: str, target: float) -> None:
     asyncio.run(_impl())
 
 
-def _parse_weight_pairs(pairs: tuple[str, ...]) -> list[tuple[str, int, bool]]:
-    """Parse ``NAME=WEIGHT`` or ``NAME=WEIGHT:off`` into
-    ``(name, weight, enabled)``. Raises ``click.BadParameter`` on bad input."""
-    parsed: list[tuple[str, int, bool]] = []
+def _parse_weight_pairs(pairs: tuple[str, ...]) -> list[tuple[str, int]]:
+    """Parse ``NAME=WEIGHT`` into ``(name, weight)``. Raises
+    ``click.BadParameter`` on bad input."""
+    parsed: list[tuple[str, int]] = []
     seen: set[str] = set()
     for pair in pairs:
-        name, sep, rest = pair.partition("=")
+        name, sep, weight_text = pair.partition("=")
         name = name.strip()
         if not sep or not name:
             raise click.BadParameter(f"expected NAME=WEIGHT, got {pair!r}")
-        weight_text, _, flag = rest.partition(":")
         try:
             weight = int(weight_text.strip())
         except ValueError as exc:
             raise click.BadParameter(f"weight must be an integer in {pair!r}") from exc
         if weight < 0:
             raise click.BadParameter(f"weight must be >= 0 in {pair!r}")
-        flag = flag.strip().lower()
-        if flag not in ("", "on", "off"):
-            raise click.BadParameter(f"expected ':on' or ':off' in {pair!r}")
         if name in seen:
             raise click.BadParameter(f"{name!r} is listed twice")
         seen.add(name)
-        parsed.append((name, weight, flag != "off"))
+        parsed.append((name, weight))
     if not parsed:
         raise click.BadParameter("give at least one NAME=WEIGHT")
     return parsed
@@ -791,7 +739,7 @@ def niche_set_goals(slug: str, pairs: tuple[str, ...]) -> None:
 
         goals = [
             NicheGoal(goal_type=name.upper(), weight_pct=weight)
-            for name, weight, _ in _parse_weight_pairs(pairs)
+            for name, weight in _parse_weight_pairs(pairs)
         ]
         pool = await open_cli_pool()
         try:
@@ -811,35 +759,18 @@ def niche_set_goals(slug: str, pairs: tuple[str, ...]) -> None:
     asyncio.run(_impl())
 
 
-@niche_group.command("set-sources")
+@niche_group.command("set-sources", hidden=True)
 @click.argument("slug")
-@click.argument("pairs", nargs=-1, required=True)
+@click.argument("pairs", nargs=-1)
 def niche_set_sources(slug: str, pairs: tuple[str, ...]) -> None:
-    """Replace a niche's source weights: ``NAME=WEIGHT`` or ``NAME=WEIGHT:off``.
-
-    Sources not listed are removed from the niche.
-    """
-    async def _impl():
-        from poindexter.services.niche_service import NicheService, NicheSource
-
-        sources = [
-            NicheSource(source_name=name, enabled=enabled, weight_pct=weight)
-            for name, weight, enabled in _parse_weight_pairs(pairs)
-        ]
-        pool = await open_cli_pool()
-        try:
-            svc = NicheService(pool)
-            n = await svc.get_by_slug(slug)
-            if not n:
-                raise click.ClickException(f"unknown niche: {slug}")
-            await svc.set_sources(n.id, sources)
-            for src in await svc.get_sources(n.id):
-                state = "" if src.enabled else "  (off)"
-                click.echo(f"  {src.source_name:16s} {src.weight_pct}{state}")
-        finally:
-            await close_cli_pool(pool)
-
-    asyncio.run(_impl())
+    """Retired: a niche's topic sources are taps."""
+    raise click.ClickException(
+        "set-sources is retired. It wrote a table that discovery never read, so it "
+        "changed nothing. A niche's sources are its taps:\n"
+        f"  poindexter topics niche show {slug}   # what feeds it now\n"
+        f"  {_example_tap(slug)}\n"
+        "  poindexter taps disable <tap>"
+    )
 
 
 @niche_group.command("set-writer-prompt")

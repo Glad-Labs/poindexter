@@ -11,7 +11,7 @@ from uuid import uuid4
 import asyncpg
 import pytest
 
-from poindexter.services.niche_service import Niche, NicheGoal, NicheService, NicheSource
+from poindexter.services.niche_service import Niche, NicheGoal, NicheService
 
 pytestmark = pytest.mark.asyncio(loop_scope="session")
 
@@ -48,21 +48,6 @@ async def test_set_goals_validates_weights_sum_to_100(db_pool):
     ])
     fetched = await svc.get_goals(n.id)
     assert {g.goal_type: g.weight_pct for g in fetched} == {"TRAFFIC": 60, "EDUCATION": 40}
-
-
-async def test_set_sources_replaces_prior_config(db_pool):
-    svc = NicheService(db_pool)
-    n = await svc.create(slug="y", name="Y")
-    await svc.set_sources(n.id, [
-        NicheSource(source_name="hackernews", enabled=True, weight_pct=50),
-        NicheSource(source_name="devto", enabled=True, weight_pct=50),
-    ])
-    await svc.set_sources(n.id, [
-        NicheSource(source_name="internal_rag", enabled=True, weight_pct=100),
-    ])
-    fetched = await svc.get_sources(n.id)
-    assert len(fetched) == 1
-    assert fetched[0].source_name == "internal_rag"
 
 
 # ---------------------------------------------------------------------------
@@ -169,12 +154,6 @@ async def test_get_goals_orders_by_weight_pct_desc(db_pool):
     weights = [g.weight_pct for g in goals]
     assert weights == sorted(weights, reverse=True)
     assert goals[0].goal_type == "EDUCATION"
-
-
-async def test_get_sources_empty_for_niche_with_none_configured(db_pool):
-    svc = NicheService(db_pool)
-    n = await svc.create(slug="no-sources", name="No Sources")
-    assert await svc.get_sources(n.id) == []
 
 
 async def test_new_niche_has_no_cadence_target_by_default(db_pool):

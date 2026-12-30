@@ -176,63 +176,6 @@ class TestSweep:
         assert "A sharper hook" in result.output
         assert str(snap.id) in result.output
 
-    def test_container_canary_writes_audit_log_row(
-        self, runner, fake_asyncpg,
-    ):
-        """SiteConfig DI migration PR 2 canary: ``topics sweep`` builds
-        an AppContainer via ``container_for_cli`` and writes one
-        ``cli_container_built`` audit_log row so production wireup is
-        observable via a single SQL count.
-
-        Container service count is 0 until PR 3+ migrates a service.
-        """
-        n = _niche()
-        snap = _snapshot(candidate_count=2)
-        view = _batch_view(candidates=[_candidate(title="Canary topic")])
-
-        ns_cls = MagicMock()
-        ns_cls.return_value.get_by_slug = AsyncMock(return_value=n)
-        svc_cls = MagicMock()
-        svc_cls.return_value.run_sweep = AsyncMock(return_value=snap)
-        svc_cls.return_value.show_batch = AsyncMock(return_value=view)
-
-        with (
-            patch("poindexter.services.niche_service.NicheService", ns_cls),
-            patch("poindexter.services.topic_batch_service.TopicBatchService", svc_cls),
-        ):
-            result = runner.invoke(
-                topics_group, ["sweep", "--niche", n.slug],
-            )
-
-        assert result.exit_code == 0, result.output
-        # The canary prints a single ``[di-migration]`` line confirming
-        # the container was built. Body of the line carries the live
-        # service count so a future migration PR can grep for it
-        # changing from 0 to N.
-        assert "[di-migration]" in result.output
-        assert "AppContainer built" in result.output
-
-        # Audit-log row written. The CLI uses
-        # ``conn.execute(INSERT INTO audit_log ...)`` — the fake_asyncpg
-        # fixture stubs ``conn.execute`` as an AsyncMock. Confirm the
-        # call landed with the right event_type + source.
-        execute_mock = fake_asyncpg["conn"].execute
-        assert execute_mock.await_count >= 1
-        # Find the audit_log insert (there's only one INSERT in the
-        # sweep path; any other execute calls would be UPDATEs from
-        # TopicBatchService, which is mocked away here).
-        insert_calls = [
-            c for c in execute_mock.await_args_list
-            if "audit_log" in str(c.args[0])
-        ]
-        assert insert_calls, (
-            "topics sweep must write a cli_container_built row to "
-            "audit_log so prod wireup is observable"
-        )
-        sql, *params = insert_calls[0].args
-        assert "cli_container_built" in params
-        assert "poindexter.cli.topics.sweep" in params
-
 
 # ---------------------------------------------------------------------------
 # topics show-batch
@@ -497,16 +440,17 @@ class TestNicheShow:
     ):
         n = _niche(slug="ai-ml", name="AI / ML")
         goals = [SimpleNamespace(goal_type="traffic", weight_pct=70)]
-        sources = [
-            SimpleNamespace(source_name="rss", enabled=True, weight_pct=50),
-        ]
+        taps = [{"name": "ai-ml_feed", "tap_type": "rss", "enabled": True,
+                 "schedule": "every 6 hours"}]
 
         ns_cls = MagicMock()
         ns_cls.return_value.get_by_slug = AsyncMock(return_value=n)
         ns_cls.return_value.get_goals = AsyncMock(return_value=goals)
-        ns_cls.return_value.get_sources = AsyncMock(return_value=sources)
 
-        with patch("poindexter.services.niche_service.NicheService", ns_cls):
+        with (
+            patch("poindexter.services.niche_service.NicheService", ns_cls),
+            patch("poindexter.services.tap_admin.niche_topic_taps", AsyncMock(return_value=taps)),
+        ):
             result = runner.invoke(
                 topics_group, ["niche", "show", "ai-ml"],
             )
@@ -516,8 +460,9 @@ class TestNicheShow:
         assert parsed["slug"] == "ai-ml"
         assert parsed["name"] == "AI / ML"
         assert parsed["goals"] == [{"type": "traffic", "weight": 70}]
-        assert parsed["sources"][0]["name"] == "rss"
-        assert parsed["sources"][0]["enabled"] is True
+        assert parsed["sources"] == [{
+            "name": "rss", "tap": "ai-ml_feed", "enabled": True, "schedule": "every 6 hours",
+        }]
         assert parsed["topic_scope"] == {
             "subject": None, "exclusions": [], "filter": True,
         }
@@ -564,9 +509,15 @@ class TestNicheCreate:
         )
         assert "created niche real-estate" in result.output
         # A new niche has no goals or sources, so it discovers nothing yet.
-        for follow_up in ("set-goals real-estate", "set-sources real-estate",
+        for follow_up in ("set-goals real-estate", "taps create real-estate_",
                           "sweep --niche real-estate"):
             assert follow_up in result.output
+
+    def test_set_sources_says_what_replaced_it(self, runner, fake_asyncpg):
+        """It wrote a table discovery never read, so it must not look like it worked."""
+        result = runner.invoke(topics_group, ["niche", "set-sources", "hw", "devto=100"])
+        assert result.exit_code != 0
+        assert "taps create hw_" in result.output
 
     def test_an_existing_slug_is_refused_without_writing(self, runner, fake_asyncpg):
         ns_cls = MagicMock()

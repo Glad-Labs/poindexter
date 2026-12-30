@@ -12,7 +12,7 @@ from uuid import uuid4
 
 import pytest
 
-from poindexter.services.niche_service import Niche, NicheGoal, NicheService, NicheSource
+from poindexter.services.niche_service import Niche, NicheGoal, NicheService
 from poindexter.services.site_config import SiteConfig
 from poindexter.services.topic_batch_service import BatchSnapshot, CandidateView, TopicBatchService
 
@@ -499,9 +499,6 @@ async def _seed_batch_with_mixed_candidates(
     nsvc = NicheService(db_pool)
     niche = await nsvc.create(slug=slug, name=slug.title(), batch_size=5)
     await nsvc.set_goals(niche.id, [NicheGoal("TRAFFIC", 100)])
-    await nsvc.set_sources(
-        niche.id, [NicheSource("internal_rag", enabled=True, weight_pct=100)],
-    )
 
     expires = datetime.now(timezone.utc) + timedelta(days=7)
     ext_ids: list[str] = []

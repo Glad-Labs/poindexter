@@ -71,13 +71,6 @@ class NicheGoal:
     weight_pct: int
 
 
-@dataclass(frozen=True)
-class NicheSource:
-    source_name: str
-    enabled: bool
-    weight_pct: int
-
-
 class NicheService:
     def __init__(self, pool: Any) -> None:
         self._pool = pool
@@ -142,25 +135,6 @@ class NicheService:
                 niche_id,
             )
         return [NicheGoal(goal_type=r["goal_type"], weight_pct=r["weight_pct"]) for r in rows]
-
-    async def set_sources(self, niche_id: UUID, sources: list[NicheSource]) -> None:
-        async with self._pool.acquire() as conn:
-            async with conn.transaction():
-                await conn.execute("DELETE FROM niche_sources WHERE niche_id = $1", niche_id)
-                for s in sources:
-                    await conn.execute(
-                        "INSERT INTO niche_sources (niche_id, source_name, enabled, weight_pct) VALUES ($1,$2,$3,$4)",
-                        niche_id, s.source_name, s.enabled, s.weight_pct,
-                    )
-
-    async def get_sources(self, niche_id: UUID) -> list[NicheSource]:
-        async with self._pool.acquire() as conn:
-            rows = await conn.fetch(
-                "SELECT source_name, enabled, weight_pct FROM niche_sources "
-                "WHERE niche_id = $1 ORDER BY weight_pct DESC",
-                niche_id,
-            )
-        return [NicheSource(**dict(r)) for r in rows]
 
     async def set_cadence_target(self, niche_id: UUID, target: float) -> Niche:
         """Set this niche's per-niche cadence override (poindexter#538).

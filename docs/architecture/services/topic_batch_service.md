@@ -94,7 +94,7 @@ not `app_settings`:
 ## Dependencies
 
 - **Reads from:**
-  - `niches`, `niche_sources`, `niche_goals` via `NicheService`.
+  - `niches`, `niche_goals` via `NicheService`.
   - `topic_batches`, `topic_candidates`, `internal_topic_candidates`,
     `discovery_runs` for cadence + carry-forward + state.
   - `services.topic_ranking.embed_text`, `goal_vector_for`,

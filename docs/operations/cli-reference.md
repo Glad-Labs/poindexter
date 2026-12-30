@@ -645,8 +645,8 @@ for the day-to-day flow.
 ### `topics sweep --niche <slug>`
 
 Run a discovery sweep now. It is the same call the scheduled job makes, so the
-cadence floor and the open-batch check still apply; when it skips, it prints
-why.
+cadence floor still applies and a batch you have started ranking is left alone.
+When it makes no batch it prints why, and says so if nothing feeds the niche.
 
 ### `topics show-batch --niche <slug>`
 
@@ -660,7 +660,8 @@ marker or a `#N` marker, exactly as `show-batch` prints them.
 
 ### `topics edit-winner <batch_id> [--topic TEXT] [--angle TEXT]`
 
-Rewrite the title or angle of the rank-1 candidate before it is resolved.
+Rewrite the title or angle of the rank-1 candidate before it is resolved. What you
+leave out keeps its earlier edit.
 
 ### `topics resolve-batch <batch_id>`
 
@@ -674,26 +675,26 @@ sweep again.
 
 ### `topics niche …`
 
-| Command                                               | What it does                                                                     |
-| ----------------------------------------------------- | -------------------------------------------------------------------------------- |
-| `topics niche list`                                   | List active niches.                                                              |
-| `topics niche show <slug>`                            | Print a niche's goals, sources, scope and batch settings as JSON.                |
-| `topics niche create <slug> --name "..."`             | Create a niche (`--batch-size`, `--cadence-floor`, repeatable `--audience-tag`). |
-| `topics niche set-goals <slug> GOAL=WEIGHT ...`       | Replace the ranking goals; weights sum to 100.                                   |
-| `topics niche set-sources <slug> NAME=WEIGHT[:off] …` | Replace the source weights; a source not listed is removed.                      |
-| `topics niche set-scope <slug> --subject "..."`       | Say what the niche covers (`--exclude`, `--no-filter`, `--clear`).               |
-| `topics niche check-scope <slug>`                     | Judge the current topic pool against the scope. Read-only.                       |
-| `topics niche set-cadence <slug> <posts/day>`         | Per-niche override of the cadence SLO the brain checks.                          |
-| `topics niche set-writer-prompt <slug> --file PATH`   | Set a writer prompt override for the niche (`--clear` removes it).               |
+| Command                                             | What it does                                                                     |
+| --------------------------------------------------- | -------------------------------------------------------------------------------- |
+| `topics niche list`                                 | List active niches.                                                              |
+| `topics niche show <slug>`                          | Print a niche's goals, sources, scope and batch settings as JSON.                |
+| `topics niche create <slug> --name "..."`           | Create a niche (`--batch-size`, `--cadence-floor`, repeatable `--audience-tag`). |
+| `topics niche set-goals <slug> GOAL=WEIGHT ...`     | Replace the ranking goals; weights sum to 100.                                   |
+| `topics niche set-scope <slug> --subject "..."`     | Say what the niche covers (`--exclude`, `--no-filter`, `--clear`).               |
+| `topics niche check-scope <slug>`                   | Judge the current topic pool against the scope. Read-only.                       |
+| `topics niche set-cadence <slug> <posts/day>`       | Per-niche override of the cadence SLO the brain checks.                          |
+| `topics niche set-writer-prompt <slug> --file PATH` | Set a writer prompt override for the niche (`--clear` removes it).               |
 
 ### Worked example
 
 ```bash
 $ poindexter topics niche create real-estate --name "Real Estate Investing" --cadence-floor 120
 $ poindexter topics niche set-goals real-estate AUTHORITY=40 EDUCATION=30 TRAFFIC=20 REVENUE=10
-$ poindexter topics niche set-sources real-estate web_search=50 internal_rag=50
+$ poindexter taps create real-estate_hackernews --type hackernews --niche real-estate --schedule "every 6 hours"
 $ poindexter topics niche set-scope real-estate --subject "buying and operating rental property"
 
+$ poindexter taps run real-estate_hackernews
 $ poindexter topics sweep --niche real-estate
 $ poindexter topics show-batch --niche real-estate
 $ poindexter topics rank-batch <batch_id> --order sys#2,sys#1,sys#3

@@ -151,6 +151,16 @@ async def create_tap(
     return await dcs.upsert_row(pool, _SURFACE, payload)
 
 
+async def niche_topic_taps(pool: Any, niche_id: Any) -> list[dict[str, Any]]:
+    """The taps that feed one niche's topic pool: its topic sources.
+
+    A niche with none enabled never gets a topic, whatever its goals and scope.
+    """
+    return await dcs.list_rows(
+        pool, _SURFACE, filters={"niche_id": niche_id, "handler_name": TOPIC_SOURCE_HANDLER},
+    )
+
+
 async def delete_tap(pool: Any, name: str) -> bool:
     """Delete the tap row ``name``. ``False`` when there is none."""
     return await dcs.delete_row(pool, _SURFACE, (name or "").strip())
@@ -162,5 +172,6 @@ __all__ = [
     "create_tap",
     "delete_tap",
     "known_topic_sources",
+    "niche_topic_taps",
     "registered_tap_handlers",
 ]

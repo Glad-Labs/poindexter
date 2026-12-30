@@ -304,12 +304,12 @@ def test_row_with_scope_columns_maps_them():
 
 
 def test_parse_weight_pairs():
-    assert _parse_weight_pairs(("internal_rag=25", "devto=15:off")) == [
-        ("internal_rag", 25, True), ("devto", 15, False),
+    assert _parse_weight_pairs(("AUTHORITY=60", "TRAFFIC=40")) == [
+        ("AUTHORITY", 60), ("TRAFFIC", 40),
     ]
 
 
-@pytest.mark.parametrize("bad", [("x",), ("x=a",), ("x=-1",), ("x=5:maybe",), ("x=1", "x=2"), ()])
+@pytest.mark.parametrize("bad", [("x",), ("x=a",), ("x=-1",), ("x=5:off",), ("x=1", "x=2"), ()])
 def test_parse_weight_pairs_rejects_bad_input(bad):
     with pytest.raises(click.BadParameter):
         _parse_weight_pairs(bad)

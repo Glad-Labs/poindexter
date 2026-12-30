@@ -127,10 +127,9 @@ laptop reviews, and a near-duplicate of a live GPU ranking.
 
 ```bash
 poindexter topics niche set-goals my-niche NICHE_DEPTH=35 AUTHORITY=25 EDUCATION=20 TRAFFIC=15 REVENUE=5
-poindexter topics niche set-sources my-niche internal_rag=25 web_search=25 hackernews=20 devto=15 knowledge=5
 poindexter topics niche set-writer-prompt my-niche --file writer-prompt.md
 ```
 
-Goals must sum to 100. `set-sources` replaces the list; `NAME=WEIGHT:off`
-keeps a source listed but disabled. What each source fetches (queries, feeds,
-tags) lives on its `external_taps` row: `poindexter taps set-config`.
+Goals must sum to 100. The niche's topic sources are taps: add one with
+`poindexter taps create`, and change what it fetches (queries, feeds, tags) with
+`poindexter taps set-config`.

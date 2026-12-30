@@ -151,7 +151,7 @@ poindexter settings set hallucination_whitelist_additions "existing,names,newnam
 poindexter topics niche show <slug>          # goals, sources and scope
 poindexter topics niche set-scope --help     # state what the niche is about and what it excludes
 poindexter topics niche check-scope <slug>   # judge the current pool against that scope
-poindexter topics niche set-sources --help   # replaces the whole list, so name every source to keep
+poindexter taps disable <tap>                # stop one source; `niche show` lists them
 ```
 
 How the scope check works: [niche-topic-scope.md](../architecture/niche-topic-scope.md).
